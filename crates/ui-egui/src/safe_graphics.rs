@@ -66,12 +66,18 @@ pub(crate) fn line(app: &SolveApp) -> Option<Line> {
 }
 
 /// The line's text and its one button (none when the host cannot restart).
-pub(crate) fn line_text(app: &SolveApp, line: Line) -> (&'static str, Option<&'static str>) {
+pub(crate) fn line_keys(app: &SolveApp, line: Line) -> (&'static str, Option<&'static str>) {
     match line {
-        Line::ProbeFailed => (tr!("graphics.probe_failed"), app.services.graphics_restart.is_some().then(|| tr!("graphics.probe_try_again"))),
-        Line::Started => (tr!("graphics.safe_mode_started"), Some(tr!("graphics.safe_mode_try_full"))),
-        Line::FullNext => (tr!("graphics.safe_mode_full_next"), app.services.graphics_restart.is_some().then(|| tr!("graphics.safe_mode_restart"))),
+        Line::ProbeFailed => ("graphics.probe_failed", app.services.graphics_restart.is_some().then_some("graphics.probe_try_again")),
+        Line::Started => ("graphics.safe_mode_started", Some("graphics.safe_mode_try_full")),
+        Line::FullNext => ("graphics.safe_mode_full_next", app.services.graphics_restart.is_some().then_some("graphics.safe_mode_restart")),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn line_text(app: &SolveApp, line: Line) -> (&'static str, Option<&'static str>) {
+    let (text, button) = line_keys(app, line);
+    (solidcraft_ui_text::tr_by_id(text), button.map(solidcraft_ui_text::tr_by_id))
 }
 
 /// The line's button was clicked.

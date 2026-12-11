@@ -1,0 +1,1 @@
+make: refuse a full revolution of a closed profile lying in a plane square to the axis

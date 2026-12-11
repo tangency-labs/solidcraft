@@ -22,17 +22,19 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&LOOSE_ENDS_CONTRACT)
         .output(output_schema_for::<LooseEnds>)
-        .params(
-        "sketch?: id|name (default active): the ends of profile curves (not construction, projected or text) that can make a profile fail. open: [{point, curve, at}] ends that touch no other profile curve (no profile runs through them); untied: [{point, curve, at, touches: {point}|{curve}}] ends that touch another curve only by position (the profile closes now, but nothing keeps it closed when a dimension changes)",
-        ),
+        .params(concat!(
+        "Returns the ends of profile curves (not construction, projected or text) that can make a profile fail. open: [{point, curve, at}] ends that touch no other profile curve (no profile runs through them); untied: [{point, curve, at, touches: {point}|{curve}}] ends that touch another curve only by position (the profile closes now, but nothing keeps it closed when a dimension changes)",
+        sketch_target_doc!(),
+        )),
     CommandSpec::new("sketch.loose_ends.tie", "Tie Loose Ends", crate::checked!("sketch.loose_ends.tie", tie_cmd))
         .icon("c_coincident")
         .enabled(in_sketch)
         .contract(&TIE_CONTRACT)
         .output(output_schema_for::<TiedLooseEnds>)
-        .params(
-        "sketch?: id|name (default active); points?: [point ids] (default: every untied end): ties each untied end to what it touches, coincident with another curve's end or on another curve. Returns constraints: [ids added], and the untied ends left",
-        ),
+        .params(concat!(
+        "points?: [point ids] (default: every untied end): ties each untied end to what it touches, coincident with another curve's end or on another curve. Returns constraints: [ids added], and the untied ends left",
+        sketch_target_doc!(),
+        )),
 ];
 
 fn point_id(sk: &Sketch, i: usize) -> Option<String> {

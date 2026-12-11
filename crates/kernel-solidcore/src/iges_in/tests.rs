@@ -44,6 +44,24 @@ fn features_round_trip_through_iges() {
     round_trip(&fillet(&plate, &[Vec3::new(20.0, 0.0, 10.0)], 3.0).unwrap());
 }
 
+/// A surface body is exported as a shell (514) that no solid (186) holds. It comes back as one
+/// open body with its area, name and colour, not refused as "nothing to read" (#29769).
+#[test]
+fn a_surface_body_round_trips_through_iges_as_an_open_body() {
+    let sheet = patch_grid_sheet(3);
+    let body = ExportBody { name: "Hull skin".into(), body: &sheet, color: Some([0.2, 0.4, 0.8]) };
+    let text = iges_export_bodies(&[body], &StepHeader::default()).unwrap();
+    let imp = iges_import(&text).unwrap();
+    // A surface the file declares as one gets no open-body note, as in STEP (#30058).
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    assert!(!imp.bodies[0].closed);
+    assert_eq!(imp.bodies[0].name, "Hull skin");
+    assert_eq!(imp.bodies[0].color, Some([0.2, 0.4, 0.8]));
+    let (a0, a1) = (measure(&sheet).unwrap().area, imported_area(&imp));
+    assert!(rel(a1, a0) < 1e-6, "area {a1} vs {a0}");
+}
+
 /// A body colour is written as a Color Definition (314) that IGES 5.3 readers accept: its
 /// directory status is subordinate switch 00 and entity use flag 02, "definition"
 /// (§2.2.4.4.9, §4.76), and its unnamed CNAME is omitted rather than written as `0H` (a
@@ -901,4 +919,47 @@ fn a_unit_flag_and_label_that_disagree_keep_the_flag_and_warn() {
     let (unit, w) = read_units(&global_with("4Hname", "2.0,2,2HMM"));
     assert_eq!(unit, 1.0);
     assert!(w.iter().any(|w| w.contains("model scale is 2")), "{w:?}");
+}
+
+/// Separate surfaces, each with its own name, come in as bodies with those names, as a solid
+/// does: the entity label, or a name property (406 form 15), which wins over the label. Surfaces
+/// sewn into one body name it only when they all carry the same name (#30372).
+#[test]
+fn separate_named_surfaces_keep_their_names() {
+    // The issue's file: two flat B-spline surfaces labelled PLATEA and PLATEB.
+    let labelled = [
+        "two labelled surfaces                                                   S      1",
+        "1H,,1H;,3Htwo,7Htwo.igs,4Htest,4Htest,32,38,6,308,15,3Htwo,1.,2,2HMM,1,1G      1",
+        "15H20261210.120000,1E-06,100.,4Htest,4Htest,11,0,15H20261210.120000;    G      2",
+        "     128       1       0       0       0       0       0       000000000D      1",
+        "     128       0       0       2       0                  PLATEA       0D      2",
+        "     128       3       0       0       0       0       0       000000000D      3",
+        "     128       0       0       2       0                  PLATEB       0D      4",
+        "128,1,1,1,1,0,0,1,0,0,0,0,1,1,0,0,1,1,1,1,1,1,0.,0.,0.,10.,0.,0.       1P      1",
+        ",0.,10.,0.,10.,10.,0.,0.,1.,0.,1.;                                     1P      2",
+        "128,1,1,1,1,0,0,1,0,0,0,0,1,1,0,0,1,1,1,1,1,1,30.,0.,0.,40.,0.,0       3P      3",
+        ".,30.,10.,0.,40.,10.,0.,0.,1.,0.,1.;                                   3P      4",
+        "S      1G      2D      4P      4                                        T      1",
+    ]
+    .join("\n");
+    let imp = iges_import(&labelled).unwrap();
+    let mut names: Vec<&str> = imp.bodies.iter().map(|b| b.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["PLATEA", "PLATEB"]);
+    // A name property after the surface's own parameters (no further pointers, one property).
+    let (t, form, p) = bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]);
+    let ents = vec![(t, form, format!("{p},0,1,3")), (406, 15, "1,9HHull side".into())];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert_eq!(imp.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Hull side"]);
+    // Two surfaces sharing an edge sew into one body; with different names it keeps the
+    // group's name, as before.
+    let (t, form, a) = bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]);
+    let (_, _, b) = bilinear_patch([10.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 10.0, 0.0], [10.0, 10.0, 0.0]);
+    let ents = vec![(t, form, format!("{a},0,1,5")), (t, form, format!("{b},0,1,7")), (406, 15, "1,4HLeft".into()), (406, 15, "1,5HRight".into())];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert_eq!(imp.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Body1"]);
+    // The same two named alike take that name.
+    let ents = vec![(t, form, format!("{a},0,1,5")), (t, form, format!("{b},0,1,5")), (406, 15, "1,5HPanel".into())];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert_eq!(imp.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Panel"]);
 }

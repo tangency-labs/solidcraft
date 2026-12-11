@@ -54,7 +54,7 @@ use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface, planar_regions_
 
 use crate::sheet::FlatWork;
 use crate::sheet_surface::{Piece, holds_clear};
-use crate::sheet_surface_shadow::{Carrier, Folded, Slab, around, components, reached, shadow, walls as made, within};
+use crate::sheet_surface_shadow::{Carrier, Fibers, Folded, Slab, around, components, reached, same_surface, shadow, walls as made, within};
 use crate::{DocError, Feature, FeatureKind, ModelState, Result, SurfaceSheet};
 
 fn err<T>(msg: impl Into<String>) -> Result<T> {
@@ -443,6 +443,152 @@ fn through_flat_panel(body: &Body, q: &Query, walls: &[usize], frame: &Rigid3, t
         through = true;
     }
     through
+}
+
+/// Whether `group`'s walls come from cutting a single flat panel whose new wall face(s) merged
+/// coplanarly with untouched faces of `was` (such as a bend or adjacent flange end wall).
+/// Each wall must be square or flush on that panel, every point outside that panel's developed
+/// region and thickness must already belong to a coplanar face of `was`, and at least one point
+/// inside the panel must be newly cut.
+#[allow(clippy::too_many_arguments)]
+fn coplanar_flat_panel_wall(
+    sk: &SurfaceSheet,
+    dev: &Development,
+    frames: &[Option<Rigid3>],
+    pieces: &[(Piece, Region2)],
+    (was, qa): (&Body, &Query),
+    (now, qb): (&Body, &Query),
+    group: &[usize],
+    reach: &BTreeSet<usize>,
+    t: f64,
+    tol: f64,
+    sag: f64,
+) -> bool {
+    let mut candidates: Vec<usize> = reach
+        .iter()
+        .filter_map(|&k| match pieces.get(k).map(|x| x.0) {
+            Some(Piece::Panel(p))
+                if sk.sheet.panels.get(p).is_some_and(|panel| matches!(panel.surface, Surface::Plane)) && matches!(frames.get(p), Some(Some(_))) =>
+            {
+                Some(p)
+            }
+            _ => None,
+        })
+        .collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    if candidates.is_empty() {
+        return false;
+    }
+    let bounds = |b: &Body| b.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
+    let region_bounds = bounds(was).union(&bounds(now));
+    let (near, accept) = (tol * 100.0, tol * 10.0);
+    let old_tol = sag.max(accept);
+    let edges_of = |loops: &[Bounds]| -> Vec<usize> {
+        loops
+            .iter()
+            .filter_map(|l| match l {
+                Bounds::Edges { edges } => Some(edges),
+                _ => None,
+            })
+            .flatten()
+            .map(|oe| oe.edge as usize)
+            .collect()
+    };
+    let was_faces: Vec<(usize, _, Vec<usize>)> =
+        qa.record().faces.iter().enumerate().map(|(o, face)| (o, (face_surface(was, o), face), edges_of(&face.loops))).collect();
+
+    let mut wall_info = Vec::with_capacity(group.len());
+    for &wall in group {
+        let Some(face) = qb.record().faces.get(wall) else {
+            return false;
+        };
+        let mut pts = Vec::new();
+        for bound in &face.loops {
+            let Bounds::Edges { edges } = bound else {
+                return false;
+            };
+            for oe in edges {
+                let e = oe.edge as usize;
+                let Some(edge_pts) = qb.edge_points(e, sag) else {
+                    return false;
+                };
+                pts.extend(edge_pts.into_iter().map(|(_, pt)| pt));
+                if let Some([t0, t1]) = qb.edge_interval(e)
+                    && let Some((mid, _)) = qb.edge_at(e, 0.5 * (t0 + t1))
+                {
+                    pts.push(mid);
+                }
+            }
+        }
+        if pts.is_empty() {
+            return false;
+        }
+        let under: Vec<(usize, Vec<usize>)> = if matches!(face_surface(now, wall), Some(FaceSurface::Plane { .. })) {
+            let here = (face_surface(now, wall), face);
+            was_faces.iter().filter(|(_, old, _)| same_surface(here, *old, accept, &region_bounds)).map(|(o, _, edges)| (*o, edges.clone())).collect()
+        } else {
+            Vec::new()
+        };
+        wall_info.push((wall, pts, under));
+    }
+    let in_under = |under: &[(usize, Vec<usize>)], pt: Vec3| -> bool {
+        under.iter().any(|(o, edges)| {
+            qa.face_contains(*o, pt, old_tol) || edges.iter().any(|&oe| qa.edge_distance(oe, pt, sag).is_some_and(|d| d <= old_tol))
+        })
+    };
+
+    let mut matched = 0usize;
+    for &p in &candidates {
+        let Some(Some(frame)) = frames.get(p) else { continue };
+        let Some(panel) = sk.sheet.panels.get(p) else { continue };
+        let Some(back) = dev.placements.get(p).copied().flatten().map(|pl| pl.inverse()) else { continue };
+        let flat_regions: Vec<Region2> = pieces.iter().filter(|(kind, _)| *kind == Piece::Panel(p)).map(|(_, r)| back.region(r)).collect();
+        if flat_regions.is_empty() {
+            continue;
+        }
+        let slab = Slab::new(&panel.surface, *frame, t);
+        let on_region = |r: &Region2, p: Vec2| {
+            let near_outline =
+                r.loops().flat_map(|l| &l.segs).any(|s| solidcraft_kernel::affine::segment_distance(s, p).is_some_and(|dist| dist <= near));
+            near_outline
+                || (solidcraft_kernel::affine::loop_holds(&r.outer, p) != Some(false)
+                    && !r.holes.iter().any(|h| solidcraft_kernel::affine::loop_holds(h, p) == Some(true)))
+        };
+        let in_panel = |pt: Vec3| slab.depth(pt).is_some_and(|d| d.w >= -near && d.w <= t + near && flat_regions.iter().any(|r| on_region(r, d.at)));
+        let (mut any_coplanar, mut has_new_panel_part) = (false, false);
+        let mut ok = true;
+        for &(wall, ref pts, ref under) in &wall_info {
+            match lean(now, wall, frame, t, tol) {
+                Lean::Parallel(depth) if depth.abs() <= tol || (depth - t).abs() <= tol => {
+                    if !pts.iter().all(|&pt| in_panel(pt)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                Lean::Square => {
+                    if pts.iter().any(|&pt| in_panel(pt) && !in_under(under, pt)) {
+                        has_new_panel_part = true;
+                    }
+                    if !pts.iter().all(|&pt| in_panel(pt)) {
+                        if under.is_empty() || !pts.iter().all(|&pt| in_panel(pt) || in_under(under, pt)) {
+                            ok = false;
+                            break;
+                        }
+                        any_coplanar = true;
+                    }
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && any_coplanar && has_new_panel_part {
+            matched += 1;
+        }
+    }
+    matched == 1
 }
 
 /// What the cut takes through flat panel `name` (its frame `frame`, `t` thick) with each bore
@@ -2115,6 +2261,11 @@ fn onto_panels(
                 && let Some(Some(frame)) = frames.get(p)
                 && through_flat_panel(now, &qb, &group, frame, t, tol)
             {
+                continue;
+            }
+            if !sk.unfolded && coplanar_flat_panel_wall(sk, &dev, &frames, &pieces, (was, &qa), (now, &qb), &group, &reach, t, tol, sag) {
+                crossing.extend(group.iter().copied());
+                taken.claimed.extend(group);
                 continue;
             }
             touched.extend(reach.iter().copied());

@@ -125,7 +125,9 @@ fn command_dialogs_shrink_to_their_content_within_limits() {
     let mut bad = Vec::new();
     // The frame border and shadow add a little to the content limits.
     let slack = 4.0;
-    for spec in solidcraft_engine::command_specs() {
+    // `file.gpg_keys` opens no window: it runs this computer's GnuPG to list the user's keys, and
+    // GnuPG can leave a background process holding the test's output open (#25939).
+    for spec in solidcraft_engine::command_specs().into_iter().filter(|spec| spec.id != "file.gpg_keys") {
         h.call("ui.start", json!({"command": spec.id}));
         h.frames(4);
         for (layer, w) in window_widths(&h) {

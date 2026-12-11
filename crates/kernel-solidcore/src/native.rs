@@ -244,7 +244,16 @@ fn complete_record_import(record: &solidcore_record::brep::Brep, brep: &solidcra
 /// A complete copy therefore has identity numbering, including when a canonical *export*
 /// would visit edges in another order. Exporting just to number it builds missing UV trims.
 pub(crate) fn smlib_body_ordered(body: &Body) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
-    let brep = smlib_body(body)?;
+    number_smlib_copy(body, smlib_body(body)?)
+}
+
+/// Number round shaft stock for an operation that needs its original cylinder.
+pub(crate) fn smlib_round_shaft_copy_ordered(body: &Body) -> Result<Option<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)>> {
+    let shaft = body.smlib_import_round_shaft().map_err(|e| crate::smlib_error("SMLib", e))?;
+    shaft.map(|brep| number_smlib_copy(body, brep)).transpose()
+}
+
+fn number_smlib_copy(body: &Body, brep: solidcraft_smlib::Brep) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
     let record = body.kernel_record();
     if complete_record_import(record, &brep) {
         return Ok((brep, Some(solidcraft_smlib::history::Order::default())));
@@ -267,6 +276,14 @@ pub(crate) fn smlib_operand_ordered(body: &Body) -> Result<(std::sync::Arc<solid
 /// rather than copying it ([`Body::smlib_to_consume`]).
 pub(crate) fn smlib_operand_to_consume(body: &Body) -> Result<(std::sync::Arc<solidcraft_smlib::Brep>, Option<solidcraft_smlib::history::Order>)> {
     operand_ordered(body, body.smlib_to_consume()?)
+}
+
+/// A disposable operand for a screw cut, numbered against the original stock record.
+pub(crate) fn smlib_screw_cut_operand(
+    body: &Body,
+) -> Result<Option<(std::sync::Arc<solidcraft_smlib::Brep>, Option<solidcraft_smlib::history::Order>)>> {
+    let shaft = body.smlib_import_round_shaft().map_err(|e| crate::smlib_error("SMLib", e))?;
+    shaft.map(|brep| operand_ordered(body, std::sync::Arc::new(brep))).transpose()
 }
 
 fn operand_ordered(

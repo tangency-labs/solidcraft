@@ -583,6 +583,80 @@ fn a_reflection_of_other_geometry_is_not_reflected_in_the_record() {
     assert!(crate::placement::reflected(block.record(), &[[0., 1., 0., 0.], [-1., 0., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]).is_none());
 }
 
+/// A box scaled or sheared first and then mirrored meshes whole, as the mirror image of the
+/// scaled box (tangency-labs/solidcore#3675). The scale maps each plane's axes with their lengths
+/// (half as long for a scale by 0.5) and keeps every pcurve; the reflection is the record
+/// reflected with its parameters, so each plane keeps its axes' lengths and the angle between
+/// them. Made unit and square again, every pcurve ran off its edge: the issue's steps (a 40 x 20 x
+/// 10 sketch extruded, scaled by 0.5 and mirrored in x = 0) failed to mesh ("its pcurve is
+/// 28.221467295083464 mm off the edge at t = 0"), and the body was left out of the STL. The
+/// mirrors are in x = 0 and y = 0 (as in the issue) and in an oblique plane, whose matrix has
+/// entries that round.
+#[test]
+fn a_scaled_box_mirrored_meshes_as_its_mirror_image() {
+    use solidcore_record::brep::Surface;
+    let source = crate::box_solid(Vec3::ZERO, Vec3::new(40., 20., 10.)).unwrap();
+    let axes = |b: &Body| -> Vec<[Vec3; 2]> {
+        b.record()
+            .faces
+            .iter()
+            .map(|f| match f.surface {
+                Surface::Plane { u_axis, v_axis, .. } => [Vec3::from(u_axis), Vec3::from(v_axis)],
+                ref other => panic!("a face of the box is not a plane: {other:?}"),
+            })
+            .collect()
+    };
+    // The image of a direction under a linear `m` (no translation).
+    let image = |m: [[f64; 4]; 4], d: Vec3| moved(m, [d.x, d.y, d.z]);
+    let mirrors = [
+        ("in x = 0", [[-1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]),
+        ("in y = 0", [[1., 0., 0., 0.], [0., -1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]),
+        // I − 2nnᵀ for n = (1, 2, 2) / 3.
+        (
+            "in the plane through 0 square to (1, 2, 2)",
+            [[7. / 9., -4. / 9., -4. / 9., 0.], [-4. / 9., 1. / 9., -8. / 9., 0.], [-4. / 9., -8. / 9., 1. / 9., 0.], [0., 0., 0., 1.]],
+        ),
+    ];
+    // The box is 40 x 20 x 10 (8000 mm³): each map multiplies its volume by the determinant.
+    for (map, matrix, want) in [
+        ("scaled by 0.5", [[0.5, 0., 0., 0.], [0., 0.5, 0., 0.], [0., 0., 0.5, 0.], [0., 0., 0., 1.]], 1000.),
+        ("scaled by 2, 3 and 0.5", [[2., 0., 0., 0.], [0., 3., 0., 0.], [0., 0., 0.5, 0.], [0., 0., 0., 1.]], 24000.),
+        ("sheared x by y", [[1., 0., 0., 0.], [0.5, 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]], 8000.),
+    ] {
+        let scaled = transform_matrix(&source, matrix).unwrap();
+        for (mirror, reflection) in mirrors {
+            let what = format!("{map}, mirrored {mirror}");
+            let mirrored = transform_matrix(&scaled, reflection).unwrap();
+            let part = crate::placement::reflected(scaled.record(), &reflection).unwrap_or_else(|| panic!("{what}: not reflected"));
+            assert_eq!(mirrored.record(), &part.brep, "{what}: not the reflected record");
+            // Faces keep their order: each plane's axes are the images of the scaled plane's.
+            for (f, ([u, v], [su, sv])) in axes(&mirrored).into_iter().zip(axes(&scaled)).enumerate() {
+                let (iu, iv) = (image(reflection, su), image(reflection, sv));
+                assert!(
+                    u.dist(iu) < 1e-12 * su.length() && v.dist(iv) < 1e-12 * sv.length(),
+                    "{what}: face {f} axes {u:?}, {v:?}, expected {iu:?}, {iv:?}"
+                );
+            }
+            let mesh = mirrored.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap_or_else(|e| panic!("{what}: not meshed: {e}"));
+            let volume = mesh.measure().volume;
+            assert!((volume - want).abs() < 1e-6 * want, "{what}: meshed volume {volume}, expected {want}");
+            let m = crate::measure(&mirrored).unwrap();
+            assert_eq!((m.faces, m.edges, m.vertices, m.shells), (6, 12, 8, 1), "{what}");
+            assert!((m.volume - want).abs() < 1e-9 * want, "{what}: volume {}, expected {want}", m.volume);
+            // Every corner is the image of one of the scaled box's corners.
+            for c in &mirrored.record().vertices {
+                let c = Vec3::from(c.point);
+                assert!(
+                    scaled.record().vertices.iter().any(|s| image(reflection, Vec3::from(s.point)).dist(c) < 1e-9),
+                    "{what}: corner {c:?} is not the image of a corner"
+                );
+            }
+            let read_back = Body::from_record(mirrored.record().clone()).unwrap();
+            assert!(matches!(crate::validity(&read_back).smlib, Some(crate::SmlibCheck::Valid)), "{what}: {:?}", crate::validity(&read_back).smlib);
+        }
+    }
+}
+
 /// Times mirroring an open sheet of `n` × `n` spline patches by reflecting its record and, alternating,
 /// by SMLib's mirror, with a rotation for scale. Run by hand, without other builds running
 /// (`MIRROR_BENCH_N` lists the sizes):

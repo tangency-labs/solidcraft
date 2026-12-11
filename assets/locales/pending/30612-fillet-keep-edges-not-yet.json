@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.fillet_keep_edges_not_yet": "Not yet for variable, chord-width or curvature fillets, a reduced or tapered radius, or several edges at once: those roll past the edge for now."
+  },
+  "de": {
+    "ui.fillet_keep_edges_not_yet": "Noch nicht für variable, Sehnen- oder Krümmungsverrundungen, einen verkleinerten oder verjüngten Radius oder mehrere Kanten auf einmal: Diese laufen vorerst über die Kante hinaus."
+  },
+  "ko": {
+    "ui.fillet_keep_edges_not_yet": "가변, 현 길이, 곡률 필렛, 줄이거나 테이퍼된 반지름, 여러 모서리를 한 번에 선택한 경우에는 아직 지원되지 않습니다. 지금은 모서리를 지나 굴러갑니다."
+  },
+  "ar": {
+    "ui.fillet_keep_edges_not_yet": "ليس بعد للتقويسات المتغيرة أو بطول الوتر أو الانحنائية، أو لنصف قطر مُقلَّص أو متدرج، أو لعدة حواف معًا: هذه تتجاوز الحافة حاليًا."
+  },
+  "he": {
+    "ui.fillet_keep_edges_not_yet": "עדיין לא עבור עיגולים משתנים, לפי אורך מיתר או עקמומיות, רדיוס מוקטן או משתפל, או כמה קצוות יחד: אלה חולפים מעבר לקצה בינתיים."
+  },
+  "ja": {
+    "ui.fillet_keep_edges_not_yet": "可変、弦長、曲率連続のフィレット、縮小またはテーパーした半径、複数エッジの同時選択にはまだ対応していません。これらは当面エッジを越えて進みます。"
+  },
+  "vi": {
+    "ui.fillet_keep_edges_not_yet": "Chưa hỗ trợ bo tròn thay đổi, theo độ dài dây cung hoặc theo độ cong, bán kính giảm hoặc vuốt thon, hay nhiều cạnh cùng lúc: những trường hợp này hiện vẫn lăn qua cạnh."
+  },
+  "zh": {
+    "ui.fillet_keep_edges_not_yet": "暂不支持可变、弦长或曲率圆角、缩小或渐变的半径，或一次选择多条边：这些情况目前仍会越过该边。"
+  }
+}

@@ -41,6 +41,8 @@ pub const TIMEOUT_ENV: &str = "SOLIDCRAFT_GPU_PROBE_TIMEOUT_MS";
 pub use solidcraft_ui_egui::safe_graphics::PROBE_RECORD as RECORD;
 /// How long the child may take before it counts as hung.
 pub const TIMEOUT: Duration = Duration::from_secs(6);
+/// The longest time limit `TIMEOUT_ENV` can set, in milliseconds.
+pub const MAX_TIMEOUT_MS: u64 = 60_000;
 /// The child's answer starts with this, on its standard output.
 const ANSWER: &str = "solidcraft-gpu-probe";
 /// The most of the child's output read (a driver may print a lot).
@@ -292,7 +294,17 @@ pub fn forget(settings: Option<&Path>) {
 
 /// The child's time limit: `TIMEOUT_ENV` in milliseconds (half a second to a minute), else [`TIMEOUT`].
 pub fn timeout(value: Option<&str>) -> Duration {
-    value.and_then(|v| v.trim().parse::<u64>().ok()).map_or(TIMEOUT, |ms| Duration::from_millis(ms.clamp(500, 60_000)))
+    value.and_then(|v| v.trim().parse::<u64>().ok()).map_or(TIMEOUT, |ms| Duration::from_millis(ms.clamp(500, MAX_TIMEOUT_MS)))
+}
+
+/// Why a test that ran out of `timeout` failed, and how a slow but working driver can be given
+/// longer (#29000).
+pub fn hung_reason(timeout: Duration) -> String {
+    format!(
+        "the graphics driver did not finish its start-up test in {} s; a slow driver can be given longer with \
+         {TIMEOUT_ENV}=<milliseconds>, up to {MAX_TIMEOUT_MS}",
+        timeout.as_secs_f32()
+    )
 }
 
 /// Run the test's child (`command`, which must print [`ANSWER`] lines) for at most `timeout`.
@@ -342,7 +354,7 @@ pub fn run_child(mut command: std::process::Command, timeout: Duration) -> Outco
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
             Ok(None) => {
                 end(child);
-                return Outcome::Hung(format!("the graphics driver did not finish its start-up test in {} s", timeout.as_secs_f32()));
+                return Outcome::Hung(hung_reason(timeout));
             }
             Err(e) => {
                 log::warn!("graphics: the start-up test could not be waited for: {e}");
@@ -929,6 +941,20 @@ mod tests {
         assert_eq!(timeout(Some("junk")), TIMEOUT);
         assert!(!drivers_fingerprint().is_empty());
         assert_eq!(drivers_fingerprint(), drivers_fingerprint(), "stable within a run");
+    }
+
+    /// A test that ran out of time names the time it had and how to give a slow driver longer,
+    /// up to the most the variable takes (#29000).
+    #[test]
+    fn a_hung_test_says_how_to_give_the_driver_longer() {
+        assert_eq!(
+            hung_reason(TIMEOUT),
+            "the graphics driver did not finish its start-up test in 6 s; a slow driver can be given longer with \
+             SOLIDCRAFT_GPU_PROBE_TIMEOUT_MS=<milliseconds>, up to 60000"
+        );
+        assert!(hung_reason(Duration::from_millis(1500)).starts_with("the graphics driver did not finish its start-up test in 1.5 s;"));
+        assert_eq!(timeout(Some("60000")), Duration::from_millis(MAX_TIMEOUT_MS));
+        assert_eq!(timeout(Some("90000")), Duration::from_millis(60_000));
     }
 
     /// The fake child: this test binary run again with `FAKE_CHILD` set, as a test that acts

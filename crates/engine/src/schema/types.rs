@@ -507,7 +507,7 @@ impl JsonSchema for CameraParam {
                 "distance": {"description": "From the target to the eye, in mm.", "type": "number", "exclusiveMinimum": 0},
                 "fov": {"description": "Vertical field of view; 0 is orthographic. Default: 0.", "type": "number", "minimum": 0, "exclusiveMaximum": std::f64::consts::PI, "default": 0.0},
                 "up": {"description": "The world's up axis. Default: z.", "enum": ["z", "y"], "default": "z"},
-                "frame": {"description": "The design's own frame the angles are in (#6455): {front, top}, two world axes at right angles. Omitted or null: the up axis. A frame that is not two principal axes at right angles reads as none.", "type": ["object", "null"]}
+                "frame": {"description": "The design's own frame the angles are in (#6455): {front, top}, two principal world axes at right angles, or null for none (the up axis). Every camera the view commands and `ui.camera` give back has it, null for none. Given to a command that takes this camera: omitted or null is the up axis, and a frame that is not two principal axes at right angles reads as none.", "type": ["object", "null"]}
             },
             "required": ["target", "yaw", "pitch", "distance"]
         })
@@ -973,6 +973,14 @@ keyword_param!(
     &["rolling", "g2"],
     "rolling or g2",
     "What fills a corner where three rounded edges meet: rolling (the default), the rolling ball's sphere, or g2, a set-back patch meeting the rounds to the second order (type: constant, fit: exact only). Matching ignores case."
+);
+keyword_param!(
+    /// `solid.fillet`'s `overflow`.
+    FilletOverflowParam,
+    "overflow",
+    &["keep_edges", "roll_past"],
+    "keep_edges or roll_past",
+    "What a round bigger than a face beside its edge does at that face's far edge: keep_edges (the default for a new fillet) ends the round on that edge, so the edge and the face beyond it stay where they are; roll_past rolls the round past the edge on the face continued and swallows it, as fillets were built before the option (and as a fillet in a design saved without it rebuilds). Applies to a lone constant round; other fillets roll past. Matching ignores case."
 );
 keyword_param!(
     /// `solid.fillet`'s `turn`.

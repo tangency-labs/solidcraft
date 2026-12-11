@@ -257,3 +257,94 @@ fn segment_data_with(
     }
     Ok((out, points))
 }
+
+/// Removes every knot whose basis function has no support (`knots[i] == knots[i + degree + 1]`)
+/// together with its control point, which leaves no knot of multiplicity above `degree + 1`.
+///
+/// The curve is the same at every parameter: such a basis function is zero everywhere, and every
+/// other one keeps the knot values of its own `degree + 2` knots, since the knot removed is one
+/// of a run of equal values longer than `degree + 1`. No arithmetic is done on a knot or a point.
+/// Rows of a surface's net are the points along u; for v pass the column indices.
+///
+/// Returns whether anything was removed. A vector that does not fit its points (`knots.len() !=
+/// points.len() + degree + 1`), descends, or has no extent is left alone.
+pub fn drop_unsupported_knots<T>(degree: usize, knots: &mut Vec<f64>, points: &mut Vec<T>) -> bool {
+    let n = points.len();
+    let fits = degree.checked_add(1).and_then(|d| d.checked_add(n)) == Some(knots.len());
+    let extent = matches!((knots.first(), knots.last()), (Some(a), Some(b)) if a < b);
+    if !fits || !extent || knots.windows(2).any(|w| w.first() > w.get(1)) {
+        return false;
+    }
+    // Judged on the knots as given: a run of `degree + 1 + r` equal knots has exactly `r`.
+    let keep: Vec<bool> = (0..n)
+        .map(|i| knots.get(i) != knots.get(i + degree + 1))
+        .collect();
+    if keep.iter().all(|k| *k) {
+        return false;
+    }
+    let mut at = 0;
+    knots.retain(|_| {
+        let kept = keep.get(at).copied().unwrap_or(true);
+        at += 1;
+        kept
+    });
+    let mut at = 0;
+    points.retain(|_| {
+        let kept = keep.get(at).copied().unwrap_or(true);
+        at += 1;
+        kept
+    });
+    true
+}
+
+#[cfg(test)]
+mod unsupported_knot_tests {
+    use super::drop_unsupported_knots;
+
+    /// The curve at `t`, by the basis recurrence on the span that holds `t`.
+    fn at(degree: usize, knots: &[f64], points: &[f64], t: f64) -> f64 {
+        let span = crate::find_span(knots, degree, points.len(), t).unwrap();
+        let mut d: Vec<f64> = (0..=degree).map(|j| points[span - degree + j]).collect();
+        for r in 1..=degree {
+            for j in (r..=degree).rev() {
+                let (lo, hi) = (knots[span - degree + j], knots[span + 1 + j - r]);
+                let a = (t - lo) / (hi - lo);
+                d[j] = (1.0 - a) * d[j - 1] + a * d[j];
+            }
+        }
+        d[degree]
+    }
+
+    #[test]
+    fn a_run_past_degree_plus_one_goes_and_the_curve_stays() {
+        let cases: [(usize, Vec<f64>); 5] = [
+            // At the start, inside and at the end.
+            (1, vec![0., 0., 0., 1., 2., 2.]),
+            (1, vec![0., 0., 1., 1., 1., 2., 2.]),
+            (1, vec![0., 0., 1., 2., 2., 2.]),
+            (3, vec![0., 0., 0., 0., 0., 1., 2., 2., 2., 2., 2., 2.]),
+            (3, vec![0., 0., 0., 0., 1., 1., 1., 1., 1., 2., 2., 2., 2.]),
+        ];
+        for (degree, knots) in cases {
+            let points: Vec<f64> = (0..knots.len() - degree - 1)
+                .map(|i| (i * i) as f64 - 3.0 * i as f64)
+                .collect();
+            let (mut k, mut p) = (knots.clone(), points.clone());
+            assert!(drop_unsupported_knots(degree, &mut k, &mut p), "{knots:?}");
+            assert_eq!(k.len(), p.len() + degree + 1);
+            assert!((0..p.len()).all(|i| k[i] < k[i + degree + 1]), "{k:?}");
+            for s in 0..=64 {
+                let t = f64::from(s) / 32.0;
+                let (was, now) = (at(degree, &knots, &points, t), at(degree, &k, &p, t));
+                assert!((was - now).abs() <= 1e-12, "{knots:?} at {t}: {was} {now}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_vector_within_degree_plus_one_is_untouched() {
+        let (mut knots, mut points) = (vec![0., 0., 1., 1., 2., 2.], vec![1, 2, 3, 4]);
+        assert!(!drop_unsupported_knots(1, &mut knots, &mut points));
+        assert_eq!((knots.len(), points.len()), (6, 4));
+    }
+}

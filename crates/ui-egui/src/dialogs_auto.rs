@@ -44,6 +44,11 @@ pub(crate) struct Auto {
 }
 
 impl Auto {
+    /// Whether a method was asked for in the Type row, rather than Automatic.
+    pub(super) fn method_asked(&self) -> bool {
+        self.asked.is_some()
+    }
+
     /// A click: a new reference is added (the oldest goes past [`MAX`]); one picked already is
     /// taken out.
     pub(super) fn toggle(&mut self, sel: Sel) {
@@ -97,7 +102,12 @@ pub(super) fn set_automatic(app: &SolveApp, d: &mut Dialog) {
 
 /// Choose again for `asked`: `dirty` carries the picks over whole, as a click does.
 fn ask(app: &SolveApp, d: &mut Dialog, asked: Option<&'static str>) {
+    // An Edit Feature form's rows hold its picks: the method asked for takes them from there.
+    let rows = d.editing.is_some().then(|| d.items());
     let Some(a) = &mut d.auto else { return };
+    if let Some(rows) = rows {
+        a.picks = rows;
+    }
     a.asked = asked;
     a.dirty = true;
     sync(app, d);
@@ -135,9 +145,27 @@ pub(super) fn start(app: &SolveApp, tool: &str) -> Option<Dialog> {
     Some(choose(app, tool, picks, None))
 }
 
+/// A construction plane's Edit Feature form gets the Plane tool's Type row (#30164): another
+/// method there makes the same feature that method's plane, so what is built on it stays. The
+/// form's own method is the one asked for, so picks changed in its rows keep it.
+pub(super) fn for_edit(d: &mut Dialog) {
+    let Some(method) = d.command() else { return };
+    let tool = "construct.plane";
+    if !solidcraft_engine::cmd::construct_methods(tool).iter().any(|m| m.id == method) {
+        return;
+    }
+    let picks = d.items();
+    d.auto = Some(Auto { tool, placed: picks.clone(), picks, dirty: false, asked: Some(method) });
+}
+
 /// Choose again once the picks changed: a click, or the inputs edited in the form.
 pub(super) fn sync(app: &SolveApp, d: &mut Dialog) {
     let Some(a) = &d.auto else { return };
+    // An Edit Feature form with a method chosen keeps its rows, with what they saved, until its
+    // Type row asks for another (#30164). With Automatic, the picks choose again.
+    if d.editing.is_some() && a.asked.is_some() && !a.dirty {
+        return;
+    }
     let items = d.items();
     if !a.dirty && items == a.placed {
         return;
@@ -256,6 +284,12 @@ fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dial
         d.preview_enabled = w.preview_enabled;
         // The same window, chosen again for its picks: it stays where it was dragged.
         d.opened = w.opened;
+        // An Edit Feature form stays the edit of its feature, with its name, whatever method
+        // it changes to (#30164).
+        d.editing = w.editing;
+        if let Some(name) = w.extra.get("feature_edit_name") {
+            d.extra.insert("feature_edit_name".into(), name.clone());
+        }
     }
     d.advance();
     d.focus = true;

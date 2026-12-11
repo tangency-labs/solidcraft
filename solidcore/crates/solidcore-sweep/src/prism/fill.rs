@@ -602,9 +602,14 @@ fn build(k: &Kernel, section: &Channel, options: &FillOptions) -> Result<Filled>
                 ProfileRefusal::LineOrArc => {
                     "a line or arc of the section that does not build (too short or too small)"
                 }
-                ProfileRefusal::Budget | ProfileRefusal::FreeForm => {
-                    "a section that is not one closed loop"
+                ProfileRefusal::SegmentBudget(_) => {
+                    "the section exceeds the planar profile segment limit"
                 }
+                ProfileRefusal::EmptyLoop(_) => "the section loop is empty",
+                ProfileRefusal::OpenLoop(_) => "the section loop has an open join",
+                ProfileRefusal::ClosureTolerance => "the section closure tolerance is invalid",
+                ProfileRefusal::FreeForm => "a free-form segment of the section does not build",
+                _ => "the section did not pass the planar profile check",
             },
         ));
     }

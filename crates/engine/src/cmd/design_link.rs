@@ -70,14 +70,22 @@ pub(super) fn absolute(p: &Path) -> PathBuf {
     out
 }
 
-/// `target` relative to the folder `base` (both absolute), when they share a root.
+/// `target` relative to the folder `base` (both absolute), when they share a root. On Windows,
+/// where [`parent_dir`] keeps paths as typed, a folder spelled two ways (in other letter case, or
+/// by its short name) is one folder when the disk says so ([`solidcraft_io::vfs::same_file`]).
 fn relative(base: &Path, target: &Path) -> Option<PathBuf> {
     let (b, t): (Vec<_>, Vec<_>) = (base.components().collect(), target.components().collect());
     let root = |c: &[PathPart]| c.iter().take_while(|x| matches!(x, PathPart::Prefix(_) | PathPart::RootDir)).count();
     if root(&b) == 0 || b.get(..root(&b)) != t.get(..root(&b)) {
         return None;
     }
-    let common = b.iter().zip(&t).take_while(|(x, y)| x == y).count();
+    // Asked of the disk only for names that may be one folder: equal but for case, or a short name.
+    let same_folder = |n: usize, x: &PathPart, y: &PathPart| {
+        let (x, y) = (x.as_os_str().to_string_lossy(), y.as_os_str().to_string_lossy());
+        let spelled = |c: &[PathPart]| c.iter().take(n).collect::<PathBuf>().to_string_lossy().into_owned();
+        (x.to_lowercase() == y.to_lowercase() || x.contains('~') || y.contains('~')) && solidcraft_io::vfs::same_file(&spelled(&b), &spelled(&t))
+    };
+    let common = b.iter().zip(&t).enumerate().take_while(|(i, (x, y))| x == y || (cfg!(windows) && same_folder(i + 1, x, y))).count();
     let mut out = PathBuf::new();
     for _ in common..b.len() {
         out.push("..");
@@ -238,7 +246,11 @@ fn kept_font(base: Option<&Path>, font: &str) -> Option<String> {
     // The path as typed, else where it leads through folder aliases, as `base` is resolved
     // ([`link_target`]): a font typed through a linked folder is still inside the design's.
     let target = link_target(file);
-    let inside = file.strip_prefix(base).or_else(|_| target.strip_prefix(base)).ok()?;
+    let inside = match file.strip_prefix(base).or_else(|_| target.strip_prefix(base)) {
+        Ok(inside) => inside.to_path_buf(),
+        // Spelled another way than the folder (Windows: other letter case), yet inside it.
+        Err(_) => relative(base, &target).filter(|rel| rel.components().all(|c| matches!(c, PathPart::Normal(_))))?,
+    };
     Some(inside.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"))
 }
 
@@ -928,6 +940,30 @@ mod tests {
         std::fs::remove_file(&current).unwrap();
         std::os::unix::fs::symlink("second.sc", &current).unwrap();
         assert_eq!(std::fs::read(resolve(Some(&design), &link)).unwrap(), b"second");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// On Windows a folder is the same whatever the letter case its name is typed in. A link to a
+    /// file in the design's own folder, typed in other case, is kept relative to that folder, not
+    /// as a climb to the drive's root that breaks when the folder moves; and it counts as inside
+    /// the design's folder.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_typed_in_other_letter_case_stays_relative_to_the_design_folder() {
+        let dir = folder("Letter-Case");
+        std::fs::create_dir_all(dir.join("Parts")).unwrap();
+        std::fs::write(dir.join("Parts").join("plate.sc"), b"{}").unwrap();
+        let design = dir.join("assembly.sc").to_string_lossy().into_owned();
+        for typed in [dir.to_string_lossy().to_ascii_lowercase(), dir.to_string_lossy().to_ascii_uppercase()] {
+            let part = Path::new(&typed).join("parts").join("plate.sc");
+            assert_eq!(stored(Some(&design), &part), "parts/plate.sc", "{}", part.display());
+            assert!(inside_design_folder(Some(&design), &part), "{}", part.display());
+            let font = Path::new(&typed).join("Parts").join("Sans.ttf").to_string_lossy().into_owned();
+            assert_eq!(kept_font(Some(&dir), &font).as_deref(), Some("Parts/Sans.ttf"), "{font}");
+        }
+        // A folder that really is another one still climbs to it.
+        std::fs::create_dir_all(dir.join("Other")).unwrap();
+        assert_eq!(stored(Some(&dir.join("Other").join("a.sc").to_string_lossy()), &dir.join("Parts").join("plate.sc")), "../Parts/plate.sc");
         let _ = std::fs::remove_dir_all(dir);
     }
 

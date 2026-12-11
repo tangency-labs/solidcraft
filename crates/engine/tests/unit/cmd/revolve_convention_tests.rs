@@ -309,6 +309,21 @@ fn an_axis_target_is_an_actionable_atomic_error_for_new_convention() {
 }
 
 #[test]
+fn a_turn_of_no_size_or_past_a_full_turn_is_refused_saying_a_negative_angle_turns_the_other_way() {
+    for angle in ["0 deg", "361 deg", "-361 deg"] {
+        let mut s = crate::session();
+        profile(&mut s, false);
+        let before = s.doc.to_json();
+        let e = s.execute("solid.revolve", &json!({"sketch":"Profile","axis":"Y","angle":angle})).unwrap_err().to_string();
+        assert!(
+            e.contains("the size of the revolve angle must be more than 0 and at most 360°; a negative angle turns the other way"),
+            "{angle}: {e}"
+        );
+        assert_eq!(s.doc.to_json(), before, "{angle}");
+    }
+}
+
+#[test]
 fn curved_targets_keep_only_the_material_before_the_post_for_both_axis_signs() {
     for sign in [-1.0, 1.0] {
         for opposed in [false, true] {

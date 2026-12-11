@@ -7,7 +7,7 @@
 //! together by one rigid group (`RigidGroup`), so the import moves as one; `component.unlock`
 //! releases them.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 
 use solidcraft_doc::joints::{JointKind, RigidGroup};
@@ -57,41 +57,53 @@ fn rigid(m: &Mat) -> bool {
 }
 
 /// The occurrence names in use while one import names its placements. A file can give thousands
-/// of placements one name, so a name is looked up in a set, and each name remembers the next
-/// ` (k)` to try instead of counting up from ` (2)` again.
+/// of placements one name, so a name is looked up in a map (of how many occurrences have it), and
+/// each name remembers the next ` (k)` to try instead of counting up from ` (2)` again.
 struct PlacementNames {
-    used: HashSet<String>,
+    used: HashMap<String, usize>,
     next: HashMap<String, usize>,
 }
 
 impl PlacementNames {
     fn new(occurrences: &[solidcraft_doc::Occurrence]) -> Self {
-        Self { used: occurrences.iter().map(|o| o.name.clone()).collect(), next: HashMap::new() }
+        let mut used = HashMap::new();
+        for o in occurrences {
+            *used.entry(o.name.clone()).or_insert(0usize) += 1;
+        }
+        Self { used, next: HashMap::new() }
+    }
+
+    fn in_use(&self, name: &str) -> bool {
+        self.used.get(name).is_some_and(|n| *n > 0)
     }
 
     /// An occurrence made during the import: its name is taken too.
     fn note(&mut self, name: &str) {
-        self.used.insert(name.to_string());
+        *self.used.entry(name.to_string()).or_insert(0) += 1;
     }
 
-    /// The name an occurrence the file names (a KiCad footprint's reference) is given: the file's
-    /// name, cut to the 128 characters a rename allows, with ` (2)`, ` (3)`… when another
-    /// occurrence has it. `None` keeps the usual `Component:N`: for an empty name, and for one of
-    /// digits only, which a command would read as an occurrence id.
-    fn take(&mut self, wanted: &str) -> Option<String> {
+    /// The name an occurrence now named `own` (noted) is given when the file names it `wanted` (a
+    /// KiCad footprint's reference): the file's name, cut to the 128 characters a rename allows,
+    /// with ` (2)`, ` (3)`… when another occurrence has it; `own` is then free again. `None` keeps
+    /// `own`: when it is the file's name already, and for an empty name or one of digits only,
+    /// which a command would read as an occurrence id.
+    fn take(&mut self, own: &str, wanted: &str) -> Option<String> {
         let wanted: String = wanted.trim().chars().take(128).collect();
-        if wanted.is_empty() || wanted.bytes().all(|b| b.is_ascii_digit()) {
+        if wanted.is_empty() || wanted.bytes().all(|b| b.is_ascii_digit()) || wanted == own {
             return None;
         }
-        let name = if self.used.contains(&wanted) {
+        let name = if self.in_use(&wanted) {
             let start = self.next.get(&wanted).copied().unwrap_or(2);
-            let (k, name) = (start..).map(|k| (k, format!("{wanted} ({k})"))).find(|(_, name)| !self.used.contains(name))?;
+            let (k, name) = (start..).map(|k| (k, format!("{wanted} ({k})"))).find(|(_, name)| !self.in_use(name))?;
             self.next.insert(wanted, k.saturating_add(1));
             name
         } else {
             wanted
         };
-        self.used.insert(name.clone());
+        if let Some(n) = self.used.get_mut(own) {
+            *n = n.saturating_sub(1);
+        }
+        self.note(&name);
         Some(name)
     }
 }
@@ -249,7 +261,9 @@ fn collect_bodies(node: &StepNode, out: &mut Vec<u64>, depth: usize) {
 }
 
 /// What makes two placements the same part: the product's name, the file items its bodies come
-/// from and, below it, the same parts placed the same way.
+/// from and, below it, the same parts placed the same way under the same names (the component's
+/// occurrences carry those names). A placement's own name is not part of it: the same part placed
+/// as `R1` and `R2` is one component.
 fn node_key(imp: &StepImport, node: &StepNode, depth: usize) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     node.name.hash(&mut h);
@@ -259,6 +273,7 @@ fn node_key(imp: &StepImport, node: &StepNode, depth: usize) -> u64 {
     if depth < 64 {
         for c in &node.children {
             node_key(imp, c, depth + 1).hash(&mut h);
+            c.occurrence.hash(&mut h);
             for v in c.transform.iter().flatten() {
                 // Placements equal to within rounding are the same placement.
                 ((v * 1e6).round() as i64).hash(&mut h);
@@ -692,7 +707,11 @@ pub(crate) fn add_into_component(
             batch.add(s.doc_mut(), comp, parent_comp, place.transform)?
         } else {
             let slot = plan.slots.get(place.slot).ok_or_else(|| EngineError::Other("import: component plan".into()))?;
-            let label = if slot.name.is_empty() { None } else { Some(slot.name.as_str()) };
+            // A translator's made-up name gives way to the component holding this one (#30206).
+            let holder = solidcraft_io::translator_name(&slot.name)
+                .then(|| s.doc.components.iter().find(|c| c.id == parent_comp).map(|c| c.name.clone()))
+                .flatten();
+            let label = holder.as_deref().or(Some(slot.name.as_str()).filter(|n| !n.is_empty()));
             let comp = s.doc_mut().add_component(label, parent_comp)?;
             if seed_metadata {
                 seed_component_metadata(s.doc_mut(), comp, &slot.metadata);
@@ -708,7 +727,7 @@ pub(crate) fn add_into_component(
         // The occurrence was just made, so it is at the end of the list.
         if let Some(o) = s.doc_mut().occurrences.iter_mut().rev().find(|o| o.id == occ) {
             names.note(&o.name);
-            if let Some(name) = place.name.as_deref().and_then(|wanted| names.take(wanted)) {
+            if let Some(name) = place.name.as_deref().and_then(|wanted| names.take(&o.name, wanted)) {
                 batch.rename(&o.name, &name);
                 o.name = name;
             }

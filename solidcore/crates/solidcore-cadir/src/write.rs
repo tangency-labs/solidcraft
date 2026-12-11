@@ -65,20 +65,20 @@ mod geometry;
 
 use std::collections::{HashMap, HashSet};
 
-use cadmpeg_ir::document::Model;
+use cadmpeg_ir::document::Topology;
 use cadmpeg_ir::geometry::pcurve::{Pcurve, PcurveMetadata};
+use cadmpeg_ir::geometry::procedural_curves::DirectedParameterRange;
 use cadmpeg_ir::geometry::{
-    Curve, CurveGeometry, DirectedParameterRange, SolvedCurveGeometry, SolvedSurfaceGeometry,
-    Surface, SurfaceGeometry,
+    Curve, CurveGeometry, SolvedCurveGeometry, SolvedSurfaceGeometry, Surface, SurfaceGeometry,
 };
 use cadmpeg_ir::ids::{
     BodyId, CoedgeId, CurveId, EdgeId, FaceId, LoopId, PcurveId, PointId, RegionId, ShellId,
     SurfaceId, VertexId,
 };
-use cadmpeg_ir::scalar::PositiveReal;
+use cadmpeg_ir::scalar::{PositiveLength, PositiveReal};
 use cadmpeg_ir::topology::{
-    Body, BodyKind, Coedge, Edge, EdgeCarrier, Face, FaceLoops, Loop, LoopBoundary, LoopRing,
-    PcurveUse, Point, Region, Sense, Shell, Vertex,
+    Body, BodyKind, Coedge, Edge, EdgeCarrier, EdgeEnds, Face, FaceLoops, Loop, LoopBoundary,
+    LoopRing, PcurveUse, Point, Region, Sense, Shell, Vertex,
 };
 use solidcore_record::brep::{Brep, Curve as BCurve, Loop as BLoop, Shell as BShell};
 use solidcore_step::write::topology::{Map, as_form, form_map, layout, outer_loop};
@@ -148,7 +148,9 @@ pub struct Written {
     pub edges: Vec<Option<EdgeId>>,
 }
 
-/// Append `record` to `model` as one body named `name`, its ids `<id_prefix>:<kind>#<key>`:
+/// Append `record` to `model` (a CADIR document's geometry) as one body named `name`, its ids
+/// `<id_prefix>:<kind>#<key>` (a face's and a region's key its place among those written,
+/// zero-padded, so the model's order of them, which is by id, is their order):
 /// `id_prefix` is the format and scope of a CADIR identity (`"solidcraft:part-3"`), unique to
 /// this body in the model: the caller's namespace, under which the model holds no id yet. Only
 /// the body's own id is checked against the model; checking every list would walk the whole
@@ -156,7 +158,7 @@ pub struct Written {
 /// prefix writes into an empty model and merges it itself). Returns what each record face and edge became, or why nothing was
 /// written.
 pub fn write_body(
-    model: &mut Model,
+    model: &mut Topology,
     record: &Brep,
     id_prefix: &str,
     name: Option<&str>,
@@ -168,7 +170,7 @@ pub fn write_body(
     let mut w = Writer {
         b: record,
         prefix: id_prefix,
-        out: Model::default(),
+        out: Topology::default(),
         vertices: vec![None; record.vertices.len()],
         edges: vec![None; record.edges.len()],
         faces: vec![None; record.faces.len()],
@@ -181,16 +183,14 @@ pub fn write_body(
     }
     let mut regions = Vec::new();
     let mut region = |w: &mut Writer<'_>, shells: &[u32]| -> W<()> {
-        let id: RegionId = w.id("region", regions.len())?;
+        let id: RegionId = w.id("region", ordinal(regions.len()))?;
         let mut ids = Vec::new();
         for &s in shells {
             ids.push(w.shell(s, &id)?);
         }
-        w.out.regions.push(Region {
-            id: id.clone(),
-            body: body.clone(),
-            shells: ids,
-        });
+        w.out
+            .regions
+            .push(Region::new(id.clone(), body.clone(), ids));
         regions.push(id);
         Ok(())
     };
@@ -212,11 +212,11 @@ pub fn write_body(
     w.out.bodies.push(Body {
         id: body.clone(),
         kind,
-        regions: regions.clone(),
         transform: None,
         name: name.map(str::to_string),
         color: None,
         visible: None,
+        unstated: None,
     });
     let written = Written {
         body,
@@ -340,7 +340,7 @@ struct Writer<'b> {
     b: &'b Brep,
     prefix: &'b str,
     /// What is written, moved into the caller's model once all of it is.
-    out: Model,
+    out: Topology,
     vertices: Vec<Option<VertexId>>,
     edges: Vec<Option<WrittenEdge>>,
     faces: Vec<Option<FaceId>>,
@@ -348,6 +348,13 @@ struct Writer<'b> {
     coedges: HashMap<(u32, u32, u32), (CoedgeId, u32)>,
     /// Each wire edge's shell, so a wire edge two shells list is refused.
     wire_shells: HashMap<u32, u32>,
+}
+
+/// Key `n` of a record CADIR derives its order from: CADIR 11 states a face's shell and a region's
+/// body, not a shell's faces or a body's regions, which are in the model's order, by id. Ten
+/// digits, so that order is the order written (any `u32`, and more than a model holds).
+fn ordinal(n: usize) -> String {
+    format!("{n:010}")
 }
 
 impl Writer<'_> {
@@ -371,7 +378,7 @@ impl Writer<'_> {
         self.out.vertices.push(Vertex {
             id: id.clone(),
             point,
-            tolerance: PositiveReal::new(vertex.tolerance),
+            tolerance: PositiveLength::new(vertex.tolerance),
         });
         if let Some(slot) = self.vertices.get_mut(v as usize) {
             *slot = Some(id.clone());
@@ -470,9 +477,8 @@ impl Writer<'_> {
         self.out.edges.push(Edge {
             id: id.clone(),
             carrier,
-            start,
-            end,
-            tolerance: PositiveReal::new(edge.tolerance),
+            ends: Some(EdgeEnds { start, end }),
+            tolerance: PositiveLength::new(edge.tolerance),
         });
         let written = WrittenEdge {
             id,
@@ -634,7 +640,8 @@ impl Writer<'_> {
             geometry: SurfaceGeometry::Solved(carrier),
             source_object: None,
         });
-        let id: FaceId = self.id("face", f)?;
+        // Its key is its place among the faces written (a shell's are written in its order).
+        let id: FaceId = self.id("face", ordinal(self.out.faces.len()))?;
         let mut loops = Vec::new();
         for (li, l) in face.loops.iter().enumerate() {
             let loop_id: LoopId = self.id("loop", format_args!("{f}.{li}"))?;
@@ -760,9 +767,10 @@ impl Writer<'_> {
             )));
         };
         let id: ShellId = self.id("shell", s)?;
-        let mut face_ids = Vec::new();
+        // CADIR states a face's shell, not a shell's faces: each face names this shell, and the
+        // shell's faces are in the order they are written.
         for of in faces {
-            face_ids.push(self.face(of.face, of.forward, &id)?);
+            self.face(of.face, of.forward, &id)?;
         }
         let mut wire_ids = Vec::new();
         for &e in wires {
@@ -775,9 +783,12 @@ impl Writer<'_> {
             self.wire_shells.insert(e, s);
             wire_ids.push(self.edge(e)?.id);
         }
-        let shell = Shell::new(id.clone(), region.clone(), face_ids, wire_ids, Vec::new())
-            .map_err(|m| WriteError::Invalid(format!("shell {s}: {m}")))?;
-        self.out.shells.push(shell);
+        self.out.shells.push(Shell::with_members(
+            id.clone(),
+            region.clone(),
+            wire_ids,
+            Vec::new(),
+        ));
         Ok(id)
     }
 
@@ -824,8 +835,8 @@ impl Writer<'_> {
 
 /// Keep the body's zone tolerance in CADIR face metadata without losing a larger
 /// certified deviation bound. The reader uses the largest face tolerance in each region.
-fn face_tolerance(body_tolerance: f64, bound: Option<PositiveReal>) -> Option<PositiveReal> {
-    PositiveReal::new(body_tolerance.max(bound.map_or(0.0, |t| t.get())))
+fn face_tolerance(body_tolerance: f64, bound: Option<PositiveReal>) -> Option<PositiveLength> {
+    PositiveLength::new(body_tolerance.max(bound.map_or(0.0, |t| t.get())))
 }
 
 /// The deviation a face written as its NURBS form carries: a procedural blend's net is within

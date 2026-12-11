@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::Body;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
+use crate::expr::Value;
 use crate::{DocError, Document, Mat, ModelState, Occurrence, PlaneRef, Result};
 
 /// The most mirror relations a design keeps.
@@ -58,15 +59,15 @@ pub fn is_reflection(m: &Mat) -> bool {
 
 /// The mirror plane of `m` in world coordinates.
 pub fn world_plane(doc: &Document, st: Option<&ModelState>, plane: &PlaneRef, frame: u64) -> Result<Plane> {
-    world_plane_in(doc, st, plane, frame, &doc.component_transform(frame))
+    world_plane_in(doc, st, plane, frame, &doc.component_transform(frame), &doc.param_values().0)
 }
 
-/// [`world_plane`], given where component `frame` is placed in the world (`f`).
-fn world_plane_in(doc: &Document, st: Option<&ModelState>, plane: &PlaneRef, frame: u64, f: &Mat) -> Result<Plane> {
-    let (vals, _) = doc.param_values();
+/// [`world_plane`], given where component `frame` is placed in the world (`f`) and the values of
+/// the design's parameters (`vals`).
+fn world_plane_in(doc: &Document, st: Option<&ModelState>, plane: &PlaneRef, frame: u64, f: &Mat, vals: &BTreeMap<String, Value>) -> Result<Plane> {
     let pl = match (plane, st) {
         (PlaneRef::Face { anchor: Some(anchor), plane: saved, .. }, Some(st)) => doc.resolve_face_anchor_saved(anchor, frame, st, Some(saved))?.0,
-        _ => doc.resolve_plane_in(&vals, plane, 0, frame, st)?,
+        _ => doc.resolve_plane_in(vals, plane, 0, frame, st)?,
     };
     Plane::new(crate::apply_point(f, pl.origin), crate::apply_vector(f, pl.x), crate::apply_vector(f, pl.y))
         .ok_or_else(|| DocError::Invalid("the mirror plane is degenerate".into()))
@@ -86,6 +87,9 @@ struct Lookup<'a> {
     gathered: Option<Gathered<'a>>,
     /// A part's mid-plane square to an axis, once worked out.
     mids: HashMap<(u64, usize), Option<Plane>>,
+    /// The values of the design's parameters, once worked out: working them out for each mirror
+    /// cost seconds on every refresh of a design with many parameters and mirrors.
+    vals: Option<BTreeMap<String, Value>>,
 }
 
 /// The first occurrence with each id and of each component, as a search of the design finds
@@ -98,7 +102,7 @@ struct Gathered<'a> {
 
 impl<'a> Lookup<'a> {
     fn searching(doc: &'a Document) -> Self {
-        Self { doc, gathered: None, mids: HashMap::new() }
+        Self { doc, gathered: None, mids: HashMap::new(), vals: None }
     }
 
     fn gathered(doc: &'a Document) -> Self {
@@ -110,7 +114,7 @@ impl<'a> Lookup<'a> {
             }
             first.entry(o.component).or_insert(o);
         }
-        Self { doc, gathered: Some(Gathered { at, first, worlds }), mids: HashMap::new() }
+        Self { doc, gathered: Some(Gathered { at, first, worlds }), mids: HashMap::new(), vals: None }
     }
 
     /// The occurrence with id `id`.
@@ -137,6 +141,12 @@ impl<'a> Lookup<'a> {
         }
     }
 
+    /// [`Document::param_values`].
+    fn values(&mut self) -> &BTreeMap<String, Value> {
+        let doc = self.doc;
+        self.vals.get_or_insert_with(|| doc.param_values().0)
+    }
+
     /// [`mid_plane`] of what `component` shows, square to `axis`.
     fn mid(&mut self, st: &ModelState, component: u64, axis: usize) -> Option<Plane> {
         let doc = self.doc;
@@ -155,7 +165,8 @@ fn placed_by(lookup: &mut Lookup, st: Option<&ModelState>, m: &OccurrenceMirror)
     if !is_reflection(&m.local) {
         return Err(DocError::Invalid("a mirror's own reflection is not a reflection".into()));
     }
-    let s = reflection(&world_plane_in(doc, st, &m.plane, m.frame, &lookup.component(m.frame))?);
+    let frame = lookup.component(m.frame);
+    let s = reflection(&world_plane_in(doc, st, &m.plane, m.frame, &frame, lookup.values())?);
     let source = lookup.world(m.source);
     // Another placement of the same part reflects in the mid-plane the part has now: it moves
     // when the part changes size. (An opposite hand is its own part, whose Mirror feature holds
@@ -398,5 +409,56 @@ mod tests {
         }
         // Seconds before; a small part of one now. The bound leaves room for a slow machine.
         assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    }
+
+    /// The most mirrors a design keeps, with 20,000 parameters, the planes placed by the last of
+    /// them: every refresh follows them all, and worked out the parameters' values again for each
+    /// mirror (seconds on the code before, on an M-series Mac); now once. Each mirror goes where
+    /// it goes on its own.
+    #[test]
+    fn following_the_most_mirrors_works_out_the_parameters_once() {
+        let mut doc = Document::new("mirrors");
+        let a = doc.add_component(Some("A"), 0).unwrap();
+        for k in 0..20_000 {
+            doc.params.push(crate::Param {
+                name: format!("p{k}"),
+                expr: format!("{} mm", k + 1),
+                unit: "mm".into(),
+                comment: String::new(),
+                model: false,
+            });
+        }
+        let first = doc.occurrences.iter().find(|o| o.component == a).cloned().unwrap();
+        let mut next = doc.next_id.max(1);
+        while doc.occurrences.len() < 2 * MAX_MIRRORS {
+            let k = doc.occurrences.len();
+            let mut o = first.clone();
+            (o.id, o.name) = (next, format!("A:{k}"));
+            o.transform[3][0] = k as f64;
+            doc.occurrences.push(o);
+            next += 1;
+        }
+        doc.next_id = next;
+        let plane = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "YZ".into() }), distance: crate::Expr::new("p19999") };
+        let local = reflection(&Plane::from_normal(Vec3::new(0.0, 0.0, 0.0), Vec3::X).unwrap());
+        let ids: Vec<u64> = doc.occurrences.iter().map(|o| o.id).collect();
+        for k in 0..MAX_MIRRORS {
+            let (occurrence, source) = (ids[2 * k], ids[2 * k + 1]);
+            doc.assembly.mirrors.push(OccurrenceMirror { occurrence, source, plane: plane.clone(), frame: 0, local });
+        }
+        let st = ModelState::default();
+        let started = std::time::Instant::now();
+        let (moves, notes, gone) = follow(&doc, Some(&st));
+        let took = started.elapsed();
+        assert_eq!((moves.len(), notes.len(), gone.len()), (MAX_MIRRORS, 0, 0));
+        for (m, (id, t)) in doc.assembly.mirrors.iter().zip(&moves).step_by(97) {
+            assert_eq!(*id, m.occurrence);
+            assert_eq!(*t, mirrored_transform(&doc, Some(&st), m).unwrap(), "mirror of {}", m.source);
+        }
+        // The source at x = k is mirrored across x = 20,000 mm.
+        let source = doc.occurrences.iter().find(|o| o.id == doc.assembly.mirrors[0].source).unwrap().transform[3][0];
+        assert!((moves[0].1[3][0] - (40_000.0 - source)).abs() < 1e-6, "{:?}", moves[0].1[3]);
+        // Many seconds before; a small part of one now. The bound leaves room for a slow machine.
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     }
 }

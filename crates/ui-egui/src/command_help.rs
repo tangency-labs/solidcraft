@@ -158,6 +158,7 @@ pub const DOCUMENTED: &[&str] = &[
     "motion.study",
     "motion.trace",
     "note.add",
+    "occurrence.align",
     "occurrence.ground",
     "occurrence.move",
     "panel.activate",

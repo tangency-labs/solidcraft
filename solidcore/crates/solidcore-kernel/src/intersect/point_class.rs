@@ -1882,7 +1882,8 @@ impl<O: ClassObject> PointClassification<O> {
                 ))
             }
         };
-        let _initial_point = b.vertex(vertex_id)?.point;
+        let initial_point = b.vertex(vertex_id)?.point;
+        let on_pole = !vertex::poles_at(k, b, vertex_id, initial_point)?.is_empty();
         self.set_class_object(
             PointClassType::Vertex,
             Some(handle(EntityRef::Vertex(vertex_id))),
@@ -1900,19 +1901,39 @@ impl<O: ClassObject> PointClassification<O> {
                 &|vu| (env.key_of)(EntityRef::Vertexuse(vu)),
             )
         };
-        if self.sss_point_flag {
+        if self.sss_point_flag && !on_pole {
             set_point(b, env, self.sss_point)?;
         }
         let point = b.vertex(vertex_id)?.point;
-        let merged = merge_vertex_neighborhood(
-            src_point,
-            self.src_zone_tol_3d(),
-            point,
-            vertex::tolerance(b, vertex_id)?,
-            point.scaled_zero(),
-        );
+        let v_tol = vertex::tolerance(b, vertex_id)?;
+        let merged = if on_pole {
+            // Not upstream (#29959): keep a pole vertex on its surface pole instead of
+            // shifting it to the neighbourhood midpoint (which exposes an unedged seam
+            // stub and fails `SmFace::Test #31`), growing its tolerance to cover the
+            // merged neighbourhood around the pole.
+            let gap = point.distance(src_point);
+            let mut cover = max2(v_tol, self.src_zone_tol_3d() + gap);
+            if self.sss_point_flag {
+                cover = max2(cover, point.distance(self.sss_point));
+            }
+            MergedVertex {
+                position: point,
+                zone_tol_3d: cover,
+                exact: gap < point.scaled_zero(),
+            }
+        } else {
+            merge_vertex_neighborhood(
+                src_point,
+                self.src_zone_tol_3d(),
+                point,
+                v_tol,
+                point.scaled_zero(),
+            )
+        };
         vertex::set_exact(b, vertex_id, merged.exact)?;
-        set_point(b, env, merged.position)?;
+        if !on_pole {
+            set_point(b, env, merged.position)?;
+        }
         vertex::set_tolerance(b, vertex_id, merged.zone_tol_3d, true, true)?;
         // Not upstream (#21340): the merged neighbourhood is a ball of radius
         // `zone_tol_3d` around the merged position, and it holds the edge ends at the old

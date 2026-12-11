@@ -391,20 +391,23 @@ impl Model {
     /// Release all kernel forms (`smlib`, `ops`) held by this model, including its active state,
     /// rolled-back results, and frame-placed copies, while keeping every B-rep record and display
     /// mesh intact. Intended for an idle tab that has moved to the background: forms rebuild on
-    /// demand from their B-rep records when the tab is next edited.
-    pub fn release_background_forms(&self) {
+    /// demand from their B-rep records when the tab is next edited. Returns the forms let go,
+    /// which are freed where the caller drops them.
+    pub fn release_background_forms(&self) -> Vec<kernel::LetGoForm> {
         self.release_left();
+        let mut forms = Vec::new();
         let shown = self.state();
         for b in &shown.bodies {
-            b.body.release_kernel_form();
+            b.body.take_kernel_form(&mut forms);
         }
         for (_, _, r) in self.rolled_results.values() {
             for b in &r.state.bodies {
-                b.body.release_kernel_form();
+                b.body.take_kernel_form(&mut forms);
             }
         }
         if let Ok(fb) = self.frame_bodies.lock() {
-            fb.release_kernel_forms();
+            fb.take_kernel_forms(&mut forms);
         }
+        forms
     }
 }

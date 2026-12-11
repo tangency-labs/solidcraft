@@ -775,6 +775,7 @@ mod web {
                 let (from, name, _) = self.rename_pending.remove(i);
                 if let Err(e) = result {
                     self.app.set_status(format!("{e}: the design keeps its name {from}"), true);
+                    files::rename_settled(&self.files, &from);
                     continue;
                 }
                 // Recent designs follow the new name.
@@ -794,6 +795,8 @@ mod web {
                 // An open tab of that file keeps its path and, when the name came from the file,
                 // the title that matches the file list (#11375).
                 solidcraft_ui_egui::documents::follow_file_rename(&mut self.app, &old, &new);
+                // Only now, with the tabs on the new name, may the two names be saved again.
+                files::rename_settled(&self.files, &from);
             }
         }
 

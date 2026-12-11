@@ -966,6 +966,18 @@ fn a_closed_patch_started_elsewhere_is_the_same_surface_a_period_on() {
     assert!(reseam::reseamed(&half_cylinder(), 0, 1.0).is_none());
 }
 
+/// A start a rounding off an interior knot is that knot: no second knot is raised beside it.
+#[test]
+fn a_patch_started_a_rounding_off_a_knot_starts_on_it() {
+    let s = whole_cylinder();
+    let on = reseam::reseamed(&s, 0, 2.0).expect("started on the knot");
+    for at in [2.0 - 4e-16, 2.0 + 4e-16] {
+        let near = reseam::reseamed(&s, 0, at).expect("started by the knot");
+        assert_eq!(knot_range(&near), knot_range(&on), "{at}");
+        assert_eq!(format!("{near:?}"), format!("{on:?}"), "{at}");
+    }
+}
+
 /// The seam goes in the middle of the widest gap a face's boundary leaves round the closed
 /// direction, the gap across the old seam counted; none where that gap already holds the seam.
 #[test]
@@ -1751,6 +1763,87 @@ fn a_ball_cut_flat_whose_flat_has_no_pcurves_is_left_as_read() {
     let before = (asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone());
     assert_eq!(asm.complete_outsides(&shells), Ok(0), "no pcurves on the flat: nothing completed, nothing refused");
     assert_eq!((asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone()), before, "the sphere face is kept as read");
+}
+
+/// A ball of radius 10.5 about the origin (axis +z, seam towards +x) as OpenCASCADE writes its
+/// sphere when holes miss the seam (#7075): one face bounded by `pole` as a vertex loop and by
+/// one circle of radius 3 for each of `rims`, about the unit direction it is given (`true`:
+/// run clockwise about the sphere's outward normal there, as a hole's rim runs). Returns the
+/// assembly and the bounds as added.
+fn ball_with_pole_loop(pole: [f64; 3], rims: &[([f64; 3], bool)]) -> (Assembly<'static>, Vec<Bound>) {
+    let (radius, r) = (10.5_f64, 3.0_f64);
+    let h = (radius * radius - r * r).sqrt();
+    let mut asm = Assembly::new(1e-6, None);
+    let mut bounds = vec![Bound::Vertex(asm.add_vertex(pole).unwrap())];
+    for (k, &(d, hole)) in rims.iter().enumerate() {
+        let d = Vec3::from(d);
+        // A direction square to the rim's axis, in the equator's plane or along +z.
+        let x = if d.z.abs() < 0.5 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+        let y = d.cross(x);
+        let at = d * h + x * r;
+        let v = asm.add_vertex([at.x, at.y, at.z]).unwrap();
+        let centre = d * h;
+        let circle =
+            BCurve::Circle { frame: Frame { origin: [centre.x, centre.y, centre.z], x_axis: [x.x, x.y, x.z], y_axis: [y.x, y.y, y.z] }, radius: r };
+        let (e, along) = asm.add_edge(1 + k as u64, circle, [0.0, std::f64::consts::TAU], [v, v]).unwrap();
+        // The circle runs counter-clockwise about its axis, which is the outward normal there.
+        bounds.push(Bound::Edges(vec![(e, along != hole)]));
+    }
+    let sphere = BSurface::Sphere { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius };
+    asm.add_face(1, sphere, bounds.clone(), None, true).unwrap();
+    (asm, bounds)
+}
+
+/// #7075: a sphere face bounded by a vertex loop at its pole and by holes' rims that go round
+/// neither the axis nor a pole is the sphere less the holes, and gets the sphere's seam for its
+/// outer bound: the meridian from the south pole up to the pole's vertex and back, the rims
+/// kept as its holes and the vertex loop gone. The seam stays on the frame's own meridian (+x)
+/// where the rims miss it, and where one lies across it the frame is turned about its axis to
+/// angles no rim reaches (a rim of radius 3 on the ball of 10.5 reaches asin(3 / 10.5) either
+/// side of its centre). Every other mix is left as read, nothing refused: a rim running
+/// counter-clockwise (the face would be its patch), a rim round the axis (it gets a seam to
+/// the pole instead), and a vertex loop off the poles.
+#[test]
+fn a_sphere_face_bounded_by_its_pole_and_holes_gets_the_spheres_seam() {
+    let shells = vec![vec![(0, true)]];
+    let north = [0.0, 0.0, 10.5];
+    let (y, x, down) = ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0]);
+    let reach = det::asin(3.0 / 10.5);
+    for (case, rims, kept) in
+        [("rims clear of the seam", [(y, true), (down, true)], true), ("a rim across the seam", [(x, true), (down, true)], false)]
+    {
+        let (mut asm, bounds) = ball_with_pole_loop(north, &rims);
+        assert_eq!(asm.complete_outsides(&shells), Ok(1), "{case}");
+        let face = &asm.faces[0];
+        assert_eq!(face.outer, Some(0), "{case}");
+        assert_eq!(face.loops[1..], bounds[1..], "{case}: the rims are the face's holes, as written");
+        let [Bound::Edges(seam), _, _] = face.loops.as_slice() else { panic!("{case}: {:?}", face.loops) };
+        let &[(e, true), (back, false)] = seam.as_slice() else { panic!("{case}: {seam:?}") };
+        assert_eq!(e, back, "{case}: the seam out and back");
+        let ends = asm.edges[e as usize].vertices;
+        assert_eq!(Bound::Vertex(ends[1]), bounds[0], "{case}: the seam ends on the file's pole vertex");
+        assert_eq!(asm.vertices[ends[0] as usize].point, [0.0, 0.0, -10.5], "{case}: and starts on the south pole");
+        let BSurface::Sphere { frame, radius } = &face.surface else { panic!("{case}: {:?}", face.surface) };
+        assert_eq!((*radius, frame.origin), (10.5, [0.0; 3]), "{case}");
+        let towards = Vec3::from(frame.x_axis);
+        let axis = Vec3::from(frame.x_axis).cross(Vec3::from(frame.y_axis));
+        assert!(axis.dot(Vec3::new(0.0, 0.0, 1.0)) > 1.0 - 1e-12, "{case}: the axis stays");
+        assert_eq!(frame.x_axis == x, kept, "{case}: {:?}", frame.x_axis);
+        for (d, _) in rims {
+            let angle = det::acos(towards.dot(Vec3::from(d)));
+            assert!(angle > reach + 1e-3, "{case}: the seam is {angle} from the rim about {d:?}, which reaches {reach}");
+        }
+    }
+    for (case, pole, rims) in [
+        ("a rim running counter-clockwise", north, [(y, true), (down, false)]),
+        ("a rim round the axis", north, [(y, true), ([0.0, 0.0, -1.0], true)]),
+        ("a vertex loop off the poles", [0.0, 6.3, 8.4], [(x, true), (down, true)]),
+    ] {
+        let (mut asm, bounds) = ball_with_pole_loop(pole, &rims);
+        let before = asm.faces[0].surface.clone();
+        assert_eq!(asm.complete_outsides(&shells), Ok(0), "{case}: nothing completed, nothing refused");
+        assert_eq!((&asm.faces[0].surface, &asm.faces[0].loops, asm.faces[0].outer), (&before, &bounds, None), "{case}: the face is kept as read");
+    }
 }
 
 /// Add a full-turn horizontal circle edge of `radius` at height `z` about the z axis, with its

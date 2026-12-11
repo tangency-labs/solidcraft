@@ -576,6 +576,26 @@ fn a_straight_wall_takes_its_side_from_the_drawn_direction() {
     close(area(&[line([0.0, 0.0], [10.0, 0.0])], 1.5, 0.5), 20.0);
 }
 
+/// A straight chain of several lines keeps the side its first line was drawn to far from the
+/// sketch origin too: its area, summed about the origin, came out as the rounding of the
+/// distance squared, which gave the straight chain a bend and the wall the other side 100 m away.
+#[test]
+fn a_straight_chain_far_from_the_origin_keeps_its_drawn_side() {
+    for far in [0.0, 1e4, 1e5, 1e6] {
+        let o = Vec2::new(far, -0.7 * far);
+        let u = Vec2::new(0.6, 0.8);
+        for (n, len) in [(2, 1.0), (3, 0.3)] {
+            let curves: Vec<Vec<Seg2>> =
+                (0..n).map(|i| vec![Seg2::Line { a: o + u * (len * f64::from(i)), b: o + u * (len * f64::from(i + 1)) }]).collect();
+            let regions = thin_wall_regions(&curves, 0.5 * len, 0.0).unwrap();
+            let mid = o + u * (len * f64::from(n) * 0.5);
+            let left = Vec2::new(-u.y, u.x) * (0.25 * len);
+            assert!(regions.iter().any(|r| r.contains(mid + left)), "{far} mm away, {n} lines: the wall is not on the left");
+            assert!(!regions.iter().any(|r| r.contains(mid - left)), "{far} mm away, {n} lines: the wall is on the right");
+        }
+    }
+}
+
 #[test]
 fn a_circle_makes_an_exact_ring() {
     let circle = Loop2::circle(Vec2::new(3.0, 4.0), 10.0).segs;

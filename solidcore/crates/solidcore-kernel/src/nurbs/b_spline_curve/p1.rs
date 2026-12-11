@@ -138,7 +138,7 @@ use crate::geom::vector3d::{Point3, Vec3};
 use crate::math::{min2, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
 use crate::nurbs::basis_basic::reparam;
 use crate::nurbs::crv_basic::{ConicType, Curve};
-use crate::nurbs::crv_common::{circ_arc, quadratic_arc_min_arcs, Arc, DEFAULT_ANGLE_TOL};
+use crate::nurbs::crv_common::{circ_arc_tol, quadratic_arc_min_arcs, Arc, DEFAULT_ANGLE_TOL};
 use crate::nurbs::crv_nurb::{line_from_pt_and_vector, Projection};
 use crate::nurbs::geom::Interval;
 use crate::nurbs::iges::{iges_126_curve, Entity126};
@@ -1913,6 +1913,36 @@ impl BSplineCurve {
         Self::create_circle_segment_min_arcs(dim, frame, radius, start_deg, end_deg, param, 0)
     }
 
+    /// [`BSplineCurve::create_circle_segment`] with an explicit closure angle tolerance in
+    /// degrees (passed to [`circ_arc_tol`]). Upstream's [`DEFAULT_ANGLE_TOL`] (`0.01` degrees)
+    /// snaps any sweep past `359.99` degrees closed onto its start control point; callers
+    /// building an explicit partial revolution pass [`crate::nurbs::crv_basic::CONIC_ANGLE_TOL_DEG`]
+    /// so near-full turns stay open (#30054).
+    ///
+    /// # Errors
+    ///
+    /// As [`BSplineCurve::create_circle_segment`].
+    pub(crate) fn create_circle_segment_tol(
+        dim: u64,
+        frame: &Axis2Placement,
+        radius: f64,
+        start_deg: f64,
+        end_deg: f64,
+        param: NurbCircleParam,
+        angle_tol_deg: f64,
+    ) -> Result<Self> {
+        Self::create_circle_segment_with(
+            dim,
+            frame,
+            radius,
+            start_deg,
+            end_deg,
+            param,
+            0,
+            angle_tol_deg,
+        )
+    }
+
     /// [`BSplineCurve::create_circle_segment`] whose quadratic form is split into at
     /// least `min_arcs` equal arcs (at most four; `0` is upstream's count from the
     /// sweep). Not upstream: an exact circular fillet's sections take one arc count
@@ -1929,6 +1959,29 @@ impl BSplineCurve {
         end_deg: f64,
         param: NurbCircleParam,
         min_arcs: usize,
+    ) -> Result<Self> {
+        Self::create_circle_segment_with(
+            dim,
+            frame,
+            radius,
+            start_deg,
+            end_deg,
+            param,
+            min_arcs,
+            DEFAULT_ANGLE_TOL,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_circle_segment_with(
+        dim: u64,
+        frame: &Axis2Placement,
+        radius: f64,
+        start_deg: f64,
+        end_deg: f64,
+        param: NurbCircleParam,
+        min_arcs: usize,
+        angle_tol_deg: f64,
     ) -> Result<Self> {
         // check input
         check(radius >= EFF_ZERO, OP_CIRCLE, "radius below SM_EFF_ZERO")?;
@@ -1962,9 +2015,9 @@ impl BSplineCurve {
             end: end_deg,
         };
         let made = if min_arcs > 0 && ctp == ConicType::Quadratic {
-            quadratic_arc_min_arcs(&arc, DEFAULT_ANGLE_TOL, min_arcs)
+            quadratic_arc_min_arcs(&arc, angle_tol_deg, min_arcs)
         } else {
-            circ_arc(&arc, ctp)
+            circ_arc_tol(&arc, angle_tol_deg, ctp)
         };
         let mut cur = made.map_err(SolidError::nurbs_routine(OP_CIRCLE))?;
         if dim == 2 {

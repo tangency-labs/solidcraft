@@ -629,7 +629,7 @@ pub fn ball_zone_state(
                 BlendFailure::InputMissing(BlendInput::SupportSurface { rail: i }),
             )
         })?;
-        let (face, p, n, uv) = {
+        let (face, n, uv) = {
             let base = slot.surface.base_surface();
             let domain = base.natural_uv_domain_with_nurb(k)?;
             let dropped =
@@ -639,11 +639,13 @@ pub fn ball_zone_state(
             }
             let uv = dropped.result_uv;
             let face = BlendQuadric::from_surface(k, base, uv, tol)?;
-            let (p, n) = point_and_normal(k, base, uv)?;
-            (face, p, n, uv)
+            let (_, n) = point_and_normal(k, base, uv)?;
+            (face, n, uv)
         };
-        let q = slot.surface.surface.evaluate_point_extending(k, uv)?;
-        let mut off = (q - p).dot(n);
+        let mut off = slot
+            .surface
+            .surface
+            .signed_offset_along_extending(k, uv, n)?;
         if let Some(r) = radius {
             off = if off < 0.0 { -r } else { r };
         }
@@ -1158,7 +1160,7 @@ fn judge_faces_at_the_edge_middle(
     let tol = b.tolerance();
     let mid = curve.evaluate_point(k, ivl.evaluate(0.5))?;
     for i in 0..2 {
-        let (base, p, n, uv) = {
+        let (base, n, uv) = {
             let Some(off) = ops.solver().surface(i)? else {
                 return Ok(());
             };
@@ -1170,16 +1172,18 @@ fn judge_faces_at_the_edge_middle(
                 return Ok(());
             }
             let uv = dropped.result_uv;
-            let (p, n) = point_and_normal(k, &base, uv)?;
-            (base, p, n, uv)
+            let (_, n) = point_and_normal(k, &base, uv)?;
+            (base, n, uv)
         };
         // the ball's side of the face: its centre's signed offset along the face's normal
-        let q = crate::blend::fillet_solver::p2::eval_offset(k, ops.solver_mut(), i, uv)?;
-        let off = if (q - p).dot(n) < 0.0 {
-            -radius
-        } else {
-            radius
+        let Some(slot) = ops.solver_mut().surface_mut(i)? else {
+            return Ok(());
         };
+        let signed = slot
+            .surface
+            .surface
+            .signed_offset_along_extending(k, uv, n)?;
+        let off = if signed < 0.0 { -radius } else { radius };
         if judge(&base, uv, off, tol)? {
             return Ok(());
         }
@@ -1328,12 +1332,12 @@ pub fn ball_past_an_end(
     let mut faces = [BlendQuadric::default(); 2];
     let mut offs = [0.0; 2];
     for i in 0..2 {
-        let (face, p, n, uv) = {
-            let off = ops
-                .solver()
-                .surface(i)?
-                .ok_or_else(|| SolidError::port_invariant(OP, "the solver's support surface"))?;
-            let base = off.surface.base_surface();
+        let slot = ops
+            .solver_mut()
+            .surface_mut(i)?
+            .ok_or_else(|| SolidError::port_invariant(OP, "the solver's support surface"))?;
+        let (face, n, uv) = {
+            let base = slot.surface.base_surface();
             let domain = base.natural_uv_domain_with_nurb(k)?;
             let dropped =
                 base.drop_point::<NoObject>(k, mid, &domain, &DropPointOptions::default())?;
@@ -1342,11 +1346,13 @@ pub fn ball_past_an_end(
             }
             let uv = dropped.result_uv;
             let face = BlendQuadric::from_surface(k, base, uv, tol)?;
-            let (p, n) = point_and_normal(k, base, uv)?;
-            (face, p, n, uv)
+            let (_, n) = point_and_normal(k, base, uv)?;
+            (face, n, uv)
         };
-        let q = crate::blend::fillet_solver::p2::eval_offset(k, ops.solver_mut(), i, uv)?;
-        let mut off = (q - p).dot(n);
+        let mut off = slot
+            .surface
+            .surface
+            .signed_offset_along_extending(k, uv, n)?;
         if let Some(r) = radius {
             off = if off < 0.0 { -r } else { r };
         }
@@ -1594,15 +1600,17 @@ pub struct RailBelowResolution {
     pub past_axis: bool,
 }
 
-/// A coaxial quadric's trace in the meridian half-plane of `axis` through the edge, as a
-/// line `(point, unit direction)` in `(r, h)`: `r` the signed distance from the axis
-/// along `radial`, `h` along the axis from `axis_point`. A plane square to the axis, a
-/// cylinder or its axis, and a cone are lines there; a sphere, a torus or a plane at an
-/// angle to the axis have none (`None`). `radius` is the cylinder's signed radius (an
-/// offset taken through the axis stays on its far side, as `r < 0`).
+/// A coaxial quadric's trace (offset by `off` along its normal) in the meridian
+/// half-plane of `axis` through the edge, as a line `(point, unit direction)` in `(r, h)`:
+/// `r` the signed distance from the axis along `radial`, `h` along the axis from
+/// `axis_point`. A plane square to the axis, a cylinder or its axis, and a cone are lines
+/// there; a sphere, a torus or a plane at an angle to the axis have none (`None`). An
+/// offset of a cylinder taken through the axis stays on its far side as `r < 0`. Shifting
+/// directly in `(r, h)` avoids rounding `q.point + offset` in world coordinates far from
+/// the origin.
 fn meridian_line(
     q: &BlendQuadric,
-    radius: f64,
+    off: f64,
     axis_point: Point3,
     axis: Vec3,
     ang_tol: f64,
@@ -1612,15 +1620,16 @@ fn meridian_line(
             if q.dir.cross(axis).length() > ang_tol {
                 return None;
             }
-            Some(([0.0, (q.point - axis_point).dot(axis)], [1.0, 0.0]))
+            let h = (q.point - axis_point).dot(axis) + q.dir.dot(axis) * off;
+            Some(([0.0, h], [1.0, 0.0]))
         }
-        QuadricKind::Cylinder | QuadricKind::Line => Some(([radius, 0.0], [0.0, 1.0])),
+        QuadricKind::Cylinder => Some(([q.radius + q.side * off, 0.0], [0.0, 1.0])),
+        QuadricKind::Line => Some(([off.abs(), 0.0], [0.0, 1.0])),
         QuadricKind::Cone => {
             let s = if q.dir.dot(axis) < 0.0 { -1.0 } else { 1.0 };
-            Some((
-                [0.0, (q.point - axis_point).dot(axis)],
-                [det::sin(q.angle), s * det::cos(q.angle)],
-            ))
+            let h = (q.point - axis_point).dot(axis)
+                - q.dir.dot(axis) * (q.side * off / det::sin(q.angle));
+            Some(([0.0, h], [det::sin(q.angle), s * det::cos(q.angle)]))
         }
         _ => None,
     }
@@ -1702,14 +1711,14 @@ pub fn rail_below_resolution(
     let mut faces = [BlendQuadric::default(); 2];
     let mut offs = [0.0; 2];
     for i in 0..2 {
-        let (face, p, n, uv) = {
-            let off = ops.solver().surface(i)?.ok_or_else(|| {
-                SolidError::blend(
-                    OP,
-                    BlendFailure::InputMissing(BlendInput::SupportSurface { rail: i }),
-                )
-            })?;
-            let base = off.surface.base_surface();
+        let slot = ops.solver_mut().surface_mut(i)?.ok_or_else(|| {
+            SolidError::blend(
+                OP,
+                BlendFailure::InputMissing(BlendInput::SupportSurface { rail: i }),
+            )
+        })?;
+        let (face, n, uv) = {
+            let base = slot.surface.base_surface();
             let domain = base.natural_uv_domain_with_nurb(k)?;
             let dropped =
                 base.drop_point::<NoObject>(k, mid, &domain, &DropPointOptions::default())?;
@@ -1721,13 +1730,16 @@ pub fn rail_below_resolution(
             if face.kind == QuadricKind::None {
                 return Ok(None);
             }
-            let (p, n) = point_and_normal(k, base, uv)?;
-            (face, p, n, uv)
+            let (_, n) = point_and_normal(k, base, uv)?;
+            (face, n, uv)
         };
-        let q = crate::blend::fillet_solver::p2::eval_offset(k, ops.solver_mut(), i, uv)?;
+        let off = slot
+            .surface
+            .surface
+            .signed_offset_along_extending(k, uv, n)?;
         if let (Some(f), Some(o)) = (faces.get_mut(i), offs.get_mut(i)) {
             *f = face;
-            *o = (q - p).dot(n);
+            *o = off;
         }
     }
     let [fa, fb] = faces;
@@ -1751,16 +1763,7 @@ pub fn rail_below_resolution(
     if edge_radius <= tol || edge_chord <= tol {
         return Ok(None);
     }
-    let lines = |q: &BlendQuadric, off: f64| {
-        let moved = if q.kind == QuadricKind::Cylinder {
-            let mut m = *q;
-            m.radius = q.radius + q.side * off;
-            m
-        } else {
-            q.offset(off, 0.0)
-        };
-        meridian_line(&moved, moved.radius, axis_point, axis, ang_tol)
-    };
+    let lines = |q: &BlendQuadric, off: f64| meridian_line(q, off, axis_point, axis, ang_tol);
     let (Some(face_a), Some(face_b), Some(off_a), Some(off_b)) = (
         lines(&fa, 0.0),
         lines(&fb, 0.0),

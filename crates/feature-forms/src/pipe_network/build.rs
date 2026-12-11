@@ -1,4 +1,4 @@
-//! Assemble swept chains and shared junctions into one editable cage.
+//! Editable pipe settings and generated segment records.
 use super::*;
 use serde::{Deserialize, Serialize};
 
@@ -53,81 +53,4 @@ pub struct SegmentGeometry {
 pub struct BuiltPipe {
     pub cage: Cage,
     pub segments: Vec<SegmentGeometry>,
-}
-impl Network {
-    pub fn build(&self, settings: &PipeSettings) -> Result<BuiltPipe> {
-        settings.validate()?;
-        let effective: Vec<_> = self
-            .chains
-            .iter()
-            .map(|chain| {
-                let given = settings.overrides.get(&chain.key);
-                (given.and_then(|v| v.diameter).unwrap_or(settings.diameter), given.and_then(|v| v.samples).unwrap_or(settings.path_samples))
-            })
-            .collect();
-        let paths = effective.iter().enumerate().map(|(i, &(_, samples))| self.sample(i, samples)).collect::<Result<Vec<_>>>()?;
-        let mut chords = vec![Vec::new(); self.nodes.len()];
-        for ((chain, path), &(diameter, _)) in self.chains.iter().zip(&paths).zip(&effective) {
-            if chain.closed {
-                continue;
-            }
-            let start = path.first_chunk::<2>().copied().ok_or_else(|| bad("pipe path needs two stations"))?;
-            let &[last_two, last] = path.last_chunk::<2>().ok_or_else(|| bad("pipe path needs two stations"))?;
-            for (node, branch) in chain.nodes.into_iter().zip([start, [last, last_two]]) {
-                if self.degree[node] > 2 {
-                    chords[node].push((branch, diameter));
-                }
-            }
-        }
-        let clearance = chords
-            .iter()
-            .map(|branches| solidcraft_geom::form_services::form_pipe::clearance(branches).map_err(|error| bad(&error.to_string())))
-            .collect::<Result<Vec<_>>>()?;
-        let mut cage = Cage::default();
-        let mut ports = BTreeMap::<usize, Vec<junction::Port>>::new();
-        let mut segments = Vec::with_capacity(self.chains.len());
-        for ((chain, source_path), &(diameter, samples)) in self.chains.iter().zip(&paths).zip(&effective) {
-            let radius = diameter * 0.5;
-            let path = if chain.closed {
-                source_path.clone()
-            } else {
-                solidcraft_geom::form_services::form_pipe::trim(source_path, clearance[chain.nodes[0]], clearance[chain.nodes[1]])
-                    .map_err(|error| bad(&error.to_string()))?
-            };
-            let caps = chain.nodes.map(|node| self.degree[node] == 1);
-            let sweep = sweep::tube(&path, radius, settings.section_density, chain.closed, caps)?;
-            let offset = cage.points.len();
-            let first_face = cage.faces.len();
-            cage.points.extend(sweep.cage.points);
-            cage.faces.extend(sweep.cage.faces.into_iter().map(|face| face.into_iter().map(|v| v + offset).collect()));
-            budget(&cage)?;
-            if !chain.closed {
-                for end in 0..2 {
-                    let node = chain.nodes[end];
-                    if self.degree[node] > 2 {
-                        ports.entry(node).or_default().push(junction::Port {
-                            direction: solidcraft_geom::form_services::form_pipe::outward_port(sweep.tangents[end], end)
-                                .map_err(|error| bad(&error.to_string()))?,
-                            ring: sweep.ends[end].iter().map(|v| v + offset).collect(),
-                            radius,
-                            reverse: end == 1,
-                        });
-                    }
-                }
-            }
-            segments.push(SegmentGeometry { key: chain.key.clone(), diameter, samples, path, faces: (first_face..cage.faces.len()).collect() });
-        }
-        for (node, ports) in ports {
-            if ports.len() != self.degree[node] {
-                return Err(bad("pipe junction lost a branch"));
-            }
-            junction::attach(&mut cage, self.nodes[node], &ports, settings.section_density)?;
-            budget(&cage)?;
-        }
-        cage.validate()?;
-        if !cage.boundary_loops()?.is_empty() {
-            return Err(bad("pipe network did not close every branch"));
-        }
-        Ok(BuiltPipe { cage, segments })
-    }
 }

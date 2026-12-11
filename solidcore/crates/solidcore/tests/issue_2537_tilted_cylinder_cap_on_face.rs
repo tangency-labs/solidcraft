@@ -160,9 +160,9 @@ fn the_tool(k: &mut Kernel, tool: Tool, offset: f64) -> Brep {
 }
 
 /// Cuts the tool out of the box and returns the result's volume and face count.
-fn cut(tool: Tool, offset: f64, fixes: &UpstreamFixes) -> (f64, usize) {
+fn cut(tool: Tool, offset: f64, fixes: UpstreamFixes) -> (f64, usize) {
     let mut k = Kernel::default();
-    k.fixes = *fixes;
+    k.fixes.clone_from(&fixes);
     let a = the_box(&mut k);
     let b = the_tool(&mut k, tool, offset);
     let mut brep = boolean_difference(&mut k, a, b)
@@ -218,7 +218,7 @@ fn cap_centre_on_the_top_face_leaves_one_closed_solid() {
     assert_eq!(cap_centre(0.0).z, TOP_Z, "the degeneracy must be exact");
     for tool in [Tool::Primitive, Tool::Revolve] {
         for fixes in [UpstreamFixes::default(), UpstreamFixes::all()] {
-            let (_, faces) = cut(tool, 0.0, &fixes);
+            let (_, faces) = cut(tool, 0.0, fixes);
             assert_eq!(
                 faces, 10,
                 "{tool:?}: the box's 6 faces, the cut wall, its cap and the rims"
@@ -234,7 +234,7 @@ fn cap_centre_on_the_top_face_leaves_one_closed_solid() {
 fn neighbouring_cap_offsets_follow_the_same_closed_form() {
     for offset in [0.001, 2.0] {
         for tool in [Tool::Primitive, Tool::Revolve] {
-            cut(tool, offset, &UpstreamFixes::all());
+            cut(tool, offset, UpstreamFixes::all());
         }
     }
     // The cap plane spares material only where it dips below the face, so the higher

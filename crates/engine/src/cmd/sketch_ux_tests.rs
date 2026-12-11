@@ -234,6 +234,21 @@ fn fixing_curves_holds_their_points_and_radius() {
 }
 
 #[test]
+fn fixing_counts_only_the_curves_it_changed() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 10], "radius": 5}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [50, 0]]}));
+    let fix = |s: &mut Session, entities: Value, fixed: bool| run(s, "sketch.constraint.fix", json!({"entities": entities, "fixed": fixed}));
+    assert_eq!(fix(&mut s, json!(["l1"]), true)["result"]["changed"], 1);
+    // `l1` already is fixed: only the circle changes.
+    assert_eq!(fix(&mut s, json!(["l1", "c1"]), true)["result"]["changed"], 1);
+    assert_eq!(fix(&mut s, json!(["l1", "c1"]), true)["result"]["changed"], 0, "nothing to change");
+    // A curve listed twice is released once, and counted once.
+    assert_eq!(fix(&mut s, json!(["c1", "c1"]), false)["result"]["changed"], 1);
+    assert!(sketch(&s).curves.iter().all(|c| c.fixed == (c.id == "l1")));
+}
+
+#[test]
 fn projected_geometry_counts_as_fixed() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
@@ -2780,6 +2795,32 @@ fn cancel_removes_a_new_sketch_with_its_dimensions_and_undo_brings_it_back() {
     assert!(s.active_sketch.is_some(), "undo goes back into the sketch");
     run(&mut s, "edit.redo", json!({}));
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// #30199: after a cancelled sketch the design's id counter is behind the ids the session
+/// gave out, and the next Create Sketch raises it. Cancel still takes that sketch back.
+#[test]
+fn cancel_works_again_on_a_sketch_created_after_a_cancelled_one() {
+    // The id counter moves on past cancelled ids (#28014): the rest of the design comes back.
+    let without_counter = |s: &Session| {
+        let mut doc = (*s.doc).clone();
+        doc.next_id = 0;
+        doc.to_json()
+    };
+    for drawn in [false, true] {
+        let mut s = Session::default();
+        for round in 0..3 {
+            let before = without_counter(&s);
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            if drawn {
+                run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 5]]}));
+            }
+            let r = run(&mut s, "sketch.cancel", json!({}));
+            assert_eq!(r["removed"], true, "round {round}");
+            assert_eq!(s.active_sketch, None);
+            assert_eq!(without_counter(&s), before, "round {round}");
+        }
+    }
 }
 
 #[test]

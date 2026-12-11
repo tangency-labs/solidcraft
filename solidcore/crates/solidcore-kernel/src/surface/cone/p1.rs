@@ -1105,6 +1105,31 @@ impl Cone {
         cylinder.finish_canonical(k, OP_CYL_CANONICAL)
     }
 
+    /// Construct a cylinder from a written analytic placement. For a signed
+    /// coordinate axis, the quarter-turn of the reference direction is exact.
+    /// Form both radial axes from that direction so the stored frame has one scale.
+    ///
+    /// # Errors
+    /// Those of [`Self::create_canonical_cylinder`].
+    pub fn create_canonical_cylinder_from_written_frame(
+        k: &Kernel,
+        placement: &Axis2Placement,
+        radius: f64,
+    ) -> Result<Self> {
+        let axis = placement.z_axis();
+        let x = placement.x_axis();
+        let y = placement.y_axis();
+        let placement = if [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z].contains(&axis)
+            && axis.dot(x) == 0.0
+            && axis.dot(y) == 0.0
+        {
+            Axis2Placement::from_stored(placement.origin(), x, axis.cross(x))
+        } else {
+            *placement
+        };
+        Self::create_canonical_cylinder(k, &placement, radius)
+    }
+
     /// The cylinder of `radius` about the placement's Z axis over the angles
     /// `start_angle..end_angle` (degrees) and the height `[0, height]` along it, with its NURB.
     ///
@@ -2637,6 +2662,30 @@ mod tests {
             .step_inversion(&k(), Vec3::new(1.0, 0.0, -1.0), 1e-9, None)
             .unwrap();
         assert!((inv.uv.y + 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_written_cylinder_uses_one_scale_for_both_radial_axes() {
+        let center = Vec3::new(0.0, 0.0, 40.0);
+        let x = Vec3::new(0.8178681931579773, 0.5754056122601737, 0.0);
+        let y = Vec3::new(-0.5754056122601736, 0.8178681931579772, 0.0);
+        let placement = Axis2Placement::from_stored(center, x, y);
+        let ordinary = Cone::create_canonical_cylinder(&k(), &placement, 5.0).unwrap();
+        assert_ne!(ordinary.canonical().origin.y_axis(), Vec3::Z.cross(x));
+
+        let cylinder =
+            Cone::create_canonical_cylinder_from_written_frame(&k(), &placement, 5.0).unwrap();
+        let frame = cylinder.canonical().origin;
+        assert_eq!(frame.origin(), center);
+        assert_eq!(frame.x_axis(), x);
+        assert_eq!(frame.y_axis(), Vec3::Z.cross(x));
+        assert_eq!(cylinder.canonical().radius, 5.0);
+
+        let tilted = Axis2Placement::new(center, Vec3::Y, Vec3::new(1.0, 0.0, 1.0));
+        let ordinary = Cone::create_canonical_cylinder(&k(), &tilted, 5.0).unwrap();
+        let written =
+            Cone::create_canonical_cylinder_from_written_frame(&k(), &tilted, 5.0).unwrap();
+        assert_eq!(written.canonical(), ordinary.canonical());
     }
 
     #[test]

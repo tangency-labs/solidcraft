@@ -1,0 +1,1 @@
+offset: offsetting a non-uniformly scaled sphere keeps exact smooth-pole evaluation and near-pole singularity detection on offset surfaces (#30453)

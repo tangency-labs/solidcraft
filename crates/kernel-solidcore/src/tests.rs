@@ -1057,6 +1057,85 @@ fn sweep_pipe_along_contiguous_tangent_3d_arcs_in_different_planes() {
 }
 
 #[test]
+fn sweep_pipe_3d_corner_after_arc_builds_at_every_diameter() {
+    let arc_from_3 = |a: Vec3, mid: Vec3, b: Vec3| -> PathSeg {
+        let (vb, vc) = (mid - a, b - a);
+        let n = vb.cross(vc);
+        let axis = n.normalized().unwrap();
+        let center = a + (n.cross(vb) * vc.len2() + vc.cross(n) * vb.len2()) * (0.5 / n.len2());
+        let (u, v) = (a - center, b - center);
+        let mut angle = u.cross(v).dot(axis).det_atan2(u.dot(v));
+        if angle <= 0.0 {
+            angle += std::f64::consts::TAU;
+        }
+        PathSeg::Arc { a, center, axis, angle }
+    };
+    let start_plane = |seg: &PathSeg| -> Plane {
+        let (origin, t0) = match *seg {
+            PathSeg::Line { a, b } => (a, (b - a).normalized().unwrap()),
+            PathSeg::Arc { a, center, axis, angle } => {
+                let r = a - center;
+                let t = axis.cross(r).normalized().unwrap();
+                (a, if angle >= 0.0 { t } else { -t })
+            }
+            _ => panic!("unexpected seg"),
+        };
+        let up = if t0.dot(Vec3::Z).abs() < 0.9 { Vec3::Z } else { Vec3::X };
+        let x = up.cross(t0).normalized().unwrap();
+        let y = t0.cross(x).normalized().unwrap();
+        Plane { origin, x, y }
+    };
+
+    // Case 1 (#30355): 3-D arc followed by a line 2.4° off its end tangent.
+    let path1 = [
+        arc_from_3(Vec3::new(100.0, 0.0, 0.0), Vec3::new(120.0, 20.0, 10.0), Vec3::new(100.0, 40.0, 30.0)),
+        PathSeg::Line { a: Vec3::new(100.0, 40.0, 30.0), b: Vec3::new(0.0, 40.0, 60.0) },
+    ];
+    let len1 = match path1[0] {
+        PathSeg::Arc { a, center, angle, .. } => (a - center).len() * angle.abs(),
+        _ => panic!("expected arc"),
+    } + (Vec3::new(0.0, 40.0, 60.0) - Vec3::new(100.0, 40.0, 30.0)).len();
+    let plane1_custom = start_plane(&path1[0]);
+    let plane1_pipe = {
+        let PathSeg::Arc { a, center, axis, angle } = path1[0] else { panic!("expected arc") };
+        let t = axis.cross(a - center).normalized().unwrap();
+        Plane::from_normal(a, if angle >= 0.0 { t } else { -t }).unwrap()
+    };
+    for (tag, plane1) in [("pipe", plane1_pipe), ("custom", plane1_custom)] {
+        for d in [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 24.0, 30.0] {
+            let r = d * 0.5;
+            let disc = Region2 { outer: Loop2::circle(Vec2::ZERO, r), holes: vec![] };
+            let body = sweep(&plane1, &disc, &path1).unwrap_or_else(|e| panic!("case1[{tag}] d={d}: {e}"));
+            let chk = body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+            assert!(chk.is_valid(), "case1[{tag}] d={d} invalid: {}", chk.text);
+            let vol = measure(&body).unwrap().volume;
+            let expected = std::f64::consts::PI * r * r * len1;
+            assert!(rel(vol, expected) < 1e-3, "case1[{tag}] d={d}: vol={vol} vs expected={expected}");
+        }
+    }
+
+    // Case 2 (#30355): line + quarter arc R 50 + 90° corner + line + quarter arc R 50.
+    let path2 = [
+        PathSeg::Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(100.0, 0.0, 0.0) },
+        arc_from_3(Vec3::new(100.0, 0.0, 0.0), Vec3::new(135.355, 0.0, 14.645), Vec3::new(150.0, 0.0, 50.0)),
+        PathSeg::Line { a: Vec3::new(150.0, 0.0, 50.0), b: Vec3::new(150.0, 80.0, 50.0) },
+        arc_from_3(Vec3::new(150.0, 80.0, 50.0), Vec3::new(150.0, 95.355, 64.645), Vec3::new(150.0, 130.0, 100.0)),
+    ];
+    let plane2 = Plane::from_normal(Vec3::ZERO, Vec3::X).unwrap();
+    let mut prev_vol = 0.0_f64;
+    for d in [40.0, 44.0, 46.0, 48.0, 50.0, 51.0, 52.0, 54.0, 56.0, 58.0, 60.0, 62.0, 64.0, 70.0, 80.0] {
+        let r = d * 0.5;
+        let disc = Region2 { outer: Loop2::circle(Vec2::ZERO, r), holes: vec![] };
+        let body = sweep(&plane2, &disc, &path2).unwrap_or_else(|e| panic!("case2 d={d}: {e}"));
+        let chk = body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+        assert!(chk.is_valid(), "case2 d={d} invalid: {}", chk.text);
+        let vol = measure(&body).unwrap().volume;
+        assert!(vol > prev_vol, "case2 d={d}: vol={vol} did not grow past {prev_vol}");
+        prev_vol = vol;
+    }
+}
+
+#[test]
 fn sweep_round_a_sharp_corner_is_mitred() {
     // A 2 × 2 square centred on an L of two 10 mm lines: lines alone would slide the profile
     // along the second leg within its own plane (an empty, inside-out body). Mitred, the

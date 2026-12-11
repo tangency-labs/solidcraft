@@ -234,6 +234,11 @@ pub fn patch(light: &mut Light, edit: &crate::schema::render_lights::LightPatch,
             if moved {
                 *position_mm = array(point);
             }
+            // A position given in the same edit is where the panel ends up: it turns towards its
+            // aim point from there, as a spot's axis does, not from where it was (#30318).
+            if let Some(position) = edit.position_mm {
+                *position_mm = position;
+            }
             let size = edit.size_mm.or_else(|| edit.softness.map(|s| 0.0002 + s * 1000.0)).unwrap_or(old_size);
             let ratio = vector(*edge_v_mm).len() / old_size.max(1e-6);
             if moved {
@@ -245,9 +250,6 @@ pub fn patch(light: &mut Light, edit: &crate::schema::render_lights::LightPatch,
             } else if edit.size_mm.is_some() || edit.softness.is_some() {
                 *edge_u_mm = array(solidcraft_viewport::surface::unit_direction(vector(*edge_u_mm)).unwrap_or(Vec3::X) * size);
                 *edge_v_mm = array(solidcraft_viewport::surface::unit_direction(vector(*edge_v_mm)).unwrap_or(Vec3::Y) * size * ratio);
-            }
-            if let Some(position) = edit.position_mm {
-                *position_mm = position;
             }
             if let Some(u) = edit.edge_u_mm {
                 *edge_u_mm = u;

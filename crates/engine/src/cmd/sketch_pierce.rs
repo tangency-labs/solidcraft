@@ -25,9 +25,10 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("sketch.constraint.pier
     .enabled(in_sketch)
     .contract(&PIERCE_CONTRACT)
     .output(output_schema_for::<ConstraintResult>)
-    .params(
+    .params(concat!(
         "point: a point of this sketch; curve: {sketch, curve}, a curve of an earlier sketch (its id or name, and the curve's id) that crosses this sketch's plane: the point is held where it crosses (the first crossing along the curve) and follows the curve when that sketch changes",
-    )];
+        sketch_target_doc!(),
+    ))];
 
 fn c_pierce(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.pierce";

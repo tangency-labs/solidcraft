@@ -3,7 +3,7 @@ use serde_json::json;
 
 use super::*;
 use crate::Services;
-use crate::dialogs::{apply_commands, face_sel, for_feature as edit_dialog};
+use crate::dialogs::{apply_commands, face_sel, face_sel_on, for_feature as edit_dialog};
 
 fn app_with(cmds: &[(&str, Value)]) -> SolveApp {
     let mut s = solidcraft_engine_app::session();
@@ -39,6 +39,27 @@ fn boss_from_a_face_pick() {
     let c = apply_commands(&app, &e).unwrap();
     assert_eq!(c[0].0, "timeline.redefine");
     assert_eq!(c[0].1["params"]["direction"], json!([0.0, 0.0, 1.0]));
+}
+
+/// Two bodies touching at the picked point: Edit Feature keeps the feature on the body it is on.
+#[test]
+fn edit_keeps_the_body_of_a_plastic_feature_where_two_bodies_touch() {
+    for tool in ["plastic.boss", "plastic.rest", "plastic.snap_fit"] {
+        let mut app = app_with(&[
+            ("solid.box", json!({"length": 60, "width": 60, "height": 3, "corner": [0, 0, 3], "body_name": "Lid", "operation": "new_body"})),
+            ("solid.box", json!({"length": 60, "width": 60, "height": 3, "body_name": "Base", "operation": "new_body"})),
+        ]);
+        app.session.selection = face_sel_on(&app.session, Some("Base"), Vec3::new(30.0, 30.0, 3.0)).into_iter().collect();
+        app.start(tool);
+        let c = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(c[0].1["body"], "Base", "{tool}");
+        run_all(&mut app, c);
+        app.dialog = None;
+        let id = app.session.doc.features.last().unwrap().id;
+        let e = edit_dialog(&app, id, None).unwrap();
+        let c = apply_commands(&app, &e).unwrap();
+        assert_eq!(c[0].1["params"]["body"], "Base", "{tool}");
+    }
 }
 
 /// Paint the same host used when the tool is opened from the application ribbon.

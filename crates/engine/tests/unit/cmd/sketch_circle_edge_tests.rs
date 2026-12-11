@@ -2,7 +2,8 @@
 //! circle or arc measures the distance from the point to its edge, with two circles or arcs the
 //! gap between their edges (how far they overlap when they cross, the narrowest gap when one is
 //! inside the other); it drives that distance, follows its parameter, and survives undo and
-//! reopening.
+//! reopening. With `far`, a circle is measured to its far edge, the side that faces away from
+//! the other entity (#26202).
 
 use cad_geom::det::DetMath;
 use serde_json::Value;
@@ -248,4 +249,108 @@ fn the_same_circle_twice_and_an_ellipse_are_refused() {
     run(&mut s, "sketch.ellipse", json!({"center": [60, 20], "major": [70, 20], "minor_radius": 4}));
     let err = s.execute("sketch.dimension", &json!({"entities": ["pt", "e1"]})).unwrap_err().to_string();
     assert!(err.contains("cannot dimension that combination"), "{err}");
+}
+
+/// A fixed line along x from (0, 0) to (40, 0) (`l1`) and a circle of radius 5 (`c1`) with its
+/// centre at (20, `y`), kept above the middle of the line.
+fn line_and_circle(y: f64) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1.start", "l1.end"]}));
+    add_circle(&mut s, [20.0, y], 5.0, false);
+    run(&mut s, "sketch.point", json!({"point": [20, -10], "id": "pt"}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["pt"]}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"points": ["pt", "c1.center"], "mode": "vertical"}));
+    s
+}
+
+#[test]
+fn two_circles_dimension_to_their_far_edges() {
+    // Centres 20 apart, radii 5 and 3: both far edges are 20 + 5 + 3 = 28 apart.
+    let mut s = two_circles(5.0, 20.0, 3.0);
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["c1", "c2"], "far": ["c1", "c2"]}));
+    assert_eq!(r["type"], "LinearDimension", "{r}");
+    assert_eq!(r["measured"], 28.0, "{r}");
+    // An overall 30 puts the centres 30 − 5 − 3 = 22 apart.
+    run(&mut s, "parameters.change", json!({"name": r["param"].as_str().unwrap(), "expression": "30 mm"}));
+    near(&s, "c2.center", [32.0, 10.0]);
+    // Far edge of the first (x = 5) to the near edge of the second (x = 29): 24; and the near
+    // edge of the first (x = 15) to the far edge of the second (x = 35): 20.
+    for (far, want) in [("c1", 24.0), ("c2", 20.0)] {
+        let r = run(&mut s, "sketch.dimension", json!({"entities": ["c1", "c2"], "far": [far], "driven": true}));
+        assert!((r["measured"].as_f64().unwrap() - want).abs() < 1e-7, "{far}: {r}");
+    }
+}
+
+#[test]
+fn a_far_edge_of_one_circle_drives_the_distance_from_the_other() {
+    // Far edge of c1 to the near edge of c2: 20 + 5 − 3 = 22; 26 puts the centres 24 apart.
+    let mut s = two_circles(5.0, 20.0, 3.0);
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["c1", "c2"], "far": ["c1"]}));
+    assert_eq!(r["measured"], 22.0, "{r}");
+    run(&mut s, "parameters.change", json!({"name": r["param"].as_str().unwrap(), "expression": "26 mm"}));
+    near(&s, "c2.center", [34.0, 10.0]);
+}
+
+#[test]
+fn a_line_and_the_far_side_of_a_circle_dimension_to_its_far_edge() {
+    // The centre 15 above the line, radius 5: the far edge is 20 from the line.
+    let mut s = line_and_circle(15.0);
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "c1"], "far": ["c1"]}));
+    assert_eq!(r["type"], "LinearDimension", "{r}");
+    assert_eq!(r["measured"], 20.0, "{r}");
+    // 30 to the far edge puts the centre 25 above the line, on the side it was drawn on.
+    run(&mut s, "parameters.change", json!({"name": r["param"].as_str().unwrap(), "expression": "30 mm"}));
+    near(&s, "c1.center", [20.0, 25.0]);
+    // A line through the circle measures to its far edge as well.
+    let mut s = line_and_circle(2.0);
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["c1", "l1"], "far": ["c1"], "driven": true}));
+    assert!((r["measured"].as_f64().unwrap() - 7.0).abs() < 1e-7, "{r}");
+}
+
+#[test]
+fn far_edges_save_reopen_and_undo() {
+    let mut s = two_circles(5.0, 20.0, 3.0);
+    let before = sketch(&s).constraints.len();
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1", "c2"], "far": ["c1", "c2"], "value": 30}));
+    let saved = s.doc.to_json();
+    assert!(saved.contains("\"overall\""), "not saved");
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    run(&mut reopened, "sketch.edit", json!({"sketch": "Sketch1"}));
+    near(&reopened, "c2.center", [32.0, 10.0]);
+    let kinds = |s: &Session| sketch(s).constraints.iter().map(|c| c.kind.clone()).collect::<Vec<_>>();
+    assert_eq!(kinds(&reopened), kinds(&s));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(sketch(&s).constraints.len(), before);
+    // The line's far flag too.
+    let mut s = line_and_circle(15.0);
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1", "c1"], "far": ["c1"], "value": 30}));
+    let saved = s.doc.to_json();
+    assert!(saved.contains("\"far\":true") || saved.contains("\"far\": true"), "not saved");
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    run(&mut reopened, "sketch.edit", json!({"sketch": "Sketch1"}));
+    near(&reopened, "c1.center", [20.0, 25.0]);
+}
+
+#[test]
+fn far_is_refused_where_it_means_nothing() {
+    let mut s = two_circles(5.0, 20.0, 3.0);
+    let err = s.execute("sketch.dimension", &json!({"entities": ["c1", "c2"], "far": ["c3"]})).unwrap_err().to_string();
+    assert!(err.contains("not one of the `entities`"), "{err}");
+    let err = s.execute("sketch.dimension", &json!({"entities": ["c1", "c2"], "far": "c1"})).unwrap_err().to_string();
+    assert!(err.contains("`far` must list"), "{err}");
+    let mut s = circle_and_point([32.0, 15.0]);
+    let err = s.execute("sketch.dimension", &json!({"entities": ["pt", "c1"], "far": ["c1"]})).unwrap_err().to_string();
+    assert!(err.contains("`far` takes a circle or arc"), "{err}");
+    // A line has no far edge, even beside a circle that does.
+    let mut s = line_and_circle(15.0);
+    let err = s.execute("sketch.dimension", &json!({"entities": ["l1", "c1"], "far": ["l1", "c1"]})).unwrap_err().to_string();
+    assert!(err.contains("`far` names `l1`, which is not a circle or arc"), "{err}");
+    // One circle inside the other (radii 1 and 10, centres 2 apart): no far edge.
+    let mut s = two_circles(1.0, 2.0, 10.0);
+    for far in [json!(["c1"]), json!(["c2"]), json!(["c1", "c2"])] {
+        let err = s.execute("sketch.dimension", &json!({"entities": ["c1", "c2"], "far": far})).unwrap_err().to_string();
+        assert!(err.contains("do not lie one inside the other"), "{err}");
+    }
 }

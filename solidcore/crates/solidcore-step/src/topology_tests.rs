@@ -1061,6 +1061,81 @@ fn a_ball_bounded_by_its_seam_alone() {
     }
 }
 
+/// #8269: an ellipsoid as Open CASCADE writes one, a single rational spline face closed on
+/// itself in u, both of its v sides drawn to a pole, bounded by a VERTEX_LOOP alone (at the south
+/// pole, the north, or both). It is the whole surface: one closed solid of the ellipsoid's
+/// volume, 4/3 π a² c, its loop the first u control line from pole to pole and back. A vertex
+/// that is not at a pole is still refused, and so is a surface whose last u control line is the
+/// first only in its points, its weights in no common ratio (one so far apart it overflows).
+#[test]
+fn a_closed_spline_bounded_by_a_vertex_at_its_pole_is_the_whole_surface() {
+    use std::f64::consts::FRAC_1_SQRT_2;
+    let (a, c) = (100.0, 80.0);
+    // A circle in 9 control points (u), a half circle from the south pole to the north in 5 (v).
+    let around = [[1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [-1.0, 1.0], [-1.0, 0.0], [-1.0, -1.0], [0.0, -1.0], [1.0, -1.0], [1.0, 0.0]];
+    let up = [[0.0, -1.0], [1.0, -1.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    let weight = |k: usize| if k.is_multiple_of(2) { 1.0 } else { FRAC_1_SQRT_2 };
+    let ellipsoid = |w: &mut W, row_weight: &dyn Fn(usize, usize) -> f64| {
+        let mut rows = Vec::new();
+        let mut weights = Vec::new();
+        for (i, [x, y]) in around.iter().enumerate() {
+            let pts: Vec<u64> = up.iter().map(|[r, z]| w.pt([a * x * r, a * y * r, c * z])).collect();
+            rows.push(format!("({})", list(&pts)));
+            weights.push(format!("({})", (0..up.len()).map(|j| real(row_weight(i, j))).collect::<Vec<_>>().join(",")));
+        }
+        w.add(format!(
+            "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,.T.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((3,2,2,2,3),(3,2,3),(0.,1.,2.,3.,4.),(0.,1.,2.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
+            rows.join(","),
+            weights.join(",")
+        ))
+    };
+    let solid_weighted = |at: &[V], row_weight: &dyn Fn(usize, usize) -> f64| {
+        let mut w = W::default();
+        let surface = ellipsoid(&mut w, row_weight);
+        let bounds: Vec<u64> = at
+            .iter()
+            .map(|&p| {
+                let v = w.vertex(p);
+                let l = w.add(format!("VERTEX_LOOP('',#{v})"));
+                w.add(format!("FACE_BOUND('',#{l},.T.)"))
+            })
+            .collect();
+        let face = w.face(&bounds, surface, true);
+        let shell = closed_shell(&mut w, &[face]);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('ellipsoid',#{shell})"));
+        w.file(&[solid])
+    };
+    let solid = |at: &[V]| solid_weighted(at, &|i, j| weight(i) * weight(j));
+    let (south, north) = ([0.0, 0.0, -c], [0.0, 0.0, c]);
+    let expected = 4.0 / 3.0 * PI * a * a * c;
+    for at in [vec![south], vec![north], vec![south, north]] {
+        let s = one_solid(&solid(&at));
+        assert_eq!(counts(&s.brep), [2, 1, 1, 1, 2], "{at:?}");
+        let (volume, check) = volume_and_check(&s);
+        assert!((volume - expected).abs() < 1e-6 * expected, "{at:?}: {volume} against {expected}");
+        assert!(check.is_valid(), "{at:?}: {check:?}");
+    }
+    let r = read_solids(&solid(&[[a, 0.0, 0.0]]));
+    assert!(r.solids.is_empty());
+    assert!(r.failures.iter().any(|f| f.message.contains("a face without an edge loop")), "{:?}", r.failures);
+    // The first line's weights 1e-310, the last's 5e8 and 8e8 (each in the reader's range):
+    // their ratios overflow.
+    let apart = |i: usize, j: usize| match i {
+        0 => 1e-310,
+        8 => {
+            if j.is_multiple_of(2) {
+                5e8
+            } else {
+                8e8
+            }
+        }
+        _ => weight(i) * weight(j),
+    };
+    let r = read_solids(&solid_weighted(&[south], &apart));
+    assert!(r.solids.is_empty(), "a surface whose ends' weights are in no common ratio is not closed");
+    assert!(r.failures.iter().any(|f| f.message.contains("a face without an edge loop")), "{:?}", r.failures);
+}
+
 #[test]
 fn a_cone_reaches_its_apex_through_a_vertex_loop() {
     let mut w = W::default();
@@ -3214,6 +3289,69 @@ fn a_closed_circle_beside_a_quarter_line_keeps_one_edge_and_checks_cleanly() {
             let [start, _] = solidcore_ops::label::edge_curve_interval(&disk.brep.edges[0]).unwrap();
             assert!((start - angle).abs() < 1e-9, "the seam away from the quarter line: {start}");
         }
+    }
+}
+
+/// A 300 degree sector of a disc of radius 10 mm round z, 2 mm thick: two radial planes, the
+/// top and bottom, and the round side. The side's cylinder and its two arcs are written on a frame
+/// turned `turn` rad about z from the x axis, where the arcs start, so the arcs' start vertices
+/// lie `turn` before (or with `turn` negative, after) the frame's quarter line.
+fn seam_sector(turn: f64) -> p21::Exchange {
+    let (r, h, sweep) = (10.0, 2.0, 5.0 * PI / 3.0);
+    let end = [r * det::cos(sweep), r * det::sin(sweep)];
+    let mut w = W::default();
+    let p = [[0.0, 0.0, 0.0], [0.0, 0.0, h], [r, 0.0, 0.0], [r, 0.0, h], [end[0], end[1], 0.0], [end[0], end[1], h]];
+    let v: Vec<u64> = p.iter().map(|q| w.vertex(*q)).collect();
+    let line = |w: &mut W, a: usize, b: usize| w.line_edge((v[a], p[a]), (v[b], p[b]), true, 1.0);
+    let (axis, start, stop) = (line(&mut w, 0, 1), line(&mut w, 2, 3), line(&mut w, 4, 5));
+    let (out0, out1, in0, in1) = (line(&mut w, 0, 2), line(&mut w, 1, 3), line(&mut w, 4, 0), line(&mut w, 5, 1));
+    let x = [det::cos(turn), det::sin(turn), 0.0];
+    let arc = |w: &mut W, a: usize, b: usize, z: f64| {
+        let k = w.circle([0.0, 0.0, z], [0.0, 0.0, 1.0], x, r);
+        w.add(format!("EDGE_CURVE('',#{},#{},#{k},.T.)", v[a], v[b]))
+    };
+    let (arc0, arc1) = (arc(&mut w, 2, 4, 0.0), arc(&mut w, 3, 5, h));
+    let face = |w: &mut W, uses: &[(u64, bool)], surface: u64, same_sense: bool| {
+        let oes: Vec<u64> = uses.iter().map(|&(e, o)| w.oe(e, o)).collect();
+        let bound = w.bound(&oes, true, true);
+        w.face(&[bound], surface, same_sense)
+    };
+    let s = w.plane([0.0; 3], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+    let first = face(&mut w, &[(out0, true), (start, true), (out1, false), (axis, false)], s, true);
+    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], x);
+    let s = w.add(format!("CYLINDRICAL_SURFACE('',#{a},{})", real(r)));
+    let side = face(&mut w, &[(arc0, true), (stop, true), (arc1, false), (start, false)], s, true);
+    let s = w.plane(p[4], [-det::sin(sweep), det::cos(sweep), 0.0], [det::cos(sweep), det::sin(sweep), 0.0]);
+    let last = face(&mut w, &[(in0, true), (axis, true), (in1, false), (stop, false)], s, true);
+    let s = w.plane([0.0, 0.0, h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let top = face(&mut w, &[(out1, true), (arc1, true), (in1, true)], s, true);
+    let s = w.plane([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let bottom = face(&mut w, &[(in0, false), (arc0, false), (out0, false)], s, false);
+    let shell = closed_shell(&mut w, &[first, side, last, top, bottom]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+    w.file(&[solid])
+}
+
+/// A 300 degree sector whose round side starts `turn` rad before its cylinder's quarter line at 0
+/// ([`seam_sector`]; after it where `turn` is negative), within the angle the file's 1e-7 mm makes
+/// on the 10 mm radius (1e-8 rad) or past it, as an exporter whose frames are turned by a
+/// rounding writes it. Whatever the turn it is the sector: one closed solid of five faces that
+/// checks cleanly, of volume 300/360 π r² h. The side's form is the four quarters of a whole turn;
+/// started on the quarter line a sliver after the face's start, the side's arcs had a sliver of a
+/// fifth quarter (repeated control points, failing the check) at 1e-10 rad, and at 1e-8 rad its
+/// trims crossed the form's seam and the side was refused.
+#[test]
+fn a_sector_whose_round_side_starts_a_sliver_off_its_quarter_line_reads_and_checks_cleanly() {
+    let volume = 5.0 / 6.0 * PI * 10.0 * 10.0 * 2.0;
+    for turn in [0.0, 1e-12, 1e-10, 1e-9, 1e-8, -1e-10, -1e-8, 5e-8] {
+        let s = one_solid(&seam_sector(turn));
+        assert!(!s.sheet, "{turn:e}");
+        assert_eq!(counts(&s.brep), [2, 1, 5, 9, 6], "{turn:e}");
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{turn:e}: {report}");
+        let measured = body.mass_properties(1e-10).unwrap().volume;
+        assert!((measured - volume).abs() < 1e-9 * volume, "{turn:e}: {measured}, {volume} expected");
     }
 }
 
@@ -9248,4 +9386,61 @@ fn surface_of_revolution_whole_turn_with_oblique_seam_meridian() {
         assert!((vol - expected_vol).abs() / expected_vol < 1e-6, "deg={deg}: vol {vol} vs {expected_vol}");
         assert!((area - expected_area).abs() / expected_area < 1e-6, "deg={deg}: area {area} vs {expected_area}");
     }
+}
+
+/// An upper half-tube sector straddling the torus's U=0 seam. Its boundary consists of
+/// two parallels and two meridians; an annular sector and two half-disks close it.
+/// All curves are circles or lines, independent of any imported reference data.
+#[test]
+fn a_trimmed_torus_sector_across_its_seam_imports_closed() {
+    let (major, minor, angle) = (20.0, 5.0, 0.2_f64);
+    let mut w = W::default();
+    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let torus = w.add(format!("TOROIDAL_SURFACE('',#{a},{major},{minor})"));
+    let point = |radius: f64, u: f64| [radius * det::cos(u), radius * det::sin(u), 0.0];
+    let outer = [point(major + minor, -angle), point(major + minor, angle)];
+    let inner = [point(major - minor, -angle), point(major - minor, angle)];
+    let vo = outer.map(|p| w.vertex(p));
+    let vi = inner.map(|p| w.vertex(p));
+    let parallel = |w: &mut W, radius: f64, vertices: [u64; 2]| {
+        let c = w.circle([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], radius);
+        w.add(format!("EDGE_CURVE('',#{},#{},#{c},.T.)", vertices[0], vertices[1]))
+    };
+    let outside = parallel(&mut w, major + minor, vo);
+    let inside = parallel(&mut w, major - minor, vi);
+    let mut meridians = Vec::new();
+    let mut radii = Vec::new();
+    let mut planes = Vec::new();
+    for (i, u) in [-angle, angle].into_iter().enumerate() {
+        let radial = [det::cos(u), det::sin(u), 0.0];
+        let normal = [det::sin(u), -det::cos(u), 0.0];
+        let c = w.circle(point(major, u), normal, radial, minor);
+        meridians.push(w.add(format!("EDGE_CURVE('',#{},#{},#{c},.T.)", vo[i], vi[i])));
+        radii.push(w.line_edge((vo[i], outer[i]), (vi[i], inner[i]), true, 1.0));
+        planes.push(w.plane(point(major, u), normal, radial));
+    }
+    let face = |w: &mut W, edges: &[(u64, bool)], surface, same_sense| {
+        let uses: Vec<_> = edges.iter().map(|&(e, forward)| w.oe(e, forward)).collect();
+        let bound = w.bound(&uses, true, true);
+        w.face(&[bound], surface, same_sense)
+    };
+    let tube = face(&mut w, &[(outside, true), (meridians[1], true), (inside, false), (meridians[0], false)], torus, true);
+    let plane = w.plane([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let bottom = face(&mut w, &[(outside, false), (radii[0], true), (inside, true), (radii[1], false)], plane, false);
+    let left = face(&mut w, &[(meridians[0], true), (radii[0], false)], planes[0], true);
+    let right = face(&mut w, &[(meridians[1], false), (radii[1], true)], planes[1], false);
+    let shell = closed_shell(&mut w, &[tube, bottom, left, right]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('trimmed torus',#{shell})"));
+    let s = one_solid(&w.file(&[solid]));
+    assert!(!s.sheet);
+    assert!(!s.notes.iter().any(|note| note.contains("left out")), "{:?}", s.notes);
+    assert_eq!(s.brep.faces.len(), 4);
+    let (body, _) = solidcore_ops::Body::from_record(&s.brep, false).unwrap();
+    let check = body.check(solidcore_ops::CheckLevel::All).unwrap();
+    assert_eq!(check.failures, 0, "{check:?}");
+    // Integrate r(R+r cos(v)) over u in [-a,a], v in [0,π], then add
+    // the annular sector (4aRr) and the two half-disks (πr²).
+    let expected = 2.0 * angle * major * minor * (PI + 2.0) + PI * minor * minor;
+    let area = body.area(1e-7).unwrap();
+    assert!((area - expected).abs() < 1e-6 * expected, "{area} versus {expected}");
 }

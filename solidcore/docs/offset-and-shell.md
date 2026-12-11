@@ -414,6 +414,25 @@ then meet directly, as if the band had never been there
 itself, sides that do not come out in matching arcs, and a second event once a band is gone are
 still refused as `FaceCloses`.
 
+An inset closes the same band where all three faces move in by the wall (a cylinder's rim
+chamfer: a cone between the top and the side; the side left between two rim chamfers; the flat
+ring left between a tube's outer and inner chamfers). The three meridian lines are the section
+of the second shape at every angle round the axis, each inset moving its line by d as long as
+the line stays off the axis, so the event is decided as the strip's is, on those lines
+(`eliminated_strip::band`): the band's two circles convex, n = a n1 + b n2 with a and b
+positive, and the ridge circle N1' ∩ N2' at most the tolerance outside the band's inset, with
+the band's circles and the ridge (before the inset and after it) more than the tolerance off the
+axis. For a cone through (r, z) = (17, 30) and (20, 26) between the top z = 30 and the side
+r = 20 that is from d = 6, where the circles at r = 17 − d / 2 and r = 20 − d are one. Such a
+band is found before any face is offset (`eliminate_closed_bands`, `offset_executive/p2.rs`),
+its sides are paired by `band_pairs` and it is handed to `set_eliminated_bands`, so the top's
+and the side's insets meet in one circle and the cavity is the unchamfered body's
+(`a_shell_thicker_than_a_rim_chamfer_drops_the_cone_from_its_cavity`). No neighbour needs a
+longer reach for it: the ridge lies on each neighbour's own side of the circle its inset cut on
+the band. A band whose sides do not come out in matching arcs, or beside another band that
+closes at the same wall, is offset as any other face, and refused as before where its inset
+turns inside out.
+
 ### 5.2 Mitres and the reach, as they run today
 
 ![A convex edge between faces F and G with sector angle α. Each face's offset by d is drawn; F's offset is extended past F's edge until it meets G's offset at M. The reach r from the edge to M's foot is marked, and one more d past it.](offset-and-shell/mitre-reach.svg)
@@ -515,7 +534,9 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   where the border's curve is proved within tolerance of it) bound a polygon (`cap_vertex_gaps`),
   filled by its own plane face, or taken into the plane face along whose straight edge it closes
   when that face's plane holds it and the closing stretch runs from an end vertex of that edge to
-  a point inside it (with both ends inside the edge, the polygon gets its own face). A face's segments are oriented by the input's face use, so
+  a point inside it (with both ends inside the edge, the polygon gets its own face). At a corner of a
+  thickened sheet's rim the segments are closed through the corner, where the two side walls end on
+  the straight lines to their offset edges' ends. A face's segments are oriented by the input's face use, so
   faces whose surfaces face opposite ways chain into one polygon.
 
 Without `extend_convex_edges` the rounded offset closes convex edges with cylinders and vertices

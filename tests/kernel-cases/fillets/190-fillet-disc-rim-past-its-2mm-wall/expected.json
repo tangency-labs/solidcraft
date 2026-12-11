@@ -3,11 +3,11 @@
   "tangency-labs/solidcraft#190",
   "tangency-labs/solidcraft#318"
  ],
- "what": "an R2.5 round of the top rim of a disc R13 x 2: the round runs past the bottom of its 2 mm wall (a cliff) and is built as if the wall went on, cut by the bottom face",
+ "what": "an R2.5 round of the top rim of a disc R13 x 2: the round is bigger than its 2 mm wall and keeps the bottom rim",
  "source": "analytic",
- "method": "the round's circle in (rho, z): centre (10.5, -0.5), radius 2.5 (tangent to the top z = 2 and the wall rho = 13). Above z = 0 the disc keeps rho <= 10.5 + sqrt(6.25 - (z+0.5)^2); with z + 0.5 = 2.5 sin t (t from asin(0.2) to pi/2) the part taken is pi Int (169 - rho^2) dz = pi Int (169 - (10.5 + 2.5 cos t)^2) 2.5 cos t dt = 104.166078. V = pi 338 - that. The bottom face is left a disc of radius 10.5 + sqrt(6) = 12.949: the wall is used up.",
+ "method": "the round keeps the disc's bottom rim (#30466, docs/generic-blend.md section 3.4): in (rho, z) the ball is tangent to the top z = 2 at rho = 13 - xc, xc = sqrt(2 r t - t^2) = sqrt 6, its centre (13 - xc, -0.5), and passes through the bottom rim (13, 0). The disc loses 2 pi Int rho dA over the region above that arc, 2 pi ((13 - xc)(2.5 xc - Q(xc)) + 2.5 xc^2 / 2 + (0.5^3 - 2.5^3) / 3), Q(u) = Int_0^u sqrt(6.25 - w^2) dw. V = 965.536758055394. The wall is used up; the bottom face stays a disc of radius 13. (Built as if the wall went on and cut by the bottom face it was 957.6922389452784, the bottom face left a disc of radius 12.949.)",
  "body_count": 1,
- "volume_mm3": 957.6922389452784,
+ "volume_mm3": 965.5367580553944,
  "continuity": {
   "order": "g1"
  }

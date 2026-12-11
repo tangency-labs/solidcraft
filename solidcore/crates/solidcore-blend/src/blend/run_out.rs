@@ -40,6 +40,7 @@ use crate::prism::sheet::planar_face_regions;
 use crate::query::api_queries::face_bounding_box;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::query::face::p1::point_on_face;
+use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use crate::{Brep, Kernel, Point3, Result, Vec3};
 
@@ -262,6 +263,34 @@ pub fn plan(
     kind: RunOutKind,
     each: &[f64],
 ) -> Result<Option<Vec<RunOut>>> {
+    plan_ending(k, b, edges, kind, each, false)
+}
+
+/// [`plan`] only where an edge ends on a flat face narrower than its band that turns into a
+/// curved face ([`narrow_end_into_curve`]): the blend executives build such an edge's blend
+/// capped by a wall in that face's plane, so the run-out goes before them, not after a refusal.
+///
+/// # Errors
+/// As [`plan`].
+pub fn plan_past_narrow_ends(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    kind: RunOutKind,
+    each: &[f64],
+) -> Result<Option<Vec<RunOut>>> {
+    plan_ending(k, b, edges, kind, each, true)
+}
+
+/// [`plan`], or with `narrow_only` [`plan_past_narrow_ends`].
+fn plan_ending(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    kind: RunOutKind,
+    each: &[f64],
+    narrow_only: bool,
+) -> Result<Option<Vec<RunOut>>> {
     if edges.len() != each.len() || edges.is_empty() {
         return Ok(None);
     }
@@ -280,14 +309,21 @@ pub fn plan(
         }
     }
     let mut plans = Vec::new();
+    let mut narrow = false;
     for (w, &d) in wedges.iter().zip(each) {
         let Some(p) = one(w, kind, d, size, tolerance) else {
             return Ok(None);
         };
-        if !fits(k, b, w, p.reach, tolerance)? {
+        if !fits(k, b, w, p.reach, tolerance, narrow_only)? {
             return Ok(None);
         }
+        if narrow_only && narrow_end(k, b, w, p.reach, tolerance)? {
+            narrow = true;
+        }
         plans.push(p);
+    }
+    if narrow_only && !narrow {
+        return Ok(None);
     }
     for (i, ((a, pa), &da)) in wedges.iter().zip(&plans).zip(each).enumerate() {
         for ((c, pc), &dc) in wedges.iter().zip(&plans).zip(each).skip(i + 1) {
@@ -420,13 +456,31 @@ fn one(w: &StraightWedge, kind: RunOutKind, d: f64, size: f64, tolerance: f64) -
 /// ends meet is too narrow for it. The contact line is tested whole ([`holds_contact_line`]):
 /// no point of it is sampled. A face narrower than the band is the blend executives'
 /// refusal to give, with the largest size that fits; an edge ending on flat faces only is
-/// theirs to settle.
-fn fits(k: &Kernel, b: &mut Brep, w: &StraightWedge, reach: f64, tolerance: f64) -> Result<bool> {
+/// theirs to settle, except, with `narrow_counts` ([`plan_past_narrow_ends`]), a flat end face
+/// narrower than the band that turns into a curved face ([`narrow_end_into_curve`]): the band
+/// runs past that face onto the curved one, as it would at a curved end.
+fn fits(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    reach: f64,
+    tolerance: f64,
+    narrow_counts: bool,
+) -> Result<bool> {
     let mut curved_end = false;
-    for v in w.vertices {
+    for (v, at) in w.vertices.into_iter().zip([w.start, w.end]) {
         for f in vertex::faces(b, v)? {
-            if !w.faces.contains(&f) && plane_normal(k, b, f, tolerance)?.is_none() {
-                curved_end = true;
+            if w.faces.contains(&f) {
+                continue;
+            }
+            match plane_normal(k, b, f, tolerance)? {
+                None => curved_end = true,
+                Some(n) => {
+                    if narrow_counts && narrow_end_into_curve(k, b, w, f, at, n, reach, tolerance)?
+                    {
+                        curved_end = true;
+                    }
+                }
             }
         }
     }
@@ -596,6 +650,77 @@ fn clear_of_line(span: Vec<H2>, a: Vec2, b: Vec2, near: f64) -> Option<bool> {
     }
     Some(true)
 }
+
+/// Whether a flat face at an end of `w` is narrower than its band of `reach` and turns into a
+/// curved face ([`narrow_end_into_curve`]).
+fn narrow_end(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    reach: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    for (v, at) in w.vertices.into_iter().zip([w.start, w.end]) {
+        for f in vertex::faces(b, v)? {
+            if w.faces.contains(&f) {
+                continue;
+            }
+            if let Some(n) = plane_normal(k, b, f, tolerance)? {
+                if narrow_end_into_curve(k, b, w, f, at, n, reach, tolerance)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the flat face `f` (outward normal `n`) at the end `at` of `w` is narrower than the
+/// blend's band and turns into a curved face: a contact point, `reach` in from `at` along one
+/// of the edge's faces, lies in `f`'s plane (within [`IN_PLANE`]) but off `f` (the band runs past `f`'s far edge),
+/// and a face sharing an edge with `f` is curved (a tab's side running tangentially into the
+/// wall it stands out of). A flat face as wide as the band holds the contact point on its
+/// edge, and is the executives' to settle.
+#[allow(clippy::too_many_arguments)]
+fn narrow_end_into_curve(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    f: FaceId,
+    at: Point3,
+    n: Vec3,
+    reach: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    let mut narrow = false;
+    for into in w.into {
+        // a direction square to the edge, off `f`'s plane by no more than a sketch's rounding
+        // (an end drawn square to its sides only to the solver's precision) is read in the plane
+        let off = into.dot(n);
+        if off.abs() > IN_PLANE {
+            continue;
+        }
+        let p = at + (into - n * off) * reach;
+        if point_on_face(k, b, f, p, tolerance)?.is_none() {
+            narrow = true;
+        }
+    }
+    if !narrow {
+        return Ok(false);
+    }
+    for e in face_edges(b, f)? {
+        for g in edge::faces(b, e, None)? {
+            if g != f && plane_normal(k, b, g, tolerance)?.is_none() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The greatest sine between a direction and a face's plane for [`narrow_end_into_curve`] to
+/// read the direction in the plane: about a twentieth of a degree.
+const IN_PLANE: f64 = 1e-3;
 
 /// The least cosine between an edge's line and another edge leaving its end for [`fits`] to
 /// take the other edge as going on from it tangentially: within about half a degree.

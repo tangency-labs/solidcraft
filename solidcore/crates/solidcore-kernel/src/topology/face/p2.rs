@@ -3611,6 +3611,10 @@ pub fn fix_uv_trim_curves_notified(
         // (status ignored upstream, passed on as the fork, tangency-labs/smlib 6997962)
         None => vu1::compute_uv_point(k, b, vu, true)?,
     };
+    // Keep moved trim endpoints inside the face's UV domain: a seam-wrapped vertex drop
+    // (`vertexuse::compute_uv_point`) can land slightly past a periodic bound, which would
+    // otherwise pull trim endpoints outside `uv_domain` and fail pointer check #70/#71.
+    let uv_vertex = uv_domain.clamp_point(uv_vertex);
     let uv_vertex_3d = Point3::new(uv_vertex.x, uv_vertex.y, 0.0);
 
     // project Vertex drop point to 3d through surface (statuses ignored upstream, passed
@@ -5597,6 +5601,81 @@ mod tests {
         assert!(
             !samples.is_empty() && samples.iter().all(|&q| on_ball(q)),
             "{samples:?}"
+        );
+    }
+
+    #[test]
+    fn fix_uv_trim_curves_clamps_out_of_domain_vertex_drop_to_uv_domain() {
+        use crate::nurbs::math::CPoint;
+        let k = &mut Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)
+            .unwrap();
+        let (eu, f, dom, tv) = b
+            .edgeuses()
+            .ids()
+            .find_map(|eu| {
+                let (Some(_), Some(h)) = eu1::uv_trim_curve(&b, eu).ok()? else {
+                    return None;
+                };
+                if h != eu {
+                    return None;
+                }
+                let f = eu1::face(&b, eu).ok()??;
+                let dom = uv_domain(&b, f).ok()?;
+                let ivl = held_curve(&b, eu).ok()?.natural_interval();
+                let tv = if eu1::orientation(&b, eu).ok()? == OrientType::Same {
+                    ivl.min()
+                } else {
+                    ivl.max()
+                };
+                let p = held_curve(&b, eu).ok()?.evaluate_point(k, tv).ok()?;
+                ((p.x - dom.max().x).abs() < 1e-6).then_some((eu, f, dom, tv))
+            })
+            .expect("box trim starting or ending on u_max");
+
+        let prev = eu1::cw_edgeuse(&b, eu).unwrap().unwrap();
+        let vu = eu1::vertexuse(&b, eu).unwrap().unwrap();
+        let v = b.vertexuse(vu).unwrap().vertex.unwrap();
+
+        // Replace `eu`'s trim with a straight span that leaves a small corner gap, so
+        // `fix_uv_trim_curves` moves both ends to the vertex drop point.
+        let ivl = held_curve(&b, eu).unwrap().natural_interval();
+        let (t0, t1) = (ivl.min(), ivl.max());
+        let same = tv == t0;
+        let tf = if same { t1 } else { t0 };
+        let at_vertex = held_curve(&b, eu).unwrap().evaluate_point(k, tv).unwrap();
+        let far = held_curve(&b, eu).unwrap().evaluate_point(k, tf).unwrap();
+        let dir = (far - at_vertex) * (1.0 / far.distance(at_vertex));
+        let pulled_back = at_vertex + dir * 1e-3;
+        let (start, end) = if same {
+            (pulled_back, far)
+        } else {
+            (far, pulled_back)
+        };
+        let pw: Vec<CPoint> = [0.0, 0.25, 0.75, 1.0]
+            .iter()
+            .map(|&s| {
+                let p = start + (end - start) * s;
+                CPoint::new(p.x, p.y, 0.0, 1.0)
+            })
+            .collect();
+        let dt = t1 - t0;
+        let u = [t0, t0, t0 + dt / 3.0, t0 + 2.0 * dt / 3.0, t1, t1];
+        *held_curve_mut(&mut b, eu).unwrap() =
+            Curve::from(BSplineCurve::from_data(2, 3, 5, 1, &pw, &u).unwrap());
+
+        // Populate `vertex_face_gap` and perturb `face_uv` past `dom.max().x` (simulating
+        // a seam-wrapped global drop landing slightly outside a periodic surface bound).
+        vu1::vertex_face_gap(k, &mut b, vu, true).unwrap();
+        b.vertexuse_mut(vu).unwrap().vertex_face_gap.face_uv =
+            Point2::new(dom.max().x + 5e-4, at_vertex.y);
+        assert_eq!(eu1::face(&b, prev).unwrap(), Some(f));
+
+        assert!(fix_uv_trim_curves(k, &mut b, eu, prev, v, 1e-5, 1e-3, &dom).unwrap());
+        let after_eu = held_curve(&b, eu).unwrap().evaluate_point(k, tv).unwrap();
+        assert!(
+            dom.contains_point(Point2::new(after_eu.x, after_eu.y), 1e-12),
+            "edited trim endpoint escaped domain: {after_eu:?} vs {dom:?}"
         );
     }
 }

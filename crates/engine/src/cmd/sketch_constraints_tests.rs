@@ -2519,6 +2519,24 @@ fn slot_caps_dimension_is_the_centre_to_centre_distance() {
     assert!((d["measured"].as_f64().unwrap() - 20.0).abs() < 1e-6, "{d}");
 }
 
+/// #26202: a slot's two caps, both measured to their outer edges (`far`, the side of each cap
+/// the Dimension tool's click was on), give the slot's overall length; one cap to its outer edge
+/// measures from that edge to the other cap's inner edge.
+#[test]
+fn slot_caps_to_their_outer_edges_dimension_the_overall_length() {
+    let mut s = new_sketch();
+    // Caps of radius 5 centred at ±20: overall 40 + 5 + 5 = 50.
+    let sl = run(&mut s, "sketch.slot.center_point", json!({"center": [0, 0], "end": [20, 0], "width": 10}));
+    let curves = ids(&sl["curves"]);
+    let (right, left) = (curves[1].clone(), curves[3].clone());
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [right, left], "far": [right, left], "driven": true}));
+    assert!((d["measured"].as_f64().unwrap() - 50.0).abs() < 1e-6, "{d}");
+    assert!(sketch(&s).constraints.iter().any(|c| matches!(c.kind, ConstraintKind::SlotOverallLength { .. })));
+    // The right cap's outer edge (x = 25) to the left cap's inner edge (x = −15): 40.
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [right, left], "far": [right], "driven": true}));
+    assert!((d["measured"].as_f64().unwrap() - 40.0).abs() < 1e-6, "{d}");
+}
+
 /// Two arcs joined by two lines but bulging inward are not a slot's caps: their distance stays
 /// the gap between the edges, not a centre-to-centre distance.
 #[test]

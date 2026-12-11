@@ -17,6 +17,8 @@
 )] // test helpers
 
 use solidcore::boolean::api_brep::{boolean_difference, boolean_union};
+use solidcore::curve::curve::Curve;
+use solidcore::curve::line::Line;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::matrix::Matrix;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
@@ -410,4 +412,121 @@ fn issue_20939_checks_and_tolerances_after_a_scale_read_the_real_gaps() {
             );
         }
     }
+}
+
+/// #30371: `Line::from_points` leaves a line's NURB lazy, and a planar face keeps that
+/// line as its edge curve, so `create_planar_faces_with_edges` and a sweep of it hold
+/// `Line` edges with no NURB. `turn_to_nurbs` copied that empty B-spline base, which
+/// `BSplineCurve::make_nurb` cannot rebuild (status 1001, `NoNurbsForm`), so a
+/// non-uniform scale or shear failed. The copy materialises the NURB first, as the copy
+/// constructor's `GetOrCreateGwNurbPointer` does.
+#[test]
+fn issue_30371_non_uniform_scale_of_analytic_line_edges() {
+    let points = [
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(10.0, 0.0, 0.0),
+        Point3::new(10.0, 5.0, 0.0),
+        Point3::new(0.0, 5.0, 0.0),
+    ];
+    let curves: Vec<Curve> = points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .take(4)
+        .map(|(&a, &b)| Line::from_points(a, b, 3).into())
+        .collect();
+    let mut solid_corners = points.to_vec();
+    solid_corners.extend(points.iter().map(|&p| p + Vec3::new(0.0, 0.0, 10.0)));
+    // The swept box is 10 x 5 x 10 (volume 500): each scale multiplies it by |det|.
+    let cases = [
+        (
+            "x2 y1 z1",
+            [
+                [2.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            1000.0,
+        ),
+        (
+            "x1 y1 z0.5",
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.5, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            250.0,
+        ),
+        (
+            "x2 y1 z0.5",
+            [
+                [2.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.5, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            500.0,
+        ),
+        (
+            "x1 y3 z1",
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 3.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            1500.0,
+        ),
+        (
+            "shear x by y",
+            [
+                [1.0, 0.5, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            500.0,
+        ),
+    ];
+    for (name, m, want_volume) in cases {
+        let mut k = Kernel::default();
+        let (mut sheet, _) =
+            solidcore::primitive::api_trim_ops::create_planar_faces_with_edges(&mut k, &curves)
+                .unwrap();
+        transform_matrix(&mut k, &mut sheet, &m, true).unwrap();
+        assert_mapped(&mut k, &mut sheet, &points, &m, name);
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        let mut b = solidcore::sweep::api_brep::create_linear_sweep(
+            &mut k,
+            &refs,
+            Vec3::new(0.0, 0.0, 1.0),
+            10.0,
+            true,
+        )
+        .unwrap();
+        transform_matrix(&mut k, &mut b, &m, true).unwrap();
+        assert_mapped(&mut k, &mut b, &solid_corners, &m, name);
+        let vol = volume(&k, &mut b);
+        assert!(
+            (vol - want_volume).abs() < 1e-6,
+            "{name}: volume {vol}, want {want_volume}"
+        );
+    }
+}
+
+/// Every vertex of `b` is the image of one of `corners` under `m`, and `b` checks.
+fn assert_mapped(k: &mut Kernel, b: &mut Brep, corners: &[Point3], m: &[[f64; 4]; 4], name: &str) {
+    let want: Vec<Point3> = corners.iter().map(|&p| apply(m, p)).collect();
+    let vertices = p1::vertices(b, None).unwrap();
+    assert_eq!(vertices.len(), corners.len(), "{name}: vertex count");
+    for v in vertices {
+        let got = b.vertex(v).unwrap().point;
+        assert!(
+            want.iter().any(|&w| (got - w).length() < 1e-9),
+            "{name}: vertex {got:?} is not a mapped corner"
+        );
+    }
+    let check = check_brep(k, b, CheckLevel::Level2).unwrap();
+    assert!(check.is_valid(), "{name}: {:?}", check.lines());
 }

@@ -440,7 +440,7 @@ fn exact_reads_a_box_as_its_brep_once() {
 }
 
 /// A B-rep the kernel cannot build still comes in, as the mesh the file shows it with, saying
-/// why. cadmpeg 0.6.12's USD writer widens a full turn past 2π (cadmpeg/cadmpeg#1648): the
+/// why. cadmpeg's USD writer (0.6.12 and 0.7.0) widens a full turn past 2π (cadmpeg/cadmpeg#1648): the
 /// cylinder's side is written as a rational NURBS whose U runs from -6.3e-6 to 2π + 6.3e-6, so
 /// it overlaps itself and does not close, and the kernel rightly refuses it. It comes back as its
 /// mesh, the cylinder of radius 5 mm and height 20 mm, a little inside π·5²·20 mm³; once the
@@ -528,22 +528,24 @@ const PATCH_PRIM: &str = "def NurbsPatch \"Sheet\"\n{\n    int uVertexCount = 2\
     double[] uKnots = [0, 0, 1, 1]\n    double[] vKnots = [0, 0, 1, 1]\n    double2 uRange = (0, 1)\n    double2 vRange = (0, 1)\n    \
     point3f[] points = [(0.2, 0, 0), (0.21, 0, 0), (0.2, 0.01, 0), (0.21, 0.01, 0)]\n}\n";
 
-/// cadmpeg 0.6.12 reads a `NurbsPatch` as a sheet whose one face has no boundary (its trim curves
-/// are not read), which the records cannot build yet: the patch is left out naming it and why,
-/// and the rest of the stage comes in. A stage of nothing else is refused, saying why.
+/// cadmpeg 0.7.0 reads a `NurbsPatch` with its boundary (0.6.12 gave its one face none, and the
+/// patch was left out): the patch comes in as a 10 × 10 mm sheet where the stage puts it, beside
+/// the rest of the stage, and a stage of nothing else comes in as that sheet.
 #[test]
-fn exact_leaves_out_a_nurbs_patch_saying_why() {
+fn exact_reads_a_nurbs_patch_as_a_sheet() {
     let (doc, model) = one_box();
     let (bytes, _) = usd_of(&doc, &model, "box.usda");
     let text = format!("{}\n{PATCH_PRIM}", String::from_utf8(bytes).unwrap());
     let (sf, _) = exact(text.as_bytes(), "patched.usda");
     let got = exact_bodies(&sf);
-    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got.len(), 2, "{got:?} {:?}", sf.warnings);
     assert!(!got[0].0 && (got[0].1 - 6000.0).abs() < 1e-6, "{got:?}");
-    assert!(sf.warnings.iter().any(|w| w.contains("Sheet") && w.contains("no boundary")), "{:?}", sf.warnings);
+    // The sheet: no volume, 200..210 × 0..10 mm in z = 0 (single-precision points).
+    assert!(!got[1].0 && got[1].1.abs() < 1e-9, "{got:?}");
+    assert_close(&got[1].2, [200.0, 0.0, 0.0, 210.0, 10.0, 0.0], 1e-4);
     let alone = format!("#usda 1.0\n(\n    metersPerUnit = 1\n    upAxis = \"Z\"\n)\n{PATCH_PRIM}");
-    let e = crate::usd_import_feature(alone.as_bytes(), "sheet.usda", crate::StepNames::default()).err().unwrap().to_string();
-    assert!(e.contains("sheet.usda") && e.contains("no boundary"), "{e}");
+    let (sf, _) = crate::usd_import_feature(alone.as_bytes(), "sheet.usda", crate::StepNames::default()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(sf.import.bodies.len(), 1, "{:?}", sf.warnings);
 }
 
 /// A material's linear colour comes in as the sRGB colour it shows: SolidCraft's orange box

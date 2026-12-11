@@ -66,9 +66,9 @@ pub(crate) struct Slab<'a> {
 /// from (a roll's angle within half a turn of 0).
 #[derive(Clone, Copy)]
 pub(crate) struct Depth {
-    w: f64,
+    pub(crate) w: f64,
     deeper: Vec3,
-    at: Vec2,
+    pub(crate) at: Vec2,
 }
 
 /// The sheet's material as a shadow is read in it: for a point of space, how deep it lies into
@@ -323,7 +323,12 @@ pub(crate) fn reached(q: &Query, folded: &Folded, walls: &[usize], sag: f64) -> 
 /// [`solidcraft_kernel::same_face_record_surface`] for spline and blend surfaces): a cut leaves
 /// the faces it didn't make on the surfaces they had, even when a boolean shifts operands far from
 /// the origin and back to the last few units of floating-point rounding.
-fn same_surface(a: (Option<FaceSurface>, &RecordFace), b: (Option<FaceSurface>, &RecordFace), tol: f64, region: &solidcraft_geom::Aabb3) -> bool {
+pub(crate) fn same_surface(
+    a: (Option<FaceSurface>, &RecordFace),
+    b: (Option<FaceSurface>, &RecordFace),
+    tol: f64,
+    region: &solidcraft_geom::Aabb3,
+) -> bool {
     match (a.0, b.0) {
         (Some(x), Some(y)) => solidcraft_kernel::same_surface(&x, &y, tol, region),
         (None, None) => solidcraft_kernel::same_face_record_surface(a.1, b.1, tol),

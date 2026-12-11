@@ -1522,3 +1522,34 @@ fn a_frozen_edge_projection_whose_edge_is_gone_is_lost_and_reproject_leaves_it_f
     let e = reference(&mut s, sketch, &edge);
     assert_eq!((&e["status"], &e["lost"]), (&json!("frozen"), &json!(true)), "{e}");
 }
+
+#[test]
+fn numbered_projection_reopens_after_a_rigid_move() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY", "name":"Circle"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":10}));
+    run(&mut s, "sketch.finish", json!({}));
+    let extrude = run(&mut s, "solid.extrude", json!({"sketch":"Circle","distance":20,"body_name":"Source"}))["feature"].as_u64().unwrap();
+    run(&mut s, "solid.move", json!({"bodies":["Source"],"translate":[0,25,0]}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XZ","name":"Receiver"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs":[{"body":"Source","face":[0,15,10]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let whole = format!("F{extrude}:side:c1");
+    let numbered = format!("{whole}#2");
+    let expected = s.doc.sketch(sketch).unwrap().clone();
+    // Emulate the old writer's numbered cylindrical piece and saved lost flag.
+    // All geometry and features were made above through commands.
+    let link = &mut s.doc_mut().sketch_mut(sketch).unwrap().links[0];
+    assert_eq!(link.face_name.as_deref(), Some(whole.as_str()));
+    link.face_name = Some(numbered.clone());
+    link.lost = true;
+    let doc = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+    let reopened = Session::new(doc);
+    let state = reopened.model.state();
+    let actual = &state.sketch(sketch).expect("numbered moved face must reopen").sketch;
+    assert!(!actual.links[0].lost);
+    assert_eq!(actual.links[0].face_name.as_deref(), Some(numbered.as_str()));
+    assert_eq!(actual.points, expected.points);
+    assert_eq!(actual.curves, expected.curves);
+    assert_eq!(actual.link_curves(&actual.links[0].id).len(), 4);
+}

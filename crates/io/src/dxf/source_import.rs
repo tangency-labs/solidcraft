@@ -103,11 +103,12 @@ pub(super) fn read(parsed: ParsedDxf, input_bytes: usize) -> Result<DxfFile<DxfS
     Ok(file)
 }
 
-/// A text's angle in degrees. TEXT holds it in group 50. MTEXT holds the direction its lines run
+/// A text's angle in degrees. TEXT holds it in group 50, in degrees; MTEXT's group 50 is in
+/// radians (DXF reference, MTEXT). MTEXT holds the direction its lines run
 /// in as the vector 11/21, which is how a rotated one is written; with a group 50 as well, the
 /// later of the two in the record is the one that counts (DXF reference, MTEXT).
 fn text_angle_deg(entity: &Ent) -> f64 {
-    let rotation = entity.get(50);
+    let rotation = entity.get(50).map(|r| if entity.kind == "MTEXT" { r.to_degrees() } else { r });
     let vector = match (entity.get(11), entity.get(21)) {
         (Some(x), Some(y)) if entity.kind == "MTEXT" && (x != 0.0 || y != 0.0) => Vec2::new(x, y).angle().to_degrees(),
         _ => return rotation.unwrap_or(0.0),
@@ -572,4 +573,17 @@ fn paragraph_text(text: &str) -> Result<String> {
         copied.push_str(part);
     }
     Ok(copied)
+}
+
+#[cfg(test)]
+mod text_angle_tests {
+    use super::*;
+
+    /// #30843: MTEXT's group 50 is radians, TEXT's is degrees.
+    #[test]
+    fn an_mtext_rotation_is_in_radians() {
+        let entity = |kind: &str, angle: f64| Ent { kind: kind.into(), f: vec![(50, angle)], s: Vec::new() };
+        assert!((text_angle_deg(&entity("MTEXT", std::f64::consts::FRAC_PI_2)) - 90.0).abs() < 1e-9);
+        assert_eq!(text_angle_deg(&entity("TEXT", 90.0)), 90.0);
+    }
 }

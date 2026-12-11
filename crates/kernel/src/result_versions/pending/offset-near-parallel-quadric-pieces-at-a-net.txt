@@ -1,0 +1,1 @@
+offset: a corner where an offset face meets two pieces of one cylinder whose axes are a few roundings apart takes them as one surface, as the edges do, so a thread flank on a rod turned off the world axes moves instead of being refused (#30105)

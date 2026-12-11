@@ -101,7 +101,6 @@ use crate::geom::solution_array::{
     ObjectKind, OperandObject, Solution, SolutionArray, SolutionEnd, SolutionObject, MAX_TREES,
 };
 use crate::geom::tol::contact_tol_3d;
-use crate::geom::vector2d::Vec2;
 use crate::geom::vector3d::{asin, sqrt as sm_sqrt};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -118,8 +117,8 @@ use crate::surface::surface_point_solve::p3::{BoundedPointSolve, EmptyAnswer};
 use super::p1::get_surface_cache;
 use super::p1::{
     evaluate_1st_derivatives, evaluate_2nd_derivatives, evaluate_directional_derivs,
-    evaluate_normal_section, map_to_2d_dir, zone_tol_3d, CsIntersectEnfo, CsNormalizeEnfo,
-    SsNormalizeEnfo, SsiNormalizeEnfo, SspIntersectEnfo,
+    evaluate_normal_section, zone_tol_3d, CsIntersectEnfo, CsNormalizeEnfo, SsNormalizeEnfo,
+    SsiNormalizeEnfo, SspIntersectEnfo,
 };
 use super::p2::{
     convert_to_parameter_delta, evaluate_geometric, LocalSurfaceType, SurfaceEval, SurfaceKind,
@@ -1423,26 +1422,24 @@ impl Surface {
             None => zone_tol_3d(k, self)?,
         };
 
-        let tol_2d_u = map_to_2d_dir(k, tol_3d, uv, Vec2::new(1.0, 0.0), self)?;
-        let tol_2d_v = map_to_2d_dir(k, tol_3d, uv, Vec2::new(0.0, 1.0), self)?;
-
-        // see if surface is closed across point's boundary
+        // see if surface is closed across point's boundary: `is_closed` compares 3D distances
+        // between opposite boundaries against `tol_3d` (mm), not mapped UV parameter tolerances.
         let mut closed_u = false;
         let mut closed_v = false;
         if point_param == SurfParamType::Both {
             closed_u = self
-                .is_closed(k, &domain, SurfParamType::U, Some(tol_2d_u), false)?
+                .is_closed(k, &domain, SurfParamType::U, Some(tol_3d), false)?
                 .0;
             closed_v = self
-                .is_closed(k, &domain, SurfParamType::V, Some(tol_2d_v), false)?
+                .is_closed(k, &domain, SurfParamType::V, Some(tol_3d), false)?
                 .0;
         } else if point_param == SurfParamType::U {
             closed_u = self
-                .is_closed(k, &domain, SurfParamType::U, Some(tol_2d_u), false)?
+                .is_closed(k, &domain, SurfParamType::U, Some(tol_3d), false)?
                 .0;
         } else {
             closed_v = self
-                .is_closed(k, &domain, SurfParamType::V, Some(tol_2d_v), false)?
+                .is_closed(k, &domain, SurfParamType::V, Some(tol_3d), false)?
                 .0;
         }
 
@@ -3194,5 +3191,67 @@ mod tests {
         let distance = surface.evaluate_point(&k, uv).unwrap().distance(point);
         assert!((distance - answer.start.solution_value).abs() < 1e-10);
         assert!(distance <= 11.0 + 1e-6);
+    }
+
+    #[test]
+    fn is_on_seam_uses_3d_tolerance_near_singular_pole_of_open_patch() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::surface::cone::Cone;
+
+        let k = Kernel::default();
+        let c = |x: f64, y: f64, z: f64| CPoint::new(x, y, z, 1.0);
+        // Open bilinear triangular fan: `v = 0` collapses to `(0, 0, 0)` while `v = 1` opens to
+        // width 2. Near the pole (`v = 0.001`), `|dS/du| = 0.002`, so `tol_2d_u = tol_3d / 0.002 = 5.0`
+        // would falsely declare the 2 mm opening closed in `U` if passed as `is_closed`'s 3D tol.
+        let pw = vec![
+            vec![c(0.0, 0.0, 0.0), c(-1.0, 10.0, 0.0)],
+            vec![c(0.0, 0.0, 0.0), c(1.0, 10.0, 0.0)],
+        ];
+        let open_fan = Surface::from(
+            BSplineSurface::from_data(
+                1,
+                1,
+                1,
+                1,
+                3,
+                3,
+                &pw,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let near_pole = open_fan
+            .is_on_seam(&k, Point2::new(0.5, 0.001), Some(1e-2))
+            .unwrap();
+        assert!(
+            !near_pole.on_seam,
+            "expected open fan not to report a seam: {near_pole:?}"
+        );
+
+        // A genuinely periodic cylinder still reports `on_seam: true` along its `u = 0` seam.
+        let placement = Axis2Placement::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        );
+        let cyl = Surface::from(
+            Cone::create_canonical(&k, &placement, 5.0, 5.0, 10.0, false, false).unwrap(),
+        );
+        let u0 = cyl
+            .natural_uv_domain_with_nurb(&k)
+            .unwrap()
+            .u_interval()
+            .min();
+        let on_cyl_seam = cyl
+            .is_on_seam(&k, Point2::new(u0, 5.0), Some(1e-2))
+            .unwrap();
+        assert!(
+            on_cyl_seam.on_seam,
+            "expected cylinder seam at u={u0}: {on_cyl_seam:?}"
+        );
+        assert_eq!(on_cyl_seam.seam_dir, SurfParamType::U);
     }
 }

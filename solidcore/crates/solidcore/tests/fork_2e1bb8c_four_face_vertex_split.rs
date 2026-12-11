@@ -357,13 +357,13 @@ struct Shelled {
 /// `part` shelled `t` inward open at its top (the plane face at `top`) under `fixes`, as
 /// SolidCraft's `smlib_shell` calls `SmApiShellBrepFull`.
 fn shell(
-    fixes: &UpstreamFixes,
+    fixes: UpstreamFixes,
     make: fn(&mut Kernel) -> Brep,
     top: f64,
     t: f64,
 ) -> Result<Shelled, String> {
     let mut k = Kernel::default();
-    k.fixes.clone_from(fixes);
+    k.fixes.clone_from(&fixes);
     let mut part = make(&mut k);
     assert!(brep_is_manifold_solid(&part).unwrap());
     let open = planar_faces_at(&k, &part, 2, top);
@@ -388,15 +388,15 @@ fn shell(
     })
 }
 
-fn shell_trough(fixes: &UpstreamFixes) -> Result<Shelled, String> {
+fn shell_trough(fixes: UpstreamFixes) -> Result<Shelled, String> {
     shell(fixes, trough, H, T)
 }
 
-fn shell_pocket(fixes: &UpstreamFixes) -> Result<Shelled, String> {
+fn shell_pocket(fixes: UpstreamFixes) -> Result<Shelled, String> {
     shell(fixes, pocket, SLAB[2], POCKET_T)
 }
 
-fn shell_duct(fixes: &UpstreamFixes) -> Result<Shelled, String> {
+fn shell_duct(fixes: UpstreamFixes) -> Result<Shelled, String> {
     shell(fixes, duct, DUCT_TOP, DUCT_T)
 }
 
@@ -432,7 +432,7 @@ fn the_parts_have_their_closed_form_volumes() {
 /// closed form on the default path: the 8 outer faces, their 8 offsets and the rim.
 #[test]
 fn trough_shells_to_its_closed_form() {
-    let got = shell_trough(&split()).unwrap();
+    let got = shell_trough(split()).unwrap();
     assert_closed_form(&got, trough_shell_volume(), 17, "trough");
 }
 
@@ -441,7 +441,7 @@ fn trough_shells_to_its_closed_form() {
 /// and the two rims (round the outside and round the pocket).
 #[test]
 fn pocket_shells_to_its_closed_form() {
-    let got = shell_pocket(&split()).unwrap();
+    let got = shell_pocket(split()).unwrap();
     assert_closed_form(&got, pocket_shell_volume(), 28, "pocket");
 }
 
@@ -456,6 +456,6 @@ fn a_duct_whose_loft_meets_its_extrusion_flush_shells_to_its_closed_form() {
     assert_eq!(b.face_list().len(), 8);
     let v = volume(&k, &mut b).unwrap();
     assert!((v - duct_volume(0.0, 0.0)).abs() <= 1e-9 * v, "{v}");
-    let got = shell_duct(&split()).unwrap();
+    let got = shell_duct(split()).unwrap();
     assert_closed_form(&got, duct_shell_volume(), 15, "duct");
 }

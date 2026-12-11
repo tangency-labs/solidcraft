@@ -695,8 +695,16 @@ const CONFIGURE: &[&str] = &["parameters.change", "config.table", "config.config
 /// points are moved with the triad that appears when one is clicked, not a Move button. People
 /// reset every toolbar tab from Customize Toolbar, which asks first; the command never asks.
 /// Offset Curve has no dialog yet to pick its face, source and distance, so a ribbon button could
-/// only fail; it goes on the ribbon with its dialog. [`destination`] gives none of these a place.
-pub const AGENT_ONLY: &[&str] = &["sketch.solve", "sketch.move3d", "surface.offset_curve", "view.toolbar_reset_all"];
+/// only fail; it goes on the ribbon with its dialog. The bulk fit and explicit-knot spline
+/// commands also need data the Sketch tools cannot collect. [`destination`] gives none of these a place.
+pub const AGENT_ONLY: &[&str] = &[
+    "sketch.solve",
+    "sketch.move3d",
+    "sketch.spline.control_knots",
+    "sketch.spline.fit_tolerance",
+    "surface.offset_curve",
+    "view.toolbar_reset_all",
+];
 
 pub const SECTIONS: &[Section] = &[
     Section {
@@ -893,7 +901,7 @@ pub const SECTIONS: &[Section] = &[
         promoted: 3,
         ids: &["joint.create", "joint.rigid_group", "joint.as_built", "assembly.constraint.create"],
     },
-    Section { tab: ASSEMBLE_MODE_TAB, panel: "POSITION", promoted: 2, ids: &["occurrence.ground", "occurrence.move"] },
+    Section { tab: ASSEMBLE_MODE_TAB, panel: "POSITION", promoted: 3, ids: &["occurrence.align", "occurrence.ground", "occurrence.move"] },
     Section { tab: ASSEMBLE_MODE_TAB, panel: "MOTION", promoted: 2, ids: &["explode.create", "joint.drive"] },
     Section { tab: ASSEMBLE_MODE_TAB, panel: "FINISH ASSEMBLE", promoted: 2, ids: &["assemble.finish", "assemble.cancel"] },
     Section {
@@ -1256,6 +1264,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("material.assign", "Material"),
     // The drawing's Annotate tab says Note; the model's says the same.
     ("note.add", "Note"),
+    ("occurrence.align", "Align"),
     ("occurrence.move", "Move"),
     ("parameters.change", "Parameters"),
     ("parameters.graph", "Param. Graph"),

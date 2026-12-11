@@ -867,6 +867,47 @@ impl ScrewOffsetSection {
         Ok((curve, bound))
     }
 
+    /// Enclose the pointwise seed error at a fixed profile coordinate. Only a
+    /// single span of the already certified piecewise-linear profile is needed;
+    /// at a knot the caller can use the certificate for the whole profile.
+    pub(super) fn profile_error_at(
+        &self,
+        [lo, hi]: [f64; 2],
+        profile: &BSplineCurve,
+        w: Ivl,
+    ) -> Result<Option<f64>> {
+        let c = profile.canonical()?;
+        if !w.is_finite()
+            || c.degree != 1
+            || !c.weights.is_empty()
+            || c.knots.len() != c.control_points.len()
+        {
+            return Ok(None);
+        }
+        let high = c.knots.partition_point(|knot| *knot <= w.lo);
+        let Some(low) = high.checked_sub(1) else {
+            return Ok(None);
+        };
+        let (Some(&a), Some(&b), Some(&p), Some(&q)) = (
+            c.knots.get(low),
+            c.knots.get(high),
+            c.control_points.get(low),
+            c.control_points.get(high),
+        ) else {
+            return Ok(None);
+        };
+        if !(a < b && w.hi <= b) {
+            return Ok(None);
+        }
+        let t = (w - Ivl::from(a)) / (Ivl::from(b) - Ivl::from(a));
+        let p = boxed(p.to_array());
+        let q = boxed(q.to_array());
+        let fitted = add(p, scale(subtract(q, p), t));
+        let exact = self.point_enclosure((w - Ivl::from(lo)) / (Ivl::from(hi) - Ivl::from(lo)))?;
+        let gap = norm_squared(subtract(fitted, exact)).sqrt();
+        Ok(gap.is_finite().then_some(gap.hi))
+    }
+
     /// Return a pointwise upper bound on the distance from a written, piecewise-linear
     /// profile to the exact section under the original parameter map `source`.
     ///

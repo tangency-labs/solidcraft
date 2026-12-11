@@ -11,6 +11,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+solidcraft-kernel-api = { workspace = true }
 # det: the transcendental functions, the same bits on every platform (#13866).
 cad-geom = { workspace = true }
 solidcraft-geom = { workspace = true }

@@ -83,9 +83,9 @@ fn drilled(k: &mut Kernel) -> Brep {
 /// volume.
 /// `was`: the volume before `brep_volume` closed tolerant edges' gaps (#16735), the move
 /// checked within the old integrator's leak bound on the body.
-fn shelled_volume(fixes: &UpstreamFixes, was: f64) -> f64 {
+fn shelled_volume(fixes: UpstreamFixes, was: f64) -> f64 {
     let mut k = Kernel {
-        fixes: *fixes,
+        fixes,
         ..Kernel::default()
     };
     let b = drilled(&mut k);
@@ -134,7 +134,7 @@ fn shelled_plate_with_solidcraft_fixes() {
     // relative, within the volume's 1e-6).
     fixes.linear_sweep_arc_is_cylinder = false;
     check(
-        shelled_volume(&fixes, 10400.212799756418),
+        shelled_volume(fixes, 10400.212799756418),
         10400.212434834219,
     );
 }
@@ -150,7 +150,7 @@ fn shelled_plate_with_solidcraft_fixes() {
 #[test]
 fn shelled_plate_with_the_defaults() {
     check(
-        shelled_volume(&UpstreamFixes::default(), 10400.212854198868),
+        shelled_volume(UpstreamFixes::default(), 10400.212854198868),
         10400.212438244882,
     );
 }

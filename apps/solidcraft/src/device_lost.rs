@@ -186,7 +186,7 @@ pub fn end() -> ! {
     if let Err(e) = watchdog {
         log::warn!("graphics: no exit watchdog: {e}");
     }
-    std::process::exit(0)
+    crate::end_process()
 }
 
 #[cfg(test)]

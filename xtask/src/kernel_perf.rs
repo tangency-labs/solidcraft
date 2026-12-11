@@ -465,14 +465,41 @@ pub(crate) fn this_run(
 /// an acceptance of a case that has no failure fails, so the list holds only what it needs.
 #[cfg(test)]
 pub(crate) fn verdict(what: &str, findings: &[Finding], accepted: &BTreeMap<String, String>, compared: usize) -> (String, bool) {
-    verdict_with(what, findings, accepted, compared, false)
+    verdict_with(what, findings, accepted, compared, false, true)
 }
 
 /// [`verdict`], saying how main's side was measured: `recorded` when it is main's own run of the
-/// cases (`--base-results`), not a base build run here.
-pub(crate) fn verdict_with(what: &str, findings: &[Finding], accepted: &BTreeMap<String, String>, compared: usize, recorded: bool) -> (String, bool) {
+/// cases (`--base-results`), not a base build run here. When the check does not block
+/// (`blocking` false: see [`blocks`]), a failure is labelled "shown (not blocking)", not FAIL, and
+/// its help does not say the check fails.
+#[cfg(test)]
+pub(crate) fn verdict_with(
+    what: &str,
+    findings: &[Finding],
+    accepted: &BTreeMap<String, String>,
+    compared: usize,
+    recorded: bool,
+    blocking: bool,
+) -> (String, bool) {
+    verdict_against(what, findings, accepted, compared, recorded, blocking, None)
+}
+
+/// [`verdict_with`] for a run against `nightly_base`, last night's main commit (the nightly sets
+/// `KERNEL_PERF_BASE_SHA`): each command the report gives to check a case locally compares this
+/// run's main commit with that one ([`perf_command`]), as its annotations do
+/// ([`annotations_against`]). The pull-request command would compare main with itself there.
+pub(crate) fn verdict_against(
+    what: &str,
+    findings: &[Finding],
+    accepted: &BTreeMap<String, String>,
+    compared: usize,
+    recorded: bool,
+    blocking: bool,
+    nightly_base: Option<&str>,
+) -> (String, bool) {
     let mut md = String::new();
     let mut pass = true;
+    let fail = fail_label(blocking);
     let failing: BTreeSet<&str> = findings.iter().filter(|f| !f.fails.is_empty()).map(|f| f.case.as_str()).collect();
     let rows: Vec<&Finding> =
         findings.iter().filter(|f| !(f.fails.is_empty() && f.warns.is_empty() && f.better.is_empty() && f.unversioned.is_none())).collect();
@@ -485,7 +512,7 @@ pub(crate) fn verdict_with(what: &str, findings: &[Finding], accepted: &BTreeMap
             if !f.fails.is_empty() && !covered(f, accepted) {
                 fails += 1;
             }
-            ("**FAIL**", std::iter::once(m.clone()).chain(f.fails.iter().cloned()).collect::<Vec<_>>().join("; "))
+            (fail, std::iter::once(m.clone()).chain(f.fails.iter().cloned()).collect::<Vec<_>>().join("; "))
         } else if !f.fails.is_empty() {
             match accepted.get(&f.case) {
                 Some(why) if covered(f, accepted) => ("accepted", format!("{} (accepted: {why})", f.fails.join("; "))),
@@ -493,12 +520,12 @@ pub(crate) fn verdict_with(what: &str, findings: &[Finding], accepted: &BTreeMap
                     pass = false;
                     fails += 1;
                     let max = limit(why).map_or(String::new(), |(m, _)| format!("{m}×"));
-                    ("**FAIL**", format!("{}: past its accepted limit of {max} ({ACCEPTED})", f.fails.join("; ")))
+                    (fail, format!("{}: past its accepted limit of {max} ({ACCEPTED})", f.fails.join("; ")))
                 }
                 None => {
                     pass = false;
                     fails += 1;
-                    ("**FAIL**", f.fails.join("; "))
+                    (fail, f.fails.join("; "))
                 }
             }
         } else if !f.warns.is_empty() {
@@ -514,7 +541,7 @@ pub(crate) fn verdict_with(what: &str, findings: &[Finding], accepted: &BTreeMap
     let stale: Vec<&String> = accepted.keys().filter(|c| !failing.contains(c.as_str())).collect();
     for c in &stale {
         pass = false;
-        let _ = writeln!(table, "| {c} | **FAIL** | listed in {ACCEPTED} but not slower or worse: remove its line |");
+        let _ = writeln!(table, "| {c} | {fail} | listed in {ACCEPTED} but not slower or worse: remove its line |");
     }
     let unversioned = findings.iter().filter(|f| f.unversioned.is_some()).count();
     let renumber = if unversioned == 0 { String::new() } else { format!(", {unversioned} with another result and no new result number") };
@@ -527,26 +554,36 @@ pub(crate) fn verdict_with(what: &str, findings: &[Finding], accepted: &BTreeMap
         md += &table;
     }
     if !unaccepted.is_empty() {
-        md += &explain(&unaccepted, recorded);
+        md += &explain_as(&unaccepted, recorded, blocking, nightly_base);
     }
-    md += &renumber_help(unversioned);
+    md += &renumber_help(&findings.iter().filter(|f| f.unversioned.is_some()).collect::<Vec<_>>(), blocking, nightly_base);
     if !stale.is_empty() {
+        let why = if blocking { "**Why this fails.**" } else { "**Why the check flags this, without blocking.**" };
         let _ = write!(
             md,
-            "\n**Why this fails.** {ACCEPTED} accepts a slowdown for a case this change does not make slower or worse. \
+            "\n{why} {ACCEPTED} accepts a slowdown for a case this change does not make slower or worse. \
              **What to do:** remove that line. The list holds only the slowdowns a change needs, so each line keeps saying why its case got slower.\n"
         );
     }
     (md, pass)
 }
 
-/// Why cases fail on their result number and what to do, for `unversioned` of them (nothing for none).
-fn renumber_help(unversioned: usize) -> String {
+/// Why the cases `failing` fail on their result number, or are flagged when the check does not
+/// block, and what to do, with the command that shows each before a push (nothing for none).
+fn renumber_help(failing: &[&Finding], blocking: bool, nightly_base: Option<&str>) -> String {
+    let unversioned = failing.len();
     let mut md = String::new();
     if unversioned > 0 {
+        let local = failing
+            .iter()
+            .map(|f| format!("`{}`", perf_command(&f.case, nightly_base)))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ");
         let _ = write!(
             md,
-            "\n**Why {} on its result number.** A design keeps each feature's result when it is saved, tagged with the number \
+            "\n**Why {} {} on {} result number.**{} A design keeps each feature's result when it is saved, tagged with the number \
              of every kernel family (make, boolean, blend, offset, split, exchange) the feature called. Another build opens it at once \
              with those results, up to the first feature whose inputs or numbers differ, and evaluates the rest. Each case above makes \
              another result for a feature whose inputs and numbers are the same as on main, so a design saved by main would show \
@@ -554,8 +591,21 @@ fn renumber_help(unversioned: usize) -> String {
              by adding one file to this pull request, `crates/kernel/src/result_versions/pending/<family>-<what-changed>.txt`, \
              holding one line, `<family>: <why>` (its README.md; never edit the table, so two pull requests never conflict). Designs then rebuild that family's features once when they \
              open. If the change is the feature's own code and not the kernel's, change its fingerprint in fingerprint() \
-             (crates/doc/src/eval.rs) instead, so only that kind of feature is rebuilt.\n",
-            if unversioned == 1 { "this case fails".to_string() } else { format!("these {unversioned} cases fail") }
+             (crates/doc/src/eval.rs) instead, so only that kind of feature is rebuilt. {}{local}.\n",
+            if unversioned == 1 { "this case".to_string() } else { format!("these {unversioned} cases") },
+            match (blocking, unversioned == 1) {
+                (true, true) => "fails",
+                (true, false) => "fail",
+                (false, true) => "is flagged, without blocking,",
+                (false, false) => "are flagged, without blocking,",
+            },
+            if unversioned == 1 { "its" } else { "their" },
+            if blocking {
+                ""
+            } else {
+                " The note at the top says why this check does not block your pull request: nothing is required unless your change touches this case."
+            },
+            local_intro(nightly_base),
         );
     }
     md
@@ -593,7 +643,14 @@ const MEANINGS: &[(&str, &str)] = &[
 
 /// The help under a failing verdict: why it fails, what each kind of failure means, and what to do,
 /// step by step, with the commands for these cases.
+#[cfg(test)]
 fn explain(failing: &[&Finding], recorded: bool) -> String {
+    explain_as(failing, recorded, true, None)
+}
+
+/// [`explain`], for a check that blocks (`blocking`) or one that only shows what it finds: then it
+/// says why first, that nothing is required, and how to check the case before a push.
+fn explain_as(failing: &[&Finding], recorded: bool, blocking: bool, nightly_base: Option<&str>) -> String {
     let n = failing.len();
     let how = if recorded {
         format!(
@@ -608,11 +665,19 @@ fn explain(failing: &[&Finding], recorded: bool) -> String {
              each, so it is not a slow or busy machine."
         )
     };
+    let cases = if n == 1 { "1 case".to_string() } else { format!("{n} cases") };
+    let why = if blocking {
+        format!("**Why this fails.** This change makes {cases} dramatically slower or worse than on main.")
+    } else {
+        format!(
+            "**Why the check flags this, without blocking.** {cases} ran dramatically slower or worse than on main's side. \
+             The note at the top says why this check does not block."
+        )
+    };
     let mut md = format!(
-        "\n**Why this fails.** This change makes {} dramatically slower or worse than on main. {how} \
+        "\n{why} {how} \
          Main should not get dramatically slower or worse unless someone decides it is worth it: such a change \
-         reached main before and took weeks to find (#25995).\n\n**What it means:**\n\n",
-        if n == 1 { "1 case".to_string() } else { format!("{n} cases") }
+         reached main before and took weeks to find (#25995).\n\n**What it means:**\n\n"
     );
     for &(start, meaning) in MEANINGS {
         if failing.iter().any(|f| f.fails.iter().any(|m| m.starts_with(start) || (start == "body" && m.contains("no longer mesh")))) {
@@ -626,11 +691,28 @@ fn explain(failing: &[&Finding], recorded: bool) -> String {
             let _ = writeln!(md, "- {meaning}");
         }
     }
-    md += "\n**What to do:**\n\n1. See it on your machine, with this branch checked out:\n\n   ```sh\n";
+    md += match nightly_base {
+        Some(base) => format!(
+            "\n**What to do:**\n\n1. See it on your machine, with this run's main commit checked out: it builds that commit and last night's main ({base}) and compares them.\n\n   ```sh\n"
+        ),
+        None => "\n**What to do:**\n\n1. See it on your machine, with this branch checked out:\n\n   ```sh\n".to_string(),
+    }
+    .as_str();
     for f in failing {
-        for line in reproduce(&f.case).lines() {
+        for line in reproduce_against(&f.case, nightly_base).lines() {
             let _ = writeln!(md, "   {line}");
         }
+    }
+    if !blocking {
+        let _ = write!(
+            md,
+            "   ```\n\n\
+             2. Nothing is required while this check does not block. If the cause is your change, fix it, and run step 1's \
+             `cargo xtask perf` on your machine before you push the fix: it is the same comparison, and in a run that blocks, \
+             the same finding fails.\n\n\
+             More: tests/kernel-cases/README.md, \"The speed and quality gate\".\n"
+        );
+        return md;
     }
     let _ = write!(
         md,
@@ -710,10 +792,12 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
     let ran: BTreeSet<String> = list.iter().map(|c| rel(c)).collect();
     let (accepted, unknown) = this_run(accepted, &ran, |c| cases_dir.join(c).join("recipe.json").is_file());
     let what = if o.ladder { "the ladder".to_string() } else { o.area.clone().unwrap_or_else(|| "every area".into()) };
-    let (mut md, mut pass) = verdict_with(&what, &findings, &accepted, list.len(), recorded);
-    for c in unknown {
+    let mode = std::env::var("KERNEL_PERF_GATE").ok();
+    let nightly_base = std::env::var("KERNEL_PERF_BASE_SHA").ok().filter(|sha| !sha.trim().is_empty());
+    let nightly_base = nightly_base.as_deref().map(str::trim);
+    let (mut md, mut pass) = verdict_against(&what, &findings, &accepted, list.len(), recorded, blocks(mode.as_deref()), nightly_base);
+    if !unknown_acceptances(&mut md, &unknown, blocks(mode.as_deref())) {
         pass = false;
-        let _ = writeln!(md, "\n**FAIL**: {ACCEPTED} accepts `{c}`, which is not a case under tests/kernel-cases/.");
     }
     // Whether an acceptance covers each case's failures: the nightly report leaves those out.
     for (run, finding) in runs.iter_mut().zip(&findings) {
@@ -723,17 +807,31 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
     // On GitHub, each failure is an annotation too: it shows on the pull request's checks, by
     // name, without opening the log.
     if std::env::var_os("GITHUB_ACTIONS").is_some() {
-        for line in annotations(&findings, &accepted) {
+        for line in annotations_against(&findings, &accepted, mode.as_deref(), nightly_base) {
             println!("{line}");
         }
     }
+    summarise(enforce(md, pass, mode.as_deref()))
+}
+
+/// The verdict `enforced`, also added to the GitHub job summary when there is one: after
+/// [`enforce`], so the summary has the mode's note that says why a finding does not block.
+fn summarise(enforced: Result<String, String>) -> Result<String, String> {
     if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
-        use std::io::Write as _;
-        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(summary) {
-            let _ = writeln!(file, "{md}");
-        }
+        let existing = std::fs::read_to_string(&summary).unwrap_or_default();
+        let _ = std::fs::write(&summary, summary_with(&existing, enforced.as_ref().unwrap_or_else(|md| md)));
     }
-    enforce(md, pass, std::env::var("KERNEL_PERF_GATE").ok().as_deref())
+    enforced
+}
+
+/// The job summary `existing` with the area report `report` added. The workflows run one area
+/// after another in one step, each adding to the same summary: a mode's note that heads a later
+/// area's report goes to the top of the summary instead (once), so the reason a finding does not
+/// block is the first thing it says, above the reports of areas that passed before it.
+fn summary_with(existing: &str, report: &str) -> String {
+    let Some(rest) = report.strip_prefix(WARN_NOTE) else { return format!("{existing}{report}\n") };
+    let note = if existing.contains(WARN_NOTE) { String::new() } else { format!("{WARN_NOTE}\n\n") };
+    format!("{note}{existing}{}\n", rest.trim_start_matches('\n'))
 }
 
 /// The result-number check alone (`--versions-only`, pull requests and merge groups): each case's
@@ -748,25 +846,20 @@ fn versions_gate(o: &Options, list: &[PathBuf], results: &[Value], base: &[Value
         .map(|((case, pr), b)| Finding { case: rel(case), unversioned: unversioned(pr, b), ..Finding::default() })
         .collect();
     let what = if o.ladder { "the ladder".to_string() } else { o.area.clone().unwrap_or_else(|| "every area".into()) };
-    let (md, pass) = versions_verdict(&what, &findings);
+    let mode = std::env::var("KERNEL_PERF_GATE").ok();
+    let (md, pass) = versions_verdict(&what, &findings, blocks(mode.as_deref()));
     let runs: Vec<Value> = findings.iter().map(|f| json!({"case": f.case, "unversioned": f.unversioned})).collect();
     crate::kernel_cases::save_json(&o.out, "perf.json", &runs)?;
     if std::env::var_os("GITHUB_ACTIONS").is_some() {
-        for line in annotations(&findings, &BTreeMap::new()) {
+        for line in annotations_as(&findings, &BTreeMap::new(), mode.as_deref()) {
             println!("{line}");
         }
     }
-    if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
-        use std::io::Write as _;
-        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(summary) {
-            let _ = writeln!(file, "{md}");
-        }
-    }
-    enforce(md, pass, std::env::var("KERNEL_PERF_GATE").ok().as_deref())
+    summarise(enforce(md, pass, mode.as_deref()))
 }
 
 /// The result-number check's verdict over `findings`, as Markdown, and whether it passes.
-pub(crate) fn versions_verdict(what: &str, findings: &[Finding]) -> (String, bool) {
+pub(crate) fn versions_verdict(what: &str, findings: &[Finding], blocking: bool) -> (String, bool) {
     let failing: Vec<&Finding> = findings.iter().filter(|f| f.unversioned.is_some()).collect();
     let mut md = format!(
         "### Result numbers against main: {what}\n\n{} cases compared: {} with another result and no new result number. \
@@ -777,12 +870,40 @@ pub(crate) fn versions_verdict(what: &str, findings: &[Finding]) -> (String, boo
     if !failing.is_empty() {
         md += "\n| Case | Result | Against main |\n|---|---|---|\n";
         for f in &failing {
-            let _ = writeln!(md, "| {} | **FAIL** | {} |", f.case, f.unversioned.as_deref().unwrap_or_default().replace('|', "/"));
+            let _ = writeln!(md, "| {} | {} | {} |", f.case, fail_label(blocking), f.unversioned.as_deref().unwrap_or_default().replace('|', "/"));
         }
-        md += &renumber_help(failing.len());
+        md += &renumber_help(&failing, blocking, None);
     }
     (md, failing.is_empty())
 }
+
+/// Whether the gate's mode (`KERNEL_PERF_GATE`) lets a failing verdict fail the check: not in
+/// `warn` (a run that reports, as the nightly does), as [`enforce`] decides. `older` (compared with
+/// an older main run) blocks: the merge queue would fail the same finding.
+pub(crate) fn blocks(mode: Option<&str>) -> bool {
+    mode != Some("warn")
+}
+
+/// Adds a line for each acceptance that names no case, labelled as the mode says (FAIL only when
+/// the check blocks), and returns whether there were none: on a run that does not fail, a typo in
+/// the list is shown, not reported as a failure.
+fn unknown_acceptances(md: &mut String, unknown: &[String], blocking: bool) -> bool {
+    let label = fail_label(blocking);
+    for c in unknown {
+        let _ = writeln!(md, "\n{label}: {ACCEPTED} accepts `{c}`, which is not a case under tests/kernel-cases/.");
+    }
+    unknown.is_empty()
+}
+
+/// A failing row's label: FAIL when the check blocks, else "shown (not blocking)", so a finding
+/// the check passes is never read as a failure.
+fn fail_label(blocking: bool) -> &'static str {
+    if blocking { "**FAIL**" } else { "shown (not blocking)" }
+}
+
+/// The note that opens a report the check does not fail, in each mode, saying why it does not.
+const WARN_NOTE: &str = "_Shown, not failed (KERNEL_PERF_GATE=warn): this run reports what it finds without failing the check. \
+     What is below would fail a run that blocks._";
 
 /// The gate's verdict as the mode says: `warn` (the repository variable KERNEL_PERF_GATE, for a
 /// rollout that reports before it blocks) passes a failing verdict, saying so; anything else fails
@@ -793,9 +914,8 @@ pub(crate) fn versions_verdict(what: &str, findings: &[Finding]) -> (String, boo
 pub(crate) fn enforce(md: String, pass: bool, mode: Option<&str>) -> Result<String, String> {
     match (pass, mode) {
         (true, _) => Ok(md),
-        (false, Some("warn")) => {
-            Ok(format!("{md}\n_The gate is in its warning-only rollout (KERNEL_PERF_GATE=warn): this would fail the check, and does not yet._\n"))
-        }
+        // The note comes first: it decides how the rest reads.
+        (false, Some("warn")) => Ok(format!("{WARN_NOTE}\n\n{md}")),
         (false, Some("older")) => Err(format!(
             "{md}\n_Compared with main's last finished rig run before this change's base (its run of the base itself was \
              cancelled or still running). Main's changes since passed this same check in the merge queue, so the difference \
@@ -812,20 +932,25 @@ pub(crate) fn enforce(md: String, pass: bool, mode: Option<&str>) -> Result<Stri
 /// so its build is incremental), and runs those areas and the ladder on both.
 ///
 /// `--base REF` (default `upstream/main`, else `origin/main`): the base, from its merge-base with
-/// HEAD. `--cli BIN` / `--base-cli BIN`: builds already made, instead of building. `--area AREA`
+/// HEAD. `--base-commit REF`: that commit itself, as a nightly finding's command names last night's
+/// main (a base that is not an ancestor of HEAD has another merge-base). `--cli BIN` / `--base-cli BIN`: builds already made, instead of building. `--area AREA`
 /// (repeatable), `--ladder` or `--all`: these instead of the plan's. `--jobs N`: cases at a time
 /// in the areas (the ladder runs one at a time). Output in `target/perf/<area>/`.
 pub fn run_local(rest: &[&str]) -> Result<(), String> {
     let arg = |name: &str| rest.iter().position(|a| *a == name).and_then(|i| rest.get(i + 1)).map(|s| s.to_string());
-    let base_ref = match arg("--base") {
+    let (base_ref, exact) = match base_arg(rest) {
         Some(r) => r,
-        None => ["upstream/main", "origin/main"]
-            .into_iter()
-            .find(|r| git(&["rev-parse", "--verify", "-q", r]).is_ok())
-            .ok_or("no upstream/main or origin/main: give --base REF")?
-            .to_string(),
+        None => (
+            ["upstream/main", "origin/main"]
+                .into_iter()
+                .find(|r| git(&["rev-parse", "--verify", "-q", r]).is_ok())
+                .ok_or("no upstream/main or origin/main: give --base REF")?
+                .to_string(),
+            false,
+        ),
     };
-    let merge_base = git(&["merge-base", "HEAD", &base_ref])?;
+    let merge_base =
+        if exact { git(&["rev-parse", "--verify", &format!("{base_ref}^{{commit}}")])? } else { git(&["merge-base", "HEAD", &base_ref])? };
     let merge_base = merge_base.trim();
     let mut areas: Vec<String> =
         rest.iter().enumerate().filter(|(_, a)| **a == "--area").filter_map(|(i, _)| rest.get(i + 1).map(|a| a.to_string())).collect();
@@ -898,6 +1023,13 @@ fn git(args: &[&str]) -> Result<String, String> {
     } else {
         Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()))
     }
+}
+
+/// `perf`'s base: `--base-commit REF` (the commit itself, `true`) or `--base REF` (its merge-base
+/// with HEAD, `false`).
+fn base_arg(rest: &[&str]) -> Option<(String, bool)> {
+    let arg = |name: &str| rest.iter().position(|a| *a == name).and_then(|i| rest.get(i + 1)).map(|s| s.to_string());
+    arg("--base-commit").map(|r| (r, true)).or_else(|| arg("--base").map(|r| (r, false)))
 }
 
 /// The rig areas the files changed since `merge_base` reach (committed or not), as CI's plan
@@ -1020,35 +1152,116 @@ fn built_exe(messages: &str) -> Option<String> {
 
 /// The commands that show a failing case on the author's machine: the gate on its area (or the
 /// ladder), then the case alone with the profiler, on this build and on main's.
+#[cfg(test)]
 pub(crate) fn reproduce(case: &str) -> String {
-    let scope = match case.split('/').next() {
+    reproduce_against(case, None)
+}
+
+/// [`reproduce`] for a nightly run against `nightly_base`: its first command is [`perf_command`].
+fn reproduce_against(case: &str, nightly_base: Option<&str>) -> String {
+    format!(
+        "{}      # the gate, as CI ran it\n\
+         SOLIDCRAFT_PROFILE=1 target/profiling/solidcraft-cli kernel-cases tests/kernel-cases/{case}      # where its time goes (and target/perf-base/target/profiling/ for main's)",
+        perf_command(case, nightly_base)
+    )
+}
+
+/// The command that checks `case` locally as CI compared it: for a pull request, the branch with
+/// its merge-base (`cargo xtask perf <scope>`); for a nightly run against `nightly_base`, this
+/// run's main commit with last night's itself (`--base-commit <commit>`), the comparison the
+/// nightly made.
+fn perf_command(case: &str, nightly_base: Option<&str>) -> String {
+    match nightly_base {
+        Some(base) => format!("cargo xtask perf --base-commit {base} {}", perf_scope(case)),
+        None => format!("cargo xtask perf {}", perf_scope(case)),
+    }
+}
+
+/// How a report introduces [`perf_command`]: before a push for a pull request, on main's commit
+/// for a nightly finding.
+fn local_intro(nightly_base: Option<&str>) -> &'static str {
+    match nightly_base {
+        Some(_) => "To see it on your machine, check out this run's main commit and run: ",
+        None => "Before you push, see it on your machine: ",
+    }
+}
+
+/// The `cargo xtask perf` scope that runs `case` as CI ran it: its area, or the ladder.
+fn perf_scope(case: &str) -> String {
+    match case.split('/').next() {
         Some("ladder") | None => "--ladder".to_string(),
         Some(area) => format!("--area {area}"),
-    };
-    format!(
-        "cargo xtask perf {scope}      # the gate, as CI ran it\n\
-         SOLIDCRAFT_PROFILE=1 target/profiling/solidcraft-cli kernel-cases tests/kernel-cases/{case}      # where its time goes (and target/perf-base/target/profiling/ for main's)"
-    )
+    }
 }
 
 /// One GitHub error annotation per failing case not accepted: `::error title=…::message`. The
 /// message is one line, as the workflow command needs; `%`, CR and LF are escaped as GitHub reads them.
+#[cfg(test)]
 pub(crate) fn annotations(findings: &[Finding], accepted: &BTreeMap<String, String>) -> Vec<String> {
+    annotations_as(findings, accepted, None)
+}
+
+/// [`annotations`] in the gate's `mode`: when the check does not block ([`blocks`]), each is a
+/// warning titled "(not blocking)" and says first why it does not block, so that nobody reads a
+/// finding the check passes as a failure of their change. Each ends with the command that checks
+/// the case on the developer's own machine before the next push.
+pub(crate) fn annotations_as(findings: &[Finding], accepted: &BTreeMap<String, String>, mode: Option<&str>) -> Vec<String> {
+    annotations_against(findings, accepted, mode, None)
+}
+
+/// [`annotations_as`] for a run against `nightly_base`, last night's main commit (the nightly sets
+/// `KERNEL_PERF_BASE_SHA`): its findings are main's own, so the command that checks one locally
+/// compares main with that commit (`cargo xtask perf --base-commit <commit>`). Merging main into a branch,
+/// the advice for a pull request's finding, would compare with main as it is now and could not
+/// show a difference main brought since last night.
+pub(crate) fn annotations_against(
+    findings: &[Finding],
+    accepted: &BTreeMap<String, String>,
+    mode: Option<&str>,
+    nightly_base: Option<&str>,
+) -> Vec<String> {
+    let blocking = blocks(mode);
+    let level = if blocking { "error" } else { "warning" };
+    let why = match mode {
+        Some("warn") => "Not blocking (KERNEL_PERF_GATE=warn): this run reports what it finds. The job summary says what it means and what to do.",
+        _ => "",
+    };
     let escape = |s: &str| s.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A");
+    // A property (the title) also escapes the colon and the comma that end it.
+    let title = |name: &str, case: &str| {
+        let name = if blocking { name.to_string() } else { format!("{name} (not blocking)") };
+        escape(&format!("{name}: {case}")).replace(':', "%3A").replace(',', "%2C")
+    };
+    // A finding that does not block says why first, so nobody reads it as their failure.
+    let message = |finding: String, help: &str, case: &str| {
+        let local = match nightly_base {
+            Some(base) => format!(
+                " To check it on your machine, check out this run's main commit and run `{}`: it builds that commit and last night's main ({base}) and compares them.",
+                perf_command(case, Some(base))
+            ),
+            None => format!(
+                " Before you push again, check it on your machine: `cargo xtask perf {}` builds your branch and its merge-base with upstream/main, then compares them. Merge the current upstream/main into your branch first: CI compares with main as it is now, and an older merge-base can hide a difference that main brought.",
+                perf_scope(case)
+            ),
+        };
+        let text = match (blocking, help.is_empty()) {
+            (true, true) => format!("{finding}.{local}"),
+            (true, false) => format!("{finding}. {help}{local}"),
+            (false, _) => format!("{why} Finding: {finding}.{local}"),
+        };
+        escape(&text)
+    };
     let numbers = findings.iter().filter_map(|f| {
         let m = f.unversioned.as_ref()?;
-        let title = escape(&format!("Result number: {}", f.case)).replace(':', "%3A").replace(',', "%2C");
-        Some(format!("::error title={title}::{}", escape(m)))
+        Some(format!("::{level} title={}::{}", title("Result number", &f.case), message(m.clone(), "", &f.case)))
     });
     findings
         .iter()
         .filter(|f| !f.fails.is_empty() && !covered(f, accepted))
         .map(|f| {
-            // A property (the title) also escapes the colon and the comma that end it.
-            let title = escape(&format!("Speed and quality gate: {}", f.case)).replace(':', "%3A").replace(',', "%2C");
             let help = "This change makes the case dramatically slower or worse than on main (confirmed by repeated runs). \
                         The job summary says what it means and what to do: fix it, or ask a maintainer to accept it.";
-            format!("::error title={title}::{}", escape(&format!("{}. {help}", f.fails.join("; "))))
+            format!("::{level} title={}::{}", title("Speed and quality gate", &f.case), message(f.fails.join("; "), help, &f.case))
         })
         .chain(numbers)
         .collect()
@@ -1698,7 +1911,7 @@ echo 'RESULT'
     fn only_the_warning_only_rollout_reports_without_failing() {
         assert_eq!(enforce("ok".into(), true, Some("warn")), Ok("ok".into()));
         let warned = enforce("bad".into(), false, Some("warn")).unwrap();
-        assert!(warned.starts_with("bad") && warned.contains("warning-only rollout"), "{warned}");
+        assert!(warned.ends_with("bad") && warned.starts_with("_Shown, not failed (KERNEL_PERF_GATE=warn)"), "{warned}");
         assert_eq!(enforce("bad".into(), false, None), Err("bad".into()));
         // Compared with an older main run, a finding still fails: the merge queue would fail it.
         let older = enforce("bad".into(), false, Some("older")).unwrap_err();
@@ -2031,5 +2244,206 @@ echo 'RESULT'
         let both = Finding { fails: vec!["slower".into()], ..f };
         let (md, pass) = verdict("a", std::slice::from_ref(&both), &BTreeMap::new(), 1);
         assert!(!pass && md.contains("1 dramatically slower or worse, 1 with another result and no new result number, 0 accepted"), "{md}");
+    }
+
+    /// #28168: a finding the check passes (an older main run, or a run that only reports) is one
+    /// yellow `::warning` titled "(not blocking)" that says why first, never the red error that
+    /// says "This change makes", so nobody reads main's own difference as their failure. Any other
+    /// mode, or none, keeps the error.
+    #[test]
+    fn a_finding_the_check_passes_is_a_warning_that_says_it_does_not_block() {
+        let slow = Finding { case: "fillets/2852".into(), fails: vec!["slower: 0.38 s vs 0.05 s (7.6×)".into()], ..Finding::default() };
+        let mode = "warn";
+        let lines = annotations_as(std::slice::from_ref(&slow), &BTreeMap::new(), Some(mode));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("::warning title=Speed and quality gate (not blocking)%3A fillets/2852::Not blocking"), "{mode}: {}", lines[0]);
+        assert!(lines[0].contains("Finding: slower: 0.38 s vs 0.05 s (7.6×).") && !lines[0].contains("This change makes"), "{}", lines[0]);
+        for mode in [None, Some("fail"), Some("WARN ")] {
+            let lines = annotations_as(std::slice::from_ref(&slow), &BTreeMap::new(), mode);
+            assert!(
+                lines[0].starts_with("::error title=Speed and quality gate%3A fillets/2852::slower") && lines[0].contains("This change makes"),
+                "{mode:?}: {}",
+                lines[0]
+            );
+        }
+    }
+
+    /// The report a check does not fail opens with why, and says neither FAIL nor "Why this fails":
+    /// the summary page is what an author reads first. A blocking report keeps both.
+    /// CodeRabbit on #28191: a nightly finding (main against last night's main) tells the developer
+    /// to compare with that commit, not to merge main, which would compare with main as it is now
+    /// and hide a difference main brought. A pull request's finding keeps the merge advice, and
+    /// neither message carries a run of spaces from a broken line continuation.
+    #[test]
+    fn a_nightly_finding_is_checked_against_last_nights_main() {
+        let f = Finding { case: "fillets/2852".into(), fails: vec!["2.4x slower".into()], ..Finding::default() };
+        let nightly = annotations_against(std::slice::from_ref(&f), &BTreeMap::new(), Some("warn"), Some("0123abcd"));
+        assert!(nightly[0].contains("cargo xtask perf --base-commit 0123abcd --area fillets"), "{}", nightly[0]);
+        assert!(!nightly[0].contains("Merge the current upstream/main"), "{}", nightly[0]);
+        let pr = annotations_against(std::slice::from_ref(&f), &BTreeMap::new(), None, None);
+        assert!(pr[0].contains("cargo xtask perf --area fillets") && pr[0].contains("Merge the current upstream/main"), "{}", pr[0]);
+        assert_eq!(pr, annotations_as(std::slice::from_ref(&f), &BTreeMap::new(), None));
+        for line in nightly.iter().chain(&pr) {
+            assert!(!line.contains("  "), "{line}");
+        }
+    }
+
+    /// #28191 review: `--base-commit REF` compares with that commit itself, `--base REF` with its
+    /// merge-base with HEAD. A nightly command names last night's main with `--base-commit`: a run
+    /// started by hand can take a base that is not an ancestor of HEAD, and its merge-base would be
+    /// another commit than the one the nightly compared with.
+    #[test]
+    fn base_commit_names_the_commit_itself() {
+        assert_eq!(base_arg(&["--base-commit", "0123abcd", "--area", "fillets"]), Some(("0123abcd".into(), true)));
+        assert_eq!(base_arg(&["--base", "upstream/main"]), Some(("upstream/main".into(), false)));
+        assert_eq!(base_arg(&["--area", "fillets"]), None);
+        assert!(perf_command("fillets/2852", Some("0123abcd")).starts_with("cargo xtask perf --base-commit 0123abcd "));
+    }
+
+    /// #28191 review: a nightly run's job summary names the command its annotations name. Against
+    /// last night's main, the slowdown's step 1 and the result-number help both say
+    /// `cargo xtask perf --base <commit>` on this run's main commit; the pull-request summary keeps
+    /// the plain command, which would compare main with itself on a nightly finding.
+    #[test]
+    fn a_nightly_summary_checks_against_last_nights_main() {
+        let slow = Finding { case: "fillets/2852".into(), fails: vec!["slower: 0.38 s vs 0.05 s (7.6×)".into()], ..Finding::default() };
+        let renumbered = Finding { case: "drafts/7".into(), unversioned: Some("another result".into()), ..Finding::default() };
+        let findings = [slow, renumbered];
+        let (nightly, _) = verdict_against("every area", &findings, &BTreeMap::new(), 2, false, false, Some("0123abcd"));
+        assert!(nightly.contains("with this run's main commit checked out") && nightly.contains("last night's main (0123abcd)"), "{nightly}");
+        assert!(nightly.contains("   cargo xtask perf --base-commit 0123abcd --area fillets      # the gate"), "{nightly}");
+        assert!(nightly.contains("check out this run's main commit and run: `cargo xtask perf --base-commit 0123abcd --area drafts`"), "{nightly}");
+        let (pr, _) = verdict_with("every area", &findings, &BTreeMap::new(), 2, false, false);
+        assert!(!pr.contains("--base"), "{pr}");
+        assert!(
+            pr.contains("   cargo xtask perf --area fillets      # the gate")
+                && pr.contains("Before you push, see it on your machine: `cargo xtask perf --area drafts`"),
+            "{pr}"
+        );
+    }
+
+    /// #28191 review: the result-number help agrees with how many cases it names. One case
+    /// "fails on its result number" (or "is flagged"); two "fail on their result number" (or
+    /// "are flagged"), in a blocking and a non-blocking report.
+    #[test]
+    fn result_number_help_for_several_cases_reads_in_the_plural() {
+        let case = |c: &str| Finding { case: c.into(), unversioned: Some("another result".into()), ..Finding::default() };
+        let two = [case("fillets/x"), case("drafts/y")];
+        let (blocking, _) = versions_verdict("every area", &two, true);
+        assert!(blocking.contains("**Why these 2 cases fail on their result number.**"), "{blocking}");
+        let (shown, _) = versions_verdict("every area", &two, false);
+        assert!(shown.contains("**Why these 2 cases are flagged, without blocking, on their result number.**"), "{shown}");
+        let (one, _) = versions_verdict("every area", &two[..1], true);
+        assert!(one.contains("**Why this case fails on its result number.**"), "{one}");
+    }
+
+    #[test]
+    fn a_report_the_check_passes_starts_with_why_and_never_says_fail() {
+        let slow = Finding { case: "fillets/2852".into(), fails: vec!["slower: 0.38 s vs 0.05 s (7.6×)".into()], ..Finding::default() };
+        let stale: BTreeMap<String, String> = [("fillets/other".to_string(), "3x why".to_string())].into();
+        let mode = "warn";
+        let (md, pass) = verdict_with("fillets", std::slice::from_ref(&slow), &stale, 2, true, blocks(Some(mode)));
+        let md = enforce(md, pass, Some(mode)).expect("a mode that does not block passes");
+        assert!(md.starts_with("_Shown, not failed"), "{md}");
+        assert!(!md.contains("**FAIL**") && !md.contains("Why this fails"), "{md}");
+        assert!(md.contains("| fillets/2852 | shown (not blocking) |") && md.contains("cargo xtask perf --area fillets"), "{md}");
+        let (md, pass) = verdict_with("fillets", std::slice::from_ref(&slow), &stale, 2, true, true);
+        let md = enforce(md, pass, None).expect_err("a blocking run fails");
+        assert!(md.contains("| fillets/2852 | **FAIL** |") && md.contains("**Why this fails.**"), "{md}");
+    }
+
+    /// Main's result-number check, which pull requests still run: in a run that does not block the
+    /// row is "shown (not blocking)" and its help says why; against an older main run (`older`) it
+    /// is an error, as the merge queue would fail it (c689a2c1db); blocking, it stays FAIL.
+    #[test]
+    fn a_result_number_is_shown_only_where_the_check_does_not_block() {
+        let f = Finding {
+            case: "fillets/x".into(),
+            unversioned: Some("result changed without a new result number: feature 2".into()),
+            ..Finding::default()
+        };
+        let (md, pass) = versions_verdict("fillets", std::slice::from_ref(&f), false);
+        assert!(!pass, "the verdict still fails; the mode decides whether the check does");
+        assert!(md.contains("| fillets/x | shown (not blocking) | result changed") && !md.contains("**FAIL**"), "{md}");
+        assert!(md.contains("**Why this case is flagged, without blocking, on its result number.**"), "{md}");
+        let notes = annotations_as(std::slice::from_ref(&f), &BTreeMap::new(), Some("older"));
+        assert!(notes[0].starts_with("::error title=Result number%3A fillets/x::result changed"), "{}", notes[0]);
+        let (md, _) = versions_verdict("fillets", std::slice::from_ref(&f), true);
+        assert!(md.contains("| fillets/x | **FAIL** |") && md.contains("**Why this case fails on its result number.**"), "{md}");
+        assert!(
+            annotations_as(std::slice::from_ref(&f), &BTreeMap::new(), None)[0]
+                .starts_with("::error title=Result number%3A fillets/x::result changed")
+        );
+    }
+
+    /// Every finding, blocking or not, ends with the command that checks its case on the
+    /// developer's machine before the next push: the area, or the ladder.
+    #[test]
+    fn every_finding_says_how_to_check_it_locally_before_the_next_push() {
+        let sweep = Finding { case: "sweeps/4683-cut".into(), fails: vec!["slower: 4.03 s vs 0.55 s (7.4×)".into()], ..Finding::default() };
+        let ladder = Finding {
+            case: "ladder/07-fillets/012-x".into(),
+            unversioned: Some("result changed without a new result number: feature 2".into()),
+            ..Finding::default()
+        };
+        let both = [sweep, ladder];
+        for mode in [None, Some("older"), Some("warn")] {
+            let lines = annotations_as(&both, &BTreeMap::new(), mode);
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert!(lines[0].contains("Before you push again, check it on your machine: `cargo xtask perf --area sweeps` builds your branch and its merge-base with upstream/main"), "{mode:?}: {}", lines[0]);
+            assert!(lines[1].contains("`cargo xtask perf --ladder`"), "{mode:?}: {}", lines[1]);
+        }
+        for blocking in [true, false] {
+            let (md, _) = versions_verdict("ladder", &both[1..], blocking);
+            assert!(md.contains("Before you push, see it on your machine: `cargo xtask perf --ladder`."), "{md}");
+        }
+        // The local base is the merge-base: the annotation says to merge main first, so it is CI's.
+        let lines = annotations_as(&both[..1], &BTreeMap::new(), None);
+        assert!(lines[0].contains("Merge the current upstream/main into your branch first"), "{}", lines[0]);
+    }
+
+    /// An acceptance that names no case is FAIL and fails the check only when the check blocks;
+    /// on a run that only shows (the nightly's `warn`) it is labelled "shown (not
+    /// blocking)", as every other finding there, and the run still passes. A list naming only
+    /// real cases adds nothing.
+    #[test]
+    fn an_acceptance_of_no_case_is_labelled_as_the_mode_says() {
+        let unknown = vec!["ladder/01-primitives/999-none".to_string()];
+        let mut blocking = String::new();
+        assert!(!unknown_acceptances(&mut blocking, &unknown, true));
+        assert!(
+            blocking.contains("**FAIL**: tests/kernel-cases/SLOWDOWNS_ACCEPTED accepts `ladder/01-primitives/999-none`, which is not a case"),
+            "{blocking}"
+        );
+        let mode = Some("warn");
+        let mut shown = String::new();
+        assert!(!unknown_acceptances(&mut shown, &unknown, blocks(mode)));
+        assert!(shown.contains("shown (not blocking): tests/kernel-cases/SLOWDOWNS_ACCEPTED accepts"), "{mode:?}: {shown}");
+        assert!(!shown.contains("FAIL"), "{mode:?}: {shown}");
+        // The check's verdict is the mode's: a run that does not block passes with the line.
+        assert!(enforce(shown.clone(), false, mode).is_ok(), "{mode:?}");
+        // against an older main run the line fails the check, as every other finding there
+        let mut older = String::new();
+        assert!(!unknown_acceptances(&mut older, &unknown, blocks(Some("older"))));
+        assert!(older.contains("**FAIL**") && enforce(older, false, Some("older")).is_err());
+        let mut none = String::new();
+        assert!(unknown_acceptances(&mut none, &[], true));
+        assert!(none.is_empty());
+    }
+
+    /// The mode's note starts the job summary when an area that passed reported before the area
+    /// whose finding it explains (review of #28191): the workflows run their areas one after another
+    /// into one summary. The note is put there once, and every report keeps its place below it.
+    #[test]
+    fn the_mode_note_starts_the_summary_above_earlier_areas() {
+        let first = summary_with("", "area a: passed");
+        let second = summary_with(&first, &format!("{WARN_NOTE}\n\narea b: slower"));
+        assert!(second.starts_with(WARN_NOTE), "{second}");
+        assert!(second.find("area a").unwrap() < second.find("area b").unwrap(), "{second}");
+        let third = summary_with(&second, &format!("{WARN_NOTE}\n\narea c: slower"));
+        assert_eq!(third.matches(WARN_NOTE).count(), 1, "{third}");
+        assert!(third.ends_with("area b: slower\narea c: slower\n"), "{third}");
+        // a run whose first area has the note reads as before
+        assert_eq!(summary_with("", &format!("{WARN_NOTE}\n\narea a")), format!("{WARN_NOTE}\n\narea a\n"));
     }
 }

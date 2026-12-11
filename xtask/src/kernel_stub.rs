@@ -22,8 +22,8 @@ pub const ROOTS: &[&str] = &["solidcraft", "solidcraft-cli"];
 pub const STUB_FEATURE: &str = "kernel-stub";
 
 /// Crates in the solidcore subtree that a stub build keeps beyond the open ones any crate may name
-/// ([`crate::layers::NEUTRAL_CRATES`]: `cad-values`, `cad-mesh`, `cad-refusals` and the open maths
-/// crates, which a build with no kernel still has, docs/design/kernel-layer.md §3).
+/// ([`crate::layers::NEUTRAL_CRATES`]: `cad-values`, `cad-mesh`, `cad-refusals`, `solidcore-failure`
+/// and the open maths crates, which a build with no kernel still has, docs/design/kernel-layer.md §3).
 /// `solidcore-record` is the exchange record, kept only until its schema moves to the neutral crate
 /// (§3, the neutral crate's steps 4 and 5); then it leaves this list.
 pub const KEPT: &[&str] = &["solidcore-record"];

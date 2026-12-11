@@ -2631,6 +2631,16 @@ pub fn trim_raise_distance(
             return Ok(distance);
         }
     }
+    if let CurveKind::Line(line) = trim.kind() {
+        // On this face line_trim_data has no enclosure at any fit. Keep the
+        // performed drop's distance without projecting the rail back onto
+        // the very same wall just to determine an unused fit tolerance.
+        if single_screw_wall_for_fit(k, b, e, eu).is_some()
+            && matches!(line_trim_data(b, eu, line), Ok(None))
+        {
+            return Ok(upstream);
+        }
+    }
     // A tolerance the healer raised to cover a gap leaves the fit as it was.
     let fit = fit_tolerance(k, b, e)?;
     // A bound above both twice the drop distance and the check's edge tolerance limit
@@ -2957,6 +2967,56 @@ fn trim_gap_parameters(
     ts.sort_by(f64::total_cmp);
     ts.dedup();
     Ok(ts)
+}
+
+/// The two uses of a rational rail on the same live offset screw, as it
+/// stands while its offset trims are replaced. Require both uses, the
+/// evaluable space curve and the owner tolerance the gap function reads.
+/// Other surface evaluators and incomplete topology retain the ordinary
+/// fit, including its preparation and error reporting.
+fn single_screw_wall_for_fit(k: &Kernel, b: &Brep, e: EdgeId, eu: EdgeuseId) -> Option<()> {
+    if k.cancel_token()
+        .is_some_and(crate::kernel::CancelToken::requires_work_polls)
+    {
+        return None;
+    }
+    let rec = b.edge(e).ok()?;
+    let CurveKind::BSpline(rail) = rec.curve.as_ref()?.kind() else {
+        return None;
+    };
+    let span = rec.interval;
+    let domain = rail.natural_interval();
+    if !(domain.min() <= span.min() && span.min() < span.max() && span.max() <= domain.max()) {
+        return None;
+    }
+    let [a, z] = *rec.edgeuses.as_slice() else {
+        return None;
+    };
+    if (eu != a && eu != z) || a == z {
+        return None;
+    }
+    let face = crate::topology::edgeuse::p1::face(b, eu).ok()??;
+    for use_id in [a, z] {
+        if edge(b, use_id).ok()?? != e
+            || crate::topology::edgeuse::p1::face(b, use_id).ok()?? != face
+        {
+            return None;
+        }
+    }
+    let face_record = b.face(face).ok()?;
+    let surface = face_record.surface.as_ref()?;
+    let sweep = surface.procedural_sweep()?.sweep;
+    sweep.normal_offset_source()?;
+    // A replacement face can hold a surface still owned by the source face.
+    // The drop reads the zone recorded for the owner the surface reaches.
+    // The fit also reads the current face's zone directly from this B-rep.
+    let zone = surface.face_zone_tol_3d().ok()??;
+    if surface.owner()? != surface.face().ok()??
+        || zone.to_bits() != face_record.tolerance.to_bits()
+    {
+        return None;
+    }
+    (!surface.has_trim_cache()).then_some(())
 }
 
 /// Not upstream (#18166): whether the tolerance `lowered` covers the proved distance `bound`
@@ -4075,25 +4135,9 @@ fn line_trim_bound(
     fit: f64,
     [enough, over]: [f64; 2],
 ) -> Result<Option<f64>> {
-    use crate::query::curve_surface_gap::{line_evaluation_slack, plane_uv_lipschitz};
-    let Some(fu) = faceuse(b, eu)? else {
+    let Some((nurb, slack)) = line_trim_data(b, eu, l)? else {
         return Ok(None);
     };
-    let Some(f) = faceuse_face(b, fu)? else {
-        return Ok(None);
-    };
-    let Some(surface) = b.face(f)?.surface.as_ref() else {
-        return Ok(None);
-    };
-    let nurb = l.base_with_nurb()?.into_owned();
-    let cpts = nurb.control_points()?.to_vec();
-    let Some(d) = line_evaluation_slack(l, true) else {
-        return Ok(None);
-    };
-    let Some(lip) = plane_uv_lipschitz(surface, &cpts, d) else {
-        return Ok(None);
-    };
-    let slack = lip * d * (1.0 + 4.0 * f64::EPSILON);
     // (the NURB's bound is shown within `enough` less the slack, so that a bound found within
     // it still leaves the line within `enough` up to its rounding)
     let enough = ((enough - slack) * (1.0 - 4.0 * f64::EPSILON)).max(0.0);
@@ -4107,6 +4151,35 @@ fn line_trim_bound(
         (x + slack) * (1.0 + 4.0 * f64::EPSILON)
     };
     Ok(bound.is_finite().then_some(bound))
+}
+
+/// The NURB and the surface-space slack of a UV line. No fit tolerance is
+/// used until both are available.
+fn line_trim_data(
+    b: &Brep,
+    eu: EdgeuseId,
+    line: &crate::curve::line::Line,
+) -> Result<Option<(BSplineCurve, f64)>> {
+    use crate::query::curve_surface_gap::{line_evaluation_slack, plane_uv_lipschitz};
+    let Some(fu) = faceuse(b, eu)? else {
+        return Ok(None);
+    };
+    let Some(f) = faceuse_face(b, fu)? else {
+        return Ok(None);
+    };
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let nurb = line.base_with_nurb()?.into_owned();
+    let cpts = nurb.control_points()?.to_vec();
+    let Some(d) = line_evaluation_slack(line, true) else {
+        return Ok(None);
+    };
+    let Some(lip) = plane_uv_lipschitz(surface, &cpts, d) else {
+        return Ok(None);
+    };
+    let slack = lip * d * (1.0 + 4.0 * f64::EPSILON);
+    Ok(Some((nurb, slack)))
 }
 
 /// Not upstream (#18166): raises each vertex of `e` to cover its distance to the ends of all

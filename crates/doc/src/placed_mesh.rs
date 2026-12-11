@@ -117,13 +117,21 @@ impl PlacedMesh {
     }
 
     pub(super) fn mesh(&self) -> Arc<Mesh> {
-        Arc::new(self.moved(&reference_mesh(&self.body, &self.mesh, self.tolerance)))
+        Arc::new(self.moved(&reference_mesh(&self.body, &self.mesh, &self.plans, self.tolerance)))
     }
 
     /// The definition's display plan at quality `q` (made once, in its own cell), moved here.
     pub(super) fn plan(&self, q: crate::display_quality::DisplayQuality, name: &str) -> Option<Arc<TessPlan>> {
         let source = definition_plan(&self.body, self.plans.get(q.index())?, q, name)?;
         Some(Arc::new(kernel::transformed_plan(&source, &self.transform)))
+    }
+
+    /// The definition's display plan at quality `q`, made once in its own cell
+    /// ([`ModelBody::warm_plan_in_place`]).
+    pub(super) fn warm_plan(&self, q: crate::display_quality::DisplayQuality, name: &str) {
+        if let Some(cell) = self.plans.get(q.index()) {
+            let _ = definition_plan(&self.body, cell, q, name);
+        }
     }
 
     /// The definition's display plan mesh at quality `q`, moved here.
@@ -134,7 +142,7 @@ impl PlacedMesh {
 
     /// The definition's reference mesh (shared by every placement of it) and this placement.
     pub(super) fn source_mesh(&self) -> (Arc<Mesh>, crate::Mat) {
-        (reference_mesh(&self.body, &self.mesh, self.tolerance), self.transform)
+        (reference_mesh(&self.body, &self.mesh, &self.plans, self.tolerance), self.transform)
     }
 
     /// The definition's display plan mesh at quality `q` (shared by every placement of it) and
@@ -241,9 +249,24 @@ pub(super) fn definition_plan(
     .clone()
 }
 
-pub(super) fn reference_mesh(body: &Body, mesh: &OnceLock<Arc<Mesh>>, tolerance: f64) -> Arc<Mesh> {
+/// The reference mesh of a definition `body`, made once in `mesh`. Where its display plan is made
+/// already (in `plans`) at this very tolerance, as Normal quality's is, the mesh is that plan's,
+/// to the bit the one planning the body again gives.
+pub(super) fn reference_mesh(body: &Body, mesh: &OnceLock<Arc<Mesh>>, plans: &[OnceLock<Option<Arc<TessPlan>>>; 4], tolerance: f64) -> Arc<Mesh> {
     mesh.get_or_init(|| {
-        let mut mesh = body.mesh(&solidcraft_kernel::MeshTolerance { chord: tolerance, angle: Some(kernel::DISPLAY_ANGLE) }).unwrap_or_default();
+        let t = solidcraft_kernel::MeshTolerance { chord: tolerance, angle: Some(kernel::DISPLAY_ANGLE) };
+        let q = crate::display_quality::DisplayQuality::Normal;
+        let planned_at = || solidcraft_kernel::MeshTolerance { chord: q.chord(body.size()), angle: Some(q.angle()) };
+        let plan = plans.get(q.index()).and_then(OnceLock::get).and_then(Option::as_ref).filter(|_| planned_at().key() == t.key());
+        let made = match plan {
+            Some(plan) => {
+                #[cfg(test)]
+                super::cost_tests::count_planned_mesh();
+                body.mesh_with_plan(&t, plan)
+            }
+            None => body.mesh(&t),
+        };
+        let mut mesh = made.unwrap_or_default();
         if let Some((positions, triangles)) = body.triangle_mesh() {
             mesh.edges = mesh_outlines(positions, triangles, body.fan_diagonals().unwrap_or_default());
             mesh.display_only_edges = true;

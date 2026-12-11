@@ -4083,3 +4083,160 @@ fn a_face_is_the_whole_patch_only_as_its_four_natural_sides() {
     bad[0].tolerance = f64::NAN;
     assert!(boundary_covers(&surface, &bad, None, margin, 1.0).is_err());
 }
+
+/// Snapping a start that is a rounding before the interval's, where an interior knot already sits
+/// on the interval's start (and the same at the end), once made a run of `degree + 2`, which the
+/// record refuses. The curve on the interval is the one it was.
+#[test]
+fn snapping_end_knots_never_passes_the_degree_plus_one() {
+    let e = 5.5e-17;
+    for degree in [1, 3] {
+        for (first, last) in [(-e, 1.0), (0.0, 1.0 + 4e-16)] {
+            // The interval's end that is off carries an interior knot exactly on it.
+            let mut knots = vec![first; degree + 1];
+            if first != 0.0 {
+                knots.push(0.0);
+            }
+            knots.push(0.5);
+            if last != 1.0 {
+                knots.push(1.0);
+            }
+            knots.extend(std::iter::repeat_n(last, degree + 1));
+            let points: Vec<[f64; 2]> = (0..knots.len() - degree - 1)
+                .map(|i| [i as f64, (i * i) as f64])
+                .collect();
+            let before = Curve2::Spline {
+                knots: knots.clone(),
+                points: points.clone(),
+            };
+            let (mut k, mut p) = (knots, points);
+            assert!(snap_end_knots(&mut k, &mut p, [0.0, 1.0], 1e-9));
+            assert_eq!(k.first(), Some(&0.0));
+            assert_eq!(k.last(), Some(&1.0));
+            assert_eq!(k.len(), p.len() + degree + 1);
+            assert!((0..p.len()).all(|i| k[i] < k[i + degree + 1]), "{k:?}");
+            let after = Curve2::Spline {
+                knots: k,
+                points: p,
+            };
+            for s in 1..64 {
+                let t = f64::from(s) / 64.0;
+                let (a, b) = (eval(&before, t).unwrap(), eval(&after, t).unwrap());
+                assert!(
+                    (a[0] - b[0]).abs() <= 1e-9 && (a[1] - b[1]).abs() <= 1e-9,
+                    "degree {degree} at {t}: {a:?} {b:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A non-rational patch far from the origin whose fourth side is a real 1e-5 mm micro-edge is
+/// not collapsed (unlike a scale-relative `1e-9 * (1 + size)` check, which at `x = 1e6` would
+/// treat a `1e-5` mm edge as a single point), while a rational corner patch translated far from
+/// the origin still proves its three non-collapsed edges via the shared rational bound.
+#[test]
+fn collapsed_side_check_keeps_micro_edge_and_far_rational_corner() {
+    let shift = 1_000_000.0;
+    let micro = 1e-5;
+    let p = |x: f64, y: f64, z: f64| [x + shift, y, z];
+
+    // Non-rational patch at x = 1e6 with a genuine 1e-5 mm u = 0 edge: 3 uses must NOT cover
+    // it because the 1e-5 mm side is not collapsed.
+    let micro_patch = Surface::Spline {
+        u_knots: vec![0., 0., 1., 1.],
+        v_knots: vec![0., 0., 1., 1.],
+        points: vec![
+            vec![p(0., 0., 0.), p(0., micro, 0.)],
+            vec![p(10., 0., 0.), p(10., 10., 0.)],
+        ],
+    };
+    let three_edges = vec![
+        (line(p(0., 0., 0.), p(10., 0., 0.)), [0., 1.]),
+        (line(p(0., micro, 0.), p(10., 10., 0.)), [0., 1.]),
+        (line(p(10., 0., 0.), p(10., 10., 0.)), [0., 1.]),
+    ];
+    assert_eq!(
+        boundary_covers(
+            &micro_patch,
+            &uses_with(&three_edges),
+            None,
+            SURFACE_GAP_MARGIN,
+            1.0
+        )
+        .unwrap(),
+        None
+    );
+
+    // Rational corner patch translated to x = 1e6: the collapsed u = 0 side has distinct
+    // weights [1, CONIC_W, 1] and O(eps * 1e6) homogeneous rounding, and still covers its
+    // three boundary edges.
+    let net = [
+        [p(3., 0., 3.), p(3., 0., 3.), p(3., 0., 3.)],
+        [p(0., 0., 3.), p(0.75, 0.75, 0.75), p(3., 0., 0.)],
+        [p(0., 3., 3.), p(0., 3., 0.), p(3., 3., 0.)],
+    ];
+    let w = [1.0, CONIC_W, 1.0];
+    let far_corner = Surface::RationalSpline {
+        u_knots: vec![0., 0., 0., 1., 1., 1.],
+        v_knots: vec![0., 0., 0., 1., 1., 1.],
+        homogeneous: net
+            .iter()
+            .zip(w)
+            .map(|(row, wi)| {
+                row.iter()
+                    .zip(w)
+                    .map(|(pt, wj)| homogeneous(*pt, wi * wj))
+                    .collect()
+            })
+            .collect(),
+    };
+    let far_edges = vec![
+        (conic(p(3., 0., 3.), p(0., 0., 3.), p(0., 3., 3.)), [0., 1.]),
+        (conic(p(0., 3., 3.), p(0., 3., 0.), p(3., 3., 0.)), [0., 1.]),
+        (conic(p(3., 3., 0.), p(3., 0., 0.), p(3., 0., 3.)), [0., 1.]),
+    ];
+    let gaps = boundary_covers(
+        &far_corner,
+        &uses_with(&far_edges),
+        None,
+        SURFACE_GAP_MARGIN,
+        1.0,
+    )
+    .unwrap()
+    .expect("far rational corner patch's three non-collapsed edges");
+    assert_eq!(gaps.len(), 3);
+    assert!(gaps.iter().all(|g| *g < 1e-6), "{gaps:?}");
+
+    // Non-rational three-use face at x = 1e7 mm whose collapsed u = 0 side differs by 1 ULP
+    // (~1.86e-9 mm > 1e-9 mm): still recognized as collapsed so boundary_covers succeeds.
+    let far_x = 10_000_000.0_f64;
+    let far_x_ulp = far_x.next_up();
+    let one_ulp_patch = Surface::Spline {
+        u_knots: vec![0., 0., 1., 1.],
+        v_knots: vec![0., 0., 1., 1.],
+        points: vec![
+            vec![[far_x, 0., 0.], [far_x_ulp, 0., 0.]],
+            vec![[far_x + 10., 0., 0.], [far_x + 10., 10., 0.]],
+        ],
+    };
+    let one_ulp_edges = vec![
+        (line([far_x, 0., 0.], [far_x + 10., 0., 0.]), [0., 1.]),
+        (line([far_x_ulp, 0., 0.], [far_x + 10., 10., 0.]), [0., 1.]),
+        (
+            line([far_x + 10., 0., 0.], [far_x + 10., 10., 0.]),
+            [0., 1.],
+        ),
+    ];
+    let ulp_gaps = boundary_covers(
+        &one_ulp_patch,
+        &uses_with(&one_ulp_edges),
+        None,
+        SURFACE_GAP_MARGIN,
+        1.0,
+    )
+    .unwrap()
+    .expect("one-ulp collapsed side at x = 1e7 mm still covers its three edges");
+    assert_eq!(ulp_gaps.len(), 3);
+    assert!(ulp_gaps.iter().all(|g| *g < 1e-6), "{ulp_gaps:?}");
+}

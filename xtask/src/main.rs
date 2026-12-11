@@ -151,9 +151,10 @@ commands:
                   one table: per area and kernel, pass / refused / failed / fell back and the median
                   seconds of the passes, then the cases whose status differs from the reference's;
                   into target/kernel-compare/table.md and table.json
-  perf [--base REF] [--cli BIN] [--base-cli BIN] [--area AREA]... [--ladder] [--all] [--jobs N]
+  perf [--base REF | --base-commit REF] [--cli BIN] [--base-cli BIN] [--area AREA]... [--ladder] [--all] [--jobs N]
                   the speed and quality gate before pushing, as the nightly runs it: the rig areas this change
-                  reaches (CI's plan, from the files changed since REF, default upstream/main), and the
+                  reaches (CI's plan, from the files changed since REF's merge-base with HEAD, default
+                  upstream/main; --base-commit REF: since REF itself, as a nightly finding names it), and the
                   ladder, on this tree's CLI and the base's (profiling builds, the base's in
                   target/perf-base, kept for an incremental build next time); fails on a case
                   dramatically slower or worse. Run it before you push a kernel speed change: CI

@@ -5503,6 +5503,45 @@ fn a_drawing_file_opens_on_the_design_it_draws_and_saves_back_to_its_file() {
     assert_eq!((opened.doc.drawings.len(), &again["drawing"]), (1, &made["id"]));
 }
 
+/// A design recovered after a crash still keeps its drawing in the drawing file: saving writes it
+/// there and leaves it out of the design's file.
+#[test]
+fn a_recovered_design_keeps_its_drawing_in_the_drawing_file() {
+    let folder = Folder::new("drawing-file-recovery");
+    let (part, file, recovery) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("recovery"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+    run(&mut s, "file.save", json!({}));
+    run(&mut s, "parameters.add", json!({"name": "unsaved", "expression": "1 mm"}));
+    let mut autosave = crate::recovery::Autosaver::new(std::path::Path::new(&recovery), std::time::Duration::ZERO).unwrap();
+    assert!(autosave.save(&s).unwrap());
+    // The drawing moves to its own file after that copy: the next one records it.
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    autosave.save(&s).unwrap();
+    let id = autosave.id.clone();
+    drop(autosave);
+    // A list as long as many long paths make it, past an entry's 1 MiB, is still read.
+    let list = std::path::Path::new(&recovery).join(format!("{id}.drawings"));
+    let mut kept: std::collections::BTreeMap<u64, String> = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+    kept.extend((1..600).map(|i| (u64::MAX - i, format!("{}.scdwg", "x".repeat(2000)))));
+    std::fs::write(&list, serde_json::to_vec(&kept).unwrap()).unwrap();
+
+    let mut recovered = Session::default();
+    run(&mut recovered, "doc.recover", json!({"dir": recovery, "id": id}));
+    let drawing = recovered.doc.drawings[0].id;
+    run(&mut recovered, "drawing.open", json!({"drawing": solidcraft_doc::ids::encode(drawing)}));
+    run(&mut recovered, "drawing.set", json!({"name": "Renamed"}));
+    run(&mut recovered, "file.save", json!({}));
+    assert!(solidcraft_io::read_design(&std::fs::read(&part).unwrap()).unwrap().drawings.is_empty(), "the part's file leaves it out");
+    assert_eq!(solidcraft_io::read_drawing_file(&file).unwrap().name, "Renamed");
+    run(&mut recovered, "doc.recovery_discard", json!({"dir": recovery, "id": id}));
+    assert_eq!(
+        std::fs::read_dir(&recovery).unwrap().filter(|e| e.as_ref().is_ok_and(|e| e.path().extension().is_none_or(|x| x != "lock"))).count(),
+        0
+    );
+}
+
 /// A drawing file opens only on the design it draws, and only a saved design keeps one.
 #[test]
 fn a_drawing_file_opens_only_on_the_design_it_draws() {

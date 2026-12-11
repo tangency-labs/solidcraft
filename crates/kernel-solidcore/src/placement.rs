@@ -818,11 +818,23 @@ impl Reflection {
         })
     }
 
-    /// The surface reflected with its (u, v): planes and splines.
+    /// The column-major affine matrix of this reflection.
+    fn matrix(&self) -> [[f64; 4]; 4] {
+        let (l, t) = (self.0.linear, self.0.translation);
+        [[l[0][0], l[1][0], l[2][0], 0.0], [l[0][1], l[1][1], l[2][1], 0.0], [l[0][2], l[1][2], l[2][2], 0.0], [t[0], t[1], t[2], 1.0]]
+    }
+
+    /// The surface reflected with its (u, v): planes and splines. A plane's axes go as a rigid
+    /// motion carries them ([`Rigid`]): a reflection keeps lengths and angles too, so each axis
+    /// keeps its length and square axes stay square. `rigid_plane_axes` reads no handedness: it
+    /// keeps the new v on the side of the mapped v, so the pair it gives is the reflected pair,
+    /// and the plane's normal comes out against the image of the old one. A plane's axes are not
+    /// always unit: a scaling maps them with the plane's parameters ([`mapped`]), and made unit
+    /// here they put every pcurve off its edge (tangency-labs/solidcore#3675).
     fn surface(&self, s: &Surface) -> Option<Surface> {
         Some(match s {
             Surface::Plane { origin, u_axis, v_axis } => {
-                let [u_axis, v_axis] = solidcore_ops::affine::orthonormal_axes(self.0.direction(*u_axis), self.0.direction(*v_axis)).ok()?;
+                let [u_axis, v_axis] = solidcore_ops::affine::rigid_plane_axes(&self.matrix(), *u_axis, *v_axis).ok()?;
                 Surface::Plane { origin: self.0.point(*origin), u_axis, v_axis }
             }
             other => self.0.surface(other)?,

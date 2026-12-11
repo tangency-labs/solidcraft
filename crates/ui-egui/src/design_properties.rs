@@ -196,6 +196,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 pub fn open_object(app: &mut SolveApp, command: &str, params: &Value, fallback: String) {
     close_object(app);
     app.menu.props_follows = Some(app.session.selection.clone());
+    app.menu.props_of = Some(Asked { command: command.to_string(), params: params.clone(), fallback: fallback.clone(), design: design(app) });
     // A large assembly takes seconds to measure, which froze the window (#5203): measured on a
     // copy beside it, the card shows when done. Headless and in tests (no wait set), here.
     // The worker reports how many bodies it has measured, and stops when the card closes (#8706).
@@ -231,6 +232,40 @@ pub fn close_object(app: &mut SolveApp) {
     app.menu.props = None;
     app.menu.props_measuring = None;
     app.menu.props_follows = None;
+    app.menu.props_of = None;
+}
+
+/// What the Properties window measured, and the design it measured.
+pub struct Asked {
+    command: String,
+    params: Value,
+    fallback: String,
+    design: (String, usize, u64),
+}
+
+/// The design as the quick readout keys its measurement: the document, its address and the
+/// model's revision (selecting or hiding an item leaves it).
+fn design(app: &SolveApp) -> (String, usize, u64) {
+    (app.session.document_id.clone(), Arc::as_ptr(&app.session.doc) as usize, app.session.model_revision())
+}
+
+/// The open window follows the design too: a parameter edited, undo, a script or an agent
+/// changing what it measured measures it again, so the card never shows the design as it was.
+fn follow_design(app: &mut SolveApp) {
+    // Closed, or refused: nothing is shown to follow it.
+    if app.menu.props.is_none() && app.menu.props_measuring.is_none() {
+        return;
+    }
+    let Some(asked) = app.menu.props_of.as_ref().filter(|asked| asked.design != design(app)) else { return };
+    let (command, params, fallback) = (asked.command.clone(), asked.params.clone(), asked.fallback.clone());
+    // A deleted component's window closes: the number it was asked by could else be read as
+    // the name of another component.
+    let gone = |id: u64| id != 0 && !app.session.doc.components.iter().any(|c| c.id == id);
+    if command == "component.properties" && params["component"].as_u64().is_some_and(gone) {
+        close_object(app);
+        return;
+    }
+    open_object(app, &command, &params, fallback);
 }
 
 /// What Properties measures for `selection`: the one placement selected, or the bodies when
@@ -385,7 +420,8 @@ pub fn open_selected(app: &mut SolveApp) {
         [solidcraft_engine::Sel::Occurrence { path }] if !path.is_empty() => {
             ("occurrence.properties", json!({"occurrence": path.last(), "path": path}))
         }
-        _ => ("component.properties", json!({})),
+        // Named, so the card stays this component's when another one is activated.
+        _ => ("component.properties", json!({"component": app.session.active_component})),
     };
     open_object(app, command, &params, String::new());
 }
@@ -581,6 +617,7 @@ fn other_warnings(warnings: &[&str], unmeasured: &[Unmeasured]) -> Vec<String> {
 /// totals, and the reply's warnings, are said under them. Close dismisses it.
 pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     follow_selection(app);
+    follow_design(app);
     show_measuring(app, ctx);
     let Some((title, v)) = app.menu.props.clone() else { return };
     let number = |x: &Value, k: &str| x.get(k).and_then(Value::as_f64).unwrap_or(f64::NAN);
@@ -1039,6 +1076,53 @@ mod tests {
         for (axis, want) in axes.iter().zip([Vec3::Z, Vec3::X, Vec3::Y]) {
             assert!((*axis - want).len() < 1e-9, "a round pin's axes are the world axes: {axes:?}");
         }
+    }
+
+    /// The open card follows the design: a parameter edited (or undo, a script, an agent) under it
+    /// measures the body again, so it never shows the volume the body had.
+    #[test]
+    fn the_open_window_follows_a_design_change() {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name":"len","expression":"10 mm"})).unwrap();
+        h.app.run("solid.box", json!({"length": "len", "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+        h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Block".into() }];
+        super::open_object(&mut h.app, "inspect.measure", &json!({"bodies": ["Block"]}), "Block".into());
+        h.frames(2);
+        let volume = |h: &Harness| h.app.menu.props.as_ref().and_then(|(_, v)| v["total"]["volume_mm3"].as_f64());
+        assert!(volume(&h).is_some_and(|v| (v - 1000.0).abs() < 1e-6));
+        h.app.run("parameters.change", json!({"name":"len","expression":"20 mm"})).unwrap();
+        h.frames(3);
+        assert!(volume(&h).is_some_and(|v| (v - 2000.0).abs() < 1e-6), "the body as it is now: {:?}", volume(&h));
+    }
+
+    /// With nothing selected the window is of the active component. It stays that component's
+    /// when another one is activated, as the design changing measures it again.
+    #[test]
+    fn the_open_window_keeps_its_component_when_another_is_activated() {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "X", "activate": true})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+        h.app.run("component.create", json!({"name": "Y", "parent": 0, "activate": false})).unwrap();
+        super::open_selected(&mut h.app);
+        h.frames(2);
+        h.app.run("component.activate", json!({"component": "Y"})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.menu.props.as_ref().map(|(title, _)| title.as_str()), Some("X"));
+    }
+
+    /// The window of a component since deleted closes, and does not show a component whose name
+    /// is that number.
+    #[test]
+    fn the_open_window_closes_with_its_component() {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "X", "activate": true})).unwrap();
+        let x = h.app.session.active_component;
+        h.app.run("component.create", json!({"name": x.to_string(), "parent": 0, "activate": false})).unwrap();
+        super::open_selected(&mut h.app);
+        h.frames(2);
+        h.app.run("component.delete", json!({"component": "X"})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.menu.props.as_ref().map(|(title, _)| title.as_str()), None);
     }
 
     /// #5203: Properties on a large assembly took seconds on the window thread, which froze it.

@@ -101,7 +101,6 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
         warnings.push("the cadmpeg reader does not provide product metadata; the split files have none".into());
     }
 
-    let children_of = |doc: &Document, parent: u64| -> Vec<u64> { doc.components.iter().filter(|c| c.parent == parent).map(|c| c.id).collect() };
     let is_leaf = |doc: &Document, id: u64| children_of(doc, id).is_empty();
 
     // Unique components under `top`, leaves first (post-order).
@@ -249,7 +248,7 @@ fn file_stem(path: &str, options: &StepOptions) -> String {
 
 /// Safe file-name stem for a product: separators → `_`, drop controls/format/bidi, trim dots and
 /// spaces, rename Windows device names with a leading `_`, empty → `Part`.
-fn sanitize_stem(name: &str) -> String {
+pub(crate) fn sanitize_stem(name: &str) -> String {
     let mut out = String::new();
     for ch in name.trim().chars() {
         match ch {
@@ -406,7 +405,9 @@ pub(crate) fn rollback_after(written: &Written, err: EngineError) -> EngineError
     with_rollback(&written.created, &[], err)
 }
 
-fn with_rollback(created: &[PathBuf], replaced: &[PathBuf], err: EngineError) -> EngineError {
+/// Remove the files a run created, and say in `err` what was removed, what could not be, and which
+/// files the run replaced (overwrite) and kept as written.
+pub(crate) fn with_rollback(created: &[PathBuf], replaced: &[PathBuf], err: EngineError) -> EngineError {
     let failures = rollback_created(created);
     let note = cleanup_note(created, replaced, &failures);
     if note.is_empty() { err } else { annotate_cleanup(err, note) }
@@ -495,6 +496,14 @@ pub(crate) fn test_fail_clear() {
 }
 
 /// Body names owned by `component` (ownership map first, then model bodies).
+/// The components `parent` holds: those made under it, and those it only places, such as a part
+/// it shares with a subassembly read before it (#30170).
+fn children_of(doc: &Document, parent: u64) -> Vec<u64> {
+    // Gathered once: asking the occurrences again for every component is cubic over a big walk.
+    let placed: HashSet<u64> = doc.occurrences.iter().filter(|o| o.parent == parent).map(|o| o.component).collect();
+    doc.components.iter().filter(|c| c.parent == parent || placed.contains(&c.id)).map(|c| c.id).collect()
+}
+
 fn owned_body_names(source: &Session, component: u64) -> Vec<String> {
     let mut body_names: Vec<String> = source.doc.body_components.iter().filter(|(_, c)| **c == component).map(|(n, _)| n.clone()).collect();
     if body_names.is_empty() {
@@ -726,7 +735,7 @@ fn save_assembly(
         });
         // A leaf part file has one Import component; keeping it would nest that envelope inside
         // the link. Only a child that is itself an assembly gets `structure`.
-        let child_is_assembly = source.doc.components.iter().any(|c| c.parent == child);
+        let child_is_assembly = !children_of(&source.doc, child).is_empty();
         if structure && child_is_assembly {
             params["structure"] = json!(true);
         }

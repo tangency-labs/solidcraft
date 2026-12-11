@@ -23,6 +23,7 @@ mod resources;
 mod server;
 mod skill_reference;
 mod step_delta;
+mod step_log;
 mod tools;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -53,6 +54,9 @@ pub use skill_reference::skill_file;
 pub use skill_reference::skills;
 pub use solidcraft_mcp_server::PROTOCOL_VERSION;
 pub use solidcraft_mcp_server::SUPPORTED_VERSIONS;
+pub use step_log::STEP_LOG_ENV;
+pub use step_log::STEP_LOG_FLAG;
+pub use step_log::StepLog;
 pub use tools::ASSISTANT_TOOLS;
 pub use tools::CORE_TOOLS;
 pub use tools::CallContext;

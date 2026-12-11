@@ -478,6 +478,21 @@ fn one_move_of_bodies_in_differently_turned_frames_moves_each_in_the_world() {
     }
 }
 
+/// A move split into one feature per frame names, in its reply, the feature its `feature` gives.
+#[test]
+fn a_move_split_by_frame_replies_with_its_first_features_name() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 10, "center": [0, 0, 5], "body_name": "Block"}));
+    let screw = json!({"family": "socket_head_cap_screw", "size": "M3", "length": 12, "point": [0, 0, 10], "direction": [1, 0, 0], "name": "screw"});
+    run(&mut s, "parts.insert", screw);
+    let reply = run(&mut s, "solid.move", json!({"bodies": ["Block", "Body1"], "translate": [0, 0, 3]}));
+    let features = reply["features"].as_array().cloned().unwrap_or_default();
+    assert_eq!(features.len(), 2, "{reply}");
+    let first = features[0].as_u64().unwrap();
+    assert_eq!(reply["feature"], first, "{reply}");
+    assert_eq!(reply["name"].as_str(), s.doc.feature(first).map(|f| f.name.as_str()), "{reply}");
+}
+
 /// Edit Feature passes a primitive's placement through as saved, so changing the radius of
 /// Leaf B's rod in the Hinge Assembly leaves the leaf where it was (#2926).
 #[test]
@@ -1830,6 +1845,23 @@ fn already_refreshed_is_guarded_against_pending_and_unsettled_import_checks() {
     assert!(s.already_refreshed());
 }
 
+/// Storing solved sketch points after a refresh replaces the document with the same evaluated
+/// model. The command's end must not evaluate the timeline again for that document.
+#[test]
+fn a_stored_solved_sketch_keeps_the_refresh_current() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    s.refresh();
+    assert!(s.already_refreshed());
+    let before = std::sync::Arc::as_ptr(&s.doc) as usize;
+    let stored = (*s.doc).clone();
+    s.doc = std::sync::Arc::new(stored);
+    assert!(!s.already_refreshed(), "a new document is not the refreshed one");
+    s.model.refingerprint_shared(&s.doc, 0);
+    s.keep_refreshed_doc(before);
+    assert!(s.already_refreshed(), "the model already holds the solved sketch");
+}
+
 /// How a block's component is placed for the placed-copy tests (placed copies).
 #[derive(Clone, Copy, Debug)]
 enum CopyPlace {
@@ -2217,4 +2249,59 @@ fn an_extrude_to_a_plane_object_ends_on_it_in_a_moved_component() {
     let body = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
     let (min, max) = world_bbox(&s, &body);
     assert!((min.z - 20.0).abs() < 1e-6 && (max.z - 40.0).abs() < 1e-6, "{min:?} {max:?}");
+}
+
+/// Two components may each hold a plane of one name (#11258). A plane name mapped into the frame
+/// of a command's body is the plane the command takes by that name, the active component's own,
+/// not the first plane of that name in the timeline, which here sits in a moved part.
+#[test]
+fn a_plane_name_two_components_share_maps_the_active_components_own_plane() {
+    let mut s = Session::default();
+    let left = run(&mut s, "component.create", json!({"name": "Left", "grounded": false}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 3, "name": "Mid"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": left["occurrence"], "translate": [0, 0, 4]}));
+    run(&mut s, "component.create", json!({"name": "Right", "parent": 0}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Mid"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "solid.split_body", json!({"body": "Block", "plane": "Mid"}));
+    let world = s.world_state().unwrap();
+    let mut tops: Vec<f64> = world.bodies.iter().filter(|b| b.name.starts_with("Block")).map(|b| b.mesh().bounds().max.z).collect();
+    tops.sort_by(f64::total_cmp);
+    assert_eq!(tops.len(), 2, "{tops:?}");
+    assert!((tops[0] - 5.0).abs() < 1e-6, "split on Right's Mid (z = 5), not Left's (z = 7): {tops:?}");
+}
+
+/// A revolve in a moved component turns to a plane through its axis given as a plane object
+/// (#8527): read where the view shows it, the plane holds the axis.
+#[test]
+fn a_revolve_to_a_plane_object_turns_to_it_in_a_moved_component() {
+    let mut s = moved_part();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Ring"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 0], "p1": [10, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // The axis is the part's Z, at world x 50; the world plane x = 50 holds it, a quarter turn
+    // from the profile either way.
+    run(
+        &mut s,
+        "solid.revolve",
+        json!({"sketch": "Ring", "axis": {"origin": [50, 0, 0], "dir": [0, 0, 1]}, "to": {"plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}}, "operation": "new", "name": "Turn"}),
+    );
+    let state = s.model.state();
+    let volume = solidcraft_doc::kernel::measure(&state.bodies.last().unwrap().body).unwrap().volume;
+    let quarter = std::f64::consts::PI * (10.0 * 10.0 - 5.0 * 5.0) * 5.0 / 4.0;
+    assert!((volume - quarter).abs() < 1e-3 * quarter, "{volume} against {quarter}");
+}
+
+/// A scale's origin written `{x, y, z}` is taken into a moved part as `[x, y, z]` is.
+#[test]
+fn scale_of_a_moved_part_takes_an_object_origin() {
+    for origin in [json!([37, 0, 0]), json!({"x": 37, "y": 0, "z": 0})] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Block"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [37, 0, 0]}));
+        run(&mut s, "solid.scale", json!({"bodies": ["Block"], "factor": 2, "origin": origin.clone()}));
+        let (lo, hi) = world_bbox(&s, "Block");
+        assert!(near(lo, Vec3::new(37.0, 0.0, 0.0)) && near(hi, Vec3::new(97.0, 40.0, 20.0)), "{origin}: {lo:?} {hi:?}");
+    }
 }

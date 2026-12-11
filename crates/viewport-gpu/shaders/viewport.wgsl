@@ -167,7 +167,7 @@ fn finish_h(i: u32, hatch: u32) -> u32 {
 }
 
 /// Palette entry `i`'s turn axis in the scene's frame: a point on it (w 1 when the entry has one,
-/// 0 for none) and its direction.
+/// 2 for a sphere about it, 0 for none) and its direction.
 struct Turn {
     at: vec4<f32>,
     along: vec3<f32>,
@@ -210,8 +210,8 @@ struct TOut {
     // every vertex shader that gives none: a struct's fields start at zero).
     @location(4) v: f32,
     @location(5) @interpolate(flat) hv: u32,
-    // The face's turn axis in the world (`turn_of`): a point on it, w 1 when it has one (0 for
-    // every vertex shader that gives none), and its direction.
+    // The face's turn axis in the world (`turn_of`): a point on it, w 1 when it has one (2 for a
+    // sphere about it; 0 for every vertex shader that gives none), and its direction.
     @location(6) @interpolate(flat) turn_at: vec4<f32>,
     @location(7) @interpolate(flat) turn_along: vec3<f32>,
 };
@@ -1181,7 +1181,13 @@ fn brushing(p: vec3<f32>, n: vec3<f32>, metallic: f32, roughness: f32, turn_at: 
         // The turn about the axis, 0..1, from a frame square to it.
         let e1 = normalize(cross(a, select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(a.x) > 0.9)));
         let turn = atan2(dot(radial, cross(a, e1)), dot(radial, e1)) / 6.2831853 + 0.5;
-        if (abs(dot(n, a)) > 0.7 && dot(flat_across, flat_across) > 1e-8) {
+        if (turn_at.w > 1.5 && dot(round_across, round_across) > 1e-8) {
+            // A sphere: rings of latitude about the axis, spaced by the arc from the pole, so the
+            // grooves run on without a jump where a cylinder's and a flat face's rules would meet.
+            across = normalize(round_across);
+            s = length(r) * acos(clamp(dot(r, a) / max(length(r), 1e-9), -1.0, 1.0));
+            along = Along(turn, 1.0, length(radial));
+        } else if (abs(dot(n, a)) > 0.7 && dot(flat_across, flat_across) > 1e-8) {
             // A face across the axis, faced on the lathe: circles about the centre.
             across = normalize(flat_across);
             s = length(radial);

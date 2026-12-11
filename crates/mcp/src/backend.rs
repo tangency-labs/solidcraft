@@ -372,7 +372,10 @@ impl Headless {
                 Value::String(s) => {
                     let s = s.trim();
                     !s.is_empty()
-                        && (s == self.session.document_id || s == self.session.doc.name || self.session.path.as_deref().is_some_and(|p| p == s))
+                        && (s == self.session.document_id
+                            || s == self.session.doc.name
+                            // The same file however its path is spelled, as the desktop app finds a tab.
+                            || self.session.path.as_deref().is_some_and(|p| solidcraft_engine::io::vfs::same_file(p, s)))
                 }
                 _ => false,
             };

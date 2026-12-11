@@ -52,6 +52,7 @@ mod edge;
 mod face;
 mod loops;
 mod seams;
+pub(crate) use face::assert_test_face34;
 mod shell;
 mod tangent_sections;
 mod vertex;
@@ -667,11 +668,14 @@ fn check_with_keys_counted(
     // tests of entities whose neighbourhoods passed them before are skipped, and a body
     // found valid with no report at all leaves its neighbourhoods clean
     let salt = check_memo::salt(k, scope == ValidityScope::Stitched);
+    let may_lack_trims = standing.is_some();
+    let stars = |b: &Brep, salt| {
+        check_memo::Stars::of(b, salt, level.code(), |f| {
+            !may_lack_trims || trims_present(b, f)
+        })
+    };
     if let Some(salt) = salt {
-        check_memo::begin(
-            k,
-            check_memo::Stars::of(standing.as_ref().unwrap_or(b), salt, level.code()),
-        );
+        check_memo::begin(k, stars(standing.as_ref().unwrap_or(b), salt));
     }
     let stamps = salt.map(|_| standing.as_ref().unwrap_or(b).write_stamps());
     let ran = match give_face_trims(k, standing.as_mut()) {
@@ -695,10 +699,7 @@ fn check_with_keys_counted(
         {
             // a check that wrote nothing left the digests it began with
             let written = stamps.as_ref() != Some(&b.write_stamps());
-            (
-                true,
-                written.then(|| check_memo::Stars::of(b, salt, level.code())),
-            )
+            (true, written.then(|| stars(b, salt)))
         }
         _ => (false, None),
     };

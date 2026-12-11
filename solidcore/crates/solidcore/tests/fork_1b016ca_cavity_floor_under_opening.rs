@@ -70,9 +70,9 @@ fn shell_options() -> ShellOptions {
 }
 
 /// The part shelled 0.5 inward open at the rib's outer side, under `fixes`.
-fn shell(fixes: &UpstreamFixes, inset: f64) -> solidcore::Result<(bool, f64)> {
+fn shell(fixes: UpstreamFixes, inset: f64) -> solidcore::Result<(bool, f64)> {
     let mut k = Kernel::default();
-    k.fixes.clone_from(fixes);
+    k.fixes.clone_from(&fixes);
     let mut part = ribbed(&mut k, inset);
     part.refresh_cached_topology();
     let open = planar_faces_at(&k, &part, 0, inset);
@@ -96,7 +96,7 @@ fn shell(fixes: &UpstreamFixes, inset: f64) -> solidcore::Result<(bool, f64)> {
 /// refusal does not reach this case).
 #[test]
 fn floor_under_the_opening_is_kept() {
-    let (manifold, v) = shell(&UpstreamFixes::default(), 0.15).unwrap();
+    let (manifold, v) = shell(UpstreamFixes::default(), 0.15).unwrap();
     assert!(manifold);
     assert!((v - 587.5).abs() <= 1e-9 * 587.5, "{v}");
 }
@@ -105,7 +105,7 @@ fn floor_under_the_opening_is_kept() {
 /// has the same closed form.
 #[test]
 fn rib_past_the_moved_wall_is_unchanged() {
-    let (manifold, v) = shell(&UpstreamFixes::default(), 0.6).unwrap();
+    let (manifold, v) = shell(UpstreamFixes::default(), 0.6).unwrap();
     assert!(manifold);
     assert!((v - 587.5).abs() <= 1e-9 * 587.5, "{v}");
 }

@@ -84,7 +84,9 @@ bitflags::bitflags! {
 impl Default for Scene {
     fn default() -> Self {
         Self {
-            zoom_range: Rangef::new(f32::EPSILON, 1.0),
+            // SolidCraft: `<f32>::EPSILON`, the primitive's constant: `use core::f32` above makes a
+            // bare `f32::EPSILON` the deprecated module constant.
+            zoom_range: Rangef::new(<f32>::EPSILON, 1.0),
             sense: Sense::click_and_drag(),
             max_inner_size: Vec2::splat(1000.0),
             drag_pan_buttons: DragPanButtons::all(),

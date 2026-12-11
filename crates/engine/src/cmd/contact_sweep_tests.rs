@@ -1,14 +1,16 @@
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_doc::{Mat, apply_point};
-use solidcraft_geom::{Aabb3, Mesh, MeshGeom};
+use solidcraft_geom::{Aabb3, Bvh, Mesh, MeshGeom};
 use solidcraft_kernel::api::record::Vec3;
 
-use super::{ContactGeometry, MEASURED, Member, MemberKey, OUT_OF_COLLISION_WORK, limit, member_pair};
+use super::{
+    CachedBody, ContactGeometry, Gap, MEASURED, Member, MemberKey, OUT_OF_COLLISION_WORK, Outlines, PLACED, Placed, limit, member_pair, reach_box,
+};
 use crate::{Result, Session};
 
 fn run(s: &mut Session, command: &str, p: Value) -> Value {
@@ -811,10 +813,12 @@ fn checks_on_random_drives_answer_as_the_old_check_did() {
         }
         drive(&mut s, json!(value));
         // Placing: the same frames and meshes.
-        let (frames, meshes) = g.placed(&s).unwrap();
-        assert_eq!(frames, g.frames(&s).unwrap());
+        let placed = g.place(&s).unwrap();
+        assert_eq!(placed.frames, g.frames(&s).unwrap());
         let old = old_placed(&g, &s).unwrap();
-        for (x, y) in meshes.iter().zip(&old) {
+        assert_eq!(placed.frames.len(), old.len());
+        for (i, y) in old.iter().enumerate() {
+            let (x, _) = placed.mesh(i).unwrap();
             let bits = |m: &Mesh| m.positions.iter().flat_map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).collect::<Vec<_>>();
             assert_eq!(bits(x), bits(y), "step {step}");
             assert_eq!(x.triangles, y.triangles, "step {step}");
@@ -884,10 +888,11 @@ fn only_frames_the_same_to_the_bit_reuse_a_measure() {
     ];
     for (what, frames, reused) in cases {
         let (meshes, boxes) = place(&g, &frames);
+        let placed = Placed::new(&g.bodies, frames);
         let (before, ref_before) = (measured(), ref_measured());
         for i in 0..g.pairs.len() {
             let (mut new_work, mut old_work) = (0, 0);
-            let new = g.depth(i, &frames, &meshes, &boxes, &mut new_work, usize::MAX).map(|d| d.map(f64::to_bits));
+            let new = g.depth(i, &placed, &mut new_work, usize::MAX).map(|d| d.map(f64::to_bits));
             let old = old_depth(&g, i, &meshes, &boxes, &mut old_work, usize::MAX).map(|d| d.map(f64::to_bits));
             same(&new, &old, &format!("{what}: pair {i}"));
             assert_eq!(new_work, old_work, "{what}: pair {i}");
@@ -963,6 +968,150 @@ fn still_pairs_are_measured_once_over_a_drive() {
     assert_eq!(ref_measured(), 2 * steps as usize);
     assert_eq!(measured(), 2);
     assert!(measured() * 10 <= ref_measured());
+}
+
+// ---- Meshes placed only where a pair needs them ----
+
+/// The gaps as they were measured with every mesh placed at each check.
+fn old_gaps(g: &ContactGeometry, s: &Session, cutoff: f64, work: &mut usize, budget: usize) -> Result<Vec<Gap>> {
+    let meshes = old_placed(g, s)?;
+    let tris: Vec<Vec<[Vec3; 3]>> = meshes.iter().map(|m| m.triangles.iter().filter_map(|t| m.tri(t)).collect()).collect();
+    let boxes: Vec<Aabb3> = meshes.iter().map(Mesh::bounds).collect();
+    let mut trees: Vec<Option<Bvh>> = vec![None; meshes.len()];
+    let mut nearest: BTreeMap<(MemberKey, MemberKey), Gap> = BTreeMap::new();
+    for (a, b, oa, ob) in &g.pairs {
+        let key = member_pair(&oa.0, &ob.0);
+        let limit = nearest.get(&key).map_or(cutoff, |g| g.mm.min(cutoff));
+        if super::box_distance(&boxes[*a], &boxes[*b]) > limit {
+            continue;
+        }
+        if trees[*b].is_none() {
+            *work = work.saturating_add(tris[*b].len());
+            trees[*b] = Some(Bvh::new(&tris[*b].iter().map(super::tri_box).collect::<Vec<_>>()));
+        }
+        let tree = trees[*b].as_ref().unwrap();
+        let Some((mm, pa, pb)) = super::mesh_gap(&tris[*a], &tris[*b], tree, &boxes[*a], &boxes[*b], limit, work, budget)? else { continue };
+        nearest.insert(key, Gap { a: oa.clone(), b: ob.clone(), mm, at: (pa, pb), bodies: (*a, *b) });
+    }
+    let mut out: Vec<Gap> = nearest.into_values().collect();
+    out.sort_by(|x, y| x.mm.total_cmp(&y.mm));
+    Ok(out)
+}
+
+/// A gap with its numbers as bits: the members, the distance and the points, and the bodies.
+type GapBits = (Member, Member, [u64; 7], (usize, usize));
+
+fn gap_bits(r: Result<Vec<Gap>>) -> Result<Vec<GapBits>> {
+    let bits = |g: &Gap| [g.mm, g.at.0.x, g.at.0.y, g.at.0.z, g.at.1.x, g.at.1.y, g.at.1.z].map(f64::to_bits);
+    r.map(|v| v.into_iter().map(|g| (g.a.clone(), g.b.clone(), bits(&g), g.bodies)).collect())
+}
+
+fn meshes_placed() -> usize {
+    PLACED.with(Cell::get)
+}
+
+/// Random drives, cutoffs and budgets: the gaps, their errors and their work are those of placing
+/// every mesh at each check.
+#[test]
+fn gaps_on_random_drives_answer_as_placing_every_mesh_did() {
+    let (mut s, g) = rig();
+    let mut rng = Lcg(19_600);
+    let (mut errors, mut found) = (0, 0);
+    for step in 0..80 {
+        let value = (rng.draw() % 851) as f64 / 10.0 - 40.0;
+        drive(&mut s, json!(value));
+        let cutoff = match rng.draw() % 4 {
+            0 => f64::INFINITY,
+            1 => 1e-4,
+            // The slider stands 2 above the plate.
+            2 => 2.0,
+            _ => (rng.draw() % 300) as f64 / 10.0,
+        };
+        let budget = if rng.draw().is_multiple_of(2) { usize::MAX } else { (rng.draw() % 400) as usize };
+        let (mut new_work, mut old_work) = (0, 0);
+        let new = gap_bits(g.gaps(&s, cutoff, &mut new_work, budget));
+        let old = gap_bits(old_gaps(&g, &s, cutoff, &mut old_work, budget));
+        same(&new, &old, &format!("gaps at step {step}, cutoff {cutoff}, budget {budget}"));
+        assert_eq!(new_work, old_work, "gaps work at step {step}");
+        errors += usize::from(new.is_err());
+        found += new.as_ref().map_or(0, Vec::len);
+    }
+    assert!(errors > 0 && found > 0, "{errors} errors, {found} gaps");
+}
+
+/// Parts apart from each other have no mesh placed, and parts held still in each other none after
+/// their first measure.
+#[test]
+fn only_pairs_near_each_other_have_their_meshes_placed() {
+    let s = slider();
+    let g = ContactGeometry::new(&s).unwrap();
+    let before = meshes_placed();
+    assert!(g.gaps(&s, 1e-3, &mut 0, usize::MAX).unwrap().is_empty());
+    assert!(g.hits(&s, &mut 0, usize::MAX, true).unwrap().is_empty());
+    assert_eq!(g.depths(&s, &mut 0, usize::MAX).unwrap(), [0.0]);
+    assert_eq!(meshes_placed(), before, "apart: nothing placed");
+    assert_eq!(g.gaps(&s, f64::INFINITY, &mut 0, usize::MAX).unwrap().len(), 1);
+    assert_eq!(meshes_placed(), before + 2, "asked how far: both placed, once");
+
+    let (mut s, g) = rig();
+    g.hits(&s, &mut 0, usize::MAX, true).unwrap();
+    // The plate, the post and the stop in it; the slider's box is clear of them.
+    let first = meshes_placed();
+    for k in 0..10_u32 {
+        drive(&mut s, json!(f64::from(k)));
+        assert_eq!(g.hits(&s, &mut 0, usize::MAX, true).unwrap().len(), 2);
+    }
+    assert_eq!(meshes_placed(), first, "still pairs: answered without placing a mesh");
+}
+
+/// The box a placed mesh is looked for in, made from the body's exact box, holds every point of the
+/// mesh, however the body is turned and however far; where that cannot be told it is the whole space.
+#[test]
+fn a_reach_box_holds_every_placed_point() {
+    let shapes = [
+        solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::new(0.3, -0.4, 1.0), 3.0, 8.0).unwrap(),
+        solidcraft_kernel::sphere(Vec3::new(-12.0, 4.0, 2.0), 3.5).unwrap(),
+        solidcraft_kernel::torus(Vec3::new(5.0, -15.0, 1.0), 400.0, 100.0).unwrap(),
+        solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 0.5)).unwrap(),
+    ];
+    let mut rng = Lcg(7);
+    let mut unit = move || (rng.draw() % 2_000_001) as f64 / 1e6 - 1.0;
+    for body in shapes {
+        let chord = (body.size() * 1e-3).max(1e-3);
+        let mesh = std::sync::Arc::new(body.mesh(&solidcraft_kernel::MeshTolerance::chord(chord)).unwrap());
+        let mut kept = CachedBody {
+            name: String::new(),
+            path: Vec::new(),
+            offset: solidcraft_doc::IDENTITY,
+            exact_box: body.exact_bounds().unwrap(),
+            mesh,
+            size: body.size(),
+            // A flat body's: the least the box is grown by.
+            chord: 0.0,
+            outlines: Outlines::default(),
+            body,
+        };
+        for k in 0..60 {
+            let ((sa, ca), (sb, cb)) = ((3.0 * unit()).det_sin_cos(), (3.0 * unit()).det_sin_cos());
+            let far = [0.0, 100.0, 1e5][k % 3];
+            let frame: Mat =
+                [[ca, sa, 0.0, 0.0], [-sa * cb, ca * cb, sb, 0.0], [sa * sb, -ca * sb, cb, 0.0], [far * unit(), far * unit(), far * unit(), 1.0]];
+            let reach = reach_box(&kept, &frame);
+            let (placed, _) = ContactGeometry::placed(&kept, &frame);
+            assert!(!placed.positions.is_empty());
+            let out = placed.positions.iter().filter(|p| !reach.contains(**p)).count();
+            assert_eq!(out, 0, "{k}: {out} of {} points out of {reach:?}", placed.positions.len());
+        }
+        let whole = |b: &Aabb3| b.min.x == f64::NEG_INFINITY && b.max.z == f64::INFINITY;
+        for value in [f64::NAN, f64::INFINITY] {
+            let mut frame = solidcraft_doc::IDENTITY;
+            (frame[0][0], frame[1][1], frame[2][0]) = (value, value, value);
+            let reach = reach_box(&kept, &frame);
+            assert!(whole(&reach), "{value}: {reach:?}");
+        }
+        kept.exact_box = Aabb3::EMPTY;
+        assert!(whole(&reach_box(&kept, &solidcraft_doc::IDENTITY)));
+    }
 }
 
 // ---- Bench ----

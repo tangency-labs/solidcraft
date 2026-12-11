@@ -1,0 +1,101 @@
+{
+  "ar": {
+    "drawing_export.batch_cancelled": "أُلغي التصدير. كُتب {done} من أصل {total} ملفًا.",
+    "drawing_export.batch_changed": "تغيّر الرسم أو تغيّرت الأوراق المحدّدة فيه. افتح تصدير الرسم مرة أخرى.",
+    "drawing_export.batch_exists": "الملف الهدف موجود بالفعل. اختر مجلدًا آخر أو انقل الملف الموجود.",
+    "drawing_export.batch_failed": "كُتب {done} من أصل {total} ملفًا. تعذّرت كتابة {path}. {reason}",
+    "drawing_export.batch_outside": "{status} العناصر خارج الورقة: {count}.",
+    "drawing_export.batch_preparing": "جارٍ التحضير لتصدير الأوراق",
+    "drawing_export.batch_progress": "جارٍ تصدير الورقة {sheet} من أصل {total}",
+    "drawing_export.batch_requires_folder": "يتطلّب تصدير الأوراق المحدّدة اختيار مجلد وجهة.",
+    "ui.drawing_export.selected_note": "تُحفظ كل ورقة محدّدة في ملف مستقل في مجلد الوجهة.",
+    "ui.drawing_export.selected_sheets": "الأوراق المحدّدة"
+  },
+  "de": {
+    "drawing_export.batch_cancelled": "Export abgebrochen. {done} von {total} Dateien wurden geschrieben.",
+    "drawing_export.batch_changed": "Die Zeichnung oder ihre Blattauswahl hat sich geändert. Öffne den Exportdialog erneut.",
+    "drawing_export.batch_exists": "Die Zieldatei existiert bereits. Wähle einen anderen Ordner oder verschiebe die Datei.",
+    "drawing_export.batch_failed": "{done} von {total} Dateien wurden geschrieben. {path} konnte nicht geschrieben werden. {reason}",
+    "drawing_export.batch_outside": "{status} Objekte außerhalb des Blatts: {count}.",
+    "drawing_export.batch_preparing": "Blattexport wird vorbereitet",
+    "drawing_export.batch_progress": "Blatt {sheet} von {total} wird exportiert",
+    "drawing_export.batch_requires_folder": "Für den Export ausgewählter Blätter ist ein Zielordner erforderlich.",
+    "ui.drawing_export.selected_note": "Für jedes ausgewählte Blatt wird eine Datei im Zielordner gespeichert.",
+    "ui.drawing_export.selected_sheets": "Ausgewählte Blätter"
+  },
+  "en": {
+    "drawing_export.batch_cancelled": "Export canceled. {done} of {total} files were written.",
+    "drawing_export.batch_changed": "The drawing or its selected sheets changed. Open Export Drawing again.",
+    "drawing_export.batch_exists": "The destination already exists. Choose a different folder or move the existing file.",
+    "drawing_export.batch_failed": "{done} of {total} files were written. Could not write {path}. {reason}",
+    "drawing_export.batch_outside": "{status} Objects outside the sheet: {count}.",
+    "drawing_export.batch_preparing": "Preparing sheet export",
+    "drawing_export.batch_progress": "Exporting sheet {sheet} of {total}",
+    "drawing_export.batch_requires_folder": "Exporting selected sheets requires a destination folder.",
+    "ui.drawing_export.selected_note": "Each selected sheet is written as a separate file in the destination folder.",
+    "ui.drawing_export.selected_sheets": "Selected sheets"
+  },
+  "en-GB": {
+    "drawing_export.batch_cancelled": "Export cancelled. {done} of {total} files were written."
+  },
+  "he": {
+    "drawing_export.batch_cancelled": "הייצוא בוטל. נכתבו {done} מתוך {total} קבצים.",
+    "drawing_export.batch_changed": "השרטוט או הגיליונות שנבחרו בו השתנו. יש לפתוח שוב את חלון ייצוא השרטוט.",
+    "drawing_export.batch_exists": "קובץ היעד כבר קיים. יש לבחור תיקייה אחרת או להעביר את הקובץ הקיים.",
+    "drawing_export.batch_failed": "נכתבו {done} מתוך {total} קבצים. לא ניתן היה לכתוב את {path}. {reason}",
+    "drawing_export.batch_outside": "{status} עצמים מחוץ לגיליון: {count}.",
+    "drawing_export.batch_preparing": "מתכונן לייצוא הגיליונות",
+    "drawing_export.batch_progress": "מייצא גיליון {sheet} מתוך {total}",
+    "drawing_export.batch_requires_folder": "לייצוא הגיליונות שנבחרו יש לבחור תיקיית יעד.",
+    "ui.drawing_export.selected_note": "כל גיליון שנבחר נשמר כקובץ נפרד בתיקיית היעד.",
+    "ui.drawing_export.selected_sheets": "הגיליונות שנבחרו"
+  },
+  "ja": {
+    "drawing_export.batch_cancelled": "エクスポートをキャンセルしました。{total} 個のファイルのうち {done} 個を書き込みました。",
+    "drawing_export.batch_changed": "図面または選択したシートが変更されました。図面をエクスポートするダイアログを開き直してください。",
+    "drawing_export.batch_exists": "出力先に同名のファイルがあります。別のフォルダーを選択するか、既存のファイルを移動してください。",
+    "drawing_export.batch_failed": "{total} 個のファイルのうち {done} 個を書き込みました。{path} に書き込めませんでした。{reason}",
+    "drawing_export.batch_outside": "{status} 用紙の外にあるオブジェクト: {count}。",
+    "drawing_export.batch_preparing": "シートのエクスポートを準備中",
+    "drawing_export.batch_progress": "シートをエクスポート中 ({sheet}/{total})",
+    "drawing_export.batch_requires_folder": "選択したシートをエクスポートするには、出力先フォルダーが必要です。",
+    "ui.drawing_export.selected_note": "選択した各シートを、出力先フォルダーに個別のファイルとして保存します。",
+    "ui.drawing_export.selected_sheets": "選択したシート"
+  },
+  "ko": {
+    "drawing_export.batch_cancelled": "내보내기가 취소되었습니다. 파일 {total}개 중 {done}개를 저장했습니다.",
+    "drawing_export.batch_changed": "도면 또는 선택한 시트가 변경되었습니다. 도면 내보내기 창을 다시 여세요.",
+    "drawing_export.batch_exists": "대상 파일이 이미 있습니다. 다른 폴더를 선택하거나 기존 파일을 이동하세요.",
+    "drawing_export.batch_failed": "파일 {total}개 중 {done}개를 저장했습니다. {path}에 저장하지 못했습니다. {reason}",
+    "drawing_export.batch_outside": "{status} 시트 밖의 객체: {count}개.",
+    "drawing_export.batch_preparing": "시트 내보내기 준비 중",
+    "drawing_export.batch_progress": "시트 내보내는 중 ({sheet}/{total})",
+    "drawing_export.batch_requires_folder": "선택한 시트를 내보내려면 대상 폴더가 필요합니다.",
+    "ui.drawing_export.selected_note": "선택한 각 시트는 대상 폴더에 별도의 파일로 저장됩니다.",
+    "ui.drawing_export.selected_sheets": "선택한 시트"
+  },
+  "vi": {
+    "drawing_export.batch_cancelled": "Đã hủy xuất. Đã ghi {done} trong số {total} tệp.",
+    "drawing_export.batch_changed": "Bản vẽ hoặc các tờ đã chọn đã thay đổi. Hãy mở lại hộp thoại Xuất bản vẽ.",
+    "drawing_export.batch_exists": "Tệp đích đã tồn tại. Hãy chọn thư mục khác hoặc di chuyển tệp hiện có.",
+    "drawing_export.batch_failed": "Đã ghi {done} trong số {total} tệp. Không thể ghi {path}. {reason}",
+    "drawing_export.batch_outside": "{status} Số đối tượng nằm ngoài trang: {count}.",
+    "drawing_export.batch_preparing": "Đang chuẩn bị xuất các tờ bản vẽ",
+    "drawing_export.batch_progress": "Đang xuất tờ {sheet} trong số {total} tờ",
+    "drawing_export.batch_requires_folder": "Cần có thư mục đích để xuất các tờ đã chọn.",
+    "ui.drawing_export.selected_note": "Mỗi tờ đã chọn được lưu thành một tệp riêng trong thư mục đích.",
+    "ui.drawing_export.selected_sheets": "Các tờ đã chọn"
+  },
+  "zh": {
+    "drawing_export.batch_cancelled": "导出已取消。已写入 {done} 个文件，共 {total} 个。",
+    "drawing_export.batch_changed": "图纸或所选图纸页已更改。请重新打开“导出图纸”对话框。",
+    "drawing_export.batch_exists": "目标文件已存在。请选择其他文件夹或移动现有文件。",
+    "drawing_export.batch_failed": "已写入 {done} 个文件，共 {total} 个。无法写入 {path}。{reason}",
+    "drawing_export.batch_outside": "{status} 图纸外的对象：{count}。",
+    "drawing_export.batch_preparing": "正在准备导出图纸页",
+    "drawing_export.batch_progress": "正在导出第 {sheet} 页，共 {total} 页",
+    "drawing_export.batch_requires_folder": "导出所选图纸页需要目标文件夹。",
+    "ui.drawing_export.selected_note": "每个所选图纸页都会作为单独的文件保存到目标文件夹。",
+    "ui.drawing_export.selected_sheets": "所选图纸页"
+  }
+}

@@ -569,7 +569,8 @@ impl Document {
     }
 
     /// Restore recorded `requested_body_names` onto active configuration-driven features whose
-    /// configured peer holding or requesting the same name is suppressed in the active state.
+    /// configured peer holding or requesting the same name is suppressed in the active state, and
+    /// `requested_kept_names` onto the names of the material a cut keeps (#29393) the same way.
     /// Features that still collide with an active body name keep their pinned fallback.
     /// When `scope` is `Some(ids)`, only pairs where the active candidate or its suppressed peer
     /// is in `ids` are restored (so an unrelated rule switch never renames untouched features).
@@ -579,58 +580,66 @@ impl Document {
             return;
         }
         let limit = self.marker.unwrap_or(self.features.len()).min(self.features.len());
+        // Whether `other` holds or asks for `base`, as a body's name or a kept body's.
+        let names_of = |other: &crate::Feature, base: &str| other.body_names.iter().chain(&other.kept_names).any(|n| n == base);
+        let requests = |other: &crate::Feature, base: &str| other.requested_body_names.iter().chain(&other.requested_kept_names).any(|n| n == base);
         let mut claimed = BTreeSet::new();
-        let mut updates: Vec<(u64, Vec<String>)> = Vec::new();
+        // Per feature: whether the names are the kept bodies', and the names restored.
+        let mut updates: Vec<(u64, bool, Vec<String>)> = Vec::new();
         for feature in self.features.iter().take(limit) {
-            if feature.suppressed
-                || !driven.contains(&feature.id)
-                || feature.requested_body_names.is_empty()
-                || matches!(feature.kind, crate::FeatureKind::Import { .. })
-            {
+            if feature.suppressed || !driven.contains(&feature.id) || matches!(feature.kind, crate::FeatureKind::Import { .. }) {
                 continue;
             }
             let in_scope = scope.is_none_or(|ids| ids.contains(&feature.id));
-            let mut names = feature.body_names.clone();
-            if names.len() < feature.requested_body_names.len() {
-                names.resize(feature.requested_body_names.len(), String::new());
-            }
-            let mut changed = false;
-            for (index, base) in feature.requested_body_names.iter().enumerate() {
-                let base = base.trim();
-                if base.is_empty() || names.get(index).is_some_and(|current| current == base) || claimed.contains(base) {
+            for (kept, current, requested) in
+                [(false, &feature.body_names, &feature.requested_body_names), (true, &feature.kept_names, &feature.requested_kept_names)]
+            {
+                if requested.is_empty() {
                     continue;
                 }
-                let has_suppressed_peer = self.features.iter().any(|other| {
-                    other.id != feature.id
-                        && other.suppressed
-                        && driven.contains(&other.id)
-                        && (in_scope || scope.is_some_and(|ids| ids.contains(&other.id)))
-                        && (other.body_names.iter().any(|n| n == base) || other.requested_body_names.iter().any(|n| n == base))
-                });
-                if !has_suppressed_peer {
-                    continue;
+                let mut names = current.clone();
+                if names.len() < requested.len() {
+                    names.resize(requested.len(), String::new());
                 }
-                let taken_by_active = self
-                    .features
-                    .iter()
-                    .take(limit)
-                    .any(|other| other.id != feature.id && !other.suppressed && other.body_names.iter().any(|n| n == base));
-                if taken_by_active {
-                    continue;
+                let mut changed = false;
+                for (index, base) in requested.iter().enumerate() {
+                    let base = base.trim();
+                    if base.is_empty() || names.get(index).is_some_and(|current| current == base) || claimed.contains(base) {
+                        continue;
+                    }
+                    let has_suppressed_peer = self.features.iter().any(|other| {
+                        other.id != feature.id
+                            && other.suppressed
+                            && driven.contains(&other.id)
+                            && (in_scope || scope.is_some_and(|ids| ids.contains(&other.id)))
+                            && (names_of(other, base) || requests(other, base))
+                    });
+                    if !has_suppressed_peer {
+                        continue;
+                    }
+                    let taken_by_active =
+                        self.features.iter().take(limit).any(|other| other.id != feature.id && !other.suppressed && names_of(other, base));
+                    if taken_by_active {
+                        continue;
+                    }
+                    if let Some(slot) = names.get_mut(index) {
+                        *slot = base.to_string();
+                        claimed.insert(base.to_string());
+                        changed = true;
+                    }
                 }
-                if let Some(slot) = names.get_mut(index) {
-                    *slot = base.to_string();
-                    claimed.insert(base.to_string());
-                    changed = true;
+                if changed {
+                    updates.push((feature.id, kept, names));
                 }
-            }
-            if changed {
-                updates.push((feature.id, names));
             }
         }
-        for (id, names) in updates {
+        for (id, kept, names) in updates {
             if let Some(feature) = self.feature_mut(id) {
-                feature.body_names = names;
+                if kept {
+                    feature.kept_names = names;
+                } else {
+                    feature.body_names = names;
+                }
             }
         }
     }

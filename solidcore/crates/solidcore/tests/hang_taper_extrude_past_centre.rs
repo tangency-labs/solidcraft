@@ -316,13 +316,14 @@ fn assert_open_pyramid_of(sides: u64, curves: &[Curve]) {
 /// solid pyramid: valid at Level 2, a manifold solid of `n + 1` faces, its volume the
 /// pyramid's `A z / 3` with `A = n R^2 sin(2 pi / n) / 2`. The volume is integrated to a
 /// relative accuracy of `1e-10`, and the apex height is within `1e-9` relative (checked
-/// above), so the volume is within `2e-9` relative of the closed form.
-fn assert_closed_pyramid(sides: u64) {
+/// above), so the volume is within `2e-9` relative of the closed form. Tapered to `height`
+/// (at or past the apex) with the end caps `caps`.
+fn assert_closed_pyramid(sides: u64, height: f64, caps: i32) {
     use solidcore::geom::attribute::{AttributeStore, ObjectKey};
     use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
     use solidcore::topology::brep::p2::is_manifold_solid;
     use solidcore::topology::brep::validation::{check_brep, CheckLevel};
-    let sweeps::TaperExtrude::Solid(mut b) = tangent_taper(sides, HEIGHT, 1) else {
+    let sweeps::TaperExtrude::Solid(mut b) = tangent_taper(sides, height, caps) else {
         panic!("the {sides}-gon's pyramid is refused");
     };
     let mut k = Kernel::default();
@@ -355,7 +356,7 @@ fn assert_closed_pyramid(sides: u64) {
 fn the_tangent_rule_closes_the_octagon_at_its_apex() {
     within_budget(std::time::Duration::from_secs(300), || {
         assert_open_pyramid(8);
-        assert_closed_pyramid(8);
+        assert_closed_pyramid(8, HEIGHT, 1);
     });
 }
 
@@ -364,25 +365,17 @@ fn the_tangent_rule_closes_the_octagon_at_its_apex() {
 fn the_tangent_rule_closes_the_16_gon_at_its_apex() {
     within_budget(std::time::Duration::from_secs(300), || {
         assert_open_pyramid(16);
-        assert_closed_pyramid(16);
+        assert_closed_pyramid(16, HEIGHT, 1);
     });
 }
 
-/// A pyramid whose apex lands on the far end would pinch the far end to a point: still
-/// refused where the walls close, at a corner of the polygon.
+/// A pyramid whose apex lands on the far end closes there: the same solid pyramid, capped at
+/// the polygon with no section left at the far end to cap. It was refused at a corner of the
+/// polygon.
 #[test]
-fn an_apex_on_the_far_end_is_still_refused() {
+fn an_apex_on_the_far_end_closes_there() {
     within_budget(std::time::Duration::from_secs(300), || {
-        let result = tangent_taper(8, apex_z(8), 3);
-        let sweeps::TaperExtrude::Refused(refusal) = result else {
-            panic!("built: {result:?}");
-        };
-        assert_eq!(refusal.reason, sweeps::TaperCornerRefusal::WallCloses);
-        let r = det::hypot(refusal.corner.x, refusal.corner.y);
-        assert!(
-            (r - RADIUS).abs() < 1e-9 * RADIUS && refusal.corner.z.abs() < 1e-12,
-            "{refusal:?}"
-        );
+        assert_closed_pyramid(8, apex_z(8), 3);
     });
 }
 

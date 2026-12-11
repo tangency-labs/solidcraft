@@ -1944,11 +1944,12 @@ pub fn basis_i_eval(knt: &KnotVector<'_>, i: usize, p: usize, u: f64, side: Side
         return Err(SolidError::nurbs(OP, NurbsFailure::Index));
     }
 
-    // Special cases for end values.
-    if u == get(uk, pi, OP)? {
+    // Special cases for end values, on clamped ends only (see
+    // [`crate::nurbs::knots::KnotVector::basis_eval_into`]).
+    if u == get(uk, pi, OP)? && get(uk, 0, OP)? == u {
         return Ok(if ii == 0 { 1.0 } else { 0.0 });
     }
-    if u == get(uk, m - pi, OP)? {
+    if u == get(uk, m - pi, OP)? && get(uk, m, OP)? == u {
         return Ok(if ii == n { 1.0 } else { 0.0 });
     }
 

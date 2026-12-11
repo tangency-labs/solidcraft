@@ -204,9 +204,13 @@ pub(crate) fn show_notice(app: &mut SolveApp, ui: &egui::Ui) {
             crate::ui_kit::NavigationMetrics::for_size(app.preferences.navigation_bar.size).height() + crate::ui_kit::NAV_BOTTOM + t.space_8;
     }
     let free = rect.shrink(t.space_8);
+    app.record_viewport_module(ui.ctx(), "notices");
     let obstacles = app.viewport.host_windows.as_deref().unwrap_or_default();
-    let Some(event) = app.sketch_notices.show(ui, free, obstacles, app.session.uid, window) else { return };
-    reopen_finished(app, event);
+    if let Some(module) = app.ui_runtime.placement(app, "notices", None)
+        && app.sketch_notices.show(ui, free, obstacles, (app.session.uid, window), &module, &app.ui_runtime.post())
+    {
+        app.apply_module_intents(ui.ctx());
+    }
 }
 
 pub(crate) fn reopen_finished(app: &mut SolveApp, event: solidcraft_engine::SketchFinishEvent) {

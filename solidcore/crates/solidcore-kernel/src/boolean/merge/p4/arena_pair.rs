@@ -24,6 +24,7 @@ use crate::boolean::topology_intersector::p2::IntersectorBrepP2;
 use crate::boolean::topology_intersector::p3::IntersectorBrepP3;
 use crate::curve::curve::Curve as SmCurve;
 use crate::error::boolean::BooleanFailure;
+use crate::error::geom::GeomFailure;
 use crate::geom::a_object::BREP_TYPE;
 use crate::geom::attribute::{AttributeStore, ObjectKey};
 use crate::geom::context::Context;
@@ -32,7 +33,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::object::{ObjectRef, ShapeMember};
 use crate::geom::solution_array::{ObjectKind, SolutionObject};
-use crate::geom::tol::{update_object_tolerance, TopologyToUpdate};
+use crate::geom::tol::{update_object_tolerance_within, TopologyToUpdate};
 use crate::intersect::curve_class::p1::CurveClassification;
 use crate::intersect::curve_class::p5::ClassGeometryMut;
 use crate::intersect::curve_class::p6::{MergeContext, MergeIntervalBrep};
@@ -253,6 +254,28 @@ impl<'a> Identities<'a> {
 
 fn invalid(reason: &'static str) -> SolidError {
     SolidError::invalid_input("boolean::merge::p4::arena_pair", reason)
+}
+
+/// The Boolean refusal for a constructed update whose measured gap is past the bound its
+/// inputs certify, keeping the geometry failure as its cause: the typed `needed`/`bound`
+/// and where it was built stay reachable through [`std::error::Error::source`].
+fn growth_past_bound(e: SolidError) -> SolidError {
+    let Some((needed, bound)) = e.geom_failure().and_then(|failure| match failure {
+        GeomFailure::ToleranceGrowthPastBound { needed, bound } => Some((*needed, *bound)),
+        _ => None,
+    }) else {
+        return e;
+    };
+    let operation = e.operation();
+    crate::error::Failure::new(
+        operation,
+        BooleanFailure::EdgeMergeOverreaches {
+            needed,
+            limit: bound,
+        },
+    )
+    .caused_by(e)
+    .into_error()
 }
 const fn vid(h: H) -> VertexId {
     VertexId::from_index(h.i)
@@ -1492,6 +1515,7 @@ impl IntersectorBrep<H> for ArenaPair<'_> {
         this_gap: f64,
         this_tol: f64,
         check_gaps: bool,
+        neighbour_tol: f64,
     ) -> crate::Result<()> {
         let target = match topo.kind {
             K_VERTEX => TopologyToUpdate::Vertex(vid(topo)),
@@ -1500,7 +1524,16 @@ impl IntersectorBrep<H> for ArenaPair<'_> {
             _ => return Err(invalid("UpdateObjectTolerance of a non-topology object")),
         };
         let b = self.brep_m(topo)?;
-        update_object_tolerance(k, b, Some(target), this_gap, this_tol, check_gaps)
+        update_object_tolerance_within(
+            k,
+            b,
+            Some(target),
+            this_gap,
+            this_tol,
+            check_gaps,
+            neighbour_tol,
+        )
+        .map_err(growth_past_bound)
     }
     fn vertex_is_shell_vertex(&self, vertex: H) -> crate::Result<bool> {
         vx::is_shell_vertex(self.brep_r(vertex)?, vid(vertex))
@@ -2261,13 +2294,6 @@ impl ClassGeometryMut<H> for ArenaPair<'_> {
 /// identities. An edit deletes the B-rep's cache (`SmBrep::Notify` `PRE_EDIT`); the next
 /// use rebuilds it.
 impl MergeIntervalBrep<H> for ArenaPair<'_> {
-    fn boolean_result_tolerance(&self) -> Option<f64> {
-        // the result takes its operands' larger tolerance (`boolean/operand_tolerances.rs`)
-        self.breps
-            .iter()
-            .filter_map(|b| b.as_deref().map(Brep::tolerance))
-            .reduce(f64::max)
-    }
     fn merge_context(&mut self, o: H) -> Option<MergeContext<'_, H>> {
         let target = match o.kind {
             K_VERTEX => EntityRef::Vertex(vid(o)),
@@ -2569,5 +2595,47 @@ pub(super) fn deleted_edge(h: H) -> crate::Result<EdgeId> {
         Ok(eid(h))
     } else {
         Err(invalid("deleted edge is not a primary edge"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as _;
+
+    #[test]
+    fn a_bounded_update_refusal_keeps_the_geometry_cause() {
+        let geom = SolidError::geom(
+            "geom::tol",
+            GeomFailure::ToleranceGrowthPastBound {
+                needed: 6.0,
+                bound: 5.0,
+            },
+        );
+        let refusal = growth_past_bound(geom.clone());
+        assert!(refusal.is_edge_merge_overreach(), "{refusal:?}");
+        assert_eq!(
+            refusal.boolean_failure(),
+            Some(&BooleanFailure::EdgeMergeOverreaches {
+                needed: 6.0,
+                limit: 5.0,
+            })
+        );
+        assert_eq!(
+            refusal
+                .failure()
+                .and_then(|failure| failure.source())
+                .map(ToString::to_string),
+            Some(geom.to_string()),
+            "the typed geometry failure is the cause"
+        );
+        // the class is the geometry failure's, so the hard refusal is unchanged
+        assert_eq!(refusal.kind(), geom.kind());
+        assert_eq!(refusal.is_defect(), geom.is_defect());
+        assert_eq!(refusal.is_refusal(), geom.is_refusal());
+
+        // a failure that is not the bound passes through unchanged
+        let other = invalid("not the bound");
+        assert_eq!(growth_past_bound(other.clone()), other);
     }
 }

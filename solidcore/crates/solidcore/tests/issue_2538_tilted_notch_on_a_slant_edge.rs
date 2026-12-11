@@ -318,9 +318,9 @@ fn graded(k: &mut Kernel, brep: &mut Brep, what: &str) -> (f64, usize) {
 
 /// Clips the box by the half space, cuts the notch out of it and grades the result
 /// against the closed form.
-fn notch(tool: Tool, past: Past, mirror: bool, fixes: &UpstreamFixes) -> (f64, usize) {
+fn notch(tool: Tool, past: Past, mirror: bool, fixes: UpstreamFixes) -> (f64, usize) {
     let mut k = Kernel::default();
-    k.fixes = *fixes;
+    k.fixes.clone_from(&fixes);
     let what = format!("{tool:?} past {} mirror {mirror}", past.0);
     let a = the_box(&mut k);
     let hs = the_half_space(&mut k, mirror);
@@ -369,7 +369,7 @@ fn the_design_notch_leaves_one_closed_solid() {
     assert!((s * s + c * c - 1.0).abs() < 1e-15);
     for tool in [Tool::Primitive, Tool::Revolve] {
         for fixes in [UpstreamFixes::default(), UpstreamFixes::all()] {
-            let (_, faces) = notch(tool, Past(0.0), false, &fixes);
+            let (_, faces) = notch(tool, Past(0.0), false, fixes);
             assert_eq!(
                 faces, 8,
                 "{tool:?}: the prism's 6 faces, the notch wall and the cap face the \
@@ -391,7 +391,7 @@ fn the_notch_two_mm_past_both_faces_leaves_one_closed_solid() {
         "2 mm is past the offset at which the cap clears the face"
     );
     for tool in [Tool::Primitive, Tool::Revolve] {
-        let (_, faces) = notch(tool, Past(2.0), false, &UpstreamFixes::all());
+        let (_, faces) = notch(tool, Past(2.0), false, UpstreamFixes::all());
         assert_eq!(faces, 7, "{tool:?}: the prism's 6 faces and the notch wall");
     }
     // Clear caps cut nothing, so they leave strictly less behind than the design's
@@ -405,9 +405,9 @@ fn the_notch_two_mm_past_both_faces_leaves_one_closed_solid() {
 #[test]
 fn the_mirrored_notch_leaves_the_same_solid() {
     for tool in [Tool::Primitive, Tool::Revolve] {
-        let (v, faces) = notch(tool, Past(0.0), true, &UpstreamFixes::all());
+        let (v, faces) = notch(tool, Past(0.0), true, UpstreamFixes::all());
         assert_eq!(faces, 8, "{tool:?}: as many faces as the design");
-        let (v0, _) = notch(tool, Past(0.0), false, &UpstreamFixes::all());
+        let (v0, _) = notch(tool, Past(0.0), false, UpstreamFixes::all());
         let rel = (v - v0).abs() / v0;
         assert!(
             rel <= VOLUME_REL_TOL,

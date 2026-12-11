@@ -387,6 +387,9 @@ struct NormalSection {
     source: NormalOffsetSource,
     exact: ScrewOffsetSection,
     profile_bound: f64,
+    /// A refined net's bound to the ideal screw of the fitted profile. Set
+    /// along with that net, and cleared when its space coordinates change.
+    fitted_net_bound: Option<f64>,
 }
 
 /// A swept wall by its definition (module docs).
@@ -729,6 +732,7 @@ impl ProceduralSweep {
             source,
             exact,
             profile_bound,
+            fitted_net_bound: None,
         }));
         sweep.bound = sweep.certify()?;
         Ok(sweep)
@@ -760,15 +764,18 @@ impl ProceduralSweep {
             Some(n) => n,
             None => refined_net::subdivisions(self, station_limit, tolerance * 0.5)?,
         };
-        let (net, bound) = refined_net::build(k, self, divisions, station_limit, point_limit)?;
-        if bound > tolerance {
+        let refined = refined_net::build(k, self, divisions, station_limit, point_limit)?;
+        if refined.normal_offset_error > tolerance {
             return Err(SolidError::invalid_input(
                 OP_CREATE,
                 "the retained screw chart cannot meet the net tolerance",
             ));
         }
-        self.bound = bound;
-        Ok(net)
+        self.bound = refined.normal_offset_error;
+        if let Some(normal) = &mut self.normal {
+            normal.fitted_net_bound = Some(refined.fitted_profile_error);
+        }
+        Ok(refined.net)
     }
 
     /// Verify every saved control coefficient against the rebuilt screw net.
@@ -1374,6 +1381,7 @@ impl ProceduralSweep {
         };
         *m = ScrewMotion::new(origin, axis, m.pitch * factor, law)?;
         if let Some(normal) = &mut self.normal {
+            normal.fitted_net_bound = None;
             normal.source.points = normal
                 .source
                 .points
@@ -1401,6 +1409,9 @@ impl ProceduralSweep {
     /// Those of reading the net.
     pub(crate) fn add_motion_rounding(&mut self, net: &BSplineSurface) -> Result<()> {
         self.bound = round_up(self.bound + transform_rounding(net)?);
+        if let Some(normal) = &mut self.normal {
+            normal.fitted_net_bound = None;
+        }
         Ok(())
     }
 

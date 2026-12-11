@@ -1,16 +1,28 @@
 //! Stable mirror partners are recorded when symmetry is enabled and survive sculpting.
 use super::{Cage, Result, bad, key as edge_key};
+use cad_geom::symmetry::MirrorPlane;
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 const PARTNER_TOLERANCE: f64 = 2e-6;
+/// A normal this close to a coordinate axis is saved as that axis, so that the rounding of a
+/// placement or a scale does not creep into the file.
+const AXIS_NORMAL: f64 = 1e-12;
+/// A plane this close to the Form's origin is saved as passing through it.
+const AXIS_OFFSET: f64 = 1e-9;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Symmetry {
+    /// The coordinate axis the mirror plane stands on, or the largest component of `normal`.
     pub axis: usize,
+    /// How far the plane lies from the Form's origin along its normal.
     pub origin: f64,
+    /// Unit normal of a plane that stands on no coordinate axis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal: Option<Vec3>,
+    /// The mirror image of each control; its own for one on the plane.
     pub partners: Vec<usize>,
 }
 impl Symmetry {
@@ -18,10 +30,34 @@ impl Symmetry {
         Self::at(cage, axis, 0.0)
     }
     pub fn at(cage: &Cage, axis: usize, origin: f64) -> Result<Self> {
+        Self { axis, origin, normal: None, partners: Vec::new() }.rederive(cage)
+    }
+    /// The symmetry with partners that are known already.
+    pub fn of(plane: MirrorPlane, partners: Vec<usize>) -> Self {
+        let normal: [f64; 3] = plane.normal().into();
+        let axis = (0..3).rev().max_by(|&a, &b| normal[a].abs().total_cmp(&normal[b].abs())).unwrap_or(0);
+        let aligned = (0..3).all(|i| i == axis || normal[i].abs() <= AXIS_NORMAL);
+        let offset = if plane.offset().abs() <= AXIS_OFFSET { 0.0 } else { plane.offset() };
+        // `+ 0.0` saves a negative zero as zero.
+        let (origin, normal) = if aligned { (offset * normal[axis].signum() + 0.0, None) } else { (offset, Some(plane.normal())) };
+        Self { axis, origin, normal, partners }
+    }
+    /// The plane in the Form's frame.
+    pub fn plane(&self) -> Result<MirrorPlane> {
+        let own = [Vec3::X, Vec3::Y, Vec3::Z].get(self.axis).copied();
+        own.map(|own| self.normal.unwrap_or(own))
+            .filter(|normal| (normal.len() - 1.0).abs() <= 1e-9)
+            .and_then(|normal| MirrorPlane::new(normal, self.origin))
+            .ok_or_else(|| bad("invalid symmetry plane"))
+    }
+    /// Which of the Form's own planes through its origin this mirrors about: 0 YZ, 1 XZ, 2 XY.
+    pub fn own_plane(&self) -> Option<usize> {
+        (self.normal.is_none() && self.origin == 0.0).then_some(self.axis)
+    }
+    /// Find the partners again in an edited cage, about the same plane.
+    pub fn rederive(&self, cage: &Cage) -> Result<Self> {
         cage.validate()?;
-        if axis > 2 || !origin.is_finite() {
-            return Err(bad("invalid symmetry plane"));
-        }
+        let plane = self.plane()?;
         let key = |p: Vec3| [p.x, p.y, p.z].map(|coordinate| (coordinate / PARTNER_TOLERANCE).floor() as i64);
         let mut lookup = BTreeMap::new();
         for (i, &p) in cage.points.iter().enumerate() {
@@ -34,9 +70,9 @@ impl Symmetry {
             }
             bucket.push(i);
         }
-        let mut out = Self { axis, origin, partners: Vec::with_capacity(cage.points.len()) };
+        let mut out = Self { partners: Vec::with_capacity(cage.points.len()), ..self.clone() };
         for &p in &cage.points {
-            let q = out.reflect(p);
+            let q = plane.reflect(p);
             if !q.is_finite() {
                 return Err(bad("invalid reflected control point"));
             }
@@ -56,19 +92,13 @@ impl Symmetry {
         out.validate(cage)?;
         Ok(out)
     }
+    /// The mirror image of a point. Not finite for an invalid record, so every check against it fails.
     pub fn reflect(&self, p: Vec3) -> Vec3 {
-        match self.axis {
-            0 => Vec3::new(2.0 * self.origin - p.x, p.y, p.z),
-            1 => Vec3::new(p.x, 2.0 * self.origin - p.y, p.z),
-            _ => Vec3::new(p.x, p.y, 2.0 * self.origin - p.z),
-        }
+        self.plane().map_or(Vec3::new(f64::NAN, f64::NAN, f64::NAN), |plane| plane.reflect(p))
     }
+    /// The same for a direction or displacement.
     pub fn reflect_vector(&self, v: Vec3) -> Vec3 {
-        match self.axis {
-            0 => Vec3::new(-v.x, v.y, v.z),
-            1 => Vec3::new(v.x, -v.y, v.z),
-            _ => Vec3::new(v.x, v.y, -v.z),
-        }
+        self.plane().map_or(Vec3::new(f64::NAN, f64::NAN, f64::NAN), |plane| plane.reflect_vector(v))
     }
     /// Complete a logical face selection under the recorded vertex correspondence.
     pub fn mirror_face_selection(&self, faces: &[Vec<usize>], selected: &[usize]) -> Result<Vec<usize>> {
@@ -84,7 +114,7 @@ impl Symmetry {
         Ok(out.into_iter().collect())
     }
     pub fn validate(&self, cage: &Cage) -> Result<()> {
-        if self.axis > 2 || !self.origin.is_finite() || self.partners.len() != cage.points.len() {
+        if self.plane().is_err() || self.partners.len() != cage.points.len() {
             return Err(bad("invalid saved symmetry"));
         }
         for (i, &j) in self.partners.iter().enumerate() {
@@ -185,5 +215,24 @@ mod tests {
         cage.faces.truncate(1);
         cage.points.truncate(4);
         Symmetry::at(&cage, 0, -1.0).unwrap().validate_reflection(&cage).unwrap();
+    }
+    #[test]
+    fn planes_are_saved_in_their_simplest_form() {
+        let cage = super::super::primitives::Parameters::default().build().unwrap();
+        let mirror = |normal, offset| Symmetry::of(MirrorPlane::new(normal, offset).unwrap(), vec![0]);
+        // Either sense of a coordinate axis is that axis, and a rounded zero is zero.
+        let shape = |s: &Symmetry| (s.axis, s.origin, s.normal, s.own_plane());
+        assert_eq!(shape(&mirror(-Vec3::Y, 3e-15)), (1, 0.0, None, Some(1)));
+        assert_eq!(shape(&mirror(-Vec3::X, -5.0)), (0, 5.0, None, None));
+        assert_eq!(serde_json::to_string(&mirror(-Vec3::Y, 0.0)).unwrap(), r#"{"axis":1,"origin":0.0,"partners":[0]}"#);
+        let normal = Vec3::new(0.6, 0.0, -0.8);
+        let tilted = mirror(normal, 2.0);
+        assert_eq!(shape(&tilted), (2, 2.0, Some(normal), None));
+        assert_eq!(serde_json::from_str::<Symmetry>(&serde_json::to_string(&tilted).unwrap()).unwrap(), tilted);
+        assert_eq!(Symmetry::of(tilted.plane().unwrap(), vec![0]), tilted);
+        // Records no version writes: no unit vector, no such axis.
+        for broken in [Symmetry { normal: Some(Vec3::X * 2.0), ..tilted.clone() }, Symmetry { axis: 3, ..tilted.clone() }] {
+            assert!(broken.plane().is_err() && !broken.reflect(Vec3::X).is_finite() && broken.rederive(&cage).is_err());
+        }
     }
 }

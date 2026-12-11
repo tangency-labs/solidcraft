@@ -1623,6 +1623,37 @@ fn center_rule_centers_a_round_part_by_its_axis() {
     assert!(near(place(&s, "Pin", Vec3::new(100.0, 10.0, 5.0)), Vec3::new(20.0, 10.0, 5.0)));
 }
 
+/// Between two faces on a plain cylinder's two ends puts the origin on its axis, halfway along,
+/// wherever on the ends the picks land; a slot's walls keep the picks' midpoint (#29653).
+#[test]
+fn between_faces_on_a_cylinders_ends_sits_on_its_axis() {
+    let mut s = slot();
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [100, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let frame = |s: &Session, p: Value| {
+        let origin = s.joint_origin_for_alignment(&p).expect("origin");
+        (origin.snap.clone(), s.doc.origin_world(&s.model.state(), &origin).expect("frame"))
+    };
+    let at = |s: &Session, p: Value| {
+        let (snap, m) = frame(s, p);
+        (snap, Vec3::new(m[3][0], m[3][1], m[3][2]), m[2][2].abs())
+    };
+    let (snap, origin, z) = at(&s, json!({"occurrence": "Pin:1", "faces": [[103, 1, 0], [98, -4, 20]]}));
+    assert!(matches!(snap, Snap::BetweenFaces { snap: Some(_), .. }), "{snap:?}");
+    assert!(near(origin, Vec3::new(100.0, 0.0, 10.0)), "{origin:?}");
+    assert!((z - 1.0).abs() < 1e-9, "z along the axis: {z}");
+    // The other pick order gives the very same frame, turn about the axis included.
+    let (_, forward) = frame(&s, json!({"occurrence": "Pin:1", "faces": [[103, 1, 0], [98, -4, 20]]}));
+    let (_, reversed) = frame(&s, json!({"occurrence": "Pin:1", "faces": [[98, -4, 20], [103, 1, 0]]}));
+    for (f, r) in forward.iter().flatten().zip(reversed.iter().flatten()) {
+        assert!((f - r).abs() < 1e-9, "{forward:?} != {reversed:?}");
+    }
+    let (snap, origin, _) = at(&s, json!({"occurrence": "Slot:1", "faces": [[10, 4, 2], [30, 8, 6]]}));
+    assert!(matches!(snap, Snap::BetweenFaces { snap: None, .. }), "{snap:?}");
+    assert!(near(origin, Vec3::new(20.0, 6.0, 4.0)), "{origin:?}");
+}
+
 /// What the rule does not take is refused, with the design left as it was.
 #[test]
 fn center_rule_refuses_what_it_does_not_take() {

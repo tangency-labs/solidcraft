@@ -17,9 +17,9 @@ use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
 use cadmpeg_core::text::NonBlankString;
-use cadmpeg_ir::appearance::{TextureMap2d, TextureRef};
+use cadmpeg_ir::appearance::{TextureAssetId, TextureMap2d, TextureRef};
 use cadmpeg_ir::assets::{Asset, AssetContent, AssetData, AssetId};
-use cadmpeg_ir::scalar::{Angle, FiniteReal, Length};
+use cadmpeg_ir::scalar::{Angle, FiniteReal};
 use cadmpeg_ir::tessellation::{TextureCoordinateAddressing, TextureCoordinates};
 use cadmpeg_ir::units::FinitePoint2;
 use solidcraft_doc::{Mat, apply_point, apply_vector};
@@ -84,19 +84,20 @@ impl Assets {
 /// A texture reading the `COORDINATES` set as they are: no offset, scale or turn, repeating.
 fn mapping() -> TextureMap2d {
     TextureMap2d {
-        map_channel: 0,
-        uvw_source: 0,
-        u_offset: FiniteReal::ZERO,
-        v_offset: FiniteReal::ZERO,
-        u_scale: FiniteReal::ONE,
-        v_scale: FiniteReal::ONE,
-        rotation: Angle::ZERO,
-        repeat_u: true,
-        repeat_v: true,
-        real_world_offset_x: Length::ZERO,
-        real_world_offset_y: Length::ZERO,
-        real_world_scale_x: Length::ZERO,
-        real_world_scale_y: Length::ZERO,
+        map_channel: Some(0),
+        uvw_source: Some(0),
+        u_offset: Some(FiniteReal::ZERO),
+        v_offset: Some(FiniteReal::ZERO),
+        u_scale: Some(FiniteReal::ONE),
+        v_scale: Some(FiniteReal::ONE),
+        rotation: Some(Angle::ZERO),
+        repeat_u: Some(true),
+        repeat_v: Some(true),
+        // No real-world size: the coordinates are the image's own.
+        real_world_offset_x: None,
+        real_world_offset_y: None,
+        real_world_scale_x: None,
+        real_world_scale_y: None,
         coordinates: NonBlankString::new(COORDINATES),
     }
 }
@@ -130,7 +131,7 @@ pub(crate) fn references(
             continue;
         };
         out.push(TextureRef {
-            asset_guid: asset.to_string(),
+            asset_guid: TextureAssetId::Asset(asset.clone()),
             slot: slot.to_string(),
             schema: "UsdPreviewSurface".into(),
             paths: Vec::new(),
@@ -170,7 +171,7 @@ pub(crate) fn decal_quad(corners: [[f64; 3]; 4]) -> Option<(Vec<[f64; 3]>, Vec<[
 pub(crate) fn decal_references(image: &crate::SurfaceMap, registry: &mut Assets, assets: &mut Vec<Asset>) -> Option<Vec<TextureRef>> {
     let asset = registry.asset(assets, image)?;
     let reference = |slot: &str| TextureRef {
-        asset_guid: asset.to_string(),
+        asset_guid: TextureAssetId::Asset(asset.clone()),
         slot: slot.to_string(),
         schema: "UsdPreviewSurface".into(),
         paths: Vec::new(),

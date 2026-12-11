@@ -79,8 +79,8 @@ const EGUI_MEMORY: &str = "egui";
 const WINDOW: &str = "window";
 
 /// The app on our runner.
-struct OnRunner {
-    app: crate::App,
+struct OnRunner<'a> {
+    app: &'a mut crate::App,
     frame: eframe::Frame,
     settings: Settings,
     ctx: egui::Context,
@@ -88,7 +88,7 @@ struct OnRunner {
     persist_window: bool,
 }
 
-impl OnRunner {
+impl OnRunner<'_> {
     fn sync(&mut self, frame: &Frame<'_>) {
         if self.frame.wgpu_render_state.is_none() {
             self.frame.wgpu_render_state = frame.render_state().cloned();
@@ -96,7 +96,7 @@ impl OnRunner {
     }
 }
 
-impl runner::App for OnRunner {
+impl runner::App for OnRunner<'_> {
     fn logic(&mut self, ctx: &egui::Context, frame: &Frame<'_>) {
         self.sync(frame);
         self.app.logic(ctx, &mut self.frame);
@@ -149,6 +149,7 @@ impl runner::App for OnRunner {
 
 /// Run the window on our own runner, as `eframe::run_native` would with `options` and `creator`:
 /// the same viewport, device setup, settings file and app. `x11` starts winit on X11 (Linux).
+/// The app is kept in `kept`, so it outlives the window and the caller decides how it ends.
 pub fn run(
     options: eframe::NativeOptions,
     creator: impl FnOnce(
@@ -157,6 +158,7 @@ pub fn run(
     ) -> Result<crate::App, Box<dyn std::error::Error + Send + Sync>>,
     x11: bool,
     wake: &crate::control_server::Wake,
+    kept: &mut Option<Box<crate::App>>,
 ) -> eframe::Result {
     solidcraft_engine::note!("SolidCraft: the window runs on its own runner (SOLIDCRAFT_{ENV}=eframe runs eframe's)");
     let renderer = eframe::egui_wgpu::RendererOptions {
@@ -206,7 +208,7 @@ pub fn run(
             Ok(mut app) => {
                 // A lost device is replaced here, not by a restart (`device_recovery`).
                 app.recovery.reset = Some(reset);
-                Box::new(OnRunner { app, frame, settings, ctx, persist_window })
+                Box::new(OnRunner { app: kept.insert(Box::new(app)), frame, settings, ctx, persist_window })
             }
             Err(e) => {
                 *failed_in_create.borrow_mut() = Some(e.to_string());

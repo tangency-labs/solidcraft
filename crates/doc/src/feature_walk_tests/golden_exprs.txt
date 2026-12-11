@@ -264,6 +264,13 @@ thread
   inputs:
     Length = thread.length (Length)
   expressions: thread.length
+thread_with_clearance
+  inputs:
+    Length = thread.length (Length)
+    Chamfer angle = thread.chamfer_angle (Angle)
+    Chamfer depth = thread.chamfer_depth (Length)
+    Clearance = thread.clearance (Length)
+  expressions: thread.length, thread.chamfer_angle, thread.chamfer_depth, thread.clearance
 shaft_spline
   inputs:
     Teeth = shaft_spline.teeth (Unitless)

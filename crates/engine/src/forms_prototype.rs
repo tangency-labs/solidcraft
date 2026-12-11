@@ -278,7 +278,10 @@ impl Form {
                 return Err(error("the Form Surface CAD rim is fixed"));
             }
         }
-        let symmetry = self.symmetry.as_ref().map(|s| solidcraft_feature_forms::symmetry::Symmetry::new(&cage, s.axis)).transpose().map_err(error)?;
+        let symmetry = self.symmetry.as_ref().map(|s| s.rederive(&cage)).transpose().map_err(error)?;
+        self.install_base(cage, symmetry)
+    }
+    fn install_base(&mut self, cage: Cage, symmetry: Option<solidcraft_feature_forms::symmetry::Symmetry>) -> Result<()> {
         if let Some(symmetry) = &symmetry {
             symmetry.validate_reflection(&cage).map_err(error)?;
             symmetry::validate_layout(&cage, None, symmetry)?;
@@ -288,7 +291,7 @@ impl Form {
             return Err(error("changing a matched opening's topology requires matching the new opening again"));
         }
         let surface = Self::preview(&cage, None, self.matching.as_deref(), self.profile.as_deref(), levels)?.0;
-        if cage == self.cage && self.hierarchy.is_none() {
+        if cage == self.cage && symmetry == self.symmetry && self.hierarchy.is_none() {
             return Ok(());
         }
         self.checkpoint();
@@ -932,8 +935,7 @@ impl Form {
             return Err(error("Form Surface keeps its original regular guide grid"));
         }
         let cage = h.evaluate().map_err(error)?;
-        let symmetry =
-            self.symmetry.as_ref().map(|s| solidcraft_feature_forms::symmetry::Symmetry::at(&cage, s.axis, s.origin)).transpose().map_err(error)?;
+        let symmetry = self.symmetry.as_ref().map(|s| s.rederive(&cage)).transpose().map_err(error)?;
         let levels = cage.preview_level(self.levels).map_err(error)?;
         let (surface, logical) = Self::preview(&cage, Some(&h), self.matching.as_deref(), self.profile.as_deref(), levels)?;
         if let Some(symmetry) = &symmetry {
@@ -1279,7 +1281,8 @@ impl Form {
             "consumed_features":self.consumed.keys().copied().collect::<Vec<_>>(),
             "imported":self.imported,"hierarchy":self.hierarchy,"pipe":self.pipe,"pipe_segments":self.pipe_segments,"profile":self.profile,"matching":self.matching,"match_report":self.match_report,
             "edge_creases":self.cage.edge_creases,"vertex_creases":self.cage.vertex_creases,
-            "symmetry":self.symmetry.as_ref().map(|s|s.axis),
+            "symmetry":self.symmetry.as_ref().and_then(|s|s.own_plane()),
+            "symmetry_plane":self.symmetry_plane().map(|(origin,normal)|json!({"origin":[origin.x,origin.y,origin.z],"normal":[normal.x,normal.y,normal.z]})),
             "levels":self.levels,"triangles":self.surface.mesh.triangles.len(),"undo":self.undo.len(),"redo":self.redo.len(),"revision":self.revision})
     }
     pub fn set_symmetry(&mut self, axis: Option<usize>) -> Result<()> {
