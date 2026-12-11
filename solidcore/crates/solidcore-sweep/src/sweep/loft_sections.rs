@@ -628,7 +628,7 @@ pub(super) fn signed_area(segs: &[Seg2]) -> f64 {
 
 /// A conic's first moments in closed form (its chord's plus its region's), or `None` when the
 /// segment is not a conic or its weight is out of range for the closed form (then the caller
-/// integrates numerically, as before).
+/// integrates numerically; the area is undefined there too, so the centre is the vertex mean).
 fn conic_moments(s: &Seg2, chord: &impl Fn(Point2, Point2) -> (f64, f64)) -> Option<(f64, f64)> {
     let Seg2::Conic { a, apex, b, w } = *s else {
         return None;
@@ -4970,23 +4970,49 @@ mod tests {
         }
     }
 
-    /// A weight so large that its square overflows has no closed form: the centre stays finite
-    /// (the quadrature takes that segment) instead of turning NaN.
-    #[test]
-    fn an_overflowing_conic_weight_keeps_a_finite_centre() {
-        let segs = [
+    /// The 20 x 10 rectangle capped by a conic of weight `w`, shifted by `by`.
+    fn conic_capped_rectangle(w: f64, by: (f64, f64)) -> [Seg2; 4] {
+        let q = |x: f64, y: f64| p(x + by.0, y + by.1);
+        [
             Seg2::Conic {
-                a: p(0.0, 0.0),
-                apex: p(10.0, 20.0),
-                b: p(20.0, 0.0),
-                w: 1e200,
+                a: q(0.0, 0.0),
+                apex: q(10.0, 20.0),
+                b: q(20.0, 0.0),
+                w,
             },
-            line((20.0, 0.0), (20.0, -10.0)),
-            line((20.0, -10.0), (0.0, -10.0)),
-            line((0.0, -10.0), (0.0, 0.0)),
-        ];
-        let c = centroid(&segs);
-        assert!(c.x.is_finite() && c.y.is_finite(), "centre {c:?}");
+            line((20.0 + by.0, by.1), (20.0 + by.0, -10.0 + by.1)),
+            line((20.0 + by.0, -10.0 + by.1), (by.0, -10.0 + by.1)),
+            line((by.0, -10.0 + by.1), (by.0, by.1)),
+        ]
+    }
+
+    /// A weight outside the closed form's window (1e-9 < w < 1e9) has no area, so the centre is
+    /// the mean of the loop's vertices, and the closed-form moments are `None` there.
+    #[test]
+    fn an_out_of_window_conic_weight_has_no_area_so_the_centre_is_the_vertex_mean() {
+        let chord = |_: Point2, _: Point2| (0.0, 0.0);
+        let huge = conic_capped_rectangle(1e200, (0.0, 0.0));
+        assert!(conic_moments(&huge[0], &chord).is_none());
+        let inside = conic_capped_rectangle(999.0, (0.0, 0.0));
+        assert!(conic_moments(&inside[0], &chord).is_some());
+        let c = centroid(&huge);
+        assert!(
+            (c.x - 10.0).abs() < 1e-9 && (c.y + 5.0).abs() < 1e-9,
+            "centre {c:?}, expected the vertex mean (10, -5)"
+        );
+    }
+
+    /// A conic loop far from the origin: the centre is the unshifted centre plus the shift, to
+    /// within 1e-6 (the shift's own rounding, about 1e6 * 2e-16 per operation, with margin).
+    #[test]
+    fn a_conic_loop_far_from_the_origin_keeps_its_area_centre() {
+        let shift = 1e6;
+        let c = centroid(&conic_capped_rectangle(999.0, (shift, shift)));
+        assert!(
+            (c.x - (shift + 10.0)).abs() < 1e-6
+                && (c.y - (shift + 0.833_273_297_235)).abs() < 1e-6,
+            "centre {c:?}"
+        );
     }
 
     /// A rectangle lofted to the same rectangle with its corners rounded (radius 4), both orders:
