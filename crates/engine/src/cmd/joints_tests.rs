@@ -978,12 +978,21 @@ fn a_shown_exploded_entry_follows_a_part_a_joint_solve_moves() {
     assert_eq!(s.pending_moves.get(&b), s.exploded.get(&b), "the entry still reads as the view's");
     assert!(!s.moved_uncaptured(), "the view still reads as shown");
     // Still only the view shown, so a save keeps the design's model (#30315).
-    let path = std::env::temp_dir().join(format!("solidcraft-exploded-drive-{}.sc", std::process::id()));
-    let saved = run(&mut s, "file.save", json!({"path": path}));
-    assert!(saved.get("cache_not_saved").is_none(), "{saved}");
-    let bytes = std::fs::read(&path).unwrap();
-    assert!(solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(&bytes)).unwrap().has_model_cache());
-    let _ = std::fs::remove_file(&path);
+    crate::cmd::file::assert_a_shown_view_saves_the_assembled_cache(&mut s, "joint-drive");
+}
+
+/// #30315: after a joint solve with a view shown, the followed entry can differ in its last bit
+/// from the view's placement worked out again (as for these numbers), so the view no longer reads
+/// as shown; its placements are still display only, and a save keeps the cache.
+#[test]
+fn a_save_after_a_joint_solve_under_a_shown_view_keeps_the_model_cache() {
+    let mut s = two_cubes();
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rail"}));
+    run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": "B", "translate": [0.3, 0, 0.13]}]}));
+    run(&mut s, "explode.show", json!({"view": "Apart"}));
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 5.92}));
+    assert!(!crate::cmd::motion::shows_exploded_view(&s), "the followed entry differs from the view worked out again");
+    crate::cmd::file::assert_a_shown_view_saves_the_assembled_cache(&mut s, "joint-drive-rounding");
 }
 
 #[test]

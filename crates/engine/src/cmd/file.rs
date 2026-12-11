@@ -3327,8 +3327,8 @@ fn missing_save_cache(
     };
     let reason = if s.active_sketch.is_some() {
         "a sketch is being edited".into()
-    } else if shows_placements_not_saved(s) {
-        "components are shown at placements the design does not hold".into()
+    } else if s.moved_uncaptured() {
+        "a component was moved and its position not captured yet".into()
     } else if s.model.state().bodies.is_empty() {
         if let Some(reason) = first_error() {
             reason
@@ -4336,30 +4336,23 @@ fn rolled_back_feature_needs_body_names(f: &solidcraft_doc::Feature) -> bool {
 
 /// The evaluated model a save keeps, so opening need not rebuild it: only the finished evaluation
 /// of `design`, the document saved (no sketch being edited, no uncaptured moves; valid features
-/// are still kept when another feature has an error, #18815). While an import's SMLib check of
+/// are still kept when another feature has an error, #18815). Placements only shown, as an
+/// exploded view shows them, are no such move: the model is evaluated from the design alone, so
+/// they leave it the design's (#30315). While an import's SMLib check of
 /// its parts or a feature's check still runs, the save does not wait for it (#20133): it keeps
 /// the model as it stands, marked unchecked, which no build takes as the design's model but a
 /// window shows at once while it rebuilds the design
 /// ([`solidcraft_doc::Model::saved_unchecked`]).
 fn saved_geometry(s: &Session, design: &Document) -> Option<solidcraft_doc::SavedModel> {
-    if s.active_sketch.is_some() || shows_placements_not_saved(s) || s.model.state().bodies.is_empty() {
+    if s.active_sketch.is_some() || s.moved_uncaptured() || s.model.state().bodies.is_empty() {
         return None;
     }
     s.model.saved_if_checked(design).or_else(|| s.model.saved_unchecked(design))
 }
 
-/// Whether components are shown at placements other than the design's, other than an exploded
-/// view shown as it is: the model is evaluated from the design alone, so a view shown (every
-/// pending move still the view's own entry) leaves the model the design's (#30315). Anything else
-/// pending (a move not captured, or the placements of a view deleted while shown) keeps the cache
-/// out, as before.
-fn shows_placements_not_saved(s: &Session) -> bool {
-    !s.pending_moves.is_empty() && !(s.pending_moves.iter().all(|(id, m)| s.exploded.get(id) == Some(m)) && super::motion::shows_exploded_view(s))
-}
-
 /// [`saved_geometry`] without waiting for the imports' checks ([`solidcraft_doc::Model::saved_now`]).
 pub(super) fn saved_geometry_now(s: &Session, design: &Document) -> Option<(solidcraft_doc::SavedModel, solidcraft_doc::PendingChecks)> {
-    if s.active_sketch.is_some() || !s.pending_moves.is_empty() || s.model.state().bodies.is_empty() {
+    if s.active_sketch.is_some() || s.moved_uncaptured() || s.model.state().bodies.is_empty() {
         return None;
     }
     s.model.saved_now(design)
@@ -6233,6 +6226,49 @@ mod urdf_tests;
 #[cfg(test)]
 #[path = "robot_links_tests.rs"]
 mod robot_links_tests;
+
+/// Tests (#30315): a save of `s` as it stands, with components shown at placements of their own
+/// (an exploded view), keeps the model cache with no warning, and reopens without a rebuild, with
+/// no placements shown and the same bodies (by name and box, in the model and placed) as a copy
+/// saved with the view hidden.
+#[cfg(test)]
+pub(crate) fn assert_a_shown_view_saves_the_assembled_cache(s: &mut Session, name: &str) {
+    let dir = std::env::temp_dir().join(format!("solidcraft-shown-view-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |n: &str| dir.join(n).to_string_lossy().to_string();
+    assert!(!s.pending_moves.is_empty() && !s.moved_uncaptured(), "{name}: placements shown, none to capture");
+    let mut hidden = s.scratch();
+    hidden.execute("explode.show", &json!({})).unwrap();
+    hidden.execute("file.save_as", &json!({"path": path("hidden.sc")})).unwrap();
+    let saved = s.execute("file.save_as", &json!({"path": path("shown.sc")})).unwrap();
+    assert!(saved.get("cache_not_saved").is_none() && saved.get("warnings").is_none(), "{name}: {saved}");
+    let bytes = std::fs::read(path("shown.sc")).unwrap();
+    assert!(DesignContainerReader::new(Cursor::new(&bytes[..])).unwrap().has_model_cache(), "{name}");
+    let boxes = |bodies: &[solidcraft_doc::ModelBody]| {
+        let r = |x: f64| (x * 1e4).round() / 1e4;
+        let mut out: Vec<_> = bodies
+            .iter()
+            .map(|b| {
+                let bb = solidcraft_geom::MeshGeom::bounds(&*b.mesh());
+                (b.name.clone(), [r(bb.min.x), r(bb.min.y), r(bb.min.z), r(bb.max.x), r(bb.max.y), r(bb.max.z)])
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    };
+    let opened = |file: &str| {
+        let mut reopened = Session::default();
+        reopened.execute("doc.open", &json!({"path": path(file)})).unwrap();
+        reopened
+    };
+    let (shown, reference) = (opened("shown.sc"), opened("hidden.sc"));
+    assert_eq!(shown.model.recomputed, 0, "{name}: opens from the cache");
+    assert!(shown.pending_moves.is_empty(), "{name}: no placements shown");
+    assert!(!shown.model.state().bodies.is_empty(), "{name}");
+    assert_eq!(boxes(&shown.model.state().bodies), boxes(&reference.model.state().bodies), "{name}: the design's model");
+    assert_eq!(boxes(&shown.world_state().unwrap().bodies), boxes(&reference.world_state().unwrap().bodies), "{name}: assembled");
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 #[cfg(test)]
 mod tests {
@@ -8206,14 +8242,32 @@ Shape { geometry Box { size 2 2 2 } }",
         // Send to App writes its copy the same way.
         let copy = design_copy_bytes(&s, "app.send", &path("copy.sc")).unwrap();
         assert!(solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(&copy)).unwrap().has_model_cache());
-        // A view deleted while shown leaves its placements shown, matching no view: no cache, as before.
+        // A view deleted while shown leaves its placements shown: still display only.
         s.execute("explode.delete", &json!({"view": "Spread"})).unwrap();
-        assert!(!s.pending_moves.is_empty() && !s.moved_uncaptured(), "the deleted view's placements still shown");
-        let saved = s.execute("file.save", &json!({})).unwrap();
-        let notice = saved["cache_not_saved"].as_str().expect("placements of no view keep the cache out");
-        assert!(notice.contains("components are shown at placements the design does not hold"), "{notice}");
-        assert_eq!(saved["warnings"][0], notice);
+        assert!(!crate::cmd::motion::shows_exploded_view(&s), "the deleted view's placements match no view");
+        assert_a_shown_view_saves_the_assembled_cache(&mut s, "deleted-view");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #30315: Undo puts a shown view's placements back without the view's own record of them
+    /// (`Session::exploded`); they are still display only, so the save keeps the cache.
+    #[test]
+    fn a_view_shown_again_by_undo_saves_with_the_model_cache() {
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name": "A", "activate": true})).unwrap();
+        s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "A1"})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        s.execute("component.create", &json!({"name": "B", "activate": true})).unwrap();
+        s.execute("solid.box", &json!({"corner": [20, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "B1"})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        s.execute("explode.create", &json!({"name": "Spread"})).unwrap();
+        s.execute("explode.show", &json!({"view": "Spread"})).unwrap();
+        s.execute("solid.box", &json!({"corner": [0, 40, 0], "length": 5, "width": 5, "height": 5, "body_name": "Extra"})).unwrap();
+        s.execute("explode.show", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.exploded.is_empty() && !s.pending_moves.is_empty(), "Undo shows the view's placements again");
+        assert!(s.model.state().bodies.iter().all(|b| b.name != "Extra"), "the edit is undone");
+        assert_a_shown_view_saves_the_assembled_cache(&mut s, "undo");
     }
 
     /// #9736: a component moved and not captured yet is a change the file doesn't hold. The
