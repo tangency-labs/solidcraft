@@ -369,8 +369,8 @@ pub(crate) struct RayKept {
     /// far a hit may stand off the body's box.
     tolerance: std::sync::OnceLock<f64>,
     /// The box rays are culled and ordered by while the exact box is not measured
-    /// ([`Body::ray_box`]).
-    bounds: std::sync::OnceLock<Option<Aabb3>>,
+    /// ([`Body::ray_box`]); kept only once worked out, so a failure (a cancellation) is tried again.
+    bounds: std::sync::OnceLock<Aabb3>,
 }
 
 /// Which kernel forms (`smlib`, `ops`) a [`Body`] held at a point in time, returned by
@@ -4768,18 +4768,30 @@ impl Body {
     /// body. Every hit of a ray lies in either, so culling by the looser one skips no hit; the
     /// exact box can take minutes on a large imported spline body (#7961: 229 s on a ball
     /// screw), all of it on the first pick. A body with no kernel form of its own takes the
-    /// exact box as before. `None` when no box is available.
+    /// exact box as before, and so do a body another kernel holds (its kernel gives the box
+    /// without an export, which would fail for good where the kernel cannot export) and a rigidly
+    /// placed copy (its template's box is measured once for every copy, where a loose box would
+    /// make each copy's own record). A loose box that fails (a cancellation) is not kept: the
+    /// next ray tries again, and this one gets `None`, which culls nothing. `None` when no box is
+    /// available.
     pub(crate) fn ray_box(&self) -> Option<Aabb3> {
         if let Some(bb) = self.cached_bounds() {
             return Some(bb);
         }
-        if self.is_mesh() || self.has_cached_bounds() {
+        if self.is_mesh() || self.has_cached_bounds() || self.held_body().is_some() || self.record.lazy().is_some() {
             return self.exact_bounds().ok();
         }
-        *self.ray_kept.bounds.get_or_init(|| match self.ops_body() {
-            Some(form) => form.0.loose_bounds().ok().map(|(lo, hi)| Aabb3 { min: v3(lo), max: v3(hi) }),
+        if let Some(bb) = self.ray_kept.bounds.get() {
+            return Some(*bb);
+        }
+        match self.ops_body() {
+            Some(form) => {
+                let (lo, hi) = form.0.loose_bounds().ok()?;
+                let bb = Aabb3 { min: v3(lo), max: v3(hi) };
+                Some(*self.ray_kept.bounds.get_or_init(|| bb))
+            }
             None => self.exact_bounds().ok(),
-        })
+        }
     }
 
     /// Whether the forward ray from `origin` along `dir` meets this body's box ([`Body::ray_box`]:
