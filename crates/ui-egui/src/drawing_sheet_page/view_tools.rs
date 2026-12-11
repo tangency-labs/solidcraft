@@ -149,6 +149,14 @@ pub(super) fn placed(kind: ObjectKind) -> bool {
     )
 }
 
+/// Whether a drag of what is placed as `kind` shows where it goes and moves once, on release, as a
+/// view's drag does: a drag that ran a move every frame rebuilt the sheet every frame (#30731). A
+/// dimension's text re-lays its lines as it goes, which only the engine draws, so it still moves
+/// as the pointer goes.
+fn previewed(kind: ObjectKind) -> bool {
+    kind != ObjectKind::Dimension
+}
+
 /// What a drag from `hit` moves.
 fn dragged(hit: &drawing_scene::Hit) -> crate::dim_view::Dragged {
     match hit.kind {
@@ -369,7 +377,7 @@ impl Canvas<'_> {
         {
             // Dragging a sole-selected balloon's leader arrow tip repositions the tip
             // independently of the balloon head, in mm from its view's centre, in one undo step.
-            crate::dim_view::begin_drag(app, crate::dim_view::Dragged::BalloonTip(balloon_id), tip_mm - view_centre, pointer);
+            crate::dim_view::begin_preview_drag(app, vec![(crate::dim_view::Dragged::BalloonTip(balloon_id), tip_mm - view_centre)], pointer);
         } else if !navigating
             && !tool
             && self.response.drag_started_by(PointerButton::Primary)
@@ -378,7 +386,11 @@ impl Canvas<'_> {
         {
             // A drag from one of several selected things moves them all together by the pointer's
             // way, as a sketch drags its selected geometry: one undo step.
-            crate::dim_view::begin_group_drag(app, items, pointer);
+            if items.iter().any(|(item, _)| matches!(item, crate::dim_view::Dragged::Drawing(id) if self.drawing.dimension(*id).is_some())) {
+                crate::dim_view::begin_group_drag(app, items, pointer);
+            } else {
+                crate::dim_view::begin_preview_drag(app, items, pointer);
+            }
         } else if !navigating
             && self.response.drag_started_by(PointerButton::Primary)
             && let Some((hit, pointer)) = placed_origin(app, self.response, self.at, self.objects)
@@ -390,7 +402,11 @@ impl Canvas<'_> {
             if self.drawing.has_object(hit.object) && !selected(app, self.drawing.id).contains(&hit.object) {
                 crate::viewport::select(app, Some(pick(self.drawing.id, hit.object)), false, false);
             }
-            crate::dim_view::begin_drag(app, dragged(&hit), Vec2::ZERO, pointer);
+            if previewed(hit.kind) {
+                crate::dim_view::begin_preview_drag(app, vec![(dragged(&hit), Vec2::ZERO)], pointer);
+            } else {
+                crate::dim_view::begin_drag(app, dragged(&hit), Vec2::ZERO, pointer);
+            }
         } else if tool {
             // Nothing else of the sheet's own with the tool in hand: its clicks are picks.
             state.drag = None;
@@ -426,13 +442,20 @@ impl Canvas<'_> {
             super::detail_region::paint(app, ui, self.painter, self.at, self.drawing, self.objects, self.stale, state.region, hover);
         }
         if dragging_dimension() {
-            if let Some(pointer) = self.response.interact_pointer_pos()
-                && (self.response.dragged_by(PointerButton::Primary) || self.response.drag_stopped())
-            {
-                crate::dim_view::drag_to(app, self.at.paper(pointer));
-            }
-            if self.response.drag_stopped() || !ui.input(|input| input.pointer.primary_down()) {
+            if crate::dim_view::preview().is_some() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                // Esc leaves what the preview showed where it was: nothing has moved, and nothing runs.
                 crate::dim_view::drag_end();
+            } else {
+                if let Some(pointer) = self.response.interact_pointer_pos()
+                    && (self.response.dragged_by(PointerButton::Primary) || self.response.drag_stopped())
+                {
+                    crate::dim_view::drag_to(app, self.at.paper(pointer));
+                }
+                if self.response.drag_stopped() || !ui.input(|input| input.pointer.primary_down()) {
+                    crate::dim_view::drag_finish(app);
+                } else if let Some((items, way)) = crate::dim_view::preview() {
+                    self.preview_placed(app, &items, way);
+                }
             }
         } else if let Some(drag) = state.drag {
             if drag.revision != app.session.revision || !selected(app, self.drawing.id).contains(&drag.view) {
@@ -478,6 +501,47 @@ impl Canvas<'_> {
             }
         }
         Vec2::new(target[0], target[1])
+    }
+
+    /// Where a sheet drag shown as a preview puts what it moves, as [`Self::preview`] shows a view's:
+    /// each thing's own marks moved by `way`, in the accent colour. A balloon's arrow still ends on
+    /// its tip, and a dragged tip's arrow still starts at its balloon: a line shows each.
+    fn preview_placed(&self, app: &SolveApp, items: &[(crate::dim_view::Dragged, Vec2)], way: Vec2) {
+        use crate::dim_view::Dragged;
+        let t = Tokens::get();
+        let page = &app.drawing_workspace.page;
+        let owners: Vec<u64> = items.iter().filter_map(|(item, _)| if let Dragged::Drawing(id) = item { Some(*id) } else { None }).collect();
+        let labels: Vec<u64> = items.iter().filter_map(|(item, _)| if let Dragged::Label(view) = item { Some(*view) } else { None }).collect();
+        if let Some(marks) = &page.marks {
+            let shifted = OnScreen { target: self.at.target - way, ..self.at };
+            let ppp = self.painter.ctx().pixels_per_point();
+            let visible = shifted.visible(self.painter.clip_rect());
+            marks.paint_dragged(self.painter, &shifted, visible, ppp, &page.pictures, self.objects, &owners, &labels, t.accent);
+        }
+        let arrow = Stroke::new(1.0, t.accent);
+        let balloon = |id: u64| {
+            let balloon = self.drawing.balloons.by_id(id)?;
+            let centre = self.drawing.view_centre(balloon.view).ok()?;
+            Some((centre, centre + Vec2::from(balloon.at)))
+        };
+        for (item, from) in items {
+            match item {
+                Dragged::Drawing(id) => {
+                    let tip = self.balloons.iter().find(|state| state.balloon == *id).and_then(|state| state.tip_mm);
+                    if let (Some((_, at)), Some(tip)) = (balloon(*id), tip) {
+                        self.painter.line_segment([self.at.screen(tip), self.at.screen(at + way)], arrow);
+                    }
+                }
+                Dragged::BalloonTip(id) => {
+                    if let Some((centre, at)) = balloon(*id) {
+                        let tip = self.at.screen(centre + *from + way);
+                        self.painter.line_segment([self.at.screen(at), tip], arrow);
+                        self.painter.circle_filled(tip, t.space_2, t.accent);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     fn preview(&self, app: &SolveApp, drag: Drag, to: Vec2, cursor: Vec2) {

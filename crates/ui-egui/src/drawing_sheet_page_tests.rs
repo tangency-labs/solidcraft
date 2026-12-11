@@ -2581,6 +2581,136 @@ fn a_selection_drags_together_in_one_undo_step() {
     assert!((text_of(&mut h, side).0 - side_from).len() < 1e-6, "and the dimension");
 }
 
+/// Presses at `from` and drags by `by` on screen, one pointer step a frame for `steps` frames, with
+/// the button still down at the end: what [`release`] or an Esc then ends.
+fn drag_in_frames(h: &mut Harness, from: egui::Pos2, by: egui::Vec2, steps: usize) {
+    let press = egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![egui::Event::PointerMoved(from), press]);
+    for k in 1..=steps {
+        h.frame_with(vec![egui::Event::PointerMoved(from + by * (k as f32 / steps as f32))]);
+    }
+}
+
+/// Lets the button go at `at`.
+fn release(h: &mut Harness, at: egui::Pos2) {
+    h.frame_with(vec![egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    h.frames(2);
+}
+
+/// Where the middle of what the sheet draws for `object` is on screen.
+fn screen_of(h: &mut Harness, object: u64) -> egui::Pos2 {
+    settle(h);
+    let sheet = active_sheet(&h.app).unwrap();
+    let bounds = drawing_scene::extract(&mut h.app.session, sheet).unwrap().objects.iter().find(|one| one.object == object).unwrap().bounds_mm;
+    OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap()).screen((bounds.min + bounds.max) * 0.5)
+}
+
+/// A drag of a table, a note or a selection of a view and a note goes as a view's does (#30731): the
+/// sheet shows it where it goes, and nothing runs until the pointer lets go. A move every frame
+/// rebuilt the sheet every frame, which with a parts list on the sheet lagged by a tenth of a second
+/// a step. Then one `drawing.object.move` by the whole way, the same drawing as that one command
+/// gives, one undo step, and one undo puts it back.
+#[test]
+fn a_placed_drag_moves_nothing_until_release_then_moves_once() {
+    use solidcraft_engine::Sel;
+    let (mut h, front) = plate_sheet();
+    let decode = |v: &Value, key: &str| solidcraft_engine::doc::ids::decode(v[key].as_str().unwrap()).unwrap();
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    let table = decode(&h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap(), "table");
+    let note =
+        decode(&h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "DEBURR"})).unwrap(), "note");
+    let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    let encode = solidcraft_engine::doc::ids::encode;
+    for (what, grab, objects) in [("table", table, vec![table]), ("note", note, vec![note]), ("view and note", note, vec![front, note])] {
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
+        h.app.session.selection = objects.iter().map(|&object| Sel::Drawing { drawing, object }).collect();
+        let from = screen_of(&mut h, grab);
+        let (original, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+        let by = egui::vec2(60.0, -40.0);
+        drag_in_frames(&mut h, from, by, 120);
+        assert!(crate::dim_view::preview().is_some(), "{what}: the drag shows where it goes");
+        assert_eq!(h.app.session.doc.to_json(), original, "{what}: nothing has moved before the pointer lets go");
+        assert_eq!(h.app.session.undo.len(), undo, "{what}: no command has run");
+        release(&mut h, from + by);
+        assert!(crate::dim_view::dragged().is_none(), "{what}: the drag ended");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{what}: one command, one undo step");
+        let moved = h.app.session.doc.to_json();
+        assert_ne!(moved, original, "{what}: it moved on release");
+        // The same as one move by the whole way, from where it was.
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), original, "{what}: one undo puts it back");
+        let at = OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap());
+        let way = at.paper(from + by) - at.paper(from);
+        let objects: Vec<String> = objects.iter().map(|&id| encode(id)).collect();
+        h.app.run("drawing.object.move", json!({"objects": objects, "by_mm": [way.x, way.y]})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), moved, "{what}: the drag gives what one move by its way gives");
+        h.app.run("edit.undo", json!({})).unwrap();
+    }
+}
+
+/// Esc during a sheet drag shown as a preview ends it with nothing moved and no undo step, and
+/// letting go after it runs nothing.
+#[test]
+fn esc_during_a_placed_drag_moves_nothing() {
+    let (mut h, _) = plate_sheet();
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    let table = h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap();
+    let table = solidcraft_engine::doc::ids::decode(table["table"].as_str().unwrap()).unwrap();
+    let from = screen_of(&mut h, table);
+    let (original, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    let by = egui::vec2(50.0, 30.0);
+    drag_in_frames(&mut h, from, by, 30);
+    assert!(crate::dim_view::preview().is_some(), "the drag shows where it goes");
+    let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![esc]);
+    assert!(crate::dim_view::dragged().is_none(), "Esc ended the drag");
+    release(&mut h, from + by);
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (original, undo), "nothing moved, no undo step");
+}
+
+/// A balloon's arrow tip drags as a view does too: nothing until the pointer lets go, then one
+/// `drawing.balloon.edit` puts the tip where it went, one undo step.
+#[test]
+fn a_balloon_tip_drag_edits_once_on_release() {
+    use solidcraft_engine::Sel;
+    let mut h = Harness::new();
+    let occ = h.app.run("component.create", json!({"name": "Bracket"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 20, "body_name": "Box"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let view = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [140, 150]})).unwrap();
+    let added =
+        h.app.run("drawing.balloon.add", json!({"view": view["view"], "edge": {"point": [20, 0, 20], "path": [occ]}, "at": [45, 35]})).unwrap();
+    let balloon = solidcraft_engine::doc::ids::decode(added["balloon"].as_str().unwrap()).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
+    h.app.session.selection = vec![Sel::Drawing { drawing, object: balloon }];
+    settle(&mut h);
+    let sheet = active_sheet(&h.app).unwrap();
+    let tip = drawing_scene::extract(&mut h.app.session, sheet).unwrap().balloons.iter().find(|b| b.balloon == balloon).unwrap().tip_mm.unwrap();
+    let at = OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap());
+    let from = at.screen(tip);
+    let (original, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    let by = egui::vec2(-20.0, 25.0);
+    drag_in_frames(&mut h, from, by, 60);
+    assert!(matches!(crate::dim_view::dragged(), Some(crate::dim_view::Dragged::BalloonTip(_))), "the tip is what drags");
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (original.clone(), undo), "nothing runs before release");
+    release(&mut h, from + by);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one command, one undo step");
+    let record = h.app.session.drawing("drawing.inspect").unwrap();
+    let centre = record.view_centre(record.balloons.by_id(balloon).unwrap().view).unwrap();
+    let placed = Vec2::from(record.balloons.by_id(balloon).unwrap().tip.unwrap()) + centre;
+    let way = at.paper(from + by) - at.paper(from);
+    assert!((placed - (tip + way)).len() < 1e-6, "the tip went where the pointer went: {placed:?}, {:?}", tip + way);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), original, "one undo puts it back");
+}
+
 /// What the pointer is over, and what is selected, is lit in the accent colour as in a sketch,
 /// with no box round it.
 #[test]
@@ -3044,7 +3174,10 @@ fn navigation_stops_a_live_drawing_drag() {
             h.frame_with(vec![egui::Event::PointerMoved(moved)]);
             h.frames(2);
             assert!(h.ctx.input(|input| input.pointer.primary_down()) && crate::dim_view::dragged().is_some());
-            assert_ne!(h.app.session.doc.to_json(), original, "{kind}: a live drag has applied a move");
+            // A dimension's text moves as the pointer goes; a note or a group shows where it goes and
+            // moves on release (#30731), so navigation leaves it where it was.
+            let live = kind == "dimension";
+            assert_eq!(h.app.session.doc.to_json() != original, live, "{kind}: a live drag has applied a move only for a dimension's text");
             let (doc, undo, revision) = (h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.revision);
             h.app.run("view.tool", json!({"tool": tool})).unwrap();
             let release = moved + vec2(16.0, 8.0);
@@ -3059,9 +3192,11 @@ fn navigation_stops_a_live_drawing_drag() {
                 (doc, undo, revision),
                 "{tool}, {kind}: navigation adds no move or undo step"
             );
-            h.app.run("edit.undo", json!({})).unwrap();
-            h.frames(2);
-            assert_eq!(h.app.session.doc.to_json(), original, "{tool}, {kind}: one Undo restores the earlier live move");
+            if live {
+                h.app.run("edit.undo", json!({})).unwrap();
+                h.frames(2);
+            }
+            assert_eq!(h.app.session.doc.to_json(), original, "{tool}, {kind}: one Undo restores the earlier live move, or nothing moved");
         }
     }
 }

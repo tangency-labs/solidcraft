@@ -1283,6 +1283,20 @@ struct InkKey {
     options: egui::epaint::TessellationOptions,
 }
 
+/// Which of the sheet's groups [`Marks::paint_some`] paints: every group of `owners`, and of the
+/// views in `labels` only their labels.
+#[derive(Clone, Copy)]
+struct Only<'a> {
+    owners: &'a [u64],
+    labels: &'a [u64],
+}
+
+impl Only<'_> {
+    fn keeps(&self, group: &GroupMarks) -> bool {
+        self.owners.contains(&group.owner) || (group.kind == ObjectKind::ViewLabel && self.labels.contains(&group.owner))
+    }
+}
+
 struct GroupMarks {
     owner: u64,
     /// What the group draws: a view without marks of its own shows its box when lit or moving.
@@ -1460,7 +1474,7 @@ impl Marks {
         lit: &[u64],
         accent: Color32,
     ) {
-        self.paint_some(painter, at, visible, [accent; 5], ppp, pictures, objects, Some(lit), false);
+        self.paint_some(painter, at, visible, [accent; 5], ppp, pictures, objects, Some(Only { owners: lit, labels: &[] }), false);
     }
 
     /// The marks of the objects in `moving` in `accent`, as a drag shows them where they go: a detail
@@ -1477,7 +1491,25 @@ impl Marks {
         moving: &[u64],
         accent: Color32,
     ) {
-        self.paint_some(painter, at, visible, [accent; 5], ppp, pictures, objects, Some(moving), true);
+        self.paint_some(painter, at, visible, [accent; 5], ppp, pictures, objects, Some(Only { owners: moving, labels: &[] }), true);
+    }
+
+    /// What a sheet drag moves, in `accent`, as [`Self::paint_moving`] paints a moving view: every
+    /// mark of `owners`, and of the views in `labels` only their labels, which move without them.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_dragged(
+        &self,
+        painter: &egui::Painter,
+        at: &OnScreen,
+        visible: Aabb2,
+        ppp: f32,
+        pictures: &PictureTextures,
+        objects: &[SheetObject],
+        owners: &[u64],
+        labels: &[u64],
+        accent: Color32,
+    ) {
+        self.paint_some(painter, at, visible, [accent; 5], ppp, pictures, objects, Some(Only { owners, labels }), true);
     }
 
     /// Every mark, or with `only` the marks of those objects, each in its role's colour of `colours`
@@ -1492,14 +1524,13 @@ impl Marks {
         ppp: f32,
         pictures: &PictureTextures,
         objects: &[SheetObject],
-        only: Option<&[u64]>,
+        only: Option<Only<'_>>,
         skip_callouts: bool,
     ) {
         let hair = 1.0 / ppp.max(0.1);
         let mut shapes = Vec::new();
         let mut mesh = egui::Mesh::default();
-        let visible_groups =
-            self.groups.iter().filter(|group| !(skip_callouts && group.callout) && only.is_none_or(|owners| owners.contains(&group.owner)));
+        let visible_groups = self.groups.iter().filter(|group| !(skip_callouts && group.callout) && only.is_none_or(|only| only.keeps(group)));
         for (mark, ink) in visible_groups.flat_map(|group| group.inked(colours)) {
             match mark {
                 Mark::Line { .. } | Mark::Fill { .. } => ink_mark(&mut shapes, &mut mesh, mark, at, visible, ink, hair),
@@ -1551,7 +1582,7 @@ impl Marks {
         // with nothing drawn: anything else that draws nothing isn't an object.
         let Some(only) = only else { return };
         let stroke = Stroke::new(Tokens::get().space_2 * 0.75, colours[0]);
-        let bare = |o: &&SheetObject| o.kind == ObjectKind::View && only.contains(&o.object) && !self.draws(o.object, o.kind);
+        let bare = |o: &&SheetObject| o.kind == ObjectKind::View && only.owners.contains(&o.object) && !self.draws(o.object, o.kind);
         for object in objects.iter().filter(bare) {
             painter.rect_stroke(at.rect(&object.boundary_mm.unwrap_or(object.bounds_mm)), 0.0, stroke, egui::StrokeKind::Middle);
         }

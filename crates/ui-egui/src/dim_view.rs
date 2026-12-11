@@ -1578,6 +1578,9 @@ struct Drag {
     depth: usize,
     press: Vec2,
     moved: Vec2,
+    /// Shown where it goes and run once on release ([`begin_preview_drag`]): `moved` is then the
+    /// pointer's whole way, and nothing has moved yet.
+    preview: bool,
 }
 
 /// Start dragging the text of the dimension under `press` (true: a dimension took the drag).
@@ -1602,10 +1605,21 @@ pub(crate) fn begin_drag(app: &SolveApp, dragged: Dragged, text: Vec2, press: Ve
 /// Start dragging several things at once, each from where it is now (`items`), by the pointer's
 /// way from `press`: a drawing's selection moves together, one undo step for the whole drag.
 pub(crate) fn begin_group_drag(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2) {
+    begin(app, items, press, false);
+}
+
+/// Start dragging things on a drawing's sheet as a view drags: the sheet shows them where they go
+/// ([`preview`]) and nothing changes until the pointer lets go ([`drag_finish`]), so a drag costs
+/// one command however long it is.
+pub(crate) fn begin_preview_drag(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2) {
+    begin(app, items, press, true);
+}
+
+fn begin(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2, preview: bool) {
     if items.is_empty() {
         return;
     }
-    DRAG.with(|g| *g.borrow_mut() = Some(Drag { items, depth: app.session.undo.len(), press, moved: Vec2::ZERO }));
+    DRAG.with(|g| *g.borrow_mut() = Some(Drag { items, depth: app.session.undo.len(), press, moved: Vec2::ZERO, preview }));
 }
 
 /// Is a dimension text being dragged?
@@ -1623,6 +1637,15 @@ pub(crate) fn dragged() -> Option<Dragged> {
 pub fn drag_to(app: &mut SolveApp, to: Vec2) {
     let Some(drag) = DRAG.with(|g| g.borrow().clone()) else { return };
     let by = to - drag.press;
+    if drag.preview {
+        // Only the way: the sheet shows it, and the one command runs on release.
+        DRAG.with(|g| {
+            if let Some(going) = g.borrow_mut().as_mut() {
+                going.moved = by;
+            }
+        });
+        return;
+    }
     let encode = solidcraft_engine::doc::ids::encode;
     let (mut objects, mut labels) = (Vec::new(), Vec::new());
     for (item, from) in &drag.items {
@@ -1699,8 +1722,46 @@ pub(crate) fn on_plane(proj: &Proj, plane: &solidcraft_kernel::api::record::Plan
     plane.intersect_ray(o, d).map(|w| plane.to_local(w))
 }
 
+/// Stop dragging, with no more commands: a drag shown as a preview leaves everything where it was
+/// (Esc, or navigation taking the pointer).
 pub fn drag_end() {
     DRAG.with(|g| *g.borrow_mut() = None);
+}
+
+/// What a sheet drag shown as a preview moves, each from where it is, and the pointer's way so far.
+pub(crate) fn preview() -> Option<(Vec<(Dragged, Vec2)>, Vec2)> {
+    DRAG.with(|g| g.borrow().as_ref().filter(|drag| drag.preview).map(|drag| (drag.items.clone(), drag.moved)))
+}
+
+/// Stop dragging where the pointer let go. A sheet drag shown as a preview runs its one command now,
+/// one undo step: `drawing.object.move` by the whole way, or `drawing.balloon.edit` for an arrow tip.
+pub(crate) fn drag_finish(app: &mut SolveApp) {
+    let Some(drag) = DRAG.with(|g| g.borrow_mut().take()) else { return };
+    let by = drag.moved;
+    if !drag.preview || (by.x == 0.0 && by.y == 0.0) {
+        return;
+    }
+    let encode = solidcraft_engine::doc::ids::encode;
+    let (mut objects, mut labels) = (Vec::new(), Vec::new());
+    for (item, from) in &drag.items {
+        match item {
+            Dragged::Drawing(id) => objects.push(encode(*id)),
+            Dragged::Label(view) => labels.push(encode(*view)),
+            Dragged::BalloonTip(id) => {
+                let at = *from + by;
+                if let Err(error) = app.run("drawing.balloon.edit", json!({"balloon": encode(*id), "set": {"tip": [at.x, at.y]}})) {
+                    app.set_status(error, true);
+                }
+            }
+            // Never shown as a preview: they move as the pointer goes ([`drag_to`]).
+            Dragged::Sketch(_) | Dragged::Plane { .. } | Dragged::Annotation { .. } => {}
+        }
+    }
+    if (!objects.is_empty() || !labels.is_empty())
+        && let Err(error) = app.run("drawing.object.move", json!({"objects": objects, "labels": labels, "by_mm": [by.x, by.y]}))
+    {
+        app.set_status(error, true);
+    }
 }
 
 /// [`label`] for a dimension drawn as `frame`: an ellipse's minor half-axis is a length, as
