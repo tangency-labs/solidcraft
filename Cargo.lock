@@ -6700,6 +6700,7 @@ name = "solidcraft"
 version = "0.67.1"
 dependencies = [
  "block2 0.6.2",
+ "craft-embed",
  "eframe",
  "egui",
  "embed-resource",
