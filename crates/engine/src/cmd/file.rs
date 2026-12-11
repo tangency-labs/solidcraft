@@ -2972,7 +2972,16 @@ fn opened_design(
         warnings: opened_warnings(
             checked.link_warning.as_ref(),
             s.doc.newer_file.as_ref().map(|file| file.warnings()),
-            s.doc.load_warnings.iter().cloned().chain(s.doc.plugin_data.warnings()).chain(linked).chain(kept).chain(kernel).collect(),
+            s.doc
+                .load_warnings
+                .iter()
+                .cloned()
+                .chain(s.doc.plugin_data.warnings())
+                .chain(linked)
+                .chain(lost_imported_bodies(s, s.doc.links.values().map(|link| link.feature)))
+                .chain(kept)
+                .chain(kernel)
+                .collect(),
             stale_lock,
         ),
         link_warning: checked.link_warning,
@@ -2988,6 +2997,25 @@ fn opened_design(
 fn opened_warnings(link: Option<&String>, newer: Option<Vec<String>>, linked: Vec<String>, stale: Option<String>) -> Option<Vec<String>> {
     let warnings: Vec<String> = link.cloned().into_iter().chain(newer.into_iter().flatten()).chain(linked).chain(stale).collect();
     (!warnings.is_empty()).then_some(warnings)
+}
+
+/// Current import refusals for the given features, with each feature's name and the import's
+/// own body and reason. Historical read notices are not losses on this evaluation. A host open
+/// asks for its linked Imports; evaluating a linked source asks for every Import in that source,
+/// since a body lost there never reaches the host's records or import report.
+pub(super) fn lost_imported_bodies(s: &Session, features: impl IntoIterator<Item = u64>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for feature in features {
+        let Some(report) = s.model.result(feature).and_then(|r| r.import_report.as_deref()) else { continue };
+        let name = s.doc.feature(feature).map_or("", |f| f.name.as_str());
+        for issue in report.issues.iter().filter(|i| solidcraft_doc::import_defects::lost_kind(i.kind)) {
+            let said = format!("{name}: {}", issue.detail);
+            if !out.contains(&said) {
+                out.push(said);
+            }
+        }
+    }
+    out
 }
 
 /// What `doc.open` says about a stale lock file beside the design at `path` (the app that wrote it
