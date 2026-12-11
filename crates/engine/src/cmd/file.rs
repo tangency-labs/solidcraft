@@ -4966,7 +4966,25 @@ fn cosmetic_threads(s: &Session, which: &crate::schema::file::ModelThreads) -> R
 /// is not touched. A thread the copy cannot model, or whose modelling makes a later feature fail,
 /// stays cosmetic in the file, and a warning says which and why.
 fn export_with_threads_modelled(s: &mut Session, p: &Value, which: &crate::schema::file::ModelThreads) -> Result<Value> {
+    let cmd = "file.export";
     let threads = cosmetic_threads(s, which)?;
+    // A STEP stamp names the design as saved, not the copy with its threads modelled: the copy
+    // has no path and modelling edits it, so its content hash would make `file.verify_export`
+    // report an unchanged design as changed. The stamp is made here and written after the copy's
+    // export, which runs without it.
+    let format = Format::from_name(str_(p, "format").unwrap_or(path_arg(p, cmd)?)).ok();
+    let stamped = match format {
+        Some(format) => {
+            let writer = crate::schema::file::export_writer(p.get("writer"), format).map_err(|e| bad(cmd, e))?;
+            crate::schema::file::step_stamp(p.get("stamp"), format, writer).map_err(|e| bad(cmd, e))?.unwrap_or(false)
+        }
+        None => false,
+    };
+    let stamp = if stamped {
+        Some(super::export_stamp::design_stamp(s).map_err(|why| bad(cmd, format!("the provenance stamp could not be made: {why}")))?)
+    } else {
+        None
+    };
     let mut copy = s.scratch();
     let mut warnings = Vec::new();
     let mut modelled = 0usize;
@@ -4998,8 +5016,21 @@ fn export_with_threads_modelled(s: &mut Session, p: &Value, which: &crate::schem
     let mut rest = p.clone();
     if let Some(m) = rest.as_object_mut() {
         m.remove("model_threads");
+        if stamp.is_some() {
+            m.remove("stamp");
+        }
     }
     let mut out = export(&mut copy, &rest)?;
+    if let Some(stamp) = stamp {
+        let path = path_arg(p, cmd)?;
+        let text = std::fs::read_to_string(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+        let stamped = stamp.into_step(&text).map_err(|why| bad(cmd, why))?;
+        write_export_file(path, stamped.as_bytes())?;
+        if let Some(m) = out.as_object_mut() {
+            m.insert("bytes".into(), json!(stamped.len()));
+            m.insert("stamp".into(), serde_json::to_value(super::export_stamp::report(&stamp, None)).map_err(|e| EngineError::Other(e.to_string()))?);
+        }
+    }
     if let Some(m) = out.as_object_mut() {
         m.insert("modelled_threads".into(), json!(modelled));
         if !warnings.is_empty() {
@@ -7144,6 +7175,34 @@ Shape { geometry Box { size 2 2 2 } }",
         let message = refused(&mut cosmetic, json!({"path": design, "model_threads": "all"}));
         assert!(message.contains("design JSON"), "{message}");
         assert!(!stl.exists() && !design.exists(), "nothing is written when the option is refused");
+    }
+
+    /// A stamped STEP export with `model_threads` names the saved design, not the scratch copy
+    /// the threads are modelled on: `file.verify_export` finds it matching the design, with the
+    /// same design hash as a plain stamped export, and the file really holds the modelled thread.
+    /// Before, the stamp hashed the copy (no path, threads modelled), so an unchanged design was
+    /// reported `changed`.
+    #[test]
+    fn a_stamped_step_with_modelled_threads_names_the_saved_design() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-model-threads-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |n: &str| dir.join(n).to_string_lossy().to_string();
+        let mut s = Session::default();
+        let mut run = |c: &str, p: Value| s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
+        run("solid.cylinder", json!({"radius": 3, "height": 16, "body_name": "Stud"}));
+        run("solid.thread", json!({"face": [3, 0, 8], "designation": "M6", "length": 10, "from": [3, 0, 0], "name": "Thread"}));
+        run("file.save_as", json!({"path": path("Stud.sc")}));
+        let plain = run("file.export", json!({"path": path("plain.step"), "stamp": true}));
+        let reply = run("file.export", json!({"path": path("modelled.step"), "stamp": true, "model_threads": "all"}));
+        assert_eq!(reply["modelled_threads"], json!(1), "{reply}");
+        assert_eq!(reply["stamp"]["design_hash"], plain["stamp"]["design_hash"], "{reply}");
+        let text = std::fs::read_to_string(path("modelled.step")).unwrap();
+        assert_eq!(reply["bytes"], json!(text.len()), "{reply}");
+        assert!(text.contains(&format!("'solidcraft:design-hash={}'", plain["stamp"]["design_hash"].as_str().unwrap())));
+        assert!(text.len() > std::fs::read_to_string(path("plain.step")).unwrap().len(), "the modelled thread is in the file");
+        let checked = run("file.verify_export", json!({"path": path("modelled.step")}));
+        assert_eq!((checked["kind"].as_str(), checked["status"].as_str()), (Some("step"), Some("match")), "{checked}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// #1553: a GLB export holds every body where the assembly places it, each a node named after
