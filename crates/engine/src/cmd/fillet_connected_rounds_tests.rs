@@ -1123,3 +1123,22 @@ fn mixed_radius_arc_loop_accepts_a_command_fillet() {
     let measured = run(&mut s, "inspect.measure", json!({"bodies": ["B"]}));
     assert_eq!(measured["bodies"][0]["closed"], true);
 }
+
+/// Refs #7235: adding a boss must not prevent rounding the untouched cylinder rim.
+#[test]
+fn cylinder_rim_round_with_a_boss_on_its_top() {
+    let mut s = Session::default();
+    let radius = 39.22371731491036;
+    run(&mut s, "solid.cylinder", json!({"radius": radius, "height": 10, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [-5, -5, 10], "operation": "join"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, radius, 10], [0, -radius, 10]], "radius": 2}));
+    // Revolve the removed corner section around Z. For t in [0,r], its
+    // height is r-sqrt(r*r-t*t), at distance R-r+t from the axis.
+    // Integral: 2*pi*((R-r)*r*r*(1-pi/4) + r*r*r/6).
+    let pi = std::f64::consts::PI;
+    let r = 2.0;
+    let removed = 2.0 * pi * ((radius - r) * r * r * (1.0 - pi / 4.0) + r * r * r / 6.0);
+    let expected = pi * radius * radius * 10.0 + 500.0 - removed;
+    let measured = volume(&mut s);
+    assert!((measured - expected).abs() < 1e-4, "{measured} != {expected}");
+}
