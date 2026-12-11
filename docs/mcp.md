@@ -307,7 +307,9 @@ Tool calls read, write and delete files only inside the server's folders:
   your own folders).
 
 The CLI removes its own scratch folder if it is empty when the MCP command returns, including
-after a startup error. A nonempty scratch folder is kept, so saved files are not deleted.
+after a startup error. On Windows the folder also goes when the server is stopped any other way
+(a client that ends it, a closed terminal), if it is empty then. A nonempty scratch folder is
+kept, so saved files are not deleted.
 
 The working folder the server was started in does not count by itself, so `~/.ssh`, `~/.aws`,
 `~/.bashrc` and other dotfiles are never in reach by default. stderr lists the folders at
