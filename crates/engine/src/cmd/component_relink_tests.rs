@@ -2804,6 +2804,40 @@ fn unchanged_link_reports_a_source_record_refused_during_evaluation() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn a_link_names_the_refusal_when_its_source_keeps_no_body() {
+    let dir = folder("left-out-source-refusal-alone");
+    let seed = dir.join("seed.sc");
+    let source = dir.join("part.sc");
+    let mut valid = Session::default();
+    run(&mut valid, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "LostPin"}));
+    run(&mut valid, "file.save", json!({"path": seed}));
+    let mut part = Session::default();
+    let inserted = run(&mut part, "component.insert_design", json!({"path": seed}));
+    let feature = inserted["feature"].as_u64().unwrap();
+    let lost_name = part.doc.feature(feature).unwrap().body_names[0].clone();
+    // Linked while its one body is good; the source then holds that Import alone, refused.
+    std::fs::write(&source, solidcraft_io::write_design_container(&part.doc).unwrap()).unwrap();
+    let (_, file) = saved_without_linked_bodies(&dir, &source, "assembly.json");
+    let doc = part.doc_mut();
+    doc.links.clear();
+    corrupt_first_link_record(&mut doc.feature_mut(feature).unwrap().kind);
+    part.refresh();
+    assert!(part.model.state().bodies.is_empty(), "the source keeps no body");
+    std::fs::write(&source, solidcraft_io::write_design_container(&part.doc).unwrap()).unwrap();
+    let mut opened = Session::default();
+    let said = match opened.execute("doc.open", &json!({"path": file})) {
+        Ok(reply) => {
+            let errors: Vec<String> = opened.model.results.iter().filter_map(|r| r.error.clone()).collect();
+            format!("{reply} {errors:?}")
+        }
+        Err(e) => e.to_string(),
+    };
+    assert!(said.contains("no solid bodies to link"), "{said}");
+    assert!(said.contains(&lost_name) && said.contains("geometry disagrees"), "the refusal must be named: {said}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Each body the session shows: its name and its box (to 1e-6 mm), sorted by name.
 fn named_boxes(s: &mut Session) -> Vec<(String, Vec<f64>)> {
     let measured = run(s, "inspect.measure", json!({}));

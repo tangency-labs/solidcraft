@@ -2931,8 +2931,12 @@ fn evaluate_parsed_design(
     // These bodies were refused during this evaluation, not merely mentioned in historical
     // reader warnings. Keep their reasons with recurring source notes even for an unchanged
     // file: packaging only the surviving bodies cannot carry the missing ones' import issues.
-    load_warnings.extend(super::file::lost_imported_bodies(&part, part.doc.features.iter().map(|f| f.id)));
-    let ((name, feature, faces, metadata, properties, meshes, _), source_tree) = session_bodies(&part, &shown, structure, joints)?;
+    let lost = super::file::lost_imported_bodies(&part, part.doc.features.iter().map(|f| f.id));
+    load_warnings.extend(lost.iter().cloned());
+    // With every body refused, the link itself fails: its error names the refusals, since no
+    // warnings travel with an error.
+    let ((name, feature, faces, metadata, properties, meshes, _), source_tree) = session_bodies(&part, &shown, structure, joints)
+        .map_err(|e| if lost.is_empty() { e } else { EngineError::Other(format!("{e}; refused: {}", lost.join("; "))) })?;
     // A design saved without its own linked bodies reads nested files on open, so its bodies do
     // not depend on `bytes` alone and must not short-circuit future `update_links` via `READS`.
     if let Some(file) = source.file()

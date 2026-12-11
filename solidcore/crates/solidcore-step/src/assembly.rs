@@ -2907,14 +2907,42 @@ pub(crate) fn anchored_line(curve: &BCurve, [t0, t1]: [f64; 2], tolerance: f64) 
     if ![from.x, from.y, from.z, to.x, to.y, to.z, length].iter().all(|x| x.is_finite()) || !(length > 0.0) || !(direction.len() > 0.0) {
         return None;
     }
-    // The line held anew must be the edge it was: its far end where the given line puts it, within
-    // the share of the tolerance the anchoring is for (its start is that point by construction).
-    // Where holding it anew rounds more than that (a direction too small for the points it is
-    // taken from, a length too long for what its rounding then grows to), it is kept as given.
-    if !((from + (to - from) * length).dist(s + direction * t1) <= LINE_ANCHOR_SHARE * tolerance) {
+    // The line held anew must be the edge it was: both its ends within the share of the tolerance
+    // the anchoring is for, of where the given line puts them, with every rounding made in holding
+    // it anew bounded (comparing rounded ends could find them equal where the lines differ). Where
+    // that bound is past the share (a direction too small for the points it is taken from, a
+    // parameter so large its rounding alone is), the line is kept as given.
+    if !(anchoring_bound(direction, from, to, t0, length) <= LINE_ANCHOR_SHARE * tolerance) {
         return None;
     }
     Some((BCurve::Line { start: [from.x, from.y, from.z], end: [to.x, to.y, to.z] }, [0.0, length]))
+}
+
+/// An upper bound (mm) on how far the line `from + u (to - from)`, `u` in `[0, length]`, has its
+/// ends from those of the given line `start + t (end - start)`, `t` in `[t0, t0 + length]`, where
+/// `direction`, `from`, `to` and `length` are [`anchored_line`]'s, each computed in floating point
+/// from the given line: `direction = end - start`, `from = start + direction · t0`,
+/// `to = from + direction`, `length = t1 - t0`.
+///
+/// Each rounding is within `u = ε/2` of its rounded result. Per coordinate, with `d` the direction's,
+/// the direction is off `end - start` by `δ = u |d| (1 + 2u)`, so the start is off by
+/// `|t0| δ + u |t0 d| + u |from|` (the direction's error `t0` times, the product's rounding and the
+/// sum's). The far end is `from + length (to - from)` against `start + t1 (end - start)`: the start's
+/// error, the direction's over the edge (`length δ`), `to`'s rounding over the edge
+/// (`length u |to|`), and `length`'s own rounding along the new direction
+/// (`u length (|d| + u |to|)`). The sum of the three squares is taken for each end, and the
+/// larger end's distance, from those few operations, is raised by 16 ε for their own rounding.
+fn anchoring_bound(direction: Vec3, from: Vec3, to: Vec3, t0: f64, length: f64) -> f64 {
+    let u = f64::EPSILON / 2.0;
+    let (mut start, mut end) = (0.0_f64, 0.0_f64);
+    for (d, f, t) in [(direction.x, from.x, to.x), (direction.y, from.y, to.y), (direction.z, from.z, to.z)] {
+        let off = u * d.abs() * (1.0 + 2.0 * u);
+        let near = t0.abs() * off + u * (t0 * d).abs() + u * f.abs();
+        let far = near + length * off + length * u * t.abs() + u * length * (d.abs() + u * t.abs());
+        start += near * near;
+        end += far * far;
+    }
+    start.sqrt().max(end.sqrt()) * (1.0 + 16.0 * f64::EPSILON)
 }
 
 /// A face's uses on their edges' NURBS forms, with `given` pcurves where a kernel made them.

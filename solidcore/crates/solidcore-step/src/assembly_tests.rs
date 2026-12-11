@@ -2321,6 +2321,13 @@ fn a_line_held_again_keeps_its_points_or_is_kept_as_given() {
     // A 1e-12 mm direction on points 1 km out over t up to 1.1e14: held again, its end would move
     // 0.05 mm.
     assert!(anchored_line(&line([0.0, 1e6, 0.0], [1e-12, 1e6, 0.0]), [1e14, 1.1e14], tol).is_none());
+    // Held at t ≈ −1e9, the rounded ends agree exactly with the given line's, yet the lines'
+    // stored ends differ by 1.2e-8 and 1.4e-8 mm in exact arithmetic, past the 1e-8 share: the
+    // bound, which counts every rounding of holding it anew, keeps it as given.
+    let (s, e) = ([148.881340961796, 0.0, 0.0], [149.24134096179603, 0.0, 0.0]);
+    assert!(anchored_line(&line(s, e), [-1e9, -999999999.86], tol).is_none());
+    // The same line over the motor's interval is still held anew.
+    assert!(anchored_line(&line(s, e), [t0, t1], tol).is_some());
 }
 
 /// A caller that gives pcurves on an edge's own parameters cannot give them on an edge whose
