@@ -985,3 +985,76 @@ fn plane_at_angle_on_a_good_face_offers_no_fixed_plane() {
     assert!(h.app.dialog.as_ref().is_some_and(|d| d.error.is_some()), "the refusal is shown");
     assert!(h.widget("Use fixed plane").is_none());
 }
+
+/// #30297: a sketch on a face says where it is in words ("A face of Block, offset by 10 mm",
+/// not "Attached to Block / Root"), and the view lights that face until a new plane is chosen.
+#[test]
+fn redefine_panel_names_and_lights_the_face_a_sketch_is_on() {
+    use crate::sketch_attachment_ui::{highlighted, plane_description};
+    use solidcraft_engine::Sel;
+    let mut h = Harness::new();
+    h.app.session.auto_project = false;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[-10,-10,0],"body_name":"Block"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane":{"face":[2,3,10]},"offset":"10"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[5,5]})).unwrap();
+    h.app.finish_sketch();
+    let FeatureKind::Sketch { plane: on, .. } = h.app.session.doc.feature(sketch).unwrap().kind.clone() else { panic!("a sketch") };
+    assert!(matches!(&on, PlaneRef::Offset { base, .. } if matches!(**base, PlaneRef::Face { anchor: Some(_), .. })), "{on:?}");
+    assert_eq!(plane_description(&h.app.session.doc, &on), "A face of Block, offset by 10 mm", "a bare stored offset is millimetres");
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.settle();
+    assert!(highlighted(&h.app).is_empty(), "nothing is lit while the panel is closed");
+    let drawn = |h: &Harness| crate::viewport::build_highlight(&h.app).merged().tris.len();
+    assert_eq!(drawn(&h), 0, "nothing selected, nothing drawn lit");
+
+    crate::browser::redefine_sketch(&mut h.app, sketch);
+    h.frames(3);
+    assert!(drawn(&h) > 0, "the view draws the face lit");
+    assert!(crate::scenario::rect_of("dialog:row:Current plane").is_some(), "the panel names the current plane");
+    assert!(crate::scenario::rect_of("dialog:row:Attachment").is_none(), "no body and placement path in its place");
+    assert!(crate::scenario::rect_of("dialog:hint:offset_from_new").is_some(), "the Offset field says it is the new offset");
+    let lit = highlighted(&h.app);
+    let [Sel::Face { body, index, .. }] = lit.as_slice() else { panic!("one face is lit: {lit:?}") };
+    assert_eq!(body, "Block");
+    let index = *index;
+    assert!(h.app.highlighted().iter().any(|item| matches!(item, Sel::Face { index: i, .. } if *i == index)), "the view lights it");
+
+    // The lit face is the one the sketch is on: picking it in the view picks the same face, and
+    // with a new plane chosen nothing is lit any more.
+    h.step(&json!({"click":{"world":[-7,-6,10]}})).unwrap();
+    h.frames(2);
+    assert!(matches!(h.app.session.selection.first(), Some(Sel::Face { body, index: i, .. }) if body == "Block" && *i == index));
+    assert!(crate::sketch_attachment_ui::commands(&h.app).is_some());
+    assert!(highlighted(&h.app).is_empty(), "a chosen plane ends the light");
+}
+
+/// #30297: a sketch on an origin plane or a construction plane lights that plane, through the
+/// offset it is built with.
+#[test]
+fn redefine_panel_lights_the_plane_a_sketch_is_built_on() {
+    use crate::sketch_attachment_ui::highlighted;
+    use solidcraft_engine::Sel;
+    let mut h = Harness::new();
+    // Made on the XY plane by its other name, which the sketch keeps.
+    let on_xy = h.app.run("sketch.create", json!({"plane":"top","offset":"7 mm"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[10,10],"p1":[30,20]})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("construct.plane.offset", json!({"base":"XY","offset":10,"name":"Shelf"})).unwrap();
+    let shelf = h.app.session.doc.features.iter().find(|f| f.name == "Shelf").map(|f| f.id).unwrap();
+    let on_shelf = h.app.run("sketch.create", json!({"plane":"Shelf"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[10,10],"p1":[30,20]})).unwrap();
+    h.app.finish_sketch();
+
+    crate::browser::redefine_sketch(&mut h.app, on_xy);
+    h.frames(3);
+    assert_eq!(highlighted(&h.app), vec![Sel::Plane { name: "XY".into(), feature: None }]);
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    assert!(highlighted(&h.app).is_empty(), "closing the panel ends the light");
+
+    crate::browser::redefine_sketch(&mut h.app, on_shelf);
+    h.frames(3);
+    assert_eq!(highlighted(&h.app), vec![Sel::Plane { name: "Shelf".into(), feature: Some(shelf) }]);
+    h.step(&json!({"widget":"Use XZ plane"})).unwrap();
+    assert!(highlighted(&h.app).is_empty(), "a chosen plane ends the light");
+}

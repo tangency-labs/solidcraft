@@ -1297,12 +1297,37 @@ pub fn view_bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb3 {
 /// view is far from other geometry (a part far from the origin and a sketch at it, #2616), and
 /// the part then swings out of view. `None` when no body is in view.
 pub(crate) fn in_view_centre(app: &SolveApp, proj: &Proj) -> Option<Vec3> {
-    let st = crate::open_meshing::shown_world(app);
-    let b = body_bounds(app, &st)
-        .iter()
-        .filter(|(name, b)| !b.is_empty() && app.session.body_visible(name) && app.display_opacity(name) > 0.0 && in_view(proj, b))
-        .fold(solidcraft_engine::geom::Aabb3::EMPTY, |a, (_, b)| a.union(b));
+    let b = bodies_in_view(app, proj).iter().fold(solidcraft_engine::geom::Aabb3::EMPTY, |a, b| a.union(b));
     (!b.is_empty()).then(|| b.center())
+}
+
+/// The boxes of the shown bodies the view shows part of.
+fn bodies_in_view(app: &SolveApp, proj: &Proj) -> Vec<solidcraft_engine::geom::Aabb3> {
+    let mut boxes = shown_body_boxes(app);
+    boxes.retain(|b| in_view(proj, b));
+    boxes
+}
+
+/// The boxes of the shown bodies, in view or not.
+fn shown_body_boxes(app: &SolveApp) -> Vec<solidcraft_engine::geom::Aabb3> {
+    let st = crate::open_meshing::shown_world(app);
+    body_bounds(app, &st)
+        .iter()
+        .filter(|(name, b)| !b.is_empty() && app.session.body_visible(name) && app.display_opacity(name) > 0.0)
+        .map(|(_, b)| *b)
+        .collect()
+}
+
+/// The boxes of what the view shows part of: its bodies, or in a design that shows none (sketches only)
+/// the box of everything shown. Empty when the view shows nothing, also between bodies that are all out
+/// of view.
+pub(crate) fn boxes_in_view(app: &SolveApp, proj: &Proj) -> Vec<solidcraft_engine::geom::Aabb3> {
+    let mut boxes = shown_body_boxes(app);
+    if boxes.is_empty() {
+        boxes.push(view_bounds(app));
+    }
+    boxes.retain(|b| !b.is_empty() && b.min.is_finite() && b.max.is_finite() && in_view(proj, b));
+    boxes
 }
 
 /// Does the view show part of box `b`? A box partly behind the eye counts.
@@ -1421,6 +1446,7 @@ fn base_scene_key_with_names(
     app.preview.effective_replaced().hash(&mut h);
     app.preview.rolled_back.hash(&mut h);
     frame_ghosting(app).hash(&mut h);
+    crate::occurrence_drag::ghosted(app).hash(&mut h);
     app.preferences.cosmetic_threads.hash(&mut h);
     app.preferences.section_hatch.hash(&mut h);
     solidcraft_theme::is_dark().hash(&mut h);
@@ -1949,6 +1975,13 @@ pub(crate) fn frame_ghosted(app: &SolveApp, body: &solidcraft_engine::doc::Model
             .doc
             .feature(body.feature)
             .is_some_and(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameEndCap { .. } | FeatureKind::FrameEndPlate { .. }))
+}
+
+/// A body of the part being dragged or turned in Assemble mode: drawn see-through, as Ghost Frame
+/// Members draws a member, so the faces behind it show while it is lined up. Only drawn so: it is
+/// still picked as before.
+pub(crate) fn assemble_ghosted(app: &SolveApp, body: &solidcraft_engine::doc::ModelBody) -> bool {
+    crate::occurrence_drag::ghosted(app).is_some_and(|names| names.binary_search(&body.name).is_ok())
 }
 
 /// How the view can show what an Isolate hid, with each choice's id and label (#8120).
@@ -2632,7 +2665,7 @@ fn face_classes(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, active_bo
     if body_faded(app, b, active_bodies) || app.session.body_disabled(&b.name) {
         return vec![crate::gpu::TriClass::Faded; b.body.face_count()];
     }
-    if frame_ghosted(app, b) {
+    if frame_ghosted(app, b) || assemble_ghosted(app, b) {
         return vec![crate::gpu::TriClass::Glass; b.body.face_count()];
     }
     let preview_doc = crate::dialogs_motion::preview_doc(app);
@@ -4297,7 +4330,7 @@ fn body_scene(
             }
         }
         // Ghost Frame Members: see-through in the plain body colour, whatever its appearance.
-        let ghosted = !faded && frame_ghosted(app, b);
+        let ghosted = !faded && (frame_ghosted(app, b) || assemble_ghosted(app, b));
         let base = if ghosted { tk.body } else { resolved.component.or(resolved.body).unwrap_or(tk.body) };
         let col = if faded { at_display(faded_colour(c4(base)), display) } else { c4(base) };
         set_palette_color(&mut arena, &mut sc.palette, slots.body, col);
@@ -4345,6 +4378,10 @@ fn body_scene(
                     let mut material = finish(color, pbr);
                     if brushed(&material) {
                         material.turn = turn_axis(&b.body, f);
+                        material.sphere = matches!(
+                            solidcraft_engine::kernel::face_surface(&b.body, f),
+                            Some(solidcraft_engine::kernel::FaceSurface::Sphere { .. })
+                        );
                     }
                     arena.set_material(slot, material);
                     face_colors.push(slot);
@@ -4545,6 +4582,7 @@ fn finish(color: Color32, pbr: Option<solidcraft_engine::doc::pbr_appearance::Pb
         pbr: true,
         two_sided: false,
         turn: None,
+        sphere: false,
     })
 }
 
@@ -4556,7 +4594,8 @@ fn brushed(m: &crate::gpu::Material) -> bool {
 
 /// The axis face `face` of `body` was turned about, as `Material::turn` takes it: its cylinder's,
 /// cone's or torus's, or for a flat face bounded only by circles about one centre (a lug's end, a
-/// boss's top) the normal through that centre. `None` for other faces.
+/// boss's top) the normal through that centre, or for a sphere its centre and world Z (rings of
+/// latitude, one groove direction all over). `None` for other faces.
 fn turn_axis(body: &solidcraft_engine::kernel::Body, face: usize) -> Option<[[f32; 3]; 2]> {
     use solidcraft_engine::geom::Vec3Geom;
     use solidcraft_engine::kernel::{FaceSurface, edge_circle, face_edge_indices, face_surface};
@@ -4580,7 +4619,7 @@ fn turn_axis(body: &solidcraft_engine::kernel::Body, face: usize) -> Option<[[f3
             }
             (centre?, normal)
         }
-        FaceSurface::Sphere { .. } => return None,
+        FaceSurface::Sphere { center, .. } => return Some([center.to_f32(), [0.0, 0.0, 1.0]]),
     };
     Some([at.to_f32(), along.to_f32()])
 }
@@ -5777,17 +5816,25 @@ fn construction_axis_segments_in(shown: &ShownSession<'_>) -> Vec<(String, Optio
             _ => None,
         })
         .collect();
-    let axes: Vec<_> =
-        solidcraft_engine::view::construction_axes(shown.get()).into_iter().filter(|(_, n, _, _)| app.session.construction_visible(n)).collect();
+    out.extend(construction_axes_where(shown, |_, name| app.session.construction_visible(name)));
+    out
+}
+
+/// The construction axes `keep` takes (by feature id and name), as segments: see
+/// [`construction_axis_segments`].
+fn construction_axes_where(shown: &ShownSession<'_>, keep: impl Fn(u64, &str) -> bool) -> Vec<(String, Option<u64>, Vec3, Vec3)> {
+    let app = shown.app;
+    let axes: Vec<_> = solidcraft_engine::view::construction_axes(shown.get()).into_iter().filter(|(id, n, _, _)| keep(*id, n.as_str())).collect();
     if axes.is_empty() {
-        return out;
+        return Vec::new();
     }
     let bb = view_bounds(app);
-    out.extend(axes.into_iter().map(|(id, name, o, d)| {
-        let (a, b) = axis_span(app, &bb, o, d);
-        (name, Some(id), a, b)
-    }));
-    out
+    axes.into_iter()
+        .map(|(id, name, o, d)| {
+            let (a, b) = axis_span(app, &bb, o, d);
+            (name, Some(id), a, b)
+        })
+        .collect()
 }
 
 /// How far an axis through `o` along `d` is drawn: across the model's box `bb` where it passes
@@ -5864,14 +5911,21 @@ pub fn construction_points(app: &SolveApp) -> Vec<(String, Vec3)> {
 /// construction point's feature id (none for a component's origin point), which a pick carries.
 fn construction_points_in(shown: &ShownSession<'_>) -> Vec<(String, Option<u64>, Vec3)> {
     let app = shown.app;
-    solidcraft_engine::view::construction_points(shown.get())
+    construction_points_where(shown, |_, name| app.session.construction_visible(name))
         .into_iter()
-        .filter(|(_, n, _)| app.session.construction_visible(n))
-        .map(|(id, n, p)| (n, Some(id), p))
         .chain(app.session.shown_component_origins().into_iter().filter_map(|(name, g)| match g {
             solidcraft_engine::doc::construct::ConstructGeom::Point(p) => Some((name, None, p)),
             _ => None,
         }))
+        .collect()
+}
+
+/// The construction points `keep` takes (by feature id and name): see [`construction_points`].
+fn construction_points_where(shown: &ShownSession<'_>, keep: impl Fn(u64, &str) -> bool) -> Vec<(String, Option<u64>, Vec3)> {
+    solidcraft_engine::view::construction_points(shown.get())
+        .into_iter()
+        .filter(|(id, n, _)| keep(*id, n.as_str()))
+        .map(|(id, n, p)| (n, Some(id), p))
         .collect()
 }
 
@@ -5892,20 +5946,8 @@ pub fn construction_quads(app: &SolveApp) -> Vec<(String, Vec3, [Vec3; 4])> {
 /// construction plane's feature id (none for a component's origin plane), which a pick carries.
 fn construction_quads_in(shown: &ShownSession<'_>) -> Vec<(String, Option<u64>, Vec3, [Vec3; 4])> {
     let app = shown.app;
-    let size = origin_size(app.cam.half_height());
-    let h = size * 1.2;
-    let st = crate::open_meshing::shown_world(app);
-    let bodies = body_bounds(app, &st);
-    let faces = plane_face_covers(app, &st);
-    solidcraft_engine::view::construction_planes(shown.get())
+    construction_planes_where(shown, |_, name| app.session.construction_visible(name))
         .into_iter()
-        .filter(|(_, n, _)| app.session.construction_visible(n))
-        .map(|(id, name, pl)| {
-            let auto = auto_plane_extent(&pl, h, &bodies, faces.get(&name));
-            let [x0, y0, x1, y1] = crate::plane_resize::extent(app, id, auto);
-            let q = [Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)];
-            (name, Some(id), pl.normal(), q.map(|p| pl.to_world(p)))
-        })
         .chain(app.session.shown_component_origins().into_iter().filter_map(|(name, g)| match g {
             solidcraft_engine::doc::construct::ConstructGeom::Plane(p) => {
                 let (n, q) = component_origin_quad(&name, &p, origin_plane_size_at(app, p.origin));
@@ -5914,6 +5956,74 @@ fn construction_quads_in(shown: &ShownSession<'_>) -> Vec<(String, Option<u64>, 
             _ => None,
         }))
         .collect()
+}
+
+/// The construction planes `keep` takes (by feature id and name), as quads: see
+/// [`construction_quads`].
+fn construction_planes_where(shown: &ShownSession<'_>, keep: impl Fn(u64, &str) -> bool) -> Vec<(String, Option<u64>, Vec3, [Vec3; 4])> {
+    let app = shown.app;
+    let planes: Vec<_> = solidcraft_engine::view::construction_planes(shown.get()).into_iter().filter(|(id, n, _)| keep(*id, n.as_str())).collect();
+    if planes.is_empty() {
+        return Vec::new();
+    }
+    let size = origin_size(app.cam.half_height());
+    let h = size * 1.2;
+    let st = crate::open_meshing::shown_world(app);
+    let bodies = body_bounds(app, &st);
+    let faces = plane_face_covers(app, &st);
+    planes
+        .into_iter()
+        .map(|(id, name, pl)| {
+            let auto = auto_plane_extent(&pl, h, &bodies, faces.get(&name));
+            let [x0, y0, x1, y1] = crate::plane_resize::extent(app, id, auto);
+            let q = [Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)];
+            (name, Some(id), pl.normal(), q.map(|p| pl.to_world(p)))
+        })
+        .collect()
+}
+
+/// Whether the Browser or History row under the pointer names this shown plane: a Browser plane
+/// row by its name, as before, and any construction row by its feature (#30340).
+fn row_hovers_construction(app: &SolveApp, name: &str, feature: Option<u64>) -> bool {
+    app.viewport.hover_plane.as_deref() == Some(name) || feature.is_some_and(|id| app.viewport.hover_feature == Some(id))
+}
+
+/// Whether the hovered row's feature (`hover_feature`) is this construction axis or point: by its
+/// feature, so another component's item of the same name stays unlit (#30340). An item with no
+/// feature (a component's origin axis) is matched by name, as before.
+fn row_hovers_feature(app: &SolveApp, name: &str, feature: Option<u64>) -> bool {
+    match feature {
+        Some(id) => app.viewport.hover_feature == Some(id),
+        None => app.viewport.hover_feature.is_some_and(|id| app.session.doc.features.iter().any(|f| f.id == id && f.name == name)),
+    }
+}
+
+/// Hidden construction items drawn lit for a hover only (see [`hovered_hidden_construction`]),
+/// each with its name and feature id, as the shown ones are listed.
+#[derive(Default)]
+struct HiddenConstruction {
+    planes: Vec<(String, Option<u64>, Vec3, [Vec3; 4])>,
+    axes: Vec<(String, Option<u64>, Vec3, Vec3)>,
+    points: Vec<(String, Option<u64>, Vec3)>,
+}
+
+/// The hidden construction plane, axis or point whose Browser or History row is under the
+/// pointer, found by its feature (two items can share a name): the view draws it lit for the
+/// hover only, as it does a hidden Origin item (#15658). It stays out of the pick lists, and its
+/// eye and saved visibility stay as they are (#30340).
+fn hovered_hidden_construction(shown: &ShownSession<'_>) -> HiddenConstruction {
+    let app = shown.app;
+    // Only the row of a hidden feature lists the construction items; any other row walks none.
+    let Some(hovered) = app.viewport.hover_feature else { return HiddenConstruction::default() };
+    if !app.session.doc.features.iter().any(|f| f.id == hovered && !app.session.construction_visible(&f.name)) {
+        return HiddenConstruction::default();
+    }
+    let keep = |id: u64, name: &str| id == hovered && !app.session.construction_visible(name);
+    HiddenConstruction {
+        planes: construction_planes_where(shown, keep),
+        axes: construction_axes_where(shown, keep),
+        points: construction_points_where(shown, keep),
+    }
 }
 
 /// The rectangle `[x0, y0, x1, y1]` a plane not given a size is drawn as (see [`construction_quads`]).
@@ -9078,6 +9188,7 @@ fn brush_face_hover(app: &SolveApp) -> bool {
 
 fn highlighted_cow(app: &SolveApp) -> std::borrow::Cow<'_, [Sel]> {
     if app.dialog.is_none()
+        && app.tree.redefine.is_none()
         && app.viewport.text_drag.is_none()
         && crate::joint_handles::began_on(app).is_none()
         && crate::agent_chat::hovered_chip(app).is_empty()
@@ -9389,6 +9500,8 @@ fn highlight_key_with_projection_and_scene(app: &SolveApp, model_key: u64, route
     crate::dim_view::preview_solve(app).is_some().hash(&mut h);
     // A construction plane's handle being dragged: its quad is drawn at the live size.
     crate::plane_resize::live_key().hash(&mut h);
+    // The faces a dragged part came flush with are lit.
+    app.viewport.occurrence_drag.as_ref().and_then(|d| d.flush.as_ref()).map(|f| (&f.own, &f.target)).hash(&mut h);
     for p in preview_points(app) {
         [p.x, p.y, p.z].map(f64::to_bits).hash(&mut h);
     }
@@ -9928,15 +10041,19 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         // Origin planes and construction planes.
         let plane_state = |name: &str, feature: Option<u64>| {
             let selected = sel.iter().any(|x| matches!(x, Sel::Plane { name: n, feature: f } if same_pick(name, feature, n, *f)));
+            // A plane's Browser row by name, its History row by its feature (#30340).
             let hovered = matches!(hover, Some(Hit::Plane { name: n, feature: f, .. }) if same_pick(name, feature, n, *f))
-                || app.viewport.hover_plane.as_deref() == Some(name)
+                || row_hovers_construction(app, name, feature)
                 || joint_refs.iter().any(|x| matches!(x, Sel::Plane { name: n, feature: f } if same_pick(name, feature, n, *f)));
             (selected, hovered)
         };
+        // A hidden construction item whose Browser or History row is under the pointer is drawn
+        // lit with the shown ones below, for the hover only, and stays out of the pick lists (#30340).
+        let hidden_construction = hovered_hidden_construction(&shown_session);
         let mut planes: Vec<(String, Option<u64>, [Vec3; 4], Color32)> =
             origin_planes(app).into_iter().map(|(n, _, q)| (n.to_string(), None, q, t.origin_plane)).collect();
         // A component's origin plane takes the design Origin's fill, not construction planes'.
-        planes.extend(construction_quads_in(&shown_session).into_iter().map(|(n, feature, _, q)| {
+        planes.extend(construction_quads_in(&shown_session).into_iter().chain(hidden_construction.planes).map(|(n, feature, _, q)| {
             let origin = component_origin_item_with(&feature_names, &n).is_some();
             (n, feature, q, if origin { t.origin_plane } else { t.construction_plane })
         }));
@@ -10006,11 +10123,12 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         // small star), in the construction colour. A component's origin axis instead reads like
         // the design Origin's: solid beside its origin, dashed beyond, in the axis's own colour.
         let hidden_part_axis = hidden_part_axis.map(|(name, a, b)| (name, None, a, b));
-        for (name, feature, a, b) in construction_axis_segments_in(&shown_session).into_iter().chain(hidden_part_axis) {
+        let axes = construction_axis_segments_in(&shown_session).into_iter().chain(hidden_part_axis).chain(hidden_construction.axes);
+        for (name, feature, a, b) in axes {
             let on = sel.iter().any(|x| matches!(x, Sel::Axis { name: n, feature: f } if same_pick(&name, feature, n, *f)))
                 || matches!(hover, Some(Hit::Axis { name: n, feature: f }) if same_pick(&name, feature, n, *f))
                 || browser_lit == Some(name.as_str())
-                || app.viewport.hover_feature.is_some_and(|id| app.session.doc.features.iter().any(|f| f.id == id && f.name == *name));
+                || row_hovers_feature(app, &name, feature);
             let len = a.dist(b);
             let dash = view_size * 0.08;
             if let Some(item) = component_origin_item_with(&feature_names, &name) {
@@ -10045,7 +10163,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 s += dash * 1.6;
             }
         }
-        for (name, feature, p) in construction_points_in(&shown_session) {
+        for (name, feature, p) in construction_points_in(&shown_session).into_iter().chain(hidden_construction.points) {
             // A component's origin point is drawn as the design Origin's dot (`points_2d`) not
             // a construction star; it stays pickable as a construction point.
             if component_origin_item_with(&feature_names, &name).is_some() {
@@ -10053,7 +10171,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
             let on = sel.iter().any(|x| matches!(x, Sel::ConstructionPoint { name: n, feature: f } if same_pick(&name, feature, n, *f)))
                 || matches!(hover, Some(Hit::ConstructionPoint { name: n, feature: f }) if same_pick(&name, feature, n, *f))
-                || app.viewport.hover_feature.is_some_and(|id| app.session.doc.features.iter().any(|f| f.id == id && f.name == *name));
+                || row_hovers_feature(app, &name, feature);
             let col = sc.color(c4(if on { t.sel_edge } else { t.construction_geom }));
             let r = view_size * 0.04;
             for d in [Vec3::X, Vec3::Y, Vec3::Z] {
@@ -10240,6 +10358,14 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     {
         let faces: std::collections::BTreeSet<usize> = corner.faces.iter().flatten().copied().collect();
         light_preview_faces(&mut feedback, app, &t, &corner.body, &corner.mesh, hover_edge, |face| faces.contains(&face));
+    }
+    // The two faces a part dragged in Assemble mode came flush with, both lit as a selected face is.
+    if let Some(flush) = app.viewport.occurrence_drag.as_ref().and_then(|d| d.flush.as_ref()) {
+        for (name, face) in [&flush.own, &flush.target] {
+            if let Some(b) = st.body(name).filter(|_| app.body_visible(name)) {
+                face_tris(&mut feedback, &shown(b), *face, c4(t.sel_face), true);
+            }
+        }
     }
     // The plate or members of the dialog row under the pointer, whole, and the one under it in the view.
     for name in row_lit_bodies(app) {
@@ -11284,9 +11410,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if !flat {
         crate::browser_canvas::tolerance_wheel(app, ui, rect, &resp);
-        // In Assemble mode a right-button press on a free part spins it, before the camera can
-        // take the drag.
-        crate::occurrence_rotate::track(app, ui, rect);
     } else {
         // The flat view turns nothing: a turn begun before it came up stops where it is.
         crate::occurrence_rotate::end(app);
@@ -12138,6 +12261,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 } else if let Some((hit, Some(sel))) = cand {
                     // Ctrl+click on a point of Frame Member's path takes out its last occurrence.
                     if !(held_mods.primary && crate::dialogs_frame::take_out(app, &sel)) && !mark_picked_row(app, &sel, add && allow_toggle) {
+                        // Ctrl/Shift+click: one more face for Thread, as a box with the add key.
+                        if add
+                            && app.applying.is_none()
+                            && let Some(d) = app.dialog.as_mut()
+                        {
+                            d.add_thread_face(&app.session, &sel);
+                        }
                         dialog_pick(app, &hit, sel);
                     }
                 } else if body_row_click(app, add && allow_toggle) {
@@ -12699,6 +12829,22 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && crate::sketch_view::active_sketch(app).is_none()
         && !held
     {
+        // In Assemble mode Alt + left drag on a free part turns it (Shift too: about the grabbed
+        // face's axis); a part that can't turn says why, as a plain drag does. Either way a drag
+        // that starts on a part draws no selection box.
+        if resp.drag_started_by(egui::PointerButton::Primary)
+            && app.session.assembling()
+            && let Some(about_face) = crate::occurrence_rotate::keys(mods)
+            && let Some(a) = ui.input(|i| i.pointer.press_origin())
+            && rect.contains(a)
+            && !crate::shell::covered(app, a)
+            && !axes.contains(a)
+            && !crate::occurrence_rotate::start(app, &proj, a, about_face)
+            && !crate::occurrence_drag::refuse(app, &proj, a)
+            && crate::occurrence_drag::grabbed(app, &proj, a).is_some()
+        {
+            app.viewport.refused_press = true;
+        }
         if resp.drag_started_by(egui::PointerButton::Primary)
             // Physical Ctrl on macOS is not the primary click-selection modifier, but must
             // still keep a modified drag from moving a part.
@@ -12738,6 +12884,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else if crate::occurrence_drag::active(app) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                 crate::occurrence_drag::to(app, &proj, p);
+            } else if crate::occurrence_rotate::active(app) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::AllScroll);
+                crate::occurrence_rotate::to(app, &proj, p);
             }
         }
     }
@@ -12756,6 +12905,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A drag whose release never came (focus lost, a tool or dialog took over) ends where it is.
     if crate::occurrence_drag::active(app) && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         crate::occurrence_drag::end(app);
+    }
+    if crate::occurrence_rotate::holds(app) && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
+        crate::occurrence_rotate::end(app);
     }
     let refused_press = app.viewport.refused_press;
     if refused_press && (resp.drag_stopped() || !primary_down) {
@@ -12796,6 +12948,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::joint_handles::active(app)
         && !joint_handle_pointer
         && !crate::occurrence_drag::active(app)
+        && !crate::occurrence_rotate::holds(app)
         && !refused_press
         && !crate::drag_extrude::started(app)
         && !crate::dim_view::dragging()
@@ -14290,6 +14443,8 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
     {
         crate::snap_wake::glyph(painter, c, snapped.kind);
     }
+    // The ring a part Alt-dragged in Assemble mode turns on.
+    crate::occurrence_rotate::paint(app, painter, proj);
     let t = Tokens::get();
     // An Origin point whose Browser row is under the pointer: lit like a hovered dot, and drawn
     // for the hover only when it is hidden (#15658).
@@ -27836,6 +27991,96 @@ mod grid_plane_tests {
             assert_eq!(hovered_hidden_origin(&app), None, "{row}");
             assert_eq!(drawn(&app), plain, "{row}: nothing drawn or lit");
         }
+    }
+
+    /// #30340: a construction plane, axis or point whose Browser or History row is under the pointer
+    /// lights up in the view also when it is hidden, as an Origin item's row does (#15658): drawn
+    /// for the hover only, it stays hidden and out of the pick lists. A shown plane's History chip
+    /// lights it as its Browser row does. A hidden item is found by its feature, not its name.
+    #[test]
+    fn a_hidden_construction_item_lights_up_for_its_browser_or_history_row() {
+        let mut h = crate::scenario::Harness::new();
+        let t = Tokens::get();
+        // How many records of the highlight are drawn in `colour`. Plane triangles and lines are
+        // 32 bytes each with the palette index at 24: the bytes alone hold only an index, so the
+        // colour is read through the palette.
+        let count = |app: &SolveApp, colour: Color32| {
+            let s = build_highlight(app);
+            [&s.xray, &s.guide_trans, &s.guide_lines, &s.lines, &s.overlay]
+                .into_iter()
+                .flat_map(|b| b.as_chunks::<32>().0.iter())
+                .filter_map(|r| s.palette.get(crate::gpu::PaletteIndex(u32::from_le_bytes(r.get(24..28)?.try_into().ok()?))))
+                .filter(|c| *c == c4(colour))
+                .count()
+        };
+        // A lit plane's fill, and a lit construction axis or point.
+        let lit = |app: &SolveApp| (count(app, t.origin_plane_hover), count(app, t.sel_edge));
+        // The pointer on a Browser row or a History chip, or off both, as a person moves it.
+        let hover = |h: &mut crate::scenario::Harness, handle: &str| {
+            let at = crate::scenario::handle_at(handle).unwrap_or_else(|| panic!("{handle} is shown"));
+            h.call("ui.move", json!({"x": at.x, "y": at.y}));
+        };
+        let away = |h: &mut crate::scenario::Harness| {
+            h.call("ui.move", json!({"x": 1, "y": 1}));
+        };
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).expect("a box");
+        h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 25, "name": "Ref plane"})).expect("a plane");
+        h.app
+            .run("construct.axis.two_points", json!({"a": {"point": [50, 0, 0]}, "b": {"point": [50, 30, 0]}, "name": "Ref axis"}))
+            .expect("an axis");
+        h.app.run("construct.point.vertex", json!({"point": {"point": [50, 15, 20]}, "name": "Ref point"})).expect("a point");
+        h.app.tree.expanded.insert("c0/construction".into());
+        h.settle();
+        let picks = |app: &SolveApp| (construction_quads(app).len(), construction_axis_segments(app).len(), construction_points(app).len());
+        assert_eq!(picks(&h.app), (1, 1, 1), "all three shown");
+        // A shown plane: its History chip lights it as its Browser row does.
+        away(&mut h);
+        let rest = lit(&h.app).0;
+        hover(&mut h, "row:Ref plane");
+        assert!(lit(&h.app).0 > rest, "the Browser row lights the shown plane");
+        hover(&mut h, "timeline:Ref plane");
+        assert!(lit(&h.app).0 > rest, "and so does its History chip");
+        h.app.run("browser.visibility", json!({"visible": false, "items": ["Ref plane", "Ref axis", "Ref point"]})).expect("hidden");
+        away(&mut h);
+        assert_eq!(picks(&h.app), (0, 0, 0), "all three hidden");
+        let hidden = h.app.session.visibility.clone();
+        let rest = lit(&h.app);
+        for (handle, plane) in [
+            ("row:Ref plane", true),
+            ("timeline:Ref plane", true),
+            ("row:Ref axis", false),
+            ("timeline:Ref axis", false),
+            ("row:Ref point", false),
+            ("timeline:Ref point", false),
+        ] {
+            hover(&mut h, handle);
+            let (planes, items) = lit(&h.app);
+            if plane {
+                assert!(planes > rest.0, "{handle}: the hidden plane is drawn lit");
+            } else {
+                assert!(items > rest.1, "{handle}: the hidden item is drawn lit");
+            }
+            assert_eq!(picks(&h.app), (0, 0, 0), "{handle}: the pick lists keep it hidden");
+            assert_eq!(h.app.session.visibility, hidden, "{handle}: visibility is unchanged");
+        }
+        away(&mut h);
+        assert_eq!(lit(&h.app), rest, "the hover gone, the hidden items are gone");
+        // The name alone (a plane link, another plane's row of the same name) draws no hidden plane.
+        h.app.viewport.hover_plane = Some("Ref plane".into());
+        h.app.viewport.hover_feature = None;
+        assert_eq!(lit(&h.app), rest, "a hidden plane is found by its feature, not its name");
+        // A plane's row lights an axis or point only by its own feature: one of another component
+        // with the plane's name stays unlit (names may repeat across components).
+        let id = |app: &SolveApp, name: &str| app.session.doc.find_feature(name).map(|f| f.id);
+        let (plane, axis) = (id(&h.app, "Ref plane"), id(&h.app, "Ref axis"));
+        h.app.viewport.hover_feature = plane;
+        assert!(row_hovers_feature(&h.app, "Ref plane", plane), "the plane's own feature");
+        assert!(!row_hovers_feature(&h.app, "Ref plane", axis), "another feature of the same name");
+        // Another feature's row draws none of them.
+        h.app.viewport.hover_plane = None;
+        h.app.viewport.hover_feature = h.app.session.doc.features.first().map(|f| f.id);
+        let other = hovered_hidden_construction(&ShownSession::new(&h.app));
+        assert!(other.planes.is_empty() && other.axes.is_empty() && other.points.is_empty(), "the box's row draws none of them");
     }
 
     /// #6975: New Sketch shows the origin planes; the plane under the pointer, in the view or as
