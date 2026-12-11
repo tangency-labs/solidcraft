@@ -5997,7 +5997,7 @@ fn compact_output_follows_the_apps_preference() {
 #[test]
 fn command_line_options_hold_before_the_first_listing() {
     let compact = crate::Options { compact: true, ..Default::default() };
-    let mut s = Server::new(app(Vec::new())).with_options(compact);
+    let mut s = server().with_options(compact);
     assert!(s.listed_options().compact);
 }
 
