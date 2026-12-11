@@ -4020,7 +4020,10 @@ fn coil_and_revolve_share_axis_pick_filters_and_origin_visibility() {
         h.app.dialog.as_mut().unwrap().active = 1;
         assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].accept, AXIS_PICKS);
         h.app.set_origin_shown(false);
-        assert!(!h.app.origin_visible(), "{command} respects a hidden origin");
+        // A hidden Origin's axes come back while the axis is picked, its planes stay hidden (#28555).
+        assert!(h.app.origin_visible(), "{command} offers the origin axes while its axis is picked");
+        assert_eq!(crate::viewport::origin_axes(&h.app).len(), 3, "{command}: every origin axis");
+        assert!(crate::viewport::origin_planes(&h.app).is_empty(), "{command} keeps hidden origin planes hidden");
         h.app.set_origin_shown(true);
         assert!(h.app.origin_visible(), "{command} respects a shown origin");
     }

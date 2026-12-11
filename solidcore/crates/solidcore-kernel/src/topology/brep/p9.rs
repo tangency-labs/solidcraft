@@ -195,6 +195,11 @@ pub fn find_infinite_region(
             Some(bounds) => bounds,
             None => qbrep::calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?,
         };
+        if shell_to_test.is_none() && supplied_box.is_none() && has_offset_screw_wall(b) {
+            if let Some(region) = exterior_from_planar_face(k, b, query, &bounds, &regions)? {
+                return Ok(Some(region));
+            }
+        }
         let ray_start = bounds.max() + (bounds.max() - bounds.min()) * 0.5;
         let mut direction = Vec3::new(1.0, 1.0, 1.0);
         let parameters = [0.12345, 0.34567, 0.56789, 0.78912, 0.86571];
@@ -407,6 +412,103 @@ pub fn find_infinite_region(
     ))
 }
 
+/// Use the extra witness only for bodies with an exact offset screw wall.
+fn has_offset_screw_wall(b: &Brep) -> bool {
+    b.face_list().iter().any(|&face| {
+        b.face(face)
+            .ok()
+            .and_then(|face| face.surface.as_ref())
+            .and_then(Surface::procedural_sweep)
+            .is_some_and(|definition| definition.sweep.normal_offset_source().is_some())
+    })
+}
+
+/// With two closed face shells of one solid, try a short ray from outside the body box
+/// towards the interior of a nearby plane. The first face hit still determines the exterior.
+/// A missed or ambiguous ray leaves the original search in charge.
+fn exterior_from_planar_face(
+    k: &Kernel,
+    b: &mut Brep,
+    query: &BrepQuery<'_>,
+    bounds: &crate::geom::extent3d::Extent3d,
+    regions: &[RegionId],
+) -> Result<Option<RegionId>> {
+    use crate::query::face::p1::probe;
+    use crate::surface::surface::SurfaceKind;
+    use crate::topology::face::p2::{calculate_an_internal_point_snapshot, surface};
+
+    let [a, c] = regions else { return Ok(None) };
+    let [a] = b.region(*a)?.shells.as_slice() else {
+        return Ok(None);
+    };
+    let [c] = b.region(*c)?.shells.as_slice() else {
+        return Ok(None);
+    };
+    for &shell in [a, c] {
+        if !b.shell(shell)?.is_faceuse_shell() || !b.shell(shell)?.is_closed(b, shell)? {
+            return Ok(None);
+        }
+    }
+
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+    let mut best = None;
+    // Look only near the outside of the box so the witness ray is short.
+    // These limits affect the choice of ray, never the region classification.
+    let max_travel = bounds.max_length() * 0.1;
+    let mut closest = max_travel;
+    for &face in b.face_list() {
+        k.check_cancelled(OP)?;
+        let Some(s) = surface(b, face)? else { continue };
+        let SurfaceKind::Plane(plane) = s.kind() else {
+            continue;
+        };
+        let frame = plane.position();
+        let normal = frame.z_axis();
+        let origin = frame.origin();
+        for axis in axes {
+            if normal.dot(axis).abs() < 0.999_999_999_999 {
+                continue;
+            }
+            for outward in [axis, -axis] {
+                let bound = bounds.max().dot(outward).max(bounds.min().dot(outward));
+                let gap = (bound - origin.dot(outward)).abs();
+                if gap < closest {
+                    closest = gap;
+                    best = Some((face, bound, outward));
+                }
+            }
+        }
+    }
+    let Some((face, bound, outward)) = best else {
+        return Ok(None);
+    };
+    let Some(point) = probe(calculate_an_internal_point_snapshot(k, b, face))? else {
+        return Ok(None);
+    };
+    let tolerance = b.tolerance();
+    let margin = (32.0 * tolerance).max(1.0e-5 * (1.0 + bounds.max_dimension()));
+    let travel = bound - point.dot(outward) + margin;
+    if !(0.0..=max_travel + margin).contains(&travel) {
+        return Ok(None);
+    }
+    let start = point + travel * outward;
+    if start.dot(outward) <= bound + tolerance {
+        return Ok(None);
+    }
+    let hit = crate::error::native_failure(query.ray_fire_live(
+        k,
+        b,
+        start,
+        -outward,
+        tolerance,
+        Some(travel + margin),
+    ))?;
+    Ok(hit
+        .filter(|hit| hit.intersection.face_object().is_some())
+        .and_then(|hit| hit.region)
+        .filter(|region| regions.contains(region)))
+}
+
 fn brep_regions(b: &Brep) -> Result<Vec<RegionId>> {
     crate::topology::brep::p1::regions(b, None)
 }
@@ -429,7 +531,7 @@ fn brep_ray_fire<O>(
     tolerance: f64,
     state: &mut crate::topology::shell::ShellRayState<O>,
 ) -> Result<bool> {
-    let fired = query.ray_fire_live(k, b, start, direction, tolerance);
+    let fired = query.ray_fire_live(k, b, start, direction, tolerance, None);
     match crate::error::native_failure(fired)? {
         Some(hit) => {
             state.region = hit.region;
@@ -3377,6 +3479,45 @@ mod tests {
             "{raises:?}"
         );
         assert_eq!(fit_tolerance(&k, &mut b, new_edge).unwrap(), fit);
+    }
+
+    #[test]
+    fn short_planar_ray_classifies_the_exterior_of_a_box() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0)
+                .unwrap();
+        let outside = b.infinite_region();
+        assert!(outside.is_some());
+        let query = BrepQuery::of_brep(&b);
+        let bounds =
+            qbrep::calculate_bounding_box(&k, &mut b, BoundingBoxOptions::default()).unwrap();
+        let regions = brep_regions(&b).unwrap();
+        assert_eq!(
+            exterior_from_planar_face(&k, &mut b, &query, &bounds, &regions).unwrap(),
+            outside
+        );
+    }
+
+    #[test]
+    fn curved_solid_uses_the_general_exterior_ray() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_sphere(&mut k, Point3::ZERO, 10.0).unwrap();
+        let outside = b.infinite_region();
+        assert!(outside.is_some());
+        let query = BrepQuery::of_brep(&b);
+        let bounds =
+            qbrep::calculate_bounding_box(&k, &mut b, BoundingBoxOptions::default()).unwrap();
+        let regions = brep_regions(&b).unwrap();
+        assert_eq!(
+            exterior_from_planar_face(&k, &mut b, &query, &bounds, &regions).unwrap(),
+            None
+        );
+        assert_eq!(
+            find_infinite_region(&mut k, &mut b, &query, None, None).unwrap(),
+            outside
+        );
     }
 
     /// A UV trim curve that cannot be split does not leave the edge split half done

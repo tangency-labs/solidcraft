@@ -2310,3 +2310,17 @@ fn a_revolve_to_a_plane_object_turns_to_it_in_a_moved_component() {
     let quarter = std::f64::consts::PI * (10.0 * 10.0 - 5.0 * 5.0) * 5.0 / 4.0;
     assert!((volume - quarter).abs() < 1e-3 * quarter, "{volume} against {quarter}");
 }
+
+/// A scale's origin written `{x, y, z}` is taken into a moved part as `[x, y, z]` is.
+#[test]
+fn scale_of_a_moved_part_takes_an_object_origin() {
+    for origin in [json!([37, 0, 0]), json!({"x": 37, "y": 0, "z": 0})] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Block"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [37, 0, 0]}));
+        run(&mut s, "solid.scale", json!({"bodies": ["Block"], "factor": 2, "origin": origin.clone()}));
+        let (lo, hi) = world_bbox(&s, "Block");
+        assert!(near(lo, Vec3::new(37.0, 0.0, 0.0)) && near(hi, Vec3::new(97.0, 40.0, 20.0)), "{origin}: {lo:?} {hi:?}");
+    }
+}

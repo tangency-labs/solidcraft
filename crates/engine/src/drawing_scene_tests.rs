@@ -261,6 +261,7 @@ fn labels(record: &Sheet) -> Set {
             language: String::new(),
             font: String::new(),
             text_direction: crate::drawing_dimension_paper::TextDirection::Aligned,
+            text_height: solidcraft_doc::drawing::DEFAULT_TEXT_MM,
         },
         &[],
         true,
@@ -1425,6 +1426,20 @@ fn a_dimensions_text_waits_for_its_font_off_the_windows_thread() {
     drop(hold);
     assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene));
     assert!(!s.drawing_scenes.dimensions[&added].drawn.pending);
+}
+
+/// A drawing's text height is part of what its dimensions are drawn in: changing it draws the
+/// sheet's dimensions again instead of keeping the text drawn before.
+#[test]
+fn changing_the_text_height_draws_the_dimensions_again() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let p = json!({"view": ids::encode(front), "kind": {"length": {"edge": [50, 0, 20]}}});
+    run(&mut s, "drawing.dimension.add", p);
+    let usual = settled(&mut s, sheet);
+    run(&mut s, "drawing.set", json!({"text_height": 7.0}));
+    let taller = settled(&mut s, sheet);
+    assert_eq!(bytes(&taller.scene), bytes(&built(&s, sheet).scene), "as a fresh sheet draws it");
+    assert_ne!(bytes(&taller.scene), bytes(&usual.scene), "the sheet was drawn again");
 }
 
 /// A drawing's length format is part of what its dimensions are drawn in: changing it draws the
@@ -3889,6 +3904,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 tolerance: None,
                 last_good: None,
                 from_model: None,
+                text_height: None,
             };
             let at = |x| Vec3::new(centre(i).x + x, centre(i).y, 0.0);
             let resolved = Resolved {
@@ -3913,6 +3929,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 crate::drawing_dimension_paper::TextDirection::of(drawing),
                 &lettering,
                 Default::default(),
+                crate::drawing_dimension_paper::text_height_mm(drawing, &dimension),
             )
             .unwrap();
             DrawnDimension {
@@ -11422,9 +11439,19 @@ fn ordinate_search_builds_one_leader_per_member() {
         let local = paper::ViewShape { boundary: shape.boundary, lines: shape.lines.as_deref(), neighbours: &shape.neighbours };
 
         LEADERS.with(|count| count.set(0));
-        let laid =
-            paper::paper_group(dimension, &resolved[0], &on.frame, on.rotation, None, on.line_group, paper::TextDirection::of(d), &fonts, local)
-                .unwrap();
+        let laid = paper::paper_group(
+            dimension,
+            &resolved[0],
+            &on.frame,
+            on.rotation,
+            None,
+            on.line_group,
+            paper::TextDirection::of(d),
+            &fonts,
+            local,
+            crate::drawing_dimension_paper::text_height_mm(d, dimension),
+        )
+        .unwrap();
         let built = LEADERS.with(std::cell::Cell::get);
         assert_eq!(laid.layout.lines.len(), target_count + 1);
         assert_eq!(built, target_count + 1, "the paper-edge search rebuilt leaders for {target_count} targets");

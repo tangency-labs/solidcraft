@@ -158,6 +158,9 @@ pub mod trim;
 pub mod untrim;
 pub mod vertex_chamfer;
 pub mod vertex_meet;
+pub mod wall_scan;
+#[cfg(test)]
+mod wall_scan_tests;
 
 pub use blend::band_room;
 pub use blend::blend;
