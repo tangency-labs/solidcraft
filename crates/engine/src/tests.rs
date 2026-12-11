@@ -9077,6 +9077,32 @@ fn hole_at_a_parts_sketch_points_to_a_point_of_that_part_starts_in_its_frame() {
     assert!(rel(v1 - alpha(&mut s), PI * 4.0 * 10.0) < 1e-6, "{}", (v1 - alpha(&mut s)) / (4.0 * PI));
 }
 
+/// A hole placed on a body with an offset of its own (as an inserted design places its bodies in a
+/// part) starts in that body's frame, offset included, and so is a To Object sketch point read
+/// there (#29553): the part's 40 x 30 x 20 box offset up 100 shows its top at z = 120; a point of a root sketch at
+/// z = 110 gives a 10 mm hole, 4 pi 10 mm³. Read without the offset, the point would be 90 mm
+/// behind the start.
+#[test]
+fn hole_on_an_offset_body_to_a_sketch_point_reads_it_in_the_bodys_frame() {
+    let mut s = Session::default();
+    // As an inserted design places a body: in a part, with an offset of its own.
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Alpha"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let mut up = solidcraft_doc::IDENTITY;
+    up[3][2] = 100.0;
+    std::sync::Arc::make_mut(&mut s.doc).body_offsets.insert("Alpha".into(), up);
+    s.model.evaluate(&s.doc);
+    // On XZ the sketch's y runs down the world's Z.
+    let mark = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Mark"}))["sketch"].as_u64().unwrap();
+    let point = run(&mut s, "sketch.point", json!({"point": [50, -110]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let alpha = |s: &mut Session| run(s, "inspect.measure", json!({"bodies": ["Alpha"]}))["total"]["volume_mm3"].as_f64().unwrap();
+    let v0 = alpha(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 120], "diameter": 4, "to": {"sketch": mark, "point": point}}));
+    assert!(rel(v0 - alpha(&mut s), PI * 4.0 * 10.0) < 1e-6, "{}", (v0 - alpha(&mut s)) / (4.0 * PI));
+}
+
 /// Hole To Object on a plane at a slant ends where the hole's axis meets it, as on a slanted face
 /// (#8527): the plane z = 10 + (x - 20) / 2 meets the axis x = 20 at z = 10, 4 pi 10 mm³. A
 /// plane the hole runs along gives no end.

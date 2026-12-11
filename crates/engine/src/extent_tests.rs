@@ -1572,6 +1572,10 @@ fn extrude_between_points_of_another_sketch_follows_them() {
     let two = json!({"sketch": "Base", "to": {"sketch": side, "point": "p2"}, "to2": {"sketch": low, "point": "p1"}, "body_name": "Two"});
     run(&mut s, "solid.extrude", two);
     assert_block(&mut s, "Two", (20.0 * 10.0 * 50.0, -10.0, 40.0));
+    // The strict check reads the sketch as the handler does: by its id or name, nothing else.
+    let bad = json!({"sketch": "Base", "to": {"sketch": true, "point": "p1"}, "body_name": "Bad"});
+    let err = s.execute("solid.extrude", &bad).unwrap_err().to_string();
+    assert!(err.contains("`to` must be a point"), "{err}");
     // A sketch drawn after the extrude is not there yet where the extrude stands.
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Later"}));
     run(&mut s, "sketch.point", json!({"point": [50, 30]}));

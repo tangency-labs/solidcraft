@@ -290,7 +290,9 @@ macro_rules! object_target {
                     || (v.is_object() || v.is_string())
                         && match crate::cmd::geo_form(&v) {
                             Ok(GeoForm::Plane(plane)) => plane_problem(plane).is_none(),
-                            Ok(GeoForm::ConstructPoint(_) | GeoForm::Sketch { part: Some(SketchPart::Point(_)), .. }) => true,
+                            Ok(GeoForm::ConstructPoint(_)) => true,
+                            // A sketch by its id or name, as the handler reads it.
+                            Ok(GeoForm::Sketch { part: Some(SketchPart::Point(_)), .. }) => crate::cmd::sketch_key(v.get("sketch")).is_some(),
                             Ok(GeoForm::Saved(g)) => {
                                 matches!(g, GeoRef::Plane { .. } | GeoRef::ConstructPoint { .. } | GeoRef::SketchPoint { .. } | GeoRef::Origin)
                             }
