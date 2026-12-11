@@ -18,6 +18,8 @@
 use std::collections::BTreeMap;
 
 use solidcore::sweep::swept_volume::{self as kernel, Characteristic, Reach, Refusal, Side};
+use solidcore_record::brep::sweep::{SweepDefinition, SweepMap, SweepMotion};
+use solidcore_record::brep::Budget;
 use solidcore_record::brep::{
     Brep as Record, Curve2, Edge, Face, Loop, OrientedEdge, OrientedFace, Region, Shell, Surface,
 };
@@ -581,14 +583,30 @@ fn assemble(
         let unit = [0.0, 1.0];
         let wall = kernel::wall(motion, &along, t, record.tolerance).map_err(refused)?;
         // a flat wall is the plane it lies in, its trims the kernel's
-        let (surface, domain) = match kernel::flat_wall(&wall, [t, unit]) {
+        let (surface, domain, plane) = match kernel::flat_wall(&wall, [t, unit]) {
             Some((plane, domain)) => {
                 flat.push(index(out.faces.len())?);
-                (plane, domain)
+                (plane, domain, true)
             }
-            None => (wall, [t, unit]),
+            None => (wall, [t, unit], false),
         };
         let surface = solidcore_convert::record_surface(surface).map_err(invalid)?;
+        // a screw wall keeps its procedural definition, its net as the face's NURBS, so the
+        // kernel's intersections take the definition's closed forms
+        let label = if plane {
+            None
+        } else {
+            screw_label(motion, &along, t, record.tolerance)
+        };
+        let (surface, nurbs) = match label {
+            Some(definition) => (
+                Surface::Sweep {
+                    definition: Box::new(definition),
+                },
+                Some(surface),
+            ),
+            None => (surface, None),
+        };
         let [start, end] = source.vertices;
         let edges = vec![
             OrientedEdge {
@@ -623,7 +641,7 @@ fn assemble(
         ));
         out.faces.push(Face {
             surface,
-            nurbs: None,
+            nurbs,
             domain,
             loops: vec![Loop::Edges { edges }],
         });
@@ -681,8 +699,70 @@ fn assemble(
         }
     }
     bare.sort_unstable();
-    let (body, _) = Body::from_record_bare(&part.brep, false, &bare)?;
+    // A screw's prism (never the envelope: `envelope_embeds` takes no screw) of a planar face
+    // bounded by one loop of straight edges is a body the kernel's rules already hold: its walls
+    // carry their exact rectangular pcurves, its caps the face's own trims, so it is not healed
+    // again; `union_all` then joins it to the body. Any other prism is healed as before.
+    let straight = |e: usize| {
+        record
+            .edges
+            .get(e)
+            .is_some_and(|ed| matches!(ed.curve, solidcore_record::brep::Curve::Line { .. }))
+    };
+    let plain_caps = [kept, carried].into_iter().all(|marks| {
+        marks.iter().enumerate().all(|(fi, &on)| {
+            !on || record.faces.get(fi).is_some_and(|f| {
+                matches!(f.surface, Surface::Plane { .. })
+                    && matches!(f.loops.as_slice(), [Loop::Edges { edges }]
+                        if edges.iter().all(|oe| usize::try_from(oe.edge).is_ok_and(straight)))
+            })
+        })
+    });
+    let trusted = one_shell
+        && matches!(motion, Motion::Screw { .. })
+        && bare.is_empty()
+        && walled.iter().all(|&(e, _)| straight(e))
+        && plain_caps;
+    let (body, _) = Body::from_record_bare(&part.brep, trusted, &bare)?;
     Ok(body)
+}
+
+/// The procedural definition of the screw wall [`kernel::wall`] builds for `along` over `t`, as
+/// the record's label, its bound the one the kernel certifies for it
+/// ([`solidcore::surface::procedural_sweep::ProceduralSweep::certify`]); `None` for another
+/// motion, or a definition the kernel or the record would refuse (then the wall is its net alone,
+/// as before).
+fn screw_label(
+    motion: &Motion,
+    along: &solidcore::eval::geometry::Curve,
+    t: [f64; 2],
+    fit: f64,
+) -> Option<SweepDefinition> {
+    let spec = kernel::screw_wall_spec(motion, along, t, fit)?;
+    let mut definition = SweepDefinition {
+        profile: solidcore_convert::record_curve(spec.profile).ok()?,
+        motion: SweepMotion::Screw {
+            origin: spec.origin,
+            axis: spec.axis,
+            pitch: spec.pitch,
+            law: None,
+        },
+        stations: spec.stations,
+        half_angles: spec.half_angles,
+        map: SweepMap {
+            a: [0.0, 0.0],
+            b: [1.0, spec.angle],
+            swapped: false,
+        },
+        bound: 0.0,
+        normal_offset: None,
+    };
+    let held = solidcore_convert::sweep::sweep(&definition)?;
+    definition.bound = solidcore::surface::procedural_sweep::record::sweep_of(&held)
+        .and_then(|d| d.certify())
+        .ok()?;
+    definition.validate(&mut Budget::input()).ok()?;
+    Some(definition)
 }
 
 /// Each face's shell and side in it: `(shell, forward)`.

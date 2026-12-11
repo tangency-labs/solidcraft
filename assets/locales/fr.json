@@ -3809,6 +3809,7 @@
   "nav.touchpad.zoom": "Zoom (défilement vertical ou pincement)",
   "nav.touchscreen.help": "Faites glisser un doigt pour faire pivoter la vue, deux doigts pour la déplacer, et pincez pour zoomer. Désactivez cette option pour utiliser les commandes de la souris lors des glissements du doigt.",
   "nav.touchscreen.label": "Navigation sur écran tactile",
+  "nav.upright_orbit_unrolls.help": "Quand la vue est inclinée sur son axe (Regarder une esquisse sur un plan incliné, ou les flèches de rotation du cube de vue), l'orbite la redresse pendant le glissement, et le modèle tourne dans le sens du pointeur. Désactivé : une vue inclinée garde son inclinaison pendant l'orbite, et une vue à l'envers reste à l'envers.",
   "nav.upright_orbit_unrolls.label": "L’orbite redresse une vue inclinée",
   "navbar.agent_chat": "Panneau de chat de l’assistant",
   "navbar.agent_cursor": "Afficher le curseur de l’agent",

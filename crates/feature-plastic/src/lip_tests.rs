@@ -42,7 +42,7 @@ fn raise_band_on_a_rounded_rim() {
 /// joined under the floor adds its 20 × 10 × 1 to the band's area times its height.
 #[test]
 fn raise_band_outside_a_round_rim_keeps_its_wall_form_under_its_edges() {
-    use solidcore_record::brep::{Curve2, Loop};
+    use solidcraft_kernel::api::record::brep::{Curve2, Loop};
     for r in [20.0, 30.0, 35.0, 40.0, 45.0, 50.0] {
         let b = extrude(&Plane::XY, &[Region2 { outer: Loop2::circle(Vec2::ZERO, r), holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap();
         let sh = shell(&b, &[Vec3::new(0.0, 0.0, 20.0)], 4.0).unwrap();

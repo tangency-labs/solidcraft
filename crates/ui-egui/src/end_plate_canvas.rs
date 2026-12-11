@@ -112,7 +112,7 @@ pub struct Canvas {
     preview: Option<Rect>,
     /// The Edit Plate window is open, and where it was drawn.
     pub window: bool,
-    window_rect: Option<Rect>,
+    pub(crate) window_rect: Option<Rect>,
     /// How high the window's caption, summary and edge profile were last frame, with the gap
     /// above them: the sketch takes the rest of the window's height.
     below: Option<f32>,
@@ -912,10 +912,17 @@ pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, k: &mut EndPlate) {
     if let Some(browser) = app.shell.browser.filter(|b| app.ui.show_browser && b.right() < dialog.left()) {
         bounds.min.x = bounds.left().max(browser.right() + gap);
     }
+    const MIN: f32 = 240.0;
     bounds.max.x = (dialog.left() - gap).max(bounds.left());
+    // Room on the window's left for the axis view, which goes there (`Layout::axis_left_of`),
+    // unless the window would no longer fit: then the axis view takes its general place.
+    let reserve = crate::viewport::axis_view_size(crate::view_gizmo::style(app)) + 2.0 * t.space_4;
+    if crate::navigation_bar_view::canvas_caps(app).orbit && bounds.width() - reserve >= MIN {
+        bounds.min.x += reserve;
+    }
     // No wider than it is high, against the dialog.
     bounds.min.x = bounds.left().max(bounds.right() - (bounds.height() - gap));
-    if !bounds.is_finite() || bounds.width() < 240.0 || bounds.height() < 240.0 {
+    if !bounds.is_finite() || bounds.width() < MIN || bounds.height() < MIN {
         k.canvas.window_rect = None;
         return;
     }
