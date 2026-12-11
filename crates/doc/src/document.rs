@@ -1958,6 +1958,14 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Chamfer depth")]
         chamfer_depth: Option<Expr>,
+        /// A modelled thread's clearance (#4087), radial, millimetres: its whole profile moved that
+        /// far away from the material, so a printed bolt and nut fit; a hole's thread grows by it
+        /// and a shaft's shrinks by it, pitch and flanks unchanged. `None` (or 0): the thread's
+        /// own size, as every thread before it. Last of the walked inputs: input names are stored by
+        /// position, so a build without this field still names the chamfer inputs right.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Clearance")]
+        clearance: Option<Expr>,
         /// The buttress series: which way the steep flank of the screw's teeth faces.
         #[serde(default, skip_serializing_if = "crate::thread_forms::is_default")]
         steep_flank: crate::thread_forms::SteepFlank,

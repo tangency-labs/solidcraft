@@ -108,6 +108,12 @@ pub fn suggested_thread_in(st: &ModelState, p: Vec3, series: ThreadItem) -> Resu
 /// Why a Thread's `offset` below zero is refused, by the command (a typed value) and by evaluation
 /// (an expression whose parameters made it negative) alike.
 pub const THREAD_OFFSET_NEGATIVE: &str = "a thread's offset must be 0 or more: it is how far from the end it starts at (`from`) the thread starts";
+/// A Thread's clearance below 0 (or not a number): it moves the thread away from the material.
+pub const THREAD_CLEARANCE_NEGATIVE: &str = "a thread's clearance is 0 or more: how far its profile moves away from the material, in mm";
+/// A clearance on a cosmetic thread, which cuts nothing it could move.
+pub const THREAD_CLEARANCE_COSMETIC: &str = "a clearance moves a modelled thread's profile: set `modeled: true`, or leave the clearance out";
+/// A clearance on a taper pipe thread, whose fit is made by its taper, not a clearance.
+pub const THREAD_CLEARANCE_TAPER: &str = "a taper pipe thread takes no clearance: it seals along its taper, which a clearance would open";
 /// Why a Thread's `offset` is refused with a chamfered tip at its start, by the command and by evaluation.
 pub const THREAD_OFFSET_WITH_TIP: &str = "a chamfered tip at the start needs the thread to start at a free end, and with an offset it starts inside the face: leave out the offset, or chamfer only the far end with `tip: both`";
 
@@ -157,6 +163,9 @@ pub(super) struct ThreadAsk<'a> {
     /// A modelled internal thread runs down to a blind hole's bottom, trimmed at its plane, as an
     /// external thread runs down to a shoulder ([`End::Shoulder`]), rather than stopping clear.
     pub to_bottom: bool,
+    /// A modelled thread's clearance (mm, 0 or more): its groove and its face moved that far away
+    /// from the material, radially ([`ThreadOn::size`] and its groove), so a printed mate fits.
+    pub clearance: f64,
     /// A tapped hole's thread: `designation` names a thread with an internal side
     /// ([`forms::tapped_thread`]).
     pub tapped: bool,
@@ -224,6 +233,10 @@ pub(super) struct ThreadOn {
     /// than it needs: the radius the bore is narrowed to (the thread's minor radius) before the
     /// groove is cut ([`narrowed_bore`]). None for every other thread.
     narrow: Option<f64>,
+    /// How far a modelled thread's clearance moves its crest (#4087): out in a hole, in on a shaft
+    /// (negative), 0 without one. Its groove is already moved; a shaft's chamfered ends are
+    /// measured from the moved crest ([`tip_ends`]).
+    pub shift: f64,
     /// A shoulder keeps the square stop because the kernel couldn't check whether it stays beyond
     /// the face's end.
     shoulder_unchecked: bool,
@@ -459,6 +472,28 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
     } else {
         thread.groove(cyl.internal).ok()
     };
+    // A modelled thread's clearance (#4087) moves its whole groove that far from the material,
+    // radially: out in a hole, in on a shaft, every radius alike (the thread service's groove at a
+    // major diameter twice the clearance larger or smaller), so pitch and flanks stay as the
+    // standard draws them. Its face moves with it ([`FaceSize`] below). Nothing moves without one.
+    let shift = if cyl.internal { ask.clearance } else { -ask.clearance };
+    let groove = match groove {
+        Some(g) if ask.modeled && ask.clearance > 0.0 => {
+            if thread.taper.is_some() {
+                return Err(DocError::Invalid(THREAD_CLEARANCE_TAPER.into()));
+            }
+            if ask.clearance >= g.basic_depth {
+                return Err(DocError::Invalid(format!(
+                    "a clearance of {} mm is as deep as this thread's teeth ({} mm): nothing would be left to engage; give less than {} mm",
+                    show_mm(ask.clearance),
+                    show_mm(g.basic_depth),
+                    show_mm(g.basic_depth)
+                )));
+            }
+            Some(kernel::threads::groove_at_major(&g, 2.0 * (kernel::threads::groove_major_r(&g) + shift)))
+        }
+        g => g,
+    };
     // The radii the groove cuts: from the external thread's minor diameter (a nut's: its minor)
     // to the major (a nut's root), and to the face itself where it lies outside that.
     let (r_lo, r_hi) = match groove {
@@ -513,7 +548,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         (cyl.radius < major / 2.0).then_some(FaceSize { at: p, radius: major / 2.0, drill: false })
     } else {
         let d = thread.modelled_crest_diameter(cyl.internal, class.as_deref()).map_err(DocError::Invalid)?;
-        Some(FaceSize { at: p, radius: d / 2.0, drill: false })
+        Some(FaceSize { at: p, radius: d / 2.0 + shift, drill: false })
     };
     // The radii the face's ends are looked at over: the face's and the groove's, and the size the
     // face is set to where that lies outside them (a taper thread's shaft set to its pipe's, its
@@ -712,6 +747,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         from: side,
         size,
         narrow,
+        shift,
         shoulder_unchecked: unchecked,
         start,
     })
@@ -1230,6 +1266,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         starts,
         ease_out,
         to_bottom,
+        clearance,
         tip,
         chamfer_angle,
         chamfer_depth,
@@ -1252,6 +1289,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         return Err(DocError::Invalid("a thread runs to the bottom only when it is modelled and its end does not fade out".into()));
     }
     let offset = offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
+    let clearance = clearance.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
+    if !(clearance >= 0.0 && clearance.is_finite()) {
+        return Err(DocError::Invalid(THREAD_CLEARANCE_NEGATIVE.into()));
+    }
+    if clearance > 0.0 && !*modeled {
+        return Err(DocError::Invalid(THREAD_CLEARANCE_COSMETIC.into()));
+    }
     if !(offset >= 0.0 && offset.is_finite()) {
         return Err(DocError::Invalid(THREAD_OFFSET_NEGATIVE.into()));
     }
@@ -1284,6 +1328,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         chamfered: *tip != ThreadTip::None,
         ease_out: (0.0, 0.0),
         to_bottom: *to_bottom,
+        clearance,
         tapped: false,
         old_auto_size: *old_auto_size,
         face_as_drawn: *face_as_drawn,
@@ -1464,14 +1509,23 @@ fn cut_grouped(st: &ModelState, selected: &[ThreadOn], continuous_flanks: bool) 
     Ok(Some(next))
 }
 
-/// The box one tap's groove tool lies in: the groove reaches at most the major radius and
-/// overruns a free end by one pitch.
+/// How far from its axis one tap's groove tool reaches: the major radius, moved out by the
+/// thread's clearance (`shift`, #4087), and one pitch more.
+fn tap_tool_reach(major_diameter: f64, pitch: f64, shift: f64) -> f64 {
+    major_diameter * 0.5 + shift.max(0.0) + pitch
+}
+
+/// The box one tap's groove tool lies in: the groove reaches at most the major radius, moved out
+/// by the thread's clearance, and overruns a free end by one pitch.
 fn tap_tool_box(on: &ThreadOn) -> Option<solidcraft_geom::Aabb3> {
     let pad = on.info.pitch + on.ease[0] + on.ease[1];
     let (lo, hi) = (on.info.start.min(on.info.end) - pad, on.info.start.max(on.info.end) + pad);
     let axis = *on.info.axis;
-    let bounds = solidcraft_geom::Aabb3::from_iter([on.info.axis_point + axis * lo, on.info.axis_point + axis * hi])
-        .inflated(on.info.major_diameter * 0.5 + on.info.pitch);
+    let bounds = solidcraft_geom::Aabb3::from_iter([on.info.axis_point + axis * lo, on.info.axis_point + axis * hi]).inflated(tap_tool_reach(
+        on.info.major_diameter,
+        on.info.pitch,
+        on.shift,
+    ));
     (bounds.min.is_finite() && bounds.max.is_finite() && !bounds.is_empty()).then_some(bounds)
 }
 
@@ -1754,8 +1808,22 @@ pub(super) fn cut_with_flanks(
     cone_tip: bool,
 ) -> Result<Option<String>> {
     let groove = modelled_groove(&on)?;
-    let ThreadOn { info: t, thread, groove: _, taper: taper_start, cyl, ends, steep, ease, from: from_side, size, narrow, shoulder_unchecked, start } =
-        on;
+    let ThreadOn {
+        info: t,
+        thread,
+        groove: _,
+        taper: taper_start,
+        cyl,
+        ends,
+        steep,
+        ease,
+        from: from_side,
+        size,
+        narrow,
+        shift,
+        shoulder_unchecked,
+        start,
+    } = on;
     // The service's drill, which a refusal of an internal thread advises.
     let drill = if t.internal { thread.tap_drill().ok() } else { None };
     let i = st.bodies.iter().position(|b| b.name == t.body).ok_or_else(|| DocError::Invalid("threaded body".into()))?;
@@ -1780,8 +1848,11 @@ pub(super) fn cut_with_flanks(
     // thread of an older design (no `cone_tip`) keeps the ring it cut its ends with
     // ([`legacy_chamfer_ends`]): before the groove with continuous flanks, after it without, so
     // its faces and the names saved on them stay as they were.
-    let tips =
-        if tip == ThreadTip::None { Vec::new() } else { tip_ends(&t, &groove, (cyl.start, cyl.end), ends, (tip, from_side), angle, depth, taper)? };
+    let tips = if tip == ThreadTip::None {
+        Vec::new()
+    } else {
+        tip_ends(&t, &groove, (cyl.start, cyl.end), ends, (tip, from_side), angle, depth, taper, shift)?
+    };
     let first = continuous_flanks && (taper.is_none() || !cone_tip);
     if first {
         input = if cone_tip { chamfer_ends(input, &t, radius, true, &tips)? } else { legacy_chamfer_ends(input, &t, &groove, radius, &tips)? };
@@ -1854,7 +1925,7 @@ fn cut_tip(st: &mut ModelState, on: &ThreadOn, (tip, angle, depth): (ThreadTip, 
     let i = st.bodies.iter().position(|b| b.name == t.body).ok_or_else(|| DocError::Invalid("threaded body".into()))?;
     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     let taper = on.taper.map(|d0| (d0, on.from));
-    let tips = tip_ends(t, &groove, (on.cyl.start, on.cyl.end), on.ends, (tip, on.from), angle, depth, taper)?;
+    let tips = tip_ends(t, &groove, (on.cyl.start, on.cyl.end), on.ends, (tip, on.from), angle, depth, taper, on.shift)?;
     let input = if cone_tip {
         chamfer_ends(mb.traced(), t, on.cyl.radius, false, &tips)?
     } else {
@@ -1934,6 +2005,7 @@ fn tip_ends(
     angle: Option<f64>,
     depth: Option<f64>,
     taper: Option<(f64, usize)>,
+    shift: f64,
 ) -> Result<Vec<TipEnd>> {
     let a = angle.unwrap_or(std::f64::consts::FRAC_PI_4);
     if !(a > 1f64.to_radians() && a < 89f64.to_radians()) {
@@ -1947,6 +2019,11 @@ fn tip_ends(
         Some((d0, _)) => d0 + (t.end - t.start) * groove.taper.unwrap_or(0.0),
         None => t.major_diameter,
     };
+    // A shaft's crest where its clearance moved it in (#4087; `shift` is 0 without one): its
+    // chamfer's foot is measured from there, else a shallow chamfer's foot would lie above the
+    // crest and cut nothing. A hole's countersink is measured from its minor radius, which the
+    // moved groove already gives.
+    let crest = |side: usize| if t.internal { major(side) } else { major(side) + 2.0 * shift };
     // The thread's depth, from its crest to its root.
     let thread_depth = (groove.root_r - groove.crest_r).abs();
     let iso_4753 = !t.internal && matches!(kernel::threads::item(t.series).tip, Some(TipStandard::Iso4753));
@@ -1956,7 +2033,7 @@ fn tip_ends(
         None if iso_4753 => 17.0 / 24.0 * t.pitch * 3f64.sqrt() / 2.0,
         None => thread_depth * TIP_DEPTH_PER_THREAD_DEPTH,
     };
-    let smallest = major(0).min(major(1)) / 2.0;
+    let smallest = crest(0).min(crest(1)) / 2.0;
     if !(depth > 0.0 && (t.internal || smallest - depth > 1e-3)) {
         return Err(DocError::Invalid(if t.internal {
             "the chamfer's depth must be above 0 mm".to_string()
@@ -1986,8 +2063,8 @@ fn tip_ends(
             out_dir,
             // Axial room along the threaded cylindrical face from this free end to its far end.
             room: if side == 0 { (span.1 - at).max(0.0) } else { (at - span.0).max(0.0) },
-            foot: if t.internal { minor + depth } else { here / 2.0 - depth },
-            major: here,
+            foot: if t.internal { minor + depth } else { crest(side) / 2.0 - depth },
+            major: crest(side),
             minor,
             // How the crest's radius changes going in from this end: a taper's, half its
             // diameter's change along the thread.
@@ -2012,7 +2089,7 @@ struct TipEnd {
     /// The radius of the chamfer's foot on the end face: d_f / 2 on a shaft, the countersink's
     /// radius in a hole.
     foot: f64,
-    /// The thread's major diameter at the end.
+    /// The thread's major diameter at the end, a shaft's moved in by its clearance.
     major: f64,
     /// A hole's minor radius at the end.
     minor: f64,
@@ -2120,6 +2197,21 @@ pub(super) fn replace_empty_trim_for_test(value: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #28937 review: the box that tells two taps' groove tools apart, before they are joined
+    /// without a check, reaches past the groove's root once a clearance moved it out (#4087). A
+    /// custom 10 x 1 thread with a 20° flank is 1.772 mm deep, so a clearance of 1.1 mm is allowed,
+    /// and its groove's root lies at 5 + 1.1 = 6.1 mm from the axis. Before, the box reached the
+    /// major radius plus one pitch, 6 mm, short of that root, so two such holes 12.1 mm apart
+    /// were taken as apart while their roots could meet. A shaft's clearance moves its groove in
+    /// and leaves the reach as it was.
+    #[test]
+    fn a_tap_tools_reach_covers_the_root_its_clearance_moved_out() {
+        let root = 5.0 + 1.1;
+        assert!(tap_tool_reach(10.0, 1.0, 1.1) >= root, "the box stops short of the moved root");
+        assert!((tap_tool_reach(10.0, 1.0, 0.0) - 6.0).abs() < 1e-12, "no clearance: as before");
+        assert!((tap_tool_reach(10.0, 1.0, -0.2) - 6.0).abs() < 1e-12, "a shaft's clearance moves in");
+    }
     use cad_geom::det::DetMath;
     use std::cell::Cell;
 
@@ -2145,6 +2237,7 @@ mod tests {
             chamfered: false,
             ease_out: (0.0, 0.0),
             to_bottom: false,
+            clearance: 0.0,
             tapped: false,
             old_auto_size: false,
             face_as_drawn: false,

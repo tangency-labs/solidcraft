@@ -14296,6 +14296,176 @@ fn tube_arc(center: [f64; 2], radius: f64, start: f64, end: f64) -> Curve {
     }
 }
 
+/// A tab inside a tube. Round the tab's end into the bore first, then round the
+/// right-hand side into the bore up to that first round.
+#[test]
+fn small_tab_side_round_ends_on_its_earlier_round() {
+    use solidcore::blend::fillet_section::station::as_b_spline;
+    use solidcore::surface::implicit::{lies_on, Implicit};
+    use solidcore::topology::face::p2 as face;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    use std::f64::consts::TAU;
+
+    all_fixes();
+    let bore: f64 = 29.0;
+    let half_width: f64 = 2.5;
+    let end_round = 3.0;
+    let radius = 1.0;
+    let tube = extrude(
+        &[
+            tube_arc([0.0; 2], bore + 2.0, 0.0, TAU),
+            Curve::Arc {
+                center: [0.0; 3],
+                axis: [0.0, 0.0, -1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: bore,
+                start: -TAU,
+                end: 0.0,
+            },
+        ],
+        TUBE_Z,
+        35.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let tab_outline = [
+        [-half_width, -bore],
+        [half_width, -bore],
+        [half_width, -24.0],
+        [-half_width, -24.0],
+    ];
+    let tab_profile = (0..4)
+        .map(|i| tube_line(tab_outline[i], tab_outline[(i + 1) % 4]))
+        .collect::<Vec<_>>();
+    let tab = extrude(
+        &tab_profile,
+        TUBE_Z,
+        10.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let body = boolean(tube, tab, BooleanOp::Union).unwrap().unwrap();
+    let end = edge_at(&body, [0.0, -bore, 10.0]);
+    let options = BlendOptions {
+        turn: Turn::MitreFirst,
+        ..BlendOptions::default()
+    };
+    let round = |edge, size| {
+        solidcore_ops::session::certifying(false, || {
+            blend_with(
+                &body,
+                Blend::Round,
+                &[edge],
+                &[size],
+                &[],
+                Corners::Filled,
+                options,
+            )
+        })
+    };
+    round(end, end_round).unwrap();
+    let before = volume(&body);
+    let topology = || {
+        let record = body.to_record().unwrap().0;
+        [
+            record.vertices.len(),
+            record.edges.len(),
+            record.faces.len(),
+            record.shells.len(),
+        ]
+    };
+    assert_eq!(topology(), [14, 21, 9, 1]);
+    let end_height = 10.0 + end_round;
+    // The quarter-circle section touches the bore at end_height and the top
+    // of the tab at 10 mm. Revolving it gives the earlier round's torus.
+    let prior_torus = Implicit::Torus {
+        centre: Vec3::new(0.0, 0.0, end_height),
+        axis: Vec3::Z,
+        major: bore - end_round,
+        minor: end_round,
+    };
+    let on_torus = |k: &Kernel, brep: &solidcore::topology::Brep, f| {
+        let surface = face::surface(brep, f).unwrap().unwrap();
+        let net = as_b_spline(k, surface).unwrap().unwrap();
+        lies_on(&net, &prior_torus).unwrap()
+    };
+    let end_seam = [0.0, -bore, end_height];
+    let (k, unfilleted_side) = kernel_copy(&body);
+    let seam = unfilleted_side.edge_list()[edge_at(&body, end_seam)];
+    assert!(edge::faces(&unfilleted_side, seam, None)
+        .unwrap()
+        .into_iter()
+        .any(|face| on_torus(&k, &unfilleted_side, face)));
+
+    let side = edge_at(
+        &body,
+        [
+            half_width,
+            -(bore * bore - half_width * half_width).sqrt(),
+            5.0,
+        ],
+    );
+    let made = round(side, radius).unwrap_or_else(|error| panic!("r {radius}: {error:?}"));
+    assert_eq!(made.dropped, [false]);
+    assert_eq!(body.solid_count().unwrap(), 1);
+    // The bottom corner becomes two rail ends. At the top the old seam vertex
+    // stays and two rail ends are added. The new rails, end ribs and seam
+    // continuation replace the original straight edge and add one face.
+    assert_eq!(topology(), [17, 25, 10, 1]);
+    let check = body.check(CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "r {radius}: {check}");
+
+    // The added section between the bore and the R1 arc has area
+    // integral(sqrt(29^2-x^2) - c - sqrt(1-(x-3.5)^2)) over x=2.5..3.625,
+    // where c=sqrt(28^2-3.5^2). It spans at least 10 and at most 13 mm up the tab.
+    let added = volume(&body) - before;
+    let area = 0.277_481_721_81;
+    assert!((10.0 * area..=13.0 * area).contains(&added), "{added}");
+
+    let (k, brep) = kernel_copy(&body);
+    let cylinder_at = |f, expected| {
+        let surface = face::surface(&brep, f).unwrap().unwrap();
+        matches!(surface.kind(), SurfaceKind::Cone(cone)
+            if cone.is_cylinder() && cone.radius(0.0) == expected)
+    };
+    let sides: Vec<_> = brep
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| cylinder_at(f, radius))
+        .collect();
+    assert_eq!(sides.len(), 1, "one cylindrical R1 round");
+
+    // The seam at x=0 still bounds the earlier round and the bore.
+    let seam = edge_at(&body, end_seam);
+    let seam_faces = edge::faces(&brep, brep.edge_list()[seam], None).unwrap();
+    assert_eq!(seam_faces.len(), 2);
+    assert_eq!(
+        seam_faces.iter().filter(|&&f| cylinder_at(f, bore)).count(),
+        1
+    );
+    let end = seam_faces
+        .into_iter()
+        .find(|&f| !cylinder_at(f, bore))
+        .unwrap();
+    assert!(
+        brep.edge_list().iter().any(|&e| {
+            let neighbors = edge::faces(&brep, e, None).unwrap();
+            neighbors.contains(&sides[0]) && neighbors.contains(&end)
+        }),
+        "the side round ends directly on the earlier round"
+    );
+    assert!(
+        on_torus(&k, &brep, end),
+        "the whole extended end face lies on the earlier round's torus"
+    );
+}
+
 fn tube_walls(profile: &[Curve]) -> Body {
     extrude(profile, TUBE_Z, 10.0, 0.0, DraftCorner::default(), false).unwrap()
 }

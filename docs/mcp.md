@@ -437,6 +437,20 @@ answering `step_mode: true` in its `mcp.options` reply. Off by default.
 solidcraft-cli mcp --step-mode
 ```
 
+`--step-log FILE` (or `SOLIDCRAFT_MCP_STEP_LOG=FILE`) appends one JSON line to `FILE` for every
+step that gets a `delta`, and for a step refused while a delta was asked for: what the step was
+and what it did, ready to train or evaluate a model on. Nothing leaves the machine.
+
+```json
+{"tool": "batch", "index": 3, "command": "solid.hole", "params": {"diameter": 5}, "delta": {"valid": true}}
+```
+
+Each line has `tool` (`execute` or `batch`; `call_command` logs as `execute`), `index` (the step's
+place in a batch), `command`, `params`, then `delta` or, for a refused step, `error`. An `execute`
+with `expect` adds `expect` and its `expectation` (`ok`, `measured`, `expected`, `mismatch`). A
+refused step followed by one that goes through is a failure and its fix. A line that cannot be
+written is dropped; the log never fails a step.
+
 ### Structured results
 
 `solidcraft-cli mcp --structured` is for programs that call the tools, such as a Python client,

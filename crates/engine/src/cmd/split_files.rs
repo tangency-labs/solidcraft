@@ -162,11 +162,16 @@ fn split_all(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut created, mut replaced) = (Vec::new(), Vec::new());
     for (component, name, file) in chosen {
         let path = file.to_string_lossy().into_owned();
-        // Listed before the save: a failed write can still leave a partial file.
-        if file.exists() {
-            replaced.push(file)
-        } else {
+        // Listed before the save: a failed write can still leave a partial file. Only a file
+        // surely absent is the run's own to take back: one in the storage the save writes to
+        // (browser storage too), a link there (even a dangling one), or a lookup that fails is
+        // left alone.
+        let absent = !solidcraft_io::vfs::exists(&path)
+            && (cfg!(target_arch = "wasm32") || matches!(std::fs::symlink_metadata(&file), Err(e) if e.kind() == std::io::ErrorKind::NotFound));
+        if absent {
             created.push(file)
+        } else {
+            replaced.push(file)
         }
         // The reply has no copies: they are not searched for (#28831).
         let done = super::component_link::extract_for_split(s, &json!({"component": component, "path": path}))

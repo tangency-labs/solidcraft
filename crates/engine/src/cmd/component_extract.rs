@@ -3547,6 +3547,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Split into Part Files over a part file that is a link to a folder that is gone: the save
+    /// through the link fails, and the link, there before the run, is left as it was, not taken
+    /// back as a file the run made.
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn split_all_that_fails_keeps_a_link_that_was_there() {
+        let dir = folder("split-fails-link");
+        let mut s = slider_design();
+        run(&mut s, "file.save", json!({"path": dir.join("rig.sc")}));
+        let link = dir.join("A.scprt");
+        let target = dir.join("missing").join("target.scprt");
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&target, &link);
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&target, &link);
+        // Making links may need rights this account lacks (Windows without Developer Mode).
+        if made.is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let e = s.execute("component.split_all", &json!({"overwrite": true})).unwrap_err().to_string();
+        assert!(std::fs::symlink_metadata(&link).is_ok(), "the link is still there: {e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Save as Part File: the part file goes beside the design, named after the component, and is
     /// a link at the same placement; a design with no file gives it nowhere to go, and says so.
     #[test]

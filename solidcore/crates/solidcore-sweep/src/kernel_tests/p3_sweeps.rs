@@ -175,6 +175,194 @@ fn issue_22036_an_axis_square_to_the_capped_profile_outside_it_is_refused() {
     );
 }
 
+/// #30535: a full revolution (`360°`) bypasses the partial-turn cap checks, so a closed
+/// profile lying in a plane square to the axis must still be refused with
+/// `AxisNormalToProfile` rather than building a broken flat self-overlapping sheet.
+/// Controls that still build: a torus (circle in XZ about Z), a circle in `z = 0` about an
+/// axis tilted 0.4 degrees in YZ (volume `2 pi^2 R r^2 sin e`), and an open radial line in
+/// `z = 0` revolved a full turn into a flat annular face.
+#[test]
+fn issue_30535_full_turn_revolve_of_closed_profile_normal_to_axis_is_refused() {
+    use crate::curve::ellipse::Ellipse;
+    use crate::error::primitive::PrimitiveFailure;
+    use crate::geom::axis2_placement::Axis2Placement;
+    use crate::geom::extent1d::Extent1d;
+    use crate::mass::integrator::properties::brep_volume_default;
+    use crate::nurbs::b_spline_curve::p1::BSplineCurve;
+    use crate::nurbs::crv_fit::p1::ParamMethod;
+
+    let mut k = Kernel::default();
+    let origin = Point3::new(0.0, 0.0, 0.0);
+
+    // Whole circle in z = 0, radius 1 centred at (5, 0, 0).
+    let xy_frame = Axis2Placement::new(
+        Point3::new(5.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    );
+    let circle_xy =
+        Curve::from(Ellipse::create_canonical_circle(&k, &xy_frame, 1.0, None, None).unwrap());
+    for (base, axis, cap) in [
+        (origin, Vec3::new(0.0, 0.0, 1.0), true),
+        (origin, Vec3::new(0.0, 0.0, 1.0), false),
+        (Point3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, -1.0), true),
+        (origin, Vec3::new(1e-12, 0.0, 1.0), true),
+        (Point3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), true),
+    ] {
+        let got = create_rotational_sweep(&mut k, &[Some(&circle_xy)], base, axis, 360.0, cap);
+        assert_eq!(
+            got.as_ref()
+                .err()
+                .and_then(|e| e.primitive_failure())
+                .copied(),
+            Some(PrimitiveFailure::AxisNormalToProfile),
+            "circle in z=0, axis {axis:?} through {base:?}, cap={cap}: {:?}",
+            got.map(|_| ())
+        );
+    }
+
+    // Closed square in z = 0.
+    let square = [
+        segment([4.0, -1.0, 0.0], [6.0, -1.0, 0.0]),
+        segment([6.0, -1.0, 0.0], [6.0, 1.0, 0.0]),
+        segment([6.0, 1.0, 0.0], [4.0, 1.0, 0.0]),
+        segment([4.0, 1.0, 0.0], [4.0, -1.0, 0.0]),
+    ];
+    let square_refs: Vec<Option<&Curve>> = square.iter().map(Some).collect();
+    let got_sq = create_rotational_sweep(
+        &mut k,
+        &square_refs,
+        origin,
+        Vec3::new(0.0, 0.0, 1.0),
+        360.0,
+        true,
+    );
+    assert_eq!(
+        got_sq
+            .as_ref()
+            .err()
+            .and_then(|e| e.primitive_failure())
+            .copied(),
+        Some(PrimitiveFailure::AxisNormalToProfile)
+    );
+
+    // Closed two-semicircle loop in z = 0.
+    let semi_a_dom = Extent1d::from_min_max(0.0, 180.0);
+    let semi_b_dom = Extent1d::from_min_max(180.0, 360.0);
+    let semi_a = Curve::from(
+        Ellipse::create_canonical_circle(&k, &xy_frame, 1.0, Some(&semi_a_dom), None).unwrap(),
+    );
+    let semi_b = Curve::from(
+        Ellipse::create_canonical_circle(&k, &xy_frame, 1.0, Some(&semi_b_dom), None).unwrap(),
+    );
+    let got_semi = create_rotational_sweep(
+        &mut k,
+        &[Some(&semi_a), Some(&semi_b)],
+        origin,
+        Vec3::new(0.0, 0.0, 1.0),
+        360.0,
+        true,
+    );
+    assert_eq!(
+        got_semi
+            .as_ref()
+            .err()
+            .and_then(|e| e.primitive_failure())
+            .copied(),
+        Some(PrimitiveFailure::AxisNormalToProfile)
+    );
+
+    // Closed cubic B-spline far off the origin (z = 1000).
+    let bsp = Curve::from(
+        BSplineCurve::interpolate_points(
+            &[
+                Point3::new(6.0, 0.0, 1000.0),
+                Point3::new(5.0, 1.0, 1000.0),
+                Point3::new(4.0, 0.0, 1000.0),
+                Point3::new(5.0, -1.0, 1000.0),
+                Point3::new(6.0, 0.0, 1000.0),
+            ],
+            None,
+            3,
+            None,
+            None,
+            true,
+            ParamMethod::ChordLength,
+        )
+        .unwrap(),
+    );
+    let got_bsp = create_rotational_sweep(
+        &mut k,
+        &[Some(&bsp)],
+        origin,
+        Vec3::new(0.0, 0.0, 1.0),
+        360.0,
+        true,
+    );
+    assert_eq!(
+        got_bsp
+            .as_ref()
+            .err()
+            .and_then(|e| e.primitive_failure())
+            .copied(),
+        Some(PrimitiveFailure::AxisNormalToProfile)
+    );
+
+    // Positive control 1: torus (circle in XZ plane revolved 360° about Z).
+    let xz_frame = Axis2Placement::new(
+        Point3::new(5.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    );
+    let circle_xz =
+        Curve::from(Ellipse::create_canonical_circle(&k, &xz_frame, 1.0, None, None).unwrap());
+    let mut torus = create_rotational_sweep(
+        &mut k,
+        &[Some(&circle_xz)],
+        origin,
+        Vec3::new(0.0, 0.0, 1.0),
+        360.0,
+        true,
+    )
+    .expect("torus circle in XZ about Z");
+    assert!(crate::topology::brep::p2::is_manifold_solid(&torus).unwrap());
+    let want_torus = 2.0 * std::f64::consts::PI * std::f64::consts::PI * 5.0;
+    let torus_vol = brep_volume_default(&k, &mut torus, 1e-8).unwrap();
+    assert!(
+        (torus_vol - want_torus).abs() < 1e-6 * want_torus,
+        "torus volume {torus_vol}, want {want_torus}"
+    );
+
+    // Positive control 2: circle in z = 0 revolved 360° about an axis tilted 0.4° in YZ
+    // (flux x sin e > 0 everywhere on the disc; volume = 2 pi^2 R r^2 sin e).
+    let e = 0.4_f64.to_radians();
+    let tilted = Vec3::new(0.0, det::sin(e), det::cos(e));
+    let mut tilted_body =
+        create_rotational_sweep(&mut k, &[Some(&circle_xy)], origin, tilted, 360.0, true)
+            .expect("circle in z=0 about axis tilted 0.4 degrees in YZ");
+    assert!(crate::topology::brep::p2::is_manifold_solid(&tilted_body).unwrap());
+    let want_tilted = want_torus * det::sin(e);
+    let tilted_vol = brep_volume_default(&k, &mut tilted_body, 1e-8).unwrap();
+    assert!(
+        (tilted_vol - want_tilted).abs() < 1e-5 * want_tilted,
+        "tilted torus volume {tilted_vol}, want {want_tilted}"
+    );
+
+    // Positive control 3: open radial segment in z = 0 revolved 360° about Z builds a valid
+    // flat annular sheet (must not be refused).
+    let radial = segment([2.0, 0.0, 0.0], [5.0, 0.0, 0.0]);
+    let washer = create_rotational_sweep(
+        &mut k,
+        &[Some(&radial)],
+        origin,
+        Vec3::new(0.0, 0.0, 1.0),
+        360.0,
+        false,
+    )
+    .expect("open radial segment in z=0 revolves to flat washer");
+    assert_eq!(washer.faces().len(), 1);
+}
+
 /// WR-776: a line skew to the axis sweeps a hyperboloid of one sheet. Every point of
 /// the result is as far from the axis as the profile's point at the same axial
 /// coordinate, both measured here from the profile's and the axis's own numbers.

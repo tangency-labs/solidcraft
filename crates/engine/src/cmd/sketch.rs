@@ -3093,6 +3093,11 @@ fn circle_two(s: &mut Session, p: &Value) -> Result<Value> {
             cons.push(add_c(sk, ConstraintKind::Midpoint { p: centre, l: diameter })?);
             cons.push(add_c(sk, ConstraintKind::PointOnCurve { p: q0, c: ci })?);
             // A fixed end is held already: joined to a point it lands on, it would only repeat it.
+            // So is the centre between two fixed ends, and joined to a point it starts on (the
+            // origin, for a circle drawn round it) it would stop the circle following them.
+            if places(&ea) && places(&eb) {
+                held.push(centre);
+            }
             for (q, e) in [(q0, ea), (q1, eb)] {
                 if places(&e) {
                     held.push(q);
@@ -3254,7 +3259,9 @@ fn polygon(
 ) -> Result<Value> {
     let mut support_circle = String::new();
     let paper = s.sheet_sketching();
-    let (out, info) = draw(s, p, cmd, |sk, doc| {
+    let centre_placed = places(&center_exprs);
+    let (out, info) = draw_leaving(s, p, cmd, |sk, doc| {
+        let mut held = Vec::new();
         let corners: Vec<Vec2> = (0..n).map(|i| center + Vec2::from_angle(start + std::f64::consts::TAU * i as f64 / n as f64) * r_vertex).collect();
         let (l, pts) = polygon_lines(sk, &corners)?;
         let mut cons = Vec::new();
@@ -3285,6 +3292,11 @@ fn polygon(
                 cu.construction = true;
             }
             cons.push(add_c(sk, ConstraintKind::Concentric { a: circ, b: corner })?);
+            // Concentric with the fixed centre, this circle's own centre is held there already:
+            // joined to a point it starts on (the origin) it would stop the polygon following.
+            if centre_placed {
+                held.extend(curve_centre(sk, corner));
+            }
             for pt in &pts {
                 cons.push(add_c(sk, ConstraintKind::PointOnCurve { p: *pt, c: corner })?);
             }
@@ -3295,7 +3307,7 @@ fn polygon(
         if let Some((e, diameter)) = &size {
             cons.push(size_dimension(sk, doc, paper, cmd, e, *diameter, circ, rc)?);
         }
-        Ok((ids_of(sk, &l), cons))
+        Ok((ids_of(sk, &l), cons, held))
     })?;
     let reply = PolygonResult { curves: out.0, constraints: out.1, sketch: info, support_circle, created: None, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
@@ -3463,8 +3475,18 @@ pub(super) fn slot_parts(
         let SlotPlaced { centres: [e0, e1], middle, ends } = placed;
         // A middle between two fixed caps, or two fixed ends, is held there already: joined to a
         // point it lands on (the origin, for a slot drawn round it), it would only be redundant.
-        let held = (places(&e0) && places(&e1)) || ends.iter().all(places);
-        let held = if held { vec![mid] } else { Vec::new() };
+        let mut held = Vec::new();
+        if (places(&e0) && places(&e1)) || ends.iter().all(places) {
+            held.push(mid);
+        }
+        // So is a cap's centre that the fixed middle and the other fixed cap mirror it to.
+        if places(&middle) {
+            for (k, other) in [(k0, &e1), (k1, &e0)] {
+                if places(other) {
+                    held.push(k);
+                }
+            }
+        }
         place_point(sk, Some(&k0), e0);
         place_point(sk, Some(&k1), e1);
         place_point(sk, Some(&mid), middle);
