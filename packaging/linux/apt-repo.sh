@@ -4,17 +4,16 @@
 #
 #   packaging/linux/apt-repo.sh <repo-dir> <suite> <tag> <deb>...
 #
-# <repo-dir> holds the repository's current indexes, as fetched from the bucket:
+# <repo-dir> is a checkout of the `apt-repository` branch (apt.yml commits it), holding
 # dists/<suite>/main/binary-<arch>/Packages (missing files mean an empty suite). The script adds a
 # stanza for each .deb to its architecture's Packages, replacing a stanza with the same file
 # name, so every earlier version stays listed and installable. It then writes Packages.gz, the
-# by-hash copies, Release, Release.gpg and InRelease. Upload dists/<suite> afterwards, InRelease
-# last (apt.yml does).
+# by-hash copies, Release, Release.gpg and InRelease.
 #
 # The .debs themselves are not stored: a stanza's Filename is pool/<tag>/<asset name>, and
-# apt.solidcraft.io redirects /pool/<tag>/<file> to the GitHub release asset
-# releases/download/<tag>/<file>. apt checks each download against the size and SHA256 in the
-# signed index, so the redirect needs no trust.
+# apt.solidcraft.io (packaging/linux/apt-worker.js) redirects /pool/<tag>/<file> to the GitHub
+# release asset releases/download/<tag>/<file>. apt checks each download against the size and
+# hash in the signed index, so the redirect needs no trust.
 #
 # Signing uses the default secret key of $GNUPGHOME, or $APT_SIGNING_FPR when set; the passphrase
 # comes from the file $APT_SIGNING_PASSPHRASE_FILE when set.
@@ -81,8 +80,24 @@ for arch in $ARCHES; do
   dir="$DIST/main/binary-$arch"
   gzip -9 -n -c "$dir/Packages" >"$dir/Packages.gz"
 done
+# The hashes the previous Release named: their by-hash copies stay for clients (and caches)
+# that still hold that Release. Older copies go.
+keep="$WORK/keep-hashes"
+if [ -f "$DIST/Release" ]; then
+  awk '/^ [0-9a-f]+ +[0-9]+ main\/binary-[a-z0-9]+\/Packages/ { print $1 }' "$DIST/Release" >"$keep"
+else
+  : >"$keep"
+fi
+# by-hash is moved out of the way so the Release lists only the indexes themselves.
+for arch in $ARCHES; do
+  dir="$DIST/main/binary-$arch"
+  if [ -d "$dir/by-hash" ]; then
+    mkdir -p "$WORK/by-hash-$arch"
+    cp -a "$dir/by-hash/." "$WORK/by-hash-$arch/"
+    rm -rf -- "$dir/by-hash"
+  fi
+done
 rm -f "$DIST/Release" "$DIST/Release.gpg" "$DIST/InRelease"
-rm -rf "$DIST"/main/binary-*/by-hash
 apt-ftparchive \
   -o APT::FTPArchive::Release::Origin=SolidCraft \
   -o APT::FTPArchive::Release::Label=SolidCraft \
@@ -97,9 +112,19 @@ mv "$WORK/Release" "$DIST/Release"
 
 # by-hash copies: a client that reads a new InRelease while a cache still serves the old
 # Packages (or the other way round) fetches the index by its hash instead and never sees a
-# hash mismatch. Old copies stay in the bucket.
+# hash mismatch.
 for arch in $ARCHES; do
   dir="$DIST/main/binary-$arch"
+  for algo in SHA256 SHA512; do
+    [ -d "$WORK/by-hash-$arch/$algo" ] || continue
+    for old in "$WORK/by-hash-$arch/$algo"/*; do
+      [ -e "$old" ] || continue
+      if grep -qxF "$(basename "$old")" "$keep"; then
+        mkdir -p "$dir/by-hash/$algo"
+        cp -- "$old" "$dir/by-hash/$algo/"
+      fi
+    done
+  done
   # apt asks for the strongest hash the Release lists (SHA512); SHA256 for older clients.
   for algo in SHA256 SHA512; do
     sum="${algo,,}sum"

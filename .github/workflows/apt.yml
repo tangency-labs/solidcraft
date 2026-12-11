@@ -9,18 +9,18 @@
 # a full release to stable and beta. Nightlies are published with GITHUB_TOKEN, which starts no
 # workflow, and are refused by hand as well.
 #
-# The R2 bucket holds only the signed indexes and the public key: each stanza's file is
-# pool/<tag>/<asset>, and a Cloudflare redirect rule sends /pool/<tag>/<file> to the GitHub
-# release asset. apt checks each download against the signed index. Earlier versions stay in the
-# index, so users can pin or downgrade. See packaging/linux/apt-repo.sh and apt-sync.sh.
+# The signed indexes live on the `apt-repository` branch (dists/ and the public key only, so no
+# workflow runs on it); git history is the index history. The Cloudflare Worker at
+# apt.solidcraft.io (packaging/linux/apt-worker.js) serves them and redirects
+# /pool/<tag>/<file> to the GitHub release asset; apt checks each download against the signed
+# index. Earlier versions stay in the index, so users can pin or downgrade.
 #
 # A separate workflow: it can fail or be re-run without touching the release.
 # Backfill or retry: `gh workflow run apt.yml -f tag=v0.61.0` (suites follow the release; set
 # `suites` for a test suite).
 #
-# Secrets: APT_SIGNING_KEY and APT_SIGNING_PASSPHRASE (the repository's signing key, public half
-# in packaging/linux/solidcraft-apt.asc), R2_APT_ACCESS_KEY_ID and R2_APT_SECRET_ACCESS_KEY (an R2
-# token that can write only the solidcraft-apt bucket).
+# Secrets: APT_SIGNING_KEY and APT_SIGNING_PASSPHRASE, the repository's signing key (public half
+# in packaging/linux/solidcraft-apt.asc; fingerprint 351DF6E74FC0772042076E3CFD263F95FCB8C01A).
 name: apt repository
 
 on:
@@ -49,11 +49,9 @@ jobs:
     if: github.repository == 'tangency-labs/solidcraft'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
+    permissions:
+      contents: write  # commits the indexes to the apt-repository branch
     env:
-      R2_ENDPOINT: https://260c5fa094ed79fb921305cbd0cb4d60.r2.cloudflarestorage.com
-      R2_BUCKET: solidcraft-apt
-      R2_ACCESS_KEY_ID: ${{ secrets.R2_APT_ACCESS_KEY_ID }}
-      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_APT_SECRET_ACCESS_KEY }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
@@ -99,6 +97,13 @@ jobs:
         if: steps.plan.outputs.suites != ''
         with:
           sparse-checkout: packaging/linux
+          persist-credentials: false
+      - name: Check out the indexes
+        if: steps.plan.outputs.suites != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: apt-repository
+          path: apt-repository
       - name: Install apt-ftparchive
         if: steps.plan.outputs.suites != ''
         run: |
@@ -131,31 +136,50 @@ jobs:
           want="$(gpg --batch --with-colons --show-keys packaging/linux/solidcraft-apt.asc | awk -F: '/^fpr/{print $10; exit}')"
           gpg --batch --with-colons --list-secret-keys "$want" >/dev/null
           { echo "GNUPGHOME=$GNUPGHOME"; echo "APT_SIGNING_FPR=$want"; echo "APT_SIGNING_PASSPHRASE_FILE=$RUNNER_TEMP/apt-passphrase"; } >>"$GITHUB_ENV"
-      - name: Update, sign and upload the suites
+      - name: Update and sign the suites
         if: steps.plan.outputs.suites != ''
         env:
           TAG: ${{ steps.plan.outputs.tag }}
           SUITES: ${{ steps.plan.outputs.suites }}
         run: |
-          gpg --batch --dearmor <packaging/linux/solidcraft-apt.asc >/dev/null  # the key file parses
-          packaging/linux/apt-sync.sh put packaging/linux/solidcraft-apt.asc solidcraft.gpg application/pgp-keys
+          cp packaging/linux/solidcraft-apt.asc apt-repository/solidcraft.gpg
           for suite in $SUITES; do
-            repo="$RUNNER_TEMP/repo-$suite"
-            packaging/linux/apt-sync.sh fetch "$repo" "$suite"
-            packaging/linux/apt-repo.sh "$repo" "$suite" "$TAG" "$RUNNER_TEMP"/debs/*.deb
-            packaging/linux/apt-sync.sh upload "$repo" "$suite"
+            packaging/linux/apt-repo.sh apt-repository "$suite" "$TAG" "$RUNNER_TEMP"/debs/*.deb
             echo "- $suite: $TAG added" >>"$GITHUB_STEP_SUMMARY"
           done
+      - name: Publish the indexes
+        if: steps.plan.outputs.suites != ''
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+          SUITES: ${{ steps.plan.outputs.suites }}
+        working-directory: apt-repository
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Add $TAG to $SUITES"
+          git push origin HEAD:apt-repository
       - name: Check what apt sees
         if: steps.plan.outputs.suites != ''
         env:
+          TAG: ${{ steps.plan.outputs.tag }}
           SUITES: ${{ steps.plan.outputs.suites }}
         run: |
-          # The public URL, through the CDN: the new InRelease verifies with the published key.
-          gpg --batch --dearmor <packaging/linux/solidcraft-apt.asc >"$RUNNER_TEMP/keyring.gpg"
+          # The public URL: each suite's InRelease verifies with the published key and its index
+          # lists the new release. GitHub's raw cache can lag a few minutes behind the push.
+          curl -fsSL https://apt.solidcraft.io/solidcraft.gpg | gpg --batch --dearmor >"$RUNNER_TEMP/keyring.gpg"
+          cmp <(gpg --batch --dearmor <packaging/linux/solidcraft-apt.asc) "$RUNNER_TEMP/keyring.gpg"
           for suite in $SUITES; do
-            curl -fsSL "https://apt.solidcraft.io/dists/$suite/InRelease" -o "$RUNNER_TEMP/InRelease"
-            gpgv --keyring "$RUNNER_TEMP/keyring.gpg" "$RUNNER_TEMP/InRelease"
+            for _ in $(seq 1 40); do
+              if curl -fsSL "https://apt.solidcraft.io/dists/$suite/InRelease" -o "$RUNNER_TEMP/InRelease" \
+                && gpgv --keyring "$RUNNER_TEMP/keyring.gpg" "$RUNNER_TEMP/InRelease" 2>/dev/null \
+                && curl -fsSL "https://apt.solidcraft.io/dists/$suite/main/binary-amd64/Packages" | grep -qF "Filename: pool/$TAG/"; then
+                echo "$suite serves $TAG"
+                continue 2
+              fi
+              sleep 15
+            done
+            echo "::warning::apt.solidcraft.io does not show $TAG in $suite yet (the branch has it; caches lag)"
           done
       - name: Remove the key material
         if: always()
