@@ -153,6 +153,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
             link_folders(app, ui);
             saved_model_compression_row(app, ui, labels);
+            also_save_rows(app, ui);
             ui.horizontal(|ui| {
                 let (single, tip) = (tr!(app, "ui.slicer_single_instance").to_string(), tr!(app, "ui.slicer_single_instance_tip").to_string());
                 let width = (ui.available_width() - t.space_16 - ui.spacing().item_spacing.x).max(0.0);
@@ -347,6 +348,26 @@ fn link_folders(app: &mut SolveApp, ui: &mut egui::Ui) {
 
 /// "Saved model compression": how hard a save compresses the saved model (#19988). An
 /// organization's `SavedModelCompression` policy sets it; a pick in the locked row changes nothing.
+/// Also save as STL, 3MF and STEP: one checkbox each, off by default (`also_export`), with the
+/// help icon the other rows of Files have.
+fn also_save_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let t = Tokens::get();
+    for (handle, row) in [
+        ("prefs:also_save_stl", setting::also_save_stl as fn(&mut SolveApp, &mut egui::Ui) -> egui::Response),
+        ("prefs:also_save_3mf", setting::also_save_3mf),
+        ("prefs:also_save_step", setting::also_save_step),
+    ] {
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - t.space_16 - ui.spacing().item_spacing.x).max(0.0);
+            ui.allocate_ui_with_layout(egui::vec2(width, t.control_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let response = row(app, ui);
+                crate::scenario::publish_target(handle, response.rect);
+            });
+            ui_kit::help_icon(ui, tr!(app, "prefs.also_save_tip"));
+        });
+    }
+}
+
 fn saved_model_compression_row(app: &mut SolveApp, ui: &mut egui::Ui, labels: f32) {
     let t = Tokens::get();
     let locked = app.policy.locks("saved_model_compression");

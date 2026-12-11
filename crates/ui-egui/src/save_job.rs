@@ -320,6 +320,8 @@ fn take_up_control(
                 let previous = app.session.path.clone();
                 app.session.adopt_save(&copy);
                 crate::control::post_design_saved(app, &copy.document_id, previous);
+                // An agent's save follows the preference too, unless it named its own formats.
+                crate::also_export::after_save(app, copy, Some(params));
                 Ok(v)
             }
             Err(e) => Err(e.to_string()),
@@ -327,7 +329,11 @@ fn take_up_control(
         return app.after_command(command, params, revision, selected, result);
     }
     let (r, saved_path) = match result {
-        Ok(v) => (Ok(v), adopt_off_screen(app, command, &copy)),
+        Ok(v) => {
+            let saved_path = adopt_off_screen(app, command, &copy);
+            crate::also_export::after_save(app, copy, Some(params));
+            (Ok(v), saved_path)
+        }
         Err(e) => (Err(e.to_string()), None),
     };
     report_off_screen(app, command, &r, saved_path.as_deref());
@@ -522,6 +528,8 @@ pub fn tick(app: &mut SolveApp, wait: bool) {
                     } else {
                         background_saved_path = adopt_off_screen(app, command, &copy);
                     }
+                    // The design file is written: Also save as STL, 3MF and STEP go on a worker.
+                    crate::also_export::after_save(app, copy, None);
                     (Ok(v), false)
                 }
                 // Checking the bytes can take time on a synced drive. The worker asks here only for
@@ -733,6 +741,7 @@ fn finish_save_all(app: &mut SolveApp, outcomes: Vec<SaveAllOutcome>, skipped: V
                 if let Some(path) = adopt_saved_metadata(app, item.uid, &item.document_id, item.previous_path) {
                     saved_paths.push(path);
                 }
+                crate::also_export::after_save(app, item.copy, None);
             }
             Err(_) if item.cancelled => cancelled_count += 1,
             Err(e) => errors.push((item.name, e)),

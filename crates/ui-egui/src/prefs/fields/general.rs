@@ -8,6 +8,12 @@
 macro_rules! general_preferences {
     ($next:ident $(, $rest:ident)* ; $($fields:tt)*) => {
         $next! { $($rest),* ; $($fields)*
+            /// Also save as 3MF, STEP and STL (Files): each save of a design to its file also
+            /// exports the whole design beside it, with the same base name, in that format
+            /// (`also_export`). Off by default: a save writes only the design, as before.
+            also_save_3mf: bool = false, PAGE_GENERAL => check_id_help("prefs.also_save_3mf", "prefs.also_save_tip");
+            also_save_step: bool = false, PAGE_GENERAL => check_id_help("prefs.also_save_step", "prefs.also_save_tip");
+            also_save_stl: bool = false, PAGE_GENERAL => check_id_help("prefs.also_save_stl", "prefs.also_save_tip");
             /// Opening, inserting or dropping a file whose format has import options (STEP, IGES,
             /// FreeCAD, Rhino, glTF) asks them first (`import_options`); off imports at once with the defaults,
             /// as before.
