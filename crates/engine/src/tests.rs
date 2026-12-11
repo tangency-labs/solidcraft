@@ -2230,6 +2230,10 @@ fn hostile_params_never_panic() {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
                 scope.spawn(|| {
+                    // `file.gpg_keys` must not run this computer's GnuPG on the user's keys for every
+                    // hostile value: GnuPG can leave a background process holding the test's output
+                    // open (#25939). The switch holds for this thread only.
+                    crate::gpg::tests_without_gpg::set(true);
                     let mut internal = Vec::new();
                     while let Some((id, own_keys)) = commands.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                         let id = *id;
