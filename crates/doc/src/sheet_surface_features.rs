@@ -4181,11 +4181,11 @@ pub(crate) fn close_corners_on(
                     cut,
                     moved.collapsed_past,
                 ) {
-                    Some(result) => {
+                    Some(result) if !crossed(&result.region.outer) => {
                         let source = tail_origins(&result.outer, moved.origins, &mut work);
                         (result.region, source)
                     }
-                    None => (moved.region, moved.origins),
+                    _ => (moved.region, moved.origins),
                 }
             } else {
                 match set_back_past_to_line(
@@ -4198,8 +4198,8 @@ pub(crate) fn close_corners_on(
                     cut,
                     moved.collapsed_past,
                 ) {
-                    Some(region) => (region, RegionOrigins { outer: Vec::new(), holes: moved.origins.holes }),
-                    None => (moved.region, moved.origins),
+                    Some(region) if !crossed(&region.outer) => (region, RegionOrigins { outer: Vec::new(), holes: moved.origins.holes }),
+                    _ => (moved.region, moved.origins),
                 }
             }
         };
@@ -5199,11 +5199,14 @@ fn to_line(region: &Region2, origins: RegionOrigins, an: &Anchor, side: f64, end
         }
         _ => return Ok(None),
     };
-    let (top, collapsed_past) = match past {
-        Seg2::Line { a, b } if count >= 4 && top.dist(if side_first { b } else { a }) <= tol => (if side_first { b } else { a }, Some([a, b])),
-        _ => (top, None),
+    let (base, top, rise, collapsed_past) = match past {
+        Seg2::Line { a, b } if count >= 4 && top.dist(if side_first { b } else { a }) <= tol => {
+            let far = if side_first { b } else { a };
+            let rise = offset(far) / my;
+            (far - m * (rise + base_ext), far, rise, Some([a, b]))
+        }
+        _ => (base, top, (top - from).dot(m), None),
     };
-    let rise = (top - from).dot(m);
     if !(rise > tol) {
         return Ok(None);
     }
@@ -7237,9 +7240,25 @@ mod tests {
         let origins = RegionOrigins { outer: (0..6).map(tag).collect(), holes: Vec::new() };
         let anchor = Anchor { panel: 0, origin: Vec2::ZERO, dir: Vec2::X };
         assert!(to_line(&region, origins.clone(), &anchor, 1.0, 10.0, 11.0, Vec2::Y, 0.0).unwrap().is_none());
-        let moved = to_line(&region, origins, &anchor, 1.0, 10.0, 10.0, Vec2::Y, 0.0).unwrap().unwrap();
-        assert_eq!(moved.collapsed_past, Some([Vec2::new(8.0, 6.0), Vec2::new(10.0, 6.0)]));
-        assert_eq!(moved.region.outer.segs.len(), 5);
-        assert_eq!(moved.origins.outer, vec![tag(0), None, tag(3), tag(4), tag(5)]);
+        for at in [10.0, 10.0 - 1e-8] {
+            let moved = to_line(&region, origins.clone(), &anchor, 1.0, 10.0, at, Vec2::Y, 0.0).unwrap().unwrap();
+            assert_eq!(moved.collapsed_past, Some([Vec2::new(8.0, 6.0), Vec2::new(10.0, 6.0)]));
+            assert_eq!(moved.region.outer.segs.len(), 5);
+            assert_eq!(moved.origins.outer, vec![tag(0), None, tag(3), tag(4), tag(5)]);
+            assert!(
+                solidcraft_feature_sheet_metal::set_back_past_to_line_with_history(
+                    &moved.region,
+                    moved.base,
+                    Vec2::Y,
+                    moved.rise + moved.base_ext,
+                    4.0 + moved.base_ext,
+                    -Vec2::X,
+                    1.0,
+                    moved.collapsed_past,
+                )
+                .is_some(),
+                "at = {at}: setback should find the snapped side"
+            );
+        }
     }
 }

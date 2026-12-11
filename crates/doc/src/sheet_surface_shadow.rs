@@ -939,7 +939,7 @@ pub(crate) fn within(q: &Query, slab: &Slab, region: &Region2, walls: &[usize], 
     Ok(out)
 }
 
-pub(crate) fn outline_distance(g: &Region2, p: Vec2) -> f64 {
+fn outline_distance(g: &Region2, p: Vec2) -> f64 {
     std::iter::once(&g.outer)
         .chain(&g.holes)
         .flat_map(|l| &l.segs)

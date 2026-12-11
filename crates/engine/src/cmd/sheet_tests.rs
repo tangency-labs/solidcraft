@@ -13894,6 +13894,17 @@ fn symmetric_double_return_flanges_close_both_corners_across_positions_and_pick_
                 (bends[0] - bends[1]).abs() < 1e-6 && (bends[2] - bends[3]).abs() < 1e-6,
                 "({first_pos}, {second_pos}, rev={reverse}): asymmetric bends {bends:?}"
             );
+            let mut rip_pairs: Vec<[usize; 2]> = s.model.state().surface_sheets[0]
+                .sheet
+                .joints
+                .iter()
+                .filter_map(|j| {
+                    matches!(j.kind, solidcraft_feature_sheet_metal::JointKind::Rip(_))
+                        .then_some([j.a.panel.min(j.b.panel), j.a.panel.max(j.b.panel)])
+                })
+                .collect();
+            rip_pairs.sort_unstable();
+            assert_eq!(rip_pairs, vec![[0, 3], [0, 4]], "({first_pos}, {second_pos}, rev={reverse}): missing return corner rips");
             flat(&mut s);
             run(&mut s, "sheet.unfold", json!({}));
             run(&mut s, "sheet.refold", json!({}));

@@ -190,10 +190,14 @@ fn set_back_past_impl(
         *out.get_mut(idx)? = if up { Seg2::Line { a: end, b: pb } } else { Seg2::Line { a: pa, b: end } };
     }
     out.splice(k..=k, side);
+    let outer = Loop2 { segs: out };
+    if past_line.is_some() && solidcraft_kernel::affine::loop_crosses_itself(&outer, tol) == Some(true) {
+        return None;
+    }
     if trace {
         parents.splice(k..=k, side_parents);
     }
-    Some(CornerTailWithHistory { region: Region2 { outer: Loop2 { segs: out }, holes: region.holes.clone() }, outer: parents })
+    Some(CornerTailWithHistory { region: Region2 { outer, holes: region.holes.clone() }, outer: parents })
 }
 
 fn previous(index: usize, count: usize) -> Option<usize> {
@@ -271,6 +275,7 @@ fn replace_setback(
     let old_end = end + into * old_cut;
     let mut restored = region.clone();
     let mut origins = if trace { (0..region.outer.segs.len()).map(|segment| Some(identity(segment))).collect::<Vec<_>>() } else { Vec::new() };
+    let mut collapsed_past = None;
     if old_cut.abs() > 1e-12 {
         let mut steps = region.outer.segs.iter().enumerate().filter_map(|(index, segment)| match *segment {
             Seg2::Line { a, b } if same(a, end) && same(b, old_end) => Some((index, true)),
@@ -313,12 +318,24 @@ fn replace_setback(
             if (original_top - from).dot(direction) <= height + tolerance {
                 return Err(CornerTailRefusal::ShortTrim);
             }
-            if let Some(segment) = segments.get_mut(past) {
-                *segment = if forward { Seg2::Line { a: original_top, b: past_end } } else { Seg2::Line { a: past_start, b: original_top } };
-            }
             if trace {
                 origins = origins.iter().cycle().skip(start).take(count).copied().collect();
-                if let Some(source) = origins.get_mut(past) {
+            }
+            let past_far = if forward { past_end } else { past_start };
+            if same(original_top, past_far) {
+                if count < 6 {
+                    return Err(CornerTailRefusal::ModifiedTrim);
+                }
+                collapsed_past = Some([past_start, past_end]);
+                segments.remove(past);
+                if trace {
+                    origins.remove(past);
+                }
+            } else {
+                if let Some(segment) = segments.get_mut(past) {
+                    *segment = if forward { Seg2::Line { a: original_top, b: past_end } } else { Seg2::Line { a: past_start, b: original_top } };
+                }
+                if trace && let Some(source) = origins.get_mut(past) {
                     *source = source.map(|mut ps| {
                         for p in ps.iter_mut().flatten() {
                             p.whole = false;
@@ -376,7 +393,7 @@ fn replace_setback(
         return Ok(CornerTailWithHistory { region: restored, outer: origins });
     }
     let mut result =
-        set_back_past_impl(&restored, from, direction, rise, height, into, new_cut, None, trace).ok_or(CornerTailRefusal::CannotSetBack)?;
+        set_back_past_impl(&restored, from, direction, rise, height, into, new_cut, collapsed_past, trace).ok_or(CornerTailRefusal::CannotSetBack)?;
     if trace {
         result.outer = result.outer.into_iter().map(|p| compose(&origins, p)).collect();
     }
@@ -521,6 +538,74 @@ mod tests {
                 );
                 assert_eq!(out.region, region(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 6.0], [1.0, 6.0], [1.0, 4.0], [0.0, 4.0]]));
             }
+        }
+    }
+
+    #[test]
+    fn set_back_past_to_line_rejects_bridge_crossing_retained_outline() {
+        let notched = region(&[[0.0, 0.0], [10.0, 0.0], [10.0, 3.0], [0.5, 3.0], [0.5, 5.0], [10.0, 5.0], [10.0, 10.0], [0.0, 10.0], [0.0, 6.0]]);
+        let past_line = Some([Vec2::new(1.0, 6.0), Vec2::new(0.0, 6.0)]);
+        for reverse in [false, true] {
+            let source = if reverse { Region2 { outer: notched.outer.reversed(), holes: Vec::new() } } else { notched.clone() };
+            assert!(
+                set_back_past_to_line(&source, Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), 6.0, 4.0, Vec2::new(1.0, 0.0), 1.0, past_line).is_none()
+            );
+            assert!(
+                set_back_past_to_line_with_history(&source, Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), 6.0, 4.0, Vec2::new(1.0, 0.0), 1.0, past_line)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn retarget_corner_tail_handles_collapsed_continuation_for_zero_and_nonzero_cut() {
+        let same_cycle = |a: &Loop2, b: &Loop2| {
+            a.segs.len() == b.segs.len() && (0..a.segs.len()).any(|shift| (0..a.segs.len()).all(|i| a.segs[i] == b.segs[(i + shift) % a.segs.len()]))
+        };
+        let input = region(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 6.0]]);
+        let past_line = Some([Vec2::new(1.0, 6.0), Vec2::new(0.0, 6.0)]);
+        let expected_widened = region(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 6.0], [2.0, 6.0], [2.0, 4.0], [0.0, 4.0]]);
+        for reverse in [false, true] {
+            let source = if reverse { Region2 { outer: input.outer.reversed(), holes: Vec::new() } } else { input.clone() };
+            let widened_want =
+                if reverse { Region2 { outer: expected_widened.outer.reversed(), holes: Vec::new() } } else { expected_widened.clone() };
+            let stepped =
+                set_back_past_to_line(&source, Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), 6.0, 4.0, Vec2::new(1.0, 0.0), 1.0, past_line).unwrap();
+
+            let zero = retarget_corner_tail_with_history(
+                &stepped,
+                [Vec2::new(0.0, 0.0), Vec2::new(0.0, 4.0)],
+                Vec2::new(0.0, 0.0),
+                Vec2::new(1.0, 0.0),
+                10.0,
+                1.0,
+                0.0,
+            )
+            .unwrap();
+            let zero_plain =
+                retarget_corner_tail(&stepped, [Vec2::new(0.0, 0.0), Vec2::new(0.0, 4.0)], Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), 10.0, 1.0, 0.0)
+                    .unwrap();
+            assert_eq!(zero.region, zero_plain);
+            assert_eq!(zero.outer.len(), 5);
+            assert!(zero.region.outer.segs.iter().all(|s| s.start().dist(s.end()) > 1e-12));
+            assert!(same_cycle(&zero.region.outer, &source.outer));
+
+            let widened = retarget_corner_tail_with_history(
+                &stepped,
+                [Vec2::new(0.0, 0.0), Vec2::new(0.0, 4.0)],
+                Vec2::new(0.0, 0.0),
+                Vec2::new(1.0, 0.0),
+                10.0,
+                1.0,
+                2.0,
+            )
+            .unwrap();
+            let widened_plain =
+                retarget_corner_tail(&stepped, [Vec2::new(0.0, 0.0), Vec2::new(0.0, 4.0)], Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), 10.0, 1.0, 2.0)
+                    .unwrap();
+            assert_eq!(widened.region, widened_plain);
+            assert_eq!(widened.outer.len(), 8);
+            assert!(same_cycle(&widened.region.outer, &widened_want.outer));
         }
     }
 }

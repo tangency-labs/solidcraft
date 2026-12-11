@@ -54,9 +54,7 @@ use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface, planar_regions_
 
 use crate::sheet::FlatWork;
 use crate::sheet_surface::{Piece, holds_clear};
-use crate::sheet_surface_shadow::{
-    Carrier, Fibers, Folded, Slab, around, components, outline_distance, reached, same_surface, shadow, walls as made, within,
-};
+use crate::sheet_surface_shadow::{Carrier, Fibers, Folded, Slab, around, components, reached, same_surface, shadow, walls as made, within};
 use crate::{DocError, Feature, FeatureKind, ModelState, Result, SurfaceSheet};
 
 fn err<T>(msg: impl Into<String>) -> Result<T> {
@@ -550,11 +548,14 @@ fn coplanar_flat_panel_wall(
             continue;
         }
         let slab = Slab::new(&panel.surface, *frame, t);
-        let in_panel = |pt: Vec3| {
-            slab.depth(pt).is_some_and(|d| {
-                d.w >= -near && d.w <= t + near && flat_regions.iter().any(|r| region_holds(r, d.at) || outline_distance(r, d.at) <= near)
-            })
+        let on_region = |r: &Region2, p: Vec2| {
+            let near_outline =
+                r.loops().flat_map(|l| &l.segs).any(|s| solidcraft_kernel::affine::segment_distance(s, p).is_some_and(|dist| dist <= near));
+            near_outline
+                || (solidcraft_kernel::affine::loop_holds(&r.outer, p) != Some(false)
+                    && !r.holes.iter().any(|h| solidcraft_kernel::affine::loop_holds(h, p) == Some(true)))
         };
+        let in_panel = |pt: Vec3| slab.depth(pt).is_some_and(|d| d.w >= -near && d.w <= t + near && flat_regions.iter().any(|r| on_region(r, d.at)));
         let (mut any_coplanar, mut has_new_panel_part) = (false, false);
         let mut ok = true;
         for &(wall, ref pts, ref under) in &wall_info {
