@@ -515,7 +515,9 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   where the border's curve is proved within tolerance of it) bound a polygon (`cap_vertex_gaps`),
   filled by its own plane face, or taken into the plane face along whose straight edge it closes
   when that face's plane holds it and the closing stretch runs from an end vertex of that edge to
-  a point inside it (with both ends inside the edge, the polygon gets its own face). A face's segments are oriented by the input's face use, so
+  a point inside it (with both ends inside the edge, the polygon gets its own face). At a corner of a
+  thickened sheet's rim the segments are closed through the corner, where the two side walls end on
+  the straight lines to their offset edges' ends. A face's segments are oriented by the input's face use, so
   faces whose surfaces face opposite ways chain into one polygon.
 
 Without `extend_convex_edges` the rounded offset closes convex edges with cylinders and vertices

@@ -56,12 +56,15 @@ pub static COMMANDS: &[CommandSpec] = &[
         ),
 ];
 
-/// The component's name as a file name: what a file system refuses in one is a `_`.
+/// The component's name as a file name, as Insert STEP's split names its files
+/// ([`super::file::split_step::sanitize_stem`]): what a file system refuses in one is a `_`, a long
+/// name is cut short, and a Windows device name (`AUX`, `nul`) gets a leading `_`. A name with
+/// nothing to keep is `Untitled`.
 fn file_stem(name: &str) -> String {
-    let stem: String =
-        name.chars().map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect();
-    let stem = stem.trim().trim_end_matches('.').trim().to_string();
-    if stem.is_empty() { "Untitled".to_string() } else { stem }
+    if name.trim().trim_end_matches('.').trim().is_empty() {
+        return "Untitled".to_string();
+    }
+    super::file::split_step::sanitize_stem(name)
 }
 
 /// The folder new files go in: `folder` when given, else the design's own; refused for a design
@@ -159,11 +162,16 @@ fn split_all(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut created, mut replaced) = (Vec::new(), Vec::new());
     for (component, name, file) in chosen {
         let path = file.to_string_lossy().into_owned();
-        // Listed before the save: a failed write can still leave a partial file.
-        if file.exists() {
-            replaced.push(file)
-        } else {
+        // Listed before the save: a failed write can still leave a partial file. Only a file
+        // surely absent is the run's own to take back: one in the storage the save writes to
+        // (browser storage too), a link there (even a dangling one), or a lookup that fails is
+        // left alone.
+        let absent = !solidcraft_io::vfs::exists(&path)
+            && (cfg!(target_arch = "wasm32") || matches!(std::fs::symlink_metadata(&file), Err(e) if e.kind() == std::io::ErrorKind::NotFound));
+        if absent {
             created.push(file)
+        } else {
+            replaced.push(file)
         }
         // The reply has no copies: they are not searched for (#28831).
         let done = super::component_link::extract_for_split(s, &json!({"component": component, "path": path}))
