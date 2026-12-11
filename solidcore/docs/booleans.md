@@ -113,11 +113,14 @@ notch beside the line lost a solid to the outside (refused by the leak check of 
 
 **The region of a copied face.** `make_faceuse` builds a face only in a region that every edge
 it already shares with A borders. In a difference, where the region found for an unmated face of B
-is none of those, or has the wrong void/solid side when a shared region of the operation's kept
-side exists (`region_cannot_take_face`, `merge/p1.rs`), it was read wrong at a single edge, and
-the face's region is looked for again among the shared ones
+is none of those (`region_cannot_take_face`, `merge/p1.rs`), it was read wrong at a single edge,
+and the face's region is looked for again among the shared ones
 (`find_brep_region_of_other_face_with_void`, checking clear-angle mated edges at the edge before
-stepping off near-tangent ones). A union and an intersection leave that failure to
+stepping off near-tangent ones). When the region found is shared by every mated edge but lies on
+the wrong void/solid side of the operation, `recheck_wrong_void_region` (`merge/p1.rs`) checks
+clear-angle mated edges and, if all mated edges are near-tangent, an unmated edge midpoint or an
+internal point of the face before switching to a shared region on the kept side — leaving genuine
+void-space partition faces in void. A union and an intersection leave that failure to
 the radial-sector recovery in `solidcore-ops`; there, `boolean` and each pair of `union_all` not
 proved apart unite with that lookup from the start (`boolean_union_constrained`). The lookup only
 prefers such a region: with none, the face keeps the region read at one edge. The one-by-one
