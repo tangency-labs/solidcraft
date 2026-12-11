@@ -615,6 +615,10 @@ fn resting_interval(
     // The wall's own path parametrised one way: a plane's line (the chord's shadow through
     // the deepest crossing, its length the plain distance), a cylinder's arc (the angle
     // around its axis, its length the radius's own arc).
+    // The wall's own path parametrised one way: a plane's line (the chord's shadow through
+    // the deepest crossing, its length the plain distance), a cylinder's arc (the angle
+    // around its axis, its length the radius's own arc) - the angle wrapping, the line not.
+    let angular = matches!(*wall, Wall::Cylinder { .. });
     let (at, dir, t_of): (Box<dyn Fn(f64) -> Vec3>, Box<dyn Fn(f64) -> Vec3>, Box<dyn Fn(Vec3) -> f64>) = match *wall {
         Wall::Plane { point, normal } => {
             let along = shadow_dir(b - a, normal)?;
@@ -634,28 +638,32 @@ fn resting_interval(
     let mut t2 = t_of(free.spans[block.span].points[block.last()]);
     // A cylinder's angle wraps: a block across the branch cut reads reversed. The wrap
     // taken is the short way - the block's own arc, not its complement round the cylinder.
-    while t2 < t1 - std::f64::consts::PI {
-        t2 += std::f64::consts::TAU;
+    // A plane's line does not wrap: its distance is its own, however far apart.
+    if angular {
+        while t2 < t1 - std::f64::consts::PI {
+            t2 += std::f64::consts::TAU;
+        }
+        while t2 > t1 + std::f64::consts::PI {
+            t2 -= std::f64::consts::TAU;
+        }
     }
-    while t2 > t1 + std::f64::consts::PI {
-        t2 -= std::f64::consts::TAU;
-    }
+    // The block's own extent on the wall's line: the gate's window, where the interval
+    // could be - a collapsed candidate droops through it, a true interval's arcs clear it.
+    let (block_lo, block_hi) = (t1.min(t2), t1.max(t2));
     if t2 <= t1 + 1e-6 {
         return None;
     }
     let width = t2 - t1;
 
-    // A shape counts only where its free arcs stand clear of the wall, every node: without
-    // this gate the least energy is the interval collapsed away - the free shape's own
-    // route, wall or no wall. The wall's own span is not gated: it is the contact, its
-    // micro-sag the solve's own fidelity at the wall's tightness (the free arcs' fidelity
-    // sits far under the gate, the wall's rides the residual the way the touch's does).
-    let clears = |sh: &Shape| -> bool {
-        [0, 2].iter().flat_map(|&i| sh.spans.get(i)).flat_map(|sp| sp.points.iter()).all(|p| wall.clearance(*p) >= -1e-7 * total.max(1.0))
-    };
-
     // The energy at a pair of lift-off points: the wall's own path between, the length split
     // searched inside. `INFINITY` where the arcs cannot reach, dip under, or no split settles.
+    //
+    // A shape counts only where its free arcs stand clear of the wall along the interval's
+    // own extent: without this gate the least energy is the interval collapsed away - the
+    // free shape's own route, wall or no wall. The arcs' nodes beyond the interval (towards
+    // the anchors, which the fixture may sit under the wall's plane) are not the interval's
+    // business; the wall's own span is not gated either - it is the contact, its micro-sag
+    // the solve's own fidelity at the wall's tightness.
     let evaluate = |t1: f64, t2: f64| -> f64 {
         let (p1, p2) = (at(t1), at(t2));
         let wall_len = match *wall {
@@ -684,6 +692,12 @@ fn resting_interval(
         let mut last: Option<Shape> = None;
         let mut split = |x: f64| {
             let lengths3 = [x, wall_len, free_len - x];
+            let clears = |sh: &Shape| {
+                [0, 2].iter().flat_map(|&i| sh.spans.get(i)).flat_map(|sp| sp.points.iter()).all(|p| {
+                    let t = t_of(*p);
+                    !(t > block_lo - 0.5 && t < block_hi + 0.5) || wall.clearance(*p) >= -0.005 * total
+                })
+            };
             match shape(&anchors3, &lengths3, last.as_ref(), options) {
                 Ok(sh) if clears(&sh) => {
                     last = Some(sh);
@@ -715,10 +729,19 @@ fn resting_interval(
 
     // Each lift-off point in turn, golden: the pair with the least energy.
     const GOLD: f64 = 0.618_033_988_749_894_8;
-    // The first feasible pair, the block's own ends or a widening of them: a wrap's solved
-    // contact reaches past the free solve's crossings, and the block's bare ends can be
-    // infeasible to start from.
+    // The first feasible pair. The block's own ends first; a wrap's solved contact reaches
+    // past them (widen), a plane's shallow dip rests inside them (narrow, towards the
+    // deepest crossing) - whichever side the answer lies, a few steps find a start.
     let mut best = (t1, t2, evaluate(t1, t2));
+    let mid = (t1 + t2) / 2.0;
+    for k in 0..=6 {
+        if !best.2.is_infinite() {
+            break;
+        }
+        let w = width * (1.0 - k as f64 / 6.0) / 2.0;
+        let (w1, w2) = (mid - w.max(0.25), mid + w.max(0.25));
+        best = (w1, w2, evaluate(w1, w2));
+    }
     for k in 1..=4 {
         if !best.2.is_infinite() {
             break;
@@ -808,6 +831,12 @@ fn resting_interval(
     let mut x2 = lo + GOLD * (hi - lo);
     let tried = |x: f64| -> Option<Shape> {
         let lengths3 = [x, wall_len, free_len - x];
+        let clears = |sh: &Shape| {
+            [0, 2].iter().flat_map(|&i| sh.spans.get(i)).flat_map(|sp| sp.points.iter()).all(|p| {
+                let t = t_of(*p);
+                !(t > block_lo - 0.5 && t < block_hi + 0.5) || wall.clearance(*p) >= -0.005 * total
+            })
+        };
         shape(&anchors3, &lengths3, None, options).ok().filter(clears)
     };
     let mut s1 = tried(x1);
