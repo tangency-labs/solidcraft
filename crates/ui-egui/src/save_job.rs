@@ -998,9 +998,11 @@ fn finish_result(app: &mut SolveApp, command: &str, result: &Result<Value, Strin
 }
 
 /// Show the save's first warning as an error. An incomplete link check is not one: the save
-/// already said it as a Design links notice.
-fn show_warning(app: &mut SolveApp, result: &Result<Value, String>) {
+/// already said it as a Design links notice. Print faces the file left out are said first
+/// (#30189), so another warning stays on the status line after it.
+pub(crate) fn show_warning(app: &mut SolveApp, result: &Result<Value, String>) {
     let Ok(v) = result else { return };
+    crate::print_face_ui::say_left_out(app, v, "ui.print_faces_not_saved", true);
     let links = v.get("link_warning").and_then(Value::as_str);
     if let Some(first) = v["warnings"].as_array().and_then(|w| w.iter().filter_map(Value::as_str).find(|w| Some(*w) != links)) {
         app.set_status(first, true);

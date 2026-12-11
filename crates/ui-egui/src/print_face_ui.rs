@@ -24,6 +24,21 @@ pub(crate) fn sync(session: &mut solidcraft_engine::Session, prefs: &crate::pref
     session.keep_print_faces = prefs.keep_print_faces;
 }
 
+/// Say in the status line which print faces an open (`file_load.print_faces_left_out`, no
+/// error) or a save (`ui.print_faces_not_saved`, an error like the save's other warnings) left
+/// out, from the reply's `print_faces_left_out` (#30189). Nothing when it lists none.
+pub(crate) fn say_left_out(app: &mut SolveApp, reply: &serde_json::Value, key: &str, error: bool) {
+    use crate::i18n::LocaleNames as _;
+    let bodies: Vec<&str> =
+        reply.get("print_faces_left_out").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str).collect();
+    if bodies.is_empty() {
+        return;
+    }
+    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    let names: Vec<String> = bodies.iter().map(|b| language.given_name(b)).collect();
+    app.set_localized_status(language.format(key, &[("bodies", &names.join(", "))]), error);
+}
+
 /// Whether face `index` of `body` (as the viewport names it) is that body's print face now.
 pub(crate) fn is_print_face(app: &SolveApp, body: &str, index: usize) -> bool {
     let world = crate::open_meshing::session_world(&app.session);
@@ -40,13 +55,20 @@ pub(crate) fn current(app: &SolveApp, body: &str) -> Option<Sel> {
     Some(Sel::Face { body: body.to_string(), index: face.index, point })
 }
 
-/// Mark face `face` as its body's print face (a face pick), or clear `body`'s with none.
-pub(crate) fn set(app: &mut SolveApp, body: &str, face: Option<&Sel>) -> bool {
+/// Mark face `face` as its body's print face (a face pick), or clear `body`'s with none. `None`
+/// when it failed, else whether saves keep it (`saved_with_design`).
+fn mark(app: &mut SolveApp, body: &str, face: Option<&Sel>) -> Option<bool> {
     let params = match face {
         Some(Sel::Face { body, point, .. }) => json!({"body": body, "point": [point.x, point.y, point.z]}),
         _ => json!({"body": body}),
     };
-    app.run("body.print_face", params).is_ok()
+    let reply = app.run("body.print_face", params).ok()?;
+    Some(reply.get("saved_with_design").and_then(serde_json::Value::as_bool) != Some(false))
+}
+
+/// Mark face `face` as its body's print face (a face pick), or clear `body`'s with none.
+pub(crate) fn set(app: &mut SolveApp, body: &str, face: Option<&Sel>) -> bool {
+    mark(app, body, face).is_some()
 }
 
 /// Ctrl+B and the face menu: the one selected face becomes its body's print face, or stops being
@@ -61,8 +83,13 @@ pub(crate) fn toggle(app: &mut SolveApp) {
         return;
     };
     let clear = is_print_face(app, &body, index);
-    if set(app, &body, if clear { None } else { Some(&face) }) {
-        let id = if clear { "ui.print_face_cleared" } else { "ui.print_face_set" };
+    if let Some(saved) = mark(app, &body, if clear { None } else { Some(&face) }) {
+        // Set while print faces are not kept: for this session only (#30189).
+        let id = match (clear, saved) {
+            (true, _) => "ui.print_face_cleared",
+            (false, true) => "ui.print_face_set",
+            (false, false) => "ui.print_face_set_not_saved",
+        };
         app.set_status(solidcraft_ui_text::format(id, &[("body", &body)]), false);
     }
 }
@@ -209,6 +236,80 @@ mod tests {
         assert!(app.session.doc.print_faces.contains_key("Block"), "kept, an older design opens with its print face");
         save_and_reopen(&mut app, "kept");
         assert!(app.session.doc.print_faces.contains_key("Block"), "and a save keeps it");
+    }
+
+    /// The status line's text and whether it is shown as an error.
+    fn status(h: &crate::scenario::Harness) -> (String, bool) {
+        h.app.status.as_ref().map(|(text, _, error)| (text.clone(), *error)).unwrap_or_default()
+    }
+
+    /// File > Open and Ctrl+S, through the app's own open and save paths, say when they leave a
+    /// print face out (#30189); with the preference on they say nothing of it.
+    #[test]
+    fn opening_and_saving_say_when_a_print_face_is_left_out() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("part.solidcraft").to_string_lossy().into_owned();
+        // A file with a print face, as the command line saves it.
+        let mut cli = solidcraft_engine::Session::default();
+        cli.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+        cli.execute("body.print_face", &json!({"body": "Block", "point": [20, 5, 2.5]})).unwrap();
+        cli.execute("file.save", &json!({"path": path})).unwrap();
+
+        crate::file_load::begin(&mut h.app, &path, false);
+        h.settle();
+        assert!(h.app.session.doc.print_faces.is_empty(), "opened without it, as before");
+        let (text, error) = status(&h);
+        assert!(text.contains("print faces of Block") && text.contains("Keep print faces"), "{text}");
+        assert!(!error, "an open notice is no error: {text}");
+
+        // Set again this session, then saved: the file leaves it out and the save says so.
+        select_face(&mut h.app, [20.0, 5.0, 2.5]);
+        toggle_and_check_status(&mut h);
+        for _ in 0..2 {
+            h.app.status = None;
+            assert!(crate::save_job::start(&mut h.app, "file.save", json!({"path": path})));
+            crate::save_job::tick(&mut h.app, true);
+            let (text, _) = status(&h);
+            assert!(text.contains("Saved without the print faces of Block") && text.contains("Keep print faces"), "every save says it: {text}");
+        }
+        assert!(h.app.session.doc.print_faces.contains_key("Block"), "the session keeps it");
+
+        // Kept: the open and the save say nothing of print faces.
+        crate::prefs::set(&mut h.app, &json!({"keep_print_faces": true})).unwrap();
+        let kept = h.dir.join("kept.solidcraft").to_string_lossy().into_owned();
+        cli.execute("file.save_as", &json!({"path": kept})).unwrap();
+        crate::file_load::begin(&mut h.app, &kept, false);
+        h.settle();
+        assert!(h.app.session.doc.print_faces.contains_key("Block"));
+        assert!(!status(&h).0.contains("print face"), "{:?}", status(&h));
+        h.app.status = None;
+        assert!(crate::save_job::start(&mut h.app, "file.save", json!({"path": kept})));
+        crate::save_job::tick(&mut h.app, true);
+        assert!(!status(&h).0.contains("print face"), "{:?}", status(&h));
+    }
+
+    /// Ctrl+B with the preference off says the face is for this session only.
+    fn toggle_and_check_status(h: &mut crate::scenario::Harness) {
+        super::toggle(&mut h.app);
+        let (text, _) = status(h);
+        assert!(text.contains("for this session") && text.contains("Keep print faces"), "{text}");
+    }
+
+    /// Another save warning stays on the status line after the print-face notice, and both are
+    /// in the messages list.
+    #[test]
+    fn another_save_warning_stays_on_the_status_line_after_the_print_face_notice() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.status = None;
+        crate::save_job::show_warning(&mut h.app, &Ok(json!({"warnings": ["Model cache not saved."], "print_faces_left_out": ["Block"]})));
+        assert_eq!(status(&h), ("Model cache not saved.".to_string(), true));
+        let log: Vec<&str> = h.app.messages.iter().map(|m| m.text.as_str()).collect();
+        assert!(log.iter().any(|m| m.contains("print faces of Block")), "{log:?}");
+        h.app.status = None;
+        crate::save_job::show_warning(&mut h.app, &Ok(json!({"print_faces_left_out": ["Block"]})));
+        let (text, error) = status(&h);
+        assert!(text.contains("print faces of Block") && error, "{text}");
     }
 
     #[test]
