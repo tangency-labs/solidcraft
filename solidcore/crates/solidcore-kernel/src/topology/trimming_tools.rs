@@ -2081,7 +2081,8 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
     // Not upstream (solidcore#3659): for several loops the plane normal is `area_sum`,
     // where upstream averages the loops' unit normals pairwise (`out.plane_normal`
     // above). For loops in one plane the sum points along the plane's normal and each
-    // loop counts by its area; the average gives a sliver hole of almost no area,
+    // loop counts by the area of its chord polygon (the curves' sample points, as
+    // upstream's Newell sum takes them); the average gives a sliver hole of almost no area,
     // whose normal a sub-tolerance gap can tip, as much weight as a loop before it. A
     // single loop keeps upstream's normal, and so do loops whose summed vector is not
     // longer than its rounding (collinear curves, no area between them) or not finite.
@@ -2090,13 +2091,16 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
     // `gamma(4) |d1| |d2|`; summing the `n` pairs and the loops' vectors adds
     // `gamma(n + loops)` of the terms' sizes, so the sum's length is off by at most
     // `sqrt(3) gamma(n + loops + 4) area_scale`. The factor 2 covers the rounding of
-    // the length and of `area_scale` themselves (each relative, far under 1).
+    // the length and of `area_scale` themselves (each relative, far under 1). The
+    // direction comes from `length_and_unit`, which scales before squaring, so a sum
+    // whose squared length overflows keeps its direction; a coordinate that is not
+    // finite gives `None` and upstream's average.
     if out.loop_counts.len() > 1 {
         let rounding = 3.0_f64.sqrt()
             * crate::nurbs::math::gamma(plane_base_count + out.loop_counts.len() + 4)
             * area_scale;
-        if area_sum.length() > 2.0 * rounding {
-            if let Ok(n) = area_sum.unitize() {
+        if let Some((length, n)) = area_sum.length_and_unit() {
+            if length > 2.0 * rounding {
                 out.plane_normal = n;
             }
         }
