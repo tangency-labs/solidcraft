@@ -2152,159 +2152,208 @@ impl OffsetSurface {
             nv = (cv - mv * n) / m_len;
             put(out, 1, bv + offset_distance * nv)?;
         }
-        // Near a pole (within ~EFF_ZERO_SQRT of a collapsed boundary), `m_len = |Bu x Bv|`
-        // vanishes linearly while `|Cu|` or `|Cv|` stays O(1), so dividing by `m_len^2` in
-        // 2nd/3rd derivatives of the unit normal suffers catastrophic O(eps / d^2)
-        // cancellation (corrupting e.g. `O_uv` in `is_singularity`). Keep the accurate point
-        // and 1st derivatives above and linearly extrapolate the higher derivatives from a
-        // nonsingular step-off.
+        // Near a verified collapsed boundary pole (within `EFF_ZERO_SQRT` of a singular
+        // boundary), `m_len = |Bu x Bv|` vanishes linearly while `|Cu|` or `|Cv|` stays O(1),
+        // so dividing by `m_len^2` in 2nd/3rd derivatives of the unit normal suffers
+        // catastrophic O(eps / d^2) cancellation (corrupting e.g. `O_uv` in `is_singularity`).
+        // Keep the accurate point and 1st derivatives above, linearly extrapolate the higher
+        // derivatives from a nonsingular step-off, and still fall through to the common
+        // non-zero tangent repair below.
+        let mut higher_done = false;
         if !do_eval_simple && depth == 0 && (hu >= 2 || hv >= 2 || cond_uv) {
             let eval_domain = if use_ext {
                 surface.natural_uv_domain_with_nurb(k)?
             } else {
                 domain
             };
-            let cu_len = if hu >= 1 {
-                cu.length()
+            let near_side = if bu_len < bv_len && eval_domain.y_length() > 0.0 {
+                let v_near = EFF_ZERO_SQRT * eval_domain.y_length();
+                if (uv.y - eval_domain.v_min()).abs() <= v_near {
+                    Some(SS_VMIN)
+                } else if (eval_domain.v_max() - uv.y).abs() <= v_near {
+                    Some(SS_VMAX)
+                } else {
+                    None
+                }
+            } else if bv_len < bu_len && eval_domain.x_length() > 0.0 {
+                let u_near = EFF_ZERO_SQRT * eval_domain.x_length();
+                if (uv.x - eval_domain.u_min()).abs() <= u_near {
+                    Some(SS_UMIN)
+                } else if (eval_domain.u_max() - uv.x).abs() <= u_near {
+                    Some(SS_UMAX)
+                } else {
+                    None
+                }
             } else {
-                (d(2, 0)?.cross(bv) + bu.cross(d(1, 1)?)).length()
+                None
             };
-            let cv_len = if hv >= 1 {
-                cv.length()
-            } else {
-                (d(1, 1)?.cross(bv) + bu.cross(d(0, 2)?)).length()
-            };
-            let c_scale = (cu_len * eval_domain.x_length()).max(cv_len * eval_domain.y_length());
-            if m_len < EFF_ZERO_SQRT * c_scale {
-                if let Some(param_step) = ignored(find_nonsingular_stepoff(
-                    k, surface, cr_uv, &domain, bu_len, bv_len, tol,
-                ))? {
-                    let mut mat1 = [Vec3::UNDEF; MAT_LEN];
-                    let mut mat2 = [Vec3::UNDEF; MAT_LEN];
-                    self.plain_or_simple(
-                        k,
-                        ext,
-                        depth + 1,
-                        hod,
-                        do_eval_simple,
-                        cr_uv + param_step,
-                        [hu, hv],
-                        [u_side, v_side],
-                        [base_u_side, base_v_side],
-                        only_upper_half,
-                        &mut mat1,
-                    )?;
-                    self.plain_or_simple(
-                        k,
-                        ext,
-                        depth + 1,
-                        hod,
-                        do_eval_simple,
-                        cr_uv + 2.0 * param_step,
-                        [hu, hv],
-                        [u_side, v_side],
-                        [base_u_side, base_v_side],
-                        only_upper_half,
-                        &mut mat2,
-                    )?;
-                    let extrapolate = |idx: usize| -> Result<Vec3> {
-                        let v1 = get(&mat1, idx)?;
-                        let v2 = get(&mat2, idx)?;
-                        Ok(2.0 * v1 - v2)
-                    };
-                    if hu >= 2 {
-                        let idx = 2 * (hv + 1);
-                        put(out, idx, extrapolate(idx)?)?;
+            if let Some(side_bit) = near_side {
+                let cu_len = if hu >= 1 {
+                    cu.length()
+                } else {
+                    (d(2, 0)?.cross(bv) + bu.cross(d(1, 1)?)).length()
+                };
+                let cv_len = if hv >= 1 {
+                    cv.length()
+                } else {
+                    (d(1, 1)?.cross(bv) + bu.cross(d(0, 2)?)).length()
+                };
+                let c_scale =
+                    (cu_len * eval_domain.x_length()).max(cv_len * eval_domain.y_length());
+                if m_len < EFF_ZERO_SQRT * c_scale
+                    && ignored(base_singularities(k, surface))?
+                        .is_some_and(|sing| (sing & side_bit) != 0)
+                {
+                    if let Some(param_step) = ignored(find_nonsingular_stepoff(
+                        k, surface, cr_uv, &domain, bu_len, bv_len, tol,
+                    ))? {
+                        let mut mat1 = [Vec3::UNDEF; MAT_LEN];
+                        let mut mat2 = [Vec3::UNDEF; MAT_LEN];
+                        self.plain_or_simple(
+                            k,
+                            ext,
+                            depth + 1,
+                            hod,
+                            do_eval_simple,
+                            cr_uv + param_step,
+                            [hu, hv],
+                            [u_side, v_side],
+                            [base_u_side, base_v_side],
+                            only_upper_half,
+                            &mut mat1,
+                        )?;
+                        self.plain_or_simple(
+                            k,
+                            ext,
+                            depth + 1,
+                            hod,
+                            do_eval_simple,
+                            cr_uv + 2.0 * param_step,
+                            [hu, hv],
+                            [u_side, v_side],
+                            [base_u_side, base_v_side],
+                            only_upper_half,
+                            &mut mat2,
+                        )?;
+                        let extrapolate = |idx: usize| -> Result<Vec3> {
+                            let v1 = get(&mat1, idx)?;
+                            let v2 = get(&mat2, idx)?;
+                            Ok(2.0 * v1 - v2)
+                        };
+                        if hu >= 2 {
+                            let idx = 2 * (hv + 1);
+                            put(out, idx, extrapolate(idx)?)?;
+                        }
+                        if cond_uv {
+                            let idx = hv + 2;
+                            put(out, idx, extrapolate(idx)?)?;
+                        }
+                        if hv >= 2 {
+                            put(out, 2, extrapolate(2)?)?;
+                        }
+                        if hu >= 3 {
+                            let idx = 3 * (hv + 1);
+                            put(out, idx, extrapolate(idx)?)?;
+                        }
+                        if cond_uuv {
+                            let idx = 2 * (hv + 1) + 1;
+                            put(out, idx, extrapolate(idx)?)?;
+                        }
+                        if cond_uvv {
+                            let idx = (hv + 1) + 2;
+                            put(out, idx, extrapolate(idx)?)?;
+                        }
+                        if hv >= 3 {
+                            put(out, 3, extrapolate(3)?)?;
+                        }
+                        higher_done = true;
                     }
-                    if cond_uv {
-                        let idx = hv + 2;
-                        put(out, idx, extrapolate(idx)?)?;
-                    }
-                    if hv >= 2 {
-                        put(out, 2, extrapolate(2)?)?;
-                    }
-                    if hu >= 3 {
-                        let idx = 3 * (hv + 1);
-                        put(out, idx, extrapolate(idx)?)?;
-                    }
-                    if cond_uuv {
-                        let idx = 2 * (hv + 1) + 1;
-                        put(out, idx, extrapolate(idx)?)?;
-                    }
-                    if cond_uvv {
-                        let idx = (hv + 1) + 2;
-                        put(out, idx, extrapolate(idx)?)?;
-                    }
-                    if hv >= 3 {
-                        put(out, 3, extrapolate(3)?)?;
-                    }
-                    return Ok(());
                 }
             }
         }
-        if hu >= 2 {
-            cuu = d(3, 0)?.cross(bv) + (2.0 * d(2, 0)?).cross(d(1, 1)?) + bu.cross(d(2, 1)?);
-            muu = (cu.dot(cu) + c.dot(cuu) - mu * mu) / m_len;
-            nuu = (cuu - 2.0 * mu * nu - muu * n) / m_len;
-            put(out, 2 * (hv + 1), d(2, 0)? + offset_distance * nuu)?;
-        }
-        if cond_uv {
-            // (Buv x Buv vanishes)
-            cuv = d(2, 1)?.cross(bv) + d(2, 0)?.cross(d(0, 2)?) + bu.cross(d(1, 2)?);
-            muv = (cu.dot(cv) + c.dot(cuv) - mu * mv) / m_len;
-            nuv = (cuv - mu * nv - mv * nu - muv * n) / m_len;
-            put(out, hv + 2, d(1, 1)? + offset_distance * nuv)?;
-        }
-        if hv >= 2 {
-            cvv = d(1, 2)?.cross(bv) + (2.0 * d(1, 1)?).cross(d(0, 2)?) + bu.cross(d(0, 3)?);
-            mvv = (cv.dot(cv) + c.dot(cvv) - mv * mv) / m_len;
-            nvv = (cvv - 2.0 * mv * nv - mvv * n) / m_len;
-            put(out, 2, d(0, 2)? + offset_distance * nvv)?;
-        }
-        if hu >= 3 {
-            let cuuu = d(4, 0)?.cross(bv)
-                + (3.0 * d(3, 0)?).cross(d(1, 1)?)
-                + (3.0 * d(2, 0)?).cross(d(2, 1)?)
-                + bu.cross(d(3, 1)?);
-            let muuu = (3.0 * cu.dot(cuu) + c.dot(cuuu) - 3.0 * mu * muu) / m_len;
-            let nuuu = (cuuu - 3.0 * mu * nuu - 3.0 * muu * nu - muuu * n) / m_len;
-            put(out, 3 * (hv + 1), d(3, 0)? + offset_distance * nuuu)?;
-        }
-        if cond_uuv {
-            let cuuv = d(3, 1)?.cross(bv)
-                + d(3, 0)?.cross(d(0, 2)?)
-                + d(2, 1)?.cross(d(1, 1)?)
-                + (2.0 * d(2, 0)?).cross(d(1, 2)?)
-                + bu.cross(d(2, 2)?);
-            let muuv =
-                (cuu.dot(cv) + 2.0 * cu.dot(cuv) + c.dot(cuuv) - muu * mv - 2.0 * mu * muv) / m_len;
-            let nuuv =
-                (cuuv - mv * nuu - 2.0 * muv * nu - 2.0 * mu * nuv - muu * nv - muuv * n) / m_len;
-            put(out, 2 * (hv + 1) + 1, d(2, 1)? + offset_distance * nuuv)?;
-        }
-        if cond_uvv {
-            let cuvv = d(2, 2)?.cross(bv)
-                + (2.0 * d(2, 1)?).cross(d(0, 2)?)
-                + (-1.0 * d(1, 2)?).cross(d(1, 1)?)
-                + d(2, 0)?.cross(d(0, 3)?)
-                + bu.cross(d(1, 3)?);
-            let muvv =
-                (cvv.dot(cu) + 2.0 * cv.dot(cuv) + c.dot(cuvv) - mvv * mu - 2.0 * mv * muv) / m_len;
-            let nuvv =
-                (cuvv - mu * nvv - 2.0 * muv * nv - 2.0 * mv * nuv - mvv * nu - muvv * n) / m_len;
-            put(out, (hv + 1) + 2, d(1, 2)? + offset_distance * nuvv)?;
-        }
-        if hv >= 3 {
-            let cvvv = d(1, 3)?.cross(bv)
-                + (3.0 * d(1, 2)?).cross(d(0, 2)?)
-                + (3.0 * d(1, 1)?).cross(d(0, 3)?)
-                + bu.cross(d(0, 4)?);
-            let mvvv = (3.0 * cv.dot(cvv) + c.dot(cvvv) - 3.0 * mv * mvv) / m_len;
-            let nvvv = (cvvv - 3.0 * mv * nvv - 3.0 * mvv * nv - mvvv * n) / m_len;
-            put(out, 3, d(0, 3)? + offset_distance * nvvv)?;
+        if !higher_done {
+            if hu >= 2 {
+                cuu = d(3, 0)?.cross(bv) + (2.0 * d(2, 0)?).cross(d(1, 1)?) + bu.cross(d(2, 1)?);
+                muu = (cu.dot(cu) + c.dot(cuu) - mu * mu) / m_len;
+                nuu = (cuu - 2.0 * mu * nu - muu * n) / m_len;
+                put(out, 2 * (hv + 1), d(2, 0)? + offset_distance * nuu)?;
+            }
+            if cond_uv {
+                // (Buv x Buv vanishes)
+                cuv = d(2, 1)?.cross(bv) + d(2, 0)?.cross(d(0, 2)?) + bu.cross(d(1, 2)?);
+                muv = (cu.dot(cv) + c.dot(cuv) - mu * mv) / m_len;
+                nuv = (cuv - mu * nv - mv * nu - muv * n) / m_len;
+                put(out, hv + 2, d(1, 1)? + offset_distance * nuv)?;
+            }
+            if hv >= 2 {
+                cvv = d(1, 2)?.cross(bv) + (2.0 * d(1, 1)?).cross(d(0, 2)?) + bu.cross(d(0, 3)?);
+                mvv = (cv.dot(cv) + c.dot(cvv) - mv * mv) / m_len;
+                nvv = (cvv - 2.0 * mv * nv - mvv * n) / m_len;
+                put(out, 2, d(0, 2)? + offset_distance * nvv)?;
+            }
+            if hu >= 3 {
+                let cuuu = d(4, 0)?.cross(bv)
+                    + (3.0 * d(3, 0)?).cross(d(1, 1)?)
+                    + (3.0 * d(2, 0)?).cross(d(2, 1)?)
+                    + bu.cross(d(3, 1)?);
+                let muuu = (3.0 * cu.dot(cuu) + c.dot(cuuu) - 3.0 * mu * muu) / m_len;
+                let nuuu = (cuuu - 3.0 * mu * nuu - 3.0 * muu * nu - muuu * n) / m_len;
+                put(out, 3 * (hv + 1), d(3, 0)? + offset_distance * nuuu)?;
+            }
+            if cond_uuv {
+                let cuuv = d(3, 1)?.cross(bv)
+                    + d(3, 0)?.cross(d(0, 2)?)
+                    + d(2, 1)?.cross(d(1, 1)?)
+                    + (2.0 * d(2, 0)?).cross(d(1, 2)?)
+                    + bu.cross(d(2, 2)?);
+                let muuv =
+                    (cuu.dot(cv) + 2.0 * cu.dot(cuv) + c.dot(cuuv) - muu * mv - 2.0 * mu * muv)
+                        / m_len;
+                let nuuv =
+                    (cuuv - mv * nuu - 2.0 * muv * nu - 2.0 * mu * nuv - muu * nv - muuv * n)
+                        / m_len;
+                put(out, 2 * (hv + 1) + 1, d(2, 1)? + offset_distance * nuuv)?;
+            }
+            if cond_uvv {
+                let cuvv = d(2, 2)?.cross(bv)
+                    + (2.0 * d(2, 1)?).cross(d(0, 2)?)
+                    + (-1.0 * d(1, 2)?).cross(d(1, 1)?)
+                    + d(2, 0)?.cross(d(0, 3)?)
+                    + bu.cross(d(1, 3)?);
+                let muvv =
+                    (cvv.dot(cu) + 2.0 * cv.dot(cuv) + c.dot(cuvv) - mvv * mu - 2.0 * mv * muv)
+                        / m_len;
+                let nuvv =
+                    (cuvv - mu * nvv - 2.0 * muv * nv - 2.0 * mv * nuv - mvv * nu - muvv * n)
+                        / m_len;
+                put(out, (hv + 1) + 2, d(1, 2)? + offset_distance * nuvv)?;
+            }
+            if hv >= 3 {
+                let cvvv = d(1, 3)?.cross(bv)
+                    + (3.0 * d(1, 2)?).cross(d(0, 2)?)
+                    + (3.0 * d(1, 1)?).cross(d(0, 3)?)
+                    + bu.cross(d(0, 4)?);
+                let mvvv = (3.0 * cv.dot(cvv) + c.dot(cvvv) - 3.0 * mv * mvv) / m_len;
+                let nvvv = (cvvv - 3.0 * mv * nvv - 3.0 * mvv * nv - mvvv * n) / m_len;
+                put(out, 3, d(0, 3)? + offset_distance * nvvv)?;
+            }
         }
 
         if !do_eval_simple {
+            let surface = if use_ext {
+                ext.current().ok_or_else(|| {
+                    Failure::new(
+                        OP_EVAL,
+                        SurfaceFailure::Defect {
+                            why: "the extended surface in use is missing, though select_surface says it is in use only when there is one or it has just made one",
+                        },
+                    )
+                    .with_status(SM_ERR_NULL_POINTER)
+                    .into_error()
+                })?
+            } else {
+                base
+            };
             // replace zero first derivatives by short base tangents
             let tolerance = EFF_ZERO * (1.0 + get(out, 0)?.max_dimension());
             if hu > 0 && get(out, hv + 1)?.length_squared() < tolerance * tolerance {
@@ -6170,5 +6219,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Regression for #30660 review: a regular degree-1x2 B-spline
+    /// `S(u, v) = ((1e-7 + v) u, v, 10000 v^2)` on `[0, 1]^2` has no collapsed pole at `v = 0`
+    /// (`S(1, 0) - S(0, 0) = 1e-7 >> EFF_ZERO`), so evaluating `(0, 0)` with `(hu, hv) = (0, 2)`
+    /// and `non_zero_tangents = true` must stay on the direct recurrence (exact `O_vv = (0, 0,
+    /// 4_020_000)` at `d = -0.01`, and non-zero repaired `O_v` at `d = 0.00005` where `O_v = 0`).
+    #[test]
+    fn regular_narrow_strip_keeps_direct_second_derivative_and_nonzero_tangent_repair() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+
+        let k = Kernel::default();
+        // Bezier control points in v for (1e-7 + v) u, v, 10000 v^2 on v in [0, 1]:
+        // v = 0 -> (1e-7 u, 0, 0); v_mid -> ((1e-7 + 0.5) u, 0.5, 0); v = 1 -> ((1e-7 + 1) u, 1, 10000).
+        let row = |u: f64| {
+            vec![
+                CPoint::new(1.0e-7 * u, 0.0, 0.0, NOW),
+                CPoint::new((1.0e-7 + 0.5) * u, 0.5, 0.0, NOW),
+                CPoint::new((1.0e-7 + 1.0) * u, 1.0, 10_000.0, NOW),
+            ]
+        };
+        let net = vec![row(0.0), row(1.0)];
+        let u_knots = [0.0, 0.0, 1.0, 1.0];
+        let v_knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let base = Surface::from(
+            BSplineSurface::from_data(1, 2, 1, 2, 3, 5, &net, &u_knots, &v_knots).unwrap(),
+        );
+        let flags = EvaluateFlags {
+            u_side: Side::Left,
+            v_side: Side::Left,
+            only_upper_half: false,
+            non_zero_tangents: true,
+        };
+
+        // Direct recurrence at d = -0.01: B_vv = (0, 0, 20000), N_vv = (0, 0, -4e8) =>
+        // O_vv = (0, 0, 20000 + (-0.01) * (-4e8)) = (0, 0, 4_020_000).
+        let off =
+            Surface::from(OffsetSurface::new(&k, -0.01, base.clone(), true, SS_UNKNOWN).unwrap());
+        let ev = off
+            .evaluate(&k, Point2::new(0.0, 0.0), 0, 2, flags)
+            .unwrap();
+        assert!(
+            (ev[0][2] - Vec3::new(0.0, 0.0, 4_020_000.0)).length() < 1.0,
+            "expected direct O_vv ≈ (0, 0, 4_020_000), got {:?}",
+            ev[0][2]
+        );
+
+        // Offset d = 0.00005 makes raw O_v = 0 at (0, 0); non_zero_tangents = true must still
+        // pass through tangent repair and return a non-zero O_v.
+        let off_zero =
+            Surface::from(OffsetSurface::new(&k, 0.00005, base, true, SS_UNKNOWN).unwrap());
+        let ev_zero = off_zero
+            .evaluate(&k, Point2::new(0.0, 0.0), 0, 2, flags)
+            .unwrap();
+        assert!(
+            ev_zero[0][1].length() > EFF_ZERO,
+            "expected repaired non-zero O_v, got {:?}",
+            ev_zero[0][1]
+        );
     }
 }
