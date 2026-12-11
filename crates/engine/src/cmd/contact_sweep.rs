@@ -576,6 +576,19 @@ impl ContactGeometry {
         path_frame(doc, &body.path, &body.offset)
     }
 
+    /// Whether the two bodies of pair `i` sit otherwise relative to each other in `to` than in
+    /// `from`, read from their placements (no mesh): a pair that kept its relative placement
+    /// (parts fixed to each other, or both still) cannot have gone further into each other.
+    /// `true` when it can't be told.
+    pub(super) fn pair_moved(&self, i: usize, from: &Document, to: &Document) -> bool {
+        let Some((a, b)) = self.pair_bodies(i) else { return true };
+        let (Some(a), Some(b)) = (self.bodies.get(a), self.bodies.get(b)) else { return true };
+        let relative = |doc: &Document| Some(mat_mul(&solidcraft_doc::mat_inverse(&Self::frame_in(a, doc).ok()?)?, &Self::frame_in(b, doc).ok()?));
+        let (Some(p), Some(q)) = (relative(from), relative(to)) else { return true };
+        // The same placement gives the same frames to rounding.
+        p.iter().flatten().zip(q.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9 * (1.0 + x.abs().max(y.abs())))
+    }
+
     fn bounds(&self, s: &Session) -> Result<Aabb3> {
         let mut bounds = Aabb3::EMPTY;
         for body in &self.bodies {

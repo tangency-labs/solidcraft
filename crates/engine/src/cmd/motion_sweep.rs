@@ -658,27 +658,27 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                 // The pair the meshes caught is not always the first to go in: of the pairs
                 // touching at the start, the one whose exact onset comes first stops it, also when
                 // the meshes caught a pair that was not touching. Searched: the caught pair first
-                // (the cap on intersections serves it), then each other pair the meshes find deeper
-                // at the stop than at the start (a pair that never moved needs no intersection).
-                // Pairs whose faces are all flat need none either (`exact_onset`), so they never
-                // count as cut off. A deadline that leaves the search undone, or cuts it short, is
-                // reported: the meshes' stop then stands unrefined, or another pair may go in first.
+                // (the cap on intersections serves it), then each other pair whose parts moved
+                // relative to each other (`pair_moved`, from their placements: parts fixed to each
+                // other need no intersection). Pairs whose faces are all flat need none either
+                // (`exact_onset`), so they never count as cut off. A deadline that leaves the
+                // search undone, or cuts it short, is reported: the meshes' stop then stands
+                // unrefined, or another pair may go in first.
                 let mut onset: Option<(usize, Onset)> = None;
                 exact_failed.set(None);
                 let mut cut_by_time = false;
                 if lo_v != from && keep_steps {
-                    t.doc = hi_doc.clone();
-                    let at_stop = within(resting.depths(&t, &mut work, budget), &mut ran)?.unwrap_or_default();
-                    let moved_in = |j: usize| at_stop.get(j).is_some_and(|d| *d > rest_depth.get(j).copied().unwrap_or(0.0) + touch);
+                    let (placements, gap) = reached_steps(&early, &late, let_go, (lo_doc.clone(), lo_v));
+                    let start = placements.first().map(|(doc, _)| doc.clone());
+                    let moved = |j: usize| start.as_ref().is_none_or(|start| resting.pair_moved(j, start, &lo_doc));
                     let candidates: Vec<usize> = resting_pair
                         .into_iter()
-                        .chain((0..rest_depth.len()).filter(|&j| Some(j) != resting_pair && moved_in(j)))
+                        .chain((0..rest_depth.len()).filter(|&j| Some(j) != resting_pair && moved(j)))
                         .filter(|&j| resting.pair_chord(j) > 0.0)
                         .collect();
                     if !candidates.is_empty() && out_of_time() {
                         cut_by_time = true;
                     } else if !candidates.is_empty() {
-                        let (placements, gap) = reached_steps(&early, &late, let_go, (lo_doc.clone(), lo_v));
                         for j in candidates {
                             if out_of_time() {
                                 cut_by_time = true;
@@ -692,20 +692,27 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                         }
                     }
                 }
+                // The meshes' bracket not halved to `refine` ("bisections") says less than a pair
+                // left unchecked, and nothing once an exact onset has replaced that bracket.
+                let open = ran.is_none() || ran == Some("bisections");
                 if let Some((j, (doc, v, short))) = onset {
                     (lo_doc, lo_v, refined_to) = (doc, v, Some(v));
-                    if ran.is_none() {
+                    if open {
                         ran = cut_short(cut_by_time).or(short);
                     }
-                    // That pair, and where it touches there. Where that can't be measured, the pair
-                    // the meshes caught and its point stand, so the name and point always agree.
+                    // That pair, and where it is nearest there (with no cutoff, so always found,
+                    // unless the work cap runs out, which is reported).
                     t.doc = lo_doc.clone();
-                    let gap = resting.only(j).gaps(&t, touch, &mut work, budget).ok().and_then(|g| g.into_iter().next());
-                    if let (Some(g), Some((a, b)), Some(bodies)) = (gap, resting.members(j), resting.pair_bodies(j)) {
-                        (hit.a, hit.b, hit.bodies, hit.at) = (a, b, bodies, g.at);
+                    if let (Some((a, b)), Some(bodies)) = (resting.members(j), resting.pair_bodies(j)) {
+                        (hit.a, hit.b, hit.bodies) = (a, b, bodies);
+                        if let Some(g) =
+                            within(resting.only(j).gaps(&t, f64::INFINITY, &mut work, budget), &mut ran)?.and_then(|g| g.into_iter().next())
+                        {
+                            hit.at = g.at;
+                        }
                     }
-                } else if ran.is_none() {
-                    ran = cut_short(cut_by_time);
+                } else if open && let Some(why) = cut_short(cut_by_time) {
+                    ran = Some(why);
                 }
                 t.doc = lo_doc.clone();
                 let at = (hit.at.0 + hit.at.1) * 0.5;
@@ -782,10 +789,9 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
             && let (Some((a, b)), Some(bodies)) = (resting.members(i), resting.pair_bodies(i))
         {
             t.doc = doc;
-            let at = resting
-                .only(i)
-                .gaps(&t, touch, &mut work, budget)
-                .ok()
+            // Where that pair is nearest (with no cutoff, so always found unless the work cap runs
+            // out, which is reported).
+            let at = within(resting.only(i).gaps(&t, f64::INFINITY, &mut work, budget), &mut ran)?
                 .and_then(|g| g.into_iter().next())
                 .map_or(Vec3::ZERO, |g| (g.at.0 + g.at.1) * 0.5);
             let (a_part, b_part) = (place(&resting, bodies.0), place(&resting, bodies.1));
