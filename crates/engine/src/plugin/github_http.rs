@@ -5,12 +5,22 @@ use super::github::FetchError;
 /// Maximum size of a desktop update package (one GiB).
 pub const MAX_PACKAGE: u64 = 1 << 30;
 
+/// The release list Help ▸ Versions reads (`releases?per_page=…`): each release in it carries
+/// its notes and every asset, about 150 KB, so a page needs more room than one release.
+pub const RELEASE_LIST: &str = "https://api.github.com/repos/tangency-labs/solidcraft/releases?";
+
+/// What a GET may read: [`RELEASE_LIST`] pages up to 8 MB, anything else 1 MB.
+pub fn get_limit(url: &str) -> u64 {
+    if url.starts_with(RELEASE_LIST) { 8 << 20 } else { 1 << 20 }
+}
+
 /// HTTPS GET for the update check (docs/updates.md): certificates from the operating system, a
-/// 15 s limit, at most 1 MB, and no headers beyond what GitHub requires (a User-Agent without
-/// the version or anything about this machine, and the API's media type).
+/// 15 s limit, at most 1 MB (8 MB for a page of [`RELEASE_LIST`]), and no headers beyond what
+/// GitHub requires (a User-Agent without the version or anything about this machine, and the
+/// API's media type).
 pub fn get(url: &str) -> Result<Vec<u8>, FetchError> {
     let mut response = call(url, std::time::Duration::from_secs(15))?;
-    response.body_mut().with_config().limit(1 << 20).read_to_vec().map_err(|e| FetchError::Failed(e.to_string()))
+    response.body_mut().with_config().limit(get_limit(url)).read_to_vec().map_err(|e| FetchError::Failed(e.to_string()))
 }
 
 /// HTTPS download of an update package to `to` (docs/updates.md), reporting progress; stops when

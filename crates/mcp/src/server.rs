@@ -101,8 +101,10 @@ fn uri_affected_by_design_change(uri: &str) -> bool {
 /// read-only queries return `false` to avoid redundant `document.revision` polls.
 fn tool_may_change_design(name: &str, args: &Value) -> bool {
     match name {
-        "running" | "quit_app" | "find_commands" | "skill_reference" | "list_commands" | "describe_command" | "version" | "crash_reports"
-        | "preferences" | "agent_cursor" | "assistant_list" | "assistant_read" | "inspect_design" | "measure" | "body_topology" => false,
+        "running" | "quit_app" | "app_versions" | "find_commands" | "skill_reference" | "list_commands" | "describe_command" | "version"
+        | "crash_reports" | "preferences" | "agent_cursor" | "assistant_list" | "assistant_read" | "inspect_design" | "measure" | "body_topology" => {
+            false
+        }
         "documents" => args.get("action").is_some_and(|a| !a.is_null() && a.as_str() != Some("list")),
         "execute" => args.get("command").and_then(Value::as_str).is_none_or(|cmd| !crate::tools::is_read_only_command(cmd)),
         "call_command" => args.get("id").and_then(Value::as_str).is_none_or(|cmd| !crate::tools::is_read_only_command(cmd)),

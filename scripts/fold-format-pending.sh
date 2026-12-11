@@ -36,6 +36,24 @@ while read -r folder last; do
 done <<< "$families"
 [ "$folded" -eq 0 ] || echo "Commit crates/doc/src/ with the version bump."
 
+# Help > Versions warns before a switch to a release that reads an older design format than a
+# design was saved in: record this release's design format there. A copy of this script without
+# the table (as scripts/test-format-pending.sh makes) skips it.
+table="$root/crates/ui-egui/src/update/release_formats.txt"
+if [ -f "$table" ] && [ -f "$root/Cargo.toml" ]; then
+  version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' "$root/Cargo.toml" | head -1)
+  design=22
+  for d in "$root"/crates/doc/src/format/v*/; do
+    n=${d%/}
+    n=${n##*/v}
+    if [ "$n" -gt "$design" ]; then design=$n; fi
+  done
+  if [ -n "$version" ] && [ -z "$(ls "$root"/crates/doc/src/format/pending/*.rs 2>/dev/null)" ] && ! grep -q "^$version " "$table"; then
+    echo "$version $design" >> "$table"
+    echo "Recorded design format $design for $version in ${table#"$root"/}; commit it with the version bump."
+  fi
+fi
+
 # The kernel's result numbers fold in the same step: their pending files join the BASE table
 # (crates/kernel/src/result_versions/pending/README.md). A copy of this script without it (as
 # scripts/test-format-pending.sh makes) folds only the formats.

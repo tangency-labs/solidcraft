@@ -452,6 +452,16 @@ impl<R: Read + Seek> Reader<R> {
         self.zip.by_name(name).map(|part| part.size()).map_err(|e| invalid(format!("required part `{name}`: {e}")))
     }
 
+    /// The first `n` bytes of the part of this name (all of it when shorter), without reading the
+    /// rest: nothing past them is decompressed or checked, so it suits a quick look at a header
+    /// (the format a design was saved in), never a read of the part.
+    pub fn peek_part(&mut self, name: &str, n: usize) -> Result<Vec<u8>, FormatError> {
+        let part = self.zip.by_name(name).map_err(|e| invalid(format!("required part `{name}`: {e}")))?;
+        let mut head = Vec::with_capacity(n.min(1 << 16));
+        part.take(n as u64).read_to_end(&mut head).map_err(invalid)?;
+        Ok(head)
+    }
+
     /// The part of this name, at most `limit` bytes.
     pub fn limited_part(&mut self, name: &str, limit: usize) -> Result<Vec<u8>, FormatError> {
         let part = self.zip.by_name(name).map_err(|e| invalid(format!("required part `{name}`: {e}")))?;

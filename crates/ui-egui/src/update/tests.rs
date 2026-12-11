@@ -1769,3 +1769,433 @@ fn every_other_build_keeps_the_updater() {
     check_now(&mut h.app, &ctx);
     assert!(h.app.updater.open, "Check now shows the update window");
 }
+
+// ---- Help ▸ Versions ---------------------------------------------------------------------------
+
+/// A release as GitHub's list gives it: an AppImage for this machine and its checksum list.
+fn listed(tag: &str, prerelease: bool, notes: &str) -> Value {
+    let base = format!("https://github.com/tangency-labs/solidcraft/releases/download/{tag}/");
+    let image = asset_name(&InstallKind::AppImage("/x.AppImage".into()), std::env::consts::ARCH, tag).unwrap_or_default();
+    let msi = asset_name(&InstallKind::WindowsMsi, std::env::consts::ARCH, tag).unwrap_or_default();
+    json!({
+        "tag_name": tag, "name": format!("SolidCraft {tag}"), "body": notes, "prerelease": prerelease, "draft": false,
+        "published_at": "2026-12-08T22:41:01Z",
+        "html_url": format!("https://github.com/tangency-labs/solidcraft/releases/tag/{tag}"),
+        "assets": [
+            {"name": image, "size": 7, "browser_download_url": format!("{base}{image}")},
+            {"name": msi, "size": 7, "browser_download_url": format!("{base}{msi}")},
+            {"name": install::SUMS, "size": 1, "browser_download_url": format!("{base}{}", install::SUMS)},
+        ],
+    })
+}
+
+/// Newest first: a newer release, a candidate after it, this build, and an older release.
+fn release_list() -> Vec<Release> {
+    let current = format!("v{}", current_version());
+    let list = json!([
+        listed("v999.1.0-rc.1", true, "- Candidate."),
+        listed("v999.0.0", false, "## Highlights\n\n- **Faster** fillets on every edge."),
+        listed(&current, false, "- This build."),
+        listed("v0.59.0", false, "- The older one."),
+    ]);
+    Release::parse_list(list.to_string().as_bytes()).unwrap()
+}
+
+#[test]
+fn the_release_list_keeps_prereleases_marked_and_drops_drafts_and_foreign_assets() {
+    let mut draft = listed("v1.0.0", false, "");
+    draft["draft"] = json!(true);
+    let mut foreign = listed("v0.9.0", false, "");
+    foreign["assets"][0]["browser_download_url"] = json!("https://evil.example/solidcraft.AppImage");
+    let list = json!([listed("v2.0.0-rc.1", true, ""), draft, foreign, {"tag_name": "not a version"}]);
+    let releases = Release::parse_list(list.to_string().as_bytes()).unwrap();
+    assert_eq!(releases.iter().map(|r| r.tag.as_str()).collect::<Vec<_>>(), ["v2.0.0-rc.1", "v0.9.0"], "drafts and non-versions are left out");
+    assert!(releases[0].prerelease && !releases[1].prerelease);
+    assert_eq!(releases[1].assets.len(), 2, "an asset off the repository's release URLs is dropped, as for releases/latest");
+    assert_eq!(releases[0].date(), "2026-12-08");
+    assert!(Release::parse_list(b"{}").is_err(), "not a list");
+    // releases/latest still refuses a pre-release.
+    assert!(Release::parse(listed("v2.0.0-rc.1", true, "").to_string().as_bytes()).is_err());
+    assert_eq!(versions::highlight("## Highlights\n\n- **Faster** fillets on every edge."), "Faster fillets on every edge.");
+    assert!(versions::highlight(&"long words ".repeat(40)).ends_with('…'));
+    // Release notes open with the same introduction and an installation list every time.
+    let notes = "SolidCraft is open-source CAD.\n\n<details>\n<summary>Download</summary>\n\n- **Windows:** the msi.\n\n</details>\n\n## Highlights\n\n0.59.0 covers everything since 0.58.3.\n\n- **Sketch.** Tap a size to type it.";
+    assert_eq!(versions::highlight(notes), "Sketch. Tap a size to type it.");
+}
+
+#[test]
+fn the_release_list_url_is_the_one_the_host_lets_read_a_bigger_page() {
+    assert!(versions::list_url(2).starts_with(versions::LIST_API) && versions::list_url(2).ends_with("&page=2"));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use solidcraft_engine::plugin::github_http as http;
+        assert_eq!(versions::LIST_API, http::RELEASE_LIST);
+        assert_eq!(http::get_limit(&versions::list_url(1)), versions::MAX_LIST_BYTES as u64);
+        assert_eq!(http::get_limit(LATEST_API), 1 << 20, "every other GET keeps its 1 MB");
+    }
+}
+
+#[test]
+fn the_format_table_is_ordered_and_matches_this_build() {
+    let table = versions::format_table();
+    assert!(table.len() > 80, "every release from 0.1.0 on");
+    for pair in table.windows(2) {
+        assert!(pair[0].version < pair[1].version, "{} before {}", pair[0].version, pair[1].version);
+        assert!(pair[0].folded <= pair[1].folded, "{} reads less than {}", pair[1].version, pair[0].version);
+    }
+    // This build's own line, once the release step added it, names the format it folded.
+    let this = parse_version(env!("CARGO_PKG_VERSION")).unwrap();
+    let folded = solidcraft_engine::doc::format::FORMAT - u32::from(!solidcraft_engine::doc::format::pending_names().is_empty());
+    if let Some(own) = table.iter().find(|e| e.version == this) {
+        assert_eq!(own.folded, folded, "release_formats.txt says {this} reads {}", own.folded);
+    }
+    assert!(table.last().is_some_and(|e| e.version <= this && e.folded <= folded));
+}
+
+#[test]
+fn a_release_reads_older_formats_and_its_own_pending_changes_only() {
+    let table = versions::parse_format_table("# c\n0.9.0 10\n0.10.0 12 a-change b-change\n0.11.0 13\n");
+    let entry = |v: &str| versions::format_entry(&table, v).map(|e| e.version.to_string());
+    assert_eq!(entry("0.10.0").as_deref(), Some("0.10.0"));
+    assert_eq!(entry("0.10.5").as_deref(), Some("0.10.0"), "a release not in the table counts as the one before it");
+    assert_eq!(entry("0.11.0-rc.1").as_deref(), Some("0.10.0"), "a candidate counts as the release before it");
+    assert_eq!(entry("0.8.0"), None);
+    let e = versions::format_entry(&table, "0.10.0").unwrap();
+    let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert!(versions::reads(e, 12, None));
+    assert!(versions::reads(e, 13, Some(&names(&["a-change"]))), "its own pending number, with changes it has");
+    assert!(!versions::reads(e, 13, Some(&names(&["a-change", "z-later"]))), "a change it never had");
+    assert!(!versions::reads(e, 13, None), "the folded number a later release wrote");
+    assert!(!versions::reads(versions::format_entry(&table, "0.9.0").unwrap(), 11, Some(&[])));
+    let designs = vec![("/d/old.sc".to_string(), 10, None), ("/d/new.sc".to_string(), 13, None)];
+    let newer = versions::newer_designs(&table, "0.9.0", &designs);
+    assert_eq!(newer.iter().map(|d| (d.path.as_str(), d.format, d.reads_up_to)).collect::<Vec<_>>(), [("/d/new.sc", 13, 10)]);
+    assert_eq!(versions::newer_designs(&table, "0.8.0", &designs).len(), 2, "a release older than the table reads none of them");
+}
+
+#[test]
+fn a_designs_format_is_read_from_the_start_of_its_file() {
+    let dir = scratch();
+    let doc = solidcraft_engine::doc::Document::new("peek");
+    let container = dir.0.join("new.sc");
+    std::fs::write(&container, solidcraft_engine::io::write_design_container(&doc).unwrap()).unwrap();
+    let (format, pending) = solidcraft_engine::io::peek_design_format_file(&container.to_string_lossy()).unwrap();
+    assert_eq!(format, solidcraft_engine::doc::format::FORMAT);
+    let names = solidcraft_engine::doc::format::pending_names();
+    assert_eq!(pending.unwrap_or_default(), names);
+    let plain = dir.0.join("old.solidcraft");
+    std::fs::write(&plain, r#"{"render":{"format":"png"},"format":"solidcraft/80","name":"old","features":[]}"#).unwrap();
+    assert_eq!(solidcraft_engine::io::peek_design_format_file(&plain.to_string_lossy()), Some((80, None)), "past another key's `format`");
+    std::fs::write(dir.0.join("x.txt"), "not a design").unwrap();
+    assert_eq!(solidcraft_engine::io::peek_design_format_file(&dir.0.join("x.txt").to_string_lossy()), None);
+    assert_eq!(
+        solidcraft_engine::io::design_format_in(br#"{"format" : "solidcraft/12", "format_pending": ["a"]"#),
+        Some((12, Some(vec!["a".into()])))
+    );
+}
+
+fn setup<'a>(kind: &'a InstallKind, method: Option<&'a install::Method>) -> versions::Setup<'a> {
+    versions::Setup { kind, arch: "x86_64", current: "0.60.2", method, managed: None, organization: false, latest: Some("0.60.2") }
+}
+
+#[test]
+fn each_installation_gets_its_own_way_to_switch() {
+    let mut older = release();
+    older.tag = "v0.59.0".into();
+    let image = InstallKind::AppImage("/a/SolidCraft.AppImage".into());
+    let swap = install::Method::AppImage("/a/SolidCraft.AppImage".into());
+    let plan = versions::plan_for(&older, &setup(&image, Some(&swap)), Vec::new());
+    assert_eq!(plan.direction, "older");
+    assert!(!plan.latest);
+    assert!(
+        matches!(&plan.how, versions::How::Install { method: "appimage", file, removes_first: false, .. } if file == "solidcraft-linux-x86_64.AppImage")
+    );
+    let msi = install::Method::Msi { per_user: false };
+    let plan = versions::plan_for(&older, &setup(&InstallKind::WindowsMsi, Some(&msi)), Vec::new());
+    assert!(matches!(plan.how, versions::How::Install { method: "msi", removes_first: true, .. }), "an older .msi removes the newer first");
+    let command = |kind: &InstallKind, r: &Release| match versions::plan_for(r, &setup(kind, None), Vec::new()).how {
+        versions::How::Commands { commands, .. } => commands,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(command(&InstallKind::Deb, &older), ["sudo apt install --allow-downgrades ./solidcraft-linux-x86_64.deb"]);
+    assert_eq!(command(&InstallKind::Rpm, &older), ["sudo dnf downgrade ./solidcraft-linux-x86_64.rpm"]);
+    assert_eq!(command(&InstallKind::Snap { store: true }, &older), ["sudo snap revert solidcraft", "sudo snap refresh --hold solidcraft"]);
+    assert_eq!(command(&InstallKind::Snap { store: false }, &older), ["sudo snap install --dangerous ./solidcraft-linux-x86_64.snap"]);
+    assert_eq!(
+        command(&InstallKind::Flatpak(APP_ID.into()), &older),
+        ["flatpak install --reinstall ./solidcraft-linux-x86_64.flatpak".to_string(), format!("flatpak mask {APP_ID}")]
+    );
+    let mut newest = older.clone();
+    newest.tag = "v0.60.2".into();
+    let mut newer_setup = setup(&InstallKind::Deb, None);
+    newer_setup.current = "0.59.0";
+    let plan = versions::plan_for(&newest, &newer_setup, vec![versions::NewerDesign { path: "x".into(), format: 1, reads_up_to: 0 }]);
+    assert!(plan.latest && plan.direction == "newer" && plan.designs.is_empty(), "a newer release reads every design");
+    assert!(matches!(&plan.how, versions::How::Commands { commands, .. } if commands == &["sudo apt install ./solidcraft-linux-x86_64.deb"]));
+    // A tarball: the file, unpacked by hand; the browser app: its channels.
+    let tarball = versions::plan_for(&release(), &setup(&InstallKind::LinuxTarball, None), Vec::new()).how;
+    assert!(
+        matches!(&tarball, versions::How::Commands { commands, file: Some(f), .. } if commands.is_empty() && f == "solidcraft-0.10.0-linux-x86_64.tar.gz"),
+        "{tarball:?}"
+    );
+    assert!(matches!(versions::plan_for(&older, &setup(&InstallKind::Web, None), Vec::new()).how, versions::How::Web { .. }));
+    // Who else decides.
+    let mut managed = setup(&image, Some(&swap));
+    managed.managed = Some("ArtCraft Launcher");
+    assert!(matches!(versions::plan_for(&older, &managed, Vec::new()).how, versions::How::Managed { .. }));
+    let mut org = setup(&image, Some(&swap));
+    org.organization = true;
+    assert_eq!(versions::plan_for(&older, &org, Vec::new()).how, versions::How::Organization);
+}
+
+#[test]
+fn msi_downgrades_keep_a_way_back_and_use_it_when_the_older_version_fails() {
+    let folder = Path::new(r"C:\Users\a b\AppData\Local\Programs\SolidCraft\");
+    let exe = Path::new(r"C:\Users\a b\AppData\Local\Programs\SolidCraft\solidcraft.exe");
+    let (program, args) = install::msi_downgrade(&install::MsiSwitch {
+        target: Path::new(r"C:\Temp\solidcraft-update\v0.59.0\solidcraft-windows-x64.msi"),
+        wayback: Path::new(r"C:\Temp\solidcraft-update\wayback-v0.60.2\solidcraft-windows-x64.msi"),
+        target_version: "0.59.0",
+        current_version: "0.60.2",
+        per_user: true,
+        folder,
+        exe,
+        result: Path::new(r"C:\Temp\solidcraft-update\switch-result.txt"),
+    });
+    assert_eq!(program, PathBuf::from("powershell"));
+    let script = args.last().unwrap();
+    assert!(script.contains(&format!("RelatedProducts('{}')", install::MSI_UPGRADE_CODE)));
+    let at = |needle: &str| script.find(needle).unwrap_or_else(|| panic!("{needle} missing from {script}"));
+    // Remove, install the older one, and only on failure (or a missing program) the way back.
+    let (remove, target, back) =
+        (at("'/x'"), at(r#"v0.59.0\solidcraft-windows-x64.msi"#), at(r#"$restore = Msi @('/i','"C:\Temp\solidcraft-update\wayback-v0.60.2"#));
+    assert!(remove < target && target < back, "{script}");
+    assert!(script.contains("if ($state -eq 'install_failed' -or -not (Test-Path -LiteralPath"));
+    assert!(script.contains("$ok -notcontains $code"), "a failed install is told by its exit code");
+    // The way back is deleted only after a switch that worked; otherwise the result is written.
+    assert!(
+        script.contains(
+            r"if ($state -eq 'switched') { Remove-Item -LiteralPath 'C:\Temp\solidcraft-update\wayback-v0.60.2\solidcraft-windows-x64.msi'"
+        )
+    );
+    assert!(script.contains(r"Set-Content -LiteralPath 'C:\Temp\solidcraft-update\switch-result.txt'"));
+    assert!(script.contains(r#"'INSTALLFOLDER="C:\Users\a b\AppData\Local\Programs\SolidCraft"'"#), "the same folder, quoted: {script}");
+    assert_eq!(script.matches("'ALLUSERS=2','MSIINSTALLPERUSER=1'").count(), 2, "both installs in the user's own context");
+    assert!(script.ends_with(r"Start-Process -FilePath 'C:\Users\a b\AppData\Local\Programs\SolidCraft\solidcraft.exe'"));
+}
+
+#[test]
+fn a_switch_that_was_put_back_says_so_at_the_next_start() {
+    assert_eq!(install::read_switch_result("garbage"), None);
+    let dir = scratch();
+    let file = dir.0.join(install::SWITCH_RESULT);
+    std::fs::write(&file, "target=0.59.0\r\ncurrent=0.60.2\r\nstate=install_failed\r\ncode=1603\r\nrestore=0\r\n").unwrap();
+    let notice = versions::take_switch_result(&dir.0).unwrap();
+    assert!(notice.contains("0.59.0") && notice.contains("1603") && notice.contains("0.60.2 was put back"), "{notice}");
+    assert!(!file.exists(), "read once");
+    assert_eq!(versions::take_switch_result(&dir.0), None);
+    std::fs::write(&file, "target=0.59.0\ncurrent=0.60.2\nstate=install_failed\ncode=1603\nrestore=1603\n").unwrap();
+    assert!(versions::take_switch_result(&dir.0).unwrap().contains("could not be put back"));
+    std::fs::write(&file, "target=0.59.0\ncurrent=0.60.2\nstate=uninstall_failed\ncode=1602\nrestore=\n").unwrap();
+    assert!(versions::take_switch_result(&dir.0).unwrap().contains("Nothing was changed"));
+}
+
+/// Versions on a Windows installer install whose host serves every package as `payload`.
+fn msi_versions_window() -> (crate::scenario::Harness, Scratch, Arc<std::sync::Mutex<Vec<String>>>) {
+    let dir = scratch();
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.check_updates = false;
+    h.app.updater.kind = Some(InstallKind::WindowsMsi);
+    h.app.updater.managed = Some(None);
+    h.app.updater.versions.feed = Some(release_list());
+    let msi = asset_name(&InstallKind::WindowsMsi, std::env::consts::ARCH, "").unwrap();
+    let sums = format!("{}  {msi}\n", install_hex(b"msi"));
+    h.app.services.http_get = Some(Arc::new(move |_| Ok(sums.clone().into_bytes())));
+    let fetched = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = fetched.clone();
+    h.app.services.http_download = Some(Arc::new(move |url, to, _| {
+        seen.lock().unwrap().push(url.to_string());
+        std::fs::write(to, b"msi").map_err(|e| FetchError::Failed(e.to_string()))
+    }));
+    (h, dir, fetched)
+}
+
+fn wait_for_switch(h: &mut crate::scenario::Harness) -> Result<install::Outcome, String> {
+    for _ in 0..500 {
+        versions::poll(&mut h.app);
+        if let Some((_, result)) = h.app.updater.versions.installed.clone() {
+            return result;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    panic!("the switch didn't finish");
+}
+
+#[test]
+fn going_back_on_windows_downloads_and_verifies_this_versions_installer_first() {
+    let (mut h, _dir, fetched) = msi_versions_window();
+    h.call("ui.help", json!({"item": "versions"}));
+    h.frames(2);
+    let plan = h.call("app.switch_version", json!({"version": "0.59.0"}))["result"].clone();
+    assert_eq!(plan["how"]["removes_first"], true);
+    let ctx = h.ctx.clone();
+    versions::switch(&mut h.app, &ctx);
+    let Ok(install::Outcome::Installer(program, args)) = wait_for_switch(&mut h) else { panic!("no installer") };
+    assert_eq!(program, PathBuf::from("powershell"));
+    let urls = fetched.lock().unwrap().clone();
+    assert_eq!(urls.len(), 2, "the older package and this version's: {urls:?}");
+    assert!(urls[0].contains("/v0.59.0/") && urls[1].contains(&format!("/v{}/", current_version())));
+    let script = args.last().unwrap();
+    assert!(script.contains("v0.59.0") && script.contains(&format!("wayback-v{}", current_version())), "{script}");
+}
+
+#[test]
+fn going_back_on_windows_changes_nothing_without_a_way_back() {
+    let (mut h, _dir, fetched) = msi_versions_window();
+    // This version is not among the releases (a nightly, a release deleted since).
+    h.app.updater.versions.feed = Some(release_list().into_iter().filter(|r| !super::same_version(r.version(), current_version())).collect());
+    h.call("ui.help", json!({"item": "versions"}));
+    h.frames(2);
+    h.call("app.switch_version", json!({"version": "0.59.0"}));
+    let ctx = h.ctx.clone();
+    versions::switch(&mut h.app, &ctx);
+    assert!(wait_for_switch(&mut h).unwrap_err().contains("way back"));
+    assert!(fetched.lock().unwrap().is_empty(), "nothing downloaded, nothing changed");
+    assert!(h.app.preferences.update.pinned.is_empty());
+}
+
+#[test]
+fn a_pin_hides_the_update_while_its_version_runs() {
+    let mut m = Memo { pinned: "0.59.0".into(), ..Memo::default() };
+    let r = release();
+    assert!(!m.offers(&r, "0.59.0", 0.0), "pinned: no offer");
+    assert!(m.offers(&r, "0.9.0", 0.0), "another version than the pin is offered as before");
+    m.forget_other_pin("0.59.0");
+    assert_eq!(m.pinned, "0.59.0");
+    m.forget_other_pin("0.60.2");
+    assert!(m.pinned.is_empty(), "a start of another version ends the pin");
+}
+
+/// Versions open on an AppImage whose host downloads `payload`, with [`release_list`] as the list.
+fn versions_window(payload: &'static [u8]) -> (crate::scenario::Harness, Scratch, PathBuf) {
+    let dir = scratch();
+    let target = dir.0.join("SolidCraft.AppImage");
+    std::fs::write(&target, b"old").unwrap();
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.check_updates = false;
+    h.app.updater.kind = Some(InstallKind::AppImage(target.clone()));
+    h.app.updater.managed = Some(None);
+    h.app.updater.versions.feed = Some(release_list());
+    let sums = format!("{}  {}\n", install_hex(payload), asset_name(&InstallKind::AppImage(target.clone()), std::env::consts::ARCH, "").unwrap());
+    h.app.services.http_get = Some(Arc::new(move |url| {
+        assert!(url.ends_with(install::SUMS), "only the checksums are asked, never the latest release: {url}");
+        Ok(sums.clone().into_bytes())
+    }));
+    h.app.services.http_download = Some(Arc::new(move |_, to, _| std::fs::write(to, payload).map_err(|e| FetchError::Failed(e.to_string()))));
+    (h, dir, target)
+}
+
+fn install_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn versions_lists_releases_and_hides_prereleases_until_asked() {
+    let (mut h, _dir, _) = versions_window(b"new");
+    assert!(crate::help::listed("versions") && crate::help::available(&h.app, "versions"));
+    h.call("ui.help", json!({"item": "versions"}));
+    h.frames(3);
+    assert!(h.app.updater.versions.open);
+    let list = h.call("app.versions", json!({}))["result"].clone();
+    let shown: Vec<&str> = list["releases"].as_array().unwrap().iter().map(|r| r["version"].as_str().unwrap()).collect();
+    assert_eq!(shown, ["999.0.0", current_version(), "0.59.0"], "pre-releases are hidden");
+    assert_eq!(list["latest"], "999.0.0");
+    assert_eq!(list["releases"][0]["latest"], true);
+    assert_eq!(list["releases"][1]["current"], true);
+    assert_eq!(list["releases"][0]["highlight"], "Faster fillets on every edge.");
+    for row in ["999.0.0", current_version(), "0.59.0"] {
+        assert!(crate::scenario::rect_of(&format!("versions:row:{row}")).is_some(), "{row} is a row of the window");
+    }
+    let all = h.call("app.versions", json!({"prereleases": true}))["result"].clone();
+    assert_eq!(all["releases"].as_array().unwrap().len(), 4);
+    h.frames(2);
+    assert!(crate::scenario::rect_of("versions:row:999.1.0-rc.1").is_some(), "the candidate shows");
+}
+
+#[test]
+fn switching_back_warns_about_newer_designs_installs_the_pick_and_pins_it() {
+    let (mut h, dir, target) = versions_window(b"the 0.59.0 AppImage");
+    // A recent design saved by this build: 0.59.0 reads up to format 84.
+    let design = dir.0.join("recent.sc");
+    std::fs::write(&design, solidcraft_engine::io::write_design_container(&solidcraft_engine::doc::Document::new("r")).unwrap()).unwrap();
+    h.app.home.recent = vec![design.to_string_lossy().to_string()];
+    h.call("ui.help", json!({"item": "versions"}));
+    h.frames(2);
+    let plan = h.call("app.switch_version", json!({"version": "0.59.0"}))["result"].clone();
+    assert_eq!(plan["direction"], "older");
+    assert_eq!(plan["how"]["kind"], "install");
+    assert_eq!(plan["designs"][0]["path"], design.to_string_lossy().as_ref());
+    assert_eq!(plan["designs"][0]["reads_up_to"], 84);
+    h.frames(3);
+    assert!(h.widget("Switch to 0.59.0").is_some(), "the switch waits for the person's confirmation");
+    assert!(h.widget("• recent.sc").is_some(), "the design 0.59.0 would open with a warning is named");
+    assert!(h.app.updater.versions.installed.is_none() && std::fs::read(&target).unwrap() == b"old", "nothing changed before Switch");
+    let ctx = h.ctx.clone();
+    versions::switch(&mut h.app, &ctx);
+    for _ in 0..500 {
+        versions::poll(&mut h.app);
+        if h.app.updater.versions.installed.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let (version, result) = h.app.updater.versions.installed.clone().unwrap();
+    assert_eq!(version, "0.59.0");
+    assert_eq!(result, Ok(install::Outcome::Restart(target.clone())));
+    assert_eq!(std::fs::read(&target).unwrap(), b"the 0.59.0 AppImage");
+    // Pinned for this feature's builds; the newest skipped for builds before it.
+    assert_eq!(h.app.preferences.update.pinned, "0.59.0");
+    assert_eq!(h.app.preferences.update.skipped, "999.0.0");
+    h.frames(2);
+    assert!(h.widget("Restart now").is_some());
+    // Use latest ends both and picks the newest release.
+    versions::use_latest(&mut h.app);
+    assert!(h.app.preferences.update.pinned.is_empty() && h.app.preferences.update.skipped.is_empty());
+    assert_eq!(h.app.updater.versions.plan.as_ref().map(|p| (p.version.as_str(), p.latest)), Some(("999.0.0", true)));
+}
+
+#[test]
+fn a_package_that_does_not_verify_changes_nothing_and_pins_nothing() {
+    let (mut h, _dir, target) = versions_window(b"tampered");
+    // The checksum list names another file's hash.
+    h.app.services.http_get =
+        Some(Arc::new(|_| Ok(format!("{}  solidcraft-linux-{}.AppImage\n", "0".repeat(64), std::env::consts::ARCH).into_bytes())));
+    h.call("ui.help", json!({"item": "versions"}));
+    h.frames(2);
+    h.call("app.switch_version", json!({"version": "0.59.0"}));
+    let ctx = h.ctx.clone();
+    versions::switch(&mut h.app, &ctx);
+    for _ in 0..500 {
+        versions::poll(&mut h.app);
+        if h.app.updater.versions.installed.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let (_, result) = h.app.updater.versions.installed.clone().unwrap();
+    assert!(result.unwrap_err().contains("doesn't match"));
+    assert_eq!(std::fs::read(&target).unwrap(), b"old", "the installed copy is untouched");
+    assert!(h.app.preferences.update.pinned.is_empty() && h.app.preferences.update.skipped.is_empty());
+}
+
+#[test]
+fn switch_version_refuses_what_is_not_listed() {
+    let (mut h, _dir, _) = versions_window(b"x");
+    h.call("ui.help", json!({"item": "versions"}));
+    h.frames(1);
+    assert_eq!(h.call("app.switch_version", json!({}))["ok"], false);
+    assert_eq!(h.call("app.switch_version", json!({"version": "banana"}))["ok"], false);
+    assert_eq!(h.call("app.switch_version", json!({"version": "0.1.0"}))["ok"], false, "not in the list read so far");
+    assert!(solidcraft_engine::control_pending::reads_only("app.versions", &json!({})));
+}

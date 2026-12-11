@@ -52,6 +52,46 @@ new copy without a warning.
 Update now needs write access to the installed file: an AppImage in a folder you can't write to
 fails with a message, and **Download** is the way to update it.
 
+## Choosing a version
+
+**Help ▸ Versions…** lists the published releases, newest first: each version, the day it came
+out and the first line of its notes, with **Latest** and **This version** marked. Release
+candidates, nightlies and other pre-releases appear only with **Show pre-releases** on, and
+**Show older releases** reads further back. Pick a release to see what switching to it does;
+nothing changes until you press **Switch to …**.
+
+- **AppImage, Windows installer or portable copy, macOS:** SolidCraft downloads that version's
+  package, verifies it against that release's `SHA256SUMS.txt` exactly as **Update now** does,
+  and installs it the same way (restart, installer, or the disk image after you quit). Windows
+  Installer won't put an older `.msi` over a newer one, so going back on Windows removes the
+  installed SolidCraft first and then installs the older version into the same folder. Your
+  designs and settings live elsewhere and stay.
+- **Flatpak, Snap, `.deb`, `.rpm`:** your package manager owns the copy, so the window shows the
+  commands, with Copy: `sudo apt install --allow-downgrades ./…deb`, `sudo dnf downgrade ./…rpm`,
+  `sudo snap revert solidcraft` with `sudo snap refresh --hold solidcraft`, or
+  `flatpak install --reinstall ./…flatpak` with `flatpak mask io.tangencylabs.solidcraft`. The
+  Flatpak has no network access, so it can't list releases: download the `.flatpak` from the
+  release page.
+- **`.tar.gz`:** download the version's archive and unpack it over your copy.
+- **Browser app:** it always runs the newest build of its channel, and there are no copies of
+  older versions; the window links the stable, release-candidate and edge channels.
+- A copy that a launcher manages, or whose organization sets `UpdateFeedUrl`, lists the releases
+  but leaves the switch to the launcher or the organization.
+
+Going back to an older version checks your open designs and the most recent ones. A design saved
+in a newer design format than that version reads is named before you switch: the older version
+opens it with a warning and leaves out what it doesn't know, and saving it there can lose that.
+The warning never stops the switch.
+
+After a switch to anything but the newest release, SolidCraft remembers it: while you run that
+version no update is offered, and the Versions window says so, until you choose **Use latest**.
+Versions older than this window don't know this, so a switch to one of them also marks the newest
+release as skipped (as **Skip this version** does); an even newer release is offered again.
+
+Like the update check, the list is one request to GitHub
+(`https://api.github.com/repos/tangency-labs/solidcraft/releases?per_page=30&page=1`), made when
+you open the window, with the same User-Agent and nothing else about you.
+
 ## Updating from 0.11 to 0.14
 
 SolidCraft 0.11.0 to 0.14.0 only accept packages from the project's old GitHub address. Since

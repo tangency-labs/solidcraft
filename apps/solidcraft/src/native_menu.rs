@@ -77,12 +77,13 @@ const FIXED: &[FileAction] = &[
 /// The Help menu's entries: the control channel's `ui.help {item}`.
 const HELP_ID: &str = "ui.help";
 /// The Help menu's items (`help::run`), top to bottom.
-const HELP: [&str; 7] = ["docs", "updates", "shortcuts", "messages", "report", "crashes", "install_cli"];
+const HELP: [&str; 8] = ["docs", "updates", "versions", "shortcuts", "messages", "report", "crashes", "install_cli"];
 
 fn help_label<'a>(app: &'a SolveApp, item: &str) -> &'a str {
     match item {
         "docs" => app.tr_label("Documentation"),
         "updates" => solidcraft_ui_egui::tr!(app, "update.check_for_updates"),
+        "versions" => solidcraft_ui_egui::tr!(app, "versions.menu"),
         "shortcuts" => app.tr_label("Keyboard Shortcuts"),
         "messages" => app.tr_label("Messages\u{2026}"),
         "report" => app.tr_label("Report an Issue\u{2026}"),
@@ -202,10 +203,10 @@ fn menu_bar(app: &SolveApp, recent: &[String]) -> MenuBar {
     let edit =
         vec![item(solidcraft_ui_egui::tr!(app, "ui.undo"), &FileAction::Undo), item(solidcraft_ui_egui::tr!(app, "ui.redo"), &FileAction::Redo)];
     let window = vec![item(app.tr_label("Agent Chat"), &FileAction::AgentChat)];
-    // The Mac App Store build has no Check for Updates (`update::STORE_BUILD`).
+    // The Mac App Store build has no Check for Updates or Versions (`update::STORE_BUILD`).
     let help = HELP
         .iter()
-        .filter(|h| **h != "updates" || !solidcraft_ui_egui::update::STORE_BUILD)
+        .filter(|h| !matches!(**h, "updates" | "versions") || !solidcraft_ui_egui::update::STORE_BUILD)
         .map(|h| Item::action(HELP_ID, help_label(app, h), "").with(json!({ "item": h })))
         .collect();
     MenuBar {

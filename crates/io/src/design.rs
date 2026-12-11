@@ -1402,6 +1402,51 @@ pub fn read_design_link_paths_file(path: &str, from: Option<&str>, scan_left: &m
     links.paths().map(Some)
 }
 
+/// How much of a design's document [`peek_design_format_file`] reads: its format tag is among
+/// the first keys saved, after the render settings' few lines.
+const FORMAT_PEEK_BYTES: usize = 64 * 1024;
+
+/// The format a design file says it was saved in, and the pending changes it lists
+/// (`format_pending`), from the start of its document only: nothing else is read, decompressed
+/// or checked, so a large design costs no more than a small one. `None` when the file is not a
+/// design, can't be read, or has no format tag near its start. For a quick warning (Help ▸
+/// Versions), never to decide how a design is read.
+pub fn peek_design_format_file(path: &str) -> Option<(u32, Option<Vec<String>>)> {
+    let mut source = open_regular_file(path).ok()?;
+    let head = if is_container_source(&mut source).ok()? {
+        PackageReader::new(source).ok()?.peek_part("document.json", FORMAT_PEEK_BYTES).ok()?
+    } else {
+        let mut head = Vec::new();
+        source.take(FORMAT_PEEK_BYTES as u64).read_to_end(&mut head).ok()?;
+        head
+    };
+    design_format_in(&head)
+}
+
+/// The first design format tag among the `"format"` keys of a document's opening bytes, and the
+/// `"format_pending"` list after it (see [`peek_design_format_file`]).
+pub fn design_format_in(head: &[u8]) -> Option<(u32, Option<Vec<String>>)> {
+    // The value after `"key"`, skipping the colon and spaces: one JSON value read from there.
+    fn value_after(head: &[u8], at: usize) -> Option<Value> {
+        let rest = head.get(at..)?;
+        let colon = rest.iter().position(|b| !b.is_ascii_whitespace())?;
+        if rest.get(colon) != Some(&b':') {
+            return None;
+        }
+        serde_json::Deserializer::from_slice(rest.get(colon + 1..)?).into_iter::<Value>().next()?.ok()
+    }
+    let find = |key: &[u8], from: usize| head.get(from..)?.windows(key.len()).position(|w| w == key).map(|i| from + i + key.len());
+    let mut from = 0;
+    while let Some(end) = find(b"\"format\"", from) {
+        from = end;
+        let Some(version) = value_after(head, end).and_then(|v| v.as_str().and_then(solidcraft_doc::format::version_of)) else { continue };
+        let pending =
+            find(b"\"format_pending\"", end).and_then(|at| value_after(head, at)).and_then(|v| serde_json::from_value::<Vec<String>>(v).ok());
+        return Some((version, pending));
+    }
+    None
+}
+
 pub(super) fn read(bytes: &[u8]) -> Result<Document> {
     DesignContainerReader::new(Cursor::new(bytes))?.read_document()
 }
