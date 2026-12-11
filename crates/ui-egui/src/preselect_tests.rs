@@ -6886,7 +6886,8 @@ fn sweep_takes_a_sketch_clicked_in_the_browser_as_its_profile() {
     assert_eq!(d.inputs[0].items, vec![Sel::Profile { sketch: profile, index: 0 }], "the path's own sketch leaves the profile as it was");
     let (command, params) = apply_commands(&h.app, &d).unwrap().remove(0);
     assert_eq!(command, "solid.sweep");
-    // Run as OK runs it (the Browser click left Sketch2 selected, where Enter would open it).
+    // Run as OK runs it: after a row click the Browser has the keyboard, and Enter there opens
+    // the row's sketch.
     h.app.session.execute(&command, &params).unwrap();
     let volume = h.app.session.model.state().bodies.last().unwrap().mesh().measure().volume;
     let rod = std::f64::consts::PI * 2.0 * 2.0 * 30.0;
@@ -6921,10 +6922,11 @@ fn loft_takes_each_sketch_clicked_in_the_browser_as_a_section() {
             vec![Sel::Profile { sketch: sketches[0], index: 0 }, Sel::Profile { sketch: sketches[1], index: 0 }],
             "{command}: one section per sketch, in click order"
         );
-        let commands = apply_commands(&h.app, d).unwrap();
-        assert_eq!(commands[0].0, command);
-        h.step(&json!({"key": "Enter"})).unwrap();
-        assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.dialog);
+        let (id, params) = apply_commands(&h.app, d).unwrap().remove(0);
+        assert_eq!(id, command);
+        // Run as OK runs it: after a row click the Browser has the keyboard, and Enter there
+        // opens the row's sketch.
+        h.app.session.execute(&id, &params).unwrap();
         let state = h.app.session.model.state();
         let measured = state.bodies.last().unwrap().mesh().measure();
         let pi = std::f64::consts::PI;
