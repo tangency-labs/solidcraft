@@ -33,6 +33,7 @@ struct App {
     /// so how busy the machine is cannot change a test's result; fuel, memory and call counts
     /// still stop a plugin. Only the tests of the time limit itself turn it on.
     real_clock: bool,
+    program_output: Option<craft_plugin::programs::Output>,
     /// Cancel pressed at this moment, as the progress card's Cancel does while a call runs.
     cancel_at: Option<Instant>,
     /// Design token JSON of exactly this many bytes; 0 keeps the small token every other test uses.
@@ -45,6 +46,18 @@ struct App {
     reply_bytes: usize,
 }
 impl PluginHost for App {
+    fn run_program(
+        &mut self,
+        _name: &str,
+        args: &[String],
+        _limit: Duration,
+    ) -> std::result::Result<craft_plugin::programs::Output, craft_plugin::programs::Error> {
+        if !craft_plugin::programs::valid_args(args) {
+            return Err(craft_plugin::programs::Error::new("invalid_input", "arguments"));
+        }
+        self.program_output.clone().ok_or_else(|| craft_plugin::programs::Error::new("permission_denied", "not granted"))
+    }
+
     fn time_limit_clock_stopped(&self) -> bool {
         !self.real_clock
     }
@@ -3511,4 +3524,108 @@ fn a_screen_component_imports_nothing_but_log_and_source() {
     let error = check_component(&manifest, &component("call $box"), RuntimeOptions::default()).unwrap_err();
     assert!(matches!(error, HostError::InvalidInput { .. }), "{error}");
     assert!(crate::ScreenSession::start(&manifest, &component("call $box"), None, RuntimeOptions::default()).is_err());
+}
+
+#[test]
+fn installed_program_import_requires_declaration_and_keeps_old_plugins_loading() {
+    let (package, version) = API.split_once('@').unwrap();
+    let template = include_str!("../fixture.wat").replace("__PACKAGE__", package).replace("__VERSION__", version);
+    let start = template.find(&format!("  (type $ty-{package}/commands@{version}")).unwrap();
+    let end = template[start..].find("  (core module $main").unwrap() + start;
+    let interface = format!(
+        r#"  (type $programs (instance
+        (type $reply (result string (error string)))
+        (type $run (func (param "name" string) (param "args" (list string)) (result $reply)))
+        (export "run" (func (type $run)))))
+      (import "craft:host/programs@0.1.0" (instance ${package}/commands@{version} (type $programs)))
+"#
+    );
+    let source = format!("{}{}{}", &template[..start], interface, &template[end..])
+        .replace("      i32.const 9\n      i32.const 1024\n      i32.const 33", "      i32.const 6\n      i32.const 0\n      i32.const 0")
+        .replace("app.write", "worker")
+        .replace("      call $box\n      call $box", "      call $box");
+    let bytes = wat::parse_str(source).unwrap();
+    let mut m = manifest();
+    assert!(check_component(&m, &bytes, RuntimeOptions::default()).is_err());
+    let (_, r) = crate::run(App::default(), &m, &bytes, "make", &json!({}));
+    assert!(r.is_err());
+    m.runtime.as_mut().unwrap().permissions.programs.push(craft_plugin::programs::Program {
+        name: "worker".into(),
+        environment: Some("TEST_INSTALLED_PROGRAM".into()),
+        ..Default::default()
+    });
+    assert!(check_component(&m, &bytes, RuntimeOptions::default()).is_ok());
+    // The new import returns a stable typed JSON refusal, not a shell fallback.
+    let (_, r) = crate::run(App::default(), &m, &bytes, "make", &json!({}));
+    assert!(r.is_err());
+    let root = std::env::temp_dir().join(format!("plugin-program-import-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("output.txt"), b"result").unwrap();
+    let app = App {
+        program_output: Some(craft_plugin::programs::Output {
+            exit_code: Some(7),
+            stdout: "output".into(),
+            stderr: "error".into(),
+            folder: root.to_str().unwrap().into(),
+        }),
+        ..Default::default()
+    };
+    let (_, r) = crate::run(app, &m, &bytes, "make", &json!({}));
+    let r = r.unwrap();
+    assert_eq!(r["exit_code"], 7);
+    assert_eq!(r["stdout"], "output");
+    assert_eq!(r["folder"], "program-0");
+    let _ = std::fs::remove_dir_all(root);
+    let (_, r) = crate::run(App::default(), &manifest(), &component(""), "make", &json!({}));
+    assert!(r.is_ok(), "old plugins need no program permission");
+}
+
+#[test]
+fn installed_program_files_use_the_existing_read_grant_checks() {
+    let root = std::env::temp_dir().join(format!("plugin-program-files-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("result.txt"), b"program output").unwrap();
+    let app = App {
+        program_output: Some(craft_plugin::programs::Output {
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+            folder: root.to_str().unwrap().into(),
+        }),
+        ..Default::default()
+    };
+    let limits = Limits::default();
+    let mut state = State {
+        host: app,
+        program_names: ["worker".into()].into(),
+        commands: BTreeMap::new(),
+        groups: BTreeSet::new(),
+        granted_capabilities: vec![],
+        effect: Effect::Read,
+        user_storage: false,
+        design_tokens: false,
+        folders: BTreeMap::new(),
+        input_folders: BTreeMap::new(),
+        folder_files: BTreeSet::new(),
+        staged: BTreeMap::new(),
+        created_dirs: vec![],
+        clock: false,
+        forms: false,
+        limits: store_limits(&limits, 1000000),
+        execution_limits: limits.clone(),
+        failed: None,
+        calls: 0,
+        max_calls: 256,
+        log_bytes: 0,
+        deadline: GuestDeadline::new(5000),
+        stopped_at: None,
+        import: None,
+        panels: None,
+    };
+    let output: serde_json::Value = serde_json::from_str(&state.run_installed_program("worker", &[]).unwrap()).unwrap();
+    let grant = output["folder"].as_str().unwrap();
+    assert_eq!(files::Host::read_file(&mut state, grant.into(), "result.txt".into()).unwrap(), b"program output");
+    assert!(files::Host::read_file(&mut state, grant.into(), "../outside".into()).is_err());
+    drop(state);
+    let _ = std::fs::remove_dir_all(root);
 }

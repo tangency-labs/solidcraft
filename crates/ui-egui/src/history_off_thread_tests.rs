@@ -1721,6 +1721,7 @@ fn linked_file_notifications_retry_and_deliver_without_a_design_edit() {
         "sample".into(),
         solidcraft_engine::plugin::Grants {
             package_hash: Some(inspected["approval"].as_str().unwrap().into()),
+            programs: Vec::new(),
             folders: vec![solidcraft_engine::plugin::FileGrant { name: "work".into(), folder: root.clone(), read: true, write: false }],
             ..Default::default()
         },

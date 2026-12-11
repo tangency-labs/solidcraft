@@ -1159,5 +1159,3 @@ pub(super) fn reversed_param(p: &Value, key: &str, cmd: &str) -> Result<bool> {
         serde_json::from_value(value.clone()).map_err(|_| crate::params::bad(cmd, format!("`{key}` must be true or false")))
     })
 }
-
-pub(crate) use file::reads_natively;

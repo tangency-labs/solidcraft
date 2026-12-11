@@ -80,6 +80,7 @@ pub mod dialog;
 pub mod images;
 mod input;
 pub mod layout;
+pub mod programs;
 mod schema_order;
 mod schema_refs;
 pub mod swatches;
@@ -468,6 +469,9 @@ pub trait PluginHost {
     }
     /// The sensitive command groups the user granted. A guest may call a grouped command only
     /// when its manifest requests the group too. None by default.
+    fn run_program(&mut self, _name: &str, _args: &[String], _limit: std::time::Duration) -> std::result::Result<programs::Output, programs::Error> {
+        Err(programs::Error::new("permission_denied", "this host does not grant installed programs"))
+    }
     fn granted_command_groups(&self) -> BTreeSet<String> {
         BTreeSet::new()
     }
@@ -666,6 +670,8 @@ impl Limits {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Permissions {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub programs: Vec<programs::Program>,
     pub files: Vec<FilePermission>,
     pub clock: bool,
     /// Sensitive command groups the plugin asks for, such as `file` or `doc`. Each is refused
@@ -679,6 +685,12 @@ pub struct Permissions {
 }
 impl Permissions {
     pub fn validate(&self) -> Result<()> {
+        if self.programs.len() > 16
+            || self.programs.iter().any(|p| !p.validate())
+            || self.programs.iter().map(|p| &p.name).collect::<BTreeSet<_>>().len() != self.programs.len()
+        {
+            return Err(invalid("runtime.permissions.programs", "at most 16 distinct valid named programs"));
+        }
         if self.net {
             return Err(HostError::PermissionDenied { permission: "net".into() });
         }
@@ -1077,7 +1089,11 @@ impl RuntimeManifest {
             if !self.entries.is_empty() || !self.commands.is_empty() || self.ui.is_some() || !self.listeners.is_empty() {
                 return Err(invalid("runtime.screen", "a screen plugin declares no entries, commands, panels or listeners"));
             }
-            if !self.permissions.files.is_empty() || !self.permissions.command_groups.is_empty() || self.permissions.input_folder {
+            if !self.permissions.programs.is_empty()
+                || !self.permissions.files.is_empty()
+                || !self.permissions.command_groups.is_empty()
+                || self.permissions.input_folder
+            {
                 return Err(invalid(
                     "runtime.permissions",
                     "a screen reads only the file the user picks for it; it asks for no folders or command groups",
@@ -1178,7 +1194,11 @@ impl RuntimeManifest {
         } else if self.is_exporter() {
             // An exporter reads the design through read-only commands and returns the file's
             // bytes; the app writes them to the path the user chose. It reaches no file itself.
-            if !self.permissions.files.is_empty() || !self.permissions.command_groups.is_empty() || self.permissions.input_folder {
+            if !self.permissions.programs.is_empty()
+                || !self.permissions.files.is_empty()
+                || !self.permissions.command_groups.is_empty()
+                || self.permissions.input_folder
+            {
                 return Err(invalid(
                     "runtime.permissions",
                     "an exporter reads the design through commands and writes only the file the user chooses; it asks for no files, command groups or input_folder",

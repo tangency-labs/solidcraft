@@ -81,7 +81,7 @@ another version of the `craft:plugin` interfaces is refused the same way before 
 | `entries` | 1..32 distinct entries with `name`, `effect: read \| edit`, `input_schema` and optional `slots`; legacy string ids default to edit |
 | `commands` | At most 128 exact command ids from the app's MCP catalog; a sensitive command also needs its group in `permissions.command_groups` |
 | `limits` | Optional object requiring `fuel`, `memory_mib` and `deadline_ms`, with optional `host_calls` (default 256) and `stack_kib`; omitted object uses defaults |
-| `permissions` | Optional object: `files` requests named read/write folder grants, `clock` requests wall clock, `command_groups` requests sensitive command groups; `net: true` is refused |
+| `permissions` | Optional object: `files` requests named read/write folder grants, `clock` requests wall clock, `command_groups` requests sensitive command groups, `programs` requests individually approved installed programs; `net: true` is refused |
 
 Entry inputs are object schemas; selection and target fields are arrays. Named slots use
 `{"kind":"menu","name":"…"}` or `{"kind":"ribbon","name":"…"}`; the app decides which
@@ -380,3 +380,114 @@ two edits grouped into one undo step, measured volume, undo/redo and cold reopen
 the package; guest traps, fuel/memory exhaustion, forbidden calls, stale approval, disabled plugins,
 and caller path scopes. The desktop tests cover worker scheduling and rejection of stale results.
 The PR records actual validation results; this guide is not a claim that a particular build passed.
+
+## Installed programs (explicit permission)
+
+The plugin host cannot sandbox a native program. A granted program runs with the
+person's account permissions, including any file or network access that program
+itself has. This is why consent is per program, resolved path, version and file
+identity, rather than a general permission to launch processes. Nothing downloads
+or installs a dependency automatically. File types opened by plugins still come
+from their existing importer declarations; those declarations are unchanged.
+
+### Permissions matrix
+
+| Permission or facility | Without a grant | What a plugin may request |
+| --- | --- | --- |
+| Declared ordinary app commands, log, progress, cancellation | Available within entry effects and budgets | Exact commands in `runtime.commands`; sensitive groups remain separate |
+| `files` | No arbitrary filesystem access | Named read/write folders, granted as `approve.folders` |
+| `input_folder` | Only the input the person opened | Importer-only neighbouring-file access, explicitly approved |
+| `clock` | A fixed epoch | Wall clock through the manifest's `clock: true` consent |
+| `command_groups` | No sensitive command groups | Declared groups also granted in `approve.command_groups` |
+| `programs` | No installed programs | Named declarations also granted in `approve.programs` |
+| Network (`net`) | Refused | No network permission; `net: true`, socket, HTTP and fetch imports are refused |
+
+Optional storage, design queries and UI capabilities retain their existing
+capability contracts; none grants native program execution. There is no WASI
+process API or shell fallback.
+
+### Declaration and installation
+
+```json
+{
+  "runtime": {
+    "permissions": {
+      "programs": [{
+        "name": "worker",
+        "path_names": {"linux": ["worker"], "windows": ["worker.exe"], "macos": ["worker"]},
+        "install_paths": {"linux": ["/opt/worker/bin/worker"]},
+        "environment": "WORKER_PROGRAM",
+        "version_args": ["version", "--json"]
+      }]
+    }
+  }
+}
+```
+
+Each declaration names at least one discovery method. The environment override,
+explicit executable paths and then PATH basenames are tried in that order. OS
+keys are `linux`, `windows`, `macos` and `freebsd`. There is no directory recursion.
+Discovery examines at most 128 PATH folders and 2048 candidates. Each OS may have
+at most 16 names/paths; a manifest may declare at most 16 distinct programs.
+Program discovery never executes a version query. Batch command files are refused.
+
+The install consent names the resolved absolute executable path and warns that
+it is not sandboxed. `plugin.install`'s `approve` object accepts, for example:
+
+```json
+{"programs":[{"name":"worker","path":"/opt/worker/bin/worker","version":""}]}
+```
+
+Approval first authorises that exact resolved path, then records size,
+modification time and SHA-256. Only after that explicit path consent may the host
+run the optional version query. Its expected output form is JSON containing a
+nonempty string `version`, at most 128 bytes, with exit code zero. The query has a
+five-second limit and bounded capture. A nonempty approval `version` must match;
+an empty one asks to record the returned version. Without a probe, the version
+is empty and file identity still binds approval. Manifest-provided or caller-
+provided identity fields are never trusted: the host computes them.
+
+Every run checks resolution and file identity before probing or executing. A
+changed path, binary or probe version returns `approval_needed`. Stored grants
+are bound to the approved plugin package and shared through the existing grant
+store and Preferences. Plugins shows each approved program's path and version;
+its review action asks before re-approval. `plugin.approve_program` accepts the
+installed package path, its current `approval` hash, and explicit `program` path
+consent, retaining other grants. `plugin.revoke` takes back program approvals
+with the plugin's other grants. No guest can grant itself this permission.
+
+### Versioned host call and results
+
+The additive `craft:host/programs@0.1.0` interface is declared in
+`crates/craft-plugin/wit-host/plugin.wit`. Older components do not import it and
+continue to load unchanged. `plugin check` refuses an import without a program
+declaration; each run call must name a program both declared and granted.
+
+```wit
+run: func(name: string, args: list<string>) -> result<string, string>;
+```
+
+Both arms contain bounded JSON. Success has `exit_code` (integer, or null for a
+signal), `stdout`, `stderr` and `folder`. A nonzero exit is returned to the plugin
+for interpretation; it is not silently treated as success. The two streams retain
+at most 64 KiB each before UTF-8 replacement. `folder` is a host-issued read-only
+file grant name. Use the existing `files.read-file(folder, relative-path)` host
+call to read files written by that process. The plugin cannot nominate a working
+folder. It is always a fresh host-owned temporary folder, private on Unix, kept
+only for this run. Other paths still require the existing explicit file grants.
+
+No shell parses arguments. At most 64 arguments, 4096 bytes per argument and
+65536 bytes total are accepted; NUL bytes are refused. There are at most 16
+program calls per plugin run. Output capture drains continuously without
+unbounded retained buffers. Program execution and identity checks consume the
+remaining run deadline; Cancel or timeout kills and reaps the direct child.
+Programs must leave no background children. The host cannot bound a trusted
+native program's filesystem or memory use; plugin Wasm budgets do not sandbox it.
+
+The error JSON has `code` and `reason`. Stable codes are `permission_denied`
+(undeclared/ungranted), `approval_needed` (changed identity/version),
+`invalid_input` (arguments), `timeout`, `cancelled`, `limit_exceeded`, `unavailable`
+and `io`. Browser builds refuse because they cannot start local programs.
+Flatpak and Snap refuse because this host call does not cross their sandbox.
+This permission is useful for local file processing or out-of-process simulation;
+it is not a service or network interface.

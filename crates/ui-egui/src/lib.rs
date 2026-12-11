@@ -2347,7 +2347,6 @@ impl SolveApp {
         // Commands may start only the apps the user added in Send to App.
         // Every command, so a question asked before an agent's send can show what would start.
         solidcraft_engine::apps::set_targets(&self.preferences.app_targets);
-        solidcraft_engine::converters::set_approved(&self.preferences.approved_converters);
         self.session.set_validation(self.preferences.validation);
         workspace::command_receiver(self, id, &params)?;
         print_face_ui::sync(&mut self.session, &self.preferences);
@@ -2520,7 +2519,7 @@ impl SolveApp {
         };
         // A grant taken back here that the shared store still holds is not taken back: say so.
         let r = match r {
-            Ok(v) if matches!(id.to_ascii_lowercase().as_str(), "plugin.install" | "plugin.remove" | "plugin.revoke") => {
+            Ok(v) if matches!(id.to_ascii_lowercase().as_str(), "plugin.install" | "plugin.remove" | "plugin.revoke" | "plugin.approve_program") => {
                 if id.eq_ignore_ascii_case("plugin.remove")
                     && let Some(plugin) = v.get("id").and_then(Value::as_str)
                 {

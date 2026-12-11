@@ -33,8 +33,6 @@ macro_rules! unpaged_preferences {
             /// The local appearance library the Appearance panel loads whenever it opens (#20361); empty:
             /// none, the panel opens with no library, as it always has. Set by the panel's own checkbox.
             appearance_library: String = String::new();
-            /// Exact local converter invocations the person approved. Commands cannot add approvals.
-            approved_converters: Vec<solidcraft_engine::converters::Converter> = Vec::new();
             /// The programs the user added to the slicer list, newest first.
             custom_slicers: Vec<String> = Vec::new();
             /// Imported theme files (`theme_files`), kept here so they also work in the browser.

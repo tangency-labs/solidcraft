@@ -97,6 +97,9 @@ fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &V
         let host = SolidCraftHost {
             session: session.scratch(),
             input_folders: Vec::new(),
+            program_declarations: Vec::new(),
+            program_approvals: Vec::new(),
+            program_dirs: Vec::new(),
             transaction: None,
             sketch_exits: Vec::new(),
             view: None,

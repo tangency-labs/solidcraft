@@ -16,6 +16,7 @@ pub fn running_jobs() -> Vec<Value> {
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) ask: Option<Ask>,
+    pub(crate) program_review: Option<Value>,
     /// A late folder picker answer belongs only to the review that opened it.
     generation: u64,
     pub(crate) url: Option<String>,
@@ -113,6 +114,21 @@ pub(crate) fn described(app: &mut SolveApp, path: String, plugin: Value) {
         .and_then(|id| app.session.plugin_state.grants.get(id));
     let grants = solidcraft_engine::plugin::Grants {
         package_hash: None,
+        programs: permissions
+            .and_then(|p| p.get("programs"))
+            .cloned()
+            .and_then(|v| serde_json::from_value::<Vec<craft_plugin::programs::Program>>(v).ok())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|p| {
+                solidcraft_engine::plugin::programs::resolve(p).map(|path| craft_plugin::programs::Approval {
+                    name: p.name.clone(),
+                    path,
+                    version: String::new(),
+                    identity: None,
+                })
+            })
+            .collect(),
         command_groups: list(permissions.and_then(|p| p.get("command_groups"))).into_iter().collect(),
         folders: permissions
             .and_then(|p| p.get("files"))
@@ -215,6 +231,12 @@ pub(crate) fn permission_lines(plugin: &Value) -> Vec<String> {
             _ => "prefs.plugin_folder_read",
         });
         lines.push(tr!("prefs.plugin_folder", name = name, access = access));
+    }
+    for value in permissions.and_then(|p| p.get("programs")).and_then(Value::as_array).into_iter().flatten() {
+        if let Ok(p) = serde_json::from_value::<craft_plugin::programs::Program>(value.clone()) {
+            let path = solidcraft_engine::plugin::programs::resolve(&p).unwrap_or_else(|| tr!("plugin_program.missing").into());
+            lines.push(tr!("plugin_program.consent", name = &p.name, path = &path));
+        }
     }
     let opens = list(plugin.get("opens"));
     if !opens.is_empty() {
@@ -322,6 +344,12 @@ fn permission_changes(old: &solidcraft_engine::plugin::Grants, new: &solidcraft_
                 }
             }
         }
+        for program in &grants.programs {
+            entries.insert(
+                (6, format!("{}:{}:{}", program.name, program.path, program.version)),
+                tr!("plugin_program.approved", name = &program.name, path = &program.path, version = &program.version),
+            );
+        }
         if grants.input_folder {
             entries.insert((3, String::new()), tr!("plugin_install.input_folder").to_string());
         }
@@ -342,6 +370,31 @@ fn permission_changes(old: &solidcraft_engine::plugin::Grants, new: &solidcraft_
 
 /// The question, while a plugin waits for it.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    if let Some(params) = app.plugin_install.program_review.clone() {
+        let program = params.get("program").cloned().unwrap_or_default();
+        let name = program.get("name").and_then(Value::as_str).unwrap_or_default();
+        let mut path = program.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
+        let message = tr!("plugin_program.consent", name = name, path = &path);
+        let (closed, action) = ui_kit::Confirm::new(egui::Id::new("plugin_program_review"), "status_warning", tr!("plugin_program.review"))
+            .actions(tr!("plugin_program.approve"), tr!("ui.cancel"), None)
+            .show(ctx, true, |ui| {
+                ui.label(message);
+                ui_kit::text_row(ui, tr!("plugin_program.path"), &mut path, "");
+            });
+        if closed || action == ui_kit::Action::Cancel {
+            app.plugin_install.program_review = None;
+        } else if action == ui_kit::Action::Ok {
+            app.plugin_install.program_review = None;
+            let mut params = params;
+            params["program"]["path"] = json!(path);
+            if let Err(e) = crate::plugins::start_package(app, "plugin.approve_program", params, crate::plugins::PackageAction::Install) {
+                app.set_status(e, true);
+            }
+        } else if let Some(params) = app.plugin_install.program_review.as_mut() {
+            params["program"]["path"] = json!(path);
+        }
+        return;
+    }
     show_url(app, ctx);
     let Some(mut ask) = app.plugin_install.ask.take() else { return };
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
@@ -501,7 +554,7 @@ pub(crate) fn install_now(app: &mut SolveApp, ask: &Ask) {
             })
         })
         .collect();
-    let mut params = json!({"approval": text(&ask.plugin, "approval"), "archive": text(&ask.plugin, "archive"), "replace": replace, "approve":{"command_groups":ask.grants.command_groups,"folders":folders,"fuel":ask.grants.fuel,"memory_mib":ask.grants.memory_mib,"input_folder":ask.grants.input_folder}});
+    let mut params = json!({"approval": text(&ask.plugin, "approval"), "archive": text(&ask.plugin, "archive"), "replace": replace, "approve":{"programs":ask.grants.programs,"command_groups":ask.grants.command_groups,"folders":folders,"fuel":ask.grants.fuel,"memory_mib":ask.grants.memory_mib,"input_folder":ask.grants.input_folder}});
     if let Some(fields) = params.as_object_mut() {
         fields.insert(if ask.plugin.get("source").is_some() { "url" } else { "path" }.into(), json!(ask.path));
     }
@@ -1081,4 +1134,19 @@ fn permission_comparison_checks_exact_access_and_ignores_paths() {
     assert!(added.iter().any(|line| line.contains("data") && line.contains("write")));
     assert!(removed[0].contains("data") && removed[0].contains("read"));
     assert!(added.iter().chain(&removed).all(|line| !line.contains("/private/")));
+}
+
+#[cfg(test)]
+#[test]
+fn installed_program_consent_names_path_and_replacement_permission() {
+    let _language = solidcraft_ui_text::scope("en");
+    let permissions = json!({"permissions":{"programs":[{"name":"worker","environment":"WORKER_PROGRAM"}]}});
+    let lines = permission_lines(&permissions);
+    assert!(lines.iter().any(|s| s.contains("worker") && s.contains("not sandboxed")));
+    let old = solidcraft_engine::plugin::Grants::default();
+    let mut new = old.clone();
+    new.programs.push(craft_plugin::programs::Approval { name: "worker".into(), path: "/opt/worker".into(), version: "1".into(), identity: None });
+    let (added, removed) = permission_changes(&old, &new);
+    assert!(added.iter().any(|s| s.contains("worker") && s.contains("/opt/worker")));
+    assert!(removed.is_empty());
 }

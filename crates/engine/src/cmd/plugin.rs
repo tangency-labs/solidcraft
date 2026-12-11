@@ -26,6 +26,10 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("plugin.edit", "Edit Plugin Operation", checked!("plugin.edit", edit)).icon("edit").noundo().read_only().doc_only()
         .contract(&TypedContract::<EditParams>::new()).output(output_schema_for::<RunResult>)
         .params("plugin, entry, params: open the normal form through ui.start; scripts and MCP receive interactive_required; call the entry with params instead"),
+    CommandSpec::new("plugin.approve_program", "Approve Plugin Program", checked!("plugin.approve_program", approve_program)).noundo().doc_only()
+        .contract(&TypedContract::<crate::schema::plugin::ApproveProgramParams>::new())
+        .output(output_schema_for::<crate::schema::plugin::ApproveProgramResult>)
+        .params("path, approval: installed package and exact approved package hash; program: explicit name and resolved absolute path consent; rechecks the program identity and version"),
     CommandSpec::new("plugin.grants", "Plugin Approvals", checked!("plugin.grants", grants)).icon("inspect").noundo().doc_only()
         .contract(&TypedContract::<GrantsParams>::new()).output(output_schema_for::<GrantsResult>)
         .params("What the user approved for each plugin (command groups, folders, memory, input_folder), the package each approval is bound to and its status: current, changed (install and approve again), not_installed or unreadable; runs no plugin code"),
@@ -470,6 +474,7 @@ fn grants(s: &mut Session, _p: &Value) -> Result<Value> {
                 id: id.clone(),
                 status,
                 package_hash: grants.package_hash.clone(),
+                programs: grants.programs.clone(),
                 command_groups: grants.command_groups.clone(),
                 folders: grants.folders.clone(),
                 fuel: grants.fuel,
@@ -601,4 +606,34 @@ fn precompile(s: &mut Session, p: &Value) -> Result<Value> {
         let _ = (s, p);
         Err(bad("plugin.precompile", "plugin precompilation requires the plugins feature and a native x86-64 or AArch64 build"))
     }
+}
+
+fn approve_program(s: &mut Session, p: &Value) -> Result<Value> {
+    let p: crate::schema::plugin::ApproveProgramParams =
+        serde_json::from_value(p.clone()).map_err(|e| bad("plugin.approve_program", e.to_string()))?;
+    let package = plugin::with_installed(s, &p.path, || plugin::read_package(&p.path))?;
+    if package.approval != p.approval {
+        return Err(bad("plugin.approve_program", "package changed; review the installation again"));
+    }
+    let declaration = package
+        .manifest
+        .runtime
+        .as_ref()
+        .and_then(|r| r.permissions.programs.iter().find(|x| x.name == p.program.name))
+        .ok_or_else(|| bad("plugin.approve_program", "program not declared"))?;
+    let mut grants = s
+        .plugin_state
+        .grants
+        .get(&package.manifest.id)
+        .filter(|g| g.package_hash.as_ref() == Some(&p.approval))
+        .cloned()
+        .ok_or_else(|| bad("plugin.approve_program", "install and approve this package first"))?;
+    let approved = plugin::programs::approve(declaration, &p.program).map_err(|e| bad("plugin.approve_program", e.to_string()))?;
+    grants.programs.retain(|g| g.name != approved.name);
+    grants.programs.push(approved);
+    let root = s.plugin_state.plugins_dir().ok_or_else(|| bad("plugin.approve_program", "plugins folder unavailable"))?;
+    plugin::grant_store::write(&root, &package.manifest.id, &grants).map_err(|e| bad("plugin.approve_program", e))?;
+    let id = package.manifest.id;
+    s.plugin_state.grants.insert(id.clone(), grants);
+    Ok(json!({"approved":true,"id":id}))
 }

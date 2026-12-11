@@ -25,3 +25,9 @@ interface limits {
     }
     get: func() -> execution-limits;
 }
+
+// Additive host interface; existing plugin worlds and imports remain unchanged.
+interface programs {
+    // Success and failure are bounded JSON records documented in plugin-runtime.md.
+    run: func(name: string, args: list<string>) -> result<string, string>;
+}

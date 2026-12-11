@@ -474,6 +474,8 @@ pub enum GrantStatus {
 /// What the user approved for one plugin.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StoredGrant {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub programs: Vec<craft_plugin::programs::Approval>,
     pub id: String,
     pub status: GrantStatus,
     /// The exact manifest and component approved (`approval` of `plugin.install`); none for a
@@ -517,6 +519,9 @@ pub struct RevokeResult {
 #[serde(deny_unknown_fields)]
 pub struct InstallApproval {
     #[serde(default)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub programs: Vec<craft_plugin::programs::Approval>,
+    #[serde(default)]
     pub command_groups: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub folders: Vec<ApprovedFolder>,
@@ -546,6 +551,7 @@ impl From<InstallApproval> for crate::plugin::Grants {
     fn from(approve: InstallApproval) -> Self {
         Self {
             package_hash: None,
+            programs: approve.programs,
             command_groups: approve.command_groups,
             folders: approve
                 .folders
@@ -740,4 +746,17 @@ pub struct ScreenRunResult {
     pub action: ScreenAction,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApproveProgramParams {
+    pub path: String,
+    pub approval: String,
+    pub program: craft_plugin::programs::Approval,
+}
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ApproveProgramResult {
+    pub approved: bool,
+    pub id: String,
 }

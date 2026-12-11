@@ -58,7 +58,8 @@ Declare `commands@0.2`, exact command ids, entry schemas and only required permi
 Folder names and command groups request access; only the user's grants authorize it.
 
 For a large command list, declare `host_calls` in `runtime.limits`; omission keeps 256.
-The guest compute deadline defaults to 5000 ms and excludes native host work. Raising the
+The guest compute deadline defaults to 5000 ms and excludes native host work, except
+installed-program identity checks and execution, which consume the run deadline. Raising the
 request needs the user's `max_host_calls` or `max_deadline_ms` ceiling raised in Preferences
 or the `--plugin-limits` file. Changing a request changes the content hash: inspect again
 and obtain approval. Never treat an inspected hash as consent or retry automatically.
@@ -73,3 +74,23 @@ raised ceiling for larger requests. An `over_ceiling` names host policy; `exhaus
 the manifest budget. Follow each error's named limit instead of raising unrelated budgets.
 Ship a zip containing the manifest and component, without source or tests. Review its
 dry-run installation result before authorized installation or execution.
+
+## Installed programs
+
+Use `runtime.permissions.programs` for a separately installed local program.
+Declare a name, OS-specific PATH basenames or absolute install paths, optionally
+an environment override and `version_args`. Ask only for the programs needed.
+The user must approve each resolved absolute path through `plugin.install`'s
+`approve.programs`. The host records file identity and may probe JSON `version`
+only after path consent. Never execute a probe while discovering a program.
+
+Import the additive `craft:host/programs@0.1.0` interface from the host WIT.
+`run(name, args)` returns success/error JSON strings. Interpret the exit code,
+bounded stdout/stderr and `folder` read grant; read generated files with the
+existing files host calls and relative paths. Respect `approval_needed`: ask the
+person to review that program in Plugins, never retry with another executable.
+Revoking plugin approvals revokes its programs too. Browser, Flatpak and Snap
+hosts return `unavailable`. See the runtime reference for argument/capture limits,
+timeout and Cancel. Native programs are not sandboxed by the host, so consent
+covers their full account permissions. There is no plugin network permission.
+File types remain the plugin's existing importer declarations.

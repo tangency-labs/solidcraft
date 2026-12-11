@@ -37,7 +37,18 @@ pub fn folder(plugins: &Path) -> PathBuf {
 /// absolute folders.
 pub fn valid_record(grants: &Grants) -> bool {
     let mut names = BTreeSet::new();
+    let mut programs = BTreeSet::new();
     grants.package_hash.as_deref().is_none_or(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        && grants.programs.len() <= 16
+        && grants.programs.iter().all(|p| {
+            valid_id(&p.name)
+                && programs.insert(&p.name)
+                && Path::new(&p.path).is_absolute()
+                && p.path.len() <= 4096
+                && !p.path.chars().any(char::is_control)
+                && p.version.len() <= 128
+                && p.identity.as_ref().is_some_and(|i| i.sha256.len() == 64 && i.sha256.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
         && grants.command_groups.len() <= COMMAND_GROUPS.len()
         && grants.command_groups.iter().all(|group| COMMAND_GROUPS.contains(&group.as_str()))
         && grants.fuel.is_none_or(|fuel| (1..=MAX_APPROVED_FUEL).contains(&fuel))
