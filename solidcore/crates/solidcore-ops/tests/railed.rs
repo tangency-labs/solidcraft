@@ -14,8 +14,7 @@ use common::edge_at;
 use solidcore_ops::make_cylinder;
 use solidcore_ops::sweep::railed::{
     loft_blend, loft_rails, open_section_turns, point_frames, polyline_rail, position_frames,
-    section_frames,
-    BlendFrame, Continuity, RailFit, RailLoft, RailSection,
+    section_frames, BlendFrame, Continuity, RailFit, RailLoft, RailSection,
 };
 use solidcore_ops::sweep::Curve;
 use solidcore_ops::Error;

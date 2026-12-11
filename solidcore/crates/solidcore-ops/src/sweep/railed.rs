@@ -634,11 +634,12 @@ pub fn point_frames(
 /// # Errors
 /// [`Error::Argument`] for a `leave` that is not finite or has no length.
 pub fn position_frames(stations: &[[f64; 3]], leave: [f64; 3]) -> Result<Vec<BlendFrame>> {
-    let l = Vec3::new(leave[0], leave[1], leave[2]);
-    let unit = l.unitize().ok().filter(|u| u.x.is_finite() && u.y.is_finite() && u.z.is_finite());
-    let Some(unit) = unit.filter(|_| leave.iter().all(|x| x.is_finite())) else {
+    let finite = leave.iter().all(|x| x.is_finite());
+    let unit = Vec3::new(leave[0], leave[1], leave[2]).unitize();
+    let unit = unit.map_err(|_| Error::Argument)?;
+    if !finite {
         return Err(Error::Argument);
-    };
+    }
     Ok(stations
         .iter()
         .map(|&p| BlendFrame {
