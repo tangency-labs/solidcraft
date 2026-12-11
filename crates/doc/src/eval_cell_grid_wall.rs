@@ -282,6 +282,7 @@ fn master_body(m: &SectorMaster) -> Result<Body> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// A sector `[r_in, r_out] × [z0, z1]` about world Z, its section in the XZ half-plane x > 0.
     fn sector(r: [f64; 2], z: [f64; 2], sweep: f64) -> SectorMaster {
@@ -305,7 +306,8 @@ mod tests {
             holes: vec![],
         };
         let b = kernel::revolve(&plane, &[rect], Vec2::ZERO, Vec2::Y, 0.5).unwrap().pop().unwrap();
-        let (c, s) = (11.0 * 0.25_f64.cos(), 11.0 * 0.25_f64.sin());
+        let (s, c) = 0.25_f64.det_sin_cos();
+        let (c, s) = (11.0 * c, 11.0 * s);
         assert!(b.contains(Vec3::new(c, -s, 2.5)), "toward the normal −Y");
         assert!(!b.contains(Vec3::new(c, s, 2.5)), "not toward +Y");
     }
@@ -314,7 +316,8 @@ mod tests {
     #[test]
     fn a_master_turns_right_handed_about_its_plane_y() {
         let b = master_body(&sector([10.0, 12.0], [0.0, 5.0], 0.5)).unwrap();
-        let (c, s) = (11.0 * 0.25_f64.cos(), 11.0 * 0.25_f64.sin());
+        let (s, c) = 0.25_f64.det_sin_cos();
+        let (c, s) = (11.0 * c, 11.0 * s);
         assert!(b.contains(Vec3::new(c, s, 2.5)), "toward +Y");
         assert!(!b.contains(Vec3::new(c, -s, 2.5)), "not toward −Y");
         // Turned about −Z instead (the section, along −Z, now spans z −5 to 0), the same sweep
@@ -374,7 +377,8 @@ mod tests {
         // Moved by it, a sector lands where the placement says.
         let b = master_body(&sector([10.0, 12.0], [0.0, 1.0], 0.2)).unwrap();
         let moved = kernel::transform_matrix(&b, m).unwrap();
-        let (c, s) = (11.0 * 0.1_f64.cos(), 11.0 * 0.1_f64.sin());
+        let (s, c) = 0.1_f64.det_sin_cos();
+        let (c, s) = (11.0 * c, 11.0 * s);
         assert!(moved.contains(Vec3::new(-s, c, 5.5)), "a quarter turn on and 5 up");
     }
 }
