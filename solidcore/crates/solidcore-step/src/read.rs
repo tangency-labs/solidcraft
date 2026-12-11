@@ -839,7 +839,7 @@ impl<'a> Reader<'a> {
                 if w.len() != nu {
                     return Err("weights do not match the control net".into());
                 }
-                Some(w.iter().map(|row| weights(Some(row), nv)).collect::<R<_>>()?)
+                Some(w.iter().map(|row| weights(Some(row), nv)).collect::<R<Vec<_>>>()?)
             }
             None => None,
         };
