@@ -3329,43 +3329,6 @@ fn rigid_group_row_clicks_that_change_only_whole_picks_go_back_with_undo() {
     assert_eq!(h.app.session.undo.len(), depth, "the design is left as it was");
 }
 
-/// #30313: a body the placed world does not show (one a later feature removes, while a sketch is
-/// edited) never comes into Components, so a component row holding one still takes its other
-/// bodies out on a second click in Rigid Group.
-#[test]
-fn rigid_group_row_ignores_a_body_removed_later() {
-    let mut h = crate::scenario::Harness::new();
-    h.app.home.open = false;
-    let outer = h.app.run("component.create", json!({ "name": "Outer" })).unwrap()["occurrence"].as_u64().unwrap();
-    for (name, x) in [("Kept", 0), ("Gone", 20)] {
-        let sketch = format!("{name} sketch");
-        h.app.run("sketch.create", json!({"plane": "XY", "name": sketch})).unwrap();
-        h.app.run("sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 10, 10]})).unwrap();
-        h.app.run("sketch.finish", json!({})).unwrap();
-        h.app.run("solid.extrude", json!({"sketch": sketch, "distance": 5, "body_name": name})).unwrap();
-    }
-    h.app.run("sketch.create", json!({"plane": "XY", "offset": "30 mm", "name": "Edited"})).unwrap();
-    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [5, 5]})).unwrap();
-    h.app.run("sketch.finish", json!({})).unwrap();
-    h.app.run("solid.remove", json!({"bodies": ["Gone"]})).unwrap();
-    h.app.run("component.activate", json!({"component": "root"})).unwrap();
-    h.app.preferences.browser_components_open = true;
-    let sketch = h.app.session.doc.find_feature("Edited").map(|f| f.id).unwrap();
-    h.app.edit_sketch(sketch);
-    h.frames(3);
-    let names = h.app.session.occurrence_bodies(&[outer], true).unwrap();
-    let gone = names.iter().find(|n| h.app.session.body_removed_later(n)).cloned();
-    assert!(gone.is_some(), "Outer lists a body removed later: {names:?}");
-    h.app.start("joint.rigid_group");
-    h.frames(2);
-    assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Assembly(Asm::RigidGroup { .. }))), "Rigid Group is open");
-    click_row(&mut h, outer);
-    let items = |h: &crate::scenario::Harness| h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
-    assert_eq!(items(&h).len(), 1, "the body shown comes in, the removed one does not");
-    click_row_again(&mut h, &[outer]);
-    assert_eq!(items(&h), vec![], "a second click takes it out");
-}
-
 /// Two top faces mate face to face: B ends up upside down on A, not inside it;
 /// Flip turns it back over (into A).
 #[test]

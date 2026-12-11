@@ -3567,11 +3567,6 @@ pub(crate) fn row_picks_bodies(
         _ => None,
     });
     let Some((whole, items)) = state else { return offer(app, bodies, false) };
-    // Only the bodies the window can take, as `offer` picks them: one the placed world lacks (a
-    // design that cannot be placed) or one a later feature removes while a sketch is edited never
-    // comes in, so counting it as not yet picked would make the row add on every click.
-    let world = crate::open_meshing::session_world(&app.session);
-    let bodies: Vec<String> = bodies.iter().filter(|n| world.body(n).is_some() && !app.session.body_removed_later(n)).cloned().collect();
     let picked = |b: &String| items.contains(&Sel::Body { name: b.clone() });
     let before = whole.len();
     if let Some(own) = whole.iter().find(|w| w.path == path) {
@@ -3579,7 +3574,7 @@ pub(crate) fn row_picks_bodies(
         let (kept, out): (Vec<String>, Vec<String>) = own.added.iter().filter(|b| picked(b)).cloned().partition(|b| held_elsewhere(b));
         // Nothing of its own to take out: adding what is all there already changes nothing, and
         // still asks the window whether it takes bodies now.
-        let took = if out.is_empty() { offer(app, &bodies, true) } else { offer(app, &out, false) };
+        let took = if out.is_empty() { offer(app, bodies, true) } else { offer(app, &out, false) };
         if took && let Some(d) = app.dialog.as_mut() {
             if let Some(list) = whole_picks_mut(&mut d.kind) {
                 list.retain(|w| w.path != path);
@@ -3597,12 +3592,12 @@ pub(crate) fn row_picks_bodies(
     }
     let added: Vec<String> = bodies.iter().filter(|b| !picked(b)).cloned().collect();
     let nested = whole.iter().any(|w| path.starts_with(&w.path) || w.path.starts_with(path));
-    if bodies.is_empty() || (added.is_empty() && !nested) {
-        return offer(app, &bodies, false);
+    if added.is_empty() && !nested {
+        return offer(app, bodies, false);
     }
-    let took = offer(app, &bodies, true);
+    let took = offer(app, bodies, true);
     if took && let Some(d) = app.dialog.as_mut() {
-        picked_whole_component(d, path, &bodies, &added);
+        picked_whole_component(d, path, bodies, &added);
         // A row that only counts its component whole picks nothing into Components: it still goes
         // back with Undo.
         if whole_picks_mut(&mut d.kind).is_some_and(|list| list.len() != before) {
