@@ -998,8 +998,9 @@ fn the_assembly_sheet_keeps_its_parts_list_revisions_and_tag_through_the_model()
     assert_eq!(counted(&mut s), first_level(2));
     assert_eq!(printed(&mut s), (items.clone(), revisions.clone(), record.clone()), "a model edit leaves the drawing alone");
 
-    // Saved and opened again: the same SVG, list, revisions, tag and record.
-    let svg = |s: &mut Session| exec(s, "drawing.export", json!({"sheet": "Sheet 1"}))["svg"].as_str().unwrap().to_string();
+    // Saved and opened again: the same SVG, list, revisions, tag and record. By kind of line, so the
+    // colours below are written (an export is all black when not asked, #18991).
+    let svg = |s: &mut Session| exec(s, "drawing.export", json!({"sheet": "Sheet 1", "lines": "kinds"}))["svg"].as_str().unwrap().to_string();
     parts_on_paper(&s, "rows");
     revisions_on_paper(&s, &["1", "3"]);
     w23_assert_assembly_annotations(&s, &balloons, tag_id);
