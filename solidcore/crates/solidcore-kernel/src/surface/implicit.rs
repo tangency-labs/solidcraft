@@ -346,7 +346,7 @@ impl PatchEquation for ConicSection {
             wmax,
         } = moved(p, q, points, origin);
         let dot = |v: Vec3| xs[0].combine(v.x, &xs[1], v.y).combine(1.0, &xs[2], v.z);
-        let (f, scale, degree) = match *self {
+        let (f, scale, degree, slack) = match *self {
             Self::Sweep {
                 forms,
                 offsets,
@@ -364,7 +364,7 @@ impl PatchEquation for ConicSection {
                 let scale = m(f1, o1, size) * m(f1, o1, absolute)
                     + k * (m(f0, o0, size) * m(f2, o2, absolute)
                         + m(f0, o0, absolute) * m(f2, o2, size));
-                (f, scale, 2)
+                (f, scale, 2, 0.0)
             }
             Self::Turn {
                 axis,
@@ -392,7 +392,6 @@ impl PatchEquation for ConicSection {
                 let h = m1
                     .combine(2.0 * a1, &m2, -k * a0)
                     .combine(1.0, &m0, -k * a2);
-                let f = g.mul(&g).combine(1.0, &rho2.mul(&h.mul(&h)), -1.0);
                 // rho^2 <= |X|^2 <= 3 size^2
                 let (r2, r2a) = (3.0 * size * size, 3.0 * size * absolute);
                 let mm = |b: f64, c: f64, at: f64| b.abs() * at + c.abs() * wmax;
@@ -407,10 +406,25 @@ impl PatchEquation for ConicSection {
                 let gma = ka * r2a + n1 * x1 + k * (n0 * x2 + x0 * n2);
                 let hm = 2.0 * a1.abs() * n1 + k * (a0.abs() * n2 + a2.abs() * n0);
                 let hma = 2.0 * a1.abs() * x1 + k * (a0.abs() * x2 + a2.abs() * x0);
-                (f, gm * gma + r2 * hm * hma, 4)
+                // H = hz z + hw W. Where both vanish to their rounding (a section whose turn is
+                // even in rho, as a circle about a centre on the axis: a sphere), the section is
+                // G + rho H = 0 with rho H within `slack`, so G itself is checked: squared, a
+                // patch 1e-7 off would pass (G^2 ~ 1e-14 under the quartic's rounding).
+                let hz = 2.0 * a1 * b1 - k * (a0 * b2 + a2 * b0);
+                let hw = 2.0 * a1 * c1 - k * (a0 * c2 + a2 * c0);
+                let hz_size = 2.0 * (a1 * b1).abs() + k * ((a0 * b2).abs() + (a2 * b0).abs());
+                let hw_size = 2.0 * (a1 * c1).abs() + k * ((a0 * c2).abs() + (a2 * c0).abs());
+                if hz.abs() <= gamma(4) * hz_size && hw.abs() <= gamma(4) * hw_size {
+                    // |rho| <= √3 size and |z| <= √3 size, both under 2 size
+                    let slack = 2.0 * size * (2.0 * size * hz.abs() + wmax * hw.abs());
+                    (g, gma, 2, slack)
+                } else {
+                    let f = g.mul(&g).combine(1.0, &rho2.mul(&h.mul(&h)), -1.0);
+                    (f, gm * gma + r2 * hm * hma, 4, 0.0)
+                }
             }
         };
-        let tol = gamma(4 * degree * (p + 1) * (q + 1) + 16) * scale;
+        let tol = gamma(4 * degree * (p + 1) * (q + 1) + 16) * scale + slack;
         let least_weight = ws.c.iter().copied().fold(f64::INFINITY, f64::min);
         Residual {
             coefficients: f.c,
@@ -1595,14 +1609,16 @@ struct Residual {
 }
 
 impl Residual {
-    /// Every coefficient within its rounding (not a number is not).
+    /// Every coefficient within its rounding (not a number is not). A rounding that overflowed
+    /// bounds nothing, so an infinite one, or an infinite coefficient, is not within.
     fn within(&self) -> bool {
-        self.coefficients.iter().all(|v| {
-            matches!(
-                v.abs().partial_cmp(&self.tol),
-                Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
-            )
-        })
+        self.tol.is_finite()
+            && self.coefficients.iter().all(|v| {
+                matches!(
+                    v.abs().partial_cmp(&self.tol),
+                    Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
+                )
+            })
     }
 }
 
@@ -4745,6 +4761,95 @@ mod tests {
                 !lies_on_conic(&net, &turn(w * 1.01)).unwrap(),
                 "centre {centre:?}: weight 1 % off"
             );
+        }
+    }
+
+    /// #30689 review: a bilinear patch (weights 1) of four corners, row by row.
+    fn bilinear(corners: [[f64; 3]; 4]) -> BSplineSurface {
+        let points = corners.map(|[x, y, z]| Point3::new(x, y, z));
+        BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 1,
+            v_degree: 1,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[2, 2],
+            v_multiplicities: &[2, 2],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(&[1.0; 4]),
+            uv_domain: None,
+        })
+        .unwrap()
+    }
+
+    /// #30689 review: the unit circle about the Z axis turns into the unit sphere, whose
+    /// equation is even in rho (H = 0), so the squared one would be G^2: a patch 1e-7 off the
+    /// sphere has G^2 ~ 4e-14, under the quartic's rounding (~3e-12), and passed. It is
+    /// refused, while the exact octant of the sphere still lies on it. And a sweep whose
+    /// forms are near the largest double (1e154) overflows its rounding to infinity, under
+    /// which every coefficient passed: a patch off that section is refused, as it is with
+    /// forms of 1e150, whose rounding stays finite.
+    #[test]
+    fn a_conic_check_holds_to_rounding_on_a_sphere_and_with_huge_forms() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let sphere = ConicSection::Turn {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            forms: [[0.0, -1.0, 1.0], [1.0, 1.0, -1.0], [-1.0, 0.0, 1.0]],
+            weight: w,
+        };
+        let (e, top) = (1e-7, 1.0 + 1e-7);
+        let off = bilinear([[0.0, 0.0, top], [e, 0.0, top], [0.0, e, top], [e, e, top]]);
+        assert!(
+            !lies_on_conic(&off, &sphere).unwrap(),
+            "a patch 1e-7 off the sphere"
+        );
+        let quarter = [([1.0, 0.0], 1.0), ([1.0, 1.0], w), ([0.0, 1.0], 1.0)];
+        let mut points = Vec::new();
+        let mut weights = Vec::new();
+        for &([rho, z], ws) in &quarter {
+            for &([cx, cy], wc) in &quarter {
+                points.push(Point3::new(rho * cx, rho * cy, z));
+                weights.push(ws * wc);
+            }
+        }
+        let octant = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 2,
+            v_degree: 2,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[3, 3],
+            v_multiplicities: &[3, 3],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(&weights),
+            uv_domain: None,
+        })
+        .unwrap();
+        assert!(
+            lies_on_conic(&octant, &sphere).unwrap(),
+            "the sphere's own octant"
+        );
+        let sweep = |a: f64| ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(a, 0.0, 0.0),
+                Vec3::new(-a, -a, 0.0),
+                Vec3::new(0.0, a, 0.0),
+            ],
+            offsets: [0.0, 1.0, 0.0],
+            weight: w,
+        };
+        let strip = bilinear([
+            [0.9, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.9, 0.001, 0.0],
+            [1.0, 0.001, 0.0],
+        ]);
+        for a in [1e150, 1e154] {
+            assert!(!lies_on_conic(&strip, &sweep(a)).unwrap(), "forms of {a:e}");
         }
     }
 
