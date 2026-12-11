@@ -382,7 +382,7 @@ fn get(out: &[Vec3], idx: usize) -> Result<Vec3> {
 /// Returns `false`, writing nothing, and the existing path runs: where the base cannot give
 /// the order `hod + 2`; where `|Bu x Bv|` is not negligible against `G` over the inward
 /// `span` (the point is regular and keeps the normal of its actual tangents); and where
-/// `|G| < EFF_ZERO` (no limit normal).
+/// `|G| < tol` (no limit normal), as main's limit declines.
 #[allow(clippy::too_many_arguments)]
 fn collapsed_boundary_limit(
     k: &Kernel,
@@ -394,6 +394,7 @@ fn collapsed_boundary_limit(
     only_upper_half: bool,
     (across_u, sign): (bool, f64),
     span: f64,
+    tol: f64,
     offset_distance: f64,
     out: &mut [Vec3],
 ) -> Result<bool> {
@@ -407,7 +408,11 @@ fn collapsed_boundary_limit(
         Failure::new(OP_EVAL, SurfaceFailure::Defect { why }).into_error()
     };
     let order = hod + 2;
-    let Some(m) = ignored(surface.evaluate_simple(
+    // SrfInVolume reports its order cap as invalid input, not as DerivativeOrderTooHigh
+    if order > 3 && matches!(surface.kind(), SurfaceKind::SrfInVolume(_)) {
+        return Ok(false);
+    }
+    let m = match surface.evaluate_simple(
         k,
         uv,
         order,
@@ -418,9 +423,17 @@ fn collapsed_boundary_limit(
             only_upper_half: true,
             non_zero_tangents: false,
         },
-    ))?
-    else {
-        return Ok(false);
+    ) {
+        Ok(m) => m,
+        Err(e)
+            if matches!(
+                e.surface_failure(),
+                Some(SurfaceFailure::DerivativeOrderTooHigh { .. })
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
     };
     let d = |i: usize, j: usize| at(&m, i, j);
     let binomial = |n: usize, r: usize| -> Result<f64> {
@@ -461,10 +474,10 @@ fn collapsed_boundary_limit(
 
     let c = g(0, 0)?;
     let m_len = c.length();
-    if d(1, 0)?.cross(d(0, 1)?).length() > 10.0 * EFF_ZERO * m_len * span {
+    if d(1, 0)?.cross(d(0, 1)?).length() > 10.0 * EFF_ZERO * m_len * (1.0 + span) {
         return Ok(false);
     }
-    if m_len < EFF_ZERO {
+    if m_len < tol {
         // No limit normal either (a higher-order degenerate pole): the existing path runs.
         return Ok(false);
     }
@@ -2149,6 +2162,7 @@ impl OffsetSurface {
                     only_upper_half,
                     across,
                     span,
+                    tol,
                     offset_distance,
                     out,
                 )? {
@@ -4430,8 +4444,8 @@ mod tests {
     }
 
     /// A third-order limit needs base derivatives of order 5, past the evaluator's largest
-    /// order: the request keeps the path it had (a success; its derivatives at the pole are
-    /// not the limits, #13610 stays open for them) instead of failing.
+    /// order: the request keeps main's path and values (not the limits, #13610 stays open
+    /// for them), recorded on main cc04a168c4e.
     #[test]
     fn issue_13610_third_order_request_at_a_pole_keeps_its_status() {
         let k = &Kernel::default();
@@ -4441,6 +4455,106 @@ mod tests {
             .evaluate_simple(k, uv, 3, 0, flags(false, false))
             .unwrap();
         assert!((m[0][0] - off.evaluate_point(k, uv).unwrap()).length() < 1e-12);
+        assert!((m[1][0].y - 1.154_697_275_438_388).abs() < 1e-12, "{:?}", m[1][0]);
+        let d3 = -1.103_243_879_687_360_9e22;
+        assert!((m[3][0].y - d3).abs() < 1e-9 * d3.abs(), "{:?}", m[3][0]);
+    }
+
+    /// An offset of the dome in a twist volume (`SrfInVolume`, which reports its order cap 3
+    /// as invalid input): first order takes the limit; second order keeps main's values,
+    /// recorded on main cc04a168c4e, instead of failing.
+    #[test]
+    fn issue_13610_srf_in_volume_pole_declines_where_the_base_stops_at_order_3() {
+        use crate::surface::srf_in_volume::SrfInVolume;
+        use crate::surface::twist_volume::TwistVolume;
+        let k = &Kernel::default();
+        let volume = TwistVolume::create(Vec3::ZERO, Vec3::Z, Vec3::X, 4.0, 1e-3);
+        let base = SrfInVolume::new(k, dome_13610().base_surface().clone(), true, volume, 0, 3);
+        let base = Surface::from(base.unwrap());
+        let off = OffsetSurface::new(k, 0.2, base, true, SS_UMIN).unwrap();
+        let uv = Point2::new(0.0, 0.5);
+        let e = off
+            .base_surface()
+            .evaluate_simple(k, uv, 4, 4, flags(false, true))
+            .unwrap_err();
+        assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput);
+        let near = off
+            .evaluate_simple(k, Point2::new(1e-6, 0.5), 1, 1, flags(false, false))
+            .unwrap();
+        for (hu, hv) in [(1, 0), (0, 1)] {
+            let m = off
+                .evaluate_simple(k, uv, hu, hv, flags(false, false))
+                .unwrap();
+            assert!(
+                (m[hu][hv] - near[hu][hv]).length() < 1e-4,
+                "({hu},{hv}) {:?} vs {:?}",
+                m[hu][hv],
+                near[hu][hv]
+            );
+        }
+        let m = off
+            .evaluate_simple(k, uv, 1, 1, flags(false, false))
+            .unwrap();
+        let main_d11 = -30_165_867_485.733_59;
+        assert!(
+            (m[1][1].y - main_d11).abs() < 1e-9 * main_d11.abs(),
+            "{:?}",
+            m[1][1]
+        );
+    }
+
+    /// Where the limit declines, the request keeps main's status, recorded on main
+    /// cc04a168c4e: `|G|` below the tolerance (a pole whose first two rows coincide), both
+    /// sides collapsed (a corner), and neither side collapsed (`Bu` vanishing at one boundary
+    /// point only, where main's values are huge).
+    #[test]
+    fn issue_13610_limit_declines_keep_mains_status() {
+        let k = &Kernel::default();
+        let no_normal = |off: &OffsetSurface, uv: Point2| {
+            for (hu, hv, upper) in [(1, 1, false), (2, 2, true)] {
+                let e = off
+                    .evaluate_simple(k, uv, hu, hv, flags(false, upper))
+                    .unwrap_err();
+                assert_eq!(
+                    e.surface_failure(),
+                    Some(&SurfaceFailure::NoNormal),
+                    "({hu},{hv},{upper})"
+                );
+            }
+        };
+        let mut rows = DOME_13610_ROWS;
+        rows[1] = rows[0];
+        no_normal(
+            &dome_13610_with(&rows, 0.2, SS_UMIN),
+            Point2::new(0.0, 0.5),
+        );
+
+        let mut rows = DOME_13610_ROWS;
+        for row in &mut rows {
+            row[0] = DOME_13610_ROWS[0][0];
+        }
+        no_normal(
+            &dome_13610_with(&rows, 0.2, SS_UMIN | SS_VMIN),
+            Point2::new(0.0, 0.0),
+        );
+
+        let c = [0.0, 1.0, 2.0, 3.0];
+        let mut rows: [[[f64; 3]; 4]; 4] =
+            std::array::from_fn(|i| std::array::from_fn(|j| [c[i], c[j], 0.0]));
+        for (j, p) in rows[1].iter_mut().enumerate() {
+            let s = if j >= 2 { -1.0 } else { 1.0 };
+            *p = [s * 0.25, c[j], s * 0.1];
+        }
+        let off = dome_13610_with(&rows, 0.2, SS_UMIN);
+        let m = off
+            .evaluate_simple(k, Point2::new(0.0, 0.5), 1, 1, flags(false, false))
+            .unwrap();
+        let main_d10 = 20_062_695_924.764_893;
+        assert!(
+            (m[1][0].x - main_d10).abs() < 1e-9 * main_d10,
+            "{:?}",
+            m[1][0]
+        );
     }
 
     /// An offset by 2 of a Step-wrapped base, whose evaluator stops at order 3, with its
@@ -4452,9 +4566,9 @@ mod tests {
         OffsetSurface::new(&k, 2.0, base, true, SS_UNKNOWN).unwrap()
     }
 
-    /// At a pole of a base that stops at order 3: first-order requests succeed with the
-    /// limit (`point` within 1e-6 of `want_point`, first derivatives within 1e-6 of those at
-    /// `inside`); second-order ones need the base's order 4, so the limit declines and they
+    /// At a pole of a base that stops at order 3: `evaluate_point` is within 1e-6 of
+    /// `want_point`; requests of orders 0 and 1 succeed with that point (to 1e-12) and first
+    /// derivatives within 1e-6 of those at `inside`; second-order ones need the base's order 4, so the limit declines and they
     /// keep main's status, `NoNormal`.
     fn assert_capped_base_pole(off: &OffsetSurface, uv: Point2, inside: Point2, want_point: Vec3) {
         let k = &Kernel::default();
@@ -4465,7 +4579,9 @@ mod tests {
                 .surface_failure(),
             Some(&SurfaceFailure::DerivativeOrderTooHigh { max: 3 })
         );
-        for (hu, hv, upper) in [(1, 0, false), (0, 1, false), (1, 1, true)] {
+        let point = off.evaluate_point(k, uv).unwrap();
+        assert!((point - want_point).length() < 1e-6, "point {point:?}");
+        for (hu, hv, upper) in [(0, 0, false), (1, 0, false), (0, 1, false), (1, 1, true)] {
             let m = off
                 .evaluate_simple(k, uv, hu, hv, flags(false, upper))
                 .unwrap();
@@ -4473,8 +4589,8 @@ mod tests {
                 .evaluate_simple(k, inside, hu, hv, flags(false, upper))
                 .unwrap();
             assert!(
-                (m[0][0] - want_point).length() < 1e-6,
-                "({hu},{hv}) point {:?}",
+                (m[0][0] - point).length() < 1e-12,
+                "({hu},{hv}) point {:?} vs {point:?}",
                 m[0][0]
             );
             for (i, j) in [(1, 0), (0, 1)] {
@@ -4529,8 +4645,9 @@ mod tests {
         );
     }
 
-    /// The apex of a Step-wrapped cone: main fails there at every order (`NoNormal`); first
-    /// order now takes the limit along the ruling.
+    /// The apex of a Step-wrapped cone: main's `evaluate_simple` fails there at every order
+    /// (`NoNormal`) while its `evaluate_point` succeeds; orders 0 and 1 now take the limit
+    /// along the ruling and agree with `evaluate_point`.
     #[test]
     fn issue_13610_step_wrapped_cone_apex_declines_where_the_base_stops_at_order_3() {
         use crate::surface::cone::Cone;
