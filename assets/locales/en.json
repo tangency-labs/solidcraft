@@ -1241,7 +1241,7 @@
   "ai.prefs.follow_camera_off": "Automatic camera following is off.",
   "ai.prefs.follow_camera_on": "The camera turns to face sketches the agent creates.",
   "ai.prefs.instructions": "Custom instructions",
-  "ai.prefs.instructions_note": "Sent to the agent at the start of every chat, after SolidCraft's own instructions: how you like to work, rules to keep to. A change applies from the next chat (Connect or New chat).",
+  "ai.prefs.instructions_note": "Sent to the agent at the start of every chat, after SolidCraft's own instructions: how you like to work, rules to keep to. Changes also apply to active chats on the next request.",
   "ai.prefs.intro": "AI agents in SolidCraft.",
   "ai.prefs.make_default": "Make default",
   "ai.prefs.no_agents": "No agents yet. Add an agent or refresh to find installed agents.",
