@@ -279,10 +279,12 @@ pub enum ConicSection {
 impl ConicSection {
     /// A first-order estimate of how far `x` is from the surface, `|F| / |grad F|` of the
     /// section's equation in its plane: exact to first order near the surface and 0 on it (the
-    /// distance to a conic needs a quartic's roots).
+    /// distance to a conic needs a quartic's roots). A turn holds the conic and its mirror image
+    /// across the axis, so `x` is taken at `rho` and at `-rho` in the half-plane, and the nearer
+    /// branch counts.
     #[must_use]
     pub fn distance(&self, x: Vec3) -> f64 {
-        let (t, g, weight) = match *self {
+        match *self {
             Self::Sweep {
                 origin,
                 forms,
@@ -291,7 +293,7 @@ impl ConicSection {
             } => {
                 let v = x - origin;
                 let ([f0, f1, f2], [o0, o1, o2]) = (forms, offsets);
-                (
+                first_order(
                     [f0.dot(v) + o0, f1.dot(v) + o1, f2.dot(v) + o2],
                     forms,
                     weight,
@@ -306,22 +308,30 @@ impl ConicSection {
                 let v = x - origin;
                 let z = v.dot(axis);
                 let rho = (v - axis * z).length();
-                (
-                    forms.map(|[a, b, c]| a * rho + b * z + c),
-                    forms.map(|[a, b, _]| Vec3::new(a, b, 0.0)),
-                    weight,
-                )
+                let at = |r: f64| {
+                    first_order(
+                        forms.map(|[a, b, c]| a * r + b * z + c),
+                        forms.map(|[a, b, _]| Vec3::new(a, b, 0.0)),
+                        weight,
+                    )
+                };
+                at(rho).min(at(-rho))
             }
-        };
-        let k = 4.0 * weight * weight;
-        let ([t0, t1, t2], [g0, g1, g2]) = (t, g);
-        let f = t1 * t1 - k * t0 * t2;
-        let grad = (g1 * (2.0 * t1) - (g0 * t2 + g2 * t0) * k).length();
-        if grad > 0.0 {
-            f.abs() / grad
-        } else {
-            f.abs()
         }
+    }
+}
+
+/// `|F| / |grad F|` of `t_1^2 - 4 w^2 t_0 t_2` from the barycentric coordinates `t` and their
+/// gradients `g` ([`ConicSection::distance`]).
+fn first_order(t: [f64; 3], g: [Vec3; 3], weight: f64) -> f64 {
+    let k = 4.0 * weight * weight;
+    let ([t0, t1, t2], [g0, g1, g2]) = (t, g);
+    let f = t1 * t1 - k * t0 * t2;
+    let grad = (g1 * (2.0 * t1) - (g0 * t2 + g2 * t0) * k).length();
+    if grad > 0.0 {
+        f.abs() / grad
+    } else {
+        f.abs()
     }
 }
 
@@ -4851,6 +4861,27 @@ mod tests {
         for a in [1e150, 1e154] {
             assert!(!lies_on_conic(&strip, &sweep(a)).unwrap(), "forms of {a:e}");
         }
+    }
+
+    /// #30689 review: a turn holds the conic and its mirror image across the axis. The circle
+    /// of radius 1 about (0.5, 0) in the half-plane, turned about Z, has its mirrored branch at
+    /// (-0.5, 0): the point (0.3, 0, 0.6) lies on that branch ((0.3 + 0.5)^2 + 0.6^2 = 1), so its
+    /// estimate is 0, where the positive branch alone gave about 0.47. A point on the positive
+    /// branch, (1.5, 0, 0), stays at 0, and one 0.1 outside it, (1.6, 0, 0), at about 0.1.
+    #[test]
+    fn a_turn_s_distance_counts_its_mirrored_branch() {
+        let turn = ConicSection::Turn {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            forms: [[0.0, -1.0, 1.0], [1.0, 1.0, -1.5], [-1.0, 0.0, 1.5]],
+            weight: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        let mirrored = turn.distance(Vec3::new(0.3, 0.0, 0.6));
+        assert!(mirrored < 1e-12, "on the mirrored branch: {mirrored:e}");
+        let on = turn.distance(Vec3::new(1.5, 0.0, 0.0));
+        assert!(on < 1e-12, "on the positive branch: {on:e}");
+        let off = turn.distance(Vec3::new(1.6, 0.0, 0.0));
+        assert!((off - 0.1).abs() < 0.02, "0.1 outside: {off}");
     }
 
     /// [`off_surface_bound`] of a plane patch a known distance off a plane: the bilinear
