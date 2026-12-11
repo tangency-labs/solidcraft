@@ -1025,7 +1025,8 @@ pub(crate) fn scene_pick_slack(app: &SolveApp) -> f64 {
 /// including its saved/custom FOV.
 pub(crate) fn drawn_camera(app: &SolveApp) -> Camera {
     let mut cam = app.cam;
-    if !crate::render_workspace::active(app) {
+    // The flat pattern's own camera is drawn flat: the model view's perspective is not its.
+    if !crate::render_workspace::active(app) && !crate::dialogs_sheet::flat_active(app) {
         cam.fov = app.view_fov();
     }
     cam
