@@ -2045,8 +2045,9 @@ impl Dialog {
             {
                 if let Ok(names) = s.occurrence_bodies(path, true) {
                     let whole = names.clone();
+                    let mut added = Vec::new();
                     for name in names {
-                        let body = Sel::Body { name };
+                        let body = Sel::Body { name: name.clone() };
                         if !inp.multi {
                             if inp.items.is_empty() {
                                 inp.items.push(body);
@@ -2054,10 +2055,11 @@ impl Dialog {
                             break;
                         }
                         if !inp.items.contains(&body) {
+                            added.push(name);
                             inp.items.push(body);
                         }
                     }
-                    crate::dialogs_assembly::picked_whole_component(&mut d, path, &whole);
+                    crate::dialogs_assembly::picked_whole_component(&mut d, path, &whole, &added);
                 }
                 continue;
             }
