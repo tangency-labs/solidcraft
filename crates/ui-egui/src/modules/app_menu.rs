@@ -66,6 +66,7 @@ impl FileAction {
 enum Binding {
     File(FileAction),
     DesignFile(FileAction),
+    Start(&'static str),
     ClearRecent,
     Help(String),
     Plugin { command: String, needs_design: bool },
@@ -81,6 +82,7 @@ impl Binding {
     fn reference(&self) -> ActionRef {
         let (id, params) = match self {
             Self::File(action) | Self::DesignFile(action) => action.menu_command(),
+            Self::Start(id) => (*id, None),
             Self::ClearRecent => ("ui.file.clear_recent", None),
             Self::Help(topic) if matches!(topic.as_str(), "docs" | "about" | "version") => {
                 return ActionRef::Ui(UiAction::ShowHelp { topic: topic.clone() });
@@ -101,6 +103,9 @@ impl Binding {
         match self {
             Self::DesignFile(action) => toolbar::design_shown(app) && action.enabled(app),
             Self::File(action) => action.enabled(app),
+            Self::Start("drawing.print") => true,
+            Self::Start("file.send_to_slicer") => toolbar::design_shown(app) && crate::dialogs_save_mesh::available(app),
+            Self::Start(_) => toolbar::design_shown(app),
             Self::Plugin { needs_design, .. } => !*needs_design || toolbar::design_shown(app),
             Self::ClearRecent => !app.file_picker_busy() && !app.file_load_holds() && app.issue_report.draft.is_none(),
             Self::Help(item) => crate::help::available(app, item) && crate::help::listed(item),
@@ -109,9 +114,24 @@ impl Binding {
         }
     }
 
+    // The File popup keeps its document rows available while a design is shown. FileAction::run
+    // checks the picker and report again, as it does for the corresponding native menu action.
+    fn popup_enabled(&self, app: &SolveApp) -> bool {
+        use FileAction as F;
+        match self {
+            Self::File(F::New | F::Open | F::OpenRecent(_) | F::Settings | F::Shortcuts | F::Quit) | Self::ClearRecent => true,
+            Self::File(F::Save | F::SaveAs | F::SaveAll | F::Command(_) | F::Export("glb" | "usd")) | Self::DesignFile(_) => {
+                toolbar::design_shown(app)
+            }
+            Self::File(F::Revert | F::VerifySignature) => toolbar::design_shown(app) && app.session.path.is_some(),
+            _ => self.enabled(app),
+        }
+    }
+
     fn run(self, app: &mut SolveApp) {
         match self {
             Self::File(action) | Self::DesignFile(action) => action.run(app),
+            Self::Start(id) => app.start(id),
             Self::ClearRecent => FileAction::ClearRecent.run(app),
             Self::Help(item) => app.run_menu_help(&item),
             Self::Plugin { command, .. } => crate::plugin_slots::begin(app, &command),
@@ -177,7 +197,7 @@ impl<'a> Menu<'a> {
     fn add(&mut self, key: &str, label: Text, icon: &str, binding: Binding, shortcut: Option<String>) -> Option<&mut Action> {
         let id = self.id.child(key).ok()?;
         let reference = binding.reference();
-        let available = binding.enabled(self.app);
+        let available = if matches!(self.capture, Capture::Native) { binding.enabled(self.app) } else { binding.popup_enabled(self.app) };
         let capture = match self.capture {
             Capture::Description => false,
             Capture::Native => true,
@@ -220,6 +240,10 @@ impl<'a> Menu<'a> {
     fn command(&mut self, id: &'static str, label: &str, icon: &str) {
         let shortcut = crate::keymap::display_for(self.app, id);
         self.file(id, label, icon, FileAction::Command(id), shortcut);
+    }
+
+    fn start(&mut self, id: &'static str, label: &str, icon: &str) {
+        self.add(id, msg(label), icon, Binding::Start(id), crate::keymap::display_for(self.app, id));
     }
 
     /// The OS starts these writers directly. Starting their interactive commands in the
@@ -373,10 +397,10 @@ fn file(menu: &mut Menu<'_>, recent: &[String]) {
         m.file("component.insert_design", "file_menu.design", "component", F::Command("component.insert_design"), None);
         m.command("file.insert_step", "file_menu.step", "import");
         m.command("file.insert_mesh", "file_menu.mesh_file", "mesh_import");
-        m.command("pointcloud.insert", "file_menu.point_cloud", "import");
+        m.start("pointcloud.insert", "file_menu.point_cloud", "import");
     });
     if drawing {
-        menu.command("drawing.export", "app_menu.drawing_export.title.dialog", "export");
+        menu.start("drawing.export", "app_menu.drawing_export.title.dialog", "export");
     }
     menu.menu("file.menu.export", "file_menu.export", "export", |m| {
         m.menu("file.menu.cad_2d", "file_menu.cad_2d", "export", |m| {
@@ -415,9 +439,9 @@ fn file(menu: &mut Menu<'_>, recent: &[String]) {
             });
         }
     });
-    menu.command("file.send_to_slicer", "cmd.file_send_to_slicer", "mesh_export");
+    menu.start("file.send_to_slicer", "cmd.file_send_to_slicer", "mesh_export");
     if drawing {
-        menu.command("drawing.print", "app_menu.drawing_print.menu.dialog", "export");
+        menu.start("drawing.print", "app_menu.drawing_print.menu.dialog", "export");
     }
     menu.sep("before_properties");
     menu.file("document.metadata", "app_menu.document_metadata.dialog", "settings", F::Command("document.metadata"), None);
@@ -500,6 +524,12 @@ impl AppMenu {
 
     pub(crate) fn run_file_row(&self, app: &mut SolveApp, row: &str) {
         let Ok(id) = self.0.as_node_id().child("file") else { return };
+        // Main runs Send to App from command search without listing it in the File menu.
+        if row == "file.send_to_app" {
+            app.start(row);
+            return;
+        }
+        let row = if row == "save_json" { "ui.file.save_json" } else { row };
         let mut menu = Menu::new(id, app, Capture::FileRow(row));
         file(&mut menu, &app.home.recent);
         if let Some((_, binding)) = menu.bindings.0.pop_first() {

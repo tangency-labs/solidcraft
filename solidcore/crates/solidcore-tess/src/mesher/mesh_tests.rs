@@ -1208,3 +1208,49 @@ fn a_thin_rod_meshes_closed_at_a_chord_of_its_diameter_or_more() {
         assert!(volume > 0.0 && volume <= rod * (1.0 + 1e-9), "chord {chord}: volume {volume}, the rod's {rod}");
     }
 }
+
+/// A display plan sent through its plain data ([`TessPlan::to_data`], the form an application
+/// holds) and back is the same plan, and evaluates to the same mesh bit for bit: plane, sphere,
+/// cylinder and torus faces (plane, NURBS and revolved surfaces).
+#[test]
+fn a_plan_through_its_plain_data_is_the_same_plan() {
+    let (ball, size) = sunk_ball();
+    let drilled = boolean(
+        make_box([0.0; 3], [40.0, 30.0, 20.0]).expect("box"),
+        make_cylinder([20.0, 15.0, -1.0], 6.0, 22.0).expect("cylinder"),
+        BooleanOp::Subtract,
+    )
+    .expect("drill")
+    .expect("a body");
+    let bodies = [
+        (ball, size),
+        (record(&drilled), 54.0),
+        (record(&make_torus([0.0; 3], 20.0, 5.0).expect("torus")), 51.0),
+    ];
+    let mut kinds = [0usize; 3];
+    for (b, size) in &bodies {
+        let (plan, _) = crate::plan(b, &crate::MeshTolerance::display_of(*size), *size).expect("plan");
+        for s in &plan.surfaces {
+            kinds[match s {
+                EvalSurface::Plane { .. } => 0,
+                EvalSurface::Nurbs { .. } => 1,
+                EvalSurface::Revolved { .. } => 2,
+            }] += 1;
+        }
+        let data = plan.to_data();
+        assert_eq!(cad_mesh::DisplayPlan::vertex_count(&data), cad_mesh::DisplayPlan::vertex_count(&plan));
+        let back = TessPlan::from_data(&data);
+        assert_eq!(back, plan);
+        let (a, b) = (plan.evaluate().0, back.evaluate().0);
+        let bits = |m: &Mesh| m.positions.iter().chain(&m.normals).flat_map(|v| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]).collect::<Vec<_>>();
+        assert_eq!(bits(&a), bits(&b));
+        assert_eq!(a.triangles, b.triangles);
+        // The data evaluated and moved where it is gives what the plan does, bit for bit.
+        let c = TessPlan::evaluate_data(&data).0;
+        assert_eq!((bits(&a), &a.triangles, &a.tri_face, &a.edges, &a.edge_faces), (bits(&c), &c.triangles, &c.tri_face, &c.edges, &c.edge_faces));
+        let m = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [3.0, -2.0, 7.5, 1.0]];
+        assert_eq!(TessPlan::transformed_data(&data, &m), plan.transformed(&m).to_data());
+        assert_eq!(plan.clone().into_data(), data);
+    }
+    assert!(kinds[0] > 0 && kinds[1] + kinds[2] > 0, "surface kinds covered: {kinds:?}");
+}

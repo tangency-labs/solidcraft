@@ -33,6 +33,10 @@ use crate::schema::drawing_gdt::{ChoiceResult, DatumRefParam, PickKind, standard
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
+#[path = "annotation_import.rs"]
+mod import;
+pub(super) use import::add_step_pmi;
+
 const PLANE_ADD: &str = "annotation.plane.add";
 const PLANE_EDIT: &str = "annotation.plane.edit";
 const PLANE_DELETE: &str = "annotation.plane.delete";
@@ -65,14 +69,14 @@ const LIST_CONTRACT: TypedContract<ListParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(PLANE_ADD, "Add Annotation Plane", crate::checked!("annotation.plane.add", plane_add))
-        .icon("new").contract(&PLANE_ADD_CONTRACT).output(output_schema_for::<PlaneResult>)
+        .icon("plane").contract(&PLANE_ADD_CONTRACT).output(output_schema_for::<PlaneResult>)
         .params("component?: id (default 0, the root); name?; on: {plane: \"XY\"|\"XZ\"|\"YZ\"|a construction plane's name} | {view: front|back|top|bottom|right|left} (a fixed plane square to that view, through the origin, Z up) | {face: a planar face} (by persistent name; the plane follows it); offset_mm? along its normal → the plane. A Browser item, not a timeline feature: it never rebuilds anything. One undo step."),
     CommandSpec::new(PLANE_EDIT, "Edit Annotation Plane", crate::checked!("annotation.plane.edit", plane_edit))
         .icon("edit").doc_only().contract(&PLANE_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("plane: id; set: {name?, hidden?} → what changed. One undo step if changed."),
     CommandSpec::new(PLANE_DELETE, "Delete Annotation Plane", crate::checked!("annotation.plane.delete", plane_delete))
         .icon("delete").contract(&PLANE_CONTRACT).output(output_schema_for::<ChangeResult>)
-        .params("plane: id → removed, with its dimensions, frames and datums, and needs_attention: frames elsewhere in the component that name its datums' letters. One undo step."),
+        .params("plane: id → removed, with its dimensions, frames, datums and the notes on it, and needs_attention: frames elsewhere in the component that name its datums' letters. One undo step."),
     CommandSpec::new(PLANE_LIST, "List Annotation Planes", crate::checked!("annotation.plane.list", plane_list))
         .icon("list").noundo().read_only().contract(&PLANE_LIST_CONTRACT).output(output_schema_for::<PlaneListResult>)
         .params("component?: id → planes: [{plane, component, name, on, status (ok|lost), why?, frames, datums, dimensions, hidden}]. Read-only."),
@@ -246,7 +250,10 @@ fn plane_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let mut after = s.doc.annotations.clone();
     after.planes.retain(|other| other.id != id);
     let needs_attention = missing_after(&s.doc.annotations, &after, plane.component, &s.doc.units);
-    s.doc_mut().annotations = after;
+    let doc = s.doc_mut();
+    doc.annotations = after;
+    // The notes on it go with it, as its frames and datums do.
+    doc.notes.retain(|note| note.plane != Some(id));
     json(ChangeResult { id, changed: vec!["removed".into()], needs_attention, dry_run: false })
 }
 
@@ -456,6 +463,17 @@ fn references(controls: &ModelControls) -> Vec<ReferenceResult> {
     }
 }
 
+/// Where what `controls` names on `plane` stands with the model now. A frame on a size dimension
+/// is lost with what the dimension measures.
+pub(super) fn reference_status(s: &Session, plane: &AnnotationPlane, controls: &ModelControls) -> Status {
+    match s.doc.resolve_model_controls(&s.model, plane, controls).0 {
+        Status::Ok if matches!(controls, ModelControls::Dimension { constraint } if plane_now(s, plane).is_lost(constraint)) => {
+            Status::Lost("what its dimension measures is gone from the model".into(), Vec::new())
+        }
+        status => status,
+    }
+}
+
 /// Why record `id` needs attention, in sentences: its reference's status first, then the findings.
 fn attention(
     s: &Session,
@@ -465,13 +483,7 @@ fn attention(
     id: u64,
 ) -> (String, Vec<String>) {
     let mut out = Vec::new();
-    let status = match s.doc.resolve_model_controls(&s.model, plane, controls).0 {
-        // A frame on a size dimension is lost with what the dimension measures.
-        Status::Ok if matches!(controls, ModelControls::Dimension { constraint } if plane_now(s, plane).is_lost(constraint)) => {
-            Status::Lost("what its dimension measures is gone from the model".into(), Vec::new())
-        }
-        status => status,
-    };
+    let status = reference_status(s, plane, controls);
     let lost = !matches!(status, Status::Ok);
     let (word, why, _) = status_words(status);
     if lost {

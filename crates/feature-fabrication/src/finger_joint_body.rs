@@ -29,7 +29,7 @@ pub fn pair_tools(
         return Err(KernelError::Failed("finger joint: the second body is not one closed solid".into()));
     }
     for (body, which) in [(first, "first"), (second, "second")] {
-        let manifold = body.smlib().and_then(|brep| brep.is_manifold_solid().map_err(|error| KernelError::Failed(error.to_string())));
+        let manifold = body.is_manifold_solid();
         if !manifold.map_err(|error| KernelError::Failed(format!("finger joint: {error}")))? {
             return Err(KernelError::Failed(format!("finger joint: the {which} body is not a manifold solid")));
         }

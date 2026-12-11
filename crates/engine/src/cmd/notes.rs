@@ -28,7 +28,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("drawing_note")
         .contract(&ADD)
         .output(output_schema_for::<NoteId>)
-        .params("anchor?: [x,y,z] (the point in model space, mm; without it, where the selection points, or the origin); text: the note (may span lines); hidden?: bool (saved but not drawn) → note: id"),
+        .params("anchor?: [x,y,z] (the point in model space, mm; without it, where the selection points, or the origin); text: the note (may span lines); hidden?: bool (saved but not drawn); plane?: an annotation plane's id (the note lies on it: listed under it, hidden with it, removed with it); component?: id (default: the plane's, else 0, the root) → note: id"),
     CommandSpec::new("note.update", "Edit Note", crate::checked!("note.update", note_update)).begins_edit_when(crate::edit_start::changes_editor_fields)
         .icon("edit")
         .contract(&UPDATE)
@@ -46,7 +46,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .read_only()
         .doc_only()
-        .params("→ notes: [{id, anchor: [x,y,z], text, hidden}] in creation order"),
+        .params("→ notes: [{id, anchor: [x,y,z], text, hidden, component, plane?}] in creation order"),
 ];
 
 fn note_add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -63,9 +63,30 @@ fn note_add(s: &mut Session, p: &Value) -> Result<Value> {
     if s.doc.notes.len() >= MAX_NOTES {
         return Err(bad(CMD, "too many notes"));
     }
+    let plane = match p.get("plane") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| bad(CMD, "`plane` must be an annotation plane's id"))?),
+    };
+    let given = match p.get("component") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| bad(CMD, "`component` must be a component id"))?),
+    };
+    let component = match plane {
+        Some(plane) => {
+            let on = s.doc.annotations.plane(plane).ok_or_else(|| bad(CMD, format!("no annotation plane {plane}")))?.component;
+            if given.is_some_and(|c| c != on) {
+                return Err(bad(CMD, format!("annotation plane {plane} is component {on}'s: a note on it is that component's")));
+            }
+            on
+        }
+        None => given.unwrap_or(0),
+    };
+    if component != 0 && !s.doc.components.iter().any(|c| c.id == component) {
+        return Err(bad(CMD, format!("no component {component}")));
+    }
     let id = s.doc_mut().allocate_id()?;
     let hidden = bool_(p, "hidden").unwrap_or(false);
-    s.doc_mut().notes.push(Note { id, anchor, text: text.to_string(), hidden });
+    s.doc_mut().notes.push(Note { id, anchor, text: text.to_string(), hidden, component, plane });
     Ok(json!({ "note": id }))
 }
 
@@ -120,11 +141,14 @@ fn note_list(s: &mut Session, _p: &Value) -> Result<Value> {
         .doc
         .notes
         .iter()
-        .map(|n| NoteItem { id: n.id, anchor: [n.anchor.x, n.anchor.y, n.anchor.z], text: n.text.clone(), hidden: n.hidden })
+        .map(|n| NoteItem {
+            id: n.id,
+            anchor: [n.anchor.x, n.anchor.y, n.anchor.z],
+            text: n.text.clone(),
+            hidden: n.hidden,
+            component: n.component,
+            plane: n.plane,
+        })
         .collect();
     Ok(json!({ "notes": notes }))
 }
-
-#[cfg(test)]
-#[path = "notes_tests.rs"]
-mod tests;

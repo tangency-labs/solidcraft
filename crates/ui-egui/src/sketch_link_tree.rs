@@ -1,8 +1,7 @@
 //! A sketch's projections (links to model geometry) are children of their sketch, beside its
 //! patterns: one row per link naming its source and the placement it reads, its status when it
 //! is not current, an eye that hides it, and a menu to update, freeze, remove or break it. The
-//! rows require Project's session-only Projection display and picking option, read the stored
-//! document and run commands.
+//! rows read the stored document and run commands.
 
 use serde_json::json;
 use solidcraft_engine::Sel;
@@ -13,6 +12,7 @@ use crate::{
     SolveApp,
     browser::{Row, Spec, node_row},
     context_menu::Target,
+    i18n::LocaleNames as _,
     ui_kit::browser::Rows,
 };
 
@@ -22,20 +22,106 @@ pub(crate) fn listed(link: &Link) -> bool {
 }
 
 pub(crate) fn has_links(app: &SolveApp, sketch: u64) -> bool {
-    app.ui.project_link_tools && app.session.doc.sketch(sketch).is_ok_and(|sk| sk.links.iter().any(listed))
+    app.session.doc.sketch(sketch).is_ok_and(|sk| sk.links.iter().any(listed))
+}
+
+/// A link's source in the interface language. The engine's `describe()` stays English (its text
+/// is part of command results and error messages); only this browser/history label is localized.
+fn source_label(app: &SolveApp, src: &LinkSource) -> String {
+    let locale = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    let name = |text: &str| locale.given_name(text);
+    match src {
+        LinkSource::Edge { body, .. } => {
+            if body.is_empty() {
+                tr!(app, "ui.sketch_link_source.edge_named").to_string()
+            } else {
+                tr!(app, "ui.sketch_link_source.edge", body = &name(body))
+            }
+        }
+        LinkSource::Face { body, .. } => {
+            if body.is_empty() {
+                tr!(app, "ui.sketch_link_source.face_named").to_string()
+            } else {
+                tr!(app, "ui.sketch_link_source.face", body = &name(body))
+            }
+        }
+        LinkSource::Body { body } => name(body),
+        LinkSource::Vertex { body, .. } => {
+            if body.is_empty() {
+                tr!(app, "ui.sketch_link_source.vertex_named").to_string()
+            } else {
+                tr!(app, "ui.sketch_link_source.vertex", body = &name(body))
+            }
+        }
+        LinkSource::ViewEdge { body, .. } => {
+            if body.is_empty() {
+                tr!(app, "ui.sketch_link_source.view_edge_named").to_string()
+            } else {
+                tr!(app, "ui.sketch_link_source.view_edge", body = &name(body))
+            }
+        }
+        LinkSource::SketchCurve { curve, .. } => tr!(app, "ui.sketch_link_source.sketch_curve", curve = curve),
+        LinkSource::SketchPoint { point, .. } => tr!(app, "ui.sketch_link_source.sketch_point", point = point),
+        LinkSource::Origin => tr!(app, "ui.sketch_link_source.origin").to_string(),
+        // A construction feature, by the name it has now (#28953).
+        LinkSource::ConstructionPoint { feature } => {
+            let label = app.session.doc.feature_label(*feature);
+            tr!(app, "ui.sketch_link_source.construction_point", name = &name(&label))
+        }
+        LinkSource::ConstructionAxis { feature } => {
+            let label = app.session.doc.feature_label(*feature);
+            tr!(app, "ui.sketch_link_source.axis", name = &name(&label))
+        }
+        LinkSource::ConstructionPlane { feature } => {
+            let label = app.session.doc.feature_label(*feature);
+            tr!(app, "ui.sketch_link_source.plane", name = &name(&label))
+        }
+        LinkSource::Axis { name: n } => tr!(app, "ui.sketch_link_source.axis", name = &name(n)),
+        LinkSource::SketchAxis { name: n } => tr!(app, "ui.sketch_link_source.sketch_axis", name = &name(n)),
+        LinkSource::Plane { name: n } => tr!(app, "ui.sketch_link_source.plane", name = &name(n)),
+        LinkSource::OnSurface { curve, .. } => tr!(app, "ui.sketch_link_source.on_surface", curve = curve),
+        LinkSource::Intersection { a, b } => {
+            let a = source_label(app, a);
+            let b = source_label(app, b);
+            tr!(app, "ui.sketch_link_source.intersection", a = &a, b = &b)
+        }
+        LinkSource::Spun { body, .. } => {
+            if body.is_empty() {
+                tr!(app, "ui.sketch_link_source.spun_named").to_string()
+            } else {
+                tr!(app, "ui.sketch_link_source.spun", body = &name(body))
+            }
+        }
+        LinkSource::Iso { body, .. } => {
+            if body.is_empty() {
+                tr!(app, "ui.sketch_link_source.iso_named").to_string()
+            } else {
+                tr!(app, "ui.sketch_link_source.iso", body = &name(body))
+            }
+        }
+        LinkSource::FaceOffset { body, distance, .. } => {
+            let distance = format!("{distance}");
+            if body.is_empty() {
+                tr!(app, "ui.sketch_link_source.face_offset_named", distance = &distance)
+            } else {
+                tr!(app, "ui.sketch_link_source.face_offset", body = &name(body), distance = &distance)
+            }
+        }
+        LinkSource::Text { text, .. } => {
+            let text: String = text.chars().take(20).collect();
+            tr!(app, "ui.sketch_link_source.text", text = &text)
+        }
+    }
 }
 
 /// What a link's row says: its source (its kind too when it is not a projection, which the
 /// icon already says) and the placement it reads.
 fn label(app: &SolveApp, link: &Link) -> String {
-    let what = link.source.describe();
+    let what = source_label(app, &link.source);
     let mut label = match link.kind {
         LinkKind::Intersect => format!("{}: {what}", solidcraft_ui_text::tr_label("Intersect")),
         LinkKind::Include => format!("{}: {what}", solidcraft_ui_text::tr_label("Include 3D Geometry")),
-        _ => {
-            let mut chars = what.chars();
-            chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
-        }
+        _ => what,
     };
     if let Some(p) = &link.placement
         && !p.source.is_empty()
@@ -72,9 +158,6 @@ struct Entry {
 }
 
 fn entries(app: &SolveApp, sketch: u64) -> Vec<Entry> {
-    if !app.ui.project_link_tools {
-        return Vec::new();
-    }
     let Ok(sk) = app.session.doc.sketch(sketch) else { return Vec::new() };
     let active = app.session.active_sketch == Some(sketch);
     sk.links
@@ -103,7 +186,10 @@ fn row<'a>(entry: &'a Entry, depth: usize, dim: bool) -> Row<'a> {
         eye: Some(!entry.hidden),
         icon: "project",
         label: &entry.text,
-        name: true,
+        // The label is a composed, already-localized description, not a user-given name.
+        // Row rendering's name path applies bidi::visual again to RTL text; this label has
+        // already been put in display order by the catalog interpolation, so skip it.
+        name: false,
         selected: entry.selected,
         dim: dim || entry.hidden,
         color: entry.lost.then_some(Tokens::get().error),
@@ -156,11 +242,10 @@ mod tests {
 
     /// Part A (a holed plate) placed twice, A:2 at x = 100; a root sketch projecting A:2's top
     /// face and one of its edges. Returns (harness, sketch, face link, edge link, A:2).
-    fn harness(enhanced: bool) -> (Harness, u64, String, String, u64) {
+    fn harness() -> (Harness, u64, String, String, u64) {
         let mut h = Harness::new();
         h.app.home.open = false;
         h.app.ui.show_browser = true;
-        h.app.ui.project_link_tools = enhanced;
         let a1 = h.app.run("component.create", json!({"name":"A"})).unwrap()["occurrence"].as_u64().unwrap();
         h.app.run("solid.box", json!({"length":40,"width":40,"height":10,"body_name":"Plate"})).unwrap();
         h.app.run("solid.cylinder", json!({"radius":5,"height":10,"base":[20,20,0],"operation":"cut","targets":["Plate"]})).unwrap();
@@ -179,116 +264,145 @@ mod tests {
     }
 
     #[test]
-    fn projection_compatibility_inputs_follow_the_project_option_and_explicit_inputs_win() {
-        for enhanced in [false, true] {
-            for policy in [None, Some(false), Some(true)] {
-                let mut h = Harness::new();
-                h.app.home.open = false;
-                h.app.ui.project_link_tools = enhanced;
-                let a = h.app.run("component.create", json!({"name":"A"})).unwrap();
-                let a1 = a["occurrence"].as_u64().unwrap();
-                let source = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
-                h.app.run("sketch.line", json!({"points":[[2,0],[8,0]],"ids":["source"]})).unwrap();
-                h.app.run("sketch.finish", json!({})).unwrap();
-                let a2 = h.app.run("occurrence.copy", json!({"occurrence":a1})).unwrap()["occurrence"].as_u64().unwrap();
-                h.app.run("occurrence.move", json!({"occurrence":a2,"translate":[50,0,0]})).unwrap();
-                h.app.run("component.activate", json!({"component":0})).unwrap();
-                h.app.run("component.create", json!({"name":"B"})).unwrap();
-                let receiver = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
-                let mut params = json!({"refs":[{"sketch":source,"curve":"source"}]});
-                if let Some(policy) = policy {
-                    params["strict_occurrence_references"] = json!(policy);
-                }
-                if policy == Some(true) {
-                    // An explicit picked copy always wins over the default displayed placement.
-                    params["refs"][0]["path"] = json!([a2]);
-                }
-                let r = h.app.run("sketch.project", params).unwrap();
-                let link = r["links"][0]["link"].as_str().unwrap();
-                let expected = if policy == Some(true) {
-                    Some(vec![a2])
-                } else if policy.is_none() && enhanced {
-                    Some(vec![a1])
-                } else {
-                    None
-                };
-                let stored = h.app.session.doc.sketch(receiver).unwrap().link(link).unwrap();
-                assert_eq!(stored.placement.as_ref().map(|p| p.source.clone()), expected);
-                h.app.run("sketch.finish", json!({})).unwrap();
-                let mut reopened = solidcraft_engine::Session::default();
-                reopened.doc = solidcraft_engine::doc::format::read(&h.app.session.doc.to_json()).unwrap().into();
-                reopened.refresh();
-                let st = reopened.model.state();
-                let l = st.sketch(receiver).unwrap().sketch.link(link).unwrap();
-                assert_eq!(l.placement.as_ref().map(|p| p.source.clone()), expected);
-                assert!(!l.lost);
+    fn source_labels_follow_the_interface_language() {
+        let (mut h, sketch, face, _, _) = harness();
+        let sk = h.app.session.doc.sketch(sketch).unwrap();
+        let face_link = sk.link(&face).unwrap().clone();
+        assert_eq!(label(&h.app, &face_link), "Face of Plate (A:2)");
+        let sketch_curve = solidcraft_engine::sketch::Link {
+            id: "l_c4".into(),
+            source: LinkSource::SketchCurve { sketch: 0, curve: "c4".into() },
+            placement: None,
+            ..face_link.clone()
+        };
+        assert_eq!(label(&h.app, &sketch_curve), "Sketch curve c4");
+
+        // Capitalisation belongs to the translated wording, not to a body name someone typed.
+        let mut lowercase_body = face_link.clone();
+        lowercase_body.placement = None;
+        if let LinkSource::Face { body, .. } = &mut lowercase_body.source {
+            *body = "plate".into();
+        }
+        assert_eq!(label(&h.app, &lowercase_body), "Face of plate");
+
+        let mut default_body = face_link.clone();
+        default_body.placement = None;
+        if let LinkSource::Face { body, .. } = &mut default_body.source {
+            *body = "Body1".into();
+        }
+        assert_eq!(label(&h.app, &default_body), "Face of Body1");
+
+        h.app.preferences.language = "zh".into();
+        let _scope = solidcraft_ui_text::scope("zh");
+        assert_eq!(label(&h.app, &face_link), "Plate 的面 (A:2)");
+        assert_eq!(label(&h.app, &sketch_curve), "草图曲线 c4");
+        assert_eq!(label(&h.app, &lowercase_body), "plate 的面");
+        assert_eq!(label(&h.app, &default_body), "实体1 的面");
+    }
+
+    #[test]
+    fn projection_inputs_take_the_strict_default_and_explicit_inputs_win() {
+        for policy in [None, Some(false), Some(true)] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            let a = h.app.run("component.create", json!({"name":"A"})).unwrap();
+            let a1 = a["occurrence"].as_u64().unwrap();
+            let source = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+            h.app.run("sketch.line", json!({"points":[[2,0],[8,0]],"ids":["source"]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            let a2 = h.app.run("occurrence.copy", json!({"occurrence":a1})).unwrap()["occurrence"].as_u64().unwrap();
+            h.app.run("occurrence.move", json!({"occurrence":a2,"translate":[50,0,0]})).unwrap();
+            h.app.run("component.activate", json!({"component":0})).unwrap();
+            h.app.run("component.create", json!({"name":"B"})).unwrap();
+            let receiver = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+            let mut params = json!({"refs":[{"sketch":source,"curve":"source"}]});
+            if let Some(policy) = policy {
+                params["strict_occurrence_references"] = json!(policy);
             }
+            if policy == Some(true) {
+                // An explicit picked copy always wins over the default displayed placement.
+                params["refs"][0]["path"] = json!([a2]);
+            }
+            // Through the control channel: engine.execute routes through the app's
+            // command funnel, so the omitted policy is injected on that path too.
+            let r = h.call("engine.execute", json!({"command":"sketch.project","params":params}))["result"].clone();
+            let link = r["links"][0]["link"].as_str().unwrap();
+            let expected = match policy {
+                // The explicit picked copy wins.
+                Some(true) => Some(vec![a2]),
+                // The lenient policy keeps main's ordinary link, without a path.
+                Some(false) => None,
+                // The workflow's default: strict, reading the displayed copy.
+                None => Some(vec![a1]),
+            };
+            let stored = h.app.session.doc.sketch(receiver).unwrap().link(link).unwrap();
+            assert_eq!(stored.placement.as_ref().map(|p| p.source.clone()), expected);
+            h.app.run("sketch.finish", json!({})).unwrap();
+            let mut reopened = solidcraft_engine::Session::default();
+            reopened.doc = solidcraft_engine::doc::format::read(&h.app.session.doc.to_json()).unwrap().into();
+            reopened.refresh();
+            let st = reopened.model.state();
+            let l = st.sketch(receiver).unwrap().sketch.link(link).unwrap();
+            assert_eq!(l.placement.as_ref().map(|p| p.source.clone()), expected);
+            assert!(!l.lost);
         }
     }
 
     #[test]
-    fn partial_projection_delete_keeps_the_ui_choice_through_confirmation_and_reopen() {
-        for enhanced in [false, true] {
-            let (mut h, sketch, face, _, _) = harness(enhanced);
-            h.app.apply_off_thread = None;
-            // Extrusion needs the complete projected perimeter. Deleting a side makes the
-            // downstream extrusion fail. Include an independent sketch in the delete so this
-            // remains a history-wide check with confirmation; sketch-only deletes defer
-            // that failure to Finish Sketch.
-            h.app.run("solid.extrude", json!({"sketch":sketch,"distance":5,"operation":"new","body_name":"Receiver solid"})).unwrap();
-            let spare = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
-            h.app.run("sketch.finish", json!({})).unwrap();
+    fn partial_projection_delete_preserves_the_link_through_confirmation_and_reopen() {
+        let (mut h, sketch, face, _, _) = harness();
+        h.app.apply_off_thread = None;
+        // Extrusion needs the complete projected perimeter. Deleting a side makes the
+        // downstream extrusion fail. Include an independent sketch in the delete so this
+        // remains a history-wide check with confirmation; sketch-only deletes defer
+        // that failure to Finish Sketch.
+        h.app.run("solid.extrude", json!({"sketch":sketch,"distance":5,"operation":"new","body_name":"Receiver solid"})).unwrap();
+        let spare = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.edit", json!({"sketch":sketch})).unwrap();
+        let sk = h.app.session.doc.sketch(sketch).unwrap();
+        let victim =
+            sk.link_curves(&face).into_iter().find(|c| matches!(sk.curves[*c].kind, solidcraft_engine::sketch::CurveKind::Line { .. })).unwrap();
+        let victim = sk.curves[victim].id.clone();
+        let before = h.app.session.doc.to_json();
+        crate::delete::request(&mut h.app, json!({"items":[{"type":"sketch_curve","id":victim},{"type":"feature","id":spare}]}));
+        let pending = h.app.menu.confirm.as_ref().expect("the extrusion depends on this closed boundary");
+        assert_eq!(pending.params["preserve_projection_link"], true, "Delete preserves the rest of the projection");
+        assert_eq!(h.app.session.doc.to_json(), before, "the dry-run changes nothing");
+        assert!(crate::delete::confirm(&mut h.app, true));
+        assert!(h.app.session.doc.feature(spare).is_none(), "the structural item is deleted too");
+        let sk = h.app.session.doc.sketch(sketch).unwrap();
+        assert!(sk.curve_index(&victim).is_none());
+        assert!(sk.link(&face).is_some(), "the remaining projection stays linked");
+        let mut reopened = solidcraft_engine::Session::default();
+        reopened.doc = solidcraft_engine::doc::format::read(&h.app.session.doc.to_json()).unwrap().into();
+        reopened.refresh();
+        assert!(reopened.doc.sketch(sketch).unwrap().link(&face).is_some());
+        assert!(reopened.doc.sketch(sketch).unwrap().curve_index(&victim).is_none());
+    }
+
+    #[test]
+    fn direct_ui_delete_honours_explicit_preservation() {
+        for policy in [None, Some(false), Some(true)] {
+            let (mut h, sketch, face, _, _) = harness();
             h.app.run("sketch.edit", json!({"sketch":sketch})).unwrap();
             let sk = h.app.session.doc.sketch(sketch).unwrap();
             let victim =
                 sk.link_curves(&face).into_iter().find(|c| matches!(sk.curves[*c].kind, solidcraft_engine::sketch::CurveKind::Line { .. })).unwrap();
-            let victim = sk.curves[victim].id.clone();
-            let before = h.app.session.doc.to_json();
-            crate::delete::request(&mut h.app, json!({"items":[{"type":"sketch_curve","id":victim},{"type":"feature","id":spare}]}));
-            let pending = h.app.menu.confirm.as_ref().expect("the extrusion depends on this closed boundary");
-            assert_eq!(pending.params["preserve_projection_link"], enhanced);
-            assert_eq!(h.app.session.doc.to_json(), before, "the dry-run changes nothing");
-            h.app.ui.project_link_tools = !enhanced;
-            assert!(crate::delete::confirm(&mut h.app, true));
-            assert!(h.app.session.doc.feature(spare).is_none(), "the structural item is deleted too");
-            let sk = h.app.session.doc.sketch(sketch).unwrap();
-            assert!(sk.curve_index(&victim).is_none());
-            assert_eq!(sk.link(&face).is_some(), enhanced, "confirmation uses the choice at request time");
-            let mut reopened = solidcraft_engine::Session::default();
-            reopened.doc = solidcraft_engine::doc::format::read(&h.app.session.doc.to_json()).unwrap().into();
-            reopened.refresh();
-            assert_eq!(reopened.doc.sketch(sketch).unwrap().link(&face).is_some(), enhanced);
-            assert!(reopened.doc.sketch(sketch).unwrap().curve_index(&victim).is_none());
-        }
-    }
-
-    #[test]
-    fn direct_ui_delete_honours_explicit_preservation_in_both_project_option_modes() {
-        for enhanced in [false, true] {
-            for policy in [None, Some(false), Some(true)] {
-                let (mut h, sketch, face, _, _) = harness(enhanced);
-                h.app.run("sketch.edit", json!({"sketch":sketch})).unwrap();
-                let sk = h.app.session.doc.sketch(sketch).unwrap();
-                let victim = sk
-                    .link_curves(&face)
-                    .into_iter()
-                    .find(|c| matches!(sk.curves[*c].kind, solidcraft_engine::sketch::CurveKind::Line { .. }))
-                    .unwrap();
-                let mut p = json!({"entities":[sk.curves[victim].id]});
-                if let Some(policy) = policy {
-                    p["preserve_projection_link"] = json!(policy);
-                }
-                h.app.run("sketch.delete", p).unwrap();
-                assert_eq!(h.app.session.doc.sketch(sketch).unwrap().link(&face).is_some(), policy.unwrap_or(enhanced));
+            let mut p = json!({"entities":[sk.curves[victim].id]});
+            if let Some(policy) = policy {
+                p["preserve_projection_link"] = json!(policy);
             }
+            h.app.run("sketch.delete", p).unwrap();
+            assert_eq!(h.app.session.doc.sketch(sketch).unwrap().link(&face).is_some(), policy.unwrap_or(true));
         }
     }
 
     #[test]
-    fn projection_rows_and_folds_require_the_project_option_in_browser_and_history() {
+    fn projection_rows_and_folds_show_in_browser_and_history() {
         for left_history in [false, true] {
             for with_pattern in [false, true] {
-                let (mut h, sketch, face, edge, _) = harness(false);
+                let (mut h, sketch, face, edge, _) = harness();
                 h.app.run("view.history_layout", json!({"dock":if left_history { "left" } else { "bottom" }})).unwrap();
                 let pattern = with_pattern.then(|| {
                     h.app.edit_sketch(sketch);
@@ -298,66 +412,52 @@ mod tests {
                     made["pattern"].as_str().unwrap().to_string()
                 });
                 let before = serde_json::to_value(h.app.session.doc.sketch(sketch).unwrap()).unwrap();
-                // Start with the default, enable, then disable again with both folds already open.
-                for enhanced in [false, true, false, true] {
-                    assert!(h.call("ui.set", json!({"projectLinkTools":enhanced}))["ok"].as_bool().unwrap());
-                    h.frames(6);
-                    assert!(crate::scenario::handle_at("row:Receiver").is_some(), "browser sketch remains visible");
-                    assert_eq!(
-                        crate::scenario::handle_at("fold:Receiver").is_some(),
-                        with_pattern || enhanced,
-                        "browser fold: left_history={left_history}, pattern={with_pattern}, option={enhanced}"
-                    );
-                    if left_history {
-                        assert!(crate::scenario::rect_of("history:feature:Receiver").is_some(), "history sketch remains visible");
-                        assert_eq!(
-                            crate::scenario::handle_at("timeline-sketch-fold:Receiver").is_some(),
-                            with_pattern || enhanced,
-                            "history fold: pattern={with_pattern}, option={enhanced}"
-                        );
-                    }
-                    for scope in if left_history { &["browser", "timeline"][..] } else { &["browser"][..] } {
-                        for link in [&face, &edge] {
-                            let handle = format!("{scope}:sketch-link:{sketch}:{link}");
-                            assert_eq!(crate::scenario::handle_at(&handle).is_some(), enhanced, "{handle}, option={enhanced}");
-                        }
-                        if let Some(pattern) = &pattern {
-                            assert!(crate::scenario::handle_at(&format!("{scope}:sketch-pattern:{sketch}:{pattern}")).is_some());
-                        }
-                    }
-                    assert_eq!(serde_json::to_value(h.app.session.doc.sketch(sketch).unwrap()).unwrap(), before, "display changes no geometry");
+                h.frames(6);
+                assert!(crate::scenario::handle_at("row:Receiver").is_some(), "browser sketch remains visible");
+                // The sketch holds listed projections, so its row folds, pattern or not.
+                assert!(crate::scenario::handle_at("fold:Receiver").is_some(), "browser fold: left_history={left_history}, pattern={with_pattern}");
+                if left_history {
+                    assert!(crate::scenario::rect_of("history:feature:Receiver").is_some(), "history sketch remains visible");
+                    assert!(crate::scenario::handle_at("timeline-sketch-fold:Receiver").is_some(), "history fold: pattern={with_pattern}");
                 }
+                for scope in if left_history { &["browser", "timeline"][..] } else { &["browser"][..] } {
+                    for link in [&face, &edge] {
+                        let handle = format!("{scope}:sketch-link:{sketch}:{link}");
+                        assert!(crate::scenario::handle_at(&handle).is_some(), "{handle}");
+                    }
+                    if let Some(pattern) = &pattern {
+                        assert!(crate::scenario::handle_at(&format!("{scope}:sketch-pattern:{sketch}:{pattern}")).is_some());
+                    }
+                }
+                assert_eq!(serde_json::to_value(h.app.session.doc.sketch(sketch).unwrap()).unwrap(), before, "display changes no geometry");
             }
         }
     }
 
     #[test]
-    fn projection_display_option_does_not_change_the_constraint_command_policy() {
-        for enhanced in [false, true] {
-            let (mut h, sketch, _, edge, _) = harness(enhanced);
-            h.app.edit_sketch(sketch);
-            let sk = h.app.session.doc.sketch(sketch).unwrap();
-            let curves = sk.link_curves(&edge);
-            assert_eq!(curves.len(), 1, "the projected edge is one horizontal line");
-            let line = sk.curves[curves[0]].id.clone();
-            let count = sk.constraints.len();
-            let result =
-                h.call("engine.execute", json!({"command":"sketch.constraint.horizontal_vertical","params":{"line":line,"mode":"horizontal"}}));
-            assert_eq!(result["ok"], true, "{result}");
-            assert_eq!(result["result"]["redundant"], true, "{result}");
-            assert_eq!(h.app.session.doc.sketch(sketch).unwrap().constraints.len(), count + 1);
-            let before = serde_json::to_value(h.app.session.doc.sketch(sketch).unwrap()).unwrap();
-            for params in [json!({"line":line,"mode":"horizontal","if_redundant":"refuse"}), json!({"line":line,"mode":"vertical"})] {
-                let result = h.call("engine.execute", json!({"command":"sketch.constraint.horizontal_vertical","params":params}));
-                assert_eq!(result["ok"], false, "{result}");
-                assert_eq!(serde_json::to_value(h.app.session.doc.sketch(sketch).unwrap()).unwrap(), before);
-            }
+    fn projection_rows_do_not_change_the_constraint_command_policy() {
+        let (mut h, sketch, _, edge, _) = harness();
+        h.app.edit_sketch(sketch);
+        let sk = h.app.session.doc.sketch(sketch).unwrap();
+        let curves = sk.link_curves(&edge);
+        assert_eq!(curves.len(), 1, "the projected edge is one horizontal line");
+        let line = sk.curves[curves[0]].id.clone();
+        let count = sk.constraints.len();
+        let result = h.call("engine.execute", json!({"command":"sketch.constraint.horizontal_vertical","params":{"line":line,"mode":"horizontal"}}));
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["result"]["redundant"], true, "{result}");
+        assert_eq!(h.app.session.doc.sketch(sketch).unwrap().constraints.len(), count + 1);
+        let before = serde_json::to_value(h.app.session.doc.sketch(sketch).unwrap()).unwrap();
+        for params in [json!({"line":line,"mode":"horizontal","if_redundant":"refuse"}), json!({"line":line,"mode":"vertical"})] {
+            let result = h.call("engine.execute", json!({"command":"sketch.constraint.horizontal_vertical","params":params}));
+            assert_eq!(result["ok"], false, "{result}");
+            assert_eq!(serde_json::to_value(h.app.session.doc.sketch(sketch).unwrap()).unwrap(), before);
         }
     }
 
     #[test]
     fn projections_are_listed_under_their_sketch_with_their_placement() {
-        let (h, sketch, face, edge, _) = harness(true);
+        let (h, sketch, face, edge, _) = harness();
         let parent = crate::scenario::handle_at("row:Receiver").unwrap();
         for link in [&face, &edge] {
             let row = crate::scenario::handle_at(&format!("browser:sketch-link:{sketch}:{link}")).unwrap();
@@ -370,7 +470,7 @@ mod tests {
 
     #[test]
     fn the_eye_hides_a_projection_without_touching_the_sketch() {
-        let (mut h, sketch, face, _, _) = harness(true);
+        let (mut h, sketch, face, _, _) = harness();
         let profiles = h.app.session.model.state().sketch(sketch).unwrap().profiles.len();
         let text = label(&h.app, h.app.session.doc.sketch(sketch).unwrap().link(&face).unwrap());
         h.step(&json!({"click":{"handle":format!("eye:{text}")}})).unwrap();
@@ -384,7 +484,7 @@ mod tests {
 
     #[test]
     fn a_lost_source_is_marked_and_the_menu_manages_the_projection() {
-        let (mut h, sketch, face, edge, a2) = harness(true);
+        let (mut h, sketch, face, edge, a2) = harness();
         let target = Target::SketchLink { sketch, link: face.clone() };
         let ids: Vec<String> = crate::context_menu::items(&h.app, &target).into_iter().map(|i| i.id).collect();
         for id in ["sketch.update_references", "sketch.freeze_link", "sketch.link_visibility", "sketch.remove_link", "sketch.break_link"] {
@@ -409,7 +509,7 @@ mod tests {
     #[test]
     fn a_lost_projection_is_repaired_by_picking_its_new_source() {
         for another_copy in [false, true] {
-            let (mut h, sketch, face, _, a2) = harness(true);
+            let (mut h, sketch, face, _, a2) = harness();
             let component = h.app.session.doc.occurrences.iter().find(|o| o.id == a2).unwrap().component;
             let a1 = h.app.session.doc.occurrences.iter().find(|o| o.component == component && o.id != a2).unwrap().id;
             let sk = h.app.session.doc.sketch(sketch).unwrap();

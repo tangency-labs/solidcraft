@@ -2,6 +2,7 @@
 //! across the whole view, a boundary along its whole line, never trimmed, filleted or in a
 //! profile.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -53,7 +54,7 @@ fn a_short_horizontal_reference_holds_through_dimension_edits_drag_and_reopen() 
         let axis = solved.sketch.points[end].pos.normalized().unwrap();
         let arm = solved.sketch.points[arm_end].pos.normalized().unwrap();
         assert!(axis.dist(Vec2::X) < 1e-6, "the horizontal reference rotated: {axis:?}");
-        assert!((arm.y.atan2(arm.x) - degrees.to_radians()).abs() < 1e-6, "the free line has the wrong angle: {arm:?}");
+        assert!((arm.y.det_atan2(arm.x) - degrees.to_radians()).abs() < 1e-6, "the free line has the wrong angle: {arm:?}");
     };
     let out = run(&mut s, "sketch.dimension", json!({"entities": ["axis", "arm"], "type": "angle", "value": "30 deg"}));
     check(&s, 30.0);
@@ -481,6 +482,28 @@ fn the_line_type_switches_on_and_off_and_stays_out_of_profiles() {
 }
 
 #[test]
+fn the_line_type_reply_counts_only_the_lines_it_changed() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["a"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [10, 10]], "ids": ["b"]}));
+    for cmd in ["sketch.centerline", "sketch.infinite"] {
+        let on = |sk: &Sketch, id: &str| if cmd == "sketch.centerline" { curve(sk, id).centerline } else { curve(sk, id).infinite };
+        let first = run(&mut s, cmd, json!({"curves": ["a"], "value": true}));
+        assert_eq!(first["changed"], 1, "{cmd}: {first}");
+        // `a` already is one: only `b` changes.
+        let second = run(&mut s, cmd, json!({"curves": ["a", "b"], "value": true}));
+        assert_eq!(second["changed"], 1, "{cmd}: {second}");
+        let again = run(&mut s, cmd, json!({"curves": ["a", "b"], "value": true}));
+        assert_eq!(again["changed"], 0, "{cmd}: nothing to change: {again}");
+        // A line listed twice switches once, and is counted once.
+        let twice = run(&mut s, cmd, json!({"curves": ["a", "a"]}));
+        let sk = sketch(&s);
+        assert!(!on(&sk, "a") && on(&sk, "b"), "{cmd}: `a` listed twice switches off once");
+        assert_eq!(twice["changed"], 1, "{cmd}: {twice}");
+    }
+}
+
+#[test]
 fn it_is_saved_and_a_line_without_it_reads_finite() {
     let mut s = new_sketch();
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 5]], "ids": ["a"]}));
@@ -651,4 +674,49 @@ fn coordinate_crosshairs_add_two_fixed_construction_lines_through_the_origin() {
     assert_eq!(sketch(&s).curves.len(), before, "one Undo takes both away");
     let mut outside = Session::default();
     assert!(outside.execute("sketch.crosshairs", &json!({})).is_err(), "refused outside a sketch");
+}
+
+/// #28843: an infinite line's two defining points sit anywhere along it, so their sliding is no
+/// freedom of the sketch. The report's sketch, a vertical infinite line through the origin, is
+/// fully constrained, as is a horizontal construction line placed at an offset (its start is
+/// tied only across the line, by the offset). A point of the line can still be dimensioned: the
+/// dimension removes a freedom (that of where the point sits), and the point moves to it.
+#[test]
+fn an_infinite_line_through_the_origin_is_fully_constrained_and_its_point_can_still_be_tied() {
+    let mut s = new_sketch();
+    let id = s.active_sketch.unwrap();
+    {
+        let sk = s.doc_mut().sketch_mut(id).unwrap();
+        let a = sk.add_point(Vec2::new(0.0, 20.65), Some("l1.start")).unwrap();
+        let b = sk.add_point(Vec2::new(0.0, -20.0), Some("l1.end")).unwrap();
+        let l = sk.add_line_pts(a, b, Some("l1")).unwrap();
+        sk.curves[l].infinite = true;
+        sk.curves[l].construction = true;
+        sk.add_constraint(ConstraintKind::Vertical { l }, None).unwrap();
+        sk.add_constraint(ConstraintKind::PointOnCurve { p: 0, c: l }, None).unwrap();
+    }
+    let solved = run(&mut s, "sketch.solve", json!({}));
+    assert_eq!(solved["dof"], 0, "{solved}");
+    let tied = run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l1.start"], "type": "vertical", "value": 10}));
+    assert!(tied.get("redundant").is_none_or(|r| r == false), "{tied}");
+    let sk = sketch(&s);
+    let start = sk.point(sk.point_index("l1.start").unwrap()).unwrap();
+    assert!(start.dist(Vec2::new(0.0, 10.0)) < 1e-6, "{start:?}");
+    assert_eq!(run(&mut s, "sketch.solve", json!({}))["dof"], 0);
+
+    let mut s = new_sketch();
+    run(&mut s, "sketch.construction_line.horizontal", json!({"at": [2, -4], "offset": 6}));
+    let solved = run(&mut s, "sketch.solve", json!({}));
+    assert_eq!(solved["dof"], 0, "{solved}");
+
+    // A slanted one: parallel to a fixed slanted line at an offset (its start held across the
+    // line, by the offset), wherever along the line the click put it.
+    for at in [[4.0, 6.0], [-30.0, -9.0], [150.0, 95.0]] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 11]], "ids": ["a"], "infer": false}));
+        run(&mut s, "sketch.constraint.fix", json!({"entities": ["a"], "fixed": true}));
+        run(&mut s, "sketch.construction_line.parallel", json!({"curve": "a", "at": at, "offset": 3}));
+        let solved = run(&mut s, "sketch.solve", json!({}));
+        assert_eq!(solved["dof"], 0, "{at:?}: {solved}");
+    }
 }

@@ -343,7 +343,14 @@ pub fn contains_uv_point(
     uv: Point2,
     tol_3d: f64,
 ) -> Result<UvContainment> {
-    contains_uv_point_with_topology(k, &mut QueryTopology::Mutable(b), l, surface, uv, tol_3d)
+    contains_uv_point_with_topology(
+        k,
+        &mut QueryTopology::Mutable(b.into()),
+        l,
+        surface,
+        uv,
+        tol_3d,
+    )
 }
 
 /// Shared containment walk, with lazy trim creation limited to mutable topology.
