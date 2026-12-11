@@ -399,7 +399,7 @@ fn cases() -> Vec<Case> {
     assert!(
         case.bare
             .iter()
-            .any(|f| f.kind == solidcore::blend::definition_check::BlendFaceKind::ExactRound),
+            .any(|f| f.kind == BlendFaceKind::ExactRound),
         "the conic face is a bare exact round: {:?}",
         case.bare
     );
