@@ -2564,6 +2564,12 @@ fn component_rows_carry_the_identification_colour() {
     let [r, g, b] = h.app.session.doc.component_identification_color(component);
     assert_eq!(bar(&h), Some(Color32::from_rgb(r, g, b)), "Component Colors marks every component");
     assert_eq!(component_colour_bar(&h.app, 0), None, "still not the design row");
+    // Colour-tab descendants reuse the component's active identification colour (#27671).
+    h.app.preferences.browser_color_tabs = true;
+    let mut cache = cache::Cache::default();
+    cache.prepare(&h.app);
+    assert_eq!(component_tab_color(&h.app, &cache, component), Some(Color32::from_rgb(r, g, b)), "descendant colour tab matches Component Colors");
+    h.app.preferences.browser_color_tabs = false;
     h.app.run("inspect.colored_components", json!({"enabled": false})).unwrap();
     assert_eq!(bar(&h), None);
     // A colour of its own marks the row whatever the switch says, so the mark follows the colour.

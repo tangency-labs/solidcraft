@@ -1264,9 +1264,12 @@ impl Hit {
 
 /// Draw a Browser row through the panel and read its events. A renamable row asks to be renamed
 /// (the host's editor, `context_menu`), unless a dialog is open: then a second click picks again.
-pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, row: Row<'_>) -> Hit {
+pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, mut row: Row<'_>) -> Hit {
     let Spec { key, item, drag, drops, accept } = spec;
     let rename = if row.rename && !crate::row_rename::dialog_open(rows.ui()) { panel::Rename::Host } else { panel::Rename::Never };
+    if row.tab_color.is_none() {
+        row.tab_color = current_tab_color(rows.ui());
+    }
     let out = rows.row(panel::Node {
         id: node_id(key),
         key,
@@ -1337,7 +1340,12 @@ pub(crate) fn present(
 ) -> panel::Output {
     let owner = app.tree.content.active_owner();
     let mut state = std::mem::take(&mut app.tree.content.current_mut().browser);
-    let style = panel::Style { compact: compact_tree(ui), eye_left: eye_left(ui) };
+    let style = panel::Style {
+        compact: compact_tree(ui),
+        eye_left: eye_left(ui),
+        indent_guides: app.preferences.browser_indent_guides,
+        color_tabs: app.preferences.browser_color_tabs,
+    };
     let output = panel::Browser::new(&mut state, style, app.session.uid)
         .presentation(owner.0)
         .active(crate::semantic_content::presented(ui))
@@ -2260,6 +2268,22 @@ fn component_name(app: &SolveApp, id: u64) -> String {
     crate::dialogs_part_size::browser_label(app, id, &name)
 }
 
+fn document_colour([r, g, b]: [u8; 3]) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
+fn component_colour_at(app: &SolveApp, pos: usize) -> Option<Color32> {
+    let c = app.session.doc.components.get(pos)?;
+    let rgb = match c.identification_color {
+        Some(rgb) => rgb,
+        None if app.session.colored_components.is_some() => {
+            solidcraft_engine::doc::component_color::automatic_color(c.identification_color_index.unwrap_or(pos as u64))
+        }
+        None => return None,
+    };
+    Some(document_colour(rgb))
+}
+
 /// The identification colour a component's rows are marked with (#16677): the colour it was
 /// given, or, while Component Colors is on, the automatic colour the 3D view tints its bodies
 /// with. None for the design row and for a component left on its automatic colour while the
@@ -2270,17 +2294,51 @@ fn component_colour_bar(app: &SolveApp, component: u64) -> Option<Color32> {
     if component == 0 || crate::render_workspace::active(app) {
         return None;
     }
-    let own = app.session.doc.components.iter().any(|c| c.id == component && c.identification_color.is_some());
-    if !own && app.session.colored_components.is_none() {
+    if let Some(pos) = app.session.doc.components.iter().position(|c| c.id == component) {
+        return component_colour_at(app, pos);
+    }
+    app.session.colored_components.as_ref().map(|_| document_colour(solidcraft_engine::doc::component_color::automatic_color(0)))
+}
+
+/// Theme-tuned colour for a component and its nested Browser rows' vertical colour tab (#27671):
+/// explicit component identification colours and automatic Component Colors take priority,
+/// otherwise each component cycles through the theme's `library_highlights` palette (orange,
+/// green, purple, blue, red).
+fn component_tab_color(app: &SolveApp, cache: &cache::Cache, component: u64) -> Option<Color32> {
+    if !app.preferences.browser_color_tabs || crate::render_workspace::active(app) {
         return None;
     }
-    let [r, g, b] = app.session.doc.component_identification_color(component);
-    Some(Color32::from_rgb(r, g, b))
+    let pos = (component != 0).then(|| cache.component_index(component)).flatten();
+    if let Some(pos) = pos {
+        if let Some(colour) = component_colour_at(app, pos) {
+            return Some(colour);
+        }
+    } else if component != 0 && app.session.colored_components.is_some() {
+        return Some(document_colour(solidcraft_engine::doc::component_color::automatic_color(0)));
+    }
+    let highlights = solidcraft_theme::Tokens::get().library_highlights;
+    const ORDER: [usize; 5] = [1, 2, 4, 3, 0];
+    let slot = if component == 0 { 0 } else { pos.map_or(1, |i| i + 1) };
+    Some(highlights[ORDER[slot % ORDER.len()]])
+}
+
+fn current_tab_color(ui: &egui::Ui) -> Option<Color32> {
+    ui.ctx().data(|d| d.get_temp::<Option<Color32>>(egui::Id::unique("sc_tree_tab_color")).flatten())
+}
+
+fn set_tab_color(rows: &mut Rows<'_>, colour: Option<Color32>) -> Option<Color32> {
+    let key = egui::Id::unique("sc_tree_tab_color");
+    let ctx = rows.ui().ctx().clone();
+    let prev = ctx.data(|d| d.get_temp::<Option<Color32>>(key).flatten());
+    ctx.data_mut(|d| d.insert_temp(key, colour));
+    prev
 }
 
 fn component_rows(app: &mut SolveApp, rows: &mut Rows<'_>, id: u64, depth: usize, acts: &mut Actions, cache: &mut cache::Cache) {
     let mut root = std::mem::take(&mut cache.root);
+    let prev = set_tab_color(rows, component_tab_color(app, cache, id));
     component_rows_inner(app, rows, id, depth, acts, cache, &mut root);
+    set_tab_color(rows, prev);
     cache.root = root;
 }
 
@@ -2419,9 +2477,11 @@ fn component_rows_inner(
         // one history, so the folder can't sit between them.
         acts.hover_joint = crate::dialogs_assembly::browser_joints(app, rows, d);
         if !searching {
+            let prev = set_tab_color(rows, None);
             doc_settings(app, rows, d);
             named_view_rows(app, rows, d, acts);
             named_selection_rows(app, rows, d, acts);
+            set_tab_color(rows, prev);
             origin_rows(app, rows, d, acts);
         }
         canvas_rows(app, rows, d, acts);
@@ -2471,7 +2531,14 @@ pub(crate) fn close_placement(app: &mut SolveApp, path: &[u64]) {
 fn occurrence_rows(app: &mut SolveApp, rows: &mut Rows<'_>, path: &[u64], depth: usize, acts: &mut Actions, cache: &mut cache::Cache) {
     // Own this cached row while drawing: children can populate the cache without copying it.
     let Some((path, mut placement)) = cache.take_occurrence(app, path) else { return };
+    let prev = (app.preferences.browser_color_tabs
+        && app.tree.search.hits().is_none_or(|h| h.lists(&path))
+        && (rows.next_visible() || is_open(app, &placement.key, true)))
+    .then(|| set_tab_color(rows, component_tab_color(app, cache, placement.component)));
     occurrence_rows_inner(app, rows, &path, depth, acts, cache, &mut placement);
+    if let Some(prev) = prev {
+        set_tab_color(rows, prev);
+    }
     cache.occurrences.insert(path, placement);
 }
 

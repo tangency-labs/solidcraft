@@ -700,6 +700,18 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         key: "browser_body_features",
                         value: |p| &mut p.browser_body_features,
                     },
+                    Check {
+                        label: msg!("prefs.browser_indent_guides"),
+                        help: msg!("prefs.browser_indent_guides_note"),
+                        key: "browser_indent_guides",
+                        value: |p| &mut p.browser_indent_guides,
+                    },
+                    Check {
+                        label: msg!("prefs.browser_color_tabs"),
+                        help: msg!("prefs.browser_color_tabs_note"),
+                        key: "browser_color_tabs",
+                        value: |p| &mut p.browser_color_tabs,
+                    },
                 ],
             );
         });
