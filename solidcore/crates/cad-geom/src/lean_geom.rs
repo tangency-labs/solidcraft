@@ -85,6 +85,11 @@ pub fn slid_off(t: Vec3, normal: Vec3, amount: f64) -> Option<Vec3> {
 /// the arc: negative along the line (towards the support's far end), positive round the
 /// corner (the cable wrapping its outside). The line's direction `along` is the direction of
 /// travel; the corner turns the cable away to `along`'s right.
+///
+/// The guide is a prism along the profile's plane's normal, unbounded either way (the way a
+/// cylinder is unbounded along its axis): a cable bowing out of the plane still reads the
+/// guide's clearance at its own shadow on the plane. A guide of finite breadth is not this
+/// model.
 #[derive(Clone, Copy, Debug)]
 pub struct GuideProfile {
     /// Where the line meets the arc: the arc's tangent point, the line's tangent there
