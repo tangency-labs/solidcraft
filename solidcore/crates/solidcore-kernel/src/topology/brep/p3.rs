@@ -3225,6 +3225,29 @@ pub fn delete_face_with_body_identity(
     })
 }
 
+/// Deletes `f` without removing its edges/vertices or re-nesting regions while already inside an
+/// edit (`with_caller_identities` already active).
+pub(crate) fn delete_face_preserving_edges_in_edit(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    f: FaceId,
+) -> Result<Vec<EntityRef>> {
+    delete_face_in(
+        k,
+        b,
+        env,
+        &mut DeletionMarks::Retained,
+        f,
+        DeleteFaceOptions {
+            delete_edges_vertices: false,
+            do_region_nesting: false,
+            region_to_keep: None,
+        },
+        None,
+    )
+}
+
 /// [`delete_face`] once the identities are checked and seeded ([`with_caller_identities`]).
 #[allow(clippy::too_many_lines)]
 fn delete_face_in(
@@ -6443,9 +6466,12 @@ fn turn_to_nurbs_in(
         let approx_tol = 0.5 * edge_tol;
         let mut bsc: Option<Curve> = None;
 
-        // Copy pCurve if it's a kind of SmBSplineCurve
-        if let Some(base) = curve_bspline_base(curve) {
-            bsc = Some(Curve::from(base.clone()));
+        // Copy pCurve if it's a kind of SmBSplineCurve. The copy constructor's
+        // GetOrCreateGwNurbPointer makes a missing NURB first: a line or conic whose
+        // NURB was never built would otherwise give a B-spline without one, which the
+        // scaling transform then refuses (status 1001).
+        if let Some(base) = crate::curve::from_parameters::b_spline_part(k, curve)? {
+            bsc = Some(Curve::from(base.into_owned()));
         }
 
         // LiftCurve is pCurve is an SmCrvOnSurf (status ignored)

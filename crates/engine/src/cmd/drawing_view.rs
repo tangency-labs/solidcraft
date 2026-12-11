@@ -38,7 +38,9 @@
 //!
 //! The view's settings are `doc::drawing_view::ViewSettings`; its basis, scale and map onto
 //! paper are `geom::drawing_view`'s. Without a scale it takes the largest preset scale at
-//! which the view, centred where it goes, lies inside the sheet's drawing border.
+//! which the view, centred where it goes, lies inside the sheet's drawing border. Without a
+//! position as well, it goes beside or above the title block when that holds it larger than
+//! the sheet's centre does (#29386).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -54,15 +56,15 @@ use solidcraft_doc::drawing::centre_line::CentreLine;
 use solidcraft_doc::drawing::centre_mark::CentreMark;
 use solidcraft_doc::drawing::cutting_line::CuttingLine;
 use solidcraft_doc::drawing::dimension::{Dimension, LabelKind, MAX_DECIMALS, Reference, reading_label};
-use solidcraft_doc::drawing::fold::{FoldFor, FoldRefusal, FoldSide, auxiliary_side};
+use solidcraft_doc::drawing::fold::{Axonometry, FoldFor, FoldRefusal, FoldSide, auxiliary_side};
 use solidcraft_doc::drawing::gdt::Controls;
 use solidcraft_doc::drawing::measure::{self, AngleFrom, LinearDirection, Measured, Reading};
 use solidcraft_doc::drawing::note::Note;
 use solidcraft_doc::drawing::symbol::PlacedSymbol;
 use solidcraft_doc::drawing::thread_lines::{ThreadPiece, ThreadStroke};
 use solidcraft_doc::drawing::view::{
-    Beside, DetailBoundary, ResolvedView, SetBy, Setting, View, ViewKind, ViewLabel, ViewPlace, check_hidden_bodies, check_occurrence_paths,
-    check_overlays, check_pose, kept_turn, turn_sin_cos,
+    Beside, DetailBoundary, Diagonal, ResolvedView, SetBy, Setting, View, ViewKind, ViewLabel, ViewPlace, check_hidden_bodies,
+    check_occurrence_paths, check_overlays, check_pose, kept_turn, turn_sin_cos,
 };
 use solidcraft_doc::drawing::{Owner, SheetSketch};
 use solidcraft_doc::drawing_view::{
@@ -253,7 +255,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "sheet: id or name; ",
             "view?: as drawing.view.snapshot's (front by default); ",
             "scale?: \"paper:model\" (default: the largest preset scale at which it keeps the room two rows of dimensions take to the sheet's drawing border and title block, centred where it goes, or 1:1 with nothing to measure; saved either way); ",
-            "position_mm?: [x, y] for its centre (default the sheet's centre); ",
+            "position_mm?: [x, y] for its centre (default the sheet's centre; with its scale fitted, the middle of the room above, below or beside the title block when that holds it at a larger preset); ",
             "visual_style?, reference_style?, reference_hides_model?, reference_shown_percent?, tangent_edges?, source?: {occurrences: [[ids…]]}, hide?: [[ids…]], hide_bodies?: [{path, body}], shows?: all|design (as drawing.view.snapshot's), exploded?: \"assembled\" (default) or an exploded view of the design by its name or id, pose?: \"designed\" (default), [{joint: id or name, values: [as joint.drive takes them]}] or {study: id or name, step: a whole step of its timeline}, overlays?: up to 8 other positions, each as pose takes one, drawn over its own in narrow phantom lines (the parts each moves, visible lines only), configuration?: \"active\" (default) or a row of the design's configuration table by its name or id: settings it sets itself (each left out follows the default) → {view, sheet, scale: {text, factor, fitted}, boundary_mm, outside?: [it, when its boundary leaves the sheet's drawing space or lies over its title block]}. A view of the drawing's design. One undo step; ",
             "a view of another configuration evaluates a copy of the design; ",
             "the design is unchanged.",
@@ -313,7 +315,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "sheet: id or name; ",
             "body?: a sheet-metal body's name (default the last one made); ",
             "scale?: \"paper:model\" (default: the largest preset scale at which it keeps the room two rows of dimensions take to the sheet's drawing border and title block; saved either way); ",
-            "position_mm?: [x, y] for its centre (default the sheet's centre); ",
+            "position_mm?: [x, y] for its centre (default the sheet's centre; with its scale fitted, the middle of the room above, below or beside the title block when that holds it at a larger preset); ",
             "turn?: 0 (default), 90, 180 or 270 degrees counter-clockwise → {view, sheet, scale: {text, factor, fitted}, boundary_mm, outside?}. The flat pattern as sheet.flat_pattern reports it: its outlines and cut-outs as visible lines, bends up as chain lines (long dash, dot) and bends down as double-chain lines (long dash, two dots), narrow. Refused as sheet.flat_pattern refuses the body. One undo step; ",
             "no model is evaluated.",
         )),
@@ -358,7 +360,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "view?: the main view's direction, as drawing.view.base takes it (front by default); ",
             "scale?: \"paper:model\" for all of them (default: the largest preset scale at which they keep gap_mm to the sheet's border and title block and twice it between them); ",
             "gap_mm?: the least paper gap from each view to the border and the title block, 0 to 1000 (default: the room one row of dimensions takes, at the largest preset at which the main view is at most a third of the sheet's width, down to two thirds of the scale at which they fit 20 mm apart; else 20 mm apart, centred, with no room round them); views keep twice it between them, and spare room is shared out evenly; ",
-            "iso?: an isometric view in the fourth corner (default true) → {view, top, right, iso?, sheet, scale: {text, factor, fitted}, outside?: [those that leave the sheet's drawing space or lie over its title block at a given scale]}. The main view as a base view, its top and right views projected from it and lined up with it on the sides the drawing's projection puts them (above and right in third angle, below and left in first), and an isometric base view in the corner between them, laid out together. One undo step; ",
+            "iso?: an isometric view in the fourth corner (default true) → {view, top, right, iso?, sheet, scale: {text, factor, fitted}, outside?: [those that leave the sheet's drawing space or lie over its title block at a given scale]}. The main view as a base view, its top and right views projected from it and lined up with it on the sides the drawing's projection puts them (above and right in third angle, below and left in first), and an isometric view projected from the main view in the corner between them, so it follows the main view's orientation. Laid out together. One undo step; ",
             "no model is evaluated.",
         )),
 ];
@@ -1707,7 +1709,7 @@ fn base(s: &mut Session, p: &Value) -> Result<Value> {
     let chosen = request.source.as_ref().map(|chosen| chosen.occurrences.as_slice());
     check_paths(s, chosen, request.hide.as_deref().unwrap_or_default(), &[], BASE)?;
     let direction = request.view.unwrap_or_default().0;
-    let position = request.position_mm.map_or(middle, |p| p.0);
+    let mut position = request.position_mm.map_or(middle, |p| p.0);
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(BASE, e.to_string()))?;
     let settings = ViewOverrides {
         scale: request.scale.map(|scale| scale.0),
@@ -1754,9 +1756,20 @@ fn base(s: &mut Session, p: &Value) -> Result<Value> {
         let measured = crate::drawing_view::measured(&shown, &drawn).ok();
         fitted = measured.is_some();
         view.settings.scale = Some(match measured {
-            Some((set, extents)) => fit(&extents, crate::drawing_view::drawn_box(&mut sessions, &drawn, &set, &extents), position, room, BASE)?,
+            Some((set, extents)) => {
+                let shown = crate::drawing_view::drawn_box(&mut sessions, &drawn, &set, &extents);
+                match request.position_mm {
+                    Some(_) => fit(&extents, shown, position, room, BASE)?,
+                    None => {
+                        let (scale, at) = fit_unplaced(&extents, shown, middle, room, BASE)?;
+                        position = at;
+                        scale
+                    }
+                }
+            }
             None => one,
         });
+        view.place = ViewPlace::At([position.x, position.y]);
     }
     s.edit_drawing(BASE, |d| {
         d.add_views([Arc::new(view)]);
@@ -2085,6 +2098,12 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
         Projection::Third => (ProjectedSide::Above, ProjectedSide::Right),
         Projection::First => (ProjectedSide::Below, ProjectedSide::Left),
     };
+    // The corner the top and right views share. Of a front view this is iso front-right in either
+    // projection: above right in third angle, below left in first.
+    let iso_diagonal = match record.projection {
+        Projection::Third => Diagonal::AboveRight,
+        Projection::First => Diagonal::BelowLeft,
+    };
     // Four ids the drawing doesn't have, each new: each staged as a stand-in while the next is found.
     let mut taken = record.clone();
     let mut ids = [0u64; 4];
@@ -2134,7 +2153,20 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
         };
         let mut views = vec![base(main, direction, at[0]), projected(top, top_side, at[1]), projected(right, right_side, at[2])];
         if with_iso {
-            views.push(base(iso, ViewDirection::Named(NamedView::IsoFrontRight), at[3]));
+            // A pictorial child of the main view, not a second base locked to iso front-right, so a
+            // later change to the main view's orientation redraws it.
+            views.push(View {
+                id: iso,
+                sheet,
+                kind: ViewKind::Pictorial { parent: main, diagonal: iso_diagonal, axonometry: Axonometry::Isometric },
+                place: ViewPlace::At([at[3].x, at[3].y]),
+                settings: ViewOverrides::default(),
+                reference_shown_percent: 0.0,
+                label: None,
+                centre_marks: None,
+                rotation: 0.0,
+                breaks: None,
+            });
         }
         views
     };
@@ -2458,7 +2490,13 @@ fn flat(s: &mut Session, p: &Value) -> Result<Value> {
     if request.scale.is_none() {
         let model = flat.model;
         let room = Room::on(crate::drawing_view::sheet(&staged, sheet, FLAT)?, FLAT)?;
-        view.settings.scale = Some(fit(&Extents { model, error_mm: 0.0, bodies: 1 }, model, position, room, FLAT)?);
+        let extents = Extents { model, error_mm: 0.0, bodies: 1 };
+        let (scale, at) = match request.position_mm {
+            Some(_) => (fit(&extents, model, position, room, FLAT)?, position),
+            None => fit_unplaced(&extents, model, middle, room, FLAT)?,
+        };
+        view.settings.scale = Some(scale);
+        view.place = ViewPlace::At([at.x, at.y]);
     }
     s.edit_drawing(FLAT, |d| {
         d.add_views([Arc::new(view)]);
@@ -2865,6 +2903,40 @@ fn fit(extents: &Extents, shown: Aabb2, position: Vec2, room: Room, cmd: &str) -
             ),
         )
     })
+}
+
+/// Where a view given no position goes, and the scale [`fit`] gives it there: the sheet's `middle`, unless the
+/// middle of the room above (or below) the title block, or of the room beside it, holds it at a larger preset
+/// (#29386: on A4 the block reaches the middle). The first place at the largest scale wins, so a view the middle
+/// holds as well as anywhere stays there. Refused as [`fit`] refuses at the middle when no place holds it.
+fn fit_unplaced(extents: &Extents, shown: Aabb2, middle: Vec2, room: Room, cmd: &str) -> Result<(Scale, Vec2)> {
+    let at_middle = fit(extents, shown, middle, room, cmd);
+    let mut best = at_middle.as_ref().ok().map(|scale| (*scale, middle));
+    for place in beside_block(room) {
+        let Ok(scale) = fit(extents, shown, place, room, cmd) else { continue };
+        if best.is_none_or(|(most, _)| scale.factor() > most.factor()) {
+            best = Some((scale, place));
+        }
+    }
+    best.map_or_else(|| at_middle.map(|scale| (scale, middle)), Ok)
+}
+
+/// The middles of the room above or below `room`'s title block, whichever side is away from it, across the whole
+/// drawing space, then of the room beside it, its whole height: none with no block, or where the block leaves no room.
+fn beside_block(room: Room) -> Vec<Vec2> {
+    let (space, Some(block)) = (room.space, room.block) else { return Vec::new() };
+    let (low, left) = (block.center().y < space.center().y, block.center().x < space.center().x);
+    let off_y = if low {
+        Aabb2 { min: Vec2::new(space.min.x, block.max.y), max: space.max }
+    } else {
+        Aabb2 { min: space.min, max: Vec2::new(space.max.x, block.min.y) }
+    };
+    let off_x = if left {
+        Aabb2 { min: Vec2::new(block.max.x, space.min.y), max: space.max }
+    } else {
+        Aabb2 { min: space.min, max: Vec2::new(block.min.x, space.max.y) }
+    };
+    [off_y, off_x].into_iter().filter(|r| r.size().x > 0.0 && r.size().y > 0.0).map(|r| r.center()).collect()
 }
 
 /// The picture of a view whose boundary is `rect`, on its pixel grid at the sheet's `dpi` or the
