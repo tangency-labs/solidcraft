@@ -973,6 +973,35 @@ pub struct Joint {
 }
 
 impl Joint {
+    /// The placement whose assembly holds this joint: the deepest occurrence both its sides are
+    /// inside, or 0 for the design itself. A joint between two parts inside a subassembly is the
+    /// subassembly's; one from the design to a part inside it is the design's.
+    ///
+    /// A side's way down from the design is its occurrence's parent placements, each through its
+    /// component's first placement ([`Document::first_path`], as a side is placed), then the
+    /// occurrences the side names ([`JointOrigin::occurrences`]: its own and the copies inside a
+    /// linked subassembly). When the two ways are one, that placement holds both ends on its own
+    /// bodies, and the one above it owns the joint.
+    pub fn owner(&self, doc: &Document) -> u64 {
+        self.owner_path(doc).last().copied().unwrap_or(0)
+    }
+
+    /// The placement path down to [`Joint::owner`]: empty for a joint of the design itself.
+    pub fn owner_path(&self, doc: &Document) -> Vec<u64> {
+        let way = |side: &JointOrigin| -> Vec<u64> {
+            let mut path = doc.occurrences.iter().find(|o| o.id == side.occurrence).map(|o| doc.first_path(o.parent)).unwrap_or_default();
+            path.extend(side.occurrences().filter(|o| *o != 0));
+            path
+        };
+        let (mut a, b) = (way(&self.a), way(&self.b));
+        let mut shared = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+        if shared == a.len() && shared == b.len() {
+            shared = shared.saturating_sub(1);
+        }
+        a.truncate(shared);
+        a
+    }
+
     /// Whether either side of the joint refers to one of these occurrences.
     pub fn uses_any_occurrence(&self, occurrences: &BTreeSet<u64>) -> bool {
         !occurrences.is_empty() && self.a.occurrences().chain(self.b.occurrences()).any(|o| occurrences.contains(&o))
@@ -1815,12 +1844,21 @@ pub struct OriginResolver<'a> {
     doc: &'a Document,
     st: &'a ModelState,
     by_component: std::cell::OnceCell<HashMap<u64, Vec<&'a crate::ModelBody>>>,
+    worlds: std::cell::OnceCell<placed::Worlds<'a>>,
     params: Params<'a>,
 }
 
 impl<'a> OriginResolver<'a> {
     pub fn new(doc: &'a Document, st: &'a ModelState) -> OriginResolver<'a> {
-        OriginResolver { doc, st, by_component: std::cell::OnceCell::new(), params: Params::new(doc) }
+        OriginResolver { doc, st, by_component: Default::default(), worlds: Default::default(), params: Params::new(doc) }
+    }
+
+    /// What [`Document::origin_world`] gives for `o`, the placements looked up once for all the
+    /// origins asked.
+    pub fn world(&self, o: &JointOrigin) -> Result<Mat> {
+        let on_part = self.resolve(o)?;
+        let placed = if o.occurrence == 0 { IDENTITY } else { self.worlds.get_or_init(|| placed::Worlds::of(self.doc)).world(o.occurrence) };
+        Ok(mat_mul(&placed, &on_part))
     }
 
     /// What [`resolve_origin`] gives for `o`: the same bodies in the same order, the same values.
@@ -4844,13 +4882,19 @@ pub fn least_turn_angle(doc: &Document, st: &ModelState, j: &Joint) -> f64 {
 /// that follow an expression keep theirs, the others stay within their limits. None when a side
 /// can't be placed, or for a joint that has no values.
 pub fn values_holding_poses(doc: &Document, st: &ModelState, j: &Joint) -> Option<Vec<f64>> {
+    values_holding_poses_at(doc, st, j, &|occ| occurrence_world(doc, occ))
+}
+
+/// [`values_holding_poses`] with `placed` giving where an occurrence is, as [`occurrence_world`]
+/// does: for many joints, from lookups made once rather than a search of the design for each.
+pub fn values_holding_poses_at(doc: &Document, st: &ModelState, j: &Joint, placed: &dyn Fn(u64) -> Mat) -> Option<Vec<f64>> {
     let n = j.kind.dofs().len();
     if n == 0 {
         return None;
     }
     let fa = j.offset_frame_a(resolve_origin(doc, st, &j.a).ok()?);
     let fb = resolve_origin(doc, st, &j.b).ok()?;
-    let world = |occ: u64| if occ == 0 { IDENTITY } else { occurrence_world(doc, occ) };
+    let world = |occ: u64| if occ == 0 { IDENTITY } else { placed(occ) };
     let (ta, tb) = (world(j.a.occurrence), world(j.b.occurrence));
     let mut x = j.values.clone();
     x.resize(n, 0.0);
@@ -5204,6 +5248,33 @@ mod tests {
     thread_local! {
         pub(super) static PLACEMENT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static PLACEMENT_INSERTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A joint belongs to the deepest placement both its sides are inside (#10878): one between
+    /// two parts of a subassembly is the subassembly's, one from the design into it the
+    /// design's, and a linked subassembly's own joint (both sides on its placement, down to the
+    /// copies inside it) its placement's.
+    #[test]
+    fn a_joint_belongs_to_the_deepest_placement_holding_both_its_parts() {
+        let mut doc = Document::default();
+        let place = |doc: &mut Document, name: &str, parent: u64| {
+            let component = doc.add_component(Some(name), parent).unwrap();
+            (component, doc.occurrence_of(component).unwrap().id)
+        };
+        let (_, a) = place(&mut doc, "A", 0);
+        let (s_component, s) = place(&mut doc, "S", 0);
+        let (_, p) = place(&mut doc, "P", s_component);
+        let (_, q) = place(&mut doc, "Q", s_component);
+        let side = |occurrence: u64, inside: Vec<u64>| JointOrigin { occurrence, inside, snap: Snap::Point { point: Vec3::ZERO, z: None, x: None } };
+        let template = chain(1, 0.0).joints[0].clone();
+        let joint = |a: JointOrigin, b: JointOrigin| Joint { a, b, ..template.clone() };
+        assert_eq!(joint(side(p, vec![]), side(q, vec![])).owner(&doc), s, "between P and Q: S's");
+        assert_eq!(joint(side(a, vec![]), side(p, vec![])).owner(&doc), 0, "from A into S: the design's");
+        assert_eq!(joint(side(a, vec![]), side(s, vec![])).owner(&doc), 0, "between A and S: the design's");
+        assert_eq!(joint(side(s, vec![p]), side(s, vec![q])).owner(&doc), s, "a linked subassembly's own, on its copies: S's");
+        assert_eq!(joint(side(s, vec![]), side(s, vec![p])).owner(&doc), s, "S's own bodies to a part inside: S's");
+        assert_eq!(joint(side(s, vec![]), side(s, vec![])).owner(&doc), 0, "both on S's own bodies: the design that holds S");
+        assert_eq!(joint(side(0, vec![]), side(p, vec![])).owner(&doc), 0, "the design's own bodies: the design's");
     }
 
     pub(super) fn placement_tree(asm: &Assembly) -> Tree<'_> {
@@ -5625,6 +5696,7 @@ mod tests {
                     components: vec![parent],
                     occurrences: vec![inactive],
                     join: false,
+                    blend_copies_together: false,
                 },
                 Some("Copies"),
             )

@@ -1933,9 +1933,9 @@ fn refuse_unsound(k: &mut Kernel, b: &Brep, input: &validation::Standing) -> Res
 /// (signed: a cone's line runs on through the apex onto its other nappe, at negative `r`)
 /// and `z` the height along it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Meridian {
-    n: (f64, f64),
-    c: f64,
+pub(crate) struct Meridian {
+    pub(crate) n: (f64, f64),
+    pub(crate) c: f64,
 }
 
 impl Meridian {
@@ -1945,7 +1945,7 @@ impl Meridian {
     /// from the cone's law `R(v) = R0 + tanθ v` with `v = σ (z - z0)` the height along its
     /// own axis. `None` for any other surface, or one off the axis by more than `tolerance`
     /// in position or by an angle whose sine is past `EFF_ZERO`.
-    fn of(s: &Surface, origin: Vec3, axis: Vec3, tolerance: f64) -> Option<Self> {
+    pub(crate) fn of(s: &Surface, origin: Vec3, axis: Vec3, tolerance: f64) -> Option<Self> {
         let height = |p: Vec3| (p - origin).dot(axis);
         let along = |z: Vec3| {
             let sine = z.cross(axis).length();
@@ -2183,7 +2183,7 @@ fn closing_band(
 /// # Errors
 ///
 /// Those of the topology queries, the curve drops and evaluations and the edge split.
-fn band_pairs(
+pub(crate) fn band_pairs(
     k: &mut Kernel,
     b: &mut Brep,
     face: FaceId,
@@ -6895,6 +6895,72 @@ mod tests {
             matches!(why, Some(OffsetFailure::Unsound { .. })),
             "{why:?}"
         );
+    }
+
+    /// #30176: a 40 × 40 × 25 block's four sides given the planes leaning in 0.8 per unit of
+    /// height about its bottom edges meet in one point, (20, 20, 25), the top's middle: every
+    /// edge of the top is cut by both its neighbours only there. The top closes to nothing
+    /// and the block is a pyramid, 40² × 25 / 3 = 13333.333333333.
+    #[test]
+    fn a_block_whose_four_sides_lean_in_to_one_point_closes_its_top_to_a_pyramid() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 40.0, 40.0, 25.0).unwrap();
+        let n = (1.0_f64 + 0.64).sqrt();
+        // (side's mid point, a point on its leaning plane, that plane's outward normal)
+        let sides = [
+            (
+                [0.0, 20.0, 12.5],
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(-1.0 / n, 0.0, 0.8 / n),
+            ),
+            (
+                [40.0, 20.0, 12.5],
+                Vec3::new(40.0, 0.0, 0.0),
+                Vec3::new(1.0 / n, 0.0, 0.8 / n),
+            ),
+            (
+                [20.0, 0.0, 12.5],
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, -1.0 / n, 0.8 / n),
+            ),
+            (
+                [20.0, 40.0, 12.5],
+                Vec3::new(0.0, 40.0, 0.0),
+                Vec3::new(0.0, 1.0 / n, 0.8 / n),
+            ),
+        ];
+        let mut faces = Vec::new();
+        let mut planes = Vec::new();
+        for (mid, origin, normal) in sides {
+            let f = bp1::faces(&b, None)
+                .unwrap()
+                .into_iter()
+                .find(|&f| {
+                    let s = face_ops::surface(&b, f).unwrap().unwrap();
+                    let p = s
+                        .evaluate_point(
+                            &k,
+                            s.natural_uv_domain_with_nurb(&k)
+                                .unwrap()
+                                .evaluate(0.5, 0.5),
+                        )
+                        .unwrap();
+                    (p.x - mid[0]).abs() < 1e-9
+                        && (p.y - mid[1]).abs() < 1e-9
+                        && (p.z - mid[2]).abs() < 1e-9
+                })
+                .unwrap();
+            faces.push(f);
+            planes.push(Surface::from(Plane::from_normal(origin, normal)));
+        }
+        with_notifications(&mut b, |b, notes| {
+            local_operation(&mut k, b, &faces, planes, notes)
+        })
+        .unwrap();
+        let (v, manifold) = volume_and_manifold(&k, &mut b);
+        let want = 40.0 * 40.0 * 25.0 / 3.0;
+        assert!(manifold && (v - want).abs() <= 1e-9 * want, "{v}");
+        assert_eq!(bp1::faces(&b, None).unwrap().len(), 5);
     }
 
     /// #22804: moving the flat face of a half-torus outward (across the torus's `v = 0°`

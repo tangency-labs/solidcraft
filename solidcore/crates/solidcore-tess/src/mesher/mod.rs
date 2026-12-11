@@ -1121,6 +1121,7 @@ fn boundary(
     };
     // Each loop's nodes that are another edge's node (see [`edges::snap`]).
     let mut snapped: Vec<Vec<bool>> = Vec::with_capacity(face.loops.len());
+    let mut retraces = Vec::new();
     for l in &face.loops {
         let Loop::Edges { edges } = l else { continue };
         let (mut pts, mut uvs): (Vec<Vec3>, Vec<[f64; 2]>) = (Vec::new(), Vec::new());
@@ -1128,14 +1129,14 @@ fn boundary(
         let mut shared: Vec<bool> = Vec::new();
         // Where the previous edge ended, and the periods its pcurve was moved by.
         let (mut end, mut shift): (Option<[f64; 2]>, [f64; 2]) = (None, [0.0; 2]);
-        let omitted = match purpose {
-            Purpose::Mesh(_) => retraced_sides(b, fi, edges),
-            Purpose::Display => Vec::new(),
-        };
-        for (i, oe) in edges.iter().enumerate() {
-            if omitted.binary_search(&i).is_ok() {
-                continue;
-            }
+        if matches!(purpose, Purpose::Mesh(_)) && reach == 0.0 {
+            retraces.extend(
+                retraced_sides(b, fi, edges)
+                    .into_iter()
+                    .filter_map(|i| edges.get(i).map(|oe| oe.edge)),
+            );
+        }
+        for oe in edges {
             let n = nodes
                 .get(oe.edge as usize)
                 .ok_or_else(|| fail(oe.edge, "no nodes".into()))?;
@@ -1328,13 +1329,170 @@ fn boundary(
             }
         }
     }
+    if !retraces.is_empty() {
+        let local_chart = dom.period.into_iter().enumerate().all(|(d, period)| {
+            period.is_none_or(|period| {
+                // In one loop spanning less than half a period, the existing unwrapping
+                // gives all trim chords and the retrace one common chart.
+                out.loops.len() == 1 && {
+                    let (lo, hi) = out
+                        .loops
+                        .iter()
+                        .flat_map(|lp| &lp.uv)
+                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), uv| {
+                            (lo.min(comp(uv, d)), hi.max(comp(uv, d)))
+                        });
+                    hi - lo < 0.5 * period
+                }
+            })
+        });
+        if local_chart
+            && out
+                .loops
+                .iter()
+                .flat_map(|lp| &lp.uv)
+                .all(|&q| (0..2).all(|d| !pole_along(q, d)))
+        {
+            omit_exterior_retraces(b, s, rules.tol, &mut out, &retraces);
+        }
+    }
     Ok(out)
 }
 
+/// Classify the chords the mesher will actually constrain. A retrace through the face is
+/// an interior slit and needs triangles on both sides. A retrace wholly outside the reduced
+/// trim needs no triangles. Keep every chord of an edge if any of them cannot be classified.
+fn omit_exterior_retraces(
+    b: &brep::Brep,
+    surface: &poles::Face,
+    chord_tol: f64,
+    boundary: &mut Boundary,
+    retraces: &[u32],
+) {
+    let mut kept = Vec::new();
+    let mut ranges = Vec::with_capacity(boundary.loops.len());
+    let mut edges = Vec::new();
+    let mut chords = Vec::new();
+    for (lp, segments) in boundary.loops.iter().zip(&boundary.segments) {
+        let start = kept.len();
+        let n = segments.len();
+        if n == 0 || lp.uv.len() != n || lp.pts.len() != n {
+            return;
+        }
+        let mut anchors = HashMap::new();
+        for (i, &(edge, _)) in segments.iter().enumerate() {
+            let next = (i + 1) % n;
+            if retraces.contains(&edge)
+                && let (Some(&(following, _)), Some(&uv), Some(&point)) =
+                    (segments.get(next), lp.uv.get(next), lp.pts.get(next))
+                && following != edge
+            {
+                anchors.insert(edge, (uv, point));
+            }
+        }
+        for (i, (&a, &(edge, _))) in lp.uv.iter().zip(segments).enumerate() {
+            if !retraces.contains(&edge) {
+                kept.push(a);
+                continue;
+            }
+            let (Some(&end), Some(&(previous, _))) =
+                (lp.uv.get((i + 1) % n), segments.get((i + n - 1) % n))
+            else {
+                return;
+            };
+            // Both uses are of the very same edge. At the node where they leave
+            // and rejoin the trim, take the kept trim's UV. The pcurve's endpoint
+            // can be rounded differently even at the same topological vertex.
+            let a = if previous != edge {
+                let Some(&(anchor, point)) = anchors.get(&edge) else {
+                    return;
+                };
+                if lp.pts.get(i) != Some(&point)
+                    || (a != anchor && !same_retrace_corner(b, surface, edge, point, [a, anchor], chord_tol))
+                {
+                    return;
+                }
+                anchor
+            } else {
+                a
+            };
+            edges.push(edge);
+            chords.push([a, end]);
+        }
+        if kept.len() - start < 3 {
+            return;
+        }
+        ranges.push(start..kept.len());
+    }
+    let Some(exterior) = cdt::exterior_chords(&kept, &ranges, &chords) else {
+        return;
+    };
+    let mut omitted: std::collections::BTreeSet<u32> = edges.iter().copied().collect();
+    for (edge, outer) in edges.into_iter().zip(exterior) {
+        if !outer {
+            omitted.remove(&edge);
+        }
+    }
+    if omitted.is_empty() {
+        return;
+    }
+    for (lp, segments) in boundary.loops.iter_mut().zip(&mut boundary.segments) {
+        let keep = || segments.iter().map(|(edge, _)| !omitted.contains(edge));
+        let retain_uv: Vec<_> = lp
+            .uv
+            .iter()
+            .copied()
+            .zip(keep())
+            .filter_map(|(q, yes)| yes.then_some(q))
+            .collect();
+        let retain_pts: Vec<_> = lp
+            .pts
+            .iter()
+            .copied()
+            .zip(keep())
+            .filter_map(|(p, yes)| yes.then_some(p))
+            .collect();
+        lp.uv = retain_uv;
+        lp.pts = retain_pts;
+        segments.retain(|(edge, _)| !omitted.contains(edge));
+    }
+}
+
+/// A rounded UV endpoint can take the retained chart's value only within the tolerance
+/// already stored on the shared vertex. The chord tolerance is an additional upper bound.
+fn same_retrace_corner(
+    b: &brep::Brep,
+    surface: &poles::Face,
+    edge: u32,
+    point: Vec3,
+    uv: [[f64; 2]; 2],
+    chord_tol: f64,
+) -> bool {
+    let Some(edge) = b.edges.get(edge as usize) else {
+        return false;
+    };
+    let Some(vertex) = edge
+        .vertices
+        .iter()
+        .filter_map(|&id| b.vertices.get(id as usize))
+        .find(|vertex| {
+            let [x, y, z] = vertex.point;
+            Vec3::new(x, y, z) == point
+        })
+    else {
+        return false;
+    };
+    if !vertex.tolerance.is_finite() || !(vertex.tolerance >= 0.0) {
+        return false;
+    }
+    let limit = vertex.tolerance.min(chord_tol);
+    let at = |[u, v]: [f64; 2]| surface.derivs(u, v).map(|d| d.0);
+    uv.into_iter().all(|q| at(q).is_some_and(|p| p.dist(point) <= limit))
+}
+
 /// Finds consecutive, exactly reversed uses of an open edge owned only by this face.
-/// Their identical pcurve has zero net contribution to the oriented trim. A solid
-/// mesh can omit the two uses without changing the region or leaving another face
-/// without a mate. A seam with different pcurves must keep both of its sides.
+/// Their identical pcurve has zero net contribution to the oriented trim. The mesh
+/// still keeps an interior slit. A seam with different pcurves keeps both sides.
 fn retraced_sides(b: &brep::Brep, fi: usize, edges: &[brep::OrientedEdge]) -> Vec<usize> {
     if edges.len() < 5 {
         return Vec::new();
@@ -3593,6 +3751,15 @@ fn plan_face(
             }
         }
     };
+    // A lenient fill leaves out the sides that cross: the boundary is followed everywhere else.
+    // Asked of the whole triangulation: the triangles left out next, with two corners on one
+    // point, have no area and two sides that are one segment run both ways, so the rest closes
+    // up without them. A strip between two straight edges that join the same two vertices (an
+    // imported sliver, its short sides within the vertices' tolerance) is made of them alone:
+    // both edges have the same nodes, and the faces either side of it meet there.
+    if lenient == Lenient::No && !closed_boundary(&ranges, &fixed, &uvs, &triangles) {
+        return Err(fail("triangulation does not follow the boundary"));
+    }
     // At a pole the boundary has two copies of one node: a triangle on both copies has two
     // corners at one point and no area (its other two sides are one segment both ways).
     let pole_pair = |i: u32, j: u32| {
@@ -3605,17 +3772,14 @@ fn plan_face(
     let mut triangles = triangles;
     triangles
         .retain(|t| !(pole_pair(t[0], t[1]) || pole_pair(t[1], t[2]) || pole_pair(t[2], t[0])));
-    // A lenient fill left with nothing (a sliver below the tolerance whose boundary nodes are
+    // A display fill left with nothing (a sliver below the tolerance whose boundary nodes are
     // few points in space, each twice, its pcurves apart in (u, v) where its edges meet: every
     // Delaunay triangle had two corners on one point): the outer loop fanned from its first node, the
     // triangles with no two corners on one node, counter-clockwise in (u, v). The face is drawn
-    // between its own edges' nodes, and still named in the stats as a defect upstream.
-    if lenient == Lenient::Yes && triangles.is_empty() {
+    // between its own edges' nodes. The mesh path leaves it empty: the fan's triangles have no
+    // area, and their sides are no neighbour's.
+    if matches!(purpose, Purpose::Display) && triangles.is_empty() {
         triangles = fan(ranges.first().cloned().unwrap_or(0..0), &uvs, &pole_pair);
-    }
-    // A lenient fill leaves out the sides that cross: the boundary is followed everywhere else.
-    if lenient == Lenient::No && !closed_boundary(&ranges, &fixed, &uvs, &triangles) {
-        return Err(fail("triangulation does not follow the boundary"));
     }
     let mut all = uvs;
     all.extend(extra);
@@ -3988,7 +4152,7 @@ fn graded(a: [f64; 2], b: [f64; 2], sa: f64, sb: f64, h: f64, speed: [f64; 2], f
 }
 
 /// Every boundary segment (consecutive nodes of a loop) is the side of exactly one triangle (two
-/// for a slit the loops run along both ways):
+/// for a slit the loops run along both ways, none where the slit runs outside the face):
 /// the face covers its boundary with nothing missing or doubled, so it meets its neighbours
 /// exactly. Some boundary nodes are one vertex, a side ending on any of them the same side: pole
 /// copies of one node (consecutive in a loop, at one point, the segment between them of no
@@ -4046,6 +4210,10 @@ fn closed_boundary(
     };
     let mut sides: HashMap<(u32, u32), u32> = HashMap::with_capacity(triangles.len() * 3);
     for t in triangles {
+        // On two copies of one vertex, its other two sides are one side both ways: it bounds nothing.
+        if (0..3).map(|e| rot3(*t, e)).any(|[a, b, _]| side(a, b).is_none()) {
+            continue;
+        }
         for [a, b, _] in (0..3).map(|e| rot3(*t, e)) {
             if let Some(k) = side(a, b) {
                 *sides.entry(k).or_default() += 1;
@@ -4054,17 +4222,44 @@ fn closed_boundary(
     }
     // Each boundary side has a triangle for every time the loops run along it: one, or two for
     // a slit (a side run out and back, where the face meets itself along a line: a hole's wall
-    // touching the wall round it), one triangle either side.
-    let mut runs: HashMap<(u32, u32), u32> = HashMap::new();
+    // touching the wall round it), one triangle either side. Kept: each side's runs, and the
+    // nodes of the first.
+    let mut runs: HashMap<(u32, u32), (u32, (u32, u32))> = HashMap::new();
     for r in ranges {
         for k in 0..r.len() {
             let (a, b) = segment(r, k);
             if let Some(k) = side(a, b) {
-                *runs.entry(k).or_default() += 1;
+                runs.entry(k).or_insert((0, (a, b))).0 += 1;
             }
         }
     }
-    runs.iter().all(|(k, n)| sides.get(k).copied() == Some(*n))
+    // Whether the middle of side `key`, from node `a` to `b`, is outside the loops (even-odd over
+    // the other sides).
+    let outside = |key: (u32, u32), (a, b): (u32, u32)| {
+        let (Some(a), Some(b)) = (uvs.get(a as usize), uvs.get(b as usize)) else {
+            return false;
+        };
+        let (x, y) = (0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]));
+        if !(x.is_finite() && y.is_finite()) {
+            return false;
+        }
+        let crossed = ranges
+            .iter()
+            .flat_map(|r| (0..r.len()).map(|k| segment(r, k)))
+            .filter(|&(a, b)| side(a, b) != Some(key))
+            .filter_map(|(a, b)| Some((uvs.get(a as usize)?, uvs.get(b as usize)?)))
+            .filter(|(a, b)| {
+                (a[1] > y) != (b[1] > y) && x < a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1])
+            })
+            .count();
+        crossed % 2 == 0
+    };
+    // A slit that leaves the face (a seam line an importer kept, run out from a corner and back)
+    // has the face on neither side: no triangle, and nothing missing.
+    runs.iter().all(|(k, (n, ends))| match sides.get(k) {
+        Some(t) => t == n,
+        None => n % 2 == 0 && outside(*k, *ends),
+    })
 }
 
 #[cfg(test)]
