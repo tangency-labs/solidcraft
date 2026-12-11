@@ -3355,7 +3355,9 @@ mod tests {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"body_name": "Top Plate", "length": 10, "width": 10, "height": 10}));
         run(&mut s, "solid.box", json!({"body_name": "Base", "length": 10, "width": 10, "height": 10, "corner": [30, 0, 0]}));
-        let plane = run(&mut s, "construct.plane.offset", json!({"base": {"face": [5, 5, 10]}, "offset": 2, "name": "Top Plate"}))["feature"].as_u64().unwrap();
+        let plane = run(&mut s, "construct.plane.offset", json!({"base": {"face": [5, 5, 10]}, "offset": 2, "name": "Top Plate"}))["feature"]
+            .as_u64()
+            .unwrap();
         run(&mut s, "browser.visibility", json!({"items": ["Top Plate"], "visible": false}));
         assert!(!s.body_visible("Top Plate"), "Hide hides the body: {:?}", s.visibility.hidden_bodies);
         assert!(s.visibility.hidden_origin.is_empty(), "the plane stays shown: {:?}", s.visibility.hidden_origin);

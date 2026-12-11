@@ -4104,7 +4104,9 @@ mod tests {
     fn show_hide_on_a_plane_sharing_a_bodys_name_changes_only_the_plane() {
         let mut h = crate::scenario::Harness::new();
         h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Top Plate"})).unwrap();
-        let plane = h.app.run("construct.plane.offset", json!({"base": {"face": [5, 5, 10]}, "offset": 2, "name": "Top Plate"})).unwrap()["feature"].as_u64().unwrap();
+        let plane = h.app.run("construct.plane.offset", json!({"base": {"face": [5, 5, 10]}, "offset": 2, "name": "Top Plate"})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
         for menu in [plane_items(&h.app, plane), feature_items(&h.app, plane)] {
             let item = menu.into_iter().find(|i| i.id == "ui.originPart").expect("a Show/Hide item");
             run_item(&mut h.app, &item, Pos2::ZERO);
