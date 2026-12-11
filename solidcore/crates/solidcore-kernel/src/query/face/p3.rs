@@ -967,70 +967,85 @@ pub fn calculate_tight_bounding_box_into(
     // its trim (`sm_FaceDirectedMax`), not the surface's global ones alone. The starting
     // values are the box of the vertices and edges, as the fork's.
     let (lo, hi) = (face_bbox.min(), face_bbox.max());
-    let x_max = face_directed_max(
-        k,
-        lb,
-        f,
-        surface,
-        &uv_domain,
-        face_zone_tol_3d,
-        Vec3::new(1.0, 0.0, 0.0),
-        hi.x,
-    )?;
-    let x_min = -face_directed_max(
-        k,
-        lb,
-        f,
-        surface,
-        &uv_domain,
-        face_zone_tol_3d,
-        Vec3::new(-1.0, 0.0, 0.0),
-        -lo.x,
-    )?;
-    let y_max = face_directed_max(
-        k,
-        lb,
-        f,
-        surface,
-        &uv_domain,
-        face_zone_tol_3d,
-        Vec3::new(0.0, 1.0, 0.0),
-        hi.y,
-    )?;
-    let y_min = -face_directed_max(
-        k,
-        lb,
-        f,
-        surface,
-        &uv_domain,
-        face_zone_tol_3d,
-        Vec3::new(0.0, -1.0, 0.0),
-        -lo.y,
-    )?;
-    let z_max = face_directed_max(
-        k,
-        lb,
-        f,
-        surface,
-        &uv_domain,
-        face_zone_tol_3d,
-        Vec3::new(0.0, 0.0, 1.0),
-        hi.z,
-    )?;
-    let z_min = -face_directed_max(
-        k,
-        lb,
-        f,
-        surface,
-        &uv_domain,
-        face_zone_tol_3d,
-        Vec3::new(0.0, 0.0, -1.0),
-        -lo.z,
-    )?;
+    // (not upstream: the six searches worked out beside each other where the face needs no
+    // edit, [`directed_maxes_beside`]; else one after another, as before)
+    let starts = [
+        (Vec3::new(1.0, 0.0, 0.0), hi.x),
+        (Vec3::new(-1.0, 0.0, 0.0), -lo.x),
+        (Vec3::new(0.0, 1.0, 0.0), hi.y),
+        (Vec3::new(0.0, -1.0, 0.0), -lo.y),
+        (Vec3::new(0.0, 0.0, 1.0), hi.z),
+        (Vec3::new(0.0, 0.0, -1.0), -lo.z),
+    ];
+    let tops = if let Some(tops) =
+        directed_maxes_beside(k, lb.get(), f, &uv_domain, face_zone_tol_3d, &starts)
+    {
+        tops
+    } else {
+        let mut tops = [0.0; 6];
+        for (top, &(dir, best)) in tops.iter_mut().zip(&starts) {
+            *top =
+                face_directed_max(k, lb, f, surface, &uv_domain, face_zone_tol_3d, dir, best)?;
+        }
+        tops
+    };
+    let [x_max, x_min, y_max, y_min, z_max, z_min] = tops;
+    let (x_min, y_min, z_min) = (-x_min, -y_min, -z_min);
     face_bbox.add_point(Point3::new(x_min, y_min, z_min));
     face_bbox.add_point(Point3::new(x_max, y_max, z_max));
     *out = face_bbox;
     Ok(())
+}
+
+/// Not upstream: [`calculate_tight_bounding_box_into`]'s six searches for the face's extremes
+/// ([`face_directed_max`], one direction and its starting value each of `starts`) worked out
+/// beside each other ([`crate::beside::work_out_beside`]), each on the B-rep read only
+/// ([`LazyBrep::Prepared`]) and a copy of the face's surface for evaluation, in the
+/// directions' order. A search that would make a UV trim or another edit fails there
+/// (`PreparationRequired`), as does one that fails at all: then `None`, every answer is
+/// dropped, and the caller searches one direction after another as before (and fails where it
+/// fails). Where all six are found, no search makes an edit, so each is the search the caller
+/// would make, on the same B-rep and surface from the same start: the same extreme, taken with
+/// the work it counted. `None` too where the kernel works alone
+/// ([`crate::beside::works_alone`]) or the workers do not run.
+fn directed_maxes_beside(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    uv_domain: &Extent2d,
+    face_zone_tol_3d: f64,
+    starts: &[(Vec3, f64); 6],
+) -> Option<[f64; 6]> {
+    if crate::beside::works_alone(k) {
+        return None;
+    }
+    let made = crate::beside::work_out_beside(k, starts.len(), |wk, i| {
+        let &(dir, best) = starts.get(i)?;
+        let surface = face_surface(b, f, OP_TIGHT)
+            .ok()?
+            .clone_for_evaluation()
+            .ok()?;
+        let mut read = LazyBrep::Prepared(b);
+        face_directed_max(
+            wk,
+            &mut read,
+            f,
+            &surface,
+            uv_domain,
+            face_zone_tol_3d,
+            dir,
+            best,
+        )
+        .ok()
+    })?;
+    if made.iter().any(|m| m.answer().is_none()) {
+        return None;
+    }
+    let mut tops = [0.0; 6];
+    for (top, m) in tops.iter_mut().zip(made) {
+        *top = m.take(k)?;
+    }
+    Some(tops)
 }
 
 /// Whether `e` holds no point: still the inside-out extent of [`Extent3d::new`] on some
@@ -7634,6 +7649,44 @@ mod tests {
     /// #24861: `face_directed_max` on a tilted sphere (bypassing `sphere_tight_box_complete`)
     /// also finds the exact maximum `5.0`, because `Signed3dDirectedMaximize` steps off the
     /// singular north pole instead of returning it unconverged.
+    #[test]
+    fn directed_maxes_beside_are_the_searches_one_after_another() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::primitive::api_primitives::create_sphere;
+        use crate::topology::brep::p1::faces;
+        use crate::topology::brep::p5::transform;
+
+        let mut k = Kernel::default();
+        let rad = 20.0_f64.to_radians();
+        let z = Vec3::new(0.0, det::sin(rad), det::cos(rad));
+        let y = z.cross(Vec3::X);
+        let mut frame = Axis2Placement::default();
+        frame.set_canonical(Point3::ZERO, Vec3::X, y).unwrap();
+        let mut b = create_sphere(&mut k, Point3::ZERO, 5.0).unwrap();
+        transform(&mut k, &mut b, &frame, None, false).unwrap();
+        let f = faces(&b, None).unwrap()[0];
+        let surface = b.face(f).unwrap().surface.clone().unwrap();
+        let dom = b.face(f).unwrap().uv_domain;
+        let tol = zone_tol3d(&k, b.face(f).unwrap().tolerance);
+        let starts = [
+            (Vec3::X, 0.0),
+            (-Vec3::X, 0.0),
+            (Vec3::Y, 0.0),
+            (-Vec3::Y, 0.0),
+            (Vec3::Z, 0.0),
+            (-Vec3::Z, 0.0),
+        ];
+        let Some(beside) = directed_maxes_beside(&k, &b, f, &dom, tol, &starts) else {
+            // (one core, or another test's call holds the workers)
+            return;
+        };
+        let mut lb = LazyBrep::from(&b);
+        for (got, &(dir, best)) in beside.iter().zip(&starts) {
+            let here = face_directed_max(&k, &mut lb, f, &surface, &dom, tol, dir, best).unwrap();
+            assert_eq!(got.to_bits(), here.to_bits(), "{dir:?}");
+        }
+    }
+
     #[test]
     fn face_directed_max_on_tilted_sphere_escapes_pole_to_find_maximum() {
         use crate::geom::axis2_placement::Axis2Placement;
