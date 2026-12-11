@@ -660,3 +660,24 @@ fn world_cache_releases_superseded_placed_kernel_forms_and_preserves_active_bodi
     assert!(Arc::ptr_eq(&world3, &session.world_state().unwrap()), "background release must preserve the cached world state");
     assert!(active_b.measure().unwrap().volume > 0.0, "kernel forms must rebuild transparently on next use");
 }
+
+#[test]
+fn joined_forty_mm_extrude_cap_takes_a_following_sketch_in_a_part() {
+    let mut session = Session::default();
+    run(&mut session, "component.create", json!({"name":"Part"}));
+    run(&mut session, "solid.box", json!({"length":20,"width":10,"height":5,"body_name":"Body1"}));
+    run(&mut session, "sketch.create", json!({"plane":"XY","name":"Sketch1"}));
+    run(&mut session, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,10]}));
+    run(&mut session, "sketch.finish", json!({}));
+    run(&mut session, "solid.extrude", json!({"distance":40,"operation":"join","targets":["Body1"]}));
+    // Untapered positive 40 mm join, as in #9050. Its cap is z=40,
+    // normal +Z, regardless of how the join labels its provenance.
+    let created = run(&mut session, "sketch.create", json!({"plane":{"body":"Body1","face":[10,5,40]},"name":"Sketch3"}));
+    assert_eq!(created["attachment"], "exact_face");
+    run(&mut session, "sketch.finish", json!({}));
+    let id = created["sketch"].as_u64().unwrap();
+    let state = session.model.state();
+    let plane = &state.sketch(id).unwrap().plane;
+    assert!((plane.origin.z - 40.).abs() < 1e-7);
+    assert!(plane.normal().dot(Vec3::new(0., 0., 1.)) > 1. - 1e-9);
+}
