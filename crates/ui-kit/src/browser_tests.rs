@@ -625,7 +625,10 @@ fn a_drag_brought_back_to_its_press_point_by_the_edge_still_scrolls() {
     rig.time.set(rig.time.get() + 1.0);
     rig.frame(vec![Input::PointerMoved(low)]);
     rig.press(low, PointerButton::Primary, true, Modifiers::NONE);
-    rig.frame(vec![Input::PointerMoved(low - vec2(0.0, 40.0))]);
+    // Away for a few frames, as a hand moves (the drag starts on the first of them), then back.
+    for step in 1..=4 {
+        rig.frame(vec![Input::PointerMoved(low - vec2(0.0, 10.0 * step as f32))]);
+    }
     for _ in 0..30 {
         rig.frame(vec![Input::PointerMoved(low)]);
     }

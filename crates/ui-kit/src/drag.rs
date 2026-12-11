@@ -55,7 +55,7 @@ fn moved_since_press(ui: &egui::Ui, pointer: egui::Pos2) -> bool {
         return false;
     };
     let press = (from.x.to_bits(), from.y.to_bits(), at.to_bits());
-    let id = egui::Id::new("held_drag_scroll_moved");
+    let id = egui::Id::unique("held_drag_scroll_moved");
     let moved = ui.ctx().data(|d| d.get_temp::<(u32, u32, u64)>(id)) == Some(press);
     if moved {
         return true;
