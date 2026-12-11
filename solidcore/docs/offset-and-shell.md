@@ -294,6 +294,11 @@ closed sheet thickened inward; a body with room that no sample finds is refused.
 no proof that there is none. Whether a feature is one the wall fills (`thin_features`, taken off
 before the shell) keeps the old margin, `feature_wall_room`.
 
+For one planar face moved inward, the first ball of the climb can be halved down to the room
+test's resolution. A plate can be too thin for the usual ball across its thickness and still
+have room along its length. The smaller first ball gives the same clearance certificate once
+the climb reaches far enough behind the moved face.
+
 ## 5. The construction
 
 ![Two rows of five boxes. Row 1, the one construction: S1 face offsets (built), then S2 mitres, then S3 arrangement, then S4 cavity rule by winding numbers, then S5 extraction, each open. Row 2, today's executive: face offsets, then mitres by extension and intersection, then the merge, then implicit offsets replaced, then the shell's boolean difference or the thicken's merge and stitch.](offset-and-shell/stages.svg)
