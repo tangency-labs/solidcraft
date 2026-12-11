@@ -2352,6 +2352,29 @@ fn split_face_on_a_further_placement_takes_its_tool_from_that_placement() {
     assert!(areas.len() == 7 && has(150.0) && has(50.0), "{areas:?}");
 }
 
+/// Split Face given its faces by name, no `body`, a tool face and also a plane (which it ignores
+/// when there is a tool) on a part moved 60 mm: the plane does not set the frame the tool's point
+/// is read in, and the root block's 20 x 10 top is split 15 mm along by its root cutter, into 150
+/// and 50 mm2.
+#[test]
+fn split_face_tool_point_ignores_an_unused_plane() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"corner": [10, 12, 0], "length": 5, "width": 5, "height": 5, "body_name": "Cutter"}));
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Other"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 60, 0]}));
+    let faces = run(&mut s, "model.faces", json!({"body": "Plate"}));
+    let top = faces["faces"].as_array().unwrap().iter().find(|f| (f["centroid"][2].as_f64().unwrap() - 10.0).abs() < 1e-9).unwrap()["name"].clone();
+    let p = json!({"faces": [top], "plane": {"face": [5, 65, 10], "normal": [0, 0, 1]}, "tool": {"body": "Cutter", "point": [15, 14.5, 2.5]}});
+    run(&mut s, "solid.split_face", p);
+    let faces = run(&mut s, "model.faces", json!({"body": "Plate"}));
+    let areas: Vec<f64> = faces["faces"].as_array().unwrap().iter().map(|f| f["area"].as_f64().unwrap()).collect();
+    let has = |a: f64| areas.iter().any(|x| (x - a).abs() < 1e-6);
+    assert!(areas.len() == 7 && has(150.0) && has(50.0), "{areas:?}");
+}
+
 /// Fold, Jog and Unfold on a sheet in a part moved and turned, with the part, the root or another
 /// component active, the moves captured or not (#30845): the line and the fixed point picked where
 /// the sheet is shown give the sheet the shape the same picks give it in the part left where it

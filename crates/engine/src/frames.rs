@@ -1871,6 +1871,11 @@ fn map_local_with_input(
             if id == "canvas.insert" && *k == "plane" && v.get("face").is_some() {
                 continue;
             }
+            // Split Face ignores its plane when it is given a tool face: that plane must not set
+            // the frame the tool face's point is read in.
+            if id == "solid.split_face" && *k == "plane" && obj.get("tool").is_some_and(|t| !t.is_null()) {
+                continue;
+            }
             let is_pick = matches!(kind, Pick | Picks | ToolPicks | ToolFace | Plane | Here | HerePlane);
             if is_pick != pass {
                 continue;
