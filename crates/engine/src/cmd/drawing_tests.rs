@@ -5521,6 +5521,11 @@ fn a_recovered_design_keeps_its_drawing_in_the_drawing_file() {
     autosave.save(&s).unwrap();
     let id = autosave.id.clone();
     drop(autosave);
+    // A list as long as many long paths make it, past an entry's 1 MiB, is still read.
+    let list = std::path::Path::new(&recovery).join(format!("{id}.drawings"));
+    let mut kept: std::collections::BTreeMap<u64, String> = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+    kept.extend((1..600).map(|i| (u64::MAX - i, format!("{}.scdwg", "x".repeat(2000)))));
+    std::fs::write(&list, serde_json::to_vec(&kept).unwrap()).unwrap();
 
     let mut recovered = Session::default();
     run(&mut recovered, "doc.recover", json!({"dir": recovery, "id": id}));

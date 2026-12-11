@@ -131,12 +131,15 @@ fn read_entry(path: &Path) -> Option<Entry> {
 /// Which drawings are kept in drawing files of their own, by drawing id.
 type DrawingFiles = std::collections::BTreeMap<u64, String>;
 const DRAWINGS_EXT: &str = "drawings";
+/// Room for every drawing a design may hold (1000), each with a path of the most bytes a drawing
+/// file's may have (4096), doubled for JSON escapes.
+const MAX_DRAWINGS_BYTES: u64 = 9 << 20;
 
 /// An entry's [`DrawingFiles`]: those of `doc`'s drawings that name a drawing file. Empty when the
 /// entry has none, or its list is damaged or too large.
 pub(crate) fn drawing_files(dir: &Path, id: &str, doc: &Document) -> DrawingFiles {
     let path = file(dir, id, DRAWINGS_EXT);
-    let small = fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_ENTRY_BYTES as u64);
+    let small = fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_DRAWINGS_BYTES);
     let mut list: DrawingFiles = small.then(|| fs::read(&path).ok()).flatten().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     list.retain(|id, path| doc.drawing(*id).is_some() && solidcraft_io::is_drawing_path(path));
     list
