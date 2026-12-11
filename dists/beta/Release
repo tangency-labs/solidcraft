@@ -1,0 +1,29 @@
+Acquire-By-Hash: yes
+Architectures: amd64 arm64
+Codename: beta
+Components: main
+Date: Fri, 11 Dec 2026 17:54:36 +0000
+Description: SolidCraft, open-source parametric 3D CAD (beta)
+Label: SolidCraft
+Origin: SolidCraft
+Suite: beta
+MD5Sum:
+ 3017233c66aa84235b12170d77365ffa             1111 main/binary-amd64/Packages
+ 4f7290e4e1512559f3cae8971042ad17              741 main/binary-amd64/Packages.gz
+ 909680fa841f9d1ab25426dcbc9953bf             1112 main/binary-arm64/Packages
+ 482d52730c7123d34a071b34d46a1c14              740 main/binary-arm64/Packages.gz
+SHA1:
+ 53a442cbb843e8b7aca070d8eacbcb64458519e5             1111 main/binary-amd64/Packages
+ db25564be1cd27ec4d70b9095a24b957befc167f              741 main/binary-amd64/Packages.gz
+ b5aa0c01730786a46d0f0d570645f134b271ed09             1112 main/binary-arm64/Packages
+ 539e580d6756b028a0075e603f920c539911cfcf              740 main/binary-arm64/Packages.gz
+SHA256:
+ b65545250b80972a483a35910997ea2941c4e805604989d7499abe53aaf3948e             1111 main/binary-amd64/Packages
+ e1a35d51b77cad176ea1da98c3db0698380c315f8a156cbcb8a903a6cd600f1a              741 main/binary-amd64/Packages.gz
+ 99997485a7bac80a829402c1a05660e3042aa310b68584cc48ad7a4fb2dec889             1112 main/binary-arm64/Packages
+ 40d7d2ca74b0ee787fda14c969c805358ddd4b69fbb78a7b3140c6fa44996a74              740 main/binary-arm64/Packages.gz
+SHA512:
+ f6618952294819e31ad07d456eb4570ca81bba8a3c99dea1850fb6f7543694c6f73e2aec94fd347c032649244a6c491d363b4ff827f89972ca4c69139c9d2489             1111 main/binary-amd64/Packages
+ 3eae30a9187e8cebf78f84811c19f84e14886bac817a0067d1b6d7a57a0a65515ce88ec352ac6e2a1fbc815f3216e740de1df3757afbecf0b9e1bb786ccf6a6f              741 main/binary-amd64/Packages.gz
+ 751012588c70d4bf769eaa5a3355dfa1fa8e172843460506a9ca6d49d72015a438eaba896e523d7e3ee9cd30a4f1abe313e9b6f733e2c070b447f460c5d79df7             1112 main/binary-arm64/Packages
+ 139b0ae86477fac7b8224853075560f30a75f74841508a41dfefff58b20a6f708d7f1d62e8e49eb6e74d716326f9dd9955388102b8d43cb5586a36d22afb6686              740 main/binary-arm64/Packages.gz
