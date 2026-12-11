@@ -578,6 +578,38 @@ fn a_revealed_row_is_scrolled_into_view_and_reported_once() {
     assert!(rig.rect(129).bottom() <= 600.0);
 }
 
+/// #30727: rows dragged to the bottom edge of their scroll area and held there scroll it, so they
+/// can be dropped where they were out of view; a press held still by that edge scrolls nothing.
+#[test]
+fn rows_dragged_and_held_at_the_bottom_edge_scroll_them() {
+    let rig = Rig::new();
+    rig.host.borrow_mut().extra = 30;
+    rig.height.set(120.0);
+    rig.frame(Vec::new());
+    let top = rig.rect(1).top();
+    let a = rig.at("row:A");
+    let edge = pos2(a.x, top + 116.0);
+    let folder_top = || rig.drawn.borrow().iter().find(|d| d.id == 1).map(|d| d.rect.top());
+    // Pressed by the edge and held still past egui's long-press time: not a drag to the edge.
+    rig.frame(vec![Input::PointerMoved(edge)]);
+    rig.press(edge, PointerButton::Primary, true, Modifiers::NONE);
+    for _ in 0..60 {
+        rig.frame(vec![Input::PointerMoved(edge)]);
+    }
+    assert_eq!(folder_top(), Some(top), "a press held still scrolls nothing");
+    rig.press(edge, PointerButton::Primary, false, Modifiers::NONE);
+    // A's row dragged down to the edge and held there.
+    rig.time.set(rig.time.get() + 1.0);
+    rig.frame(vec![Input::PointerMoved(a)]);
+    rig.press(a, PointerButton::Primary, true, Modifiers::NONE);
+    rig.frame(vec![Input::PointerMoved(a + vec2(0.0, 8.0))]);
+    for _ in 0..30 {
+        rig.frame(vec![Input::PointerMoved(edge)]);
+    }
+    assert!(folder_top().is_none_or(|t| t < top - 40.0), "held at the bottom edge, the rows scrolled down: {:?} from {top}", folder_top());
+    rig.press(edge, PointerButton::Primary, false, Modifiers::NONE);
+}
+
 #[test]
 fn keyboard_and_search_are_off_by_default() {
     let rig = Rig::new();
