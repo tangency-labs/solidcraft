@@ -121,9 +121,30 @@ impl DocSlot {
     /// pending edit, open dialog/tool, background job, or Assistant turn targeting it.
     pub(crate) fn release_background_forms_if_idle(&mut self, busy_elsewhere: bool) {
         if !busy_elsewhere && self.is_idle_for_background_release() {
-            self.session.release_background_forms();
+            free_forms_off_window(self.session.release_background_forms());
         }
     }
+}
+
+/// Free a left design's kernel forms on a thread of their own: those of a large import take half
+/// a second to free. The thread rests for as long as it frees, so that the window, which shares
+/// the memory allocator with it, is not held up when the design is gone back to at once. Where no
+/// thread starts (the browser has none) they are freed here, at once.
+fn free_forms_off_window(forms: Vec<solidcraft_kernel::LetGoForm>) {
+    if forms.is_empty() {
+        return;
+    }
+    let _ = solidcraft_kernel::kernel_thread("left design").spawn(move || {
+        let mut began = web_time::Instant::now();
+        for form in forms {
+            drop(form);
+            let freeing = began.elapsed();
+            if freeing >= std::time::Duration::from_millis(1) {
+                std::thread::sleep(freeing);
+                began = web_time::Instant::now();
+            }
+        }
+    });
 }
 
 /// Take the active design's dialog, Parameters and Design Properties windows, tool and toolbar
@@ -9692,6 +9713,23 @@ mod tests {
         assert_eq!(a.docs.count(), 2);
         request_quit(&mut a);
         assert!(a.docs.quitting.is_none());
+    }
+
+    /// The kernel forms a left design lets go of are freed off the window's thread.
+    #[test]
+    fn a_left_designs_kernel_forms_are_freed_off_the_window_thread() {
+        use std::sync::mpsc::{Sender, channel};
+        struct Probe(Sender<std::thread::ThreadId>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+        let (tx, rx) = channel();
+        let probe: solidcraft_kernel::LetGoForm = std::sync::Arc::new(Probe(tx));
+        free_forms_off_window(vec![probe]);
+        let freed_on = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("freed");
+        assert_ne!(freed_on, std::thread::current().id());
     }
 
     #[test]

@@ -540,6 +540,10 @@ impl KernelForms {
     }
 }
 
+/// A kernel form a body let go of ([`Body::take_kernel_form`]), of either kind: it is freed when
+/// this is dropped, unless an operation is still using it.
+pub type LetGoForm = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+
 /// The meshes made of one record (see [`Body::keeping_meshes`]), or its plans (see
 /// [`Body::keeping_plans`]), by tolerance and angle. They answer only for that record: a copy
 /// whose record was replaced makes its own.
@@ -1832,6 +1836,13 @@ impl Body {
     pub fn release_kernel_form(&self) {
         self.smlib.release();
         self.ops.release();
+    }
+
+    /// [`Body::release_kernel_form`], the forms handed to `out` instead of freed here: freeing
+    /// those of a large design takes a good part of a second, which a caller can spend elsewhere.
+    pub fn take_kernel_form(&self, out: &mut Vec<LetGoForm>) {
+        out.extend(self.smlib.take().map(|form| form as LetGoForm));
+        out.extend(self.ops.take().map(|form| form as LetGoForm));
     }
 
     /// Snapshot of which kernel forms (`smlib`, `ops`) this body currently holds, for pairing with

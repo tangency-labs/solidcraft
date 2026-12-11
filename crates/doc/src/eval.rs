@@ -32462,11 +32462,11 @@ impl PlacedBodies {
         }
     }
 
-    /// Release kernel forms (`smlib`, `ops`) of every placed copy held by this cache (e.g. when a
+    /// Take the kernel forms (`smlib`, `ops`) of every placed copy held by this cache (e.g. when a
     /// tab moves to the background while keeping its display meshes intact).
-    pub fn release_kernel_forms(&self) {
+    pub fn take_kernel_forms(&self, out: &mut Vec<kernel::LetGoForm>) {
         for (_, placed) in self.by_source.values() {
-            placed.body.release_kernel_form();
+            placed.body.take_kernel_form(out);
         }
     }
 }
@@ -32522,11 +32522,11 @@ impl FrameBodies {
         }
     }
 
-    /// Release kernel forms of all moved copies held in this frame cache.
-    pub(crate) fn release_kernel_forms(&self) {
-        self.now.release_kernel_forms();
-        self.before.release_kernel_forms();
-        self.designed.release_kernel_forms();
+    /// Take the kernel forms of all moved copies held in this frame cache.
+    pub(crate) fn take_kernel_forms(&self, out: &mut Vec<kernel::LetGoForm>) {
+        self.now.take_kernel_forms(out);
+        self.before.take_kernel_forms(out);
+        self.designed.take_kernel_forms(out);
     }
 
     fn begin(&mut self) {
