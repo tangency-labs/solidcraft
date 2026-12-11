@@ -2717,6 +2717,7 @@ impl Session {
             && self.opened_import.as_ref().is_some_and(|opened| Arc::ptr_eq(opened, &self.doc) || **opened == *self.doc)
             && self.visibility == self.saved_visibility
             && !self.moved_uncaptured()
+            && self.forms_prototype.is_none()
     }
 
     /// Remember the design as `doc.open` just made it from another kind of file.
@@ -2810,6 +2811,15 @@ impl Session {
         self.forget_dirty_answer();
         self.saved = self.doc.clone();
         self.saved_visibility = self.visibility.clone();
+    }
+
+    /// The user chose to discard this design's unsaved changes as the app quits: those in the
+    /// document, component moves not captured yet and an active Form. Nothing is left to keep
+    /// for recovery.
+    pub fn discard_unsaved(&mut self) {
+        self.clear_pending_moves();
+        self.forms_prototype = None;
+        self.mark_saved();
     }
 
     /// The drawing `id` was just written to a drawing file of its own (`drawing.save_file`): whether
@@ -3651,23 +3661,26 @@ impl Session {
     /// Release all kernel forms (`smlib`, `ops`) held by this session's model and `WorldCache`,
     /// while preserving all B-rep records and display meshes. Intended for an idle tab moving to
     /// the background; copies do nothing because their source session still owns those forms.
-    pub fn release_background_forms(&mut self) {
+    /// Returns the forms let go: freeing those of a large design takes a good part of a second,
+    /// and happens where the caller drops them.
+    pub fn release_background_forms(&mut self) -> Vec<kernel::LetGoForm> {
         if self.is_copy {
-            return;
+            return Vec::new();
         }
-        self.model.release_background_forms();
+        let mut forms = self.model.release_background_forms();
         let cached =
             self.world_cache.lock().ok().and_then(|cache| cache.as_ref().map(|entry| (entry.world.as_ref().ok().cloned(), entry.placed.clone())));
         if let Some((world, placed)) = cached {
             if let Some(world) = world {
                 for b in &world.bodies {
-                    b.body.release_kernel_form();
+                    b.body.take_kernel_form(&mut forms);
                 }
             }
             if let Ok(placed) = placed.lock() {
-                placed.release_kernel_forms();
+                placed.take_kernel_forms(&mut forms);
             }
         }
+        forms
     }
 
     /// Synchronizes occurrence transforms and joint snapshots from `Model::resolved_occurrences()`

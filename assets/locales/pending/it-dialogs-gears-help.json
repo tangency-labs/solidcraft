@@ -37,7 +37,7 @@
     "error.end_plate_mirror_skipped": "Le copie speculari che violerebbero il Limite dal bordo del foro sono escluse ({n})",
     "error.end_plate_mirrored": "Ogni foro ha già la sua copia speculare rispetto alla linea centrale",
     "error.end_plate_unresolved": "L'estremità {ends} di questo tipo non è più nel modello. Scegli di nuovo le facce di estremità",
-    "feature_name.Cable": "Cavo",
+    "feature_name.Cable": "Cavo{number}",
     "file.picker_unavailable": "Il sistema non è riuscito ad aprire la finestra dei file. Il progetto è ancora aperto. Riprova.",
     "file_load.elapsed": "{time} finora",
     "file_load.plugin_step": "{plugin}: {step}",

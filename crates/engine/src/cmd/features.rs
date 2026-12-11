@@ -4784,8 +4784,9 @@ fn pattern_occurrences_of(s: &Session, reply: &Value) -> Vec<u64> {
 }
 
 /// A pattern feature, or for `components`, a Pattern that places them again as occurrences.
-/// Named components keep a managed Pattern so count changes rebuild placements (#12116). Path
-/// occurrences stay one-shot beside the picked placement (main).
+/// Named components keep a managed Pattern so count changes rebuild placements (#12116), and so
+/// do picked placements that are each their component's first, root-level one (#29369). Other
+/// picked placements are placed once beside themselves, and the reply says so.
 fn finish_pattern(
     s: &mut Session,
     p: &Value,
@@ -4821,6 +4822,9 @@ fn finish_pattern(
     if let Some(previous) = previous {
         keep_path_pattern_placement(previous, &mut pattern);
     }
+    // A new pattern blends its copies of a fillet or chamfer together (#27889); an edited one keeps
+    // what it saved, so an older design's copies stay blended one by one and keep their face names.
+    let blend_copies_together = previous.is_none_or(|k| matches!(k, FeatureKind::Pattern { blend_copies_together: true, .. }));
     if comps.is_empty() && paths.is_empty() {
         let is_comp_pattern = bodies.is_empty()
             && !features.is_empty()
@@ -4858,6 +4862,7 @@ fn finish_pattern(
             components: Vec::new(),
             occurrences: Vec::new(),
             join,
+            blend_copies_together,
         };
         let command = match &kind {
             FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Rectangular { .. }, .. } => RECTANGULAR_PATTERN,
@@ -4887,8 +4892,23 @@ fn finish_pattern(
         return Ok(reply);
     }
     let cmd = "pattern (components)";
-    if !comps.is_empty() {
-        let mut components = Vec::new();
+    // Placements picked for a new pattern that are each the first, root-level placement of their
+    // component are a pattern of those components, as the Pattern dialog sends them (#22942): a
+    // timeline feature that keeps its name and places its copies from their seed, so they follow
+    // it when a joint moves it (#29369). An edited pattern keeps what it is given. So does a
+    // pattern made with a component placed moved or turned active: its feature goes into that
+    // component's frame, while the placements it copies are at the root.
+    let at_root = || s.active_component == 0 || solidcraft_doc::is_identity(&s.active_component_frame());
+    let firsts = if comps.is_empty() && s.pattern_edit.is_none() && at_root() { first_root_placements(&s.doc, &paths) } else { None };
+    if comps.is_empty() {
+        // A placement a linked subassembly keeps is that design's to place, picked by its path too.
+        if let Some(why) = paths.iter().filter_map(|path| path.last()).find_map(|last| super::component_link::kept_occurrence_refusal(s, *last)) {
+            return Err(bad(cmd, why));
+        }
+        shown_as_placed(s, paths.iter().map(|path| (format!("{path:?}"), path.as_slice())), cmd)?;
+    }
+    if !comps.is_empty() || firsts.is_some() {
+        let mut components = firsts.unwrap_or_default();
         for c in &comps {
             // resolve_component (main): ambiguous names error; keep managed Pattern path (#12116).
             let id = s
@@ -4920,21 +4940,17 @@ fn finish_pattern(
                 components,
                 occurrences: Vec::new(),
                 join: false,
+                blend_copies_together,
             },
         )?;
         reply["occurrences"] = json!(pattern_occurrences_of(s, &reply));
         return Ok(reply);
     }
-    // A placement picked by its path is placed again beside itself, in the component holding it,
-    // moved as the pattern moves it in the world: so a part placed several times, or inside a
-    // subassembly, is patterned from the placement picked, not from its first one.
+    // Any other placement picked by its path is placed again beside itself, in the component
+    // holding it, moved as the pattern moves it in the world: so a part placed several times, or
+    // inside a subassembly, is patterned from the placement picked, not from its first one.
     let mats = solidcraft_doc::pattern_matrices(&s.doc, &s.model.state(), &pattern)?;
     let mut made = Vec::new();
-    // A placement a linked subassembly keeps is that design's to place, picked by its path too.
-    if let Some(why) = paths.iter().filter_map(|path| path.last()).find_map(|last| super::component_link::kept_occurrence_refusal(s, *last)) {
-        return Err(bad(cmd, why));
-    }
-    shown_as_placed(s, paths.iter().map(|path| (format!("{path:?}"), path.as_slice())), cmd)?;
     // Every copy is a new placement: past the most a design holds, the last one is refused for
     // certain, so the pattern is refused before any is placed (as a pattern of components is).
     if s.doc.occurrences.len().saturating_add(paths.len().saturating_mul(mats.len())) > solidcraft_doc::MAX_OCCURRENCES {
@@ -4953,7 +4969,29 @@ fn finish_pattern(
             made.push(batch.add(s.doc_mut(), o.component, parent, solidcraft_doc::mat_mul(&moved, &o.transform))?);
         }
     }
-    Ok(json!({"occurrences": made}))
+    Ok(json!({"occurrences": made, "warning": PLACED_ONCE}))
+}
+
+/// Why a pattern of picked placements made free copies instead of a pattern feature.
+const PLACED_ONCE: &str = "the copies are placed once, as free placements: only a new pattern of each component's first, root-level \
+     placement, made with no component placed moved or turned active, is kept as a timeline feature, so no feature is made, \
+     `name` is not used, and the copies do not follow the placements they copy when those move";
+
+/// The components of `paths` when each is the first, root-level placement of its component and no
+/// component is picked twice: a pattern of those components places the same copies, from the
+/// same seeds (`reconcile_component_patterns` places a component's copies from its first
+/// placement). `None` otherwise, or when there are none.
+fn first_root_placements(doc: &solidcraft_doc::Document, paths: &[Vec<u64>]) -> Option<Vec<u64>> {
+    let mut components = Vec::new();
+    for path in paths {
+        let [id] = path.as_slice() else { return None };
+        let o = doc.occurrences.iter().find(|o| o.id == *id)?;
+        if o.parent != 0 || doc.occurrence_of(o.component).map(|first| first.id) != Some(*id) || components.contains(&o.component) {
+            return None;
+        }
+        components.push(o.component);
+    }
+    (!components.is_empty()).then_some(components)
 }
 
 /// The placements a pattern places again (`occurrences`: occurrence paths from the root, each a
@@ -5266,6 +5304,7 @@ impl Session {
             components: Vec::new(),
             occurrences: Vec::new(),
             join: false,
+            blend_copies_together: false,
             body_name_template: None,
             body_name_start: None,
         };

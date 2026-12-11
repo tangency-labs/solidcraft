@@ -1,1 +1,0 @@
-exchange: the tolerance heal bounds a curve's gap over the UV box it visits, so short edges and zero-length trims on imported cylinders and cones heal (#25720)
