@@ -1268,6 +1268,61 @@ pub fn curve_crosses_quadric(
     Some(near + x)
 }
 
+/// Not in the fork (solidcore #3650): where the curves `a` and `b` (each a
+/// [`QuadricKind::Line`] or [`QuadricKind::Circle`]) cross, nearest `near`, within `tol`.
+/// Two lines meet as [`lines_meet`] has it; a circle is its plane cut by its cylinder (its
+/// axis, its radius), so the other curve crosses it where that curve crosses the one of the
+/// two it does not run along ([`curve_crosses_quadric`]) and lies on the circle there.
+/// `None` where they do not cross transversally (the sine of their angle there squared
+/// at most `EFF_ZERO_SQRT`, as [`lines_meet`] takes lines parallel): curves that touch
+/// there, or run along each other (the same line or circle), are not one point.
+pub fn curves_cross(a: &BlendQuadric, b: &BlendQuadric, near: Point3, tol: f64) -> Option<Point3> {
+    use QuadricKind as Q;
+    if a.kind == Q::Line && b.kind == Q::Line {
+        return lines_meet(a.point, a.dir, b.point, b.dir, tol);
+    }
+    let (c, circle) = if b.kind == Q::Circle { (a, b) } else { (b, a) };
+    if circle.kind != Q::Circle || !matches!(c.kind, Q::Line | Q::Circle) {
+        return None;
+    }
+    // the reach, as `classify_blend_spine` takes it: an angle of tol / reach moves a point
+    // by tol
+    let mut reach = tol.max(circle.radius);
+    for x in [c, circle] {
+        reach = reach.max(near.distance(x.point));
+    }
+    let ang_tol = tol / reach.max(tol);
+    let plane = BlendQuadric {
+        kind: Q::Plane,
+        point: circle.point,
+        dir: circle.dir,
+        ..BlendQuadric::default()
+    };
+    let cylinder = BlendQuadric {
+        kind: Q::Cylinder,
+        radius: circle.radius,
+        ..plane
+    };
+    // each curve's direction at `p`
+    let tangent = |q: &BlendQuadric, p: Point3| {
+        if q.kind == Q::Line {
+            q.dir
+        } else {
+            q.dir.cross(p - q.point)
+        }
+    };
+    [plane, cylinder].iter().find_map(|q| {
+        curve_crosses_quadric(c, q, near, ang_tol).filter(|&p| {
+            // on both, and not touching there: as `lines_meet` takes lines parallel (near a
+            // touch the implicit form cancels, and its Newton step stops short of it)
+            let (ta, tb) = (tangent(c, p), tangent(circle, p));
+            c.distance(p) <= tol
+                && circle.distance(p) <= tol
+                && ta.cross(tb).length_squared() > EFF_ZERO_SQRT * ta.dot(ta) * tb.dot(tb)
+        })
+    })
+}
+
 /// Not in the fork (solidcore #2403): a constant round one of
 /// whose faces is itself a round of the ball's radius on the ball's side (a cylinder or a
 /// torus as wide as the ball), whose offset `blend.offsets` is therefore collapsed onto that
@@ -1278,7 +1333,10 @@ pub fn curve_crosses_quadric(
 /// contact circle with the collapsed face. This is the round along an earlier round's end
 /// curve, run on by a tangent chain of the same radius: the corner ball of the faces the
 /// two rounds roll on. A curve that runs along the other offset (a line parallel to a
-/// plane, a circle in it) is not one point and stays traced.
+/// plane, a circle in it) is not one point and stays traced. (solidcore #3650) Where both
+/// faces are such rounds, both offsets are curves, and the spine is where they cross
+/// ([`curves_cross`]): the round along the crease between two earlier rounds of the ball's
+/// radius, a piece of the ball they both hold.
 pub fn classify_ball_on_collapsed_offset(centre: Point3, tol: f64, blend: &mut ExactBlend) {
     use QuadricKind as Q;
     let [a, b] = blend.offsets;
@@ -1289,6 +1347,15 @@ pub fn classify_ball_on_collapsed_offset(centre: Point3, tol: f64, blend: &mut E
     } else if curve(&b) && surface(&a) {
         (b, a)
     } else {
+        // (solidcore #3650) both faces rounds of the ball's radius: every ball touching
+        // both is the one about where their collapsed offsets cross
+        if curve(&a) && curve(&b) {
+            if let Some(p) = curves_cross(&a, &b, centre, tol).filter(|p| p.distance(centre) <= tol)
+            {
+                blend.spine = BlendSpine::Point;
+                blend.point = p;
+            }
+        }
         return;
     };
     // the reach, as `classify_blend_spine` takes it: an angle of tol / reach moves a point

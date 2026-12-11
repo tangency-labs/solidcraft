@@ -30,6 +30,7 @@
 //! | `bending_toward_ball`, `focal_offset`, `edge_match`, `EdgeMatch` (private) | none (solidcore #2652) |
 //! | `across`, `lines_meet`, `coaxial`, `inscribed_radius`, `pair_plane`, `points_with_contact`, `directions_with_dots`, `touching_point` (private) | `sm_Across`, `sm_LinesMeet`, `sm_Coaxial`, `sm_InscribedRadius`, `sm_PairPlane`, `sm_PointsWithContact`, `sm_DirectionsWithDots`, `sm_TouchingPoint` |
 //! | [`classify_ball_on_collapsed_offset`], `curve_crosses_quadric` (private) | none (solidcore #2403) |
+//! | `curves_cross` (private) | none (solidcore #3650): two collapsed offsets crossing |
 //! | `ball_on_face_along_arc` (private) | none (solidcore #2652) |
 //! | [`ball_past_an_end`], [`PastAnEnd`], `ball_on_line`, `past_end` (private) | not the fork's (#14846): a round with no section between its edge's ends, certified over the face it rolls on |
 //!
@@ -87,7 +88,7 @@
 //!   a deeper one is a surface of no kind.
 
 use crate::blend::fillet_exact::class::{
-    across, circle_offset_meridian, classify_faces, coaxial, curve_crosses_quadric,
+    across, circle_offset_meridian, classify_faces, coaxial, curve_crosses_quadric, curves_cross,
     inscribed_radius, lines_meet, meet, meridians_cross, pair_plane_form, point_and_normal, OP,
 };
 pub use crate::blend::fillet_exact::class::{
@@ -816,9 +817,11 @@ pub fn ball_zone_state(
             }));
         }
     }
+    // (solidcore #3650) or both collapsed onto curves that cross: lines (#17379), or a line
+    // or circle and a circle
+    let curve = |q: &BlendQuadric| matches!(q.kind, QuadricKind::Line | QuadricKind::Circle);
     if focal.is_none()
-        && (touches_at_one_point(&other)
-            || (axis.kind == QuadricKind::Line && other.kind == QuadricKind::Line))
+        && (touches_at_one_point(&other) || (curve(&axis) && curve(&other)))
         && fixed_centre(&axis, &other, mid, approx).is_some()
     {
         return Ok(CollapsedBallZone::ClosedPointBall);
@@ -838,8 +841,9 @@ fn touches_at_one_point(other: &BlendQuadric) -> bool {
 
 /// Not the fork's (#18190, #17379): the fixed centre of a ball whose offset of one face is
 /// `collapsed` (a point, a line, or a circle: a torus's centre circle) and of the other `other`
-/// (a plane, sphere, cylinder, cone, or a second non-parallel intersecting line): that point, or
-/// where the curve crosses `other`, nearest `near`. `None` where they do not cross transversally.
+/// (a plane, sphere, cylinder, cone, or (solidcore #3650) a second line or circle,
+/// [`curves_cross`]): that point, or where the curve crosses `other`, nearest `near`. `None`
+/// where they do not cross transversally.
 fn fixed_centre(
     collapsed: &BlendQuadric,
     other: &BlendQuadric,
@@ -848,10 +852,12 @@ fn fixed_centre(
 ) -> Option<Point3> {
     match collapsed.kind {
         QuadricKind::Point => Some(collapsed.point),
+        QuadricKind::Line | QuadricKind::Circle
+            if matches!(other.kind, QuadricKind::Line | QuadricKind::Circle) =>
+        {
+            curves_cross(collapsed, other, near, tol)
+        }
         QuadricKind::Line => {
-            if other.kind == QuadricKind::Line {
-                return lines_meet(collapsed.point, collapsed.dir, other.point, other.dir, tol);
-            }
             // in a frame at the line's point, so `other`'s implicit constant is read from its
             // own place relative to the line, not from a world origin far away
             let (p, d) = (collapsed.point, collapsed.dir);
@@ -3084,8 +3090,37 @@ mod tests {
         assert_eq!(e.spine, BlendSpine::Traced);
         let e = collapsed(circle, plane(at, x), 2.0, at);
         assert_eq!(e.spine, BlendSpine::Traced);
-        // two collapsed offsets are not this class
+        // (solidcore #3650) two collapsed offsets crossing: the one ball about the crossing,
+        // either way round, the line in the circle's plane or a second circle across it
         let e = collapsed(circle, line, 2.0, at);
+        assert_eq!(e.spine, BlendSpine::Point);
+        assert!(e.point.distance(at) < 1e-15, "{:?}", e.point);
+        let e = collapsed(line, circle, 2.0, at + y * 1e-9);
+        assert_eq!(e.spine, BlendSpine::Point);
+        assert!(e.point.distance(at) < 1e-15, "{:?}", e.point);
+        let upright = BlendQuadric {
+            kind: QuadricKind::Circle,
+            point: Point3::new(5.0, 0.0, 3.0),
+            dir: y,
+            radius: 3.0,
+            ..BlendQuadric::default()
+        };
+        let e = collapsed(circle, upright, 2.0, at);
+        assert_eq!(e.spine, BlendSpine::Point);
+        assert!(e.point.distance(at) < 1e-14, "{:?}", e.point);
+        // a line touching the circle, one crossing it away from the centre, the circle
+        // itself: traced
+        let touching = BlendQuadric {
+            dir: y,
+            point: at,
+            ..line
+        };
+        let e = collapsed(circle, touching, 2.0, at);
+        assert_eq!(e.spine, BlendSpine::Traced);
+        let off = BlendQuadric { point: y, ..line };
+        let e = collapsed(circle, off, 2.0, at);
+        assert_eq!(e.spine, BlendSpine::Traced);
+        let e = collapsed(circle, circle, 2.0, at);
         assert_eq!(e.spine, BlendSpine::Traced);
     }
 
@@ -3167,5 +3202,43 @@ mod tests {
         assert!(fixed_centre(&l0, &parallel, apex, tol).is_none());
         let skew = cylinder(apex + Vec3::new(0.0, 0.0, 1.0), d1, 2.0, -1.0).offset(2.0, 1e-9);
         assert!(fixed_centre(&l0, &skew, apex, tol).is_none());
+
+        // (solidcore #3650) a line and a torus's centre circle in one plane: the rib foot's
+        // axis x = -5 crossing the boss foot's circle rho = 12, both at z = 2, at
+        // (-5, sqrt(119), 2), either way round; a line touching the circle there has none
+        let foot = cylinder(
+            Point3::new(-5.0, 0.0, 2.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            2.0,
+            -1.0,
+        )
+        .offset(2.0, 1e-9);
+        let ring = BlendQuadric {
+            kind: QuadricKind::Torus,
+            point: Point3::new(0.0, 0.0, 2.0),
+            dir: Vec3::new(0.0, 0.0, 1.0),
+            radius: 12.0,
+            tube: 2.0,
+            side: -1.0,
+            ..BlendQuadric::default()
+        }
+        .offset(2.0, 1e-9);
+        assert_eq!(
+            (foot.kind, ring.kind),
+            (QuadricKind::Line, QuadricKind::Circle)
+        );
+        let ball = Point3::new(-5.0, 119.0f64.sqrt(), 2.0);
+        let near = Point3::new(-4.0, 11.0, 2.5);
+        for c in [
+            fixed_centre(&foot, &ring, near, tol).unwrap(),
+            fixed_centre(&ring, &foot, near, tol).unwrap(),
+        ] {
+            assert!(c.distance(ball) < 1e-13, "{c:?} vs {ball:?}");
+        }
+        let touching = BlendQuadric {
+            point: Point3::new(-12.0, 0.0, 2.0),
+            ..foot
+        };
+        assert!(fixed_centre(&touching, &ring, near, tol).is_none());
     }
 }

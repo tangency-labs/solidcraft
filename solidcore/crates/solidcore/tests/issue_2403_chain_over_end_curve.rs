@@ -1651,7 +1651,10 @@ fn a_rib_side_rounded_after_both_feet_ends_on_the_ball_of_the_foot_rounds() {
     let c = Point3::new(-5.0, 119.0f64.sqrt(), 2.0);
     let (on, g1) = faces_on_ball(&k, &b, c, RAD, 1e-9);
     let (on_all, _) = faces_on_ball(&k_all, &b_all, c, RAD, 1e-9);
-    let (faces, faces_all) = (get_faces(&b).unwrap().len(), get_faces(&b_all).unwrap().len());
+    let (faces, faces_all) = (
+        get_faces(&b).unwrap().len(),
+        get_faces(&b_all).unwrap().len(),
+    );
     eprintln!(
         "rib side after the feet: volume {v:.9}, together {v_all:.9}; {faces} faces, together \
          {faces_all}; {} faces on the ball (together {}), G1 {g1:.3e}",
@@ -1659,7 +1662,11 @@ fn a_rib_side_rounded_after_both_feet_ends_on_the_ball_of_the_foot_rounds() {
         on_all.len()
     );
     assert_eq!(on.len(), 1, "one face on the ball about {c:?}");
-    assert_eq!(on_all.len(), 1, "together: one face on the ball about {c:?}");
+    assert_eq!(
+        on_all.len(),
+        1,
+        "together: one face on the ball about {c:?}"
+    );
     assert_eq!(faces, faces_all);
     assert!(g1 <= 1e-9, "{g1}");
     assert!((v - v_all).abs() <= 1e-9 * v_all, "{v} {v_all}");
