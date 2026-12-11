@@ -2941,6 +2941,16 @@ fn remap_feature_bodies(f: &mut solidcraft_doc::Feature, cmd: &str, renames: &BT
             }
         }
     }
+    if let FeatureKind::FrameJointPlate { joints, .. } = &mut f.kind {
+        for joint in joints {
+            if let Some(anchor) = super::sketch::face::anchor_mut(&mut joint.plane)
+                && renames.contains_key(&anchor.target.body)
+            {
+                let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
+                anchor.remap_target(&ids, renames)?;
+            }
+        }
+    }
     if skip_json {
         return Ok(());
     }

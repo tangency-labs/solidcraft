@@ -3546,9 +3546,14 @@ fn newly_broken_in_history_with_left_out(
     include_left_out: bool,
 ) -> Vec<(String, String)> {
     // An Endplate Connector's empty name slots are the ends it skips (saying so) and the face
-    // plates it hasn't, not copies a pattern dropped.
-    let include_left_out =
-        |id: u64| include_left_out && !after_doc.feature(id).is_some_and(|f| matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. }));
+    // plates it hasn't, and a Joint Plate's the plates and packers it doesn't make: not copies a
+    // pattern dropped.
+    let include_left_out = |id: u64| {
+        include_left_out
+            && !after_doc.feature(id).is_some_and(|f| {
+                matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. } | solidcraft_doc::FeatureKind::FrameJointPlate { .. })
+            })
+    };
     if (before_doc.marker.is_none() && after_doc.marker.is_none()) || only_constraints_changed(before_doc, before, after_doc, after) {
         return newly_broken(before, after, &include_left_out);
     }
@@ -4063,8 +4068,32 @@ fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcr
             pos += n;
         }
     }
+    // A Joint Plate's member reaches and its own reach are all "Reach": key each member's to the
+    // member and its joint (a chord runs through several), and the plate's apart, so reordering
+    // joints or members, or dropping one, moves no name onto another reach. The walk gives the
+    // members' (joint by joint), then the plate's.
+    if let FeatureKind::FrameJointPlate { joints, .. } = kind {
+        let mut reaches = joints
+            .iter()
+            .flat_map(|j| {
+                let set = solidcraft_doc::joint_plate::member_set(j);
+                let reaches = j.members.iter().filter(|m| m.reach.is_some());
+                reaches.map(move |m| format!("joint_plate.member.{}:{}{JOINT_OF_REACH}{set:?}", m.member.feature.0, m.member.line))
+            })
+            .chain(std::iter::once("joint_plate.reach".to_string()));
+        for (key, _) in &mut keys {
+            if key == "Reach"
+                && let Some(identity) = reaches.next()
+            {
+                *key = identity;
+            }
+        }
+    }
     keys
 }
+
+/// Between the member and its joint's members in the key of a Joint Plate member's own reach.
+const JOINT_OF_REACH: &str = ".reach in ";
 
 /// Whether [`matching_input_names`] resolves missing edge names of `f` against the model before
 /// it, which in a deferred batch run must first evaluate the edits before it.
@@ -4138,6 +4167,7 @@ pub(super) fn matching_input_names(s: &Session, old: &Feature, new: &Feature) ->
             || key.starts_with("capture_position.")
             || key.starts_with("reference.edge")
             || key.starts_with("frame.member.corner.")
+            || key.starts_with("joint_plate.")
     };
     // A name follows the material it was given to, not the order of the list. When a segment input's
     // key misses (a stretch deleted or merged, so the survivor's fractions are new), it is matched to
@@ -4179,6 +4209,14 @@ pub(super) fn matching_input_names(s: &Session, old: &Feature, new: &Feature) ->
             }
             // No old input of this edge carries the stretch's value or overlaps it: the
             // constructor's own name stays, rather than another stretch's.
+            continue;
+        }
+        // A Joint Plate member's own reach whose joint gained or lost a member is still that
+        // member's: the joints that kept their members have taken theirs by now.
+        if let Some((member, _)) = key.split_once(JOINT_OF_REACH)
+            && let Some(k) = old_inputs.iter().position(|(old_key, ..)| old_key.split_once(JOINT_OF_REACH).is_some_and(|(m, _)| m == member))
+        {
+            param_names[i] = old_inputs.remove(k).3.clone();
             continue;
         }
         // An edge's own angle or height whose key missed is on an edge the old feature did not
@@ -4452,6 +4490,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 | "frame.end_plate"
                 | "frame.rotate_member"
                 | "frame.gusset"
+                | "frame.joint_plate"
                 | "frame.member"
                 | "frame.trim"
                 | "frame.cope"
@@ -5032,6 +5071,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         trial.active_occurrence_path = (!anchor.author_path.is_empty()).then(|| anchor.author_path.clone());
     }
+    if let FeatureKind::FrameJointPlate { joints, .. } = &old.kind
+        && let Some(anchor) = joints.first().and_then(|j| super::sketch::face::anchor(&j.plane))
+    {
+        trial.active_occurrence_path = (!anchor.author_path.is_empty()).then(|| anchor.author_path.clone());
+    }
     if let FeatureKind::Emboss { face: Some(face), .. } = &old.kind {
         trial.active_occurrence_path = (!face.author_path.is_empty()).then(|| face.author_path.clone());
     }
@@ -5342,6 +5386,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 .map(|(_, n)| n.clone())
                 .collect::<Vec<_>>();
             Some((names, removed))
+        }
+        // A joint plate's names go by joint and member the same way (`joint_plate::names_for_joints`).
+        (FeatureKind::FrameJointPlate { joints: before, .. }, FeatureKind::FrameJointPlate { joints: after, .. }) => {
+            Some(solidcraft_doc::joint_plate::names_for_joints(before, after, &old.body_names))
         }
         _ => keep_end_plate_ends(&old, &mut new, &params, &r, &trial.doc.reserved_body_names).map_err(|e| bad(cmd, e))?,
     };

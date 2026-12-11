@@ -1378,6 +1378,26 @@ fn sketch_on_a_turned_occurrence() -> (Document, Model, u64, u64, FaceAnchor, Pl
     (doc, model, comp, id, anchor, picked)
 }
 
+/// A joint plate (#21885) on a face of another part's body reads that part's placement, as a
+/// mounting plate does: moving it builds the plate again.
+#[test]
+fn a_joint_plate_reads_the_placement_of_its_faces_part() {
+    let (mut doc, model, comp, _, anchor, picked) = sketch_on_a_turned_occurrence();
+    let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)), centred: false };
+    let m = |line: &str| serde_json::json!({"member": {"feature": 1, "line": line}});
+    let kind = serde_json::from_value(serde_json::json!({"type": "frame_joint_plate",
+        "joints": [{"plane": plane, "members": [m("a"), m("b")]}], "reach": "260", "edges": "straight", "thickness": "10",
+        "sides": "one", "cutback": "0", "setback": "0", "lines": "none", "pattern": "opposite", "hole_diameter": "22",
+        "edge_distance": "30", "pitch": "60", "gauge": "60", "end_clearance": "30"}))
+    .unwrap();
+    let id = doc.add_feature(kind, None).unwrap();
+    let st = model.state();
+    let digest = |doc: &Document| placement_digest(doc, doc.feature(id).unwrap(), Some(&st), &super::FeatureComponents::new(doc));
+    let before = digest(&doc);
+    place(&mut doc, comp, rigid(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::X, std::f64::consts::FRAC_PI_3));
+    assert_ne!(digest(&doc), before);
+}
+
 #[test]
 fn editing_a_sketch_on_a_turned_occurrence_reuses_its_frame_bodies() {
     let (mut doc, model, comp, id, anchor, picked) = sketch_on_a_turned_occurrence();

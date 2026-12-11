@@ -1451,6 +1451,19 @@ fn build_to(
                 }
             }
         }
+        if let (FeatureKind::FrameJointPlate { joints, .. }, FeatureKind::FrameJointPlate { joints: originals, .. }) = (&mut f.kind, &old.kind) {
+            for (joint, original) in joints.iter_mut().zip(originals) {
+                if let (Some(anchor), Some(original)) =
+                    (super::sketch::face::anchor_mut(&mut joint.plane), super::sketch::face::anchor(&original.plane))
+                {
+                    if bodies.contains_key(&original.target.body) {
+                        anchor.component = *components.get(&original.component).ok_or_else(|| bad(CMD, "joint plate face outside copied graph"))?;
+                        anchor.path = cloned_path(source, &original.path, component, &clone_path, &occurrences)?;
+                    }
+                    anchor.author_path = cloned_path(source, &original.author_path, component, &clone_path, &occurrences)?;
+                }
+            }
+        }
         if let Some(slot) = scratch.doc_mut().feature_mut(f.id) {
             *slot = f;
         }
@@ -1729,17 +1742,18 @@ fn build_to(
                 }
             }
         }
-        let (sketch_plane, gusset_supports) = match &feature.kind {
+        let (sketch_plane, attached): (_, Vec<&solidcraft_doc::PlaneRef>) = match &feature.kind {
             FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::FramePlate { plane, .. } => {
-                (Some(plane), &[][..])
+                (Some(plane), Vec::new())
             }
             FeatureKind::Revolve { to_ref: Some(solidcraft_doc::ObjectRef(solidcraft_doc::construct::GeoRef::Plane { plane })), .. } => {
-                (Some(plane), &[][..])
+                (Some(plane), Vec::new())
             }
-            FeatureKind::FrameGusset { supports, .. } => (None, supports.as_slice()),
-            _ => (None, &[][..]),
+            FeatureKind::FrameGusset { supports, .. } => (None, supports.iter().map(|support| &support.plane).collect()),
+            FeatureKind::FrameJointPlate { joints, .. } => (None, joints.iter().map(|joint| &joint.plane).collect()),
+            _ => (None, Vec::new()),
         };
-        for plane in sketch_plane.into_iter().chain(gusset_supports.iter().map(|support| &support.plane)) {
+        for plane in sketch_plane.into_iter().chain(attached) {
             if let Some(anchor) = super::sketch::face::anchor(plane)
                 && !bodies.contains_key(&anchor.target.body)
             {
