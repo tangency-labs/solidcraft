@@ -1092,3 +1092,26 @@ fn bench_fillet_edge_index_counts() {
         println!("| {what}: bodies' edges listed | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
     }
 }
+
+/// The equal-area G2 section has a 2 mm footprint but a minimum curvature radius
+/// about 1.2072 mm. The top loop's rolling ball cannot fit at r2; its refusal
+/// must retain a positive focal estimate even when trial section solves fail.
+#[test]
+fn sequential_g2_box_rounds_name_the_radius_that_fits() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center":[0,0], "corner":[30,15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":20, "body_name":"Block"}));
+    run(&mut s, "solid.fillet", json!({"edges":[[-30,-15,10],[-30,15,10],[30,-15,10],[30,15,10]], "radius":2, "type":"curvature"}));
+    // Four equal-area sections, extruded 20 mm, remove 80 (1-pi/4) r².
+    let want = 36000.0 - 320.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+    assert!((valid_volume(&mut s, "Block") - want).abs() < 0.01);
+    let before = s.doc.to_json();
+    let error = s.execute("solid.fillet", &json!({"edges":[[0,-15,20]], "radius":2, "type":"curvature"})).unwrap_err().to_string();
+    let marker = "largest radius that fits is ";
+    let size: f64 = error.split_once(marker).unwrap_or_else(|| panic!("{error}")).1.split_whitespace().next().unwrap().parse().unwrap();
+    assert!(size > 1.0 && size < 1.3, "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    assert!((valid_volume(&mut s, "Block") - want).abs() < 0.01);
+}
