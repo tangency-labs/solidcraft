@@ -233,6 +233,7 @@ struct Rig {
     host: RefCell<Host>,
     state: RefCell<BrowserState>,
     keyboard: Cell<bool>,
+    enter_opens: Cell<bool>,
     search: Cell<bool>,
     /// Whether G takes a drop inside it (the host's rule).
     into_g: Cell<bool>,
@@ -255,6 +256,7 @@ impl Rig {
             host: RefCell::new(Host::default()),
             state: RefCell::new(BrowserState::default()),
             keyboard: Cell::new(false),
+            enter_opens: Cell::new(true),
             search: Cell::new(false),
             into_g: Cell::new(true),
             height: Cell::new(500.0),
@@ -292,6 +294,7 @@ impl Rig {
             let mut browser = Browser::new(&mut state, Style::default(), 7)
                 .accept(&accept)
                 .keyboard(self.keyboard.get())
+                .enter_opens(self.enter_opens.get())
                 .events_per_row(self.per_row.get())
                 .scroll(self.scroll.get())
                 .active(self.active.get());
@@ -599,17 +602,17 @@ fn with_the_keyboard_on_arrows_move_the_selection_and_enter_opens() {
     assert_eq!(rig.key(egui::Key::ArrowUp, Modifiers::NONE), Vec::new());
 }
 
-/// A row click the host gave to something else (a pick into an open form) hands the keyboard back:
-/// Enter then opens nothing, and the next click on a row takes the keys again.
+/// With Enter left to the window (a form open beside the panel), Enter after a row click opens
+/// nothing; the arrows still move through the rows.
 #[test]
-fn a_row_click_whose_keyboard_the_host_releases_leaves_enter_to_the_window() {
+fn with_enter_left_to_the_window_enter_opens_no_row_and_the_arrows_still_move() {
     let rig = Rig::new();
     rig.keyboard.set(true);
-    rig.click(rig.at("row:A"));
-    assert!(rig.state.borrow().focused());
-    rig.state.borrow_mut().release_keyboard();
-    assert_eq!(rig.key(egui::Key::Enter, Modifiers::NONE), Vec::new(), "Enter is the window's, not Open on A");
-    assert_eq!(rig.click(rig.at("row:B")), vec![Event::Select { id: 3, how: How::Only }]);
+    rig.enter_opens.set(false);
+    assert_eq!(rig.click(rig.at("row:A")), vec![Event::Select { id: 2, how: How::Only }]);
+    assert_eq!(rig.key(egui::Key::Enter, Modifiers::NONE), Vec::new(), "Enter does not open A");
+    assert_eq!(rig.key(egui::Key::ArrowDown, Modifiers::NONE), vec![Event::Select { id: 3, how: How::Only }]);
+    rig.enter_opens.set(true);
     assert_eq!(rig.key(egui::Key::Enter, Modifiers::NONE), vec![Event::Open(3)]);
 }
 

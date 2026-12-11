@@ -845,17 +845,13 @@ fn feature_row(
         // Inside a placement, the feature's component is active while it is edited, and the one
         // active before comes back when the editor ends (#12720).
         app.edit_feature_in(id, Some((component, path)));
-    } else if r.clicked {
+    } else if r.clicked && !crate::timeline::pick_feature_into_dialog(app, id, rows.ui().input(|i| i.modifiers)) {
         // An open dialog whose active input takes features (a pattern, the chat's picker) gets the
-        // row, as in the other History layouts (#13170); Enter is then its OK, not Open here.
-        if crate::timeline::pick_feature_into_dialog(app, id, rows.ui().input(|i| i.modifiers)) {
-            app.tree.form_took_row = true;
-        } else {
-            if !matches!(r.how, Some(How::Toggle | How::RangeAdd(_))) {
-                app.tree.picked_timeline_groups.clear();
-            }
-            click_select(app, r.how.as_ref(), Some(Sel::Feature { id }));
+        // row, as in the other History layouts (#13170).
+        if !matches!(r.how, Some(How::Toggle | How::RangeAdd(_))) {
+            app.tree.picked_timeline_groups.clear();
         }
+        click_select(app, r.how.as_ref(), Some(Sel::Feature { id }));
     }
     inline_rename(app, rows.ui(), r.name_at(), &label);
     if r.hovered {

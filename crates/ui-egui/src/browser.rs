@@ -406,9 +406,6 @@ pub struct TreeState {
     pub redefine_draft: Option<crate::sketch_attachment_ui::Draft>,
     /// What the rows of linked components show about their files.
     pub(crate) links: crate::browser_links::LinkBadges,
-    /// A row clicked while the Browser drew this frame went into the open form as a pick: the
-    /// Browser then leaves the keyboard to the form, so Enter is its OK, not Open on that row.
-    form_took_row: bool,
     /// Components picked in the tree (they have no viewport selection).
     pub picked_components: Vec<u64>,
     /// The last folder label clicked, for V; independent of the geometry selection.
@@ -724,7 +721,6 @@ fn offer_bodies(app: &mut SolveApp, names: &[String], take: Take) -> bool {
         d.pick(&app.session, body);
     }
     app.dialog = Some(d);
-    app.tree.form_took_row = true;
     true
 }
 
@@ -1324,7 +1320,6 @@ pub(crate) fn present(
     draw: impl FnOnce(&mut SolveApp, &mut Rows<'_>, &mut Actions),
 ) -> panel::Output {
     let owner = app.tree.content.active_owner();
-    app.tree.form_took_row = false;
     let mut state = std::mem::take(&mut app.tree.content.current_mut().browser);
     let style = panel::Style { compact: compact_tree(ui), eye_left: eye_left(ui) };
     let output = panel::Browser::new(&mut state, style, app.session.uid)
@@ -1335,10 +1330,10 @@ pub(crate) fn present(
         .events_per_row(true)
         // Not while the app's own name editor is open: it needs Enter, F2 and the arrows itself.
         .keyboard(app.preferences.browser_arrow_keys && app.menu.rename.is_none())
+        // With a form open, Enter is its OK (as after a pick in the view): a row clicked into it
+        // is not opened, which would drop the form. The arrows still move through the rows.
+        .enter_opens(app.dialog.is_none())
         .show(ui, |rows| draw(app, rows, acts));
-    if std::mem::take(&mut app.tree.form_took_row) {
-        state.release_keyboard();
-    }
     app.tree.content.current_mut().browser = state;
     crate::semantic_content::record_drawn(ui, &output);
     for event in &output.events {
@@ -3640,15 +3635,12 @@ pub(crate) fn pick_sketch_into_dialog(app: &mut SolveApp, id: u64) -> bool {
     let Some(mut d) = app.dialog.take() else { return false };
     let taken = d.pick_sketch(&app.session, id);
     app.dialog = Some(d);
-    app.tree.form_took_row |= taken;
     taken
 }
 
 /// Browser picks go only into compatible active dialog inputs. Outside a dialog, planes and
 /// axes become the selection; body rows use the ordinary Ctrl/Shift-aware selection path.
 fn pick_from_browser(app: &mut SolveApp, x: Sel) {
-    // With a form open the row is its pick (or nothing), never the Browser's to open with Enter.
-    app.tree.form_took_row |= app.dialog.is_some();
     // The chat's picker takes a body into Bodies whichever list is active (#11318).
     if let (Sel::Body { .. }, Some(d)) = (&x, app.dialog.as_mut()) {
         d.activate_input_taking(crate::selection::BODIES);

@@ -6863,8 +6863,8 @@ fn press_pull_takes_every_profile_of_a_sketch_selected_in_the_browser_before_it_
     assert_eq!(items, [Sel::Profile { sketch: first, index: 0 }, Sel::Profile { sketch: first, index: 1 }]);
 }
 
-/// A sketch clicked in the Browser into Extrude's Profiles leaves the keyboard to the form: Enter
-/// then presses OK and extrudes, instead of opening the clicked sketch and dropping the form.
+/// With Extrude open, Enter after a sketch clicked in the Browser into its Profiles presses OK and
+/// extrudes, instead of opening the clicked sketch and dropping the form.
 #[test]
 fn enter_after_a_sketch_clicked_in_the_browser_into_extrude_presses_ok() {
     let mut h = crate::scenario::Harness::new();
