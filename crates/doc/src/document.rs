@@ -1729,6 +1729,14 @@ pub enum FeatureKind {
         /// nothing stay bodies of their own. Off: every copy is a body of its own, as before.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         join: bool,
+        /// Blend the copies of a fillet or chamfer that cannot meet in one call, not one by one
+        /// (#27889: 96 copies of a hole's round took 85 s), their rounds named after the edges they
+        /// round. Written for every pattern made since. Missing in older designs, whose copies are
+        /// blended one by one as they were, so the faces they made keep their names
+        /// (`F<pattern>:face:<k>`, the face's place in the body, which a joint blend changes) and
+        /// every saved pick of them finds the same face.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        blend_copies_together: bool,
     },
     /// Mirror copies of other features' results in a plane. The copied features are named by
     /// id (#1134).
@@ -1951,6 +1959,14 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Chamfer depth")]
         chamfer_depth: Option<Expr>,
+        /// A modelled thread's clearance (#4087), radial, millimetres: its whole profile moved that
+        /// far away from the material, so a printed bolt and nut fit; a hole's thread grows by it
+        /// and a shaft's shrinks by it, pitch and flanks unchanged. `None` (or 0): the thread's
+        /// own size, as every thread before it. Last of the walked inputs: input names are stored by
+        /// position, so a build without this field still names the chamfer inputs right.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Clearance")]
+        clearance: Option<Expr>,
         /// The buttress series: which way the steep flank of the screw's teeth faces.
         #[serde(default, skip_serializing_if = "crate::thread_forms::is_default")]
         steep_flank: crate::thread_forms::SteepFlank,
@@ -8561,8 +8577,13 @@ impl Document {
     /// The name a new feature of `base`'s kind gets (`Extrude` → `Extrude3`): the first number not taken.
     pub fn unique_name(&self, base: &str) -> String {
         // The numbers taken after `base`, gathered once: the thousandth cylinder of a design
-        // tried Cylinder1, Cylinder2 … each against every feature's name.
-        let taken = crate::params::numbers_after(base, self.features.iter().map(|f| f.name.as_str()));
+        // tried Cylinder1, Cylinder2 … each against every feature's name. A name in another letter
+        // case takes its number too: two sketches clash in any case (`name_clash`).
+        let after_base = self
+            .features
+            .iter()
+            .filter_map(|f| f.name.get(..base.len()).filter(|start| same_feature_name(start, base)).and_then(|_| f.name.get(base.len()..)));
+        let taken = crate::params::numbers_after("", after_base);
         let n = (1..).find(|n| !taken.contains(n)).unwrap_or(1);
         format!("{base}{n}")
     }

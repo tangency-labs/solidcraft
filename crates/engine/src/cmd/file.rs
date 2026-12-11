@@ -1038,6 +1038,11 @@ fn import_key_options(options: &StepOptions) -> Value {
     if !solidcraft_kernel::heals_tolerance_defects() {
         key["tolerance_heal"] = json!(false);
     }
+    // The file's PMI comes in as annotations of the opened design. Named only when asked for, so
+    // the keys of opens without it stay as they were.
+    if options.pmi {
+        key["pmi"] = json!(true);
+    }
     key
 }
 
@@ -6169,7 +6174,14 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
     // The copy holds the linked bodies the design had; a link not read before the copy was made
     // is read now by the same rule as when the design opens.
     let (opened, warnings) = Session::opened_at_reading(doc, None, entry.path.as_deref(), s.validation(), which);
-    let recovered = crate::recovery::restore_draft(opened, draft.as_deref())?;
+    let mut recovered = crate::recovery::restore_draft(opened, draft.as_deref())?;
+    // The file as the app that made the copy knew it, not as it is now: Save asks before it
+    // replaces work written since, and a design opened read-only stays so.
+    let saving = crate::recovery::saving(&dir, id);
+    recovered.disk = saving.disk;
+    recovered.read_only = saving.read_only;
+    // Where each drawing kept in a file of its own is, so a save writes it there again.
+    recovered.drawing_files = crate::recovery::drawing_files(&dir, id, &recovered.doc);
     if bool_(p, "discard").unwrap_or(false) {
         crate::recovery::remove(&dir, id)?;
     }
@@ -7422,6 +7434,34 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(open(true), (one.clone(), json!(false)), "a folder, fresh import");
         assert_eq!(open(true), (one, json!(true)), "a folder, reused import");
         assert_eq!(open(false), (vec![], json!(true)), "no folder, reused import");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `doc.open` brings a STEP file's PMI in exactly when `pmi: true` is given, whether the import
+    /// is fresh or reused from the cache, and whatever an earlier open of the file asked for.
+    #[test]
+    fn a_reused_import_has_the_files_pmi_exactly_when_asked() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-reuse-import-pmi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = solidcraft_io::ImportCache::new(dir.join("imports"));
+        // A box with datum A on its bottom face, written with its PMI.
+        let mut source = Session::default();
+        source.execute("solid.box", &json!({"length": 80, "width": 40, "height": 30})).unwrap();
+        let plane = source.execute("annotation.plane.add", &json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+        source.execute("annotation.datum.add", &json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]})).unwrap();
+        let path = dir.join("Box.step").to_string_lossy().to_string();
+        let wrote = source.execute("file.export_step", &json!({"path": path, "pmi": true})).unwrap();
+        assert_eq!(wrote["pmi"]["datums"].as_u64(), Some(1), "{wrote}");
+        let open = |pmi: bool| {
+            let (s, reply) = open_step(&path, &json!({"pmi": pmi}), Some(&cache), solidcraft_kernel::Validation::default()).unwrap();
+            let datums: usize = s.doc.annotations.planes.iter().map(|plane| plane.datums.len()).sum();
+            (datums, reply.get("pmi").is_some(), reply["import_reused"].clone())
+        };
+        assert_eq!(open(false), (0, false, json!(false)), "no PMI, fresh import");
+        assert_eq!(open(true), (1, true, json!(false)), "PMI, fresh import");
+        assert_eq!(open(true), (1, true, json!(true)), "PMI, reused import");
+        assert_eq!(open(false), (0, false, json!(true)), "no PMI, reused import");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

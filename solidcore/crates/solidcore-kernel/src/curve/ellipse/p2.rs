@@ -151,6 +151,7 @@ use crate::error::{ignore_status, Failure, Result, SolidError};
 use crate::geom::assert_array::labels::POLAR_CONVERSION_TYPE;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::{
     circle_coplanar_circle_intersect_in_contact, line_coplanar_circle_intersect_distinct,
     line_coplanar_ellipse_touch, line_plane_intersect, point_project_to_plane,
@@ -171,6 +172,7 @@ use crate::math::{
 };
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
+use crate::nurbs::knots::Side;
 use crate::nurbs::math::NOW;
 
 /// Only a private query Kernel has an owner; source-frame observers do not.
@@ -1306,6 +1308,84 @@ impl Ellipse {
 
         // check for small radius or short interval
         (max_radius < tol / 2.0) || (arc_length < tol)
+    }
+
+    /// Interval-aware degeneracy check for [`crate::curve::curve::Curve::is_degenerate`].
+    ///
+    /// - For `None` or the full natural interval, delegates to [`Self::is_degenerate`].
+    /// - For a proper sub-interval `[u0, u1]` inside the underlying NURBS domain, extracts
+    ///   the exact rational B-spline segment over `[u0, u1]` by knot insertion and proves
+    ///   degeneracy from its control-polygon convex-hull enclosure: every control point must
+    ///   have finite positive weight (guaranteeing convex-hull containment of the entire
+    ///   sub-arc) and the Euclidean control-polygon bounding-box diagonal must be strictly
+    ///   below `max(tol3d, SM_EFF_ZERO * (1 + max |coord|))`.
+    /// - Returns `Ok(false)` conservatively when no valid NURB enclosure is available or the
+    ///   interval is invalid or outside the curve's natural domain.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cancellation or [`SolidError::Unported`] from the NURB operations.
+    pub fn is_degenerate_on_interval(
+        &self,
+        tol3d: f64,
+        interval: Option<&Extent1d>,
+    ) -> Result<bool> {
+        if self.is_degenerate(tol3d) {
+            return Ok(true);
+        }
+        let Some(ivl) = interval else {
+            return Ok(false);
+        };
+        if ivl.are_equal(&self.base.natural_interval(), 0.0) {
+            return Ok(false);
+        }
+        let cur = match self.base.nurb_ref() {
+            Err(e) if !e.is_unported_or_cancelled() => return Ok(false),
+            r => r?,
+        };
+        let (u_min, u_max) = cur.param_bounds();
+        let (u0, u1) = (ivl.min(), ivl.max());
+        if !u0.is_finite() || !u1.is_finite() || u0 > u1 || u0 < u_min || u1 > u_max {
+            return Ok(false);
+        }
+        if u0 == u1 {
+            return Ok(true);
+        }
+        // Fast O(1) lower-bound reject without allocating a trimmed NURB: the chord between
+        // the sub-arc's endpoints cannot exceed its diameter, so endpoints separated by at
+        // least `tol_hi` prove the sub-arc is not degenerate.
+        if let (Ok(p0), Ok(p1)) = (cur.eval(u0, Side::Left), cur.eval(u1, Side::Left)) {
+            let scaled_zero = EFF_ZERO * (1.0 + max2(p0.max_dimension(), p1.max_dimension())) * 2.0;
+            let tol_hi = max2(tol3d, scaled_zero);
+            if p0.distance_squared(p1) >= tol_hi * tol_hi {
+                return Ok(false);
+            }
+        }
+        let seg = match cur.extract_seg(u0, u1) {
+            Err(e) if !e.is_unported_or_cancelled() => return Ok(false),
+            r => r?,
+        };
+        if seg.cpts().is_empty() {
+            return Ok(false);
+        }
+        for cp in seg.cpts() {
+            if cp.w != NOW && !(cp.w.is_finite() && cp.w > 0.0) {
+                return Ok(false);
+            }
+            let p = cp.to_euclid();
+            if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+                return Ok(false);
+            }
+        }
+        let b = match seg.bbox() {
+            Err(e) if !e.is_unported_or_cancelled() => return Ok(false),
+            r => r?,
+        };
+        let bx = Extent3d::from_bounds(b.xl, b.yb, b.zn, b.xr, b.yt, b.zf);
+        let scaled_zero = EFF_ZERO * (1.0 + bx.max_dimension());
+        let tol = max2(tol3d, scaled_zero);
+        let diag = b.diagonal();
+        Ok(diag.is_finite() && diag < tol)
     }
 
     // ---- comparison -------------------------------------------------------------------

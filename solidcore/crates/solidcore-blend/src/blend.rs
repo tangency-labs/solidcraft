@@ -48,4 +48,5 @@ pub mod run_out;
 pub mod seam_pieces;
 pub mod straight_wedge;
 pub mod touching_faces;
+pub mod wall_carried_down;
 pub mod weld_bead;
