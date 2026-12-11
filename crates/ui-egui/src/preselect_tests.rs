@@ -6823,6 +6823,118 @@ fn extrude_takes_every_profile_of_a_sketch_clicked_in_the_browser() {
     );
 }
 
+/// #7381: the surface forms of Extrude, Revolve and Sweep take a sketch clicked in the Browser as
+/// Extrude does: every profile of it, and only of it.
+#[test]
+fn surface_forms_take_every_profile_of_a_sketch_clicked_in_the_browser() {
+    for command in ["surface.extrude", "surface.revolve", "surface.sweep"] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [40, 0], "p1": [50, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [0, 40], "radius": 5})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.session.selection.clear();
+        h.app.start(command);
+        h.frames(2);
+        h.step(&json!({"click": {"browser": "Sketch2"}})).unwrap();
+        h.step(&json!({"click": {"browser": "Sketch1"}})).unwrap();
+        h.frames(2);
+        let first =
+            h.app.session.doc.features.iter().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Sketch { .. })).map(|f| f.id).unwrap();
+        let d = h.app.dialog.as_ref().unwrap_or_else(|| panic!("{command} stays open"));
+        assert_eq!(
+            d.inputs[0].items,
+            vec![Sel::Profile { sketch: first, index: 0 }, Sel::Profile { sketch: first, index: 1 }],
+            "{command}: both rectangles of the sketch clicked last, not the circle clicked before"
+        );
+    }
+}
+
+/// #7381: with Sweep open, a sketch clicked in the Browser becomes its profile, and the sweep
+/// along a path picked after it is the expected rod.
+#[test]
+fn sweep_takes_a_sketch_clicked_in_the_browser_as_its_profile() {
+    let mut h = crate::scenario::Harness::new();
+    let profile = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 2})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    // A path 30 long up the Z axis, in a sketch standing on the X axis.
+    let path = h.app.run("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 0, 1], "y_dir": [1, 0, 0]}})).unwrap()["sketch"]
+        .as_u64()
+        .unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["p"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.session.selection.clear();
+    h.app.start("solid.sweep");
+    h.frames(2);
+    h.step(&json!({"click": {"browser": "Sketch1"}})).unwrap();
+    // The path's sketch has no area: its click is no profile, and the profile stays.
+    h.step(&json!({"click": {"browser": "Sketch2"}})).unwrap();
+    h.frames(2);
+    let mut d = h.app.dialog.take().expect("Sweep stays open");
+    assert_eq!(d.inputs[0].items, vec![Sel::Profile { sketch: profile, index: 0 }], "the circle of the clicked sketch");
+    d.active = 1;
+    d.pick(&h.app.session, Sel::SketchCurve { id: "p".into(), sketch: Some(path) });
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].0, "solid.sweep");
+    h.app.dialog = Some(d);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
+    let volume = h.app.session.model.state().bodies.last().unwrap().mesh().measure().volume;
+    let rod = std::f64::consts::PI * 2.0 * 2.0 * 30.0;
+    assert!((volume - rod).abs() < rod * 0.01, "a rod of radius 2 and length 30: {volume} against {rod}");
+}
+
+/// #7381: with Loft open, each sketch clicked in the Browser adds its profile as the next section,
+/// a sketch clicked again stays where it is, and the loft is the expected frustum.
+#[test]
+fn loft_takes_each_sketch_clicked_in_the_browser_as_a_section() {
+    for command in ["solid.loft", "surface.loft"] {
+        let mut h = crate::scenario::Harness::new();
+        let mut sketches = Vec::new();
+        for (z, radius) in [(0, 10), (25, 5)] {
+            let sk = h.app.run("sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap()["sketch"]
+                .as_u64()
+                .unwrap();
+            sketches.push(sk);
+            h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": radius})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+        }
+        h.app.session.selection.clear();
+        h.app.start(command);
+        h.frames(2);
+        for row in ["Sketch1", "Sketch2", "Sketch1"] {
+            h.step(&json!({"click": {"browser": row}})).unwrap();
+        }
+        h.frames(2);
+        let d = h.app.dialog.as_ref().unwrap_or_else(|| panic!("{command} stays open"));
+        assert_eq!(
+            d.inputs[0].items,
+            vec![Sel::Profile { sketch: sketches[0], index: 0 }, Sel::Profile { sketch: sketches[1], index: 0 }],
+            "{command}: one section per sketch, in click order"
+        );
+        let commands = apply_commands(&h.app, d).unwrap();
+        assert_eq!(commands[0].0, command);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.dialog);
+        let state = h.app.session.model.state();
+        let measured = state.bodies.last().unwrap().mesh().measure();
+        let pi = std::f64::consts::PI;
+        if command == "solid.loft" {
+            // A frustum 25 high from radius 10 to 5.
+            let frustum = pi * 25.0 / 3.0 * (100.0 + 50.0 + 25.0);
+            assert!((measured.volume - frustum).abs() < frustum * 0.01, "{command}: {} against {frustum}", measured.volume);
+        } else {
+            // Its side alone: slant height times the mean circumference.
+            let side = pi * (10.0 + 5.0) * (25.0f64 * 25.0 + 5.0 * 5.0).sqrt();
+            assert!((measured.area - side).abs() < side * 0.01, "{command}: {} against {side}", measured.area);
+        }
+    }
+}
+
 fn first_input_after_selecting_a_sketch_in_the_browser(command: &str, drawn: &[(&str, serde_json::Value)]) -> (Vec<Sel>, u64) {
     let mut h = crate::scenario::Harness::new();
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
