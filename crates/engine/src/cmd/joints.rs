@@ -912,13 +912,36 @@ fn own_plane(s: &Session, occurrence: u64, name: &str) -> solidcraft_doc::PlaneR
     }
 }
 
+/// The construction plane or axis named exactly `name`, by the one rule every name lookup follows
+/// (#11258, #28953): `component`'s own first, then any; a name several share is refused with
+/// their feature ids.
+fn construct_named<'a>(
+    s: &Session,
+    st: &'a solidcraft_doc::ModelState,
+    name: &str,
+    component: u64,
+    cmd: &str,
+) -> Result<Option<&'a solidcraft_doc::construct::Construct>> {
+    let named: Vec<&solidcraft_doc::construct::Construct> = st.construct.iter().filter(|c| c.name == name).collect();
+    let own: Vec<&solidcraft_doc::construct::Construct> =
+        named.iter().copied().filter(|c| s.doc.feature(c.feature).is_some_and(|f| f.component == component)).collect();
+    match (&own[..], &named[..]) {
+        ([c], _) | ([], [c]) => Ok(Some(*c)),
+        ([], []) => Ok(None),
+        ([], several) | (several, _) => {
+            let ids = several.iter().map(|c| c.feature.to_string()).collect::<Vec<_>>().join(", ");
+            Err(bad(cmd, format!("several planes or axes are called `{name}` (features {ids}): give the occurrence it is on")))
+        }
+    }
+}
+
 /// A side's plane from a name, in the order every resolver shares: the feature named exactly,
 /// then the datum key, then the origin planes. A bare "XY"/"XZ"/"YZ" is the side's own
 /// component's datum (the root's own when `occurrence` is 0).
 fn plane_side(s: &Session, name: &str, occurrence: u64, cmd: &str) -> Result<solidcraft_doc::PlaneRef> {
     let trimmed = name.trim();
     let st = s.model.state();
-    if let Some(c) = st.construct.iter().find(|c| c.name == trimmed) {
+    if let Some(c) = construct_named(s, &st, trimmed, component_of(s, occurrence), cmd)? {
         if matches!(c.geom, solidcraft_doc::construct::ConstructGeom::Plane(_)) {
             return Ok(solidcraft_doc::PlaneRef::Construction { feature: c.feature.into(), placement: None });
         }
@@ -936,10 +959,10 @@ fn plane_side(s: &Session, name: &str, occurrence: u64, cmd: &str) -> Result<sol
 
 /// A side's axis from a name, in the same order: the feature named exactly, then the datum key,
 /// then the origin axes. A bare "X"/"Y"/"Z" is the side's own component's axis.
-fn axis_side(s: &Session, name: &str, cmd: &str) -> Result<solidcraft_doc::joints::AxisRef> {
+fn axis_side(s: &Session, name: &str, occurrence: u64, cmd: &str) -> Result<solidcraft_doc::joints::AxisRef> {
     let trimmed = name.trim();
     let st = s.model.state();
-    if let Some(c) = st.construct.iter().find(|c| c.name == trimmed) {
+    if let Some(c) = construct_named(s, &st, trimmed, component_of(s, occurrence), cmd)? {
         if matches!(c.geom, solidcraft_doc::construct::ConstructGeom::Axis { .. }) {
             return Ok(solidcraft_doc::joints::AxisRef::construction(c.feature));
         }
@@ -961,7 +984,8 @@ fn axis_side(s: &Session, name: &str, cmd: &str) -> Result<solidcraft_doc::joint
 fn side_occurrence(s: &Session, name: &str, world_pick: Option<Vec3>) -> u64 {
     let trimmed = name.trim();
     let st = s.model.state();
-    if let Some(c) = st.construct.iter().find(|c| c.name == trimmed) {
+    // A name several components share is refused where the side's plane or axis is read.
+    if let Ok(Some(c)) = construct_named(s, &st, trimmed, s.active_component, "") {
         let comp = s.doc.feature(c.feature).map(|f| f.component).unwrap_or(0);
         return if comp == 0 { 0 } else { s.doc.occurrence_of(comp).map(|o| o.id).unwrap_or(0) };
     }
@@ -983,7 +1007,8 @@ fn origin_from_name(s: &Session, name: &str, occurrence: Option<u64>, cmd: &str)
     // A construction plane or axis feature, by name, bound to its component: the side sits on
     // that component's first occurrence unless an explicit one is given.
     let st = s.model.state();
-    if let Some(c) = st.construct.iter().find(|c| c.name == name_trim) {
+    let component = occurrence.map_or(s.active_component, |occ| component_of(s, occ));
+    if let Some(c) = construct_named(s, &st, name_trim, component, cmd)? {
         let occ = occurrence.unwrap_or_else(|| {
             let comp = s.doc.feature(c.feature).map(|f| f.component).unwrap_or(0);
             if comp == 0 { 0 } else { s.doc.occurrence_of(comp).map(|o| o.id).unwrap_or(0) }
@@ -1122,12 +1147,12 @@ fn axis_origin(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
     let component = component_of(s, occurrence);
 
     let axis_ref = match a_val {
-        Value::String(name) => axis_side(s, name, cmd)?,
+        Value::String(name) => axis_side(s, name, occurrence, cmd)?,
         // A construction axis by name, as designs and scripts wrote it before it was kept by id
         // (#28953).
         Value::Object(o) if o.get("type").and_then(Value::as_str) == Some("construction") && o.get("feature").is_none() => {
             let name = o.get("name").and_then(Value::as_str).ok_or_else(|| bad(cmd, "a construction axis needs its `feature` id"))?;
-            axis_side(s, name, cmd)?
+            axis_side(s, name, occurrence, cmd)?
         }
         Value::Object(_) => serde_json::from_value(a_val.clone()).map_err(|e| bad(cmd, format!("invalid axis definition: {e}")))?,
         _ => return Err(bad(cmd, "`axis` must be an axis name (e.g. \"Z\", \"o:2/origin/X\", \"Axis1\") or an axis definition object")),
@@ -1168,11 +1193,15 @@ fn sketch_origin(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
             s.doc.feature(id).ok_or_else(|| bad(cmd, format!("no sketch feature {id}")))?
         }
         Value::String(name) if !name.is_empty() => {
-            let want_comp = explicit_occ.map(|occ| component_of(s, occ));
-            let in_comp = want_comp.and_then(|c| {
-                s.doc.features.iter().find(|f| f.component == c && f.name == *name && matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. }))
-            });
-            in_comp.or_else(|| s.doc.find_feature(name)).ok_or_else(|| bad(cmd, format!("no sketch `{name}`")))?
+            // By the one rule every name lookup follows (#11258, #28953): the occurrence's own
+            // sketch, else the active component's; a name several sketches share is refused.
+            let want_comp = explicit_occ.map(|occ| component_of(s, occ)).unwrap_or(s.active_component);
+            let is_sketch = |f: &solidcraft_doc::Feature| matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. });
+            let named = s.doc.find_one_feature_in(name, Some(want_comp), is_sketch).map_err(|ids| {
+                let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                bad(cmd, format!("several sketches are called `{name}` (ids {ids}): give the sketch's id or its occurrence"))
+            })?;
+            named.or_else(|| s.doc.find_feature(name)).ok_or_else(|| bad(cmd, format!("no sketch `{name}`")))?
         }
         _ => return Err(bad(cmd, "`sketch` must be a sketch id or name")),
     };
@@ -1440,7 +1469,11 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
                 None | Some(Value::Null) => None,
                 Some(snap_val) => Some(Box::new(read_inner_snap(s, snap_val, occurrence, cmd)?)),
             };
-            Snap::BetweenFaces { a: picked(la)?, b: picked(lb)?, snap: inner }
+            let (a, b) = (picked(la)?, picked(lb)?);
+            // The two flat ends of a round part: centred on its axis, not at the picks' midpoint,
+            // which lies off the axis wherever the ends were clicked (#29653).
+            let inner = inner.or_else(|| joints::between_round_axis(&s.doc, &st, component, &a, &b).map(Box::new));
+            Snap::BetweenFaces { a, b, snap: inner }
         }
         "edge" => {
             let (on, corner) = (v.get("on").and_then(vec3).map(local), v.get("corner").and_then(vec3).map(local));
@@ -3731,23 +3764,20 @@ fn apply_joint_kind_change(j: &mut Joint, k: JointKind, plain: bool) {
     }
 }
 
+/// A change of joint `id`'s type from `was_kind` to `k` in the motion studies: a key on a value
+/// the new type no longer has goes, as a deleted joint's keys go (played, it gave the joint a
+/// value its type lacks, and `motion.study` refused the key listed back); a key whose value
+/// changes unit drops its expressions and segment formulas, which would no longer work out.
 fn clear_incompatible_study_keys(doc: &mut Document, id: u64, was_kind: JointKind, k: JointKind) {
-    if k != was_kind
-        && doc.assembly.studies.iter().any(|m| {
-            m.keys.iter().any(|key| {
-                (key.has_exprs() || key.has_curves())
-                    && key.joint == id
-                    && (key.index >= k.dofs().len() || was_kind.is_angle(key.index) != k.is_angle(key.index))
-            })
-        })
-    {
-        for study in &mut doc.assembly.studies {
-            for key in &mut study.keys {
-                if key.joint == id && (key.index >= k.dofs().len() || was_kind.is_angle(key.index) != k.is_angle(key.index)) {
-                    key.exprs.clear();
-                    key.curves.clear();
-                }
-            }
+    if k == was_kind {
+        return;
+    }
+    let dofs = k.dofs().len();
+    for study in &mut doc.assembly.studies {
+        study.keys.retain(|key| key.joint != id || key.index < dofs);
+        for key in study.keys.iter_mut().filter(|key| key.joint == id && was_kind.is_angle(key.index) != k.is_angle(key.index)) {
+            key.exprs.clear();
+            key.curves.clear();
         }
     }
 }
