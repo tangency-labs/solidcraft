@@ -632,6 +632,24 @@ impl PrimitiveCreation {
             let curve = slot
                 .as_ref()
                 .ok_or_else(|| SolidError::primitive(OP, PrimitiveFailure::NoCurveGiven))?;
+            // A whole circle turned about its plane's normal stays in that plane,
+            // at every angle. The full-turn path skips the partial sweep's cap-face
+            // check, so refuse this zero-volume profile before building its surface.
+            // Exact parallelism introduces no angular tolerance for thin valid solids.
+            if single_curve {
+                if let CurveKind::Ellipse(circle) = curve.kind() {
+                    let data = circle.canonical();
+                    if circle.is_circle_class()
+                        && (data.domain.length() - 360.0).abs() <= EFF_ZERO
+                        && data.position.z_axis().cross(axis.unitize()?).length() == 0.0
+                    {
+                        return Err(SolidError::primitive(
+                            OP,
+                            PrimitiveFailure::AxisNormalToProfile,
+                        ));
+                    }
+                }
+            }
             // fork c8f6a31 (WR-662): SER(Length(..)), SER(SetCanonical(..)).
             let k = a.kernel(brep)?;
             let length = curve.length(k, &curve.natural_interval(), 0.001)?;

@@ -1,0 +1,1 @@
+make: refuse a whole circle revolved about its plane normal instead of returning an invalid zero-volume body (#30535)
