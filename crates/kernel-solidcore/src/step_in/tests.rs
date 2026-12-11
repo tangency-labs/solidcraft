@@ -3330,8 +3330,9 @@ fn repeated_single_shell_instances_keep_lazy_geometry() {
             n as usize - 1,
             "only the identity instance needs its source record, at {n} instances"
         );
-        let first = imp.bodies[0].body.display_of.as_ref().unwrap();
-        assert!(imp.bodies.iter().all(|b| std::sync::Arc::ptr_eq(first, b.body.display_of.as_ref().unwrap())));
+        // Each instance owns its placement wrapper; only the display inside it is shared.
+        let first = &imp.bodies[0].body.display_of.as_ref().unwrap().0;
+        assert!(imp.bodies.iter().all(|b| std::sync::Arc::ptr_eq(first, &b.body.display_of.as_ref().unwrap().0)));
     }
 }
 
