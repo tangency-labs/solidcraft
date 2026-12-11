@@ -916,6 +916,29 @@ pub(super) mod tests {
         json!({"type": "drawing", "drawing": ids::encode(drawing), "object": ids::encode(object)})
     }
 
+    /// A GD&T frame and a datum feature are drawing objects too: `selection.delete` takes them
+    /// together in one undo step, and the rest of the sheet stays.
+    #[test]
+    fn a_feature_frame_and_a_datum_delete_together_with_one_undo_step() {
+        let (mut s, [front, ..], dimension, _, drawing) = sheet_objects();
+        let state = s.model.state();
+        let mesh = state.body("Block").unwrap().mesh();
+        let top = mesh.edges.iter().position(|line| line.len() >= 2 && line.iter().all(|p| p.y.abs() < 1e-9 && (p.z - 20.0).abs() < 1e-9)).unwrap();
+        let (view, edge) = (ids::encode(front), json!({"edge": {"body": "Block", "index": top}}));
+        let datum = run(&mut s, "drawing.gdt.datum.add", json!({"view": view, "controls": edge.clone(), "at": [0, 30]}))["datum"].clone();
+        let frame = json!({"view": view, "controls": edge, "at": [10, 40], "characteristic": "parallelism", "tolerance_mm": 0.05, "datums": [{"letters": "A"}]});
+        let frame = run(&mut s, "drawing.gdt.frame.add", frame)["frame"].clone();
+        let (frame_id, datum_id) = (ids::decode(frame.as_str().unwrap()).unwrap(), ids::decode(datum.as_str().unwrap()).unwrap());
+        let (before, steps) = (s.drawing("test").unwrap().clone(), s.undo.len());
+        let deleted = run(&mut s, "selection.delete", json!({"items": [item(drawing, frame_id), item(drawing, datum_id)]}));
+        assert_eq!((&deleted["feature_frames"], &deleted["datum_features"]), (&json!([frame]), &json!([datum])));
+        assert_eq!(s.undo.len(), steps + 1, "one undo step");
+        let after = s.drawing("test").unwrap().clone();
+        assert!(after.feature_frame(frame_id).is_none() && after.datum_feature(datum_id).is_none());
+        assert!(after.view(front).is_some() && after.dimension(dimension).is_some(), "the rest of the sheet stays");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.drawing("test").unwrap(), &before);
+    }
     /// Tables are drawing objects even on a sheet with no views. Select All stays on the requested
     /// sheet, and selecting either table kind changes neither the document nor its history.
     #[test]
