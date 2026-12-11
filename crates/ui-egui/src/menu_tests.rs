@@ -2902,6 +2902,30 @@ fn a_browser_body_menu_keeps_every_selected_body() {
     }
 }
 
+/// Physical Material, Properties and Lock on a selected Browser row act on all selected bodies,
+/// as the row's Appearance and Move/Copy do; a row outside the selection acts only on itself.
+#[test]
+fn a_browser_body_menu_material_properties_and_lock_take_every_selected_body() {
+    for (clicked, expected) in [("Two", vec!["One", "Two"]), ("Other", vec!["Other"])] {
+        let mut app = appearance_selection_app(); // One and Two are selected.
+        let row = Target::Body { name: clicked.into() };
+        let items = context_menu::items(&app, &row);
+        for label in ["Physical Material", "Properties", "Lock"] {
+            assert_eq!(find(&items, label).params.unwrap()["bodies"], json!(expected), "{label} on {clicked}");
+        }
+        act(&mut app, &row, "Lock");
+        assert_eq!(app.session.visibility.locked_bodies, expected);
+    }
+    // With one of the two locked, the row locks the other too; then it unlocks both.
+    let mut app = appearance_selection_app();
+    app.session.visibility.locked_bodies.push("One".into());
+    let row = Target::Body { name: "One".into() };
+    act(&mut app, &row, "Lock");
+    assert_eq!(app.session.visibility.locked_bodies, ["One", "Two"]);
+    act(&mut app, &row, "Unlock");
+    assert!(app.session.visibility.locked_bodies.is_empty());
+}
+
 #[test]
 fn a_browser_move_cannot_include_a_locked_sibling() {
     let mut app = appearance_selection_app(); // One and Two are selected.
@@ -2915,7 +2939,8 @@ fn a_browser_move_cannot_include_a_locked_sibling() {
 /// Runs the Delete of `row`'s Browser menu as a click on it does, through its check and, when
 /// asked, its confirmation.
 fn delete_from_menu(h: &mut crate::scenario::Harness, row: &Target) {
-    let item = find(&context_menu::items(&h.app, row), "Delete");
+    // By id: the label counts the items when several go.
+    let item = context_menu::items(&h.app, row).into_iter().find(|i| i.id == "ui.delete").unwrap_or_else(|| panic!("no Delete on {row:?}"));
     assert!(item.enabled, "Delete on {row:?}");
     context_menu::run_item(&mut h.app, &item, pos2(0.0, 0.0));
     for _ in 0..40 {
@@ -2986,6 +3011,62 @@ fn browser_body_delete_takes_the_selection_as_the_del_key_does() {
     let delete = find(&context_menu::items(&h.app, &Target::Body { name: "Two".into() }), "Delete");
     assert_eq!(delete.params, Some(crate::delete::selection_params(&h.app)));
     assert_eq!(delete.params.as_ref().unwrap()["all_bodies"], json!(true));
+}
+
+/// #29449 for the other rows that can be selected several at a time: Delete on a selected
+/// construction plane, canvas or joint row deletes every selected one, as the Del key does; a row
+/// outside the selection deletes only itself.
+#[test]
+fn browser_plane_canvas_and_joint_delete_take_every_selected_row() {
+    let (mut h, _) = bodies_and_sketch();
+    for offset in [5, 10, 15] {
+        h.app.run("construct.plane.offset", json!({"base": "XY", "offset": offset})).unwrap();
+    }
+    let planes: Vec<_> = h.app.session.doc.features.iter().filter(|f| f.kind.is_construction()).map(|f| f.id).collect();
+    let picks: Vec<_> =
+        planes[..2].iter().map(|id| solidcraft_engine::browser_find::construction_sel(h.app.session.doc.feature(*id).unwrap())).collect();
+    h.app.session.selection = picks;
+    // What is left after each Delete, checked together at the end.
+    let mut left = Vec::new();
+    for row in [planes[2], planes[0]] {
+        delete_from_menu(&mut h, &Target::Plane { id: row });
+        left.push(planes.iter().filter(|id| h.app.session.doc.feature(**id).is_some()).count());
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(2);
+        h.app.session.selection =
+            planes[..2].iter().map(|id| solidcraft_engine::browser_find::construction_sel(h.app.session.doc.feature(*id).unwrap())).collect();
+    }
+
+    h.app.run("select.clear", json!({})).unwrap();
+    let png = crate::scenario::image_file(&[
+        0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    let canvases: Vec<u64> = ["XY", "XZ", "YZ"]
+        .iter()
+        .map(|plane| h.app.run("canvas.insert", json!({"path": png, "plane": plane, "width": 40})).unwrap()["canvas"].as_u64().unwrap())
+        .collect();
+    h.app.tree.picked_canvases = canvases[..2].to_vec();
+    delete_from_menu(&mut h, &Target::Canvas { id: canvases[0] });
+    left.push(h.app.session.doc.canvases.len());
+
+    // Two joints, between parts of their own.
+    for (name, x) in [("A", 100), ("B", 120), ("C", 140), ("D", 160)] {
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("component.create", json!({"name": name, "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]})).unwrap();
+    }
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    for x in [105, 145] {
+        h.app.run("joint.create", json!({"type": "rigid", "a": {"face": [x, 5, 10]}, "b": {"face": [x + 20, 5, 0]}})).unwrap();
+    }
+    let joints: Vec<u64> = h.app.session.doc.assembly.joints.iter().map(|j| j.id).collect();
+    assert_eq!(joints.len(), 2);
+    h.app.tree.picked_canvases.clear();
+    h.app.tree.picked_joints = joints.clone();
+    delete_from_menu(&mut h, &Target::Joint { id: joints[0] });
+    left.push(h.app.session.doc.assembly.joints.len());
+    // The plane outside the selection, a selected plane, a selected canvas, a selected joint.
+    assert_eq!(left, [2, 1, 1, 0], "{:?}", h.app.status);
 }
 
 /// #29449: Remove on a selected Browser body removes every selected body that is not locked, in

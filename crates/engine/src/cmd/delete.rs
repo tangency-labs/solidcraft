@@ -338,9 +338,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     // the person meant the mesh, so the face stands for its body (#18464).
     let mesh_names: Vec<String> =
         s.world_state().map(|w| w.bodies.iter().filter(|b| b.body.is_mesh()).map(|b| b.name.clone()).collect()).unwrap_or_default();
-    let picked = |name: &str, feature: Option<u64>| match feature {
-        Some(id) => s.doc.feature(id),
-        None => s.doc.find_feature(name),
+    // A name alone is found as every command finds a construction feature by name: the active
+    // component's own first, and a name several share is refused with their ids (#28953).
+    let picked = |name: &str, feature: Option<u64>, what: &str| match feature {
+        Some(id) => Ok(s.doc.feature(id)),
+        None => super::construct::construction_feature(s, name, what, cmd),
     };
     for x in &items {
         match x {
@@ -357,17 +359,17 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             }
             // The picked feature by its id when the pick carries one: another can share its name
             // (#28984). An id that is gone deletes nothing, never a feature named like it.
-            Sel::Plane { name, feature } => match picked(name, *feature) {
+            Sel::Plane { name, feature } => match picked(name, *feature, "plane")? {
                 Some(f) if matches!(f.kind, FeatureKind::ConstructionPlane { .. }) => features.push(f.id),
                 _ => skip("the origin planes can't be deleted".into()),
             },
-            Sel::Axis { name, feature } => match picked(name, *feature) {
+            Sel::Axis { name, feature } => match picked(name, *feature, "axis")? {
                 Some(f) if matches!(f.kind, FeatureKind::ConstructionAxis { .. }) => features.push(f.id),
                 _ => skip("the origin axes can't be deleted".into()),
             },
             Sel::SketchMidpoint { .. } => skip("a midpoint belongs to its sketch edge".into()),
             Sel::PlacedSketchPoint { .. } => skip("a point on another copy of a part is deleted in its sketch".into()),
-            Sel::ConstructionPoint { name, feature } => match picked(name, *feature) {
+            Sel::ConstructionPoint { name, feature } => match picked(name, *feature, "construction point")? {
                 Some(f) if matches!(f.kind, FeatureKind::ConstructionPoint { .. }) => features.push(f.id),
                 _ => skip(format!("no construction point named \"{name}\"")),
             },
@@ -841,6 +843,22 @@ mod tests {
             assert!(error.to_string().contains("the origin axes can't be deleted"), "{error}");
             assert!(s.doc.feature(axis).is_some());
         }
+    }
+
+    /// A plane given by name only (no feature id) is the active component's own, as every other
+    /// command finds a construction plane by name (#28953): two components may each hold a `Mid`.
+    #[test]
+    fn a_plane_given_by_name_deletes_the_active_components_own() {
+        let mut s = Session::default();
+        let plane = |s: &mut Session, component: &str, offset: f64| {
+            run(s, "component.create", json!({"name": component, "parent": 0}));
+            run(s, "construct.plane.offset", json!({"base": "XY", "offset": offset, "name": "Mid"}))["feature"].as_u64().unwrap()
+        };
+        let left = plane(&mut s, "Left", 5.0);
+        let right = plane(&mut s, "Right", 7.0);
+        run(&mut s, "selection.delete", json!({"items": [{"type": "plane", "name": "Mid"}]}));
+        assert!(s.doc.feature(left).is_some(), "Left's `Mid` stays");
+        assert!(s.doc.feature(right).is_none(), "the active component's own `Mid` goes");
     }
 
     #[test]

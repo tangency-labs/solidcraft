@@ -1037,7 +1037,8 @@ fn vertex_markers_follow_the_edges_display_mode() {
 /// #18508: a ball cut through by a slot with walls at x = ±7 and its roof at z = 4.5 is marked at
 /// the roof's four corners alone, two on each wall: not where the ball's seam ends on the +7
 /// wall's rim, which is one edge to the user though the record holds it in two pieces, nor where
-/// the roof's rims run on through a vertex of their own.
+/// the roof's rims run on through a vertex of their own. The ball's pole, where its seam ends,
+/// is a vertex too.
 #[test]
 fn vertex_markers_leave_out_where_a_seam_splits_a_rim() {
     let mut app = SolveApp::new(Session::default(), Services::default());
@@ -1051,7 +1052,8 @@ fn vertex_markers_leave_out_where_a_seam_splits_a_rim() {
     let (records, _) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
     let xs: Vec<f32> =
         records.iter().filter(|r| r[..12] == r[12..24] && r[31] & 0x80 != 0).map(|r| f32::from_le_bytes([r[0], r[1], r[2], r[3]])).collect();
-    assert_eq!(xs.len(), 4, "{xs:?}");
+    assert_eq!(xs.len(), 5, "{xs:?}");
+    assert_eq!(xs.iter().filter(|m| m.abs() < 1e-4).count(), 1, "the pole: {xs:?}");
     for x in [7.0f32, -7.0] {
         assert_eq!(xs.iter().filter(|m| (**m - x).abs() < 1e-4).count(), 2, "x = {x}: {xs:?}");
     }
@@ -1108,6 +1110,22 @@ fn a_pbr_appearance_reaches_the_model_palette_and_the_finish_preference_the_shad
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 2.0]);
     crate::prefs::set(&mut app, &json!({"viewport_material_finish": false})).unwrap();
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 0.0], "off: shaded flat, as before");
+}
+
+/// #29067: a satin sphere has a turn axis like a cylinder or cone does. Without one the shader
+/// picks a world axis for the grooves per pixel, and they jump along curves of the sphere.
+#[test]
+fn a_satin_sphere_is_brushed_about_an_axis() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.sphere", json!({"center": [0, 0, 0], "diameter": 40, "body_name": "Ball"})).unwrap();
+    app.run("appearance.assign", json!({"bodies": ["Ball"], "appearance": "Steel - Satin PBR"})).unwrap();
+    let scene = build_scene(&app);
+    let slot = app.viewport.palette.lock().unwrap().slots("Ball").unwrap().face(0);
+    let m = scene.palette.materials().get(slot.0 as usize).copied().unwrap_or_default();
+    assert!(m.pbr, "the sphere has the satin finish: {m:?}");
+    let [centre, _] = m.turn.expect("a brushed sphere has a turn axis");
+    assert!(centre.iter().all(|c| c.abs() < 1e-3), "about the sphere's centre: {centre:?}");
+    assert!(m.sphere, "the shader runs its grooves as latitudes, not a cylinder's or a flat face's rule");
 }
 
 /// A part holding 40 x 20 x 10 blocks `Block` (from rectangle `Base`) and `Block2` (at x = 60),

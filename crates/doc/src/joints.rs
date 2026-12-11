@@ -87,6 +87,18 @@ impl AxisRef {
     }
 }
 
+/// A between-faces pair in the order its frame is built from, whichever order the walls were
+/// picked in: by face name, then by pick. The second wall gives the frame's z.
+pub(super) fn walls_in_order<'p>(a: &'p FacePick, b: &'p FacePick) -> (&'p FacePick, &'p FacePick) {
+    let order = a
+        .face
+        .cmp(&b.face)
+        .then_with(|| a.pick.x.total_cmp(&b.pick.x))
+        .then_with(|| a.pick.y.total_cmp(&b.pick.y))
+        .then_with(|| a.pick.z.total_cmp(&b.pick.z));
+    if order.is_gt() { (b, a) } else { (a, b) }
+}
+
 /// One face of a between-faces pair: its persistent name and a pick in component coordinates
 /// to distinguish copies of the same face.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1803,12 +1815,21 @@ pub struct OriginResolver<'a> {
     doc: &'a Document,
     st: &'a ModelState,
     by_component: std::cell::OnceCell<HashMap<u64, Vec<&'a crate::ModelBody>>>,
+    worlds: std::cell::OnceCell<placed::Worlds<'a>>,
     params: Params<'a>,
 }
 
 impl<'a> OriginResolver<'a> {
     pub fn new(doc: &'a Document, st: &'a ModelState) -> OriginResolver<'a> {
-        OriginResolver { doc, st, by_component: std::cell::OnceCell::new(), params: Params::new(doc) }
+        OriginResolver { doc, st, by_component: Default::default(), worlds: Default::default(), params: Params::new(doc) }
+    }
+
+    /// What [`Document::origin_world`] gives for `o`, the placements looked up once for all the
+    /// origins asked.
+    pub fn world(&self, o: &JointOrigin) -> Result<Mat> {
+        let on_part = self.resolve(o)?;
+        let placed = if o.occurrence == 0 { IDENTITY } else { self.worlds.get_or_init(|| placed::Worlds::of(self.doc)).world(o.occurrence) };
+        Ok(mat_mul(&placed, &on_part))
     }
 
     /// What [`resolve_origin`] gives for `o`: the same bodies in the same order, the same values.
@@ -1987,13 +2008,7 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
             let comp = component_of(doc, o.occurrence)?;
             // Use a stable wall as the normal source, including for faces parallel only within
             // tolerance. Reversing the pick order must leave the whole joint frame unchanged.
-            let order = a
-                .face
-                .cmp(&b.face)
-                .then_with(|| a.pick.x.total_cmp(&b.pick.x))
-                .then_with(|| a.pick.y.total_cmp(&b.pick.y))
-                .then_with(|| a.pick.z.total_cmp(&b.pick.z));
-            let (a, b) = if order.is_gt() { (b, a) } else { (a, b) };
+            let (a, b) = walls_in_order(a, b);
             let fa = face::between_face(doc, st, comp, a)?;
             let fb = face::between_face(doc, st, comp, b)?;
             if std::ptr::eq(fa.body, fb.body) && fa.face == fb.face {
@@ -4329,8 +4344,11 @@ fn build<'a>(
     let mut dof: BTreeMap<u64, usize> = BTreeMap::new();
     placed.insert(0, IDENTITY);
     dof.insert(0, 0);
+    // Looked up once: a search of the design for each grounded or held occurrence made a solve
+    // of a large design take seconds.
+    let worlds = LazyCell::new(|| placed::Worlds::of(doc));
     for o in doc.occurrences.iter().filter(|o| o.grounded) {
-        placed.insert(o.id, occurrence_world(doc, o.id));
+        placed.insert(o.id, worlds.world(o.id));
         dof.insert(o.id, 0);
     }
     // The joints group the occurrences they join. A group no fixed occurrence (the root, a
@@ -4376,14 +4394,19 @@ fn build<'a>(
         if group.iter().any(|occ| pattern_seeds.contains_key(occ)) {
             continue;
         }
+        // Every joint end before `from` (end `nth`, two to a joint) is in a group walked before
+        // this one, so the search starts at `from`: starting at the first joint made the groups of
+        // a large design quadratic.
         let hold = group.iter().copied().find(|&occ| Some(occ) == start.anchor).or_else(|| {
             joints
                 .iter()
+                .skip(nth / 2)
                 .flat_map(|j| [j.a.occurrence, j.b.occurrence])
-                .find(|occ| group.contains(occ) && doc.occurrences.iter().any(|o| o.id == *occ))
+                .skip(nth % 2)
+                .find(|occ| group.contains(occ) && worlds.has(*occ))
         });
         if let Some(hold) = hold {
-            placed.insert(hold, occurrence_world(doc, hold));
+            placed.insert(hold, worlds.world(hold));
             dof.insert(hold, 0);
             if !(keep_first && nth == 0) {
                 afloat.insert(hold);
@@ -4725,10 +4748,7 @@ impl Document {
             };
             let Some(local) = mat_inverse(&pw).map(|inv| mat_mul(&inv, world)) else { continue };
             let at = occurrence_at.get(occ).copied();
-            let moves = at.and_then(|i| occurrences.get(i)).is_some_and(|o| {
-                let (dt, da) = mismatch(&o.transform, &local);
-                dt > 1e-9 || da > 1e-10
-            });
+            let moves = at.and_then(|i| occurrences.get(i)).is_some_and(|o| placement_moved(&o.transform, &local));
             if moves && let Some(o) = at.and_then(|i| doc.write().occurrences.get_mut(i)) {
                 // A placement composed of rounded ones is stored as the exact rotation nearest
                 // it, as one placement must be for the design to open again.
@@ -4777,7 +4797,7 @@ pub use reach::ball_values_from_rotation_vector;
 
 #[path = "joints_face.rs"]
 mod face;
-pub use face::{between_face_pick, end_faces, face_is_round, face_name_at, named_face_spot, pin_end, round_end_at};
+pub use face::{between_face_pick, between_round_axis, end_faces, face_is_round, face_name_at, named_face_spot, pin_end, round_end_at};
 #[path = "joints_relations.rs"]
 mod relations;
 
@@ -4833,13 +4853,19 @@ pub fn least_turn_angle(doc: &Document, st: &ModelState, j: &Joint) -> f64 {
 /// that follow an expression keep theirs, the others stay within their limits. None when a side
 /// can't be placed, or for a joint that has no values.
 pub fn values_holding_poses(doc: &Document, st: &ModelState, j: &Joint) -> Option<Vec<f64>> {
+    values_holding_poses_at(doc, st, j, &|occ| occurrence_world(doc, occ))
+}
+
+/// [`values_holding_poses`] with `placed` giving where an occurrence is, as [`occurrence_world`]
+/// does: for many joints, from lookups made once rather than a search of the design for each.
+pub fn values_holding_poses_at(doc: &Document, st: &ModelState, j: &Joint, placed: &dyn Fn(u64) -> Mat) -> Option<Vec<f64>> {
     let n = j.kind.dofs().len();
     if n == 0 {
         return None;
     }
     let fa = j.offset_frame_a(resolve_origin(doc, st, &j.a).ok()?);
     let fb = resolve_origin(doc, st, &j.b).ok()?;
-    let world = |occ: u64| if occ == 0 { IDENTITY } else { occurrence_world(doc, occ) };
+    let world = |occ: u64| if occ == 0 { IDENTITY } else { placed(occ) };
     let (ta, tb) = (world(j.a.occurrence), world(j.b.occurrence));
     let mut x = j.values.clone();
     x.resize(n, 0.0);
@@ -4878,6 +4904,19 @@ pub fn frame_of(o: Vec3, z: Vec3, x: Option<Vec3>) -> Option<Mat> {
 /// How far two placements differ: (translation mm, rotation rad).
 pub fn transform_mismatch(a: &Mat, b: &Mat) -> (f64, f64) {
     mismatch(a, b)
+}
+
+/// The largest gap a joint solve leaves in a loop it still keeps closed: `loose_gap` at its
+/// widest. A placement that differs by less than this is the solve's own rounding, not a move.
+pub const SOLVED_PLACEMENT_MM: f64 = CONFLICT_MM / 4.0;
+pub const SOLVED_PLACEMENT_RAD: f64 = CONFLICT_RAD / 4.0;
+
+/// Whether `b` places a part further from where `a` has it than a joint solve's own rounding.
+/// Writing a smaller step back makes the next solve write the same residual, so the refresh
+/// after a solve never settles (#29937). No feature or person reads a placement this close.
+pub fn placement_moved(a: &Mat, b: &Mat) -> bool {
+    let (dt, da) = mismatch(a, b);
+    dt > SOLVED_PLACEMENT_MM || da > SOLVED_PLACEMENT_RAD
 }
 
 /// Placement parameters derived by [`keep_in_place_params`] so that an edited joint holds both
@@ -5476,6 +5515,11 @@ mod tests {
         assert!((a - 1e-9).abs() < 1e-15, "{a}");
         let (_, a) = mismatch(&rot_z(3.0), &IDENTITY);
         assert!((a - 3.0).abs() < 1e-12, "{a}");
+        // A solve's own rounding is not a move: the gap a loop solve leaves at its widest.
+        assert!(!placement_moved(&IDENTITY, &shift(1e-6, 0.0, 0.0)));
+        assert!(!placement_moved(&IDENTITY, &rot_z(1e-7)));
+        assert!(placement_moved(&IDENTITY, &shift(1e-3, 0.0, 0.0)));
+        assert!(placement_moved(&IDENTITY, &rot_z(1e-6)));
     }
 
     /// Applying a solution stores each occurrence in its parent's frame as the loop has left it:
@@ -5514,6 +5558,10 @@ mod tests {
         let values: Vec<_> = doc.assembly.joints.iter().map(|j| j.values.clone()).collect();
         assert_eq!(values, vec![vec![0.0], vec![0.75]]);
         assert!(!doc.apply_joint_solution(&Solution { world, ..Solution::default() }), "applied twice, nothing moves");
+        // A solve that leaves a part a rounding step away moved nothing: writing it back would
+        // make the next solve write the same residual.
+        let rounding = BTreeMap::from([(10, mat_mul(&w10, &shift(1.2e-7, 0.0, 0.0)))]);
+        assert!(!doc.apply_joint_solution(&Solution { world: rounding, ..Solution::default() }), "a solve's rounding is not a move");
     }
 
     /// A part nested in a component the same solution moves lands where the solution puts it,
@@ -5592,6 +5640,7 @@ mod tests {
                     components: vec![parent],
                     occurrences: vec![inactive],
                     join: false,
+                    blend_copies_together: false,
                 },
                 Some("Copies"),
             )

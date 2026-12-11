@@ -69,7 +69,8 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Thread { .. } => Some("solid.thread"),
         Kind::ReplaceFace => Some("solid.replace_face"),
         Kind::BoundaryFill { .. } => Some("solid.boundary_fill"),
-        Kind::Align { .. } => Some("solid.align"),
+        // Components align through `occurrence.align`, which Assemble mode allows.
+        Kind::Align { components, .. } => Some(if *components { "occurrence.align" } else { "solid.align" }),
         Kind::ScanAlign(_) => Some("scan.align"),
         Kind::Remove => Some("solid.remove"),
         Kind::PathPattern { .. } => Some("solid.pattern.path"),
@@ -1416,6 +1417,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         }
         _ => enter |= additional_rows(app, d, host),
     }
+    fixed_plane_rows(app, d, host);
     if let Some(picks) = picks.take().or_else(|| host.release_picks()) {
         picks.finish(d, host, &app.session);
     }

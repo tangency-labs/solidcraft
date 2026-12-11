@@ -8,8 +8,8 @@
     "diagnostic.curve_pick_ambiguous": "{sketch} 中有 {count} 个轮廓恰好由 {curves} 这些曲线围成；请添加一条曲线来区分它们，或按索引或点选取"
   },
   "ar": {
-    "diagnostic.curve_pick_missing": "لا يوجد مقطع في {sketch} محاط تماماً بالمنحنيات {curves} (تم حذف منحنى، أو أن منحنى آخر يقطع المنطقة الآن)",
-    "diagnostic.curve_pick_ambiguous": "{count} مقاطع في {sketch} محاطة تماماً بالمنحنيات {curves}؛ أضف منحنى للتمييز بينها، أو اختر حسب الفهرس أو النقطة"
+    "diagnostic.curve_pick_missing": "لا يوجد مقطع في {sketch} محاط تمامًا بالمنحنيات {curves} (تم حذف منحنى، أو أن منحنى آخر يقطع المنطقة الآن)",
+    "diagnostic.curve_pick_ambiguous": "{count} مقاطع في {sketch} محاطة تمامًا بالمنحنيات {curves}؛ أضف منحنى للتمييز بينها، أو اختر حسب الفهرس أو النقطة"
   },
   "he": {
     "diagnostic.curve_pick_missing": "אין פרופיל ב-{sketch} שתחום בדיוק על ידי העקומים {curves} (עקום נמחק, או שעקום אחר חותך כעת את האזור)",
