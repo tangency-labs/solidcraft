@@ -120,7 +120,11 @@ impl SolveApp {
             .describe_matching(self, |id| id.as_str() == "app_menu")
             .modules
             .first()
-            .map(|m| crate::ui_kit::present::app_menu::rows(m, name))
+            .map(|m| {
+                let mut rows = crate::ui_kit::present::app_menu::rows(m, name);
+                command_ids(&mut rows);
+                rows
+            })
             .unwrap_or_default()
     }
 
@@ -387,5 +391,15 @@ fn status_spoken(node: &str, shown: &str) -> Option<String> {
         "status/units" => Some(solidcraft_ui_text::format("browser.units", &[("units", shown)])),
         "status/navigation" => Some(solidcraft_ui_text::format("status.navigation", &[("mapping", shown)])),
         _ => None,
+    }
+}
+
+/// Node ids are lower case; a row the host runs as a command carries the command's own id.
+fn command_ids(rows: &mut [crate::ui_kit::Item]) {
+    for row in rows {
+        if row.id == "ui.appbarcustomize" {
+            row.id = "ui.appBarCustomize".into();
+        }
+        command_ids(&mut row.children);
     }
 }

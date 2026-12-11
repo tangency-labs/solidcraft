@@ -30,7 +30,6 @@ fn classic_ids(items: &mut Vec<Item>, nodes: &std::collections::HashMap<String, 
             NodeKind::Action(Action { action: ActionRef::Command { id, .. }, .. }) if row.starts_with("plugin:") => {
                 if item.id.contains("/file.menu.additional_formats/") { format!("plugin_export:{id}") } else { id.clone() }
             }
-            _ if row == "ui.appbarcustomize" => "ui.appBarCustomize".into(),
             _ => row.into(),
         };
         // Settings and Quit advertise accelerators in the macOS menu bar only.
