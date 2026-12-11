@@ -17197,6 +17197,38 @@ fn two_distance_fillet_of_a_cone_rim_revolves_the_conic() {
     }
 }
 
+/// #15243 review: a two-distance (conic) fillet's face carries no stored blend definition yet,
+/// on a cylinder's rim (as on `main`) and on a cone's (new here): the kernel's exact rounds
+/// (`ExactRound`) hold a circular section or a chamfer's chord, and none holds a conic's weight.
+/// This records that omission for its follow-up, #30689, so the face is known to be a bare
+/// exact surface rather than an accident: each rim's fillet adds exactly one face that is none
+/// of the supports' kinds, and that face has no definition. A conic class of `ExactRound` would
+/// make this test fail, and then it changes to assert the definition.
+#[test]
+fn two_distance_fillet_faces_are_exact_without_a_stored_definition_yet() {
+    all_fixes();
+    let rims: [(&str, Body, f64); 3] = [
+        ("cylinder rim", make_cylinder([0.0; 3], 11.0, 17.0).unwrap(), 11.0),
+        ("narrowing cone rim", make_cone([0.0; 3], 10.0, 5.0, 15.0).unwrap(), 10.0),
+        ("widening cone rim", make_cone([0.0; 3], 10.0, 15.0, 15.0).unwrap(), 10.0),
+    ];
+    for (name, body, radius) in rims {
+        let edge = edge_at(&body, [0.0, radius, 0.0]);
+        fillet_two_distances(&body, &[edge], [2.0, 1.0], false).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let (_, made) = kernel_copy(&body);
+        let blends: Vec<(&'static str, bool)> = made
+            .face_list()
+            .iter()
+            .map(|&f| made.face(f).unwrap().surface.as_ref().unwrap())
+            .filter(|s| !matches!(s.kind(), SurfaceKind::Plane(_) | SurfaceKind::Cone(_)))
+            .map(|s| (surface_kind_name(s), s.procedural_blend().is_some()))
+            .collect();
+        eprintln!("{name}: blend faces {blends:?}");
+        assert_eq!(blends.len(), 1, "{name}: one fillet face, {blends:?}");
+        assert!(blends.iter().all(|(_, defined)| !defined), "{name}: the conic face has no stored definition yet, {blends:?}");
+    }
+}
+
 /// Direct sequential filleting of `[vertical edge, convex mitre seam]` at radius `R <= r` on a
 /// right-kite prism whose apex `(0, 0)` has interior wedge angle `2 * theta` (`30°`, `45°`,
 /// `60°`, `90°`, `120°`, legs of length `L = 40` ending square at `B` and `C`, height `H = 10`,
