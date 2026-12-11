@@ -2057,7 +2057,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
         }
         Asm::Joint(f) => {
             let picked = sel_items(inputs, 0);
-            f.whole_components.retain(|w| w.bodies.iter().all(|b| picked.contains(&Sel::Body { name: b.clone() })));
+            keep_held_whole_picks(&mut f.whole_components, picked);
             // As-built: exactly two components picked, the position comes next. Counted as OK
             // counts them: a component with two bodies, or with a sub-component, is one. With more,
             // Components stays active so one can be taken out there (#23704).
@@ -2236,8 +2236,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             ]);
         }
         Asm::RigidGroup { whole_components } => {
-            let picked = sel_items(inputs, 0);
-            whole_components.retain(|w| w.bodies.iter().all(|b| picked.contains(&Sel::Body { name: b.clone() })));
+            keep_held_whole_picks(whole_components, sel_items(inputs, 0));
         }
         Asm::Drive { joint, values, drafts, focus } => {
             let s = &app.session;
@@ -3537,6 +3536,20 @@ pub(crate) fn same_whole_picks(a: &Kind, b: &Kind) -> bool {
         _ => None,
     };
     of(a) == of(b)
+}
+
+/// Drops the components picked whole that Components no longer holds all of. A body one of them
+/// added and Components still holds passes to another that holds it, so that one's second row
+/// click takes it out (#30313), as after a row's own second click ([`row_picks_bodies`]).
+fn keep_held_whole_picks(whole: &mut Vec<WholeComponent>, picked: &[Sel]) {
+    let held = |b: &String| picked.contains(&Sel::Body { name: b.clone() });
+    let (kept, dropped): (Vec<WholeComponent>, Vec<WholeComponent>) = whole.drain(..).partition(|w| w.bodies.iter().all(held));
+    *whole = kept;
+    for b in dropped.iter().flat_map(|w| &w.added).filter(|b| held(b)) {
+        for w in whole.iter_mut().filter(|w| w.bodies.contains(b) && !w.added.contains(b)) {
+            w.added.push(b.clone());
+        }
+    }
 }
 
 /// As-built, Rigid Group: the component placed at `path` was picked whole, as these bodies, of

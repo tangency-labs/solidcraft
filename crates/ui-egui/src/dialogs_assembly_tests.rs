@@ -3297,6 +3297,23 @@ fn rigid_group_second_row_click_takes_out_only_that_row() {
     click_row_at(&mut h, &[outer, inner1]);
     click_row(&mut h, outer);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Body { name: i1 }], "Inner1's body is left");
+
+    // Rows Outer, Inner1, then Inner2's body taken out in the view, then Inner1's row again:
+    // Inner1 goes out, and Outer's own body is not grouped with it.
+    let (mut h, outer, inner1, inner2) = outer_two_inners();
+    let i2 = h.app.session.occurrence_bodies(&[outer, inner2], true).unwrap()[0].clone();
+    h.app.start("joint.rigid_group");
+    h.frames(2);
+    click_row(&mut h, outer);
+    click_row_at(&mut h, &[outer, inner1]);
+    let mut d = h.app.dialog.take().unwrap();
+    d.pick(&h.app.session, Sel::Body { name: i2 });
+    h.app.dialog = Some(d);
+    h.frames(2);
+    assert_eq!(items(&h), 2, "Outer's body and Inner1's");
+    assert_eq!(group(&h), want([outer, inner1]), "Outer's body with Inner1");
+    click_row_again(&mut h, &[outer, inner1]);
+    assert_eq!(group(&h), select, "Inner1 out, not Outer still grouped with Inner1");
 }
 
 /// #30313: a Browser row click in Rigid Group that only counts a component whole, or only stops
