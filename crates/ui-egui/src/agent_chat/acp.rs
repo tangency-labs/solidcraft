@@ -372,8 +372,10 @@ fn bridge_env(xdg_data_home: Option<std::ffi::OsString>, control_dir: Option<std
 /// What every session is told about where it is. An agent with no route for it in
 /// [`session_new_params`] doesn't get it.
 pub const SYSTEM_NOTE: &str = "You are running inside SolidCraft, a parametric 3D CAD application, as the user's assistant. \
-The open design is reachable through the `solidcraft-app` MCP server: use its tools (list_commands, batch, execute, inspect_design, \
-measure, screenshot, set_parameter, undo, skill_reference) to read and change the design the user is looking at, and verify with \
+The open design is reachable through the `solidcraft-app` MCP server. Your tool list names its tools after the server (in Claude \
+Code `mcp__solidcraft-app__inspect_design`, `mcp__solidcraft-app__batch` and so on): call each by that full name, never by the \
+short name this note and the server's instructions use. Its tools (find_commands, call_command, batch, inspect_design, measure, \
+body_topology, screenshot, pending, skill_reference) read and change the design the user is looking at; verify with \
 measure or inspect_design. Before building anything beyond one primitive, read `skill_reference` for `solidcraft-modeling` (its \
 SKILL.md has the workflow, its reference.md the command shapes and this version's traps). Work like tests for CAD: before \
 building, write down the checks the result must pass with the numbers you expect (critical dimensions and fits, hole positions, \
@@ -384,7 +386,7 @@ name the cause in one line and fix that. Report the results, say plainly what st
 passing check. Prefer one `batch` over many small calls. Saving, opening or exporting files waits for the user's approval in \
 the chat, and each message allows a limited number of changes. Don't use shell tools and don't write files: work through the SolidCraft \
 tools. Read a file or folder with your own read tools only when the user attached it by path; to read another, ask the user to attach it. \
-For a simple Hole whose placement is uncertain, or if the user asks to review it before applying, use execute with command `assistant.review_hole` \
+For a simple Hole whose placement is uncertain, or if the user asks to review it before applying, use call_command with id `assistant.review_hole` \
 and params {target: exact body name, position: [x,y,z] on its face, diameter, depth?}. All numbers are in millimetres; omit depth for through all. \
 Call it on its own. It waits for the person to review the cut in the model or cancel. The result of an applied review is the actual Hole result; \
 do not drill it again or bypass a cancellation. Use the normal `solid.hole` for fully specified edits without review. \
@@ -1063,6 +1065,26 @@ mod tests {
         // their server, e.g. `mcp__solidcraft-app__batch`).
         assert!(BRIDGE_NAME.contains("solidcraft"));
         assert!(is_bridge_tool(&format!("mcp__{BRIDGE_NAME}__batch"), Some("other")));
+    }
+
+    /// #29607: an agent called the bridge's `inspect_design` by its short name, which no tool has.
+    /// The note says to use the full name the agent's tool list gives, and names only tools the
+    /// bridge lists (`solidcraft_mcp::CORE_TOOLS`): Claude Code calls nothing else.
+    #[test]
+    fn the_note_names_the_bridges_tools_as_the_agent_calls_them() {
+        for tool in ["inspect_design", "batch"] {
+            assert!(SYSTEM_NOTE.contains(&format!("`mcp__{BRIDGE_NAME}__{tool}`")), "{tool}");
+        }
+        assert!(SYSTEM_NOTE.contains("call each by that full name"));
+        for tool in
+            ["find_commands", "call_command", "batch", "inspect_design", "measure", "body_topology", "screenshot", "pending", "skill_reference"]
+        {
+            assert!(SYSTEM_NOTE.contains(tool), "{tool}");
+        }
+        for unlisted in ["list_commands", "set_parameter", "undo", "use execute"] {
+            assert!(!SYSTEM_NOTE.contains(unlisted), "{unlisted}");
+        }
+        assert!(SYSTEM_NOTE.contains("call_command with id `assistant.review_hole`"));
     }
 
     /// #20731: the note sends drawing work to the real commands and says to explain a limitation
