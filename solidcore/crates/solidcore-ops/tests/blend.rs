@@ -20685,17 +20685,15 @@ fn equal_radius_top_loop_crossing_corner_rounds_far_from_origin_builds() {
         build_and_check(label, origin, true, 4.0);
     }
 
-    // Negative controls at 229m:
-    // 1) A round just short of the corner radius (r = 4.99999 on r = 5 corners) leaves an arc
-    //    rail shorter than the part's resolution and is still refused as TooLarge.
-    // 2) A chamfer wider than the corner radius (d = 5.5 on r = 5 corners) puts the rail past
-    //    the arc's axis and is still refused as TooLarge.
-    let origin = [100000.0, -200000.0, 50000.0];
-    let [ox, oy, oz] = origin;
-    for (label, kind, size) in [
-        ("below-resolution", Blend::Round, 4.99999),
-        ("past-axis", Blend::Chamfer, 5.5),
-    ] {
+    // Controls at 229m. A round just short of the corner radius (r = 4.99999 on r = 5 corners)
+    // leaves an arc rail shorter than the part's resolution and is still refused as TooLarge.
+    // A chamfer wider than the corner radius (d = 5.5 on r = 5 corners) puts the rail past the
+    // arc's axis; it builds with sharp inner corners there (tangency-labs/solidcraft#12127,
+    // PR #28698), and at 229m it builds the same valid solid as at the origin.
+    // The top loop of the box at `origin` with its uprights rounded to 5, blended by `kind`
+    // at `size`: the solid's volume, once checked valid and manifold.
+    let top_loop = |label: &str, origin: [f64; 3], kind: Blend, size: f64| -> Result<f64, Error> {
+        let [ox, oy, oz] = origin;
         let b = make_box(origin, [60.0, 40.0, 25.0]).unwrap();
         let (rec, _) = b.to_record().unwrap();
         let (b, _) = Body::from_record(&rec, true).unwrap();
@@ -20723,10 +20721,24 @@ fn equal_radius_top_loop_crossing_corner_rounds_far_from_origin_builds() {
         .iter()
         .map(|&p| edge_at(&b, p))
         .collect();
-        let err = blend(&b, kind, &top_edges, &[size; 8], &[], Corners::Filled).unwrap_err();
-        assert!(
-            matches!(err, Error::TooLarge { .. }),
-            "{label}: expected TooLarge at 229m, got {err:?}"
-        );
-    }
+        blend(&b, kind, &top_edges, &[size; 8], &[], Corners::Filled)?;
+        let check = b.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{label}: check failed: {check}");
+        assert!(b.is_manifold_solid().unwrap(), "{label}: not manifold");
+        Ok(b.volume(1e-9).unwrap())
+    };
+    let far = [100000.0, -200000.0, 50000.0];
+    let err = top_loop("below-resolution", far, Blend::Round, 4.99999).unwrap_err();
+    assert!(
+        matches!(err, Error::TooLarge { .. }),
+        "below-resolution: expected TooLarge at 229m, got {err:?}"
+    );
+    let at_origin = top_loop("past-axis at the origin", [0.0; 3], Blend::Chamfer, 5.5)
+        .unwrap_or_else(|e| panic!("past-axis at the origin: {e:?}"));
+    let at_far = top_loop("past-axis at 229m", far, Blend::Chamfer, 5.5)
+        .unwrap_or_else(|e| panic!("past-axis at 229m: {e:?}"));
+    assert!(
+        (at_far - at_origin).abs() <= 1e-8 * at_origin,
+        "past-axis: volume {at_far:.12} at 229m, {at_origin:.12} at the origin"
+    );
 }
