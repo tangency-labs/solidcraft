@@ -1563,6 +1563,14 @@ fn open_linked(
         }
         part.execute("config.activate", &json!({"row": row})).map_err(|e| format!("{shown}: {e}"))?;
     }
+    if !link.parameters.is_empty() {
+        // The link's own values on top of the row, as the linked part is built.
+        let values: Vec<(String, String)> = link.parameters.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut next = (*part.doc).clone();
+        next.set_parameters_within_limits(&values).map_err(|e| format!("{shown}: {e}"))?;
+        *part.doc_mut() = next;
+        part.refresh();
+    }
     stack.push(absolute(&file));
     let nested: Vec<(u64, DesignLink)> = part.doc.links.iter().map(|(c, l)| (*c, l.clone())).collect();
     for (c, inner) in nested {
@@ -2481,6 +2489,26 @@ mod tests {
         assert_eq!(out["parameters"], json!(["w"]), "{out}");
         run(&mut s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
         assert!((total_volume(&s) - (64.0 + 1500.0)).abs() < 1e-6, "{}", total_volume(&s));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn break_link_keeps_history_with_the_links_own_parameters() {
+        let dir = folder("break-parameters");
+        let wheel = dir.join("wheel.sc");
+        let mut part = Session::default();
+        run(&mut part, "parameters.add", json!({"name": "diameter", "expression": "40 mm"}));
+        run(&mut part, "solid.cylinder", json!({"diameter": "diameter", "height": 10, "name": "Rim", "body_name": "Wheel"}));
+        run(&mut part, "file.save", json!({"path": wheel.to_str().unwrap()}));
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.insert_design", json!({"path": wheel.to_str().unwrap()}))["component"].as_u64().unwrap();
+        run(&mut s, "component.set_link_parameters", json!({"component": comp, "parameters": {"diameter": "50 mm"}}));
+        let linked = shapes(&s);
+        let r = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!(r["history"], json!(true), "{r}");
+        assert_eq!(shapes(&s), linked);
+        let d = s.doc.parameters.iter().find(|p| p.name == "diameter").unwrap();
+        assert_eq!(d.expression, "50 mm");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
