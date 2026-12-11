@@ -1215,6 +1215,30 @@ fn set_items_visible(s: &mut Session, items: &[Shown], visible: bool) {
     let used: Vec<u64> =
         items.iter().filter_map(|it| if let Shown::Sketch(id) = it { crate::view::sketch_consumed(s, *id).then_some(*id) } else { None }).collect();
     let v = &mut s.visibility;
+    // Update `hidden_bodies` in one pass so bulk Bodies-folder toggles stay O(N + M) instead of
+    // rescanning `hidden_bodies` per body, while preserving unrelated hides, order and no-ops.
+    if items.iter().any(|it| matches!(it, Shown::Body(_))) {
+        if visible {
+            let targets: HashSet<&str> = items
+                .iter()
+                .filter_map(|it| match it {
+                    Shown::Body(n) => Some(n.as_str()),
+                    _ => None,
+                })
+                .collect();
+            v.hidden_bodies.retain(|x| !targets.contains(x.as_str()));
+        } else {
+            let mut seen: HashSet<&str> = v.hidden_bodies.iter().map(String::as_str).collect();
+            let to_add: Vec<String> = items
+                .iter()
+                .filter_map(|it| match it {
+                    Shown::Body(n) if seen.insert(n.as_str()) => Some(n.clone()),
+                    _ => None,
+                })
+                .collect();
+            v.hidden_bodies.extend(to_add);
+        }
+    }
     for it in items {
         // Each item ends in the state asked for, and asking for the state it already has leaves
         // the lists exactly as they were: no reordering, so a redundant hide shows up as no
@@ -1233,13 +1257,7 @@ fn set_items_visible(s: &mut Session, items: &[Shown], visible: bool) {
                     }
                 }
             }
-            Shown::Body(n) => {
-                if visible {
-                    v.hidden_bodies.retain(|x| x != n);
-                } else if !v.hidden_bodies.contains(n) {
-                    v.hidden_bodies.push(n.clone());
-                }
-            }
+            Shown::Body(_) => {}
             Shown::Origin(n) => {
                 if visible {
                     v.hidden_origin.retain(|x| x != n);
@@ -1275,7 +1293,11 @@ fn group_contents(s: &Session, keys: &[String], cmd: &str) -> Result<(Vec<String
     // placement's group or Bodies folder (`o:<ids>`) needs it.
     let names = keys.iter().any(|k| k.starts_with("o:")).then(|| solidcraft_doc::WorldNames::new(&s.doc, &state));
     let mut body_owners: Option<Vec<u64>> = None;
+    // Deduplicate emitted folder/group keys separately from explicit group-item expansion so
+    // `["c0/bodies", "c0/g1"]` and `["c0/g1", "c0/bodies"]` expand the same items regardless of
+    // key order.
     let mut seen = HashSet::new();
+    let mut expanded_groups = HashSet::new();
     let mut seen_items = HashSet::new();
     let (mut groups, mut items) = (Vec::new(), Vec::new());
     let mut push_item = |item: Shown| {
@@ -1360,10 +1382,12 @@ fn group_contents(s: &Session, keys: &[String], cmd: &str) -> Result<(Vec<String
         }
         for g in s.doc.browser_groups.iter().filter(|g| s.doc.group_within(g.id, id)) {
             let k = format!("{scope}/g{}", g.id);
-            if !seen.insert(k.clone()) {
+            if seen.insert(k.clone()) {
+                groups.push(k.clone());
+            }
+            if !expanded_groups.insert(k) {
                 continue;
             }
-            groups.push(k);
             for item in g.item_keys() {
                 let shown = match g.folder.as_str() {
                     "bodies" => {
@@ -6156,6 +6180,21 @@ mod tests {
         assert_eq!(shown(&s), [true, true, true]);
         assert!(!s.folder_hidden("c0/bodies") && !s.folder_hidden(&outer_key) && !s.folder_hidden(&inner_key));
         assert_eq!(s.visibility.hidden_sketches, [loose], "sketches keep their state");
+
+        // Combining the Bodies folder with an explicit group inside it yields the same count and
+        // visibility state in either key order.
+        let r_folder_first =
+            run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/bodies", outer_key.clone()], "contents": true, "visible": false}));
+        let vis_folder_first = s.visibility.clone();
+        run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/bodies"], "contents": true, "visible": true}));
+        let r_group_first =
+            run(&mut s, "browser.visibility", json!({"tree_folders": [outer_key.clone(), "c0/bodies"], "contents": true, "visible": false}));
+        assert_eq!((r_folder_first["changed"].clone(), r_group_first["changed"].clone()), (json!(6), json!(6)));
+        assert_eq!(
+            (s.visibility.hidden_bodies.len(), s.visibility.hidden_folders.len()),
+            (vis_folder_first.hidden_bodies.len(), vis_folder_first.hidden_folders.len())
+        );
+        run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/bodies"], "contents": true, "visible": true}));
 
         // Hostile input is refused, and nothing changes.
         let before = s.visibility.clone();
