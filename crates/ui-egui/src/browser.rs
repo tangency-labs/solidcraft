@@ -2941,7 +2941,7 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
     }
     for (k, name, icon, thing) in items {
         // An origin plane by the name the preferences give it; its key stays the id.
-        let label = app.preferences.origin_plane_names.label(k);
+        let label = app.preferences.origin_plane_names.facing(&app.cam).label(k);
         let visible = !app.session.visibility.hidden_origin.contains(&name);
         let sel = match icon {
             "plane" => Some(Sel::Plane { name: name.clone(), feature: None }),

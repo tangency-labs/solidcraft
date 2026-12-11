@@ -3600,7 +3600,7 @@ fn selection_row(
     picker: &mut Option<crate::dialogs::Dialog>,
     claim: &mut Claim,
 ) {
-    let names = app.preferences.origin_plane_names;
+    let names = app.preferences.origin_plane_names.facing(&app.cam);
     // The chip, for scenarios and the agent: the right end of the field's first line.
     let (top, row) = (ui.cursor().top(), solidcraft_theme::Tokens::get().control_height);
     let width = ui.available_width();
