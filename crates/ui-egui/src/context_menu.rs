@@ -1944,6 +1944,15 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
     let has_bodies = !bodies.is_empty();
     let selected_paths = crate::browser::selected_occurrence_paths(app, path);
     let show_selected = selected_paths.iter().all(|path| app.session.occurrence_hidden(path));
+    // What Export and the mesh rows take: the bodies of every selected placement.
+    let mut selected_bodies: Vec<String> = Vec::new();
+    for path in &selected_paths {
+        for body in app.session.occurrence_bodies(path, true).unwrap_or_default() {
+            if !selected_bodies.contains(&body) {
+                selected_bodies.push(body);
+            }
+        }
+    }
     // The component's menu asks its first placement; this row may be another one.
     let movable = !placement.grounded && app.session.held_by_rigid_group(placement.occurrence).is_none();
     each_item(&mut entries, &mut |item: &mut Item| match item.id.as_str() {
@@ -1997,9 +2006,13 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
             }
         }
         "ui.export" | "ui.saveMesh" | "ui.sendToSlicer" => {
-            item.params =
-                Some(if item.id == "ui.export" { json!({"bodies": bodies, "component": placement.component}) } else { json!({"bodies": bodies}) });
-            item.enabled = has_bodies && (item.id != "ui.sendToSlicer" || crate::dialogs_save_mesh::available(app));
+            // The component names the exported file only while one placement is exported.
+            item.params = Some(if item.id == "ui.export" && selected_paths.len() == 1 {
+                json!({"bodies": bodies, "component": placement.component})
+            } else {
+                json!({"bodies": selected_bodies})
+            });
+            item.enabled = !selected_bodies.is_empty() && (item.id != "ui.sendToSlicer" || crate::dialogs_save_mesh::available(app));
         }
         // The new group shows under this placement's row, which may not be the component's first.
         "ui.newGroup" => item.params = Some(json!({"component": placement.component, "path": path})),

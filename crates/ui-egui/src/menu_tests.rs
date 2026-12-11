@@ -885,6 +885,31 @@ fn browser_hide_applies_to_selected_components_and_occurrences() {
     assert_eq!(crate::browser::selected_occurrence_paths(&app, &[u64::MAX]), vec![vec![u64::MAX]]);
 }
 
+/// Export and Save As Mesh on a selected placement row take the bodies of every selected
+/// placement, as a selected body row does; a row outside the selection takes its own.
+#[test]
+fn placement_export_and_mesh_take_every_selected_placement() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    for (name, x) in [("Base", 0), ("Lid", 25), ("Pin", 50)] {
+        app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new_body","body_name":name})).unwrap();
+    }
+    for name in ["Base", "Lid", "Pin"] {
+        app.run("component.from_bodies", json!({"bodies":[name]})).unwrap();
+    }
+    let paths: Vec<Vec<u64>> = app.session.doc.components.iter().map(|c| app.session.doc.first_path(c.id)).collect();
+    app.run("select.set", json!({"items": paths[..2].iter().map(|path| json!({"type":"occurrence","path":path})).collect::<Vec<_>>()})).unwrap();
+    let mut seen = Vec::new();
+    for row in [0, 2] {
+        let menu = context_menu::entries(&app, &Target::Occurrence { path: paths[row].clone() });
+        for id in ["ui.export", "ui.saveMesh", "ui.sendToSlicer"] {
+            let item = menu.iter().flat_map(|i| std::iter::once(i).chain(&i.children)).find(|i| i.id == id).unwrap();
+            seen.push(item.params.as_ref().unwrap()["bodies"].clone());
+        }
+    }
+    let (both, own) = (json!(["Base", "Lid"]), json!(["Pin"]));
+    assert_eq!(seen, [both.clone(), both.clone(), both, own.clone(), own.clone(), own]);
+}
+
 /// #27732: New Group on a component's menu makes a group for that component's bodies; no group
 /// holds components. So the menu of a row in a selection of several components or placements
 /// leaves New Group out, where it read as a way to group the selection and added an empty group
