@@ -2032,6 +2032,43 @@ fn faces_in_different_planes_extrude_each_from_the_picked_body() {
     assert_eq!(s.undo.len(), before + 1);
 }
 
+/// The two prisms share an edge, not the 10 x 20 x 10 corner (#3703).
+#[test]
+fn noncoplanar_face_extrude_keeps_the_preview_notch_on_reopen() {
+    for reverse in [false, true] {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length":25,"width":20,"height":35,"body_name":"Body1"})).unwrap();
+        let mut faces = vec![json!([8.547041440060411, 9.98612130452915, 35.0]), json!([25.0, 12.066325489179121, 19.212576173961054])];
+        if reverse {
+            faces.reverse();
+        }
+        let undo = s.undo.len();
+        s.execute("solid.extrude", &json!({"faces":faces,"face_body":"Body1","distance":"10 mm","direction":"positive","operation":"join"})).unwrap();
+        assert_eq!(s.undo.len(), undo + 1);
+        let check = |session: &Session| {
+            let state = session.model.state();
+            assert_eq!(state.bodies.len(), 1);
+            let body = state.body("Body1").unwrap();
+            let actual = solidcraft_kernel::measure(&body.body).unwrap().volume;
+            // 25*20*35 + 25*20*10 + 10*20*35 = 29,500 mm³ exactly.
+            assert!((actual - 29_500.0).abs() < 1e-6, "{actual}");
+            assert!(body.body.validity().is_empty());
+            let mesh = body.mesh();
+            assert!(!mesh.contains(cad_values::Vec3::new(30.0, 10.0, 40.0)));
+            assert!(mesh.contains(cad_values::Vec3::new(20.0, 10.0, 40.0)));
+            assert!(mesh.contains(cad_values::Vec3::new(30.0, 10.0, 30.0)));
+        };
+        check(&s);
+        let document = serde_json::from_value(serde_json::to_value(s.doc.as_ref()).unwrap()).unwrap();
+        let mut reopened = crate::unit::session_with_doc(std::sync::Arc::new(document));
+        reopened.refresh();
+        check(&reopened);
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.redo", &json!({})).unwrap();
+        check(&s);
+    }
+}
+
 #[test]
 fn imported_rotated_face_extrusions_preserve_other_operations_and_bodies() {
     use cad_values::Vec3;

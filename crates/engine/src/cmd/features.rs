@@ -1725,6 +1725,35 @@ fn extrude_profiles(s: &mut Session, p: &Value) -> Result<Value> {
                 let (id, points, body) = super::face::sketch_of_faces(s, group, cmd, str_(p, "face_body"), fixed)?;
                 profiles.push((id, Some(ProfileSel::Points { points }), Some(body)));
             }
+            // Keep the source bodies unchanged until every prism has been evaluated. Linked
+            // face profiles then resolve against the same input on refresh and reopen too.
+            if str_(p, "operation").is_some_and(|op| op.eq_ignore_ascii_case("join")) {
+                let mut tool_params = p.clone();
+                tool_params["operation"] = json!("new");
+                let mut joins: Vec<(String, Vec<String>)> = Vec::new();
+                let targets = string_list(cmd, p, "targets")?;
+                for profile in profiles {
+                    let target = targets.first().cloned().or_else(|| profile.2.clone()).ok_or_else(|| bad(cmd, "face body disappeared"))?;
+                    let before = s.model.state();
+                    extrude_from(s, &tool_params, Some(profile))?;
+                    let after = s.model.state();
+                    let tools: Vec<_> = after.bodies.iter().filter(|body| before.body(&body.name).is_none()).map(|body| body.name.clone()).collect();
+                    if let Some((_, existing)) = joins.iter_mut().find(|(body, _)| *body == target) {
+                        existing.extend(tools);
+                    } else {
+                        joins.push((target, tools));
+                    }
+                }
+                let mut reply = Value::Null;
+                for (target, mut tools) in joins {
+                    tools.extend(targets.iter().skip(1).cloned());
+                    let mut params = p.clone();
+                    params["target"] = json!(target);
+                    params["tools"] = json!(tools);
+                    reply = combine(s, &params)?;
+                }
+                return Ok(reply);
+            }
             let mut reply = Value::Null;
             for profile in profiles {
                 reply = extrude_from(s, p, Some(profile))?;
