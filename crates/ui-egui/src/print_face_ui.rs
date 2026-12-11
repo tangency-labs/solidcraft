@@ -24,20 +24,32 @@ pub(crate) fn sync(session: &mut solidcraft_engine::Session, prefs: &crate::pref
     session.keep_print_faces = prefs.keep_print_faces;
 }
 
-/// Say in the status line which print faces an open (`file_load.print_faces_left_out`) or a save
-/// (`ui.print_faces_not_saved`) left out, from the reply's `print_faces_left_out` (#30189). Not
-/// an error: leaving them out is intended (#11512), so no bug report is offered. Nothing when it
-/// lists none.
-pub(crate) fn say_left_out(app: &mut SolveApp, reply: &serde_json::Value, key: &str) {
+/// The bodies an open's or a save's reply lists in `print_faces_left_out` (#30189), named as the
+/// window names them and joined for a message; `None` when it lists none.
+pub(crate) fn left_out_names(app: &SolveApp, reply: &serde_json::Value) -> Option<String> {
     use crate::i18n::LocaleNames as _;
-    let bodies: Vec<&str> =
-        reply.get("print_faces_left_out").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str).collect();
-    if bodies.is_empty() {
-        return;
-    }
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
-    let names: Vec<String> = bodies.iter().map(|b| language.given_name(b)).collect();
-    app.set_localized_status(language.format(key, &[("bodies", &names.join(", "))]), false);
+    let names: Vec<String> = reply
+        .get("print_faces_left_out")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(|b| language.given_name(b))
+        .collect();
+    (!names.is_empty()).then(|| names.join(", "))
+}
+
+/// Say that print faces were left out (`text`, built from [`left_out_names`]). On the status line
+/// only when `show` (it would replace nothing but the plain opened or saved status); otherwise in
+/// the messages list alone, so a read-only, signature, newer-file or links notice keeps the
+/// status line. Never an error: leaving them out is intended (#11512), so no bug report is offered.
+pub(crate) fn say_left_out(app: &mut SolveApp, text: String, show: bool) {
+    if show {
+        app.set_localized_status(text, false);
+    } else {
+        app.messages.push(&text, false, crate::now_ms());
+    }
 }
 
 /// Whether face `index` of `body` (as the viewport names it) is that body's print face now.
@@ -86,12 +98,12 @@ pub(crate) fn toggle(app: &mut SolveApp) {
     let clear = is_print_face(app, &body, index);
     if let Some(saved) = mark(app, &body, if clear { None } else { Some(&face) }) {
         // Set while print faces are not kept: for this session only (#30189).
-        let id = match (clear, saved) {
-            (true, _) => "ui.print_face_cleared",
-            (false, true) => "ui.print_face_set",
-            (false, false) => "ui.print_face_set_not_saved",
+        let text = match (clear, saved) {
+            (true, _) => tr!(app, "ui.print_face_cleared", body = &body),
+            (false, true) => tr!(app, "ui.print_face_set", body = &body),
+            (false, false) => tr!(app, "ui.print_face_set_not_saved", body = &body),
         };
-        app.set_status(solidcraft_ui_text::format(id, &[("body", &body)]), false);
+        app.set_status(text, false);
     }
 }
 
@@ -289,6 +301,54 @@ mod tests {
         assert!(crate::save_job::start(&mut h.app, "file.save", json!({"path": kept})));
         crate::save_job::tick(&mut h.app, true);
         assert!(!status(&h).0.contains("print face"), "{:?}", status(&h));
+    }
+
+    /// A file with a print face on Block, as the command line saves it: its path.
+    fn cli_file(h: &crate::scenario::Harness, name: &str) -> String {
+        let path = h.dir.join(name).to_string_lossy().into_owned();
+        let mut cli = solidcraft_engine::Session::default();
+        cli.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+        cli.execute("body.print_face", &json!({"body": "Block", "point": [20, 5, 2.5]})).unwrap();
+        cli.execute("file.save", &json!({"path": path})).unwrap();
+        path
+    }
+
+    /// The issue's own steps (#30189): open the file, then Save As. The open says the print face
+    /// was left out; the save after it writes the file without it and adds nothing, because the
+    /// open already left it out of the design.
+    #[test]
+    fn the_issues_steps_say_it_at_the_open_and_the_save_adds_nothing() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let path = cli_file(&h, "part.sc");
+        crate::file_load::begin(&mut h.app, &path, false);
+        h.settle();
+        let (text, error) = status(&h);
+        assert!(text.contains("print faces of Block") && !error, "{text}");
+        let copy = h.dir.join("part-app.sc");
+        assert!(crate::save_job::start(&mut h.app, "file.save_as", json!({"path": copy.to_string_lossy()})));
+        crate::save_job::tick(&mut h.app, true);
+        let saved = solidcraft_engine::io::read_design(&std::fs::read(&copy).unwrap()).unwrap();
+        assert!(saved.print_faces.is_empty(), "the file the app saved has no print face");
+        assert!(!status(&h).0.contains("print face"), "the save adds nothing: {:?}", status(&h));
+    }
+
+    /// A read-only open keeps its own notice on the status line; the print-face line goes to the
+    /// messages list (#30189). The signature, newer-file and plugin-data notices are said after
+    /// it the same way.
+    #[test]
+    fn a_read_only_open_keeps_its_notice_and_lists_the_print_face() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let path = cli_file(&h, "part.sc");
+        let mut request = crate::file_load::Request::new(&path, crate::file_load::Kind::Open);
+        request.options.insert("read_only".into(), json!(true));
+        crate::file_load::begin_request(&mut h.app, request).unwrap();
+        h.settle();
+        assert!(h.app.session.read_only && h.app.session.doc.print_faces.is_empty());
+        assert_eq!(status(&h).0, "Opened read-only: Save asks for a new file");
+        let log: Vec<(&str, bool)> = h.app.messages.iter().map(|m| (m.text.as_str(), m.error)).collect();
+        assert!(log.iter().any(|(m, error)| m.contains("print faces of Block") && !error), "{log:?}");
     }
 
     /// Ctrl+B with the preference off says the face is for this session only.

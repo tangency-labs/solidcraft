@@ -2936,7 +2936,7 @@ fn opened_design(
     // them when they are not kept (#11512). The rest of it opens as saved, and dropping them is
     // neither an unsaved change nor a step to undo.
     let print_faces_left_out: Vec<String> = if !s.keep_print_faces && !s.doc.print_faces.is_empty() {
-        let left_out = s.doc.print_faces.keys().cloned().collect();
+        let left_out = super::print_face::bodies_with_print_faces(s);
         s.doc_mut().print_faces.clear();
         s.mark_saved();
         left_out
@@ -3615,7 +3615,7 @@ fn write_bytes(
         link_warning: None,
         cache_not_saved,
         // The file's copy left them out (`design_at`); the session keeps them (#11512).
-        print_faces_left_out: if s.keep_print_faces { Vec::new() } else { s.doc.print_faces.keys().cloned().collect() },
+        print_faces_left_out: if s.keep_print_faces { Vec::new() } else { super::print_face::bodies_with_print_faces(s) },
         not_kept: None,
         param_warnings: Vec::new(),
         signature,

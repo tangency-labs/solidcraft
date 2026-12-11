@@ -2932,10 +2932,20 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     if let Kind::Recover { .. } = request.kind {
                         recovered(app, request);
                     } else {
+                        // Print faces the open left out (#30189) replace only the plain opened
+                        // status; any other notice keeps the status line.
+                        let left_out = crate::print_face_ui::left_out_names(app, &made.result)
+                            .map(|bodies| tr!(app, "file_load.print_faces_left_out", bodies = &bodies));
                         if made.result.get("read_only").and_then(Value::as_bool) == Some(true) {
                             app.set_status(tr!("document.opened_read_only").to_string(), false);
+                            if let Some(text) = left_out {
+                                crate::print_face_ui::say_left_out(app, text, false);
+                            }
                         } else if let Some(summary) = crate::timeline::import_warning_status(app, &made.result) {
                             app.set_status(summary, false);
+                            if let Some(text) = left_out {
+                                crate::print_face_ui::say_left_out(app, text, false);
+                            }
                         } else {
                             // Built here, outside the window's language scope: in the language
                             // chosen, as the other statuses of this file are.
@@ -2960,12 +2970,14 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                                 "file_load.opened"
                             };
                             app.set_localized_status(language.format(key, &[("name", &name)]), false);
+                            if let Some(text) = left_out {
+                                crate::print_face_ui::say_left_out(app, text, true);
+                            }
                         }
                         if !request.insert() {
                             app.say_newer_file();
                             app.say_plugin_data();
                             app.say_signature(&made.result);
-                            crate::print_face_ui::say_left_out(app, &made.result, "file_load.print_faces_left_out");
                         } else if request.note.is_none()
                             && let Some(note) = linked_signing_note(&request.path)
                         {

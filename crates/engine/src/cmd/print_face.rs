@@ -92,6 +92,17 @@ fn print_face(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
+/// The bodies the design shows whose print faces it holds, by the names it shows them under
+/// (#30189): a body of a component placed twice once per placement. A print face kept for a body
+/// that is gone (removed by a later feature) names nothing.
+pub(super) fn bodies_with_print_faces(s: &Session) -> Vec<String> {
+    if s.doc.print_faces.is_empty() {
+        return Vec::new();
+    }
+    let Ok(world) = s.world_state() else { return Vec::new() };
+    world.bodies.iter().filter(|b| s.doc.print_faces.contains_key(b.definition_name())).map(|b| b.name.clone()).collect()
+}
+
 /// Which bodies were laid on their print face, and a warning for each that has one but was
 /// exported as it lies.
 #[derive(Debug, Default)]
@@ -530,6 +541,42 @@ mod tests {
         let reply = run(&mut kept, "doc.open", json!({"path": path}));
         assert_eq!(kept.doc.print_faces, s.doc.print_faces);
         assert_eq!(reply["print_faces_left_out"], json!([]), "{reply}");
+    }
+
+    /// The left-out lists name only bodies the design shows, by the names it shows them under
+    /// (#30189): a removed body's print face is not named, on a save or an open.
+    #[test]
+    fn the_left_out_lists_name_only_bodies_the_design_shows() {
+        let mut s = block();
+        run(&mut s, "body.print_face", json!({"body": "Block", "point": [10, 5, 5]}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0], "body_name": "Other"}));
+        run(&mut s, "solid.remove", json!({"bodies": ["Block"]}));
+        assert!(s.doc.print_faces.contains_key("Block"), "the removed body's print face stays in the design");
+        // Kept, the file holds it; not kept, the save and the open name nothing.
+        let path = temp_file("removed");
+        run(&mut s, "file.save", json!({"path": path}));
+        s.keep_print_faces = false;
+        let saved = run(&mut s, "file.save", json!({"path": path, "overwrite": true}));
+        assert_eq!(saved["print_faces_left_out"], json!([]), "{saved}");
+        let mut opened = Session { keep_print_faces: false, ..Session::default() };
+        let reply = run(&mut opened, "doc.open", json!({"path": path}));
+        assert_eq!(reply["print_faces_left_out"], json!([]), "{reply}");
+    }
+
+    /// A component placed twice: each placement of its body is named as the design shows it.
+    #[test]
+    fn the_left_out_list_names_each_placement_of_a_body() {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [0, 0, 0], "body_name": "Block"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [50, 0, 0]}));
+        run(&mut s, "body.print_face", json!({"body": "Block", "point": [10, 5, 5]}));
+        let shown: Vec<String> = s.world_state().map(|w| w.bodies.iter().map(|b| b.name.clone()).collect()).unwrap_or_default();
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        s.keep_print_faces = false;
+        let saved = run(&mut s, "file.save", json!({"path": temp_file("placed")}));
+        assert_eq!(saved["print_faces_left_out"], json!(shown), "{saved}");
     }
 
     /// `name` in a fresh folder of the system's temporary folder, for `case`.
