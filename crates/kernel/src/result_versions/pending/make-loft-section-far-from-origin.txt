@@ -1,1 +1,0 @@
-make: a small loft section far from its sketch's origin is paired by its area and centre summed about its own first point, as it is near the origin, instead of twisting or being refused (#30288)

@@ -575,19 +575,37 @@ fn split_at(s: &Seg2, t: f64) -> Option<(Seg2, Seg2)> {
     }
 }
 
-/// The loop moved so that its first point is the origin, and that point. Areas and moments are
-/// summed about it: about the plane's origin, a loop far from it has terms of the distance
-/// squared (and cubed), whose rounding swamps a small loop's area and centre.
+/// How many times its own length a loop must lie from the plane's origin before its area and
+/// centre are summed about its first point rather than the origin.
+const FAR_LOOP: f64 = 100.0;
+
+/// A segment's length, or no less than it (a Bézier's control polygon).
+fn reach(s: &Seg2) -> f64 {
+    match *s {
+        Seg2::Line { a, b } => dist(a, b),
+        Seg2::Arc { radius, sweep, .. } => (radius * sweep).abs(),
+        Seg2::Cubic { p0, p1, p2, p3 } => dist(p0, p1) + dist(p1, p2) + dist(p2, p3),
+        Seg2::Conic { a, apex, b, .. } => dist(a, apex) + dist(apex, b),
+    }
+}
+
+/// The loop, and the point it was moved by so that sums about the origin keep their precision.
+/// About the plane's origin, a loop far from it for its size has terms of the distance squared
+/// (and cubed), whose rounding swamps its area and centre: that loop is moved so that its first
+/// point is the origin. A nearer loop stays where it is, and the point is zero: its sums, and
+/// the ties they decide between equally good pairings, are the ones saved designs were built by.
 fn about_start(segs: &[Seg2]) -> (Vec<Seg2>, Vec2) {
-    let o = segs.first().map_or(Vec2::ZERO, Seg2::start);
-    let moved = segs
-        .iter()
-        .map(|s| {
-            let mut s = *s;
-            s.translate(o * -1.0);
-            s
-        })
-        .collect();
+    let mut moved = segs.to_vec();
+    let Some(o) = segs.first().map(Seg2::start) else {
+        return (moved, Vec2::ZERO);
+    };
+    let length: f64 = segs.iter().map(reach).sum();
+    if dist(o, Vec2::ZERO) <= FAR_LOOP * length {
+        return (moved, Vec2::ZERO);
+    }
+    for s in &mut moved {
+        s.translate(o * -1.0);
+    }
     (moved, o)
 }
 
