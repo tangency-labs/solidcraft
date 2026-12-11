@@ -69,6 +69,7 @@ fn bom_row(id: u64, item: u32, count: u64) -> bom::Row {
         count,
         each: count,
         quantity: Quantity::Count,
+        each_quantity: None,
         members: Vec::new(),
         mass: Mass::NotAsked,
         children: Vec::new(),

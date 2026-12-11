@@ -174,7 +174,7 @@ impl PartsList {
                 fields.insert("finish".to_string(), row.finish.clone());
             }
             // In one of the row it is listed under, as a list reads; `count` has them all.
-            let quantity = match row.quantity {
+            let quantity = match row.each_quantity.unwrap_or(row.quantity) {
                 Quantity::Count => Some(row.each.to_string()),
                 Quantity::Pieces(n) => Some(n.to_string()),
                 Quantity::Length(mm) => Some(format_length(mm, units, 2)),
