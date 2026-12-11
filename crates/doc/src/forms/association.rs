@@ -6,13 +6,13 @@ use super::{
 use crate::kernel::form_curves::{continued_control, continued_control_within_roundoff, fitted_station, stations_agree};
 use crate::{BodyName, DocError, ModelBody, ModelState, Result};
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::subdivision::{
+use solidcraft_feature_forms::{
     Cage, EdgeCrease, VertexCrease,
     fitting::{Fit, RootBasis},
     hierarchy::{Hierarchy, Layout, LevelSharpness},
     matching::{self, Config, Domain, Report, Tolerances},
 };
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn invalid(message: impl Into<String>) -> DocError {
@@ -257,7 +257,7 @@ impl Matching {
         {
             return Err(invalid("Match metadata budget or coordinates are invalid"));
         }
-        if self.crease_ancestors.len() > solidcraft_geom::subdivision::hierarchy::MAX_DEPTH
+        if self.crease_ancestors.len() > solidcraft_feature_forms::hierarchy::MAX_DEPTH
             || self.crease_ancestors.windows(2).any(|s| s[0].level >= s[1].level)
             || self.crease_ancestors.iter().any(|s| {
                 hierarchy.is_none_or(|h| s.level >= h.depth)
@@ -294,7 +294,7 @@ impl Matching {
         let levels = hierarchy
             .depth
             .checked_sub(surface.depth)
-            .filter(|&levels| levels > 0 && levels <= solidcraft_geom::subdivision::hierarchy::MAX_DEPTH)
+            .filter(|&levels| levels > 0 && levels <= solidcraft_feature_forms::hierarchy::MAX_DEPTH)
             .ok_or_else(|| invalid("invalid retained Match refinement depth"))?;
         if self.evaluation_order(&definition.cage, Some(hierarchy))? != surface.order {
             return Ok(None);
@@ -369,7 +369,7 @@ impl Matching {
             if cage.vertex_creases.iter().find(|c| c.vertex == old.vertex).is_some_and(|c| c.sharpness == 10.0) {
                 cage.vertex_creases.retain(|c| c.vertex != old.vertex);
                 if let Some(sharpness) = old.previous {
-                    cage.vertex_creases.push(solidcraft_geom::subdivision::VertexCrease { vertex: old.vertex, sharpness });
+                    cage.vertex_creases.push(solidcraft_feature_forms::VertexCrease { vertex: old.vertex, sharpness });
                 }
             }
         }
@@ -378,7 +378,7 @@ impl Matching {
             if cage.edge_creases.iter().find(|c| key(c.edge) == key(old.edge)).is_some_and(|c| c.sharpness == 10.0) {
                 cage.edge_creases.retain(|c| key(c.edge) != key(old.edge));
                 if let Some(sharpness) = old.previous {
-                    cage.edge_creases.push(solidcraft_geom::subdivision::EdgeCrease { edge: old.edge, sharpness });
+                    cage.edge_creases.push(solidcraft_feature_forms::EdgeCrease { edge: old.edge, sharpness });
                 }
             }
         }
@@ -765,7 +765,7 @@ impl crate::walk::Walk for Matching {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_geom::subdivision::primitives::Parameters;
+    use solidcraft_feature_forms::primitives::Parameters;
 
     #[test]
     fn same_depth_match_preserves_old_backups_on_surviving_evaluator_stations() {

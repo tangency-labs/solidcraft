@@ -122,21 +122,19 @@ pub fn insert_params(lib: &[Family], k: &Pt, holes: &[Sel]) -> Result<Value, Str
     if f.threaded && k.modeled {
         p["thread"] = json!("modeled");
     }
-    let at: Vec<Value> = holes
+    let picks: Vec<Value> = holes
         .iter()
         .filter_map(|h| match h {
-            Sel::Face { point, .. } | Sel::Edge { point, .. } => Some(json!([point.x, point.y, point.z])),
+            Sel::Face { body, index, point } => Some(json!({"type": "face", "body": body, "index": index, "point": [point.x, point.y, point.z]})),
+            Sel::Edge { body, index, point } => Some(json!({"type": "edge", "body": body, "index": index, "point": [point.x, point.y, point.z]})),
             _ => None,
         })
         .collect();
-    match at.len() {
-        0 => {
-            p["point"] = json!([0.0, 0.0, 0.0]);
-            p["direction"] = json!([0.0, 0.0, 1.0]);
-        }
-        // One hole keeps the single pick's form.
-        1 => p["at"] = at.into_iter().next().unwrap_or(Value::Null),
-        _ => p["at"] = Value::Array(at),
+    if picks.is_empty() {
+        p["point"] = json!([0.0, 0.0, 0.0]);
+        p["direction"] = json!([0.0, 0.0, 1.0]);
+    } else {
+        p["picks"] = Value::Array(picks);
     }
     // Flipped, the part turns over where it sits: in each hole picked, or at the origin.
     if k.flip {
@@ -315,16 +313,27 @@ fn dimension_label(key: &str) -> Option<&'static str> {
     Some(match key {
         "across_flats" => "parts.dimension.across_flats",
         "bore" => "parts.dimension.bore",
+        "boundary" => "parts.dimension.boundary",
         "d" => "parts.dimension.d",
+        "dog_diameter" => "parts.dimension.dog_diameter",
+        "dog_length" => "parts.dimension.dog_length",
+        "free_height" => "parts.dimension.free_height",
         "head_diameter" => "parts.dimension.head_diameter",
         "head_height" => "parts.dimension.head_height",
         "height" => "parts.dimension.height",
+        "id_chamfer" => "parts.dimension.id_chamfer",
         "inner" => "parts.dimension.inner",
+        "max_round_length" => "parts.dimension.max_round_length",
+        "od_chamfer" => "parts.dimension.od_chamfer",
         "outer" => "parts.dimension.outer",
         "pitch" => "parts.dimension.pitch",
+        "point_flat_diameter" => "parts.dimension.point_flat_diameter",
+        "shoulder" => "parts.dimension.shoulder",
         "socket" => "parts.dimension.socket",
         "socket_depth" => "parts.dimension.socket_depth",
         "thickness" => "parts.dimension.thickness",
+        "thread" => "parts.dimension.thread",
+        "thread_length" => "parts.dimension.thread_length",
         "width" => "parts.dimension.width",
         _ => return None,
     })
@@ -333,7 +342,7 @@ fn dimension_label(key: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_kernel::api::record::Vec3;
+    use cad_values::Vec3;
 
     fn lib() -> Vec<Family> {
         families(&json!({"families": [
@@ -495,7 +504,7 @@ mod tests {
     #[test]
     fn family_names_follow_the_language() {
         crate::i18n::install();
-        let l = families(&solidcraft_engine::Session::default().execute("parts.library", &json!({})).unwrap());
+        let l = families(&solidcraft_engine_app::session().execute("parts.library", &json!({})).unwrap());
         assert!(l.len() >= 7, "{}", l.len());
         let _german = solidcraft_ui_text::scope("de");
         for f in &l {
@@ -529,7 +538,7 @@ mod tests {
     /// of a family that marks none.
     #[test]
     fn the_size_list_opens_on_the_family_s_default() {
-        let l = families(&solidcraft_engine::Session::default().execute("parts.library", &json!({})).unwrap_or_default());
+        let l = families(&solidcraft_engine_app::session().execute("parts.library", &json!({})).unwrap_or_default());
         let opens = |id: &str| l.iter().find(|f| f.id == id).and_then(|f| f.sizes.get(default_size(f))).map(|s| s.0.clone());
         for id in ["button_head_cap_screw", "countersunk_socket_screw", "set_screw"] {
             assert_eq!(opens(id).as_deref(), Some("M3"), "{id}");
@@ -538,18 +547,27 @@ mod tests {
         assert_eq!(default_size(&lib()[1]), 0, "a family that marks none opens on its first size");
     }
 
-    /// A hole pick seats the part (`at`), several picks seat it in each hole (#9341); without one
-    /// it goes to the origin along Z.
+    /// A hole pick seats the part (`picks`, preserving the picked face or edge), several picks
+    /// seat it in each hole (#9341, #27268); without one it goes to the origin along Z.
     #[test]
     fn insert_params_for_picks() {
         let l = lib();
         let k = Pt { family: 0, size: 1, length: Some(2), name: String::new(), lib: None, flip: false, modeled: false };
         let hole = Sel::Face { body: "Body1".into(), index: 3, point: Vec3::new(5.0, 0.0, 10.0) };
         let p = insert_params(&l, &k, std::slice::from_ref(&hole)).unwrap();
-        assert_eq!(p, json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20.0, "at": [5.0, 0.0, 10.0]}));
+        assert_eq!(
+            p,
+            json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20.0, "picks": [{"type": "face", "body": "Body1", "index": 3, "point": [5.0, 0.0, 10.0]}]})
+        );
         let rim = Sel::Edge { body: "Body1".into(), index: 7, point: Vec3::new(25.0, 0.0, 10.0) };
         let p = insert_params(&l, &k, &[hole, rim]).unwrap();
-        assert_eq!(p["at"], json!([[5.0, 0.0, 10.0], [25.0, 0.0, 10.0]]));
+        assert_eq!(
+            p["picks"],
+            json!([
+                {"type": "face", "body": "Body1", "index": 3, "point": [5.0, 0.0, 10.0]},
+                {"type": "edge", "body": "Body1", "index": 7, "point": [25.0, 0.0, 10.0]},
+            ])
+        );
         assert!(p.get("point").is_none());
         let k = Pt { family: 1, size: 0, length: None, name: "Front bearing".into(), lib: None, flip: false, modeled: false };
         let p = insert_params(&l, &k, &[]).unwrap();
@@ -567,7 +585,10 @@ mod tests {
         let hole = Sel::Face { body: "Body1".into(), index: 3, point: Vec3::new(5.0, 0.0, 10.0) };
         let k = Pt { family: 0, size: 1, length: Some(2), name: String::new(), lib: None, flip: true, modeled: false };
         let p = insert_params(&l, &k, std::slice::from_ref(&hole)).unwrap();
-        assert_eq!(p, json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20.0, "at": [5.0, 0.0, 10.0], "flip": true}));
+        assert_eq!(
+            p,
+            json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20.0, "picks": [{"type": "face", "body": "Body1", "index": 3, "point": [5.0, 0.0, 10.0]}], "flip": true})
+        );
         let p = insert_params(&l, &k, &[]).unwrap();
         assert_eq!(p["flip"], true, "{p}");
         let p = insert_params(&l, &Pt { flip: false, ..k }, std::slice::from_ref(&hole)).unwrap();
@@ -611,7 +632,7 @@ mod tests {
         h.frames(2);
         assert!(chosen(&h).get("thread").is_none(), "unticked, the thread is cosmetic again");
         // A washer has no thread: no checkbox, and nothing sent.
-        let l = families(&solidcraft_engine::Session::default().execute("parts.library", &json!({})).unwrap());
+        let l = families(&solidcraft_engine_app::session().execute("parts.library", &json!({})).unwrap());
         let washer = l.iter().position(|f| f.id == "washer").unwrap();
         let k = Pt { family: washer, size: 0, length: None, name: String::new(), lib: None, flip: false, modeled: true };
         assert!(insert_params(&l, &k, &[]).unwrap().get("thread").is_none());
@@ -653,7 +674,7 @@ mod tests {
     #[test]
     fn every_library_dimension_has_a_label_in_words() {
         crate::i18n::install();
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         let l = families(&s.execute("parts.library", &json!({})).unwrap());
         assert!(l.len() >= 7, "{}", l.len());
         for f in &l {

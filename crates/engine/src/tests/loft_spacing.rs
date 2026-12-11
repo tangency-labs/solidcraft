@@ -6,6 +6,7 @@
 //! tube's radius. The overshoot also made booleans with the tube fail for some section counts and
 //! not for their neighbours.
 
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use std::f64::consts::PI;
 
@@ -18,7 +19,7 @@ fn tube(s: &mut Session, body: &str, radius: f64, path: f64, angle: f64, section
     let mut stations: Vec<[f64; 4]> = (0..sections)
         .map(|i| {
             let t = angle * i as f64 / (sections - 1) as f64;
-            [path * t.cos(), path * t.sin(), -t.sin(), t.cos()]
+            [path * t.det_cos(), path * t.det_sin(), -t.det_sin(), t.det_cos()]
         })
         .collect();
     if over > 0.0 {
@@ -162,7 +163,7 @@ fn a_small_end_section_moved_off_centre_never_builds_a_body_past_its_sections() 
             let points: Vec<[f64; 2]> = (0..12)
                 .map(|k| {
                     let t = PI * k as f64 / 6.0;
-                    [a * t.sin(), c - b * t.cos()]
+                    [a * t.det_sin(), c - b * t.det_cos()]
                 })
                 .collect();
             run(&mut s, "sketch.spline.fit_point", json!({"points": points, "periodic": true}));

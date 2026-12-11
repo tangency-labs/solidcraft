@@ -38,11 +38,15 @@
 //! built, and a point off the joint is moved onto it: each with a notice. A point farther from
 //! the joint than a tack is long is refused.
 //!
-//! Parts standing apart (Q226, Q227): each tack is read at each face's nearest point to the joint
-//! and centred midway between them, so it bridges the gap; a gap past the zone tolerance gives a
+//! Parts standing apart (Q226, Q227): each tack is read at the two faces' nearest points in the
+//! joint's section at the tack's middle and centred midway between them, so it bridges the gap,
+//! their distance, and stays at its place along the joint; a gap past the zone tolerance gives a
 //! notice. ISO 5817 and AWS D1.1 judge the finished weld, not the tack that holds the fit-up, so
 //! the tack notes any gap, as a plug weld does. A gap wider than the tack's radius (its own size
-//! across, Q227) is refused, as is one part reaching into the other past the zone tolerance.
+//! across, Q227) is refused, as is a path lying inside a part past the zone tolerance (the run of
+//! a found joint along an edge sunk into the other part). Parts reaching into each other with the
+//! path on their faces get the tack in the corner they show, as a fillet between parts is built
+//! on the outer faces.
 //!
 //! # Not covered
 //!
@@ -50,10 +54,10 @@
 
 use std::f64::consts::{FRAC_PI_2, TAU};
 
-use solidcore_record::Plane;
+use cad_values::Plane;
 use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
-use solidcraft_kernel::{Body, BoolOp, KernelError, PointClass, affine, half_space};
+use solidcraft_kernel::{Body, BoolOp, KernelError, PointClass, SectionNearest, affine, half_space};
 
 use crate::weld_joints::FoundJoint;
 use crate::weld_seam::{add, len, scale, sub};
@@ -81,11 +85,19 @@ pub enum TackRefusal {
     /// pole or an apex).
     #[error("at tack {tack} a face of the joint has no normal there")]
     NoNormal { tack: usize },
+    /// At tack `tack` a face of the joint does not reach the joint's section there (it runs
+    /// alongside the section off it, or ends short of it).
+    #[error("at tack {tack} a face of the joint does not reach the joint's cross-section there")]
+    OffSection { tack: usize },
+    /// At tack `tack` the faces' nearest points in the joint's section did not settle: their
+    /// distance is not known, so no gap is claimed.
+    #[error("at tack {tack} the gap between the joint's faces could not be measured")]
+    GapUnsettled { tack: usize },
     /// Tack `tack` lies wholly inside the parts.
     #[error("tack {tack} lies wholly inside the parts")]
     Buried { tack: usize },
     /// At tack `tack` the parts stand `gap` apart, wider than the tack's radius `bridges`; or, `gap`
-    /// negative, one reaches into the other past the zone tolerance.
+    /// negative, the joint's path lies that deep inside a part, past the zone tolerance.
     #[error(
         "at tack {tack} the parts stand {gap} apart (negative: one reaches into the other); a tack bridges at most {bridges}: close the gap or lengthen the tacks"
     )]
@@ -351,8 +363,9 @@ fn clip(length: f64, spans: Vec<[f64; 2]>) -> (Vec<[f64; 2]>, Vec<TackNotice>) {
 ///
 /// [`TackRefusal::Invalid`] for input out of range (see [`tack_spans`]), a path whose pieces do
 /// not meet, or more points than [`MAX_TACKS`]; [`TackRefusal::NotLineOrArc`];
-/// [`TackRefusal::PointOffJoint`]; [`TackRefusal::NoNormal`]; [`TackRefusal::Buried`];
-/// [`TackRefusal::Gap`]; the errors of the kernel calls otherwise.
+/// [`TackRefusal::PointOffJoint`]; [`TackRefusal::NoNormal`]; [`TackRefusal::OffSection`];
+/// [`TackRefusal::GapUnsettled`]; [`TackRefusal::Buried`]; [`TackRefusal::Gap`]; the errors of
+/// the kernel calls otherwise.
 pub fn tack_weld(joint: &TackJoint, placement: &TackPlacement) -> Result<Tacks> {
     let tol = profiles::zone_tolerance()?;
     let path = Path::new(&joint.path, tol)?;
@@ -400,28 +413,38 @@ pub fn tack_weld(joint: &TackJoint, placement: &TackPlacement) -> Result<Tacks> 
 }
 
 /// Tack `i` and the gap it bridges: the ellipsoid of `length` along the path at `s` and radius `r`
-/// across it, centred midway between each face's nearest point to the path there, less the parts,
-/// kept on the inner side of each flat face's plane (through that point), and only its piece in
-/// the corner.
+/// across it, centred midway between the two faces' nearest points in the path's section there,
+/// less the parts, kept on the inner side of each flat face's plane (through its point), and only
+/// its piece in the corner. The nearest points and their distance, the gap, are the kernel's
+/// ([`Body::nearest_in_section`]): each face's nearest point, slid along the face back into the
+/// section, by turns until the gap stops shrinking. The section holds the tack at its station: a
+/// face sloping along the path does not draw it away. A face that does not reach the section, or
+/// a gap that does not settle, refuses the tack rather than guess a gap.
 fn dome(joint: &TackJoint, path: &Path, i: usize, s: f64, length: f64, r: f64, tol: f64) -> Result<(Body, f64)> {
     let (on, t) = path.at(s)?;
-    let mut normals = [[0.0; 3]; 2];
-    let mut feet = [[0.0; 3]; 2];
-    let mut gap = 0.0;
-    for ((n, foot), &(body, face)) in normals.iter_mut().zip(&mut feet).zip(&joint.faces) {
+    let normal = |k: usize, p: [f64; 3]| -> Result<[f64; 3]> {
+        let (body, face) = joint.faces[k];
+        let n = body.face_normal_at(face, p.into())?.ok_or(TackRefusal::NoNormal { tack: i })?;
+        Ok([n.x, n.y, n.z])
+    };
+    for (k, &(body, face)) in joint.faces.iter().enumerate() {
         let near = body.closest_to_point(&[face], &[], on)?.ok_or(TackRefusal::NoNormal { tack: i })?;
-        let found = body.face_normal_at(face, near.to.into())?.ok_or(TackRefusal::NoNormal { tack: i })?;
-        *n = [found.x, found.y, found.z];
-        *foot = near.to;
         // the path behind a face's outward normal: inside that part
-        if affine::distance_along(near.to, *n, on) < -tol {
+        if affine::distance_along(near.to, normal(k, near.to)?, on) < -tol {
             return Err(TackRefusal::Gap { tack: i, gap: -near.distance, bridges: r });
         }
-        gap += near.distance;
     }
+    let [(a, face_a), (b, face_b)] = joint.faces;
+    let (feet, gap) = match a.nearest_in_section(face_a, b, face_b, on, t, tol)? {
+        SectionNearest::Found { points, gap } => (points, gap),
+        SectionNearest::NoAnswer => return Err(TackRefusal::NoNormal { tack: i }),
+        SectionNearest::OffSection => return Err(TackRefusal::OffSection { tack: i }),
+        SectionNearest::Unsettled => return Err(TackRefusal::GapUnsettled { tack: i }),
+    };
     if gap > r {
         return Err(TackRefusal::Gap { tack: i, gap, bridges: r });
     }
+    let normals = [normal(0, feet[0])?, normal(1, feet[1])?];
     let p = add(scale(feet[0], 0.5), scale(feet[1], 0.5));
     // across the joint: into the corner (both faces' normals point out of their parts, into it),
     // and square to that

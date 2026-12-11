@@ -89,7 +89,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let sketch = s.ids.next(&taken).map_err(|e| bad(cmd, e.to_string()))?;
     s.edit_drawing(cmd, |drawing| {
-        drawing.sketches.push(Arc::new(SheetSketch { id: sketch, owner: place, name, sketch: Sketch::new() }));
+        drawing.sketches.push(Arc::new(SheetSketch { id: sketch, owner: place, name, sketch: Sketch::new(), format: false }));
         Ok(())
     })?;
     s.active_sheet_sketch = Some(Arc::new(SheetSketchEdit { drawing: owner.id, owner: place, view, sketch, original: None }));
@@ -103,6 +103,9 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let sketch = id(cmd, &p.sketch)?;
     let owner = s.drawing(cmd)?.clone();
     let original = owner.sheet_sketch(sketch).cloned().ok_or_else(|| bad(cmd, "the open drawing has no such sketch"))?;
+    if original.format {
+        return Err(bad(cmd, "this sketch is part of its sheet's format, so it can't be edited: apply another template to change it"));
+    }
     let sheet = owner.sketch_sheet(&original).ok_or_else(|| bad(cmd, "the sketch's sheet no longer exists"))?;
     let requested = p
         .view
@@ -152,7 +155,7 @@ fn reading(s: &Session, sketch: u64, cmd: &str) -> Result<Value> {
             .as_ref()
             .is_some_and(|active| active.drawing == owner.id && active.owner == record.owner && active.sketch == sketch),
         solved: solved.report.keeps_orientation(),
-        dof: solved.report.dof,
+        dof: solved.report.shown_dof(),
         points: solved
             .sketch
             .points

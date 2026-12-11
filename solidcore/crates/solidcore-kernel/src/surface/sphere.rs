@@ -168,7 +168,8 @@ use crate::surface::cone::Cone;
 use crate::surface::plane::p2::PlaneOwner;
 use crate::surface::plane::Plane;
 use crate::surface::surf_of_revolution::{
-    test_for_iso_circles, IsoCircles, RevolutionIsoCurve, Revolved, SurfOfRevolution,
+    iso_circles_both_ways, test_for_iso_circles, IsoCircles, RevolutionIsoCurve, Revolved,
+    SurfOfRevolution,
 };
 use crate::surface::surface::p1::convert_domain_from_nurbs_to_step_with;
 use crate::surface::surface::p2::{
@@ -2289,21 +2290,12 @@ impl Sphere {
             * (1.0 + min_pnt.max_dimension() + max_pnt.max_dimension());
         let ang_tol = EFF_ZERO_SQRT * tolerance_scale;
 
-        // test sequence of V Direction (U Constant) isoCurves for circularity and
-        // parallelism
-        let iso_u = test_for_iso_circles(k, test, SurfParamType::U, scaled_zero, ang_tol)?;
-        // quit when not a sphere
-        if !iso_u.found_circles {
+        // test the sequences of V Direction (U Constant) and U Direction (V Constant)
+        // isoCurves for circularity and parallelism; quit when not a sphere (not upstream:
+        // the direction with fewer knots first, #25640)
+        let Some((iso_u, iso_v)) = iso_circles_both_ways(k, test, scaled_zero, ang_tol)? else {
             return Ok(None);
-        }
-
-        // test sequence of U Direction (V Constant) isoCurves for circularity and
-        // parallelism
-        let iso_v = test_for_iso_circles(k, test, SurfParamType::V, scaled_zero, ang_tol)?;
-        // quit when not a sphere
-        if !iso_v.found_circles {
-            return Ok(None);
-        }
+        };
 
         // see if we have a U or a V oriented sphere
         let angles_u = iso_u.angles.unwrap_or(Extent1d::new());

@@ -383,12 +383,12 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
     let mut seen = HashSet::new();
     for r in members {
         if !seen.insert(r) {
-            return Err(DocError::Invalid(format!("member `{}` of {} is listed twice", r.line, r.feature)));
+            return Err(DocError::Invalid(format!("member `{}` of {} is listed twice", r.line, doc.feature_label(r.feature.0))));
         }
         let m = find(doc, vals, f, st, &mut layouts, r)?;
         let rec = st.frame_members.get(m.record).cloned().ok_or_else(|| DocError::Invalid("member record".into()))?;
         let lay = layouts.get(&m.feature).ok_or_else(|| DocError::Invalid("member layout".into()))?;
-        let laid = lay.member(&rec.line).ok_or_else(|| DocError::Unknown(format!("line `{}` of {}", rec.line, r.feature)))?;
+        let laid = lay.member(&rec.line).ok_or_else(|| DocError::Unknown(format!("line `{}` of {}", rec.line, doc.feature_label(r.feature.0))))?;
         let current = current_ends(st, &rec, laid);
         // Its own ends are checked before its targets, as they always were.
         laid.axis(&current)?;
@@ -674,25 +674,27 @@ fn find(
     layouts: &mut BTreeMap<u64, Layout>,
     r: &TrimMemberRef,
 ) -> Result<Found> {
-    let mf = doc.find_feature(&r.feature).ok_or_else(|| DocError::Unknown(format!("feature `{}`", r.feature)))?;
+    // Named as the design knows it (#28953): a deleted member feature by the name it had.
+    let label = doc.feature_label(r.feature.0);
+    let mf = doc.feature(r.feature.0).ok_or_else(|| DocError::Unknown(format!("feature `{label}`")))?;
     if !matches!(mf.kind, FeatureKind::FrameMember { .. }) {
-        return Err(DocError::Invalid(format!("`{}` is not a frame member feature", r.feature)));
+        return Err(DocError::Invalid(format!("`{label}` is not a frame member feature")));
     }
     if mf.component != f.component {
-        return Err(DocError::Invalid(format!("not supported yet: trimming members of another component (`{}`)", r.feature)));
+        return Err(DocError::Invalid(format!("not supported yet: trimming members of another component (`{label}`)")));
     }
     let record = st
         .frame_members
         .iter()
         .position(|m| m.feature == mf.id && m.line == r.line)
-        .ok_or_else(|| DocError::Unknown(format!("member on line `{}` of `{}` (it must come earlier in the timeline)", r.line, r.feature)))?;
+        .ok_or_else(|| DocError::Unknown(format!("member on line `{}` of `{label}` (it must come earlier in the timeline)", r.line)))?;
     let rec = st.frame_members.get(record).ok_or_else(|| DocError::Invalid("member record".into()))?;
     {
         // A later feature may have removed the member's body and given its name to another.
         let body = st
             .body(&rec.body)
             .filter(|b| b.feature == rec.feature)
-            .ok_or_else(|| DocError::Unknown(format!("body `{}` (member on line `{}` of `{}`)", rec.body, r.line, r.feature)))?;
+            .ok_or_else(|| DocError::Unknown(format!("body `{}` (member on line `{}` of `{label}`)", rec.body, r.line)))?;
         if body.component != mf.component || body.transferred || !rec.is_unchanged(&body.body) {
             return Err(DocError::Invalid(format!("`{}` was changed after it was made: trim it before the features that change it", rec.body)));
         }

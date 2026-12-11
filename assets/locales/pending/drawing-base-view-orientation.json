@@ -1,0 +1,66 @@
+{
+  "en": {
+    "ui.drawing_panel.angle_invalid": "Enter an angle in degrees.",
+    "ui.drawing_panel.custom_orientation": "Custom orientation — choose one above to replace it.",
+    "ui.drawing_panel.iso_back_left": "Iso back-left",
+    "ui.drawing_panel.iso_back_right": "Iso back-right",
+    "ui.drawing_panel.iso_front_left": "Iso front-left",
+    "ui.drawing_panel.iso_front_right": "Iso front-right"
+  },
+  "ar": {
+    "ui.drawing_panel.angle_invalid": "أدخل زاوية بالدرجات.",
+    "ui.drawing_panel.custom_orientation": "اتجاه مخصص — اختر اتجاهًا أعلاه لاستبداله.",
+    "ui.drawing_panel.iso_back_left": "أيزومتري خلفي أيسر",
+    "ui.drawing_panel.iso_back_right": "أيزومتري خلفي أيمن",
+    "ui.drawing_panel.iso_front_left": "أيزومتري أمامي أيسر",
+    "ui.drawing_panel.iso_front_right": "أيزومتري أمامي أيمن"
+  },
+  "de": {
+    "ui.drawing_panel.angle_invalid": "Winkel in Grad eingeben.",
+    "ui.drawing_panel.custom_orientation": "Benutzerdefinierte Ausrichtung — oben eine auswählen, um sie zu ersetzen.",
+    "ui.drawing_panel.iso_back_left": "Iso hinten links",
+    "ui.drawing_panel.iso_back_right": "Iso hinten rechts",
+    "ui.drawing_panel.iso_front_left": "Iso vorne links",
+    "ui.drawing_panel.iso_front_right": "Iso vorne rechts"
+  },
+  "he": {
+    "ui.drawing_panel.angle_invalid": "הזן זווית במעלות.",
+    "ui.drawing_panel.custom_orientation": "כיוון מותאם אישית — בחר כיוון למעלה כדי להחליף אותו.",
+    "ui.drawing_panel.iso_back_left": "איזומטרי אחורי-שמאלי",
+    "ui.drawing_panel.iso_back_right": "איזומטרי אחורי-ימני",
+    "ui.drawing_panel.iso_front_left": "איזומטרי קדמי-שמאלי",
+    "ui.drawing_panel.iso_front_right": "איזומטרי קדמי-ימני"
+  },
+  "ja": {
+    "ui.drawing_panel.angle_invalid": "角度を度単位で入力してください。",
+    "ui.drawing_panel.custom_orientation": "カスタム方向 — 置き換えるには上から選択してください。",
+    "ui.drawing_panel.iso_back_left": "等角 背面左",
+    "ui.drawing_panel.iso_back_right": "等角 背面右",
+    "ui.drawing_panel.iso_front_left": "等角 正面左",
+    "ui.drawing_panel.iso_front_right": "等角 正面右"
+  },
+  "ko": {
+    "ui.drawing_panel.angle_invalid": "각도를 도 단위로 입력하세요.",
+    "ui.drawing_panel.custom_orientation": "사용자 지정 방향 — 바꾸려면 위에서 선택하세요.",
+    "ui.drawing_panel.iso_back_left": "등각 뒤-왼쪽",
+    "ui.drawing_panel.iso_back_right": "등각 뒤-오른쪽",
+    "ui.drawing_panel.iso_front_left": "등각 앞-왼쪽",
+    "ui.drawing_panel.iso_front_right": "등각 앞-오른쪽"
+  },
+  "vi": {
+    "ui.drawing_panel.angle_invalid": "Nhập góc theo đơn vị độ.",
+    "ui.drawing_panel.custom_orientation": "Hướng tùy chỉnh — chọn một hướng ở trên để thay thế.",
+    "ui.drawing_panel.iso_back_left": "Trục đo sau-trái",
+    "ui.drawing_panel.iso_back_right": "Trục đo sau-phải",
+    "ui.drawing_panel.iso_front_left": "Trục đo trước-trái",
+    "ui.drawing_panel.iso_front_right": "Trục đo trước-phải"
+  },
+  "zh": {
+    "ui.drawing_panel.angle_invalid": "请输入以度为单位的角度。",
+    "ui.drawing_panel.custom_orientation": "自定义方向 — 请在上方选择一项以替换。",
+    "ui.drawing_panel.iso_back_left": "等轴测 后左",
+    "ui.drawing_panel.iso_back_right": "等轴测 后右",
+    "ui.drawing_panel.iso_front_left": "等轴测 前左",
+    "ui.drawing_panel.iso_front_right": "等轴测 前右"
+  }
+}

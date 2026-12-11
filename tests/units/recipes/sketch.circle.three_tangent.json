@@ -1,0 +1,107 @@
+[
+  {
+    "call": {
+      "command": "sketch.circle.three_tangent",
+      "params": {
+        "curves": [
+          "a",
+          "b",
+          "c"
+        ],
+        "near": [
+          "$V",
+          0
+        ]
+      }
+    },
+    "field": ".near",
+    "note": "a pick of which solution: the reading does not scale with it",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 12.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.circle.three_tangent): invalid parameters for `sketch.circle.three_tangent`: `near` must be a point [x, y]"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "a"
+          ],
+          "infer": false,
+          "points": [
+            [
+              20,
+              30
+            ],
+            [
+              200,
+              30
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "b"
+          ],
+          "infer": false,
+          "points": [
+            [
+              30,
+              20
+            ],
+            [
+              30,
+              200
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "c"
+          ],
+          "infer": false,
+          "points": [
+            [
+              0,
+              150
+            ],
+            [
+              150,
+              0
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

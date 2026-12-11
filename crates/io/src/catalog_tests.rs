@@ -357,4 +357,10 @@ fn rich_export_bounds_retained_definitions_before_whole_catalog_encoding() {
         doc.user_materials.push(UserMaterial { name: format!("Candidate {i}"), density: 0.8, appearance: None, physical_card: Some(record.clone()) });
     }
     assert!(Catalog::from_document(&doc, "user.test", "Original large fixture", Default::default()).unwrap_err().to_string().contains("4 MiB"));
+    // Each entry counts once against the budget, as `encode` counts it: a library of more than
+    // half the limit is exported and written.
+    doc.user_materials.truncate(40);
+    let library = Catalog::from_document(&doc, "user.test", "Original large fixture", Default::default()).unwrap();
+    let bytes = library.encode().unwrap();
+    assert!(bytes.len() > MAX_BYTES / 2 && bytes.len() <= MAX_BYTES, "{} bytes", bytes.len());
 }

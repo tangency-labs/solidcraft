@@ -23,6 +23,7 @@
 //!
 //! Deviations: no upstream counterpart.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_math::prelude::*;
 
@@ -254,7 +255,7 @@ pub fn template(
             return Ok(Err(TemplateRefusal::Cancelled));
         }
         let theta = seam + TAU * (if i == n { 0.0 } else { i as f64 / n as f64 });
-        let radial = (t.x * theta.cos() + t.y * theta.sin()) * radius;
+        let radial = (t.x * theta.det_cos() + t.y * theta.det_sin()) * radius;
         let mut station = 0.0_f64;
         for &(axis, r) in mates {
             let axis = unitize(axis)?;
@@ -269,7 +270,12 @@ pub fn template(
         }
         points.push([radius * TAU * i as f64 / n as f64, station]);
     }
-    Ok(Ok(Template { points, seam_direction: t.x * seam.cos() + t.y * seam.sin(), circumference: TAU * radius, outer_diameter: 2.0 * radius }))
+    Ok(Ok(Template {
+        points,
+        seam_direction: t.x * seam.det_cos() + t.y * seam.det_sin(),
+        circumference: TAU * radius,
+        outer_diameter: 2.0 * radius,
+    }))
 }
 
 /// Whether the two end cuts of one straight tube, reaching `start` and `end` mm in from its two
@@ -283,6 +289,7 @@ pub fn ends_cross(start: f64, end: f64, length: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     const X: Vec3 = Vec3::new(1.0, 0.0, 0.0);
     const Y: Vec3 = Vec3::new(0.0, 1.0, 0.0);
@@ -345,7 +352,7 @@ mod tests {
         assert_eq!(t.points.len(), 2515);
         for (i, p) in t.points.iter().enumerate() {
             let theta = core::f64::consts::TAU * (i % 2514) as f64 / 2514.0;
-            assert!((p[1] - 20.0 * theta.cos().abs()).abs() < 1e-9, "{i}: {p:?}");
+            assert!((p[1] - 20.0 * theta.det_cos().abs()).abs() < 1e-9, "{i}: {p:?}");
         }
         assert!((t.circumference - 40.0 * core::f64::consts::PI).abs() < 1e-12);
         assert_eq!(t.seam_direction, Y);

@@ -32,7 +32,7 @@ pub fn prepare_refined_unweld(definition: &Definition, edges: &[[usize; 2]], tol
         let available = sheets(&source)?;
         if available.len() != body.face_count()
             || report.patch_roots.iter().copied().collect::<BTreeSet<_>>().len() != body.face_count()
-            || available.iter().any(|(owner, sheet)| old_sheets.get(owner).is_none_or(|old| old.record() != sheet.record()))
+            || available.iter().any(|(owner, sheet)| old_sheets.get(owner).is_none_or(|old| !old.same_content(sheet)))
         {
             return Err(invalid("refined Unweld changed a retained fitted face"));
         }

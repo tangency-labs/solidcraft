@@ -1,0 +1,99 @@
+[
+  {
+    "call": {
+      "command": "sketch.offset",
+      "params": {
+        "curves": [
+          "c1"
+        ],
+        "distance": "$V"
+      }
+    },
+    "field": ".distance",
+    "read": {
+      "path": "curves.1.radius",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 25.15,
+        "text": 19.05,
+        "unit": 19.05
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.circle.center",
+        "params": {
+          "center": [
+            0,
+            0
+          ],
+          "id": "c1",
+          "radius": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.offset",
+      "params": {
+        "curves": [
+          "c1"
+        ],
+        "distance": "0.1 in",
+        "distance2": "$V"
+      }
+    },
+    "field": ".distance2",
+    "read": {
+      "path": "curves.2.radius",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 25.65,
+        "text": 31.75,
+        "unit": 31.75
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.circle.center",
+        "params": {
+          "center": [
+            0,
+            0
+          ],
+          "id": "c1",
+          "radius": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

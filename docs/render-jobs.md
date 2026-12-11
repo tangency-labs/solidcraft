@@ -94,7 +94,7 @@ estimated memory per job, 512 MiB shared host admission including retained PNGs,
 128 million projected pixel tests. Preflight and Start check projected work using the
 same clipped, supersampled triangle bounds as the rasterizer, including face opacity
 overrides. Raster admission reports `projected_pixel_tests`; CPU raytracing and registered
-GPU executors omit this field and use their own work and memory budgets. Over-budget
+GPU executors omit this field and use their own work and memory budgets. CPU raytracing reports `estimated_work_units` (a rough upper-side estimate assuming shaded hits), and `render.preflight` emits a warning in `warnings` when it exceeds the selected profile's cumulative work limit. Over-budget
 raster requests are rejected before a job is queued, with advice to reduce image
 dimensions or visible geometry. CPU ray tracing admits the whole job's camera visits
 instead: `width × height × primary samples` over a fixed request, and the progressive

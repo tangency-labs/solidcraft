@@ -944,6 +944,91 @@ pub fn wall(
     }
 }
 
+/// The procedural sweep definition data for a screw wall produced by [`wall`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScrewWallSpec {
+    /// The profile curve in its NURBS form (non-rational or rational 3D spline).
+    pub profile: Curve,
+    /// A point on the screw axis.
+    pub origin: [f64; 3],
+    /// The unit screw axis.
+    pub axis: [f64; 3],
+    /// Signed rise per full turn (right-handed about `axis`).
+    pub pitch: f64,
+    /// Turn stations across the spans, in radians, strictly ascending.
+    pub stations: Vec<f64>,
+    /// Each span's half angle, in radians.
+    pub half_angles: Vec<f64>,
+    /// Total turn angle, in radians (`v` in `[0, 1]` maps to `t = angle * v`).
+    pub angle: f64,
+}
+
+/// The procedural definition matching the screw wall [`wall`] builds for `curve` over `interval`
+/// under a `Motion::Screw`; `None` for any other or invalid motion, coarse span, or curve failure.
+#[must_use]
+pub fn screw_wall_spec(
+    motion: &Motion,
+    curve: &Curve,
+    interval: [f64; 2],
+    fit: f64,
+) -> Option<ScrewWallSpec> {
+    if !(fit > 0.0 && fit.is_finite()) {
+        return None;
+    }
+    let Motion::Screw {
+        point,
+        axis,
+        angle,
+        rise,
+    } = motion.checked().ok()?
+    else {
+        return None;
+    };
+    let (u_knots, net) = nurbs_of(curve, interval).ok()?;
+    let pieces = screw_pieces(angle, rise, fit).ok()?;
+    let half = 0.5 * angle / pieces as f64;
+    if pieces == 0
+        || pieces > MAX_SCREW_PIECES
+        || !(half > 0.0 && half <= core::f64::consts::TAU / 16.0)
+    {
+        return None;
+    }
+    let profile = if matches!(curve, Curve::RationalSpline { .. }) {
+        Curve::RationalSpline {
+            knots: u_knots,
+            homogeneous: net,
+        }
+    } else {
+        Curve::Spline {
+            knots: u_knots,
+            points: net.into_iter().map(|h| [h[0], h[1], h[2]]).collect(),
+        }
+    };
+    let pitch = rise * core::f64::consts::TAU / angle;
+    if !(pitch.is_finite() && pitch != 0.0) {
+        return None;
+    }
+    Some(ScrewWallSpec {
+        profile,
+        origin: point,
+        axis,
+        pitch,
+        // the last station is the whole turn, as the net's last knot, never a rounding short of it
+        stations: (0..=pieces)
+            .map(|k| {
+                if k == pieces {
+                    angle
+                } else {
+                    angle * k as f64 / pieces as f64
+                }
+            })
+            .collect(),
+        half_angles: vec![half; pieces],
+        angle,
+    })
+}
+
 /// Whether every path of the motion meets one face of `surface`, as [`characteristic`] cuts it,
 /// at most twice, once leaving and once entering: then the face's prism (everything the face
 /// passes through) is embedded, a solid of its own. A line meets a plane, cylinder, cone or

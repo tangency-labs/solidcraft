@@ -52,7 +52,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
                 .rect,
             );
         }
-        Accessory::FilteredChoice { label, value, placeholder, options, pending } => {
+        Accessory::FilteredChoice { label, value, placeholder, options, pending, highlighted } => {
             let options: Vec<_> =
                 options.into_iter().map(|(name, target)| kit::SearchOption { label: name, value: name, handle: Some(target) }).collect();
             let response = kit::row(ui, label, |ui| {
@@ -62,6 +62,8 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
                 if let Some(chosen) = kit::searchable_dropdown_fitting(ui, id, current, &mut filter, &options, pending, true) {
                     *value = chosen;
                     filter.clear();
+                } else if ui.is_enabled() {
+                    *highlighted = kit::searchable_dropdown_highlight(ui, id);
                 }
                 ui.data_mut(|data| data.insert_temp(state, filter));
                 ui.response()

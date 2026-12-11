@@ -3,6 +3,7 @@
 //! `bspline_basis`, `Nurbs.eval`). Arithmetic follows numpy's order of operations so the
 //! numbers match the Python scorer to the last few bits.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 
 pub type V3 = [f64; 3];
@@ -30,7 +31,7 @@ pub fn powi_np(x: f64, i: usize) -> f64 {
         0 => 1.0,
         1 => x,
         2 => x * x,
-        _ => x.powf(i as f64),
+        _ => x.det_powf(i as f64),
     }
 }
 
@@ -261,11 +262,11 @@ impl Truth {
             Truth::Cone { point, axis, half_angle_deg } => {
                 let (h, rho) = axial(p, *point, *axis);
                 let al = half_angle_deg.to_radians();
-                (rho * al.cos() - h * al.sin()).abs()
+                (rho * al.det_cos() - h * al.det_sin()).abs()
             }
             Truth::Torus { point, axis, major, minor } => {
                 let (h, rho) = axial(p, *point, *axis);
-                ((rho - major).hypot(h) - minor).abs()
+                ((rho - major).det_hypot(h) - minor).abs()
             }
             Truth::HeightField { coeffs, axes } => {
                 let (x, y, z) = (p[axes[0]], p[axes[1]], p[axes[2]]);

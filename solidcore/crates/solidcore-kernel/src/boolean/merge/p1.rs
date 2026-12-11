@@ -1182,6 +1182,13 @@ fn face_corner_to_move_to(
             return Ok(None);
         }
     }
+    let on_poles = vertex::poles_at(k, brep, v, old)?;
+    if !on_poles.is_empty() {
+        let after_poles = vertex::poles_at(k, brep, v, target)?;
+        if on_poles.iter().any(|pole| !after_poles.contains(pole)) {
+            return Ok(None);
+        }
+    }
     brep.vertex_mut(v)?.point = target;
     let cured = corner_cures_gaps(k, brep, v, tolerance / 2.0);
     brep.vertex_mut(v)?.point = old;

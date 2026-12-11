@@ -1283,6 +1283,7 @@
   "color.saturation_value": "ຄວາມອີ່ມຕົວ ແລະ ຄວາມສະຫວ່າງ",
   "color.selected": "ສີທີ່ເລືອກ",
   "config.column_filter_empty": "ບໍ່ມີຖັນທີ່ກົງກັນ",
+  "config.update": "ອັບເດດ",
   "contact.components_count": "{count} ຄອມໂພເນນຕ໌",
   "contact.enabled_label": "ເປີດໃຊ້ງານແລ້ວ",
   "coupling.gear_1": "ເຟືອງ 1",

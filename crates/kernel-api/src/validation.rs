@@ -1,0 +1,79 @@
+//! How often a kernel's full check of a result runs while a model is evaluated: the mode's value
+//! and its words, moved verbatim from solidcore's adapter, which runs the checks
+//! (`solidcraft_kernel_solidcore::validation`). A value only: it checks nothing. And what one
+//! body's validity checks found ([`Validity`]), which a kernel's [`BodyChecks`] answer with.
+
+use serde::{Deserialize, Serialize};
+
+/// When SMLib's full check of a result runs during a model evaluation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Validation {
+    /// After every sweep, boolean and blend: a step whose result fails the check fails the
+    /// feature there (how every evaluation checked before the mode existed).
+    EachStep,
+    /// Once per feature: the steps inside a feature are not checked, and each body the feature
+    /// makes or changes is checked before it is kept, so a feature that makes a body the check
+    /// refuses still fails, with the check's reason.
+    #[default]
+    EachFeature,
+    /// Never (experimental): a body the check would refuse is kept.
+    Off,
+}
+
+impl Validation {
+    pub const ALL: [Validation; 3] = [Validation::EachStep, Validation::EachFeature, Validation::Off];
+
+    /// The mode's name: `each_step`, `each_feature` or `off` (as it is saved and sent).
+    pub fn id(self) -> &'static str {
+        match self {
+            Validation::EachStep => "each_step",
+            Validation::EachFeature => "each_feature",
+            Validation::Off => "off",
+        }
+    }
+
+    /// The mode named `id` ([`Validation::id`]), `None` for anything else.
+    pub fn parse(id: &str) -> Option<Validation> {
+        Validation::ALL.into_iter().find(|v| v.id() == id)
+    }
+}
+/// What the validity checks found for one body ([`BodyChecks::validity`]). `Err` holds why a
+/// check failed.
+#[derive(Clone, Debug)]
+pub struct Validity {
+    /// The record: structure, then geometry against topology within tolerances.
+    pub record: Result<(), String>,
+    /// SMLib's `check(All)` of the record.
+    pub smlib: Option<SmlibCheck>,
+}
+
+/// SMLib's verdict on a body.
+#[derive(Clone, Debug)]
+pub enum SmlibCheck {
+    Valid,
+    Invalid(String),
+    /// The record can't be built in SMLib yet (a geometry kind the conversion doesn't take): no
+    /// verdict, and no fault of the body's.
+    NotSupported(String),
+}
+
+impl Validity {
+    /// Every check that ran passed (SMLib's having no verdict does not fail it).
+    #[must_use]
+    pub fn ok(&self) -> bool {
+        self.record.is_ok() && !matches!(self.smlib, Some(SmlibCheck::Invalid(_)))
+    }
+}
+
+/// The validity checks of one kernel's bodies ([`crate::OpKind::Query`]).
+pub trait BodyChecks: crate::Backend {
+    /// Runs every validity check this kernel has on `body`.
+    fn validity(&self, body: &Self::Form) -> Validity;
+    /// The largest distance the record check measures between points of `body`'s record that
+    /// should coincide, in mm. `Ok(None)` for a record with nothing to measure.
+    ///
+    /// # Errors
+    /// The record cannot be made, or the check refuses it other than by a gap.
+    fn largest_gap(&self, body: &Self::Form) -> Result<Option<f64>, String>;
+}

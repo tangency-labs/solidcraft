@@ -408,10 +408,13 @@ impl<R: Read + Seek> Reader<R> {
                 return Err(invalid("duplicate or invalid archive entry"));
             }
             total = total.checked_add(part.size()).ok_or_else(|| invalid("expanded size overflow"))?;
-            if limits.exceeds_expanded(&name, part.size(), total) {
-                return Err(invalid("expanded package too large"));
+            if part.size() > (limits.part_limit)(&name) as u64 {
+                return Err(FormatError::TooLarge { size: part.size(), limit: (limits.part_limit)(&name) as u64 });
             }
             exceeds_expanded_open_limit |= open_limits.is_some_and(|open| open.exceeds_expanded(&name, part.size(), total));
+        }
+        if total > (limits.max_expanded)() as u64 {
+            return Err(FormatError::TooLarge { size: total, limit: (limits.max_expanded)() as u64 });
         }
         Ok(Self { zip, blobs: BTreeMap::new(), hydrated: 0, document: None, exceeds_expanded_open_limit, limits })
     }

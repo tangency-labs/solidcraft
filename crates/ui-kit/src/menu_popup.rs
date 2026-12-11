@@ -208,6 +208,8 @@ pub fn place(at: Pos2, gap: Vec2, size: Vec2, screen: Rect) -> Pos2 {
     };
     pos2(with_gap(at.x, gap.x, size.x, screen.left(), screen.right()), with_gap(at.y, gap.y, size.y, screen.top(), screen.bottom()))
 }
+type RowControl<'a> = dyn FnMut(&mut egui::Ui, &Item) -> Option<Response> + 'a;
+
 fn draw_level(
     ui: &mut egui::Ui,
     items: &[Item],
@@ -220,6 +222,7 @@ fn draw_level(
     scroll_cursor: bool,
     keyboard: bool,
     deepest: bool,
+    control: &mut RowControl<'_>,
 ) -> Seen {
     let t = Tokens::get();
     let mut seen = Seen { sizing: ui.is_sizing_pass(), ..Default::default() };
@@ -232,6 +235,22 @@ fn draw_level(
         }
         if item.is_heading() {
             Menu::heading(ui, &item.label);
+            continue;
+        }
+        if let Some(response) = control(ui, item) {
+            if scroll_cursor && cursor == Some(index) && response.enabled() {
+                Menu::focus_row(&response);
+                response.scroll_to_me(None);
+            }
+            let popup = response.id.with("popup");
+            if egui::Popup::is_id_open(ui.ctx(), popup)
+                && let Some(child) = ui.ctx().read_response(popup)
+            {
+                output.inside |= ui.input(|input| input.pointer.interact_pos().is_some_and(|p| child.rect.contains(p)));
+            }
+            seen.ids.push((response.id, index));
+            seen.auxiliary.push(response.id);
+            *editing |= response.has_focus() || response.is_pointer_button_down_on();
             continue;
         }
         let mut row = MenuItem::from_item(item, (keyboard && cursor == Some(index)) || (open == Some(index) && !leaving));
@@ -487,6 +506,11 @@ impl Menu {
             .data(|data| data.get_temp::<Vec<(Id, u64)>>(key))
             .is_some_and(|rows| rows.iter().any(|(id, seen)| *id == response.id && *seen == frame))
     }
+    /// Register a custom menu presentation with the shared menu input and hit-test state.
+    pub fn record_open(ctx: &Context, id: Id, rect: Rect, layer: egui::LayerId) {
+        record_presentation(ctx, id, true, Some(rect), Some(layer), None);
+    }
+
     pub fn any_open(ctx: &Context) -> bool {
         let frame = ctx.cumulative_frame_nr();
         let key = Id::unique(("shared_menus", ctx.viewport_id()));
@@ -745,12 +769,16 @@ impl Menu {
         Self::button_items_output(response, items).picked
     }
     pub fn context_items_output(response: &Response, items: &[Item]) -> MenuOutput {
-        Self::adapter(response, items, true)
+        Self::adapter(response, items, true, false)
     }
     pub fn button_items_output(response: &Response, items: &[Item]) -> MenuOutput {
-        Self::adapter(response, items, false)
+        Self::button_items_triggered(response, items, response.clicked())
     }
-    fn adapter(response: &Response, items: &[Item], context: bool) -> MenuOutput {
+    /// A module-owned button toggles its menu when its activation returns OpenMenu.
+    pub fn button_items_triggered(response: &Response, items: &[Item], toggle: bool) -> MenuOutput {
+        Self::adapter(response, items, false, toggle)
+    }
+    fn adapter(response: &Response, items: &[Item], context: bool, toggle: bool) -> MenuOutput {
         let ctx = &response.ctx;
         let id = response.id.with("shared_menu");
         if items.is_empty() || !response.enabled() {
@@ -771,7 +799,7 @@ impl Menu {
                 open: true,
                 fresh: true,
             });
-        } else if !context && response.clicked() && response.enabled() {
+        } else if toggle && response.enabled() {
             state =
                 Some(AdapterState { anchor: MenuAnchor::Rect(response.rect), open: !state.as_ref().is_some_and(|state| state.open), fresh: true });
         }
@@ -818,11 +846,39 @@ impl Menu {
         anchor: MenuAnchor,
         items: &[Item],
         just_opened: bool,
+        inline: Option<&mut egui::Ui>,
+        interactive: bool,
+        order: egui::Order,
+        extra_inside: Option<Rect>,
+        bounds: Option<Rect>,
+    ) -> MenuOutput {
+        Self::render_controls(ctx, id, anchor, items, just_opened, inline, interactive, order, extra_inside, bounds, &mut |_, _| None)
+    }
+
+    /// Menu items with embedded kit controls. Navigation yields to a focused editor.
+    pub(crate) fn popup_controls(
+        ctx: &Context,
+        id: Id,
+        anchor: MenuAnchor,
+        items: &[Item],
+        just_opened: bool,
+        control: &mut RowControl<'_>,
+    ) -> MenuOutput {
+        Self::render_controls(ctx, id, anchor, items, just_opened, None, true, egui::Order::Foreground, None, None, control)
+    }
+
+    fn render_controls(
+        ctx: &Context,
+        id: Id,
+        anchor: MenuAnchor,
+        items: &[Item],
+        just_opened: bool,
         mut inline: Option<&mut egui::Ui>,
         interactive: bool,
         order: egui::Order,
         extra_inside: Option<Rect>,
         bounds: Option<Rect>,
+        control: &mut RowControl<'_>,
     ) -> MenuOutput {
         let embedded = inline.is_some();
         let viewport = ctx.content_rect();
@@ -1058,6 +1114,7 @@ impl Menu {
                         state.scroll_cursor && keyboard_owner,
                         state.keyboard,
                         depth + 1 == lists.len(),
+                        control,
                     )
                 })
             };

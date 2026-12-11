@@ -76,7 +76,7 @@
 //! - **Recursion.** None: `MergeCoincidentSurfaces` calls `MergeCurveOnSurfaces`,
 //!   which calls `MergeCurveClasses`; none calls back.
 
-use crate::curve::curve::p2::Curve;
+use crate::curve::curve::p2::{Curve, CurveKind};
 use crate::error::boolean::{BooleanFailure, BooleanStage, ClassificationStep};
 use crate::error::{Failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
@@ -677,6 +677,52 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                         let leng_edge2 = edge_length(k, brep, e2)?;
                         if leng < leng_edge2 / 20.0 {
                             return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Not upstream (#28719): when merging multiple intervals will split the edge that
+        // owns this live B-spline classification curve, snapshot the curve right before
+        // `MergeClassifications` (after fixup, homogenisation, cleanup and mate checks have
+        // all finished with the live edge-curve handle). Splitting `owner_edge` inside
+        // `MergeClassifications` calls `MakeVertexSplitEdge`, which trims `owner_edge`'s
+        // live B-spline curve in place to one half and drops the other half's knots, so
+        // subsequent evaluations on the other half would clamp to the split vertex.
+        if crv_class1.size() > 1 {
+            if let Some(curve_h) = crv_class1.curve() {
+                if crv_class2.curve() == Some(curve_h) {
+                    let splits_owner = (0..crv_class1.size().saturating_sub(1)).try_fold(
+                        false,
+                        |acc, idx| -> Result<bool> {
+                            if acc {
+                                return Ok(true);
+                            }
+                            let c1_end = crv_class1.at(idx)?.end;
+                            let c1_next = crv_class1.at(idx + 1)?.start;
+                            let c2_end = crv_class2.at(idx)?.end;
+                            let c2_next = crv_class2.at(idx + 1)?.start;
+                            Ok([c1_end, c1_next, c2_end, c2_next].iter().any(|pc| {
+                                pc.point_class() == PointClassType::Edge
+                                    && pc
+                                        .object()
+                                        .is_some_and(|e| brep.edge_curve(e) == Some(Some(curve_h)))
+                            }))
+                        },
+                    )?;
+                    if splits_owner {
+                        let curve_ref_live = curve_of(&*brep, Some(curve_h))?;
+                        if matches!(curve_ref_live.kind(), CurveKind::BSpline(_)) {
+                            let curve_copy = curve_ref_live.clone();
+                            let snapshot =
+                                brep.insert_curve(curve_copy)
+                                    .ok_or(SolidError::invalid_input(
+                                        OP_CLASSES,
+                                        "curve store is full",
+                                    ))?;
+                            crv_class1.replace_curve_snapshot(snapshot);
+                            crv_class2.replace_curve_snapshot(snapshot);
                         }
                     }
                 }

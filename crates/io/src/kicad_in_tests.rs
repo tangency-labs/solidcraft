@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 
 const BOARD: &str = r#"(kicad_pcb
   (version 20250101)
@@ -502,7 +503,21 @@ fn handles_escaped_model_paths_and_kicad_extensions_case_insensitively() {
 fn resolves_project_to_same_stem_board_and_keeps_direct_board() {
     assert_eq!(kicad_board_path(Path::new("folder/demo.kicad_pro")).unwrap(), Path::new("folder/demo.kicad_pcb"));
     assert_eq!(kicad_board_path(Path::new("folder/demo.kicad_pcb")).unwrap(), Path::new("folder/demo.kicad_pcb"));
+    // An uppercase project stands for an uppercase board, as a case-sensitive filesystem has it.
+    assert_eq!(kicad_board_path(Path::new("folder/DEMO.KICAD_PRO")).unwrap(), Path::new("folder/DEMO.KICAD_PCB"));
     assert!(kicad_board_path(Path::new("folder/demo.step")).is_err());
+    // Beside real files, the board next to the project wins, in whichever case it is written.
+    let dir = std::env::temp_dir().join(format!("solidcraft-kicad-project-case-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pairs = [("DEMO.KICAD_PCB", "DEMO.KICAD_PRO"), ("MIXED.kicad_pcb", "MIXED.KICAD_PRO"), ("UPPER.KICAD_PCB", "UPPER.kicad_pro")];
+    for (board, project) in pairs {
+        std::fs::write(dir.join(board), "(kicad_pcb)").unwrap();
+        std::fs::write(dir.join(project), "{}").unwrap();
+        assert_eq!(kicad_board_path(&dir.join(project)).unwrap(), dir.join(board), "{project} stands for {board}");
+    }
+    assert_eq!(kicad_board_path(&dir.join("gone.kicad_pro")).unwrap(), dir.join("gone.kicad_pcb"), "neither there: the board it is expected to have");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -935,7 +950,7 @@ fn a_slot_on_a_turned_footprint_lies_along_its_pad() {
         (pad "1" thru_hole oval (at 0 0 90) (size 3 1.5) (drill oval 2 0.8) (layers "*.Cu" "*.Mask"))))"#;
     let board = parse_kicad_board(source.as_bytes(), "slot.kicad_pcb").unwrap();
     let [drill] = board.drills.as_slice() else { panic!("one drill: {:?}", board.drills) };
-    assert!((drill.angle.sin().abs() - 1.0).abs() < 1e-9, "the slot stands up the board: {drill:?}");
+    assert!((drill.angle.det_sin().abs() - 1.0).abs() < 1e-9, "the slot stands up the board: {drill:?}");
     let [outline] = drill_outlines(&board).try_into().unwrap_or_else(|o: Vec<_>| panic!("one outline: {}", o.len()));
     let (xs, ys): (Vec<f64>, Vec<f64>) = outline.iter().map(|p| (p[0], p[1])).unzip();
     let width = xs.iter().cloned().fold(f64::MIN, f64::max) - xs.iter().cloned().fold(f64::MAX, f64::min);
@@ -1012,6 +1027,26 @@ fn locked_footprint_text_past_a_quarter_turn_reads_upright() {
     // Board text at 180° is drawn upside down: left-justified, it runs to the left of its anchor.
     let upside_down = board(180, FONT_LEFT);
     assert!(upside_down[2] < 0.5 && upside_down[0] < -5.0, "{upside_down:?}");
+}
+
+/// Bold and italic text, as KiCad 6 writes them (`bold`, `italic`) and as KiCad 7 and later do (`(bold yes)`,
+/// `(italic yes)`): bold text is drawn (the built-in font has no bold face, so in its regular one), and italic text
+/// leans, so its top reaches further right than upright text's.
+#[test]
+fn bold_and_italic_text_is_drawn_in_both_ways_kicad_writes_them() {
+    let text = |flags: &str| {
+        front_silk_bounds(&format!(r#"(gr_text "ABCDEFGH" (at 0 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15) {flags})))"#))
+    };
+    let upright = text("");
+    for bold in ["bold", "(bold yes)"] {
+        assert!(same_bounds(text(bold), upright), "{bold}: {:?} {upright:?}", text(bold));
+    }
+    for italic in ["italic", "(italic yes)", "bold italic", "(bold yes) (italic yes)"] {
+        let leaning = text(italic);
+        assert!(leaning[2] - leaning[0] > upright[2] - upright[0] + 0.1, "{italic}: {leaning:?} {upright:?}");
+    }
+    // `no` is not set.
+    assert!(same_bounds(text("(italic no)"), upright));
 }
 
 /// An unlocked footprint text is drawn at its own rotation, upside down if that is what it says.
@@ -1346,13 +1381,42 @@ fn a_wide_trace_reaches_the_copper_it_ends_on() {
     let imported = read_kicad(source.as_bytes(), "wide.kicad_pcb", &options, &mut load).unwrap();
     let area = layer_area(&imported, "Copper F.Cu", 0.035);
     // The via's ring, the strip from the ring's edge (a hair inside it) to 18, the pad's ring and
-    // the strip from 20 to the pad's edge at 29.
+    // the strip from 20 to the pad's edge at 29. The trace's free ends at 18 and 20 are round, half
+    // a 1 mm circle each (#26652); where the via and the pad cut it, it stops square.
     let ring = std::f64::consts::PI * (0.6 * 0.6 - 0.3 * 0.3);
     let strip = (18.0 - 10.6) * 1.0;
     let pad = std::f64::consts::PI * (1.0 - 0.6 * 0.6);
     let to_pad = (29.0 - 20.0) * 1.0;
-    let want = ring + strip + pad + to_pad;
+    let ends = std::f64::consts::PI * 0.5 * 0.5;
+    let want = ring + strip + pad + to_pad + ends;
     assert!(area > want - 0.02 && area < want + 0.02, "{area} vs {want}");
+}
+
+#[test]
+fn a_trace_ending_on_a_pad_edge_ends_square_clear_of_its_drill() {
+    // The trace stops exactly on the edge of a 2 mm pad, so nothing cuts it there. A round end of
+    // half its 1 mm width would reach x = 9.5, into the 1.2 mm drill that starts at x = 9.4.
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (segment (start 5 5) (end 9 5) (width 1.0) (layer "F.Cu") (net 1))
+      (footprint "test:TH" (layer "F.Cu") (at 10 5)
+        (pad "1" thru_hole rect (at 0 0) (size 2 2) (drill 1.2) (layers "F.Cu" "B.Cu"))))"#;
+    let options = KicadOptions { holes: KicadHoles::All, copper: KicadCopper::Mesh, components: false, silkscreen: false, ..Default::default() };
+    let mut load = |_: &str| Err("not used".to_string());
+    let imported = read_kicad(source.as_bytes(), "edge.kicad_pcb", &options, &mut load).unwrap();
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &imported.feature.kind else { panic!("expected a mesh import") };
+    for mesh in meshes.iter().filter(|mesh| mesh.name.starts_with("Copper F.Cu")) {
+        for p in mesh.positions.as_chunks::<3>().0 {
+            let off = (p[0] - 10.0).det_hypot(p[1] + 5.0);
+            assert!(off > 0.6 - 1e-3, "{}: copper at {p:?}, {off} mm from the drill's centre", mesh.name);
+        }
+    }
+    // The pad less its drill, the 4 mm strip up to the pad's edge, and the round half circle at
+    // the trace's free end at x = 5.
+    let pad = 4.0 - std::f64::consts::PI * 0.6 * 0.6;
+    let want = pad + 4.0 + std::f64::consts::PI * 0.5 * 0.5 / 2.0;
+    let area = layer_area(&imported, "Copper F.Cu", 0.035);
+    assert!((area - want).abs() < 0.005, "{area} vs {want}");
 }
 
 #[test]
@@ -1361,8 +1425,8 @@ fn via_regions_keep_analytic_circles() {
     assert_eq!(region.outer.segs.len(), 1);
     assert_eq!(region.holes.len(), 1);
     assert_eq!(region.holes[0].segs.len(), 1);
-    assert!(matches!(region.outer.segs[0], solidcraft_kernel::api::record::Seg2::Arc { .. }));
-    assert!(matches!(region.holes[0].segs[0], solidcraft_kernel::api::record::Seg2::Arc { .. }));
+    assert!(matches!(region.outer.segs[0], cad_values::Seg2::Arc { .. }));
+    assert!(matches!(region.holes[0].segs[0], cad_values::Seg2::Arc { .. }));
 }
 
 #[test]
@@ -1377,9 +1441,10 @@ fn trace_into_a_via_stops_at_its_drill() {
     let area = copper_area(&imported, "Copper F.Cu", 0.035);
     // The via's ring plus the trace from 10.5 (its 0.3 drill plus half the 0.4 stroke) to 16, with
     // nothing over the hole, not even the stroke's corner. They are one copper surface, so the
-    // piece of the strip that lies inside the ring's annulus counts once.
+    // piece of the strip that lies inside the ring's annulus counts once. Its free end at 16 is
+    // round, half a 0.4 mm circle (#26652).
     let ring = std::f64::consts::PI * (0.6 * 0.6 - 0.3 * 0.3);
-    let strip = 5.5 * 0.4;
+    let strip = 5.5 * 0.4 + std::f64::consts::PI * 0.2 * 0.2 / 2.0;
     assert!(area > ring + strip - 0.05 && area < ring + strip + 1e-6, "{area} vs {}", ring + strip);
 }
 
@@ -1394,9 +1459,10 @@ fn a_trace_crossing_a_hole_is_cut_at_the_hole() {
     let imported = read_kicad(source.as_bytes(), "via.kicad_pcb", &options, &mut load).unwrap();
     let area = copper_area(&imported, "Copper F.Cu", 0.035);
     // The ring plus the trace on either side of the hole (6 → 9.5 and 10.5 → 14), each end of the
-    // strip lying inside the ring's annulus counted once because it is one copper surface.
+    // strip lying inside the ring's annulus counted once because it is one copper surface. The free
+    // ends at 6 and 14 are round, half a 0.4 mm circle each (#26652).
     let ring = std::f64::consts::PI * (0.6 * 0.6 - 0.3 * 0.3);
-    let strip = 2.0 * 3.5 * 0.4;
+    let strip = 2.0 * 3.5 * 0.4 + std::f64::consts::PI * 0.2 * 0.2;
     assert!(area > ring + strip - 0.1 && area < ring + strip + 1e-6, "{area} vs {}", ring + strip);
 }
 
@@ -1544,7 +1610,7 @@ fn a_pad_offset_moves_the_copper_off_its_hole() {
 
 #[test]
 fn a_stroke_is_one_outline_with_mitered_corners() {
-    let region = stroke_region(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], 2.0, false).expect("a stroke outline");
+    let region = stroke_region(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], 2.0, false, None).expect("a stroke outline");
     assert!(region.holes.is_empty());
     let outline: Vec<[f64; 2]> = region.outer.polyline(1e-3).to_vec().into_iter().map(|p| [p.x, p.y]).collect();
     let has = |x: f64, y: f64| outline.iter().any(|p| (p[0] - x).abs() < 1e-9 && (p[1] - y).abs() < 1e-9);
@@ -1556,7 +1622,7 @@ fn a_stroke_is_one_outline_with_mitered_corners() {
     assert_eq!(outline.len(), 6, "{outline:?}");
 
     // A trace that comes back to its start is a ring, mitred at the seam as well.
-    let ring = stroke_region(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], 2.0, true).expect("a ring outline");
+    let ring = stroke_region(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], 2.0, true, None).expect("a ring outline");
     assert_eq!(ring.holes.len(), 1, "the inside of the ring is a hole");
     let outer: Vec<[f64; 2]> = ring.outer.polyline(1e-3).to_vec().into_iter().map(|p| [p.x, p.y]).collect();
     let inner: Vec<[f64; 2]> = ring.holes[0].polyline(1e-3).to_vec().into_iter().map(|p| [p.x, p.y]).collect();
@@ -1564,6 +1630,41 @@ fn a_stroke_is_one_outline_with_mitered_corners() {
     assert!(has(&outer, 11.0, 11.0) && has(&outer, -1.0, -1.0), "{outer:?}");
     assert!(has(&inner, 9.0, 9.0) && has(&inner, 1.0, 1.0), "{inner:?}");
     assert_eq!((outer.len(), inner.len()), (4, 4), "{outer:?} {inner:?}");
+}
+
+/// A track has round ends and round outside corners, as KiCad draws it: every point within half its
+/// width of its centre line, and no further (#26652).
+#[test]
+fn a_track_is_round_at_its_ends_and_corners() {
+    let path = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]];
+    let region = stroke_region(&path, 2.0, false, Some([true, true])).expect("a track outline");
+    assert!(region.holes.is_empty());
+    let outline: Vec<[f64; 2]> = region.outer.polyline(1e-3).to_vec().into_iter().map(|p| [p.x, p.y]).collect();
+    let has = |x: f64, y: f64| outline.iter().any(|p| (p[0] - x).abs() < 1e-9 && (p[1] - y).abs() < 1e-9);
+    // Half a circle beyond each end, and the inside of the corner where the legs' edges cross.
+    assert!(has(-1.0, 0.0) && has(10.0, 11.0), "{outline:?}");
+    assert!(has(9.0, 1.0), "{outline:?}");
+    // No point is further than half the width from the centre line: the outside corner is round,
+    // not a miter's point at (11, -1).
+    let off = |p: [f64; 2]| {
+        let along = |a: [f64; 2], b: [f64; 2]| {
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+            (p[0] - a[0] - t * dx).det_hypot(p[1] - a[1] - t * dy)
+        };
+        along(path[0], path[1]).min(along(path[1], path[2]))
+    };
+    assert!(outline.iter().all(|&p| (off(p) - 1.0).abs() < 1e-9), "{outline:?}");
+    // Two 2 x 10 stadiums meeting at a right angle: 2 (20 + pi) less their overlap 1 + 3 pi / 4.
+    let area = region.outer.signed_area().abs();
+    let expected = 39.0 + 1.25 * std::f64::consts::PI;
+    assert!((area - expected).abs() < 1e-3, "{area} against {expected}");
+    // Turning the other way, and a single leg: the same round ends.
+    let left = stroke_region(&[[0.0, 0.0], [10.0, 0.0], [10.0, -10.0]], 2.0, false, Some([true, true])).expect("a track outline");
+    assert!((left.outer.signed_area().abs() - expected).abs() < 1e-3);
+    let leg = stroke_region(&[[0.0, 0.0], [30.0, 0.0]], 1.0, false, Some([true, true])).expect("a track outline");
+    let area = leg.outer.signed_area().abs();
+    assert!((area - (30.0 + 0.25 * std::f64::consts::PI)).abs() < 1e-3, "{area}");
 }
 
 #[test]
@@ -1785,8 +1886,7 @@ fn base64_wrapped(bytes: &[u8]) -> String {
 
 /// A 10 x 20 x 30 mm box as a STEP file, packed the way KiCad embeds it (one zstd frame).
 fn packed_box_step() -> Vec<u8> {
-    let block = solidcraft_kernel::box_solid(solidcraft_kernel::api::record::Vec3::ZERO, solidcraft_kernel::api::record::Vec3::new(10.0, 20.0, 30.0))
-        .unwrap();
+    let block = solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10.0, 20.0, 30.0)).unwrap();
     let text = solidcraft_kernel::step_export(&[&block], "").unwrap();
     ruzstd::encoding::compress_to_vec(text.as_bytes(), ruzstd::encoding::CompressionLevel::Fastest)
 }
@@ -1944,7 +2044,7 @@ fn a_fill_s_bridges_to_its_holes_are_taken_out() {
         .filter(|(_, n)| **n == 1)
         .map(|((p, q), _)| {
             let (p, q) = (points[*p as usize], points[*q as usize]);
-            ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt()
+            ((p[0] - q[0]).det_powi(2) + (p[1] - q[1]).det_powi(2)).sqrt()
         })
         .sum();
     assert!((open - (64.0 + 16.0)).abs() < 1e-6, "open edges {open} mm: the bridge is drawn");
@@ -2300,7 +2400,7 @@ fn a_plated_half_hole_paints_its_wall_and_a_hole_near_the_edge_only_its_own() {
     // In the board's frame Y is KiCad's turned over: the half-hole is about (5, 0), the near hole
     // about (10, -8.999), and the board's side the near hole almost touches is y = -10.
     let (half, near) = (Vec2::new(5.0, 0.0), Vec2::new(10.0, -8.999));
-    let dist = |p: Vec2, q: Vec2| (p.x - q.x).hypot(p.y - q.y);
+    let dist = |p: Vec2, q: Vec2| (p.x - q.x).det_hypot(p.y - q.y);
     let (mut half_walls, mut near_walls) = (0, 0);
     for (face, source) in body.face_sources().expect("an extrusion knows its faces").iter().enumerate() {
         let Some(solidcraft_kernel::FaceSource::ExtrudeSide { segment, .. }) = source else { continue };
@@ -2540,4 +2640,27 @@ fn outline_strokes_charge_the_segment_limit_before_appending() {
         assert_eq!(limited.len(), MAX_OUTLINE_SEGMENTS);
         assert_eq!(&limited[MAX_OUTLINE_SEGMENTS - expected.len()..], expected.as_slice());
     }
+}
+
+/// A board that is a link beside its project, in the other case: the folder's listing holds
+/// regular files only, so the board is found by opening each name, as before the listing.
+#[cfg(unix)]
+#[test]
+fn a_project_finds_its_board_through_a_link() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-kicad-project-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("real.kicad_pcb"), "(kicad_pcb)").unwrap();
+    std::fs::write(dir.join("demo.kicad_pro"), "{}").unwrap();
+    std::os::unix::fs::symlink(dir.join("real.kicad_pcb"), dir.join("demo.KICAD_PCB")).unwrap();
+    let found = kicad_board_path(&dir.join("demo.kicad_pro")).unwrap();
+    if dir.join("DEMO.KICAD_PRO").exists() {
+        // A disk that ignores case (macOS) opens the link under either name, so the name in the
+        // project's own case, tried first, finds it: the same board.
+        assert_eq!(found, dir.join("demo.kicad_pcb"));
+        assert_eq!(std::fs::read_to_string(&found).unwrap(), "(kicad_pcb)");
+    } else {
+        assert_eq!(found, dir.join("demo.KICAD_PCB"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

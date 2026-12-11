@@ -206,18 +206,26 @@ fn bad_asks_are_refused() {
         Some(Error::Argument),
         "too many faces"
     );
-    // a tool the kernel refuses: a box not increasing, axes not square
+    // a tool the kernel refuses: a box not increasing, axes parallel
     let flat = plane([5.0, 0.0, 0.0], Y, Z, [1.0, 1.0], [0.0, 1.0]);
     let refused = split_body(&b, &flat).err();
     assert!(
         matches!(refused, Some(Error::Refused { reason, .. }) if !reason.is_empty()),
         "{refused:?}"
     );
-    let skew = plane([5.0, 0.0, 0.0], Y, [0.0, 1.0, 1.0], [0.0, 1.0], [0.0, 1.0]);
-    let refused = split_faces(&b, &o, &[0], &[skew]).err();
+    let parallel = plane([5.0, 0.0, 0.0], Y, Y, [0.0, 1.0], [0.0, 1.0]);
+    let refused = split_faces(&b, &o, &[0], &[parallel]).err();
     assert!(
         matches!(refused, Some(Error::Refused { reason, .. }) if !reason.is_empty()),
         "{refused:?}"
+    );
+    // axes not square: read as the plane's bilinear spline (solidcore-kernel from_parameters),
+    // a unit parallelogram at x = 5, y and y + z in [0, 1], which ends inside the face it meets
+    let skew = plane([5.0, 0.0, 0.0], Y, [0.0, 1.0, 1.0], [0.0, 1.0], [0.0, 1.0]);
+    assert_eq!(
+        split_faces(&b, &o, &[0], &[skew]).err(),
+        Some(Error::ToolStopsShort),
+        "a skew tool that stops short"
     );
 }
 

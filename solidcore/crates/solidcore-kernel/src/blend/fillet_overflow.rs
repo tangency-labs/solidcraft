@@ -535,7 +535,8 @@ fn side_line_through(
     blended: &[EdgeId],
     tol: f64,
 ) -> Result<Option<(EdgeId, VertexId)>> {
-    let mut found = None;
+    // the lines that hold the point, each with its distance from it
+    let mut found: Vec<(f64, EdgeId, VertexId)> = Vec::new();
     for e in face::p4::edges(b, f, None, false, None)? {
         if blended.contains(&e) {
             continue;
@@ -559,20 +560,30 @@ fn side_line_through(
         if off.length() > tol {
             continue;
         }
-        if found.is_some() {
-            return Err(SolidError::blend(
-                OP,
-                BlendFailure::ExtensionEndOnTwoSideLines,
-            ));
-        }
         let foot = if point.distance(a) <= point.distance(bb) {
             sv
         } else {
             ev
         };
-        found = Some((e, foot));
+        found.push((off.length(), e, foot));
     }
-    Ok(found)
+    // Not the fork's (SolidCraft #27668): a point just past a vertex of the face on one
+    // edge's line lies within `tol` of the line of the next edge there too. Two lines that
+    // share the foot are told apart by which holds the point (the other's distance from it
+    // is the point's run past the vertex, seen across that line): the nearer by more than a
+    // hundredth of `tol`. Two lines as near as that are still two.
+    found.sort_by(|x, y| x.0.total_cmp(&y.0));
+    match found.as_slice() {
+        [] => Ok(None),
+        [(_, e, foot)] => Ok(Some((*e, *foot))),
+        [(d0, e, foot), (d1, _, other), ..] if foot == other && d1 - d0 > 0.01 * tol => {
+            Ok(Some((*e, *foot)))
+        }
+        _ => Err(SolidError::blend(
+            OP,
+            BlendFailure::ExtensionEndOnTwoSideLines,
+        )),
+    }
 }
 
 /// `sm_OffRun`: a run of a kept rail off its support face, in the material: its curve, and
@@ -1108,6 +1119,27 @@ pub fn extend(
                 }
                 if done {
                     ways.push(way);
+                }
+            }
+        }
+
+        // Not the fork's (SolidCraft #27668): no way round, and one of the two side edges
+        // itself runs from one end's foot to the other's (an end rib of a blend left open
+        // at an end of mixed convexity, on the end face continued into the material: from
+        // its rail's end on the side edge's line continued, to its other rail's end on the
+        // line of the end face's edge with the blend's other face; the two edges meet at
+        // the blended edge's end): the way is back along that side edge
+        if ways.is_empty() {
+            if let (Some(f0), Some(f1)) = (feet[0], feet[1]) {
+                for side in sides.iter().flatten() {
+                    let (s, t) = ends_of(target, *side)?;
+                    if f0 != f1 && ((s == f1 && t == f0) || (s == f0 && t == f1)) {
+                        ways.push(Way {
+                            edges: vec![*side],
+                            verts: vec![f1, f0],
+                        });
+                        break;
+                    }
                 }
             }
         }

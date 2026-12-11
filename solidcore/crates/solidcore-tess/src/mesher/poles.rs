@@ -32,6 +32,12 @@ pub(crate) struct Face {
     /// Calls of the kernel's classifier made, for the tests.
     #[cfg(test)]
     asked: std::sync::atomic::AtomicUsize,
+    /// Evaluations of the surface through the face ([`Face::derivs`]), for the tests.
+    #[cfg(test)]
+    evaluated: std::sync::atomic::AtomicUsize,
+    /// Divisions made along u and v ([`super::uv::divide`]), for the tests.
+    #[cfg(test)]
+    divided: [std::sync::atomic::AtomicUsize; 2],
 }
 
 impl Face {
@@ -45,6 +51,10 @@ impl Face {
             refused: Mutex::new(None),
             #[cfg(test)]
             asked: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            evaluated: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            divided: [const { std::sync::atomic::AtomicUsize::new(0) }; 2],
         }
     }
 
@@ -143,6 +153,33 @@ impl Face {
     #[cfg(test)]
     pub(crate) fn asked(&self) -> usize {
         self.asked.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The evaluator's point and derivatives, counted.
+    #[cfg(test)]
+    pub(crate) fn derivs(&self, u: f64, v: f64) -> Option<(solidcore::Vec3, solidcore::Vec3, solidcore::Vec3)> {
+        self.evaluated.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.eval.derivs(u, v)
+    }
+
+    /// Evaluations made so far.
+    #[cfg(test)]
+    pub(crate) fn evaluated(&self) -> usize {
+        self.evaluated.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// One more division along `d`.
+    #[cfg(test)]
+    pub(crate) fn count_division(&self, d: usize) {
+        if let Some(n) = self.divided.get(d) {
+            n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Divisions made so far along u and v.
+    #[cfg(test)]
+    pub(crate) fn divided(&self) -> [usize; 2] {
+        self.divided.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
     }
 }
 

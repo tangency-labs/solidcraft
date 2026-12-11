@@ -31,7 +31,7 @@ fn the_harness_takes_english_as_the_system_language() {
 fn every_dialog_opens_at_the_right_within_its_width_limits() {
     let mut bad = Vec::new();
     let mut seen = 0;
-    for spec in solidcraft_engine::command_specs() {
+    for spec in solidcraft_engine_app::command_specs() {
         if spec.tab.is_empty() || spec.tab == "SKETCH" {
             continue;
         }
@@ -202,12 +202,18 @@ fn finish_sketch_stays_at_the_right_when_groups_collapse() {
 /// Pick the rectangle of a real image, move the placement on paper, then delete and undo it.
 #[test]
 fn a_placed_sheet_image_can_be_picked_dragged_deleted_and_restored() {
+    for (width, height) in [(1280, 720), (960, 640)] {
+        placed_sheet_image_interactions(width, height);
+    }
+}
+
+fn placed_sheet_image_interactions(width: u32, height: u32) {
     use solidcraft_engine::{Sel, doc::ids};
     use solidcraft_ui_egui::{drawing_sheet_page, fonts, workspace};
 
     let mut h = Harness::new();
     h.app.home.open = false;
-    h.call("ui.resize", json!({"width":1280,"height":720}));
+    h.call("ui.resize", json!({"width":width,"height":height}));
     let file = h.dir.join("inspection.png");
     image::RgbImage::from_pixel(60, 40, image::Rgb([41, 98, 134])).save(&file).unwrap();
     h.app.run("solid.box", json!({"length":80,"width":50,"height":30})).unwrap();
@@ -224,14 +230,14 @@ fn a_placed_sheet_image_can_be_picked_dragged_deleted_and_restored() {
     fonts::setup_fonts(&h.ctx);
     solidcraft_theme::apply(&h.ctx);
     h.ctx.enable_accesskit();
-    let size = egui::vec2(1280.0, 720.0);
+    let size = egui::vec2(width as f32, height as f32);
     let mut textures = std::collections::HashMap::new();
     let mut frame = |h: &mut Harness, events, picture: Option<&str>| {
         let out = crate::raster::paint_at(h, &mut textures, events, size);
         if let (Some(name), Some(dir)) = (picture, std::env::var_os("SOLIDCRAFT_SHEET_IMAGE_CAPTURE")) {
             let dir = std::path::PathBuf::from(dir);
             std::fs::create_dir_all(&dir).unwrap();
-            crate::raster::raster(h, &textures, out).save(dir.join(format!("{name}.png"))).unwrap();
+            crate::raster::raster(h, &textures, out).save(dir.join(format!("{name}-{width}x{height}.png"))).unwrap();
         }
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);

@@ -1016,14 +1016,12 @@ fn boxed(doc: &mut Document, component: u64, suppressed: bool) -> u64 {
 /// A rectangle sketch in `component`, and an extrude of it, suppressed or not: the sketch's id.
 fn sketched(doc: &mut Document, component: u64, extrude_suppressed: Option<bool>) -> u64 {
     let mut sketch = solidcraft_sketch::Sketch::new();
-    let corners: Vec<_> = [(0., 0.), (5., 0.), (5., 5.), (0., 5.)]
-        .into_iter()
-        .map(|(x, y)| sketch.add_point(solidcore_record::Vec2::new(x, y), None).unwrap())
-        .collect();
+    let corners: Vec<_> =
+        [(0., 0.), (5., 0.), (5., 5.), (0., 5.)].into_iter().map(|(x, y)| sketch.add_point(cad_values::Vec2::new(x, y), None).unwrap()).collect();
     for i in 0..4 {
         sketch.add_line_pts(corners[i], corners[(i + 1) % 4], None).unwrap();
     }
-    let plane = crate::PlaneRef::Custom { plane: solidcore_record::Plane::XY };
+    let plane = crate::PlaneRef::Custom { plane: cad_values::Plane::XY };
     let sk = doc.add_feature(crate::FeatureKind::Sketch { plane, sketch }, None).unwrap();
     doc.feature_mut(sk).unwrap().component = component;
     if let Some(suppressed) = extrude_suppressed {
@@ -1318,4 +1316,25 @@ fn parallel_bom_mass_matches_sequential_body_volumes_bit_for_bit() {
     assert!(matches!(par_bom.total.mass, Mass::Grams(g) if g > 0.0));
     assert_eq!(mass_bits(par_comp.0), mass_bits(seq_comp.0));
     assert_eq!(par_comp.1, seq_comp.1);
+}
+
+/// A body weighed while its watcher asked to stop (a bill of materials listed in a job that was
+/// cancelled) gets no volume, and keeps none: the next list, not stopped, weighs it, as a body
+/// shares its measure with every copy of the model.
+#[test]
+fn a_volume_a_cancel_stopped_is_measured_again() {
+    let mut doc = Document::default();
+    let (part, _) = add(&mut doc, "Part", 0);
+    boxed(&mut doc, part, false);
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let progress = std::sync::Arc::new(crate::progress::Progress::default());
+    progress.cancel();
+    let stopped = crate::progress::watch(progress, || state.bodies.iter().map(ModelBody::volume).collect::<Vec<_>>());
+    assert_eq!(stopped, vec![None]);
+    let mut tree = Tree::new(&doc, &state);
+    let bom = list(&mut tree, &Request { mass: true, ..Request::default() }).unwrap();
+    assert!(matches!(bom.total.mass, Mass::Grams(g) if g > 0.0), "{:?}", bom.total.mass);
+    assert!(state.bodies.iter().all(|b| b.volume().is_some_and(|v| (v - 1000.0).abs() < 1e-6)));
 }

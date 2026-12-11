@@ -30,6 +30,9 @@ pub struct ExportParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub path: Option<String>,
+    /// With a path, refuse an existing destination when true (false when not given).
+    #[serde(default)]
+    pub new_file: bool,
     /// PNG only: its resolution in dots per inch, 25 to 2400 (the sheet's own when not given).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
