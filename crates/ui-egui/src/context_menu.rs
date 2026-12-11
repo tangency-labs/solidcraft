@@ -2912,7 +2912,10 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
     }
     let p = item.params.as_ref().unwrap_or(&Value::Null);
     let bodies = strs(p, "bodies");
-    if crate::context_menu_view::run(app, item, p, &bodies, at) || crate::context_menu_browser::run(app, item, p, &bodies, at) {
+    if crate::context_menu_view::run(app, item, p, &bodies, at)
+        || crate::context_menu_browser::run(app, item, p, &bodies, at)
+        || crate::context_menu_history::run(app, item, p, &bodies, at)
+    {
         return;
     }
     let p = p.clone();
@@ -3042,17 +3045,6 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             crate::dialogs_insert_design::open(app, path, note);
         }
         "ui.insertBrowse" => app.pick_design_to_insert(),
-        "ui.copyMessage" => {
-            if let Some(text) = id_of(&p, "feature").and_then(|f| crate::timeline::feature_message(app, f)) {
-                crate::edit_clipboard::leave_text(app, text);
-            }
-        }
-        "ui.deleteFeatures" | "ui.deleteAfterMarker" => {
-            let ids: Vec<u64> = p.get("features").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
-            if !ids.is_empty() {
-                crate::timeline::delete_features(app, ids);
-            }
-        }
         "ui.tangentChain" => tangent_chain(app),
         "ui.clear" => drop(app.run("select.clear", json!({}))),
         // One command for the whole selection: all fixed unless all already are.
@@ -3074,28 +3066,6 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             // Picked here, an order sets what the Parts Library's Sort by menu sets.
             if let Some(sort) = p.get("sort").and_then(Value::as_str).and_then(crate::prefs::LibrarySort::from_id) {
                 app.preferences.library_sort = sort;
-            }
-        }
-        "ui.historyPlayButton" => {
-            if let Err(e) = crate::prefs::set(app, &json!({ "history_play_button": p["show"] })) {
-                app.set_status(e, true);
-            }
-        }
-        "ui.historyTransport" => {
-            if let Some(control) = crate::ui_kit::HistoryTransport::WITH_PLAY.into_iter().find(|c| Some(c.id()) == p["control"].as_str()) {
-                crate::timeline::run_transport(app, control);
-            }
-        }
-        "ui.historyShowHidden" => app.tree.history_show_hidden = p["show"].as_bool().unwrap_or(false),
-        "ui.historyClear" => crate::timeline::clear_history(app),
-        "ui.timeline2dCellDots" | "ui.timeline2dActivation" | "ui.timeline2dUnsuppress" => {
-            let (field, value) = match item.id.as_str() {
-                "ui.timeline2dCellDots" => ("timeline_2d_cell_dots", &p["on"]),
-                "ui.timeline2dActivation" => ("timeline_2d_component_activation", &p["on"]),
-                _ => ("timeline_2d_unsuppress_mode", &p["mode"]),
-            };
-            if let Err(e) = crate::prefs::set(app, &json!({ field: value })) {
-                app.set_status(e, true);
             }
         }
         id if matches!(id, "ui.workspace" | "ui.workspace.design" | "ui.workspace.render" | "ui.workspace.drawing")
@@ -4546,6 +4516,18 @@ mod tests {
         let activate = items(&h.app, &Target::Component { id: component }).into_iter().find(|item| item.id == "ui.activate").unwrap();
         run_item(&mut h.app, &activate, Pos2::ZERO);
         assert_eq!(h.app.session.active_component, component);
+    }
+
+    #[test]
+    fn history_controls_toggle_hidden_entries_through_run_item() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", json!({"name": "Bracket", "activate": false})).unwrap();
+        h.app.run("component.hide_history", json!({"component": "Bracket"})).unwrap();
+        for show in [true, false] {
+            let toggle = items(&h.app, &Target::HistoryControls).into_iter().find(|item| item.id == "ui.historyShowHidden").unwrap();
+            run_item(&mut h.app, &toggle, Pos2::ZERO);
+            assert_eq!(h.app.tree.history_show_hidden, show);
+        }
     }
 
     /// #18263: a Browser row's menu frames that row, whichever bodies were selected before.
