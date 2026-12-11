@@ -410,7 +410,8 @@ fn corner_of(a: Tangent, b: Tangent, c: Tangent, tangent_sine: f64) -> Option<Ve
 /// A class a local operation's reach is bounded on: a plane, or a cone (a cylinder for
 /// `tan_angle = 0`) or a sphere, as [`Implicit`] holds them, a bare B-spline net or the offset
 /// of one ([`net::Net`]), or a torus ([`Implicit::Torus`]), whose sections are quartics: it is
-/// bounded only kept, beside a moved plane ([`plane_torus_piece`]), and refused anywhere else.
+/// bounded only kept, beside a moved plane ([`plane_torus_piece`]) or at a corner with a plane
+/// and a quadric ([`quadric::meet`]), and refused anywhere else.
 #[derive(Debug, Clone)]
 enum Exact {
     Plane(Tangent),
@@ -4060,7 +4061,8 @@ struct Corner {
 /// cylinders on one axis direction or of a cone and a cylinder on one axis line, or the farther
 /// of the two of a sphere and a cylinder whose axis holds its centre
 /// ([`quadric::Radical::planes`]), otherwise by [`quadric::meet`];
-/// three quadrics nowhere where two are parallel;
+/// three quadrics nowhere where two are parallel; a plane, a kept torus and a quadric by
+/// [`quadric::meet`];
 /// anything else, or a meeting with a net not proved, is `refuse`d), and each moved
 /// surface's distance from the vertex (a moved net's: the farthest meeting found on it
 /// there), are taken into `found`. Decisions about near-parallel pairs record their
@@ -4099,8 +4101,8 @@ fn corner(
         }
         others.push((f, c));
     }
-    // a torus is bounded only kept and beside one plane at an edge: moved, or one of three
-    // surfaces at a corner, it has no bound here
+    // a torus is bounded only kept, beside one plane at an edge or with a plane and a
+    // quadric at a corner: moved, it has no bound here
     let torus_moved = |f: Option<FaceId>, c: &Exact| matches!(c, Exact::Torus(_)) && is_moved(f);
     if torus_moved(at.own, &a) || others.iter().any(|(f, c)| torus_moved(Some(*f), c)) {
         return Err(refuse());
@@ -4117,9 +4119,6 @@ fn corner(
     for (i, (fc, c)) in others.iter().enumerate() {
         for (fd, d) in others.iter().skip(i + 1) {
             let three = [&a, c, d];
-            if three.iter().any(|x| matches!(x, Exact::Torus(_))) {
-                return Err(refuse());
-            }
             let planes: Vec<Tangent> = three
                 .iter()
                 .filter_map(|x| match x {
@@ -4141,9 +4140,33 @@ fn corner(
                     _ => None,
                 })
                 .collect();
+            // a kept torus is bounded at a corner only with a plane and a quadric, below
+            let tori: Vec<Implicit> = three
+                .iter()
+                .filter_map(|x| match x {
+                    Exact::Torus(t) => Some(*t),
+                    _ => None,
+                })
+                .collect();
+            if !tori.is_empty() && (planes.len() != 1 || quadrics.len() != 1) {
+                return Err(refuse());
+            }
             let reach = match (planes.as_slice(), quadrics.as_slice(), nets.as_slice()) {
                 (&[x, y, z], [], []) => corner_of(x, y, z, at.tangent_sine)
                     .map(|meeting| corner_distance(p, meeting, [x, y, z])),
+                // a plane, a kept torus and a quadric (solidcraft#29694: a notch across the rim
+                // of a half torus's flat face): where the torus and the quadric meet in the
+                // plane, proved by Krawczyk's operator as for two quadrics
+                (&[plane], [q], []) => {
+                    let [t] = tori.as_slice() else {
+                        return Err(refuse());
+                    };
+                    let section = quadric::Section::corner(p, plane.point, plane.raw);
+                    match quadric::meet(k, t, q, section, section, Ivl::from(0.0))? {
+                        Some(meeting) => Some(meeting.distance.hi),
+                        None => return Err(refuse()),
+                    }
+                }
                 (&[x, y], [q], []) => {
                     let meeting = corner_with_quadric(p, x, y, q, at.tangent_sine, at.tolerance);
                     match meeting {
