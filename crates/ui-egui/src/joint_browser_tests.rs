@@ -1687,4 +1687,14 @@ fn delete_after_picking_a_joint_leaves_the_note_that_was_selected() {
     h.frames(3);
     assert_eq!(h.app.session.doc.notes.len(), 1, "the note stays");
     assert!(h.app.session.doc.assembly.joints.iter().all(|j| j.id != hinge), "the joint goes");
+    // In a workspace with no model view, nothing has let the note go before the key.
+    let glue = id(&h, "Glue");
+    crate::model_notes::select(&mut h.app, Some(note));
+    h.app.tree.picked_joints = vec![glue];
+    crate::delete::delete_selection(&mut h.app);
+    assert_eq!(h.app.session.doc.notes.len(), 1, "the note still stays");
+    // A History folder picked earlier goes when a note is selected: Delete takes the note.
+    h.app.tree.picked_timeline_groups = vec![1];
+    crate::model_notes::select(&mut h.app, Some(note));
+    assert!(h.app.tree.picked_timeline_groups.is_empty());
 }

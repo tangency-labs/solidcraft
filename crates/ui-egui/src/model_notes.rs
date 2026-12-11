@@ -192,6 +192,10 @@ pub(crate) fn delete_selected(app: &mut SolveApp) -> bool {
     if app.viewport.notes.owner != app.session.uid {
         app.viewport.notes.selected = None;
     }
+    // A row picked in the Browser since, in a workspace with no model view to let the note go.
+    if !app.tree.picked_components.is_empty() || !app.tree.picked_canvases.is_empty() || !app.tree.picked_joints.is_empty() {
+        app.viewport.notes.selected = None;
+    }
     let Some(note) = app.viewport.notes.selected.take() else { return false };
     if app.session.doc.notes.iter().any(|n| n.id == note)
         && let Err(why) = app.run("note.delete", json!({ "note": note }))
@@ -236,6 +240,8 @@ pub(crate) fn select(app: &mut SolveApp, note: Option<u64>) {
         app.tree.picked_components.clear();
         app.tree.picked_canvases.clear();
         app.tree.picked_joints.clear();
+        app.tree.picked_links.clear();
+        app.tree.picked_timeline_groups.clear();
     }
     app.viewport.notes.selected = note;
     app.viewport.notes.owner = app.session.uid;
