@@ -1401,7 +1401,10 @@ mod tests {
         let want = arc_length(&record, Some([0.0, std::f64::consts::TAU])).unwrap();
         assert_eq!(len, want);
         let circle = ellipse_length_in_plane(center, [6.0, 2.0, 3.0], normal, 5.0).unwrap();
-        assert!((circle - 10.0 * std::f64::consts::PI).abs() < 1e-9, "{circle}");
+        assert!(
+            (circle - 10.0 * std::f64::consts::PI).abs() < 1e-9,
+            "{circle}"
+        );
         assert_eq!(
             ellipse_length_in_plane(center, center, normal, 3.0),
             Err(Error::Argument)
