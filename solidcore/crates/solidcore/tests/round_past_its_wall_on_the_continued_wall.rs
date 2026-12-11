@@ -30,6 +30,7 @@ use solidcore::kernel::UpstreamFixes;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
 use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
+use solidcore::offset::offset_faces::OffsetFacesExecutive;
 use solidcore::primitive::api_primitives::{create_box, create_cylinder};
 use solidcore::query::api_queries::edge_closest_point;
 use solidcore::surface::surface::p4::NoObject;
@@ -37,7 +38,7 @@ use solidcore::surface::surface::p5::DropPointOptions;
 use solidcore::topology::brep::p1::regions;
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
-use solidcore::topology::{face, EdgeId};
+use solidcore::topology::{edge, face, vertex, EdgeId, FaceId};
 use solidcore::{Brep, Kernel, SolidError};
 use std::f64::consts::PI;
 
@@ -142,7 +143,7 @@ fn holds(k: &mut Kernel, b: &mut Brep, faces: usize, want: f64, rel: f64) {
 }
 
 /// The round's face: the one face not on a plane.
-fn round_face(k: &Kernel, b: &Brep) -> solidcore::topology::FaceId {
+fn round_face(k: &Kernel, b: &Brep) -> FaceId {
     let mut found = None;
     for f in b.faces().ids() {
         let s = face::p2::surface(b, f).unwrap().unwrap();
@@ -430,4 +431,54 @@ fn rolling_past_the_disc_round_is_on_the_continued_wall() {
     let mut b = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), big, t).unwrap();
     round_rolling_past(&mut k, &mut b, [0.0, big, t], r).unwrap();
     holds(&mut k, &mut b, 3, continued, 1e-9);
+}
+
+/// The plane face whose vertices are all at height `z`.
+fn face_at_height(b: &Brep, z: f64) -> FaceId {
+    b.faces()
+        .ids()
+        .find(|&f| {
+            face::p2::surface(b, f).unwrap().is_some_and(|s| {
+                s.is_kind_of(solidcore::surface::plane::Plane::TYPE)
+                    .unwrap()
+            }) && face::p4::edges(b, f, None, false, None)
+                .unwrap()
+                .into_iter()
+                .all(|e| {
+                    let (s, _) = edge::start_end_vertices(b, e).unwrap();
+                    (vertex::point(b, s.unwrap()).unwrap().z - z).abs() < 1e-6
+                })
+        })
+        .expect("a face at that height")
+}
+
+/// Offset Face / Move Face rolls a round it moves again in a session of its own, which rolls
+/// past (#30466: a session nobody asks keeps no edge, as designs saved before the choice were
+/// built). #30466's box with its top front edge rounded r 8, which fits the 10 mm front, then
+/// the top offset by -4: the round follows the top and is now bigger than the 6 mm front, so it
+/// rolls past on the front continued, swallowing the bottom edge: the 40 x 30 x 6 box less
+/// [`lost_on_continued_wall`] at t = 6 over the 40.
+#[test]
+fn a_round_a_moved_face_makes_too_big_rolls_past_when_it_is_rolled_again() {
+    let r = 8.0;
+    let mut k = kernel();
+    let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 10.0).unwrap();
+    round(&mut k, &mut b, [20.0, 0.0, 10.0], r).unwrap();
+    let top = face_at_height(&b, 10.0);
+    let mut ex = OffsetFacesExecutive::new();
+    let moved = ex.offset_faces(&mut k, &mut b, &[top], -4.0);
+    assert!(
+        moved.is_ok(),
+        "{moved:?}: {:?} {}",
+        ex.refusal(),
+        ex.reason()
+    );
+    assert_eq!(ex.followed_blends(), 1, "the round followed the top");
+    holds(
+        &mut k,
+        &mut b,
+        6,
+        7200.0 - 40.0 * lost_on_continued_wall(6.0, r),
+        1e-9,
+    );
 }

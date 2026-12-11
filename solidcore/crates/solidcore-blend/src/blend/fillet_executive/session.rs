@@ -3759,9 +3759,18 @@ impl<'target> FilletSession<'target> {
     }
 
     /// Whether a lone round bigger than a face beside its edge keeps that face's far edge
-    /// (`true`, the default: the ball touches the edge and stays tangent to the other face,
+    /// (`true`: the ball touches the edge and stays tangent to the other face,
     /// [`crate::blend::fillet_outline`]) or rolls past it on the face continued and is trimmed
-    /// at its crease (`false`, how designs saved before #30466 were built). Set it before
+    /// at its crease (`false`, the default, how designs saved before #30466 were built, and
+    /// what a session nobody asks does: a reblend after a moved face, a sub-session).
+    ///
+    /// Whether it is on.
+    #[must_use]
+    pub fn keeps_edges(&self) -> bool {
+        self.executive.keep_edges
+    }
+
+    /// Sets it. Set it before
     /// [`Self::create_corners`], which decides it.
     pub fn set_keep_edges(&mut self, keep: bool) {
         self.executive.keep_edges = keep;

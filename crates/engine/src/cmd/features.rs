@@ -9128,6 +9128,41 @@ mod corner_tests {
         assert!(e.contains("unknown overflow `keep` (keep_edges or roll_past)"), "{e}");
     }
 
+    /// A design saved before `overflow` (no field) whose fillet is moved by an Offset Face: the
+    /// 40 x 30 x 10 box's top front edge rounded r 8 (it fits the 10 mm front), then the top
+    /// offset by -4. The offset rolls the round again, now bigger than the 6 mm front, and it
+    /// rolls past, as before #30466: the 40 x 30 x 6 box less
+    /// `6 xm + r (r - xm) - ∫₀^(r-xm) sqrt(r² - u²) du`, xm = r - sqrt(r² - (r - 6)²), over 40.
+    #[test]
+    fn an_old_design_s_fillet_moved_by_an_offset_face_rolls_past() {
+        let r: f64 = 8.0;
+        let q = |u: f64| (u * (r * r - u * u).sqrt() + r * r * (u / r).det_asin()) / 2.0;
+        let xm = r - (r * r - (r - 6.0) * (r - 6.0)).sqrt();
+        let want = 7200.0 - 40.0 * (6.0 * xm + r * (r - xm) - q(r - xm));
+        let mut s = Session::default();
+        run(&mut s, "solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "B"}));
+        run(&mut s, "solid.fillet", &json!({"edges": [[20, 0, 10]], "radius": r}));
+        run(&mut s, "solid.offset_face", &json!({"faces": [[30, 25, 10]], "distance": -4}));
+        fn without_overflow(v: &mut Value) {
+            match v {
+                Value::Object(m) => {
+                    m.remove("overflow");
+                    m.values_mut().for_each(without_overflow);
+                }
+                Value::Array(a) => a.iter_mut().for_each(without_overflow),
+                _ => {}
+            }
+        }
+        let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        without_overflow(&mut old);
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+        let body = reopened.world_state().unwrap().body("B").unwrap().body.clone();
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        let m = solidcraft_kernel::measure(&body).unwrap();
+        assert!((m.volume - want).abs() < 1e-9 * want, "{} vs roll_past {want}", m.volume);
+        assert!((m.bbox.min.y - xm).abs() < 1e-9, "the bottom edge moves in to {xm}");
+    }
+
     /// `solid.fillet turn?: auto|mitre|swept` on the four base edges of a 10 x 10 x 5 boss on a
     /// 40 x 30 x 10 plate, r 1: at each upright boss edge the two rounds turn round it. Each base
     /// edge gains the spandrel A = (1 - π/4) r² along its 10, and the corners the rounds' part
