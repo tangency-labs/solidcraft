@@ -635,6 +635,10 @@ mod tests {
                     let area = |r: f64| under(r, 6.) - under(r, 2.);
                     let want = 2. * 5. * (area(11.) - area(10.));
                     assert!((volume(&raised) - want).abs() < 1e-6, "from y {y}: {} vs {want}", volume(&raised));
+                    // Debossed, the same prisms sink from radius 10 to 9.
+                    let sunk = emboss_on_face(&post, wall(&post), at, &facing_y(y), &letters, -1., direction, false).unwrap();
+                    let want = 2. * 5. * (area(10.) - area(9.));
+                    assert!((volume(&post) - volume(&sunk) - want).abs() < 1e-6, "sunk from y {y}: {} vs {want}", volume(&post) - volume(&sunk));
                 }
             }
         }

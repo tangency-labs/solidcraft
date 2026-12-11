@@ -54,7 +54,9 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         Kind::Emboss { depth, deboss, offset_x, offset_y, angle, direction, stop_at_edge } => {
             // An Emboss saved before Direction (#21423) shows neither card until one is chosen.
             let help = if *direction > 1 { tr!("ui.emboss_direction_unset") } else { tr!("ui.emboss_direction_help") };
-            vec![
+            // The wrap the note tells of is Normal to face's, or that of an Emboss from before Direction.
+            let wraps = *direction != 0;
+            let mut fields = vec![
                 Field::expr("depth", "Depth", depth, ""),
                 Field::binary("type", "Type", deboss, ["Emboss", "Deboss"]),
                 Field::control(
@@ -70,8 +72,11 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 Field::expr("offset_x", "Offset X", offset_x, solidcraft_ui_text::tr_label("none")),
                 Field::expr("offset_y", "Offset Y", offset_y, solidcraft_ui_text::tr_label("none")),
                 Field::expr("angle", "Angle", angle, solidcraft_ui_text::tr_label("none")),
-                Field::hint("wrap_note", tr!("ui.emboss_wrap_note")),
-            ]
+            ];
+            if wraps {
+                fields.push(Field::hint("wrap_note", tr!("ui.emboss_wrap_note")));
+            }
+            fields
         }
         Kind::Draft { angle } => vec![Field::expr("angle", "Angle", angle, "")],
         Kind::OffsetPlane { offset } if !through_point => vec![Field::expr("offset", "Distance", offset, "")],

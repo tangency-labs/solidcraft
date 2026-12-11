@@ -932,7 +932,7 @@ keyword_param!(
     "direction",
     &["normal_to_sketch", "normal_to_face"],
     "normal_to_sketch or normal_to_face",
-    "Which way the profiles are raised: pushed straight along the sketch's normal, their walls along it on any face, a cylinder wall included (normal_to_sketch), or laid on the target face keeping their size and raised along its normal (normal_to_face: exact on planes and cylinders, where they wrap with radial walls, within 10% on other faces or refused; needs a target face). Left out: the emboss as built before Direction. Any case."
+    "Which way the profiles are raised: pushed straight along the sketch's normal, their walls along it on any face, a cylinder wall included (normal_to_sketch), or laid on the target face keeping their size and raised along its normal (normal_to_face: exact on planes and cylinders, where they wrap with radial walls, within 10% on other faces or refused; needs a target face). Left out: the emboss as built before Direction (with one target face and no stop at the edge; otherwise normal_to_sketch). Any case."
 );
 keyword_param!(
     /// `solid.dome`'s `shape`.

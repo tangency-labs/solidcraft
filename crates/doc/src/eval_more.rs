@@ -79,6 +79,17 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                             apply_emboss_pieces(mb.traced(), pieces, signed)?
                         }
                     }
+                } else if direction.is_some_and(|d| d.is_normal_to_sketch())
+                    && !*stop_at_edge
+                    && hits.len() == 1
+                    && solidcraft_feature_plastic::emboss::cylinder_emboss_anchor(&mb.body, hits[0].0, hits[0].1).is_err()
+                {
+                    // Normal to sketch on one face that is not a cylinder wall is the projection,
+                    // built in pieces so each boolean keeps its lineage.
+                    let (face_index, point) = hits[0];
+                    let at = solidcraft_feature_plastic::emboss::emboss_anchor(&mb.body, face_index, point)?;
+                    let pieces = solidcraft_feature_plastic::emboss::emboss_project_pieces(&mb.body, face_index, at, &plane, &regions, signed)?;
+                    apply_emboss_pieces(mb.traced(), pieces, signed)?
                 } else {
                     // A Direction, Stop at face edge or several target faces (#21423).
                     let result = solidcraft_feature_plastic::emboss::emboss_on_faces(&mb.body, &hits, &plane, &regions, signed, way, *stop_at_edge)?;
