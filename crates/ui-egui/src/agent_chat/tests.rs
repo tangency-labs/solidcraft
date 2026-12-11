@@ -964,6 +964,33 @@ fn the_chat_may_read_the_design_revision_without_a_notice_or_change() {
     }
 }
 
+/// #29607: the agent's tools subscribe to design changes when they start, often with no message
+/// in progress. The chat lets them, says nothing about it and counts no change; the reply names
+/// the design as `document.revision` does. A subscription sent as a list is still refused.
+#[test]
+fn the_chat_lets_the_agents_tools_subscribe_without_a_notice_or_a_turn() {
+    let (mut app, tx) = app_in_a_turn();
+    let get = |r: Receiver<Value>| r.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    let expected = app.session.execute("document.revision", &json!({})).unwrap();
+    let items_before = app.agent_chat.items.len();
+    let reply = ask(&tx, "control.subscribe", json!({}));
+    frame(&mut app);
+    let response = get(reply);
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(response["result"]["document_id"], expected["document_id"], "{response}");
+    assert!(response["result"]["revision"].is_u64(), "{response}");
+    assert_eq!(app.agent_chat.items.len(), items_before, "a subscription must not add a refusal notice");
+    assert_eq!(app.agent_chat.turn.as_ref().unwrap().changes, 0);
+    end_turn(&mut app);
+    let items_before = app.agent_chat.items.len();
+    let between = ask(&tx, "control.subscribe", json!({}));
+    let listed = ask(&tx, "control.subscribe", json!([true]));
+    frame(&mut app);
+    assert_eq!(get(between)["ok"], true, "no message in progress is needed to watch the design");
+    assert!(get(listed)["error"].as_str().is_some_and(|e| e.contains("named fields")));
+    assert_eq!(app.agent_chat.items.len(), items_before);
+}
+
 #[test]
 fn identical_gate_refusals_fold_within_one_turn() {
     let (mut app, tx) = app_in_a_turn();
@@ -1044,6 +1071,21 @@ fn merging_finds_the_turns_start_when_the_history_was_trimmed() {
     let start = UndoMark::of(&[step(1), step(2), step(3)]);
     let mut undo = vec![step(3), step(4), step(5)];
     assert_eq!(merge_undo(&mut undo, &docs[3], &start, "Agent"), 2);
+}
+
+/// What the chat keeps of the undo history says where it stood, without the model its top step
+/// goes back to, which the history drops within its own budget.
+#[test]
+fn a_mark_of_the_undo_history_keeps_no_model() {
+    let mut s = solidcraft_engine::Session::default();
+    for x in [0, 20] {
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": format!("Box{x}")})).unwrap();
+    }
+    s.execute("body.rename", &json!({"body": "Box0", "name": "Renamed"})).unwrap();
+    assert!(s.undo.last().is_some_and(|step| step.evaluated.is_some()), "the history keeps the model the step goes back to");
+    let mark = UndoMark::of(&s.undo);
+    assert!(mark.top.as_ref().is_some_and(|top| top.evaluated.is_none()));
+    assert!(mark.is_at(&s.undo), "and it still says where the history stood");
 }
 
 #[test]
@@ -10840,7 +10882,7 @@ fn shutdown_stops_all_tab_agents_in_parallel() {
         }
     }
 
-    let state = Arc::new(ParallelState { in_flight: Mutex::new(0), cv: Condvar::new(), expected: 2, saw_parallel: AtomicBool::new(false) });
+    let state = Arc::new(ParallelState { in_flight: Mutex::new(0), cv: Condvar::new(), expected: 3, saw_parallel: AtomicBool::new(false) });
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
     app.preferences.agent_shared_session = false;
     app.agent_chat.backend = Some(Box::new(ParallelBackend { state: Arc::clone(&state) }));
@@ -10850,6 +10892,16 @@ fn shutdown_stops_all_tab_agents_in_parallel() {
     crate::documents::open_tab(&mut app, sess_b).unwrap();
     app.agent_chat.backend = Some(Box::new(ParallelBackend { state: Arc::clone(&state) }));
     app.agent_chat.state = Some(State::Ready);
+
+    // An agent asked for its models ends with the rest.
+    app.agent_chat.active_model_probe = Some(ModelProbe {
+        agent_id: String::new(),
+        is_acp: true,
+        backend: Box::new(ParallelBackend { state: Arc::clone(&state) }),
+        started: Instant::now(),
+        models_cached_at: None,
+        configs_cached: false,
+    });
 
     shutdown(&mut app);
 

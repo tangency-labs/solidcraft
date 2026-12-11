@@ -1480,6 +1480,82 @@ fn assert_live(h: &Harness) {
     assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_dim_edit")));
 }
 
+/// #26202: the side of a circle the Dimension tool's click is on picks the edge the dimension
+/// goes to: the half that faces the other pick is its near edge, the half that faces away its far
+/// edge. Two circles clicked on their far sides give the overall extent; a line and the far side
+/// of a circle the distance to its far edge; near sides the gap, as before.
+#[test]
+fn clicks_on_the_far_side_of_circles_dimension_to_their_far_edges() {
+    use solidcraft_engine::sketch::{ConstraintKind as K, TwoCircles};
+    let circles = [("sketch.circle.center", json!({"center":[0,0],"radius":5})), ("sketch.circle.center", json!({"center":[20,0],"radius":3}))];
+    let line_circle =
+        [("sketch.line", json!({"points":[[-10,-10],[30,-10]],"infer":false})), ("sketch.circle.center", json!({"center":[10,5],"radius":5}))];
+    type Check = fn(&K) -> bool;
+    let cases: [(&[(&str, serde_json::Value)], [f64; 2], [[f64; 2]; 2], Check); 4] = [
+        // Centres 20 apart, radii 5 and 3: far edges 28 apart, near edges 12.
+        (
+            &circles,
+            [10., 0.],
+            [[-5., 0.], [23., 0.]],
+            |k| matches!(k, K::CircleCircleDistance { value, circles: TwoCircles::Overall, .. } if (value - 28.).abs() < 1e-6),
+        ),
+        (
+            &circles,
+            [10., 0.],
+            [[5., 0.], [17., 0.]],
+            |k| matches!(k, K::CircleCircleDistance { value, circles: TwoCircles::Apart, .. } if (value - 12.).abs() < 1e-6),
+        ),
+        (
+            &circles,
+            [10., 0.],
+            [[-5., 0.], [17., 0.]],
+            |k| matches!(k, K::CircleCircleDistance { value, circles: TwoCircles::FarA, .. } if (value - 22.).abs() < 1e-6),
+        ),
+        // The centre 15 above the line, radius 5: its top is 20 from the line.
+        (
+            &line_circle,
+            [10., 0.],
+            [[0., -10.], [10., 10.]],
+            |k| matches!(k, K::LineCircleDistance { value, far: true, .. } if (value - 20.).abs() < 1e-6),
+        ),
+    ];
+    for (setup, centre, picks, check) in cases {
+        let mut h = sketch_with(setup, centre);
+        let dims = dimension_count(&h);
+        for p in &picks {
+            h.step(&json!({"click":{"world":[p[0],p[1],0]}})).unwrap();
+        }
+        assert_live(&h);
+        h.step(&json!({"move":{"world":[centre[0],centre[1] + 12.0,0]}})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        let new = added(&h, dims);
+        assert_eq!(new.len(), 1, "{picks:?}: {new:?}");
+        assert!(check(&new[0].kind), "{picks:?}: {:?}", new[0].kind);
+    }
+}
+
+#[test]
+fn a_click_that_only_places_the_text_keeps_the_far_edges() {
+    use solidcraft_engine::sketch::{ConstraintKind as K, TwoCircles};
+    let circles = [("sketch.circle.center", json!({"center":[0,0],"radius":5})), ("sketch.circle.center", json!({"center":[20,0],"radius":3}))];
+    let mut h = sketch_with(&circles, [10., 0.]);
+    let dims = dimension_count(&h);
+    for p in [[-5., 0.], [23., 0.]] {
+        h.step(&json!({"click":{"world":[p[0],p[1],0]}})).unwrap();
+    }
+    assert_live(&h);
+    // On the near side of the first circle: it places the text and picks no edge.
+    h.step(&json!({"click":{"world":[5,0,0]}})).unwrap();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    let new = added(&h, dims);
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        matches!(new[0].kind, K::CircleCircleDistance { value, circles: TwoCircles::Overall, .. } if (value - 28.).abs() < 1e-6),
+        "{:?}",
+        new[0].kind
+    );
+}
+
 #[test]
 fn type_first_line_circle_arc_distance_and_angle_commit_one_undo_step_each() {
     use solidcraft_engine::sketch::ConstraintKind as K;

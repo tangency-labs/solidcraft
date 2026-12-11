@@ -3826,6 +3826,23 @@ fn an_inch_dimension_shows_the_decimals_it_asks_for() {
     reads(&run(&mut s, ADD, json!({"view": view_id, "kind": kind, "decimals": 1})), 38.1, "38.1");
 }
 
+/// A half-way inch length rounds as the tolerance beside it does, whatever the conversion left in
+/// its last binary digit. A box 34.925 mm long is 1 3/8 in, which reads back as 1.3749999999999998
+/// in: at 2 decimals it reads "1.38" (with a ±0.005 in tolerance, "1.38 ±0.005"), as 2 3/8 in (60.325
+/// mm, 2.375 in exactly) does "2.38".
+#[test]
+fn a_half_way_inch_dimension_rounds_as_its_tolerance_does() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 34.925, "width": 10, "height": 10, "body_name": "Box"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    run(&mut s, "drawing.set", json!({"units": "in"}));
+    let view_id = ids::encode(view);
+    let kind = json!({"length": {"edge": [17.4625, 0, 10]}});
+    reads(&run(&mut s, ADD, json!({"view": view_id, "kind": kind, "decimals": 2})), 34.925, "1.38");
+    let toleranced = json!({"view": view_id, "kind": kind, "decimals": 2, "tolerance": {"plus": 0.005, "minus": 0.005}});
+    reads(&run(&mut s, ADD, toleranced), 34.925, "1.38 ±0.005");
+}
+
 /// In a deferred drawing the layout reads the model as it is now, as `value` and `text` do, while the
 /// sheet shows what its last update drew. The plate's length changed from 100 to 120 with the drawing
 /// closed: the length's arrows are 60 apart in the layout (120 at 1:2), at x 150 - 30 = 120 and

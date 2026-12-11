@@ -21,7 +21,7 @@
 
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use cad_values::Vec3;
 use egui::Pos2;
@@ -54,19 +54,20 @@ pub(crate) struct Snap {
 }
 
 thread_local! {
-    /// The last face's snaps, with the mesh they were found on (held, so a new mesh at the same
-    /// address can't pass for it).
-    static CACHE: RefCell<Option<(Arc<Mesh>, usize, Arc<Vec<Snap>>)>> = const { RefCell::new(None) };
+    /// The last face's snaps, with the mesh they were found on (held weakly, so a new mesh at the
+    /// same address can't pass for it, and a closed design's is freed).
+    static CACHE: RefCell<Option<(Weak<Mesh>, usize, Arc<Vec<Snap>>)>> = const { RefCell::new(None) };
 }
 
 /// The snaps of face `face` of mesh `m`: none unless the face is planar.
 pub(crate) fn face_snaps(m: &Arc<Mesh>, face: usize) -> Arc<Vec<Snap>> {
-    let cached = CACHE.with(|c| c.borrow().as_ref().filter(|(mm, f, _)| Arc::ptr_eq(mm, m) && *f == face).map(|(_, _, s)| s.clone()));
+    let cached =
+        CACHE.with(|c| c.borrow().as_ref().filter(|(mm, f, _)| std::ptr::eq(mm.as_ptr(), Arc::as_ptr(m)) && *f == face).map(|(_, _, s)| s.clone()));
     if let Some(snaps) = cached {
         return snaps;
     }
     let snaps = Arc::new(find_snaps(m, face));
-    CACHE.with(|c| *c.borrow_mut() = Some((m.clone(), face, snaps.clone())));
+    CACHE.with(|c| *c.borrow_mut() = Some((Arc::downgrade(m), face, snaps.clone())));
     snaps
 }
 

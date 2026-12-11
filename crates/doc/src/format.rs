@@ -268,6 +268,7 @@ impl From<solidcraft_format::FormatError> for DocError {
         match e {
             solidcraft_format::FormatError::Invalid(why) => DocError::Invalid(why),
             solidcraft_format::FormatError::Cancelled => DocError::Invalid("cancelled".into()),
+            too_large @ solidcraft_format::FormatError::TooLarge { .. } => DocError::Invalid(too_large.to_string()),
         }
     }
 }
@@ -685,6 +686,10 @@ pub fn read(s: &str) -> Result<Document> {
     }
     let mut v = crate::json_budget::from_str_bounded(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES)
         .map_err(|e| DocError::Invalid(format!("not a SolidCraft design: {e}")))?;
+    // Another program's `.json` has none of a design's marks; say that, not which field is missing.
+    if v.as_object().is_some_and(|o| ["format", "name", "features"].iter().all(|mark| !o.contains_key(*mark))) {
+        return Err(DocError::Invalid("not a SolidCraft design".into()));
+    }
     let (version, applied) = DESIGN.take_version(&mut v)?;
     decode(v, version, applied.as_deref(), raw_drawings)
 }
@@ -4052,6 +4057,9 @@ mod tests {
 
         // Header errors match Family::take_version exactly.
         assert_eq!(read("[]").unwrap_err().to_string(), "not a SolidCraft design (expected a JSON object)");
+        for other in ["{}", r#"{"hello":1}"#, r#"{"mcpServers":{"demo":{"command":"x"}}}"#] {
+            assert_eq!(read(other).unwrap_err().to_string(), "not a SolidCraft design", "{other}");
+        }
         assert_eq!(read(r#"{"format":123}"#).unwrap_err().to_string(), "not a SolidCraft design (format is not a string)");
         assert_eq!(read(r#"{"format":"solidcraft/0"}"#).unwrap_err().to_string(), "not a SolidCraft design (format 0)");
         assert_eq!(
