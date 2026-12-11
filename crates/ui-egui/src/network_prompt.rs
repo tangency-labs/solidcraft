@@ -122,7 +122,7 @@ pub(crate) fn reload_cloud(app: &mut SolveApp, cloud: u64, source: &str) {
 pub(crate) fn change_configuration(app: &mut SolveApp, path: String, component: u64, occurrence: u64) {
     let then = Then::ChangeConfiguration { path: path.clone(), component, occurrence, tab: app.docs.active_tab(), document: app.session.doc.clone() };
     if let Some(Remote::Network(host)) = design_path_refusal(&path, app.session.path.as_deref()) {
-        app.network_prompt = Some(NetworkPrompt { hosts: vec![host], then });
+        app.network_prompt = Some(NetworkPrompt { hosts: vec![host], then, design: app.session.uid });
     } else {
         run(app, Vec::new(), then);
     }
