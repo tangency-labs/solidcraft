@@ -152,7 +152,7 @@ fn a_shrink_angle_too_steep_for_the_body_says_what_to_change() {
     let (before, ..) = measure(&mut s);
     let features = s.doc.features.len();
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 44, "method": "shrink"})).expect_err("refused").to_string();
-    assert!(e.contains("with Shrink") && e.contains("smaller angle") && !e.contains("local operation"), "{e}");
+    assert!(e.contains("with Shrink") && e.contains("narrows to nothing") && e.contains("smaller angle") && !e.contains("local operation"), "{e}");
     assert_eq!(s.doc.features.len(), features, "nothing was added");
     assert_eq!(measure(&mut s).0, before);
 }
@@ -623,7 +623,7 @@ fn enlarge_walls_that_grow_into_each_other_are_refused_with_what_to_do() {
         json!({"radius": 5, "height": 5, "base": [54, 34, 6], "axis": "Z", "operation": "join", "targets": ["Cover"], "name": "BoltBoss"}),
     );
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1.5})).expect_err("refused").to_string();
-    assert!(e.contains("with Enlarge") && e.contains("Shrink") && !e.contains("resolve_crossing_loops"), "{e}");
+    assert!(e.contains("with Enlarge") && e.contains("run into each other") && e.contains("Shrink") && !e.contains("resolve_crossing_loops"), "{e}");
     run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 1.5, "method": "shrink"}));
 }
 

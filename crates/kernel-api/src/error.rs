@@ -235,7 +235,7 @@ mod tests {
     /// here: what a user reads, and what a stored failing feature keeps.
     #[test]
     fn every_kind_keeps_its_words() {
-        let call = CallError { words: "SMLib status 1001".into(), status: Some(1001) };
+        let call = CallError { words: "SMLib status 1001".into(), status: Some(1001), offset: None };
         let words = |e: KernelError| e.to_string();
         assert_eq!(words(KernelError::Invalid("an open profile".into())), "invalid input: an open profile");
         assert_eq!(words(KernelError::CoordinateCeiling), "invalid input: portable B-rep: non-finite or excessive coordinate");

@@ -5143,3 +5143,28 @@ fn cylinder_cut_into_nearly_axial_extruded_wall_passes_decoded_check() {
     let vol = body.volume_at(1e-6).unwrap();
     assert!((vol - expected_vol).abs() < 1e-3, "volume {vol} vs expected {expected_vol}");
 }
+
+/// solidcore's refusal to move faces keeps its cause, whatever its words, for a caller that
+/// advises by it (Parting Draft); another failure has none. (Crossing loops: the Parting Draft
+/// engine tests, from a real draft.)
+#[test]
+fn a_refusal_to_move_faces_keeps_its_cause() {
+    use solidcore_ops::error::{OffsetRefusal as Why, Unsoundness};
+    use solidcraft_kernel_api::OffsetCause as Cause;
+    let refused = |why| solidcraft_smlib::Error::Refused(solidcore_ops::Error::OffsetRefused { face: Some(4), why });
+    let cause = |why| call_error(&refused(why)).offset;
+    assert_eq!(cause(Why::FaceCloses { largest: 1.0 }), Some(Cause::FaceCloses));
+    assert_eq!(cause(Why::EdgeVanishes), Some(Cause::EdgeVanishes));
+    assert_eq!(cause(Why::LoopGapUncertified), Some(Cause::LoopGap));
+    assert_eq!(cause(Why::Unsound { what: Unsoundness::Check { failures: 2, first: None } }), Some(Cause::FailsCheck));
+    assert_eq!(cause(Why::Unsound { what: Unsoundness::NotManifoldSolid }), Some(Cause::NotManifold));
+    assert_eq!(cause(Why::SeamOpened), None);
+    let with_diagnostic = solidcraft_smlib::Error::RefusedWithDiagnostic {
+        refusal: solidcore_ops::Error::OffsetRefused { face: None, why: Why::EdgeVanishes },
+        diagnostic: "a diagnostic".into(),
+    };
+    assert_eq!(call_error(&with_diagnostic).offset, Some(Cause::EdgeVanishes));
+    assert_eq!(call_error(&solidcraft_smlib::Error::Refused(solidcore_ops::Error::Argument)).offset, None);
+    // The words are the library's own, as before.
+    assert_eq!(call_error(&refused(Why::EdgeVanishes)).words, refused(Why::EdgeVanishes).to_string());
+}

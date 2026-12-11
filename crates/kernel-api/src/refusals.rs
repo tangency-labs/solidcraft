@@ -90,15 +90,38 @@ pub enum HealFailure {
     CouldNotRun(String),
 }
 
-/// A failed call of a kernel's own library, kept as data: the words it gave, and the status it
-/// names for the failure where it names one (the application error's `Wrapper`). A caller reads
-/// the cause from `status`, never from the words.
+/// A failed call of a kernel's own library, kept as data: the words it gave, the status it
+/// names for the failure where it names one (the application error's `Wrapper`), and why an
+/// offset of faces (a draft, a shell) was refused, where the library says. A caller reads the
+/// cause from `status` and `offset`, never from the words.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallError {
     /// The library's words for the failure, as it gave them.
     pub words: String,
     /// The status the failure stands for, where the library names one.
     pub status: Option<i32>,
+    /// Why an offset of faces was refused, where the library names one of these causes.
+    pub offset: Option<OffsetCause>,
+}
+
+/// Why the kernel refused to move faces (a draft, a shell, an offset of faces), for a caller
+/// that advises by the cause: each is one of the kernel's own refusals, whatever its words.
+/// More get names of their own, so match it with a wildcard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OffsetCause {
+    /// A face closes to nothing between the faces beside it as they move.
+    FaceCloses,
+    /// An edge closes to nothing: a vertex moves onto or past the edge's other end.
+    EdgeVanishes,
+    /// The moved faces' loops cross in a way the kernel does not resolve.
+    LoopsCross,
+    /// A gap in the moved faces' loops cannot be bridged within tolerance.
+    LoopGap,
+    /// The body built fails the kernel's check where its input did not.
+    FailsCheck,
+    /// The body built is not a manifold solid, as its input was.
+    NotManifold,
 }
 
 impl std::fmt::Display for CallError {

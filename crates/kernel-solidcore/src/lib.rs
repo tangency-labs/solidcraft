@@ -880,7 +880,27 @@ pub(crate) fn call_error(error: &solidcraft_smlib::Error) -> solidcraft_kernel_a
         | SmError::RefusedWithDiagnostic { refusal: Ops::Status(s) | Ops::BlendFailed { status: s, .. }, .. } => Some(*s),
         _ => None,
     };
-    solidcraft_kernel_api::CallError { words: error.to_string(), status }
+    let offset = match error {
+        SmError::Refused(refusal) | SmError::RefusedWithDiagnostic { refusal, .. } => offset_cause(refusal),
+        _ => None,
+    };
+    solidcraft_kernel_api::CallError { words: error.to_string(), status, offset }
+}
+
+/// The interface's cause of solidcore's refusal to move faces, for those it names.
+fn offset_cause(refusal: &solidcore_ops::Error) -> Option<solidcraft_kernel_api::OffsetCause> {
+    use solidcore_ops::error::{OffsetRefusal as Why, Unsoundness};
+    use solidcraft_kernel_api::OffsetCause as Cause;
+    let solidcore_ops::Error::OffsetRefused { why, .. } = refusal else { return None };
+    Some(match why {
+        Why::FaceCloses { .. } => Cause::FaceCloses,
+        Why::EdgeVanishes => Cause::EdgeVanishes,
+        Why::LoopsCross { .. } => Cause::LoopsCross,
+        Why::LoopGapUncertified => Cause::LoopGap,
+        Why::Unsound { what: Unsoundness::Check { .. } } => Cause::FailsCheck,
+        Why::Unsound { what: Unsoundness::NotManifoldSolid } => Cause::NotManifold,
+        _ => return None,
+    })
 }
 
 /// Most guide rails a loft takes. solidcore states the same limit (`solidcore::sweep::loft_rails`);

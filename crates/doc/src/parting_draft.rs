@@ -341,56 +341,46 @@ fn half(input: &Traced, plane: &Plane, positive: bool) -> Result<Option<Traced>>
 /// Shrink, a wall that closes to nothing is an angle too steep for the body; a result that fails
 /// its check is that or the kernel's draft about the parting plane failing, so both are named.
 fn refusal(e: kernel::KernelError, method: PartingMethod, which: &str, kept: &str) -> DocError {
-    // Only the symptom of a wall narrowed to nothing: the result fails a check its input passed.
-    // Any other refusal is the kernel's own, passed on as it is.
-    let why = e.to_string();
-    // Any of the kernel's refusals with Shrink (the error's kind has changed between kernel
-    // versions; the words are what tell the cause).
-    let shrink_refused = method == PartingMethod::Shrink;
-    if shrink_refused && why.contains("closes to nothing") {
-        return DocError::Invalid(format!(
+    use kernel::OffsetCause as Cause;
+    // The kernel's cause, where it names one; any other refusal is passed on as it is.
+    let Some(cause) = (match &e {
+        kernel::KernelError::Wrapper { error, .. } => error.offset,
+        _ => None,
+    }) else {
+        return DocError::Kernel(e);
+    };
+    let closes = matches!(cause, Cause::FaceCloses | Cause::EdgeVanishes);
+    match method {
+        PartingMethod::Shrink if closes => DocError::Invalid(format!(
             "can't draft {which} at this angle with Shrink: a wall narrows to nothing before its far end. Use a smaller angle, or Enlarge"
-        ));
-    }
-    // A result that fails its check has two causes the kernel's words don't tell apart: a wall
-    // that narrowed to nothing (a steep angle on a tall body), or the draft about a neutral plane
-    // at the parting line failing (Model A at Boss: Enlarge's neutral plane at the far end builds
-    // the same walls). Name both, with what to try for each.
-    if shrink_refused && why.contains("fails its check") {
-        return DocError::Invalid(format!(
+        )),
+        // A result that fails its check has two causes the kernel doesn't tell apart: a wall
+        // that narrowed to nothing (a steep angle on a tall body), or the draft about a neutral
+        // plane at the parting line failing (Model A at Boss: Enlarge's neutral plane at the far
+        // end builds the same walls). Name both, with what to try for each.
+        PartingMethod::Shrink if cause == Cause::FailsCheck => DocError::Invalid(format!(
             "can't draft {which} with Shrink: either a wall narrows to nothing before its far end (use a smaller angle), or the kernel can't draft these walls about the parting plane (Enlarge drafts them about the far end and may build)"
-        ));
-    }
-    // Enlarge grows every wall to the outline at the taller side's far end, so a short feature's
-    // walls grow by the whole body's height × tan(angle): beside a taller wall, the two can run
-    // into each other (a gearbox cover: a 5 mm boss 0.7 mm from the housing).
-    // Enlarge moves every wall; where the kernel can't close the moved walls' loops (A1 on YZ,
-    // an arc kept with its taper beside walls Enlarge grows), Shrink, which moves them less near
-    // the parting line, has built: say so rather than pass the trace on.
-    // A drafted face Enlarge grows past a face kept where it is (a wall tapered in its sketch,
-    // flush with a drafted edge below it) would need a new ledge the kernel doesn't make
-    //; Shrink, which doesn't grow the parting line, builds.
-    // (the kernel's words: "the edge would vanish", later "an edge of its offset closes to nothing")
-    if method == PartingMethod::Enlarge && (why.contains("the edge would vanish") || (why.contains("closes to nothing") && !kept.is_empty())) {
-        let beside =
-            if kept.is_empty() { "a face kept as it is beside it".to_string() } else { format!("a face kept with its taper beside it ({kept})") };
-        return DocError::Invalid(format!(
-            "can't draft {which} with Enlarge: a drafted face would grow past {beside}, which needs a ledge the draft doesn't make. Try Shrink, or set the tapered wall back from the edge"
-        ));
-    }
-    if method == PartingMethod::Enlarge
-        && (why.contains("gap in its offset's loops") || why.contains("is not a manifold solid") || why.contains("closes to nothing"))
-    {
-        return DocError::Invalid(format!(
+        )),
+        // A drafted face Enlarge grows past a face kept with its taper (a wall tapered in its
+        // sketch, flush with a drafted edge below it) would need a new ledge the kernel doesn't
+        // make; Shrink, which doesn't grow the parting line, builds.
+        PartingMethod::Enlarge if closes && !kept.is_empty() => DocError::Invalid(format!(
+            "can't draft {which} with Enlarge: a drafted face would grow past a face kept with its taper beside it ({kept}), which needs a ledge the draft doesn't make. Try Shrink, or set the tapered wall back from the edge"
+        )),
+        // Enlarge moves every wall; where the kernel can't close the moved walls' loops (A1 on
+        // YZ, an arc kept with its taper beside walls Enlarge grows), Shrink, which moves them
+        // less near the parting line, has built: say so rather than pass the trace on.
+        PartingMethod::Enlarge if closes || matches!(cause, Cause::LoopGap | Cause::NotManifold) => DocError::Invalid(format!(
             "can't draft {which} with Enlarge: the kernel can't close the drafted walls around the faces kept beside them. Try Shrink"
-        ));
-    }
-    if method == PartingMethod::Enlarge && (why.contains("loops cross") || why.contains("crossing_loops")) {
-        return DocError::Invalid(format!(
+        )),
+        // Enlarge grows every wall to the outline at the taller side's far end, so a short
+        // feature's walls grow by the whole body's height × tan(angle): beside a taller wall, the
+        // two can run into each other (a gearbox cover: a 5 mm boss 0.7 mm from the housing).
+        PartingMethod::Enlarge if cause == Cause::LoopsCross => DocError::Invalid(format!(
             "can't draft {which} with Enlarge: grown walls run into each other. Enlarge grows every wall by the taller side's height × tan(angle), so a short feature close to a taller wall (a boss beside a housing) can meet it. Use Shrink, or leave more room between them"
-        ));
+        )),
+        _ => DocError::Kernel(e),
     }
-    DocError::Kernel(e)
 }
 
 /// Rebuilds a Parting Draft feature `f` in `st`.
