@@ -301,11 +301,11 @@ fn shallow_ellipse_boss_round_keeps_its_fit_through_history() {
     assert_shallow_boss_fillet_refusal(&error);
 }
 
-// ---- a concave round taller than its wall: alone in its fillet it carries the wall's plane on
-// and grows the top face to meet the round, as 0.54.0 built it; with other edges, under a top not
+// ---- a concave round taller than its wall carries the wall's plane on and grows the top face to
+// meet the round, as 0.54.0 built it, alone in its fillet or with other edges; under a top not
 // square to the wall, over an opening in the floor, and where the wall can't be carried on, it
 // ends on the wall's top edge, tangent to the floor only (the edge-contact round, what
-// `fit: keep_edge` builds); alone in its fillet, with a warning that names its edge ----
+// `fit: keep_edge` builds), with a warning that names its edge ----
 
 /// A 20 x 20 plate, 2 thick (z from -2 to 0), with a rib 2 wide (x) and `h` high across it, its
 /// ends flush with the plate's. The wall edges at its foot are [1, 0, 0] and [-1, 0, 0].
@@ -415,19 +415,136 @@ fn a_round_past_a_low_wall_saved_before_the_wall_was_carried_on_keeps_the_edge()
     assert_eq!(saved_fillet(&s)["fit"], "keep_edge");
 }
 
-/// Both edges of a rib in one fillet are
-/// 840 + 2 * 20 * 0.3079642 = 852.3185690 mm3.
+/// Both edges of a rib in one fillet carry each of its sides on:
+/// 840 + 2 * 20 * 0.3332194 = 853.3287742 mm3, with no warning; `fit: keep_edge` keeps both on
+/// the rib's top edges: 840 + 2 * 20 * 0.3079642 = 852.3185690.
 #[test]
-fn edge_contact_round_on_both_edges_of_a_rib() {
+fn both_edges_of_a_rib_in_one_fillet_carry_its_sides_on() {
     let mut s = rib_on_plate(1.0);
     run(&mut s, "solid.fillet", concave_round(json!([[1, 0, 0], [-1, 0, 0]]), 1.25));
     let got = volume(&mut s);
-    assert!((got - 852.318_569_0).abs() < 1e-6, "{got}");
-    assert!((got - (840.0 + 40.0 * edge_contact_section(1.25, 1.0))).abs() < 1e-9);
+    assert!((got - 853.328_774_2).abs() < 1e-6, "{got}");
+    assert!((got - (840.0 + 40.0 * carried_on_section(1.25, 1.0))).abs() < 1e-6);
+    assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "{:?}", s.model.results);
+    assert!(s.model.state().body("Main").unwrap().body.validity().is_empty());
     // With the default tangent chain the same edges give the same body.
     let mut t = rib_on_plate(1.0);
     run(&mut t, "solid.fillet", json!({"edges": [[1, 0, 0], [-1, 0, 0]], "radius": 1.25}));
     assert!((volume(&mut t) - got).abs() < 1e-9);
+    let mut kept = rib_on_plate(1.0);
+    run(&mut kept, "solid.fillet", json!({"edges": [[1, 0, 0], [-1, 0, 0]], "radius": 1.25, "fit": "keep_edge", "tangent_chain": false}));
+    let got = volume(&mut kept);
+    assert!((got - 852.318_569_0).abs() < 1e-6, "{got}");
+    assert!((got - (840.0 + 40.0 * edge_contact_section(1.25, 1.0))).abs() < 1e-9);
+}
+
+/// Of a rib's two edges in one fillet, the one with a hole in the floor within its round's reach
+/// (as in `edge_contact_round_is_cut_by_a_hole_in_the_floor`) can't be carried on: its round is
+/// the one it gets alone, rolled onto the rib's top edge, and the warning names its edge only;
+/// the other side is carried on.
+#[test]
+fn of_two_rounds_past_low_walls_only_the_one_that_cant_be_carried_on_rolls() {
+    let holed = || {
+        let mut s = rib_on_plate(1.0);
+        cut_through(&mut s, |s| {
+            run(s, "sketch.circle.center", json!({"center": [2.0, 8.0], "radius": 0.8}));
+        });
+        s
+    };
+    let mut alone = holed();
+    let before = volume(&mut alone);
+    run(&mut alone, "solid.fillet", concave_round(json!([[1, 0, 0]]), 1.25));
+    let rolled = volume(&mut alone) - before;
+    let mut s = holed();
+    run(&mut s, "solid.fillet", concave_round(json!([[1, 0, 0], [-1, 0, 0]]), 1.25));
+    let want = before + rolled + 20.0 * carried_on_section(1.25, 1.0);
+    let got = volume(&mut s);
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    assert_rolled_warning(&s);
+    let warning = s.model.results.last().and_then(|res| res.warning.clone()).unwrap_or_default();
+    assert!(warning.contains("(1, 0, 0)") && !warning.contains("(-1, 0, 0)"), "{warning}");
+    assert!(s.model.state().body("Main").unwrap().body.validity().is_empty());
+}
+
+/// The rib of `rib_on_plate(1.0)` with the whole part's end at y = 10 cut back by a plane that
+/// holds the rib's normals and leans 30 degrees over the edge, y = 9 - (z + 2) tan 30: the
+/// round of the rib's foot at x = 1 ends on that plane, as it would on an end square to it, and
+/// carries the wall on. At height z its section is r - sqrt(r^2 - (r - z)^2) wide and runs from
+/// y = -10 to the plane.
+#[test]
+fn a_round_past_a_low_wall_ending_on_a_sloped_end_carries_the_wall_on() {
+    let (r, t) = (2.0_f64, 30.0_f64.to_radians().det_tan());
+    let mut s = rib_on_plate(1.0);
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [-12, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+    let cut = [[9.0 + 0.5 * t, -2.5], [12.0, -2.5], [12.0, 1.5], [9.0 - 3.5 * t, 1.5]];
+    run(&mut s, "sketch.line", json!({"points": cut, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 24, "operation": "cut"}));
+    let before = volume(&mut s);
+    run(&mut s, "solid.fillet", concave_round(json!([[1, 0, 0]]), r));
+    let n = 200_000;
+    let want: f64 = (0..n)
+        .map(|i| {
+            let z = (i as f64 + 0.5) / n as f64;
+            (r - (r * r - (r - z) * (r - z)).sqrt()) * (19.0 - (z + 2.0) * t)
+        })
+        .sum::<f64>()
+        / n as f64;
+    let got = volume(&mut s) - before;
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "{:?}", s.model.results);
+    assert!(s.model.state().body("Main").unwrap().body.validity().is_empty());
+}
+
+/// A 60 x 40 x 6 block with a pocket 1 deep cut into its top, x from `x0` to 50 and y from 8 to
+/// 32: walls 1 high, lower than a round of 2's contact line. With `x0` 0 the pocket runs out
+/// through the block's end, a notch.
+fn pocket(x0: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 6, "body_name": "Main"}));
+    let cut = json!({"length": 50.0 - x0, "width": 24, "height": 1, "corner": [x0, 8, 5], "operation": "cut", "targets": ["Main"]});
+    run(&mut s, "solid.box", cut);
+    s
+}
+
+/// The rounds of a pocket's long walls run into its end walls, as low as they are, and stop on
+/// the end walls' planes, square to the edges: each carries its wall on and grows the rim's top
+/// to meet it, (50 - x0) carried_on_section(2, 1), with no warning. So do one wall alone, both
+/// together, both over an opening in the floor 5 mm from each wall (out of the rounds' reach),
+/// and a notch's wall, which ends on the block's end face at x = 0.
+#[test]
+fn rounds_ending_on_low_end_walls_carry_their_walls_on() {
+    let opening = json!({"length": 40, "width": 14, "height": 5, "corner": [10, 13, 0], "operation": "cut", "targets": ["Main"]});
+    for (x0, edges, floor) in [
+        (10.0, json!([[30, 8, 5]]), None),
+        (10.0, json!([[30, 8, 5], [30, 32, 5]]), None),
+        (10.0, json!([[30, 8, 5], [30, 32, 5]]), Some(&opening)),
+        (0.0, json!([[30, 8, 5]]), None),
+    ] {
+        let mut s = pocket(x0);
+        if let Some(cut) = floor {
+            run(&mut s, "solid.box", cut.clone());
+        }
+        let walls = edges.as_array().map_or(0, Vec::len) as f64;
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", concave_round(edges, 2.0));
+        let want = before + walls * (50.0 - x0) * carried_on_section(2.0, 1.0);
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-6, "x0 {x0}, {walls} walls: {got} vs {want}");
+        assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "{:?}", s.model.results);
+        assert!(s.model.state().body("Main").unwrap().body.validity().is_empty(), "x0 {x0}, {walls} walls");
+    }
+}
+
+/// A slot 1.5 wide and 3 deep along a plate's underside is no low wall: a round of 2 along its
+/// floor, whose contact line lies past the slot's other wall, is refused.
+#[test]
+fn a_round_wider_than_a_slots_floor_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 24, "height": 5, "body_name": "Main"}));
+    run(&mut s, "solid.box", json!({"length": 1.5, "width": 24, "height": 3, "corner": [30, 0, 0], "operation": "cut", "targets": ["Main"]}));
+    let refused = s.execute("solid.fillet", &concave_round(json!([[30, 12, 3]]), 2.0)).unwrap_err().to_string();
+    assert!(refused.contains("larger than the faces beside its edges allow"), "{refused}");
 }
 
 /// A wall as high as the radius, or higher, is rounded tangent to both faces, which adds

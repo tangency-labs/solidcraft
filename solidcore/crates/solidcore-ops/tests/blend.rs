@@ -6029,8 +6029,11 @@ fn l_cut_by_a_slope(height: f64, [x0, z0]: [f64; 2], [x1, z1]: [f64; 2]) -> Body
 /// about the edge reaches a quarter more than 2. The wall's slab ends where the wall does, and
 /// its top lies 1 across the edge on the wall's side. A round of 1, or 0.9, reaches no further
 /// than the wall's top: no short wall. A slot through the floor from x = 16 to 17 lies within
-/// the round's reach: the wall is short but can't be carried on. The step's top edge is an edge
-/// of the body; a line along the wall half way up is not.
+/// the round's reach: the wall is short but can't be carried on, and has no fill. The step's
+/// ends are square to its edge, so what the round adds below the top is the prism of its
+/// section: the edge, 1 up the wall, where the round of centre (2, 2) up and out from the edge
+/// meets the top's plane, 2 - √3 out, round to the contact line 2 out on the floor. The step's
+/// top edge is an edge of the body; a line along the wall half way up is not.
 #[test]
 fn a_wall_lower_than_a_rounds_contact_line_is_found_from_the_faces() {
     all_fixes();
@@ -6051,7 +6054,11 @@ fn a_wall_lower_than_a_rounds_contact_line_is_found_from_the_faces() {
     };
     let b = step(false);
     let foot = nearest_edge(&b, [15.0, 12.0, 5.0]);
-    let w = solidcore_ops::short_wall(&b, foot, 2.0).unwrap().unwrap();
+    let walls = solidcore_ops::short_walls(&b, &[foot], 2.0).unwrap();
+    let [Some(w)] = walls.as_slice() else {
+        panic!("{walls:?}")
+    };
+    let w = *w;
     assert!((w.contact - 2.0).abs() < 1e-9 && w.carry, "{w:?}");
     let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
     assert!(
@@ -6076,21 +6083,95 @@ fn a_wall_lower_than_a_rounds_contact_line_is_found_from_the_faces() {
         "{top}"
     );
     assert!(solidcore_ops::edge_along(&b, w.far).unwrap());
+    let fill = solidcore_ops::wall_fill(&b, foot, 2.0, &w)
+        .unwrap()
+        .unwrap();
+    let p = |q: solidcore_record::Vec3| Vec3::new(q.x, q.y, q.z);
+    assert!((p(fill.plane.x) - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-9);
+    assert!((p(fill.plane.y) - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-9);
+    assert!((fill.extent[1] - fill.extent[0] - 24.0).abs() < 1e-9);
+    let q = |a: solidcore_record::Vec2, x: f64, y: f64| (a.x - x).hypot(a.y - y) < 1e-9;
+    let rise = 2.0 - 3f64.sqrt();
+    match fill.section.outer.segs.as_slice() {
+        [solidcore_record::Seg2::Line { a, b }, solidcore_record::Seg2::Line { a: c, b: d }, solidcore_record::Seg2::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+        }, solidcore_record::Seg2::Line { a: f, b: g }] => {
+            assert!(q(*a, 0.0, 0.0) && q(*b, 1.0, 0.0) && q(*c, 1.0, 0.0) && q(*d, 1.0, rise));
+            assert!(q(*center, 2.0, 2.0) && (radius - 2.0).abs() < 1e-12);
+            assert!((start + 2.0 * PI / 3.0).abs() < 1e-12 && (sweep + PI / 3.0).abs() < 1e-12);
+            assert!(q(*f, 0.0, 2.0) && q(*g, 0.0, 0.0));
+        }
+        segs => panic!("{segs:?}"),
+    }
     let half_way = [[15.0, 0.0, 5.5], [15.0, 24.0, 5.5]];
     assert!(!solidcore_ops::edge_along(&b, half_way).unwrap());
+    let far_side = nearest_edge(&b, [40.0, 12.0, 0.0]);
     for r in [1.0, 0.9] {
         assert_eq!(
-            solidcore_ops::short_wall(&b, foot, r).unwrap(),
-            None,
+            solidcore_ops::short_walls(&b, &[foot, far_side], r).unwrap(),
+            [None, None],
             "r {r}"
         );
     }
+    let both = solidcore_ops::short_walls(&b, &[far_side, foot], 2.0).unwrap();
+    assert_eq!(both, [None, Some(w)]);
     let slotted = step(true);
     let foot = nearest_edge(&slotted, [15.0, 12.0, 5.0]);
-    let w = solidcore_ops::short_wall(&slotted, foot, 2.0)
-        .unwrap()
-        .unwrap();
-    assert!(!w.carry, "{w:?}");
+    let walls = solidcore_ops::short_walls(&slotted, &[foot], 2.0).unwrap();
+    assert!(
+        matches!(walls.as_slice(), [Some(w)] if !w.carry),
+        "{walls:?}"
+    );
+    if let [Some(w)] = walls.as_slice() {
+        assert_eq!(
+            solidcore_ops::wall_fill(&slotted, foot, 2.0, w).unwrap(),
+            None
+        );
+    }
+}
+
+/// A slot 1.5 wide and 3 deep along a plate's underside: a round of 2 at the foot of its wall has
+/// its contact line past the slot's floor, but the floor ends at the slot's other wall, so the
+/// round has no top to roll onto or carry on.
+#[test]
+fn a_slots_floor_narrower_than_a_rounds_contact_line_is_no_short_wall() {
+    all_fixes();
+    let b = built(|k| {
+        let plate = create_box(k, Vec3::new(0.0, 0.0, 0.0), 40.0, 24.0, 5.0)?;
+        let slot = create_box(k, Vec3::new(30.0, -1.0, -1.0), 1.5, 26.0, 4.0)?;
+        boolean_difference(k, plate, slot)
+    });
+    let foot = nearest_edge(&b, [30.0, 12.0, 3.0]);
+    let walls = solidcore_ops::short_walls(&b, &[foot], 2.0).unwrap();
+    assert_eq!(walls, [None]);
+}
+
+/// A 40 x 24 x 6 plate with a pocket 1 deep (x from 10 to 30, y from 4 to 20): its wall at y = 4
+/// is 1 high, lower than a round of 2's contact line, and ends on the pocket's end walls, as low
+/// as it is and square to it. The wall can be carried on, and the round's fill runs between the
+/// end walls, 20 long.
+#[test]
+fn a_pockets_wall_has_its_fill_between_its_end_walls() {
+    all_fixes();
+    let b = built(|k| {
+        let plate = create_box(k, Vec3::new(0.0, 0.0, 0.0), 40.0, 24.0, 6.0)?;
+        let pocket = create_box(k, Vec3::new(10.0, 4.0, 5.0), 20.0, 16.0, 1.0)?;
+        boolean_difference(k, plate, pocket)
+    });
+    let foot = nearest_edge(&b, [20.0, 4.0, 5.0]);
+    let walls = solidcore_ops::short_walls(&b, &[foot], 2.0).unwrap();
+    let [Some(w)] = walls.as_slice() else {
+        panic!("{walls:?}")
+    };
+    assert!(w.carry, "{w:?}");
+    let fill = solidcore_ops::wall_fill(&b, foot, 2.0, w).unwrap().unwrap();
+    assert!(
+        (fill.extent[1] - fill.extent[0] - 20.0).abs() < 1e-9,
+        "{fill:?}"
+    );
 }
 
 /// The L above, 30 high, its top cut off by the plane z = 15 + x / 4: the inner upright edge

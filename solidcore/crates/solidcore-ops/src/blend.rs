@@ -6181,81 +6181,90 @@ pub struct NearBox {
     pub fill_reach: f64,
 }
 
-/// The wall beside `body`'s edge at index `edge` that a round of radius `radius` would roll off
-/// onto its far edge (the kernel's [`solidcore::blend::carried_face::short_wall`]); `None`
-/// where there is none.
+/// The wall beside each of `body`'s edges at the indices `edges`, in their order, that a round
+/// of radius `radius` would roll off onto its far edge (the kernel's
+/// [`solidcore::blend::carried_face::short_wall`]); `None` where there is none.
 ///
 /// # Errors
 /// [`Error::Argument`] for a radius out of range or an edge index past the list; the kernel's
 /// errors.
-pub fn short_wall(body: &Body, edge: usize, radius: f64) -> Result<Option<ShortWall>> {
-    short_wall_impl(body, None, edge, radius)
+pub fn short_walls(body: &Body, edges: &[usize], radius: f64) -> Result<Vec<Option<ShortWall>>> {
+    short_walls_impl(body, None, edges, radius)
 }
 
-/// [`short_wall`] with the edge and the wall indexed by `order`.
+/// [`short_walls`] with the edges and the walls indexed by `order`.
 ///
 /// # Errors
-/// As [`short_wall`] and [`Body::copy_with_order`].
-pub fn short_wall_ordered(
+/// As [`short_walls`] and [`Body::copy_with_order`].
+pub fn short_walls_ordered(
     body: &Body,
     order: &crate::Order,
-    edge: usize,
+    edges: &[usize],
     radius: f64,
-) -> Result<Option<ShortWall>> {
-    short_wall_impl(body, Some(order), edge, radius)
+) -> Result<Vec<Option<ShortWall>>> {
+    short_walls_impl(body, Some(order), edges, radius)
 }
 
-fn short_wall_impl(
+fn short_walls_impl(
     body: &Body,
     order: Option<&crate::Order>,
-    edge: usize,
+    edges: &[usize],
     radius: f64,
-) -> Result<Option<ShortWall>> {
+) -> Result<Vec<Option<ShortWall>>> {
     if !size_ok(radius) {
         return Err(Error::Argument);
     }
     let found = |k: &mut Kernel,
                  b: &mut Brep,
                  order: Option<&crate::Order>|
-     -> solidcore::Result<Result<Option<ShortWall>>> {
-        let edges = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
-        let Some(&e) = edges.get(edge) else {
+     -> solidcore::Result<Result<Vec<Option<ShortWall>>>> {
+        let listed = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
+        let Some(ids) = edges
+            .iter()
+            .map(|&edge| listed.get(edge).copied())
+            .collect::<Option<Vec<_>>>()
+        else {
             return Ok(Err(Error::Argument));
         };
-        if !b.edge_list().contains(&e) {
+        if !ids.iter().all(|e| b.edge_list().contains(e)) {
             return Ok(Err(Error::Argument));
         }
-        let Some(w) = solidcore::blend::carried_face::short_wall(k, b, e, radius)? else {
-            return Ok(Ok(None));
-        };
-        let faces = order.map_or_else(|| b.face_list(), |o| o.faces.as_slice());
-        let Some(wall) = faces.iter().position(|&g| g == w.wall) else {
-            return Ok(Err(Error::Exception));
-        };
-        let n = w.near;
-        Ok(Ok(Some(ShortWall {
-            wall,
-            normal: xyz(w.normal),
-            far: [xyz(w.far[0]), xyz(w.far[1])],
-            contact: w.contact,
-            carry: w.carry,
-            tol: w.tol,
-            near: NearBox {
-                origin: xyz(n.origin),
-                x: xyz(n.x),
-                y: xyz(n.y),
-                outline: n.outline,
-                depth: n.depth,
-                reach: n.reach,
-                fill_reach: n.fill_reach,
-            },
-        })))
+        let mut out = Vec::with_capacity(ids.len());
+        for e in ids {
+            let Some(w) = solidcore::blend::carried_face::short_wall(k, b, e, radius)? else {
+                out.push(None);
+                continue;
+            };
+            let faces = order.map_or_else(|| b.face_list(), |o| o.faces.as_slice());
+            let Some(wall) = faces.iter().position(|&g| g == w.wall) else {
+                return Ok(Err(Error::Exception));
+            };
+            let n = w.near;
+            out.push(Some(ShortWall {
+                wall,
+                normal: xyz(w.normal),
+                far: [xyz(w.far[0]), xyz(w.far[1])],
+                contact: w.contact,
+                carry: w.carry,
+                tol: w.tol,
+                near: NearBox {
+                    origin: xyz(n.origin),
+                    x: xyz(n.x),
+                    y: xyz(n.y),
+                    outline: n.outline,
+                    depth: n.depth,
+                    reach: n.reach,
+                    fill_reach: n.fill_reach,
+                },
+            }));
+        }
+        Ok(Ok(out))
     };
     if let Some(order) = order {
         let (copy, mapped) = body.copy_with_order(order)?;
-        return with_body("short_wall", &copy, |k, b| found(k, b, Some(&mapped)))?;
+        return with_body("short_walls", &copy, |k, b| found(k, b, Some(&mapped)))?;
     }
-    measure_body("short_wall", body, |k, b| found(k, b, None))?
+    measure_body("short_walls", body, |k, b| found(k, b, None))?
 }
 
 /// The carried face of `body`'s edge at index `edge` that is `wall`'s, found on a part of the
@@ -6331,6 +6340,125 @@ fn wall_carried_face_impl(
         })?;
     }
     measure_body("wall_carried_face", body, |k, b| found(k, b, None))?
+}
+
+/// What a round carried on past a short wall adds below the wall's top, where each end of the
+/// edge is square to it ([`wall_fill`]): the prism of `section` in `plane` from `extent[0]` to
+/// `extent[1]` along the plane's normal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WallFill {
+    /// The section's plane, square to the edge, its origin the edge's start.
+    pub plane: solidcore_record::Plane,
+    /// The section, counter-clockwise: the round is its one arc.
+    pub section: solidcore_record::Region2,
+    /// From the edge's start to its end along the plane's normal.
+    pub extent: [f64; 2],
+}
+
+/// What a round of radius `radius` of `body`'s edge at index `edge` adds below the top of the
+/// short wall `wall` ([`short_walls`]), carried on past it, where each end of the edge is square
+/// to it (the kernel's [`solidcore::blend::carried_face::wall_fill`]). `None` where that does
+/// not hold, or the wall can't be carried on.
+///
+/// # Errors
+/// [`Error::Argument`] for a radius out of range or an edge or face index past the list; the
+/// kernel's errors.
+pub fn wall_fill(
+    body: &Body,
+    edge: usize,
+    radius: f64,
+    wall: &ShortWall,
+) -> Result<Option<WallFill>> {
+    wall_fill_impl(body, None, edge, radius, wall)
+}
+
+/// [`wall_fill`] with the edge and the wall indexed by `order`.
+///
+/// # Errors
+/// As [`wall_fill`] and [`Body::copy_with_order`].
+pub fn wall_fill_ordered(
+    body: &Body,
+    order: &crate::Order,
+    edge: usize,
+    radius: f64,
+    wall: &ShortWall,
+) -> Result<Option<WallFill>> {
+    wall_fill_impl(body, Some(order), edge, radius, wall)
+}
+
+fn wall_fill_impl(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edge: usize,
+    radius: f64,
+    wall: &ShortWall,
+) -> Result<Option<WallFill>> {
+    use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+    if !size_ok(radius) {
+        return Err(Error::Argument);
+    }
+    if !wall.carry {
+        return Ok(None);
+    }
+    let found = |k: &mut Kernel,
+                 b: &mut Brep,
+                 order: Option<&crate::Order>|
+     -> solidcore::Result<Result<Option<WallFill>>> {
+        let edges = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
+        let faces = order.map_or_else(|| b.face_list(), |o| o.faces.as_slice());
+        let (Some(&e), Some(&face)) = (edges.get(edge), faces.get(wall.wall)) else {
+            return Ok(Err(Error::Argument));
+        };
+        if !b.edge_list().contains(&e) || !b.face_list().contains(&face) {
+            return Ok(Err(Error::Argument));
+        }
+        let of_wall = (face, [vector(wall.far[0]), vector(wall.far[1])], wall.tol);
+        let Some(f) = solidcore::blend::carried_face::wall_fill(k, b, e, radius, of_wall)? else {
+            return Ok(Ok(None));
+        };
+        let r = |v: Vec3| solidcore_record::Vec3::new(v.x, v.y, v.z);
+        let v2 = |q: [f64; 2]| Vec2::new(q[0], q[1]);
+        let [edge_start, top, meets_top, contact] = f.corners.map(v2);
+        let section = Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: edge_start,
+                    b: top,
+                },
+                Seg2::Line {
+                    a: top,
+                    b: meets_top,
+                },
+                Seg2::Arc {
+                    center: v2(f.center),
+                    radius: f.radius,
+                    start: f.start,
+                    sweep: f.sweep,
+                },
+                Seg2::Line {
+                    a: contact,
+                    b: edge_start,
+                },
+            ],
+        };
+        Ok(Ok(Some(WallFill {
+            plane: solidcore_record::Plane {
+                origin: r(f.origin),
+                x: r(f.x),
+                y: r(f.y),
+            },
+            section: Region2 {
+                outer: section,
+                holes: vec![],
+            },
+            extent: f.extent,
+        })))
+    };
+    if let Some(order) = order {
+        let (copy, mapped) = body.copy_with_order(order)?;
+        return with_body("wall_fill", &copy, |k, b| found(k, b, Some(&mapped)))?;
+    }
+    measure_body("wall_fill", body, |k, b| found(k, b, None))?
 }
 
 /// Whether a straight edge of `body` lies along the segment between `ends` (the kernel's

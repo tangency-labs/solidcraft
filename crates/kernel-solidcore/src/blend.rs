@@ -238,13 +238,13 @@ pub(crate) fn fillet_turning(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
 /// [`fillet`], its rounds turning at side edges as `turn` says, with the picks whose edges are
 /// gone: where some of the rounds overflow their faces, those are built first, and a picked edge
 /// one of them removes whole is not rounded (the others round what is left of their edges).
-/// The round of a single edge beside a wall lower than its contact line ([`short_wall`]) is
-/// built tangent to both faces with the wall carried on ([`carried_wall_round`]), without
-/// SMLib's round of the body as it is, which would roll onto the wall's top edge; where that
-/// does not build, SMLib's round. Where SMLib refuses the round of a single edge as too large
-/// or fails it as an operation, the concave round whose contact line runs off the flat face it
-/// rolls on is built by carrying that face on ([`concave_overflow_round`]); where that does
-/// not apply, SMLib's error.
+/// The round of an edge beside a wall lower than its contact line ([`short_walls`]) is built
+/// tangent to both faces with the wall carried on ([`carried_wall_round`]), without SMLib's
+/// round of the body as it is, which would roll onto the wall's top edge; among other picks, in
+/// turn ([`carried_in_turn`]); where that does not build, SMLib's round. Where SMLib refuses the
+/// round of a single edge as too large or fails it as an operation, the concave round whose
+/// contact line runs off the flat face it rolls on is built by carrying that face on
+/// ([`concave_overflow_round`]); where that does not apply, SMLib's error.
 pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     fillet_removing_rolled(body, edges, radius, turn).map(|(b, gone, _)| (b, gone))
 }
@@ -264,21 +264,32 @@ pub fn fillet_keep_edge(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTu
     fillet_removing_with(body, edges, radius, turn, false).map(|(b, gone, _)| (b, gone))
 }
 
-/// [`fillet_removing_rolled`], carrying a short wall on only with `carry_walls`.
+/// [`fillet_removing_rolled`], carrying short walls on only with `carry_walls`.
 fn fillet_removing_with(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, carry_walls: bool) -> Result<(Body, Vec<Vec3>, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet");
     body.require_brep("fillet")?;
-    let short = match edges {
-        [pick] if carry_walls => short_wall(body, *pick, radius).map(|w| (*pick, w)),
-        _ => None,
-    };
-    if let Some((pick, w)) = short.as_ref().filter(|(_, w)| w.wall.carry)
-        && let Some(b) = carried_wall_round(body, *pick, radius, turn, w)
-    {
-        return Ok((b, Vec::new(), Vec::new()));
+    rounds_removing(body, edges, radius, turn, carry_walls)
+}
+
+/// [`fillet_removing_with`] within its span, also for each step of [`carried_in_turn`].
+fn rounds_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, carry_walls: bool) -> Result<(Body, Vec<Vec3>, Vec<Vec3>)> {
+    let short = if carry_walls { short_walls(body, edges, radius) } else { Vec::new() };
+    match (edges, short.as_slice()) {
+        ([pick], [w]) if w.wall.carry => {
+            if let Some(b) = carried_wall_round(body, *pick, radius, turn, w) {
+                return Ok((b, Vec::new(), Vec::new()));
+            }
+        }
+        ([_, _, ..], [_, ..]) => {
+            if let Some(made) = carried_in_turn(body, edges, &short, radius, turn) {
+                return Ok(made);
+            }
+        }
+        _ => {}
     }
+    let rolled: Vec<Vec3> = short.iter().filter_map(|w| edges.get(w.pick)).copied().collect();
     match crate::blend_smlib::fillet_removing(body, edges, radius, turn) {
-        Ok((b, gone)) => Ok((closed(body, b)?, gone, short.map(|(pick, _)| vec![pick]).unwrap_or_default())),
+        Ok((b, gone)) => Ok((closed(body, b)?, gone, rolled)),
         // Just past the largest round that fits, SMLib fails it as an operation (its status 1001)
         // rather than sizing it as too large, as it does the chamfer ([`chamfer_carrying_face`]).
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => match edges {
@@ -286,8 +297,8 @@ fn fillet_removing_with(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTu
                 let code = crate::failure::code_for(&e);
                 match concave_overflow_round(body, *pick, radius, |carried| crate::blend_smlib::fillet(carried, &[*pick], radius, turn))? {
                     Some(b) => {
-                        let rolled = short.filter(|(_, w)| keeps_top_edge(&b, &w.wall)).map(|(pick, _)| vec![pick]);
-                        Ok((b, Vec::new(), rolled.unwrap_or_default()))
+                        let kept = short.first().is_some_and(|w| keeps_top_edge(&b, &w.wall));
+                        Ok((b, Vec::new(), if kept { rolled } else { Vec::new() }))
                     }
                     None => Err(crate::failure::remember(e, code)),
                 }
@@ -500,24 +511,62 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
     }
 }
 
-/// A wall beside the picked edge at index `edge` lower than a round's contact line on it
-/// ([`short_wall`]).
+/// A wall beside a picked edge lower than a round's contact line on it ([`short_walls`]).
 struct ShortWall {
+    /// The pick, by index.
+    pick: usize,
     /// The picked edge.
     edge: usize,
     /// The wall and the box about its edge, as the kernel measured them.
     wall: solidcore_ops::ShortWall,
 }
 
-/// The wall that the round of radius `radius` of `body`'s edge at `pick` would roll off onto its
-/// far edge, decided by the kernel from the exact faces before any round is built
-/// ([`solidcore_ops::short_wall_ordered`]). `None` where there is none or the record cannot say.
-fn short_wall(body: &Body, pick: Vec3, radius: f64) -> Option<ShortWall> {
-    let (picked, _) = crate::blend_smlib::picked_edges(body, &[pick]).ok()?;
-    let [edge] = picked.as_slice() else { return None };
-    let form = body.ops_body()?;
-    let wall = solidcore_ops::short_wall_ordered(&form.0, &form.1, *edge, radius).ok()??;
-    Some(ShortWall { edge: *edge, wall })
+/// The walls that the rounds of radius `radius` of `body`'s edges at `picks` would roll off onto
+/// their far edges, decided by the kernel from the exact faces before any round is built
+/// ([`solidcore_ops::short_walls_ordered`]), in the picks' order. None where the picks do not
+/// name one edge each or the record cannot say.
+fn short_walls(body: &Body, picks: &[Vec3], radius: f64) -> Vec<ShortWall> {
+    let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, picks) else { return Vec::new() };
+    let Some(form) = body.ops_body().filter(|_| picked.len() == picks.len()) else { return Vec::new() };
+    let Ok(walls) = solidcore_ops::short_walls_ordered(&form.0, &form.1, &picked, radius) else { return Vec::new() };
+    picked.iter().zip(walls).enumerate().filter_map(|(pick, (edge, wall))| Some(ShortWall { pick, edge: *edge, wall: wall? })).collect()
+}
+
+/// `body`'s edges at `picks` rounded in turn, where some are beside walls the rounds can be
+/// carried on past (`short`, [`short_walls`]) and share no vertex with another pick's edge: the
+/// other picks together first, then each of those alone, each step as [`fillet_removing_rolled`]
+/// builds it ([`rounds_removing`]), the result's history composed over `body` through every
+/// step, with every step's gone and rolled picks. Their edges apart, the rounds meet nothing of
+/// each other's. `None` where no pick is such or a step fails: the picks are rounded together.
+fn carried_in_turn(body: &Body, picks: &[Vec3], short: &[ShortWall], radius: f64, turn: FilletTurn) -> Option<(Body, Vec<Vec3>, Vec<Vec3>)> {
+    let (picked, _) = crate::blend_smlib::picked_edges(body, picks).ok()?;
+    let faces = Faces::of(body).ok()?;
+    let ends = |e: usize| faces.rec.edges.get(e).map(|x| x.vertices);
+    let apart = |w: &ShortWall| {
+        ends(w.edge).is_some_and(|own| {
+            picked.iter().enumerate().all(|(j, &e)| j == w.pick || ends(e).is_some_and(|other| !other.iter().any(|v| own.contains(v))))
+        })
+    };
+    let alone: Vec<usize> = short.iter().filter(|w| w.wall.carry && apart(w)).map(|w| w.pick).collect();
+    if alone.is_empty() {
+        return None;
+    }
+    let others: Vec<Vec3> = picks.iter().enumerate().filter(|(i, _)| !alone.contains(i)).map(|(_, p)| *p).collect();
+    let steps = std::iter::once(others).filter(|o| !o.is_empty()).chain(alone.iter().filter_map(|&i| picks.get(i)).map(|p| vec![*p]));
+    let (mut out, mut history, mut gone, mut rolled): (Option<Body>, Option<crate::history::History>, Vec<Vec3>, Vec<Vec3>) =
+        (None, None, Vec::new(), Vec::new());
+    for (k, step) in steps.enumerate() {
+        let (next, g, r) = rounds_removing(out.as_ref().unwrap_or(body), &step, radius, turn, true).ok()?;
+        history = match (k, next.history(), history) {
+            (0, Some(h), _) => Some(h.clone()),
+            (_, Some(outer), Some(inner)) => outer.clone().substituted(0, &inner).ok(),
+            _ => None,
+        };
+        gone.extend(g);
+        rolled.extend(r);
+        out = Some(next);
+    }
+    out.map(|b| (b.with_checked_history(history, &crate::record::counts(&[body])), gone, rolled))
 }
 
 /// Whether `body` keeps a straight edge along the far edge of the wall `w`
@@ -539,14 +588,42 @@ fn near_wall(body: &Body, w: &solidcore_ops::ShortWall) -> Option<Body> {
 }
 
 /// The round of radius `radius` of `body`'s edge at `pick` past the short wall `w`, tangent to
-/// both faces with the wall carried on ([`solidcore_ops::carried_wall_fill`]): built on the part
-/// of the body near the edge ([`near_wall`]: everything within a quarter more than the contact
-/// lines' distance, which holds the round and what it adds, also past ends leaning up to 60°),
-/// that part with the round, checked, joined to the body, its history over the body. The wall's
-/// ends lie on the slab's ([`solidcore_ops::wall_carried_face_ordered`]), so what is kept below
-/// the wall's top is the material over the wall's outline and past the edge's line. `None` where
-/// that does not apply or a step fails.
+/// both faces with the wall carried on: what it adds below the wall's top ([`wall_fill`], or
+/// else [`round_near_wall`]), checked, joined to the body, its history over the body. `None`
+/// where that does not apply or a step fails.
 fn carried_wall_round(body: &Body, pick: Vec3, radius: f64, turn: FilletTurn, w: &ShortWall) -> Option<Body> {
+    let kept = match wall_fill(body, radius, w) {
+        Some(fill) => fill,
+        None => round_near_wall(body, pick, radius, turn, w)?,
+    };
+    // checked here, where a refusal still leaves SMLib's round, not at the end of the feature
+    if !crate::validation::skipped() && !matches!(crate::validation::failing_check(&kept), Ok(None)) {
+        return None;
+    }
+    let joined = crate::boolean(body, &kept, crate::BoolOp::Union).ok()??;
+    let joined = closed(body, joined).ok()?;
+    Some(over_body_alone(joined, body, w.edge))
+}
+
+/// What the round of radius `radius` past the short wall `w` adds below the wall's top, where
+/// each end of its edge is square to it: the prism of its section between the ends
+/// ([`solidcore_ops::wall_fill_ordered`]), with no round built. `None` where that does not hold
+/// or the prism does not build.
+fn wall_fill(body: &Body, radius: f64, w: &ShortWall) -> Option<Body> {
+    let form = body.ops_body()?;
+    let fill = solidcore_ops::wall_fill_ordered(&form.0, &form.1, w.edge, radius, &w.wall).ok()??;
+    let [from, to] = fill.extent;
+    crate::build::extrude(&fill.plane, &[fill.section], from, to).ok()?.pop()
+}
+
+/// What the round of radius `radius` of `body`'s edge at `pick` past the short wall `w` adds
+/// below the wall's top, built with the wall carried on ([`solidcore_ops::carried_wall_fill`])
+/// on the part of the body near the edge ([`near_wall`]: everything within a quarter more than
+/// the contact lines' distance, which holds the round and what it adds, also past ends leaning
+/// up to 60°). The wall's ends lie on the slab's ([`solidcore_ops::wall_carried_face_ordered`]),
+/// so what is kept below the wall's top is the material over the wall's outline and past the
+/// edge's line. `None` where that does not apply or a step fails.
+fn round_near_wall(body: &Body, pick: Vec3, radius: f64, turn: FilletTurn, w: &ShortWall) -> Option<Body> {
     let local = near_wall(body, &w.wall)?;
     let (picked, _) = crate::blend_smlib::picked_edges(&local, &[pick]).ok()?;
     let [e] = picked.as_slice() else { return None };
@@ -555,14 +632,7 @@ fn carried_wall_round(body: &Body, pick: Vec3, radius: f64, turn: FilletTurn, w:
     let faces = Faces::of(&local).ok()?;
     let steps = CarryOn { body: &local, faces: Some((&faces, *e)) };
     let blend = |carried: &Body| crate::blend_smlib::fillet(carried, &[pick], radius, turn);
-    let kept = solidcore_ops::carried_wall_fill(&steps, &local, &c, top, w.wall.near.fill_reach, blend).ok()??;
-    // checked here, where a refusal still leaves SMLib's round, not at the end of the feature
-    if !crate::validation::skipped() && !matches!(crate::validation::failing_check(&kept), Ok(None)) {
-        return None;
-    }
-    let joined = crate::boolean(body, &kept, crate::BoolOp::Union).ok()??;
-    let joined = closed(body, joined).ok()?;
-    Some(over_body_alone(joined, body, w.edge))
+    solidcore_ops::carried_wall_fill(&steps, &local, &c, top, w.wall.near.fill_reach, blend).ok()?
 }
 
 /// A failed step of the kernel's carried-on recipe as this adapter words it: what the step
@@ -1852,6 +1922,30 @@ mod tests {
     use super::*;
     use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+
+    /// A 40 x 24 x 5 plate with a step 15 long and 1 high across it, its foot rounded 2: the wall
+    /// is lower than the round's contact line and both ends of its edge are square to it. What
+    /// the round adds, built as the prism of its section ([`wall_fill`]) or as the round of the
+    /// part near the edge with the wall carried on ([`round_near_wall`]), is the same: joined to
+    /// the plate, the two add the same volume, to a millionth, within the same box.
+    #[test]
+    fn a_low_walls_prism_adds_what_its_round_near_the_wall_adds() {
+        let plate = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 24.0, 5.0)).unwrap();
+        let step = crate::box_solid(Vec3::new(0.0, 0.0, 5.0), Vec3::new(15.0, 24.0, 6.0)).unwrap();
+        let body = crate::boolean(&plate, &step, crate::BoolOp::Union).unwrap().unwrap();
+        let pick = Vec3::new(15.0, 12.0, 5.0);
+        let walls = short_walls(&body, &[pick], 2.0);
+        let [w] = walls.as_slice() else { panic!("{} short walls", walls.len()) };
+        let added = |fill: Body| {
+            let joined = crate::boolean(&body, &fill, crate::BoolOp::Union).unwrap().unwrap();
+            crate::measure(&crate::boolean(&joined, &body, crate::BoolOp::Cut).unwrap().unwrap()).unwrap()
+        };
+        let prism = added(wall_fill(&body, 2.0, w).unwrap());
+        let near = added(round_near_wall(&body, pick, 2.0, FilletTurn::Mitre, w).unwrap());
+        assert!(((prism.volume - near.volume) / near.volume).abs() < 1e-6, "{} vs {}", prism.volume, near.volume);
+        let apart = (prism.bbox.min - near.bbox.min).length().max((prism.bbox.max - near.bbox.max).length());
+        assert!(apart < 1e-6, "{:?} vs {:?}", prism.bbox, near.bbox);
+    }
 
     /// The plate with its r16 corner, boss and cut (SolidCraft's filletfile.sc).
     fn boss_on_rounded_plate() -> Body {
