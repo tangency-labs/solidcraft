@@ -444,7 +444,7 @@ pub fn apply(
                 pair.rounds[1],
                 pair.treads[1],
             ];
-            let mut out = Vec::with_capacity(count + 1);
+            let mut out = Vec::new();
             for j in 0..count {
                 let q = (prev + j) % count;
                 if j == 0 {
