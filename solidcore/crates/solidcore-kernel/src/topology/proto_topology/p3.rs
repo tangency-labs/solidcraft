@@ -705,8 +705,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             // (the curve the interval lies on, and its parameter at this end)
             let crossing = classification1.curve().map(|c| (c, ci1.interval.min()));
             let along = [
-                runs_along_seam(geometry, &ci1.start, &ci1.mid, &ci2.mid)?,
-                runs_along_seam(geometry, &ci2.start, &ci2.mid, &ci1.mid)?,
+                runs_along_seam(geometry, &ci1.start, &ci1.mid, &ci2.start, &ci2.mid)?,
+                runs_along_seam(geometry, &ci2.start, &ci2.mid, &ci1.start, &ci1.mid)?,
             ];
             match split_soft(self.find_or_create_proto_vertex_crossing(
                 k,
@@ -738,8 +738,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             // (the curve the interval lies on, and its parameter at this end)
             let crossing = classification1.curve().map(|c| (c, ci1.interval.max()));
             let along = [
-                runs_along_seam(geometry, &ci1.end, &ci1.mid, &ci2.mid)?,
-                runs_along_seam(geometry, &ci2.end, &ci2.mid, &ci1.mid)?,
+                runs_along_seam(geometry, &ci1.end, &ci1.mid, &ci2.end, &ci2.mid)?,
+                runs_along_seam(geometry, &ci2.end, &ci2.mid, &ci1.end, &ci1.mid)?,
             ];
             match split_soft(self.find_or_create_proto_vertex_crossing(
                 k,
@@ -2086,10 +2086,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                                     .other_mate(gone)
                                     .filter(|m| m.class_kind() == ClassObjectKind::Vertex);
                                 let other_vtx = brep.edge_other_vertex(edge, Some(keep))?;
-                                let stat = if other_vtx == Some(keep) {
-                                    // Can't call SqueezeEdge() in this case.
-                                    brep.delete_edge(k, self.which_brep(which), edge)
-                                } else {
+                                let squeezed_vertex = other_vtx != Some(keep);
+                                let stat = if squeezed_vertex {
                                     // deletes `gone`
                                     let r = brep.brep_squeeze_edge(
                                         k,
@@ -2099,16 +2097,22 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                                     );
                                     merge_away(self, deleted_v)?;
                                     r
+                                } else {
+                                    // Can't call SqueezeEdge() on a closed loop edge; deleting it
+                                    // removes no vertex unless an earlier edge already squeezed one.
+                                    brep.delete_edge(k, self.which_brep(which), edge)
                                 };
                                 deleted_e.push(edge);
                                 match stat {
                                     Ok(()) => {
-                                        *flag = true;
+                                        if squeezed_vertex {
+                                            *flag = true;
+                                            if let Some(m) = vertex_mate {
+                                                mates.remove_relationship(gone, m)?;
+                                            }
+                                        }
                                         if let Some(m) = edge_mate {
                                             mates.remove_relationship(edge, m)?;
-                                        }
-                                        if let Some(m) = vertex_mate {
-                                            mates.remove_relationship(gone, m)?;
                                         }
                                         let found =
                                             self.find_edge_definition_from_edge(Some(edge), which)?;
@@ -3325,6 +3329,13 @@ fn crossing_region<O: ClassObject>(
 /// an intersection curve running within the tolerance of the seam does not cross it at
 /// that end, and its angle to the seam fixes no reach along it ([`crossing_region`]).
 ///
+/// Not upstream (#24628): the same holds for any edge the run lies along up to a vertex of
+/// the other B-rep (`other_end`): the vertex fixes where the run ends, and the curve, lying
+/// along the edge, crosses it nowhere. Counted as a crossing, the run's curve and the edge are
+/// one line, no reach is proved and the end's region spans the capture distance along the
+/// edge: a ring joined on the rim of a disc of its radius, overlapping it by 0.01, made the
+/// two ends of the 0.01 of seam the bodies share one proto vertex, and refused the join.
+///
 /// # Errors
 ///
 /// Those of the edge's use walk.
@@ -3332,15 +3343,19 @@ fn runs_along_seam<O: ClassObject>(
     geometry: &impl ProtoBrep<O>,
     end: &PointClassification<O>,
     mid: &PointClassification<O>,
+    other_end: &PointClassification<O>,
     other_mid: &PointClassification<O>,
 ) -> Result<bool> {
-    if other_mid.point_class() != PointClassType::Face {
-        return Ok(false);
-    }
     let Some(e) = end.edge_object() else {
         return Ok(false);
     };
     if mid.edge_object() != Some(e) {
+        return Ok(false);
+    }
+    if other_end.point_class() == PointClassType::Vertex {
+        return Ok(true);
+    }
+    if other_mid.point_class() != PointClassType::Face {
         return Ok(false);
     }
     let faces = geometry.edge_use_faces(e)?;
@@ -3762,6 +3777,9 @@ mod tests {
         glued: Vec<(H, H)>,
         squeezed: Vec<H>,
         deleted: Vec<H>,
+        /// Optional override `(v, edges)` for `vertex_common_edges` and `other_vtx`
+        /// returned by `edge_other_vertex` (for closed-loop edge tests).
+        closed_loop: Option<(H, Vec<H>)>,
     }
 
     impl Pool {
@@ -3783,6 +3801,7 @@ mod tests {
                 glued: Vec::new(),
                 squeezed: Vec::new(),
                 deleted: Vec::new(),
+                closed_loop: None,
             }
         }
     }
@@ -3835,7 +3854,10 @@ mod tests {
         fn edge_start_vertex(&self, _edge: H) -> Result<Option<H>> {
             Ok(Some(vtx(0)))
         }
-        fn edge_other_vertex(&self, _edge: H, _vertex: Option<H>) -> Result<Option<H>> {
+        fn edge_other_vertex(&self, _edge: H, vertex: Option<H>) -> Result<Option<H>> {
+            if self.closed_loop.is_some() {
+                return Ok(vertex);
+            }
             Ok(Some(if self.squeezed.is_empty() {
                 vtx(1)
             } else {
@@ -3887,6 +3909,11 @@ mod tests {
             Some(H(self.curves.len() - 1, ClassObjectKind::Curve))
         }
         fn vertex_common_edges(&self, v1: H, v2: H) -> Result<Vec<H>> {
+            if let Some((v, ref edges)) = self.closed_loop {
+                if (v1, v2) == (v, v) {
+                    return Ok(edges.clone());
+                }
+            }
             Ok(if (v1, v2) == (vtx(0), vtx(1)) {
                 vec![edg(0), edg(1)]
             } else {
@@ -4045,6 +4072,70 @@ mod tests {
         assert_eq!(pool.deleted, vec![edg(1)]);
         assert!(pool.glued.is_empty());
         assert_eq!(m.proto_vertex(pv).unwrap().vertex_definitions().len(), 1);
+    }
+
+    #[test]
+    fn glue_closed_loop_edge_on_one_brep_keeps_second_vd_and_vertex_mate() {
+        struct VertexMate(Option<(H, H)>);
+        impl Mates<H> for VertexMate {
+            fn other_mate(&self, brep_entity: H) -> Option<H> {
+                let (a, b) = self.0?;
+                if brep_entity == a {
+                    Some(b)
+                } else if brep_entity == b {
+                    Some(a)
+                } else {
+                    None
+                }
+            }
+            fn remove_relationship(&mut self, brep_entity: H, other_entity: H) -> Result<()> {
+                if self.other_mate(brep_entity) == Some(other_entity) {
+                    self.0 = None;
+                    Ok(())
+                } else {
+                    Err(SolidError::topology(
+                        "test::remove_relationship",
+                        TopologyFailure::NotAMatedPair,
+                    ))
+                }
+            }
+        }
+
+        let mut k = Kernel::default();
+        let mut pool = Pool::with_length(1e-6);
+        pool.closed_loop = Some((vtx(0), vec![edg(0)]));
+        let b = H(100, ClassObjectKind::Other);
+        let e = Brep::new();
+        let mut m = ProtoTopologyManager::new(&k, (b, &e), (b, &e), b, 1e-5, 1e-3, -1.0).unwrap();
+        let p = Point3::new(0.0, 0.0, 0.0);
+        let pv = m.new_proto_vertex(p, 1e-5).unwrap();
+        m.add_proto_vertex(pv);
+        let r = H(50, ClassObjectKind::Region);
+        for (v1, v2) in [(vtx(0), vtx(2)), (vtx(0), vtx(3))] {
+            let mut vd =
+                VertexDefinition::new(&k, &pool, &region_pc(r), &region_pc(r), p, 1e-5, 1e-6, None)
+                    .unwrap();
+            vd.set_final_vertex(1, Some(v1));
+            vd.set_final_vertex(2, Some(v2));
+            let id = m.insert_vertex_definition(vd).unwrap();
+            m.add_vertex_definition(pv, id).unwrap();
+        }
+        let mut mates = VertexMate(Some((vtx(0), vtx(2))));
+        m.glue_coincident_brep_vertices(&mut k, &mut pool, &mut mates)
+            .unwrap();
+        assert_eq!(pool.deleted, vec![edg(0)]);
+        assert!(pool.squeezed.is_empty());
+        assert!(pool.glued.is_empty());
+        assert_eq!(
+            m.proto_vertex(pv).unwrap().vertex_definitions().len(),
+            2,
+            "vd2 must survive while B-rep 2 vertices remain distinct"
+        );
+        assert_eq!(
+            mates.0,
+            Some((vtx(0), vtx(2))),
+            "mate of surviving vertex vtx(0) must remain intact"
+        );
     }
 
     /// A vertex definition first placed by a grazing crossing is placed again by a later

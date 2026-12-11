@@ -10,6 +10,8 @@ macro_rules! unpaged_preferences {
         $next! { $($rest),* ; $($fields)*
             /// "Always allow" answers: per agent, the tools it may use without asking.
             agent_always_allow: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+            /// Discovered non-model harness configuration options cached per agent id so Preferences displays them even offline.
+            agent_config_cache: std::collections::BTreeMap<String, Vec<crate::agent_chat::acp::ConfigOption>> = Default::default();
             /// The agent a new conversation starts with (an agent's id; empty: the first one available).
             agent_default: String = String::new();
             /// Custom instructions (#8220): text the agent chat adds to its system note when a session
@@ -17,11 +19,17 @@ macro_rules! unpaged_preferences {
             agent_instructions: String = String::new();
             /// The agent the chat last started (an agent's id; empty: none yet).
             agent_last: String = String::new();
+            /// Discovered models cached per harness/agent id so Preferences lists them across restarts.
+            agent_model_cache: std::collections::BTreeMap<String, Vec<crate::agent_chat::agents::CachedAgentModel>> = Default::default();
             /// The model last chosen in the chat, per agent: put back when the agent offers it again.
             agent_models: std::collections::BTreeMap<String, String> = Default::default();
             /// Agents the user added (the installed ones are found by themselves). API keys are never
             /// here: they live in the system keychain.
             agents: Vec<crate::agent_chat::agents::AgentConfig> = Vec::new();
+            /// The programs the user added to Send to App (RFC 0018): a name, a program, an argument
+            /// template and the formats it takes. Added and removed in the Send to App window; no
+            /// command adds one, so a script can start only what the user chose.
+            app_targets: Vec<solidcraft_engine::apps::AppTarget> = Vec::new();
             /// The local appearance library the Appearance panel loads whenever it opens (#20361); empty:
             /// none, the panel opens with no library, as it always has. Set by the panel's own checkbox.
             appearance_library: String = String::new();
@@ -57,6 +65,14 @@ macro_rules! unpaged_preferences {
             /// Preferences page shows or resets it. Off (the default): a new Hole opens with the usual
             /// defaults (or the session's, with `remember_dialog_values`).
             hole_remember: bool = false;
+            /// The user's library places, in the order their libraries are used, after the built-in library
+            /// and My Library (`library_places`). Changed through `library.places.*`; no page reset
+            /// discards them.
+            #[serde(deserialize_with = "places_that_read")]
+            library_places: Vec<solidcraft_engine::io::library::PlaceRow> = Vec::new();
+            /// My Library: the folder new libraries are saved to, listed right after the built-in library.
+            /// Empty where there is no data folder (the browser): then there is no My Library.
+            my_library_folder: String = solidcraft_engine::recovery::data_dir().map(|d| d.join("libraries").to_string_lossy().into_owned()).unwrap_or_default();
             /// Read with Modeled as the custom navigator's default texture. Missing (false) only in
             /// preferences saved before that, which all carry `themed` whether it was chosen or not:
             /// [`migrate`] reads that as Modeled once and sets this, so a later Themed stays.
@@ -69,6 +85,14 @@ macro_rules! unpaged_preferences {
             /// Model Parameters are listed under the component each feature belongs to (#20648); off keeps
             /// the flat list in listing order. Its check box is in the Parameters window, next to the list.
             params_group_by_component: bool = false;
+            /// What each pen button does, once the user has set any (`pen_buttons`). One set for every
+            /// pen: a browser can't tell two pens apart. Kept, like the 3D mouse's buttons, when settings are reset.
+            #[serde(deserialize_with = "crate::pen_buttons::jobs_that_read")]
+            pen_buttons: std::collections::BTreeMap<crate::pen_buttons::PenButton, crate::pen_buttons::PenJob> = Default::default();
+            /// The first-pen offer of Pencil mode (`pen_offer`) was answered, by its button or its close (×).
+            /// A pen has no identity to remember, so it is offered once. Kept when settings are reset, like
+            /// `space_mouse_offered`.
+            pen_offered: bool = false;
             /// Personal Sheet Metal Rules, offered by the rule manager of every design in this profile
             /// (#9346). No page reset discards this user-authored library.
             personal_sheet_rules: crate::personal_sheet_rules::Library = crate::personal_sheet_rules::Library::default();
@@ -82,12 +106,18 @@ macro_rules! unpaged_preferences {
             render_library_recent: std::collections::VecDeque<(String, String)> = Default::default();
             /// Render shell preference, independent of the document and Design history.
             render_shots_strip: bool = true;
+            /// A problem report attaches the model (.sc file): ticked or not on the last report, kept for
+            /// the next, across restarts too. Set by the report's own check box; no Preferences page shows
+            /// or resets it. Off until the person first ticks it.
+            report_include_design: bool = false;
             /// Save as mesh: the last format (`stl` or `3mf`). Older versions also kept a "send to slicer"
             /// choice here (`save_mesh_send`, `save_mesh_slicer`); a settings file that still has them loads,
             /// and they are ignored.
             save_mesh_format: String = "stl".into();
             /// Save as mesh: the last quality (`standard`, `fine` or `finest`, #4747).
             save_mesh_quality: String = "standard".into();
+            /// Send to App: the last app used (an app target's id).
+            send_app: String = String::new();
             /// Send to Slicer: the format last sent to each slicer, by its key in the slicer list (`3mf`,
             /// `stl` or `step`). A slicer that is not in it starts from its own default, 3MF for most.
             send_formats: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
@@ -105,6 +135,19 @@ macro_rules! unpaged_preferences {
             /// the arc's centre. Off (the default): the tool is as it always was, its point snaps on the curve and
             /// shows only the pointer's coordinates.
             sketch_arc_tangent_snap: bool = false;
+            /// While a sketch is edited, clicks, tool picks, snaps and Select Other in the view find only
+            /// that sketch's own curves, points and profiles, and an origin axis that is its own x or y
+            /// axis (#29459). Project, Intersect, Include 3D Geometry, Project To Surface, Intersection
+            /// Curve and Repair Link still pick in the model, and so do dialogs. Set in the Sketch
+            /// Palette and kept for the next sketch; no Preferences page shows or resets it. Off (the
+            /// default): picks are as they always were.
+            sketch_picks_inside_only: bool = false;
+            /// While drawing, a sketch point snaps to a shown point-cloud sample near the cursor, projected
+            /// straight onto the sketch plane (#14352). A drawing mode, set in the Sketch Palette beside
+            /// Snap while a sketch is open and kept for the next sketch; no Preferences page shows or
+            /// resets it. The point keeps plain coordinates: moving, reloading or deleting the cloud
+            /// leaves it where it is. Off (the default): clouds take no snap.
+            sketch_snap_to_point_clouds: bool = false;
             /// The variant last started in each split tool family (Rectangle, Circle, Arc, Slot, Polygon, Line,
             /// Spline): the family's button and shortcut start it again (`sketch_families`).
             sketch_variants: crate::sketch_families::Choices = crate::sketch_families::Choices::default();
@@ -150,6 +193,8 @@ macro_rules! unpaged_preferences {
             /// so fingers move the view on a device with a pen; once they have, their choice stays.
             /// Settings loaded from another tab or an older build are not a change made here.
             touchscreen_navigation_set_by_user: bool = false;
+            /// Remember the opt-in from the Trace Region card. Off keeps Alt-wheel for camera zoom.
+            trace_tolerance_wheel: bool = false;
             /// When the last update check ran, and the versions skipped or put off (`update::Memo`).
             update: crate::update::Memo = crate::update::Memo::default();
             /// URDF export writes motion links as `<mimic>`. Default false: each joint is free, as

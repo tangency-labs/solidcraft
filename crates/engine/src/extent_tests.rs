@@ -1,5 +1,6 @@
 //! To Object extents on curved targets, and shells outside/both on curved bodies.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::Value;
@@ -236,6 +237,105 @@ fn cut_to_the_far_side_of_a_curved_wall() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
+/// A 2 wide slot sketched on the plane y = 0 through a body's axis (z), over x in [-1, 1] and
+/// z in [`z0`, `z1`], named "Slot". Its normal is -y.
+fn axial_slot(s: &mut Session, z0: f64, z1: f64) {
+    run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Slot"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [-1, z0], "p1": [1, z1]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// The volume a cut of [`axial_slot`] from y = 0 along -y takes from a body of revolution about z
+/// with outside radius `outer(z)` and a bore of radius `bore`: the integral over z of the
+/// section between the bore and the outside, where the integral of sqrt(r^2 - x^2) over x in
+/// [-1, 1] is sqrt(r^2 - 1) + r^2 asin(1 / r). The integral over z by Simpson's rule on 2000
+/// steps, whose error for these smooth sections is far below 1e-9 relative.
+fn slot_through_wall(outer: impl Fn(f64) -> f64, bore: f64, z0: f64, z1: f64) -> f64 {
+    let under = |r: f64| (r * r - 1.0).sqrt() + r * r * (1.0 / r).det_asin();
+    let section = |z: f64| under(outer(z)) - under(bore);
+    let n = 2000;
+    let step = (z1 - z0) / n as f64;
+    let inner: f64 = (1..n).map(|i| section(z0 + step * i as f64) * if i % 2 == 1 { 4.0 } else { 2.0 }).sum();
+    (section(z0) + inner + section(z1)) * step / 3.0
+}
+
+/// Cuts [`axial_slot`] To Object up to the point `to` on body `name`'s outside face, with or
+/// without Extend to Face, checks the cut built, and returns the volume it took.
+fn cut_slot_to(s: &mut Session, name: &str, to: [f64; 3], extend: bool) -> f64 {
+    let volume = |s: &mut Session| body(s, name)["volume_mm3"].as_f64().unwrap_or(0.0);
+    let whole = volume(s);
+    run(s, "solid.extrude", json!({"sketch": "Slot", "to": to, "extend_to_face": extend, "operation": "cut"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{name} to {to:?} extend {extend}: {:?}", s.model.results);
+    whole - volume(s)
+}
+
+// A slot sketched on the plane through a bored body's axis, cut To Object up to the body's
+// outside face: the middle of the profile is in the bore, so a line from it along the extrusion
+// meets the bore's face before the outside one. The cut ends on the outside face, wherever on it
+// the pick is, and takes the wall under the slot, for a cylinder (the tube), a sphere and a cone
+// alike. Before, where the first face the line met was another one, the end fell back to the
+// pick's own level, so a pick on the sketch plane was refused as "the To object is where the
+// extrude starts".
+
+/// The tube (r 20, bore r 18), the slot over z in [8, 12]: from a pick on the sketch plane and
+/// one at 45 degrees round the face, with and without Extend to Face. (The pick at 45 degrees
+/// ended on the face before too; it stays as a check.)
+#[test]
+fn a_cut_to_a_tube_s_outside_behind_its_bore_ends_on_the_outside() {
+    let want = slot_through_wall(|_| 20.0, 18.0, 8.0, 12.0);
+    let half = 20.0 * std::f64::consts::FRAC_1_SQRT_2;
+    for extend in [false, true] {
+        for to in [[20.0, 0.0, 10.0], [half, -half, 10.0]] {
+            let mut s = tube();
+            axial_slot(&mut s, 8.0, 12.0);
+            let removed = cut_slot_to(&mut s, "Tube", to, extend);
+            assert!((removed - want).abs() < want * EXACT, "tube to {to:?} extend {extend}: removed {removed}, want {want}");
+        }
+    }
+}
+
+/// A ball r 20 about the origin with a bore r 4 along z, the slot over z in [-2, 2], picked on
+/// the sketch plane.
+#[test]
+fn a_cut_to_a_ball_s_outside_behind_its_bore_ends_on_the_outside() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 20, "body_name": "Ball"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -25], "radius": 4, "height": 50, "operation": "cut", "targets": ["Ball"]}));
+    axial_slot(&mut s, -2.0, 2.0);
+    let removed = cut_slot_to(&mut s, "Ball", [20.0, 0.0, 0.0], false);
+    let want = slot_through_wall(|z| (400.0 - z * z).sqrt(), 4.0, -2.0, 2.0);
+    assert!((removed - want).abs() < want * EXACT, "ball: removed {removed}, want {want}");
+}
+
+/// A frustum of radius 10 + z tan 5 degrees, 20 tall, with a bore r 4 along z, the slot over z
+/// in [8, 12], picked on the sketch plane.
+#[test]
+fn a_cut_to_a_frustum_s_outside_behind_its_bore_ends_on_the_outside() {
+    let tan = 5f64.to_radians().det_tan();
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 20, "taper": "5 deg", "body_name": "Frustum"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -5], "radius": 4, "height": 30, "operation": "cut", "targets": ["Frustum"]}));
+    axial_slot(&mut s, 8.0, 12.0);
+    let removed = cut_slot_to(&mut s, "Frustum", [10.0 + 10.0 * tan, 0.0, 10.0], false);
+    let want = slot_through_wall(|z| 10.0 + z * tan, 4.0, 8.0, 12.0);
+    assert!((removed - want).abs() < want * EXACT, "frustum: removed {removed}, want {want}");
+}
+
+/// A To face the line from the profile's middle never meets is still refused: the slot beside
+/// the tube (x in [25, 27], outside its radius 20) cut To Object up to the tube's outside face.
+#[test]
+fn a_cut_to_a_face_its_profile_never_meets_is_refused() {
+    let mut s = tube();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Beside"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [25, 8], "p1": [27, 12]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let err = s.execute("solid.extrude", &json!({"sketch": "Beside", "to": [0, -20, 10], "operation": "cut"})).expect_err("refused");
+    assert!(err.to_string().contains("reaches past the To face"), "{err}");
+}
+
 /// A tube r 20 outside, 18 inside, 20 high, named "Tube".
 fn tube() -> Session {
     let mut s = Session::default();
@@ -257,7 +357,7 @@ fn window(s: &mut Session, y: f64) {
 /// The area between the x axis and the circle of radius `r` about Z over the window's x in
 /// [-3, 3]: the integral of sqrt(r^2 - x^2), in closed form.
 fn under_arc(r: f64) -> f64 {
-    3.0 * (r * r - 9.0).sqrt() + r * r * (3.0 / r).asin()
+    3.0 * (r * r - 9.0).sqrt() + r * r * (3.0 / r).det_asin()
 }
 
 /// The volume of the window's prism (4 tall) between the cylinders of radii `r0` and `r1` about
@@ -385,7 +485,7 @@ fn a_to_offset_back_across_the_start_from_a_curved_face_ends_at_its_level() {
         run(&mut s, "solid.extrude", json!({"sketch": name, "distance": depth, "operation": "cut"}));
     }
     let before = body(&mut s, "Plate")["volume_mm3"].as_f64().unwrap();
-    let wall = [3.2 * 0.8_f64.cos(), 3.2 * 0.8_f64.sin(), 4.0];
+    let wall = [3.2 * 0.8_f64.det_cos(), 3.2 * 0.8_f64.det_sin(), 4.0];
     run(&mut s, "solid.extrude", json!({"face": [5, 0, 3], "to": wall, "to_offset": -3, "operation": "join"}));
     let b = body(&mut s, "Plate");
     assert!(b["bbox"]["min"][2].as_f64().unwrap().abs() < 1e-6, "nothing below the plate: {b}");
@@ -515,7 +615,7 @@ fn cut_to_a_round_from_the_far_side_ends_at_the_round() {
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "z from {bottom}, offset {to_offset}: {:?}", s.model.results);
         let removed = before - body(&mut s, "Plate")["volume_mm3"].as_f64().unwrap_or(0.0);
         let r = 10.0 + to_offset;
-        let primitive = |u: f64| u / 2.0 * (r * r - u * u).sqrt() + r * r / 2.0 * (u / r).asin();
+        let primitive = |u: f64| u / 2.0 * (r * r - u * u).sqrt() + r * r / 2.0 * (u / r).det_asin();
         let want = depth * (180.0 + primitive(8.0) - primitive(2.0));
         assert!((removed - want).abs() < want * 1e-3, "z from {bottom}, offset {to_offset}: removed {removed}, want {want}");
     }
@@ -542,7 +642,7 @@ fn a_new_body_to_a_round_from_the_far_side_is_one_body() {
     run(&mut s, "solid.extrude", json!({"sketch": "P", "to": [30.0 + d, 20.0 + d, 2.5], "operation": "new_body", "body_name": "Post"}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert_eq!(s.model.state().bodies.len(), 2, "the plate and one post");
-    let primitive = |u: f64| u / 2.0 * (100.0 - u * u).sqrt() + 50.0 * (u / 10.0).asin();
+    let primitive = |u: f64| u / 2.0 * (100.0 - u * u).sqrt() + 50.0 * (u / 10.0).det_asin();
     let want = 5.0 * (240.0 + primitive(8.0) - primitive(2.0));
     let got = body(&mut s, "Post")["volume_mm3"].as_f64().unwrap_or(0.0);
     assert!((got - want).abs() < want * 1e-3, "post {got}, want {want}");
@@ -573,7 +673,7 @@ fn join_to_a_round_the_profile_overhangs_ends_at_its_extended_surface() {
     run(&mut s, "solid.extrude", json!({"sketch": "P", "to": [30.0 + d, 20.0 + d, 2.5], "operation": "join"}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let added = body(&mut s, "Plate")["volume_mm3"].as_f64().unwrap_or(0.0) - before;
-    let primitive = |u: f64| u / 2.0 * (100.0 - u * u).sqrt() + 50.0 * (u / 10.0).asin();
+    let primitive = |u: f64| u / 2.0 * (100.0 - u * u).sqrt() + 50.0 * (u / 10.0).det_asin();
     let want = 5.0 * (180.0 - (primitive(8.0) - primitive(2.0)));
     assert!((added - want).abs() < want * 1e-3, "added {added}, want {want}");
 }
@@ -592,10 +692,10 @@ fn join_to_a_round_the_profile_overhangs_ends_at_its_extended_surface() {
 fn extrude_to_a_round_along_a_curved_edge_ends_on_it_shelled_or_not() {
     // The integrals of sqrt(r^2 - u^2) and of u sqrt(r^2 - u^2), over u in [1, 2].
     let f = |r: f64| {
-        let p = |u: f64| u / 2.0 * (r * r - u * u).sqrt() + r * r / 2.0 * (u / r).asin();
+        let p = |u: f64| u / 2.0 * (r * r - u * u).sqrt() + r * r / 2.0 * (u / r).det_asin();
         p(2.0) - p(1.0)
     };
-    let g = |r: f64| ((r * r - 1.0).powf(1.5) - (r * r - 4.0).powf(1.5)) / 3.0;
+    let g = |r: f64| ((r * r - 1.0).det_powf(1.5) - (r * r - 4.0).det_powf(1.5)) / 3.0;
     // The integral of 15 + u over u in [1, 2].
     let ring = 16.5;
     let cup = |s: &mut Session| {
@@ -826,7 +926,7 @@ fn a_to_vertex_saved_with_the_walls_name_still_ends_at_its_height() {
     let f = s.doc.features.last().unwrap().clone();
     let mut kind = f.kind.clone();
     for p in kind.face_points_mut() {
-        *p = solidcore_record::Vec3::new(100.0, 35.0, 630.0);
+        *p = cad_values::Vec3::new(100.0, 35.0, 630.0);
     }
     let wall = solidcraft_doc::face_point_names(&s.doc, &s.model.state(), &kind, f.component).unwrap();
     assert_eq!(wall, ["F1:+x"]);
@@ -1090,8 +1190,8 @@ fn shell_and_post(shell: &str, profile: [[f64; 2]; 2], to: [f64; 3], extra: Valu
     shell_and_post_with(shell, profile, to, p)
 }
 
-/// [`shell_and_post`] with the extrude's own params (its sketch, direction and To are set here).
-fn shell_and_post_with(shell: &str, profile: [[f64; 2]; 2], to: [f64; 3], extra: Value) -> Session {
+/// The revolved shell `Body1` (cone, cylinder or torus) below z = 0.
+fn revolved_shell(shell: &str) -> Session {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Sketch1"}));
     match shell {
@@ -1103,6 +1203,12 @@ fn shell_and_post_with(shell: &str, profile: [[f64; 2]; 2], to: [f64; 3], extra:
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20]], "construction": true, "ids": ["axis1"]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.revolve", json!({"sketch": "Sketch1", "axis": "axis1", "angle": "360 deg", "operation": "new", "body_name": "Body1"}));
+    s
+}
+
+/// [`shell_and_post`] with the extrude's own params (its sketch, direction and To are set here).
+fn shell_and_post_with(shell: &str, profile: [[f64; 2]; 2], to: [f64; 3], extra: Value) -> Session {
+    let mut s = revolved_shell(shell);
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SketchR"}));
     let [[x0, y0], [x1, y1]] = profile;
     run(&mut s, "sketch.line", json!({"points": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], "closed": true}));
@@ -1213,6 +1319,63 @@ fn two_sided_new_body_extrude_to_a_curved_face_is_one_body() {
         let v2 = b["volume_mm3"].as_f64().unwrap_or(f64::NAN);
         assert!((v2 - v1 - 5.0 * area).abs() < 1e-6 * v2, "{shell}: {v2} against {v1} + {}", 5.0 * area);
         assert!((b["bbox"]["max"][2].as_f64().unwrap_or(f64::NAN) - 5.0).abs() < 1e-6, "{shell}: {b}");
+    }
+}
+
+/// Two profiles that lie apart, but in boxes that overlap, make two new bodies when they are
+/// extruded To a cone, cylinder or torus face, with a second side as without one: each profile's
+/// second side joins that profile's own first side, not its neighbour's. The profiles are an L
+/// along two sides of the post's section in the tests above (0.51 of its area) and a square in
+/// the L's corner, 0.2 of the section's width and height from it (0.25 of its area). Each body's
+/// second side adds 5 times its own profile's area.
+#[test]
+fn two_sided_new_body_extrude_to_a_curved_face_keeps_one_body_for_each_profile() {
+    let cases = [
+        ("cone", [[6.0, 0.0], [7.0, 1.0]], [7.0, 0.5, -5.196]),
+        ("cylinder", [[4.2, 0.0], [4.8, 1.0]], [4.5, 0.5, -5.0]),
+        ("torus", [[7.0, 0.0], [8.0, 1.0]], [7.5, 0.5, -6.0]),
+    ];
+    for (shell, [[x0, y0], [x1, y1]], to) in cases {
+        let (w, h) = (x1 - x0, y1 - y0);
+        let at = |u: f64, v: f64| [x0 + u * w, y0 + v * h];
+        let posts = |extra: Value| {
+            let mut s = revolved_shell(shell);
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SketchR"}));
+            let l = [at(0.0, 0.0), at(1.0, 0.0), at(1.0, 0.3), at(0.3, 0.3), at(0.3, 1.0), at(0.0, 1.0)];
+            run(&mut s, "sketch.line", json!({"points": l, "closed": true}));
+            run(&mut s, "sketch.line", json!({"points": [at(0.5, 0.5), at(1.0, 0.5), at(1.0, 1.0), at(0.5, 1.0)], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut p = json!({
+                "sketch": "SketchR",
+                "exact_regions": true,
+                "profiles": [{"point": at(0.15, 0.15)}, {"point": at(0.75, 0.75)}],
+                "direction": "negative",
+                "to": to,
+                "operation": "new",
+            });
+            if let (Some(p), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+                p.extend(e.clone());
+            }
+            run(&mut s, "solid.extrude", p);
+            // The bodies the extrude made: every body but the shell.
+            let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).filter(|n| n != "Body1").collect();
+            let volumes: Vec<f64> = names.iter().map(|n| body(&mut s, n)["volume_mm3"].as_f64().unwrap_or(f64::NAN)).collect();
+            let tops: Vec<f64> = names.iter().map(|n| body(&mut s, n)["bbox"]["max"][2].as_f64().unwrap_or(f64::NAN)).collect();
+            (names, volumes, tops)
+        };
+        let (names1, one, tops1) = posts(json!({}));
+        let (names2, two, tops2) = posts(json!({"distance2": "5 mm"}));
+        assert_eq!(names1.len(), 2, "{shell}: one side: {names1:?}");
+        assert_eq!(names2, names1, "{shell}: two sides make the bodies one side makes");
+        assert!(tops1.iter().all(|z| z.abs() < 1e-6), "{shell}: one side reaches z {tops1:?}");
+        assert!(tops2.iter().all(|z| (z - 5.0).abs() < 1e-6), "{shell}: side two must reach z 5, got {tops2:?}");
+        // The square's body and the L's, whichever comes first.
+        let mut added: Vec<f64> = two.iter().zip(&one).map(|(v2, v1)| v2 - v1).collect();
+        added.sort_by(f64::total_cmp);
+        for (got, part) in added.iter().zip([0.25, 0.51]) {
+            let want = 5.0 * part * w * h;
+            assert!((got - want).abs() < 1e-6 * want.max(1.0), "{shell}: side two adds {added:?}, want {want} for {part} of the section");
+        }
     }
 }
 
@@ -1435,6 +1598,31 @@ fn extrude_to_a_renamed_construction_plane_still_follows_it() {
     assert_block(&mut s, "Post", (20.0 * 10.0 * 40.0, 0.0, 40.0));
 }
 
+/// The point stored with a To construction point is only a point on it, so it names no face, even
+/// where it lies on a body's face: a From face picked with it keeps its own name, and the extrude
+/// still ends at the point after that body is gone (#8527).
+#[test]
+fn a_reference_point_on_a_body_face_names_no_face() {
+    let mut s = base_rectangle();
+    let plate =
+        run(&mut s, "solid.box", json!({"corner": [60, 60, 0], "length": 10, "width": 10, "height": 5, "body_name": "Plate"}))["feature"].clone();
+    let block =
+        run(&mut s, "solid.box", json!({"corner": [50, 40, 20], "length": 10, "width": 20, "height": 10, "body_name": "Block"}))["feature"].clone();
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 50, "name": "PX"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 50, "name": "PY"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "H", "name": "PZ"}));
+    // The point (50, 50, 25) lies inside the Block's face at x = 50.
+    run(&mut s, "construct.point.three_planes", json!({"a": "PX", "b": "PY", "c": "PZ", "name": "End"}));
+    let p = json!({"sketch": "Base", "from": [65, 65, 5], "to": {"construct_point": "End"}, "body_name": "Post"});
+    let id = run(&mut s, "solid.extrude", p)["feature"].clone();
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 20.0, 5.0, 25.0));
+    let names = &s.doc.feature(id.as_u64().unwrap()).unwrap().face_names;
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert!(names[0].starts_with(&format!("F{plate}:")), "only the Plate's top is named: {names:?}");
+    run(&mut s, "timeline.suppress", json!({"feature": block, "suppressed": true}));
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 20.0, 5.0, 25.0));
+}
+
 /// `operation: auto` reads where a To plane ends the extrude: from the top of a block down to a
 /// plane inside it, the extrude cuts (#8527).
 #[test]
@@ -1480,6 +1668,41 @@ fn an_edit_that_sets_another_to_point_or_clears_the_plane_ends_at_the_point() {
     }
 }
 
+/// An extrude kept on its old start at a slanted From face's level (`from_level`, as a design
+/// saved before From followed a slanted face) leaves that start once an edit moves From to a
+/// construction point, even one that lies on the same face: a reference is no face. Picking the
+/// face again is then a new pick, so it starts on the face, as a new extrude does (#8527). The
+/// wedge's top is z = 20 + x / 2; the post over x 5 to 15 starts on it at z 22.5, at its level
+/// through the middle of the profile at z 25, and at the point (4, 5, 22) at z 22.
+#[test]
+fn a_from_face_picked_again_after_a_construction_point_starts_on_the_face() {
+    let mut s = base_rectangle();
+    run(
+        &mut s,
+        "construct.plane.three_points",
+        json!({"a": {"point": [0, 0, 20]}, "b": {"point": [20, 0, 30]}, "c": {"point": [0, 10, 20]}, "name": "Slope"}),
+    );
+    run(&mut s, "solid.extrude", json!({"sketch": "Base", "to": {"plane": "Slope"}, "body_name": "Wedge"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 50, "name": "Lid"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 4, "name": "PX"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 5, "name": "PY"}));
+    run(&mut s, "construct.point.three_planes", json!({"a": "PX", "b": "PY", "c": "Slope", "name": "OnSlope"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 40, "name": "Top"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 2], "p1": [15, 8]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let on_face = json!({"sketch": "Top", "from": [10, 5, 25], "to": {"plane": "Lid"}, "operation": "new", "body_name": "Post"});
+    let id = run(&mut s, "solid.extrude", on_face.clone())["feature"].clone();
+    let bottom = |s: &mut Session| volume_and_z(s, "Post").1;
+    assert!((bottom(&mut s) - 22.5).abs() < 1e-6, "{}", bottom(&mut s));
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"extent": {"from_level": true}}}));
+    assert!((bottom(&mut s) - 25.0).abs() < 1e-6, "{}", bottom(&mut s));
+    let on_point = json!({"sketch": "Top", "from": {"construct_point": "OnSlope"}, "to": {"plane": "Lid"}, "operation": "new", "body_name": "Post"});
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.extrude", "params": on_point}));
+    assert!((bottom(&mut s) - 22.0).abs() < 1e-6, "{}", bottom(&mut s));
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.extrude", "params": on_face}));
+    assert!((bottom(&mut s) - 22.5).abs() < 1e-6, "{}", bottom(&mut s));
+}
+
 /// The run between a slanted To plane and the start has no second side: two sides are refused,
 /// not dropped (#8527).
 #[test]
@@ -1493,6 +1716,108 @@ fn two_sides_to_a_slanted_construction_plane_are_refused() {
     let p = json!({"sketch": "Base", "to": {"plane": "Slope"}, "distance2": 5});
     let e = s.execute("solid.extrude", &p).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("two sides with a plane at a slant"), "{e}");
+}
+
+/// `base_rectangle` with a parameter `B` (-15 mm) for a level below the sketch.
+fn base_rectangle_with_b() -> Session {
+    let mut s = base_rectangle();
+    run(&mut s, "parameters.add", json!({"name": "B", "expression": "-15 mm"}));
+    s
+}
+
+/// The second side's To Object on a construction plane keeps the plane, so the second side
+/// follows it when a parameter moves it, also after a save and reload (#8527).
+#[test]
+fn the_second_side_to_a_construction_plane_follows_it() {
+    for to2 in [json!({"plane": "Below"}), json!("Below")] {
+        let mut s = base_rectangle_with_b();
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "B", "name": "Below"}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 10, "to2": to2, "body_name": "Post"}));
+        assert_block(&mut s, "Post", (20.0 * 10.0 * 25.0, -15.0, 10.0));
+        let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        let mut cold = Session::new(doc);
+        for current in [&mut s, &mut cold] {
+            run(current, "parameters.change", json!({"name": "B", "expression": "-30 mm"}));
+            assert_block(current, "Post", (20.0 * 10.0 * 40.0, -30.0, 10.0));
+        }
+    }
+}
+
+/// The second side's To Object on a construction point ends at the plane through the point,
+/// parallel to the sketch, wherever the point lies beside the profile, and follows it. With To
+/// on a plane as well, both sides follow their references (#8527).
+#[test]
+fn the_second_side_to_a_construction_point_follows_it() {
+    let mut s = base_rectangle_with_b();
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 50, "name": "PX"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 50, "name": "PY"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "B", "name": "PZ"}));
+    run(&mut s, "construct.point.three_planes", json!({"a": "PX", "b": "PY", "c": "PZ", "name": "End"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "H", "name": "Target"}));
+    let p = json!({"sketch": "Base", "to": {"plane": "Target"}, "to2": {"construct_point": "End"}, "body_name": "Post"});
+    run(&mut s, "solid.extrude", p);
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 40.0, -15.0, 25.0));
+    run(&mut s, "parameters.change", json!({"name": "B", "expression": "-30 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "40 mm"}));
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 70.0, -30.0, 40.0));
+}
+
+/// The second side follows a rename of its plane, and the stored point on it names no face. A
+/// plane moved after the extrude in the timeline is refused, by name (#8527).
+#[test]
+fn the_second_side_follows_a_rename_of_its_plane_and_the_plane_must_come_first() {
+    let mut s = base_rectangle_with_b();
+    // A plate whose top face holds the plane's origin (0, 0, -15).
+    run(&mut s, "solid.box", json!({"corner": [-5, -5, -20], "length": 10, "width": 10, "height": 5, "body_name": "Plate"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "B", "name": "Below"}));
+    let id =
+        run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 10, "to2": {"plane": "Below"}, "body_name": "Post"}))["feature"].clone();
+    assert!(s.doc.feature(id.as_u64().unwrap()).unwrap().face_names.is_empty());
+    run(&mut s, "timeline.rename", json!({"feature": "Below", "name": "Floor"}));
+    run(&mut s, "parameters.change", json!({"name": "B", "expression": "-30 mm"}));
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 40.0, -30.0, 10.0));
+    let last = s.doc.features.len() - 1;
+    run(&mut s, "timeline.reorder", json!({"feature": "Floor", "position": last, "allow_errors": true}));
+    let error = s.model.results.iter().find_map(|r| r.error.clone()).unwrap_or_default();
+    assert!(error.contains("`Floor` must come before the feature that uses it"), "{error}");
+}
+
+/// The Extrude dialog sends the second side's stored point back: the same point keeps the plane,
+/// another point ends there. `timeline.edit` that leaves `to2` alone keeps it too (#8527).
+#[test]
+fn an_edit_that_sends_the_stored_to2_point_keeps_the_plane() {
+    for (to2, low) in [([0.0, 0.0, -15.0], -30.0), ([0.0, 0.0, -20.0], -20.0)] {
+        let mut s = base_rectangle_with_b();
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "B", "name": "Below"}));
+        let p = json!({"sketch": "Base", "distance": 10, "to2": {"plane": "Below"}, "body_name": "Post"});
+        let id = run(&mut s, "solid.extrude", p)["feature"].clone();
+        let params = json!({"sketch": "Base", "distance": 10, "to2": to2, "body_name": "Post"});
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.extrude", "params": params}));
+        run(&mut s, "parameters.change", json!({"name": "B", "expression": "-30 mm"}));
+        assert_block(&mut s, "Post", (20.0 * 10.0 * (10.0 - low), low, 10.0));
+    }
+    let mut s = base_rectangle_with_b();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "B", "name": "Below"}));
+    let id =
+        run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 10, "to2": {"plane": "Below"}, "body_name": "Post"}))["feature"].clone();
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"extent.distance": "12 mm"}}));
+    run(&mut s, "parameters.change", json!({"name": "B", "expression": "-30 mm"}));
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 42.0, -30.0, 12.0));
+}
+
+/// The second side ends on a level, so a plane at a slant to the sketch is refused for it, as a
+/// slanted face is (#8527).
+#[test]
+fn the_second_side_to_a_slanted_construction_plane_is_refused() {
+    let mut s = base_rectangle();
+    run(
+        &mut s,
+        "construct.plane.three_points",
+        json!({"a": {"point": [0, 0, -20]}, "b": {"point": [20, 0, -10]}, "c": {"point": [0, 10, -20]}, "name": "Slope"}),
+    );
+    let p = json!({"sketch": "Base", "distance": 10, "to2": {"plane": "Slope"}});
+    let e = s.execute("solid.extrude", &p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("not supported yet") && e.contains("not parallel to the sketch"), "{e}");
 }
 
 /// The Extend the To face option. A bar along X (radius 10, its axis at z 30, x -20 to 20),
@@ -1604,7 +1929,7 @@ fn extend_the_to_face_with_a_second_side_adds_side_two() {
 fn extend_the_to_face_ends_a_profile_past_a_cones_end_on_its_surface() {
     let want = 73.726_924_295_74;
     let k = 10.0 / 17.32;
-    let rho: f64 = (12.0f64.powi(2) + 0.5f64.powi(2)).sqrt();
+    let rho: f64 = (12.0f64.det_powi(2) + 0.5f64.det_powi(2)).sqrt();
     let to = [12.0, 0.5, -(rho - 4.0) / k];
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Sketch1"}));
@@ -1742,7 +2067,7 @@ fn extend_the_to_face_must_be_a_boolean() {
 #[test]
 fn a_cut_to_a_cylinder_on_both_sides_of_the_profile_ends_on_the_side_picked() {
     let (a, r) = (0.5_f64, 5.0_f64);
-    let area = a * (r * r - a * a).sqrt() + r * r * (a / r).asin();
+    let area = a * (r * r - a * a).sqrt() + r * r * (a / r).det_asin();
     for extend in [false, true] {
         for (pick_y, want) in [(-4.0, area - 1.0), (6.0, area + 1.0)] {
             let mut s = Session::default();
@@ -2212,7 +2537,7 @@ fn revolved_wall() -> (Session, f64) {
 
 fn polar(r: f64, deg: f64) -> Value {
     let t = deg.to_radians();
-    json!([r * t.cos(), r * t.sin()])
+    json!([r * t.det_cos(), r * t.det_sin()])
 }
 
 fn open_window(s: &mut Session) {

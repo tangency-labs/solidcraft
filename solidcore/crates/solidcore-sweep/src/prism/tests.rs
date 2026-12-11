@@ -16,6 +16,7 @@ use super::extrude::{
     extrude_region, level_on_plane, plane_gap, plane_rise, symmetric_offset_intervals,
     symmetric_offset_probe_points,
 };
+use super::extrude::{half_planes_about, HOLDS_AXIS};
 use super::extrude::{plane_raised, slab_sides};
 use super::measure::{equivalent, section};
 use super::placement::LoopPlacement;
@@ -25,7 +26,8 @@ use super::profile::{
     Region2, Seg2,
 };
 use super::read::{
-    arc_before_line, circular_boundary, planar_curves, planar_pieces, PlanarPiece, Run,
+    arc_before_line, circular_boundary, planar_curves, planar_curves_within, planar_pieces,
+    PlanarPiece, Run, NET_WORK,
 };
 use super::sheet::{region_loops, sheet_regions, weld_lines};
 use crate::boolean::api_brep::{boolean_2d, Boolean2dOutcome};
@@ -449,11 +451,24 @@ fn hostile_profiles_are_refused_by_kind() {
         },
         holes: vec![],
     };
-    assert_eq!(
-        check_regions([&open].into_iter(), 1e-7, ZONE),
-        Err(ProfileRefusal::Budget)
-    );
+    let Err(ProfileRefusal::OpenLoop(gap)) = check_regions([&open].into_iter(), 1e-7, ZONE) else {
+        panic!("the profile is open at the closing join");
+    };
+    assert_eq!(gap.number(), 1);
+    assert_eq!(gap.after_segment(), 3);
     assert_eq!(check_regions([&plate].into_iter(), 1e-7, ZONE), Ok(()));
+}
+
+#[test]
+fn profile_checks_refuse_an_invalid_closure_tolerance() {
+    let plate = rectangle(p(0.0, 0.0), p(10.0, 10.0));
+    for tol in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, f64::MAX] {
+        assert_eq!(
+            check_regions([&plate].into_iter(), tol, ZONE),
+            Err(ProfileRefusal::ClosureTolerance),
+        );
+    }
+    assert_eq!(check_regions([&plate].into_iter(), 0.0, ZONE), Ok(()));
 }
 
 fn run<'a>(k: &Kernel, c: &'a Curve, interval: Extent1d, forward: bool) -> Run<'a> {
@@ -2640,29 +2655,84 @@ mod recognition {
     }
 
     #[test]
-    fn profile_conic_ellipse_refuses_lost_local_displacements() {
-        // The exact stored-input midpoint is (C+2.5,1), but the world sum rounds
-        // it to (C+2,1). The old extraction then moves A from C+4 to C+3.
+    fn profile_conic_ellipse_keeps_local_displacements_far_from_the_origin() {
+        // A quarter of the ellipse centred at (C+1, 0) with semi-axes 3 (along X) and 2, at
+        // C = 2^52 where the coordinates' cells are 1 wide. The world sum a+b would round the
+        // chord's midpoint (C+2.5, 1) to (C+2, 1) and move A from C+4 to C+3; built from the
+        // apex, every displacement is a small integer or half-integer times the stored weight's
+        // factor, so the axes come out as they are.
         let c = det::powi(2.0_f64, 52);
         for x_sign in [1.0, -1.0] {
             for reflect in [1.0, -1.0] {
                 let a = Vec2::new(x_sign * (c + 4.0), 0.0);
                 let apex = Vec2::new(x_sign * (c + 4.0), 2.0 * reflect);
                 let b = Vec2::new(x_sign * (c + 1.0), 2.0 * reflect);
-                for (a, apex, b) in [
-                    (a, apex, b),
-                    (
-                        Vec2::new(a.y, a.x),
-                        Vec2::new(apex.y, apex.x),
-                        Vec2::new(b.y, b.x),
-                    ),
-                ] {
+                let center = Vec2::new(x_sign * (c + 1.0), 0.0);
+                for swap in [false, true] {
+                    let flip = |p: Vec2| if swap { Vec2::new(p.y, p.x) } else { p };
+                    let (a, apex, b, center) = (flip(a), flip(apex), flip(b), flip(center));
                     for (start, end) in [(a, b), (b, a)] {
-                        assert!(conic_ellipse(start, apex, end, 0.5_f64.sqrt()).is_none());
+                        let arc = conic_ellipse(start, apex, end, 0.5_f64.sqrt())
+                            .expect("a quarter far from the origin");
+                        // The centre's far coordinate is C+1 to within 3e-16 before it is
+                        // rounded to its cell of 1, so it lands on C+1; the other is near 0.
+                        assert!(
+                            (arc.center - center).length_hypot() < 1e-12,
+                            "{arc:?}, centre {center:?}"
+                        );
+                        assert!((arc.major.length_hypot() - 3.0).abs() < 1e-12, "{arc:?}");
+                        assert!((arc.ratio - 2.0 / 3.0).abs() < 1e-12, "{arc:?}");
+                        assert!(
+                            ((arc.end - arc.start).abs() - FRAC_PI_2).abs() < 1e-12,
+                            "{arc:?}"
+                        );
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn profile_conic_ellipse_recognizes_every_quarter_of_a_turned_ellipse() {
+        // A 20 x 10 ellipse (semi-axes 20 and 10) turned by whole degrees about centres away
+        // from the origin. Each quarter, either way round, is the arc from its start to its end
+        // on that ellipse: its centre, semi-axes and end points within 1e-12 of the drawn ones.
+        let mut declined = Vec::new();
+        for center in [Vec2::ZERO, Vec2::new(50.0, 30.0), Vec2::new(-123.4, 87.6)] {
+            for degrees in (0..360).step_by(5) {
+                let turn = f64::from(degrees).to_radians();
+                let (cos, sin) = (det::cos(turn), det::sin(turn));
+                let u = Vec2::new(20.0 * cos, 20.0 * sin);
+                let v = Vec2::new(-10.0 * sin, 10.0 * cos);
+                for seg in ellipse_quarters(center, u, v).segs {
+                    for piece in [seg, seg.reversed()] {
+                        let Seg2::Conic { a, apex, b, w } = piece else {
+                            panic!("fixture must be a conic")
+                        };
+                        let Some(arc) = conic_ellipse(a, apex, b, w) else {
+                            declined.push((center, degrees, a, b));
+                            continue;
+                        };
+                        assert!(arc.center.dist(center) < 1e-12, "{arc:?}");
+                        assert!((arc.major.length_hypot() - 20.0).abs() < 1e-12, "{arc:?}");
+                        assert!((arc.ratio - 0.5).abs() < 1e-12, "{arc:?}");
+                        for (t, expected) in [(arc.start, a), (arc.end, b)] {
+                            let actual = arc.center
+                                + arc.major * det::cos(t)
+                                + arc.major.perp() * (arc.ratio * det::sin(t));
+                            assert!(actual.dist(expected) < 1e-12, "{actual:?} != {expected:?}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            declined.is_empty(),
+            "{} of {} quarters declined, first {:?}",
+            declined.len(),
+            3 * 72 * 8,
+            declined.first()
+        );
     }
 
     #[test]
@@ -3436,6 +3506,7 @@ mod recognition {
 mod arc_conversion_regressions {
     use super::super::arc_conversion::*;
     use super::super::profile::Seg2;
+    use super::super::recognition::RecognitionVector;
     use crate::math::det;
     use crate::math::Vec2;
 
@@ -4629,20 +4700,20 @@ mod arc_conversion_regressions {
     }
 
     #[test]
-    fn translated_conic_keeps_its_rational_definition_in_public_arc_conversion() {
+    fn translated_conic_far_from_the_origin_is_its_exact_ellipse_in_public_arc_conversion() {
+        // The quarter of the ellipse centred at (C+1, 0) with semi-axes 3 (along X) and 2, at
+        // C = 2^52 where the coordinates' cells are 1 wide. Built from the apex, its axes come
+        // out exactly (see profile_conic_ellipse_keeps_local_displacements_far_from_the_origin),
+        // so it is written as that ELLIPSE, counter-clockwise, through the stored end points.
         let c = det::powi(2.0_f64, 52);
         let w = 0.5_f64.sqrt();
         let a = Vec2::new(c + 4.0, 0.0);
         let apex = Vec2::new(c + 4.0, 2.0);
         let b = Vec2::new(c + 1.0, 2.0);
-        for (a, apex, b) in [
-            (a, apex, b),
-            (
-                Vec2::new(a.y, a.x),
-                Vec2::new(apex.y, apex.x),
-                Vec2::new(b.y, b.x),
-            ),
-        ] {
+        let center = Vec2::new(c + 1.0, 0.0);
+        for swap in [false, true] {
+            let flip = |p: Vec2| if swap { Vec2::new(p.y, p.x) } else { p };
+            let (a, apex, b, center) = (flip(a), flip(apex), flip(b), flip(center));
             for (start, end) in [(a, b), (b, a)] {
                 let segs = [
                     Seg2::Line {
@@ -4661,19 +4732,31 @@ mod arc_conversion_regressions {
                     PathStyle::Exact,
                     scalar_encoding(Some),
                 )
-                .expect("finite conic must retain its rational definition");
-                assert_eq!(
-                    shapes,
-                    vec![
-                        PathShape::Line(Vec2::ZERO, start),
-                        PathShape::Spline {
-                            degree: 2,
-                            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-                            ctrl: vec![start, apex, end],
-                            weights: Some(vec![1.0, w, 1.0]),
-                        },
-                    ],
-                    "refusing an unrepresentable ellipse must not lose or move source geometry"
+                .expect("a finite elliptic conic converts");
+                assert_eq!(shapes.first(), Some(&PathShape::Line(Vec2::ZERO, start)));
+                let Some(&PathShape::Ellipse {
+                    c: at_center,
+                    major,
+                    ratio,
+                    t0,
+                    t1,
+                }) = shapes.get(1)
+                else {
+                    panic!("not an ellipse: {shapes:?}")
+                };
+                assert!((at_center - center).length_hypot() < 1e-12, "{shapes:?}");
+                assert!((major.length_hypot() - 3.0).abs() < 1e-12, "{shapes:?}");
+                assert!((ratio - 2.0 / 3.0).abs() < 1e-12, "{shapes:?}");
+                let at =
+                    |t: f64| at_center + major * det::cos(t) + major.perp() * (ratio * det::sin(t));
+                // Each end lands in its stored point's cell (C+4, C+1 or 0, 2 exactly).
+                let ends = [at(t0), at(t1)];
+                assert!(
+                    ((ends[0] - start).length_hypot() < 1e-9
+                        && (ends[1] - end).length_hypot() < 1e-9)
+                        || ((ends[0] - end).length_hypot() < 1e-9
+                            && (ends[1] - start).length_hypot() < 1e-9),
+                    "{ends:?} != {start:?}, {end:?}"
                 );
             }
         }
@@ -5113,6 +5196,48 @@ fn a_plane_meets_the_line_along_the_extrusion_at_its_closed_form_level() {
 }
 
 #[test]
+fn a_plane_holding_a_turns_axis_gives_a_point_on_each_half() {
+    use crate::geom::vector3d::Vec3;
+    // The plane x = y through the z axis: its halves lie along (1, 1, 0) and (-1, -1, 0), one
+    // unit off the axis, whatever length the axis is given with. The normal is
+    // x × y = (r, -r, 0), and m̂ × â = (r, -r, 0) × (0, 0, 1) = (-r, -r, 0) comes first.
+    let diagonal = Frame {
+        origin: [0.0, 0.0, 5.0],
+        x_axis: [FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0.0],
+        y_axis: [0.0, 0.0, 1.0],
+    };
+    let at = Vec3::new(0.0, 0.0, 2.0);
+    let [a, b] = half_planes_about(at, Vec3::new(0.0, 0.0, 3.0), &diagonal).unwrap();
+    let r = FRAC_1_SQRT_2;
+    for (got, want) in [(a, Vec3::new(-r, -r, 2.0)), (b, Vec3::new(r, r, 2.0))] {
+        assert!((got - want).length() <= 4.0 * f64::EPSILON, "{got:?}");
+    }
+    // An axis about 1e-8 off the plane, at a slant or beside it, as a solve can leave it, is held;
+    // one about 1e-5 off is not. Off the plane x = y is along its normal (1, -1, 0) / √2: a step
+    // (off, -off, 0) is √2 · off from it.
+    for off in [1e-8, 1e-5] {
+        let held = off < HOLDS_AXIS;
+        let slant = Vec3::new(off, -off, 1.0);
+        assert_eq!(
+            half_planes_about(at, slant, &diagonal).is_ok(),
+            held,
+            "{off}"
+        );
+        let beside = Vec3::new(off, -off, 2.0);
+        assert_eq!(
+            half_planes_about(beside, Vec3::new(0.0, 0.0, 1.0), &diagonal).is_ok(),
+            held,
+            "{off}"
+        );
+    }
+    // Nor an axis or a plane with no direction.
+    assert!(half_planes_about(at, Vec3::new(0.0, 0.0, 0.0), &diagonal).is_err());
+    assert!(half_planes_about(at, Vec3::new(f64::NAN, 0.0, 1.0), &diagonal).is_err());
+    // The xy plane square to the z axis does not hold it.
+    assert!(half_planes_about(at, Vec3::new(0.0, 0.0, 1.0), &xy()).is_err());
+}
+
+#[test]
 fn a_slanted_planes_rise_over_a_profile_is_exact_at_lines_and_arcs() {
     let rise = |plane: Frame, r: Region2| plane_rise(&xy(), &plane, &[r]).unwrap();
     // x over [-2, 4]: 1 + x / 2 over [0, 3].
@@ -5513,4 +5638,99 @@ fn regions_overlap_thin_regions_touching_along_an_edge_share_no_area() {
     assert_ne!(regions_overlap(&low, &high, eps), Some(true));
     let sq = rectangle(p(0.0, 0.0), p(2.0, 2.0));
     assert_eq!(regions_overlap(&sq, &sq.clone(), eps), Some(true));
+}
+
+/// A clamped spline of `n` controls and degree `p` on a circle of radius 10, with knots 0, 1, 2...
+fn big_circle_net(k: &Kernel, n: usize, p: usize) -> (Curve, Vec<f64>) {
+    let end = (n - p) as f64;
+    let mut knots = vec![0.0; p + 1];
+    knots.extend((1..n - p).map(|i| i as f64));
+    knots.extend(std::iter::repeat_n(end, p + 1));
+    let homogeneous = (0..n)
+        .map(|i| {
+            let t = TAU * (i as f64) / (n as f64);
+            [10.0 * det::cos(t), 10.0 * det::sin(t), 0.0, 1.0]
+        })
+        .collect();
+    let (c, _) = spline(k, knots.clone(), homogeneous);
+    (c, knots)
+}
+
+/// Edges that share one big curve spend one budget between them. A net of `n` controls and
+/// degree `p` is charged `n (p + 1) 2` units to cut, from the budget of nets a body shares; the
+/// budget is `NET_WORK` units, so exactly `NET_WORK / (n (p + 1) 2)` (rounded down) of any number
+/// of edges are read, in order, and the rest are not read, as an edge not read exactly is. A net
+/// of 4096 controls or fewer is charged to the edge, as before, and takes nothing from it.
+#[test]
+fn edges_sharing_one_big_spline_spend_one_budget() {
+    let k = Kernel::default();
+    let n = 131_072;
+    let edges = 300;
+    for (p, reads) in [(3usize, 40usize), (16, 9)] {
+        let unit = n * (p + 1) * 2;
+        assert_eq!(NET_WORK / unit, reads, "degree {p}");
+        let (c, knots) = big_circle_net(&k, n, p);
+        let (lo, hi) = (knots[p], knots[n]);
+        let width = 0.4 * (hi - lo);
+        let mut nets = NET_WORK;
+        let mut got = Vec::new();
+        for i in 0..edges as u32 {
+            let start = lo + 0.3 * (hi - lo) + f64::from(i % 7u32);
+            let r = run(&k, &c, Extent1d::from_min_max(start, start + width), true);
+            let mut work = 262_144usize;
+            got.push(planar_curves_within(&k, &r, &xy(), 1e-7, &mut work, &mut nets).is_some());
+        }
+        let read = got.iter().filter(|g| **g).count();
+        assert_eq!(read, reads, "degree {p}: edges read");
+        assert!(
+            got[..reads].iter().all(|g| *g),
+            "degree {p}: the first edges are read"
+        );
+        assert!(
+            got[reads..].iter().all(|g| !*g),
+            "degree {p}: the rest are not"
+        );
+        assert_eq!(nets, NET_WORK - reads * unit, "degree {p}: budget left");
+
+        // an ordinary edge of the same body is read, and takes nothing from the net budget
+        let (small, sk) = big_circle_net(&k, 4_096, p);
+        let r = run(
+            &k,
+            &small,
+            Extent1d::from_min_max(sk[p] + 0.5, sk[4_096] - 0.5),
+            true,
+        );
+        let mut work = 262_144usize;
+        assert!(planar_curves_within(&k, &r, &xy(), 1e-7, &mut work, &mut nets).is_some());
+        assert_eq!(
+            nets,
+            NET_WORK - reads * unit,
+            "degree {p}: a small net is not charged to it"
+        );
+        // (the analytic attempt before it may take a little more)
+        assert!(
+            262_144 - work >= 4_096 * (p + 1) * 2,
+            "degree {p}: a small net is charged to the edge"
+        );
+    }
+}
+
+/// One legal big edge is read whatever the body holds before it, and by the public entry that
+/// takes no shared budget.
+#[test]
+fn one_big_spline_edge_is_read_from_a_fresh_budget() {
+    let k = Kernel::default();
+    let (n, p) = (131_072, 16);
+    let (c, knots) = big_circle_net(&k, n, p);
+    let (lo, hi) = (knots[p], knots[n]);
+    let r = run(
+        &k,
+        &c,
+        Extent1d::from_min_max(lo + 0.3 * (hi - lo), lo + 0.7 * (hi - lo)),
+        true,
+    );
+    let mut work = 262_144usize;
+    assert!(planar_curves_within(&k, &r, &xy(), 1e-7, &mut work, &mut { NET_WORK }).is_some());
+    // Without a body budget the plain entry point reads no big net.
+    assert!(planar_curves(&k, &r, &xy(), 1e-7, &mut 262_144usize).is_none());
 }

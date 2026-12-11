@@ -109,9 +109,11 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::{BlendNeighbour, OrientType};
 use crate::surface::surface::p4::NoObject;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::{p1 as eu1, p2 as eu2};
-use crate::topology::{edge, Brep, EdgeId, EdgeuseId, FaceId, VertexId, VertexuseId};
+use crate::topology::{
+    edge, vertex as vertex_of, Brep, EdgeId, EdgeuseId, FaceId, VertexId, VertexuseId,
+};
 
 const OP_CREATE: &str = "blend::fillet_corner::p3::create";
 const OP_PATCH: &str = "blend::fillet_corner::p3::create_corner_patch";
@@ -330,6 +332,11 @@ pub struct FilletCorner {
     /// (`finish_nx1_end`). The executive's extended surfaces are shared by all its corners, so
     /// a face having one does not make it this corner's end face.
     pub(crate) end_face: Option<FaceId>,
+    /// Not upstream: the ring of the Mitre turn that ends on the end face between its side
+    /// edges ([`crate::blend::blend_corner::end_face_mitre`]), set by its topology on the
+    /// blend corner that is one (two blended edges next to each other round a vertex of
+    /// four). The later steps know the corner by it.
+    pub(crate) end_face_mitre: Option<crate::blend::blend_corner::end_face_mitre::EndFaceMitre>,
 }
 
 /// Not upstream (#10876): an Nx1 End whose rib and cap span the end face and the wall across
@@ -620,22 +627,29 @@ impl FilletCorner {
 
     /// Not upstream: an Nx1 cap of more than three edges, built as an end patch: a
     /// turned-back cap ([`FilletCorner::turned_back_cap`]) or a cap across the cliff's tangent
-    /// seam ([`FilletCorner::seam_cap`], four edges, two faces).
+    /// seam ([`FilletCorner::seam_cap`], four edges, two faces), or an end whose
+    /// cap boundary is split where its rolled support changes across a G1 seam.
     pub(crate) fn wide_cap(&self) -> bool {
-        self.turned_back_cap() || self.seam_cap.is_some()
+        self.turned_back_cap()
+            || self.seam_cap.is_some()
+            || (self.is_end_on_end_face() && self.edges.len() > 3)
     }
 
-    /// A cap across the cliff's tangent seam ([`FilletCorner::seam_cap`]) is closed only by
-    /// its end patch: when its end face is not extended (the session cleared
-    /// [`FilletCorner::extended_surface_patch`], as the other side edge does not lie on the
-    /// side face's extended surface), the corner is refused as a shape the corner does not
-    /// build ([`CornerShape::SeamCapEndFaceNotExtended`], `SM_ERR`), not left open.
-    fn seam_cap_needs_its_end_patch(&self) -> Result<()> {
-        if self.seam_cap.is_some() && !self.extended_surface_patch {
-            return Err(shape_not_built(
-                OP_PATCH,
-                CornerShape::SeamCapEndFaceNotExtended,
-            ));
+    /// A seam cap or a wide end cap requires its end patch. If the end surface
+    /// failed the extension check, the three-sided default patch cannot replace it.
+    /// Refuse before either entrypoint can return success with no cap geometry.
+    fn cap_needs_its_end_patch(&self) -> Result<()> {
+        if !self.extended_surface_patch {
+            let shape = if self.seam_cap.is_some() {
+                Some(CornerShape::SeamCapEndFaceNotExtended)
+            } else if self.wide_cap() {
+                Some(CornerShape::WideCapEndFaceNotExtended)
+            } else {
+                None
+            };
+            if let Some(shape) = shape {
+                return Err(shape_not_built(OP_PATCH, shape));
+            }
         }
         Ok(())
     }
@@ -697,6 +711,7 @@ impl FilletCorner {
             seam_short_of_rails: None,
             seam_cap: None,
             end_face: None,
+            end_face_mitre: None,
         }
     }
 
@@ -1128,11 +1143,38 @@ impl FilletCorner {
                             BlendEnd::AtSmooth,
                         ))
                     } else {
-                        Some(blend_corner(
-                            FilletCornerKind::NByOne,
-                            BlendCornerEvent::End,
-                            BlendEnd::OnEndFace,
-                        ))
+                        // Not the fork's (#29842): a blended edge continuing tangentially into
+                        // an edge of the opposite convexity where its other side meets a knife
+                        // edge folded away from the blend (e.g. a tab overhanging a rounded
+                        // edge) has no transverse end face; cap it on the plane through the
+                        // vertex (`MakeEndAtSmoothVertex`). If the curvature probe is
+                        // `Unmeasurable`, keep the existing `NByOne` path rather than turning
+                        // an existing corner into a failure.
+                        match crate::blend::blend_corner::end::end_at_knife_overhang(
+                            k,
+                            b,
+                            vertex,
+                            eu0,
+                            &all_eus,
+                            tan_tol_deg,
+                            earlier_pass_faces,
+                        )? {
+                            crate::blend::blend_corner::end::KnifeOverhang::Capped => {
+                                Some(blend_corner(
+                                    FilletCornerKind::NByTwo,
+                                    BlendCornerEvent::End,
+                                    BlendEnd::Capped,
+                                ))
+                            }
+                            crate::blend::blend_corner::end::KnifeOverhang::NotApplicable
+                            | crate::blend::blend_corner::end::KnifeOverhang::Unmeasurable => {
+                                Some(blend_corner(
+                                    FilletCornerKind::NByOne,
+                                    BlendCornerEvent::End,
+                                    BlendEnd::OnEndFace,
+                                ))
+                            }
+                        }
                     }
                 }
             }
@@ -1297,7 +1339,12 @@ impl FilletCorner {
                                         reason: MIXED_CORNER_RAILS_CROSS,
                                     });
                                 }
-                                Some(make(FilletCornerKind::ThreeByTwoMixed))
+                                // Not upstream (SolidCraft #23136): between planes, two
+                                // chamfers' corner is closed by the plane through its
+                                // three vertices
+                                let mut c = make(FilletCornerKind::ThreeByTwoMixed);
+                                c.chamfer = is_chamfer_corner && faces_are_planes(b, vertex)?;
+                                Some(c)
                             } else {
                                 // The fork's (WR-697, smlib#79 step 4b, 74e9beb): two blends of
                                 // one convexity among three or four edges are the blend
@@ -1444,7 +1491,12 @@ impl FilletCorner {
         // no work - Bevel corner or degenerate corner
         // (the fork's, WR-644: a bevel with a gap to fill on a side face's continuation,
         // `m_bBevelGapPatch`, builds the gap's patch)
-        if (self.bevel && fillet_edges > 1 && !self.bevel_gap_patch) || total_edges < 3 {
+        // Not upstream (SolidCraft #23136): two chamfers of opposite convexity meet in one
+        // point only, their rails' crossing, so a bevel has no mitre there: their corner has
+        // a face
+        let mixed_chamfers = self.kind == FilletCornerKind::ThreeByTwoMixed && self.chamfer;
+        let mitred = self.bevel && fillet_edges > 1 && !self.bevel_gap_patch && !mixed_chamfers;
+        if mitred || total_edges < 3 {
             return Ok(());
         }
 
@@ -2049,17 +2101,18 @@ impl FilletCorner {
     /// `SmFilletNx1Corner::CreateCornerPatch`: with three fillet edges an end patch
     /// from the extended side face (`CreateEndPatch`) or the default patch; otherwise
     /// nothing. Not upstream: a turned-back cap ([`FilletCorner::turned_back_cap`], four or
-    /// five edges) takes the end patch when its end face is extended, and nothing otherwise
-    /// (the default patch is three-sided). A cap across the cliff's tangent seam
+    /// five edges), and an end cap split at a support seam, take the end patch when the
+    /// end face is extended and otherwise refuse (the default patch is three-sided).
+    /// A cap across the cliff's tangent seam
     /// ([`FilletCorner::seam_cap`], #10876) takes the end patch too (its two faces), and
     /// fails when its end face is not extended: no other patch closes it.
     ///
     /// # Errors
     ///
     /// Those of the patch builders; [`SolidError::Unported`] (`CreateEndPatch`); a stage
-    /// failure for a seam cap whose end face is not extended.
+    /// failure for a seam or wide cap whose end face is not extended.
     pub fn create_corner_patch_nx1(&mut self, env: &mut CornerEnv<'_>) -> Result<()> {
-        self.seam_cap_needs_its_end_patch()?;
+        self.cap_needs_its_end_patch()?;
         if self.edges.len() == 3 || (self.wide_cap() && self.extended_surface_patch) {
             if self.extended_surface_patch {
                 self.create_end_patch(env)?;
@@ -2083,7 +2136,7 @@ impl FilletCorner {
         extended_surface: impl Fn(FaceId) -> Option<Surface>,
         note_end_face_error: &mut dyn FnMut(&FilletCorner),
     ) -> Result<()> {
-        self.seam_cap_needs_its_end_patch()?;
+        self.cap_needs_its_end_patch()?;
         if self.edges.len() == 3 || (self.wide_cap() && self.extended_surface_patch) {
             if self.extended_surface_patch {
                 let mut end_env = CornerPatchEnv {
@@ -2328,6 +2381,12 @@ impl FilletCorner {
         // there is no gap at a side edge to adjust (the closed Nx1 corner it replaces
         // adjusted nothing either)
         if self.is_closed_turn() {
+            return Ok(());
+        }
+        // Not the fork's: the Mitre turn that ends on its end face has each rail end at its
+        // own side edge and its crease's end on the end face from its topology on, so no
+        // rail end is split or moved
+        if self.end_face_mitre.is_some() {
             return Ok(());
         }
         match self.kind {
@@ -2703,6 +2762,20 @@ pub const MIXED_CORNER_OF_FOUR_EDGES: &str = "a convex and a concave round meeti
 /// corner (see [`FilletCorner::create`]).
 pub const MIXED_CORNER_RAILS_CROSS: &str =
     "a corner whose edges differ in convexity, where the rails cross, is not supported (#2256)";
+
+/// Not upstream (SolidCraft #23136): whether every face at `vertex` is a plane.
+///
+/// # Errors
+/// Those of the topology reads.
+fn faces_are_planes(b: &Brep, vertex: VertexId) -> Result<bool> {
+    for face in vertex_of::faces(b, vertex)? {
+        let surface = b.face(face)?.surface.as_ref();
+        if !surface.is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 
 /// Not upstream (WR-710): whether the filleted edges `edge1` and `edge2` of a 3x2
 /// mixed-convexity corner leave `vertex` along one tangent, within `ang_tol_deg`
@@ -3336,6 +3409,51 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(seen.borrow().is_empty());
+    }
+
+    /// A split cap has four boundary pieces. Without a usable end patch, neither
+    /// entrypoint may silently skip the face and report success (#25320 review).
+    #[test]
+    fn split_wide_cap_without_end_patch_is_refused_by_both_entrypoints() {
+        let mut k = Kernel::default();
+        let mut target = Brep::new();
+        let mut pseudo = FilletBrep::new();
+        let mut exec = FilletExecutiveData::default();
+        let mut corner = FilletCorner::new(FilletCornerKind::NByOne, None, None, None, 1e-3, 0.1);
+        // Only the boundary count is inspected: a rejected end surface must fail
+        // before either entrypoint tries to build or look up any geometry.
+        corner.edges = (0..4).map(EdgeId::from_index).collect();
+        corner.extended_surface_patch = false;
+        assert!(corner.wide_cap());
+        let mut env = CornerEnv {
+            k: &mut k,
+            target: &mut target,
+            pseudo: &mut pseudo,
+            exec: &mut exec,
+            corner: None,
+            solvers: &mut [],
+            fillet: None,
+        };
+        let direct = corner.create_corner_patch_nx1(&mut env).unwrap_err();
+        let mut no_note = |_: &FilletCorner| {};
+        let through_patch = env
+            .with_patch_env(|patch| {
+                corner.create_corner_patch_nx1_with(patch, |_| None, &mut no_note)
+            })
+            .unwrap_err();
+        for error in [direct, through_patch] {
+            assert_eq!(
+                error.blend_failure(),
+                Some(&BlendFailure::CornerShapeNotBuilt(
+                    CornerShape::WideCapEndFaceNotExtended,
+                ))
+            );
+            assert_eq!(error.upstream_status(), Some(SM_ERR));
+            assert_eq!(error.kind(), crate::error::ErrorKind::Unsupported);
+            assert!(!error.is_defect());
+        }
+        assert!(corner.surfaces.is_empty());
+        assert!(corner.surface_faces.is_empty());
     }
 
     #[test]

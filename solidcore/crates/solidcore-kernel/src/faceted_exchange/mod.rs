@@ -7,5 +7,7 @@ pub mod faces;
 pub mod geometry;
 pub mod mend;
 pub mod mesh;
+pub mod repair;
 pub mod sweep;
 pub mod triangulate;
+pub mod winding;

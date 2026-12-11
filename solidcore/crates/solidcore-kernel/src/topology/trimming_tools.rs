@@ -39,6 +39,10 @@
 //!   vertex from the arriving curve (`next_round_the_vertex`, the fork's
 //!   `sm_NextRoundTheVertex`) instead of the first by index, turning about one normal
 //!   for the whole list (`loops_turn_normal`, tangency-labs/smlib b0ee3f9).
+//! - **Not upstream (solidcore#3659).** [`order_curves_into_loops`] takes the plane
+//!   normal of several loops as the sum of their area vectors, each taken about the
+//!   loop's first point, instead of averaging their unit normals, so a sliver hole
+//!   whose ends miss by under the tolerance does not tip the plane.
 //! - **Object model.** Faces, loops and edge uses are ids into a [`Brep`]; the static
 //!   methods are free functions taking the B-rep (and the [`Kernel`] where tolerances or
 //!   solves are read). Out-params are return values. A UV trim curve is the
@@ -1546,8 +1550,12 @@ fn curve_within(k: &Kernel, c: &Curve, p: Point3, tol: f64) -> Result<bool> {
 /// its end), `close` the start of the loop's first curve, `found` the nearest end to
 /// `arrive`. The ends at that vertex (within `tol_3d` of `found`) that the loop can go
 /// on from are those of curves it has not used, and `close`; a curve that lies wholly within
-/// `tol_3d` of the vertex (collapsed there) offers only its start, so it is run forwards,
-/// while a closed curve through the vertex offers both ends. Of them it takes the one
+/// `tol_3d` of the vertex (collapsed there) offers only the end nearer to `arrive`
+/// (tie-breaking to its start, #17033), and ends lying strictly closer to that collapsed
+/// curve's far end than to `arrive` (or, right after traversing a collapsed curve, closer to
+/// its start than to `arrive`) are deferred so the loop walks through the collapsed step
+/// instead of skipping it and stranding it as a zero-normal single-curve loop (#25850). A
+/// closed curve through the vertex offers both ends. Of the remaining ends it takes the one
 /// whose leaving tangent comes next round the vertex from the arriving curve's,
 /// counterclockwise about `turn_normal` (unit, one for all the vertices of a call, from
 /// `loops_turn_normal`; zero where the curves lie on one line; tangency-labs/smlib
@@ -1571,31 +1579,100 @@ fn next_round_the_vertex(
     found: usize,
 ) -> Result<usize> {
     // the ends there the loop can go on from
+    let arrive_pt = at(ends, arrive)?;
     let found_pt = at(ends, found)?;
     let mut candidates = Vec::new();
+    // Each unseen collapsed curve at this vertex records `(curve_index, near_pt, far_pt)` when
+    // its nearer end to `arrive_pt` is strictly closer to `arrive_pt` than its farther end.
+    let mut collapsed_ahead: Vec<(usize, Point3, Point3)> = Vec::new();
     for (ii, end) in ends.iter().enumerate() {
         if ii == arrive || end.distance(found_pt) > tol_3d {
             continue;
         }
-        if at(seen, ii / 2)? && ii != close {
+        let curve_idx = ii / 2;
+        if at(seen, curve_idx)? && ii != close {
             continue;
         }
-        // a curve collapsed to this vertex (all of it within `tol_3d` of it) leaves it
-        // only from its start: its end's tangent would run it backwards (#17033). A
-        // closed curve through the vertex has both ends there too but is not collapsed:
-        // both its ends stay candidates.
-        if ii % 2 == 1
-            && at(ends, ii - 1)?.distance(found_pt) <= tol_3d
+        // A curve collapsed to this vertex (all of it within `tol_3d` of `found_pt`) offers
+        // only the end nearer to `arrive_pt` (tie-breaking to its start, #17033), so it runs
+        // forwards from `arrive_pt` rather than backwards. A closed curve through the vertex
+        // has both ends there too but is not collapsed: both its ends stay candidates.
+        let mate = ii ^ 1;
+        let mate_pt = at(ends, mate)?;
+        if !at(seen, curve_idx)?
+            && mate_pt.distance(found_pt) <= tol_3d
             && curve_within(
                 k,
-                curves.get(ii / 2).ok_or_else(|| null("curve index"))?,
+                curves.get(curve_idx).ok_or_else(|| null("curve index"))?,
                 found_pt,
                 tol_3d,
             )?
         {
-            continue;
+            let d_this = end.distance(arrive_pt);
+            let d_mate = mate_pt.distance(arrive_pt);
+            let is_far_end = if ii & 1 == 1 {
+                d_mate <= d_this
+            } else {
+                d_mate < d_this
+            };
+            if is_far_end {
+                continue;
+            }
+            if d_this < d_mate {
+                collapsed_ahead.push((curve_idx, *end, mate_pt));
+            }
         }
         candidates.push(ii);
+    }
+    if candidates.len() >= 2 {
+        // Do not jump past an unseen collapsed curve onto an end sitting at its far side:
+        // skipping a sub-tolerance step strands it as a zero-normal single-curve loop (#25850).
+        // The collapsed curve whose near end minimizes `near_pt.distance(arrive_pt)` can never
+        // satisfy `near_pt_other.distance(arrive_pt) < d_arr`, so `filtered` is always non-empty.
+        if !collapsed_ahead.is_empty() {
+            let mut filtered = Vec::new();
+            for &cand in &candidates {
+                let pt = at(ends, cand)?;
+                let d_arr = pt.distance(arrive_pt);
+                let behind_collapsed = collapsed_ahead.iter().any(|&(ci, near_pt, far_pt)| {
+                    cand >> 1 != ci
+                        && pt.distance(far_pt) < d_arr
+                        && near_pt.distance(arrive_pt) < d_arr
+                });
+                if !behind_collapsed {
+                    filtered.push(cand);
+                }
+            }
+            candidates = filtered;
+        }
+        // Right after traversing a collapsed curve, do not jump back across it (including
+        // prematurely closing onto its own start `close`) when a continuation sits at `arrive_pt`.
+        // `filtered` is empty only when every remaining candidate sits back at `prev_pt` (such as
+        // a 1-curve collapsed loop closing onto `close`, or an open dead-end), in which case
+        // keeping `candidates` lets `order_curves_into_loops` report the open/zero-normal loop.
+        let arrive_curve = arrive >> 1;
+        let prev_pt = at(ends, arrive ^ 1)?;
+        if prev_pt.distance(found_pt) <= tol_3d
+            && curve_within(
+                k,
+                curves
+                    .get(arrive_curve)
+                    .ok_or_else(|| null("curve index"))?,
+                found_pt,
+                tol_3d,
+            )?
+        {
+            let mut filtered = Vec::new();
+            for &cand in &candidates {
+                let pt = at(ends, cand)?;
+                if pt.distance(arrive_pt) <= pt.distance(prev_pt) {
+                    filtered.push(cand);
+                }
+            }
+            if !filtered.is_empty() {
+                candidates = filtered;
+            }
+        }
     }
     if candidates.len() < 2 {
         return Ok(candidates.first().copied().unwrap_or(found));
@@ -1810,6 +1887,10 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
     let turn_normal = loops_turn_normal(k, curves, out.curves_box.sphere_bound().center)?;
 
     let mut plane_base_count: usize = 0;
+    // Not upstream (solidcore#3659): the loops' area vectors summed, and the sum of
+    // `|p1 - b| |p2 - b|` over their terms, the scale of the sum's rounding (below)
+    let mut area_sum = Vec3::new(0.0, 0.0, 0.0);
+    let mut area_scale = 0.0_f64;
 
     // start-next-loop while block: find a curve not yet used in a loop
     while let Some(first) = seen.iter().position(|&s| !s) {
@@ -1942,7 +2023,20 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
         out.loop_counts.push(loop_edges);
 
         // for every current-loop point pair - gather loop point sum and the normal sum
+        // Not upstream (solidcore#3659): beside upstream's Newell sum about the origin,
+        // `loop_area` sums `(p1 - b) x (p2 - b)` about the loop's first point `b`. Over
+        // the closed polygon of the loop's chords both are twice its area vector. Where
+        // consecutive curve ends meet only within the matching tolerance (the larger of
+        // the tolerance and a thousandth of the curves' size), the sum about the origin
+        // lacks the term of each such gap, as large as the gap times its distance from
+        // the origin (on the plane `z = c`, x is off by `2 c` times a gap in y); about
+        // `b` every term of points in one plane is square to it, whatever the gaps and
+        // wherever the plane lies. (`loops_turn_normal` sums a like vector, but over
+        // all the curves at once, each term taken the way of the largest; the plane
+        // needs each loop's own vector, taken the way of the loops before it.)
+        let base = at(&loop_points, 0)?;
         let mut loop_normal = Vec3::new(0.0, 0.0, 0.0);
+        let mut loop_area = Vec3::new(0.0, 0.0, 0.0);
         let mut jj = 0;
         while jj < loop_points.len() {
             let p1 = at(&loop_points, jj)?;
@@ -1952,6 +2046,9 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
                 loop_normal.y + (p1.z - p2.z) * (p1.x + p2.x),
                 loop_normal.z + (p1.x - p2.x) * (p1.y + p2.y),
             );
+            let (d1, d2) = (p1 - base, p2 - base);
+            loop_area += d1.cross(d2);
+            area_scale += d1.length() * d2.length();
             out.plane_point += p1;
             plane_base_count += 1;
             jj += 2;
@@ -1961,8 +2058,11 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
         })?;
 
         // Update the plane data for all loops
+        // Not upstream (solidcore#3659): `area_sum` sums the loops' `loop_area`
+        // vectors, each taken the way of the sum so far (used below)
         if out.loop_counts.len() == 1 {
             out.plane_normal = loop_normal;
+            area_sum = loop_area;
         } else {
             let discr = out.plane_normal.dot(loop_normal);
             out.plane_normal = if discr < 0.0 {
@@ -1970,6 +2070,39 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
             } else {
                 (out.plane_normal + loop_normal) * 0.5
             };
+            area_sum += if area_sum.dot(loop_area) < 0.0 {
+                -1.0 * loop_area
+            } else {
+                loop_area
+            };
+        }
+    }
+
+    // Not upstream (solidcore#3659): for several loops the plane normal is `area_sum`,
+    // where upstream averages the loops' unit normals pairwise (`out.plane_normal`
+    // above). For loops in one plane the sum points along the plane's normal and each
+    // loop counts by the area of its chord polygon (the curves' sample points, as
+    // upstream's Newell sum takes them); the average gives a sliver hole of almost no area,
+    // whose normal a sub-tolerance gap can tip, as much weight as a loop before it. A
+    // single loop keeps upstream's normal, and so do loops whose summed vector is not
+    // longer than its rounding (collinear curves, no area between them) or not finite.
+    // The rounding: each component of `d1 x d2` is two products of rounded differences
+    // and their difference, within `gamma(4) (|d1.y d2.z| + |d1.z d2.y|)`, at most
+    // `gamma(4) |d1| |d2|`; summing the `n` pairs and the loops' vectors adds
+    // `gamma(n + loops)` of the terms' sizes, so the sum's length is off by at most
+    // `sqrt(3) gamma(n + loops + 4) area_scale`. The factor 2 covers the rounding of
+    // the length and of `area_scale` themselves (each relative, far under 1). The
+    // direction comes from `length_and_unit`, which scales before squaring, so a sum
+    // whose squared length overflows keeps its direction; a coordinate that is not
+    // finite gives `None` and upstream's average.
+    if out.loop_counts.len() > 1 {
+        let rounding = 3.0_f64.sqrt()
+            * crate::nurbs::math::gamma(plane_base_count + out.loop_counts.len() + 4)
+            * area_scale;
+        if let Some((length, n)) = area_sum.length_and_unit() {
+            if length > 2.0 * rounding {
+                out.plane_normal = n;
+            }
         }
     }
 
@@ -3982,6 +4115,244 @@ mod tests {
                 "top {top}: {e}"
             );
         }
+    }
+
+    /// #25850: a closed loop with ~1 um diagonal corner steps (shorter than `tol_3d`) whose
+    /// outward step bends past the continuation's leaving angle. Before, `next_round_the_vertex`
+    /// jumped from the arriving curve directly to the continuation at the step's far end,
+    /// leaving the step orphaned as a collinear single-curve loop (`LoopWithoutNormal`).
+    /// Every cyclic rotation (including starting on the short step), reversed short-step
+    /// orientation, a chain of two consecutive sub-tolerance steps, and two loops touching at a
+    /// corner with a sub-tolerance step on one loop must all order into valid closed loops.
+    #[test]
+    fn issue_25850_outward_sub_tolerance_step_stays_in_loop_for_any_order_and_orientation() {
+        let k = Kernel::default();
+        let tol = 1e-5;
+        let pi = std::f64::consts::PI;
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        let dy = 2.1739e-7;
+        let pts = [
+            [490.8, -pi, 0.0],
+            [490.8, -half_pi, 0.0],
+            [490.55, -half_pi, 0.0],
+            [490.549_999, -half_pi + dy, 0.0],
+            [0.250_001, -half_pi + dy, 0.0],
+            [0.25, -half_pi, 0.0],
+            [0.0, -half_pi, 0.0],
+            [0.0, -pi, 0.0],
+        ];
+        let base: Vec<Curve> = (0..pts.len())
+            .map(|i| line3(pts[i], pts[(i + 1) % pts.len()]))
+            .collect();
+
+        // Every cyclic starting rotation (including starting on either 1 um step) and both
+        // forward and reversed orientations of the two 1 um steps close as one 8-curve loop.
+        for flip_steps in [false, true] {
+            let mut cs = base.clone();
+            if flip_steps {
+                cs[2] = line3(pts[3], pts[2]);
+                cs[4] = line3(pts[5], pts[4]);
+            }
+            for rot in 0..cs.len() {
+                let rotated: Vec<Curve> = (0..cs.len())
+                    .map(|i| cs[(i + rot) % cs.len()].clone())
+                    .collect();
+                let r = order_curves_into_loops(&k, &rotated, tol).unwrap();
+                assert!(r.status().is_ok(), "flip={flip_steps} rot={rot}");
+                assert_eq!(r.loop_counts, vec![8], "flip={flip_steps} rot={rot}");
+                assert!((r.plane_normal.z.abs() - 1.0).abs() < 1e-12);
+            }
+        }
+
+        // A chain of two consecutive sub-tolerance outward steps stays in one loop.
+        let chain_pts = [
+            [10.0, 0.0, 0.0],
+            [10.0, 1.0, 0.0],
+            [5.0, 1.0, 0.0],
+            [4.999_999, 1.0 + 3e-7, 0.0],
+            [4.999_998, 1.0 + 5e-7, 0.0],
+            [0.0, 1.0 + 5e-7, 0.0],
+            [0.0, 0.0, 0.0],
+        ];
+        let chain: Vec<Curve> = (0..chain_pts.len())
+            .map(|i| line3(chain_pts[i], chain_pts[(i + 1) % chain_pts.len()]))
+            .collect();
+        for rot in 0..chain.len() {
+            let rotated: Vec<Curve> = (0..chain.len())
+                .map(|i| chain[(i + rot) % chain.len()].clone())
+                .collect();
+            let r = order_curves_into_loops(&k, &rotated, tol).unwrap();
+            assert!(r.status().is_ok(), "chain rot={rot}");
+            assert_eq!(r.loop_counts, vec![7], "chain rot={rot}");
+        }
+
+        // Two squares touching at the origin where the second square has a 1 um step leaving
+        // from the shared corner still close as two disjoint loops (4 edges and 5 edges).
+        let touching = vec![
+            line3([-10.0, -10.0, 0.0], [0.0, -10.0, 0.0]),
+            line3([0.0, -10.0, 0.0], [0.0, 0.0, 0.0]),
+            line3([0.0, 0.0, 0.0], [-10.0, 0.0, 0.0]),
+            line3([-10.0, 0.0, 0.0], [-10.0, -10.0, 0.0]),
+            line3([0.0, 0.0, 0.0], [1e-6, 2e-7, 0.0]),
+            line3([1e-6, 2e-7, 0.0], [10.0, 2e-7, 0.0]),
+            line3([10.0, 2e-7, 0.0], [10.0, 10.0, 0.0]),
+            line3([10.0, 10.0, 0.0], [0.0, 10.0, 0.0]),
+            line3([0.0, 10.0, 0.0], [0.0, 0.0, 0.0]),
+        ];
+        let r = order_curves_into_loops(&k, &touching, tol).unwrap();
+        assert!(r.status().is_ok());
+        let mut counts = r.loop_counts.clone();
+        counts.sort_unstable();
+        assert_eq!(counts, vec![4, 5], "counts={:?}", r.loop_counts);
+    }
+
+    /// solidcore#3659: a sketch region with an outline and a sliver hole, a triangle 20
+    /// long and 3e-6 wide, extruded from a sketch 10 mm above the origin. A loop whose
+    /// last curve ends 5e-6 from where its first starts closes (under the tolerance);
+    /// that miss must not tip the plane, wherever the plane lies, and a sliver whose
+    /// apex sits 5e-6 off the plane must not tip it either.
+    #[test]
+    fn issue_3659_sliver_holes_do_not_tip_the_plane() {
+        let k = Kernel::default();
+        let tol = 1e-5;
+        let outline = |z: f64| {
+            vec![
+                line3([-100.0, -100.0, z], [100.0, -100.0, z]),
+                line3([100.0, -100.0, z], [100.0, 100.0, z]),
+                line3([100.0, 100.0, z], [-100.0, 100.0, z]),
+                line3([-100.0, 100.0, z], [-100.0, -100.0, z]),
+            ]
+        };
+
+        // The sliver's last curve ends at (60, 20 + 5e-6, z), 5e-6 in y from its first
+        // curve's start (60, 20, z). Every point lies on the plane `z`, so about each
+        // loop's first point every difference has a z of exactly 0, every cross
+        // product an x and y of exactly 0, and so has the normal, at any height.
+        for z in [0.0, 10.0, 1.0e4] {
+            let mut cs = outline(z);
+            cs.extend([
+                line3([60.0, 20.0, z], [80.0, 20.0, z]),
+                line3([80.0, 20.0, z], [70.0, 20.0 + 3e-6, z]),
+                line3([70.0, 20.0 + 3e-6, z], [60.0, 20.0 + 5e-6, z]),
+            ]);
+            let r = order_curves_into_loops(&k, &cs, tol).unwrap();
+            assert!(r.status().is_ok(), "z={z}: {:?}", r.status());
+            assert_eq!(r.loop_counts, vec![4, 3], "z={z}");
+            let n = r.plane_normal;
+            assert!(n.x == 0.0 && n.y == 0.0 && n.z.abs() == 1.0, "z={z}: {n:?}");
+        }
+
+        // The sliver's apex is 5e-6 above the plane. Its area vector, doubled, is
+        // (b - a) x (c - a) = (20, 0, 0) x (10, 3e-6, 5e-6) = (0, -1e-4, 6e-5), of
+        // length under 1.2e-4, against the outline's (0, 0, 2 * 200 * 200). Each of the
+        // 14 point pairs adds terms of at most 2 * 200 * 200, so each sum rounds by at
+        // most 14 * 14 * 8e4 * EPSILON, and the plane tips by at most
+        // (1e-4 + rounding) / (8e4 - 1.2e-4 - rounding). The same holds with the
+        // sliver listed first, as the first loop that starts the sum.
+        let sliver = [
+            line3([60.0, 20.0, 10.0], [80.0, 20.0, 10.0]),
+            line3([80.0, 20.0, 10.0], [70.0, 20.0 + 3e-6, 10.0 + 5e-6]),
+            line3([70.0, 20.0 + 3e-6, 10.0 + 5e-6], [60.0, 20.0, 10.0]),
+        ];
+        let rounding = 14.0 * 14.0 * 8.0e4 * f64::EPSILON;
+        let bound = (1e-4 + rounding) / (8.0e4 - 1.2e-4 - rounding);
+        for (cs, counts) in [
+            ([outline(10.0), sliver.to_vec()].concat(), vec![4, 3]),
+            ([sliver.to_vec(), outline(10.0)].concat(), vec![3, 4]),
+        ] {
+            let r = order_curves_into_loops(&k, &cs, tol).unwrap();
+            assert!(r.status().is_ok(), "{:?}", r.status());
+            assert_eq!(r.loop_counts, counts);
+            let n = r.plane_normal;
+            assert!(
+                (n.x * n.x + n.y * n.y).sqrt() <= bound,
+                "{counts:?}: {n:?} tips more than {bound}"
+            );
+        }
+    }
+
+    /// solidcore#3659: two loops of different areas at a small angle, a 10 x 10 square
+    /// on `z = 0` and a 20 x 20 square tilted by `t` about the x axis. Their doubled
+    /// area vectors are `(0, 0, 200)` and `800 (0, -sin t, cos t)`, so the plane's
+    /// normal is along their sum `(0, -4 sin t, 1 + 4 cos t)`, tipped by about `0.8 t`
+    /// (the mean of the unit normals tips by `t / 2`, the larger loop alone by `t`, the
+    /// first loop alone not at all).
+    #[test]
+    fn issue_3659_loops_count_by_their_area() {
+        let k = Kernel::default();
+        let t: f64 = 1e-4;
+        let (s, c) = det::sin_cos(t);
+        let tilted = |y: f64, x: f64| [x, y * c, y * s];
+        let cs = vec![
+            line3([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+            line3([10.0, 0.0, 0.0], [10.0, 10.0, 0.0]),
+            line3([10.0, 10.0, 0.0], [0.0, 10.0, 0.0]),
+            line3([0.0, 10.0, 0.0], [0.0, 0.0, 0.0]),
+            line3(tilted(-10.0, 20.0), tilted(-10.0, 40.0)),
+            line3(tilted(-10.0, 40.0), tilted(10.0, 40.0)),
+            line3(tilted(10.0, 40.0), tilted(10.0, 20.0)),
+            line3(tilted(10.0, 20.0), tilted(-10.0, 20.0)),
+        ];
+        let r = order_curves_into_loops(&k, &cs, 1e-5).unwrap();
+        assert!(r.status().is_ok(), "{:?}", r.status());
+        assert_eq!(r.loop_counts, vec![4, 4]);
+        let want = Vec3::new(0.0, -4.0 * s, 1.0 + 4.0 * c);
+        let want = want * (1.0 / want.length());
+        let n = r.plane_normal * r.plane_normal.z.signum();
+        // The corners are rounded by at most 40 * EPSILON, which moves each doubled
+        // area by at most its perimeter, 80, times that; the sums round by at most
+        // sqrt(3) gamma(16 + 2 + 4) times the sum of |d1| |d2| over the 16 terms, each
+        // under 30 * 30. Against the sum's length, over 900, the normal turns by at
+        // most their sum over 900, and the unit vector by at most twice that.
+        let corners = 2.0 * 80.0 * 40.0 * f64::EPSILON;
+        let sums = 3.0_f64.sqrt() * crate::nurbs::math::gamma(22) * 16.0 * 900.0;
+        let bound = 2.0 * (corners + sums) / 900.0;
+        assert!((n - want).length() <= bound, "{n:?} against {want:?}");
+    }
+
+    /// solidcore#3659: two squares of side 7e76 on `z = 0`. Each term of their area sum
+    /// is finite, and so is the sum, about 2e154 long, but its squared length is not; the
+    /// normal is still the sum's direction, exactly `(0, 0, 1)` (every term's x and y
+    /// are exactly 0), not a zero vector refused as `NoCurveGiven`.
+    #[test]
+    fn issue_3659_an_area_sum_past_the_square_root_of_max_keeps_its_direction() {
+        let k = Kernel::default();
+        let s = 7e76;
+        let square = |x: f64| {
+            vec![
+                line3([x, 0.0, 0.0], [x + s, 0.0, 0.0]),
+                line3([x + s, 0.0, 0.0], [x + s, s, 0.0]),
+                line3([x + s, s, 0.0], [x, s, 0.0]),
+                line3([x, s, 0.0], [x, 0.0, 0.0]),
+            ]
+        };
+        let cs = [square(0.0), square(2.0 * s)].concat();
+        let r = order_curves_into_loops(&k, &cs, 1e-5).unwrap();
+        assert_eq!(r.loop_counts, vec![4, 4]);
+        let n = r.plane_normal;
+        assert!(n.x == 0.0 && n.y == 0.0 && n.z.abs() == 1.0, "{n:?}");
+    }
+
+    /// solidcore#3659: loops with no area between them keep upstream's plane. Each loop
+    /// runs from `P` to `Q` and back to 5e-6 past `P` along the line `y = z` on
+    /// `x = 10` (and on `x = 20`). Every difference about the first point is `(0, a, a)`,
+    /// so every cross product, and the sum, is exactly zero; the plane is then
+    /// upstream's, square to y, which the lines leave, so they are refused as off it.
+    /// (Upstream's Newell sum of a loop is `(-2.5e-11, -20 * 5e-6, 0)` on `x = 10` and
+    /// `(-2.5e-11, -40 * 5e-6, 0)` on `x = 20`: its x is under 1e-6 of its length.)
+    #[test]
+    fn issue_3659_loops_without_area_keep_upstreams_plane() {
+        let k = Kernel::default();
+        let mut cs = Vec::new();
+        for x in [10.0, 20.0] {
+            cs.push(line3([x, 0.0, 0.0], [x, 10.0, 10.0]));
+            cs.push(line3([x, 10.0, 10.0], [x, 5e-6, 5e-6]));
+        }
+        let r = order_curves_into_loops(&k, &cs, 1e-5).unwrap();
+        assert_eq!(r.loop_counts, vec![2, 2]);
+        assert!(r.closed && !r.on_plane, "{:?}", r.status());
+        let n = r.plane_normal;
+        assert!(n.x.abs() < 1e-6 && n.z.abs() < 1e-6, "{n:?}");
     }
 
     #[test]

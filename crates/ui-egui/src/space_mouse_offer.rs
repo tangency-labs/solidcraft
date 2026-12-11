@@ -11,10 +11,10 @@ use crate::SolveApp;
 /// has no calibration saved, the offer has not been made (and dismissed) for it, and the user has
 /// not asked never to see it (`never`, one flag for every device, not kept per device). The 3Dconnexion
 /// driver (macOS, key `3dxware`) already applies its own settings, so calibration isn't offered
-/// for it.
+/// for it, and neither is it for a 3D mouse another program reads (`bridge …`, `openaxis …`), which sends calibrated motion.
 pub fn should_offer(device: Option<&str>, calibrated: bool, offered: &BTreeSet<String>, enabled: bool, never: bool) -> bool {
     let Some(device) = device else { return false };
-    enabled && !never && !calibrated && !offered.contains(device) && !device.starts_with("3dxware")
+    enabled && !never && !calibrated && !offered.contains(device) && !device.starts_with("3dxware") && !crate::space_mouse::read_by_device_app(device)
 }
 
 /// Whether the card offers to swap to the direct (hidraw) reader: the user chose spacenavd, it is
@@ -30,7 +30,7 @@ pub fn swap_offered(device: &str, drivers: Option<crate::space_mouse::DriversPre
 pub(crate) const SHOW_SECONDS: f64 = 30.0;
 
 /// A longer gap than this between two looks at the offer means it was not on screen meanwhile.
-const AWAY_SECONDS: f64 = 2.0;
+pub(crate) const AWAY_SECONDS: f64 = 2.0;
 
 /// Whether the notice, first shown or last pointed at `since`, has been up long enough at `now`.
 pub fn expired(since: f64, now: f64) -> bool {
@@ -179,7 +179,7 @@ pub(crate) fn offerable(app: &SolveApp) -> Option<String> {
 /// Whether something else has the input or the screen: the window is in the background, a file is
 /// being picked or loaded, an issue report takes input, Preferences or the calibration window is up, or
 /// the start page is. No side effects.
-fn input_blocked(app: &SolveApp, ctx: &egui::Context) -> bool {
+pub(crate) fn input_blocked(app: &SolveApp, ctx: &egui::Context) -> bool {
     !ctx.input(|i| i.focused)
         || app.file_picker_busy()
         || app.file_load_holds()
@@ -190,7 +190,7 @@ fn input_blocked(app: &SolveApp, ctx: &egui::Context) -> bool {
 }
 
 /// A status or computing toast is up. No side effects.
-fn status_up(app: &SolveApp) -> bool {
+pub(crate) fn status_up(app: &SolveApp) -> bool {
     app.status.is_some() || app.computing_since().is_some()
 }
 
@@ -261,6 +261,10 @@ mod tests {
         }
         // The driver on macOS has its own settings; there is nothing to calibrate.
         assert!(!should_offer(Some("3dxware"), false, &none, true));
+        // Nor has a device app's 3D mouse: its app sends calibrated motion.
+        for device in [crate::space_mouse::bridge_device("Rotatrix"), crate::space_mouse::openaxis_device("Rotatrix")] {
+            assert!(!super::should_offer(Some(&device), false, &none, true, false), "{device}");
+        }
     }
 
     #[test]

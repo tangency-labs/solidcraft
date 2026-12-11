@@ -2,6 +2,7 @@ use super::*;
 
 #[test]
 fn oblique_sample_preserves_the_plate_height_and_hole_alignment() {
+    solidcraft_engine_app::install();
     let mut p = BreakPreview::oblique_sample();
     assert_eq!(p.bands.len(), 1);
     assert!(p.error.is_none());
@@ -22,6 +23,7 @@ fn oblique_sample_preserves_the_plate_height_and_hole_alignment() {
 
 #[test]
 fn undo_and_redo_restore_the_angle_that_defines_the_break_bands() {
+    solidcraft_engine_app::install();
     for (next, accepted, clear_angle) in [(-90.0, true, -90.0), (0.0, false, -42.0)] {
         let mut p = BreakPreview::oblique_sample();
         let broken = p.output.as_ref().unwrap().lines.clone();
@@ -55,6 +57,7 @@ fn undo_and_redo_restore_the_angle_that_defines_the_break_bands() {
 
 #[test]
 fn repeated_pairs_pending_cancel_and_history_preserve_completed_breaks() {
+    solidcraft_engine_app::install();
     let mut p = BreakPreview { active: true, ..Default::default() };
     p.place(Vec2::new(60.0, 35.0));
     p.place(Vec2::new(120.0, 35.0));
@@ -77,6 +80,7 @@ fn repeated_pairs_pending_cancel_and_history_preserve_completed_breaks() {
 
 #[test]
 fn invalid_pair_does_not_change_geometry_or_add_history() {
+    solidcraft_engine_app::install();
     let mut p = BreakPreview { active: true, ..Default::default() };
     p.place(Vec2::new(60.0, 35.0));
     p.place(Vec2::new(60.0, 35.0));
@@ -93,6 +97,7 @@ fn invalid_pair_does_not_change_geometry_or_add_history() {
 
 #[test]
 fn history_restore_invalid_at_current_scale_preserves_geometry_and_stacks() {
+    solidcraft_engine_app::install();
     let mut p = BreakPreview::default();
     assert!(p.edit(vec![BreakBand { start: 60.0, end: 72.0, gap_mm: 8.0 }]));
     assert!(p.edit(Vec::new()));
@@ -124,6 +129,7 @@ fn history_restore_invalid_at_current_scale_preserves_geometry_and_stacks() {
 
 #[test]
 fn removing_the_whole_sample_is_refused_without_losing_the_display() {
+    solidcraft_engine_app::install();
     let mut p = BreakPreview { angle: 45.0, ..Default::default() };
     assert!(p.refresh());
     let lines = p.output.as_ref().unwrap().lines.clone();

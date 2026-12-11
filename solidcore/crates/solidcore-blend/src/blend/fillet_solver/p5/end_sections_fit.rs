@@ -8,7 +8,9 @@
 //! material-removing blend crossing a sharp convex boundary of a planar end face is cut
 //! the same way: the
 //! end face's plane bounds the removal region, and the body clips that region at the
-//! face beyond. A tangent continuation keeps the corner's global merge.
+//! face beyond. Not the fork's: an end face that is a cylinder, cone, sphere or torus (a
+//! rim chamfer's cone) bounds it by its surface continued as itself, judged where the rail
+//! crosses that surface. A tangent continuation keeps the corner's global merge.
 //!
 //! Deviations: the fork's `sm_SrfSrfIntersection` takes two `SmFilletVertex` objects
 //! holding the crossings; [`srf_srf_intersection`] takes the points. The section, a curve
@@ -34,6 +36,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
+use crate::geom::tol::xsect_tol_3d_from_zones;
 use crate::intersect::curve_class::p1::{CurveClassification, CurveInterval};
 use crate::intersect::curve_class::p2::ResetOptions;
 use crate::intersect::point_class::{PointClassType, PointClassification};
@@ -41,6 +44,7 @@ use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, BIG_DOUBLE};
 use crate::nurbs::knots::Side;
 use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
+use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::plane::p1::Plane;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -49,6 +53,7 @@ use crate::topology::{edge, edgeuse::p1 as eu, vertex, Brep, EdgeId, FaceId, Ver
 
 use super::rails_fit::{edge_bounds_material, is_concave_edge};
 use crate::blend::band_room::plane_normal;
+use crate::blend::fillet_cliff_overflow::continued_surface;
 
 /// `smos_Min(a, b)`: `a < b ? a : b`.
 fn smos_min(a: f64, b: f64) -> f64 {
@@ -74,28 +79,28 @@ fn smos_max(a: f64, b: f64) -> f64 {
 enum SectionOperand {
     /// The rail's curve, with its natural interval.
     Rail(Extent1d),
-    /// The section plane, with its natural domain.
-    Plane(Extent2d),
+    /// The end face's plane or surface continued, with its natural domain.
+    Surface(Extent2d),
 }
 
 impl SolutionObject for SectionOperand {
     fn kind(&self) -> ObjectKind {
         match self {
             Self::Rail(_) => ObjectKind::Curve,
-            Self::Plane(_) => ObjectKind::Surface,
+            Self::Surface(_) => ObjectKind::Surface,
         }
     }
 
     fn natural_interval(&self) -> Option<Extent1d> {
         match self {
             Self::Rail(ivl) => Some(*ivl),
-            Self::Plane(_) => None,
+            Self::Surface(_) => None,
         }
     }
 
     fn natural_uv_domain(&self) -> Option<Extent2d> {
         match self {
-            Self::Plane(domain) => Some(*domain),
+            Self::Surface(domain) => Some(*domain),
             Self::Rail(_) => None,
         }
     }
@@ -132,7 +137,7 @@ fn rail_at_end_plane(
     let domain = plane.natural_uv_domain_with_nurb(k)?;
     let solutions = plane.global_curve_intersect(
         k,
-        [SectionOperand::Rail(ivl), SectionOperand::Plane(domain)],
+        [SectionOperand::Rail(ivl), SectionOperand::Surface(domain)],
         &domain,
         curve,
         &ivl,
@@ -154,6 +159,67 @@ fn rail_at_end_plane(
     }
     Ok(nearest.map(|(_, p)| p))
 }
+
+/// Where rail `curve` meets the surface of end face `g` continued exactly as itself (a
+/// cylinder, cone, sphere or torus, [`continued_surface`]), as [`rail_at_end_plane`] does for
+/// a planar end face: the crossing nearest `v_point`. The surface is continued far enough to
+/// hold the feet of the rail's points. `None` where the rail does not reach it, or the end
+/// face's surface does not continue exactly (any other kind, which is not judged).
+///
+/// # Errors
+/// Those of the continuation, the samples and the intersection.
+fn rail_at_end_surface(
+    k: &Kernel,
+    target: &Brep,
+    g: FaceId,
+    curve: &Curve,
+    v_point: Point3,
+    tol: f64,
+) -> Result<Option<Point3>> {
+    if !cuts_as_continued(k, target, g)? {
+        return Ok(None);
+    }
+    let ivl = curve.natural_interval();
+    let mut points = Vec::with_capacity(RAIL_SAMPLES + 1);
+    for i in 0..=RAIL_SAMPLES {
+        #[allow(clippy::cast_precision_loss)] // a small count
+        let t = ivl.evaluate(i as f64 / RAIL_SAMPLES as f64);
+        points.push(curve.evaluate_point(k, t)?);
+    }
+    let continued = continued_surface(k, target, g, &points, tol)?;
+    if !continued.exact {
+        return Ok(None);
+    }
+    let surface = continued.surface;
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let solutions = surface.global_curve_intersect(
+        k,
+        [SectionOperand::Rail(ivl), SectionOperand::Surface(domain)],
+        &domain,
+        curve,
+        &ivl,
+        tol,
+    )?;
+    let mut nearest: Option<(f64, Point3)> = None;
+    for sol in solutions.as_slice() {
+        let mut ts = vec![sol.start.param(0)?];
+        if sol.solution_type == SolutionType::RangeOfValues {
+            ts.push(sol.end.param(0)?);
+        }
+        for t in ts {
+            let p = curve.evaluate_point(k, t)?;
+            let d = p.distance(v_point);
+            if nearest.is_none_or(|(n, _)| d < n) {
+                nearest = Some((d, p));
+            }
+        }
+    }
+    Ok(nearest.map(|(_, p)| p))
+}
+
+/// The points along a rail whose feet [`rail_at_end_surface`]'s end surface is continued to
+/// hold (the rail's ends among them).
+const RAIL_SAMPLES: usize = 8;
 
 /// Whether `crossing`, a rail's crossing of its end face's plane, lies past the far end `far`
 /// of the side edge from `v_point`: its projection on the side edge's line runs beyond `far`
@@ -211,8 +277,8 @@ fn side_run(target: &Brep, side: EdgeId, v: VertexId) -> Result<Vec<(EdgeId, Ver
 }
 
 /// Whether crossing an end face's boundary needs the overflow's cut: under material at
-/// a concave edge, or into the open at a sharp convex edge of a planar end face for a
-/// material-removing blend. The overflow's open-end cut requires that plane.
+/// a concave edge, or into the open at a sharp convex edge of an end face the open-end cut
+/// can continue ([`cuts_as_continued`]) for a material-removing blend.
 /// `convex_off_face` means the material-removing section is known to leave the face.
 /// Tangent continuations belong to the corner's global merge, not this cut.
 fn boundary_requires_cut(
@@ -226,8 +292,22 @@ fn boundary_requires_cut(
     Ok(is_concave_edge(k, target, e)?
         || (convex_off_face
             && edge_bounds_material(target, e)?
-            && plane_normal(k, target, end_face)?.is_some()
+            && cuts_as_continued(k, target, end_face)?
             && !test_manifold_tangent_rollover(k, target, e, tangency_tol)?.0))
+}
+
+/// Whether the overflow's open-end cut can cut a blend off at end face `f` by its surface
+/// continued: a planar face by its plane, a cylinder, cone, sphere or torus by itself
+/// continued exactly (`cut_fillet_at_open_end`). Any other surface does not continue exactly.
+///
+/// # Errors
+/// Those of the plane test and the face lookup.
+fn cuts_as_continued(k: &Kernel, target: &Brep, f: FaceId) -> Result<bool> {
+    if plane_normal(k, target, f)?.is_some() {
+        return Ok(true);
+    }
+    Ok(crate::topology::face::p2::surface(target, f)?
+        .is_some_and(OffsetSurface::continues_as_itself))
 }
 
 /// Whether face `g` has a boundary requiring a cut, other than one of the side's `run`,
@@ -461,10 +541,236 @@ fn fold_factors_beyond(
     ]))
 }
 
+/// Not the fork's (SolidCraft #27668): a rail of a convex blend that runs off its face past
+/// the far end of the face's side at an Nx1 end of mixed convexity
+/// ([`FilletSolver::mixed_end_runs_with_ops`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MixedEndRun {
+    /// The rail's face.
+    pub face: FaceId,
+    /// The far end of the side the rail runs past: the rail of the largest blend that
+    /// stays on the face passes through it.
+    pub past: Point3,
+    /// Whether the rail meets the end face's plane past that far end by more than the
+    /// solver's tolerance; else it meets it there to within the tolerance (at the face's
+    /// corner: the rail of the largest blend that stays on the face, or a hair past it).
+    pub clear: bool,
+    /// Whether the rail then lies inside the body's material: where it meets the end
+    /// face's plane, when `clear`; else just past the far end on the side's line (ten
+    /// tolerances on). Otherwise it is on the body's boundary or outside it.
+    pub into_material: bool,
+}
+
 impl FilletSolver {
+    /// Not the fork's (SolidCraft #27668): the rails of a convex blend that, at an Nx1 end of
+    /// mixed convexity on a planar end face, run off their face past the far end of its
+    /// side before they reach that end face.
+    ///
+    /// At such an end the filleted edge is convex and the side edge of one of its faces F
+    /// is concave: the end face G hangs from F on the void's side (a window's side wall
+    /// under its ceiling), and the End caps the blend on G's plane continued into the
+    /// material, between the rail's crossing of the side edge and the vertex.
+    /// [`FilletSolver::end_sections_fit_their_faces_with_ops`] judges no such end (the
+    /// corner does not take the end face as it is), and `RailsFitTheirFaces` passes a run
+    /// off F that leaves it on or beyond the end's cross section as the End's to trim. So
+    /// a rail that reaches no edge of the side's run, and meets G's plane past the run's
+    /// far end, was judged by neither: another boundary of F stopped the face short of G's
+    /// plane there. Where the rail meets G's plane inside the body
+    /// ([`MixedEndRun::into_material`]: the boundary is the top edge of a second wall
+    /// hanging from F), the blend overflows F into the material, as a run off F between
+    /// the edge's ends does: the executive builds it on F continued and trims it in place
+    /// (a chamfer), or refuses it (a round, whose face would meet F's continuation
+    /// tangentially). Elsewhere the rail left the body (past F's far edge).
+    ///
+    /// A rail that meets G's plane at the run's far end to within the tolerance
+    /// (`clear` false) is listed too, with what lies just past that end: it is the rail of
+    /// the largest blend that stays on F there, which the End may build or not; the
+    /// executive overflows nothing for it, and only names its size where the build fails.
+    ///
+    /// Only a planar end face is judged (its plane cuts the open end).
+    ///
+    /// # Errors
+    /// Missing rails, faces, edge uses or curves; those of the classifications, the
+    /// concavity and tangency tests, the intersection and the corner lookup.
+    pub fn mixed_end_runs_with_ops(
+        solver: &mut dyn FilletSolverOps,
+        k: &Kernel,
+        target: &mut Brep,
+        fillets: &mut FilletBrep,
+        context: &mut impl RailClassificationContext,
+    ) -> Result<Vec<MixedEndRun>> {
+        let mut runs = Vec::new();
+        let fil_eu = solver.solver().edgeuse(0)?.ok_or_else(|| {
+            SolidError::blend_solver(OP, SolverFailure::SolverEdgeUseMissing { index: 0 })
+        })?;
+        let fil_edge = eu::edge(target, fil_eu)?.ok_or_else(|| {
+            SolidError::blend_at(
+                OP,
+                BlendFailure::EdgeUseWithoutEdge,
+                EntityRef::Edgeuse(fil_eu),
+            )
+        })?;
+        if !edge_bounds_material(target, fil_edge)? || is_concave_edge(k, target, fil_edge)? {
+            return Ok(runs);
+        }
+        let approx_tol = solver.solver().this_approx_tol_3d();
+        let tangency_tol = solver.solver().tangency_tolerance;
+        let (start, end) = edge::start_end_vertices(target, fil_edge)?;
+        for id in solver.solver().fillet_geoms() {
+            if fillets.geom(id)?.fillet_geom_type() != FilletGeomType::Default {
+                continue;
+            }
+            for v in [start, end].into_iter().flatten() {
+                let is_nx1 = match context.corner_of_vertex(v)? {
+                    Some(c) => context.corner_blend_tests(c)?.1,
+                    None => false,
+                };
+                let vertex_edges = vertex::edges(target, v, None)?;
+                if !is_nx1 || vertex_edges.len() != 3 {
+                    continue;
+                }
+                let v_point = vertex::point(target, v)?;
+                for ii in 0..2 {
+                    let rail = fillets.geom(id)?.rail(ii).ok_or_else(|| {
+                        SolidError::blend_solver(
+                            OP,
+                            SolverFailure::FilletGeomWithoutRail {
+                                fillet_geom: id,
+                                side: ii,
+                            },
+                        )
+                    })?;
+                    let face = fillets.fillet_edge(rail)?.original_face().ok_or_else(|| {
+                        SolidError::blend_solver(OP, SolverFailure::RailWithoutFace { rail })
+                    })?;
+                    // the rail's face's side edge at the vertex, and the end face beyond it
+                    let mut side = None;
+                    for &e in &vertex_edges {
+                        let faces = edge::faces(target, e, None)?;
+                        if e != fil_edge && faces.len() == 2 && faces.contains(&face) {
+                            let other = faces.iter().copied().find(|&f| f != face);
+                            side = other.map(|g| (e, g));
+                        }
+                    }
+                    let Some((side, end_face)) = side else {
+                        continue;
+                    };
+                    // the mixed side: concave under a convex blend, and sharp
+                    if !is_concave_edge(k, target, side)?
+                        || test_manifold_tangent_rollover(k, target, side, tangency_tol)?.0
+                    {
+                        continue;
+                    }
+                    let Some(normal) = plane_normal(k, target, end_face)? else {
+                        continue;
+                    };
+                    let curve = edge::curve(fillets.brep(), rail)?
+                        .ok_or_else(|| {
+                            SolidError::blend(
+                                OP,
+                                BlendFailure::FilletSetUpInvalid(FilletSetUp::RailCurve),
+                            )
+                        })?
+                        .clone();
+                    let primary = eu::primary_edgeuse(fillets.brep(), rail)?.ok_or_else(|| {
+                        SolidError::blend_solver(OP, SolverFailure::RailEdgeUseMissing { rail })
+                    })?;
+                    let mate = eu::mate(fillets.brep(), primary)?.ok_or_else(|| {
+                        SolidError::blend_solver(OP, SolverFailure::RailEdgeUseMissing { rail })
+                    })?;
+                    let run = side_run(target, side, v)?;
+                    let mut cc = CurveClassification::new(k);
+                    cc.reset(
+                        k,
+                        &ResetOptions {
+                            curve: Some(context.rail_curve(rail)),
+                            interval: Some(curve.natural_interval()),
+                            uv_curve: context.rail_mate_uv_curve(fillets.brep(), mate),
+                            zone_tol_3d: approx_tol,
+                            ..ResetOptions::default()
+                        },
+                    )?;
+                    let attached = fillets.fillet_edge_mut(rail)?.curve_class.replace(cc);
+                    let classified = fillets.with_rail_classification(rail, |pseudo, cc| {
+                        context.classify(k, target, pseudo, face, cc)
+                    });
+                    let intervals = fillets
+                        .fillet_edge(rail)?
+                        .curve_class()
+                        .map(|cc| cc.intervals().to_vec());
+                    fillets.fillet_edge_mut(rail)?.curve_class = attached;
+                    classified?;
+                    let intervals = intervals
+                        .ok_or_else(|| SolidError::blend_null_defect(OP, LENT_CLASSIFICATION))?;
+                    // the side's far end, where its faces stop meeting each other
+                    let Some(&(_, far)) = run.last() else {
+                        continue;
+                    };
+                    // a rail that reaches the side short of that end (an edge of its run, or
+                    // a vertex of one) ends there, as the End builds it
+                    let mut reaches_side = false;
+                    let mut reaches_far = false;
+                    let mut leaves_face = false;
+                    for ivl in &intervals {
+                        leaves_face |= ivl.mid.point_class() == PointClassType::Unknown;
+                        for pc in [&ivl.start, &ivl.end] {
+                            match (pc.point_class(), pc.object()) {
+                                (PointClassType::Edge, Some(o)) => {
+                                    if let Ok(EntityRef::Edge(e)) = o.target_entity() {
+                                        reaches_side |= run.iter().any(|(r, _)| *r == e);
+                                    }
+                                }
+                                (PointClassType::Vertex, Some(o)) => {
+                                    if let Ok(EntityRef::Vertex(w)) = o.target_entity() {
+                                        reaches_far |= w == far;
+                                        reaches_side |= w != far
+                                            && (w == v || run.iter().any(|(_, f)| *f == w));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if reaches_side {
+                        continue;
+                    }
+                    let past = vertex::point(target, far)?;
+                    let axis = past - v_point;
+                    let len = axis.length();
+                    if len <= approx_tol {
+                        continue;
+                    }
+                    let axis = axis / len;
+                    let crossing = rail_at_end_plane(k, &curve, v_point, normal, approx_tol)?;
+                    let along = crossing.map(|x| (x - v_point).dot(axis));
+                    let clear = leaves_face && along.is_some_and(|a| a > len + approx_tol);
+                    let at_end =
+                        reaches_far || along.is_some_and(|a| (a - len).abs() <= approx_tol);
+                    let probe = match crossing {
+                        Some(x) if clear => x,
+                        _ if at_end => past + axis * (10.0 * approx_tol),
+                        _ => continue,
+                    };
+                    let into_material =
+                        crate::blend::fillet_overflow::in_material(k, target, probe)?.0;
+                    runs.push(MixedEndRun {
+                        face,
+                        past,
+                        clear,
+                        into_material,
+                    });
+                }
+            }
+        }
+        Ok(runs)
+    }
+
     /// The fork's `SmFilletSolver::EndSectionsFitTheirFaces` (tangency-labs/smlib
     /// `a307480`): whether the fillet's end section at each Nx1 end lies on the end
-    /// face (`false` when it runs off it).
+    /// face (`false` when it runs off it). Where a convex blend's section leaves a
+    /// planar end face past a side run's far vertex that has a corner, and the
+    /// boundary there needs the cut, it also returns that vertex and the rail's face:
+    /// the first such end only, the other end's is not reported.
     ///
     /// At a vertex of three edges where only this edge is filleted (an Nx1 corner) the
     /// fillet ends on the third face E, the end face: its end section is where the
@@ -492,8 +798,9 @@ impl FilletSolver {
         target: &mut Brep,
         fillets: &mut FilletBrep,
         context: &mut impl RailClassificationContext,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Option<(VertexId, FaceId)>)> {
         let mut fit = true;
+        let mut past_corner = None;
         let fil_eu = solver.solver().edgeuse(0)?.ok_or_else(|| {
             SolidError::blend_solver(OP, SolverFailure::SolverEdgeUseMissing { index: 0 })
         })?;
@@ -509,7 +816,7 @@ impl FilletSolver {
         // the fillet as it does any other (not the fork's, whose `IsConcaveEdge` fails there,
         // and the fillet with it).
         if !edge_bounds_material(target, fil_edge)? {
-            return Ok(true);
+            return Ok((true, None));
         }
         let concave = is_concave_edge(k, target, fil_edge)?;
         let approx_tol = solver.solver().this_approx_tol_3d();
@@ -679,18 +986,32 @@ impl FilletSolver {
                         // split, and the run's next edge there is the side, not something
                         // standing on the end face (#16654).
                         if let Some(g) = end_face {
-                            // an end face that is not planar is not cut by a plane: not
-                            // judged, as the fork
-                            let crossing = match plane_normal(k, target, g)? {
+                            // a planar end face cuts by its plane; one that continues
+                            // exactly as itself (a cylinder, cone, sphere or torus) by its
+                            // surface continued (not the fork's, which judges no end face
+                            // that is not planar); any other is not judged
+                            let end_normal = plane_normal(k, target, g)?;
+                            let crossing = match end_normal {
                                 Some(normal) => {
                                     rail_at_end_plane(k, &curve, v_point, normal, approx_tol)?
                                 }
-                                None => None,
+                                None => {
+                                    rail_at_end_surface(k, target, g, &curve, v_point, approx_tol)?
+                                }
                             };
                             // the ball over the rail's face: its surface and the solver's
                             // offset of it (#15767)
                             let ball_slot = ball_over_face(target, solver.solver(), face)?;
                             for &(_, far) in &run {
+                                // a curved end face's run end where another blend of this
+                                // session ends (a corner's vertex) is where the two blends'
+                                // bands meet past their free ends: theirs to build in turns
+                                // (#22798, a sphere-trimmed block's top), not an open end the
+                                // end face's surface cuts (#26203)
+                                if end_normal.is_none() && context.corner_of_vertex(far)?.is_some()
+                                {
+                                    continue;
+                                }
                                 // #15767: a rail that leaves its face across a smooth edge
                                 // ending at P rolls on over that edge onto the face beyond
                                 // (`RailsFitTheirFaces`' rollover, `ProcessRollOver`): its
@@ -740,6 +1061,13 @@ impl FilletSolver {
                                         tangency_tol,
                                     )? {
                                         fit = false;
+                                        if past_corner.is_none()
+                                            && end_normal.is_some()
+                                            && convex_off_face
+                                            && context.corner_of_vertex(far)?.is_some()
+                                        {
+                                            past_corner = Some((far, face));
+                                        }
                                         break;
                                     }
                                 }
@@ -828,12 +1156,40 @@ impl FilletSolver {
                         continue;
                     }
                     // The section's ends lie on the side edges: a first or last run off the
-                    // face no longer than the classification's tolerance is its end on
-                    // that edge.
+                    // face no longer than the classification's intersection tolerance against
+                    // the boundary entity it meets (`approx_tol + entity_tol`, matching
+                    // `curve_class::p9::edge_solutions`) is its end on that edge.
                     if j == 0 || j + 1 == n {
                         let a = section.evaluate_point(k, ivl.interval.min())?;
                         let b = section.evaluate_point(k, ivl.interval.max())?;
-                        if a.distance(b) <= approx_tol {
+                        let mut boundary_zone = 0.0_f64;
+                        for pc in [&ivl.start, &ivl.end] {
+                            match (pc.point_class(), pc.object()) {
+                                (PointClassType::Edge, Some(o)) => {
+                                    if let Ok(EntityRef::Edge(e)) = o.target_entity() {
+                                        let zone = target.edge(e)?.tolerance;
+                                        if zone.is_finite() && zone > boundary_zone {
+                                            boundary_zone = zone;
+                                        }
+                                    }
+                                }
+                                (PointClassType::Vertex, Some(o)) => {
+                                    if let Ok(EntityRef::Vertex(v)) = o.target_entity() {
+                                        let zone = target.vertex(v)?.tolerance;
+                                        if zone.is_finite() && zone > boundary_zone {
+                                            boundary_zone = zone;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        let end_tol = if boundary_zone > 0.0 {
+                            xsect_tol_3d_from_zones(k, boundary_zone, approx_tol)
+                        } else {
+                            approx_tol
+                        };
+                        if a.distance(b) <= end_tol {
                             continue;
                         }
                     }
@@ -864,6 +1220,6 @@ impl FilletSolver {
                 }
             }
         }
-        Ok(fit)
+        Ok((fit, past_corner))
     }
 }

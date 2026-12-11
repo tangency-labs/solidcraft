@@ -30,6 +30,14 @@
 //! side of the other operand's boundary, found where its radial sector decided at a common edge
 //! gives it the other class than its flood set's, refuses the boolean at the end of the merge
 //! (`sector_conflict`, `witness`, `docs/booleans.md` §8).
+//! Not upstream (#21822): in a union, difference or intersection, an edge that lies beside a
+//! common edge in its own operand (between the same two vertices, proved within the two edges'
+//! tolerances, `edges_beside`) stops the flood as a common edge does, and a radial sector read at
+//! a common edge whose mate has such an edge beside it classifies no face: it misses that edge's
+//! faces; where none of the mate's faces is copied and the edge beside it has one that is, the
+//! common edge is mated with that edge instead, proved within the sum of their tolerances
+//! (`remate_edges_beside`), so the copied face joins the faces kept there (`docs/booleans.md`
+//! §4.2).
 //! Global cache queue limits are absent (the port has no global caches).
 //! The temporary origin shift goes through `merge_p1`, before any topology
 //! mutation. Its inverse token spans the entire operation,
@@ -84,6 +92,7 @@ use crate::query::face::p1 as qf1;
 use crate::topology::brep::p1 as bp;
 use crate::topology::brep::p9::OrientSheetNote;
 use crate::topology::edgeuse::p1 as eu;
+use crate::topology::edgeuse::p3::TemporaryMove;
 use crate::topology::face::p2 as face;
 use crate::topology::topology_traverser::{self as traverser, Entity, Marks};
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, FaceuseId, RegionId, VertexId};
@@ -224,6 +233,24 @@ pub trait ManifoldIntersector {
         scale_tolerance: bool,
     ) -> Result<()>;
 
+    /// Not upstream (#22596): [`Self::transform_brep`] for the temporary scope's two moves of
+    /// one operand, the move to the origin and the move back, with what the first keeps for the
+    /// second in `kept` ([`crate::topology::brep::p5::transform_temporarily`]: the move back
+    /// sets what the boolean did not change back as it was, bit for bit, and proves the trims
+    /// only where the boolean changed an edge). By default, [`Self::transform_brep`].
+    fn shift_brep(
+        &mut self,
+        kernels: &mut BooleanKernels<'_>,
+        brep: &mut Brep,
+        other: bool,
+        attributes: &mut AttributeStore,
+        rotate_n_move: &Axis2Placement,
+        kept: &mut TemporaryMove,
+    ) -> Result<()> {
+        let _ = kept;
+        self.transform_brep(kernels, brep, other, attributes, rotate_n_move, None, true)
+    }
+
     /// `CopyFaces` for extracted components, with native `use_merge=TRUE`.
     fn copy_component_faces(
         &mut self,
@@ -344,6 +371,19 @@ pub trait ManifoldIntersector {
     ) -> Result<()>;
     /// `RemoveRelationship(pFace,pOtherFace)`.
     fn remove_relationship(&mut self, face: FaceId, other_face: FaceId) -> Result<()>;
+    /// Not upstream (#21822): relates the pair `to` (an edge of the B-rep, an edge of the
+    /// other) in place of the pair `from` (`RemoveRelationship`, then `Relate`, as the stitch
+    /// re-mates a glued edge), so a copied face is joined to the edge a kept face has
+    /// (`remate_edges_beside`).
+    fn remate_edge(
+        &mut self,
+        kernels: &mut BooleanKernels<'_>,
+        primary: &mut Brep,
+        other: &mut Brep,
+        attributes: &mut AttributeStore,
+        from: (EdgeId, EdgeId),
+        to: (EdgeId, EdgeId),
+    ) -> Result<()>;
     /// Reset `m_bTopologyDeleted` before attempting to close a single vertex.
     fn clear_topology_deleted(&mut self);
     /// Current `m_bTopologyDeleted`, including changes during a failed close.
@@ -1225,6 +1265,240 @@ fn mark_common(
     Ok(())
 }
 
+/// Not upstream (#21822): whether `a`'s point at the middle of `ia` lies outside the box of
+/// `b`'s hull points over `ib` ([`Curve::piece_hull_points`](crate::curve::curve::p2::Curve::piece_hull_points),
+/// each grown by its error bound), which holds `b`'s curve there, grown by twice `tol` and a
+/// margin for the point's rounding; then no bound of the two within `tol` exists. `false`
+/// where the point or the hull is not certain or not finite, so that the bound decides.
+fn far_from_hull(
+    k: &Kernel,
+    a: &crate::curve::curve::p2::Curve,
+    ia: &crate::geom::extent1d::Extent1d,
+    b: &crate::curve::curve::p2::Curve,
+    ib: &crate::geom::extent1d::Extent1d,
+    tol: f64,
+) -> bool {
+    let (Ok(p), Some(hull)) = (a.evaluate_point(k, ia.mid()), b.piece_hull_points(ib)) else {
+        return false;
+    };
+    if hull
+        .iter()
+        .any(|(q, err)| !(q.x.is_finite() && q.y.is_finite() && q.z.is_finite() && err.is_finite()))
+    {
+        return false;
+    }
+    let coordinates: [fn(&Point3) -> f64; 3] = [|q| q.x, |q| q.y, |q| q.z];
+    // written so that a NaN point or tolerance keeps the pair for the bound
+    coordinates.iter().any(|coordinate| {
+        let c = coordinate(&p);
+        let (lo, hi) = hull
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (q, err)| {
+                (lo.min(coordinate(q) - err), hi.max(coordinate(q) + err))
+            });
+        let margin = 2.0 * tol + 1e-9 * (1.0 + c.abs());
+        c < lo - margin || c > hi + margin
+    })
+}
+
+/// Not upstream (#21822): the edges of `b` other than `e` that run between `e`'s two vertices
+/// and lie along it within the sum of the two edges' tolerances, proved over both edges' whole
+/// lengths ([`coincidence_bound`](crate::boolean::api_brep::coincidence_bound); a pair with no
+/// bound is not beside). The relation step mates the other operand's edge with only one edge of
+/// such a pair (`mate_stands_beside` in `topology_intersector`, #16937), so the other stays off
+/// the common-edge lists, though it lies on the other operand's boundary as its partner does:
+/// where an operand thins to a knife within the tolerance, its bottom and top faces meet the
+/// other operand along two such edges.
+///
+/// Only edges with a face count, and none of `e`'s: a wire edge bounds no region, and a mark on it
+/// would have no partner; two edges of one face at one place are the two sides of a sliver of that
+/// face, not a knife, whose two edges bound faces of their own (fenced, such a sliver where two
+/// rounds are mitred on a sphere made the rounds fail with no room). Before the bound is proved, a
+/// candidate is passed over when `e`'s point at the middle of its interval lies clearly outside the
+/// box that holds the candidate's curve ([`far_from_hull`]), so that, for one, the two arcs of a
+/// split circle cost no bound.
+///
+/// # Errors
+///
+/// The B-rep walks'.
+fn edges_beside(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Vec<EdgeId>> {
+    let mut beside = Vec::new();
+    let ends = vertex::edge_vertices(b, e)?;
+    let [Some(start), Some(end)] = ends.as_slice() else {
+        return Ok(beside);
+    };
+    let data = b.edge(e)?;
+    let Some(curve) = data.curve.as_ref() else {
+        return Ok(beside);
+    };
+    if start == end {
+        return Ok(beside);
+    }
+    let faces = edge::faces(b, e, None)?;
+    for candidate in vertex::edges(b, *start, None)? {
+        if candidate == e || beside.contains(&candidate) {
+            continue;
+        }
+        let candidate_ends = vertex::edge_vertices(b, candidate)?;
+        if !(candidate_ends.contains(&Some(*start)) && candidate_ends.contains(&Some(*end))) {
+            continue;
+        }
+        let candidate_faces = edge::faces(b, candidate, None)?;
+        if candidate_faces.is_empty() || candidate_faces.iter().any(|f| faces.contains(f)) {
+            continue;
+        }
+        let other = b.edge(candidate)?;
+        let Some(other_curve) = other.curve.as_ref() else {
+            continue;
+        };
+        let tol = data.tolerance + other.tolerance;
+        if far_from_hull(k, curve, &data.interval, other_curve, &other.interval, tol) {
+            continue;
+        }
+        // written so that a NaN bound or tolerance refuses
+        if crate::boolean::api_brep::coincidence_bound(
+            curve,
+            &data.interval,
+            other_curve,
+            &other.interval,
+        )
+        .is_some_and(|d| d <= tol)
+        {
+            beside.push(candidate);
+        }
+    }
+    Ok(beside)
+}
+
+/// Not upstream (#21822): marks each edge beside a common edge ([`edges_beside`]) in its own
+/// operand as the common edges are marked, so that no flood crosses it. The edge lies on the
+/// other operand's boundary, so the faces on its two sides can lie on the two sides of it: at a
+/// knife-edged insert on a bin's floor, the insert's top faces inside and outside the bin's
+/// corner round meet at the edge of the knife's top along the round, while the round's floor
+/// arc is mated with the edge of the knife's bottom, and the flood from the insert's bottom face
+/// inside the bin's corner went on over the top's edge to the insert's whole top and side.
+fn mark_edges_beside_common(
+    kernels: &BooleanKernels<'_>,
+    primary: &Brep,
+    other: &Brep,
+    state: &mut ManifoldState,
+    (mark, other_mark): (MarkType, MarkType),
+) -> Result<()> {
+    for (&e, &oe) in state.edges.iter().zip(&state.other_edges) {
+        kernels.primary.check_cancelled(OP)?;
+        for beside in edges_beside(&*kernels.primary, primary, e)? {
+            state
+                .primary_marks
+                .mark(&*kernels.primary, Entity::Edge(beside), mark);
+        }
+        for beside in edges_beside(kernels.other(), other, oe)? {
+            state
+                .other_marks
+                .mark(kernels.other(), Entity::Edge(beside), other_mark);
+        }
+    }
+    Ok(())
+}
+
+/// Not upstream (#21822): joins the faces kept on the two sides of a common edge where one
+/// side keeps them on an edge beside it ([`edges_beside`]). Where no face of the other edge of a
+/// common pair is copied and an edge beside it has a face that is, the common edge is mated with
+/// that edge instead; where the common edge itself keeps no face of the B-rep, the other edge's
+/// copied faces are wanted, and an edge beside the common edge keeps a face, the other edge is
+/// mated with that edge ([`ManifoldIntersector::remate_edge`]). Only a pair proved within the
+/// sum of the two edges' tolerances over both their whole lengths
+/// ([`coincidence_bound`](crate::boolean::api_brep::coincidence_bound)) is mated, the bound by
+/// which two edges of one operand stand at one place (`edges_coincide`, #16937); the edge of the
+/// B-rep that the copied faces then take covers that bound and the other edge's tolerance. Left
+/// as it was, the copied face kept an edge of its own beside the common edge, each with one
+/// face: a union of a bin with a knife-edged insert kept the bin's corner wall on the floor arc
+/// and put the insert's top on an edge 1.66e-5 from it, and the solid leaked out through the
+/// slit.
+///
+/// # Errors
+///
+/// The B-rep walks'; those of the re-mate.
+fn remate_edges_beside(
+    kernels: &mut BooleanKernels<'_>,
+    primary: &mut Brep,
+    other: &mut Brep,
+    intersector: &mut impl ManifoldIntersector,
+    attributes: &mut AttributeStore,
+    faces: &Faces,
+) -> Result<()> {
+    let (edges, other_edges) = intersector.common_edges(primary, other)?;
+    let mut mated: BTreeSet<EdgeId> = edges.iter().copied().collect();
+    let mut other_mated: BTreeSet<EdgeId> = other_edges.iter().copied().collect();
+    let copied = |b: &Brep, e: EdgeId| -> Result<bool> {
+        Ok(edge::faces(b, e, None)?
+            .iter()
+            .any(|f| faces.other_keep.contains(f)))
+    };
+    let kept = |b: &Brep, e: EdgeId| -> Result<bool> {
+        Ok(edge::faces(b, e, None)?
+            .iter()
+            .any(|f| !faces.delete.contains(f)))
+    };
+    // the bound of the primary edge `e` and the other edge `oe` when it is within the sum of
+    // their tolerances, with `oe`'s tolerance; written so that a NaN bound or tolerance refuses
+    let proved = |primary: &Brep, e: EdgeId, other: &Brep, oe: EdgeId| -> Result<Option<f64>> {
+        let (a, b) = (primary.edge(e)?, other.edge(oe)?);
+        let (Some(ca), Some(cb)) = (a.curve.as_ref(), b.curve.as_ref()) else {
+            return Ok(None);
+        };
+        let tol = a.tolerance + b.tolerance;
+        Ok(
+            crate::boolean::api_brep::coincidence_bound(ca, &a.interval, cb, &b.interval)
+                .filter(|&d| d <= tol)
+                .map(|d| d + b.tolerance),
+        )
+    };
+    for (e, oe) in edges.into_iter().zip(other_edges) {
+        kernels.primary.check_cancelled(OP)?;
+        let (from, to, gap) = if !copied(other, oe)? {
+            let mut found = None;
+            for beside in edges_beside(kernels.other(), other, oe)? {
+                if other_mated.contains(&beside) || !copied(other, beside)? {
+                    continue;
+                }
+                if let Some(gap) = proved(primary, e, other, beside)? {
+                    found = Some(((e, oe), (e, beside), gap));
+                    break;
+                }
+            }
+            let Some(found) = found else { continue };
+            found
+        } else if !kept(primary, e)? {
+            let mut found = None;
+            for beside in edges_beside(&*kernels.primary, primary, e)? {
+                if mated.contains(&beside) || !kept(primary, beside)? {
+                    continue;
+                }
+                if let Some(gap) = proved(primary, beside, other, oe)? {
+                    found = Some(((e, oe), (beside, oe), gap));
+                    break;
+                }
+            }
+            let Some(found) = found else { continue };
+            found
+        } else {
+            continue;
+        };
+        intersector.remate_edge(kernels, primary, other, attributes, from, to)?;
+        mated.remove(&from.0);
+        other_mated.remove(&from.1);
+        mated.insert(to.0);
+        other_mated.insert(to.1);
+        // The relation gives each edge the larger of the two tolerances. A copied face lies
+        // within the other edge's tolerance of its curve, which lies within the proved bound of
+        // the primary edge's, so the primary edge, which the face now takes, covers their sum,
+        // rounded up (`docs/validity-and-tolerances.md` §8: a constructed gap sets the tolerance
+        // to its proved bound).
+        edge::set_tolerance(primary, to.0, gap * (1.0 + 2.0 * f64::EPSILON), true, true)?;
+    }
+    Ok(())
+}
+
 // One direction of the common-edge face classification. Coincidence is always
 // recorded primary-to-other, including when reached from an other edge use.
 fn classify_edge_faces(
@@ -1484,6 +1758,47 @@ fn classify_edge_faces(
                 }
             }
         } else if let Some(found) = sector.radial_edgeuse {
+            // Not upstream (#21822): the sector holds the faces of the mate only, not those of
+            // an edge beside it (`edges_beside`), which lie in the same place: at a knife the
+            // sector of its bottom faces put the bin's wall above the knife in the insert's
+            // material. The face is classified at another common edge or by a point.
+            let (opposite, mated, k) = if reverse {
+                (&*primary, edge_id, &*kernels.primary)
+            } else {
+                (&*other, other_edge, kernels.other())
+            };
+            if matches!(
+                operation,
+                BooleanOperation::Union
+                    | BooleanOperation::Difference
+                    | BooleanOperation::Intersection
+            ) && !edges_beside(k, opposite, mated)?.is_empty()
+            {
+                continue;
+            }
+            // Not upstream (#20838): a lamina edge of the slicing sheet (an edge of the sheet
+            // lying in a face or on an edge of the body) has one sector, the whole turn round
+            // the edge from one side of the sheet to the other, so the body's faces on both
+            // sides of the edge are found in it and the orientation of its face use tells no
+            // side: both got the class of that face use, and neither part of a body cut
+            // through was closed. There the side is the one the face leaves the edge on
+            // (`lamina_side_at_edge`), read below for a flood set that holds the body's faces
+            // on one side of the edge only (`on_one_side`).
+            let lamina_side = if !reverse
+                && operation == BooleanOperation::Slice
+                && eu::edge_is_lamina(other, other_edge)?
+            {
+                edge::lamina_side_at_edge(
+                    kernels.other(),
+                    other,
+                    other_edge,
+                    found,
+                    primary,
+                    edgeuse,
+                )?
+            } else {
+                None
+            };
             let mut collected = Vec::new();
             let (source, source_marks, source_k, mark) = if reverse {
                 (&*other, &mut state.other_marks, kernels.other(), marks.1)
@@ -1528,17 +1843,25 @@ fn classify_edge_faces(
                  the kernel keeps every shell in a region",
             )?;
             let slice_same = if !reverse && operation == BooleanOperation::Slice {
-                Some(
-                    eu::faceuse_orientation(
-                        opposite,
-                        linked(
-                            eu::faceuse(opposite, found)?,
-                            BooleanStage::Classify,
-                            "the radial edge use the sector found has no face use, though the \
-                             sector walks only the edge uses of faces",
-                        )?,
-                    )? == OrientType::Same,
-                )
+                let same = eu::faceuse_orientation(
+                    opposite,
+                    linked(
+                        eu::faceuse(opposite, found)?,
+                        BooleanStage::Classify,
+                        "the radial edge use the sector found has no face use, though the \
+                         sector walks only the edge uses of faces",
+                    )?,
+                )? == OrientType::Same;
+                // Two cases have no side of the sheet to read and keep upstream's reading,
+                // so their results are what they were: a face that leaves the lamina edge
+                // within 10 degrees of the sheet (it lies back on the sheet or runs on in its
+                // plane past the edge), and a flood set holding the body's faces on both
+                // sides of the edge (the sheet touches the body there and parts nothing).
+                let faced = match lamina_side {
+                    Some(faced) if on_one_side(source, &edgeuses, &collected)? => faced,
+                    _ => true,
+                };
+                Some(same == faced)
             } else {
                 None
             };
@@ -1556,6 +1879,32 @@ fn classify_edge_faces(
         }
     }
     Ok(true)
+}
+
+/// Not upstream (#20838): whether `faces`, a flood set, holds exactly one of the face
+/// occurrences round the edge of `edgeuses` (its edge uses as [`edge::edgeuses`] lists them,
+/// two to a face occurrence). The common edges then part the body's faces on the two sides of
+/// the edge, and the set lies on the side its face leaves the edge on. A set holding two (the
+/// face on either side of an edge drawn inside it, or both faces of an edge the sheet only
+/// touches from outside) reaches round to the other side.
+fn on_one_side(
+    b: &Brep,
+    edgeuses: &[crate::topology::EdgeuseId],
+    faces: &[FaceId],
+) -> Result<bool> {
+    let mut found = false;
+    for &edgeuse in edgeuses.iter().step_by(2) {
+        if eu::is_shell_edgeuse(b, edgeuse)? {
+            continue;
+        }
+        if eu::face(b, edgeuse)?.is_some_and(|f| faces.contains(&f)) {
+            if found {
+                return Ok(false);
+            }
+            found = true;
+        }
+    }
+    Ok(found)
 }
 
 /// Not upstream (#23570): [`sector_conflict`] run so that it can change neither operand and fail
@@ -2883,6 +3232,12 @@ fn editing_stages(
             }
         }
         refresh_common(intersector, primary, other, state)?;
+        if matches!(
+            operation,
+            BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
+        ) {
+            mark_edges_beside_common(kernels, primary, other, state, marks)?;
+        }
         let mut done = true;
         // A snapshot is required: coincidence repair can invalidate the current
         // common-edge lists and forces a new outer iteration before continuing.
@@ -2931,7 +3286,10 @@ fn editing_stages(
     }
     // Not upstream (#23570): a loop left open across a cut is refused (`open_loop_evidence`), at
     // the end, where the merge would otherwise accept its result: the named refusals that come
-    // later in the merge (WR-619's leak) and ops' refutation of an empty result keep priority.
+    // later in the merge (WR-619's leak) keep priority, and a proved witness on a deleted face
+    // refutes an empty result here too instead of returning an empty B-rep as success (#28719;
+    // `result_empty` lets ops still give `EmptyRefuted` priority where an operand vertex proves
+    // material).
     // Passes that never settled leave the common edges unsure, and give no evidence.
     let open_loop = if state.intersection_loop_closed || !settled {
         None
@@ -2962,6 +3320,12 @@ fn editing_stages(
         )?;
     }
     if !options.cookie_cutter && operation != BooleanOperation::ExtractSeparate {
+        if matches!(
+            operation,
+            BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
+        ) {
+            remate_edges_beside(kernels, primary, other, intersector, attributes, faces)?;
+        }
         make_other_faces(
             kernels,
             primary,
@@ -3051,14 +3415,14 @@ fn editing_stages(
             );
         }
     }
-    // An empty result is left to ops, which refutes it where an operand's vertex shows material.
-    if let (Some(conflict), false) = (open_loop, primary.face_list().is_empty()) {
+    if let Some(conflict) = open_loop {
         return Err(SolidError::boolean(
             OP,
             BooleanFailure::LoopLeftOpenAcrossCut {
                 face: conflict.face,
                 edge: conflict.edge,
                 in_other: conflict.in_other,
+                result_empty: primary.face_list().is_empty(),
             },
         ));
     }
@@ -3127,22 +3491,35 @@ fn manifold_boolean_transformed(
     if let Some(other_kernel) = kernels.other.as_deref() {
         other_kernel.check_cancelled(OP)?;
     }
+    // (#22596: each operand's two moves, to the origin and back, leave what the boolean did not
+    // change bit for bit as it was, and prove the trims only where the boolean changed an edge)
+    let mut kept: [TemporaryMove; 2] = Default::default();
     let transform = p1::temporary_brep_transform(kernels.primary, kernels.other(), a, b)?.apply(
         a,
         b,
         |brep, is_other, xfm, scale, scale_tol| {
-            intersector.transform_brep(kernels, brep, is_other, attributes, xfm, scale, scale_tol)
+            shift_operand(
+                kernels,
+                intersector,
+                attributes,
+                &mut kept,
+                brep,
+                is_other,
+                xfm,
+                scale,
+                scale_tol,
+            )
         },
     )?;
     // This outer scope matches sTempXfm's lifetime: every Result exit from the
     // complete operation (including imprint, extraction and deletion) first
     // leaves its mark/edit scopes, then restores only surviving operands.
-    let mut environment = (kernels, intersector, attributes);
+    let mut environment = (kernels, intersector, attributes, kept);
     transform.run(
         primary,
         other,
         &mut environment,
-        |(kernels, intersector, attributes), primary, other| {
+        |(kernels, intersector, attributes, _), primary, other| {
             manifold_boolean_translated(
                 kernels,
                 primary,
@@ -3156,10 +3533,43 @@ fn manifold_boolean_transformed(
                 caller_lock,
             )
         },
-        |(kernels, intersector, attributes), brep, is_other, xfm, scale, scale_tol| {
-            intersector.transform_brep(kernels, brep, is_other, attributes, xfm, scale, scale_tol)
+        |(kernels, intersector, attributes, kept), brep, is_other, xfm, scale, scale_tol| {
+            shift_operand(
+                kernels,
+                *intersector,
+                attributes,
+                kept,
+                brep,
+                is_other,
+                xfm,
+                scale,
+                scale_tol,
+            )
         },
     )
+}
+
+/// One move of the temporary scope's operand `brep` (`is_other`): the shift, `Transform(sXfm)`
+/// with no scale and scaled tolerances, through [`ManifoldIntersector::shift_brep`] with the
+/// operand's `kept` trims (#22596); any other through [`ManifoldIntersector::transform_brep`].
+fn shift_operand(
+    kernels: &mut BooleanKernels<'_>,
+    intersector: &mut (impl ManifoldIntersector + ?Sized),
+    attributes: &mut AttributeStore,
+    kept: &mut [TemporaryMove; 2],
+    brep: &mut Brep,
+    is_other: bool,
+    xfm: &Axis2Placement,
+    scale: Option<Vec3>,
+    scale_tol: bool,
+) -> Result<()> {
+    if scale.is_some() || !scale_tol {
+        return intersector
+            .transform_brep(kernels, brep, is_other, attributes, xfm, scale, scale_tol);
+    }
+    let [primary_kept, other_kept] = kept;
+    let kept = if is_other { other_kept } else { primary_kept };
+    intersector.shift_brep(kernels, brep, is_other, attributes, xfm, kept)
 }
 
 fn manifold_boolean_translated(

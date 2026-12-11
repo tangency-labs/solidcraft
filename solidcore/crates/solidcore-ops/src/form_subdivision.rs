@@ -1,5 +1,5 @@
 //! Record-coordinate access to subdivision stencils.
-use solidcore::geom::form_subdivision as kernel;
+use solidcore::form_subdivision as kernel;
 use solidcore_convert::{record_vec3, vec3};
 use solidcore_record::Vec3;
 
@@ -77,6 +77,13 @@ pub fn smooth_limit(
     ))
 }
 
+/// The kernel's `star_tangents`.
+pub fn star_tangents(derivatives: &[Vec3]) -> Vec<Vec3> {
+    let derivatives = derivatives.iter().copied().map(vec3).collect::<Vec<_>>();
+    let tangents = kernel::star_tangents(&derivatives).into_iter();
+    tangents.map(record_vec3).collect()
+}
+
 /// Whether a semi-sharp corner's successive values have converged.
 pub fn converged_limit(current: Vec3, previous: Vec3) -> bool {
     kernel::converged_limit(vec3(current), vec3(previous))
@@ -85,11 +92,6 @@ pub fn converged_limit(current: Vec3, previous: Vec3) -> bool {
 /// Convert a uniform 4×4 spline span to its Bézier controls.
 pub fn regular_bezier(net: [Vec3; 16]) -> [Vec3; 16] {
     kernel::regular_bezier(net.map(vec3)).map(record_vec3)
-}
-
-/// Project a finite displacement onto its reflection plane.
-pub fn mirror_tangent(delta: Vec3, axis: usize) -> Option<Vec3> {
-    kernel::mirror_tangent(vec3(delta), axis).map(record_vec3)
 }
 
 /// Portable ruled-wall coordinates, separate from preview topology and ownership.

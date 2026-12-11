@@ -19,6 +19,7 @@
 //! | [`create_curve_sweep_from_edges`]            | `SmApiCreateCurveSweepFromEdges`               |
 //! | [`create_taper_extrude`]                     | `SmApiCreateTaperExtrude`                      |
 //! | [`create_taper_extrude_with_corner`], [`TaperExtrude`] | `SmApiCreateTaperExtrude` (fork: `eCorner`, `pOptRefusal`, `pOptRefusedCorner`) |
+//! | [`create_taper_extrude_along`]               | `SmApiCreateTaperExtrude` (not upstream: the normal given, #29562) |
 //! | [`create_linear_sweep_with_repetitions`]     | `SmApiCreateLinearSweepWithRepetitions`        |
 //! | [`create_rotational_sweep_with_repetitions`] | `SmApiCreateRotationalSweepWithRepetitions`    |
 //! | `selection_is_owned_by` (private)            | `smApiSweepSelectionIsOwnedBy` (static template) |
@@ -284,6 +285,12 @@ fn rotational_sweep(
     crate::profile::profile_scope!(k, "sweep::rotational");
     // Sweep copies of the inputs: CreateRotationalSweep consumes the curves.
     let curve_copies = copy_curves_for_consuming_sweep(k, curves_to_sweep)?;
+
+    // The primitive's full-turn dispatch precedes its partial-turn axis checks.
+    // A crossing axial section otherwise becomes an annulus, silently losing its centre.
+    if angle_deg >= 359.99999 {
+        super::screw::refuse_overlapping_revolution(&curve_copies, base_pt, axis)?;
+    }
 
     let mut curve_copies: Vec<Option<Curve>> = curve_copies.into_iter().map(Some).collect();
     build(k, |pc, model| match feature_scale {
@@ -787,14 +794,59 @@ pub fn create_taper_extrude_with_corner(
     end_caps: i32,
     corner: OffsetCornerType,
 ) -> Result<TaperExtrude> {
+    create_taper_extrude_along(
+        k,
+        curves,
+        Vec3::ZERO,
+        height,
+        draft_angle_deg,
+        end_caps,
+        corner,
+    )
+}
+
+/// [`create_taper_extrude_with_corner`] along a given unit `normal` of the profile's plane
+/// (not upstream, #29562): the extrusion rises `height` along it. With the zero vector the
+/// normal is worked out from the curves, as upstream does, and one within about 11.5° of
+/// ±Z (a z over 0.98) is snapped to ±Z there, so a profile on a plane tilted less than
+/// that rises straight up. A caller that knows the plane gives its normal, which is taken
+/// as it is (the curves are reversed when they run the other way round it), except that one
+/// within the kernel's angular zero of ±Z ([`crate::math::EFF_ZERO_RAD`]) is ±Z, as a
+/// normal along it to rounding is.
+///
+/// # Errors
+///
+/// `InvalidInput` for a normal with a component that is not finite; else as
+/// [`create_taper_extrude_with_corner`].
+pub fn create_taper_extrude_along(
+    k: &mut Kernel,
+    curves: &[Option<&Curve>],
+    normal: Vec3,
+    height: f64,
+    draft_angle_deg: f64,
+    end_caps: i32,
+    corner: OffsetCornerType,
+) -> Result<TaperExtrude> {
     if curves.is_empty() {
         return Err(SolidError::invalid_input(OP_TAPER, "no curves"));
+    }
+    if ![normal.x, normal.y, normal.z].iter().all(|x| x.is_finite()) {
+        return Err(SolidError::invalid_input(
+            OP_TAPER,
+            "a normal that is not finite",
+        ));
     }
 
     // Sweep copies of the inputs: CreateTaperExtrude consumes the curves.
     let curve_copies = copy_curves_for_consuming_sweep(k, curves)?;
 
-    let mut normal = Vec3::new(0.0, 0.0, 0.0);
+    let mut normal = if normal != Vec3::ZERO
+        && crate::math::det::hypot(normal.x, normal.y) <= crate::math::EFF_ZERO_RAD
+    {
+        Vec3::new(0.0, 0.0, normal.z.signum())
+    } else {
+        normal
+    };
     let (mut brep, refusal) = PrimitiveModel::build_new(k, |pc, model| {
         pc.create_taper_extrude_with_refusal(
             model,
@@ -877,6 +929,10 @@ pub fn create_rotational_sweep_with_repetitions(
 
     // Sweep copies of the inputs: CreateRotationalSweep consumes the curves.
     let curve_copies = copy_curves_for_consuming_sweep(k, curves_to_sweep)?;
+
+    if angle_deg >= 359.99999 {
+        super::screw::refuse_overlapping_revolution(&curve_copies, base_pt, axis)?;
+    }
 
     let mut curve_copies: Vec<Option<Curve>> = curve_copies.into_iter().map(Some).collect();
     build(k, |pc, model| {
@@ -1346,6 +1402,8 @@ fn sweep_curves(
 mod tests {
     use super::*;
     use crate::curve::hermite_curve::HermiteCurve;
+    use crate::error::curve::{BaseCurveMethod, CurveFailure};
+    use crate::error::topology::TopologyFailure;
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::geom::geom_utility::p2::ContinuityType;
     use crate::math::det;
@@ -1413,11 +1471,29 @@ mod tests {
             assert!(p.length() < radius - tolerance, "{p:?} inside the circle");
         }
         let e = create_linear_sweep(&mut k, &ok, z, 10.0, true).expect_err("no cap");
-        assert_eq!(e.sm_status(), Some(1001), "{e:?}");
+        assert_eq!(
+            e.topology_failure(),
+            Some(&TopologyFailure::NoPlaneThroughCurves {
+                class: crate::error::ErrorKind::InvalidInput
+            })
+        );
+        assert_eq!(
+            e.root_cause().topology_failure(),
+            Some(&TopologyFailure::LoopWithoutNormal)
+        );
         // no profile curves and caps: no cap can be made either; upstream returned a
         // successful empty sweep, the fork returns the cap's failure (the same `SER`)
         let e = create_linear_sweep(&mut k, &[], z, 10.0, true).expect_err("empty sweep");
-        assert_eq!(e.sm_status(), Some(1001), "{e:?}");
+        assert_eq!(
+            e.topology_failure(),
+            Some(&TopologyFailure::NoPlaneThroughCurves {
+                class: crate::error::ErrorKind::InvalidInput
+            })
+        );
+        assert_eq!(
+            e.root_cause().topology_failure(),
+            Some(&TopologyFailure::NoCurveGiven)
+        );
         assert!(invalid(&create_linear_sweep(
             &mut k,
             &[Some(&c), None],
@@ -1454,7 +1530,12 @@ mod tests {
         // SM_ERR of the Hermite curve's base Copy, before the later NULL is seen
         let err =
             create_rotational_sweep(&mut k, &[Some(&h), None], o, z, 90.0, false).unwrap_err();
-        assert_eq!(err.upstream_status(), Some(crate::error::SM_ERR), "{err:?}");
+        assert_eq!(
+            err.curve_failure(),
+            Some(&CurveFailure::BaseCurveMethod {
+                method: BaseCurveMethod::Copy
+            })
+        );
         assert!(invalid(&create_taper_extrude(
             &mut k,
             &[],
@@ -1493,7 +1574,6 @@ mod tests {
             create_linear_sweep_with_repetitions(&mut k, &ok, z, 5.0, 0, true).is_err_and(|e| {
                 e.primitive_failure()
                     == Some(&crate::error::primitive::PrimitiveFailure::CappedSweepNoRepetition)
-                    && e.upstream_status() == Some(crate::error::SM_ERR)
                     && e.kind() == crate::error::ErrorKind::InvalidInput
             })
         );
@@ -1549,7 +1629,13 @@ mod tests {
         // circle's failure (c8f6a31, `CreatePipeSweep`'s `SER( SmCircle::CreateCanonical(
         // *pContext, sPlace, dPipeRadius, pCircle, &sDomain ) )`)
         let e = create_pipe_sweep(&mut k, f64::NAN, Some(&p), false).expect_err("nan pipe");
-        assert_eq!(e.sm_status(), Some(1001), "{e:?}");
+        assert!(
+            matches!(
+                e.curve_failure(),
+                Some(CurveFailure::RadiusNotPositive { radius }) if radius.is_nan()
+            ),
+            "{e:?}"
+        );
         let b = create_pipe_sweep(&mut k, 1.0, Some(&p), false).expect("pipe");
         assert_eq!(b.face_list().len(), 1);
         let capped = create_pipe_sweep(&mut k, 1.0, Some(&p), true).expect("capped pipe");
@@ -2157,6 +2243,85 @@ mod tests {
         assert_eq!(body.face_list().len(), 1, "one wall");
     }
 
+    /// Hermite pieces of the circle of radius 1 about (70, 20) between the angles `at`, as
+    /// Béziers joined at triple knots spaced by arc length (C1, as a sketch reads a fillet's
+    /// rail): one cubic B-spline.
+    fn hermite_arc(at: &[f64]) -> Curve {
+        let c = Point3::new(70.0, 20.0, 0.0);
+        let on = |t: f64| c + Vec3::new(det::cos(t), det::sin(t), 0.0);
+        let tangent = |t: f64| Vec3::new(-det::sin(t), det::cos(t), 0.0);
+        let mut points = vec![on(at[0])];
+        let mut knots = vec![0.0];
+        let mut multiplicities = vec![4];
+        let mut s = 0.0;
+        for w in at.windows(2) {
+            let h = w[1] - w[0];
+            points.push(on(w[0]) + tangent(w[0]) * (h / 3.0));
+            points.push(on(w[1]) - tangent(w[1]) * (h / 3.0));
+            points.push(on(w[1]));
+            s += h;
+            knots.push(s);
+            multiplicities.push(3);
+        }
+        *multiplicities.last_mut().unwrap() = 4;
+        Curve::from(
+            api_curves::create_canonical_curve(&api_curves::CanonicalCurveParams {
+                points: &points,
+                knots: &knots,
+                knot_multiplicities: &multiplicities,
+                weights: None,
+                degree: 3,
+                form: BSplineCurveForm::Unspecified,
+            })
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_profile_with_a_piece_shorter_than_its_bend_shows_sweeps_one_wall() {
+        // T-4536 (tangency-labs/solidcore#3539): a sketch over a round's edge held a Hermite
+        // piece 1.5e-4 long between pieces of 0.5. Any piece that short lies within a
+        // thousandth of the tolerance of its chord (c^2 / 8r = 2.8e-9 here), so it was taken
+        // for a line, cut off at both ends, and swept into a sliver wall 1.5e-4 wide with an
+        // edge that short at each end. It bends as its neighbours do: one wall.
+        let mut k = Kernel::default();
+        let profile = hermite_arc(&[0.0, 0.5, 0.5 + 1.5e-4, 1.0 + 1.5e-4]);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let body = create_linear_sweep(&mut k, &[Some(&profile)], z, 10.0, false).unwrap();
+        assert_eq!(body.face_list().len(), 1, "one wall");
+    }
+
+    #[test]
+    fn a_straight_piece_between_curved_ones_still_sweeps_its_own_plane() {
+        // A straight cubic span (its control points evenly along a line) between two curved
+        // ones, tangent to both: the joints next to the line are cut, so it sweeps into a plane.
+        let mut k = Kernel::default();
+        let curve = api_curves::create_canonical_curve(&api_curves::CanonicalCurveParams {
+            points: &[
+                Point3::new(-3.0, -3.0, 0.0),
+                Point3::new(-2.0, -1.0, 0.0),
+                Point3::new(-1.0, 0.0, 0.0),
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 0.0, 0.0),
+                Point3::new(2.0, 0.0, 0.0),
+                Point3::new(3.0, 0.0, 0.0),
+                Point3::new(4.0, 0.0, 0.0),
+                Point3::new(5.0, 1.0, 0.0),
+                Point3::new(5.0, 3.0, 0.0),
+            ],
+            knots: &[0.0, 1.0, 2.0, 3.0],
+            knot_multiplicities: &[4, 3, 3, 4],
+            weights: None,
+            degree: 3,
+            form: BSplineCurveForm::Unspecified,
+        })
+        .unwrap();
+        let profile = Curve::from(curve);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let body = create_linear_sweep(&mut k, &[Some(&profile)], z, 10.0, false).unwrap();
+        assert_eq!(body.face_list().len(), 3, "a wall, a plane and a wall");
+    }
+
     #[test]
     fn a_profile_whose_speed_jumps_at_a_tangent_joint_sweeps_one_wall() {
         let mut k = Kernel::default();
@@ -2248,5 +2413,48 @@ mod tests {
         let z = Vec3::new(0.0, 0.0, 1.0);
         let body = create_linear_sweep(&mut k, &[Some(&triangle)], z, 10.0, true).unwrap();
         assert_eq!(body.face_list().len(), 5, "three walls and two caps");
+    }
+
+    /// solidcore#3659: a square with a sliver hole (a triangle 20 long and 3e-6 wide,
+    /// whose last line ends 5e-6 from where its first starts) extrudes 10 mm. Its end
+    /// cap's plane, 10 mm above the sketch, is the sketch's, so the sweep is a solid
+    /// with a wall per line and two caps.
+    #[test]
+    fn issue_3659_a_square_with_a_sliver_hole_extrudes() {
+        let mut k = Kernel::default();
+        let segment = |a: [f64; 2], b: [f64; 2]| {
+            Curve::from(
+                api_curves::create_line_segment(
+                    Point3::new(a[0], a[1], 0.0),
+                    Point3::new(b[0], b[1], 0.0),
+                )
+                .expect("line"),
+            )
+        };
+        let profile = [
+            segment([-100.0, -100.0], [100.0, -100.0]),
+            segment([100.0, -100.0], [100.0, 100.0]),
+            segment([100.0, 100.0], [-100.0, 100.0]),
+            segment([-100.0, 100.0], [-100.0, -100.0]),
+            segment([60.0, 20.0], [80.0, 20.0]),
+            segment([80.0, 20.0], [70.0, 20.0 + 3e-6]),
+            segment([70.0, 20.0 + 3e-6], [60.0, 20.0 + 5e-6]),
+        ];
+        let curves: Vec<Option<&Curve>> = profile.iter().map(Some).collect();
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let mut body = create_linear_sweep(&mut k, &curves, z, 10.0, true).unwrap();
+        // A wall per line and two caps; a bottom, a top and a side edge per line; a
+        // bottom and a top vertex per line end.
+        assert_eq!(body.face_list().len(), 9, "seven walls and two caps");
+        assert_eq!(body.edge_list().len(), 21);
+        assert_eq!(body.vertex_list().len(), 14);
+        assert!(crate::topology::brep::p2::is_manifold_solid(&body).unwrap());
+        let check = crate::topology::brep::validation::check_brep(
+            &mut k,
+            &mut body,
+            crate::topology::brep::validation::CheckLevel::Level0,
+        )
+        .unwrap();
+        assert!(check.is_valid(), "{:?}", check.lines());
     }
 }

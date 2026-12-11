@@ -160,11 +160,14 @@ const OP: &str = "topology::brep::p5";
 pub const NO_VERTEX_SECTOR_OP: &str = "topology::brep::p5::make_edge_in_face";
 
 /// Whether `error` is `MakeEdgeInFace`'s no-sector `NER` ([`NO_VERTEX_SECTOR_OP`]):
-/// a failure that edited nothing.
+/// a failure that edited nothing. Its cause, [`TopologyFailure::NoVertexSector`], is
+/// built only there.
 #[must_use]
 pub fn is_no_vertex_sector(error: &SolidError) -> bool {
-    // the status, not the variant: a typed failure that replaced the `Upstream` (#13790)
-    error.upstream_status().is_some() && error.operation() == NO_VERTEX_SECTOR_OP
+    matches!(
+        error.topology_failure(),
+        Some(TopologyFailure::NoVertexSector { .. })
+    )
 }
 
 /// Runs `f` with the caller's notification environment, or, for a plain entry point
@@ -2676,7 +2679,7 @@ pub(super) fn brep_regions(b: &Brep) -> Result<Vec<RegionId>> {
 pub(super) fn brep_faces(b: &Brep) -> Result<Vec<FaceId>> {
     crate::topology::brep::p1::faces(b, None)
 }
-pub(super) fn brep_edges(b: &Brep) -> Result<Vec<EdgeId>> {
+pub(crate) fn brep_edges(b: &Brep) -> Result<Vec<EdgeId>> {
     crate::topology::brep::p1::edges(b, None)
 }
 pub(super) fn brep_vertices(b: &Brep) -> Result<Vec<VertexId>> {
@@ -2937,15 +2940,25 @@ fn remove_topological_in(
             if b.vertex(vertex).is_err() {
                 continue;
             }
+            // Not upstream: a named join's vertex may also carry a vertex loop on a face
+            // whose edge loops run through it (a cut protrusion's footprint, collapsed to
+            // the corner where it touched its support's edge): it marks nothing, and keeps
+            // the vertex from being joined
+            if joins.is_some() {
+                let mut d = crate::topology::brep::p4::DeleteEnv::from_notify(env);
+                crate::topology::brep::p4::delete_redundant_vertex_loops(k, b, &mut d, vertex)?;
+            }
             if vertex::is_loop_vertex(b, vertex)? {
                 delete_vertex(k, b, vertex, Some(env))?;
                 continue;
             }
+            // Not upstream: a vertex on the keep list stays whatever the test finds, so it is
+            // not tested (the test drops points onto the surfaces of the faces around it).
+            if keep_vertices.is_some_and(|keep| keep.contains(&vertex)) {
+                continue;
+            }
             if crate::error::ignored(vertex::is_topological_vertex(k, b, vertex))?.unwrap_or(false)
             {
-                if keep_vertices.is_some_and(|keep| keep.contains(&vertex)) {
-                    continue;
-                }
                 if joins.is_some() {
                     if !join_vertex_without_growth(k, b, vertex, env)? {
                         return Ok(false);
@@ -3810,12 +3823,158 @@ pub fn transform_with_notifications(
     notifications: Option<&mut EditNotifyEnv<'_>>,
 ) -> Result<()> {
     if let Some(env) = notifications {
-        transform_in(k, b, placement, scale, scale_tolerances, env)
+        transform_in(k, b, placement, scale, scale_tolerances, env, None)
     } else {
         plain_edit(k, b, |k, b, env| {
-            transform_in(k, b, placement, scale, scale_tolerances, env)
+            transform_in(k, b, placement, scale, scale_tolerances, env, None)
         })
     }
+}
+
+/// Not upstream (#22596): [`transform_with_notifications`] for one of the two moves of a
+/// temporary move, the move away and then the move back, as a boolean moves its operands to
+/// the origin and back (`boolean::merge::p1::temporary_brep_transform`). `kept` is empty before
+/// the move away, which fills it, and the move back takes it ([`KeptGeometry`],
+/// [`crate::topology::edgeuse::p3::TemporaryMove`]). The move back sets the geometry the
+/// operation in between did not change back to what it was before the move away, bit for bit,
+/// and proves the trims only where the operation changed an edge, where the round trip did not
+/// bring it back bit for bit, or where an edge cannot be set back
+/// ([`crate::topology::edgeuse::p3::prove_temporary_move`]); the move away proves only the
+/// last. Otherwise as [`transform_with_notifications`].
+///
+/// # Errors
+///
+/// As [`transform_with_notifications`].
+pub fn transform_temporarily(
+    k: &mut Kernel,
+    b: &mut Brep,
+    placement: &Axis2Placement,
+    scale: Option<Vec3>,
+    scale_tolerances: bool,
+    notifications: Option<&mut EditNotifyEnv<'_>>,
+    kept: &mut crate::topology::edgeuse::p3::TemporaryMove,
+) -> Result<()> {
+    if let Some(env) = notifications {
+        transform_in(k, b, placement, scale, scale_tolerances, env, Some(kept))
+    } else {
+        plain_edit(k, b, |k, b, env| {
+            transform_in(
+                k,
+                b,
+                placement,
+                scale,
+                scale_tolerances,
+                env,
+                Some(&mut *kept),
+            )
+        })
+    }
+}
+
+/// Not upstream (#22596): the geometry of a B-rep before a temporary move away, and its content
+/// after it, which the move back sets back ([`transform_temporarily`]): each vertex's point,
+/// each edge's curve and each face's surface, by the entity, where they have a content digest
+/// ([`crate::geom::content`]) and, for a surface, keep no definition (which moves with its
+/// net). The move back sets an entity back to its geometry from before the
+/// move away where its geometry is still bit for bit what the move away made it: the operation
+/// in between did not change it, so the move back would only round it once more. The round trip
+/// then leaves it bit for bit as it was, as at the origin, where the operands do not move.
+/// Elsewhere the move back transforms as any move.
+pub(crate) struct KeptGeometry {
+    vertices: BTreeMap<VertexId, (Vec3, Vec3)>,
+    curves: BTreeMap<
+        EdgeId,
+        (
+            crate::curve::curve::CurveKind,
+            crate::geom::content::ContentId,
+        ),
+    >,
+    surfaces: BTreeMap<
+        FaceId,
+        (
+            crate::surface::surface::SurfaceKind,
+            crate::geom::content::ContentId,
+        ),
+    >,
+}
+
+impl KeptGeometry {
+    /// The geometry of `b` before the move away, with no content after it yet.
+    fn before(b: &Brep) -> Result<Self> {
+        let mut kept = Self {
+            vertices: BTreeMap::new(),
+            curves: BTreeMap::new(),
+            surfaces: BTreeMap::new(),
+        };
+        for vertex in brep_vertices(b)? {
+            let point = b.vertex(vertex)?.point;
+            kept.vertices.insert(vertex, (point, point));
+        }
+        for edge in brep_edges(b)? {
+            if let Some(curve) = b.edge(edge)?.curve.as_ref() {
+                if let Some(id) = curve.content_id() {
+                    kept.curves.insert(edge, (curve.kind().clone(), id));
+                }
+            }
+        }
+        for face in brep_faces(b)? {
+            // (a surface with a kept definition moves with its net and is not set back)
+            if let Some(surface) = b
+                .face(face)?
+                .surface
+                .as_ref()
+                .filter(|s| !s.keeps_definition())
+            {
+                if let Some(id) = surface.content_id() {
+                    kept.surfaces.insert(face, (surface.kind().clone(), id));
+                }
+            }
+        }
+        Ok(kept)
+    }
+
+    /// `self` with the content of `b`'s geometry after the move away: an entity the move away
+    /// gave no content or removed is not kept.
+    fn after(mut self, b: &Brep) -> Self {
+        let mut vertices = BTreeMap::new();
+        for (vertex, (before, _)) in std::mem::take(&mut self.vertices) {
+            if let Ok(v) = b.vertex(vertex) {
+                vertices.insert(vertex, (before, v.point));
+            }
+        }
+        let mut curves = BTreeMap::new();
+        for (edge, (before, _)) in std::mem::take(&mut self.curves) {
+            let id = b
+                .edge(edge)
+                .ok()
+                .and_then(|e| e.curve.as_ref()?.content_id());
+            if let Some(id) = id {
+                curves.insert(edge, (before, id));
+            }
+        }
+        let mut surfaces = BTreeMap::new();
+        for (face, (before, _)) in std::mem::take(&mut self.surfaces) {
+            let id = b
+                .face(face)
+                .ok()
+                .and_then(|f| f.surface.as_ref()?.content_id());
+            if let Some(id) = id {
+                surfaces.insert(face, (before, id));
+            }
+        }
+        Self {
+            vertices,
+            curves,
+            surfaces,
+        }
+    }
+}
+
+/// Whether `a` and `b` are the same point bit for bit.
+fn same_bits(a: Vec3, b: Vec3) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.z.to_bits() == b.z.to_bits()
 }
 
 fn transform_in(
@@ -3825,6 +3984,7 @@ fn transform_in(
     scale: Option<Vec3>,
     scale_tolerances: bool,
     env: &mut EditNotifyEnv<'_>,
+    kept: Option<&mut crate::topology::edgeuse::p3::TemporaryMove>,
 ) -> Result<()> {
     let owner_keys = env.key_of;
     let mut notifications = Some(env);
@@ -3845,10 +4005,30 @@ fn transform_in(
     // a trim can fall short of it after the move by that rounding; the trims as they are
     // before the move, to raise each edge that needs it after
     // ([`crate::topology::edgeuse::p3::cover_moved_trims`])
-    let trims_before = if scale.is_none_or(|s| s.approx_eq(Vec3::new(1.0, 1.0, 1.0))) {
-        crate::topology::edgeuse::p3::trims_before_move(k, b, &brep_edges(b)?)?
-    } else {
-        None
+    // (#22596: a temporary move proves its trims once, on the move back:
+    // [`crate::topology::edgeuse::p3::prove_temporary_move`])
+    let mut kept = kept;
+    let rigid = scale.is_none_or(|s| s.approx_eq(Vec3::new(1.0, 1.0, 1.0)));
+    // (#22596: the move back of a temporary move sets back what the operation in between left
+    // as the move away left it, so the round trip leaves it bit for bit as it was
+    // ([`KeptGeometry`]); the move away keeps it)
+    let (keep, restore) = match kept.as_deref_mut() {
+        Some(kept) if rigid => match kept.geometry.take() {
+            Some(geometry) => (None, Some(geometry)),
+            None => (Some(KeptGeometry::before(b)?), None),
+        },
+        _ => (None, None),
+    };
+    let mut temporary_before = None;
+    let trims_before = match kept.as_deref_mut() {
+        Some(kept) if rigid => {
+            temporary_before = Some(crate::topology::edgeuse::p3::before_temporary_move(
+                k, b, kept,
+            )?);
+            None
+        }
+        _ if rigid => crate::topology::edgeuse::p3::trims_before_move(k, b, &brep_edges(b)?)?,
+        _ => None,
     };
     let vertices = brep_vertices(b)?;
     for &vertex in &vertices {
@@ -3859,12 +4039,17 @@ fn transform_in(
             vertex,
             notifications.as_deref_mut(),
         ))?;
-        if let Some(scale) = scale {
-            point.x *= scale.x;
-            point.y *= scale.y;
-            point.z *= scale.z;
+        match restore.as_ref().and_then(|g| g.vertices.get(&vertex)) {
+            Some(&(before, after)) if same_bits(point, after) => point = before,
+            _ => {
+                if let Some(scale) = scale {
+                    point.x *= scale.x;
+                    point.y *= scale.y;
+                    point.z *= scale.z;
+                }
+                point = placement.transform_point(point);
+            }
         }
-        point = placement.transform_point(point);
         set_vertex_point(k, b, vertex, point, notifications.as_deref_mut())?;
     }
     for edge in crate::topology::brep::p1::curve_owners(b, None, &|e| {
@@ -3886,7 +4071,12 @@ fn transform_in(
                      a curve",
             )
         })?;
-        curve.transform(k, placement, scale)?;
+        match restore.as_ref().and_then(|g| g.curves.get(&edge)) {
+            Some((before, after)) if curve.content_id() == Some(*after) => {
+                curve.restore_kind(before.clone());
+            }
+            _ => curve.transform(k, placement, scale)?,
+        }
     }
     let mut rectangular: Vec<_> = brep_faces(b)?.into_iter().map(Some).collect();
     for face in &mut rectangular {
@@ -3915,6 +4105,11 @@ fn transform_in(
             .surface
             .as_mut()
             .ok_or_else(|| broken_link(SURFACE_OWNER_NO_SURFACE))?;
+        if let Some((before, after)) = restore.as_ref().and_then(|g| g.surfaces.get(&face)) {
+            if surface.content_id() == Some(*after) && surface.restore_kind(before) {
+                continue;
+            }
+        }
         if ignored_keeping(surface.transform(k, placement, scale), &mut not_transformed)?.is_none()
         {
             let Some(base) = transformed_surface_base(k, surface)? else {
@@ -3965,6 +4160,12 @@ fn transform_in(
     }
     if let Some(before) = trims_before {
         crate::topology::edgeuse::p3::cover_moved_trims(k, b, &before, placement.matrix())?;
+    }
+    if let (Some(keep), Some(kept)) = (keep, kept.as_deref_mut()) {
+        kept.geometry = Some(keep.after(b));
+    }
+    if let (Some(before), Some(kept)) = (temporary_before, kept) {
+        crate::topology::edgeuse::p3::prove_temporary_move(k, b, before, placement.matrix(), kept)?;
     }
     // WR-507 (#1520): a scale of 1 (a rotation or reflection) is no scale, and a scale s
     // keeps each tolerance at least its own times s; upstream sets every one to the body
@@ -5146,22 +5347,28 @@ mod tests {
         assert!(b.vertices().is_empty());
     }
 
-    /// #13790: a typed failure that replaced the no-sector `Upstream` is the same
-    /// unedited failure.
+    /// #25048: the no-sector failure is told by its cause, at either end; a failure of
+    /// another cause is not one, even at `MakeEdgeInFace`'s operation with the same status.
     #[test]
-    fn no_vertex_sector_reads_the_status_of_a_typed_failure() {
+    fn no_vertex_sector_is_the_missing_sector_cause() {
         use crate::error::replaced_upstream_samples::{native_failures, replaced_upstream};
-        let upstream = SolidError::null_pointer(NO_VERTEX_SECTOR_OP);
-        assert!(is_no_vertex_sector(&upstream));
-        for typed in replaced_upstream(NO_VERTEX_SECTOR_OP, 1006, None) {
-            assert!(is_no_vertex_sector(&typed), "{typed:?}");
+        for at_end in [false, true] {
+            let e = SolidError::topology(
+                NO_VERTEX_SECTOR_OP,
+                TopologyFailure::NoVertexSector { at_end },
+            );
+            assert!(is_no_vertex_sector(&e), "{e:?}");
         }
-        for other in replaced_upstream("topology::brep::p5::other", 1006, None)
+        for other in replaced_upstream(NO_VERTEX_SECTOR_OP, SM_ERR_NULL_POINTER, None)
             .into_iter()
-            .chain(native_failures(NO_VERTEX_SECTOR_OP, 1006))
+            .chain(native_failures(NO_VERTEX_SECTOR_OP, SM_ERR_NULL_POINTER))
         {
             assert!(!is_no_vertex_sector(&other), "{other:?}");
         }
+        assert!(!is_no_vertex_sector(&SolidError::topology(
+            NO_VERTEX_SECTOR_OP,
+            TopologyFailure::NoFaceGiven
+        )));
     }
 
     /// A wire edge whose curve is the UV line from `uv0` to `uv1` on `surface`, and the

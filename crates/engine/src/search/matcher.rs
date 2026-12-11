@@ -361,10 +361,13 @@ fn match_token(tok: &[char], cand: &FoldedText, allow_subsequence: bool, allow_t
     {
         best_typo = Some((dist, 0..cand.chars.len()));
     }
-    best_typo.map(|(dist, range)| TokenHit {
-        kind: MatchKind::Typo,
-        score: 180u32.saturating_sub((dist as u32) * 60).max(20),
-        span: cand.byte_span(range),
+    best_typo.map(|(dist, range)| {
+        let whole_bonus = if range.start == 0 && range.end == cand.chars.len() { 20 } else { 0 };
+        TokenHit {
+            kind: MatchKind::Typo,
+            score: 180u32.saturating_sub((dist as u32) * 60).saturating_add(whole_bonus).max(20),
+            span: cand.byte_span(range),
+        }
     })
 }
 

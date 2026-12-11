@@ -332,9 +332,9 @@ impl BlendQuadric {
 
         // the offset there, along the base's normal at its foot (SolidCraft #19679: past a
         // periodic seam, `uv` wrapped as the offset wraps it)
-        let (p, n) = point_and_normal(k, base, offset.evaluated_uv(k, uv)?)?;
-        let q = surface.evaluate_point(k, uv)?;
-        Ok(base_q.offset((q - p).dot(n), tol))
+        let (_, n) = point_and_normal(k, base, offset.evaluated_uv(k, uv)?)?;
+        let dist = offset.signed_offset_along(k, uv, n)?;
+        Ok(base_q.offset(dist, tol))
     }
 
     /// `SmBlendQuadric::Offset`: this quadric moved `dist` along its normal (a cylinder or
@@ -1076,8 +1076,8 @@ pub fn classify_blend_spine(centre: Point3, tol: f64, blend: &mut ExactBlend) {
         }
         if a.kind == Q::Torus || b.kind == Q::Torus {
             let (Some(ma), Some(mb)) = (
-                meridian(&a, axis_point, axis_dir),
-                meridian(&b, axis_point, axis_dir),
+                circle_offset_meridian(blend, 0, axis_point, axis_dir),
+                circle_offset_meridian(blend, 1, axis_point, axis_dir),
             ) else {
                 return;
             };
@@ -1191,7 +1191,7 @@ pub fn classify_blend_spine(centre: Point3, tol: f64, blend: &mut ExactBlend) {
 /// curve's point nearest `near`. `None` where it does not converge, or where the curve runs
 /// along `q` there (its unit tangent's part along `q`'s unit normal within `ang_tol`): the
 /// crossing is then not one point.
-fn curve_crosses_quadric(
+pub fn curve_crosses_quadric(
     c: &BlendQuadric,
     q: &BlendQuadric,
     near: Point3,
@@ -1480,6 +1480,54 @@ pub fn meridian(q: &BlendQuadric, a: Point3, d: Vec3) -> Option<Meridian> {
     })
 }
 
+/// The [`Meridian`] of offset `i` of a circle-class `blend` about the axis `(a, d)`.
+///
+/// Classification ([`BlendQuadric::offset`]) collapses a cylinder or sphere whose offset radius
+/// is within `inputs.tol` onto its axis or centre (`radius = 0`) so coaxial and collapsed-offset
+/// checks stay tolerance-stable. For the circle class's torus ([`class_surface`]), chord
+/// ([`circle_chord_feet`]) and station (`circle_spine_station`), collapsing a genuine positive
+/// remaining radius `R - r` (such as `1e-5` for an `r = 9.99999` fillet on an `R = 10`
+/// cylinder, #29930) to `0` shifts the class surface by `R - r`, up to the full tolerance,
+/// leaving near-full rim rounds without margin for rigid-motion rounding. When the face's
+/// uncollapsed offset still lies on the same side (`face.radius + face.side * off > 0`), keep
+/// that positive radius; otherwise keep the collapsed offset's meridian.
+pub fn circle_offset_meridian(
+    blend: &ExactBlend,
+    i: usize,
+    a: Point3,
+    d: Vec3,
+) -> Option<Meridian> {
+    let offset = blend.offsets.get(i)?;
+    if matches!(offset.kind, QuadricKind::Line | QuadricKind::Point) {
+        if let (Some(face), Some(inputs)) = (blend.faces.get(i), blend.inputs) {
+            if let Some(&off) = inputs.offsets.get(i) {
+                let rem = face.radius + face.side * off;
+                if rem > 0.0 {
+                    match (offset.kind, face.kind) {
+                        (QuadricKind::Line, QuadricKind::Cylinder) => {
+                            return Some(Meridian::Line {
+                                p: Point2::new(rem, 0.0),
+                                e: Point2::new(0.0, 1.0),
+                            });
+                        }
+                        (QuadricKind::Point, QuadricKind::Sphere) => {
+                            return Some(Meridian::Circle {
+                                c: Point2::new(
+                                    across(face.point - a, d).length(),
+                                    (face.point - a).dot(d),
+                                ),
+                                r: rem,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    meridian(offset, a, d)
+}
+
 /// The crossings of two meridians (at most two).
 pub fn meridians_cross(a: Meridian, b: Meridian) -> Vec<Point2> {
     let cross2 = |u: Point2, v: Point2| u.x * v.y - u.y * v.x;
@@ -1540,6 +1588,78 @@ pub fn chord_implicit(blend: &ExactBlend) -> Option<crate::surface::implicit::Im
     let (f1, f2) = (foot(a), foot(b));
     let normal = d.cross(f2 - f1).unitize().ok()?;
     Some(crate::surface::implicit::Implicit::Plane { origin: f1, normal })
+}
+
+/// Not the fork (#17875): a chamfer of the circle class (its section a line turned about
+/// the faces' common axis, WR-421) in the half-plane `(rho, z)` about the class's axis
+/// (`blend.point`, `blend.dir`): the spine's circle, where the offsets' meridians cross
+/// nearest the classified centre, and its feet on the two faces' meridians, the centre's
+/// nearest points on them. `None` for another class, a blend classified without its inputs,
+/// faces of no meridian about the axis, a centre on a face's circular meridian's centre and
+/// feet that coincide. A foot at `rho = 0` is the cone's apex (a cylinder chamfered by its
+/// radius).
+#[must_use]
+pub fn circle_chord_feet(blend: &ExactBlend) -> Option<(Point2, [Point2; 2])> {
+    if blend.spine != BlendSpine::Circle {
+        return None;
+    }
+    let centre = blend.inputs?.centre;
+    let (a, d) = (blend.point, blend.dir);
+    let ma = circle_offset_meridian(blend, 0, a, d)?;
+    let mb = circle_offset_meridian(blend, 1, a, d)?;
+    let near = Point2::new(across(centre - a, d).length(), (centre - a).dot(d));
+    let dist = |x: &Point2| det::hypot(x.x - near.x, x.y - near.y);
+    // (a crossing on the axis may round a hair below rho = 0: it is the axis's point)
+    let on_axis = EFF_ZERO * (1.0 + near.x.abs() + near.y.abs());
+    let spine = meridians_cross(ma, mb)
+        .into_iter()
+        .filter(|x| x.x >= -on_axis)
+        .map(|x| Point2::new(x.x.max(0.0), x.y))
+        .min_by(|x, y| dist(x).total_cmp(&dist(y)))?;
+    let mut feet = [spine; 2];
+    for (foot, face) in feet.iter_mut().zip(&blend.faces) {
+        *foot = match meridian(face, a, d)? {
+            Meridian::Line { p, e } => {
+                let t = ((spine.x - p.x) * e.x + (spine.y - p.y) * e.y) / (e.x * e.x + e.y * e.y);
+                Point2::new(p.x + t * e.x, p.y + t * e.y)
+            }
+            Meridian::Circle { c, r } => {
+                let l = det::hypot(spine.x - c.x, spine.y - c.y);
+                if l.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+                    return None;
+                }
+                Point2::new(c.x + (spine.x - c.x) * r / l, c.y + (spine.y - c.y) * r / l)
+            }
+        };
+    }
+    let [f1, f2] = feet;
+    if det::hypot(f2.x - f1.x, f2.y - f1.y) <= EFF_ZERO {
+        return None;
+    }
+    Some((spine, feet))
+}
+
+/// Not the fork (#17875): the surface a chamfer of the circle class lies on, from its
+/// offsets alone: the line between its feet ([`circle_chord_feet`]) turned about the
+/// class's axis, the cone `rho = rho_1 + (z - z_1) (rho_2 - rho_1) / (z_2 - z_1)` (a
+/// cylinder for feet at one radius), or for feet at one height the plane square to the
+/// axis there (an annulus). `None` where the feet have none.
+#[must_use]
+pub fn circle_chord_implicit(blend: &ExactBlend) -> Option<crate::surface::implicit::Implicit> {
+    let (_, [f1, f2]) = circle_chord_feet(blend)?;
+    let rise = f2.y - f1.y;
+    if rise.abs() <= EFF_ZERO * (1.0 + f1.x.abs().max(f2.x.abs())) {
+        return Some(crate::surface::implicit::Implicit::Plane {
+            origin: blend.point + blend.dir * (0.5 * (f1.y + f2.y)),
+            normal: blend.dir,
+        });
+    }
+    Some(crate::surface::implicit::Implicit::Cone {
+        origin: blend.point + blend.dir * f1.y,
+        axis: blend.dir,
+        radius: f1.x,
+        tan_angle: (f2.x - f1.x) / rise,
+    })
 }
 
 /// Not the fork (#15129): the surface an order-0 section with sagitta `sagitta` lies on
@@ -1616,8 +1736,8 @@ pub fn class_surface(
         BlendSpine::Circle => {
             let centre = blend.inputs?.centre;
             let (a, d) = (blend.point, blend.dir);
-            let ma = meridian(&blend.offsets[0], a, d)?;
-            let mb = meridian(&blend.offsets[1], a, d)?;
+            let ma = circle_offset_meridian(blend, 0, a, d)?;
+            let mb = circle_offset_meridian(blend, 1, a, d)?;
             let near = Point2::new(across(centre - a, d).length(), (centre - a).dot(d));
             let dist = |x: &Point2| det::hypot(x.x - near.x, x.y - near.y);
             let spine = meridians_cross(ma, mb)

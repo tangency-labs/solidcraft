@@ -732,13 +732,26 @@ pub(super) fn mark(painter: &Painter, rect: Rect, corners: egui::CornerRadius) -
     })
 }
 
+/// A widget's rect this pass, or last pass while its `Ui` has not registered a final rect yet.
+fn widget_rect(ctx: &egui::Context, id: egui::Id) -> Option<egui::WidgetRect> {
+    ctx.viewport(|vp| {
+        let rect = vp.this_pass.widgets.get(id).or_else(|| vp.prev_pass.widgets.get(id)).copied()?;
+        if rect.rect.is_positive() && rect.rect.is_finite() {
+            return Some(rect);
+        }
+        Some(vp.prev_pass.widgets.get(id).copied().unwrap_or(rect))
+    })
+}
+
 /// Hovered (the pointer is over it, on its layer), focused (the keyboard focus is in it) and
 /// floating (a window or dialog, not a docked panel or bar).
-fn panel_state(painter: &Painter, rect: Rect) -> [f32; 3] {
+pub(crate) fn panel_state(painter: &Painter, rect: Rect) -> [f32; 3] {
     let ctx = painter.ctx();
     let layer = painter.layer_id();
     let hovered = ctx.pointer_hover_pos().is_some_and(|at| rect.contains(at) && ctx.layer_id_at(at) == Some(layer));
-    let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|r| r.layer_id == layer && rect.contains_rect(r.rect));
+    // Read the focused widget's rect from the pass state, never through `read_response`:
+    // that replays click-away focus handling and drops focus a viewport click just requested.
+    let focused = ctx.memory(|m| m.focused()).and_then(|id| widget_rect(ctx, id)).is_some_and(|r| r.layer_id == layer && rect.contains_rect(r.rect));
     let floating = !matches!(layer.order, egui::Order::Background | egui::Order::Middle);
     [hovered, focused, floating].map(|on| if on { 1.0 } else { 0.0 })
 }
