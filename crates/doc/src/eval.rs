@@ -13629,8 +13629,16 @@ fn apply_traced_with(
             let joined = join(state, tools, &target_idx)?;
             if f.touching == crate::Touching::Separate && !joined.all_apart {
                 let mut kept = None;
-                for name in joined.names {
-                    kept = kept.max(separate_touching(state, &name)?);
+                // The pieces split off take the names `body.rename` stored for them in this
+                // feature's `body_names` (#30840), in the order the bodies they came from are
+                // listed. A join makes no body of its own, so those slots are free; a body
+                // Pattern keeps its copies' names there, so its pieces are numbered only.
+                let stored: &[String] = if matches!(f.kind, FeatureKind::Pattern { .. }) { &[] } else { &f.body_names };
+                let mut names = joined.names;
+                names.sort_by_key(|n| state.bodies.iter().position(|b| b.name == *n));
+                let mut extra = 0usize;
+                for name in names {
+                    kept = kept.max(separate_touching(state, &name, stored, &mut extra)?);
                 }
                 if let Some(k) = kept {
                     let most = state.kept_separate.entry(f.id).or_insert(k);
@@ -14136,7 +14144,11 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
 /// geometry where SMLib left the contact out) becomes a body of its own, named as a cut's pieces
 /// are; groups that touch nothing stay in the joined body, which keeps its name. How
 /// the pieces split off touched, when any were (a sheet metal or mesh body keeps its pieces).
-fn separate_touching(state: &mut ModelState, name: &str) -> Result<Option<KeptSeparate>> {
+///
+/// The pieces split off take the names in `stored` from the place `extra` keeps, where one is
+/// set and free; they stay the pieces of the body's own feature, so one with no stored name
+/// follows a rename of the body.
+fn separate_touching(state: &mut ModelState, name: &str, stored: &[String], extra: &mut usize) -> Result<Option<KeptSeparate>> {
     let Some(i) = state.bodies.iter().position(|b| b.name == name) else { return Ok(None) };
     let Some(mb) = state.bodies.get(i).filter(|b| !b.body.is_mesh() && !state.surface_sheets.iter().any(|s| s.body == name)) else { return Ok(None) };
     let n = mb.body.material_region_count();
@@ -14221,7 +14233,7 @@ fn separate_touching(state: &mut ModelState, name: &str) -> Result<Option<KeptSe
     let parts: Vec<Vec<usize>> = std::iter::once(kept).chain(groups.into_iter().zip(&stays).filter(|(_, s)| !**s).map(|(g, _)| g)).collect();
     let pieces = mb.body.parts(&parts)?;
     let mut taken: std::collections::BTreeSet<String> = state.bodies.iter().map(|b| b.name.clone()).collect();
-    let named = named_pieces(mb, pieces, &mut taken);
+    let named = named_pieces_of(mb, pieces, &mut taken, mb.feature, stored, extra);
     state.bodies.splice(i..=i, named);
     Ok(Some(most))
 }
@@ -14296,14 +14308,6 @@ fn groups_from_body(mb: &ModelBody, groups: &[Vec<usize>]) -> Option<Vec<bool>> 
     Some(groups.iter().map(|g| g.iter().any(|&k| holds(k))).collect())
 }
 
-/// The bodies the pieces of `mb` become: the first keeps its name, the others are numbered after
-/// it ("Bar (1)") on past the names already `taken`. Each piece's faces are named after the
-/// whole's, worked out once for the whole (so pieces of one face in different bodies are told
-/// apart).
-fn named_pieces(mb: &ModelBody, pieces: Vec<Body>, taken: &mut std::collections::BTreeSet<String>) -> Vec<ModelBody> {
-    named_pieces_of(mb, pieces, taken, mb.feature, &[], &mut 0)
-}
-
 /// The bodies of the material a cut that keeps what it removes took from `from` (#29393): a new
 /// body of `feature`'s, in `from`'s component and frame, as a piece of a split is. It takes the
 /// name stored for it in the feature's `kept_names` at `kept`, where one is set and free, else the
@@ -14365,9 +14369,11 @@ fn kept_pieces(
     Ok(pieces)
 }
 
-/// [`named_pieces`] for a feature that made the pieces past the first: they are `feature`'s, and
-/// take the names stored for it from `stored`, from the place `extra` keeps (#10123), where one
-/// is set and free.
+/// The bodies the pieces of `mb` become: the first keeps its name, the others are numbered after
+/// it ("Bar (1)") on past the names already `taken`. Each piece's faces are named after the
+/// whole's, worked out once for the whole (so pieces of one face in different bodies are told
+/// apart). The pieces past the first are `feature`'s, and take the names stored from `stored`,
+/// from the place `extra` keeps (#10123), where one is set and free.
 fn named_pieces_of(
     mb: &ModelBody,
     pieces: Vec<Body>,
