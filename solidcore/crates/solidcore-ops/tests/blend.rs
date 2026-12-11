@@ -14296,6 +14296,126 @@ fn tube_arc(center: [f64; 2], radius: f64, start: f64, end: f64) -> Curve {
     }
 }
 
+/// A tab inside a tube. Round the tab's end into the bore first, then round the
+/// right-hand side into the bore up to that first round.
+#[test]
+fn small_tab_side_round_ends_on_its_earlier_round() {
+    use solidcore::surface::procedural_blend::exact::ExactClass;
+    use solidcore::topology::face::p2 as face;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    use std::f64::consts::TAU;
+
+    all_fixes();
+    let bore: f64 = 29.0;
+    let half_width: f64 = 2.5;
+    let end_round = 3.0;
+    let radius = 1.0;
+    let tube = extrude(
+        &[
+            tube_arc([0.0; 2], bore + 2.0, 0.0, TAU),
+            Curve::Arc {
+                center: [0.0; 3],
+                axis: [0.0, 0.0, -1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: bore,
+                start: -TAU,
+                end: 0.0,
+            },
+        ],
+        TUBE_Z,
+        35.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let tab_outline = [
+        [-half_width, -bore],
+        [half_width, -bore],
+        [half_width, -24.0],
+        [-half_width, -24.0],
+    ];
+    let tab_profile = (0..4)
+        .map(|i| tube_line(tab_outline[i], tab_outline[(i + 1) % 4]))
+        .collect::<Vec<_>>();
+    let tab = extrude(
+        &tab_profile,
+        TUBE_Z,
+        10.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let body = boolean(tube, tab, BooleanOp::Union).unwrap().unwrap();
+    let end = edge_at(&body, [0.0, -bore, 10.0]);
+    let options = BlendOptions {
+        turn: Turn::MitreFirst,
+        ..BlendOptions::default()
+    };
+    let round = |edge, size| {
+        solidcore_ops::session::certifying(false, || {
+            blend_with(
+                &body,
+                Blend::Round,
+                &[edge],
+                &[size],
+                &[],
+                Corners::Filled,
+                options,
+            )
+        })
+    };
+    round(end, end_round).unwrap();
+    let before = volume(&body);
+
+    let side = edge_at(
+        &body,
+        [
+            half_width,
+            -(bore * bore - half_width * half_width).sqrt(),
+            5.0,
+        ],
+    );
+    let made = round(side, radius).unwrap_or_else(|error| panic!("r {radius}: {error:?}"));
+    assert_eq!(made.dropped, [false]);
+    assert_eq!(body.solid_count().unwrap(), 1);
+    assert_eq!(body.to_record().unwrap().0.shells.len(), 1);
+    let check = body.check(CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "r {radius}: {check}");
+    assert!(volume(&body) > before, "a concave round adds material");
+
+    let (k, brep) = kernel_copy(&body);
+    let rounds_at = |size| {
+        brep.face_list()
+            .iter()
+            .copied()
+            .filter(|&f| {
+                let surface = face::surface(&brep, f).unwrap().unwrap();
+                matches!(surface.procedural_blend(), Some(BlendRef::Exact { round, .. })
+                    if round.radius() == size)
+            })
+            .collect::<Vec<_>>()
+    };
+    let sides = rounds_at(radius);
+    assert_eq!(sides.len(), 1, "one round along the straight side");
+    let surface = face::surface(&brep, sides[0]).unwrap().unwrap();
+    assert!(
+        matches!(surface.procedural_blend(), Some(BlendRef::Exact { round, .. })
+        if round.class == ExactClass::Line)
+    );
+    let ends = rounds_at(end_round);
+    assert!(
+        brep.edge_list().iter().any(|&e| {
+            let neighbors = edge::faces(&brep, e, None).unwrap();
+            neighbors.contains(&sides[0]) && ends.iter().any(|f| neighbors.contains(f))
+        }),
+        "the side round ends directly on the earlier round"
+    );
+    assert!(surface.procedural_blend().unwrap().recertify(&k).is_ok());
+}
+
 fn tube_walls(profile: &[Curve]) -> Body {
     extrude(profile, TUBE_Z, 10.0, 0.0, DraftCorner::default(), false).unwrap()
 }
