@@ -1346,6 +1346,10 @@ pub(crate) fn present(
         .events_per_row(true)
         // Not while the app's own name editor is open: it needs Enter, F2 and the arrows itself.
         .keyboard(app.preferences.browser_arrow_keys && app.menu.rename.is_none())
+        // With a form open (Redefine Sketch Plane's too), Enter is its OK, as after a pick in the
+        // view: a row clicked into it is not opened, which would drop the form. The arrows still
+        // move through the rows.
+        .enter_opens(app.dialog.is_none() && app.tree.redefine.is_none())
         .show(ui, |rows| draw(app, rows, acts));
     app.tree.content.current_mut().browser = state;
     crate::semantic_content::record_drawn(ui, &output);
@@ -4394,8 +4398,12 @@ fn entry_row(
             && same_document(app, d)
             && item_drag(d).is_some_and(|d| d.comp == comp && d.folder == folder && !d.keys.contains(&e.key) && fits(d))
     };
+    // With marks on (Preferences › Sketch), a sketch's name follows its state's mark: (-) or (+).
+    // Scripts and the rename box keep the name alone.
+    let marked = crate::sketch_state::SketchState::marked(e.sketch_state, app.preferences.sketch_state_marks, &e.label);
+    let shift = marked.as_ref().map_or(0, |shown| shown.len().saturating_sub(e.label.len()));
     // A row listed in a search is a match: the matched part of its name is drawn strong.
-    let emphasis = app.tree.search.hits().and_then(|h| h.span(&e.label));
+    let emphasis = app.tree.search.hits().and_then(|h| h.span(&e.label)).map(|span| span.start + shift..span.end + shift);
     let r = node_row(
         rows,
         // Items don't drag during a search, as groups don't (`folder_level`).
@@ -4412,7 +4420,8 @@ fn entry_row(
             eye: Some(visible),
             icon: e.icon,
             kind_tip: e.tip,
-            label: &e.label,
+            label: marked.as_deref().unwrap_or(&e.label),
+            handle: marked.is_some().then_some(e.label.as_str()),
             name: true,
             rename: true,
             selected,
