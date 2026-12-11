@@ -65,6 +65,11 @@ macro_rules! unpaged_preferences {
             /// Preferences page shows or resets it. Off (the default): a new Hole opens with the usual
             /// defaults (or the session's, with `remember_dialog_values`).
             hole_remember: bool = false;
+            /// In the Line tool, a quick back-and-forth pen shake while the tip is down switches the
+            /// segment to a tangent arc, and another shake back to a line. A mode of the Line tool, set in
+            /// the Sketch Palette's Feature Options while it runs with a pen and kept; no Preferences page
+            /// shows or resets it. Off: the stroke places a line, as before the shake.
+            line_pen_shake_tangent_arc: bool = true;
             /// Read with Modeled as the custom navigator's default texture. Missing (false) only in
             /// preferences saved before that, which all carry `themed` whether it was chosen or not:
             /// [`migrate`] reads that as Modeled once and sets this, so a later Themed stays.

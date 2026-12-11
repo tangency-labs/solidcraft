@@ -57,6 +57,7 @@ solidcraft-ui-kit = { workspace = true }
 solidcraft-ui-intent = { workspace = true }
 # App-neutral panel placement core.
 solidcraft-panel-layout = { workspace = true }
+solidcraft-pen-input = { workspace = true }
 # SolidCraft's look, installed into the kit: its icon set, glyphs, interface faces and built-in themes.
 solidcraft-look = { workspace = true }
 # The widget registry (handles, rects, counts) the UI kit publishes into.

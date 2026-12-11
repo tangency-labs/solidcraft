@@ -3,7 +3,8 @@
 //! asking for it (#9489), a rest also switches: leave the chain's last point, come back and hold
 //! the pointer still on it, and the chain draws arcs until the same again. While switched
 //! the tool is `sketch.arc.tangent`, so the arc is that command's and whatever asks which tool is
-//! out gets the true answer; [`LineChain`] is what makes it part of the chain.
+//! out gets the true answer; [`LineChain`] is what makes it part of the chain. A deliberate pen
+//! shake during a stroke uses the same switch, independently of the hover preference.
 
 use cad_values::Vec2;
 use egui::{Pos2, Stroke};
@@ -26,6 +27,81 @@ const ON_POINT: f32 = 8.0;
 const AWAY: f32 = 20.0;
 /// How far a resting pointer may drift, as a hand does (screen points).
 const STILL: f32 = 2.0;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PenWiggle {
+    pub(crate) switched: bool,
+    contact: Option<i64>,
+    motion: solidcraft_pen_input::Wiggle,
+}
+
+impl PenWiggle {
+    pub(crate) fn switches(&mut self, e: &crate::input_sources::PointerEvent) -> usize {
+        use crate::input_sources::{Phase, Source};
+        if e.source != Source::Pen {
+            return 0;
+        }
+        if e.phase == Phase::Down {
+            // egui can paint another pass with the same platform frame.
+            if self.contact == Some(e.id) && self.motion.latest_time().is_some_and(|last| e.sample.time <= last) {
+                return 0;
+            }
+            *self = Self::default();
+            self.contact = (e.on_canvas && e.buttons == 1 && e.button == Some(0)).then_some(e.id);
+            // A press starts contact at its own sample; earlier history can be hovering.
+            if self.contact.is_some() {
+                self.motion.sample(e.sample.pos, e.sample.time);
+            }
+            return 0;
+        }
+        if self.contact != Some(e.id) {
+            return 0;
+        }
+        let lift = e.phase == Phase::Up && e.buttons == 0;
+        if !e.on_canvas || (e.buttons != 1 && !lift) || matches!(e.phase, Phase::Cancel | Phase::Leave) {
+            let switched = self.switched;
+            *self = Self { switched, ..Self::default() };
+            return 0;
+        }
+        let mut detected = 0;
+        // Predicted positions never count as travel. Duplicate coalesced timestamps count once.
+        for s in e.coalesced.iter().chain(std::iter::once(&e.sample)) {
+            detected += usize::from(self.motion.sample(s.pos, s.time));
+        }
+        if lift {
+            let switched = self.switched;
+            *self = Self { switched, ..Self::default() };
+        }
+        detected
+    }
+
+    #[cfg(test)]
+    pub(crate) fn event(&mut self, e: &crate::input_sources::PointerEvent) -> bool {
+        self.switches(e) > 0
+    }
+}
+
+/// Read the reported tip samples while the viewport owns a pen stroke. This shares the hold
+/// trigger's switch and chip, but does not require the mouse hover preference.
+pub(crate) fn follow_pen(app: &mut SolveApp, replay: &[crate::input_sources::PointerEvent]) {
+    if !app.tool.as_ref().is_some_and(can_switch) || app.dialog.is_some() || crate::dim_view::editing() {
+        let switched = app.viewport.pen_line_wiggle.switched;
+        app.viewport.pen_line_wiggle = PenWiggle { switched, ..PenWiggle::default() };
+        return;
+    }
+    let mut detected = 0;
+    for e in replay.iter().chain(&app.pointers.frame().events) {
+        detected += app.viewport.pen_line_wiggle.switches(e);
+    }
+    for _ in 0..detected {
+        switch(app);
+        app.viewport.pen_line_wiggle.switched = true;
+    }
+    // A small shake stays inside the hold slop, and a pause after it must not end the stroke.
+    if detected > 0 {
+        crate::select_other::forget_hold(app);
+    }
+}
 
 /// Where a Line tool's chain has got to.
 #[derive(Clone, Debug, Default)]
@@ -138,7 +214,7 @@ pub fn in_arc_mode(t: &Tool) -> bool {
 }
 
 /// Whether the tool has a chain to switch: a segment drawn, and nothing typed for the next one.
-fn can_switch(t: &Tool) -> bool {
+pub(crate) fn can_switch(t: &Tool) -> bool {
     (t.cmd == LINE || in_arc_mode(t)) && t.chain.curve.is_some() && t.pts.len() == 1 && !t.dims.iter().any(|b| b.locked)
 }
 

@@ -226,10 +226,12 @@ pub struct ViewportState {
     /// A tool's click moved on the way (#2448): egui takes a press that moves past its
     /// click distance, or is held past its click time, as a drag, so its release is the click.
     pub(crate) tool_click: bool,
+    /// The platform identified this frame's tip press, with any samples held while egui commits a typed value.
+    pub(crate) pen_line_press: Option<(Pos2, Vec<crate::input_sources::PointerEvent>)>,
+    /// Watches the owned stroke for a deliberate shake between line and tangent arc.
+    pub(crate) pen_line_wiggle: crate::sketch_line_arc::PenWiggle,
     /// The press now down closed the right-click menu of a circle or arc being drawn: its click is no point.
     pub(crate) menu_press: bool,
-    /// The platform identified this frame's tip press.
-    pub(crate) pen_line_press: Option<Pos2>,
     /// A lost stroke's release is ignored in this frame, including after its draft is discarded.
     pub(crate) pen_line_lost: bool,
     /// The owner, tool before a tap, and tool to restore if the unfinished stroke is cancelled.
@@ -11848,11 +11850,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.viewport.fingers.double_tap.take().is_some_and(|p| app.preferences.pencil_mode && crate::pencil::finger_double_tap(app, &proj, p));
     // Pen strokes use the same snapped picks and inference as clicks. Keep the old tool for
     // a still tap, which must retain the ordinary tap-to-finish-chain behavior.
-    let pen_press = app.viewport.pen_line_press.filter(|p| rect.contains(*p));
-    if pen_press.is_some() {
-        app.viewport.pen_line_press = None;
-    }
-    if let Some(p) = pen_press.filter(|p| inside && rect.contains(*p))
+    let mut pen_replay = Vec::new();
+    let pen_press = app.viewport.pen_line_press.take_if(|(p, _)| rect.contains(*p));
+    if let Some((p, replay)) = pen_press.filter(|(p, _)| inside && rect.contains(*p))
         && ui.input(|i| i.pointer.primary_pressed())
         && !held
         && primary_nav.is_none()
@@ -11860,8 +11860,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !app.viewport.touch.owned()
         && !crate::dim_view::consumed_outside_press()
         && !crate::sketch3d::active(app)
-        && let Some(previous) = app.tool.as_ref().filter(|t| t.cmd == "sketch.line").cloned()
+        && let Some(previous) = app.tool.as_ref().filter(|t| t.cmd == "sketch.line" || crate::sketch_line_arc::in_arc_mode(t)).cloned()
+        // A chain shaken into Tangent Arc carries on only from its last point.
+        && (previous.cmd == "sketch.line"
+            || sketch_point_at(app, &proj, p).as_ref().zip(previous.pts.last()).is_some_and(|(start, last)| start.0 == last.0))
     {
+        app.viewport.pen_line_wiggle = Default::default();
+        pen_replay = replay;
         let start = sketch_point_at(app, &proj, p);
         let continues = previous.pts.last().zip(start.as_ref()).is_some_and(|(last, start)| last.0 == start.0);
         let mut cancelled = previous.clone();
@@ -11879,8 +11884,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.viewport.pen_line_lost || app.viewport.pen_line_stroke.as_ref().is_some_and(|(view, _, _)| *view == app.viewport.tile);
     if pen_line_handled
         && let Some((view, previous, cancelled)) = app.viewport.pen_line_stroke.take()
-        && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line")
+        && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line" || crate::sketch_line_arc::in_arc_mode(t))
     {
+        // A deliberate shake while the tip is down switches the segment between line and tangent arc.
+        if app.preferences.line_pen_shake_tangent_arc && !held && primary_nav.is_none() && mode.is_none() {
+            crate::sketch_line_arc::follow_pen(app, &pen_replay);
+        }
         let at = app.pen_release.or_else(|| ui.input(|i| i.pointer.latest_pos())).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));
         if app.tool.as_ref().is_some_and(|t| t.pts.len() != 1) {
             // Esc cleared the draft while the tip was down: consume the rest of this contact.
@@ -11891,7 +11900,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             app.tool = Some(cancelled);
         } else if !primary_down {
             if let Some(p) = at.filter(|p| crate::pencil::is_pen_release(app.pen_release, *p)) {
-                if ui.input(|i| i.pointer.could_any_button_be_click()) {
+                // A shake can stay inside the tap allowance; it is still a stroke, not a tap.
+                if ui.input(|i| i.pointer.could_any_button_be_click()) && !app.viewport.pen_line_wiggle.switched {
                     app.tool = Some(previous);
                     pen_line_handled = false;
                 } else {

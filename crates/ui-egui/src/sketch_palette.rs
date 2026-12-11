@@ -651,6 +651,11 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // (#22247): a mode of the shape tools, so it is here and not in Preferences; kept.
     let listed = app.preferences.shortcut_starts_listed_tool;
     let mut listed_clicked = false;
+    // The Line tool's pen shake to a tangent arc: a mode of that tool, shown once a pen has been
+    // seen, so it is here and not in Preferences; kept.
+    let line_tool = app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line" || crate::sketch_line_arc::in_arc_mode(t));
+    let pen_shake = app.preferences.line_pen_shake_tangent_arc;
+    let mut pen_shake_clicked = false;
     // Control Point Spline's Degree row edits a copy, as the panel only reads `app` (#12323).
     let mut degree_text = app.ui.spline_degree.clone();
     let has_curves = !selected_curves(app).is_empty();
@@ -722,6 +727,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 crate::scenario::publish_rect("sketch_palette:feature_options", section.response.rect);
                 if current == "sketch.arc.three_point" {
                     arc_snap_clicked = crate::ui_kit::checkbox_row(ui, "arc_tangent_snap", tr!("ui.palette_arc_tangent_snap"), arc_snap);
+                }
+                if line_tool && pen_footer {
+                    pen_shake_clicked = crate::ui_kit::checkbox_row(ui, "pen_shake_tangent_arc", tr!("ui.palette_pen_shake_tangent_arc"), pen_shake);
                 }
                 // Control Point Spline draws at the degree set here, 3 (a cubic) unless changed;
                 // the canvas takes its clicks as before (#12323).
@@ -982,6 +990,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if listed_clicked {
         app.preferences.shortcut_starts_listed_tool = !listed;
+    }
+    if pen_shake_clicked {
+        app.preferences.line_pen_shake_tangent_arc = !pen_shake;
     }
     app.ui.blend_curve_continuity = blend_level;
     if degree_text != app.ui.spline_degree {
@@ -1265,6 +1276,26 @@ mod tests {
         let at = crate::scenario::handle_at("button:sketch.finish").unwrap();
         h.call("ui.click", json!({"x":at.x,"y":at.y}));
         assert!(h.app.session.active_sketch.is_none());
+    }
+
+    #[test]
+    fn line_tool_shows_its_pen_shake_option_once_a_pen_is_seen() {
+        for pen_seen in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.pen_seen = pen_seen;
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            h.app.start("sketch.line");
+            h.settle();
+            let row = crate::scenario::handle_at("sketch_palette:toggle:pen_shake_tangent_arc");
+            assert_eq!(row.is_some(), pen_seen, "only pen users see the shake option");
+            assert!(h.app.preferences.line_pen_shake_tangent_arc, "on by default");
+            if let Some(at) = row {
+                h.call("ui.click", json!({"x":at.x,"y":at.y}));
+                assert!(!h.app.preferences.line_pen_shake_tangent_arc, "the row turns the shake off");
+                h.call("ui.click", json!({"x":at.x,"y":at.y}));
+                assert!(h.app.preferences.line_pen_shake_tangent_arc, "and on again");
+            }
+        }
     }
 
     #[test]
