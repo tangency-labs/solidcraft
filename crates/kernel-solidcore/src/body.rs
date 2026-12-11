@@ -309,14 +309,10 @@ pub struct Body {
     /// The exact box ([`Body::exact_bounds`]), measured on first use and shared by clones
     /// because they share the record.
     pub(crate) bounds: std::sync::Arc<std::sync::Mutex<Option<Aabb3>>>,
-    /// The largest of the record's own tolerance and its edges' ([`Body::ray_tolerance`]): how
-    /// far a hit may stand off the exact box. Worked out on first use and shared by clones
-    /// because they share the record.
-    pub(crate) ray_tolerance: std::sync::Arc<std::sync::OnceLock<f64>>,
-    /// The box rays are culled and ordered by when the exact box is not measured yet
-    /// ([`Body::ray_box`]): worked out on first use and shared by clones because they share
-    /// the record.
-    pub(crate) ray_box: std::sync::Arc<std::sync::OnceLock<Option<Aabb3>>>,
+    /// What a ray's culling reads besides the exact box ([`RayKept`]): worked out on first use
+    /// and shared by clones because they share the record. One field, so the body does not
+    /// grow (it is held by value in large enums).
+    pub(crate) ray_kept: std::sync::Arc<RayKept>,
     /// The record's faces as a ray's hit reads them ([`Body::fire_rays`]): read on first use and
     /// shared by clones because they share the record (#24499).
     pub(crate) ray_faces: std::sync::Arc<RayFaces>,
@@ -365,6 +361,17 @@ pub struct Body {
 
 /// A body's record as solidcore-ops' body, with the order of its entities ([`Body::ops_body`]).
 pub type OpsForm = std::sync::Arc<(solidcore_ops::Body, solidcore_ops::Order)>;
+
+/// What a body's ray culling keeps beside its exact box, each worked out on first use.
+#[derive(Debug, Default)]
+pub(crate) struct RayKept {
+    /// The largest of the record's own tolerance and its edges' ([`Body::ray_tolerance`]): how
+    /// far a hit may stand off the body's box.
+    tolerance: std::sync::OnceLock<f64>,
+    /// The box rays are culled and ordered by while the exact box is not measured
+    /// ([`Body::ray_box`]).
+    bounds: std::sync::OnceLock<Option<Aabb3>>,
+}
 
 /// Which kernel forms (`smlib`, `ops`) a [`Body`] held at a point in time, returned by
 /// [`Body::kernel_forms_snapshot`] and consumed by [`Body::release_kernel_forms_since`].
@@ -1103,8 +1110,7 @@ impl Body {
             volume: Some(std::sync::Arc::new(std::sync::Mutex::new(None))),
             mass: std::sync::Arc::default(),
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            ray_tolerance: std::sync::Arc::default(),
-            ray_box: std::sync::Arc::default(),
+            ray_kept: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
             face_areas: std::sync::Arc::default(),
             mesh,
@@ -2797,8 +2803,7 @@ impl Body {
             volume: self.volume.clone(),
             mass: std::sync::Arc::default(),
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            ray_tolerance: std::sync::Arc::default(),
-            ray_box: std::sync::Arc::default(),
+            ray_kept: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
             face_areas: self.face_areas.clone(),
             mesh: None,
@@ -2846,8 +2851,7 @@ impl Body {
             mass: std::sync::Arc::default(),
             // The kernel's box of the moved body, asked when wanted ([`Body::held_bounds`]).
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            ray_tolerance: std::sync::Arc::default(),
-            ray_box: std::sync::Arc::default(),
+            ray_kept: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
             face_areas: self.face_areas.clone(),
             mesh: None,
@@ -4766,7 +4770,7 @@ impl Body {
         if self.is_mesh() || self.has_cached_bounds() {
             return self.exact_bounds().ok();
         }
-        *self.ray_box.get_or_init(|| match self.ops_body() {
+        *self.ray_kept.bounds.get_or_init(|| match self.ops_body() {
             Some(form) => form.0.loose_bounds().ok().map(|(lo, hi)| Aabb3 { min: v3(lo), max: v3(hi) }),
             None => self.exact_bounds().ok(),
         })
@@ -4796,7 +4800,7 @@ impl Body {
     /// exact box, as [`Body::fire_ray`] accepts a hit that far off a face. Worked out once and kept
     /// with the body.
     pub fn ray_tolerance(&self) -> f64 {
-        *self.ray_tolerance.get_or_init(|| {
+        *self.ray_kept.tolerance.get_or_init(|| {
             if self.held_body().is_some() {
                 // The tolerances its kernel gives ([`Body::edge_tolerance`], [`Body::tolerance`]).
                 let edges = self.topology().edge_count();
