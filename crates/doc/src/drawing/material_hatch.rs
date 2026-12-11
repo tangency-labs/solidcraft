@@ -13,6 +13,7 @@
 //!
 //! Validate after deserialization and before use: serde does not call [`MaterialHatch::validate`].
 
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 use solidcraft_kernel::api::record::profile::line_family::LineFamily;
 
@@ -85,7 +86,7 @@ impl MaterialHatch {
     /// spacing multiplied by `spacing` (how the section tells apart touching parts it can't turn).
     pub fn drawn(&self, quarter: bool, spacing: f64) -> Pattern {
         let turn = self.angle + if quarter { std::f64::consts::FRAC_PI_2 } else { 0.0 };
-        let (sin, cos) = turn.sin_cos();
+        let (sin, cos) = turn.det_sin_cos();
         let families = self
             .pattern
             .families
