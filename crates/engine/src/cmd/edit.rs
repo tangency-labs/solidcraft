@@ -5047,6 +5047,21 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             trial.pending_joint_bases.remove(&jid);
         }
     }
+    // A face given as the profile made its sketch after the slot: the feature reads it, so it
+    // goes before (#29619).
+    let made_for_it: Vec<u64> = trial
+        .doc
+        .feature(id)
+        .map(|f| f.kind.input_sketches())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|sketch| s.doc.feature(*sketch).is_none())
+        .collect();
+    if !made_for_it.is_empty()
+        && let Some(at) = trial.doc.feature_index(id)
+    {
+        super::component_link::move_features_to(trial.doc_mut(), &made_for_it, at);
+    }
     // New optional inputs need model parameter names, while existing dimensions keep theirs.
     trial.doc_mut().name_feature_inputs(id);
     super::extrude_component::apply(&mut trial, id, &ownership, left_frame, cmd)?;
