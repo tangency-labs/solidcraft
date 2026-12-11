@@ -2,6 +2,7 @@
   "en": {
     "Center Line": "Center Line",
     "ui.drawing_centre_line_tool.circle": "{count} holes: a pitch circle through them.",
+    "ui.drawing_centre_line_tool.holes": "{count} holes",
     "ui.drawing_centre_line_tool.line": "2 holes: a center mark on each and a center line between them.",
     "ui.drawing_centre_line_tool.none": "No holes picked yet.",
     "ui.drawing_centre_line_tool.not_round": "Pick a circle or arc.",
@@ -14,6 +15,7 @@
   "ar": {
     "Center Line": "خط المركز",
     "ui.drawing_centre_line_tool.circle": "{count} ثقوب: دائرة خطوة تمر بها.",
+    "ui.drawing_centre_line_tool.holes": "{count} ثقوب",
     "ui.drawing_centre_line_tool.line": "ثقبان: علامة مركز على كل منهما وخط مركز بينهما.",
     "ui.drawing_centre_line_tool.none": "لم يتم اختيار أي ثقب بعد.",
     "ui.drawing_centre_line_tool.not_round": "اختر دائرة أو قوسًا.",
@@ -26,6 +28,7 @@
   "he": {
     "Center Line": "קו מרכז",
     "ui.drawing_centre_line_tool.circle": "{count} חורים: מעגל קידוח שעובר דרכם.",
+    "ui.drawing_centre_line_tool.holes": "{count} חורים",
     "ui.drawing_centre_line_tool.line": "2 חורים: סימן מרכז על כל אחד וקו מרכז ביניהם.",
     "ui.drawing_centre_line_tool.none": "עדיין לא נבחרו חורים.",
     "ui.drawing_centre_line_tool.not_round": "יש לבחור עיגול או קשת.",
@@ -38,6 +41,7 @@
   "ja": {
     "Center Line": "中心線",
     "ui.drawing_centre_line_tool.circle": "穴{count}個: それらを通るピッチ円。",
+    "ui.drawing_centre_line_tool.holes": "穴 {count} 個",
     "ui.drawing_centre_line_tool.line": "穴2つ: それぞれに中心マーク、その間に中心線。",
     "ui.drawing_centre_line_tool.none": "まだ穴が選択されていません。",
     "ui.drawing_centre_line_tool.not_round": "円または円弧を選択してください。",
@@ -50,6 +54,7 @@
   "vi": {
     "Center Line": "Đường tâm",
     "ui.drawing_centre_line_tool.circle": "{count} lỗ: một vòng tròn bước đi qua chúng.",
+    "ui.drawing_centre_line_tool.holes": "{count} lỗ",
     "ui.drawing_centre_line_tool.line": "2 lỗ: một dấu tâm trên mỗi lỗ và một đường tâm giữa chúng.",
     "ui.drawing_centre_line_tool.none": "Chưa chọn lỗ nào.",
     "ui.drawing_centre_line_tool.not_round": "Hãy chọn một đường tròn hoặc cung tròn.",
@@ -62,6 +67,7 @@
   "zh": {
     "Center Line": "中心线",
     "ui.drawing_centre_line_tool.circle": "{count} 个孔：一个穿过它们的节圆。",
+    "ui.drawing_centre_line_tool.holes": "{count} 个孔",
     "ui.drawing_centre_line_tool.line": "2 个孔：每个孔一个中心标记，两孔之间一条中心线。",
     "ui.drawing_centre_line_tool.none": "尚未选择孔。",
     "ui.drawing_centre_line_tool.not_round": "请选择圆或圆弧。",
@@ -73,6 +79,7 @@
   },
   "en-GB": {
     "Center Line": "Centre Line",
+    "ui.drawing_centre_line_tool.holes": "{count} holes",
     "ui.drawing_centre_line_tool.line": "2 holes: a centre mark on each and a centre line between them.",
     "ui.drawing_centre_line_tool.one": "1 hole: pick another for a centre line.",
     "ui.drawing_centre_line_tool.pick": "Click holes in one drawing view. 2 holes make a centre mark on each and a centre line between them, 3 or more a pitch circle.",
@@ -81,6 +88,7 @@
   "de": {
     "Center Line": "Mittellinie",
     "ui.drawing_centre_line_tool.circle": "{count} Bohrungen: ein Lochkreis durch sie.",
+    "ui.drawing_centre_line_tool.holes": "{count} Löcher",
     "ui.drawing_centre_line_tool.line": "2 Bohrungen: je ein Mittelpunktkreuz und eine Mittellinie dazwischen.",
     "ui.drawing_centre_line_tool.none": "Noch keine Bohrungen gewählt.",
     "ui.drawing_centre_line_tool.not_round": "Wählen Sie einen Kreis oder Bogen.",
@@ -93,6 +101,7 @@
   "ko": {
     "Center Line": "중심선",
     "ui.drawing_centre_line_tool.circle": "구멍 {count}개: 구멍을 지나는 피치원.",
+    "ui.drawing_centre_line_tool.holes": "구멍 {count}개",
     "ui.drawing_centre_line_tool.line": "구멍 2개: 각 구멍에 중심 표시, 그 사이에 중심선.",
     "ui.drawing_centre_line_tool.none": "아직 선택한 구멍이 없습니다.",
     "ui.drawing_centre_line_tool.not_round": "원이나 호를 선택하세요.",

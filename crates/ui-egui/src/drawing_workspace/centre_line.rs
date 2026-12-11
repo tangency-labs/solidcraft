@@ -209,6 +209,36 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 
+/// The tool's card, drawn every frame while the tool is in hand ([`crate::drawing_center_line_tool_panel`]
+/// builds it). Apply adds what the picks make and keeps the tool; the Holes selector's × drops the
+/// picks; Escape drops them first, then, like Finish and the close button, puts the tool away.
+pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
+    drop_stale(app);
+    let mut draft = app.drawing_workspace.centre_line.take().unwrap_or_default();
+    let holes = draft.picks.as_ref().map_or(0, |picks| picks.holes.len());
+    let result = result_line(&draft);
+    let mut clear = false;
+    let rows = crate::drawing_center_line_tool_panel::Rows {
+        holes,
+        result: &result,
+        refused: draft.refused.is_some(),
+        overshoot: &mut draft.overshoot,
+        clear: &mut clear,
+    };
+    let answer = crate::drawing_center_line_tool_panel::placing(app, ctx, rows);
+    app.drawing_workspace.centre_line = Some(draft);
+    if clear {
+        clear_picks(app);
+    }
+    match answer {
+        Some(ui_kit::Action::Apply) => apply(app),
+        // The first Escape only drops the picks, as the docked panel's did.
+        Some(ui_kit::Action::Cancel) if app.esc_handled && clear_picks(app) => {}
+        Some(ui_kit::Action::Cancel) => close_panel(app),
+        _ => {}
+    }
+}
+
 /// Drops the tool's picks, keeping the tool: the first Esc. Whether there were any.
 pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
     let Some(draft) = app.drawing_workspace.centre_line.as_mut() else { return false };
