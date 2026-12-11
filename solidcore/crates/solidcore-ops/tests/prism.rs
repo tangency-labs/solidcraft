@@ -1534,6 +1534,37 @@ fn faces_that_touch_through_another_are_one_group() {
     assert_eq!(groups, vec![vec![0], vec![1]]);
 }
 
+/// The chain of [`faces_that_touch_through_another_are_one_group`] used as a tool: unit squares
+/// A at [0, 1], B at [1, 2] and C at [2, 3] (A and C touch only through B) and D at [5, 6],
+/// all on y in [0, 1], against the stock [-1, 7] x [-1, 2] (8 x 3 = 24), which holds them all.
+/// They overlap nowhere, so a cut leaves 24 - 4 = 20, the intersection is the four squares, 4,
+/// and the union the stock, 24. The chain is united first as one group; this keeps that union
+/// from refusing input that built before it (tangency-labs/solidcraft#27249).
+#[test]
+fn a_chain_of_faces_touching_through_another_cuts_intersects_and_unites_whole() {
+    all_fixes();
+    let mut tool = Vec::new();
+    for x in [0.0, 1.0, 2.0, 5.0] {
+        tool.extend(rectangle_curves(x, 0.0, x + 1.0, 1.0));
+    }
+    let stock = rectangle_curves(-1.0, -1.0, 7.0, 2.0);
+    for (op, want) in [
+        (BooleanOp::Subtract, 20.0),
+        (BooleanOp::Intersect, 4.0),
+        (BooleanOp::Union, 24.0),
+    ] {
+        let s = solidcore_ops::sweep::planar_faces(&stock).unwrap();
+        let t = solidcore_ops::sweep::planar_faces(&tool).unwrap();
+        let area = solidcore_ops::boolean::boolean2d(s, t, op)
+            .unwrap()
+            .map_or(0.0, |b| b.area(1e-9).unwrap());
+        assert!(
+            (area - want).abs() < 1e-9 * want,
+            "{op:?}: {area}, want {want}"
+        );
+    }
+}
+
 /// Two parallelograms of a sheet with long diagonal sides close to each other: the lower,
 /// (0, 0), (100, 100), (100, 101), (0, 1), and the upper, the same moved up by 1.1, so the
 /// lower one's top side and the upper one's bottom side run along (1, 1) 0.1 apart (0.07
