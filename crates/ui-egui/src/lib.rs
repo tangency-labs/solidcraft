@@ -54,6 +54,7 @@ pub mod command_sketch;
 pub mod context_menu;
 mod context_menu_browser;
 mod context_menu_history;
+mod context_menu_selection;
 mod context_menu_view;
 pub mod control;
 mod control_click;
@@ -94,6 +95,7 @@ pub mod dialogs_insert_airfoil;
 pub mod dialogs_insert_design;
 pub mod dialogs_insert_drawing;
 pub mod dialogs_library;
+pub mod dialogs_midsurface;
 pub mod dialogs_motion;
 pub mod dialogs_move;
 mod dialogs_new_component;
@@ -325,6 +327,7 @@ mod new_linked;
 pub mod new_window;
 pub use navigation::WebWheelGestures;
 pub mod network_prompt;
+mod notice_host;
 pub mod op_auto;
 pub mod opacity_menu;
 pub mod open_elsewhere;
@@ -350,6 +353,7 @@ pub mod plugin_install;
 pub(crate) mod plugin_menu;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod plugin_panels;
+pub(crate) mod plugin_run_failures;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod plugin_screen_shader;
 pub(crate) mod plugin_screens;
@@ -933,6 +937,7 @@ pub struct GraphicsRecovery {
 }
 
 pub struct SolveApp {
+    notice_frame: notice_host::NoticeFrame,
     ui_runtime: ui_intent::Runtime<SolveApp>,
     module_presentation: module_host::DesktopState,
     /// Common panel foundation, internal opt-in; stays on the app across document tabs.
@@ -1517,6 +1522,7 @@ impl SolveApp {
         let tree = browser::TreeState::for_session(session.uid);
         let mut app = SolveApp {
             panel_runtime: None,
+            notice_frame: Default::default(),
             ui_runtime: modules::runtime(),
             module_presentation: Default::default(),
             panel_content_frame: None,
@@ -4953,6 +4959,7 @@ impl SolveApp {
     /// so a file named like one would be rewritten. Translate any engine error that is part of
     /// the text with [`i18n::tr_diagnostic`] before building it.
     pub(crate) fn set_localized_status(&mut self, text: String, error: bool) {
+        self.notice_frame.status_revision = self.notice_frame.status_revision.wrapping_add(1);
         self.messages.push(&text, error, now_ms());
         self.status = Some((text, self.status_now_ms(), error));
         // Stickiness is matched by time; a frame clock gives two messages one time, so a new

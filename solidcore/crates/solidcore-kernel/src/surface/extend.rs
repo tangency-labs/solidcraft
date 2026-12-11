@@ -24,7 +24,10 @@
 //!   point, `2 P_n - C(b - s)`, which is C1 on the homogeneous row too. An extension longer than
 //!   the surface's parameter range mirrors in steps, each step the last. The mirror is made in
 //!   each row's local frame (translated by its end point), so its rounding bound is that of the
-//!   rows' own extent, not of the part's distance from the origin.
+//!   rows' own extent, not of the part's distance from the origin. A straight row (degree 1)
+//!   mirrors onto its own line, with its weights continued along it: where they grow, the
+//!   length tends to a limit. A distance past it (refused as not exact) is extended as Ruled,
+//!   the same line.
 //! - **Curvature:** the Tangent construction with the extension's second row solved from the C2
 //!   condition on the homogeneous rows (linear, in closed form): the homogeneous surface is C2
 //!   across the side, so the surface is curvature continuous.
@@ -145,7 +148,8 @@ const LEAST_STEP_TRIES: usize = 8;
 /// span of the last span's length `h` a step).
 const MAX_STEPS: usize = 4096;
 /// A budget on the net points one Tangent or Curvature extension adds to its source (32 MB of
-/// them): each Tangent step doubles the net, so [`MAX_STEPS`] does not bound its size.
+/// them): each Tangent step doubles the net, so [`MAX_STEPS`] does not bound its size. It is
+/// checked before a step, so an extension adds at most this many and as many as its source has.
 const MAX_MIRROR_POINTS: usize = 1 << 20;
 
 /// How a surface continues past its side.
@@ -430,6 +434,14 @@ impl Surface {
             }
         }
         let solved = match solve(&|e| made(&source, false, e), &across, &source, distance) {
+            // a straight row's mirror is its own line, and so is Ruled's: where the mirror's
+            // weights keep its length from the distance, Ruled writes the line so it gets there
+            Err(SolidError::ExtendRefused {
+                refusal: ExtendRefusal::NotExact,
+                ..
+            }) if how == Continuity::Tangent && degree == 1 => {
+                return self.extended_by_distance_at(k, dom, at, side, Continuity::Ruled, distance);
+            }
             // past the rows' reach: the ruled surface itself (#2878), or the refusal naming
             // the longer of the two forms' distances
             Err(SolidError::ExtendRefused {
