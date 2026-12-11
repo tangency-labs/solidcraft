@@ -5265,7 +5265,7 @@ fn joint_between_two_faces_picks_go_face_to_face_past_the_optional_snaps() {
         f.between_faces = [true, true];
         sync_joint_side_inputs(&app, was, f, &mut d.inputs, &mut d.active);
     }
-    let label = |d: &Dialog| d.inputs[d.active].label.clone();
+    let label = |d: &Dialog| d.inputs[d.active].label;
     assert_eq!(label(&d), "joint.side_1_face_1");
     d.pick(&app.session, face_sel(&app.session, Vec3::new(0.0, 10.0, 5.0)).unwrap());
     assert_eq!(label(&d), "joint.side_1_face_2");
