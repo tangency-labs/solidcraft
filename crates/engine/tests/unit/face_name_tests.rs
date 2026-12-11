@@ -1235,3 +1235,33 @@ const SPLINE_FUSELAGE: &str = r#"[
 {"command":"sketch.finish","params":{}},
 {"command":"solid.loft","params":{"sections":[{"sketch":"S0"},{"sketch":"S1"},{"sketch":"S2"}],"body_name":"Fuselage","rails":[{"sketch":"RT","curves":["s1"]},{"sketch":"RB","curves":["s1"]},{"sketch":"RS","curves":["s1"]},{"sketch":"RS2","curves":["s1"]}]}}
 ]"#;
+
+/// A design whose only feature imports one triangle as the one mesh body `Mesh`.
+fn mesh_session() -> Session {
+    let mut doc = solidcraft_doc::Document::default();
+    let mesh = solidcraft_doc::MeshData {
+        name: "Mesh".into(),
+        positions: vec![0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0, 0.0].into(),
+        triangles: vec![0, 1, 2].into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    doc.add_feature(solidcraft_doc::FeatureKind::MeshImport { file: "triangle.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    crate::session_new(doc)
+}
+
+/// #30596: `model.faces` lists the one face of a mesh body, but a command that takes a face by
+/// name searched only solids, so it said the name did not exist. It names the mesh body and the
+/// way out instead.
+#[test]
+fn a_face_name_listed_for_a_mesh_body_says_to_convert_mesh() {
+    let mut s = mesh_session();
+    let all = faces(&mut s, "Mesh");
+    assert_eq!(all.len(), 1, "{all:?}");
+    let name = all[0]["name"].as_str().unwrap_or_default().to_string();
+    assert!(name.ends_with(":face:0"), "{all:?}");
+    let error = s.execute("solid.fillet", &json!({"body": "Mesh", "faces": [name.clone()], "radius": 1})).unwrap_err().to_string();
+    assert!(error.contains(&format!("`{name}` is a face of mesh body `Mesh`")), "{error}");
+    assert!(error.contains("Convert Mesh"), "{error}");
+}
