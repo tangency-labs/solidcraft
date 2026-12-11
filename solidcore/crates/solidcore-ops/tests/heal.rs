@@ -5719,8 +5719,9 @@ fn oversized_sub_centi_tolerances_tighten_for_partial_and_loop() {
 #[test]
 fn oversized_tolerances_tighten_past_tenth_to_clear_face34_without_edge_inflation() {
     // Wall spacing = 3.0e-4 mm while imported zone tolerance = 6.0e-3 mm (`0.012` record
-    // intersection tolerance): `0.1 * 6.0e-3 = 6.0e-4 > 3.0e-4` still fails `SmFace::Test #34`,
-    // so clearing `#34` requires descending to the `1e-4` floor without inflating clean edges.
+    // intersection tolerance), twenty times the spacing: clearing `SmFace::Test #34` needs the
+    // walls' edges at their proved widths, far under a tenth of the import's, without inflating
+    // clean edges.
     let clean_tols = Tols {
         body: 1.0e-5,
         edge: 1.0e-5,
@@ -5965,8 +5966,10 @@ fn oversized_tolerances_preserve_cusp_edge_while_clearing_face34() {
     let healed_body = healed.unwrap().body;
     let (cusp_rec, _) = healed_body.to_record().unwrap();
     no_tolerance_grew(&rec, &cusp_rec, 1.0e-5);
+    // The cusp edge keeps the width its certificate proves, which covers the hook: the record
+    // holds twice the zone tolerance, and the hook stands up to 9e-4 off the line.
     assert!(
-        cusp_rec.edges[ei as usize].tolerance >= 0.012 - 1.0e-9,
+        cusp_rec.edges[ei as usize].tolerance >= 2.0 * 9.0e-4,
         "cusp edge tolerance was crushed: {}",
         cusp_rec.edges[ei as usize].tolerance
     );

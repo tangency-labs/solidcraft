@@ -1428,7 +1428,7 @@ pub(super) fn try_remake_trims(
 }
 
 /// Errors that must propagate rather than trigger a per-edit rollback.
-fn is_fatal_error(err: &SolidError) -> bool {
+pub(super) fn is_fatal_error(err: &SolidError) -> bool {
     err.is_unported_or_cancelled() || matches!(err, SolidError::PortInvariant { .. })
 }
 
@@ -4054,7 +4054,6 @@ pub fn heal_short_edges_and_slivers(
     b: &mut Brep,
     env: &mut NotifyEnv<'_>,
 ) -> Result<Healed> {
-    let initial_snap = b.snapshot()?;
     let mut healed = Healed::default();
     cut_degenerate_pieces(k, b, env, &mut healed)?;
     let targets = squeeze_targets(k, b)?;
@@ -4077,18 +4076,9 @@ pub fn heal_short_edges_and_slivers(
     }
     super::coincident_edges::rebuild_degenerate_trims_on_valid_edges(k, b, env, &mut healed)?;
     let edges = b.edge_list().to_vec();
-    (healed.tightened_edges, healed.tightened_vertices) =
-        super::bad_gaps::tighten_wide_tolerances(k, b, edges)?;
-    let prior_snap = healed.any_edit().then_some(initial_snap);
-    if let Some((edges, vertices)) =
-        super::partial_coincidence::tighten_oversized_tolerances_for_partial_and_loop(
-            k, b, prior_snap,
-        )?
-    {
-        healed.tightened_edges += edges;
-        healed.tightened_vertices += vertices;
-        healed.tightened_tolerances = true;
-    }
+    let tightened = super::bad_gaps::tighten_wide_tolerances(k, b, edges)?;
+    (healed.tightened_edges, healed.tightened_vertices) = (tightened.edges, tightened.vertices);
+    healed.tightened_tolerances = tightened.body;
     Ok(healed)
 }
 
