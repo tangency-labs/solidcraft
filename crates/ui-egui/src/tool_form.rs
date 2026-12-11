@@ -179,7 +179,14 @@ fn show(
         Element::Binary { label, value, options } => {
             let translated = options.map(solidcraft_ui_text::tr_label);
             let mut selected = usize::from(*value);
-            let rect = kit::row(ui, label, |ui| ui.scope(|ui| kit::segmented(ui, &mut selected, &translated, Default::default())).response.rect);
+            let mut switch = |ui: &mut egui::Ui, config| ui.scope(|ui| kit::segmented(ui, &mut selected, &translated, config)).response.rect;
+            // Unlabelled, it switches between two sides of the form: the row's full width, its two
+            // options always side by side (clipped rather than a dropdown when they don't fit).
+            let rect = if label.is_empty() {
+                switch(ui, kit::Segments { compact: true, ..Default::default() })
+            } else {
+                kit::row(ui, label, |ui| switch(ui, Default::default()))
+            };
             *control_rect = Some(rect);
             *value = selected == 1;
             false
