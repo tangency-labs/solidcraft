@@ -63,7 +63,9 @@ fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'
             None => None,
         };
         let editor_alias = (target.is_some() || scoped.is_some()).then_some(()).and_then(|()| match &element {
-            Element::Expression { label, hint: "", positive: false, .. } => Some(target.and_then(|key| key.strip_prefix("dialog:")).unwrap_or(label)),
+            Element::Expression { label, hint: "", positive: false, unit_on_blur: None, .. } => {
+                Some(target.and_then(|key| key.strip_prefix("dialog:")).unwrap_or(label))
+            }
             Element::Expression { label, .. } | Element::Text { label, .. } => Some(*label),
             _ => None,
         });
@@ -75,7 +77,7 @@ fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'
             if !enabled {
                 ui.disable();
             }
-            if let (Element::Expression { label, value, hint: "", positive: false, .. }, Some(handle)) =
+            if let (Element::Expression { label, value, hint: "", positive: false, unit_on_blur: None, .. }, Some(handle)) =
                 (&mut element, target.and_then(|key| key.strip_prefix("dialog:")))
             {
                 kit::expr_row_as(ui, label, handle, value)
@@ -143,6 +145,14 @@ fn show(
     scoped: Option<&str>,
 ) -> bool {
     match element {
+        Element::Expression { label, value, hint, positive, unit_on_blur: Some(unit), .. } => {
+            kit::committing_expr_row(ui, label, value, hint, positive, |value| {
+                let text = value.trim();
+                if !text.starts_with('=') && solidcraft_engine::doc::expr::is_bare_number(text) {
+                    *value = format!("{text} {unit}");
+                }
+            })
+        }
         Element::Expression { label, value, hint, positive, .. } => match (positive, hint.is_empty()) {
             (false, true) => kit::expr_row(ui, label, value),
             (true, true) => kit::expr_row_positive(ui, label, value),

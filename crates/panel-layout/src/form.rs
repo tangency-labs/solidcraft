@@ -37,6 +37,7 @@ pub enum Element<'a> {
         hint: &'a str,
         positive: bool,
         quantity: Option<Quantity>,
+        unit_on_blur: Option<&'a str>,
     },
     Step {
         label: &'a str,
@@ -127,10 +128,17 @@ impl<'a> Field<'a> {
         self
     }
     pub fn expr(id: &'a str, label: &'a str, value: &'a mut String, hint: &'a str) -> Self {
-        Self::new(id, Element::Expression { label, value, hint, positive: false, quantity: None })
+        Self::new(id, Element::Expression { label, value, hint, positive: false, quantity: None, unit_on_blur: None })
     }
     pub fn positive(id: &'a str, label: &'a str, value: &'a mut String, hint: &'a str) -> Self {
-        Self::new(id, Element::Expression { label, value, hint, positive: true, quantity: None })
+        Self::new(id, Element::Expression { label, value, hint, positive: true, quantity: None, unit_on_blur: None })
+    }
+    /// Show the given unit on a bare value after its editor loses focus.
+    pub fn with_unit_on_blur(mut self, unit: &'a str) -> Self {
+        if let Element::Expression { unit_on_blur, .. } = &mut self.element {
+            *unit_on_blur = Some(unit);
+        }
+        self
     }
     pub fn with_quantity(mut self, dimension: Quantity) -> Self {
         if let Element::Expression { quantity, .. } = &mut self.element {

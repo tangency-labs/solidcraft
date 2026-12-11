@@ -1415,7 +1415,7 @@ fn compact(text: &str, max_chars: usize) -> String {
 }
 
 /// Completion/focus implementation shared by field variants. Tokens: `same as field`.
-fn editor(ui: &mut Ui, value: &mut String, hint: &str, completion: bool) -> (bool, bool, Response) {
+pub(super) fn editor(ui: &mut Ui, value: &mut String, hint: &str, completion: bool) -> (bool, bool, Response) {
     editor_reserving(ui, value, hint, completion, 0.0)
 }
 
