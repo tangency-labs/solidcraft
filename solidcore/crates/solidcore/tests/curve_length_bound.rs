@@ -295,6 +295,31 @@ fn the_cone_frustum_arc_certifies_its_closed_form_length() {
     assert!(pieces <= MAX_PIECES, "{pieces}");
 }
 
+#[test]
+fn the_quadratic_length_limit_keeps_its_piece_budget() {
+    let k = Kernel::default();
+    let curve = spline(
+        &[[0.0, 0.0, 0.0], [0.5, 0.1, 0.0], [1.0, 0.0, 0.0]],
+        2,
+        &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    );
+    // The integral of sqrt(1 + 0.2² (1 - 2t)²) is about 1.00662723, below the limit.
+    let interval = curve.natural_interval();
+    let limit = 1.006629;
+    assert_eq!(
+        curve
+            .proved_length_at_most(&k, &interval, limit, 64)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        curve
+            .proved_length_at_most(&k, &interval, limit, MAX_PIECES)
+            .unwrap(),
+        Some(true)
+    );
+}
+
 /// Asking whether the length is at most a limit is settled from the enclosure, where asking for a
 /// bracket that narrow is refused: the zigzag above is near 400 long and a bracket 1e-8 wide is
 /// refused at the piece cap, while "at most 1e-8" is settled at once from its lower end. A

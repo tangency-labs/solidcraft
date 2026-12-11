@@ -13,7 +13,8 @@
 //! **Settling a limit.** [`Curve::proved_length_at_most`] asks the same enclosure whether the
 //! length is at most a limit, and it stops as soon as the pieces settle that: an enclosure whose
 //! lower end is past the limit proves the length is more than it, and one whose upper end is
-//! within it proves the length is at most. Asking [`Curve::length_bound`] for a bracket no wider
+//! within it proves the length is at most. The work-limited predicate uses the chord and
+//! tangent cone directly. Asking [`Curve::length_bound`] for a bracket no wider
 //! than the limit instead answers the same, but a curve far longer than the limit never gets
 //! there: it halves to [`MAX_PIECES`] (a piece may carry no upper end at all) and is refused.
 //!
@@ -625,10 +626,9 @@ impl Span {
         finite.then_some((out, rounding))
     }
 
-    /// The bracket of the piece `[a, b]` (module docs): its chord `c`, and `c / cos phi`,
-    /// `phi` the widest angle between the chord and the hodograph's cone. A piece outside
-    /// this span is refused, named: the rounding bound holds within it (module docs).
-    fn piece(&self, a: f64, b: f64) -> Result<Piece> {
+    /// The homogeneous controls of `[a, b]`, refused outside the span where the rounding
+    /// bound applies.
+    fn piece_controls(&self, a: f64, b: f64) -> Result<Vec<H>> {
         if !(self.start <= a && a < b && b <= self.end) {
             return Err(Failure::new(
                 OP,
@@ -641,7 +641,17 @@ impl Span {
             )
             .into_error());
         }
-        let pts = self.bezier(a, b);
+        Ok(self.bezier(a, b))
+    }
+
+    /// The chord and tangent cone enclosure used by the work-limited predicate.
+    fn piece(&self, a: f64, b: f64) -> Result<Piece> {
+        Ok(self.cone_piece(a, b, &self.piece_controls(a, b)?))
+    }
+
+    /// Also enclose the integral of a quadratic's speed when a caller needs a narrow bracket.
+    fn narrow_piece(&self, a: f64, b: f64) -> Result<Piece> {
+        let pts = self.piece_controls(a, b)?;
         let cone = self.cone_piece(a, b, &pts);
         if let Some((length, geometric)) = quadratic::length(&pts, self.rounding, self.rounding_w) {
             let lower = cone.lower.max(length.lo);
@@ -826,7 +836,7 @@ fn spline_bound(c: &BSplineCurve, a: f64, b: f64, width: f64) -> Result<Reached>
             continue;
         }
         let span = Span::of(c, 0.5 * (lo + hi))?;
-        queue.push(Queued(spans.len(), span.piece(*lo, *hi)?));
+        queue.push(Queued(spans.len(), span.narrow_piece(*lo, *hi)?));
         spans.push(span);
     }
     let mut done: Vec<Piece> = Vec::new();
@@ -863,8 +873,8 @@ fn spline_bound(c: &BSplineCurve, a: f64, b: f64, width: f64) -> Result<Reached>
             done.push(piece);
             continue;
         }
-        queue.push(Queued(s, span.piece(piece.a, m)?));
-        queue.push(Queued(s, span.piece(m, piece.b)?));
+        queue.push(Queued(s, span.narrow_piece(piece.a, m)?));
+        queue.push(Queued(s, span.narrow_piece(m, piece.b)?));
         pieces += 1;
         halvings += 1;
     }
