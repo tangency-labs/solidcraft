@@ -7947,6 +7947,121 @@ fn a_round_along_a_whole_circle_builds_alike_on_both_ends_of_a_mirrored_ring() {
     }
 }
 
+/// tangency-labs/solidcraft#30375: a 50 x 36 x 10 block with a 32 x 20 pocket 4 deep whose walls
+/// have 1 degree of draft, and an R4 boss centred on the top of the pocket's +x wall, 4.5 high,
+/// so half of it stands in the pocket: a part mirror symmetric about y = 0. The pocket's floor
+/// loop is rounded r 1 first; then one of the two upright edges where the boss meets the drafted
+/// wall, at y = +4 or at y = -4, is rounded alone. Each upright edge ends at the top of the boss's
+/// floor round, where its round's rail on the boss dips onto that floor round (the section square
+/// to the drafted edge leans by the draft), a piece off its face that the corner there cuts off.
+/// The edge at y = +4 runs down to that end and the one at y = -4 runs up from it, so the piece is
+/// the last of one rail and the first of the other: the first was taken as a rollover over the
+/// edge where the rail comes back onto its face, which failed ("Unable to Process Rollover") and
+/// was refused as larger than the faces. Both build now, adding material (a concave corner), and
+/// the two are mirror images: equal volumes, within the tolerance the faces are built to.
+#[test]
+fn a_boss_to_drafted_wall_round_after_the_floor_round_builds_alike_on_both_sides() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    rig_fixes();
+    let (depth, boss_r, t) = (4.0_f64, 4.0_f64, det::tan(1.0_f64.to_radians()));
+    let rect = |hx: f64, hy: f64, z: f64| -> Vec<Curve> {
+        let p = [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]];
+        (0..4)
+            .map(|i| Curve::Line {
+                start: [p[i][0], p[i][1], z],
+                end: [p[(i + 1) % 4][0], p[(i + 1) % 4][1], z],
+            })
+            .collect()
+    };
+    let block = make_box([-25.0, -18.0, 0.0], [50.0, 36.0, 10.0]).unwrap();
+    let pocket = extrude(
+        &rect(16.0, 10.0, 10.0),
+        [0.0, 0.0, -1.0],
+        depth,
+        1.0_f64.to_radians(),
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let boss = extrude(
+        &[Curve::Arc {
+            center: [16.0, 0.0, 5.5],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: boss_r,
+            start: 0.0,
+            end: 2.0 * PI,
+        }],
+        [0.0, 0.0, 1.0],
+        4.5,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let cut = boolean(block, pocket, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let base = boolean(cut, boss, BooleanOp::Union).unwrap().unwrap();
+    // the floor loop: the pocket's floor is z = 6, its walls drawn in by depth t
+    let (fx, fy, floor_z) = (16.0 - depth * t, 10.0 - depth * t, 10.0 - depth);
+    let floor: Vec<usize> = [
+        [-fx, 0.0, floor_z],
+        [0.0, -fy, floor_z],
+        [0.0, fy, floor_z],
+        [16.0 - boss_r, 0.0, floor_z],
+        [fx, -(fy + boss_r) / 2.0, floor_z],
+        [fx, (fy + boss_r) / 2.0, floor_z],
+    ]
+    .iter()
+    .map(|&p| edge_at(&base, p))
+    .collect();
+    let options = BlendOptions {
+        turn: Turn::MitreFirst,
+        ..BlendOptions::default()
+    };
+    blend_with(
+        &base,
+        Blend::Round,
+        &floor,
+        &[1.0],
+        &[],
+        Corners::Filled,
+        options,
+    )
+    .unwrap();
+    base.check_solid().unwrap();
+    let floored = volume(&base);
+    // the upright edge where the boss meets the wall, at mid height above the floor round
+    let z = (10.0 + floor_z + 1.0) / 2.0;
+    let x = 16.0 - (10.0 - z) * t;
+    let y = (boss_r * boss_r - (x - 16.0) * (x - 16.0)).sqrt();
+    for r in [0.3, 0.6] {
+        let added = |side: f64| {
+            let b = base.copy().unwrap();
+            let e = edge_at(&b, [x, side * y, z]);
+            blend_with(&b, Blend::Round, &[e], &[r], &[], Corners::Filled, options)
+                .unwrap_or_else(|e| panic!("r {r}, y {}: {e:?}", side * y));
+            b.check_solid().unwrap();
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "r {r}, y {}",
+                side * y
+            );
+            volume(&b) - floored
+        };
+        let (plus, minus) = (added(1.0), added(-1.0));
+        assert!(plus > 0.0, "r {r}: {plus}");
+        // each round's face lies within the body's largest edge tolerance (under 1e-4 here) of
+        // its exact surface, and is no larger than a quarter turn of radius r along the boss's
+        // whole height: the mirror images' volumes differ by at most twice that much
+        let bound = 2.0 * 1e-4 * (PI / 2.0 * r * 4.5);
+        assert!((plus - minus).abs() < bound, "r {r}: {plus} {minus}");
+    }
+}
+
 /// tangency-labs/solidcore#3441: a block 100 x 60 x 80 whose upright edge at x = y = 0 is
 /// chamfered 30, cut by a hole of radius 12 square to the chamfer face (axis (1, 1, 0) through
 /// (6, -16, 50)). The hole's rim crosses the chamfer's edge with the side face y = 0 at

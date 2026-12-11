@@ -3643,6 +3643,14 @@ const fn rolls_over_tangent_edge(io: &RolloverSideEdge) -> bool {
 /// [`SolidError::NotFound`] for a rail or vertex that is not a fillet edge or vertex of
 /// `pseudo`; [`SolidError::InvalidInput`] where upstream dereferences `NULL` or indexes
 /// past the classification.
+///
+/// Not upstream (tangency-labs/solidcraft#30375): a first interval off the face at a start
+/// vertex no corner has processed is skipped, left to the corner there to cut, as a last
+/// interval off the face at such an end vertex is. Where that leaves only the last interval
+/// and the rail lies on its face there, the edge at its start is where the rail comes back
+/// onto its face, not one it rolls over: no side edge is found, as for the rail run the other
+/// way (upstream reports that edge as a rollover, so the same round builds or fails by the
+/// direction of its edge).
 pub fn find_rollover_side_edge<O: ClassObject>(
     k: &Kernel,
     pseudo: &FilletBrep,
@@ -3674,6 +3682,8 @@ pub fn find_rollover_side_edge<O: ClassObject>(
     };
 
     io.trim_side_faces = false;
+    // whether this pass skipped the first interval, off the face at an unprocessed start
+    let mut skipped_start = false;
     // Every pass that does not return advances `curr_index`, so the walk ends within
     // the classification's length (module notes).
     loop {
@@ -3684,6 +3694,7 @@ pub fn find_rollover_side_edge<O: ClassObject>(
             && ivl.start.point_class() == PointClassType::Unknown
         {
             io.curr_index += 1; // Skip this interval, move on to next.
+            skipped_start = true;
             continue;
         }
 
@@ -3851,6 +3862,11 @@ pub fn find_rollover_side_edge<O: ClassObject>(
             ));
         }
         if ivl.end.point_class() == PointClassType::Unknown && !is_processed(end_v)? {
+            return Ok(());
+        }
+        // not upstream (#30375): the rail comes back onto its face here from the skipped
+        // first interval, which the corner at the start cuts off (see above)
+        if skipped_start && ivl.mid.point_class() != PointClassType::Unknown {
             return Ok(());
         }
         let side_edge = edge_object(&ivl.start, edge_of)?;
