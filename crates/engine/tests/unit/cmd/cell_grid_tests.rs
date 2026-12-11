@@ -853,7 +853,7 @@ fn square_cells_through_a_tubes_outside_wall_remove_exactly_their_sectors() {
     // at R = 28.5, inside the wall.
     let at = |deg: f64| {
         let a = seam + deg.to_radians();
-        solidcraft_kernel::cell_grid_wall::Vec3::new(28.5 * a.cos(), 28.5 * a.sin(), 20.0)
+        solidcraft_kernel::api::record::Vec3::new(28.5 * a.cos(), 28.5 * a.sin(), 20.0)
     };
     assert_eq!(body.body.classify_point(at(10.0)).unwrap(), solidcraft_kernel::PointClass::Outside, "a cell centre is cut");
     assert_eq!(body.body.classify_point(at(0.0)).unwrap(), solidcraft_kernel::PointClass::Inside, "the web at the seam stays");
@@ -1095,7 +1095,8 @@ fn adding_the_voronoi_parameters_keeps_the_margin_and_depth_names() {
 #[test]
 #[ignore = "timing: run by hand"]
 fn cell_grid_wall_speed() {
-    use solidcraft_kernel::cell_grid_wall::{CellGridSpec, CellShape, Clip, WallDepth};
+    use solidcraft_feature_cell_grid::data::{CellGridSpec, CellShape, Clip};
+    use solidcraft_kernel::api::record::cell_grid_wall::WallDepth;
     for (n, rows) in [(20usize, 5usize), (20, 25), (40, 25)] {
         let pitch = 2.0 * std::f64::consts::PI * 30.0 / n as f64;
         let h = pitch * rows as f64 + 2.0;
@@ -1111,10 +1112,10 @@ fn cell_grid_wall_speed() {
                 .find(|w| (w.radius - 30.0).abs() < 1e-6)
                 .expect("the outside wall");
             let mut spec =
-                CellGridSpec { shape: CellShape::Square, size: pitch - 2.0, web: 2.0, clip: Clip::Whole, ..solidcraft_kernel::default_cell_grid() };
+                CellGridSpec { shape: CellShape::Square, size: pitch - 2.0, web: 2.0, clip: Clip::Whole, ..solidcraft_feature_cell_grid::route::default_cell_grid() };
             let t = std::time::Instant::now();
-            spec.anchor = solidcraft_kernel::default_wall_anchor(&wall, &spec).unwrap();
-            let plan = solidcraft_kernel::plan_wall_cell_grid(&wall, &spec, WallDepth::Through).unwrap();
+            spec.anchor = solidcraft_feature_cell_grid::route::default_wall_anchor(&wall, &spec).unwrap();
+            let plan = solidcraft_feature_cell_grid::route::plan_wall_cell_grid(&wall, &spec, WallDepth::Through).unwrap();
             (plan.sectors.len(), t.elapsed().as_secs_f64())
         };
         let size = format!("2 * pi * 30 mm / {n} - 2 mm");
@@ -1152,7 +1153,8 @@ fn cell_grid_wall_speed_two_grids() {
     // One grid on the wall of radius `r`: its cells (from the kernel's plan, as the feature
     // makes it), the command's time and the feature's ms.
     let grid = |s: &mut Session, r: f64| {
-        use solidcraft_kernel::cell_grid_wall::{CellGridSpec, CellShape, Clip, WallDepth};
+        use solidcraft_feature_cell_grid::data::{CellGridSpec, CellShape, Clip};
+    use solidcraft_kernel::api::record::cell_grid_wall::WallDepth;
         let cells = {
             let st = s.model.state();
             let [b] = st.bodies.as_slice() else { panic!("one tube") };
@@ -1162,9 +1164,9 @@ fn cell_grid_wall_speed_two_grids() {
                 .expect("the wall");
             let pitch = 2.0 * std::f64::consts::PI * r / 20.0;
             let mut spec =
-                CellGridSpec { shape: CellShape::Square, size: pitch - 2.0, web: 2.0, clip: Clip::Whole, ..solidcraft_kernel::default_cell_grid() };
-            spec.anchor = solidcraft_kernel::default_wall_anchor(&wall, &spec).unwrap();
-            solidcraft_kernel::plan_wall_cell_grid(&wall, &spec, WallDepth::Through).unwrap().sectors.len()
+                CellGridSpec { shape: CellShape::Square, size: pitch - 2.0, web: 2.0, clip: Clip::Whole, ..solidcraft_feature_cell_grid::route::default_cell_grid() };
+            spec.anchor = solidcraft_feature_cell_grid::route::default_wall_anchor(&wall, &spec).unwrap();
+            solidcraft_feature_cell_grid::route::plan_wall_cell_grid(&wall, &spec, WallDepth::Through).unwrap().sectors.len()
         };
         let size = format!("2 * pi * {r} mm / 20 - 2 mm");
         let t = std::time::Instant::now();

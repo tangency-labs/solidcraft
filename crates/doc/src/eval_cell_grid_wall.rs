@@ -7,7 +7,10 @@
 use std::collections::BTreeMap;
 
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::cell_grid_wall::{CellGridSpec, Loop2, Plane, Region2, SectorMaster, Vec2, Vec3, WallDepth};
+use solidcraft_feature_cell_grid::data::CellGridSpec;
+use solidcraft_feature_cell_grid::route::{default_cell_grid, default_wall_anchor, plan_wall_cell_grid, unroll_wall_point};
+use solidcraft_kernel::api::record::cell_grid_wall::{SectorMaster, WallDepth};
+use solidcraft_kernel::api::record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel::{self as kernel, Body};
 
 use crate::eval::cell_grid::{MAX_CUT_CELLS, SLOW_CUT_CELLS};
@@ -99,7 +102,7 @@ pub(crate) fn wall_tools(
         return Err(DocError::Invalid("not supported yet: a cell grid cannot cut sheet metal; use sheet.perforate".into()));
     }
     let wall = kernel::cylinder_wall(&mb.body, face_index).map_err(refused)?;
-    let defaults = kernel::default_cell_grid();
+    let defaults = default_cell_grid();
     let sides = match sides {
         Some(e) => {
             let n = val(vals, e, Kind::Unitless)?;
@@ -151,14 +154,14 @@ pub(crate) fn wall_tools(
     // The anchor is a point of the body's space, unrolled onto the wall; without one, the
     // kernel's anchor keeps the wall's seam in the middle of a web.
     spec.anchor = match anchor {
-        Some(p) => kernel::unroll_wall_point(&wall, point(vals, p)?).map_err(refused)?,
-        None => kernel::default_wall_anchor(&wall, &spec).map_err(refused)?,
+        Some(p) => unroll_wall_point(&wall, point(vals, p)?).map_err(refused)?,
+        None => default_wall_anchor(&wall, &spec).map_err(refused)?,
     };
     let depth = match depth {
         Some(e) if !*through_all => Some(val(vals, e, Kind::Length)?),
         _ => None,
     };
-    let plan = kernel::plan_wall_cell_grid(&wall, &spec, wall_depth(depth)?).map_err(refused)?;
+    let plan = plan_wall_cell_grid(&wall, &spec, wall_depth(depth)?).map_err(refused)?;
     if plan.sectors.is_empty() {
         return Err(DocError::Invalid("no cell fits on the wall: use smaller cells, a thinner web or `clip: free`".into()));
     }
