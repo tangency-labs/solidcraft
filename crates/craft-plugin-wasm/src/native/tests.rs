@@ -1316,6 +1316,7 @@ fn state<H: PluginHost>(app: H) -> State<H> {
     State {
         input_folders: BTreeMap::new(),
         folder_files: BTreeSet::new(),
+        program_names: BTreeSet::new(),
         host: app,
         commands: BTreeMap::new(),
         groups: BTreeSet::new(),
