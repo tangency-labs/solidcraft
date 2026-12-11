@@ -357,6 +357,39 @@ impl<'a> TargetTopologyChanges<'a> {
         self.split_box = Some((face, box_));
         Ok(box_)
     }
+    /// Whether a split of `face` can classify an edge of `geometry`: only a rail or side edge
+    /// whose original face is `face` is classified against the split-off face
+    /// (`update_edge_split_face_apart_from`), so for any other geometry its box is not worked
+    /// out. A pegboard's chamfer pattern splits faces hundreds of times, and most of its
+    /// geometries have no edge on the face split (#6478). `true` wherever a record cannot be
+    /// read, so the update meets the same error as before; a foreign rail (withheld from the
+    /// update) may answer `true` too, which only works the box out as before.
+    fn classifies_on(
+        &self,
+        geometry: crate::blend::fillet_geom::p1::FilletGeomId,
+        face: FaceId,
+    ) -> bool {
+        let Ok(geom) = self.pseudo.geom(geometry) else {
+            return true;
+        };
+        let on = |edge: EdgeId| {
+            self.pseudo
+                .fillet_edge(edge)
+                .map_or(true, |e| e.original_face() == Some(face))
+        };
+        let rails = [geom.rail(0), geom.rail(1)];
+        if rails.iter().any(Option::is_none) {
+            return true;
+        }
+        rails.into_iter().flatten().any(on)
+            || geom.other_rails1.iter().chain(&geom.other_rails2).any(|&e| on(e))
+            || geom.side_eus.iter().any(|&feu| {
+                self.pseudo.brep().edgeuse(feu).map_or(true, |u| {
+                    u.edge
+                        .is_some_and(|fe| self.pseudo.fillet_edge(fe).is_ok() && on(fe))
+                })
+            })
+    }
     fn target_face(&self, face: FilletObject) -> Result<FaceId> {
         let FilletObject::Topology(FilletBody::Target, EntityRef::Face(face)) = face else {
             return Err(invalid("split-face update needs actual target faces"));
@@ -439,7 +472,12 @@ impl TopologyChangesAccess<FilletObject> for TargetTopologyChanges<'_> {
         };
         let old = self.target_face(old)?;
         let new = self.target_face(new)?;
-        let new_face_box = self.new_face_box(k, new)?;
+        // the split-off face's box only where an edge of this geometry may be classified on it
+        let new_face_box = if self.classifies_on(geometry, old) {
+            self.new_face_box(k, new)?
+        } else {
+            None
+        };
         // The other base B-rep's rails are not on the split face: withhold their
         // original faces from the update.
         let mut withheld = Vec::new();
