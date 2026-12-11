@@ -106,8 +106,10 @@ mod carry_on;
 mod exact_round;
 mod rim_cone;
 mod room;
+mod wall_carried_down;
 pub use carry_on::{
-    carry_on, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause, StepFailure,
+    carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause,
+    StepFailure,
 };
 pub use rim_cone::chamfer_end_by_cone;
 pub use room::{band_room, BandRoom, EndRoom, Room};
@@ -3196,6 +3198,17 @@ fn blend_impl_in(
         if let Some(made) = touching_faces_first(body, asked, options)? {
             return Ok(made);
         }
+        // (not upstream, #29160) a constant round whose edges run tangentially into the foot of
+        // a taller wall, the contact line still under the wall past the edge that touches it,
+        // an event of the geometry ([`wall_carried_down::round_ending_under_a_wall`]: the
+        // kernel's plan). The executives refuse every such round, where the next edge's contact
+        // line runs into the wall's material, so there the round is kept at its radius and
+        // trimmed by the wall carried down, the touch points built with their tangent ends on
+        // local models, and nothing else is tried; on any other edges the plan does not apply
+        // and the blend goes on as before
+        if let Some(made) = wall_carried_down::round_ending_under_a_wall(body, asked, options)? {
+            return Ok(made);
+        }
     }
     // (not upstream) an equal chamfer of edges ending on a flat face narrower than the chamfer
     // that turns into a curved one: the executives would cap it with a wall in that face's
@@ -6110,6 +6123,78 @@ fn carried_face_indices(
         });
     }
     Ok(Ok(out))
+}
+
+/// A closed loop of concave edges round a boss's foot on a flat face, and the slab that carries
+/// that face on (the kernel's [`solidcore::blend::carried_face::CarriedLoop`], its faces by
+/// index): the slab is `outline` in the frame (`origin`, `x`, `y`) extruded from `depth[0]` to
+/// `depth[1]` along `x` × `y`, the face's outward normal; the material a round adds is kept
+/// over `faces`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CarriedLoop {
+    /// The body's planar faces in the loop's plane, facing the way the loop's face does.
+    pub faces: Vec<usize>,
+    /// A point of the plane: the origin of the slab's frame.
+    pub origin: [f64; 3],
+    /// The frame's first unit direction, in the plane.
+    pub x: [f64; 3],
+    /// The frame's second unit direction, in the plane.
+    pub y: [f64; 3],
+    /// The slab's outline in (`x`, `y`) from `origin`.
+    pub outline: [[f64; 2]; 4],
+    /// The slab's extent along the outward normal.
+    pub depth: [f64; 2],
+}
+
+/// Where a round of `body`'s edges at indices `edges` (through `order`), a closed loop round a
+/// boss's foot, reaching `reach` from them, can be built with the flat face it rolls on
+/// carried on (the kernel's [`solidcore::blend::carried_face::carried_loop`]). `None` where that
+/// does not apply.
+///
+/// # Errors
+/// [`Error::Argument`] for an index past the edges or a reach not finite, positive and at most
+/// [`MAX_SIZE`]; the kernel's refusals; those of [`Body::copy_with_order`].
+pub fn carried_loop_ordered(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+    reach: f64,
+) -> Result<Option<CarriedLoop>> {
+    if !size_ok(reach) {
+        return Err(Error::Argument);
+    }
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("carried_loop", &copy, |k, b| {
+        let mut ids = Vec::new();
+        for &edge in edges {
+            let Some(&e) = mapped.edges.get(edge) else {
+                return Ok(Err(Error::Argument));
+            };
+            if !b.edge_list().contains(&e) {
+                return Ok(Err(Error::Argument));
+            }
+            ids.push(e);
+        }
+        let Some(found) = solidcore::blend::carried_face::carried_loop(k, b, &ids, reach)? else {
+            return Ok(Ok(None));
+        };
+        let mut faces = Vec::new();
+        for f in found.faces {
+            let Some(face) = mapped.faces.iter().position(|&g| g == f) else {
+                return Ok(Err(Error::Exception));
+            };
+            faces.push(face);
+        }
+        let (o, x, y) = (found.origin, found.x, found.y);
+        Ok(Ok(Some(CarriedLoop {
+            faces,
+            origin: [o.x, o.y, o.z],
+            x: [x.x, x.y, x.z],
+            y: [y.x, y.y, y.z],
+            outline: found.outline,
+            depth: found.depth,
+        })))
+    })?
 }
 
 /// The solid inside the outside surface a concave chamfer fills up to, within a box (the
