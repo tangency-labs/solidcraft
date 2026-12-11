@@ -6,9 +6,9 @@
 
 use std::collections::BTreeMap;
 
-use solidcraft_geom::prelude::*;
 use solidcraft_feature_cell_grid::data::CellGridSpec;
 use solidcraft_feature_cell_grid::route::{default_cell_grid, default_wall_anchor, plan_wall_cell_grid, unroll_wall_point};
+use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::cell_grid_wall::{SectorMaster, WallDepth};
 use solidcraft_kernel::api::record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel::{self as kernel, Body};

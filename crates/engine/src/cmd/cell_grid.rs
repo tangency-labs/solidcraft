@@ -10,7 +10,9 @@ use solidcraft_doc::{BodyName, CELL_GRID_MAX_SIDES, CELL_GRID_MIN_SIZE, CellGrid
 
 use super::CommandSpec;
 use super::face::FacesBody;
-use super::features::{add_face_feature, add_feature, check_expr, default_extrude_profiles, feature_sketch, point_param, sketch_key, sketch_profiles};
+use super::features::{
+    add_face_feature, add_feature, check_expr, default_extrude_profiles, feature_sketch, point_param, sketch_key, sketch_profiles,
+};
 use crate::params::{bad, bool_, expr, req_expr, str_, string_list};
 use crate::schema::cell_grid::CellGridParams;
 use crate::schema::features::FeatureResult;

@@ -1111,8 +1111,13 @@ fn cell_grid_wall_speed() {
                 .filter_map(|f| solidcraft_kernel::cylinder_wall(&b.body, f).ok())
                 .find(|w| (w.radius - 30.0).abs() < 1e-6)
                 .expect("the outside wall");
-            let mut spec =
-                CellGridSpec { shape: CellShape::Square, size: pitch - 2.0, web: 2.0, clip: Clip::Whole, ..solidcraft_feature_cell_grid::route::default_cell_grid() };
+            let mut spec = CellGridSpec {
+                shape: CellShape::Square,
+                size: pitch - 2.0,
+                web: 2.0,
+                clip: Clip::Whole,
+                ..solidcraft_feature_cell_grid::route::default_cell_grid()
+            };
             let t = std::time::Instant::now();
             spec.anchor = solidcraft_feature_cell_grid::route::default_wall_anchor(&wall, &spec).unwrap();
             let plan = solidcraft_feature_cell_grid::route::plan_wall_cell_grid(&wall, &spec, WallDepth::Through).unwrap();
@@ -1154,7 +1159,7 @@ fn cell_grid_wall_speed_two_grids() {
     // makes it), the command's time and the feature's ms.
     let grid = |s: &mut Session, r: f64| {
         use solidcraft_feature_cell_grid::data::{CellGridSpec, CellShape, Clip};
-    use solidcraft_kernel::api::record::cell_grid_wall::WallDepth;
+        use solidcraft_kernel::api::record::cell_grid_wall::WallDepth;
         let cells = {
             let st = s.model.state();
             let [b] = st.bodies.as_slice() else { panic!("one tube") };
@@ -1163,8 +1168,13 @@ fn cell_grid_wall_speed_two_grids() {
                 .find(|w| (w.radius - r).abs() < 1e-6)
                 .expect("the wall");
             let pitch = 2.0 * std::f64::consts::PI * r / 20.0;
-            let mut spec =
-                CellGridSpec { shape: CellShape::Square, size: pitch - 2.0, web: 2.0, clip: Clip::Whole, ..solidcraft_feature_cell_grid::route::default_cell_grid() };
+            let mut spec = CellGridSpec {
+                shape: CellShape::Square,
+                size: pitch - 2.0,
+                web: 2.0,
+                clip: Clip::Whole,
+                ..solidcraft_feature_cell_grid::route::default_cell_grid()
+            };
             spec.anchor = solidcraft_feature_cell_grid::route::default_wall_anchor(&wall, &spec).unwrap();
             solidcraft_feature_cell_grid::route::plan_wall_cell_grid(&wall, &spec, WallDepth::Through).unwrap().sectors.len()
         };
