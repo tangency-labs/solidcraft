@@ -904,7 +904,7 @@ pub const SECTIONS: &[Section] = &[
         promoted: 3,
         ids: &["joint.create", "joint.rigid_group", "joint.as_built", "assembly.constraint.create"],
     },
-    Section { tab: ASSEMBLE_MODE_TAB, panel: "POSITION", promoted: 2, ids: &["occurrence.ground", "occurrence.move"] },
+    Section { tab: ASSEMBLE_MODE_TAB, panel: "POSITION", promoted: 3, ids: &["occurrence.align", "occurrence.ground", "occurrence.move"] },
     Section { tab: ASSEMBLE_MODE_TAB, panel: "MOTION", promoted: 2, ids: &["explode.create", "joint.drive"] },
     Section { tab: ASSEMBLE_MODE_TAB, panel: "FINISH ASSEMBLE", promoted: 2, ids: &["assemble.finish", "assemble.cancel"] },
     Section {
@@ -1270,6 +1270,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("material.assign", "Material"),
     // The drawing's Annotate tab says Note; the model's says the same.
     ("note.add", "Note"),
+    ("occurrence.align", "Align"),
     ("occurrence.move", "Move"),
     ("parameters.change", "Parameters"),
     ("parameters.graph", "Param. Graph"),
