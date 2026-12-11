@@ -111,8 +111,9 @@ pub struct SaveParams {
     /// name (`part.sc` → `part.stl`, `part.3mf`, `part.step`), as `file.export` writes it with
     /// nothing selected and its default options. A file already there is replaced; each is
     /// written atomically. An export that fails is listed in the reply's `also_exported` with
-    /// its error and does not fail the save. A design with no bodies writes none. Default: none
-    /// (the desktop app adds the formats ticked in its Preferences when this is left out).
+    /// its error and does not fail the save. A design with no bodies writes none. Default: the
+    /// design's own choice (its `also_export` property), none when it has none; an empty list
+    /// writes none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "also_export_schema")]
     pub also_export: Option<Vec<String>>,
@@ -178,8 +179,9 @@ pub struct SaveAsParams {
     /// name (`part.sc` → `part.stl`, `part.3mf`, `part.step`), as `file.export` writes it with
     /// nothing selected and its default options. A file already there is replaced; each is
     /// written atomically. An export that fails is listed in the reply's `also_exported` with
-    /// its error and does not fail the save. A design with no bodies writes none. Default: none
-    /// (the desktop app adds the formats ticked in its Preferences when this is left out).
+    /// its error and does not fail the save. A design with no bodies writes none. Default: the
+    /// design's own choice (its `also_export` property), none when it has none; an empty list
+    /// writes none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "also_export_schema")]
     pub also_export: Option<Vec<String>>,

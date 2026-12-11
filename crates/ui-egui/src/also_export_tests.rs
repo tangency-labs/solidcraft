@@ -23,13 +23,16 @@ fn beside(path: &std::path::Path, extension: &str) -> std::path::PathBuf {
     path.with_extension(extension)
 }
 
-/// All three are off by default: a save writes the design and nothing else.
+/// The design's choice, as Design Properties' OK sets it (`document.metadata.set`).
+fn choose(h: &mut Harness, formats: &[&str]) {
+    h.app.run("document.metadata.set", json!({"key": "also_export", "value": formats})).unwrap();
+}
+
+/// A design is off until it says otherwise: a save writes the design and nothing else.
 #[test]
 fn off_by_default_a_save_writes_only_the_design() {
     let mut h = harness();
-    let p = &h.app.preferences;
-    assert!(!p.also_save_stl && !p.also_save_3mf && !p.also_save_step);
-    assert!(super::formats(p).is_empty());
+    assert!(h.app.session.doc.metadata.also_export().is_empty());
     let design = save_as(&mut h, "Plain.sc");
     assert!(design.is_file());
     for extension in ["stl", "3mf", "step"] {
@@ -37,21 +40,20 @@ fn off_by_default_a_save_writes_only_the_design() {
     }
 }
 
-/// Each format ticked is written beside the design with its name, after Save As and after
-/// Save; one not ticked is not.
+/// Each format the design has ticked is written beside it with its name, after Save As and
+/// after Save; one not ticked is not.
 #[test]
-fn each_ticked_format_is_written_beside_the_design() {
+fn each_format_the_design_ticked_is_written_beside_it() {
     let mut h = harness();
-    h.app.preferences.also_save_stl = true;
+    choose(&mut h, &["stl"]);
     let design = save_as(&mut h, "Bracket.sc");
     assert!(design.is_file());
     assert!(beside(&design, "stl").is_file());
     assert!(!beside(&design, "3mf").exists() && !beside(&design, "step").exists());
     assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
-    // Save (Ctrl+S) on the design's own file, with all three on: each is written, the STL
+    // Save (Ctrl+S) on the design's own file, with all three ticked: each is written, the STL
     // replaced by the newer design.
-    h.app.preferences.also_save_3mf = true;
-    h.app.preferences.also_save_step = true;
+    choose(&mut h, &["stl", "3mf", "step"]);
     h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 40, "corner": [50, 0, 0], "operation": "new"})).unwrap();
     let before = std::fs::metadata(beside(&design, "stl")).map(|m| m.len()).unwrap_or(0);
     crate::save_job::start(&mut h.app, "file.save", json!({}));
@@ -70,8 +72,7 @@ fn each_ticked_format_is_written_beside_the_design() {
 #[test]
 fn a_failed_export_says_why_and_the_save_stands() {
     let mut h = harness();
-    h.app.preferences.also_save_step = true;
-    h.app.preferences.also_save_stl = true;
+    choose(&mut h, &["stl", "step"]);
     // A folder where the STEP file would go.
     std::fs::create_dir(h.dir.join("Plate.step")).unwrap();
     let design = save_as(&mut h, "Plate.sc");
@@ -89,7 +90,7 @@ fn a_failed_export_says_why_and_the_save_stands() {
 #[test]
 fn no_exports_for_an_untitled_design_or_a_save_that_names_its_own() {
     let mut h = harness();
-    h.app.preferences.also_save_stl = true;
+    choose(&mut h, &["stl"]);
     let untitled = h.app.session.scratch();
     assert!(untitled.path.is_none());
     super::after_save(&mut h.app, untitled, None);
@@ -99,6 +100,13 @@ fn no_exports_for_an_untitled_design_or_a_save_that_names_its_own() {
     super::after_save(&mut h.app, named, Some(&json!({"also_export": ["step"]})));
     assert!(h.app.also_exports.is_empty());
     assert!(!h.dir.join("Named.stl").exists());
+    // The window's own save leaves them to the worker after it, and keeps a list it was given.
+    let mut params = json!({"path": "x.sc"});
+    super::not_in_the_save(&mut params);
+    assert_eq!(params["also_export"], json!([]));
+    let mut given = json!({"also_export": ["stl"]});
+    super::not_in_the_save(&mut given);
+    assert_eq!(given["also_export"], json!(["stl"]));
 }
 
 /// A second save of the same design while the first one's exports are being written waits for
@@ -106,7 +114,7 @@ fn no_exports_for_an_untitled_design_or_a_save_that_names_its_own() {
 #[test]
 fn a_newer_save_of_the_same_design_waits_for_the_one_writing() {
     let mut h = harness();
-    h.app.preferences.also_save_stl = true;
+    choose(&mut h, &["stl"]);
     let path = h.dir.join("Queue.sc").to_string_lossy().into_owned();
     for _ in 0..3 {
         let mut copy = h.app.session.scratch();
@@ -120,21 +128,36 @@ fn a_newer_save_of_the_same_design_waits_for_the_one_writing() {
     assert!(h.dir.join("Queue.stl").is_file());
 }
 
-/// The three checkboxes are in Preferences › General › Files, off, and ticking one turns that
-/// format on, as `ui.prefs` reads it.
+/// The three checkboxes are rows of Design Properties, off for a design without the choice;
+/// ticking them and OK saves the choice in the design in one undo step, and the next save
+/// follows it. Unticking them all removes it.
 #[test]
-fn the_checkboxes_are_files_preferences() {
+fn design_properties_sets_the_designs_choice() {
     let mut h = harness();
-    h.call("ui.prefs", json!({"language": "en", "open": "General"}));
-    h.frames(5);
-    for (handle, on) in
-        [("prefs:also_save_stl", (true, false, false)), ("prefs:also_save_3mf", (true, true, false)), ("prefs:also_save_step", (true, true, true))]
-    {
-        crate::prefs::reveal_preference(&mut h, handle);
-        h.step(&json!({"click": {"handle": handle}})).unwrap();
-        h.frames(2);
-        let p = &h.app.preferences;
-        assert_eq!((p.also_save_stl, p.also_save_3mf, p.also_save_step), on, "{handle}");
+    h.app.preferences.language = "en".into();
+    crate::design_properties::open(&mut h.app);
+    h.frames(2);
+    for label in ["Also save as STL", "Also save as 3MF", "Also save as STEP"] {
+        assert!(h.widget(label).is_some(), "{label}");
     }
-    assert_eq!(h.call("ui.prefs", json!({}))["result"]["also_save_step"], json!(true));
+    assert_eq!(h.app.design_properties.as_ref().unwrap().also, [false; 3]);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click": {"handle": "design_properties:also_save_stl"}})).unwrap();
+    h.frames(1);
+    h.step(&json!({"click": {"handle": "design_properties:also_save_step"}})).unwrap();
+    h.frames(1);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert_eq!(h.app.session.doc.metadata.also_export(), ["stl", "step"]);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    let design = save_as(&mut h, "Chosen.sc");
+    assert!(beside(&design, "stl").is_file() && beside(&design, "step").is_file() && !beside(&design, "3mf").exists());
+    crate::design_properties::open(&mut h.app);
+    h.frames(2);
+    assert_eq!(h.app.design_properties.as_ref().unwrap().also, [true, false, true]);
+    h.step(&json!({"click": {"handle": "design_properties:also_save_stl"}})).unwrap();
+    h.frames(1);
+    h.step(&json!({"click": {"handle": "design_properties:also_save_step"}})).unwrap();
+    h.frames(1);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert_eq!(h.app.session.doc.metadata.get("also_export"), None);
 }

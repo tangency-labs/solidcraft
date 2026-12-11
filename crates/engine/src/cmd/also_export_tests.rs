@@ -146,3 +146,33 @@ fn also_export_takes_only_stl_3mf_and_step() {
     assert_eq!(super::sibling_path("/a/b/part.v2.sc", "stl"), Path::new("/a/b/part.v2.stl").to_string_lossy());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The choice is the design's own: saved in it, followed by every save that names none, and
+/// kept through a reopen; a save's own list (empty for none) wins.
+#[test]
+fn a_save_follows_the_designs_own_choice() {
+    let dir = folder("per-design");
+    let design = dir.join("part.sc");
+    let design_path = design.to_string_lossy().into_owned();
+    let mut s = plate();
+    save(&mut s, "document.metadata.set", json!({"key": "also_export", "value": ["step", "stl"]}));
+    let reply = save(&mut s, "file.save_as", json!({"path": design_path}));
+    let formats: Vec<&str> = reply["also_exported"].as_array().into_iter().flatten().filter_map(|e| e["format"].as_str()).collect();
+    assert_eq!(formats, ["stl", "step"], "{reply}");
+    assert_eq!(names(&dir), ["part.sc", "part.step", "part.stl"]);
+    // Reopened, the design still has it.
+    let mut reopened = Session::default();
+    save(&mut reopened, "doc.open", json!({"path": design_path}));
+    assert_eq!(reopened.doc.metadata.also_export(), ["stl", "step"]);
+    std::fs::remove_file(dir.join("part.stl")).unwrap_or_else(|e| panic!("{e}"));
+    let none = save(&mut reopened, "file.save", json!({"also_export": []}));
+    assert!(none.get("also_exported").is_none(), "{none}");
+    assert!(!dir.join("part.stl").exists(), "an empty list writes none");
+    save(&mut reopened, "file.save", json!({}));
+    assert!(dir.join("part.stl").is_file(), "the design's choice again");
+    // Turned off in the design: a save writes only the design.
+    save(&mut reopened, "document.metadata.set", json!({"key": "also_export", "value": []}));
+    let off = save(&mut reopened, "file.save", json!({}));
+    assert!(off.get("also_exported").is_none(), "{off}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

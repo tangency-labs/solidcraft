@@ -1,7 +1,8 @@
-//! Also save as STL, 3MF or STEP: once a design is saved, the same design exported beside it,
-//! `<folder>/<design's file name>.stl`, `.3mf` or `.step`, for each format asked for. The
-//! window asks for the formats ticked in Preferences › General › Files; `file.save` and
-//! `file.save_as` take them as `also_export`.
+//! Also save as STL, 3MF or STEP, per design: once a design is saved, the same design exported
+//! beside it, `<folder>/<design's file name>.stl`, `.3mf` or `.step`, for each format asked for.
+//! The design keeps its own choice in its properties (`metadata.also_export`, set in Design
+//! Properties or with `document.metadata.set`); `file.save` and `file.save_as` follow it, and a
+//! save that names its own `also_export` (an empty list for none) wins.
 //!
 //! Each file is written by `file.export` with nothing selected and its default options, the
 //! same export File › Export writes. It goes to a private folder beside the design first and
@@ -19,10 +20,11 @@ use crate::{Result, Session};
 pub const FORMATS: [(&str, &str); 3] = [("stl", "stl"), ("3mf", "3mf"), ("step", "step")];
 
 /// `also_export` as `cmd` reads it: a list of `stl`, `3mf` and `step` (any case, each once),
-/// in the order [`FORMATS`] lists them. Left out, `null` or empty: none.
-pub(crate) fn formats(cmd: &str, p: &Value) -> Result<Vec<&'static str>> {
+/// in the order [`FORMATS`] lists them; an empty list is none. Left out or `null`: the design's
+/// own choice (`metadata.also_export`), none when it has none.
+pub(crate) fn formats(cmd: &str, p: &Value, s: &Session) -> Result<Vec<&'static str>> {
     let list = match p.get("also_export") {
-        None | Some(Value::Null) => return Ok(Vec::new()),
+        None | Some(Value::Null) => return Ok(s.doc.metadata.also_export()),
         Some(Value::Array(list)) => list,
         Some(_) => return Err(bad(cmd, "`also_export` must be a list of formats: stl, 3mf, step")),
     };

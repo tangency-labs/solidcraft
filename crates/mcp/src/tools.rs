@@ -785,7 +785,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "path": string("Path to save to, e.g. part.sc (default: the current file)"),
                     "format": {"type": "string", "enum": ["container", "json"], "description": "Design encoding (default: JSON for .json, container otherwise)"},
                     "overwrite": {"type": "boolean", "description": "Replace the design's file even though another program or computer changed it since it was opened or saved; without it that save is refused (default false)"},
-                    "also_export": {"type": "array", "items": {"type": "string", "enum": ["stl", "3mf", "step"]}, "description": "Once the design is written, also export it beside the design file with the same base name (part.sc: part.stl, part.3mf, part.step), as File > Export writes the whole design; files already there are replaced. A failed export is listed in also_exported and does not fail the save. Left out, the desktop app writes the formats ticked in Preferences > General > Files"}
+                    "also_export": {"type": "array", "items": {"type": "string", "enum": ["stl", "3mf", "step"]}, "description": "Once the design is written, also export it beside the design file with the same base name (part.sc: part.stl, part.3mf, part.step), as File > Export writes the whole design; files already there are replaced. A failed export is listed in also_exported and does not fail the save. Left out, the save follows the design's own choice (its also_export property, set in Design Properties or with document.metadata.set); [] writes none"}
                 }),
                 &[],
             ),

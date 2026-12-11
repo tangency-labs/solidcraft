@@ -1,6 +1,7 @@
-//! Also save as STL, 3MF and STEP (Preferences › General › Files, all off by default): once the
-//! window's Save, Save As or Save All, or an agent's save, has written a design to its file, the
-//! design is exported beside it with the same base name, one file per format ticked
+//! Also save as STL, 3MF and STEP, per design (Design Properties, all off by default; the
+//! design's own `also_export` property): once the window's Save, Save As or Save All, or an
+//! agent's save, has written a design to its file, the design is exported beside it with the
+//! same base name, one file per format the design has ticked
 //! (`solidcraft_engine::cmd::also_export`). The exports run on a worker after the design file is
 //! safely written, so the save itself is never held up; a failed export is said on the status
 //! line and in Messages, and the save stays done. Autosave writes only the recovery copy, never
@@ -12,11 +13,16 @@ use solidcraft_engine::Session;
 use solidcraft_engine::schema::save::AlsoExported;
 
 use crate::SolveApp;
-use crate::prefs::Prefs;
 
-/// The formats ticked, as `file.save`'s `also_export` names them.
-pub(crate) fn formats(p: &Prefs) -> Vec<&'static str> {
-    [("stl", p.also_save_stl), ("3mf", p.also_save_3mf), ("step", p.also_save_step)].into_iter().filter(|(_, on)| *on).map(|(f, _)| f).collect()
+/// The save command's own params from the window: the design's Also save as files are left to
+/// [`after_save`], on a worker of their own, so the save does not wait for them. A save that
+/// names its own `also_export` keeps it.
+pub(crate) fn not_in_the_save(params: &mut Value) {
+    if let Some(given) = params.as_object_mut()
+        && given.get("also_export").is_none_or(Value::is_null)
+    {
+        given.insert("also_export".into(), Value::Array(Vec::new()));
+    }
 }
 
 /// The exports of one save: being written, or waiting for an earlier save of the same design
@@ -36,13 +42,14 @@ struct Job {
 }
 
 /// Start the exports for a save that wrote `copy` (the session the save ran on, now its file's)
-/// with `params`. Nothing when no format is ticked, the save named its own `also_export` (the
-/// command wrote those), the design has no file, or this is the browser.
+/// with `params` (an agent's, as it sent them). Nothing when the design has ticked no format,
+/// the save named its own `also_export` (the command wrote those), the design has no file, or
+/// this is the browser.
 pub(crate) fn after_save(app: &mut SolveApp, copy: Session, params: Option<&Value>) {
     if params.is_some_and(|p| p.get("also_export").is_some_and(|v| !v.is_null())) {
         return;
     }
-    let formats = formats(&app.preferences);
+    let formats = copy.doc.metadata.also_export();
     let Some(path) = copy.path.clone().filter(|_| !formats.is_empty() && !cfg!(target_arch = "wasm32")) else { return };
     // STEP as File › Export writes it: cadmpeg's writer while that preference is on.
     let writer = app.preferences.cadmpeg_export.then_some("cadmpeg");

@@ -188,7 +188,9 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
         // This is the user's own Save: only this path may sign with the keyring.
         copy.signing_allowed = true;
         let (tx, rx) = std::sync::mpsc::channel();
-        let given = params.clone();
+        // The design's Also save as files are written after the save, by `also_export`.
+        let mut given = params.clone();
+        crate::also_export::not_in_the_save(&mut given);
         let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         let watching = progress.clone();
         // The save's notices are in the window's language, as an open's are.
@@ -257,7 +259,9 @@ pub(crate) fn start_control(app: &mut SolveApp, command: &'static str, req: &cra
             copy.param_check = level;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let run = params.clone();
+        // An agent's save that names no `also_export` follows the design's: written after it.
+        let mut run = params.clone();
+        crate::also_export::not_in_the_save(&mut run);
         let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         let watching = progress.clone();
         let language = solidcraft_ui_text::language();
@@ -394,7 +398,7 @@ pub(crate) fn start_host_default(app: &mut SolveApp, command: &'static str, mut 
 pub(crate) fn start_host(
     app: &mut SolveApp,
     command: &'static str,
-    params: Value,
+    mut params: Value,
     reply: Option<Sender<Value>>,
     check: Option<solidcraft_engine::schema::ParamCheck>,
 ) -> Result<(), String> {
@@ -402,6 +406,8 @@ pub(crate) fn start_host(
         return Err("a file operation is in progress".into());
     }
     let persist = app.services.persist_design.as_ref().ok_or("no host design storage")?;
+    // The browser keeps only the design file: no Also save as files beside it.
+    crate::also_export::not_in_the_save(&mut params);
     crate::print_face_ui::sync(&mut app.session, &app.preferences);
     let original_path = app.session.path.clone();
     let original_name = app.session.doc.name.clone();
@@ -813,6 +819,7 @@ pub fn start_all(app: &mut SolveApp) -> bool {
     if let Some(given) = params.as_object_mut() {
         given.entry("preview").or_insert(Value::Bool(true));
     }
+    crate::also_export::not_in_the_save(&mut params);
     let (targets, skipped) = collect_save_all_targets(app);
     if targets.is_empty() {
         report_save_all_status(app, &[], &skipped, &[], 0);
