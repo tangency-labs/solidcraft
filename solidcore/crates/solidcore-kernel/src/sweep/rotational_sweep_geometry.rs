@@ -459,11 +459,13 @@ pub(crate) fn ends_on_axis(
             }
         }
         let (point, weight) = spline.control_point(form, index)?;
-        // The end is that control point only where the curve is clamped. Bound the
-        // control point's own move, since that is what bounds the change in the curve.
-        if !(point.distance(end) <= EFF_ZERO * (1.0 + end.max_dimension())
-            && distance(point, foot).at_most(tolerance).is_yes())
-        {
+        if circle_normal.is_some() {
+            // At a unit weight the stored homogeneous coordinates equal the
+            // Euclidean coordinates, including after the displacement.
+            if weight != 1.0 || !distance(point, foot).at_most(tolerance).is_yes() {
+                continue;
+            }
+        } else if point.distance(end) > EFF_ZERO * (1.0 + end.max_dimension()) {
             continue;
         }
         let target = moved.get_or_insert_with(|| spline.clone());
