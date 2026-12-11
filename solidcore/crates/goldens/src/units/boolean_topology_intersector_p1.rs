@@ -60,7 +60,9 @@ use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::geom::object::{ObjectRef, ShapeMember};
 use solidcore::geom::solution_array::{ObjectKind, Solution, SolutionArray, SolutionObject};
-use solidcore::geom::tol::{update_object_tolerance, zone_tol3d, TopologyToUpdate, UNINIT_TOL};
+use solidcore::geom::tol::{
+    update_object_tolerance_within, zone_tol3d, TopologyToUpdate, UNINIT_TOL,
+};
 use solidcore::intersect::curve_class::p1::{CurveClassification, CurveInterval};
 use solidcore::intersect::curve_class::p5::ClassGeometryMut;
 use solidcore::intersect::curve_class::p6::{MergeContext, MergeIntervalBrep};
@@ -1784,6 +1786,7 @@ impl IntersectorBrep<H> for Two {
         this_gap: f64,
         this_tol: f64,
         check_gaps: bool,
+        neighbour_tol: f64,
     ) -> solidcore::Result<()> {
         let target = match topo.kind {
             K_VERTEX => TopologyToUpdate::Vertex(vid(topo)),
@@ -1792,7 +1795,15 @@ impl IntersectorBrep<H> for Two {
             _ => return Err(invalid("UpdateObjectTolerance of a non-topology object")),
         };
         let b = self.brep_m(topo)?;
-        update_object_tolerance(k, b, Some(target), this_gap, this_tol, check_gaps)
+        update_object_tolerance_within(
+            k,
+            b,
+            Some(target),
+            this_gap,
+            this_tol,
+            check_gaps,
+            neighbour_tol,
+        )
     }
     fn vertex_is_shell_vertex(&self, vertex: H) -> solidcore::Result<bool> {
         vx::is_shell_vertex(self.brep_r(vertex)?, vid(vertex))

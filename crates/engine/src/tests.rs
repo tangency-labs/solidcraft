@@ -8682,6 +8682,37 @@ fn revolve_two_sides_130_and_40_builds_like_40_and_130() {
     }
 }
 
+/// A through cut along a cubic sketch spline keeps one curved wall, which Shell can offset.
+#[test]
+fn a_sketch_spline_cut_keeps_one_wall_and_shells_at_two_mm() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[-10,15],[10,17],[30,13],[50,15]], "connect": false}));
+    run(&mut s, "sketch.line", json!({"points": [[50,15],[50,40],[-10,40],[-10,15]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "operation": "cut"}));
+    let before = volume(&mut s);
+    // x(t) = -10 + 60t. The cubic's displacement from y=15 is
+    // 6t(1-t)(1-2t), odd about t=1/2: its integral over x=0..40 vanishes.
+    assert!(rel(before, 40.0 * 15.0 * 20.0) < 1e-6, "{before}");
+    {
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let body = &state.bodies[0].body;
+        assert_eq!(body.face_count(), 6, "one spline wall, three straight walls and two caps");
+        assert!(body.is_manifold_solid().unwrap());
+    }
+    run(&mut s, "solid.shell", json!({"faces": [[20,7,20]], "thickness": 2}));
+    let after = volume(&mut s);
+    // The spline stays above y=14. The cavity therefore contains the box
+    // x=2..38, y=2..12, z=2..20, strictly inside its offset walls.
+    assert!(after > 0.0 && after < before - 36.0 * 10.0 * 18.0, "{after} of {before}");
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    assert!(state.bodies[0].body.is_manifold_solid().unwrap());
+}
+
 /// Shell Inside, Outside and Both, and a tangent chain of open faces.
 #[test]
 fn shell_directions_and_tangent_chain() {
@@ -9262,6 +9293,37 @@ fn a_hole_whose_two_points_merge_keeps_the_face_names_of_the_surviving_point() {
     let names: Vec<&str> = faces["faces"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
     assert!(names.iter().any(|n| n.contains(":point:l1.end:")), "{names:?}");
     assert!(!names.iter().any(|n| n.contains("c1.center")), "{names:?}");
+}
+
+/// Refs #1865: a quarter annulus shares both cylindrical walls with a tube.
+/// The union keeps 20 mm of the full annulus and 10 mm of the quarter:
+/// V = π (20² − 15²) (20 + 10/4), with no faceted approximation.
+#[test]
+fn combine_tube_and_overlapping_quarter_sector() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 15}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "T", "profiles": [{"point": [17.5, 0]}], "distance": 20, "body_name": "Tube"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[15, 0], [20, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [20, 0], "end": [0, 20]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 20], [0, 15]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [15, 0], "end": [0, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "S", "profiles": [{"point": [12.374, 12.374]}], "distance": 20, "operation": "new_body", "body_name": "Sector"}),
+    );
+    run(&mut s, "solid.combine", json!({"target": "Tube", "tools": ["Sector"], "operation": "join"}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+    let want = PI * (20.0 * 20.0 - 15.0 * 15.0) * (20.0 + 10.0 / 4.0);
+    let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(rel(volume, want) < 1e-9, "{volume} vs {want}");
 }
 
 /// Combine keeps its tools on request and can put its result in a new component.
@@ -11734,6 +11796,36 @@ fn extrude_taper_sign_sets_far_face_size() {
         let area = far["area"].as_f64().unwrap();
         assert!((area - width * width).abs() < 1e-6, "{angle} deg: {far}");
         assert_eq!(area > 100.0, angle > 0.0);
+    }
+}
+
+/// #29562: a circle of radius 10 on a plane through the origin tilted `t` about x (its y axis
+/// (0, cos t, sin t), its normal n = (0, -sin t, cos t)), extruded 30 with a taper of -3 deg, is
+/// a cone's frustum about n from radius 10 to r = 10 - 30 tan 3°: one cone side, its volume
+/// π h (R² + R r + r²) / 3 and its centre of mass on n at h (R² + 2 R r + 3 r²) / (4 (R² + R r +
+/// r²)) from the base. Below about 11.5° of tilt the taper rose straight up, its side some other
+/// surface and its centre over the sketch's.
+#[test]
+fn a_tapered_extrude_on_a_tilted_plane_rises_along_its_normal() {
+    let (big, h) = (10.0_f64, 30.0_f64);
+    let small = big - h * 3f64.to_radians().det_tan();
+    let sum = big * big + big * small + small * small;
+    let volume_exact = PI * h * sum / 3.0;
+    let along = h * (big * big + 2.0 * big * small + 3.0 * small * small) / (4.0 * sum);
+    for tilt in [8.0_f64, 3.0, 11.0, 20.0] {
+        let (sin, cos) = tilt.to_radians().det_sin_cos();
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, cos, sin]}}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": big}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": h, "taper": "-3 deg", "body_name": "Frustum"}));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let body = &m["bodies"][0];
+        assert_eq!(body["face_types"]["cone"], json!(1), "{tilt} deg: {body}");
+        assert!(rel(body["volume_mm3"].as_f64().unwrap(), volume_exact) < 1e-6, "{tilt} deg: {body}");
+        let c: Vec<f64> = body["center_of_mass"].as_array().unwrap().iter().filter_map(Value::as_f64).collect();
+        let expect = [0.0, -sin * along, cos * along];
+        assert!(c.iter().zip(expect).all(|(a, b)| (a - b).abs() < 1e-6), "{tilt} deg: {c:?} against {expect:?}");
     }
 }
 

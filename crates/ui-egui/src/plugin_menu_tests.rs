@@ -667,7 +667,8 @@ fn plugin_schema_edits_through_a_headless_host_preserve_bounds_and_choice_values
     expected["module"] = json!(4.5);
     expected["pressure_angle"] = json!("25");
     for (field, input) in &mut fields {
-        let (browse, edited) = form_fields::describe_field(&app, &mut GearEditor(app.session.doc.units.clone()), &plugin, field, input, Vec::new());
+        let (browse, edited, _) =
+            form_fields::describe_field(&app, &mut GearEditor(app.session.doc.units.clone()), &plugin, field, input, Vec::new());
         assert!(!browse);
         assert_eq!(edited, matches!(field.key.as_str(), "module" | "pressure_angle"));
     }
@@ -805,6 +806,42 @@ fn font_fields_send_full_names_and_keep_string_constraints() {
     for property in [json!({"type":"number","x-solidcraft-font":true}), json!({"type":"string","x-solidcraft-font":false})] {
         assert!(form(&json!({"properties":{"font":property}})).is_none());
     }
+}
+
+#[test]
+fn highlighted_font_is_used_only_for_preview() {
+    let schema = json!({"type":"object","properties":{
+        "font":{"type":"string","x-solidcraft-font":true,"default":"Liberation Sans"},
+        "wording":{"type":"string","default":"Welcome",
+            "x-solidcraft-visible-when":{"field":"font","eq":"Arial"}}
+    }});
+    let fields = form(&schema).unwrap();
+    let preview = fields_with_preview_font(&fields, "font", "Arial").unwrap();
+    assert_eq!(params(&preview), Ok(json!({"font":"Arial","wording":"Welcome"})));
+    assert_eq!(params(&fields), Ok(json!({"font":"Liberation Sans"})));
+}
+
+#[test]
+fn guarded_preview_validates_the_highlight_instead_of_the_empty_font() {
+    let mut h = box_and_pick_plugin();
+    let mut command = entry("label", "edit", json!([]));
+    command.input_schema = json!({"type":"object","required":["font"],"properties":{
+        "font":{"type":"string","x-solidcraft-font":true,"minLength":1}
+    }});
+    h.app.plugin_menu.listed = vec![listed("labels", vec![command])];
+    open_form(&mut h.app, "labels", "label", &json!({"font":""})).unwrap();
+    checked_prefill(&h.app);
+    let dialog = h.app.plugin_menu.dialog().unwrap();
+    let highlight = ("font".to_owned(), "Arial".to_owned());
+    assert!(dialog.ready(&h.app).is_err());
+    let _ = dialog.ready_with_font_preview(&h.app, Some(&highlight));
+    let mut validation = dialog.preview_validation.lock().unwrap();
+    let running = validation.running.take().unwrap();
+    let errors = running.reply.recv().unwrap();
+    validation.cached = Some(CachedValidation { key: running.key.clone(), errors });
+    drop(validation);
+    assert_eq!(dialog.ready_with_font_preview(&h.app, Some(&highlight)), Ok(json!({"font":"Arial"})));
+    assert!(dialog.ready(&h.app).is_err());
 }
 
 #[test]
@@ -1808,6 +1845,36 @@ fn dialog_hook_hints_show_under_their_field_while_the_reply_stands() {
     assert!(!drawn(&h, &mut dialog).iter().any(|t| t == hint));
 }
 
+/// #29076: a slow plugin preview says it is being made, under the Preview box; a preview that
+/// has only just started shows no line, so the rows under it do not jump.
+#[test]
+fn a_slow_plugin_preview_says_it_is_being_made() {
+    let mut h = crate::scenario::Harness::new();
+    let mut command = entry("carve", "edit", json!([]));
+    command.input_schema = json!({"type":"object","properties":{"depth":{"type":"number","title":"Depth","default":2}}});
+    h.app.plugin_menu.listed = vec![listed("carve", vec![command])];
+    h.app.plugin_menu.loaded = true;
+    h.app.home.open = false;
+    open_entry(&mut h.app, 0, 0);
+    let line = tr!("ui.plugin_preview_working");
+    let drawn = |h: &mut crate::scenario::Harness| {
+        let mut dialog = h.app.plugin_menu.dialogs.pop().unwrap();
+        h.app.plugin_menu.previewed = Some(dialog.id);
+        let output = form_frame(&h.ctx, |ui| {
+            let _ = body(&h.app, ui, &mut dialog, None, &mut None, &mut None);
+        });
+        h.app.plugin_menu.dialogs.push(dialog);
+        crate::test_support::text_shapes(&output).any(|t| t.galley.text() == line)
+    };
+    assert!(!drawn(&mut h), "nothing runs: no line");
+    let _fresh = h.app.preview.plugin_run_for_tests(50.0);
+    assert!(!drawn(&mut h), "a preview just started shows no line");
+    let _slow = h.app.preview.plugin_run_for_tests(2_000.0);
+    assert!(drawn(&mut h), "a slow preview says it is being made");
+    h.app.plugin_menu.dialogs[0].preview = false;
+    assert!(!drawn(&mut h), "Preview off: no line");
+}
+
 #[test]
 fn dialog_hook_defaults_take_precedence_after_computed_controllers_change() {
     let schema = json!({"type":"object","properties":{
@@ -1874,6 +1941,62 @@ fn dialog_hook_narrowing_preserves_an_edited_choice_until_the_user_selects_an_av
         assert_eq!(fields.iter().find(|(f, _)| f.key == "size").unwrap().1, Input::Choice(Some(2)), "picker indices map to schema indices");
         assert_eq!(params(fields).unwrap()["size"], "large");
     }
+}
+
+#[test]
+fn dialog_hook_lists_a_strings_choices_by_title_and_sends_the_chosen_value() {
+    let mut h = hook_dialog_harness();
+    let plugin = &mut h.app.plugin_menu.listed[0];
+    plugin.entries[0].input_schema["properties"]["tool"] = json!({"type":"string","title":"Tool","default":"T9","x-solidcraft-choices":"hook"});
+    h.app.plugin_menu.dialogs.clear();
+    open_entry(&mut h.app, 0, 0);
+    let drawn = |h: &crate::scenario::Harness, dialog: &mut EntryDialog| {
+        let output = form_frame(&h.ctx, |ui| {
+            let _ = body(&h.app, ui, dialog, None, &mut None, &mut None);
+        });
+        crate::test_support::text_shapes(&output).map(|t| t.galley.text().to_owned()).collect::<Vec<_>>()
+    };
+    let mut dialog = h.app.plugin_menu.dialogs.pop().unwrap();
+    let field = &dialog.fields.as_ref().unwrap().iter().find(|(f, _)| f.key == "tool").unwrap().0;
+    assert!(field.listed && matches!(field.kind, Kind::Text { .. }), "a text box until the hook lists choices");
+    assert!(!drawn(&h, &mut dialog).iter().any(|t| t == "T2 1/4 in end mill"));
+    let update = solidcraft_engine::plugin::dialog::apply(
+        &dialog.hook.as_ref().unwrap().schema,
+        &json!({"width":1,"size":"large","tool":"T9"}),
+        &Default::default(),
+        Some(r#"{"tool":{"choices":[{"const":"T2","title":"T2 1/4 in end mill"},{"const":"T8","title":"T8 60 deg V-bit"}]}}"#),
+        false,
+    )
+    .unwrap();
+    assert!(update.warning.is_none());
+    assert!(apply_hook_reply(&mut dialog, 0, update));
+    let texts = drawn(&h, &mut dialog);
+    assert!(texts.iter().any(|t| t == "T9"), "a value the list doesn't offer stays shown: {texts:?}");
+    h.app.plugin_menu.dialogs.push(dialog);
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"plugin_dialog:field:tool"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:Tool:T8 60 deg V-bit"}})).unwrap();
+    let fields = h.app.plugin_menu.dialog().unwrap().fields.as_ref().unwrap();
+    assert_eq!(params(fields).unwrap()["tool"], "T8", "the title is shown, the value sent");
+    // A listed empty value is sent when chosen, as a declared `""` const is.
+    let mut dialog = h.app.plugin_menu.dialogs.pop().unwrap();
+    let update = solidcraft_engine::plugin::dialog::apply(
+        &dialog.hook.as_ref().unwrap().schema,
+        &json!({"width":1,"size":"large","tool":"T8"}),
+        &Default::default(),
+        Some(r#"{"tool":{"choices":[{"const":"","title":"No tool"},{"const":"T8","title":"T8 60 deg V-bit"}]}}"#),
+        false,
+    )
+    .unwrap();
+    assert!(update.warning.is_none());
+    let generation = dialog.hook.as_ref().unwrap().generation;
+    assert!(apply_hook_reply(&mut dialog, generation, update));
+    h.app.plugin_menu.dialogs.push(dialog);
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"plugin_dialog:field:tool"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:Tool:No tool"}})).unwrap();
+    let fields = h.app.plugin_menu.dialog().unwrap().fields.as_ref().unwrap();
+    assert_eq!(params(fields).unwrap()["tool"], "", "the empty choice is sent, not left out");
 }
 
 #[test]
@@ -2887,6 +3010,25 @@ fn plugin_ribbon_slot_labels_and_model_tab_opt_out() {
     assert_eq!(model_buttons.len(), 1);
     assert_eq!(model_buttons[0].id, "plugin_entry:mold:overview");
     assert_eq!(model_buttons[0].label, "개요");
+}
+
+/// #29501: a standalone ribbon button with no label of its own shows its entry's schema title,
+/// not its raw id; an entry with no title still shows its id, and a label still wins. (A slot
+/// name other than a tab name or "Model" is still read as the label, as before.)
+#[test]
+fn a_ribbon_button_shows_its_entrys_title_before_its_id() {
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let mut gear = entry("make_gear", "edit", json!([{"kind":"ribbon","name":"Model"}]));
+    gear.input_schema = json!({"type":"object","title":"Spur Gear"});
+    let plain = entry("make_rack", "edit", json!([{"kind":"ribbon","name":"Model"}]));
+    let mut labelled = entry("make_worm", "edit", json!([{"kind":"ribbon","name":"Model","label":"Worm"}]));
+    labelled.input_schema = json!({"type":"object","title":"Worm Gear"});
+    app.plugin_menu.listed = vec![listed("gears", vec![gear, plain, labelled])];
+    let buttons = ribbon_buttons(&app);
+    let label = |id: &str| buttons.iter().find(|b| b.id == format!("plugin_entry:gears:{id}")).map(|b| (b.label.clone(), b.name.clone()));
+    assert_eq!(label("make_gear"), Some(("Spur Gear".to_owned(), "gears plugin: Spur Gear".to_owned())), "{buttons:?}");
+    assert_eq!(label("make_rack").map(|l| l.0), Some("make_rack".to_owned()), "no title: the id, as before");
+    assert_eq!(label("make_worm").map(|l| l.0), Some("Worm".to_owned()), "a label still wins");
 }
 
 #[test]

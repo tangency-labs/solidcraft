@@ -139,6 +139,105 @@ fn a_grouped_modelled_thread_is_listed_by_model_threads() {
     assert_eq!(bodies.len(), 2, "both grouped modelled threads are listed: {listed}");
 }
 
+/// What a rename may change in a state: each body's name and face names, and the threads.
+fn named(st: &solidcraft_doc::ModelState) -> Value {
+    let bodies: Vec<Value> = st.bodies.iter().map(|b| json!([b.name, *solidcraft_doc::naming::face_names(b)])).collect();
+    json!({"bodies": bodies, "cosmetic": st.threads, "modelled": st.modelled_threads})
+}
+
+/// The names of the state after every feature.
+fn every_name(s: &Session) -> Vec<Value> {
+    s.model.results.iter().map(|r| named(&r.state)).collect()
+}
+
+/// #30458: renaming a threaded body evaluated the whole design again. Its threads take the new
+/// name instead, as in the renamed design evaluated afresh, and so do undo and redo.
+#[test]
+fn renaming_a_threaded_body_evaluates_nothing() {
+    for modeled in [false, true] {
+        let cases: [&[(&str, Value)]; 3] = [
+            &[
+                ("solid.cylinder", json!({"diameter":8,"height":12,"body_name":"Bolt"})),
+                ("solid.thread", json!({"face":[4,0,6],"designation":"M8","modeled":modeled})),
+            ],
+            &[
+                ("solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Bolt"})),
+                ("solid.hole", json!({"position":[10,10,10],"direction":[0,0,-1],"thread":"M6","modeled":modeled})),
+                ("solid.box", json!({"length":4,"width":4,"height":4,"corner":[0,0,10],"operation":"join"})),
+            ],
+            &[
+                ("solid.cylinder", json!({"diameter":8,"height":12,"body_name":"Bolt"})),
+                ("solid.thread", json!({"face":[4,0,6],"designation":"M8","modeled":modeled})),
+                ("solid.pattern.rectangular", json!({"bodies":["Bolt"],"dir1":[1,0,0],"count1":3,"spacing1":20})),
+            ],
+        ];
+        for (case, commands) in cases.into_iter().enumerate() {
+            let what = format!("case {case}, modeled {modeled}");
+            let mut s = Session::default();
+            for (command, params) in commands {
+                run(&mut s, command, params.clone());
+            }
+            let before = every_name(&s);
+            assert!(before.last().unwrap().to_string().contains("\"body\":\"Bolt\""), "{what}: threaded: {before:?}");
+            s.evaluations = 0;
+            run(&mut s, "body.rename", json!({"body":"Bolt","name":"Screw"}));
+            assert_eq!(s.evaluations, 0, "{what}: a rename evaluates nothing");
+            let after = every_name(&s);
+            assert!(!after.last().unwrap().to_string().contains("\"Bolt\""), "{what}: {after:?}");
+            let mut fresh = Session::new((*s.doc).clone());
+            fresh.refresh();
+            assert_eq!(every_name(&fresh), after, "{what}: as evaluating the renamed design");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(every_name(&s), before, "{what}: undo");
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(every_name(&s), after, "{what}: redo");
+            assert_eq!(s.evaluations, 0, "{what}: nor do its undo and redo");
+            s.refresh();
+            assert_eq!(s.model.last_recomputed, 0, "{what}: the next evaluation reuses every result");
+        }
+    }
+}
+
+/// #30458: renaming several threaded bodies at once keeps every result; where the bodies' names
+/// can't just change (a message quotes one), the design is evaluated once, not once per body.
+#[test]
+fn renaming_several_bodies_evaluates_the_design_once_at_most() {
+    let mut s = Session::default();
+    for (i, name) in ["P", "l", "a"].into_iter().enumerate() {
+        run(&mut s, "solid.cylinder", json!({"base":[20 * i,0,0],"diameter":8,"height":12,"operation":"new","body_name":name}));
+        run(&mut s, "solid.thread", json!({"face":[20 * i + 4,0,6],"designation":"M8","modeled":true}));
+    }
+    let rename = |s: &mut Session| {
+        run(s, "body.rename", json!({"bodies":["P","l","a"],"name":"Screw"}));
+        let after = every_name(s);
+        for name in ["Screw", "Screw (2)", "Screw (3)"] {
+            assert!(
+                s.model.state().body(name).is_some_and(|_| after.last().unwrap()["modelled"].to_string().contains(&format!("\"{name}\""))),
+                "{after:?}"
+            );
+        }
+        let mut fresh = Session::new((*s.doc).clone());
+        fresh.refresh();
+        assert_eq!(every_name(&fresh), after, "as evaluating the renamed design");
+        assert_eq!(
+            s.model.results.iter().map(|r| (&r.error, &r.warning)).collect::<Vec<_>>(),
+            fresh.model.results.iter().map(|r| (&r.error, &r.warning)).collect::<Vec<_>>()
+        );
+    };
+    rename(&mut s);
+    assert_eq!(s.model.last_recomputed, 0, "the renamed bodies are not built again");
+    run(&mut s, "edit.undo", json!({}));
+    // A later feature fails, with a message the bodies' old names are in.
+    run(&mut s, "solid.box", json!({"name":"Base","corner":[0,30,0],"length":10,"width":10,"height":10,"operation":"new","body_name":"Plate"}));
+    let pocket = run(&mut s, "solid.box", json!({"corner":[2,32,2],"length":3,"width":3,"height":3,"operation":"cut","targets":"Plate"}));
+    run(&mut s, "timeline.edit", json!({"feature":"Base","set":{"body_names":["Renamed"]}}));
+    let error = s.model.result(pocket["feature"].as_u64().unwrap()).and_then(|r| r.error.clone()).unwrap();
+    assert!(["P", "l", "a"].iter().all(|n| error.contains(n)), "{error}");
+    s.evaluations = 0;
+    rename(&mut s);
+    assert_eq!(s.evaluations, 1, "one evaluation for the three bodies");
+}
+
 /// #26387: a modelled thread in a component occurrence travels with the placement, as a cosmetic
 /// one does, so the world state's model.threads lists it where the component is.
 #[test]
@@ -5802,4 +5901,249 @@ fn scale_and_sketch_inserts_refuse_a_point_that_is_not_numbers() {
     // Left out and null still mean zero.
     run(&mut s, "solid.scale", json!({"bodies": ["A"], "factor": 2, "origin": null}));
     run(&mut s, "sketch.insert_svg", json!({"text": svg, "at": null}));
+}
+
+/// A modelled thread's clearance (#4087) moves its whole profile away from the material, radially:
+/// an M6 shaft's crests and roots both move in by it, a tapped M6 hole's crests and roots both move
+/// out by it, so the thread keeps its depth, pitch and flanks and only its fit changes. A clearance
+/// of 0 is the thread itself, the same faces and volume as a thread without one. A cosmetic thread
+/// (nothing cut to move), a negative clearance and one as deep as the teeth are refused, the
+/// document unchanged. Before, the clearance did not exist: the shaft and hole came out at the
+/// thread's own size.
+#[test]
+fn a_clearance_moves_a_modelled_threads_whole_profile_away_from_the_material() {
+    let c = 0.2;
+    let part = |hole: bool| {
+        let mut s = Session::default();
+        if hole {
+            run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Part"}));
+            run(&mut s, "solid.cylinder", json!({"base": [10, 10, 0], "radius": 2.5, "height": 10, "operation": "cut", "targets": ["Part"]}));
+        } else {
+            run(&mut s, "solid.cylinder", json!({"radius": 3.1, "height": 12, "body_name": "Part"}));
+        }
+        s
+    };
+    let face = |hole: bool| if hole { json!([12.5, 10, 5]) } else { json!([3.1, 0, 6]) };
+    // (smallest cylinder radius, largest, exact volume) after an M6 thread with `clearance`
+    let threaded = |hole: bool, clearance: Option<f64>| {
+        let mut s = part(hole);
+        let mut ask = json!({"face": face(hole), "designation": "M6", "modeled": true});
+        if let Some(c) = clearance {
+            ask["clearance"] = json!(c);
+        }
+        let made = run(&mut s, "solid.thread", ask);
+        assert!(s.model.state().body("Part").unwrap().body.validity().is_empty(), "hole {hole}, {clearance:?}: {made}");
+        let radii = cylinder_radii(&s, "Part");
+        let lo = radii.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = radii.iter().copied().fold(0.0, f64::max);
+        (lo, hi, exact_volume(&s, "Part"))
+    };
+    for hole in [false, true] {
+        let own = threaded(hole, None);
+        assert_eq!(threaded(hole, Some(0.0)), own, "hole {hole}: a clearance of 0 changes nothing");
+        let (lo, hi, volume) = threaded(hole, Some(c));
+        // away from the material: in on a shaft, out in a hole; crests and roots alike
+        let away = if hole { c } else { -c };
+        assert!((lo - (own.0 + away)).abs() < 1e-6, "hole {hole}: smallest radius {lo}, not {} + {away}", own.0);
+        assert!((hi - (own.1 + away)).abs() < 1e-6, "hole {hole}: largest radius {hi}, not {} + {away}", own.1);
+        // either way the part loses material to the clearance
+        assert!(volume < own.2, "hole {hole}: {volume} against {}", own.2);
+    }
+    for (ask, says) in [
+        (json!({"face": face(false), "designation": "M6", "clearance": c}), "modeled: true"),
+        (json!({"face": face(false), "designation": "M6", "modeled": true, "clearance": -0.1}), "0 or more"),
+        (json!({"face": face(false), "designation": "M6", "modeled": true, "clearance": 1.0}), "as deep as"),
+    ] {
+        let mut s = part(false);
+        let saved = s.doc.to_json();
+        let e = s.execute("solid.thread", &ask).unwrap_err().to_string();
+        assert!(e.contains(says), "{ask}: {e}");
+        assert_eq!(s.doc.to_json(), saved);
+    }
+}
+
+/// A modelled shaft thread's chamfered ends follow its clearance (#4087): an M6 shaft with a 0.2 mm
+/// clearance has its crest at 2.8 mm, so a 0.1 mm deep chamfer's foot is 2.7 mm, measured from that
+/// crest. Before, the foot was taken from the nominal crest (2.9 mm), above the moved crest, so the
+/// chamfer met nothing and was left out without a word: the threaded shaft with `tip: both` had the
+/// same volume as the one without. Now both ends are cut: the part is smaller by the two cones.
+#[test]
+fn a_shaft_threads_chamfer_is_measured_from_the_crest_its_clearance_moved() {
+    let volume = |tip: &str| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 3.1, "height": 12, "body_name": "Part"}));
+        let mut ask = json!({"face": [3.1, 0, 6], "designation": "M6", "modeled": true, "clearance": 0.2, "tip": tip});
+        if tip != "none" {
+            ask["chamfer_depth"] = json!("0.1 mm");
+        }
+        let made = run(&mut s, "solid.thread", ask);
+        assert!(s.model.state().body("Part").unwrap().body.validity().is_empty(), "tip {tip}: {made}");
+        exact_volume(&s, "Part")
+    };
+    let (plain, chamfered) = (volume("none"), volume("both"));
+    assert!(chamfered < plain - 1e-3, "the chamfers took nothing: {chamfered} against {plain}");
+}
+
+/// A clearance is checked as the thread evaluates it (#4087): a bare number in an expression in an
+/// inch design is inches.
+#[test]
+fn a_clearance_in_an_inch_design_reads_a_bare_number_in_inches() {
+    // A clearance is checked as the thread evaluates it: a bare number beside a parameter in an
+    // inch design is inches. With gap = 0.1 mm, `0.005 - gap` is 0.127 - 0.1 = 0.027 mm and is
+    // kept; read in millimetres it was 0.005 - 0.1 = -0.095 mm and refused as negative. The
+    // explicit `0.005 in - gap` means the same.
+    for clearance in ["0.005 - gap", "0.005 in - gap"] {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "gap", "expression": "0.1 mm"}));
+        run(&mut s, "solid.cylinder", json!({"radius": "3.1 mm", "height": "12 mm", "body_name": "Part"}));
+        let ask = json!({"face": [3.1, 0, 6], "designation": "M6", "modeled": true, "clearance": clearance});
+        if let Err(e) = s.execute("solid.thread", &ask) {
+            panic!("{clearance}: a clearance of 0.027 mm in an inch design was refused: {e}");
+        }
+    }
+}
+
+/// A clearance that is neither a length nor an expression (`true`, a list) is refused with the
+/// reason, the document unchanged, as a strict schema check refuses it; leaving it out or giving
+/// null is no clearance. Before, such a value was read as no clearance and the thread was cut at
+/// its own size without a word.
+#[test]
+fn a_clearance_that_is_no_length_is_refused_not_read_as_none() {
+    let part = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 3.1, "height": 12, "body_name": "Part"}));
+        s
+    };
+    for bad in [json!(true), json!([]), json!({})] {
+        let mut s = part();
+        let saved = s.doc.to_json();
+        let ask = json!({"face": [3.1, 0, 6], "designation": "M6", "modeled": true, "clearance": bad});
+        let e = s.execute("solid.thread", &ask).expect_err("a clearance of no length was taken").to_string();
+        assert!(e.contains("`clearance` must be a number or an expression"), "{ask}: {e}");
+        assert_eq!(s.doc.to_json(), saved);
+    }
+    let mut s = part();
+    run(&mut s, "solid.thread", json!({"face": [3.1, 0, 6], "designation": "M6", "modeled": true, "clearance": null}));
+}
+
+#[test]
+fn camera_filter_series_auto_sizes_and_models_thread() {
+    use solidcraft_doc::thread_forms::ThreadItem;
+
+    // Auto-size 52 mm shaft under camera_filter picks M52x0.75 and keeps series through save/reload.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 52, "height": 12}));
+    let reply = run(&mut s, "solid.thread", json!({"face": [26, 0, 6], "series": "camera_filter"}));
+    assert_eq!(reply["thread"]["designation"], "M52x0.75");
+    assert_eq!(reply["thread"]["series"], "camera_filter");
+    let st = s.model.state();
+    assert_eq!(st.threads[0].series, ThreadItem::CameraFilter);
+    assert!((st.threads[0].major_diameter - 52.0).abs() < 1e-12);
+    assert!((st.threads[0].pitch - 0.75).abs() < 1e-12);
+    let saved = s.doc.to_json();
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    assert_eq!(reopened.model.state().threads[0].series, ThreadItem::CameraFilter);
+    assert_eq!(reopened.model.state().threads[0].designation, "M52x0.75");
+
+    // Explicit JIS B 7111 Annex JA / ISO 1948 filter thread with class (M40.5x0.5-6g) and modelled M52x0.75.
+    let mut m = Session::default();
+    run(&mut m, "solid.cylinder", json!({"diameter": 40.5, "height": 10}));
+    let r_40 = run(&mut m, "solid.thread", json!({"face": [20.25, 0, 5], "designation": "M40.5x0.5-6g"}));
+    assert_eq!(r_40["thread"]["series"], "camera_filter");
+    assert_eq!(r_40["thread"]["class"], "6g");
+
+    let mut cut = Session::default();
+    run(&mut cut, "solid.cylinder", json!({"diameter": 52, "height": 8, "body_name": "Ring"}));
+    run(&mut cut, "solid.thread", json!({"face": [26, 0, 4], "series": "camera_filter", "designation": "M52x0.75", "modeled": true}));
+    let cut_state = cut.model.state();
+    let body = &cut_state.body("Ring").unwrap().body;
+    assert!(body.validity().is_empty(), "modelled M52x0.75 invalid: {:?}", body.validity());
+
+    // Tapped hole drills ISO 2306 drill (51.2 mm) and saves ThreadItem::CameraFilter.
+    let mut hole = Session::default();
+    run(&mut hole, "solid.box", json!({"length": 120, "width": 120, "height": 15}));
+    run(&mut hole, "solid.hole", json!({"position": [60, 60, 15], "direction": [0, 0, -1], "series": "camera_filter", "thread": "M52x0.75"}));
+    let hole_thread = &hole.model.state().threads[0];
+    assert_eq!(hole_thread.series, ThreadItem::CameraFilter);
+    assert_eq!(hole_thread.designation, "M52x0.75");
+
+    // Auto-sizing ISO metric coarse past M68 still avoids camera filter pitches (e.g. 77 mm).
+    let mut coarse = Session::default();
+    run(&mut coarse, "solid.cylinder", json!({"diameter": 77, "height": 20}));
+    let r_coarse = run(&mut coarse, "solid.thread", json!({"face": [38.5, 0, 10], "series": "iso_metric_coarse"}));
+    assert_ne!(r_coarse["thread"]["series"], "camera_filter");
+    assert_ne!(r_coarse["thread"]["designation"], "M77x0.75");
+}
+
+#[test]
+fn saved_iso_metric_design_with_filter_designation_rebuilds() {
+    use solidcraft_doc::thread_forms::ThreadItem;
+    let mut base = Session::default();
+    run(&mut base, "solid.cylinder", json!({"diameter": 52, "height": 10}));
+    let mismatch = base.execute("solid.thread", &json!({"face": [26, 0, 5], "series": "iso_metric_coarse", "designation": "M52x0.75"}));
+    assert!(mismatch.is_err(), "new command enforces exact series match");
+
+    run(&mut base, "solid.thread", json!({"face": [26, 0, 5], "designation": "M52x0.75"}));
+    let saved: Value = serde_json::from_str(&base.doc.to_json()).unwrap();
+    for legacy_series in ["iso_metric_coarse", "iso_metric_fine"] {
+        let mut legacy = saved.clone();
+        let feature = legacy["features"].as_array_mut().unwrap().last_mut().unwrap();
+        feature["series"] = json!(legacy_series);
+        let doc = solidcraft_doc::Document::from_json(&serde_json::to_string(&legacy).unwrap()).unwrap();
+        let reopened = Session::new(doc);
+        let st = reopened.model.state();
+        assert_eq!(st.threads.len(), 1, "legacy {legacy_series} should rebuild cleanly");
+        assert_eq!(st.threads[0].designation, "M52x0.75");
+        assert_eq!(st.threads[0].series, ThreadItem::CameraFilter);
+    }
+}
+
+/// Refs #4693: threading one hole must leave the other cylindrical and pickable.
+/// The comment's 60 × 30 × 20 plate has M12 and M10 through holes, 30 mm apart.
+#[test]
+fn modelling_one_hole_thread_preserves_the_next_hole_for_threading() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 20, "center": [0, 0, 10]}));
+    run(&mut s, "solid.hole", json!({"position": [-15, 0, 20], "diameter": 12}));
+    run(&mut s, "solid.hole", json!({"position": [15, 0, 20], "diameter": 10}));
+    run(&mut s, "solid.thread", json!({"face": [-9, 0, 10], "designation": "M12", "modeled": true}));
+    // A faceted replacement of the whole body used to destroy this exact cylinder.
+    assert!(cylinder_radii(&s, "Body1").iter().any(|r| (*r - 5.0).abs() < 1e-6));
+    run(&mut s, "solid.thread", json!({"face": [20, 0, 10], "designation": "M10", "modeled": true}));
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    assert!(state.body("Body1").unwrap().body.validity().is_empty());
+    // Each internal ISO groove lies between its basic minor and major cylinders.
+    // D1 = D - 5 sqrt(3) P / 8; the pitches are 1.75 and 1.5 mm.
+    let minor12 = 6.0 - 5.0 * cad_geom::det::sqrt(3.0) * 1.75 / 16.0;
+    let minor10 = 5.0 - 5.0 * cad_geom::det::sqrt(3.0) * 1.5 / 16.0;
+    let lower = 60.0 * 30.0 * 20.0 - PI * (36.0 + 25.0) * 20.0;
+    let upper = 60.0 * 30.0 * 20.0 - PI * (minor12 * minor12 + minor10 * minor10) * 20.0;
+    let actual = exact_volume(&s, "Body1");
+    assert!(actual > lower && actual < upper, "{actual} outside {lower}..{upper} mm3");
+}
+
+/// Refs #8305: the M8 groove must stop at the head, including when the head is above
+/// the shaft. Removing the shaft leaves the whole cylindrical head: π * 6.5² * 8.
+#[test]
+fn m8_thread_below_a_screw_head_keeps_the_head_whole() {
+    for length in [None, Some("12 mm")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius":4,"height":30,"body_name":"Screw","operation":"new"}));
+        run(&mut s, "solid.cylinder", json!({"radius":6.5,"height":8,"base":[0,0,30],"operation":"join","targets":["Screw"]}));
+        let mut params = json!({"face":[4,0,15],"designation":"M8x1.25","modeled":true});
+        if let Some(length) = length {
+            params["length"] = json!(length);
+        }
+        run(&mut s, "solid.thread", params);
+        assert!(s.model.state().body("Screw").unwrap().body.validity().is_empty());
+        let threaded = exact_volume(&s, "Screw");
+        let stock = PI * (4.0 * 4.0 * 30.0 + 6.5 * 6.5 * 8.0);
+        assert!(threaded < stock, "the thread must remove material");
+        run(&mut s, "solid.box", json!({"length":40,"width":40,"height":31,"corner":[-20,-20,-1],"operation":"cut","targets":["Screw"]}));
+        assert!(s.model.state().body("Screw").unwrap().body.validity().is_empty());
+        let want = PI * 6.5 * 6.5 * 8.0;
+        assert!((exact_volume(&s, "Screw") - want).abs() < 1e-6, "the head must remain whole: {length:?}");
+    }
 }

@@ -115,6 +115,8 @@ pub(crate) use construct::picked_axis;
 pub use construct::picked_axis_refs;
 pub(crate) use construct::picked_plane;
 pub use construct::picked_plane_refs;
+pub(crate) use construct::picked_point_in;
+pub use construct::picked_point_refs;
 pub use construct_auto::construct_method;
 pub use construct_auto::construct_methods;
 pub use construct_auto::is_construct_tool;

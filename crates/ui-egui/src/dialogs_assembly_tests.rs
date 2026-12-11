@@ -4259,6 +4259,48 @@ fn socket_reach_lists_the_rib_in_the_sockets_way_and_shows_its_space() {
     assert_eq!(shown, 2, "the socket's space and the rib's part of it");
 }
 
+/// A result shown goes with its shapes when the design changes under it (a rib added by a script
+/// or an agent): the dialog never shows the socket clear beside a design where it is blocked.
+#[test]
+fn socket_reach_drops_its_result_when_the_design_changes() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 5, "body_name": "Plate"})).unwrap();
+    s.execute("solid.cylinder", &json!({"base": [30, 30, 5], "radius": 6.5, "height": 5, "operation": "new", "body_name": "Head"})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    app.apply_off_thread = Some(std::time::Duration::ZERO);
+    let ctx = crate::fonts::test_context();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+    app.start("inspect.socket_reach");
+    if let Some(input) = app.dialog.as_mut().and_then(|d| d.inputs.first_mut()) {
+        input.items = vec![Sel::Edge { body: "Head".into(), index: 0, point: Vec3::new(36.5, 30.0, 10.0) }];
+    }
+    let c = socket_reach(&app, app.dialog.as_ref().map_or(&[][..], |d| &d.inputs[..]), "19", "30", false);
+    if let Some(Kind::Assembly(Asm::SocketReach { diameter, length, flip, result, shown, asked, check, .. })) =
+        app.dialog.as_mut().map(|d| &mut d.kind)
+    {
+        (*result, *shown, *check) = (None, Vec::new(), Some(c));
+        *asked = (diameter.clone(), length.clone(), *flip);
+    }
+    let mut done = false;
+    for _ in 0..3000 {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| crate::dialogs::show(&mut app, ui.ctx()));
+        out.textures_delta.clear();
+        if matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Assembly(Asm::SocketReach { result: Some(_), check: None, .. }))) {
+            done = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(done, "the check never came back");
+    app.run("solid.box", json!({"corner": [39, 26, 5], "length": 3, "width": 8, "height": 40, "operation": "new", "body_name": "Rib"})).unwrap();
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| crate::dialogs::show(&mut app, ui.ctx()));
+    out.textures_delta.clear();
+    assert!(
+        matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Assembly(Asm::SocketReach { result: None, shown, .. })) if shown.is_empty()),
+        "the clear result was for the design before the rib"
+    );
+}
+
 /// The Joint dialog over two boxes, Component 1 taking a pick, in the harness (a real viewport).
 fn joint_picking_component_1() -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
@@ -5211,6 +5253,33 @@ fn joint_dialog_between_two_faces_create_and_edit_roundtrip() {
     assert_eq!(edit_cmds[0].1["offset"], json!("5 mm"));
 }
 
+/// #29708: with Between Two Faces on both sides, each face pick goes on to the next face; the
+/// optional snaps are left for the user to click, and a pick there stays where it is asked for.
+#[test]
+fn joint_between_two_faces_picks_go_face_to_face_past_the_optional_snaps() {
+    let mut app = two_boxes();
+    app.start("joint.create");
+    let mut d = app.dialog.take().unwrap();
+    if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
+        let was = f.between_faces;
+        f.between_faces = [true, true];
+        sync_joint_side_inputs(&app, was, f, &mut d.inputs, &mut d.active);
+    }
+    let label = |d: &Dialog| d.inputs[d.active].label;
+    assert_eq!(label(&d), "joint.side_1_face_1");
+    d.pick(&app.session, face_sel(&app.session, Vec3::new(0.0, 10.0, 5.0)).unwrap());
+    assert_eq!(label(&d), "joint.side_1_face_2");
+    d.pick(&app.session, face_sel(&app.session, Vec3::new(20.0, 10.0, 5.0)).unwrap());
+    assert_eq!(label(&d), "joint.side_2_face_1", "the snap is skipped");
+    d.pick(&app.session, face_sel(&app.session, Vec3::new(40.0, 10.0, 0.0)).unwrap());
+    assert_eq!(label(&d), "joint.side_2_face_2");
+    // A snap is still taken when its field is chosen.
+    d.active = d.inputs.iter().position(|i| i.label == "joint.side_1_snap").unwrap();
+    d.pick(&app.session, face_sel(&app.session, Vec3::new(10.0, 10.0, 10.0)).unwrap());
+    assert_eq!(d.inputs.iter().find(|i| i.label == "joint.side_1_snap").map(|i| i.items.len()), Some(1));
+    assert_eq!(label(&d), "joint.side_2_face_2", "on to the face still empty");
+}
+
 /// A 20 mm cube jointed face to face onto a grounded 100 x 100 x 10 plate (the case in #23822).
 fn cube_on_plate() -> SolveApp {
     let mut s = solidcraft_engine_app::session();
@@ -5643,6 +5712,39 @@ mod motion_trace_preview {
         let stop = o.stop();
         drop(o.f);
         assert!(stop.is_stopped());
+    }
+
+    /// With no joint left to drive, the one under way stops and no curve is shown.
+    #[test]
+    fn the_last_joint_deleted_stops_the_trace() {
+        let mut o = Opened::new();
+        let release = o.hold();
+        o.to("90 deg");
+        let stop = o.stop();
+        let joints = std::mem::take(&mut std::sync::Arc::make_mut(&mut o.app.session.doc).assembly.joints);
+        o.frame();
+        assert!(stop.is_stopped() && o.f.shown.is_none());
+        std::sync::Arc::make_mut(&mut o.app.session.doc).assembly.joints = joints;
+        o.frame();
+        drop(release);
+        o.settle();
+        o.assert_shows_its_trace();
+    }
+
+    /// Why a value has no trace is not shown for the value typed next, while that is traced.
+    #[test]
+    fn an_error_goes_once_the_value_is_corrected() {
+        let mut o = Opened::new();
+        let release = o.hold();
+        o.f.samples = "many".into();
+        o.frame();
+        assert!(matches!(&o.f.shown, Some((_, Err(_)))), "{:?}", o.f.shown);
+        o.f.samples = "20".into();
+        o.frame();
+        assert!(o.f.shown.is_none() && o.host.0.get(), "{:?}", o.f.shown);
+        drop(release);
+        o.settle();
+        o.assert_shows_its_trace();
     }
 
     #[test]

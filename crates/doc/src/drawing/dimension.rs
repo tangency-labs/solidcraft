@@ -87,7 +87,7 @@ use super::length_format::{LengthFormat, fractional_inches};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
 use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
-use crate::display_units::{NumberFormat, unit_scale};
+use crate::display_units::{NumberFormat, format_value, unit_scale};
 use crate::expr;
 use crate::format::MAX_REAL;
 use crate::tolerance::{
@@ -127,7 +127,21 @@ pub enum LabelKind {
 /// A dimension asks for the places it shows, in inches as in any other unit. The shared length
 /// helper keeps extra inch digits for labels that did not ask; a dimension did (#25623).
 fn length_as_asked(mm: f64, units: &str, decimals: u8) -> String {
-    format!("{:.*}", usize::from(decimals), mm * unit_scale(units).0)
+    let (scale, unit) = unit_scale(units);
+    rounded_as_asked(mm, expr::Kind::Length, unit, decimals, mm * scale)
+}
+
+/// `value` (millimetres or radians) in `unit` with exactly `decimals` places, rounded on its
+/// decimal digits as the tolerance beside it is ([`format_value`]): a half-way value rounds to
+/// even whichever way the unit's conversion left its last binary digit, so 3/8 in (9.525 mm,
+/// 0.37499999999999994 in) reads 0.38 as 2 3/8 in reads 2.38. What that formatter can't show
+/// (not finite, too large) is `converted`, written as it always was. A minus is a hyphen-minus,
+/// as the drawing's other numbers write it (#15539).
+fn rounded_as_asked(value: f64, kind: expr::Kind, unit: &str, decimals: u8, converted: f64) -> String {
+    match format_value(value, kind, unit, decimals, &NumberFormat::default()) {
+        Ok(shown) => shown.text.replace('\u{2212}', "-"),
+        Err(_) => format!("{:.*}", usize::from(decimals), converted),
+    }
 }
 
 /// [`length_as_asked`], or fractional inches when `format` asks for them and `units` is the inch.
@@ -162,7 +176,7 @@ pub fn reading_label_in(kind: LabelKind, value: f64, units: &str, decimals: u8, 
     };
     match kind {
         LabelKind::Length => length(),
-        LabelKind::Angle => format!("{:.*}°", usize::from(decimals), value.to_degrees()),
+        LabelKind::Angle => format!("{}°", rounded_as_asked(value, expr::Kind::Angle, "deg", decimals, value.to_degrees())),
         LabelKind::Radius => format!("R{}", length()),
         LabelKind::Diameter => format!("{DIAMETER_SIGN}{}", length()),
         LabelKind::SphericalRadius => format!("SR{}", length()),
@@ -840,6 +854,23 @@ impl Document {
     pub fn edge_is_round(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> bool {
         let mut picker = Picker::new(self, model, path);
         picker.edge(pick).and_then(|(body, edge)| picker.round(body, edge)).is_ok()
+    }
+
+    /// The two round edges (circles or arcs, as [`Document::edge_is_round`] reads them) that bound
+    /// the face `pick` names, by their index among its body's edges: a whole cylinder's two rims, or
+    /// a rounded corner's two end arcs. The length that face's outline shows runs between their
+    /// centres. None unless the face has exactly two.
+    pub fn face_round_ends(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Option<[usize; 2]> {
+        let mut picker = Picker::new(self, model, path);
+        let (body, face) = picker.face(pick).ok()?;
+        let edges = solidcraft_kernel::face_edge_indices(&picker.state.bodies.get(body)?.body, face);
+        let mut round: Vec<usize> = edges.into_iter().filter(|&edge| picker.round(body, edge).is_ok()).collect();
+        round.sort_unstable();
+        round.dedup();
+        match round.as_slice() {
+            [a, b] => Some([*a, *b]),
+            _ => None,
+        }
     }
 
     /// The surface the named `face` lies on, found on `model` as a dimension finds it and read

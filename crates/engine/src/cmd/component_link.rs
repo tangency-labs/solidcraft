@@ -295,6 +295,10 @@ struct StepImportMode {
     flat_skip: bool,
     /// Use [`solidcraft_io::flat_body_names`] (`flatten: true`: no child components under the link).
     flat_names: bool,
+    /// The one body occurrence of the file the import reads (`body_index`), which its feature keeps.
+    body_index: Option<usize>,
+    /// Read by cadmpeg (`reader: cadmpeg`): the only reader whose STEP import holds records.
+    cadmpeg: bool,
 }
 
 fn step_import_mode(doc: &Document, comp: u64, link: &DesignLink) -> StepImportMode {
@@ -303,7 +307,11 @@ fn step_import_mode(doc: &Document, comp: u64, link: &DesignLink) -> StepImportM
     }
     let flat_skip = step_import_flat(doc, link);
     let flat_names = flat_skip && !doc.components.iter().any(|c| c.parent == comp);
-    StepImportMode { flat_skip, flat_names }
+    let (body_index, cadmpeg) = match doc.feature(link.feature).map(|f| &f.kind) {
+        Some(FeatureKind::Import { body_index, records, .. }) => (*body_index, records.is_some()),
+        _ => (None, false),
+    };
+    StepImportMode { flat_skip, flat_names, body_index, cadmpeg }
 }
 
 /// `design`, the copy of `doc` a save writes, without the bodies of its linked designs and
@@ -1617,6 +1625,13 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
 static READS: std::sync::OnceLock<Mutex<LruCache<LinkReadKey, LinkRead>>> = std::sync::OnceLock::new();
 const READS_SIZE: usize = 256;
 
+/// Tests that insert into [`READS`] and read it back across several operations take this lock,
+/// so the 320-entry burst of `lru_cache_eviction_and_over_256_entry_hits_for_digests_and_reads`
+/// cannot evict their entries while they run (#29786). Taken before [`FILE_DIGEST_TEST_LOCK`],
+/// never the other way round.
+#[cfg(test)]
+static READS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 fn reads_cache() -> &'static Mutex<LruCache<LinkReadKey, LinkRead>> {
     READS.get_or_init(|| Mutex::new(LruCache::new(READS_SIZE)))
 }
@@ -2476,8 +2491,9 @@ fn source_bodies(
     STEP_READS.with(|n| n.set(n.get() + 1));
     let parsed_names = solidcraft_io::StepNames::parse(names).ok_or_else(|| EngineError::Other("invalid linked STEP naming policy".into()))?;
     let shown = file.to_string_lossy();
-    let mut feature =
-        solidcraft_io::step_import_feature_named(bytes, &shown, parsed_names).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
+    let reader = if mode.cadmpeg { solidcraft_io::StepReader::Cadmpeg } else { solidcraft_io::StepReader::SolidCraft };
+    let mut feature = solidcraft_io::step_import_feature_selection(bytes, &shown, parsed_names, reader, mode.body_index)
+        .map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
     // Assembly body slots and offsets are retained by the Import feature, like body names.
     // Repeated placements must remain skipped rather than being imported a second time, where
     // components below the link's show them; a flattened import has none, and builds them all.
@@ -3926,6 +3942,7 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
         feature.link_threads = threads;
         changed = true;
     }
+    let mut appearance_changes: Vec<(String, Option<solidcraft_doc::appearance::Look>)> = Vec::new();
     for (name, slot) in &body_slots {
         let slot = *slot;
         let Some(source) = sources.get(slot) else { continue };
@@ -3954,7 +3971,9 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
             next.material = material;
         }
         if s.doc.appearances.bodies.get(name) == old.and_then(|old| old.appearance.as_ref()) {
-            changed |= s.doc.appearances.bodies.get(name) != source.appearance.as_ref();
+            let previous_look = s.doc.appearances.bodies.get(name).cloned();
+            let look_changed = previous_look.as_ref() != source.appearance.as_ref();
+            changed |= look_changed;
             match &source.appearance {
                 Some(look) if s.doc.appearances.bodies.get(name) != Some(look) => {
                     s.doc_mut().appearances.bodies.insert(name.clone(), look.clone());
@@ -3964,6 +3983,9 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
                 }
                 _ => {}
             }
+            if look_changed {
+                appearance_changes.push((name.clone(), previous_look));
+            }
             next.appearance.clone_from(&source.appearance);
         }
         let (faces, face_changed) = inherit_faces(s, name, source, old);
@@ -3972,6 +3994,11 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
         if let Some(snapshot) = inherited.get_mut(slot) {
             *snapshot = next;
         }
+    }
+    if !appearance_changes.is_empty() {
+        let refs: Vec<(&str, Option<solidcraft_doc::appearance::Look>)> =
+            appearance_changes.iter().map(|(n, old)| (n.as_str(), old.clone())).collect();
+        s.doc_mut().propagate_copy_appearances(&refs);
     }
     changed |= inherit_body_groups(s, component, &body_slots, sources, &link.inherited, &mut inherited)?;
     if s.doc.links.get(&component).is_some_and(|l| l.inherited != inherited)
@@ -10480,6 +10507,8 @@ mod tests {
     /// face names, materials, appearances, placement transforms, cold reload and Update Links.
     #[test]
     fn insert_design_of_step_backed_part_uses_native_records_without_step_roundtrip_or_meshing() {
+        // The "unchanged" verdicts below rest on this test's READS cache entries (#29786).
+        let _reads_guard = READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("solidcraft-link-native-records-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -11263,8 +11292,8 @@ mod tests {
         let FeatureKind::Import { step: prod_step, records: prod_rec, .. } = &feat_product.kind else { panic!("expected import") };
         let bytes_hash = digest(step_bytes.as_bytes());
         let faces_hash = digest::<[Vec<String>]>(&[]);
-        let nested_mode = StepImportMode { flat_skip: true, flat_names: false };
-        let flat_mode = StepImportMode { flat_skip: true, flat_names: true };
+        let nested_mode = StepImportMode { flat_skip: true, flat_names: false, ..Default::default() };
+        let flat_mode = StepImportMode { flat_skip: true, flat_names: true, ..Default::default() };
 
         remember_read(&step_path, None, Some("solid"), nested_mode, bytes_hash, &feat_solid, &[], &[], &Default::default(), &[], &[]);
         assert!(
@@ -12521,6 +12550,9 @@ mod tests {
 
     #[test]
     fn lru_cache_eviction_and_over_256_entry_hits_for_digests_and_reads() {
+        // The burst below fills and evicts the process-global READS cache: no other test may
+        // rely on its entries while it runs (#29786).
+        let _reads_guard = READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Verify exact O(1) LRU eviction and promotion on a small bounded cache.
         let mut small = LruCache::new(2);
         small.insert("a".to_string(), 1usize);
@@ -12981,6 +13013,8 @@ mod tests {
 
     #[test]
     fn unchanged_read_tracks_mesh_digest_without_retaining_mesh_buffers() {
+        // The hit assertions below read back the entry this test inserted into READS (#29786).
+        let _reads_guard = READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("solidcraft-link-mesh-digest-{}", std::process::id()));
         let file = dir.join("mesh_part.sc");
         let kind = FeatureKind::Import {

@@ -1,7 +1,7 @@
 //! Motion Trace: the path a picked point of a component takes while a joint is driven between
 //! two values or a motion study plays. The path is computed on a scratch copy (`motion.trace`),
-//! off the window thread, and drawn in the viewport; OK keeps it as a 3D sketch spline
-//! (`motion.trace.keep`).
+//! off the window thread where there are threads, else in the frame, and drawn in the viewport; OK
+//! keeps it as a 3D sketch spline (`motion.trace.keep`).
 
 use crate::dialogs::tool_body::ToolBody;
 use crate::tool_form::Field;
@@ -260,7 +260,12 @@ fn update(app: &crate::SolveApp, f: &mut TraceForm, p: Result<Value, String>, ke
         Ok(p) => {
             f.tracing.take_if(|t| t.stop.is_stopped() && t.answer.get().is_some());
             let t = f.tracing.get_or_insert_with(|| Arc::new(start(app, &preview_params(p), key)));
-            t.answer.get().filter(|_| !t.stop.is_stopped()).cloned()
+            let r = t.answer.get().filter(|_| !t.stop.is_stopped()).cloned();
+            if r.is_none() {
+                // Why the values before had no trace is not why there is none yet.
+                f.shown.take_if(|(_, shown)| shown.is_err());
+            }
+            r
         }
         Err(e) => Some(Err(e)),
     };
@@ -285,6 +290,10 @@ pub fn rows(app: &mut crate::SolveApp, host: &mut impl ToolBody, f: &mut TraceFo
     } else {
         let list = movable(s);
         if list.is_empty() {
+            f.shown = None;
+            if let Some(t) = &f.tracing {
+                t.stop.stop();
+            }
             host.show([Field::hint("trace_no_joint", solidcraft_ui_text::tr_label("no joint that moves yet"))]);
             return false;
         }
