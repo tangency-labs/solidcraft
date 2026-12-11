@@ -2477,3 +2477,32 @@ fn saved_symmetric_thicken_skin_names_nested_copy() {
         }
     }
 }
+
+/// #7595: old offset-cut names numbered both the wall and the two `top` caps.
+/// A cap now called bottom is recovered only at the original, unique exact edge.
+#[test]
+fn old_numbered_cap_and_wall_names_reopen_at_their_exact_edge() {
+    for (z, number) in [(-10, 1), (10, 2)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Disc"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 20, "direction": "symmetric", "name": "Extrude"}));
+        let producer = id(&s, "Extrude");
+        let body = s.model.state().bodies[0].name.clone();
+        run(&mut s, "solid.chamfer", json!({"edges": [[0, 10, z]], "distance": 1, "name": "Round"}));
+        let saved = format!("F{producer}:side:c1#1|F{producer}:top#{number}");
+        let reopened = rod_round_reopened(&s, &saved, [0., 10., z as f64]);
+        assert_eq!(error(&reopened, "Round"), None);
+        // Cylinder pi R²h minus the annular wedge:
+        // integral_0^1 pi (R² - (R-t)²) dt = pi (R - 1/3).
+        let expected = std::f64::consts::PI * (2000. - 10. + 1. / 3.);
+        assert!(has_volume(&reopened, &body, expected));
+        let opposite_z = -z;
+        assert!(solid_at(&reopened, [9.9, 0., opposite_z as f64 + if opposite_z < 0 { 0.1 } else { -0.1 }]));
+        assert!(!solid_at(&reopened, [9.9, 0., z as f64 + if z < 0 { 0.1 } else { -0.1 }]));
+        // A stale pick outside the body cannot select either cap by its old ordinal.
+        let lost = rod_round_reopened(&s, &saved, [0., 10., 22.]);
+        assert_eq!(reselect(&lost, "Round").as_deref(), Some(saved.as_str()));
+    }
+}
