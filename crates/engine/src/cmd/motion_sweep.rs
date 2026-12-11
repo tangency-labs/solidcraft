@@ -530,14 +530,13 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
             return Ok(None);
         }
         let pair = resting.only(i);
-        let mut shared = |doc: &Document| {
-            let volume = pair.shared_volume(doc, &a.0, &b.0, &mut booleans, MAX_EXACT_BOOLEANS).ok();
-            if volume.is_none() {
-                exact_failed.set(true);
-            }
-            volume
+        let mut shared = |doc: &Document| pair.shared_volume(doc, &a.0, &b.0, &mut booleans, MAX_EXACT_BOOLEANS).ok();
+        // A failure before the step is found leaves this pair's onset unknown (`exact_failed`); one
+        // in the halving below only leaves it short, after a placement known clear.
+        let (Some(at_start), Some(at_end)) = (shared(&first.0), shared(&last.0)) else {
+            exact_failed.set(true);
+            return Ok(None);
         };
-        let (Some(at_start), Some(at_end)) = (shared(&first.0), shared(&last.0)) else { return Ok(None) };
         let size = resting.pair_size(i);
         let deeper = at_start + 1e-6 * size * size * size;
         if at_end <= deeper {
@@ -551,7 +550,10 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
             match steps.get(mid).and_then(|(doc, _)| shared(doc)) {
                 Some(v) if v > deeper => above = mid,
                 Some(_) => below = mid,
-                None => return Ok(None),
+                None => {
+                    exact_failed.set(true);
+                    return Ok(None);
+                }
             }
         }
         if gap == Some(below) {
@@ -644,29 +646,36 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                 // touching at the start, the one whose exact onset comes first stops it.
                 // The caught pair is searched first, so the cap on intersections serves it before
                 // the others.
+                // A deadline that leaves the search undone, or cuts it short, is reported: the
+                // meshes' stop then stands unrefined, or another pair may go in first.
                 let mut onset: Option<(usize, Onset)> = None;
                 exact_failed.set(false);
+                let mut cut_by_time = false;
                 if let Some(caught) = resting_pair
                     && lo_v != from
-                    && !out_of_time()
+                    && keep_steps
                 {
-                    let (placements, gap) = reached_steps(&early, &late, let_go, (lo_doc.clone(), lo_v));
-                    for j in std::iter::once(caught).chain((0..rest_depth.len()).filter(|&j| j != caught)) {
-                        if out_of_time() {
-                            exact_failed.set(true);
-                            break;
-                        }
-                        if let Some(o) = exact_onset(&mut t, j, &placements, gap)?
-                            && onset.as_ref().is_none_or(|(_, first)| (o.1 - first.1) * sign < 0.0)
-                        {
-                            onset = Some((j, o));
+                    if out_of_time() {
+                        cut_by_time = true;
+                    } else {
+                        let (placements, gap) = reached_steps(&early, &late, let_go, (lo_doc.clone(), lo_v));
+                        for j in std::iter::once(caught).chain((0..rest_depth.len()).filter(|&j| j != caught)) {
+                            if out_of_time() {
+                                cut_by_time = true;
+                                break;
+                            }
+                            if let Some(o) = exact_onset(&mut t, j, &placements, gap)?
+                                && onset.as_ref().is_none_or(|(_, first)| (o.1 - first.1) * sign < 0.0)
+                            {
+                                onset = Some((j, o));
+                            }
                         }
                     }
                 }
                 if let Some((j, (doc, v, short))) = onset {
                     (lo_doc, lo_v, refined_to) = (doc, v, Some(v));
                     if ran.is_none() {
-                        ran = short.or(exact_failed.get().then_some(if out_of_time() { "time" } else { "intersections" }));
+                        ran = short.or(if cut_by_time { Some("time") } else { exact_failed.get().then_some("intersections") });
                     }
                     // That pair, and where it touches there. Where that can't be measured, the pair
                     // the meshes caught and its point stand, so the name and point always agree.
@@ -675,6 +684,8 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                     if let (Some(g), Some((a, b)), Some(bodies)) = (gap, resting.members(j), resting.pair_bodies(j)) {
                         (hit.a, hit.b, hit.bodies, hit.at) = (a, b, bodies, g.at);
                     }
+                } else if cut_by_time && ran.is_none() {
+                    ran = Some("time");
                 }
                 t.doc = lo_doc.clone();
                 let at = (hit.at.0 + hit.at.1) * 0.5;
@@ -743,7 +754,6 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                 continue;
             }
             if out_of_time() {
-                exact_failed.set(true);
                 cut_by_time = true;
                 break;
             }
@@ -767,7 +777,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
             stop = Some((v, Stop::Contact { a: a.1, b: b.1, at: [at.x, at.y, at.z], a_part: Box::new(a_part), b_part: Box::new(b_part) }));
             refined_to = Some(v);
             if ran.is_none() {
-                ran = short.or(exact_failed.get().then_some(if out_of_time() { "time" } else { "intersections" }));
+                ran = short.or(if cut_by_time { Some("time") } else { exact_failed.get().then_some("intersections") });
             }
         } else if cut_by_time && ran.is_none() {
             ran = Some("time");
