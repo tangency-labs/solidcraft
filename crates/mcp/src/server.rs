@@ -240,7 +240,7 @@ with these tools straight away. Units are millimetres and degrees in expressions
 Start: for anything beyond one primitive, call `skill_reference {\"skill\":\"solidcraft-modeling\"}` first (command shapes, \
 ids, plane axes, worked examples and the known traps of this version; `file: \"SKILL.md\"` has the workflow). Then \
 `inspect_design {\"measure\":false,\"sketches\":false}` to see what is already there.\n\n\
-Build, check, fix: before building, write down the checks the result must pass, each with the number you expect: critical \
+Build, check, fix: your first output, before any modelling call, is the list of checks the result must pass, each with the number you expect: critical \
 dimensions and fits (an M6 clearance hole 6.4 to 6.6 mm), hole count and positions, walls and minimum thickness, clearance \
 and interference, joint travel and dof, mass only against a weight budget, capacity only for a container, manufacturability, \
 and that it still rebuilds after a parameter change. Build, run the checks with analysis commands (numbers, not screenshots), \
@@ -249,7 +249,9 @@ The command for each check: `skill_reference {\"skill\":\"solidcraft-checking\",
 Each step: before a command, say what it should change; read what it did (`delta: true` on a call, `report: true` on a \
 `batch`, or step mode) and compare. Then judge that step: a refusal, a failing feature, or a result that succeeded but is \
 wrong. Give the cause in one line and fix the cause before building anything on top of it: never continue past an \
-unexpected result.\n\n\
+unexpected result. A failed expectation anywhere, including the final re-check, is a surprise too: reconcile it (fix the \
+model, or recompute and show why your prediction was wrong) before you tell the user anything passed. Never report a pass \
+over a mismatch.\n\n\
 Plan: work the numbers out first (the parameters and the checks above, the world point you will use for each edge or face \
 pick). Then build in small steps sized by what you can check: one call is one thing whose outcome you can predict as \
 numbers, such as a sketch and the feature made from it (a known bbox) or a hole pattern (a known count and centres). A `batch` is \
@@ -290,7 +292,7 @@ with these tools straight away. Units are millimetres and degrees in expressions
 Start: for anything beyond one primitive, call `skill_reference {\"skill\":\"solidcraft-modeling\"}` first (command shapes, \
 ids, plane axes, worked examples and the known traps of this version; `file: \"SKILL.md\"` has the workflow). Then \
 `inspect_design {\"measure\":false,\"sketches\":false}` to see what is already there.\n\n\
-Build, check, fix: before building, write down the checks the result must pass, each with the number you expect: critical \
+Build, check, fix: your first output, before any modelling call, is the list of checks the result must pass, each with the number you expect: critical \
 dimensions and fits (an M6 clearance hole 6.4 to 6.6 mm), hole count and positions, walls and minimum thickness, clearance \
 and interference, joint travel and dof, mass only against a weight budget, capacity only for a container, manufacturability, \
 and that it still rebuilds after a parameter change. Build, run the checks with analysis commands (numbers, not screenshots), \
@@ -299,7 +301,9 @@ The command for each check: `skill_reference {\"skill\":\"solidcraft-checking\",
 Each step: before a command, say what it should change; read what it did (`delta: true` on a call, `report: true` on a \
 `batch`, or step mode) and compare. Then judge that step: a refusal, a failing feature, or a result that succeeded but is \
 wrong. Give the cause in one line and fix the cause before building anything on top of it: never continue past an \
-unexpected result.\n\n\
+unexpected result. A failed expectation anywhere, including the final re-check, is a surprise too: reconcile it (fix the \
+model, or recompute and show why your prediction was wrong) before you tell the user anything passed. Never report a pass \
+over a mismatch.\n\n\
 Plan: work the numbers out first (the parameters and the checks above, the world point you will use for each edge or face \
 pick). Then build in small steps sized by what you can check: one call is one thing whose outcome you can predict as \
 numbers, such as a sketch and the feature made from it (a known bbox) or a hole pattern (a known count and centres). A `batch` is \
