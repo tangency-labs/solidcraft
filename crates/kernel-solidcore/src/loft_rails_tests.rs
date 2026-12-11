@@ -1274,13 +1274,13 @@ fn a_fuselage_of_one_curve_a_section_along_four_rails_does_not_crease() {
     let splines: Vec<(Plane, Loop2)> = shapes
         .iter()
         .map(|&(x, z, a, b, n)| {
-            let side = (-z / b).asin();
+            let side = (-z / b).det_asin();
             let marks = [side, 0.5 * PI, PI - side, 1.5 * PI, side + 2.0 * PI];
             let m = n / 4;
             let points: Vec<Vec2> = marks
                 .windows(2)
                 .flat_map(|w| (0..m).map(move |j| w[0] + (w[1] - w[0]) * f64::from(j) / f64::from(m)))
-                .map(|t| Vec2::new(a * t.cos(), z + b * t.sin()))
+                .map(|t| Vec2::new(a * t.det_cos(), z + b * t.det_sin()))
                 .collect();
             (station(x), Loop2 { segs: fit_cubics(&points, true) })
         })
