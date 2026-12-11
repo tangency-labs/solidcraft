@@ -21,8 +21,10 @@ mod first_sheet;
 pub(crate) mod gdt;
 pub(crate) mod note;
 mod panels;
+pub(crate) mod parts_list;
 pub(crate) mod placement;
 pub(crate) mod print;
+mod templates;
 mod view_bodies;
 
 use panels::Tool;
@@ -45,12 +47,14 @@ pub struct State {
     dimension: Option<dimension::Draft>,
     dimension_hover: Option<dimension::Hover>,
     dimension_edit: Option<panels::DimensionEdit>,
+    parts_list: Option<parts_list::Draft>,
     /// The object whose options the panel shows because it was selected (it alone), and the one
     /// thing selected when that was last looked at: see [`follow_selection`].
     shown_for: Option<u64>,
     selection_seen: Option<u64>,
     add_sheet: Option<panels::AddSheet>,
     drawing_settings: Option<drawing_settings::Settings>,
+    apply_template: Option<templates::ApplyTemplate>,
     rename_sheet: Option<u64>,
     sheet_menu: Option<SheetMenu>,
     /// The sheet or drawing waiting on its delete Confirm: (document, drawing, row).
@@ -115,10 +119,12 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.dimension = None;
         app.drawing_workspace.dimension_hover = None;
         app.drawing_workspace.dimension_edit = None;
+        app.drawing_workspace.parts_list = None;
         app.drawing_workspace.shown_for = None;
         app.drawing_workspace.selection_seen = None;
         app.drawing_workspace.add_sheet = None;
         app.drawing_workspace.drawing_settings = None;
+        app.drawing_workspace.apply_template = None;
         app.drawing_workspace.rename_sheet = None;
         app.drawing_workspace.sheet_menu = None;
         app.drawing_workspace.delete = None;
@@ -365,6 +371,10 @@ pub(crate) fn placing_dimension(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Dimension(None))
 }
 
+pub(crate) fn placing_parts_list(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::PartsList(None))
+}
+
 /// The Drawing tool that does on a sheet what the sketch tool `command` does in a sketch, if
 /// there is one: it starts from that tool's key, so the key learnt in a sketch works here.
 pub(crate) fn counterpart(command: &'static str) -> Option<&'static str> {
@@ -375,7 +385,9 @@ pub(crate) fn counterpart(command: &'static str) -> Option<&'static str> {
 }
 
 pub fn can_open_options(id: &str) -> bool {
-    Tool::for_command(id).is_some() || matches!(id, "drawing.sheet.add" | "drawing.sheet.set" | "drawing.set") || runs_for_the_sheet(id)
+    Tool::for_command(id).is_some()
+        || matches!(id, "drawing.sheet.add" | "drawing.sheet.set" | "drawing.set" | templates::APPLY | templates::SAVE)
+        || runs_for_the_sheet(id)
 }
 
 /// Planned ribbon ids whose click runs a working command on the open drawing (#18985). The ids
@@ -411,8 +423,8 @@ fn run_for_the_sheet(app: &mut SolveApp, id: &str) {
 }
 
 /// Dismiss the current Drawing inspector without touching source or drawing data. The Drawing
-/// Settings window is not the inspector: it stays beside it, and closes itself when Drawing, its
-/// tab or its drawing goes.
+/// Settings and Apply Drawing Template windows are not the inspector: they stay beside it and
+/// beside each other, and each closes itself when Drawing, its tab or its drawing goes.
 pub fn close_panel(app: &mut SolveApp) -> bool {
     let open = app.drawing_workspace.settings_open
         || app.drawing_workspace.options.is_some()
@@ -432,6 +444,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.dimension = None;
     app.drawing_workspace.dimension_hover = None;
     app.drawing_workspace.dimension_edit = None;
+    app.drawing_workspace.parts_list = None;
     app.drawing_workspace.shown_for = None;
     app.drawing_workspace.add_sheet = None;
     app.drawing_workspace.first_sheet = None;
@@ -442,7 +455,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
 /// Esc with the panel open: a tool's or a double-click's panel closes (true), and the selection
 /// stays for the next Esc. The panel that shows the selected object's options is not a step of its
 /// own: Esc clears the selection, as in a sketch, and the panel goes with it. With no panel open,
-/// Esc closes the Drawing Settings window.
+/// Esc closes a window: Apply Drawing Template first, then Drawing Settings.
 pub(crate) fn escape_panel(app: &mut SolveApp) -> bool {
     if placing_break(app) && app.drawing_workspace.breaks.as_mut().is_some_and(|draft| draft.first.take().is_some()) {
         return true;
@@ -451,7 +464,7 @@ pub(crate) fn escape_panel(app: &mut SolveApp) -> bool {
     if state.shown_for.is_some() && state.options.and_then(Tool::object) == state.shown_for {
         return false;
     }
-    close_panel(app) || app.drawing_workspace.drawing_settings.take().is_some()
+    close_panel(app) || app.drawing_workspace.apply_template.take().is_some() || app.drawing_workspace.drawing_settings.take().is_some()
 }
 
 /// The one view, dimension or note selected shows its options in the right panel, where a tool
@@ -537,6 +550,11 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
     if !active(app) || !can_open_options(id) {
         return false;
     }
+    if id == templates::SAVE {
+        // Only the save picker opens, so the panels open stay open.
+        templates::save(app);
+        return true;
+    }
     let command = match id {
         "drawing.view.base.planned" => "drawing.view.base",
         "drawing.view.projected.planned" => "drawing.view.projected",
@@ -555,6 +573,7 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
         "drawing.sheet.add" => open_add_sheet(app),
         "drawing.sheet.set" => app.drawing_workspace.settings_open = true,
         drawing_settings::COMMAND => app.drawing_workspace.drawing_settings = drawing_settings::open(app),
+        templates::APPLY => app.drawing_workspace.apply_template = templates::ApplyTemplate::open(app),
         "drawing.view.base" | "drawing.view.base.planned" => {
             app.drawing_workspace.placement = placement::Placement::new(app);
             app.drawing_workspace.options = Some(Tool::Base);
@@ -1051,13 +1070,17 @@ fn show_sheet_menu(app: &mut SolveApp, ctx: &egui::Context) {
     use ui_kit::Item;
     let items = match menu.row {
         MenuRow::Drawing => {
-            // Off with the engine's own refusal (a sheet sketch open).
-            let refusal = solidcraft_engine::find_command("drawing.delete").and_then(|spec| spec.allowed(&app.session).err());
+            // Each is off with the engine's own refusal (a sheet sketch open).
+            let refusal = |id: &str| {
+                solidcraft_engine::find_command(id).and_then(|spec| spec.allowed(&app.session).err()).map(|why| crate::i18n::tr_diagnostic(&why))
+            };
             vec![
                 Item::heading(&drawing.name),
                 Item::action(drawing_settings::COMMAND, tr!(app, "cmd.drawing_set"), "settings"),
+                Item::action(templates::APPLY, tr!(app, "cmd.drawing_template_apply"), "import").off_because(refusal(templates::APPLY)),
+                Item::action(templates::SAVE, tr!(app, "cmd.drawing_template_save"), "save").off_because(refusal(templates::SAVE)),
                 Item::sep(),
-                Item::action("delete", tr!(app, "cmd.drawing_delete"), "delete").off_because(refusal.map(|why| crate::i18n::tr_diagnostic(&why))),
+                Item::action("delete", tr!(app, "cmd.drawing_delete"), "delete").off_because(refusal("drawing.delete")),
             ]
         }
         MenuRow::Sheet(sheet_id) => {
@@ -1091,8 +1114,8 @@ fn show_sheet_menu(app: &mut SolveApp, ctx: &egui::Context) {
             return;
         }
         let MenuRow::Sheet(sheet_id) = menu.row else {
-            if action.id == drawing_settings::COMMAND {
-                start(app, drawing_settings::COMMAND);
+            if matches!(action.id.as_str(), drawing_settings::COMMAND | templates::APPLY | templates::SAVE) {
+                start(app, &action.id);
             }
             return;
         };
@@ -1350,10 +1373,13 @@ pub fn chrome(app: &mut SolveApp, ui: &mut egui::Ui, domain: Rect) {
     crate::scenario::publish_rect("drawing:sheets", card.response.rect);
 }
 
-/// Detail View's card, while the tool is in hand or a detail view is being edited.
-pub(crate) fn detail_card(app: &mut SolveApp, ctx: &egui::Context) {
-    if let Some(Tool::Detail(view)) = app.drawing_workspace.options.filter(|_| active(app)) {
-        detail::card(app, ctx, view);
+/// The card of the tool in hand, for the tools drawn as their own card (`Tool::carded`): Detail View
+/// while it places a detail or edits one, Parts List while it places a list or edits one.
+pub(crate) fn tool_card(app: &mut SolveApp, ctx: &egui::Context) {
+    match app.drawing_workspace.options.filter(|_| active(app)) {
+        Some(Tool::Detail(view)) => detail::card(app, ctx, view),
+        Some(Tool::PartsList(selected)) => parts_list::card(app, ctx, selected),
+        _ => {}
     }
 }
 
@@ -1362,6 +1388,7 @@ pub(crate) fn show_add_sheet(app: &mut SolveApp, ctx: &egui::Context) {
     show_sheet_menu(app, ctx);
     show_delete_sheet(app, ctx);
     drawing_settings::show(app, ctx);
+    templates::show(app, ctx);
     if app
         .drawing_workspace
         .add_sheet
@@ -1612,12 +1639,7 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
             close_panel(app);
         }
     } else if let Some(tool) = app.drawing_workspace.options {
-        if let Some((command, params)) = panels::tool_body(app, ui, tool) {
-            // A refused change leaves the list as it was, and says why; the box reads the record again next frame.
-            if let Err(error) = app.session.execute(command, &params) {
-                app.set_status(error.to_string(), true);
-            }
-        }
+        panels::tool_body(app, ui, tool);
         if panels::footer(ui, tool) {
             close_panel(app);
         }
@@ -3549,6 +3571,27 @@ mod tests {
         assert_eq!(open_drawing_settings(&h), None, "a second Esc closes the window");
     }
 
+    /// Apply Drawing Template is a window of its own too: opening it leaves Drawing Settings open,
+    /// and opening Drawing Settings leaves it open, in either order.
+    #[test]
+    fn drawing_settings_and_apply_drawing_template_stay_open_together() {
+        let mut h = drawing_open(serde_json::json!({}));
+        let drawing = Some((h.app.session.uid, the_drawing(&h).id));
+        for order in [["Drawing Settings", "Apply Drawing Template"], ["Apply Drawing Template", "Drawing Settings"]] {
+            for item in order {
+                drawing_menu(&mut h, item);
+            }
+            assert_eq!(open_drawing_settings(&h), drawing, "Drawing Settings stays open, opened {order:?}");
+            assert!(h.app.drawing_workspace.apply_template.is_some(), "Apply Drawing Template stays open, opened {order:?}");
+            // Leaving Drawing closes both.
+            enter(&mut h.app, false).unwrap();
+            enter(&mut h.app, true).unwrap();
+            h.frames(3);
+            assert_eq!(open_drawing_settings(&h), None);
+            assert!(h.app.drawing_workspace.apply_template.is_none());
+        }
+    }
+
     /// `ui.start` of `drawing.set` (the palette's and agents' way) opens the window. It belongs to the
     /// drawing it opened on: it closes when another drawing opens, and when its own drawing closes.
     #[test]
@@ -3951,6 +3994,169 @@ mod tests {
         h.frames(3);
         assert_eq!(h.app.session.open_drawing, Some(ids[2]), "entering Drawing again keeps C open, not B");
         assert_eq!(active_sheet(&h.app), Some(the_drawing(&h).sheets[0].id));
+    }
+
+    /// Right-clicks the Browser's drawing row and picks `item` from its menu.
+    fn drawing_menu(h: &mut Harness, item: &str) {
+        let row = format!("drawing:browser:{}", solidcraft_engine::doc::ids::encode(the_drawing(h).id));
+        h.step(&serde_json::json!({"click":{"handle":row},"button":"right"})).unwrap();
+        h.frames(3);
+        h.step(&serde_json::json!({"widget":item})).unwrap();
+        h.frames(3);
+    }
+
+    /// Apply Drawing Template on the Browser's drawing row shows what its dry run says before
+    /// anything changes: here, the view the smaller sheet leaves outside. Apply is one undo step that
+    /// moves no view, and an undo puts the paper back. Running the command opens no window.
+    #[test]
+    fn drawing_menu_applies_a_template_after_its_dry_run() {
+        use serde_json::json;
+        use solidcraft_engine::geom::drawing_sheet::{PaperSize, SheetSize};
+
+        let mut h = drawing_open(json!({}));
+        let view = h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[310,180]})).unwrap();
+        h.frames(4);
+        let size = |h: &Harness| the_drawing(h).sheets[0].sheet.size;
+        assert_eq!(size(&h), SheetSize::Standard(PaperSize::A3));
+        h.app.run("drawing.template.apply", json!({"template":"iso-a4-part","dry_run":true})).unwrap();
+        h.frames(2);
+        assert!(h.app.drawing_workspace.apply_template.is_none(), "a command run by a program opens no window");
+
+        let (doc, steps) = (h.app.session.doc.clone(), h.app.session.undo.len());
+        drawing_menu(&mut h, "Apply Drawing Template");
+        h.step(&json!({"click":{"handle":"drawing:template:iso-a4-part"}})).unwrap();
+        h.frames(3);
+        assert!(h.widget("Views outside the drawing area (1)").is_some(), "the dry run's answer shows first");
+        assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &doc), "nothing changes before Apply");
+        assert_eq!(h.app.session.undo.len(), steps);
+
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.frames(3);
+        assert_eq!(size(&h), SheetSize::Standard(PaperSize::A4));
+        assert!(h.app.drawing_workspace.apply_template.is_none(), "Apply closes the window");
+        let inspected = h.app.run("drawing.view.inspect", json!({"view":view["view"]})).unwrap();
+        assert_eq!(inspected["place"], json!({"at":[310.0,180.0]}), "the view stays where it was");
+        assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(size(&h), SheetSize::Standard(PaperSize::A3));
+    }
+
+    /// A view picked while Apply Drawing Template is open leaves the window open: the view's panel
+    /// opens beside it, as it does beside Drawing Settings.
+    #[test]
+    fn picking_a_view_keeps_apply_drawing_template_open() {
+        use serde_json::json;
+
+        let mut h = drawing_open(json!({}));
+        let made = h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[175,140]})).unwrap();
+        let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        h.frames(4);
+        drawing_menu(&mut h, "Apply Drawing Template");
+        assert!(h.app.drawing_workspace.apply_template.is_some());
+
+        let drawing = the_drawing(&h).id;
+        h.app.run("select.set", json!({"items": [solidcraft_engine::Sel::Drawing { drawing, object: view }]})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.selection, [solidcraft_engine::Sel::Drawing { drawing, object: view }]);
+        assert!(h.app.drawing_workspace.apply_template.is_some(), "the window stays open");
+        assert_eq!(h.app.drawing_workspace.options.and_then(Tool::object), Some(view), "the view's panel opens beside the window");
+    }
+
+    /// Save as Drawing Template writes the open drawing to the `.scdwgt` file the save picker names, as
+    /// no undo step; a `.json` name typed there keeps the engine's note that it went beside as `.scdwgt`.
+    /// Apply Drawing Template's Template file… offers `.scdwgt`, `.scdwg` drawings and older `.json` templates, then
+    /// restyles the changed drawing from that file in one step; a cancelled pick changes nothing, and a
+    /// file that is not a template shows the engine's message with Apply off.
+    #[test]
+    fn the_open_drawing_saves_as_a_template_and_a_template_file_applies() {
+        use serde_json::json;
+        use solidcraft_engine::geom::drawing_sheet::{PaperSize, SheetSize};
+        use std::{cell::RefCell, rc::Rc};
+
+        let mut h = drawing_open(json!({"name":"Bracket"}));
+        let size = |h: &Harness| the_drawing(h).sheets[0].sheet.size;
+        let status = |h: &Harness| h.app.status.clone().map(|(text, ..)| text).unwrap_or_default();
+
+        // The pickers answer as a person would, each noting the file types it offers.
+        let offered: Rc<RefCell<Vec<Vec<String>>>> = Rc::default();
+        let next: Rc<RefCell<Option<String>>> = Rc::default();
+        let types = |extensions: &[&str]| extensions.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+        let (dir, seen) = (h.dir.clone(), offered.clone());
+        h.app.services.pick_save = Some(Box::new(move |name, extensions| {
+            seen.borrow_mut().push(types(extensions));
+            Box::pin(std::future::ready(Some(dir.join(name).to_string_lossy().into_owned())))
+        }));
+        let (seen, answer) = (offered.clone(), next.clone());
+        h.app.services.pick_open = Some(Box::new(move |filters| {
+            seen.borrow_mut().push(filters.iter().flat_map(|f| f.extensions.clone()).collect());
+            Box::pin(std::future::ready(answer.borrow_mut().take()))
+        }));
+        let folder = h.dir.clone();
+        let choose = move |name: &str| Some(folder.join(name).to_string_lossy().into_owned());
+
+        let steps = h.app.session.undo.len();
+        drawing_menu(&mut h, "Save as Drawing Template");
+        h.frames(3);
+        assert!(h.dir.join("Bracket template.scdwgt").is_file(), "the .scdwgt file the save picker names is written");
+        assert!(status(&h).contains("Bracket template.scdwgt"), "{}", status(&h));
+        assert_eq!(h.app.session.undo.len(), steps, "saving a template is no undo step");
+
+        let sheet = solidcraft_engine::doc::ids::encode(the_drawing(&h).sheets[0].id);
+        h.app.run("drawing.sheet.set", json!({"sheet": sheet, "size": SheetSize::Standard(PaperSize::A4)})).unwrap();
+        let steps = h.app.session.undo.len();
+        drawing_menu(&mut h, "Apply Drawing Template");
+        *next.borrow_mut() = choose("Bracket template.scdwgt");
+        h.step(&json!({"click":{"handle":"drawing:template:file"}})).unwrap();
+        h.frames(4);
+        let changes = format!("{} changes to match the template.", the_drawing(&h).sheets[0].name);
+        assert!(h.widget(&changes).is_some(), "the file's dry run shows");
+
+        // No file chosen: the picker is cancelled.
+        h.step(&json!({"click":{"handle":"drawing:template:file"}})).unwrap();
+        h.frames(4);
+        assert_eq!((size(&h), h.app.session.undo.len()), (SheetSize::Standard(PaperSize::A4), steps), "a cancelled pick changes nothing");
+        assert!(h.widget(&changes).is_some(), "and keeps the file picked before");
+
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.frames(3);
+        assert_eq!((size(&h), h.app.session.undo.len()), (SheetSize::Standard(PaperSize::A3), steps + 1));
+
+        // A `.json` name typed in the save picker: the template goes beside it as `.scdwgt`, and the
+        // status line is the engine's note saying so, not a "saved" naming the `.json` file.
+        let old = h.dir.join("Old.json").to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(old.clone())))));
+        drawing_menu(&mut h, "Save as Drawing Template");
+        h.frames(3);
+        assert!(h.dir.join("Old.scdwgt").is_file());
+        assert_eq!(status(&h), solidcraft_ui_text::format("drawing.template_saved_as_scdwgt", &[("name", "Old.scdwgt")]));
+
+        h.app.run("drawing.sheet.set", json!({"sheet": sheet, "size": SheetSize::Standard(PaperSize::A4)})).unwrap();
+        std::fs::write(h.dir.join("notes.json"), r#"{"notes":[]}"#).unwrap();
+        let doc = h.app.session.doc.clone();
+        drawing_menu(&mut h, "Apply Drawing Template");
+        *next.borrow_mut() = choose("notes.json");
+        h.step(&json!({"click":{"handle":"drawing:template:file"}})).unwrap();
+        h.frames(4);
+        assert!(crate::scenario::rect_of("dialog:report:drawing_template_error").is_some(), "the engine's message shows");
+        assert_eq!(crate::scenario::count_of("dialog:ok:enabled"), Some(0.0), "Apply is off");
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.frames(3);
+        assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &doc), "nothing changes");
+        let template_types = vec!["scdwgt", "scdwg", "json"];
+        assert_eq!(*offered.borrow(), [vec!["scdwgt"], template_types.clone(), template_types.clone(), template_types], "save offers .scdwgt");
+
+        // The broken file put right and picked again at the same path, with the design unchanged: it
+        // is read again, so its dry run replaces the message and Apply restyles the drawing.
+        std::fs::copy(h.dir.join("Bracket template.scdwgt"), h.dir.join("notes.json")).unwrap();
+        *next.borrow_mut() = choose("notes.json");
+        h.step(&json!({"click":{"handle":"drawing:template:file"}})).unwrap();
+        h.frames(4);
+        assert!(crate::scenario::rect_of("dialog:report:drawing_template_error").is_none(), "the old message is gone");
+        assert!(h.widget(&changes).is_some(), "the put-right file's dry run shows");
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.frames(3);
+        assert_eq!(size(&h), SheetSize::Standard(PaperSize::A3), "Apply restyles the drawing from it");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
