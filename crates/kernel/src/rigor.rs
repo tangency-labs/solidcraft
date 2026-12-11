@@ -4,7 +4,9 @@
 //! ([`CertifiedRetry`]), and a body's blend faces marked unchecked when its work ran fast
 //! ([`with_fast_blend_faces`]). The thread's state is kernel-api's, so every build has it.
 
-pub use solidcraft_kernel_api::rigor::{CertifiedRetry, follow_designs, following_designs, for_design, rigor};
+pub use solidcraft_kernel_api::rigor::{
+    CertifiedRetry, certified_retry_follows, follow_designs, following_designs, for_design, rigor, worded_by_rigor,
+};
 pub use solidcraft_kernel_api::{Certainty, Rigor};
 
 use solidcraft_kernel_api::OpKind;

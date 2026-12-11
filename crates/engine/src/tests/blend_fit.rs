@@ -93,6 +93,39 @@ fn an_equal_chamfer_wider_than_its_wall_is_refused_naming_the_largest_that_fits(
     run(&mut s, "solid.chamfer", json!({"edges": edge, "distance": fits}));
 }
 
+/// #25210: a periodic spline plate 1 mm thick shelled to a 0.24 mm wall, the upper rim of its
+/// sealed cavity chamfered 0.2 mm, with Certify geometry off. The fast run fails inside the blend
+/// (status 1001), and refusing that as too large (#12906) named 0.167 mm and ended the feature
+/// before its certified run, which builds the chamfer. The failure is left to that run, for an
+/// equal chamfer and a two-sided one alike, and both build as they do with Certify geometry on.
+#[test]
+fn a_chamfer_the_fast_run_fails_inside_the_blend_builds_in_its_certified_run() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        for two_sided in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "document.certify_geometry", json!({"on": false}));
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            run(
+                &mut s,
+                "sketch.spline.fit_point",
+                json!({"periodic": true, "points": [[500, 0], [379, 75.7], [0, 90], [-379, 75.7], [-500, 0], [-329, -65.7], [0, -110], [329, -65.7]]}),
+            );
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 1, "operation": "new", "body_name": "Part"}));
+            run(&mut s, "solid.shell", json!({"faces": [], "thickness": 0.24, "body": "Part"}));
+            let chamfer = if two_sided {
+                json!({"edges": [[0, -109.76, 0.76]], "distance": 0.2, "distance2": 0.2})
+            } else {
+                json!({"edges": [[0, -109.76, 0.76]], "distance": 0.2})
+            };
+            run(&mut s, "solid.chamfer", chamfer);
+            assert_eq!(chamfer_error(&s), None, "two-sided: {two_sided}");
+            let v = volume(&mut s);
+            assert!((v - 77374.4834).abs() < 1e-2, "two-sided: {two_sided}: {v}");
+        }
+    });
+}
+
 /// #199's bar, 14 x 6 x 10, its four upright edges rounded: past a full round of its 6 mm ends
 /// the two rounds on each end would cross. Refused, naming 3 mm: the kernel's refusal carries a
 /// size and the edge it was found for (`SolidError::FilletRefused`), and the message names the

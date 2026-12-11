@@ -28994,6 +28994,19 @@ fn off_its_face(st: &ModelState, bi: usize, face: usize, at: Vec3, n: Vec3, off:
     }
 }
 
+/// Whether a chamfer's blend failure (status 1001) is left as it is for the certified run that
+/// follows this fast run ([`kernel::rigor::CertifiedRetry`]): the proofs may build the chamfer
+/// the fast run failed (#25210), and a refusal as too large would end the feature without that
+/// run. A fast run's search for the distance that fits is worded by its rigor, so its refusal is
+/// not the feature's final one either way.
+fn fit_left_to_certified_run() -> bool {
+    if kernel::rigor::rigor() != kernel::rigor::Rigor::Fast {
+        return false;
+    }
+    kernel::rigor::worded_by_rigor();
+    kernel::rigor::certified_retry_follows()
+}
+
 /// A chamfer, equal or by its second distance or angle.
 fn chamfer_with(
     vals: &BTreeMap<String, Value>,
@@ -29016,6 +29029,9 @@ fn chamfer_with(
             // where a smaller scale of its sizes builds, it is refused naming that scale. The
             // status is read from the wrapper's error, never from the words (#25053).
             Err(e) if e.wrapper_status() == Some(1001) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+                if fit_left_to_certified_run() {
+                    return Err(e.into());
+                }
                 match kernel::chamfer_sides_max_why(b, edges, d, s, flip) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => {
                         // By an angle only the distance scales: it is named in mm.
@@ -29068,6 +29084,9 @@ fn chamfer_with(
             // 1001, naming no size (#12906). Where a smaller distance builds, it is refused as
             // too large naming that distance; where none does, the failure stands.
             Err(e) if e.wrapper_status() == Some(1001) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+                if fit_left_to_certified_run() {
+                    return Err(e.into());
+                }
                 match kernel::chamfer_max_why(b, edges, d, None) {
                     Ok(kernel::FitSearch { found: Some((largest, _)), .. }) => {
                         let fits = kernel::largest_fit_note("distance", largest);
