@@ -313,6 +313,10 @@ pub struct Body {
     /// far a hit may stand off the exact box. Worked out on first use and shared by clones
     /// because they share the record.
     pub(crate) ray_tolerance: std::sync::Arc<std::sync::OnceLock<f64>>,
+    /// The box rays are culled and ordered by when the exact box is not measured yet
+    /// ([`Body::ray_box`]): worked out on first use and shared by clones because they share
+    /// the record.
+    pub(crate) ray_box: std::sync::Arc<std::sync::OnceLock<Option<Aabb3>>>,
     /// The record's faces as a ray's hit reads them ([`Body::fire_rays`]): read on first use and
     /// shared by clones because they share the record (#24499).
     pub(crate) ray_faces: std::sync::Arc<RayFaces>,
@@ -1100,6 +1104,7 @@ impl Body {
             mass: std::sync::Arc::default(),
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ray_tolerance: std::sync::Arc::default(),
+            ray_box: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
             face_areas: std::sync::Arc::default(),
             mesh,
@@ -2793,6 +2798,7 @@ impl Body {
             mass: std::sync::Arc::default(),
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ray_tolerance: std::sync::Arc::default(),
+            ray_box: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
             face_areas: self.face_areas.clone(),
             mesh: None,
@@ -2841,6 +2847,7 @@ impl Body {
             // The kernel's box of the moved body, asked when wanted ([`Body::held_bounds`]).
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ray_tolerance: std::sync::Arc::default(),
+            ray_box: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
             face_areas: self.face_areas.clone(),
             mesh: None,
@@ -4743,12 +4750,35 @@ impl Body {
         classes.into_iter().map(|c| c.map(point_class).map_err(|e| crate::smlib_error("SMLib point classification", e))).collect()
     }
 
-    /// Whether the forward ray from `origin` along `dir` meets this body's exact bounding box
-    /// (with a conservative tolerance margin, from the largest of the record's tolerance and its
-    /// edges', [`Body::ray_tolerance`]). Returns `true` when exact bounds are unavailable or empty
-    /// so callers using this for culling never skip a body prematurely.
+    /// A box every point of the body lies in, for culling and ordering rays
+    /// ([`Body::ray_meets_exact_bounds`], [`Body::ray_bounds_entry`]): the exact box
+    /// ([`Body::exact_bounds`]) when it is already measured, else the kernel's loose box
+    /// (`solidcore_ops::Body::loose_bounds`: its vertices' and its edges' and faces' own boxes,
+    /// each grown by its tolerance, with no extremum solved), worked out once and kept with the
+    /// body. Every hit of a ray lies in either, so culling by the looser one skips no hit; the
+    /// exact box can take minutes on a large imported spline body (#7961: 229 s on a ball
+    /// screw), all of it on the first pick. A body with no kernel form of its own takes the
+    /// exact box as before. `None` when no box is available.
+    pub(crate) fn ray_box(&self) -> Option<Aabb3> {
+        if let Some(bb) = self.cached_bounds() {
+            return Some(bb);
+        }
+        if self.is_mesh() || self.has_cached_bounds() {
+            return self.exact_bounds().ok();
+        }
+        *self.ray_box.get_or_init(|| match self.ops_body() {
+            Some(form) => form.0.loose_bounds().ok().map(|(lo, hi)| Aabb3 { min: v3(lo), max: v3(hi) }),
+            None => self.exact_bounds().ok(),
+        })
+    }
+
+    /// Whether the forward ray from `origin` along `dir` meets this body's box ([`Body::ray_box`]:
+    /// the exact box when measured, else the loose one), with a conservative tolerance margin,
+    /// from the largest of the record's tolerance and its edges' ([`Body::ray_tolerance`]).
+    /// Returns `true` when no box is available or it is empty, so callers using this for culling
+    /// never skip a body prematurely.
     pub fn ray_meets_exact_bounds(&self, origin: Vec3, dir: Vec3) -> bool {
-        let Ok(bb) = self.exact_bounds() else { return true };
+        let Some(bb) = self.ray_box() else { return true };
         if bb.is_empty() {
             return true;
         }
@@ -4881,15 +4911,15 @@ impl Body {
             .collect()
     }
 
-    /// Where the forward ray from `origin` along `dir` enters this body's exact bounding box
-    /// ([`Body::exact_bounds`], measured once and kept with the body), grown by the margin
+    /// Where the forward ray from `origin` along `dir` enters this body's box ([`Body::ray_box`]:
+    /// the exact box when measured, else the loose one, kept with the body), grown by the margin
     /// [`Body::ray_meets_exact_bounds`] grows it by (from [`Body::ray_tolerance`]): the distance along the ray, 0 when it starts
     /// inside, `None` exactly where [`Body::ray_meets_exact_bounds`] is `false`. No hit of the
     /// ray on the body ([`Body::fire_ray`]) is nearer, so a caller fires at bodies nearest entry
-    /// first and stops at a body that starts beyond its nearest hit. `Some(0.0)` when the exact
-    /// bounds are unavailable or empty, so such a caller never skips a body it should fire at.
+    /// first and stops at a body that starts beyond its nearest hit. `Some(0.0)` when no box is
+    /// available or it is empty, so such a caller never skips a body it should fire at.
     pub fn ray_bounds_entry(&self, origin: Vec3, dir: Vec3) -> Option<f64> {
-        let Ok(bb) = self.exact_bounds() else { return Some(0.0) };
+        let Some(bb) = self.ray_box() else { return Some(0.0) };
         if bb.is_empty() {
             return Some(0.0);
         }
