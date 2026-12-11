@@ -8867,7 +8867,11 @@ fn a_ball_beside_a_half_torus_s_seam_is_cut_as_clear_of_it() {
         for side in [1.0, -1.0] {
             let (x, y) = on_the_rim(gap);
             let what = format!("gap {gap} side {side}");
-            let (f, v) = cut_counted(round_tripped(&large_half_torus()), ball((x, side * y)), &what);
+            let (f, v) = cut_counted(
+                round_tripped(&large_half_torus()),
+                ball((x, side * y)),
+                &what,
+            );
             assert_eq!(f, faces, "{what}");
             assert!((v - want).abs() <= 1e-8 * want, "{what}: {v} vs {want}");
         }
