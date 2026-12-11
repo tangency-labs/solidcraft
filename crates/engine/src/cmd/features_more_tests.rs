@@ -931,6 +931,10 @@ fn an_emboss_on_a_picked_face_leaves_a_design_that_saves() {
             .unwrap_err()
             .to_string();
         assert!(e.contains("control characters"), "{name:?}: {e}");
+        // One name given as `body_names`, without a list.
+        let e =
+            s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "body_names": name})).unwrap_err().to_string();
+        assert!(e.contains("control characters"), "{name:?}: {e}");
     }
     // A `body_name` takes at most the 128 characters `body.rename` gives: a longer one took no
     // sketch on its faces ("invalid configuration face target").
