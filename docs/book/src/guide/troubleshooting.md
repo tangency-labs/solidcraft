@@ -101,11 +101,14 @@ rebuilding. Another version of SolidCraft has to rebuild that model from the his
 can take minutes for a design with hundreds of bodies.
 
 - **Open it in the app and save it once.** The file then holds this version's model, and the
-  next open in the same version can use it.
+  next open in the same version can use it. A very large model may not fit in the file; the
+  design is then saved without it, and may have to be rebuilt again.
 - **From 0.61.0, the app usually lets you work while it rebuilds.** It opens the model the
   other version saved and rebuilds it in the background once the app is idle. If a body comes
   out differently, SolidCraft keeps the saved one and tells you; Undo shows the rebuilt one.
-  When it can't do this, it shows the saved model view only until the rebuild is done.
+  If it can't keep a body's saved shape, it shows that body as rebuilt and warns you.
+  When it can't work from the saved model, it shows it view only until the rebuild is done.
+  If there is no saved model it can read, you have to wait for the rebuild.
 - **`solidcraft-cli` and scripts wait for the rebuild.** Save the design with the new version
   before you use it in a script.
 - **A signed design** doesn't open from a saved model: SolidCraft rebuilds it from its history.
