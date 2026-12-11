@@ -5233,3 +5233,27 @@ fn going_back_to_a_checkpoint_never_gives_an_id_twice() {
         assert!(id != plane && id != component, "id {id} was given before: plane {plane}, component {component}");
     }
 }
+
+#[test]
+fn redefining_a_join_with_another_touching_choice_takes_it() {
+    // Two boxes that meet along one edge: separate bodies unless the join says `one_body`.
+    let made = |touching: &str| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"corner": [10, 0, 10], "length": 10, "width": 10, "height": 10, "operation": "new_body", "body_name": "B"}));
+        run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join", "touching": touching, "name": "Join"}));
+        s
+    };
+    let redefined = |from: &str, params: Value| {
+        let mut s = made(from);
+        run(&mut s, "timeline.redefine", json!({"feature": "Join", "command": "solid.combine", "params": params}));
+        s.model.state().bodies.len()
+    };
+    let join = |touching: &str| json!({"target": "A", "tools": ["B"], "operation": "join", "touching": touching});
+    assert_eq!(made("separate").model.state().bodies.len(), 2);
+    assert_eq!(made("one_body").model.state().bodies.len(), 1);
+    assert_eq!(redefined("separate", join("one_body")), 1);
+    assert_eq!(redefined("one_body", join("separate")), 2);
+    // An edit that doesn't name it keeps the feature's own.
+    assert_eq!(redefined("one_body", json!({"target": "A", "tools": ["B"], "operation": "join"})), 1);
+}

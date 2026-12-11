@@ -4969,6 +4969,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             slot.participants = new.participants;
         }
         slot.keep_removed = keep_removed;
+        // A join that names how it treats pieces that share no face takes it; one that doesn't keeps its own.
+        if params.get("touching").is_some_and(|v| !v.is_null()) {
+            slot.touching = new.touching;
+        }
     }
     if let (FeatureKind::CapturePosition { joints: old_joints, .. }, Some(FeatureKind::CapturePosition { joints: new_joints, .. })) =
         (&old.kind, trial.doc.feature(id).map(|f| &f.kind))
