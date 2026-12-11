@@ -1698,11 +1698,34 @@ fn apply_auto_spot(key: &str, params: &mut serde_json::Value, frame_now: impl Fn
             let at = frame_now(kind).map_or(*shown, |frame| solidcraft_engine::sketch::decode_text(&frame, *stored));
             params["text_at"] = json!([at.x, at.y]);
             params["text_offset"] = json!([stored.x, stored.y]);
-            if let Some(orientation) = measured.filter(|_| params.get("orientation").is_none() && params.get("type").is_none()) {
-                params["orientation"] = json!(orientation);
+            if let Some(measured) = measured.filter(|_| params.get("orientation").is_none() && params.get("type").is_none()) {
+                // An ellipse's half-axis is named by its type, a line's measurement by its
+                // orientation.
+                let key = if matches!(measured, "major" | "minor") { "type" } else { "orientation" };
+                params[key] = json!(measured);
             }
         }
     });
+}
+
+/// `major` or `minor` when `kind` is the distance from an ellipse's centre to the end of that
+/// half-axis (its major end, or an end of one of its axis lines), for [`apply_auto_spot`].
+fn ellipse_half_axis(sk: &solidcraft_engine::sketch::Sketch, kind: &ConstraintKind) -> Option<&'static str> {
+    let ConstraintKind::Distance { p, q, .. } = *kind else { return None };
+    sk.curves.iter().enumerate().find_map(|(e, cv)| {
+        let solidcraft_engine::sketch::CurveKind::Ellipse { c: centre, m, .. } = cv.kind else { return None };
+        if centre != p {
+            return None;
+        }
+        let (major, minor) = sk.ellipse_axis_lines(e).unwrap_or((None, None));
+        if q == m || major.is_some_and(|(_, end)| end == q) {
+            Some("major")
+        } else if minor.is_some_and(|(_, a, b)| a == q || b == q) {
+            Some("minor")
+        } else {
+            None
+        }
+    })
 }
 
 /// The orientation that keeps a linear dimension measuring as `kind` does, for
@@ -2206,7 +2229,11 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
                 text = Some(spot);
             }
             let key = draft.as_ref().map(|(param, _)| param.clone());
-            let measured = linear_orientation(&c.kind);
+            // An ellipse's half-axis is drawn as a distance from its centre to an axis end; the
+            // command reads which half-axis from where the value is, so a spot elsewhere could
+            // set the other one, and `aligned` would make it the minor radius. Its type is
+            // named instead (#29994 review).
+            let measured = ellipse_half_axis(sk, &c.kind).or_else(|| linear_orientation(&c.kind));
             AUTO_SPOT.with(|s| {
                 *s.borrow_mut() =
                     key.zip(spot).map(|(k, spot)| (k, spot, c.kind.clone(), measured, solidcraft_engine::sketch::decode_text(&frame, spot)))

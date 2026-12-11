@@ -12706,7 +12706,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             // Primary's own state, not egui's drag: egui ends its drag on any button's release
             // (a Middle click to navigate), while Primary still holds the value.
             && ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released())
-            && let Some(q) = drag_at.and_then(|p| active_sketch_point(app, &proj, p))
+            // Over a panel the owned drag reads the pointer itself: after a Middle click egui has
+            // dropped its drag response, so `drag_at` has neither hover nor a canvas drag there.
+            && let Some(q) = drag_at.or(pointer.filter(|_| over_panel)).and_then(|p| active_sketch_point(app, &proj, p))
         {
             if crate::dim_view::drag_view_moved(app.cam) {
                 crate::dim_view::rebase_drag(q);

@@ -589,6 +589,40 @@ fn automatic_placement_keeps_the_measurement_the_draft_showed() {
     }
 }
 
+/// #29994 review: with Automatic placement on, a value typed for an ellipse's half-axis sets the
+/// half-axis the draft shows. The ellipse's major half-axis is drawn as a distance from the
+/// centre, and the automatic spot used to add `orientation: aligned` to it, which the command
+/// reads as a plain distance, so the typed value became the minor radius. From spots by the
+/// major and the minor axis ends, the option adds the constraint the same pointer adds with it
+/// off.
+#[test]
+fn automatic_placement_keeps_the_ellipse_half_axis_the_draft_showed() {
+    let added_at = |auto: bool, at: [f64; 2]| {
+        crate::dim_view::cancel();
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.ellipse", json!({"center":[0,0],"major":[10,0],"minor_radius":5})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.cam.distance = 80.0;
+        h.app.cam.target = cad_values::Vec3::new(0.0, 0.0, 0.0);
+        h.settle();
+        h.call("ui.prefs", json!({"dimension_auto_place": auto}));
+        h.frames(5);
+        let name = h.app.session.doc.next_d_name();
+        place(&mut h, &[[7.0711, 3.5355]], at);
+        h.step(&json!({"key":"Enter"})).unwrap();
+        let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        let kind = sk.constraints.iter().find(|c| c.param.as_deref() == Some(name.as_str())).map(|c| format!("{:?}", c.kind));
+        crate::dim_view::cancel();
+        kind
+    };
+    for at in [[14., 1.], [-14., -1.], [1., 8.], [-1., -8.]] {
+        let off = added_at(false, at);
+        assert!(off.is_some(), "a dimension is added from {at:?}");
+        assert_eq!(added_at(true, at), off, "the pointer at {at:?} adds the same half-axis with Automatic placement on");
+    }
+}
+
 /// #29994 review: Escape pressed while a value is being dragged in the Dimension tool ends the
 /// drag with the tool. The pointer then moves on with the button still down; the value stays
 /// where it was at the Escape. On the old code the drag stayed held after the tool closed and
