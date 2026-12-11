@@ -501,117 +501,21 @@ pub fn shape_along_guide(
     // The interval collapsed or could not be held: a cable that only touches the guide -
     // passing over its corner, bowing clear - is the other answer, and for a corner the
     // cable would rather touch than wrap (a tight corner's bend costs more than the bow).
-    // The touch is a point on the profile the cable passes through, its tangent free: the
-    // station searched along the profile, the length split inside, exactly the interval's
-    // own goldens with the wall's own span fallen away.
     if anchors.len() == 2 && lengths.len() == 1 {
-        let (a, b, total) = (anchors[0].point, anchors[1].point, lengths[0]);
         let t_lo = (surface.t_of)(free.spans[deep_span].points[block.first()]);
         let t_hi = (surface.t_of)(free.spans[deep_span].points[block.last()]);
         let window = (t_lo.min(t_hi) - 1.0, t_lo.max(t_hi) + 1.0);
-        let touch = |t: f64| -> Option<Shape> {
+        let ends = [anchors[0], anchors[1]];
+        if let Some((t, sh)) = resting_touch(&ends, lengths[0], &surface, window, options) {
             let p = (surface.at)(t);
-            let anchors3 = [
-                ShapeAnchor { point: a, hold: Hold::Tied, direction: anchors[0].direction },
-                ShapeAnchor { point: p, hold: Hold::Tied, direction: None },
-                ShapeAnchor { point: b, hold: Hold::Tied, direction: anchors[1].direction },
-            ];
-            let chord1 = (p - a).len();
-            let chord2 = (b - p).len();
-            if chord1 + chord2 > total * (1.0 + 1e-12) {
-                return None;
-            }
-            let clears = |sh: &Shape| {
-                sh.spans.iter().flat_map(|sp| sp.points.iter()).all(|q| {
-                    let u = (surface.t_of)(*q);
-                    !(u > window.0 && u < window.1) || (surface.clearance)(*q) >= -0.005 * total
-                })
-            };
-            const GOLD: f64 = 0.618_033_988_749_894_8;
-            let (mut lo, mut hi) = (chord1, total - chord2);
-            if !(hi > lo) {
-                return None;
-            }
-            let mut last: Option<Shape> = None;
-            let mut split = |x: f64| {
-                let lengths3 = [x, total - x];
-                match shape(&anchors3, &lengths3, last.as_ref(), options) {
-                    Ok(sh) if clears(&sh) => {
-                        last = Some(sh);
-                        last.as_ref().map_or(f64::INFINITY, |sh| sh.energy)
-                    }
-                    _ => f64::INFINITY,
-                }
-            };
-            let (mut x1, mut x2) = (hi - GOLD * (hi - lo), lo + GOLD * (hi - lo));
-            let (mut f1, mut f2) = (split(x1), split(x2));
-            for _ in 0..40 {
-                if hi - lo <= 1e-5 * total.max(1.0) {
-                    break;
-                }
-                if f1 <= f2 {
-                    hi = x2;
-                    (x2, f2) = (x1, f1);
-                    x1 = hi - GOLD * (hi - lo);
-                    f1 = split(x1);
-                } else {
-                    lo = x1;
-                    (x1, f1) = (x2, f2);
-                    x2 = lo + GOLD * (hi - lo);
-                    f2 = split(x2);
-                }
-            }
-            last.filter(|sh| sh.energy < f64::INFINITY)
-        };
-        const GOLD: f64 = 0.618_033_988_749_894_8;
-        let width = (t_hi - t_lo).abs().max(1.0);
-        let mut best: Option<(f64, Shape)> = None;
-        for k in 0..=6 {
-            let t = t_lo + (t_hi - t_lo) * k as f64 / 6.0;
-            if let Some(sh) = touch(t) {
-                let e = sh.energy;
-                if best.as_ref().is_none_or(|(_, b)| b.energy > e) {
-                    best = Some((t, sh));
-                }
-            }
-        }
-        if let Some((mut t, ref seed_shape)) = best {
-            let mut lo = t - width;
-            let mut hi = t + width;
-            let mut x1 = hi - GOLD * (hi - lo);
-            let mut x2 = lo + GOLD * (hi - lo);
-            let mut f1 = touch(x1).map_or(f64::INFINITY, |sh| sh.energy);
-            let mut f2 = touch(x2).map_or(f64::INFINITY, |sh| sh.energy);
-            for _ in 0..30 {
-                if hi - lo <= 1e-4 * width {
-                    break;
-                }
-                if f1 <= f2 {
-                    hi = x2;
-                    (x2, f2) = (x1, f1);
-                    x1 = hi - GOLD * (hi - lo);
-                    f1 = touch(x1).map_or(f64::INFINITY, |sh| sh.energy);
-                } else {
-                    lo = x1;
-                    (x1, f1) = (x2, f2);
-                    x2 = lo + GOLD * (hi - lo);
-                    f2 = touch(x2).map_or(f64::INFINITY, |sh| sh.energy);
-                }
-            }
-            let (t_new, e_new) = if f1 <= f2 { (x1, f1) } else { (x2, f2) };
-            if e_new < seed_shape.energy
-                && let Some(sh) = touch(t_new)
-            {
-                t = t_new;
-                best = Some((t, sh));
-            }
-            if let Some((_, sh)) = best {
-                // The touch's own station in the assembled span: the point the cable passes
-                // through, both ends of the contact the same.
-                let p = (surface.at)(t);
-                let idx = sh.spans[0].points.iter().position(|q| (*q - p).len() < 0.5).unwrap_or(sh.spans[0].points.len() / 2);
-                return Ok(WallShape { shape: sh, contact: Some(WallContact { span: 0, first: idx, last: idx }) });
-            }
+            let idx = sh.spans[0]
+                .points
+                .iter()
+                .enumerate()
+                .min_by(|a, b| (*a.1 - p).len().partial_cmp(&(*b.1 - p).len()).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            return Ok(WallShape { shape: sh, contact: Some(WallContact { span: 0, first: idx, last: idx }) });
         }
     }
     // The resting interval could not be held: the geometric length budget says whether the
@@ -948,6 +852,110 @@ fn resting_interval(
         let deepest = free.spans[deep_span].points[deep_node];
         resting_interval_on(anchors, lengths, &RestingSurface::cylinder(wall, deepest)?, free, block, options)
     })
+}
+
+/// The touch on a surface: a cable that passes over one point of it and bows clear - for a
+/// wall the cable would rather touch than wrap (a tight corner's bend costs more than the
+/// bow; a shallow dip's ceiling barely engaged). The station searched along the surface, the
+/// length split inside, exactly the interval's own goldens with the wall's own span fallen
+/// away. The arcs must clear the surface through the window given (the block's own extent).
+fn resting_touch(ends: &[ShapeAnchor; 2], total: f64, surface: &RestingSurface, window: (f64, f64), options: ShapeOptions) -> Option<(f64, Shape)> {
+    let (a, b) = (ends[0].point, ends[1].point);
+    let touch = |t: f64| -> Option<Shape> {
+        let p = (surface.at)(t);
+        let anchors3 = [
+            ShapeAnchor { point: a, hold: Hold::Tied, direction: ends[0].direction },
+            ShapeAnchor { point: p, hold: Hold::Tied, direction: None },
+            ShapeAnchor { point: b, hold: Hold::Tied, direction: ends[1].direction },
+        ];
+        let chord1 = (p - a).len();
+        let chord2 = (b - p).len();
+        if chord1 + chord2 > total * (1.0 + 1e-12) {
+            return None;
+        }
+        // The touch's gate is unwindowed: there is no interval to collapse (the window's
+        // own purpose), and a touch's arcs bulge where they will - the bulge through the
+        // wall anywhere is a violation. The tolerance is a landing's own sag, slightly
+        // wider than the interval's (the touch's arcs approach from farther round).
+        let _ = window;
+        let clears = |sh: &Shape| sh.spans.iter().flat_map(|sp| sp.points.iter()).all(|q| (surface.clearance)(*q) >= -0.008 * total);
+        const GOLD: f64 = 0.618_033_988_749_894_8;
+        let (mut lo, mut hi) = (chord1, total - chord2);
+        if !(hi > lo) {
+            return None;
+        }
+        let mut last: Option<Shape> = None;
+        let mut split = |x: f64| {
+            let lengths3 = [x, total - x];
+            match shape(&anchors3, &lengths3, last.as_ref(), options) {
+                Ok(sh) if clears(&sh) => {
+                    last = Some(sh);
+                    last.as_ref().map_or(f64::INFINITY, |sh| sh.energy)
+                }
+                _ => f64::INFINITY,
+            }
+        };
+        let (mut x1, mut x2) = (hi - GOLD * (hi - lo), lo + GOLD * (hi - lo));
+        let (mut f1, mut f2) = (split(x1), split(x2));
+        for _ in 0..40 {
+            if hi - lo <= 1e-5 * total.max(1.0) {
+                break;
+            }
+            if f1 <= f2 {
+                hi = x2;
+                (x2, f2) = (x1, f1);
+                x1 = hi - GOLD * (hi - lo);
+                f1 = split(x1);
+            } else {
+                lo = x1;
+                (x1, f1) = (x2, f2);
+                x2 = lo + GOLD * (hi - lo);
+                f2 = split(x2);
+            }
+        }
+        last.filter(|sh| sh.energy < f64::INFINITY)
+    };
+    const GOLD: f64 = 0.618_033_988_749_894_8;
+    let width = (window.1 - window.0).max(1.0);
+    let mut best: Option<(f64, Shape)> = None;
+    for k in 0..=6 {
+        let t = window.0 + (window.1 - window.0) * k as f64 / 6.0;
+        if let Some(sh) = touch(t)
+            && best.as_ref().is_none_or(|(_, b): &(f64, Shape)| b.energy > sh.energy)
+        {
+            best = Some((t, sh));
+        }
+    }
+    let (t, seed_shape) = best.as_ref()?;
+    let mut lo = t - width;
+    let mut hi = t + width;
+    let mut x1 = hi - GOLD * (hi - lo);
+    let mut x2 = lo + GOLD * (hi - lo);
+    let mut f1 = touch(x1).map_or(f64::INFINITY, |sh| sh.energy);
+    let mut f2 = touch(x2).map_or(f64::INFINITY, |sh| sh.energy);
+    for _ in 0..30 {
+        if hi - lo <= 1e-4 * width {
+            break;
+        }
+        if f1 <= f2 {
+            hi = x2;
+            (x2, f2) = (x1, f1);
+            x1 = hi - GOLD * (hi - lo);
+            f1 = touch(x1).map_or(f64::INFINITY, |sh| sh.energy);
+        } else {
+            lo = x1;
+            (x1, f1) = (x2, f2);
+            x2 = lo + GOLD * (hi - lo);
+            f2 = touch(x2).map_or(f64::INFINITY, |sh| sh.energy);
+        }
+    }
+    let (t_new, e_new) = if f1 <= f2 { (x1, f1) } else { (x2, f2) };
+    if e_new < seed_shape.energy
+        && let Some(sh) = touch(t_new)
+    {
+        best = Some((t_new, sh));
+    }
+    best
 }
 
 fn resting_interval_on(
@@ -2579,11 +2587,13 @@ mod tests {
     }
 
     #[test]
-    fn a_wall_across_a_sliding_anchors_spans_is_said_so() {
-        // A sliding route whose free solve dips under the wall: the sliding share and the lean
-        // are one problem, and the solve does not take it yet — said so, never answered by
-        // solving either half first (the review's own counterexample: unshared lengths that
-        // come back too short where the free solve shared them out).
+    fn a_wall_across_a_sliding_anchors_spans_is_solved_as_one() {
+        // A sliding route whose free solve dips under the wall: the sliding share and the
+        // lean are one problem, and the resting interval answers it as one — a sliding
+        // anchor holds no position of its own, the wall's touch takes its place, and the
+        // length across the run is shared out by the wall's own hold (never either half
+        // solved first: unshared lengths come back too short where the free solve shared
+        // them out).
         let anchors = vec![
             ShapeAnchor { point: v(-10.0, 10.0, 0.0), hold: Hold::Tied, direction: None },
             ShapeAnchor { point: v(0.0, 16.0, 0.0), hold: Hold::Sliding, direction: None },
@@ -2595,11 +2605,30 @@ mod tests {
         let wall = Wall::Plane { point: v(0.0, 16.4, 0.0), normal: v(0.0, -1.0, 0.0) };
         let free = shape(&anchors, &lengths, None, ShapeOptions::default()).unwrap();
         assert!(deepest_crossing(&free, &wall).is_some_and(|(_, _, depth)| depth < 0.0), "the free solve dips");
-        let err = shape_with_wall(&anchors, &lengths, None, &wall, ShapeOptions::default()).unwrap_err();
-        assert_eq!(
-            err,
-            WallError::Unsupported("a wall across a sliding anchor's spans is not solved yet: the sliding share and the lean are one problem")
-        );
+        let leaned = shape_with_wall(&anchors, &lengths, None, &wall, ShapeOptions::default()).unwrap();
+        // The touch on the ceiling: the bow pressed to one point, the run's whole length
+        // still held (the shares redistributed by the wall's own hold), the answer's spans
+        // the route's own two.
+        let touch = leaned.contact.expect("the cable leans on the ceiling");
+        assert_eq!(touch.first, touch.last, "a touch, its ends meeting");
+        let at = leaned.shape.spans[touch.span].points[touch.first];
+        assert!(wall.clearance(at).abs() < 1e-6, "the touch is on the ceiling: {at:?}");
+        let held: f64 = leaned.shape.spans.iter().map(|sp| sp.length_mm).sum();
+        assert!((held - 26.0).abs() < 1e-9, "the run's whole length: {held}");
+        assert_eq!(leaned.shape.spans.len(), 2, "the route's own two spans");
+        // No energy claim against the free solve here: the free solve's own share search is
+        // a golden section from the given shares, a local answer, and the wall's touch
+        // redistributes them from its own starting points - the leaned shape can bend less
+        // than a locally-shared free one. The physics is carried by the checks above and
+        // below: the touch on the ceiling, the whole length held, nothing through it.
+        // No node pokes through the ceiling beyond the model's own tolerance: a landing's
+        // micro-sag (hundredths of a millimetre, the arc bulging towards its own turn) is
+        // the resting answer's own fidelity, the way the touch's is.
+        for sp in &leaned.shape.spans {
+            for p in &sp.points {
+                assert!(wall.clearance(*p) >= -0.008 * 26.0, "a node through the ceiling: {p:?}");
+            }
+        }
     }
 
     #[test]
@@ -3245,8 +3274,47 @@ pub fn shape_with_wall(
     if deepest_crossing(&free, &wall).is_some_and(|(_, _, depth)| depth < -1e-7 * cable_scale(lengths)) {
         let sliding = anchors.iter().skip(1).take(anchors.len().saturating_sub(2)).any(|a| a.hold == Hold::Sliding);
         if sliding {
+            // The sliding share and the lean are one problem, and the resting interval
+            // answers it as one: the wall's own path between two lift-off points, the whole
+            // run's length the budget. A sliding anchor holds no position of its own — the
+            // wall's span takes its place, and the length split searched inside the resting
+            // is the sliding share, redistributed by the wall's own hold.
+            let total: f64 = lengths.iter().sum();
+            let Some(last) = anchors.last() else {
+                return Err(WallError::Unsupported("a route needs its last anchor"));
+            };
+            let ends = [anchors[0], *last];
+            let tol = -1e-7 * cable_scale(lengths);
+            if let Some(block) = crossing_run(&free, &wall, tol)
+                && let Some((deep_span, deep_node, _)) = deepest_crossing(&free, &wall)
+            {
+                let deepest = free.spans[deep_span].points[deep_node];
+                let surface =
+                    RestingSurface::plane(&wall, ends[0].point, ends[1].point, deepest).or_else(|| RestingSurface::cylinder(&wall, deepest));
+                if let Some(surface) = surface {
+                    if let Some((shape, contact)) = resting_interval_on(&ends, &[total], &surface, &free, &block, options) {
+                        return Ok(WallShape { shape, contact: Some(contact) });
+                    }
+                    // The interval collapsed or could not be held: the touch is the other
+                    // answer, the ceiling barely taken.
+                    let t_lo = (surface.t_of)(free.spans[deep_span].points[block.first()]);
+                    let t_hi = (surface.t_of)(free.spans[deep_span].points[block.last()]);
+                    let window = (t_lo.min(t_hi) - 1.0, t_lo.max(t_hi) + 1.0);
+                    if let Some((t, sh)) = resting_touch(&ends, total, &surface, window, options) {
+                        let p = (surface.at)(t);
+                        let idx = sh.spans[0]
+                            .points
+                            .iter()
+                            .enumerate()
+                            .min_by(|a, b| (*a.1 - p).len().partial_cmp(&(*b.1 - p).len()).unwrap_or(std::cmp::Ordering::Equal))
+                            .map(|(i, _)| i)
+                            .unwrap_or(0);
+                        return Ok(WallShape { shape: sh, contact: Some(WallContact { span: 0, first: idx, last: idx }) });
+                    }
+                }
+            }
             return Err(WallError::Unsupported(
-                "a wall across a sliding anchor's spans is not solved yet: the sliding share and the lean are one problem",
+                "a wall across a sliding anchor's spans could not be held: the sliding share and the lean are one problem",
             ));
         }
     }
