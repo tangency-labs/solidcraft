@@ -29,11 +29,11 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ConfigRowParams>(), &["row"]);
     assert_keys(
         input_schema_for::<ConfigConfigureParams>(),
-        &["appearances", "component_appearances", "face_appearances", "features", "folders", "joints", "materials", "params"],
+        &["appearances", "component_appearances", "face_appearances", "features", "folders", "joints", "materials", "params", "welds"],
     );
     assert_keys(
         input_schema_for::<ConfigColumnParams>(),
-        &["appearance", "component_appearance", "delete", "face_appearance", "feature", "folder", "joint", "material", "param"],
+        &["appearance", "component_appearance", "delete", "face_appearance", "feature", "folder", "joint", "material", "param", "weld"],
     );
     assert_keys(input_schema_for::<ConfigRowEditParams>(), &["delete", "from", "index", "name", "rename", "reply", "values"]);
     assert_keys(input_schema_for::<ConfigRuleParams>(), &["delete", "id", "index", "rule", "rules"]);
@@ -187,11 +187,16 @@ fn the_table_editing_schemas_take_what_the_handlers_read() {
     check(input_schema_for::<ConfigRowEditParams>(), json!({"name": "R", "index": -1}), false);
     check(input_schema_for::<ConfigRuleParams>(), json!({"id": "r1", "index": 0}), true);
     check(input_schema_for::<ConfigRuleParams>(), json!({"id": "r1", "index": -1}), false);
+    // A weld by its id too (#24180 W36): `config.configure` takes a list of them, `config.column` one.
+    check(input_schema_for::<ConfigConfigureParams>(), json!({"welds": [3, 1]}), true);
+    check(input_schema_for::<ConfigConfigureParams>(), json!({"welds": [true]}), false);
+    check(input_schema_for::<ConfigColumnParams>(), json!({"weld": 3}), true);
+    check(input_schema_for::<ConfigColumnParams>(), json!({"weld": -1}), false);
     // The schema of `config.column` says that exactly one target is given (`conforms` doesn't
     // read `oneOf`).
     let column = input_schema_for::<ConfigColumnParams>();
     let one_of = column.as_value()["oneOf"].as_array().map(Vec::len);
-    assert_eq!(one_of, Some(8), "{}", column.as_value());
+    assert_eq!(one_of, Some(9), "{}", column.as_value());
 }
 
 /// #20924: a column given no target, or a key that is none, names the accepted targets and the
@@ -204,7 +209,7 @@ fn a_column_without_a_target_names_the_targets_and_the_unknown_key() {
     let message = refused(&mut s, json!({"parameter": "a"}));
     assert!(
         message.contains(
-            "give exactly one configuration target: `param`, `feature`, `joint`, `material`, `appearance`, `component_appearance`, `face_appearance` or `folder`"
+            "give exactly one configuration target: `param`, `feature`, `joint`, `material`, `appearance`, `component_appearance`, `face_appearance`, `folder` or `weld`"
         ),
         "{message}"
     );
