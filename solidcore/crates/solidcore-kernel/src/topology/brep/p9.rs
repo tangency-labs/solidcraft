@@ -3584,7 +3584,8 @@ mod tests {
         .unwrap();
         let surface = Surface::from(BSplineSurface::from_nurb(net, false));
         let mut k = Kernel::default();
-        let (mut b, face) = crate::topology::brep::sheet::sheet_on(&mut k, surface.clone(), 1e-6).unwrap();
+        let (mut b, _face) =
+            crate::topology::brep::sheet::sheet_on(&mut k, surface.clone(), 1e-6).unwrap();
         b.set_editing_enabled(true);
         let mut found = None;
         for e in b.edge_list().to_vec() {
@@ -3596,18 +3597,22 @@ mod tests {
                 let Some(trim) = eu1::uv_trim_curve(&b, eu).unwrap().0.cloned() else {
                     continue;
                 };
-                let mid = trim.evaluate_point(&k, 0.5 * (interval.min() + interval.max())).unwrap();
+                let mid = trim
+                    .evaluate_point(&k, 0.5 * (interval.min() + interval.max()))
+                    .unwrap();
                 if (mid.x - 800.0).abs() < 1e-9 {
                     found = Some(e);
                 }
             }
         }
-        let _ = face;
         let edge = found.expect("the face's side at u = 800");
         let interval = b.edge(edge).unwrap().interval;
         let slip = 0.5 * edge::tolerance(&b, edge).unwrap();
         let line = |ends: [Point3; 2]| {
-            let pw = ends.iter().map(|p| CPoint::new(p.x, p.y, p.z, 1.0)).collect();
+            let pw = ends
+                .iter()
+                .map(|p| CPoint::new(p.x, p.y, p.z, 1.0))
+                .collect();
             let nurb = NlCurve::new(pw, 1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
             let mut c = Curve::from(BSplineCurve::from_nurb(nurb, 1, false));
             c.edit_parameterization(&k, &interval).unwrap();
@@ -3628,12 +3633,22 @@ mod tests {
             }
             let (p0, p1) = (Point3::new(PAST, v0, 0.0), Point3::new(PAST, v1, 0.0));
             let mid = p0 + (p1 - p0) * (0.5 - 2.0 * slip / length);
-            let pw = [p0, mid, p1].iter().map(|p| CPoint::new(p.x, p.y, 0.0, 1.0)).collect();
+            let pw = [p0, mid, p1]
+                .iter()
+                .map(|p| CPoint::new(p.x, p.y, 0.0, 1.0))
+                .collect();
             let nurb = NlCurve::new(pw, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
             let mut uneven = Curve::from(BSplineCurve::from_nurb(nurb, 2, false));
             uneven.edit_parameterization(&k, &interval).unwrap();
-            eu1::set_uv_trim_curve(&mut b, eu, eu1::UvTrimCurveArg::New(Box::new(uneven)), 0.0, false, None)
-                .unwrap();
+            eu1::set_uv_trim_curve(
+                &mut b,
+                eu,
+                eu1::UvTrimCurveArg::New(Box::new(uneven)),
+                0.0,
+                false,
+                None,
+            )
+            .unwrap();
         }
         (k, b, edge)
     }
@@ -3675,12 +3690,19 @@ mod tests {
         let (mut k, mut b, edge) = tube_edge_past_the_period(0.0);
         let (before, kept) = trims_kept_by_a_middle_split(&mut k, &mut b, edge);
         assert!(before > 0, "the edge has trims to split");
-        assert_eq!(kept, 2 * before, "a closed seam: every piece is kept ({before} trims before)");
+        assert_eq!(
+            kept,
+            2 * before,
+            "a closed seam: every piece is kept ({before} trims before)"
+        );
 
         let (mut k, mut b, edge) = tube_edge_past_the_period(5e-6);
         let (before, kept) = trims_kept_by_a_middle_split(&mut k, &mut b, edge);
         assert!(before > 0, "the edge has trims to split");
-        assert_eq!(kept, 0, "a piece five tolerances off its edge once shifted was kept");
+        assert_eq!(
+            kept, 0,
+            "a piece five tolerances off its edge once shifted was kept"
+        );
     }
 
     /// A UV trim curve that cannot be split does not leave the edge split half done
