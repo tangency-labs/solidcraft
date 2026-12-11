@@ -38,7 +38,7 @@ use crate::blend::fillet_geom::p1::{
 use crate::blend::fillet_solver::p1::FilletSolver;
 use crate::blend::fillet_standard_solver::p1::VariableRadiusFs;
 use crate::blend::fillet_tangent_rollover::planar_section;
-use crate::curve::curve::CurveKind;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::CornerShape;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::intersect::point_class::PointClassType;
@@ -79,34 +79,8 @@ fn tangent_end_extension_sides(
     let Some(trim) = eu1::uv_trim_curve_pointer(target, use_)? else {
         return Ok(&BoxSide::ALL);
     };
-    // A coordinate is constant only when its affine coefficient vanishes or
-    // both poles of a polynomial segment store that same coordinate.
-    let (constant_u, constant_v) = match trim.kind() {
-        CurveKind::Line(line) => {
-            let p = line.line_point();
-            let d = line.line_vector();
-            let scale = line.line_scale();
-            if ![p.x, p.y, d.x, d.y, scale].into_iter().all(f64::is_finite) || scale == 0.0 {
-                return Ok(&BoxSide::ALL);
-            }
-            ((d.x == 0.0).then_some(p.x), (d.y == 0.0).then_some(p.y))
-        }
-        CurveKind::BSpline(curve) if curve.degree()? == 1 => {
-            let [a, b] = curve.control_points()? else {
-                return Ok(&BoxSide::ALL);
-            };
-            if a.w != crate::nurbs::math::NOW
-                || b.w != crate::nurbs::math::NOW
-                || ![a.x, a.y, b.x, b.y].into_iter().all(f64::is_finite)
-            {
-                return Ok(&BoxSide::ALL);
-            }
-            ((a.x == b.x).then_some(a.x), (a.y == b.y).then_some(a.y))
-        }
-        _ => return Ok(&BoxSide::ALL),
-    };
     let domain = surface.natural_uv_domain_with_nurb(k)?;
-    match (constant_u, constant_v) {
+    match constant_trim_coordinates(trim)? {
         (None, Some(v)) if v == domain.min().y || v == domain.max().y => {
             Ok(&[BoxSide::UMin, BoxSide::UMax])
         }
@@ -115,6 +89,35 @@ fn tangent_end_extension_sides(
         }
         _ => Ok(&BoxSide::ALL),
     }
+}
+
+fn constant_trim_coordinates(trim: &Curve) -> Result<(Option<f64>, Option<f64>)> {
+    // A coordinate is constant only when its affine coefficient vanishes or
+    // both poles of a polynomial segment store that same coordinate.
+    Ok(match trim.kind() {
+        CurveKind::Line(line) => {
+            let p = line.line_point();
+            let d = line.line_vector();
+            let scale = line.line_scale();
+            if ![p.x, p.y, d.x, d.y, scale].into_iter().all(f64::is_finite) || scale == 0.0 {
+                return Ok((None, None));
+            }
+            ((d.x == 0.0).then_some(p.x), (d.y == 0.0).then_some(p.y))
+        }
+        CurveKind::BSpline(curve) if curve.degree()? == 1 => {
+            let [a, b] = curve.control_points()? else {
+                return Ok((None, None));
+            };
+            if a.w != crate::nurbs::math::NOW
+                || b.w != crate::nurbs::math::NOW
+                || ![a.x, a.y, b.x, b.y].into_iter().all(f64::is_finite)
+            {
+                return Ok((None, None));
+            }
+            ((a.x == b.x).then_some(a.x), (a.y == b.y).then_some(a.y))
+        }
+        _ => (None, None),
+    })
 }
 
 /// A sharp planar cap at the band's other end provides its own end surface.
@@ -777,7 +780,6 @@ fn edge_clear_of_segment(
     far: VertexId,
     frame: &SegmentFrame,
 ) -> Result<bool> {
-    use crate::curve::curve::CurveKind;
     use crate::nurbs::math::{gamma, NOW, NOZ};
     let Some(curve) = edge::curve(target, edge_id)?.cloned() else {
         return Ok(false);
@@ -979,7 +981,7 @@ impl Cylinder {
 /// its axis; `None` for any other surface, or an axis or radius that is not a finite, nonzero
 /// one.
 fn cylinder_of(surface: &Surface) -> Option<Cylinder> {
-    let crate::surface::surface::SurfaceKind::Cone(cone) = surface.kind() else {
+    let SurfaceKind::Cone(cone) = surface.kind() else {
         return None;
     };
     if !cone.is_cylinder() {
@@ -2005,17 +2007,35 @@ impl FilletCorner {
 #[cfg(test)]
 mod tests {
     use super::{
-        leaves_off_e, rolled_rail_turns_back, tangent_leaving, turns_back, Cylinder, TurnedBack,
+        constant_trim_coordinates, leaves_off_e, rolled_rail_turns_back, tangent_leaving,
+        turns_back, Cylinder, TurnedBack,
     };
     use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
     use crate::boolean::api_brep::boolean_union;
     use crate::curve::curve::Curve;
+    use crate::curve::line::Line;
     use crate::kernel::Kernel;
     use crate::math::det;
     use crate::math::{Point3, Vec3};
     use crate::primitive::api_curves::create_line_segment;
     use crate::sweep::api_brep::create_linear_sweep;
     use crate::topology::{edge, Brep, EdgeId, VertexId};
+
+    #[test]
+    fn a_sloped_trim_does_not_become_constant_when_its_endpoints_round() {
+        let origin = Point3::new(0.0, 1.0, 0.0);
+        let horizontal = Line::infinite(origin, Vec3::X, 2, false);
+        let sloped = Line::infinite(origin, Vec3::new(1.0, -f64::EPSILON / 8.0, 0.0), 2, false);
+        assert_eq!(sloped.evaluate_point(0.0).y, sloped.evaluate_point(1.0).y);
+        assert_eq!(
+            constant_trim_coordinates(&Curve::from(sloped)).unwrap(),
+            (None, None)
+        );
+        assert_eq!(
+            constant_trim_coordinates(&Curve::from(horizontal)).unwrap(),
+            (None, Some(1.0))
+        );
+    }
 
     /// The prism `height` tall along z on the closed polygon `pts` (in z = 0).
     fn prism(k: &mut Kernel, pts: &[(f64, f64)], height: f64) -> Brep {
