@@ -304,17 +304,19 @@ SolidCraft changes:
   click and the application bar's tabs, their close buttons and its other buttons did nothing
   there. Test: `a_mouse_moved_event_this_process_posted_reports_where_the_pointer_is`.
 - `src/platform_impl/macos/view.rs`, `mod.rs`, `src/platform/macos.rs`
-  (`EditActions`, `set_edit_actions`, `validate_edit_menus`): the window's view answers the Edit menu's standard actions
-  (`undo:`, `redo:`, `cut:`, `copy:`, `paste:`, `selectAll:`) with the key press they stand for:
-  the key event that chose the menu item, or, for a click on the item, a made-up Cmd (Cmd+Shift
-  for Redo) and Z, X, C, V or A pressed and released. So an application can have the standard
-  Edit menu items, which a native panel's text field needs for those keys (without them a save
-  panel's name field beeps at Cmd+C, Cmd+V and Cmd+A), and still get the keys as `KeyboardInput`,
-  as with no such items. Chromium's views (`BridgedContentView`) answer them the same way. Its
-  `validateMenuItem:` greys each item as the application last said (`set_edit_actions`; Paste
-  can follow whether the pasteboard holds text), but a key press that chose an item always gets
-  through. muda turns AppKit's validation off in every menu, so `validate_edit_menus` turns it
-  back on in the menus that hold the standard Copy or Paste.
+  (`EditActions`, `set_edit_actions`, `EditAction`, `take_chosen_edit_actions`,
+  `validate_edit_menus`): the window's view answers the Edit menu's standard actions (`undo:`,
+  `redo:`, `cut:`, `copy:`, `paste:`, `selectAll:`). The key event that chose the item goes on as
+  `keyDown:`, so the application gets the key as `KeyboardInput`, as with no such item; an item
+  chosen with the mouse is kept as an `EditAction` for the application to take, and the window
+  redraws. No key press is made up. So an application can
+  have the standard Edit menu items, which a native panel's text field needs for those keys
+  (without them a save panel's name field beeps at Cmd+C, Cmd+V and Cmd+A). Chromium's views
+  (`BridgedContentView`) answer them in their own window too. Its `validateMenuItem:` greys
+  each item as the application last said (`set_edit_actions`; Paste can follow whether the
+  pasteboard holds text), but a key press that chose an item always gets through. muda turns
+  AppKit's validation off in every menu, so `validate_edit_menus` turns it back on in the menus
+  that hold the standard Copy or Paste.
 
 ## occt-capi (MIT OR Apache-2.0; Open CASCADE itself LGPL-2.1-only WITH OCCT-exception-1.0)
 

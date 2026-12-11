@@ -178,6 +178,7 @@ pub use grid::GridColumn;
 pub use grid::GridOutput;
 pub use grid::GridSource;
 pub use grid::RowRef;
+pub use grid::grid_has_keyboard;
 pub use grid_tsv::read_tsv;
 pub use grid_tsv::write_tsv;
 pub use history::*;

@@ -25,7 +25,7 @@ pub(crate) use self::event_loop::{
 pub(crate) use self::monitor::{MonitorHandle, VideoModeHandle};
 pub(crate) use self::window::WindowId;
 // SolidCraft: the Edit menu's standard actions (`platform::macos::set_edit_actions`).
-pub(crate) use self::view::{set_edit_actions, validate_edit_menus};
+pub(crate) use self::view::{set_edit_actions, take_chosen_edit_actions, validate_edit_menus};
 pub(crate) use self::window_delegate::PlatformSpecificWindowAttributes;
 use crate::event::DeviceId as RootDeviceId;
 

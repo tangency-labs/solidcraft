@@ -521,9 +521,10 @@ impl ActiveEventLoopExtMacOS for ActiveEventLoop {
 /// SolidCraft: which of a menu bar's standard Edit items are on while a winit window is key.
 ///
 /// A winit window's view answers the standard Edit actions (`undo:`, `redo:`, `cut:`, `copy:`,
-/// `paste:`, `selectAll:`, sent to the first responder) with the key press they stand for, so an
-/// application can have the standard Edit items, which the text fields of native panels (a save
-/// panel's name) need for their keys, and still see those keys as `KeyboardInput`.
+/// `paste:`, `selectAll:`, sent to the first responder): their key presses as `KeyboardInput`,
+/// and items chosen with the mouse as actions (`take_chosen_edit_actions`). So an application can
+/// have the standard Edit items, which the text fields of native panels (a save panel's name)
+/// need for their keys.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EditActions {
     pub undo: bool,
@@ -540,6 +541,25 @@ pub struct EditActions {
 /// chooses an item reaches the window whatever this says. All are on until this is called.
 pub fn set_edit_actions(actions: EditActions) {
     crate::platform_impl::set_edit_actions(actions)
+}
+
+/// SolidCraft: a standard Edit menu item, chosen with the mouse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditAction {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
+/// SolidCraft: the standard Edit items chosen with the mouse while a winit window was key, oldest
+/// first, once each (the window is asked to redraw). The application acts on each as it would on
+/// its key, with no key press made up: its undo may be on another key. Chosen with its key (Cmd+C),
+/// an item sends that key press as `KeyboardInput` instead.
+pub fn take_chosen_edit_actions() -> Vec<EditAction> {
+    crate::platform_impl::take_chosen_edit_actions()
 }
 
 /// SolidCraft: lets AppKit ask the key window's first responder which Edit items are on (a native

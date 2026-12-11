@@ -1048,6 +1048,17 @@ fn sheet_tool(app: &SolveApp, on_sheet: bool, key: &str) -> Option<&'static str>
     crate::keymap::commands_for(app, key).into_iter().find_map(crate::drawing_workspace::counterpart)
 }
 
+/// Whether an open drawing takes the keys (its selection keys and its own history), not the design
+/// behind it.
+fn drawing_keys(app: &SolveApp) -> bool {
+    crate::drawing_workspace::active(app) && app.bom.is_none() && app.design_properties.is_none() && !crate::dialogs_sheet::flat_active(app)
+}
+
+/// Whether Cut, Copy and Paste act on the design: it is on screen and no drawing takes the keys.
+pub fn design_clipboard(app: &SolveApp) -> bool {
+    design_shown(app) && !drawing_keys(app)
+}
+
 /// Whether the design is on screen: viewport/menu editing stays disabled behind File.
 /// File owns its explicit Save/Save As/export actions and returns to the design before dispatch.
 pub fn design_shown(app: &SolveApp) -> bool {
@@ -3636,8 +3647,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     // drawing takes the shared selection keys (Escape, Delete, Select All) on its own objects,
     // and undo and redo step through that drawing's own history only, so Ctrl+Z and Ctrl+Y pass.
     // Explicit source editors retain their existing shortcuts while open.
-    let drawing =
-        crate::drawing_workspace::active(app) && app.bom.is_none() && app.design_properties.is_none() && !crate::dialogs_sheet::flat_active(app);
+    let drawing = drawing_keys(app);
     let shown = design_shown(app) && !drawing;
     let drawing_history = drawing && design_shown(app) && app.session.open_drawing.is_some();
     let clipboard_resets = if shown {

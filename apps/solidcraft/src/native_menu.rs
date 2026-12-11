@@ -4,9 +4,9 @@
 //!
 //! Entries that are control actions use their ids and do the same there: `app.quit`,
 //! `ui.prefs {open}` (Settings and Keyboard Shortcuts), `ui.agent_chat {toggle}`, `ui.help {item}`.
-//! The Edit menu has only the system's entries (Undo, Redo, Cut, Copy, Paste, Select All): in
-//! SolidCraft's window each is its key press, as if typed (Cmd+Z runs `edit.undo` through the
-//! keymap, or undoes in a text field), and in a save panel it acts on the panel's name field.
+//! The Edit menu has only the system's entries (Undo, Redo, Cut, Copy, Paste, Select All). Their
+//! keys reach SolidCraft's window as key presses; chosen with the mouse, each does what its key
+//! does (`edit_clipboard::menu_edit`). In a save panel each acts on the panel's name field.
 //! The other entries' ids are defined here: `ui.file.new`,
 //! `ui.file.new_drawing`, `ui.file.open`, `ui.file.open_recent {path}`, `ui.file.clear_recent`, `ui.file.save`,
 //! `ui.file.save_as`, `ui.file.save_all`, `ui.file.revert`, `ui.file.save_json`, `ui.file.export {format}`,
@@ -249,13 +249,27 @@ impl NativeMenu {
         Ok(native)
     }
 
-    pub fn raw_input_hook(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
+    pub fn raw_input_hook(&mut self, app: &mut SolveApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
         for (id, params) in self.menu.events() {
             match entry_of(&id, params.as_ref()) {
                 Some(Entry::Help(item)) => solidcraft_ui_egui::help::run(app, ctx, item),
                 Some(Entry::File(action)) => action.run(app),
                 None => log::warn!("native menu: no entry `{id}`"),
             }
+        }
+        // Edit menu items chosen with the mouse (their keys come as key presses).
+        for action in winit::platform::macos::take_chosen_edit_actions() {
+            use solidcraft_ui_egui::edit_clipboard::{self, MenuEdit};
+            use winit::platform::macos::EditAction;
+            let edit = match action {
+                EditAction::Undo => MenuEdit::Undo,
+                EditAction::Redo => MenuEdit::Redo,
+                EditAction::Cut => MenuEdit::Cut,
+                EditAction::Copy => MenuEdit::Copy,
+                EditAction::Paste => MenuEdit::Paste,
+                EditAction::SelectAll => MenuEdit::SelectAll,
+            };
+            edit_clipboard::menu_edit(app, ctx, raw, edit);
         }
     }
 

@@ -365,6 +365,17 @@ pub struct Grid<'a> {
     density: TableDensity,
 }
 
+/// Where a grid with the keyboard leaves its focus id.
+fn keyboard_grid() -> egui::Id {
+    egui::Id::unique("solidcraft_grid_with_the_keyboard")
+}
+
+/// Does a grid have the keyboard? It takes Cut, Copy, Paste and Select All for its cells.
+pub fn grid_has_keyboard(ctx: &egui::Context) -> bool {
+    let focused = ctx.memory(|m| m.focused());
+    focused.is_some() && ctx.data(|d| d.get_temp::<egui::Id>(keyboard_grid())) == focused
+}
+
 fn focus_id(state: egui::Id) -> egui::Id {
     state.with("focus")
 }
@@ -522,6 +533,9 @@ impl<'a> Grid<'a> {
         take_focus(&ctx, &mut state, focus);
         let editing_focused = state.edit.as_ref().is_some_and(|e| ctx.memory(|m| m.has_focus(editor_id(sid, &e.at.key, e.at.col))));
         let focused = ctx.memory(|m| m.has_focus(focus));
+        if focused {
+            ctx.data_mut(|d| d.insert_temp(keyboard_grid(), focus));
+        }
         // The grid's keys are its own: egui must not also move its focus on an arrow or Tab
         // (its key filter only holds from a widget's second frame with the keyboard).
         if (focused || editing_focused)

@@ -3,6 +3,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ptr;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
 
 use objc2::rc::{Retained, WeakId};
 use objc2::runtime::{AnyObject, Sel};
@@ -26,6 +27,7 @@ use super::event::{
 };
 use super::window::WinitWindow;
 use super::DEVICE_ID;
+use crate::platform::macos::EditAction;
 use crate::dpi::{LogicalPosition, LogicalSize};
 use crate::event::{
     DeviceEvent, ElementState, Ime, KeyEvent, Modifiers, MouseButton, MouseScrollDelta, TouchPhase,
@@ -550,37 +552,38 @@ declare_class!(
 
         // SolidCraft: the Edit menu's standard actions. A menu bar's Undo, Redo, Cut, Copy, Paste
         // and Select All send these to the key window's first responder: a native text field
-        // (a save panel's name) takes them itself, and the window's view answers them here with
-        // the key press they stand for, so the application sees the same `KeyboardInput` as with
-        // no such menu item. This is how Chromium's views (BridgedContentView) answer them.
+        // (a save panel's name) takes them itself, and the window's view answers them here. The
+        // key press that chose an item goes on as `keyDown:`, so the application sees the key it
+        // always did; an item chosen with the mouse is left for the application to take
+        // (`take_chosen_edit_actions`), as an action, with no made-up key press.
         #[method(undo:)]
         fn undo(&self, _sender: Option<&AnyObject>) {
-            self.edit_action("z", 6, false);
+            self.edit_action(EditAction::Undo);
         }
 
         #[method(redo:)]
         fn redo(&self, _sender: Option<&AnyObject>) {
-            self.edit_action("z", 6, true);
+            self.edit_action(EditAction::Redo);
         }
 
         #[method(cut:)]
         fn cut(&self, _sender: Option<&AnyObject>) {
-            self.edit_action("x", 7, false);
+            self.edit_action(EditAction::Cut);
         }
 
         #[method(copy:)]
         fn copy(&self, _sender: Option<&AnyObject>) {
-            self.edit_action("c", 8, false);
+            self.edit_action(EditAction::Copy);
         }
 
         #[method(paste:)]
         fn paste(&self, _sender: Option<&AnyObject>) {
-            self.edit_action("v", 9, false);
+            self.edit_action(EditAction::Paste);
         }
 
         #[method(selectAll:)]
         fn select_all(&self, _sender: Option<&AnyObject>) {
-            self.edit_action("a", 0, false);
+            self.edit_action(EditAction::SelectAll);
         }
 
         // SolidCraft: each Edit action is on as the application last said (`set_edit_actions`),
@@ -865,6 +868,14 @@ const PASTE: u8 = 1 << 4;
 const PASTE_TEXT: u8 = 1 << 5;
 const SELECT_ALL: u8 = 1 << 6;
 
+/// SolidCraft: Edit items chosen with the mouse, until the application takes them.
+static CHOSEN_EDIT_ACTIONS: Mutex<Vec<EditAction>> = Mutex::new(Vec::new());
+
+/// SolidCraft: see `platform::macos::take_chosen_edit_actions`.
+pub(crate) fn take_chosen_edit_actions() -> Vec<EditAction> {
+    CHOSEN_EDIT_ACTIONS.lock().map(|mut chosen| std::mem::take(&mut *chosen)).unwrap_or_default()
+}
+
 /// SolidCraft: see `platform::macos::set_edit_actions`.
 pub(crate) fn set_edit_actions(actions: crate::platform::macos::EditActions) {
     let bit = |on: bool, flag: u8| if on { flag } else { 0 };
@@ -911,11 +922,10 @@ fn pasteboard_has_text() -> bool {
 }
 
 impl WinitView {
-    /// SolidCraft: answers an Edit menu action with its key press: the key press that chose the
-    /// menu item (Cmd and the key, on any keyboard layout), or, for a click on the item, Cmd (with
-    /// Shift for `shift`) and the key `characters` at the US layout's `key_code`, pressed and
-    /// released.
-    fn edit_action(&self, characters: &str, key_code: u16, shift: bool) {
+    /// SolidCraft: an Edit menu action. Its key press goes on as `keyDown:`; chosen with the
+    /// mouse, it waits for the application (`take_chosen_edit_actions`), and the window redraws so
+    /// the application looks.
+    fn edit_action(&self, chosen: EditAction) {
         let mtm = MainThreadMarker::from(self);
         let app = NSApplication::sharedApplication(mtm);
         if command_key_down(&app) {
@@ -924,33 +934,10 @@ impl WinitView {
             }
             return;
         }
-        let mut flags = NSEventModifierFlags::NSEventModifierFlagCommand;
-        if shift {
-            flags |= NSEventModifierFlags::NSEventModifierFlagShift;
+        if let Ok(mut actions) = CHOSEN_EDIT_ACTIONS.lock() {
+            actions.push(chosen);
         }
-        let characters = NSString::from_str(characters);
-        let window_number = unsafe { self.window().windowNumber() };
-        let key = |kind: NSEventType, flags: NSEventModifierFlags| unsafe {
-            NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-                kind,
-                NSPoint::new(0.0, 0.0),
-                flags,
-                0.0,
-                window_number,
-                None,
-                &characters,
-                &characters,
-                false,
-                key_code,
-            )
-        };
-        if let Some(down) = key(NSEventType::KeyDown, flags) {
-            let _: () = unsafe { msg_send![self, keyDown: &*down] };
-        }
-        // Released with the modifiers actually held, so none stays down.
-        if let Some(up) = key(NSEventType::KeyUp, unsafe { NSEvent::modifierFlags_class() }) {
-            let _: () = unsafe { msg_send![self, keyUp: &*up] };
-        }
+        self.ivars().app_delegate.queue_redraw(self.window().id());
     }
 
     pub(super) fn new(

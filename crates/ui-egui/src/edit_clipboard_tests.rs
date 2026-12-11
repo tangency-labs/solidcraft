@@ -164,6 +164,88 @@ fn the_edit_menu_offers_what_would_act() {
     state.store(&h.ctx, field);
     let menu = super::edit_menu(&h.app, &h.ctx);
     assert!(menu.cut && menu.copy && menu.paste_text && !menu.paste, "{menu:?}");
+
+    // A button with the keyboard (reached with Tab) takes none of them.
+    h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("edit menu button")));
+    assert_eq!(super::edit_menu(&h.app, &h.ctx), super::EditMenu::default());
+}
+
+/// An Edit menu item chosen with the mouse does what its key does, with no key press made up where
+/// there is another way: Cut, Copy and Paste are egui's requests for them, Undo and Select All run
+/// the design's own actions, and only a text field with the keyboard gets its Undo shortcut.
+#[test]
+fn an_edit_menu_item_does_what_its_key_does() {
+    use super::MenuEdit;
+    let (mut h, _) = rectangle();
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    for edit in [MenuEdit::Cut, MenuEdit::Copy, MenuEdit::Paste] {
+        super::menu_edit(&mut h.app, &ctx, &mut raw, edit);
+    }
+    let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+    out.textures_delta.clear();
+    use egui::ViewportCommand::{RequestCopy, RequestCut, RequestPaste};
+    let mut requests = out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.commands.clone()).unwrap_or_default();
+    requests.retain(|c| matches!(c, RequestCut | RequestCopy | RequestPaste));
+    assert_eq!(requests, vec![RequestCut, RequestCopy, RequestPaste]);
+
+    let done = h.app.session.undo.len();
+    super::menu_edit(&mut h.app, &ctx, &mut raw, MenuEdit::Undo);
+    assert_eq!(h.app.session.undo.len(), done - 1, "the design's undo runs");
+    super::menu_edit(&mut h.app, &ctx, &mut raw, MenuEdit::Redo);
+    assert_eq!(h.app.session.undo.len(), done, "and its redo");
+    h.app.run("select.clear", json!({})).unwrap();
+    super::menu_edit(&mut h.app, &ctx, &mut raw, MenuEdit::SelectAll);
+    assert!(!h.app.session.selection.is_empty(), "Select All selects");
+    assert!(raw.events.is_empty(), "no key press is made up: {:?}", raw.events);
+
+    let field = egui::Id::unique("menu edit field");
+    egui::text_edit::TextEditState::default().store(&ctx, field);
+    ctx.memory_mut(|m| m.request_focus(field));
+    super::menu_edit(&mut h.app, &ctx, &mut raw, MenuEdit::Undo);
+    assert_eq!(h.app.session.undo.len(), done, "the design is not undone");
+    let undo_key = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Z, modifiers, .. } if modifiers.command && !modifiers.shift);
+    assert!(raw.events.len() == 2 && raw.events.iter().all(undo_key), "the text field's own Undo: {:?}", raw.events);
+}
+
+/// A frame of an own context: the clipboard keys first, as the global shortcuts take them, then a
+/// label. Its rect, and the text the frame copied.
+fn label_frame(h: &mut Harness, ctx: &egui::Context, time: &mut f64, events: Vec<egui::Event>) -> (egui::Rect, Option<String>) {
+    *time += 0.05;
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let input = egui::RawInput { events, time: Some(*time), screen_rect: Some(screen), ..Default::default() };
+    let mut label = egui::Rect::NOTHING;
+    let mut out = ctx.run_ui(input, |ui| {
+        let _ = super::handle(&mut h.app, ui.ctx());
+        label = ui.label("hello world").rect;
+    });
+    out.textures_delta.clear();
+    let copied = out.platform_output.commands.iter().find_map(|c| match c {
+        egui::OutputCommand::CopyText(text) => Some(text.clone()),
+        _ => None,
+    });
+    (label, copied)
+}
+
+/// Selected label text (a message) takes Copy, as the Edit menu says: the sketch's selection stays
+/// uncopied.
+#[test]
+fn copy_with_label_text_selected_copies_the_text() {
+    let (mut h, _) = rectangle();
+    let ctx = egui::Context::default();
+    let mut time = 0.0;
+    let label = label_frame(&mut h, &ctx, &mut time, vec![]).0;
+    let word = egui::pos2(label.left() + 8.0, label.center().y);
+    for _ in 0..2 {
+        let press = |pressed| egui::Event::PointerButton { pos: word, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        label_frame(&mut h, &ctx, &mut time, vec![egui::Event::PointerMoved(word), press(true)]);
+        label_frame(&mut h, &ctx, &mut time, vec![press(false)]);
+    }
+    label_frame(&mut h, &ctx, &mut time, vec![]);
+    time += 2.0;
+    let copied = label_frame(&mut h, &ctx, &mut time, vec![egui::Event::Copy]).1;
+    assert_eq!(copied.as_deref(), Some("hello"));
+    assert!(h.app.session.sketch_clipboard.is_none(), "the sketch selection is not copied");
 }
 
 #[test]
