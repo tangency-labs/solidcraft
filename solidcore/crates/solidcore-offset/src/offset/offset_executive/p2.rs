@@ -1455,7 +1455,9 @@ pub fn offset_brep(
                 None
             };
             if let Some(face) = separated_face {
-                return Err(Failure::new(OP_OFFSET, OffsetFailure::FacesApart { face }).into_error());
+                return Err(
+                    Failure::new(OP_OFFSET, OffsetFailure::FacesApart { face }).into_error()
+                );
             }
             return Err(Failure::new(OP_OFFSET, OffsetFailure::Unsound { what }).into_error());
         }
@@ -1500,24 +1502,39 @@ impl OffsetExecutive {
             ) else {
                 continue;
             };
-            let (plane, cylinder) = match (
+            let (plane, cylinder, radius) = match (
                 face::surface(original, a)?.map(|s| s.kind()),
                 face::surface(original, b)?.map(|s| s.kind()),
             ) {
-                (Some(SurfaceKind::Plane(_)), Some(SurfaceKind::Cone(c))) if c.cylinder => (a, b),
-                (Some(SurfaceKind::Cone(c)), Some(SurfaceKind::Plane(_))) if c.cylinder => (b, a),
+                (Some(SurfaceKind::Plane(_)), Some(SurfaceKind::Cone(c))) if c.cylinder => {
+                    (a, b, c.base_radius())
+                }
+                (Some(SurfaceKind::Cone(c)), Some(SurfaceKind::Plane(_))) if c.cylinder => {
+                    (b, a, c.base_radius())
+                }
                 _ => continue,
             };
             let (Some(offset_plane), Some(offset_cylinder)) = (shifted(plane)?, shifted(cylinder)?)
             else {
                 continue;
             };
+            if !matches!(offset_cylinder.kind(), SurfaceKind::Cone(c) if c.cylinder && c.base_radius() < radius)
+            {
+                continue;
+            }
+            // Cover the face movement and the additional reach the executive allows
+            // for a meeting beyond the moved edge.
+            let margin = self
+                .original_extension_margin(plane)
+                .max(self.original_extension_margin(cylinder));
             if super::reach::plane_cylinder_apart_near_edge(
                 kernel,
                 original,
                 edge,
                 &offset_plane,
                 &offset_cylinder,
+                distance,
+                margin,
             )? {
                 return Ok(Some(plane));
             }

@@ -634,15 +634,17 @@ fn past_extent(old: Tangent, new: Tangent, q: &Implicit, tolerance: f64) -> Opti
 }
 
 /// Whether the offset plane and cylinder cannot meet in a ball that contains the
-/// entire original edge and its tolerance. The separation and the edge's reach
-/// from the ball centre are both enclosed, so an empty intersection search alone
-/// never identifies a pair as apart.
+/// entire original edge, its tolerance, the offset distance and the extension
+/// margin. The separation and the edge's reach from the ball centre are both
+/// enclosed, so an empty intersection search alone never identifies a pair as apart.
 pub(super) fn plane_cylinder_apart_near_edge(
     k: &Kernel,
     b: &Brep,
     edge: crate::topology::EdgeId,
     plane: &Surface,
     cylinder: &Surface,
+    offset_distance: f64,
+    margin: f64,
 ) -> Result<bool> {
     let tolerance = b.edge(edge)?.tolerance.max(b.tolerance());
     let (Some(Exact::Plane(plane)), Some(Exact::Quadric(cylinder))) = (
@@ -666,7 +668,11 @@ pub(super) fn plane_cylinder_apart_near_edge(
                 plane.raw,
                 &cylinder,
                 centre,
-                round_up(reach + tolerance),
+                (Ivl::from(reach)
+                    + Ivl::from(tolerance)
+                    + Ivl::from(offset_distance)
+                    + Ivl::from(margin))
+                .hi,
             )
         }),
     )
