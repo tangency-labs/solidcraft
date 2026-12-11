@@ -200,7 +200,8 @@ pub(crate) fn contract_complete_cone(
     b.with_rollback_untouched(
         |b| {
             let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
-            let mut tool = radial_sweep(k, &old, &new, &slab, b.tolerance())?;
+            let (tool, inner, _) = radial_sweep(k, &old, &new, &slab, b.tolerance(), None)?;
+            let mut tool = (tool, inner);
             // The inner wall is the only drafted face, and must inherit its source's marks;
             // so is the wall's rim on a capped end the rim it replaces: the edge where the
             // wall meets that end plane, which the cap moves in to the drafted support.
@@ -238,6 +239,261 @@ pub(crate) fn contract_complete_cone(
         Result::is_ok,
     )?;
     Ok(Some(()))
+}
+
+/// (#27064) A complete cylinder wall `f` between two planes square to its axis, moved
+/// `distance` along its outward normal (negative: into the body), by one Boolean with the ring
+/// between its old and new radii over the wall's height: added where the move adds material
+/// (`distance` > 0), taken away where it removes it. As [`contract_complete_cone`] does for a
+/// draft, the wall's attributes go to the ring's wall at the new radius, which becomes the face.
+///
+/// Moving such a wall changes no connection of the body (Zou and Feng, "Push-pull direct
+/// modeling of solid CAD models", 2019): its two rims stay circles on the same planes, and the
+/// wall crosses no other face, its loop being its two rims and its seam alone. So the result is
+/// the old body with the ring added or removed, which the Boolean builds exactly (it imprints the
+/// ring on any face it meets), without the general move's intersections of the whole body.
+///
+/// `None` where `f` is not such a wall, or the offset support is not where the move puts it: the
+/// caller moves the face the general way. The body is as it was then, and on an error.
+///
+/// # Errors
+///
+/// Those of building the ring and of the Boolean (the body rolled back).
+pub fn offset_complete_cylinder(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    distance: f64,
+) -> Result<Option<()>> {
+    use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    if !(distance.is_finite() && distance != 0.0) {
+        return Ok(None);
+    }
+    let Some(old) = face_ops::surface(b, f)? else {
+        return Ok(None);
+    };
+    let SurfaceKind::Cone(c) = old.kind() else {
+        return Ok(None);
+    };
+    let sweep = exact::sub(
+        &[c.rev.anal_uv_domain.max().x],
+        &[c.rev.anal_uv_domain.min().x],
+    );
+    if !c.cylinder
+        || old.procedural_definition().is_some()
+        || c.inside_out()
+        || c.rev.swap_uv()
+        || !exact::is_zero(&exact::sub(&sweep, &[360.0]))
+    {
+        return Ok(None);
+    }
+    let Some(fu) = face_ops::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    // The side the material is on: the face's outward normal points away from the axis on a
+    // boss, to it in a hole (the net's proved sense, as `contract_complete_cone` reads it).
+    let same = b.faceuse(fu)?.orientation == OrientType::Same;
+    let Some(sense) = crate::offset::draft::net_sense(
+        c.rev.base(),
+        c.rev.position.origin(),
+        c.rev.position.x_axis(),
+        c.rev.position.y_axis(),
+    )?
+    else {
+        return Ok(None);
+    };
+    let boss = (sense > 0.0) == same;
+    let Some([lo, hi]) = wall_heights(k, b, f, c)? else {
+        return Ok(None);
+    };
+    if !p2::is_manifold_solid(b)? {
+        return Ok(None);
+    }
+    let tol = b.tolerance();
+    let r_old = c.radius(lo);
+    let r_new = if boss {
+        r_old + distance
+    } else {
+        r_old - distance
+    };
+    if r_new.partial_cmp(&tol) != Some(core::cmp::Ordering::Greater) {
+        return Ok(None);
+    }
+    // a move within the tolerance leaves no ring between the radii to build
+    if (r_new - r_old).abs() <= tol {
+        return Ok(None);
+    }
+    // The ring lies between the smaller radius (inner) and the larger (outer).
+    let grows = r_new > r_old;
+    // The offset support at the radius the move gives. The cylinder is not inside out, so its
+    // own normal points away from the axis and its offset by the radius's signed change is the
+    // new wall: chosen before anything is built, not matched within the tolerance, which a move
+    // smaller than twice the tolerance would let the opposite side pass. The support must then
+    // lie at the new radius, on the side of the old one the move goes to.
+    let signed = if grows {
+        distance.abs()
+    } else {
+        -distance.abs()
+    };
+    let Some(new) = old.create_offset_surface(k, signed, tol)? else {
+        return Ok(None);
+    };
+    let SurfaceKind::Cone(d) = new.kind() else {
+        return Ok(None);
+    };
+    let at = d.radius(lo);
+    if !d.cylinder || (at - r_new).abs() > tol || (at > r_old) != grows {
+        return Ok(None);
+    }
+    let (outer_c, inner_c) = if grows { (d, c) } else { (c, d) };
+    let Some(mut slab) = coaxial_slab(outer_c, inner_c, tol)? else {
+        return Ok(None);
+    };
+    // The wall's heights on the outer support's axis, and on the inner's through the slab's shift.
+    let on_outer = (c.rev.position.origin() - outer_c.rev.position.origin())
+        .dot(outer_c.rev.position.z_axis());
+    let range = [lo + on_outer, hi + on_outer];
+    let shift = slab.heights[0] - outer_c.bot_height();
+    slab.heights = [range[0] + shift, range[1] + shift];
+    slab.caps = [true, true];
+    let old_rims = rims_by_end(b, f, (c.rev.position, 0.5 * (lo + hi)), &[])?;
+    // One rim edge at each end, so each old rim's marks go to the one new rim that replaces it.
+    // A rim split into arcs (a coplanar face across the hole's mouth) moves the general way,
+    // which keeps each arc's marks on its own new arc.
+    if old_rims.iter().any(|rim| rim.len() != 1) {
+        return Ok(None);
+    }
+    let axis = (outer_c.rev.position, 0.5 * (range[0] + range[1]));
+    let (outer_s, inner_s) = if grows {
+        (new.copy(k)?, old.copy(k)?)
+    } else {
+        (old.copy(k)?, new.copy(k)?)
+    };
+    let adds = distance > 0.0;
+    b.with_rollback_untouched(
+        |b| {
+            let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+            let (mut tool, inner, outer) =
+                radial_sweep(k, &outer_s, &inner_s, &slab, b.tolerance(), Some(range))?;
+            // the wall at the new radius: the ring's outer wall where the wall grows
+            let wall = if grows { outer } else { inner };
+            let mut pairs = vec![(EntityRef::Face(f), EntityRef::Face(wall))];
+            let new_rims = rims_by_end(&tool, wall, axis, &[])?;
+            for (from, onto) in old_rims.iter().zip(&new_rims) {
+                let ([e], [to]) = (from.as_slice(), onto.as_slice()) else {
+                    // the swept wall's rims are its two whole end circles
+                    return Err(SolidError::topology(
+                        OP,
+                        TopologyFailure::RadialRimWithoutEdge,
+                    ));
+                };
+                pairs.push((EntityRef::Edge(*e), EntityRef::Edge(*to)));
+            }
+            crate::offset::offset_executive::p2::copy_local_sweep_attributes(
+                k, b, &pairs, &mut tool,
+            )?;
+            let mut result = if adds {
+                crate::boolean::api_brep::boolean_union(k, b.clone_standing_for_self()?, tool)?
+            } else {
+                crate::boolean::api_brep::boolean_difference(k, b.clone_standing_for_self()?, tool)?
+            };
+            let editing = b.editing_enabled();
+            b.set_editing_enabled(true);
+            let moved = move_faces(k, b, &mut result);
+            b.set_editing_enabled(editing);
+            moved?;
+            b.refresh_cached_topology();
+            refuse_unsound(k, b, &input)
+        },
+        Result::is_ok,
+    )?;
+    // (counted here, and taken back by the caller's rollback where the call is not kept)
+    k.work_counters.add_cylinder_ring();
+    Ok(Some(()))
+}
+
+/// The heights `[low, high]` on its cylinder `c`'s axis between which `f` is the whole of `c`
+/// round: its one loop its seam (two straight trims across the whole turn, at the two ends of
+/// its UV box) and two rims at constant heights, each against plane faces square to the axis
+/// through it ([`fixed_rim_plane`]). `None` for any other wall, or where the face's natural
+/// heights are not the cylinder's own.
+fn wall_heights(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    c: &crate::surface::cone::Cone,
+) -> Result<Option<[f64; 2]>> {
+    use crate::topology::edgeuse::p1 as eu;
+    let Some(fu) = face_ops::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    if eu::faceuse_loopuses(b, fu, false, None)?.len() != 1 {
+        return Ok(None);
+    }
+    let Some(surface) = face_ops::surface(b, f)? else {
+        return Ok(None);
+    };
+    let domain = surface.natural_uv_domain_if_built();
+    // the natural v is the height on the axis, as the cylinder's own heights bound it
+    if domain.min().y != c.bot_height() || domain.max().y != c.top_height() {
+        return Ok(None);
+    }
+    let (u_low, u_high) = (domain.min().x, domain.max().x);
+    let mut rims: Vec<(f64, EdgeId)> = Vec::new();
+    let mut seams = [false, false];
+    for u in eu::faceuse_edgeuses(b, fu, false, None)? {
+        let Some(edge) = eu::edge(b, u)? else {
+            return Ok(None);
+        };
+        let Some(curve) = eu::uv_trim_curve(b, u)?.0 else {
+            return Ok(None);
+        };
+        let Some(line) = uv_line(k, curve)? else {
+            return Ok(None);
+        };
+        let [a, z] = line.ends;
+        let along = |at: f64, in_u: bool| line.points.iter().all(|&p| coordinate(p, in_u) == at);
+        if along(a.y, false) && z.y == a.y {
+            rims.push((a.y, edge));
+        } else if a.x == u_low && along(u_low, true) {
+            seams[0] = true;
+        } else if a.x == u_high && along(u_high, true) {
+            seams[1] = true;
+        } else {
+            return Ok(None);
+        }
+    }
+    let mut heights: Vec<f64> = rims.iter().map(|&(h, _)| h).collect();
+    heights.sort_by(f64::total_cmp);
+    heights.dedup();
+    let [low, high] = heights.as_slice() else {
+        return Ok(None);
+    };
+    if !(seams == [true, true] && low < high) {
+        return Ok(None);
+    }
+    let frame = c.rev.position;
+    for &(h, edge) in &rims {
+        let centre = frame.origin() + h * frame.z_axis();
+        for g in crate::topology::edge::faces(b, edge, None)? {
+            if g == f {
+                continue;
+            }
+            let Some(s) = face_ops::surface(b, g)? else {
+                return Ok(None);
+            };
+            if s.procedural_definition().is_some() {
+                return Ok(None);
+            }
+            let Some(AnalyticSupport::Plane { placement, .. }) = AnalyticSupport::of(s) else {
+                return Ok(None);
+            };
+            if !fixed_rim_plane(&placement, c, centre) {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some([*low, *high]))
 }
 
 /// The rims of `face`, a complete wall on a cone's slab (its boundary the two end circles and
@@ -993,7 +1249,8 @@ fn radial_sweep(
     new: &Surface,
     slab: &CoaxialSlab,
     tolerance: f64,
-) -> Result<(Brep, FaceId)> {
+    range: Option<[f64; 2]>,
+) -> Result<(Brep, FaceId, FaceId)> {
     use crate::curve::curve::CurveKind;
     use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     let (SurfaceKind::Cone(cylinder), SurfaceKind::Cone(target)) = (old.kind(), new.kind()) else {
@@ -1002,7 +1259,10 @@ fn radial_sweep(
             TopologyFailure::RadialSweepNeedsCones,
         ));
     };
-    let domain = old.natural_uv_domain_with_nurb(k)?;
+    let mut domain = old.natural_uv_domain_with_nurb(k)?;
+    if let Some([lo, hi]) = range {
+        domain.set_v_interval(&crate::geom::extent1d::Extent1d::from_min_max(lo, hi));
+    }
     let mut tool = crate::topology::brep::p3::new_brep(
         k,
         crate::geom::tol::USE_DEFAULT,
@@ -1012,7 +1272,7 @@ fn radial_sweep(
     tool.set_editing_enabled(true);
     let outer_surface = old.copy(k)?;
     let inner_surface = new.copy(k)?;
-    crate::topology::brep::sheet::face_on(k, &mut tool, outer_surface, &domain)?;
+    let outer = crate::topology::brep::sheet::face_on(k, &mut tool, outer_surface, &domain)?;
     let inner = crate::topology::brep::sheet::face_on(k, &mut tool, inner_surface, &domain)?;
     // The slab is the old support's: each cap lies on its end plane, and both its circles
     // are drawn in the old support's frame there, the outer one of the old radius and the
@@ -1020,7 +1280,8 @@ fn radial_sweep(
     // (`slab.heights`). The target's own stored interval is not used: it is recovered from
     // its net and may differ by rounding from the plane its end row lies in, and its frame
     // may stand off the old one by rounding (`coaxial_slab`).
-    for ((height, target_height), cap) in [cylinder.bot_height(), cylinder.top_height()]
+    for ((height, target_height), cap) in range
+        .unwrap_or_else(|| [cylinder.bot_height(), cylinder.top_height()])
         .into_iter()
         .zip(slab.heights)
         .zip(slab.caps)
@@ -1131,7 +1392,7 @@ fn radial_sweep(
             TopologyFailure::RadialSweepNotOutward,
         ));
     }
-    Ok((tool, inner))
+    Ok((tool, inner, outer))
 }
 
 /// A defect ([`TopologyFailure::Defect`]) with the status `SM_ERR_NULL_POINTER` of the
@@ -1180,6 +1441,17 @@ pub fn local_operation(
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<()> {
+    local_operation_for_thread(k, b, faces, surfaces, notifications, false)
+}
+
+pub(crate) fn local_operation_for_thread(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    surfaces: Vec<Surface>,
+    notifications: &mut OffsetNotifications<'_>,
+    rounded_seam_joined: bool,
+) -> Result<()> {
     use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
     if surfaces.len() < faces.len() {
         return Err(SolidError::topology(
@@ -1213,7 +1485,17 @@ pub fn local_operation(
     let attributes = notifications.attributes.clone();
     let done = catch_unwind(AssertUnwindSafe(|| {
         b.with_rollback_untouched(
-            |b| local_operation_on(k, b, faces, surfaces, &mut *notifications, false),
+            |b| {
+                local_operation_on(
+                    k,
+                    b,
+                    faces,
+                    surfaces,
+                    &mut *notifications,
+                    false,
+                    rounded_seam_joined,
+                )
+            },
             |r| matches!(r, Ok(Some(()))),
         )
     }));
@@ -1247,7 +1529,17 @@ pub fn local_operation(
     };
     let retry = catch_unwind(AssertUnwindSafe(|| {
         b.with_rollback_untouched(
-            |b| local_operation_on(k, b, faces, retry_surfaces, &mut *notifications, true),
+            |b| {
+                local_operation_on(
+                    k,
+                    b,
+                    faces,
+                    retry_surfaces,
+                    &mut *notifications,
+                    true,
+                    rounded_seam_joined,
+                )
+            },
             |r| matches!(r, Ok(Some(()))),
         )
     }));
@@ -1285,6 +1577,7 @@ fn local_operation_on(
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
     clear_cones: bool,
+    rounded_seam_joined: bool,
 ) -> Result<Option<()>> {
     // (not upstream) the input's standing, measured once before anything changes: the
     // final gate (`refuse_unsound`) holds the operation to what it adds
@@ -1455,6 +1748,23 @@ fn local_operation_on(
     // the sphere bounding the box: `local_extension_reach`). The edges whose faces and
     // vertices' faces all keep their surfaces are kept as they are, not intersected again
     // (`OffsetExecutive::keeps_edge`).
+    if all_faces.iter().zip(&new_list).any(|(face, surface)| {
+        moved.contains(face)
+            && surface
+                .kept_sweep()
+                .is_some_and(|definition| definition.normal_offset_source().is_some())
+    }) {
+        let reach = crate::offset::screw_reach::thread_extension_reach(
+            k, b, &all_faces, &new_list, &moved,
+        )?
+        .ok_or_else(|| {
+            SolidError::invalid_input(
+                OP,
+                "the screw offset's adjacent supports do not have a certified reach",
+            )
+        })?;
+        executive.set_thread_reach(reach, rounded_seam_joined);
+    }
     executive.set_local_surfaces(&all_faces, new_list, &moved);
     executive.set_eliminated_bands(&bands);
     // the shell faces get copied without being offset: none
@@ -1623,9 +1933,9 @@ fn refuse_unsound(k: &mut Kernel, b: &Brep, input: &validation::Standing) -> Res
 /// (signed: a cone's line runs on through the apex onto its other nappe, at negative `r`)
 /// and `z` the height along it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Meridian {
-    n: (f64, f64),
-    c: f64,
+pub(crate) struct Meridian {
+    pub(crate) n: (f64, f64),
+    pub(crate) c: f64,
 }
 
 impl Meridian {
@@ -1635,7 +1945,7 @@ impl Meridian {
     /// from the cone's law `R(v) = R0 + tanθ v` with `v = σ (z - z0)` the height along its
     /// own axis. `None` for any other surface, or one off the axis by more than `tolerance`
     /// in position or by an angle whose sine is past `EFF_ZERO`.
-    fn of(s: &Surface, origin: Vec3, axis: Vec3, tolerance: f64) -> Option<Self> {
+    pub(crate) fn of(s: &Surface, origin: Vec3, axis: Vec3, tolerance: f64) -> Option<Self> {
         let height = |p: Vec3| (p - origin).dot(axis);
         let along = |z: Vec3| {
             let sine = z.cross(axis).length();
@@ -1873,7 +2183,7 @@ fn closing_band(
 /// # Errors
 ///
 /// Those of the topology queries, the curve drops and evaluations and the edge split.
-fn band_pairs(
+pub(crate) fn band_pairs(
     k: &mut Kernel,
     b: &mut Brep,
     face: FaceId,
@@ -2902,6 +3212,8 @@ enum SeamEnd {
 struct UvLine {
     points: Vec<crate::geom::vector2d::Point2>,
     ends: [crate::geom::vector2d::Point2; 2],
+    // A clamped linear spline with two Euclidean controls spans exactly their segment.
+    exact_segment: bool,
 }
 
 /// The rounding a UV coordinate is compared with a domain end to, at the parameter scale
@@ -2959,9 +3271,16 @@ fn uv_line(k: &Kernel, curve: &crate::curve::curve::Curve) -> Result<Option<UvLi
     let interval = curve.natural_interval();
     let a = curve.evaluate_point(k, interval.min())?;
     let b = curve.evaluate_point(k, interval.max())?;
+    let exact_segment = matches!(curve.kind(), CurveKind::BSpline(_))
+        && nurb.degree() == 1
+        && matches!(nurb.knots(), [x, y, z, w]
+            if x == y && z == w && x < z && *x == interval.min() && *z == interval.max())
+        && nurb.cpts().len() == 2
+        && nurb.cpts().iter().all(|c| c.w == NOW || c.w == 1.0);
     Ok(Some(UvLine {
         points,
         ends: [Point2::new(a.x, a.y), Point2::new(b.x, b.y)],
+        exact_segment,
     }))
 }
 
@@ -3162,6 +3481,102 @@ fn cone_seam_gap(
     Ok(Some(Bounded { value, bound }))
 }
 
+/// Bounds the physical gap over all of those intervals on the replacement surface.
+/// Each linear trim is exactly on one clamped boundary, with an image between its two
+/// controls. For a parameter beyond the opposite trim, project it onto that interval.
+/// This moves it by at most the largest difference between their lower or upper ends.
+/// The opposite boundary travels at most its speed bound times that difference, in
+/// addition to the gap between the boundaries at the same parameter.
+fn unequal_seam_extents_within(
+    k: &Kernel,
+    surface: &Surface,
+    in_u: bool,
+    domain: &crate::geom::extent2d::Extent2d,
+    lines: &[UvLine],
+    tolerance: f64,
+) -> Result<bool> {
+    use crate::curve::curve::Curve;
+    use crate::geom::extent1d::Extent1d;
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::nurbs::srf_basic::Direction;
+    use crate::nurbs::srf_tool::p1::extract_iso_crv;
+
+    // Only the actual tensor surface can provide the speeds of its own clamped isos.
+    if surface.net_is_fitted()
+        || !matches!(
+            surface.kind_with_nurb(k)?,
+            SurfaceKind::BSpline(_) | SurfaceKind::Torus(_) | SurfaceKind::SurfOfRevolution(_)
+        )
+    {
+        return Ok(false);
+    }
+    let low = coordinate(domain.min, in_u);
+    let high = coordinate(domain.max, in_u);
+    let across_lo = coordinate(domain.min, !in_u);
+    let across_hi = coordinate(domain.max, !in_u);
+    let (mut min_lo, mut max_lo) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_hi, mut max_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut at_low, mut at_high) = (false, false);
+    for line in lines {
+        let [a, b] = line.points.as_slice() else {
+            return Ok(false);
+        };
+        let end = coordinate(*a, in_u);
+        if !line.exact_segment || (end != low && end != high) || coordinate(*b, in_u) != end {
+            return Ok(false);
+        }
+        let (a, b) = (coordinate(*a, !in_u), coordinate(*b, !in_u));
+        at_low |= end == low;
+        at_high |= end == high;
+        if !(a.is_finite() && b.is_finite()) {
+            return Ok(false);
+        }
+        let (lo, hi) = (a.min(b), a.max(b));
+        if !(across_lo <= lo && lo < hi && hi <= across_hi) {
+            return Ok(false);
+        }
+        min_lo = min_lo.min(lo);
+        max_lo = max_lo.max(lo);
+        min_hi = min_hi.min(hi);
+        max_hi = max_hi.max(hi);
+    }
+    if !(at_low && at_high && max_lo < min_hi) {
+        return Ok(false);
+    }
+    let Some(gap) = seam_gap(k, surface, in_u, domain)? else {
+        return Ok(false);
+    };
+    let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, surface)? else {
+        return Ok(false);
+    };
+    let Some(net) = form.gw_nurb() else {
+        return Ok(false);
+    };
+    // seam_gap proved both ends are clamped. Extracting either end copies its boundary
+    // controls and knots verbatim; preserve them when wrapping the curve.
+    let direction = if in_u { Direction::V } else { Direction::U };
+    let interval = Extent1d::from_min_max(min_lo, max_hi);
+    let delta = (Ivl::from(max_lo) - Ivl::from(min_lo))
+        .hi
+        .max((Ivl::from(max_hi) - Ivl::from(min_hi)).hi);
+    let mut speed = 0.0_f64;
+    for end in [low, high] {
+        let iso = extract_iso_crv(net, end, direction)?;
+        let boundary = Curve::from(BSplineCurve::from_nurb(iso, 3, true));
+        let Some(bound) = boundary.speed_bound(&interval) else {
+            return Ok(false);
+        };
+        if !bound.is_finite() {
+            return Ok(false);
+        }
+        speed = speed.max(bound);
+    }
+    Ok(
+        (Ivl::from(gap.value) + Ivl::from(gap.bound) + Ivl::from(speed) * Ivl::from(delta)).hi
+            <= tolerance,
+    )
+}
+
 /// Whether `surface` keeps every seam `face` meets itself across (none for a face that
 /// does not, [`meets_itself`]). The face's UV loops are copied onto the surface it takes,
 /// so a seam's edge uses keep their UV lines, which on its own surface are the two ends
@@ -3173,7 +3588,9 @@ fn cone_seam_gap(
 ///    ([`seam_end`]), and both ends are taken: the lines are the new surface's own seam
 ///    (a radius-0.5 cylinder's arc-length u of period π puts u = 2π off its domain, a
 ///    swapped cylinder puts the lines across its seam);
-/// 2. the lines cover one interval across the seam ([`line_extent`]);
+/// 2. the lines cover one interval across the seam ([`line_extent`]), or the uncovered
+///    parameter tails of exact linear trims fit the edge's remaining physical tolerance
+///    on the actual tensor surface ([`unequal_seam_extents_within`]);
 /// 3. the surface's two boundary isos there are within the edge's tolerance, by a
 ///    certified bound ([`seam_gap`], or [`offset_seam_within`] for an offset of a bare
 ///    B-spline net; no certificate refuses).
@@ -3267,7 +3684,8 @@ fn keeps_seams(k: &Kernel, b: &mut Brep, face: FaceId, surface: &Surface) -> Res
                 .iter()
                 .all(|&(a, c)| (a - lo).abs() <= r && (c - hi).abs() <= r)
             {
-                return Ok(false);
+                kept = unequal_seam_extents_within(k, surface, in_u, &domain, &lines, tolerance)?;
+                break;
             }
             let closed_within = match surface.kind_with_nurb(k)? {
                 SurfaceKind::OffsetSurface(offset) => {
@@ -4139,8 +4557,8 @@ mod tests {
             };
             let slab = coaxial_slab(c, d, b.tolerance()).unwrap().unwrap();
             assert_eq!(slab.caps, [neutral != 0.0, true]);
-            let (mut tool, inner) =
-                radial_sweep(&mut k, cylinder, &cone, &slab, b.tolerance()).unwrap();
+            let (mut tool, inner, _) =
+                radial_sweep(&mut k, cylinder, &cone, &slab, b.tolerance(), None).unwrap();
             crate::offset::offset_executive::p2::copy_local_sweep_attributes(
                 &mut k,
                 &b,
@@ -5764,6 +6182,115 @@ mod tests {
         Surface::from(BSplineSurface::from_nurb(n, false))
     }
 
+    /// A saved seam can have independently rounded trim ends. Exercise the same
+    /// face/edge-use gate as a replacement, with both trim orientations kept.
+    #[test]
+    fn a_reopened_linear_seam_keeps_its_physical_coverage() {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as Nurb;
+        use crate::primitive::api_primitives::create_cylinder;
+        use crate::topology::edgeuse::{get_or_create_uv_trim_curve, p1 as eu};
+        let mut k = Kernel::default();
+        let mut b = create_cylinder(&mut k, Point3::ZERO, 1.0, 2.0).unwrap();
+        let face = curved_face(&b);
+        let domain = face_ops::surface(&b, face)
+            .unwrap()
+            .unwrap()
+            .natural_uv_domain_with_nurb(&k)
+            .unwrap();
+        let support = tube(&domain, 0.0, 1.0);
+        let mut owners = BTreeMap::new();
+        for edge in face4::edges(&b, face, None, false, None).unwrap() {
+            let uses: Vec<_> = crate::topology::edge::edgeuses(&b, edge, None, None)
+                .unwrap()
+                .into_iter()
+                .filter(|&u| eu::face(&b, u).unwrap() == Some(face))
+                .collect();
+            if uses.len() <= 2 {
+                continue;
+            }
+            for u in uses {
+                get_or_create_uv_trim_curve(&k, &mut b, u, false, false, true).unwrap();
+                let (curve, owner) = eu::uv_trim_curve(&b, u).unwrap();
+                let line = uv_line(&k, curve.unwrap()).unwrap().unwrap();
+                let side = seam_end(&line, true, domain.min.x, domain.max.x).unwrap();
+                owners.insert(owner.unwrap(), (side, line.ends[0].y <= line.ends[1].y));
+            }
+        }
+        assert_eq!(owners.len(), 2);
+        for (missing, expected) in [(0.0, true), (2e-15, true), (0.25, false)] {
+            for (&u, &(side, forward)) in &owners {
+                let (x, stop) = match side {
+                    SeamEnd::Low => (domain.min.x, domain.max.y),
+                    SeamEnd::High => (domain.max.x, domain.max.y - missing),
+                };
+                let (a, b_end) = if forward {
+                    (domain.min.y, stop)
+                } else {
+                    (stop, domain.min.y)
+                };
+                let points = vec![CPoint::new(x, a, 0.0, NOW), CPoint::new(x, b_end, 0.0, NOW)];
+                let curve = Nurb::new(points, 1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+                let uv = Curve::from(BSplineCurve::from_nurb(curve, 2, true));
+                eu::set_uv_trim_curve(
+                    &mut b,
+                    u,
+                    eu::UvTrimCurveArg::New(Box::new(uv)),
+                    0.0,
+                    true,
+                    None,
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                keeps_seams(&k, &mut b, face, &support).unwrap(),
+                expected,
+                "missing {missing}"
+            );
+        }
+    }
+
+    /// A closed two-unit tube has unit speed along its seam on the chosen v domain.
+    /// Two separately stored linear trims need not end at the same parameter: check the
+    /// part missing from the shorter trim as well as the gap between the two boundaries.
+    #[test]
+    fn unequal_linear_seam_trims_spend_the_edge_tolerance_on_missing_coverage() {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as Nurb;
+        let k = Kernel::default();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 2.0);
+        let tolerance = 0.00008;
+        let trim = |u, a, b| {
+            let points = vec![CPoint::new(u, a, 0.0, NOW), CPoint::new(u, b, 0.0, NOW)];
+            let curve = Nurb::new(points, 1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+            uv_line(&k, &Curve::from(BSplineCurve::from_nurb(curve, 2, true)))
+                .unwrap()
+                .unwrap()
+        };
+        let within = |start, stop, opening| {
+            let trims = [trim(0.0, 0.0, 2.0), trim(1.0, stop, start)];
+            unequal_seam_extents_within(
+                &k,
+                &tube(&domain, opening, 1.0),
+                true,
+                &domain,
+                &trims,
+                tolerance,
+            )
+            .unwrap()
+        };
+        assert!(within(5.55e-16, 2.0 - 1.11e-15, 0.0));
+        assert!(within(0.75 * tolerance, 2.0, 0.0));
+        // At equality the outward bound has no rounding allowance.
+        assert!(!within(tolerance, 2.0, 0.0));
+        assert!(!within(1.25 * tolerance, 2.0, 0.0));
+        assert!(!within(0.0, 2.0 - 1.25 * tolerance, 0.0));
+        assert!(!within(0.5 * tolerance, 2.0, 0.75 * tolerance));
+        assert!(!within(-1e-15, 2.0, 0.0));
+    }
+
     /// A cylinder side given a closed tube net over its own domain keeps its seam: the
     /// lines are the net's domain ends, and its first and last columns are one, so the
     /// certified gap is 0. One last-column point moved by 10 times the edge's tolerance, at
@@ -6368,6 +6895,72 @@ mod tests {
             matches!(why, Some(OffsetFailure::Unsound { .. })),
             "{why:?}"
         );
+    }
+
+    /// #30176: a 40 × 40 × 25 block's four sides given the planes leaning in 0.8 per unit of
+    /// height about its bottom edges meet in one point, (20, 20, 25), the top's middle: every
+    /// edge of the top is cut by both its neighbours only there. The top closes to nothing
+    /// and the block is a pyramid, 40² × 25 / 3 = 13333.333333333.
+    #[test]
+    fn a_block_whose_four_sides_lean_in_to_one_point_closes_its_top_to_a_pyramid() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 40.0, 40.0, 25.0).unwrap();
+        let n = (1.0_f64 + 0.64).sqrt();
+        // (side's mid point, a point on its leaning plane, that plane's outward normal)
+        let sides = [
+            (
+                [0.0, 20.0, 12.5],
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(-1.0 / n, 0.0, 0.8 / n),
+            ),
+            (
+                [40.0, 20.0, 12.5],
+                Vec3::new(40.0, 0.0, 0.0),
+                Vec3::new(1.0 / n, 0.0, 0.8 / n),
+            ),
+            (
+                [20.0, 0.0, 12.5],
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, -1.0 / n, 0.8 / n),
+            ),
+            (
+                [20.0, 40.0, 12.5],
+                Vec3::new(0.0, 40.0, 0.0),
+                Vec3::new(0.0, 1.0 / n, 0.8 / n),
+            ),
+        ];
+        let mut faces = Vec::new();
+        let mut planes = Vec::new();
+        for (mid, origin, normal) in sides {
+            let f = bp1::faces(&b, None)
+                .unwrap()
+                .into_iter()
+                .find(|&f| {
+                    let s = face_ops::surface(&b, f).unwrap().unwrap();
+                    let p = s
+                        .evaluate_point(
+                            &k,
+                            s.natural_uv_domain_with_nurb(&k)
+                                .unwrap()
+                                .evaluate(0.5, 0.5),
+                        )
+                        .unwrap();
+                    (p.x - mid[0]).abs() < 1e-9
+                        && (p.y - mid[1]).abs() < 1e-9
+                        && (p.z - mid[2]).abs() < 1e-9
+                })
+                .unwrap();
+            faces.push(f);
+            planes.push(Surface::from(Plane::from_normal(origin, normal)));
+        }
+        with_notifications(&mut b, |b, notes| {
+            local_operation(&mut k, b, &faces, planes, notes)
+        })
+        .unwrap();
+        let (v, manifold) = volume_and_manifold(&k, &mut b);
+        let want = 40.0 * 40.0 * 25.0 / 3.0;
+        assert!(manifold && (v - want).abs() <= 1e-9 * want, "{v}");
+        assert_eq!(bp1::faces(&b, None).unwrap().len(), 5);
     }
 
     /// #22804: moving the flat face of a half-torus outward (across the torus's `v = 0°`

@@ -572,6 +572,10 @@ pub(crate) fn form_refusal(params: &Value, progressive: bool) -> Option<&'static
     )
 }
 
+fn has_explicit_settings_camera(params: &Value) -> bool {
+    params.get("settings").and_then(Value::as_object).is_some_and(|o| o.contains_key("camera"))
+}
+
 fn normalize_saved_job(s: &Session, params: &Value, command: &str) -> Result<Option<Normalized>> {
     let Some(object) = params.as_object() else {
         return Ok(None);
@@ -585,7 +589,13 @@ fn normalize_saved_job(s: &Session, params: &Value, command: &str) -> Result<Opt
         if value.get("job").is_none_or(Value::is_null) {
             return Ok(None);
         }
-        serde_json::from_value::<RenderSetup>(value.clone()).map_err(|e| bad(command, e.to_string()))?
+        let mut parsed = serde_json::from_value::<RenderSetup>(value.clone()).map_err(|e| bad(command, e.to_string()))?;
+        if value.as_object().is_some_and(|o| !o.contains_key("camera"))
+            && let Some(camera) = s.effective_render_camera()
+        {
+            parsed.camera = camera;
+        }
+        parsed
     } else if let Some(settings) = named.and_then(Value::as_str).and_then(|name| s.doc.render.setups.get(name)) {
         if settings.job.is_none() {
             return Ok(None);
@@ -681,6 +691,7 @@ pub(crate) fn prepare_with_metadata(
         return Err(bad(command, message));
     }
     let mut input: Start = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let explicit_settings_camera = has_explicit_settings_camera(params);
     let coats = input.settings.as_mut().map_or_else(Default::default, |settings| std::mem::take(&mut settings.coats));
     // A checked file HDR uses the runtime request lane, but its optical targets
     // remain stable authored identities. Extract them before validating job:null
@@ -794,8 +805,9 @@ pub(crate) fn prepare_with_metadata(
                 .as_ref()
                 .and_then(|name| s.doc.render.setups.get(name))
                 .map(|setup| setup.camera)
+                .or_else(|| input.settings.as_ref().filter(|_| explicit_settings_camera).map(|setup| setup.camera))
+                .or_else(|| s.effective_render_camera())
                 .or_else(|| input.settings.as_ref().map(|setup| setup.camera))
-                .or(s.camera)
                 .unwrap_or_default();
             lens.validate_camera(&camera).map_err(job_error)?;
         }
@@ -915,10 +927,14 @@ pub(crate) fn prepare_with_metadata(
     let settings = if let Some(name) = &input.setup {
         s.doc.render.setups.get(name).cloned().ok_or_else(|| bad(command, "no saved render setup with that name"))?
     } else if let Some(settings) = &input.settings {
-        settings.clone()
+        let mut settings = settings.clone();
+        if !explicit_settings_camera && let Some(camera) = s.effective_render_camera() {
+            settings.camera = camera;
+        }
+        settings
     } else {
         let mut settings = RenderSetup::default();
-        if let Some(camera) = s.camera {
+        if let Some(camera) = s.effective_render_camera() {
             settings.camera = camera;
         } else {
             settings.camera.fit(&solidcraft_render::view_bounds(&scene.bounds));
@@ -1153,6 +1169,7 @@ fn prepare_progressive(
         return Err(bad(command, message));
     }
     let mut input: ProgressiveStart = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let explicit_settings_camera = has_explicit_settings_camera(params);
     let explicit_v2 = matches!(input.experimental_executor, Some(ExperimentalExecutor::WavefrontV2));
     let require_gpu_path = require_gpu_path && !explicit_v2;
     let v2 = solidcraft_render::EXPERIMENTAL_WAVEFRONT_V2_ID;
@@ -1219,10 +1236,14 @@ fn prepare_progressive(
     let (mut settings, needs_camera_fit) = if let Some(name) = &input.setup {
         (s.doc.render.setups.get(name).cloned().ok_or_else(|| bad(command, "no saved render setup with that name"))?, false)
     } else if let Some(settings) = &input.settings {
-        (settings.clone(), false)
+        let mut settings = settings.clone();
+        if !explicit_settings_camera && let Some(camera) = s.effective_render_camera() {
+            settings.camera = camera;
+        }
+        (settings, false)
     } else {
         let mut settings = RenderSetup::default();
-        let needs_fit = if let Some(camera) = s.camera {
+        let needs_fit = if let Some(camera) = s.effective_render_camera() {
             settings.camera = camera;
             false
         } else {
@@ -1569,7 +1590,7 @@ pub(crate) fn started(command: &str, status: &solidcraft_render::job::JobStatus,
     };
     // The job is queued already, so this never fails: should the status ever not read as a
     // `JobState`, the reply is the status as the render crate gives it, as before the reply type.
-    let typed = retyped(command, status).and_then(|state| {
+    let typed = job_state(command, status).and_then(|state| {
         super::typed_reply(
             command,
             RenderStarted { state, replaced: replaced.iter().copied().map(Job).collect(), ignored_controls: ignored_controls.clone() },
@@ -1578,6 +1599,9 @@ pub(crate) fn started(command: &str, status: &solidcraft_render::job::JobStatus,
     typed.unwrap_or_else(|_| {
         let mut reply = json!(status);
         if let Some(out) = reply.as_object_mut() {
+            if !status.options_apply {
+                out.remove("options");
+            }
             if let Some(ignored) = ignored_controls {
                 out.insert("ignored_controls".into(), json!(ignored));
             }
@@ -1601,7 +1625,17 @@ pub(super) fn regrade(s: &mut Session, params: &Value) -> Result<Value> {
     input.presentation.validate().map_err(job_error)?;
     let job = result_source(s, input.job, cmd)?;
     let status = s.render_jobs.regrade(job, input.presentation).map_err(job_error)?;
-    super::typed_reply(cmd, retyped::<JobState>(cmd, &status)?)
+    super::typed_reply(cmd, job_state(cmd, &status)?)
+}
+
+/// `status` as the reply type, without the options of a job that takes none (#30303): they
+/// would be the GPU path tracer's defaults, not what the job runs.
+fn job_state(cmd: &str, status: &solidcraft_render::job::JobStatus) -> Result<JobState> {
+    let mut state: JobState = retyped(cmd, status)?;
+    if !status.options_apply {
+        state.options = None;
+    }
+    Ok(state)
 }
 
 /// `value`, a render crate type without a schema, as the reply type `T` that describes the same
@@ -1654,7 +1688,7 @@ pub(super) fn status(s: &mut Session, params: &Value) -> Result<Value> {
         return super::typed_reply(cmd, RenderProgress::Queue(QueueReply { queue: s.render_queue_state(), param_warnings: Vec::new() }));
     };
     // The job's status first: reading it collects finished jobs, which the queue then counts.
-    let state = retyped(cmd, &s.render_jobs.status(job).map_err(job_error)?)?;
+    let state = job_state(cmd, &s.render_jobs.status(job).map_err(job_error)?)?;
     super::typed_reply(cmd, RenderProgress::Job(Box::new(JobProgressReply { state, queue: s.render_queue_state() })))
 }
 
@@ -1711,7 +1745,7 @@ pub(super) fn cancel(s: &mut Session, params: &Value) -> Result<Value> {
     let status = s.render_jobs.status(job).map_err(job_error)?;
     s.cancel_render_batch(job);
     let status = if status.progress.phase.terminal() { status } else { s.render_jobs.handle(job).map_err(job_error)?.cancel().map_err(job_error)? };
-    super::typed_reply(cmd, RenderCancelled::Job(Box::new(retyped(cmd, &status)?)))
+    super::typed_reply(cmd, RenderCancelled::Job(Box::new(job_state(cmd, &status)?)))
 }
 
 #[derive(Deserialize)]

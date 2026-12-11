@@ -2,8 +2,9 @@
 # Two-tier mutation testing for the solidcore kernel.
 #
 # Tier 1 runs cargo-mutants against the package's unit tests. Tier 2 replays each
-# unit-test survivor against one unit's golden (`--goldens`), because the
-# goldens record far more of the kernel's results than the unit tests check. A mutant
+# unit-test survivor against one unit's results on the unmutated tree (recorded with
+# `--bless --goldens-dir` first, then `--goldens --goldens-dir`), because the unit's
+# cases record far more of the kernel's results than the unit tests check. A mutant
 # that passes both tiers is behavior no check constrains: the useful output.
 #
 # Usage:
@@ -17,6 +18,7 @@
 # Exit status is 0 unless --fail-on-both-tier finds a mutant that both tiers miss.
 set -uo pipefail
 
+here=$(cd "$(dirname "$0")" && pwd)
 root=$(git rev-parse --show-toplevel)
 cd "$root" || exit 1
 
@@ -154,10 +156,22 @@ if [ "$run_goldens" = 1 ] && [ "$missed" -gt 0 ]; then
     fi
   }
   trap cleanup EXIT
+  # Nothing is committed under expected/ (only known_failing.json): the unit's results on
+  # the unmutated tree are recorded first, and each survivor is checked against them.
+  base=$out/base-results
+  mkdir -p "$base"
+  cp "$here/../crates/goldens/expected/known_failing.json" "$base/"
+  # shellcheck disable=SC2086 # NICE is an optional "nice -n 10" prefix.
+  if ! CARGO_BUILD_JOBS=2 $NICE \
+    cargo run --profile goldens -p goldens -- --unit "$unit" --bless --goldens-dir "$base" --no-report \
+    >"$out/base-results.log" 2>&1; then
+    echo "mutants: recording the unmutated results failed; see ${out#"$root"/}/base-results.log" >&2
+    exit 2
+  fi
   run_unit() {
     # shellcheck disable=SC2086 # NICE is an optional "nice -n 10" prefix.
     CARGO_BUILD_JOBS=2 $NICE \
-      cargo run --profile goldens -p goldens -- --unit "$unit" --goldens
+      cargo run --profile goldens -p goldens -- --unit "$unit" --goldens --goldens-dir "$base" --no-report
   }
 
   tier2=$out/tier2.tsv

@@ -343,6 +343,7 @@ impl MovePreview {
             flange_corners: Vec::new(),
             flange_faces: Vec::new(),
             plates: Vec::new(),
+            members: Vec::new(),
             replaced,
             outlines: Vec::new(),
             error: None,
@@ -440,10 +441,9 @@ mod tests {
     use super::*;
     use crate::{Services, SolveApp};
     use serde_json::json;
-    use solidcraft_engine::Session;
 
     fn app() -> SolveApp {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate"})).unwrap();
         SolveApp::new(s, Services::default())
     }
@@ -478,7 +478,7 @@ mod tests {
 
     /// A plate and a pin beside it, both at the root.
     fn plate_and_pin() -> SolveApp {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 30, "width": 20, "height": 10, "body_name": "Plate"})).unwrap();
         s.execute("solid.cylinder", &json!({"radius": 6, "height": 25, "base": [45, 10, 0], "operation": "new", "body_name": "Pin"})).unwrap();
         let mut app = SolveApp::new(s, Services::default());
@@ -633,7 +633,7 @@ mod tests {
         let whole = built(&curves, &cmds);
         assert!(whole.layer.is_none() && !whole.scene.tris.is_empty() && !whole.scene.ghost.is_empty(), "isocurves shown");
         // Two placements of a part, one turned: a turn about each body's own origin differs.
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         let part = s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 15, "body_name": "Peg"})).unwrap();
         s.execute("component.activate", &json!({"component": "root"})).unwrap();
@@ -662,7 +662,7 @@ mod tests {
     #[test]
     fn bodies_far_from_the_origin_are_built_where_they_land() {
         let pin_at = |base: [f64; 3]| {
-            let mut s = Session::default();
+            let mut s = solidcraft_engine_app::session();
             s.execute("solid.cylinder", &json!({"radius": 6, "height": 25, "base": base, "operation": "new", "body_name": "Pin"})).unwrap();
             on_gpu(SolveApp::new(s, Services::default()))
         };
@@ -833,7 +833,7 @@ mod tests {
     /// vanishes, built where it lands and as a layer alike.
     #[test]
     fn a_moved_sphere_shows_in_wireframe() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.sphere", &json!({"radius": 8, "body_name": "Ball"})).unwrap();
         let mut app = SolveApp::new(s, Services::default());
         app.ui.visual_style = 2;
@@ -866,7 +866,7 @@ mod tests {
     /// where a given origin is in the world too.
     #[test]
     fn a_turn_about_a_given_origin_is_previewed_where_the_move_puts_it() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20, "corner": [100, 0, 0], "body_name": "Plate"})).unwrap();
         let made = s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 15, "body_name": "Peg"})).unwrap();
@@ -891,7 +891,7 @@ mod tests {
     /// previewed about the world's, it was drawn far from where the feature puts it.
     #[test]
     fn a_placed_body_is_previewed_where_the_feature_puts_it() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
         s.execute("occurrence.move", &json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "30 deg", "translate": [130, 20, 20]})).unwrap();
@@ -931,7 +931,7 @@ mod tests {
     /// component itself left where it was, so the preview is not the scratch design's.
     #[test]
     fn a_component_copy_is_previewed_where_the_copy_lands() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate"})).unwrap();
         let made = s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 15, "body_name": "Peg"})).unwrap();
@@ -958,7 +958,7 @@ mod tests {
     /// turns it, not about the origin of the component's frame as a body of it would.
     #[test]
     fn a_turned_component_copy_is_previewed_where_the_copy_lands() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         let made = s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 15, "body_name": "Peg"})).unwrap();
         s.execute("component.activate", &json!({"component": "root"})).unwrap();
@@ -980,7 +980,7 @@ mod tests {
     /// the world vector: drawn with the first body's frame, the other moved along its own axes.
     #[test]
     fn bodies_in_differently_turned_frames_are_previewed_where_the_move_puts_them() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate"})).unwrap();
         let made = s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 15, "body_name": "Peg"})).unwrap();

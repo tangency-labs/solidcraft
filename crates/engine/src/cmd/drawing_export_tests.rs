@@ -166,6 +166,25 @@ fn a_path_gets_the_svg_written_to_it() {
     );
 }
 
+#[test]
+fn a_new_sheet_file_does_not_replace_an_existing_destination() {
+    let (mut s, sheet, _) = front_and_top();
+    let folder = Folder::new("drawing-export-new-file");
+    let path = folder.path("sheet.svg");
+    let sheet = ids::encode(sheet);
+    assert!(refused(&mut s, json!({"sheet": sheet, "new_file": true})).contains("needs a `path`"));
+
+    std::fs::write(&path, b"keep this file").unwrap();
+    refused(&mut s, json!({"sheet": sheet, "path": path, "new_file": true}));
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep this file");
+    // Existing callers still replace the path they selected.
+    run(&mut s, CMD, json!({"sheet": sheet, "path": path}));
+    let expected = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    run(&mut s, CMD, json!({"sheet": sheet, "path": path, "new_file": true}));
+    assert_eq!(std::fs::read(&path).unwrap(), expected);
+}
+
 /// A PNG export stopped part way (the window's background export, cancelled once its first band is
 /// drawn) is refused and writes no file: the file is written only once the whole sheet is drawn.
 #[test]
@@ -216,6 +235,32 @@ fn a_view_with_hidden_lines_exports_dashed() {
     // round caps (`Dashes::under_round_caps`).
     assert_eq!(svg.matches("stroke-dasharray=\"2.75 1\" stroke-dashoffset=\"3.625\"").count(), 7, "{svg}");
     assert_eq!(svg.as_bytes(), scene_svg(&s, sheet).as_slice());
+    // A file's lines are black unless asked for by kind (#18991): `lines: kinds` draws each hidden
+    // line in the hidden lines' colour (#18989), with the same dashes. A print is black too.
+    let [r, g, b] = solidcraft_io::paper::SheetLines::LIGHT.hidden;
+    let hidden = format!("stroke=\"#{r:02X}{g:02X}{b:02X}\" stroke-width");
+    assert_eq!(svg.matches(&hidden).count(), 0, "black when not asked: {svg}");
+    let kinds = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "lines": "kinds"}))["svg"].as_str().unwrap().to_string();
+    let dashed = "stroke-dasharray=\"2.75 1\" stroke-dashoffset=\"3.625\"";
+    assert_eq!((kinds.matches(&hidden).count(), kinds.matches(dashed).count()), (7, 7), "kinds keeps the same dashes: {kinds}");
+    assert_eq!(run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "lines": "black"}))["svg"].as_str(), Some(svg));
+    let print: crate::schema::drawing_export::PrintParams = serde_json::from_value(json!({"path": "Drawing.pdf"})).unwrap();
+    assert_eq!(print.lines, crate::schema::drawing_export::ExportLines::Black, "a print's lines are black when not asked");
+    assert!(refused(&mut s, json!({"sheet": ids::encode(sheet), "lines": "blue"})).contains("lines"));
+    // Your own hidden line colour (Preferences › Design › Drawings) in place of ours, by kind of line;
+    // none in black, chosen or by default.
+    let colours = json!({"hidden": [0x12, 0x34, 0x56]});
+    let mine = json!({"sheet": ids::encode(sheet), "lines": "kinds", "line_colours": colours.clone()});
+    let chosen = run(&mut s, CMD, mine)["svg"].as_str().unwrap().to_string();
+    assert_eq!((chosen.matches("stroke=\"#123456\" stroke-width").count(), chosen.matches(&hidden).count()), (7, 0), "{chosen}");
+    for lines in [json!("black"), Value::Null] {
+        let mut params = json!({"sheet": ids::encode(sheet), "line_colours": colours.clone()});
+        if !lines.is_null() {
+            params["lines"] = lines;
+        }
+        assert!(!run(&mut s, CMD, params)["svg"].as_str().unwrap().contains("#123456"));
+    }
+    assert!(refused(&mut s, json!({"sheet": ids::encode(sheet), "line_colours": {"ink": [0, 0, 0]}})).contains("ink"));
 }
 
 /// An offset section cuts on both parallel legs. The front view's horizontal axis is model X,

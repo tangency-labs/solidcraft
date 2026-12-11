@@ -1,0 +1,16 @@
+{
+  "description": "Joining a bevelled tongue whose edge meets a spline arc wall seam within tolerance stays one valid solid.",
+  "commands": [
+    {"command": "sketch.create", "params": {"plane": "XY", "name": "WallProfile"}},
+    {"command": "sketch.line", "params": {"points": [[-5.0, -5.0], [10.0, -5.0]]}},
+    {"command": "sketch.spline.control_point", "params": {"points": [[10.0, -5.0], [12.62335256, -5.0], [14.75, -2.87335256], [14.75, -0.25]]}},
+    {"command": "sketch.line", "params": {"points": [[14.75, -0.25], [14.75, 5.0], [-5.0, 5.0], [-5.0, -5.0]]}},
+    {"command": "sketch.finish", "params": {}},
+    {"command": "solid.extrude", "params": {"sketch": "WallProfile", "distance": 6.0, "operation": "new_body", "body_name": "Wall"}},
+    {"command": "sketch.create", "params": {"plane": {"origin": [0, -4.9999999995, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "TongueProfile"}},
+    {"command": "sketch.line", "params": {"points": [[6.0, 0.5], [12.4, 0.5], [10.0, 2.4], [6.0, 2.4]], "closed": true}},
+    {"command": "sketch.finish", "params": {}},
+    {"command": "solid.extrude", "params": {"sketch": "TongueProfile", "distance": -3.0, "operation": "new_body", "body_name": "Tongue"}},
+    {"command": "solid.combine", "params": {"target": "Wall", "tools": ["Tongue"], "operation": "join"}}
+  ]
+}

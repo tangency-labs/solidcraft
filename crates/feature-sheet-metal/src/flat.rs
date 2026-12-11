@@ -106,7 +106,8 @@ pub use bead::{
 };
 pub use contour::{ContourRefusal, offset_closed_contour, offset_contour};
 pub use corner_tail::{
-    CornerTailParent, CornerTailWithHistory, retarget_corner_tail, retarget_corner_tail_with_history, set_back_past, set_back_past_with_history,
+    CornerTailParent, CornerTailWithHistory, retarget_corner_tail, retarget_corner_tail_with_history, set_back_past, set_back_past_to_line,
+    set_back_past_to_line_with_history, set_back_past_with_history,
 };
 
 pub use flange_profile::{ProfileFrame, anchor_past_outer_sharp, edge_fractions, profile_frame, profile_tilt, shift_along};

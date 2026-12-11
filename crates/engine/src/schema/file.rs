@@ -29,6 +29,17 @@ pub enum MeshQualityParam {
     Finest,
 }
 
+/// How a mesh export meshes the faces that lie on a plane (#24520).
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum FlatFacesParam {
+    /// As every curved face: points a set side apart, shaped to a smallest angle of 25 degrees.
+    Shaped,
+    /// From the face's boundary alone, as few triangles as it allows: a box is 12. Curved faces
+    /// are meshed as with `shaped`, and the mesh stays closed.
+    Compact,
+}
+
 /// What each 3MF object holds.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -151,6 +162,10 @@ pub struct ExportMeshParams {
     #[serde(default, deserialize_with = "chord_mm")]
     #[schemars(schema_with = "chord_schema")]
     pub chord: Option<f64>,
+    /// How the faces on a plane are meshed: shaped (as every curved face) or compact (from the
+    /// face's boundary alone; a box is 12 triangles). Default: shaped.
+    #[serde(default)]
+    pub flat_faces: Option<FlatFacesParam>,
 }
 
 /// Export bodies as a binary STL file (`file.export_stl`), whatever the path's extension.
@@ -171,6 +186,10 @@ pub struct ExportStlParams {
     #[serde(default, deserialize_with = "chord_mm")]
     #[schemars(schema_with = "chord_schema")]
     pub chord: Option<f64>,
+    /// How the faces on a plane are meshed: shaped (as every curved face) or compact (from the
+    /// face's boundary alone; a box is 12 triangles). Default: shaped.
+    #[serde(default)]
+    pub flat_faces: Option<FlatFacesParam>,
     /// True writes each body with a print face (`body.print_face`) laid on it, as a slicer export
     /// lays it: turned so the face points down at Z = 0, its centre of mass over the origin. Each
     /// body is laid on its own, so several land on the origin together. Default: false, every body
@@ -215,6 +234,10 @@ pub struct Export3mfParams {
     #[serde(default, deserialize_with = "chord_mm")]
     #[schemars(schema_with = "chord_schema")]
     pub chord: Option<f64>,
+    /// How the faces on a plane are meshed: shaped (as every curved face) or compact (from the
+    /// face's boundary alone; a box is 12 triangles). Default: shaped.
+    #[serde(default)]
+    pub flat_faces: Option<FlatFacesParam>,
     /// What each object in the file holds. Default: body.
     #[serde(default)]
     pub objects: Option<ObjectsParam>,
@@ -385,6 +408,11 @@ pub struct ExportSdfParams {
     /// Default: true.
     #[serde(default, rename = "static")]
     pub is_static: Option<bool>,
+    /// False writes `<gravity>false</gravity>` on every link, so Gazebo does not pull them down
+    /// (File > Export SDF Model asks, and leaves gravity off unless told otherwise). Default: true,
+    /// every link under gravity, as before.
+    #[serde(default)]
+    pub gravity: Option<bool>,
     /// True names each file as `model://<name>/meshes/<file>` (or `textures/`); false relative to
     /// `model.sdf`. Default: false.
     #[serde(default)]
@@ -401,9 +429,11 @@ pub struct ExportSdfParams {
     #[serde(default, deserialize_with = "chord_mm")]
     #[schemars(schema_with = "chord_schema")]
     pub chord: Option<f64>,
-    /// Write every link and joint of the assembly (limits, dynamics) in `model.sdf`, an STL mesh
-    /// for each link, instead of the one link the bodies make. Refused with `bodies` and written
-    /// without decals. With it `static` defaults to false. Default: false, the one link, as before.
+    /// Write every link and joint of the assembly (limits, dynamics) in `model.sdf`, instead of
+    /// the one link the bodies make, as File > Export SDF Model does: a link per placement, each
+    /// copy of a sub-assembly with joints of its own, one STL per component and each mesh or image
+    /// written once, each decal on every link of its component. Refused with `bodies`. With it
+    /// `static` defaults to false. Default: false, the one link, as before.
     #[serde(default)]
     pub kinematics: Option<bool>,
     /// Read the designs linked components name and put their links, joints, joint dynamics and
@@ -500,6 +530,11 @@ pub struct ExportParams {
     /// `file.export_stl` has it; refused for the other formats. Default: false. Not read for URDF.
     #[serde(default)]
     pub lay_on_print_faces: Option<bool>,
+    /// STL, 3MF and OBJ only: how the faces on a plane are meshed, shaped (as every curved
+    /// face) or compact (from the face's boundary alone; a box is 12 triangles); refused for the
+    /// other formats. Default: shaped.
+    #[serde(default)]
+    pub flat_faces: Option<FlatFacesParam>,
     /// URDF only: write motion links as `<mimic>`. Default: false, each joint free.
     #[serde(default)]
     pub mimic: Option<bool>,
@@ -547,6 +582,9 @@ pub struct ExportParams {
     /// SDF only: true for scenery Gazebo never moves, false gives the link its mass. Default: true.
     #[serde(default, rename = "static")]
     pub is_static: Option<bool>,
+    /// SDF only: false writes `<gravity>false</gravity>` on every link. Default: true.
+    #[serde(default)]
+    pub gravity: Option<bool>,
     /// SDF only: true names each file as `model://<name>/<file>`. Default: false.
     #[serde(default)]
     pub model_uris: Option<bool>,
@@ -707,6 +745,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             velocity: None,
             images: None,
             lay_on_print_faces: None,
+            flat_faces: None,
             hierarchy: None,
             solids: None,
             physics: None,
@@ -716,6 +755,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             writer: None,
             name: None,
             is_static: None,
+            gravity: None,
             model_uris: None,
             mimic: None,
             place_meshes: None,
@@ -825,6 +865,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             // SDF reads its own keys and `quality`; `objects` and `lay_on_print_faces` are not read.
             out.name = text::<D::Error>(&m, "name")?;
             out.is_static = flag::<D::Error>(&m, "static")?;
+            out.gravity = flag::<D::Error>(&m, "gravity")?;
             out.model_uris = flag::<D::Error>(&m, "model_uris")?;
             out.kinematics = flag::<D::Error>(&m, "kinematics")?;
             (out.expand_linked, out.pose) = robot_keys::<D::Error>(&m)?;
@@ -852,6 +893,20 @@ impl<'de> Deserialize<'de> for ExportParams {
             Some(Value::Bool(true)) if matches!(format, Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged) => Some(true),
             Some(Value::Bool(true)) => return Err(refuse("`lay_on_print_faces` is for STL and 3MF: other formats are not printed")),
             Some(_) => return Err(refuse("`lay_on_print_faces` must be true or false")),
+        };
+        out.flat_faces = match m.get("flat_faces") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(v)) if v == "shaped" => Some(FlatFacesParam::Shaped),
+            Some(Value::String(v))
+                if v == "compact"
+                    && matches!(format, Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged | Format::Obj) =>
+            {
+                Some(FlatFacesParam::Compact)
+            }
+            Some(Value::String(v)) if v == "compact" => {
+                return Err(refuse("`flat_faces: compact` is for STL, 3MF and OBJ: the other formats do not write this mesh"));
+            }
+            Some(v) => return Err(refuse(format!("`flat_faces` must be shaped or compact, not {v}"))),
         };
         out.hierarchy = match m.get("hierarchy") {
             _ if format != Format::Glb => None,

@@ -21,7 +21,7 @@ pub(super) fn target(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
                 let id = n.as_u64().ok_or_else(|| bad(cmd, "`sketch` must be an id or a name"))?;
                 (id.to_string(), s.doc.feature(id))
             }
-            Value::String(x) => (x.clone(), s.doc.find_feature(x)),
+            Value::String(x) => (x.clone(), super::features::sketch_or_feature(s, x, cmd)?),
             _ => return Err(bad(cmd, "`sketch` must be an id or a name")),
         };
         // An annotation plane's sketch is a sketch to every sketch command (RFC 0025): its id
@@ -45,7 +45,7 @@ pub(super) fn target(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
 }
 
 /// The sketch being edited, if any; each command keeps its own refusal when there is none.
-pub(super) fn active(s: &Session) -> Option<u64> {
+pub fn active(s: &Session) -> Option<u64> {
     s.active_sketch
 }
 
@@ -56,7 +56,7 @@ pub(super) fn is_annotation(s: &Session, id: u64) -> bool {
 }
 
 /// Sketch `id`, to read.
-pub(super) fn read(doc: &Document, id: u64) -> Result<&Sketch> {
+pub fn read(doc: &Document, id: u64) -> Result<&Sketch> {
     Ok(doc.sketch(id)?)
 }
 
@@ -80,13 +80,14 @@ pub(super) fn write(doc: &mut Document, id: u64, sk: Sketch) -> Result<()> {
 
 /// Change sketch `id` on a copy of the document, then keep both: the link and text commands'
 /// edit. As those commands always have, it neither solves the sketch nor runs [`checked`],
-/// but [`write`] still validates spline handles before keeping the edit.
+/// but [`write`] still validates spline handles before keeping the edit. The copy is kept as it
+/// is: the command's undo step holds the design before, so `doc_mut` would copy it again (#28870).
 pub(super) fn update<T>(s: &mut Session, id: u64, f: impl FnOnce(&Session, &Document, &mut Sketch) -> Result<T>) -> Result<T> {
     let mut doc = (*s.doc).clone();
     let mut sk = read(&doc, id)?.clone();
     let out = f(s, &doc, &mut sk)?;
     write(&mut doc, id, sk)?;
-    *s.doc_mut() = doc;
+    s.set_doc(doc);
     Ok(out)
 }
 
@@ -306,5 +307,95 @@ mod tests {
         }
         assert!(scanned > 50, "the command sources were scanned ({scanned} files)");
         assert!(offenders.is_empty(), "a sketch read or written outside cmd::sketch_store; go through it:\n{}", offenders.join("\n"));
+    }
+
+    /// Store edits keep their edited copy of the design (#28870) instead of copying it again.
+    mod one_design_copy {
+        use std::sync::Arc;
+
+        use serde_json::json;
+        use solidcraft_doc::Document;
+        use solidcraft_sketch::Sketch;
+
+        use crate::tests::doc_copies;
+        use crate::{Result, Session};
+
+        /// [`super::super::update`] before #28870, the reference: `*doc_mut() = doc` copied a
+        /// design the undo step still held, only to overwrite the copy.
+        fn update_before<T>(s: &mut Session, id: u64, f: impl FnOnce(&Session, &Document, &mut Sketch) -> Result<T>) -> Result<T> {
+            let mut doc = (*s.doc).clone();
+            let mut sk = super::super::read(&doc, id)?.clone();
+            let out = f(s, &doc, &mut sk)?;
+            super::super::write(&mut doc, id, sk)?;
+            *s.doc_mut() = doc;
+            Ok(out)
+        }
+
+        fn design() -> (Session, u64) {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+            let id = s.execute("sketch.create", &json!({"plane": "XY", "name": "Tag"})).unwrap()["sketch"].as_u64().unwrap();
+            s.execute("sketch.circle.center", &json!({"center": [5, 5], "radius": 2})).unwrap();
+            (s, id)
+        }
+
+        /// The same reply, design, revision step and refusal as the reference, one copy fewer,
+        /// and the held design (an undo step's) untouched.
+        #[test]
+        fn update_keeps_what_the_reference_kept_with_one_copy_fewer() {
+            let point =
+                |_: &Session, _: &Document, sk: &mut Sketch| -> Result<bool> { Ok(sk.add_point(cad_values::Vec2::new(1.0, 2.0), None).is_ok()) };
+            let refuse = |_: &Session, _: &Document, _: &mut Sketch| -> Result<bool> { Err(crate::EngineError::Other("refused".into())) };
+            let (mut s, id) = design();
+            // Held, as the command's undo step holds it.
+            let held = s.doc.clone();
+            let start = held.to_json();
+            let mut runs = Vec::new();
+            for reference in [true, false] {
+                s.doc = held.clone();
+                let revision = s.doc_revision();
+                doc_copies::take();
+                let out = if reference { update_before(&mut s, id, point) } else { super::super::update(&mut s, id, point) }.unwrap();
+                runs.push((doc_copies::take(), out, s.doc.to_json(), s.doc_revision() - revision));
+                assert!(!Arc::ptr_eq(&s.doc, &held) && held.to_json() == start, "the held design is untouched");
+                let kept = s.doc.clone();
+                let e = if reference { update_before(&mut s, id, refuse) } else { super::super::update(&mut s, id, refuse) }.unwrap_err();
+                assert!(e.to_string().contains("refused"), "{e}");
+                assert!(Arc::ptr_eq(&s.doc, &kept), "a refusal keeps the design");
+            }
+            let (new, old) = (runs.pop().unwrap(), runs.pop().unwrap());
+            assert_eq!((old.0, new.0), (1, 0), "the reference copied the held design a second time");
+            assert_eq!((old.1, &old.2, old.3), (new.1, &new.2, new.3), "same reply, design and revision step");
+            assert_ne!(new.2, start);
+        }
+
+        /// Through the commands: Sketch Color copies nothing more, and undo and redo of each store
+        /// edit go back to the design before and forward to the same design.
+        #[test]
+        fn store_commands_undo_to_the_design_before() {
+            let (mut s, id) = design();
+            let made = s.execute("sketch.project", &json!({"refs": [{"edge": [20, 0, 20]}]})).unwrap();
+            let link = made["links"][0]["link"].clone();
+            s.execute("sketch.freeze_link", &json!({"link": link})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            for (cmd, p) in [
+                ("sketch.set_color", json!({"sketch": id, "color": "#ff0000"})),
+                ("sketch.project", json!({"sketch": id, "refs": [{"edge": [40, 15, 20]}]})),
+                ("sketch.resume_link", json!({"sketch": id, "link": link})),
+            ] {
+                let before = s.doc.clone();
+                doc_copies::take();
+                s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+                if cmd == "sketch.set_color" {
+                    assert_eq!(doc_copies::take(), 0, "{cmd}: the edited copy is kept");
+                }
+                let after = s.doc.to_json();
+                assert_ne!(after, before.to_json(), "{cmd} changed the design");
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert!(Arc::ptr_eq(&s.doc, &before), "{cmd}: undo goes back to the design before");
+                s.execute("edit.redo", &json!({})).unwrap();
+                assert_eq!(s.doc.to_json(), after, "{cmd}: redo");
+            }
+        }
     }
 }
