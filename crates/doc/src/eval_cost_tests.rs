@@ -3858,6 +3858,7 @@ fn marking(p: Vec3) -> FeatureKind {
         starts: 1,
         ease_out: None,
         to_bottom: false,
+        clearance: None,
         tip: Default::default(),
         chamfer_angle: None,
         chamfer_depth: None,

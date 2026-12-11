@@ -307,6 +307,60 @@ pub(super) struct Copied {
     pub parameters: BTreeMap<String, String>,
 }
 
+/// The physical materials the source design defines come with the copied bodies that use them:
+/// this design's of that name where its values are the same, else a copy, numbered where the
+/// name is taken.
+fn bring_materials(scratch: &mut Session, source: &Document, bodies: &BTreeMap<String, String>) -> Result<()> {
+    let mut brought: BTreeMap<&str, String> = BTreeMap::new();
+    for (old, new) in bodies {
+        let Some(used) = source.materials.get(old) else { continue };
+        let Some(definition) = source.user_materials.iter().find(|m| m.name.eq_ignore_ascii_case(used)) else { continue };
+        let name = match brought.get(definition.name.as_str()) {
+            Some(name) => name.clone(),
+            None => {
+                // Short enough that a number keeps it within a material name's 128 characters.
+                let stem: String = definition.name.chars().take(120).collect::<String>().trim().to_string();
+                // `stem (2)` as `copy_name` spells it: no space after a name ending in `)`.
+                let numbered = format!("{stem}{}(", if stem.ends_with(')') { "" } else { " " });
+                let is_numbered = |name: &str| {
+                    name.strip_prefix(&numbered)
+                        .and_then(|rest| rest.strip_suffix(')'))
+                        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+                };
+                let same_values = |m: &&solidcraft_doc::UserMaterial| {
+                    m.density == definition.density && m.appearance == definition.appearance && m.physical_card == definition.physical_card
+                };
+                let materials = &scratch.doc.user_materials;
+                // Its own name first, then a numbered copy an earlier paste made.
+                let same = materials
+                    .iter()
+                    .filter(same_values)
+                    .find(|m| m.name.eq_ignore_ascii_case(&definition.name))
+                    .or_else(|| materials.iter().filter(same_values).find(|m| is_numbered(&m.name)));
+                let name = match same {
+                    Some(material) => material.name.clone(),
+                    None => {
+                        if scratch.doc.user_materials.len() >= solidcraft_doc::MAX_USER_MATERIALS {
+                            return Err(bad(CMD, format!("a design defines at most {} materials", solidcraft_doc::MAX_USER_MATERIALS)));
+                        }
+                        let mut material = definition.clone();
+                        if scratch.doc.material_name(&material.name).is_some() {
+                            material.name = solidcraft_doc::copy_name(&stem, |name| scratch.doc.material_name(name).is_some());
+                        }
+                        let name = material.name.clone();
+                        scratch.doc_mut().user_materials.push(material);
+                        name
+                    }
+                };
+                brought.insert(definition.name.as_str(), name.clone());
+                name
+            }
+        };
+        scratch.doc_mut().materials.insert(new.clone(), name);
+    }
+    Ok(())
+}
+
 /// What the body `old` is drawn with (`body.edge_lines`, `body.triangle_edges`) and its plastic
 /// rule, for its copy `new`. A rule the source design made or edited comes along where this
 /// design has none of its name, naming the parameters by their names here.
@@ -928,6 +982,9 @@ fn build_to(
                 scratch.doc_mut().body_offsets.insert(new.clone(), *offset);
             }
         }
+    }
+    if origin.other_design {
+        bring_materials(&mut scratch, source, &bodies)?;
     }
     for (old, new) in &components {
         // A component copied into keeps its own part record and look.
