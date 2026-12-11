@@ -2812,6 +2812,15 @@ impl Session {
         self.saved_visibility = self.visibility.clone();
     }
 
+    /// The user chose to discard this design's unsaved changes as the app quits: those in the
+    /// document, component moves not captured yet and an active Form. Nothing is left to keep
+    /// for recovery.
+    pub fn discard_unsaved(&mut self) {
+        self.clear_pending_moves();
+        self.forms_prototype = None;
+        self.mark_saved();
+    }
+
     /// The drawing `id` was just written to a drawing file of its own (`drawing.save_file`): whether
     /// the design's file holds it too, until the design is saved again. When it doesn't (a drawing
     /// made since), it is no change to save: its file holds it.

@@ -1154,6 +1154,39 @@ mod tests {
         }
     }
 
+    /// Don't Save and a noninteractive forced quit also discard what is not in the document yet:
+    /// a component move not captured, and an active Form.
+    #[test]
+    fn a_confirmed_discard_quit_keeps_no_recovery_of_uncaptured_moves_or_a_form() {
+        use crate::control::{ControlRequest, handle};
+
+        for forced in [false, true] {
+            let (mut app, dir) = app(if forced { "forced-pending" } else { "dont-save-pending" }, Duration::ZERO);
+            edit(&mut app);
+            app.run("component.from_bodies", json!({"bodies": [app.session.model.state().bodies[0].name.clone()]})).unwrap();
+            let occurrence = app.session.doc.occurrences[0].id;
+            app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [7, 0, 0], "capture": false, "move_grounded": true})).unwrap();
+            assert!(app.session.moved_uncaptured());
+            documents::new_tab(&mut app);
+            app.run("form.prototype.create", json!({"size": 10, "segments": [1, 1, 1], "levels": 1})).unwrap();
+            tick_and_wait(&mut app);
+            assert_eq!(entries(&dir).len(), 2);
+            if forced {
+                let (req, _rx) = ControlRequest::new("app.quit", json!({"ask": false, "force": true}));
+                handle(&mut app, &egui::Context::default(), &req);
+            } else {
+                documents::request_quit(&mut app);
+                documents::answer_prompt(&mut app, documents::Answer::DontSave);
+                documents::answer_prompt(&mut app, documents::Answer::DontSave);
+            }
+            assert!(app.quit_requested);
+            assert_eq!(close(&mut app), Vec::<String>::new());
+            let offered: Vec<_> = recovery::orphans(&dir).into_iter().map(|e| e.name).collect();
+            assert!(offered.is_empty(), "forced {forced}: offered again {offered:?}");
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[test]
     fn cadence_and_big_operations_follow_the_document_and_preferences() {
         let (mut app, dir) = app("cadence", Duration::from_secs(3600));
