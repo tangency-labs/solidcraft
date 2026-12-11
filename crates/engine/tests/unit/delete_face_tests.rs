@@ -230,9 +230,15 @@ fn a_refused_pick_names_the_face_it_took_on_the_same_surface() {
     let others: Vec<u64> = listed["faces"].as_array().unwrap().iter().filter(|f| near(f)).filter_map(|f| f["index"].as_u64()).collect();
     let [other] = others[..] else { panic!("one face at the other triangle's centroid: {listed}") };
     let n = s.doc.features.len();
-    let e = s.execute("face.delete", &json!({"faces": [[7, 3, 10]], "body": "B"})).unwrap_err().to_string();
-    assert!(e.contains("cannot close: no neighbouring plane extends across it"), "{e}");
-    assert!(e.ends_with(&format!("(the pick also takes face {other}, which joins it on the same surface)")), "{e}");
+    for grow in [true, false] {
+        let e = s.execute("face.delete", &json!({"faces": [[7, 3, 10]], "body": "B", "grow": grow})).unwrap_err().to_string();
+        assert!(e.contains("cannot close: no neighbouring plane extends across it"), "grow {grow}: {e}");
+        assert!(e.ends_with(&format!("(the pick also takes face {other}, which joins it on the same surface)")), "grow {grow}: {e}");
+    }
+    // Both triangles picked: the pick took nothing on its own, so the refusal stays as it was.
+    let both = json!({"faces": [[7, 3, 10], [10.0 / 3.0, 20.0 / 3.0, 10]], "body": "B"});
+    let e = s.execute("face.delete", &both).unwrap_err().to_string();
+    assert!(e.contains("cannot close: no neighbouring plane extends across it") && !e.contains("the pick also takes"), "{e}");
     assert_eq!(s.doc.features.len(), n);
 }
 
