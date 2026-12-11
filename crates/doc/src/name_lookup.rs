@@ -2558,8 +2558,12 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
     let mut best: Option<(Match, Vec<(usize, &ModelBody, usize)>)> = None;
     let mut stem: Vec<(usize, &ModelBody, usize)> = Vec::new();
     let wanted = crate::persistent_name::FaceName::parse(name).ok();
+    let maker = crate::persistent_name::made_by(name);
     for (bi, b) in bodies.clone() {
         let names = naming::names(b);
+        if maker.is_some_and(|maker| !names.answers_to(maker)) {
+            continue;
+        }
         for face in 0..names.faces.len() {
             match crate::history_names::matches_read(&names, face, name, wanted.as_ref()) {
                 Some(level) if exactly(level) => keep_best(&mut best, level, (bi, b, face)),
@@ -3000,16 +3004,24 @@ fn recover_numbered_projected_face(body: &ModelBody, name: &str, pick: Vec3) -> 
     // A changed body may keep the same face name while the face absorbs a smaller piece.
     // Projecting that larger face could silently grow a downstream feature's material.
     let producer = stem.strip_prefix('F')?.split_once(':')?.0.parse::<u64>().ok()?;
-    let live_construction = body.names.cached_construction == Some(producer)
-        || body.names.origin.as_ref().is_some_and(|origin| {
+    let mut source = body;
+    // A non-copy rigid move preserves the constructed face. Follow only certified
+    // one-to-one history, never a boolean, shell, copy, or an unproven cached body.
+    // Bound the walk just as naming bounds its ancestry walks.
+    for _ in 0..naming::MAX_DEPTH {
+        let Some(before) = naming::rigid_predecessor(source) else { break };
+        source = before;
+    }
+    let live_construction = source.names.cached_construction == Some(producer)
+        || source.names.origin.as_ref().is_some_and(|origin| {
             producer == origin.feature.id
                 && matches!(
                     &origin.feature.kind,
                     FeatureKind::Box { operation: Operation::NewBody, .. } | FeatureKind::Extrude { operation: Operation::NewBody, .. }
                 )
-                && origin.before.body(&body.name).is_none()
+                && origin.before.body(&source.name).is_none()
         });
-    if producer != body.feature || !live_construction {
+    if producer != source.feature || !live_construction {
         return None;
     }
     on_face(body, face, pick)
@@ -3180,7 +3192,16 @@ pub fn locate_one(st: &ModelState, body: Option<&str>, name: &str) -> Result<Fac
         naming::warm_names(bodies.iter().map(|(_, b)| *b));
     }
     locate_in(bodies.iter().copied(), name, None).map_err(|miss| match miss {
-        Miss::Gone => format!("no face is named `{name}` (`model.faces` lists the names)"),
+        Miss::Gone => match st
+            .bodies
+            .iter()
+            .find(|b| b.body.is_mesh() && body.is_none_or(|n| b.name == n) && naming::face_names(b).iter().any(|f| f.as_str() == name))
+        {
+            Some(b) => {
+                format!("`{name}` is a face of mesh body `{}` (a mesh, not a solid): use Convert Mesh to make it a solid first", b.name)
+            }
+            None => format!("no face is named `{name}` (`model.faces` lists the names)"),
+        },
         Miss::Several => {
             format!("`{name}` names more than one face (pieces of a split face, or faces of several bodies): give `body`, or the name of one piece")
         }

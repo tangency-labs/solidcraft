@@ -53,6 +53,7 @@ pub mod command_help;
 pub mod command_sketch;
 pub mod context_menu;
 mod context_menu_browser;
+mod context_menu_history;
 mod context_menu_view;
 pub mod control;
 mod control_click;
@@ -2627,6 +2628,7 @@ impl SolveApp {
                     }
                 }
                 "view.fit" | "view.home" => self.frame_view(id == "view.home"),
+                "view.level" => crate::navigation::level(self),
                 "view.tool" => {
                     self.viewport.nav = match v.get("tool").and_then(Value::as_str) {
                         Some("orbit") => Some(viewport::NavMode::Orbit),

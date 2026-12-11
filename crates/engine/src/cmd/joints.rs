@@ -5,7 +5,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
@@ -703,6 +703,11 @@ fn floating_chains(s: &Session, sol: &joints::Solution) -> Vec<(BTreeSet<u64>, F
         }
     }
     let ends: BTreeSet<u64> = s.doc.assembly.joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).collect();
+    // As `occurrence_name` finds them, from one look at the design.
+    let mut names = HashMap::new();
+    for o in &s.doc.occurrences {
+        names.entry(o.id).or_insert(o.name.as_str());
+    }
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for &start in next.keys() {
@@ -729,7 +734,7 @@ fn floating_chains(s: &Session, sol: &joints::Solution) -> Vec<(BTreeSet<u64>, F
         out.push((
             js.iter().map(|(id, _)| *id).collect(),
             FloatingChain {
-                occurrences: occs.iter().map(|o| occurrence_name(s, *o)).collect(),
+                occurrences: occs.iter().map(|o| names.get(o).map_or_else(|| o.to_string(), |n| (*n).to_string())).collect(),
                 joints: js.iter().map(|(_, n)| (*n).to_string()).collect(),
             },
         ));
@@ -2603,6 +2608,7 @@ fn drive(s: &mut Session, p: &Value) -> Result<Value> {
                 ));
             }
         }
+        out.warnings.extend(links_at_limits(s));
         let held = if hold { Vec::new() } else { held_values(s, j, &requested, &driven, &r) };
         if let Some(first) = held.first()
             && !out.moved
@@ -2618,6 +2624,30 @@ fn drive(s: &mut Session, p: &Value) -> Result<Value> {
         out.unconnected = unconnected;
     }
     reply(cmd, out)
+}
+
+/// A warning for each motion link whose joint is held at a limit while the link asks for more:
+/// the driver goes on and the follower stays, which the reply said nothing of (#29578).
+fn links_at_limits(s: &Session) -> Vec<String> {
+    let active = s.doc.active_assembly();
+    let asm = &active.assembly;
+    let vals = joints::joint_values(asm);
+    let joint = |id: u64| asm.joints.iter().find(|j| j.id == id);
+    asm.links
+        .iter()
+        .filter_map(|l| {
+            let (a, b) = (joint(l.a)?, joint(l.b)?);
+            let asked = l.follow(*vals.get(&l.a)?.get(l.ia)?);
+            let past = super::limit_warnings::beyond(b, l.ib, asked)?;
+            Some(format!(
+                "joint `{}`: its motion link from `{}` asks for {}; the value is held at the limit while `{}` goes on (joint.limits changes it)",
+                b.name,
+                a.name,
+                past.phrase(),
+                a.name
+            ))
+        })
+        .collect()
 }
 
 /// The driven values of `j` that ended up other than `requested`, each with why: a motion link
@@ -4225,6 +4255,8 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.model.state();
     let sol = joints::solve(&s.doc, &st);
     let vals = active_joint_values(&s.doc);
+    // Each row's frames from lookups made once: a search of the design for each took seconds.
+    let origins = joints::OriginResolver::new(&s.doc, &st);
     let js: Vec<ListedJoint> = s
         .doc
         .assembly
@@ -4241,8 +4273,8 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .map(|j| {
             let world = |o: &JointOrigin, is_a: bool| {
-                s.doc
-                    .origin_world(&st, o)
+                origins
+                    .world(o)
                     .ok()
                     .map(|m| if is_a { j.offset_frame_a(m) } else { m })
                     .map(|m| JointFrame { origin: [m[3][0], m[3][1], m[3][2]], z: [m[2][0], m[2][1], m[2][2]] })
