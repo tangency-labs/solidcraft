@@ -1732,6 +1732,19 @@ fn ellipse_half_axis(sk: &solidcraft_engine::sketch::Sketch, kind: &ConstraintKi
     })
 }
 
+/// Whether text at `at` (sketch coordinates) keeps the axis end an ellipse half-axis dimension
+/// `kind` goes to: `sketch.dimension` takes the end on the text's side of the centre, so text
+/// across the centre from it would set the opposite end and draw the value mirrored. True for
+/// every other dimension.
+fn keeps_half_axis_end(sk: &solidcraft_engine::sketch::Sketch, kind: &ConstraintKind, at: Vec2) -> bool {
+    let ConstraintKind::Distance { p, q, .. } = *kind else { return true };
+    if ellipse_half_axis(sk, kind).is_none() {
+        return true;
+    }
+    let (Some(centre), Some(end)) = (sk.point(p), sk.point(q)) else { return true };
+    (at - centre).dot(end - centre) > 0.0
+}
+
 /// The orientation that keeps a linear dimension measuring as `kind` does, for
 /// [`apply_auto_spot`].
 fn linear_orientation(kind: &ConstraintKind) -> Option<&'static str> {
@@ -2228,7 +2241,12 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             let covering = crate::shell::covered_rects(app);
             let scene = auto_place::Scene { texts: &placed, lines: &others, curves: &curve_polys, canvas: proj.rect, covered: &covering };
             let pointer = text.unwrap_or_else(|| default_text_offset(&frame, px, half));
-            let same = |s: Vec2| shown_frame(half_axes, sk, &c.kind, Some(s)) == Some(frame);
+            // A spot keeps the frame, and for an ellipse's half-axis the end the command will take
+            // from it: the end on the text's side (#29994 review).
+            let same = |s: Vec2| {
+                shown_frame(half_axes, sk, &c.kind, Some(s)) == Some(frame)
+                    && keeps_half_axis_end(sk, &c.kind, solidcraft_engine::sketch::decode_text(&frame, s))
+            };
             let spot = auto_place::choose(&frame, pointer, px, half, reach, size, &to, &same, &scene);
             if let Some(spot) = spot {
                 text = Some(spot);
@@ -4178,6 +4196,44 @@ mod tests {
         assert!((previewed_half_axis(&mut h, [14.863, -5.353]) - 8.).abs() < 1e-6);
         h.step(&json!({"key":"Escape"})).unwrap();
         h.step(&json!({"key":"Escape"})).unwrap();
+        cancel();
+    }
+
+    /// #29994 review: an automatic spot for an ellipse's half-axis must keep the axis end the
+    /// command takes from the text's side. For the major half-axis to (20, 0) of an ellipse
+    /// centred at the origin, text at (24, 25) keeps that end and text at (-24, 25), across the
+    /// centre, would make the command measure to (-20, 0): it is refused. A minor half-axis
+    /// keeps its end the same way, and any other dimension is never refused.
+    #[test]
+    fn an_automatic_spot_keeps_the_half_axis_end_on_its_side() {
+        cancel();
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.ellipse", json!({"center":[0,0],"major":[20,0],"minor_radius":8,"axes":true})).unwrap();
+        h.settle();
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        // The ellipse's own centre and axis ends (the sketch origin is another point at (0, 0)).
+        let (e, centre, major) = sk
+            .curves
+            .iter()
+            .enumerate()
+            .find_map(|(e, cv)| match cv.kind {
+                solidcraft_engine::sketch::CurveKind::Ellipse { c, m, .. } => Some((e, c, m)),
+                _ => None,
+            })
+            .unwrap();
+        let (_, minor_axis) = sk.ellipse_axis_lines(e).unwrap();
+        let (_, a, b) = minor_axis.unwrap();
+        let minor = if sk.point(a).unwrap().y > 0.0 { a } else { b };
+        let half = |q| ConstraintKind::Distance { p: centre, q, value: 0.0 };
+        assert_eq!(ellipse_half_axis(sk, &half(major)), Some("major"));
+        assert!(keeps_half_axis_end(sk, &half(major), Vec2::new(24., 25.)));
+        assert!(!keeps_half_axis_end(sk, &half(major), Vec2::new(-24., 25.)));
+        assert!(keeps_half_axis_end(sk, &half(minor), Vec2::new(-24., 25.)));
+        assert!(!keeps_half_axis_end(sk, &half(minor), Vec2::new(24., -25.)));
+        let line = ConstraintKind::Distance { p: major, q: minor, value: 0.0 };
+        assert!(keeps_half_axis_end(sk, &line, Vec2::new(-24., -25.)));
         cancel();
     }
 

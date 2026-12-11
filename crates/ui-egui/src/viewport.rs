@@ -5581,6 +5581,27 @@ pub(crate) fn hovered_hidden_origin(app: &SolveApp) -> Option<(String, HoveredOr
     Some((name.to_string(), hidden))
 }
 
+/// Where the Primary press now held, or released this frame, began (screen space): egui's press
+/// origin, remembered while Primary is held, since the release clears it.
+fn remembered_primary_press(ui: &egui::Ui) -> Option<Pos2> {
+    std::thread_local! {
+        static PRESS: std::cell::Cell<Option<Pos2>> = const { std::cell::Cell::new(None) };
+    }
+    let (down, released, origin) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released(), i.pointer.press_origin()));
+    if down {
+        if let Some(o) = origin {
+            PRESS.with(|p| p.set(Some(o)));
+        }
+        return PRESS.with(std::cell::Cell::get);
+    }
+    let held = PRESS.with(std::cell::Cell::get);
+    if !released {
+        PRESS.with(|p| p.set(None));
+        return None;
+    }
+    held
+}
+
 /// Where Primary was last released this frame, from its release event: egui's pointer position
 /// goes on with any motion later in the same frame. `None` without a release event.
 fn primary_released_at(ui: &egui::Ui) -> Option<Pos2> {
@@ -12691,6 +12712,33 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::dim_view::decline_value_drag(ui.ctx().viewport_id());
         }
     }
+    // A press whose motion past a click's reach arrives in the same frame as its release: egui
+    // reports no drag for it (its drag needs Primary down, and the release clears the press
+    // origin), so the press is remembered while it is held and the whole drag is done on the
+    // release (#29994 review).
+    let released_at = primary_released_at(ui);
+    let held_from = remembered_primary_press(ui);
+    if app.tool.as_ref().is_some_and(|t| crate::dim_view::tool_reaches_existing(app, t))
+        && app.dialog.is_none()
+        && !ink_drag
+        && primary_nav.is_none()
+        && mode.is_none()
+        && !held
+        && crate::dim_view::dragged().is_none()
+        && !crate::dim_view::value_drag_declined(ui.ctx().viewport_id())
+        && let (Some(a), Some(r)) = (held_from, released_at)
+        && solidcraft_kernel::points::point_distance([f64::from(a.x), f64::from(a.y), 0.0], [f64::from(r.x), f64::from(r.y), 0.0])
+            .is_ok_and(|d| d.value > f64::from(click_reach))
+        && let (Some(q), Some(to)) = (active_sketch_point(app, &proj, a), active_sketch_point(app, &proj, r))
+    {
+        let on_geometry =
+            matches!(pick(app, &proj, a).into_iter().next(), Some(Hit::SketchPoint { .. } | Hit::SketchMidpoint { .. } | Hit::SketchCurve { .. }));
+        if crate::dim_view::drag_start(app, (ui.ctx().viewport_id(), proj.rect), a, q, on_geometry) {
+            crate::dim_view::drag_to(app, to);
+            crate::dim_view::drag_end();
+            app.viewport.tool_click = false;
+        }
+    }
     if !ui.input(|i| i.pointer.primary_down()) {
         crate::dim_view::forget_declined_value_drag(ui.ctx().viewport_id());
     }
@@ -12727,8 +12775,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         }
         // The release ends the drag whatever tool is on by then: a tool picked by key during the
-        // drag must not leave it held, to move the value again on a later drag.
-        if !ui.input(|i| i.pointer.primary_down()) {
+        // drag must not leave it held, to move the value again on a later drag. On the release
+        // frame only the view the drag belongs to ends it, after applying the release: with two
+        // Model views shown, the other may be drawn first (#29994 review). A drag still held a
+        // frame after the release (its view no longer drawn) is ended by any view.
+        let owns = crate::dim_view::value_drag_in((ui.ctx().viewport_id(), proj.rect), app.viewport.tile);
+        if !ui.input(|i| i.pointer.primary_down()) && (owns || !ui.input(|i| i.pointer.primary_released())) {
             crate::dim_view::drag_end();
             if dimension_tool {
                 app.viewport.tool_click = false;

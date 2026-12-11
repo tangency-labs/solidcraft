@@ -38,5 +38,10 @@
     "prefs.dimension_auto_place": "自动放置尺寸",
     "ui.palette_dimension_auto_place": "自动放置",
     "ui.palette_dimension_auto_place_tip": "将每个新尺寸放在最易读的位置：尺寸线位于所测对象的上方、下方或内部，避开其他数值和线条，并位于指针一侧。之后可拖动数值来移动它。若要默认开启，请打开 首选项 › 草图 › 自动放置尺寸。"
+  },
+  "ko": {
+    "prefs.dimension_auto_place": "치수 자동 배치",
+    "ui.palette_dimension_auto_place": "자동 배치",
+    "ui.palette_dimension_auto_place_tip": "새 치수를 가장 읽기 쉬운 위치에 놓습니다. 치수선은 측정 대상의 위, 아래 또는 안쪽에, 다른 값과 선을 피해, 포인터 쪽에 놓입니다. 나중에 값을 끌어서 옮길 수 있습니다. 처음부터 켜 두려면 환경 설정 › 스케치 › 치수 자동 배치를 켜십시오."
   }
 }

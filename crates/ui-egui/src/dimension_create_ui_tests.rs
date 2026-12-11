@@ -590,6 +590,31 @@ fn a_value_drag_ends_where_primary_was_released() {
     assert!((to[0] - from[0] - 40.0).abs() < 3.0, "the value stays at the release, not the later motion: {from:?} -> {to:?}");
 }
 
+/// #29997 review: a value drag whose motion past a click's reach arrives in the same frame as
+/// the release still moves the value. egui reports no drag for it (its drag needs Primary down,
+/// and the release clears the press origin): on the old code the value stayed put and the
+/// release was a click.
+#[test]
+fn a_value_drag_moved_and_released_in_one_frame_moves_the_value() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({"dimension": "d1"})).unwrap();
+    let p = |dx: f64, dy: f64| egui::pos2((from[0] + dx) as f32, (from[1] + dy) as f32);
+    let primary = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0, 0.0))]);
+    h.frame_with(vec![primary(p(0.0, 0.0), true)]);
+    h.frame_with(vec![egui::Event::PointerMoved(p(40.0, 0.0)), primary(p(40.0, 0.0), false)]);
+    h.frames(5);
+    assert!(!crate::dim_view::dragging(), "the release ends it");
+    assert!(!crate::dim_view::editing(), "the release is not a click on the value");
+    let to = h.at(&json!({"dimension": "d1"})).unwrap();
+    assert!((to[0] - from[0] - 40.0).abs() < 3.0, "the value moved to the release: {from:?} -> {to:?}");
+}
+
 /// #29994 review: with Automatic placement on, a diagonal line measured in Auto orientation
 /// keeps the measurement the draft showed. The command reads Auto's axis from where the value
 /// goes, so a spot that Automatic placement moves the value to could turn the shown horizontal
