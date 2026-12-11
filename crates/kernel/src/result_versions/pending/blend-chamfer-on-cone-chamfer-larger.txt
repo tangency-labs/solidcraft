@@ -1,0 +1,1 @@
+blend: a chamfer that ends on an earlier chamfer beside a cone wall builds at larger sizes (#30725)
