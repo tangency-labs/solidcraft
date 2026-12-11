@@ -10967,6 +10967,68 @@ fn a_circle_to_rectangle_loft_shells_open_at_both_ends() {
     }
 }
 
+/// #29124: a surface loft from a circle r 10 on z = 0 to a rectangle 10.8 x 25.2 centred on z =
+/// 11.5 (the issue's sketch), thickened 1 along its faces' normals (away from its axis). Its four
+/// faces are tangent at the circle and meet at the rectangle's corners at up to 87.95 degrees,
+/// so their offsets cross along each corner's ruling in a crease that meets the offsets of the
+/// two top edges at two points 0.12 apart (only a square's mirror plane makes them one). The
+/// straight bridge between them on the long side's offset ran over that offset's extension,
+/// whose distance bound was not taken (refused, `LoopGapUncertified`); the long top edges' side
+/// walls were then built on the bridge, and the triangle between the bridge and the two walls'
+/// ends at the corner was left open.
+///
+/// The result is a valid closed solid: the 4 faces and their offsets, 8 side walls and a
+/// triangle at each top corner, 20 faces, 40 edges, 20 vertices. Points of each face's offset
+/// (S + n, n its unit normal, from the record's NURBS) lie on it. Its volume is the four faces'
+/// slabs by Steiner's formula, the integral of `(d - H d^2 + K d^3 / 3) |S_u x S_v|` over each
+/// face (800.2729 for d = 1), which it holds, plus the wedges where the slabs open at the four
+/// creases, the integral of d^2 tan(theta / 2) along each ruling (theta the angle between the
+/// faces' normals: 4 x 5.4879). That takes the offsets' tangent planes at the crease for the
+/// offsets, which bend from them over the wedge, so it holds within 1e-3.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_circle_to_long_rectangle_loft_sheet_thickens_into_a_solid() {
+    use solidcore_record::brep::Brep as Record;
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    let record: Record = serde_json::from_str(include_str!(
+        "../../tests/data/issue_29124_circle_to_long_rectangle_loft.record.json"
+    ))
+    .unwrap();
+    let (b, _) = Body::from_record(&record, true).unwrap();
+    thicken(&b, 1.0, false).unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(b.is_manifold_solid().unwrap());
+    assert_eq!(b.counts().unwrap(), [20, 40, 20]);
+
+    let slabs = 800.272_913_371_7;
+    let want = slabs + 4.0 * 5.487_928_581;
+    let v = volume(&b);
+    assert!(v > slabs && rel(v, want) < 1e-3, "{v} vs {want}");
+
+    // two points of each face's offset, on its middle line
+    let on_offsets = [
+        [0.0, 11.778_098_443_751, 3.329_954_574_518],
+        [0.0, 12.817_726_589_310, 7.928_309_833_722],
+        [9.548_476_690_885, 0.0, 3.821_390_676_354],
+        [7.708_476_690_885, 0.0, 8.421_390_676_354],
+        [0.0, -11.778_098_443_751, 3.329_954_574_518],
+        [0.0, -12.817_726_589_310, 7.928_309_833_722],
+        [-9.548_476_690_885, 0.0, 3.821_390_676_354],
+        [-7.708_476_690_885, 0.0, 8.421_390_676_354],
+    ];
+    let o = order(&b);
+    let rows = b.face_distances_within(&o, &on_offsets, 1e-3).unwrap();
+    for (j, p) in on_offsets.iter().enumerate() {
+        let d = rows
+            .iter()
+            .filter_map(|row| row.get(j).copied().flatten())
+            .fold(f64::INFINITY, f64::min);
+        assert!(d < 1e-6, "{p:?} at {d} from the thickened sheet's faces");
+    }
+}
+
 /// #25014: an ellipse (semi-axes 30 and 20, as a rational quadratic B-spline) extruded 25 along
 /// z, its side drafted `draft` inward (radians) about the bottom (the Draft, as the issue
 /// builds it), shelled closed at `wall`. A side drafted inward from the bottom is, at height z,
@@ -12650,6 +12712,76 @@ fn offset_chamfered_hole_near_corner_past_adjacent_walls_and_corner() {
         assert!(
             matches!(err, Error::WallsTouch),
             "use_extrude={use_extrude}: expected typed WallsTouch refusal at -0.7071, got {err:?}"
+        );
+    }
+}
+
+/// #29626: a large chamfered cylinder (r 20 m, h 30 m, 3 m × 4 m top chamfer, 2 m wall, bottom
+/// open) standing far from the origin shells cleanly without a spurious `SmFace::Test #36`
+/// ("Face Near missing Seam") failure on the offset chamfer B-spline face.
+///
+/// Exact shell volume:
+/// - Outer cylinder + 3:4:5 frustum: `V_out = pi * (20^2 * 26 + 4/3 * (20^2 + 20*17 + 17^2)) * 10^9`
+///   `= 11_772 * 10^9 * pi mm^3`.
+/// - Inner cavity (`r_in = 18 m`, top at 28 m, inner chamfer shifted (-1.6 m, -1.2 m) meets `r = 18 m`
+///   at `z = 76/3 m` and `z = 28 m` at `r = 16 m`): `V_in = (80_816 / 9) * 10^9 * pi mm^3`.
+/// - `V_shell = (25_132 / 9) * 10^9 * pi ≈ 8_772_722_952_230.5625 mm^3`.
+#[test]
+fn chamfered_large_cylinder_off_origin_shells_without_near_seam_refusal() {
+    let expected_volume = (25_132.0 / 9.0) * 1.0e9 * PI;
+    for base in [[100_000.0, 0.0, 0.0], [100_000.0, -200_000.0, 50_000.0]] {
+        let circle = crate::sweep::Curve::Arc {
+            center: base,
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 20_000.0,
+            start: 0.6131,
+            end: 0.6131 + std::f64::consts::TAU,
+        };
+        let b = crate::sweep::extrude(
+            &[circle],
+            [0.0, 0.0, 1.0],
+            30_000.0,
+            0.0,
+            crate::sweep::DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let (rec, _) = b.to_record().unwrap();
+        let (b, _) = Body::from_record(&rec, true).unwrap();
+        let edge = edge_at(
+            &b,
+            [base[0] + 12_000.0, base[1] + 16_000.0, base[2] + 30_000.0],
+        );
+        let o = order(&b);
+        let top = face(&b, &o, |bx| {
+            (bx.min().z - (base[2] + 30_000.0)).abs() < 1.0
+                && (bx.max().z - (base[2] + 30_000.0)).abs() < 1.0
+        });
+        crate::blend::chamfer_sides_ordered(
+            &b,
+            &o,
+            &[edge],
+            &[top],
+            3_000.0,
+            crate::blend::ChamferSecond::Distance(4_000.0),
+        )
+        .unwrap();
+        let (rec, _) = b.to_record().unwrap();
+        let (b, _) = Body::from_record(&rec, true).unwrap();
+        let o = order(&b);
+        let bottom = face(&b, &o, |bx| {
+            (bx.min().z - base[2]).abs() < 1.0 && (bx.max().z - base[2]).abs() < 1.0
+        });
+        shell_with(&b, &o, &[bottom], -2_000.0, Contract::Proved)
+            .unwrap_or_else(|e| panic!("base {base:?}: {e:?}"));
+        assert!(b.is_manifold_solid().unwrap(), "base {base:?}");
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "base {base:?}: {}", report.text);
+        let measured = volume(&b);
+        assert!(
+            rel(measured, expected_volume) < 1e-9,
+            "base {base:?}: measured {measured} vs expected {expected_volume}"
         );
     }
 }

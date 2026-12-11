@@ -1025,7 +1025,7 @@ fn folders_with(
 pub(crate) fn new_folder(s: &mut Session, name: &str, features: Vec<u64>, joints: Vec<u64>, parent: Option<u64>, cmd: &str) -> Result<u64> {
     // Folder names are 1…128 characters, as `timeline.rename_group` takes them.
     let name: String = name.trim().chars().take(128).collect();
-    let name = if name.is_empty() { format!("Folder{}", s.doc.timeline_groups.len() + 1) } else { name };
+    let name = if name.is_empty() { free_folder_name(&s.doc) } else { name };
     let id = s.doc_mut().allocate_id()?;
     let (folders, broken) = folders_with(&s.doc, solidcraft_doc::TimelineGroup { id, name, parent, features, joints }, &[]);
     if let Some(broken) = broken {
@@ -1033,6 +1033,16 @@ pub(crate) fn new_folder(s: &mut Session, name: &str, features: Vec<u64>, joints
     }
     s.doc_mut().timeline_groups = folders;
     Ok(id)
+}
+
+/// A new folder's name: `Folder` and the number one past the folders, or the first number after
+/// it no folder's name has.
+fn free_folder_name(doc: &solidcraft_doc::Document) -> String {
+    let folders = &doc.timeline_groups;
+    (folders.len().saturating_add(1)..)
+        .map(|n| format!("Folder{n}"))
+        .find(|name| folders.iter().all(|folder| folder.name != *name))
+        .unwrap_or_else(|| "Folder".into())
 }
 
 /// The id a folder that is only being tried out goes by.
@@ -1069,7 +1079,7 @@ fn group(s: &mut Session, p: &Value) -> Result<Value> {
     let name = match str_(p, "name").map(str::trim).filter(|name| !name.is_empty()) {
         Some(name) if name.chars().count() <= 128 => name.to_string(),
         Some(_) => return Err(bad(cmd, "`name` must be 1…128 characters")),
-        None => format!("Folder{}", s.doc.timeline_groups.len() + 1),
+        None => free_folder_name(&s.doc),
     };
     let id = s.doc_mut().allocate_id()?;
     let parent = match p.get("parent") {
@@ -4996,6 +5006,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             slot.participants = new.participants;
         }
         slot.keep_removed = keep_removed;
+        // A join that names how it treats pieces that share no face takes it; one that doesn't keeps its own.
+        if params.get("touching").is_some_and(|v| !v.is_null()) {
+            slot.touching = new.touching;
+        }
     }
     if let (FeatureKind::CapturePosition { joints: old_joints, .. }, Some(FeatureKind::CapturePosition { joints: new_joints, .. })) =
         (&old.kind, trial.doc.feature(id).map(|f| &f.kind))
