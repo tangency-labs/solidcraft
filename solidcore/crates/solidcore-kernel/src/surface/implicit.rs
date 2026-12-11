@@ -327,7 +327,10 @@ fn first_order(t: [f64; 3], g: [Vec3; 3], weight: f64) -> f64 {
     let k = 4.0 * weight * weight;
     let ([t0, t1, t2], [g0, g1, g2]) = (t, g);
     let f = t1 * t1 - k * t0 * t2;
-    let grad = (g1 * (2.0 * t1) - (g0 * t2 + g2 * t0) * k).length();
+    // scaled, so components past sqrt(f64::MAX) do not overflow the norm (#30689 review)
+    let grad = (g1 * (2.0 * t1) - (g0 * t2 + g2 * t0) * k)
+        .length_and_unit()
+        .map_or(0.0, |(length, _)| length);
     if grad > 0.0 {
         f.abs() / grad
     } else {
@@ -353,6 +356,8 @@ impl PatchEquation for ConicSection {
             ws,
             size,
             absolute,
+            sizes,
+            absolutes,
             wmax,
         } = moved(p, q, points, origin);
         let dot = |v: Vec3| xs[0].combine(v.x, &xs[1], v.y).combine(1.0, &xs[2], v.z);
@@ -368,12 +373,14 @@ impl PatchEquation for ConicSection {
                 let t = |v: Vec3, o: f64| dot(v).combine(1.0, &ws, o);
                 let (t0, t1, t2) = (t(f0, o0), t(f1, o1), t(f2, o2));
                 let f = t1.mul(&t1).combine(1.0, &t0.mul(&t2), -k);
-                let m = |v: Vec3, o: f64, at: f64| {
-                    (v.x.abs() + v.y.abs() + v.z.abs()) * at + o.abs() * wmax
+                // each coordinate's term bounded by that coordinate's extent, so a coordinate
+                // the form does not use adds nothing (#30689 review)
+                let m = |v: Vec3, o: f64, at: [f64; 3]| {
+                    v.x.abs() * at[0] + v.y.abs() * at[1] + v.z.abs() * at[2] + o.abs() * wmax
                 };
-                let scale = m(f1, o1, size) * m(f1, o1, absolute)
-                    + k * (m(f0, o0, size) * m(f2, o2, absolute)
-                        + m(f0, o0, absolute) * m(f2, o2, size));
+                let scale = m(f1, o1, sizes) * m(f1, o1, absolutes)
+                    + k * (m(f0, o0, sizes) * m(f2, o2, absolutes)
+                        + m(f0, o0, absolutes) * m(f2, o2, sizes));
                 (f, scale, 2, 0.0)
             }
             Self::Turn {
@@ -518,6 +525,10 @@ struct Moved {
     ws: BPoly,
     size: f64,
     absolute: f64,
+    /// `size` and `absolute` of each coordinate: a form that does not use a coordinate takes
+    /// none of its extent into its rounding (#30689 review)
+    sizes: [f64; 3],
+    absolutes: [f64; 3],
     wmax: f64,
 }
 
@@ -533,12 +544,19 @@ fn moved<'a>(
     // stored points are known to their rounding at this size, and the move rounds
     // at it, however near O they lie
     let mut absolute = 0.0_f64;
+    let mut absolutes = [0.0_f64; 3];
     let om = origin.x.abs().max(origin.y.abs()).max(origin.z.abs());
     for c in points {
         // (stored weighted when rational: H, homogeneous either way)
         let wi = if c.w == NOW { 1.0 } else { c.w };
         let hm = c.x.abs().max(c.y.abs()).max(c.z.abs());
         absolute = absolute.max(hm + om * wi.abs());
+        for (a, (h, o)) in absolutes
+            .iter_mut()
+            .zip([(c.x, origin.x), (c.y, origin.y), (c.z, origin.z)])
+        {
+            *a = a.max(h.abs() + o.abs() * wi.abs());
+        }
         // X W = H - O W
         let xw = Vec3::new(c.x, c.y, c.z) - origin * wi;
         x[0].push(xw.x);
@@ -549,14 +567,21 @@ fn moved<'a>(
     let poly = |c: Vec<f64>| BPoly { p, q, c };
     let [x0, x1, x2] = x;
     let (xs, ws) = ([poly(x0), poly(x1), poly(x2)], poly(w));
-    let size = xs.iter().map(BPoly::max_abs).fold(0.0_f64, f64::max);
+    let sizes = xs.each_ref().map(BPoly::max_abs);
+    let size = sizes.iter().copied().fold(0.0_f64, f64::max);
     let absolute = absolute.max(size);
+    let mut absolutes = absolutes;
+    for (a, s) in absolutes.iter_mut().zip(sizes) {
+        *a = a.max(s);
+    }
     let wmax = ws.max_abs();
     Moved {
         xs,
         ws,
         size,
         absolute,
+        sizes,
+        absolutes,
         wmax,
     }
 }
@@ -579,6 +604,7 @@ fn bezier_residual<'a>(
         size,
         absolute,
         wmax,
+        ..
     } = moved(p, q, points, origin);
     let dot = |v: Vec3| xs[0].combine(v.x, &xs[1], v.y).combine(1.0, &xs[2], v.z);
     let norm2 = || {
@@ -4882,6 +4908,84 @@ mod tests {
         assert!(on < 1e-12, "on the positive branch: {on:e}");
         let off = turn.distance(Vec3::new(1.6, 0.0, 0.0));
         assert!((off - 0.1).abs() < 0.02, "0.1 outside: {off}");
+    }
+
+    /// #30689 review: a sweep's distance at forms of 1e70 and 1e80. At (1, 1, 0) the section
+    /// `x`, `1 - x - y`, `y` of weight sqrt(1/2) has `F = 2a^2 - 4a + 1` and a gradient of
+    /// about `(2a^2, 2a^2, 0)`, so the estimate is about sqrt(1/2) at both; at 1e80 the
+    /// gradient's squares overflow, and the unscaled norm made it infinite and the estimate 0.
+    #[test]
+    fn a_sweep_s_distance_holds_with_huge_forms() {
+        for a in [1e70, 1e80] {
+            let sweep = ConicSection::Sweep {
+                origin: Vec3::ZERO,
+                forms: [
+                    Vec3::new(a, 0.0, 0.0),
+                    Vec3::new(-a, -a, 0.0),
+                    Vec3::new(0.0, a, 0.0),
+                ],
+                offsets: [0.0, 1.0, 0.0],
+                weight: std::f64::consts::FRAC_1_SQRT_2,
+            };
+            let d = sweep.distance(Vec3::new(1.0, 1.0, 0.0));
+            assert!(
+                (d - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6,
+                "forms of {a:e}: {d}"
+            );
+        }
+    }
+
+    /// #30689 review: the quarter conic `x`, `1 - x - y`, `y` of weight `w = sqrt(1/2)`
+    /// swept along Z, whose forms do not use Z. Against a section of weight `1.01 w` its
+    /// largest residual coefficient is about 0.0067, refused at length 5 and, now that Z's
+    /// extent no longer enters the rounding, at length 1e6 too, where the shared extent took
+    /// the tolerance to about 0.057. The section of the sweep's own weight still holds at
+    /// both lengths.
+    #[test]
+    fn a_long_sweep_does_not_widen_the_conic_check() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let section = |weight: f64| ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+            offsets: [0.0, 1.0, 0.0],
+            weight,
+        };
+        for length in [5.0, 1e6] {
+            let mut points = Vec::new();
+            let mut weights = Vec::new();
+            for ([x, y], wc) in [([1.0, 0.0], 1.0), ([0.0, 0.0], w), ([0.0, 1.0], 1.0)] {
+                for z in [0.0, length] {
+                    points.push(Point3::new(x, y, z));
+                    weights.push(wc);
+                }
+            }
+            let swept = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 2,
+                v_degree: 1,
+                control_points: &points,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &[3, 3],
+                v_multiplicities: &[2, 2],
+                u_knots: &[0.0, 1.0],
+                v_knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: Some(&weights),
+                uv_domain: None,
+            })
+            .unwrap();
+            assert!(
+                lies_on_conic(&swept, &section(w)).unwrap(),
+                "its own section, length {length:e}"
+            );
+            assert!(
+                !lies_on_conic(&swept, &section(1.01 * w)).unwrap(),
+                "weight 1.01 w, length {length:e}"
+            );
+        }
     }
 
     /// [`off_surface_bound`] of a plane patch a known distance off a plane: the bilinear
