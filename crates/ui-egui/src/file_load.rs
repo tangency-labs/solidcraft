@@ -139,6 +139,8 @@ pub struct Request {
     /// An export written to be printed: once written it opens in the system's PDF viewer
     /// ([`crate::drawing_workspace::print::written`]).
     pub print: bool,
+    /// A single worker operation writing the selected drawing sheets in order.
+    sheet_batch: Option<Arc<SheetBatch>>,
     /// An open (`doc.open` with `new_tab`) that gets a tab of its own, even where a blank design
     /// would be replaced.
     pub new_tab: bool,
@@ -185,6 +187,7 @@ impl Request {
             from_home: false,
             plugin_folders: None,
             print: false,
+            sheet_batch: None,
             new_tab: false,
             choose_configuration: false,
             configuration_document: None,
@@ -194,6 +197,11 @@ impl Request {
     }
     fn request_cancelled(&self) -> bool {
         self.ticket.as_ref().is_some_and(|t| t.is_cancelled())
+    }
+    pub(crate) fn sheet_batch(folder: &str, drawing: u64, format: &'static str, files: Vec<(u64, String)>, stamp: Option<bool>) -> Self {
+        let mut request = Self::new(folder, Kind::ExportSheet);
+        request.sheet_batch = Some(Arc::new(SheetBatch { drawing, format, files, stamp }));
+        request
     }
     /// It adds what it reads to the active design.
     fn insert(&self) -> bool {
@@ -267,6 +275,9 @@ impl Request {
     }
     fn answer_failure(&self, failure: &LoadFailure) {
         let mut response = json!({"ok": false, "error": failure.text});
+        if let Some(partial) = &failure.partial_result {
+            response["partial_result"] = partial.clone();
+        }
         if let Some(refusal) = &failure.refusal
             && let solidcraft_engine::plugin::HostError::Unsupported { reason } = &refusal.error
         {
@@ -287,6 +298,14 @@ impl Request {
             let _ = reply.send(response);
         }
     }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct SheetBatch {
+    drawing: u64,
+    format: &'static str,
+    stamp: Option<bool>,
+    files: Vec<(u64, String)>,
 }
 
 /// Route drawing files to the same commands as the sketch's Insert DXF and Insert SVG.
@@ -311,11 +330,13 @@ struct Made {
 struct LoadFailure {
     text: String,
     refusal: Option<Box<solidcraft_engine::plugin::PluginFailure>>,
+    /// Completed sheet-export replies only; a failed batch must not imply a complete export.
+    partial_result: Option<Value>,
 }
 
 impl From<String> for LoadFailure {
     fn from(text: String) -> Self {
-        Self { text, refusal: None }
+        Self { text, refusal: None, partial_result: None }
     }
 }
 
@@ -330,7 +351,7 @@ impl From<solidcraft_engine::EngineError> for LoadFailure {
         // Format here, within the worker's language scope, as before.
         let text = error.to_string();
         let refusal = if let solidcraft_engine::EngineError::PluginFailed(failure) = error { Some(failure) } else { None };
-        Self { text, refusal }
+        Self { text, refusal, partial_result: None }
     }
 }
 
@@ -754,7 +775,7 @@ fn work(r: &Running) -> Option<(&'static str, usize, usize)> {
 }
 
 fn steps(r: &Running) -> Option<(usize, usize)> {
-    if r.request.kind == Kind::UpdateLinks
+    if (r.request.kind == Kind::UpdateLinks || r.request.sheet_batch.is_some())
         && let Some((_, i, n)) = r.progress.item()
     {
         return Some((i, n));
@@ -989,6 +1010,9 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
                 r
             }
             Kind::ExportDxf | Kind::ExportMesh | Kind::ExportSheet => {
+                if request.sheet_batch.is_some() {
+                    return Err(tr!("drawing_export.batch_requires_folder").into());
+                }
                 let (command, params) = request.command();
                 let r = app.run(command, params);
                 if let Ok(reply) = &r {
@@ -1306,6 +1330,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         from_home: false,
         plugin_folders: None,
         print: false,
+        sheet_batch: None,
         new_tab,
         choose_configuration: false,
         configuration_document: None,
@@ -1541,6 +1566,7 @@ fn start(app: &mut SolveApp) {
     let thumbnail = request.kind == Kind::Open;
     let choose_configuration = request.choose_configuration;
     let export = request.kind.exports();
+    let sheet_batch = request.sheet_batch.clone();
     // While a design rebuilds, a picture of what is built so far (a large design takes a while).
     let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let partial_rx = (command == "doc.open" || command == "doc.recover").then(|| {
@@ -1617,7 +1643,11 @@ fn start(app: &mut SolveApp) {
         // Servers allowed once hold for this request only, on this worker thread.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             solidcraft_engine::io::vfs::allowing_hosts(&allow_hosts, || {
-                compute(scratch, command, &params, scope, thumbnail, export, choose_configuration, &worker_phase, &worker_progress)
+                if let Some(batch) = sheet_batch {
+                    compute_sheet_batch(scratch, &batch, scope, &worker_progress)
+                } else {
+                    compute(scratch, command, &params, scope, thumbnail, export, choose_configuration, &worker_phase, &worker_progress)
+                }
             })
         }))
         .unwrap_or_else(|_| Err("the file operation failed; the current design is unchanged".into()));
@@ -2132,6 +2162,83 @@ fn compute_file(
     Ok(result)
 }
 
+/// Each sheet uses the existing command on one snapshot. Cancel and errors stop the series.
+#[cfg(not(target_arch = "wasm32"))]
+fn compute_sheet_batch(
+    mut session: Session,
+    batch: &SheetBatch,
+    scope: Option<solidcraft_engine::io::vfs::PathScope>,
+    progress: &Arc<Progress>,
+) -> Job {
+    use solidcraft_engine::{doc::progress, io::vfs};
+
+    let total = batch.files.len().to_string();
+    let cancelled = |done: usize| tr!("drawing_export.batch_cancelled", done = &done.to_string(), total = &total);
+    let failed = |done: usize, path: &str, reason: &str| {
+        tr!("drawing_export.batch_failed", done = &done.to_string(), total = &total, path = path, reason = reason)
+    };
+    session.plugin_state.defer_user_settings();
+    let mut exports = Vec::new();
+    let completed = vfs::scoped(scope, || {
+        progress::watch(progress.clone(), || -> Result<(), LoadFailure> {
+            if progress.is_cancelled() {
+                return Err(cancelled(0).into());
+            }
+            if !session.drawing("drawing.export").is_ok_and(|drawing| {
+                drawing.id == batch.drawing && batch.files.iter().all(|(id, _)| drawing.sheets.iter().any(|sheet| sheet.id == *id))
+            }) {
+                return Err(tr!("drawing_export.batch_changed").into());
+            }
+            // A conflict we can see up front should leave the whole destination alone. The
+            // writer still refuses an existing name at publication, including a late collision.
+            for (_, path) in &batch.files {
+                if progress.is_cancelled() {
+                    return Err(cancelled(0).into());
+                }
+                if let Err(error) = vfs::check(path) {
+                    return Err(failed(0, path, &error.to_string()).into());
+                }
+                match std::fs::symlink_metadata(path) {
+                    Ok(_) => {
+                        return Err(failed(0, path, tr!("drawing_export.batch_exists")).into());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(failed(0, path, &error.to_string()).into()),
+                }
+            }
+            for (done, (sheet, path)) in batch.files.iter().enumerate() {
+                if progress.is_cancelled() {
+                    return Err(cancelled(done).into());
+                }
+                progress::item(Some((path, done, batch.files.len())));
+                let mut params =
+                    json!({"format": batch.format, "sheet": solidcraft_engine::doc::ids::encode(*sheet), "path": path, "new_file": true});
+                if let Some(stamp) = batch.stamp {
+                    params["stamp"] = json!(stamp);
+                }
+                match session.execute("drawing.export", &params) {
+                    Ok(reply) => exports.push(reply),
+                    Err(error) => {
+                        let message = if progress.is_cancelled() { cancelled(done) } else { failed(done, path, &error.to_string()) };
+                        return Err(message.into());
+                    }
+                }
+            }
+            progress::item(None);
+            Ok(())
+        })
+    });
+    let outside_sheet: Vec<Value> = exports.iter().filter_map(|reply| reply["outside_sheet"].as_array()).flatten().cloned().collect();
+    // Keep each actual command reply, in commit order. Unselected or uncommitted sheets
+    // contribute neither a reply nor a finding. A late Cancel after the final commit stays success.
+    let result = json!({"exports": exports, "outside_sheet": outside_sheet});
+    if let Err(mut failure) = completed {
+        failure.partial_result = Some(result);
+        return Err(failure);
+    }
+    Ok(Made { session, result, thumbnail: false, configurations: None })
+}
+
 /// A sheet export's line on the card: the PNG's rows drawn so far, once its band loop reports them.
 fn sheet_progress_text(work: Option<(&str, usize, usize)>) -> String {
     let label = solidcraft_ui_text::tr_label("drawing_export.progress.rows");
@@ -2452,6 +2559,7 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
         || job.is_err()
         || matches!(r.request.kind, Kind::ExportDxf | Kind::ExportMesh | Kind::Export { .. })
         || r.request.sheet_in_reply()
+        || r.request.sheet_batch.is_some()
     {
         return Land::Now;
     }
@@ -2667,6 +2775,18 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                 Ok(made) if request.kind.exports() && (!request.sheet_in_reply() || !running.cancelled()) => {
                     report_export(app, request, &made.result);
                     request.answer(Ok(made.result));
+                }
+                Err(failure) if request.sheet_batch.is_some() => {
+                    outcome = if running.cancelled() { Outcome::Cancelled } else { Outcome::Failed(failure.text.clone()) };
+                    let count =
+                        failure.partial_result.as_ref().map_or(0, |reply| crate::drawing_workspace::export::outside_count(&reply["outside_sheet"]));
+                    let status = if count == 0 {
+                        failure.text.clone()
+                    } else {
+                        tr!("drawing_export.batch_outside", status = &failure.text, count = &count.to_string())
+                    };
+                    app.set_status(status, !running.cancelled());
+                    request.answer_failure(&failure);
                 }
                 _ if running.cancelled() => {
                     outcome = Outcome::Cancelled;
@@ -3145,6 +3265,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 } else {
                     match (phase, work) {
                         (_, work) if r.request.kind == Kind::ExportDxf => crate::dialogs_view_dxf::progress_text(work),
+                        (_, _) if r.request.sheet_batch.is_some() => {
+                            if let Some((_, done, total)) = r.progress.item() {
+                                tr!("drawing_export.batch_progress", sheet = &(done + 1).to_string(), total = &total.to_string())
+                            } else {
+                                tr!("drawing_export.batch_preparing").to_string()
+                            }
+                        }
                         (_, work) if r.request.kind == Kind::ExportSheet => sheet_progress_text(work),
                         (_, Some(("mesh_export", done, total))) => {
                             tr!("file_load.converting", done = &(done + 1).min(total).to_string(), total = &total.to_string())
@@ -4116,6 +4243,175 @@ M30
         assert_eq!(clock(7), "0:07");
         assert_eq!(clock(754), "12:34");
         assert_eq!(clock(3723), "1:02:03");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sheet_batch_fixture(folder: &std::path::Path, format: &'static str) -> (Session, SheetBatch) {
+        let mut session = Session::default();
+        session.execute("solid.box", &json!({"length": 40, "width": 20, "height": 3})).unwrap();
+        session.execute("drawing.create", &json!({})).unwrap();
+        for n in 2..=3 {
+            session
+                .execute("drawing.sheet.add", &json!({"name": format!("Sheet {n}"), "size": {"standard": "a4"}, "orientation": "landscape"}))
+                .unwrap();
+        }
+        session.execute("drawing.sheet.set", &json!({"sheet": "Sheet 2", "dpi": 50})).unwrap();
+        session.execute("drawing.sheet.set", &json!({"sheet": "Sheet 3", "dpi": 75})).unwrap();
+        let drawing = session.drawing("test").unwrap();
+        let files = drawing
+            .sheets
+            .iter()
+            .enumerate()
+            .map(|(i, sheet)| (sheet.id, folder.join(format!("{}.{}", i + 1, format)).to_string_lossy().into_owned()))
+            .collect();
+        let batch = SheetBatch { drawing: drawing.id, format, files, stamp: None };
+        (session, batch)
+    }
+
+    /// Independent check command gives the findings for every sheet, including the unselected one.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn batch_outside_findings(session: &mut Session, batch: &SheetBatch) -> std::collections::BTreeMap<u64, Vec<Value>> {
+        for (sheet, _) in &batch.files {
+            let view = session
+                .execute(
+                    "drawing.view.base",
+                    &json!({"sheet": solidcraft_engine::doc::ids::encode(*sheet), "scale": "1:2", "position_mm": [100, 100]}),
+                )
+                .unwrap()["view"]
+                .clone();
+            session.execute("drawing.view.edit", &json!({"view": view, "set": {"place": {"at": [-500, 150]}}})).unwrap();
+        }
+        batch
+            .files
+            .iter()
+            .map(|(sheet, _)| {
+                let checked = session.execute("drawing.check", &json!({"sheet": solidcraft_engine::doc::ids::encode(*sheet)})).unwrap();
+                let findings: Vec<_> =
+                    checked["findings"].as_array().unwrap().iter().filter(|finding| finding["kind"] == "outside_sheet").cloned().collect();
+                assert!(!findings.is_empty());
+                (*sheet, findings)
+            })
+            .collect()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn assert_batch_replies(reply: &Value, batch: &SheetBatch, expected: &std::collections::BTreeMap<u64, Vec<Value>>) {
+        let exports = reply["exports"].as_array().unwrap();
+        assert_eq!(exports.len(), batch.files.len());
+        let mut all = Vec::new();
+        for (export, (sheet, path)) in exports.iter().zip(&batch.files) {
+            assert_eq!(export["sheet"], solidcraft_engine::doc::ids::encode(*sheet));
+            assert_eq!(export["path"], *path);
+            let bytes = std::fs::read(path).unwrap();
+            assert_eq!(export["bytes"], bytes.len());
+            match batch.format {
+                "svg" => assert!(std::str::from_utf8(&bytes).unwrap().trim_end().ends_with("</svg>")),
+                "png" => assert!(bytes.ends_with(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82])),
+                _ => panic!("fixture uses SVG or PNG"),
+            }
+            assert_eq!(export["outside_sheet"], json!(expected[sheet]));
+            all.extend(expected[sheet].clone());
+        }
+        assert_eq!(reply["outside_sheet"], json!(all));
+    }
+
+    /// Exercise the real response and status landing without starting another worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn land_batch_for_test(h: &mut crate::scenario::Harness, batch: &SheetBatch, job: Job, progress: Arc<Progress>) -> Value {
+        let mut request = Request::sheet_batch(&h.dir.to_string_lossy(), batch.drawing, batch.format, batch.files.clone(), batch.stamp);
+        let (sender, response) = std::sync::mpsc::channel();
+        request.reply = Some(sender);
+        let before = h.app.session.doc.clone();
+        let running = Running {
+            request,
+            base: before.clone(),
+            base_revision: h.app.session.revision,
+            before: Vec::new(),
+            rx: std::sync::mpsc::channel().1,
+            phase: Arc::new(AtomicU8::new(0)),
+            progress,
+            preview_rx: None,
+            preview: None,
+            partial_rx: None,
+            built: None,
+            provisional: Provisional::default(),
+            staged: None,
+            ready: Some(job),
+            sketch: None,
+        };
+        land_now(&mut h.app, running);
+        assert!(Arc::ptr_eq(&before, &h.app.session.doc));
+        response.try_recv().unwrap()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn selected_sheet_pngs_keep_their_own_resolutions_and_preflight_file_conflicts() {
+        let mut h = crate::scenario::Harness::new();
+        let (mut session, mut batch) = sheet_batch_fixture(&h.dir, "png");
+        let findings = batch_outside_findings(&mut session, &batch);
+        batch.files.remove(0);
+        let kept = h.dir.join("3.png");
+        std::fs::write(&kept, b"existing file").unwrap();
+        let progress = Arc::new(Progress::default());
+        let failure = compute_sheet_batch(session.scratch_as_shown(), &batch, None, &progress).err().unwrap();
+        assert!(failure.text.contains("0 of 2") && failure.text.contains("destination already exists"), "{}", failure.text);
+        assert_eq!(failure.partial_result, Some(json!({"exports": [], "outside_sheet": []})), "no sheet was committed");
+        assert!(!h.dir.join("2.png").exists(), "a known conflict stops the batch before the first file");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"existing file");
+        std::fs::remove_file(&kept).unwrap();
+        let made = compute_sheet_batch(session, &batch, None, &progress).unwrap();
+        assert_batch_replies(&made.result, &batch, &findings);
+        assert_eq!(crate::drawing_workspace::export::outside_count(&made.result["outside_sheet"]), 2);
+        let response = land_batch_for_test(&mut h, &batch, Ok(made), progress);
+        assert_eq!(response["ok"], true);
+        assert_batch_replies(&response["result"], &batch, &findings);
+        let status = &h.app.status.as_ref().unwrap().0;
+        assert!(status.ends_with("2 objects lie outside the sheet."), "{status}");
+        // A4 landscape at 50 and 75 dpi. The grid rounds up each size to cover the paper.
+        for (name, size) in [("2.png", [585, 414]), ("3.png", [877, 621])] {
+            let png = std::fs::read(h.dir.join(name)).unwrap();
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+            assert_eq!([16, 20].map(|i| u32::from_be_bytes(png[i..i + 4].try_into().unwrap())), size);
+        }
+        assert!(!h.dir.join("1.png").exists());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_selected_sheet_batch_keeps_completed_files_when_a_later_export_fails_or_is_cancelled() {
+        for cancel in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            let (mut session, batch) = sheet_batch_fixture(&h.dir, "svg");
+            let findings = batch_outside_findings(&mut session, &batch);
+            let progress = Arc::new(Progress::default());
+            let stop = progress.clone();
+            let second = batch.files[1].1.clone();
+            session.set_command_check(Some(Arc::new(move |id, params, _| {
+                if id == "drawing.export" && params["path"].as_str() == Some(second.as_str()) {
+                    if cancel {
+                        stop.cancel();
+                    }
+                    return Err("synthetic export refusal".into());
+                }
+                Ok(())
+            })));
+            let failure = compute_sheet_batch(session, &batch, None, &progress).err().unwrap();
+            let expected = if cancel { "Export canceled" } else { "synthetic export refusal" };
+            assert!(failure.text.contains("1 of 3") && failure.text.contains(expected), "{}", failure.text);
+            assert!(std::fs::read_to_string(h.dir.join("1.svg")).unwrap().contains("<svg"));
+            assert!(!h.dir.join("2.svg").exists());
+            assert!(!h.dir.join("3.svg").exists());
+            let written = SheetBatch { drawing: batch.drawing, format: batch.format, files: batch.files[..1].to_vec(), stamp: batch.stamp };
+            assert_batch_replies(failure.partial_result.as_ref().unwrap(), &written, &findings);
+            let original_error = failure.text.clone();
+            let response = land_batch_for_test(&mut h, &batch, Err(failure), progress);
+            assert_eq!(response["ok"], false, "a partial batch is not a successful complete export");
+            assert_eq!(response["error"], original_error);
+            assert!(response.get("result").is_none());
+            assert_batch_replies(&response["partial_result"], &written, &findings);
+            assert_eq!(h.app.status.as_ref().unwrap().0, format!("{original_error} Objects outside the sheet: 1."));
+        }
     }
 
     #[test]

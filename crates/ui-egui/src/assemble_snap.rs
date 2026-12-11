@@ -89,6 +89,26 @@ pub struct Snapped {
     pub kind: SnapKind,
 }
 
+/// A flat face's exact outline from the snap points its exact edges give it (`snap_points_from` on
+/// the face): its outward normal, its corners and edge middles, and each round edge as its centre
+/// and a point on its rim. `None` for a face that is not flat (it has no face centre). The
+/// face centre itself, found from the face's triangles, is left out.
+pub(crate) fn flat_outline(
+    found: &[(solidcraft_engine::snap::SnapPoint, solidcraft_engine::snap::SnapSource)],
+) -> Option<cad_geom::plane_geom::FlatOutline> {
+    let normal = found.iter().find(|(p, _)| p.kind == SnapKind::FaceCentre).and_then(|(_, from)| from.normal)?;
+    let mut outline = cad_geom::plane_geom::FlatOutline { normal, ..Default::default() };
+    for (p, from) in found.iter().filter(|(_, from)| from.normal.is_some()) {
+        match (p.kind, from.edge) {
+            (SnapKind::FaceCentre, _) => {}
+            (SnapKind::Centre, Some(rim)) => outline.circles.push((p.at, rim)),
+            (SnapKind::Centre, None) => {}
+            _ => outline.points.push(p.at),
+        }
+    }
+    (!outline.points.is_empty() || !outline.circles.is_empty()).then_some(outline)
+}
+
 /// The points of the face `index` of `body` (world coordinates), with a centre's axis.
 fn face_points(app: &SolveApp, body: &str, index: usize, on: Vec3) -> Vec<Point> {
     let face = Sel::Face { body: body.to_string(), index, point: on };

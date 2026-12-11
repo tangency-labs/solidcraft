@@ -186,17 +186,30 @@ fn place_one(s: &mut Session, staged: &mut Drawing, view: u64, measure: Measure)
 /// The model dimensions `request` asks for, in timeline order, then each sketch's own order, each
 /// with how it becomes a drawing dimension on a view looking along `basis`, or why it doesn't.
 fn candidates(s: &Session, request: &FromModelParams, basis: &Plane) -> Result<Vec<Candidate>> {
-    let find = |named: &Option<String>| -> Result<Option<&Feature>> {
+    // By the one rule every name lookup follows (#11258, #28953): the design's own feature of the
+    // name, since only those come in; a name several features share there is refused with their ids.
+    let find = |named: &Option<String>, keep: fn(&Feature) -> bool| -> Result<Option<&Feature>> {
         let Some(named) = named else { return Ok(None) };
-        s.doc.find_feature(named).map(Some).ok_or_else(|| bad(FROM_MODEL, format!("the design has no feature `{}`", short(named))))
+        let found = match s.doc.find_one_feature_in(named, Some(0), keep) {
+            Ok(None) => s.doc.find_one_feature_in(named, Some(0), |_| true),
+            found => found,
+        };
+        match found {
+            Ok(Some(f)) => Ok(Some(f)),
+            Ok(None) => Err(bad(FROM_MODEL, format!("the design has no feature `{}`", short(named)))),
+            Err(ids) => {
+                let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                Err(bad(FROM_MODEL, format!("several features are called `{}` (ids {ids}): give the feature's id", short(named))))
+            }
+        }
     };
-    let sketch = find(&request.sketch)?;
+    let sketch = find(&request.sketch, |f| matches!(f.kind, FeatureKind::Sketch { .. }))?;
     if let Some(f) = sketch
         && !matches!(f.kind, FeatureKind::Sketch { .. })
     {
         return Err(bad(FROM_MODEL, format!("`{}` is not a sketch", short(&f.name))));
     }
-    let feature = find(&request.feature)?;
+    let feature = find(&request.feature, |_| true)?;
     let state = s.model.state();
     let made = match &request.body {
         Some(name) => {

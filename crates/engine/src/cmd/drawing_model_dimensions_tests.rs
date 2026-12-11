@@ -389,6 +389,33 @@ fn a_components_sketches_and_features_are_skipped() {
     assert!(skipped(&reply).iter().all(|(_, r)| r == "in_component"), "{reply}");
 }
 
+/// A sketch's name belongs to the component that holds it (#11258): the component Bolt holds a
+/// sketch `Plate`, made first, and the design itself the plate's. The filter `Plate` takes the
+/// design's own sketch, whose two dimensions come in, not Bolt's, which would only be skipped.
+#[test]
+fn a_sketch_name_a_component_shares_takes_the_designs_own_sketch() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Bolt"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["mark"]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["mark"], "value": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    let sides = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}))["sides"].clone();
+    run(&mut s, "sketch.dimension", json!({"entities": [sides["bottom"]], "value": 100}));
+    run(&mut s, "sketch.dimension", json!({"entities": [sides["right"]], "value": 60}));
+    run(&mut s, "sketch.finish", json!({}));
+    let own = s.doc.features.iter().rfind(|f| f.name == "Plate").unwrap().id;
+    run(&mut s, "solid.extrude", json!({"sketch": own.to_string(), "distance": 10, "body_name": "Plate"}));
+    let top = view(&mut s, json!("top"), [150.0, 150.0]);
+    for filter in [json!({"sketch": "Plate"}), json!({"feature": "Plate"})] {
+        let reply = brought(&mut s, &top, filter.clone());
+        let from: Vec<&Value> = reply["added"].as_array().unwrap().iter().chain(reply["skipped"].as_array().unwrap()).map(|x| &x["from"]).collect();
+        assert!(from.len() == 2 && from.iter().all(|f| f["sketch"] == json!(own)), "{filter}: {reply}");
+    }
+}
+
 /// A view that doesn't draw the body a model dimension measures skips it as not drawn, with why
 /// `drawing.dimension.add` would give. The front view draws only the component Bolt, not the plate.
 #[test]
