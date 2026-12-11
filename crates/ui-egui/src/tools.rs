@@ -2077,6 +2077,10 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         for id in &t.picks {
             if let Some(ci) = ss.sketch.curve_index(id) {
                 highlight_curve(&ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget);
+            } else if let Some(w) = ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i)) {
+                paint_sketch_path(&w.pts, 0, 0.0, painter, proj, curve_stroke);
+            } else if let Some(sp) = ss.sketch.wire_point(id).and_then(|p| ss.sketch.wire_point_at(&p)).and_then(|p| proj.to_screen(p)) {
+                highlight_point(painter, sp);
             } else if let Some(sp) = ss.sketch.resolve_point(id).and_then(|pi| ss.sketch.point(pi)).and_then(to) {
                 highlight_point(painter, sp);
             } else if let Ok(v) = serde_json::from_str::<Value>(id) {

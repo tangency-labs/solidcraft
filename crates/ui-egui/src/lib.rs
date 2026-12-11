@@ -4804,6 +4804,16 @@ impl SolveApp {
         }
         v.extend(agent_chat::hovered_chip(self).iter().cloned());
         v.extend(agent_chat::model_changes_targets(self));
+        if let Some(tool) = self.tool.as_ref().filter(|t| tools::is_constraint_pick_tool(t)) {
+            let world = open_meshing::session_world(&self.session);
+            if let Some(ss) = self.session.active_sketch.and_then(|sid| world.sketch(sid)) {
+                for id in &tool.picks {
+                    if ss.sketch.curve_index(id).is_some() || ss.sketch.wire_index(id).is_some() {
+                        v.push(solidcraft_engine::Sel::SketchCurve { id: id.clone(), sketch: Some(ss.feature) });
+                    }
+                }
+            }
+        }
         v.extend(sketch_text::highlighted(self));
         v.extend(sketch_text_move::highlighted(self));
         // A picked joint lights the faces, edges and planes it uses (#27919).
