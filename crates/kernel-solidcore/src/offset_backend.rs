@@ -599,7 +599,7 @@ pub(crate) fn offset_solid(b: &Body, distance: f64, round: bool) -> Result<Body>
 /// around them extended or trimmed to meet them. A tilted face is the face itself (Modified).
 /// A face SMLib can't draft (neither flat nor a cone or cylinder about the pull, or a plane not
 /// parallel to it) is "not supported yet", naming which.
-pub(crate) fn draft(b: &Body, faces: Draft<'_>, neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Result<Body> {
+pub(crate) fn draft<'a>(b: &Body, faces: impl Into<Draft<'a>>, neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Result<Body> {
     // A draft of 0° tilts nothing, and SMLib refuses it only as "invalid argument for SMLib".
     if !angle.is_finite() || angle == 0.0 || angle.abs() >= std::f64::consts::FRAC_PI_2 - 1e-3 {
         return Err(KernelError::Invalid("draft angle must be between −90° and 90°, and not 0°".into()));
@@ -611,7 +611,7 @@ pub(crate) fn draft(b: &Body, faces: Draft<'_>, neutral: &solidcore_record::Plan
     }
     b.require_brep(DRAFT)?;
     let (sb, order) = smlib_body_ordered(b)?;
-    let picked = match faces {
+    let picked = match faces.into() {
         Draft::At(at) => picked_faces(DRAFT, b, &sb, order.as_ref(), at, false)?,
         Draft::Numbered(faces) => numbered(b, &sb, order.as_ref(), faces)?,
     };
@@ -627,6 +627,20 @@ pub(crate) enum Draft<'a> {
     /// itself has them (Parting Draft): handed to SMLib by index, as the faces picked at points
     /// are, so the faces drafted are exactly these.
     Numbered(&'a [usize]),
+}
+
+/// Faces picked at points, as a slice.
+impl<'a> From<&'a [Vec3]> for Draft<'a> {
+    fn from(at: &'a [Vec3]) -> Self {
+        Draft::At(at)
+    }
+}
+
+/// Faces picked at points, as an array.
+impl<'a, const N: usize> From<&'a [Vec3; N]> for Draft<'a> {
+    fn from(at: &'a [Vec3; N]) -> Self {
+        Draft::At(at)
+    }
 }
 
 /// The operation name of [`draft`].
