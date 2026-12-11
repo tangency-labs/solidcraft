@@ -179,7 +179,9 @@ standalone `.exe` of SolidCraft 0.53 or older looks only for that file, so its D
 opens the release page: download the `.msi` or the portable zip once by hand, and later versions
 update themselves.
 
-The window shows the command for Snap, `.deb` and `.rpm` installations, with a Copy button. The
+The window shows the command for Snap, `.deb` and `.rpm` installations, with a Copy button.
+With SolidCraft's [apt repository](getting-started.md#linux-apt-repository) added, a `.deb`
+installation also updates with `sudo apt update && sudo apt upgrade`. The
 Flatpak has no network permission and Flatpak itself (or your software center) offers its
 updates, so it never checks. Release builds compare versions as [semver](https://semver.org): a nightly build counts
 as the release it was built after, so it's offered only a newer stable release, and release
