@@ -1195,7 +1195,7 @@ fn issue9451_arc_junction(through_x: f64) {
     let before = volume(&mut s);
     // The arc's segment contains a radius-.5 semicircle and lies inside the
     // .521 by 1.002 rectangle. Thus 10*(1.16 + pi/8) <= V < 16.9.
-    assert!(before >= 10.0 * (1.16 + std::f64::consts::PI / 8.0) - 1e-6 && before < 16.9);
+    assert!((10.0 * (1.16 + std::f64::consts::PI / 8.0) - 1e-6..16.9).contains(&before));
     run(
         &mut s,
         "solid.fillet",
@@ -1208,5 +1208,5 @@ fn issue9451_arc_junction(through_x: f64) {
     // The central box [.8,.85] x [1.20,1.28] x [1,9] survives (V=.032).
     // On z in [1,9], the right vertical R.5 round alone removes
     // 8*.5^2*(1-pi/4) > .4. End rounds can only remove more material.
-    assert!(after >= 0.032 - 1e-6 && after < before - 0.4, "{before} -> {after}");
+    assert!((0.032 - 1e-6..before - 0.4).contains(&after), "{before} -> {after}");
 }
