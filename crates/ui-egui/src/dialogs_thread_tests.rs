@@ -1836,6 +1836,48 @@ fn every_series_builds_from_the_window_on_a_free_shaft_a_shaft_on_a_block_and_a_
     assert!(built >= 40, "{built}");
 }
 
+/// A modelled thread on a face the size's series gives another size is refused, and the refusal in
+/// the window carries a button that says the size ("Resize the shaft to 8 mm"): clicking it makes
+/// the thread with the face resized, which the window sends as `fit_face` only then. A 10 mm shaft
+/// threaded M8.
+#[test]
+fn a_refused_threads_window_offers_to_resize_the_face_and_the_click_makes_the_thread() {
+    let wait = |h: &mut Harness, done: &dyn Fn(&Harness) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while std::time::Instant::now() < deadline && !done(h) {
+            h.frames(2);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(done(h), "preview: active={} busy={} error={:?}", h.app.preview.active, h.app.preview.busy, h.app.preview.error);
+    };
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":1600}));
+    h.app.home.open = false;
+    h.app.run("solid.cylinder", json!({"radius":5,"height":10})).unwrap();
+    h.app.session.selection = vec![thread_face(&h.app, "Body1")];
+    h.step(&json!({"start":"solid.thread"})).unwrap();
+    click(&mut h, &["dialog:Modeled"]);
+    if let Kind::Thread { designation, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *designation = "M8".into();
+    }
+    // The window sends nothing of the fix until it is chosen.
+    assert_eq!(params(&h).get("fit_face"), None);
+    wait(&mut h, &|h| !h.app.preview.busy && h.app.preview.error.is_some());
+    let error = h.app.preview.error.clone().unwrap_or_default();
+    assert!(error.contains("does not fit a 10.00 mm shaft"), "{error}");
+    h.frames(2);
+    assert!(scenario::rect_of("dialog:fit_face").is_some(), "the refusal has no fix button: {error}");
+    assert_eq!(h.app.session.doc.features.len(), 1);
+    click(&mut h, &["dialog:fit_face"]);
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("fit_face"), Some(&json!(true)));
+    wait(&mut h, &|h| !h.app.preview.busy && (h.app.preview.active || h.app.preview.error.is_some()));
+    assert!(h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
+    let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert_eq!(p.get("fit_face"), Some(&json!(true)), "{p}");
+    h.app.session.execute(&cmd, &p).unwrap_or_else(|e| panic!("{e}"));
+    assert!(matches!(h.app.session.doc.features.last().map(|f| &f.kind), Some(FeatureKind::Thread { fit_face: true, .. })));
+}
+
 /// Regression for #29900: entering a length parameter (`ScrewDiameter`) in the Custom Diameter
 /// field of a custom tapped hole must keep the parameter expression on apply, recompute the
 /// designation, tap drill and modeled thread when `ScrewDiameter` changes, survive parameter

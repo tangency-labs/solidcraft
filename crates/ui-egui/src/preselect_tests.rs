@@ -2885,9 +2885,7 @@ fn modelled_thread_preview_updates_reports_errors_and_cancels_without_changes() 
     designation(&mut h, "M8x1.3");
     wait_feature_preview(&mut h);
     assert_ne!(h.app.preview.key, first_key, "changing pitch updates the preview before OK");
-    // A size off the shaft's builds now (the thread sets the face to it); a class written for a
-    // hole is refused on a shaft.
-    designation(&mut h, "M8x1.3-6H");
+    designation(&mut h, "M6x1.3");
     for _ in 0..500 {
         h.frames(2);
         if !h.app.preview.busy && h.app.preview.error.is_some() {
@@ -2895,9 +2893,9 @@ fn modelled_thread_preview_updates_reports_errors_and_cancels_without_changes() 
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert!(h.app.preview.error.as_deref().is_some_and(|e| e.contains("not 6H")), "{:?}", h.app.preview.error);
+    assert!(h.app.preview.error.as_deref().is_some_and(|e| e.contains("does not fit")), "{:?}", h.app.preview.error);
     designation(&mut h, "M8x1.3");
-    // The error stays until the new preview starts; wait for it to go, or
+    // The M6 error stays until the new preview starts; wait for it to go, or
     // `wait_feature_preview` would stop at the stale error on a host that schedules the
     // preview a few frames later.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);

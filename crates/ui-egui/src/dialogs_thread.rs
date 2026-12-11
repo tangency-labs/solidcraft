@@ -2163,8 +2163,7 @@ mod contribution_tests {
         let before = app.session.doc.to_json();
         for designation in ["G 1/4", "Rp 1/4"] {
             for modeled in [false, true] {
-                let ask = json!({"face":[13.4,10,5],"designation":designation,"modeled":modeled,"fit_face":false});
-                assert!(app.run("solid.thread", ask).is_err());
+                assert!(app.run("solid.thread", json!({"face":[13.4,10,5],"designation":designation,"modeled":modeled})).is_err());
                 assert_eq!(app.session.doc.to_json(), before);
             }
         }
