@@ -36,7 +36,6 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::extent2d::Extent2d;
-use solidcore::geom::extent3d::Extent3d;
 use solidcore::geom::object::ObjectRef;
 use solidcore::geom::tol::approx_tol3d;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
@@ -2797,9 +2796,10 @@ thread_local! {
 /// the conversion, as does a body needing more than [`MAX_CONTAINMENT_TESTS`] containment tests.
 ///
 /// Each test casts a ray through every face of the body, which takes seconds on a part of a few
-/// thousand. Where the boxes leave one answer, no test is made ([`first_box_holds_the_others`]),
-/// in data SMLib wrote (`trusted`), which lists a region's shells as SMLib keeps them, the
-/// enclosing one first.
+/// thousand. In data SMLib wrote (`trusted`), where the first shell's box holds every other
+/// shell's strictly inside it ([`first_box_holds_the_others`]), no other shell can enclose the
+/// first, so no test could change the order: none is made, the order stays as it is, and the
+/// region is not proven (the boxes do not show that the first shell encloses the others).
 fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep, trusted: bool) -> Result<bool> {
     use solidcore::query::face::p1::calculate_shell_bounding_box;
     let infinite = b.infinite_region();
@@ -2814,7 +2814,7 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep, trusted: bool) -> Re
             continue;
         }
         let mut candidates: Vec<(f64, ShellId)> = Vec::new();
-        let mut boxes: Vec<Extent3d> = Vec::new();
+        let mut boxes: Vec<(Point3, Point3)> = Vec::new();
         for &s in &shells {
             let rec = b.shell(s).map_err(sc("GetShells"))?;
             if !rec.is_faceuse_shell() || !rec.is_closed(b, s).map_err(sc("SmShell::IsClosed"))? {
@@ -2824,7 +2824,7 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep, trusted: bool) -> Re
                 Ok(bx) => {
                     let size = bx.size();
                     candidates.push((size.x * size.y * size.z, s));
-                    boxes.push(bx);
+                    boxes.push((bx.min(), bx.max()));
                 }
                 Err(e) if e.is_unported() => return Err(sc("SmShell::CalculateBoundingBox")(e)),
                 // != SM_SUCCESS: not a candidate
@@ -2833,6 +2833,7 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep, trusted: bool) -> Re
         }
         // Every shell a candidate, so `boxes` in the region's own order.
         if trusted && boxes.len() == shells.len() && first_box_holds_the_others(&boxes) {
+            proven = false;
             continue;
         }
         // stable: equal boxes keep the arrays' order
@@ -2872,14 +2873,10 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep, trusted: bool) -> Re
 
 /// Whether the first of these shells' boxes holds every other strictly inside it: no other shell
 /// can then enclose the first, so the first stays first whatever a test would say.
-fn first_box_holds_the_others(boxes: &[Extent3d]) -> bool {
-    let Some((first, others)) = boxes.split_first() else { return false };
+fn first_box_holds_the_others(boxes: &[(Point3, Point3)]) -> bool {
+    let Some(((lo, hi), others)) = boxes.split_first() else { return false };
     let inside = |lo: f64, hi: f64, a: f64, b: f64| lo < a && b < hi;
-    let (lo, hi) = (first.min(), first.max());
-    others.iter().all(|other| {
-        let (a, b) = (other.min(), other.max());
-        inside(lo.x, hi.x, a.x, b.x) && inside(lo.y, hi.y, a.y, b.y) && inside(lo.z, hi.z, a.z, b.z)
-    })
+    others.iter().all(|(a, b)| inside(lo.x, hi.x, a.x, b.x) && inside(lo.y, hi.y, a.y, b.y) && inside(lo.z, hi.z, a.z, b.z))
 }
 
 #[cfg(test)]

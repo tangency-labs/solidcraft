@@ -290,8 +290,8 @@ fn tests() -> usize {
 }
 
 /// A body SMLib wrote lists its enclosing shell first, and that shell's box holds the others':
-/// it comes back without a containment test. In any other order, or from another modeller, its
-/// order is tested, and the body is the same.
+/// it comes back without a containment test, in the same order, and not proven. In any other
+/// order, or from another modeller, its order is tested and proven, and comes out the same.
 #[test]
 fn a_body_smlib_wrote_outer_shell_first_is_read_without_a_containment_test() {
     let written = to_arrays(&sealed_void()).unwrap();
@@ -302,7 +302,7 @@ fn a_body_smlib_wrote_outer_shell_first_is_read_without_a_containment_test() {
         let before = tests();
         let body = crate::Brep::from_arrays(arrays).unwrap();
         assert_eq!(tests() - before, expected, "{at}");
-        assert!(body.enclosing_shell_order_proven(), "{at}");
+        assert_eq!(body.enclosing_shell_order_proven(), expected > 0, "{at}");
         outer_first(&to_arrays(body.core()).unwrap(), at);
     }
 }
