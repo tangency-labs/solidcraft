@@ -10167,7 +10167,7 @@ fn stretched_torus_file(turn: [[f64; 3]; 3]) -> String {
 fn a_stretched_torus_turned_off_its_seam_keeps_its_volume_and_area() {
     use std::f64::consts::PI;
     let (a, b) = (8.0_f64, 16.0_f64);
-    let h = ((b - a) / (a + b)).powi(2);
+    let h = ((b - a) / (a + b)).det_powi(2);
     let perimeter = PI * (a + b) * (1.0 + 3.0 * h / (10.0 + (4.0 - 3.0 * h).sqrt()));
     let (area, volume) = (2.0 * PI * 30.0 * perimeter, 7680.0 * PI * PI);
     let s2 = std::f64::consts::FRAC_1_SQRT_2;
@@ -10303,9 +10303,9 @@ fn moved_ball_file(r: f64, turn: [[f64; 3]; 3], shift: [f64; 3]) -> String {
 fn a_stretched_ball_moved_far_out_keeps_its_volume_and_area() {
     use std::f64::consts::PI;
     let (a, c) = (10.0_f64, 12.5_f64);
-    let e = (1.0 - (a / c).powi(2)).sqrt();
+    let e = (1.0 - (a / c).det_powi(2)).sqrt();
     let volume = 4.0 / 3.0 * PI * a * a * c;
-    let area = 2.0 * PI * a * a * (1.0 + c / (a * e) * e.asin());
+    let area = 2.0 * PI * a * a * (1.0 + c / (a * e) * e.det_asin());
     let turn = [[0.6, -0.224, 0.768], [0.8, 0.168, -0.576], [0.0, 0.96, 0.28]];
     for (name, shift) in [("turned", [0.0; 3]), ("turned and moved far out", [1.0e5, -2.0e5, 5.0e4])] {
         let imported = step_import(&moved_ball_file(a, turn, shift)).unwrap();
