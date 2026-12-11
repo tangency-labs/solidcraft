@@ -6466,9 +6466,12 @@ fn turn_to_nurbs_in(
         let approx_tol = 0.5 * edge_tol;
         let mut bsc: Option<Curve> = None;
 
-        // Copy pCurve if it's a kind of SmBSplineCurve
-        if let Some(base) = curve_bspline_base(curve) {
-            bsc = Some(Curve::from(base.clone()));
+        // Copy pCurve if it's a kind of SmBSplineCurve. The copy constructor's
+        // GetOrCreateGwNurbPointer makes a missing NURB first: a line or conic whose
+        // NURB was never built would otherwise give a B-spline without one, which the
+        // scaling transform then refuses (status 1001).
+        if let Some(base) = crate::curve::from_parameters::b_spline_part(k, curve)? {
+            bsc = Some(Curve::from(base.into_owned()));
         }
 
         // LiftCurve is pCurve is an SmCrvOnSurf (status ignored)

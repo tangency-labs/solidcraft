@@ -953,6 +953,8 @@ fn face_gaps_for_curve(
                             range,
                             tol / 100.0,
                             [limit, limit],
+                            // (a plane or a cone: no offset to bound through its net)
+                            false,
                         )?
                     } else {
                         None

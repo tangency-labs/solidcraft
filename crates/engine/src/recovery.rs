@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use solidcraft_doc::{Document, drawing};
+use solidcraft_io::design_lock::FileStamp;
 
 use crate::forms_prototype::draft::{self, Draft};
 use crate::{EngineError, Result, Session};
@@ -98,6 +99,24 @@ pub struct Entry {
     pub features: usize,
 }
 
+/// How the design may be saved over its file, kept beside the entry in `<id>.json`: the file as
+/// the app last read or wrote it, and whether it opened it read-only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Saving {
+    #[serde(default)]
+    pub(crate) disk: Option<FileStamp>,
+    #[serde(default)]
+    pub(crate) read_only: bool,
+}
+
+/// `<id>.json` as written.
+#[derive(Serialize)]
+struct Written<'a> {
+    #[serde(flatten)]
+    entry: &'a Entry,
+    saving: Saving,
+}
+
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -112,6 +131,20 @@ const MAX_ENTRY_BYTES: usize = 1 << 20;
 /// Read only bounded, regular-file metadata. The second type check and bounded read
 /// also protect against files changed while the recovery folder is being scanned.
 fn read_entry(path: &Path) -> Option<Entry> {
+    read_json(path)
+}
+
+/// An entry's [`Saving`] (the default for a copy an earlier release wrote).
+pub(crate) fn saving(dir: &Path, id: &str) -> Saving {
+    #[derive(Deserialize)]
+    struct Read {
+        #[serde(default)]
+        saving: Saving,
+    }
+    read_json::<Read>(&file(dir, id, "json")).map(|r| r.saving).unwrap_or_default()
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
     let metadata = fs::metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > MAX_ENTRY_BYTES as u64 {
         return None;
@@ -540,6 +573,7 @@ struct SavedSource {
     path: Option<String>,
     linked_bodies: bool,
     form: Option<FormRevision>,
+    saving: Saving,
 }
 
 impl SavedSource {
@@ -549,6 +583,13 @@ impl SavedSource {
             && self.path == s.path
             && self.linked_bodies == s.linked_bodies
             && self.form == form_revision(s)
+            && self.saving == Saving::of(s)
+    }
+}
+
+impl Saving {
+    fn of(s: &Session) -> Saving {
+        Saving { disk: s.disk, read_only: s.read_only }
     }
 }
 
@@ -622,7 +663,8 @@ impl Snapshot {
             saved_at: unix_now(),
             features: self.source.doc.features.len(),
         };
-        let meta = serde_json::to_vec_pretty(&entry).map_err(|e| EngineError::Other(e.to_string()))?;
+        let meta =
+            serde_json::to_vec_pretty(&Written { entry: &entry, saving: self.source.saving }).map_err(|e| EngineError::Other(e.to_string()))?;
         solidcraft_io::write_atomic(&file(&self.dir, &self.id, "json"), &meta, false).map_err(io)?;
         Ok(left_out)
     }
@@ -697,6 +739,7 @@ impl Autosaver {
                 path: s.path.clone(),
                 linked_bodies: s.linked_bodies,
                 form: form_revision(s),
+                saving: Saving::of(s),
             },
             draft: capture_draft(s),
         }
@@ -709,7 +752,12 @@ impl Autosaver {
 
     fn last_matches(&self, s: &Session) -> bool {
         let Some(source) = &self.last else { return false };
-        if source.visibility != s.visibility || source.path != s.path || source.linked_bodies != s.linked_bodies || source.form != form_revision(s) {
+        if source.visibility != s.visibility
+            || source.path != s.path
+            || source.linked_bodies != s.linked_bodies
+            || source.form != form_revision(s)
+            || source.saving != Saving::of(s)
+        {
             return false;
         }
         let doc = &source.doc;
@@ -901,6 +949,64 @@ mod tests {
         assert!(!d.join(format!("{}.solidcraft", a.id)).exists());
         a.discard();
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A recovered design remembers its file as the crashed app knew it, so Save asks before it
+    /// replaces work written to that file since, instead of overwriting it.
+    #[test]
+    fn a_recovered_design_does_not_overwrite_a_file_written_since() {
+        for written_before_recovery in [true, false] {
+            let d = dir(&format!("newer-file-{written_before_recovery}"));
+            fs::create_dir_all(&d).unwrap();
+            let path = d.join("part.sc").to_string_lossy().to_string();
+            let recovery = d.join("recovery");
+            let boxed = json!({"length": 10, "width": 10, "height": 10});
+            let mut s = Session::default();
+            s.execute("solid.box", &boxed).unwrap();
+            s.execute("file.save_as", &json!({"path": path})).unwrap();
+            s.execute("parameters.add", &json!({"name": "unsaved", "expression": "1 mm"})).unwrap();
+            let mut a = Autosaver::new(&recovery, Duration::ZERO).unwrap();
+            assert!(a.save(&s).unwrap());
+            let id = a.id.clone();
+            drop(a);
+            let write_newer = || {
+                let mut other = Session::default();
+                other.execute("doc.open", &json!({"path": path})).unwrap();
+                other.execute("parameters.add", &json!({"name": "newer", "expression": "2 mm"})).unwrap();
+                other.execute("file.save", &json!({})).unwrap();
+                fs::read(&path).unwrap()
+            };
+            let mut newer = written_before_recovery.then(write_newer);
+            let mut recovered = Session::default();
+            recovered.execute("doc.recover", &json!({"dir": recovery.to_string_lossy(), "id": id})).unwrap();
+            let newer = newer.take().unwrap_or_else(write_newer);
+
+            let saved = recovered.execute("file.save", &json!({}));
+            assert!(matches!(saved, Err(EngineError::FileChangedOnDisk(_))), "{written_before_recovery}: {saved:?}");
+            assert_eq!(fs::read(&path).unwrap(), newer);
+            fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
+    /// With the file as the crashed app left it, a recovered design saves without a question.
+    #[test]
+    fn a_recovered_design_saves_over_its_unchanged_file() {
+        let d = dir("unchanged-file");
+        fs::create_dir_all(&d).unwrap();
+        let path = d.join("part.sc").to_string_lossy().to_string();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+        s.execute("parameters.add", &json!({"name": "unsaved", "expression": "1 mm"})).unwrap();
+        let mut a = Autosaver::new(&d.join("recovery"), Duration::ZERO).unwrap();
+        assert!(a.save(&s).unwrap());
+        let id = a.id.clone();
+        drop(a);
+        let mut recovered = Session::default();
+        recovered.execute("doc.recover", &json!({"dir": d.join("recovery").to_string_lossy(), "id": id})).unwrap();
+        recovered.execute("file.save", &json!({})).unwrap();
+        assert!(!recovered.is_dirty());
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
