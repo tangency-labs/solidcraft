@@ -3124,8 +3124,8 @@ fn intersecting_another_bodys_edge_at_the_same_spot_links_it() {
 
 /// The same for two placements of one part side by side: both copies' bodies have one name, so
 /// the placement tells their edges' points apart, and the same edge of the same copy again is
-/// refused. The touching faces' lines lie on one another and keep main's rule: the second is
-/// refused.
+/// refused. The touching faces' lines lie on one another, and a line already in the sketch counts
+/// wherever it came from: the second is refused.
 #[test]
 fn intersecting_two_placements_links_each_edge_and_refuses_the_touching_face() {
     let mut s = Session::default();
@@ -3152,7 +3152,7 @@ fn intersecting_two_placements_links_each_edge_and_refuses_the_touching_face() {
     assert_eq!(points(&mut s), 2);
     run(&mut s, "sketch.finish", json!({}));
     // The faces at x = 20 touch on the sketch plane: their lines lie on one another, and a line
-    // already in the sketch counts wherever it came from, as on main.
+    // already in the sketch counts wherever it came from.
     run(&mut s, "sketch.create", json!({"plane":"XY","offset":5}));
     run(&mut s, "sketch.intersect", pick(first, "face", [20.0, 10.0, 5.0]));
     let e = s.execute("sketch.intersect", &pick(copy, "face", [20.0, 10.0, 5.0])).unwrap_err().to_string();
@@ -3174,7 +3174,7 @@ fn part_placed_twice() -> (Session, u64, u64) {
 }
 
 /// A sketch line of a part placed twice, both copies crossing the sketch plane at one spot: read
-/// through each placement, each gives its own point, as on main.
+/// through each placement, each gives its own point.
 #[test]
 fn intersecting_a_sketch_line_through_each_placement_gives_two_points() {
     let mut s = Session::default();
@@ -3199,7 +3199,7 @@ fn intersecting_a_sketch_line_through_each_placement_gives_two_points() {
 
 /// An edge linked while its part was placed once names no placement. Copied so the copy's edge
 /// sits on the same spot, the copy's edge picked through its placement is another reference: it
-/// gets its own point, as on main.
+/// gets its own point.
 #[test]
 fn intersecting_a_copys_edge_where_the_part_was_linked_before_it_was_copied() {
     let mut s = Session::default();
@@ -3222,8 +3222,7 @@ fn intersecting_a_copys_edge_where_the_part_was_linked_before_it_was_copied() {
 }
 
 /// A root body's edge intersected first, then a sketch line of a part placed twice, read through
-/// one placement, crossing the plane at the same spot: another reference, its own point, as on
-/// main.
+/// one placement, crossing the plane at the same spot: another reference, its own point.
 #[test]
 fn intersecting_a_placed_sketch_line_where_a_root_edge_was_intersected() {
     let mut s = Session::default();
@@ -3241,6 +3240,31 @@ fn intersecting_a_placed_sketch_line_where_a_root_edge_was_intersected() {
         .execute("sketch.intersect", &json!({"refs":[{"sketch":source,"curve":"post","path":[first]}],"strict_occurrence_references":true}))
         .map_err(|e| e.to_string());
     assert!(r.is_ok(), "{r:?}");
+    let points = inspect(&mut s)["points"].as_array().unwrap().iter().filter(|p| !p["link"].is_null()).count();
+    assert_eq!(points, 2);
+}
+
+/// Two sketch lines of a part placed twice, crossing the sketch plane at one spot, both read
+/// through the same placement: a sketch curve names no body, so on a pick through a placement it
+/// is another reference than any linked point, and each line gives its own point.
+#[test]
+fn intersecting_two_sketch_lines_through_one_placement_gives_two_points() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name":"Part"}));
+    let source = run(&mut s, "sketch.create", json!({"plane":"XZ"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points":[[20,-20],[20,20]],"ids":["post"]}));
+    run(&mut s, "sketch.line", json!({"points":[[10,-10],[30,10]],"ids":["brace"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "occurrence.copy", json!({"component":part["component"],"translate":[50,0,0]}));
+    let first = s.doc.occurrences[0].id;
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    for curve in ["post", "brace"] {
+        let r = s
+            .execute("sketch.intersect", &json!({"refs":[{"sketch":source,"curve":curve,"path":[first]}],"strict_occurrence_references":true}))
+            .map_err(|e| e.to_string());
+        assert!(r.is_ok(), "{curve}: {r:?}");
+    }
     let points = inspect(&mut s)["points"].as_array().unwrap().iter().filter(|p| !p["link"].is_null()).count();
     assert_eq!(points, 2);
 }
@@ -3276,9 +3300,10 @@ fn intersecting_an_edge_again_after_its_part_is_placed_once_is_refused() {
     assert_eq!(points(&mut s), 1);
 }
 
-/// A reference with no body keeps main's position rule: an origin plane intersected under two of
-/// its names gives one line (the line rule), and the Z axis cut where the origin was projected
-/// gives no second point (the point rule for a source with no body).
+/// A reference with no body, picked with no placement, counts what is at that spot: an origin
+/// plane intersected under two of its names gives one line (the line rule), and the Z axis cut
+/// where the origin was projected gives no second point (the point rule for a source with no
+/// body).
 #[test]
 fn intersecting_an_origin_plane_under_another_name_is_refused() {
     let mut s = Session::default();
@@ -3300,8 +3325,8 @@ fn intersecting_an_origin_plane_under_another_name_is_refused() {
 }
 
 /// A body stacked flush on the face a sketch sits on: its section at the sketch plane lies on the
-/// face's border, which the sketch shows from the face. Lines keep main's rule (a line already in
-/// the sketch counts wherever it came from), so the call is refused and the profiles stay as they
+/// face's border, which the sketch shows from the face. A line already in the sketch counts
+/// wherever it came from, so the call is refused and the profiles stay as they
 /// were.
 #[test]
 fn intersecting_a_body_stacked_on_the_sketchs_face_keeps_its_profiles() {
