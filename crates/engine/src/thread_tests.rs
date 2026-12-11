@@ -5875,3 +5875,20 @@ fn saved_iso_metric_design_with_filter_designation_rebuilds() {
         assert_eq!(st.threads[0].series, ThreadItem::CameraFilter);
     }
 }
+
+/// Refs #4085: an automatic modelled thread on a 7 mm shaft used to choose M6
+/// and then refuse the shaft. ISO M7 has a 1 mm pitch. Its threaded solid must
+/// fit inside the original cylinder and contain the cylinder at its minor radius.
+#[test]
+fn automatic_modelled_thread_on_seven_mm_shaft_selects_m7() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter":7,"height":10,"body_name":"Shaft"}));
+    run(&mut s, "solid.thread", json!({"face":[3.5,0,5],"modeled":true}));
+    let threads = run(&mut s, "model.threads", json!({}));
+    assert!(threads["threads"].as_array().unwrap().iter().any(|t| t["designation"] == "M7" && t["body"] == "Shaft"), "{threads}");
+    assert!(s.model.state().body("Shaft").unwrap().body.validity().is_empty());
+    // ISO external minor diameter d3 = d - 17H/12, H = sqrt(3) P / 2.
+    let minor_radius = (7.0 - 17.0 * 3f64.sqrt() / 24.0) / 2.0;
+    let got = exact_volume(&s, "Shaft");
+    assert!(got > PI * minor_radius * minor_radius * 10.0 && got < PI * 3.5 * 3.5 * 10.0, "{got}");
+}
