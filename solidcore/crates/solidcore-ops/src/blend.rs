@@ -106,6 +106,7 @@ mod carry_on;
 mod exact_round;
 mod rim_cone;
 mod room;
+mod wall_carried_down;
 pub use carry_on::{
     carry_on, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause, StepFailure,
 };
@@ -3196,6 +3197,44 @@ fn blend_impl_in(
         if let Some(made) = touching_faces_first(body, asked, options)? {
             return Ok(made);
         }
+        // (not upstream, #29160) a constant round whose edges run tangentially into the foot of
+        // a taller wall, the contact line still under the wall past the edge that touches it,
+        // an event of the geometry ([`wall_carried_down::round_ending_under_a_wall`]: the
+        // kernel's plan). The executives refuse every such round, where the next edge's contact
+        // line runs into the wall's material, so there the round is kept at its radius and
+        // trimmed by the wall carried down, the touch points built with their tangent ends on
+        // local models, and nothing else is tried; on any other edges the plan does not apply
+        // and the blend goes on as before
+        if let Some(made) = wall_carried_down::round_ending_under_a_wall(body, asked, options)? {
+            return Ok(made);
+        }
+    }
+    // (not upstream) an equal chamfer of edges ending on a flat face narrower than the chamfer
+    // that turns into a curved one: the executives would cap it with a wall in that face's
+    // plane, so it is carried on past the face first ([`blend_running_out`])
+    if kind == Blend::Chamfer && in_turn == InTurn::No && setbacks.is_empty() {
+        match blend_running_out(
+            body,
+            order,
+            kind,
+            edges,
+            &each,
+            options.contract,
+            options.judge,
+            true,
+        ) {
+            Ok(Some(made)) => {
+                return Ok(Blended {
+                    dropped: vec![false; edges.len()],
+                    holes: Vec::new(),
+                    made,
+                });
+            }
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e)
+            }
+            Ok(None) | Err(_) => {}
+        }
     }
     let mut crossing = Vec::new();
     // whether a session built an Auto turn other than as the Mitre: where none did, the blend
@@ -3390,6 +3429,7 @@ fn blend_impl_in(
                 &each,
                 options.contract,
                 options.judge,
+                false,
             ) {
                 Ok(Some(made)) => {
                     return Ok(Blended {
@@ -6388,8 +6428,9 @@ fn blend_running_out(
     each: &[f64],
     contract: Contract,
     judge: Option<FinishJudge>,
+    narrow_only: bool,
 ) -> Result<Option<Vec<usize>>> {
-    use solidcore::blend::run_out::{plan, RunOutKind};
+    use solidcore::blend::run_out::{plan, plan_past_narrow_ends, RunOutKind};
     let kind = match kind {
         Blend::Chamfer => RunOutKind::Chamfer,
         Blend::Round => RunOutKind::Round,
@@ -6416,7 +6457,12 @@ fn blend_running_out(
                 _ => return Ok(Ok(None)),
             }
         }
-        let Some(plans) = plan(k, b, &picked, kind, each)? else {
+        let planned = if narrow_only {
+            plan_past_narrow_ends(k, b, &picked, kind, each)?
+        } else {
+            plan(k, b, &picked, kind, each)?
+        };
+        let Some(plans) = planned else {
             return Ok(Ok(None));
         };
         let expect = blend_expect(k, b, contract)?.judged_by(judge);

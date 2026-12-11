@@ -1652,3 +1652,21 @@ fn a_plane_dimension_fades_edge_on_and_its_text_drags_on_its_plane() {
     h.frames(3);
     assert!(crate::dim_view::model_drawn().iter().all(|d| d.0 != plane), "{:?}", crate::dim_view::model_drawn());
 }
+
+/// A joint picked in the browser is no part of the view's selection, yet Delete takes it: the
+/// ring's Delete and a mouse gesture's are on whenever the Delete key has something to act on.
+#[test]
+fn the_rings_delete_is_on_for_a_joint_picked_in_the_browser() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    h.step(&json!({"click": {"handle": "row:Hinge"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.tree.picked_joints, [hinge]);
+    assert!(!h.app.session.has_selection());
+    let ring = crate::context_menu::radial_items(&h.app).into_iter().find(|i| i.id == "ui.delete").unwrap();
+    assert!(ring.enabled, "the ring's Delete");
+    assert!(crate::mouse_gesture::item(&h.app, "delete").unwrap().enabled, "a gesture's Delete");
+    crate::context_menu::run_item(&mut h.app, &ring, egui::pos2(300.0, 300.0));
+    h.frames(3);
+    assert!(h.app.session.doc.assembly.joints.iter().all(|j| j.id != hinge));
+}

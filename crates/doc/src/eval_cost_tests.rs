@@ -233,6 +233,24 @@ fn plan_meshes<R>(f: impl FnOnce() -> R) -> (R, usize) {
     (result, PLAN_MESHES.with(Cell::get) - before)
 }
 
+thread_local! {
+    static PLANNED_MESHES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A reference mesh made on this thread from the display plan made already, the body not planned
+/// again for it.
+pub(super) fn count_planned_mesh() {
+    PLANNED_MESHES.with(|c| c.set(c.get() + 1));
+}
+
+/// Run `f` and return its result alongside the reference meshes made on this thread while it ran
+/// from a display plan made already.
+pub(super) fn planned_meshes<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    let before = PLANNED_MESHES.with(Cell::get);
+    let result = f();
+    (result, PLANNED_MESHES.with(Cell::get) - before)
+}
+
 /// A search on this thread through all of a design's features for one.
 pub(crate) fn count_feature_search() {
     count(|c| c.feature_searches += 1);
@@ -3943,6 +3961,7 @@ fn a_pattern_replays_every_grouped_thread_pick_on_its_named_body() {
                 components: Vec::new(),
                 occurrences: Vec::new(),
                 join: false,
+                blend_copies_together: false,
             },
             None,
         )
@@ -4008,6 +4027,7 @@ fn a_patterned_modelled_thread_reuses_its_final_check() {
                 components: Vec::new(),
                 occurrences: Vec::new(),
                 join: false,
+                blend_copies_together: false,
             },
             None,
         )
@@ -4108,6 +4128,7 @@ fn pattern_along_x(feature: u64) -> FeatureKind {
         components: Vec::new(),
         occurrences: Vec::new(),
         join: false,
+        blend_copies_together: false,
     }
 }
 
@@ -7643,6 +7664,7 @@ fn unrelated_earlier_edits_keep_downstream_cosmetic_threads_and_pattern_cached()
                 components: Vec::new(),
                 occurrences: Vec::new(),
                 join: false,
+                blend_copies_together: false,
             },
             Some("PatternB"),
         )
@@ -7888,6 +7910,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
                 components: Vec::new(),
                 occurrences: Vec::new(),
                 join: false,
+                blend_copies_together: false,
             },
             Some("PatternC"),
         )
@@ -8018,6 +8041,7 @@ fn editing_external_sketch_line_axis_invalidates_revolve_and_pattern_cache() {
         components: Vec::new(),
         occurrences: Vec::new(),
         join: false,
+        blend_copies_together: false,
     };
 
     // 1. Same-component external axis sketch: unrelated edit stays cached; editing axis sketch
@@ -10806,6 +10830,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 components: Vec::new(),
                 occurrences: Vec::new(),
                 join: false,
+                blend_copies_together: false,
             },
             Some("BaseHolePattern"),
         )
@@ -11351,6 +11376,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     components: Vec::new(),
                     occurrences: Vec::new(),
                     join: false,
+                    blend_copies_together: false,
                 },
                 None,
             )
@@ -11438,6 +11464,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     components: Vec::new(),
                     occurrences: Vec::new(),
                     join: false,
+                    blend_copies_together: false,
                 },
                 None,
             )
@@ -12987,6 +13014,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     components: Vec::new(),
                     occurrences: Vec::new(),
                     join: false,
+                    blend_copies_together: false,
                 },
                 Some("Pat"),
             )
@@ -13261,6 +13289,7 @@ fn through_all_extrude_with_explicit_targets_reuses_cache_when_unrelated_body_ch
                     components: Vec::new(),
                     occurrences: Vec::new(),
                     join: false,
+                    blend_copies_together: false,
                 },
                 Some("Pat"),
             )
@@ -15444,6 +15473,243 @@ fn counted_states_are_states_the_cache_already_holds_weakly() {
     all_noted(&model, "after live frames and a Move");
 }
 
+/// A plate with a hole whose floor is rounded, the hole and its round in a rectangular pattern
+/// of `count` copies along X (#27889's plate, smaller), made as a new pattern is: its copies'
+/// rounds blended together (`blend_copies_together`).
+fn plate_of_rounded_holes(count: usize) -> Document {
+    let mut doc = Document::new("rounded holes");
+    block(&mut doc, "Plate", Vec3::new(0.0, 0.0, 0.0), [12.0 * count as f64 + 8.0, 20.0, 10.0]);
+    let hole: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "hole", "position": [10, 10, 10], "direction": [0, 0, -1], "diameter": "6", "depth": "7",
+    }))
+    .unwrap();
+    let hole = doc.add_feature(hole, Some("Hole")).unwrap();
+    let round = FeatureKind::Fillet {
+        faces: Vec::new(),
+        edges: vec![Position(Vec3::new(13.0, 10.0, 3.0))],
+        radius: "2".into(),
+        body: None,
+        style: Default::default(),
+        fit: Default::default(),
+        corner: Default::default(),
+        setbacks: Vec::new(),
+        turn: Default::default(),
+        tangent_chain: false,
+        edge_radii: Vec::new(),
+    };
+    let round = doc.add_feature(round, Some("HoleFloor")).unwrap();
+    let pattern: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "pattern", "features": [hole, round],
+        "pattern": {"type": "rectangular", "dir1": [1, 0, 0], "count1": count.to_string(), "spacing1": "12"},
+        "blend_copies_together": true,
+    }))
+    .unwrap();
+    doc.add_feature(pattern, Some("Holes")).unwrap();
+    doc
+}
+
+/// #27889: a pattern's copies of a round that cannot meet are blended in one call after the
+/// first, not one after the other, and the body is the one the copy-by-copy blends make: the
+/// same faces, each under the same name (a name and the centre of the face it names, compared
+/// pair by pair, so two copies that swapped names would fail), volume and warnings. Each blend rebuilds the whole body, so one per
+/// copy grew with the copies (96 copies of a hole's round took 85 s). Blending one copy at a time
+/// (the together path switched off) is the reference; the count of copies blended together tells
+/// the two paths apart, as the shape alone would not.
+#[test]
+fn a_patterns_copies_of_a_round_are_blended_together_as_one_by_one_would() {
+    type Shape = (Vec<(String, usize, i64, Vec<String>)>, Vec<(Option<String>, Option<String>)>);
+    // Each face's name with the centre of the face it names, so a name is compared with its face.
+    let named = |m: &Model| -> Vec<(String, Vec3)> {
+        let b = &m.state().bodies[0];
+        let (names, centres) = (crate::naming::face_names(b), crate::naming::face_centres(b).unwrap());
+        assert_eq!(names.len(), centres.len());
+        let mut v: Vec<(String, Vec3)> = names.iter().cloned().zip(centres).collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    };
+    let shape = |m: &Model| -> Shape {
+        let bodies = m
+            .state()
+            .bodies
+            .iter()
+            .map(|b| {
+                let v = (kernel::measure(&b.body).unwrap().volume * 1e6).round() as i64;
+                (b.name.clone(), b.body.face_count(), v, (*crate::naming::face_names(b)).clone())
+            })
+            .collect();
+        (bodies, m.results.iter().map(|r| (r.error.clone(), r.warning.clone())).collect())
+    };
+    let run = |doc: &Document, min: usize| {
+        super::FILLET_COPIES_TOGETHER_MIN.with(|c| c.set(min));
+        super::FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(0));
+        let mut m = Model::new();
+        m.evaluate(doc);
+        super::FILLET_COPIES_TOGETHER_MIN.with(|c| c.set(super::FILLET_COPIES_TOGETHER));
+        (shape(&m), named(&m), super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get))
+    };
+    let doc = plate_of_rounded_holes(5);
+    let (one_by_one, one_by_one_faces, none) = run(&doc, usize::MAX);
+    let (together, together_faces, blended) = run(&doc, super::FILLET_COPIES_TOGETHER);
+    assert!(one_by_one.1.iter().all(|(e, _)| e.is_none()), "{:?}", one_by_one.1);
+    assert_eq!(none, 0);
+    // Five holes, the original and four copies: the first copy on its own, the other three together.
+    assert_eq!(blended, 3);
+    // The same faces under the same names; the joint blend lists them in another order.
+    let sorted = |s: &Shape| -> Shape {
+        let mut s = s.clone();
+        for b in &mut s.0 {
+            b.3.sort();
+        }
+        s
+    };
+    assert_eq!(sorted(&together), sorted(&one_by_one));
+    // and each name on the same face: its centre where one by one puts it (within 0.05 mm of the
+    // meshed centroid), so names swapped between copies fail here
+    assert_eq!(together_faces.len(), one_by_one_faces.len());
+    for ((name, at), (_, want)) in together_faces.iter().zip(&one_by_one_faces) {
+        assert!((*at - *want).length() < 0.05, "`{name}` names the face at {at:?}, one by one at {want:?}");
+    }
+    // Each copy rounded its hole's floor: one face per round more than the holes alone make.
+    let holes_only = {
+        let mut d = doc.clone();
+        let round = d.features.iter().find(|f| matches!(f.kind, FeatureKind::Fillet { .. })).unwrap().id;
+        d.feature_mut(round).unwrap().suppressed = true;
+        let mut m = Model::new();
+        m.evaluate(&d);
+        m.state().bodies[0].body.face_count()
+    };
+    assert_eq!(together.0[0].1, holes_only + 5, "{together:?}");
+    // Each copy's round is named after the edge it rounds, as the original's is, not by its place
+    // in the face order (`F4:face:12`), which the order of the blends changes.
+    let pattern = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Pattern { .. })).unwrap().id;
+    let hole = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Hole { .. })).unwrap().id;
+    // Copy k's round is the face at copy k's hole (12 mm along per copy), so its name leads a
+    // saved pick to that copy and no other.
+    for k in 1..=4 {
+        let want = format!("F{pattern}:blend(F{hole}:bore:base@F{pattern}.{k}|F{hole}:bore:side:0@F{pattern}.{k})");
+        let at = together_faces.iter().find(|(n, _)| *n == want).map(|(_, c)| *c);
+        let hole_at = Vec3::new(10.0 + 12.0 * f64::from(k), 10.0, 0.0);
+        assert!(at.is_some_and(|c| (Vec3::new(c.x, c.y, 0.0) - hole_at).length() < 0.2), "`{want}` at {at:?}, not at copy {k}'s hole");
+    }
+    assert!(!together.0[0].3.iter().any(|n| n.contains(":face:")), "{:?}", together.0[0].3);
+}
+
+/// #27889: copies whose rounds sit on one shared face (a round on each hole's rim, all on the
+/// plate's top) are not blended together, and the shortcut finds that before it blends any copy,
+/// so no blend is made twice. It once blended the first copy, then saw the copies meet and left
+/// it to the one-by-one path, which blended that copy again: a chamfer pattern of 96 holes took
+/// 1.7 % longer than before.
+#[test]
+fn copies_of_a_round_on_one_shared_face_are_left_to_the_one_by_one_path_without_extra_work() {
+    let mut doc = plate_of_rounded_holes(5);
+    let round = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Fillet { .. })).unwrap().id;
+    if let FeatureKind::Fillet { edges, radius, .. } = &mut doc.feature_mut(round).unwrap().kind {
+        // the rim, on the plate's top
+        *edges = vec![Position(Vec3::new(13.0, 10.0, 10.0))];
+        *radius = "1".into();
+    }
+    super::FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(0));
+    super::FILLET_FIRST_COPIES_REDONE.with(|c| c.set(0));
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert_eq!(super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get), 0);
+    assert_eq!(super::FILLET_FIRST_COPIES_REDONE.with(Cell::get), 0);
+    // every rim is rounded: the five holes' rims add a face each
+    let faces = model.state().bodies[0].body.face_count();
+    let holes_only = {
+        let mut d = doc.clone();
+        d.feature_mut(round).unwrap().suppressed = true;
+        let mut m = Model::new();
+        m.evaluate(&d);
+        m.state().bodies[0].body.face_count()
+    };
+    assert_eq!(faces, holes_only + 5);
+}
+
+/// #27889: copies whose joint call would pass the kernel more picks than one blend call takes
+/// (1000) go one by one, and the shortcut sees that before it resolves a pick or blends a copy,
+/// so no copy is blended twice. The limit is lowered for the test: 4 holes, the original and 3
+/// copies, and the 2 copies after the first one pick over a limit of 1. Without the check the 2
+/// were blended together (the kernel takes 2), and past the real limit the kernel refused them after the first copy's blend.
+#[test]
+fn copies_past_the_kernels_pick_limit_are_left_to_the_one_by_one_path_without_extra_work() {
+    let doc = plate_of_rounded_holes(4);
+    super::FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(0));
+    super::FILLET_FIRST_COPIES_REDONE.with(|c| c.set(0));
+    super::KERNEL_MAX_PICKS_FOR_TESTS.with(|c| c.set(1));
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    super::KERNEL_MAX_PICKS_FOR_TESTS.with(|c| c.set(super::KERNEL_MAX_PICKS));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert_eq!(super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get), 0);
+    assert_eq!(super::FILLET_FIRST_COPIES_REDONE.with(Cell::get), 0);
+}
+
+/// #27889: a pattern saved before its copies' rounds were blended together (no
+/// `blend_copies_together` in the file) blends them one by one, as it did, so the rounds keep the
+/// names by place they were saved with (`F<pattern>:face:<k>`, the face's place in the body, which
+/// a joint blend changes), and a later feature that picks one of them by that name works on the
+/// same face. Here a Delete Face picks copy 2's round by its name, with its point put on copy 3's
+/// round on purpose, so that only the name can take it to copy 2's: afterwards the floor of the
+/// second copy's hole is sharp again and the other rounds are still there.
+#[test]
+fn an_older_patterns_copies_keep_their_names_by_place_for_a_later_pick() {
+    let mut doc = plate_of_rounded_holes(5);
+    let pattern = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Pattern { .. })).unwrap().id;
+    if let FeatureKind::Pattern { blend_copies_together, .. } = &mut doc.feature_mut(pattern).unwrap().kind {
+        *blend_copies_together = false;
+    }
+    let near = |centres: &[Vec3], p: Vec3| centres.iter().any(|c| (*c - p).length() < 0.2);
+    let (copy2, copy3) = (Vec3::new(34.0, 10.0, 3.9), Vec3::new(46.0, 10.0, 3.9));
+    super::FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(0));
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert_eq!(super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get), 0, "an older pattern blends its copies one by one");
+    let b = &m.state().bodies[0];
+    let (names, centres) = ((*crate::naming::face_names(b)).clone(), crate::naming::face_centres(b).unwrap());
+    let at = centres.iter().position(|c| (*c - copy2).length() < 0.2).expect("copy 2's round");
+    let name = names[at].clone();
+    // The name the one-by-one blends give copy 2's round on main: its place in the body. Blended
+    // together, the round is made earlier and would be `face:2`, so a design saved on main would
+    // pick another face.
+    assert_eq!(name, format!("F{pattern}:face:6"), "copy 2's round keeps the name by place main gives it");
+    let unround = FeatureKind::DeleteFace { faces: vec![crate::FacePick(copy3)], body: None, heal: true, grow: false };
+    let unround = doc.add_feature(unround, Some("Unround")).unwrap();
+    doc.feature_mut(unround).unwrap().face_names = vec![name.clone()];
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+    let centres = crate::naming::face_centres(&m.state().bodies[0]).unwrap();
+    assert!(!near(&centres, copy2), "`{name}` took copy 2's round away");
+    for k in [1.0, 3.0, 4.0] {
+        assert!(near(&centres, Vec3::new(10.0 + 12.0 * k, 10.0, 3.9)), "copy {k}'s round is still there");
+    }
+}
+
+/// #27889: a new pattern (`blend_copies_together`) blends its copies' rounds together, and an
+/// older one, the same pattern without it, one by one; both build the same body.
+#[test]
+fn only_a_new_pattern_blends_its_copies_together_and_both_build_one_body() {
+    let new = plate_of_rounded_holes(5);
+    let mut old = new.clone();
+    let pattern = old.features.iter().find(|f| matches!(f.kind, FeatureKind::Pattern { .. })).unwrap().id;
+    if let FeatureKind::Pattern { blend_copies_together, .. } = &mut old.feature_mut(pattern).unwrap().kind {
+        *blend_copies_together = false;
+    }
+    let run = |doc: &Document| {
+        super::FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(0));
+        let mut m = Model::new();
+        m.evaluate(doc);
+        let b = &m.state().bodies[0];
+        let v = (kernel::measure(&b.body).unwrap().volume * 1e6).round() as i64;
+        ((b.body.face_count(), v), super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get))
+    };
+    let ((new_shape, together), (old_shape, one_by_one)) = (run(&new), run(&old));
+    assert_eq!((together, one_by_one), (3, 0));
+    assert_eq!(new_shape, old_shape);
+}
+
 /// [`super::parallel_tapped_wall`] as it was before #28618, which read the extent of every
 /// cylindrical face of a body from its mesh before testing it; and how many faces it read.
 fn tapped_wall_before(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64, reach: f64) -> (Vec<(f64, f64, Vec3)>, usize) {
@@ -15942,6 +16208,65 @@ mod plan_mesh_once_tests {
         let first = fresh("Body1", &body);
         let (_, evaluated) = plan_meshes(|| first.plan_mesh_at(DisplayQuality::Normal));
         assert_eq!(evaluated, 1, "no reference mesh made yet: the plan is evaluated, as before");
+    }
+
+    /// A reference mesh asked for after the Normal plan is made takes that plan, and is to the bit
+    /// the one a body that plans again for it has; a plan at another level is not taken. The two
+    /// bodies are made apart: the kernel's recent meshes answer for a record meshed before.
+    #[test]
+    fn a_reference_mesh_takes_the_normal_plan_made_before_it() {
+        let seed = 0x5EED_0230_0000_0001;
+        for ((name, body), (_, again)) in bodies(seed, 8).into_iter().zip(bodies(seed, 8)) {
+            let old = fresh(&name, &again).mesh();
+            let mb = fresh(&name, &body);
+            mb.warm_plan_in_place(DisplayQuality::Fine);
+            mb.warm_plan_in_place(DisplayQuality::Normal);
+            let (mesh, taken) = planned_meshes(|| mb.mesh());
+            assert_eq!(taken, 1, "{name}");
+            assert_eq!(bits(&mesh), bits(&old), "{name}");
+
+            let fine = fresh(&name, &body);
+            fine.warm_plan_in_place(DisplayQuality::Fine);
+            let (mesh, taken) = planned_meshes(|| fine.mesh());
+            assert_eq!(taken, 0, "{name}: no plan at the reference mesh's tolerance");
+            assert_eq!(bits(&mesh), bits(&old), "{name}");
+        }
+        // A body with no plan is meshed as ever.
+        let mesh_body = kernel::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]).unwrap();
+        let mb = fresh("Mesh", &mesh_body);
+        mb.warm_plan_in_place(DisplayQuality::Normal);
+        let (mesh, taken) = planned_meshes(|| mb.mesh());
+        assert!(taken == 0 && bits(&mesh) == bits(&fresh("Mesh", &mesh_body).mesh()));
+    }
+
+    /// A placed copy's mesh takes its definition's plan, made once for every copy where the
+    /// definition stands, and is the mesh it was to the bit; no moved plan is made for it.
+    #[test]
+    fn a_placed_copys_mesh_takes_its_definitions_plan() {
+        let m = crate::rigid(Vec3::new(10.0, 20.0, 30.0), Vec3::ZERO, Vec3::Z, 0.7);
+        let body = || kernel::cylinder(Vec3::ZERO, Vec3::Z, 2.0, 8.0).unwrap();
+        let copies = || {
+            let source = fresh("Part", &body());
+            let moved = kernel::transform_matrix(&source.body, m).unwrap();
+            [0, 1].map(|_| {
+                let mut p = fresh("Copy", &moved);
+                p.mesh_placement = Some(Arc::new(PlacedMesh::new(&source, &m).unwrap()));
+                p
+            })
+        };
+        let old = copies().map(|c| c.mesh());
+        let new = copies();
+        let (meshes, taken) = planned_meshes(|| {
+            new.each_ref().map(|c| {
+                c.warm_plan_in_place(DisplayQuality::Normal);
+                c.mesh()
+            })
+        });
+        assert_eq!(taken, 1, "the definition is planned and meshed once");
+        for ((mesh, old), copy) in meshes.iter().zip(&old).zip(&new) {
+            assert_eq!(bits(mesh), bits(old));
+            assert!(copy.plan[DisplayQuality::Normal.index()].get().is_none(), "the plan is not moved to the copy");
+        }
     }
 
     /// The bench's bodies: the fixed-seed solids, a plate with a grid of 20 holes cut through it and

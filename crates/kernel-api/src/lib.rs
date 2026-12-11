@@ -72,6 +72,7 @@ pub mod mesh_fit;
 pub mod modelling;
 pub mod nets;
 pub mod picks;
+pub mod pipe;
 pub mod planar;
 pub mod points;
 pub mod probe;
