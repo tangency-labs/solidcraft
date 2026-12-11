@@ -757,7 +757,7 @@ mod imp {
                     let at = at.map(|[x, y, z]| format!(" at ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();
                     KernelError::Invalid(format!("the {what}'s swept corner{at} is not built: {why}"))
                 }
-                SmError::TooLarge { size, kind, at, face, why, builds } => {
+                SmError::TooLarge { size, kind, at, face, why, builds, below } => {
                     let mut beside = match at {
                         Some([x, y, z]) => format!(", at the edge at ({x:.3}, {y:.3}, {z:.3})"),
                         None => String::new(),
@@ -773,7 +773,10 @@ mod imp {
                     // A size solidcore built at is named as one it builds at; else its estimate of
                     // the largest that fits, or none where that estimate was built and refused (0).
                     let fits = match kind {
-                        _ if !(size > 0.0) => String::new(),
+                        _ if !(size > 0.0) => below.filter(|v| v.is_finite() && *v > 0.0).map(|limit| format!(
+                            "; the geometry limits the {} to {} mm; a smaller size may still fail at corners",
+                            kind.word(), crate::blend::trimmed_mm(limit)
+                        )).unwrap_or_default(),
                         solidcraft_smlib::FitKind::Scale => format!("; {}", crate::blend::scale_fit_note(size)),
                         kind if builds => format!("; {}", crate::blend::built_fit_note(kind.word(), size)),
                         kind => format!("; {}", crate::blend::largest_fit_note(kind.word(), size)),
