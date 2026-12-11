@@ -712,6 +712,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             components: pat_components,
             occurrences: _,
             join: _,
+            blend_copies_together: _,
         } => {
             if !no_attachments(f) || !pat_components.is_empty() || doc.is_component_pattern(f.id) || !placements.is_empty() {
                 return false;
@@ -1237,6 +1238,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         touching,
         keep_removed,
         kept_names,
+        requested_kept_names: _, // Naming provenance never changes evaluated geometry.
         shell_piece_order,
         kernel_piece_order,
         least_face_piece_order,

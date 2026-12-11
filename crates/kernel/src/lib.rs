@@ -218,6 +218,16 @@ pub enum Which {
     Stub,
 }
 
+/// The kernel providing the sampled-path and cage queries for a pipe sweep.
+pub fn pipe_geometry() -> Result<&'static dyn solidcraft_kernel_api::pipe::PipeGeometry> {
+    match which(solidcraft_kernel_api::OpKind::Sweep) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(&solidcraft_kernel_solidcore::backend::Solidcore),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(KernelError::Failed(stub::NO_KERNEL.into())),
+    }
+}
+
 /// The kernel that runs `op`. Only solidcore is compiled in, so it runs every operation; the stub
 /// build has none. Marks `op`'s family used on this thread ([`result_versions::take_used`]).
 #[must_use]

@@ -69,7 +69,7 @@ use crate::error::{ignore_status, ignored, EntityRef, Failure, Result, SolidErro
 use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::ObjectRef;
-use crate::geom::tol::{xsect_tol_3d_from_zones, zone_tol3d, ScaledZero, LARGE_SMALL_SIZE_RATIO};
+use crate::geom::tol::{gap_past_bound, xsect_tol_3d_from_zones, zone_tol3d, ScaledZero};
 use crate::intersect::point_class::{
     object_zone_tol_3d, BrepMergeWithIdentity, ClassGeometry, ClassObject, ClassObjectKind,
     MergeOutputs, PointClassType as Pc, PointClassification, Precedence,
@@ -145,6 +145,30 @@ fn refuse_covered_edge(k: &Kernel, curve: &Curve, interval: &Extent1d, tol: f64)
         ));
     }
     Ok(())
+}
+
+/// The refusal a measured merge gap earns: a construction's tolerances come from its two
+/// inputs' certificates, so a gap past their sum, or one with no certificate (a NaN),
+/// refutes one of them (validity §8); imported data and a read-only adapter keep upstream's
+/// growth. Equality is within the bound.
+fn gap_past_merge_bound(bounds_growth: bool, gap: f64, bound: f64) -> Option<BooleanFailure> {
+    (bounds_growth && gap_past_bound(gap, bound)).then_some(BooleanFailure::EdgeMergeOverreaches {
+        needed: gap,
+        limit: bound,
+    })
+}
+
+/// Whether topology handle `edge` is a seam of its surface (`SmEdge::IsSeam`,
+/// [`crate::topology::vertex::is_seam_edge`]). A seam edge stands for the surface's own
+/// parameter seam, not for an intersection S1 ∩ S2, so a curve the merge runs along it is
+/// not a second representation of the edge's exact curve: their distance is the merge's
+/// own identification of the two, not a gap between two certificates (validity §8). An
+/// adapter that cannot resolve topology keeps the bounded rule.
+fn edge_is_seam<O: ClassObject>(geometry: &impl ClassGeometry<O>, edge: O) -> bool {
+    let Some((b, EntityRef::Edge(e))) = geometry.topology_entity(edge) else {
+        return false;
+    };
+    crate::topology::vertex::is_seam_edge(b, e).unwrap_or(false)
 }
 
 /// Peer supplied through legacy handle metadata or an explicitly linked local pair.
@@ -1016,7 +1040,8 @@ impl<O: ClassObject> CurveClassification<O> {
     }
 
     /// The face branch of `MergeInterval`: a trimmed copy of the interval (and of the
-    /// UV curve) becomes an edge between the face's vertex sectors at its ends.
+    /// UV curve) becomes an edge between the face's vertex sectors at its ends; a bounded
+    /// merge refuses a surface gap past the two entities' tolerances (validity §8).
     #[allow(clippy::too_many_lines)] // upstream's branch, in one piece
     fn merge_face_interval(
         &mut self,
@@ -1102,7 +1127,16 @@ impl<O: ClassObject> CurveClassification<O> {
                     )?
                     .distance;
 
-                // increase the EdgeTol value as needed
+                // Validity §8: the curve and the face's surface stand for the same exact
+                // intersection, so their distance is at most the sum of their tolerances.
+                // A precise gap past it refutes one certificate; the edge is not grown.
+                if let Some(failure) = gap_past_merge_bound(
+                    a.growth_is_bounded(),
+                    max_dist_to_surf,
+                    face_src_curve_xsect_tol_3d,
+                ) {
+                    return Err(SolidError::boolean(OP, failure));
+                }
                 if max_dist_to_surf > face_src_curve_xsect_tol_3d {
                     with_gap_zone_tol_3d = zone_tol3d(
                         a.kernel(),
@@ -1245,7 +1279,9 @@ impl<O: ClassObject> CurveClassification<O> {
     }
 
     /// The coincident-edge branch of `MergeInterval`: the edge tolerance grows to the
-    /// largest gap between the interval and the edge.
+    /// largest gap between the interval and the edge; a bounded merge refuses a gap past the
+    /// two curves' tolerances instead (validity §8). A curve merged along a seam edge is not
+    /// the edge's second representation, so that edge keeps upstream's growth.
     fn merge_edge_interval(
         &mut self,
         a: &mut impl Imprint<O>,
@@ -1264,6 +1300,9 @@ impl<O: ClassObject> CurveClassification<O> {
         let mut d_end = edge_interval.max();
         let edge_zone_tol_3d = object_zone_tol_3d(a.kernel(), a.geometry(), Some(e))?;
         let xsect_tol_3d = xsect_tol_3d_from_zones(a.kernel(), src_zone_tol_3d, edge_zone_tol_3d);
+        // A seam edge stands for the surface's seam, not for S1 ∩ S2: the merge's distance
+        // to it is its own identification, so it keeps upstream's growth (validity §8).
+        let bounds_growth = a.growth_is_bounded() && !edge_is_seam(a.geometry(), e);
 
         let new_tolerance = {
             let k = a.kernel();
@@ -1317,6 +1356,14 @@ impl<O: ClassObject> CurveClassification<O> {
                             None,
                         )?
                         .distance;
+                    // Validity §8: the two curves stand for the same exact intersection, so
+                    // their distance is at most the sum of their tolerances. A precise gap
+                    // past it refutes one certificate; the edge is not grown to cover it.
+                    if let Some(failure) =
+                        gap_past_merge_bound(bounds_growth, max_dist_to_edge, xsect_tol_3d)
+                    {
+                        return Err(SolidError::boolean(OP, failure));
+                    }
                     Some(zone_tol3d(
                         k,
                         src_zone_tol_3d + (max_dist_to_edge - xsect_tol_3d),
@@ -1340,19 +1387,10 @@ impl<O: ClassObject> CurveClassification<O> {
                 .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::EdgeWithoutCurve))?;
             refuse_covered_edge(a.kernel(), curve, &edge_interval, proposed)?;
         }
-        // set the new edge tolerance, unless the measured gap grows it to one the kernel's own
-        // check refuses (not upstream, #23570): a curve that far from the edge does not run
-        // along it. A tolerance the source or the edge already carries is inherited, not grown
-        // (the rule for inherited tolerances is #23891).
+        // set the new edge tolerance, which the merge's gap refusal has already bounded; a
+        // tolerance the source or the edge already carries is inherited, not grown (the rule
+        // for inherited tolerances is #23891).
         if let Some(tol) = new_tolerance {
-            if let Some(limit) = a.boolean_edge_tolerance_limit() {
-                if tol >= limit && src_zone_tol_3d.max(edge_zone_tol_3d) < limit {
-                    return Err(SolidError::boolean(
-                        OP,
-                        BooleanFailure::EdgeMergeOverreaches { needed: tol, limit },
-                    ));
-                }
-            }
             a.set_edge_tolerance(e, tol)?;
         }
 
@@ -1486,11 +1524,16 @@ pub trait MergeIntervalBrep<O>: ClassGeometryMut<O> {
     ) -> Option<MergeContextWithIdentity<'_, O>> {
         self.merge_context(object).map(Into::into)
     }
-    /// Not upstream (#23570): the body tolerance of the result a two-B-rep boolean merges into
-    /// (its operands' larger one, which the result takes); `None` for any other caller of the
-    /// merge.
-    fn boolean_result_tolerance(&self) -> Option<f64> {
-        None
+    /// Not upstream (#23891): whether the merge's tolerance growth is bounded by the two
+    /// inputs' certificates (validity §8). `true` for a construction, whose curves and
+    /// surfaces stand for the same exact entities within their stored tolerances; `false`
+    /// for the seam merge, the curve imprint (which also serves read-time healing of
+    /// imported data), the self-merge of a body's own self-intersection curves, and a
+    /// read-only adapter, which keep upstream's growth (`BrepSeamObjects`,
+    /// `MergeCurvesWorld`, `SelfMergeObjects`). A bounded merge refuses a gap past the
+    /// sum.
+    fn growth_is_bounded(&self) -> bool {
+        true
     }
 }
 
@@ -1604,12 +1647,14 @@ pub(super) trait Imprint<O: ClassObject> {
     ) -> Result<(O, Option<O>)>;
     /// `pEdge->SetTolerance(tol)` (defaults: only if larger, cascade to boundaries).
     fn set_edge_tolerance(&mut self, edge: O, tolerance: f64) -> Result<()>;
-    /// Not upstream (#23570): in a two-B-rep boolean, the edge tolerance pointer test 59 refuses
-    /// on its result ([`LARGE_SMALL_SIZE_RATIO`] times the result's body tolerance); `None`
-    /// anywhere else (seam splitting, healing, a curve imprint, a read-only adapter), where the
-    /// merge grows an edge's tolerance as upstream does. The rest of validity §8's rule at the
-    /// imprint's growth sites (a built result's tolerance is its certified bound) is #23891.
-    fn boolean_edge_tolerance_limit(&self) -> Option<f64>;
+    /// Not upstream (#23891): whether the merge's tolerance growth is bounded by the two
+    /// inputs' certificates (validity §8). If it is, the merge refuses a measured gap past
+    /// the sum of the two entities' tolerances (`EdgeMergeOverreaches`) instead of growing
+    /// an edge to cover it. Imported data, a self-merge of the body's own
+    /// self-intersection curves, a read-only adapter and an adapter whose construction
+    /// does not carry its own approximation error keep upstream's growth
+    /// ([`MergeIntervalBrep::growth_is_bounded`]).
+    fn growth_is_bounded(&self) -> bool;
     /// `pVertex->SetExact(exact)`.
     fn set_vertex_exact(&mut self, vertex: O, exact: bool) -> Result<()>;
     /// `pVertex->RefreshTolerance(FALSE)`.
@@ -1757,8 +1802,9 @@ impl<O: ClassObject, G: ClassGeometry<O>> Imprint<O> for ReadOnly<'_, G> {
             "SmBrep mutable owning context (SmEdge::SetTolerance)",
         ))
     }
-    fn boolean_edge_tolerance_limit(&self) -> Option<f64> {
-        None
+    fn growth_is_bounded(&self) -> bool {
+        // nothing is written, so there is no growth to bound
+        false
     }
     fn set_vertex_exact(&mut self, _vertex: O, _exact: bool) -> Result<()> {
         Err(read_only(
@@ -2046,10 +2092,8 @@ impl<O: ClassObject, G: MergeIntervalBrep<O>> Imprint<O> for Mutable<'_, G> {
         };
         topo_edge::set_tolerance(ctx.brep, e, tolerance, true, true)
     }
-    fn boolean_edge_tolerance_limit(&self) -> Option<f64> {
-        self.g
-            .boolean_result_tolerance()
-            .map(|t| LARGE_SMALL_SIZE_RATIO * t)
+    fn growth_is_bounded(&self) -> bool {
+        self.g.growth_is_bounded()
     }
     fn set_vertex_exact(&mut self, vertex: O, exact: bool) -> Result<()> {
         let (ctx, _) = context_with(&mut *self.g, vertex, &[])?;
@@ -2475,6 +2519,23 @@ mod tests {
         assert!(refuse_covered_edge(&k, &g.0, &point, 0.0)
             .unwrap_err()
             .is_edge_merge_overreach());
+    }
+
+    /// Validity §8: a construction bounds its merge's growth, a gap at the bound is within
+    /// it, and a gap with no certificate (a NaN) is past every bound. Imported data and a
+    /// read-only adapter keep upstream's growth.
+    #[test]
+    fn a_bounded_merge_refuses_only_a_gap_past_its_bound() {
+        assert!(gap_past_merge_bound(true, 2.0, 2.0).is_none());
+        let over = gap_past_merge_bound(true, 2.5, 2.0).expect("a gap past the bound");
+        assert!(matches!(
+            over,
+            BooleanFailure::EdgeMergeOverreaches { needed, limit }
+                if needed == 2.5 && limit == 2.0
+        ));
+        assert!(gap_past_merge_bound(true, f64::NAN, 2.0).is_some());
+        assert!(gap_past_merge_bound(false, 2.5, 2.0).is_none());
+        assert!(gap_past_merge_bound(false, f64::NAN, 2.0).is_none());
     }
 
     #[test]
