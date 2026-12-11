@@ -85,6 +85,34 @@ pub enum Tier {
     Unverified,
 }
 
+/// Optional release PNG, verified by the host before display.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Artwork {
+    pub url: String,
+    pub sha256: String,
+    pub size: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Artwork {
+    pub fn valid(&self) -> bool {
+        self.size > 0
+            && self.size <= 262144
+            && (64..=1024).contains(&self.width)
+            && (64..=1024).contains(&self.height)
+            && self.sha256.len() == 64
+            && self.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+}
+
+/// Malformed or future artwork must never hide an otherwise usable item.
+pub fn optional_artwork<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Artwork>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value::<Artwork>(value).ok().filter(Artwork::valid))
+}
+
 /// One listed item.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Item {
@@ -117,6 +145,8 @@ pub struct Item {
     pub warning: Option<String>,
     /// The item's page on the Workshop.
     pub page_url: String,
+    #[serde(default, deserialize_with = "optional_artwork", skip_serializing_if = "Option::is_none")]
+    pub artwork: Option<Artwork>,
 }
 
 /// The checked catalog.
@@ -187,6 +217,7 @@ mod tests {
             size: 10,
             warning: None,
             page_url: String::new(),
+            artwork: None,
         }
     }
 
@@ -209,5 +240,26 @@ mod tests {
         let many = std::format!("{}zzzz", "a ".repeat(32));
         assert!(ids(&Filter { query: many, ..Filter::default() }).is_empty());
         assert_eq!(ids(&Filter { query: "a ".repeat(32), ..Filter::default() }), ["gears", "shelf", "fasteners"]);
+    }
+}
+
+#[cfg(test)]
+mod artwork_tests {
+    use super::*;
+    #[test]
+    fn artwork_is_optional_and_malformed_artwork_keeps_the_item() {
+        let base = serde_json::json!({"id":"a","kind":"part","owner":"a","slug":"a","name":"A","summary":"","tier":"community","author":"A","licence":"MIT","version":null,"permissions":[],"size":0,"page_url":""});
+        assert!(serde_json::from_value::<Item>(base.clone()).unwrap().artwork.is_none());
+        for value in [serde_json::json!("unknown"), serde_json::json!({"url":42}), serde_json::Value::Null] {
+            let mut item = base.clone();
+            item["artwork"] = value;
+            assert!(serde_json::from_value::<Item>(item).unwrap().artwork.is_none());
+        }
+        let mut item = base;
+        let art =
+            serde_json::json!({"url":"https://github.com/a/b/releases/download/v1/a.png","sha256":"a".repeat(64),"size":100,"width":128,"height":64});
+        item["artwork"] = art.clone();
+        let parsed = serde_json::from_value::<Item>(item).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap()["artwork"], art);
     }
 }

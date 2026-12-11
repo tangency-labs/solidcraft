@@ -83,6 +83,8 @@ pub struct Index {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Item {
+    #[serde(default, deserialize_with = "solidcraft_engine::workshop::optional_artwork")]
+    pub artwork: Option<solidcraft_engine::workshop::Artwork>,
     pub id: String,
     pub kind: String,
     #[serde(default)]

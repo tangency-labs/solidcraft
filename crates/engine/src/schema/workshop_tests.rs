@@ -51,6 +51,7 @@ fn item(id: &str, kind: Kind, tier: Tier, name: &str) -> Item {
         permissions: if kind == Kind::Plugin { vec!["commands:sketch".into()] } else { Vec::new() },
         size: 48_211,
         warning: None,
+        artwork: None,
         page_url: format!("https://workshop.solidcraft.io/{}/maker/{id}", kind.id()),
     }
 }
@@ -214,4 +215,11 @@ fn the_workshop_survives_a_new_design() {
     assert!(s.execute("file.new", &json!({})).is_ok());
     assert!(s.workshop.is_some());
     assert_eq!(s.execute("workshop.list", &json!({})).unwrap_or_else(|e| panic!("{e}"))["total"], 4);
+}
+
+#[test]
+fn workshop_item_schema_has_optional_artwork() {
+    let schema = serde_json::to_value(schemars::schema_for!(Item)).unwrap();
+    assert!(schema["properties"].get("artwork").is_some());
+    assert!(!schema["required"].as_array().unwrap().iter().any(|v| v == "artwork"));
 }

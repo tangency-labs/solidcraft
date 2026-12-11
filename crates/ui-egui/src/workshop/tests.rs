@@ -639,3 +639,44 @@ fn hostile_library_indexes_are_refused_without_panicking() {
         );
     }
 }
+
+#[test]
+fn library_artwork_verifies_before_display() {
+    let (art, bytes) = super::browser::fixture_artwork().unwrap();
+    let picture = super::browser::decode_artwork(&art, &bytes).unwrap();
+    assert_eq!(picture.size, [128, 64]);
+    let mut bad = art.clone();
+    bad.size += 1;
+    assert!(super::browser::decode_artwork(&bad, &bytes).is_none());
+    bad = art.clone();
+    bad.sha256 = "0".repeat(64);
+    assert!(super::browser::decode_artwork(&bad, &bytes).is_none());
+    bad = art.clone();
+    bad.width = 64;
+    assert!(super::browser::decode_artwork(&bad, &bytes).is_none());
+    for url in [
+        "https://evil.example/releases/download/v1/a.png",
+        "https://github.com.evil/a/b/releases/download/v1/a.png",
+        "http://github.com/a/b/releases/download/v1/a.png",
+    ] {
+        bad = art.clone();
+        bad.url = url.into();
+        assert!(super::browser::decode_artwork(&bad, &bytes).is_none());
+    }
+}
+
+#[test]
+fn library_artwork_uses_injected_download() {
+    let (art, bytes) = super::browser::fixture_artwork().unwrap();
+    let expected = art.url.clone();
+    let download: crate::update::install::HttpDownload = std::sync::Arc::new(move |url, path, progress| {
+        assert_eq!(url, expected);
+        assert!(progress(bytes.len() as u64, Some(bytes.len() as u64)));
+        std::fs::write(path, &bytes).unwrap();
+        Ok(())
+    });
+    assert!(super::browser::fetch_artwork(&download, &art).is_some());
+    let mut bad = art;
+    bad.url = "https://example.org/a.png".into();
+    assert!(super::browser::fetch_artwork(&download, &bad).is_none());
+}

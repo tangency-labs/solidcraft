@@ -37,6 +37,7 @@ const MAX_WARNING: usize = 500;
 /// The window's state, and the list the worker fills.
 pub(crate) struct Browser {
     pub(crate) open: bool,
+    artwork: std::collections::HashMap<String, Option<egui::TextureHandle>>,
     pub(crate) query: String,
     /// 0: every kind; then plugins, models, parts libraries ([`catalog::Kind::ALL`]).
     pub(crate) shared: Arc<Mutex<Shared>>,
@@ -44,7 +45,7 @@ pub(crate) struct Browser {
 
 impl Default for Browser {
     fn default() -> Self {
-        Browser { open: false, query: String::new(), shared: Arc::new(Mutex::new(Shared::default())) }
+        Browser { artwork: Default::default(), open: false, query: String::new(), shared: Arc::new(Mutex::new(Shared::default())) }
     }
 }
 
@@ -52,6 +53,8 @@ impl Default for Browser {
 #[derive(Default)]
 pub(crate) struct Shared {
     pub(crate) catalog: Catalog,
+    pictures: std::collections::HashMap<String, Option<egui::ColorImage>>,
+    picture_loading: bool,
     /// The index the list came from, for resolving the chosen item.
     pub(crate) index: Option<Arc<index::Index>>,
     loading: bool,
@@ -336,6 +339,7 @@ pub(crate) fn items(index: &index::Index, app_version: &semver::Version) -> Vec<
         };
         let link = Link { kind: link_kind(kind), target: Target::Id(item.id.clone()), version: None };
         let mut listed = catalog::Item {
+            artwork: item.artwork.clone(),
             id: item.id.clone(),
             kind,
             owner: item.owner.clone(),
@@ -428,8 +432,14 @@ pub(crate) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if ui_kit::button(ui, tr!("parts_library.refresh_index"), ui_kit::Button::Normal).clicked() {
         refresh(app);
     }
+    request_artwork(app, ui.ctx());
     let shared = app.workshop.browser.shared.clone();
     let mut s = lock(&shared);
+    for (hash, picture) in s.pictures.iter_mut() {
+        if let Some(picture) = picture.take() {
+            app.workshop.browser.artwork.insert(hash.clone(), Some(ui.ctx().load_texture(hash, picture, egui::TextureOptions::LINEAR)));
+        }
+    }
     s.ctx = Some(ui.ctx().clone());
     let kept = s.kept(&app.workshop.browser.query, 3);
     if let Some(error) = &s.catalog.error {
@@ -438,6 +448,14 @@ pub(crate) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let mut chosen = None;
     egui::ScrollArea::vertical().show(ui, |ui| {
         for item in kept.iter().filter_map(|at| s.catalog.items.get(*at)).take(MAX_ROWS) {
+            if let Some(texture) =
+                item.artwork.as_ref().and_then(|a| app.workshop.browser.artwork.get(&a.sha256.to_ascii_lowercase())).and_then(Option::as_ref)
+            {
+                ui.add(
+                    egui::Image::new(texture)
+                        .fit_to_exact_size(egui::vec2(ui.available_width(), ui.available_width() * texture.size_vec2().y / texture.size_vec2().x)),
+                );
+            }
             ui_kit::text(ui, &item.name, ui_kit::Text::Heading("library_name"));
             ui_kit::text(
                 ui,
@@ -463,10 +481,132 @@ pub(crate) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
 /// Explicit screenshot fixture: no network, and no installable archive.
 pub(crate) fn fixture(app: &mut SolveApp) -> Result<(), String> {
     app.services.workshop_get = Some(Arc::new(|_| Err("screenshot fixture has no network".into())));
-    app.services.http_download = Some(Arc::new(|_, _, _| Err(crate::update::FetchError::Failed("screenshot fixture".into()))));
+    let (art, bytes) = fixture_artwork()?;
+    let fixture_url = art.url.clone();
+    app.services.http_download = Some(Arc::new(move |url, path, _| {
+        if url != fixture_url {
+            return Err(crate::update::FetchError::Failed("screenshot fixture".into()));
+        }
+        std::fs::write(path, &bytes).map_err(|e| crate::update::FetchError::Failed(e.to_string()))
+    }));
     let index: index::Index = serde_json::from_str(r#"{"format":"solidcraft-workshop-index/1","issuer":"https://workshop.solidcraft.io","key_id":"fixture","sequence":1,"expires_at":"2099-01-01T00:00:00Z","items":[{"id":"fasteners","kind":"library","owner":"tangency-labs","name":"Fasteners","summary":"Metric nuts and bolts","versions":[{"version":"1.0.0","files":[{"name":"fasteners.zip","role":"library","size":100,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://workshop.solidcraft.io/fasteners.zip"}]}]}]}"#).map_err(|e| e.to_string())?;
+    let mut index = index;
+    if let Some(first) = index.items.first_mut() {
+        first.artwork = Some(art);
+    }
+    if let Some(first) = index.items.first().cloned() {
+        let mut second = first;
+        second.id = "brackets".into();
+        second.name = "Brackets".into();
+        second.summary = "Mounting brackets".into();
+        second.artwork = None;
+        index.items.push(second);
+    }
     let items = items(&index, &app_version());
     settle(&mut lock(&app.workshop.browser.shared), Ok((index, items)));
     app.workshop.browser.open = true;
     Ok(())
+}
+
+fn artwork_url(url: &str) -> bool {
+    let Some(path) = url.strip_prefix("https://github.com/") else { return false };
+    let parts: Vec<_> = path.split('/').collect();
+    parts.len() == 6
+        && parts.get(2) == Some(&"releases")
+        && parts.get(3) == Some(&"download")
+        && parts.iter().all(|s| !s.is_empty() && *s != "." && *s != ".." && !s.contains(['?', '#', '%', '\\']))
+}
+
+pub(crate) fn decode_artwork(a: &catalog::Artwork, bytes: &[u8]) -> Option<egui::ColorImage> {
+    use sha2::{Digest, Sha256};
+    if !a.valid() || !artwork_url(&a.url) || bytes.len() as u64 != a.size {
+        return None;
+    }
+    let hash = std::format!("{:x}", Sha256::digest(bytes));
+    if !hash.eq_ignore_ascii_case(&a.sha256) {
+        return None;
+    }
+    // Read dimensions before allocating pixels, even for a correctly hashed hostile PNG.
+    let decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    use image::ImageDecoder;
+    if decoder.dimensions() != (a.width, a.height) {
+        return None;
+    }
+    let rgba = image::DynamicImage::from_decoder(decoder).ok()?.into_rgba8();
+    Some(egui::ColorImage::from_rgba_unmultiplied([a.width as usize, a.height as usize], rgba.as_raw()))
+}
+
+pub(crate) fn fetch_artwork(download: &crate::update::install::HttpDownload, a: &catalog::Artwork) -> Option<egui::ColorImage> {
+    if !a.valid() || !artwork_url(&a.url) {
+        return None;
+    }
+    let dir = super::download_dir().ok()?;
+    let path = dir.join("artwork.png");
+    let result = (|| {
+        download(&a.url, &path, &|done, _| done <= a.size).ok()?;
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(&path).ok()?.take(262145).read_to_end(&mut bytes).ok()?;
+        decode_artwork(a, &bytes)
+    })();
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_dir(dir);
+    result
+}
+
+fn request_artwork(app: &mut SolveApp, ctx: &egui::Context) {
+    if !offered(app) {
+        return;
+    }
+    let Some(download) = app.services.http_download.clone() else { return };
+    let shared = app.workshop.browser.shared.clone();
+    let mut s = lock(&shared);
+    if s.picture_loading {
+        return;
+    }
+    let next =
+        s.catalog.items.iter().filter_map(|item| item.artwork.as_ref()).find(|a| !s.pictures.contains_key(&a.sha256.to_ascii_lowercase())).cloned();
+    let Some(a) = next else { return };
+    s.picture_loading = true;
+    s.pictures.insert(a.sha256.to_ascii_lowercase(), None);
+    drop(s);
+    let ctx = ctx.clone();
+    let worker_shared = shared.clone();
+    if std::thread::Builder::new()
+        .name("library-artwork".into())
+        .spawn(move || {
+            let picture = fetch_artwork(&download, &a);
+            let mut s = lock(&worker_shared);
+            s.pictures.insert(a.sha256.to_ascii_lowercase(), picture);
+            s.picture_loading = false;
+            ctx.request_repaint();
+        })
+        .is_err()
+    {
+        lock(&shared).picture_loading = false;
+    }
+}
+
+/// Original generated pixels for the injected screenshot host and verification tests.
+pub(crate) fn fixture_artwork() -> Result<(catalog::Artwork, Vec<u8>), String> {
+    use image::ImageEncoder;
+    use sha2::{Digest, Sha256};
+    let mut bytes = Vec::new();
+    let pixels: Vec<u8> = (0..128 * 64)
+        .flat_map(|i| {
+            let shade = if (i % 128 / 16 + i / 128 / 16) % 2 == 0 { 96 } else { 160 };
+            [shade, shade, shade, 255]
+        })
+        .collect();
+    image::codecs::png::PngEncoder::new(&mut bytes).write_image(&pixels, 128, 64, image::ExtendedColorType::Rgba8).map_err(|e| e.to_string())?;
+    Ok((
+        catalog::Artwork {
+            url: "https://github.com/solidcraft/fixture/releases/download/v1/art.png".into(),
+            sha256: std::format!("{:x}", Sha256::digest(&bytes)),
+            size: bytes.len() as u64,
+            width: 128,
+            height: 64,
+        },
+        bytes,
+    ))
 }
