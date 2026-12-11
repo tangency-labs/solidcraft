@@ -13309,11 +13309,13 @@ fn empty_boolean_targets(doc: &Document, state: &ModelState, f: &Feature, tools:
 
 /// [`apply_op`] with tools whose lineage is known: the bodies it makes or changes keep theirs.
 pub(crate) fn apply_traced(doc: &Document, state: &mut ModelState, f: &Feature, tools: Vec<Traced>, op: Operation, targets: &[String]) -> Result<()> {
-    apply_traced_with(doc, state, f, tools, op, targets, &[], &[], 1)
+    apply_traced_with(doc, state, f, tools, op, targets, &[], &[], &[], 1)
 }
 
 /// [`apply_traced`] for multi-slot cut tools (`cut_slots` sub-tools per repeated hole/instance,
-/// such as counterbore + bore), so disjoint copies batch per slot.
+/// such as counterbore + bore), so disjoint copies batch per slot. A feature pattern also says
+/// which body each copy was made from (`seed_names`), for naming the copies (#30356).
+#[allow(clippy::too_many_arguments)]
 fn apply_traced_slotted(
     doc: &Document,
     state: &mut ModelState,
@@ -13321,14 +13323,16 @@ fn apply_traced_slotted(
     tools: Vec<Traced>,
     op: Operation,
     targets: &[String],
+    seed_names: &[String],
     cut_slots: usize,
 ) -> Result<()> {
-    apply_traced_with(doc, state, f, tools, op, targets, &[], &[], cut_slots)
+    apply_traced_with(doc, state, f, tools, op, targets, &[], &[], seed_names, cut_slots)
 }
 
 /// [`apply_traced`] with bodies that take part in the boolean besides the feature's targets:
 /// the body a Join extrude runs to (#6424), which joins with the tool. A pattern can also
-/// provide the name slots of the copies that make new bodies, including gaps for skips.
+/// provide the name slots of the copies that make new bodies, including gaps for skips, and for
+/// a feature pattern the body each copy was made from (`seed_names`, aligned with `tools`).
 #[allow(clippy::too_many_arguments)]
 fn apply_traced_with(
     doc: &Document,
@@ -13339,6 +13343,7 @@ fn apply_traced_with(
     targets: &[String],
     extra: &[String],
     name_slots: &[usize],
+    seed_names: &[String],
     cut_slots: usize,
 ) -> Result<()> {
     // Participants: the feature's own targets, else its explicit participants, else the bodies
@@ -13392,8 +13397,26 @@ fn apply_traced_with(
         if op == Operation::Cut || op == Operation::Intersect {
             return Err(empty_boolean_targets(doc, state, f, &tools, targets.is_empty()));
         }
+        // A feature pattern's copies of a feature that made a new body are named after that body,
+        // as a body pattern names its copies (#30356): the name stored for the copy, else the
+        // seed's next free `seed (n)`. A pattern given its own body name keeps numbering its
+        // copies after it, as it did. Other features, and copies whose source body is gone, keep
+        // `BodyN`.
+        let requested = f.requested_body_names.iter().any(|n| !n.trim().is_empty());
+        let mut copy_names = (!requested && seed_names.iter().any(|n| !n.trim().is_empty())).then(|| BodyNames::new(state));
         for (k, t) in tools.into_iter().enumerate() {
-            let name = new_name(state, f, name_slots.get(k).copied().unwrap_or(k));
+            let slot = name_slots.get(k).copied().unwrap_or(k);
+            let seed = seed_names.get(k).map(|n| n.trim()).filter(|n| !n.is_empty());
+            let name = match (copy_names.as_mut(), seed) {
+                (Some(names), Some(seed)) => pattern_copy_name(names, f, Some(slot), seed),
+                _ => {
+                    let name = new_name(state, f, slot);
+                    if let Some(names) = copy_names.as_mut() {
+                        names.taken.insert(name.clone());
+                    }
+                    name
+                }
+            };
             // A standalone pipe or sphere, including a patterned or mirrored copy, still answers
             // to the numbered names used before its faces had roles.
             let was_numbered = |id: u64| {
@@ -25589,6 +25612,9 @@ fn batchable_cut_source(src: &Feature, f: &Feature, op: Operation) -> bool {
 struct ReplayBuilt {
     copies: Vec<Traced>,
     output_slots: Vec<usize>,
+    /// The body each copy was made from, for a feature pattern's copies of features that make new
+    /// bodies (`""` where not known), aligned with `copies` (#30356).
+    output_seeds: Vec<String>,
     tools_per_placement: usize,
     /// Uniform sub-tool stride per repeated hole spot (`2` for counterbore/countersink, `1`
     /// otherwise), so [`apply_traced_slotted`] can batch disjoint copies per slot.
@@ -25754,6 +25780,13 @@ fn replay_planned(
         // Copies are made in their source's tools' frame and meet each target where it is shown,
         // as the source's own tools do (#3383).
         let _frames = ToolFrames::install(doc, src, st);
+        // A feature pattern names its copies of new bodies after the bodies the source made, in the
+        // order it builds them (#30356). A mirror and the source's own feature keep `BodyN`.
+        let seed_bodies: Vec<String> = if matches!(f.kind, FeatureKind::Pattern { .. }) {
+            st.bodies.iter().filter(|b| b.feature == src.id).map(|b| b.name.clone()).collect()
+        } else {
+            Vec::new()
+        };
         let frame = match (&src.kind, tools_component(doc, src)) {
             (_, Some(c)) => component_in(doc, own, c),
             // A Combine's tools are moved into its target's frame (#3383), so its copies are made
@@ -25767,6 +25800,7 @@ fn replay_planned(
         };
         let mut copies = Vec::new();
         let mut output_slots = Vec::new();
+        let mut output_seeds = Vec::new();
         let mut tools_per_placement = 0;
         let mut cut_slots = 1;
         let mut instances = Vec::with_capacity(placements.len());
@@ -26018,12 +26052,13 @@ fn replay_planned(
                     copies.push(t.copied(transform_pattern_copy(&f.kind, &t.body, m)?, src.id, placement.instance).with_recipe(recipe));
                     if matches!(feature_op(src).0, Operation::NewBody) {
                         output_slots.push(placement.index.saturating_mul(tools_per_placement).saturating_add(index));
+                        output_seeds.push(seed_bodies.get(index).cloned().unwrap_or_default());
                     }
                 }
                 instances.push(start..copies.len());
             }
         }
-        Ok(ReplayBuilt { copies, output_slots, tools_per_placement, cut_slots, instances, axes, reaches, probe_boxes, probe_rays })
+        Ok(ReplayBuilt { copies, output_slots, output_seeds, tools_per_placement, cut_slots, instances, axes, reaches, probe_boxes, probe_rays })
     }
 
     /// Resolve the operation, present targets and scope for `src` against `st`.
@@ -26073,7 +26108,7 @@ fn replay_planned(
         };
         let _frames = ToolFrames::install(doc, src, st);
         let f = &scoped;
-        let ReplayBuilt { copies, cut_slots, instances, axes, reaches, .. } = built;
+        let ReplayBuilt { copies, output_seeds, cut_slots, instances, axes, reaches, .. } = built;
         // A Combine whose tools are all left out (their features are suppressed) changes nothing,
         // and neither do its copies.
         if copies.is_empty() && matches!(src.kind, FeatureKind::Combine { .. }) {
@@ -26111,12 +26146,12 @@ fn replay_planned(
                 apply_traced(doc, st, f, rest, op, &scope_targets)?;
             }
         } else if f.body_names.is_empty() {
-            apply_traced_slotted(doc, st, f, copies, op, &targets, cut_slots)?;
+            apply_traced_slotted(doc, st, f, copies, op, &targets, &output_seeds, cut_slots)?;
         } else {
             let start = st.bodies.iter().filter(|b| b.feature == f.id).count();
             let mut named = f.clone();
             named.body_names = f.body_names.iter().skip(start).cloned().collect();
-            apply_traced_slotted(doc, st, &named, copies, op, &targets, cut_slots)?;
+            apply_traced_slotted(doc, st, &named, copies, op, &targets, &output_seeds, cut_slots)?;
         }
         if let Some((shown, before, count, copies)) = miss_check {
             // A copy whose tool left a wall in a target took material: the cut says so itself
@@ -26734,7 +26769,7 @@ fn replay_planned(
             let before = st.bodies.len();
             if !built.copies.is_empty() {
                 let _frames = ToolFrames::install(doc, src, st);
-                apply_traced_with(doc, st, &scoped, built.copies, op, &targets, &[], &slots, 1)?;
+                apply_traced_with(doc, st, &scoped, built.copies, op, &targets, &[], &slots, &built.output_seeds, 1)?;
             }
             let per_copy = placements_per_copy * built.tools_per_placement;
             if let Some((named, _)) = &mut produced {
@@ -29315,7 +29350,7 @@ fn eval_feature_kind(
             // A Join extrude to an object joins that object too (#6424): the tool and the body
             // it runs to are one body, not only the body the profile was sketched on.
             let extra: Vec<String> = if *operation == Operation::Join { to_body } else { Vec::new() };
-            apply_traced_with(doc, st, f, tools, *operation, targets, &extra, &[], 1)?;
+            apply_traced_with(doc, st, f, tools, *operation, targets, &extra, &[], &[], 1)?;
             unchanged(st, warning);
             Ok(())
         }
@@ -29430,7 +29465,7 @@ fn eval_feature_kind(
                 let total = tools.len();
                 let targets: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
                 let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
-                apply_traced_slotted(doc, st, f, tools, Operation::Cut, &[], cut_slots)?;
+                apply_traced_slotted(doc, st, f, tools, Operation::Cut, &[], &[], cut_slots)?;
                 removed_nothing = cut_left_bodies_unchanged(&before, st);
                 match (missed, total) {
                     (0, _) if removed_nothing => {
