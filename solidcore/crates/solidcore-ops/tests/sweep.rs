@@ -4574,6 +4574,40 @@ fn full_revolve_closes_a_circular_arc_at_the_axis() {
     );
 }
 
+/// The chord is the rotation axis. The first arc endpoint is exact, while the
+/// other falls short of its joint by 1e-10 mm in the input circle's coordinates.
+#[test]
+fn full_revolve_closes_a_circular_arc_with_two_axis_ends() {
+    rig_fixes();
+    let profile = [
+        Curve::Arc {
+            center: [0.0; 3],
+            axis: Z,
+            reference: [1.0, 0.0, 0.0],
+            radius: 5.0,
+            start: 0.0,
+            end: PI / 2.0 - 2e-11,
+        },
+        line([0.0, 5.0, 0.0], [5.0, 0.0, 0.0]),
+    ];
+    let body = revolve(&profile, [5.0, 0.0, 0.0], [-1.0, 1.0, 0.0], TAU, true).unwrap();
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(body.is_manifold_solid().unwrap());
+
+    // At distance x along the chord from its midpoint, the radius is
+    // sqrt(25 - x*x) - d with d = 5/sqrt(2). Integrate pi times its square
+    // from -d to d. The missing end angle affects only the pole within the
+    // body tolerance, smaller than the accuracy bound for the volume.
+    let d = 5.0 / 2.0_f64.sqrt();
+    let expected = 25.0 * PI * d * (5.0 / 3.0 - PI / 2.0);
+    let volume = body.volume(1e-9).unwrap();
+    assert!(
+        (volume - expected).abs() < 1e-8 * expected,
+        "{volume} != {expected}"
+    );
+}
+
 /// Regression for #30535: revolving a whole circle (or closed square) lying in a plane square
 /// to the axis a full turn must be refused, matching partial turns and never returning a
 /// broken zero-volume body.
