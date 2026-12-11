@@ -41,6 +41,19 @@ pub enum FilletTurn {
     MitreFirst,
 }
 
+/// What a lone constant-radius round bigger than a face beside its edge does at that face's far
+/// edge (#30466).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FilletOverflow {
+    /// The round keeps the far edge: the ball stays tangent to the other face and passes
+    /// through the edge, so the edge and the face beyond it stay where they are.
+    #[default]
+    KeepEdges,
+    /// The round rolls past the far edge on the face continued and is trimmed where it meets
+    /// the face beyond, swallowing the edge (how fillets were built before #30466).
+    RollPast,
+}
+
 /// The second side of an unequal chamfer: a distance along the other face, or the angle the
 /// chamfer makes with the first face.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,6 +62,28 @@ pub enum ChamferSide {
     Distance(f64),
     /// The angle the chamfer makes with the first face, in radians.
     Angle(f64),
+}
+
+/// The chamfer of a thread's end, as the thread knows it: the cone through the circle
+/// `distance` in from the crest's circle on the end's flat face (out from it in a `bore`) and the
+/// circle `depth` down the crest's wall. Millimetres.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EndChamfer {
+    /// The crest's circle's centre, on the end's flat face.
+    pub centre: Vec3,
+    /// The end face's outward normal: the way out of the part along the thread's axis.
+    pub axis: Vec3,
+    /// The crest's radius at the end: a shaft's major, a hole's minor.
+    pub radius: f64,
+    /// How far the chamfer's foot on the end face lies in from the crest (out from it in a bore).
+    pub distance: f64,
+    /// How far down the crest's wall the chamfer reaches from the end face.
+    pub depth: f64,
+    /// Whether the thread is a hole's (the material outside the crest), not a shaft's.
+    pub bore: bool,
+    /// How far the crest's wall runs on from the end face, along the axis (`f64::INFINITY` where
+    /// it does not matter): the cone's cut stays within it, short of a shallow hole's bottom.
+    pub wall: f64,
 }
 
 /// A primitive solid, in millimetres.
@@ -377,6 +412,10 @@ pub trait Modelling: Backend {
     /// An unequal chamfer: `d1` along the first face (the one facing up most, the other with
     /// `flip`), the second side by distance or angle.
     fn chamfer_sides(&self, body: &Self::Form, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Self::Form, Self::Error>;
+    /// A thread's end chamfered ([`EndChamfer`]): the same construction as an equal chamfer of a
+    /// rim a modelled thread's groove crosses, so a thread's chamfered end and a chamfer of its
+    /// rim after it are one result.
+    fn chamfer_end(&self, body: &Self::Form, end: &EndChamfer) -> Result<Self::Form, Self::Error>;
     /// [`Modelling::chamfer_sides`], carrying a flat face on as [`Modelling::chamfer_carrying_face`].
     fn chamfer_sides_carrying_face(
         &self,

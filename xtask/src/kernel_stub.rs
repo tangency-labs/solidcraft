@@ -22,8 +22,8 @@ pub const ROOTS: &[&str] = &["solidcraft", "solidcraft-cli"];
 pub const STUB_FEATURE: &str = "kernel-stub";
 
 /// Crates in the solidcore subtree that a stub build keeps beyond the open ones any crate may name
-/// ([`crate::layers::NEUTRAL_CRATES`]: `cad-values`, `cad-mesh`, `cad-refusals` and the open maths
-/// crates, which a build with no kernel still has, docs/design/kernel-layer.md §3).
+/// ([`crate::layers::NEUTRAL_CRATES`]: `cad-values`, `cad-mesh`, `cad-refusals`, `solidcore-failure`
+/// and the open maths crates, which a build with no kernel still has, docs/design/kernel-layer.md §3).
 /// `solidcore-record` is the exchange record, kept only until its schema moves to the neutral crate
 /// (§3, the neutral crate's steps 4 and 5); then it leaves this list.
 pub const KEPT: &[&str] = &["solidcore-record"];
@@ -292,9 +292,9 @@ mod tests {
 
     #[test]
     fn the_open_maths_crates_are_kept_like_any_neutral_crate() {
-        // cad-nurbs' rim gap bound rounds with solidcore-numerics' next_up/next_down; any crate may
+        // solidcore-nurbs' rim gap bound rounds with solidcore-numerics' next_up/next_down; any crate may
         // name the open maths crates, so a stub build keeps them (kernel-layer.md §3)
-        let tree = "0solidcraft v1 (/w/apps/solidcraft)\n1cad-nurbs v1 (/w/solidcore/crates/cad-nurbs)\n2solidcore-numerics v1 (/w/solidcore/crates/solidcore-numerics)\n";
+        let tree = "0solidcraft v1 (/w/apps/solidcraft)\n1solidcore-nurbs v1 (/w/solidcore/crates/solidcore-nurbs)\n2solidcore-numerics v1 (/w/solidcore/crates/solidcore-numerics)\n";
         assert!(blockers(&parse_tree(tree), "/w").is_empty());
     }
 }

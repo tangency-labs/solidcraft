@@ -288,8 +288,8 @@ mod tests {
         kernel::{self, DisplayGuide},
     };
     use solidcraft_engine::geom::Vec3Geom as _;
+    use solidcraft_kernel::api::eval::CurveEval as _;
     use solidcraft_kernel::api::record::brep::Frame;
-    use solidcraft_kernel::services::brep::eval::CurveEval;
 
     fn frame() -> Frame {
         Frame { origin: [3.0, -2.0, 1.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }
@@ -309,7 +309,7 @@ mod tests {
         for source in [Curve::Circle { frame: frame(), radius: 4.0 }, Curve::Ellipse { frame: frame(), radii: [4.0, 2.0] }] {
             for range in [[0.17, 1.2], [5.8, 6.5], [-0.3, 0.7]] {
                 let pieces = source_curve(&source, range, &mut 1_000_000).unwrap();
-                let expected = CurveEval::new(&source).unwrap();
+                let expected = solidcraft_kernel::record_curve(&source).unwrap();
                 let [a, b] = ends(&pieces);
                 assert!(a.dist(expected.point(range[0]).unwrap()) < 1e-12);
                 assert!(b.dist(expected.point(range[1]).unwrap()) < 1e-12);
@@ -328,7 +328,7 @@ mod tests {
         let (id, edge) = body.record().edges.iter().enumerate().find(|(_, edge)| matches!(edge.curve, Curve::Circle { .. })).unwrap();
         let [a, b] = edge.interval;
         let range = [a * 0.83 + b * 0.17, a * 0.23 + b * 0.77];
-        let expected = CurveEval::new(edge.parameters()).unwrap();
+        let expected = solidcraft_kernel::record_curve(edge.parameters()).unwrap();
         let face = edge.uses.first().unwrap().face;
         for reversed in [false, true] {
             let range = if reversed { [range[1], range[0]] } else { range };

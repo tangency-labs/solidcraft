@@ -269,8 +269,9 @@ pub(crate) fn box_groups(session: &solidcraft_engine::Session, items: Vec<Sel>, 
         }
     }
     let index: std::collections::HashMap<&str, usize> = sk.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
+    let visible = solidcraft_engine::view::sketch_curves_visible(sk);
     for group in sk.groups.iter().filter(|b| touched.contains(b.id.as_str())) {
-        let shown = |id: &String| index.get(id.as_str()).is_some_and(|i| solidcraft_engine::view::sketch_curve_visible(sk, *i));
+        let shown = |id: &String| index.get(id.as_str()).is_some_and(|i| visible.get(*i).copied().unwrap_or(false));
         if crossing || group.curves.iter().filter(|id| shown(id)).all(|id| curves.contains(id.as_str())) {
             out.extend(member_sels(group));
         }
