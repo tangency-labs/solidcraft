@@ -2072,4 +2072,80 @@ mod tests {
         assert!(end_across * det::sin(theta) < band);
         assert!(!edge_parts(&c, &quarter, &level, band).unwrap());
     }
+
+    /// The top face of a 20 x 20 mm plate drilled by a 3 mm hole, and the edges of its
+    /// outer and inner loops.
+    fn drilled_top(k: &mut Kernel) -> (Brep, FaceId, Vec<EdgeId>, Vec<EdgeId>) {
+        use crate::primitive::api_primitives::{create_box, create_cylinder};
+        let plate = create_box(k, Point3::new(-10.0, -10.0, 0.0), 20.0, 20.0, 5.0).unwrap();
+        let hole = create_cylinder(k, Point3::new(0.0, 0.0, -1.0), 3.0, 7.0).unwrap();
+        let b = crate::boolean::api_brep::boolean_difference(k, plate, hole).unwrap();
+        let top = b
+            .faces()
+            .ids()
+            .find(|f| {
+                let vertices = crate::query::face::p2::face_vertices(&b, *f, false, None).unwrap();
+                crate::topology::face::p2::outer_loops(&b, *f)
+                    .unwrap()
+                    .len()
+                    == 1
+                    && topology_traverser::face_edges(&b, *f).unwrap().len() > 4
+                    && vertices
+                        .iter()
+                        .all(|v| (vertex::point(&b, *v).unwrap().z - 5.0).abs() < 1e-9)
+            })
+            .expect("the plate's top face has the hole in it");
+        let [outer] = crate::topology::face::p2::outer_loops(&b, top).unwrap()[..] else {
+            unreachable!("one outer loop, checked above")
+        };
+        let outer: Vec<EdgeId> = crate::topology::loopuse::loop_edges(&b, outer)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.expect("an outer loop use with an edge"))
+            .collect();
+        let inner = topology_traverser::face_edges(&b, top)
+            .unwrap()
+            .into_iter()
+            .filter(|e| !outer.contains(e))
+            .collect();
+        (b, top, outer, inner)
+    }
+
+    /// The box of a holed plane face is the hull of its outer loop only, so it must grow by
+    /// the inner edges' tolerance once more: an inner edge's curve may lie that far off its
+    /// trim. With one hole edge's tolerance raised to 0.5 mm (above every other), the box is
+    /// the 20 x 20 mm square grown by the zone tolerance of twice it plus it, 1.5 mm in all;
+    /// without the extra growth it would end 0.5 mm short (1.0 mm), so the lower bound fails.
+    #[test]
+    fn a_holed_plane_face_box_covers_an_inner_edge_off_its_trim() {
+        let mut k = Kernel::default();
+        let (mut b, top, _, inner) = drilled_top(&mut k);
+        let t = 0.5;
+        b.edge_mut(inner[0]).unwrap().tolerance = t;
+        let bx = proved_face_box(&k, &b, top, &mut None)
+            .unwrap()
+            .expect("a box is proved");
+        let grow = zone_tol3d(&k, 2.0 * t) + t;
+        for i in 0..2 {
+            assert!(
+                bx.min_at(i) <= -10.0 - grow + 1e-9 && bx.max_at(i) >= 10.0 + grow - 1e-9,
+                "axis {i}: {bx:?} does not hold the square grown by {grow}"
+            );
+            assert!(
+                bx.min_at(i) >= -10.0 - grow - 1e-3 && bx.max_at(i) <= 10.0 + grow + 1e-3,
+                "axis {i}: {bx:?} is wider than the outer loop's hull grown by {grow}"
+            );
+        }
+        assert!(bx.min_at(2) <= 5.0 - grow + 1e-9 && bx.max_at(2) >= 5.0 + grow - 1e-9);
+    }
+
+    /// An outer-loop edge without a curve leaves the outer hull unproved: the box is `None`,
+    /// not a box of the other edges, even though the inner loop is complete.
+    #[test]
+    fn a_holed_plane_face_with_a_curveless_outer_edge_has_no_box() {
+        let mut k = Kernel::default();
+        let (mut b, top, outer, _) = drilled_top(&mut k);
+        b.edge_mut(outer[0]).unwrap().curve = None;
+        assert!(proved_face_box(&k, &b, top, &mut None).unwrap().is_none());
+    }
 }
