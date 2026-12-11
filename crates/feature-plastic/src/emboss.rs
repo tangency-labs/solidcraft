@@ -857,7 +857,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
         // Curved and slanted edges, and their pcurves, are fitted within a quarter of the body's
         // tolerance each.
         let wall_form = label.as_ref().and_then(|f| OnForm::of(f, o, axis, radial, tangent));
-        let wall_form = wall_form.zip(selected.nurbs.as_ref()).zip(label.as_ref()).and_then(|((on, n), f)| on.on(n, f, o, axis));
+        let wall_form = wall_form.zip(selected.nurbs.as_ref()).zip(label.as_ref()).and_then(|((on, n), f)| on.on_face(n, f, o, axis));
         // A form on the face's own arcs takes the footprint's angles about its middle.
         let (x_lo, x_hi) = mapped
             .iter()
@@ -1810,22 +1810,21 @@ impl OnForm {
         })
     }
 
+    /// The same, on the face form `nurbs` labelled on `frame` ([`OnForm::on`]): its ring of arcs
+    /// looked for along the form's u first, then along its v (a `swapped` form, as an extruded
+    /// hole's wall has, #16923).
+    fn on_face(self, nurbs: &Surface, frame: &Frame, o: Vec3, axis: Vec3) -> Option<OnForm> {
+        let Surface::RationalSpline { u_knots, v_knots, .. } = nurbs else { return None };
+        self.on(nurbs, u_knots, v_knots, false, frame, o, axis).or_else(|| self.on(nurbs, v_knots, u_knots, true, frame, o, axis))
+    }
+
     /// The same, on the face form `nurbs` labelled on `frame`, a ring of equal arcs round the
     /// wall's axis through `o`: its arcs as long as its first knot interval and as wide as the
     /// angle that interval turns through, starting where its first knot lies on the frame, its v
-    /// read off along the axis. [`Wrap::check_wall_form`] confirms it.
-    ///
-    /// The ring of arcs is looked for along the form's u first, then along its v (a `swapped`
-    /// form, as an extruded hole's wall has, #16923).
-    fn on(self, nurbs: &Surface, frame: &Frame, o: Vec3, axis: Vec3) -> Option<OnForm> {
-        let Surface::RationalSpline { u_knots, v_knots, .. } = nurbs else { return None };
-        self.on_ring(nurbs, u_knots, v_knots, false, frame, o, axis).or_else(|| self.on_ring(nurbs, v_knots, u_knots, true, frame, o, axis))
-    }
-
-    /// [`OnForm::on`] with the ring of arcs along `u_knots` and the axis along `v_knots`: the
-    /// form's own u and v, or (`swapped`) its v and u.
+    /// read off along the axis. [`Wrap::check_wall_form`] confirms it. The ring runs along
+    /// `u_knots` and the axis along `v_knots`: the form's own u and v, or (`swapped`) its v and u.
     #[allow(clippy::too_many_arguments)]
-    fn on_ring(self, nurbs: &Surface, u_knots: &[f64], v_knots: &[f64], swapped: bool, frame: &Frame, o: Vec3, axis: Vec3) -> Option<OnForm> {
+    fn on(self, nurbs: &Surface, u_knots: &[f64], v_knots: &[f64], swapped: bool, frame: &Frame, o: Vec3, axis: Vec3) -> Option<OnForm> {
         let (&u0, &u1, &v_lo, &v_hi) = (u_knots.first()?, u_knots.last()?, v_knots.first()?, v_knots.last()?);
         let next = *u_knots.iter().find(|x| **x > u0)?;
         let k = next - u0;
@@ -3808,7 +3807,7 @@ mod tests {
         let wall = rec.faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { radius, .. } if (radius - 10.).abs() < 1e-9)).unwrap();
         let Surface::Cylinder { frame, .. } = &rec.faces[wall].surface else { panic!("a cylinder") };
         let own = OnForm::of(frame, Vec3::ZERO, Vec3::Z, Vec3::X, Vec3::Y)
-            .and_then(|w| w.on(rec.faces[wall].nurbs.as_ref().unwrap(), frame, Vec3::ZERO, Vec3::Z))
+            .and_then(|w| w.on_face(rec.faces[wall].nurbs.as_ref().unwrap(), frame, Vec3::ZERO, Vec3::Z))
             .unwrap();
         assert!(own.phi < QUARTER - 0.1, "{own:?} {:?}", rec.faces[wall].nurbs);
         let under_flange =
