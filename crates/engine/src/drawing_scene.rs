@@ -3152,7 +3152,11 @@ fn assemble<D: Borrow<Drawn>>(
     let total_records =
         views.iter().filter_map(|(_, _, d)| d.borrow().group.as_ref().map(|g| g.records())).fold(assembly.records, usize::saturating_add);
     let compact_sheet = total_records > MAX_RECORDS;
+    let first_view_group = assembly.groups.len();
+    // Each view's centre and how many groups it added.
+    let mut joined: Vec<(Vec2, usize)> = Vec::with_capacity(views.len());
     for (view, centre, drawn) in views {
+        let before = assembly.groups.len();
         let drawn: &Drawn = drawn.borrow();
         let mut status = drawn.status.clone();
         let (mut lines, mut records) = (None, None);
@@ -3199,8 +3203,20 @@ fn assemble<D: Borrow<Drawn>>(
             hatches: drawn.hatches.clone(),
             records,
         });
+        joined.push((centre, assembly.groups.len() - before));
     }
+    paint_by_position(&mut assembly.groups, first_view_group, &joined);
     Ok(assembly)
+}
+
+/// Reorders the views' groups, which start at `first` in the runs `joined` gives, to paint from the
+/// top of the sheet down, then left to right. The views arrive in id order, and ids are random: the
+/// same drawing made twice would otherwise export two different files (#30857).
+fn paint_by_position(groups: &mut Vec<(u8, Group)>, first: usize, joined: &[(Vec2, usize)]) {
+    let mut own = groups.split_off(first).into_iter();
+    let mut runs: Vec<(Vec2, Vec<(u8, Group)>)> = joined.iter().map(|(centre, count)| (*centre, own.by_ref().take(*count).collect())).collect();
+    runs.sort_by(|(a, _), (b, _)| b.y.total_cmp(&a.y).then(a.x.total_cmp(&b.x)));
+    groups.extend(runs.into_iter().flat_map(|(_, run)| run));
 }
 
 // Existing private sketch admission cases use this adapter over the canonical Assembly.

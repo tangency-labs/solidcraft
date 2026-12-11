@@ -2606,3 +2606,23 @@ fn a_signed_designs_export_names_the_signed_save_it_came_from() {
     let stamp = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "format": "pdf", "path": later}))["stamp"].clone();
     assert!(stamp.get("signer").is_none() && stamp["line"].as_str().unwrap().ends_with("| Not signed"), "{stamp}");
 }
+
+/// #30857: view ids are random, so the order they sort in must not show in the file.
+#[test]
+fn the_same_drawing_made_again_exports_the_same_bytes() {
+    let export = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 50, "width": 30, "height": 16}));
+        run(&mut s, "drawing.create", json!({}));
+        let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+        let top = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [150, 180]}));
+        let line = json!({"kind": "full", "points": [[-30, 0], [30, 0]], "arrows": "right"});
+        run(&mut s, "drawing.view.section", json!({"parent": top["view"], "line": line, "place": {"at": [150, 80]}}));
+        run(&mut s, CMD, json!({"sheet": sheet}))["svg"].as_str().unwrap().to_string()
+    };
+    let first = export();
+    // Each build sorts its two views either way round: twelve all agreeing by chance is 1 in 2048.
+    for _ in 0..11 {
+        assert_eq!(export(), first);
+    }
+}
