@@ -302,6 +302,13 @@ pub struct ViewportState {
     section_index: std::sync::Mutex<
         std::collections::HashMap<usize, (std::sync::Arc<solidcraft_engine::geom::Mesh>, std::sync::Arc<solidcraft_engine::view::SectionIndex>)>,
     >,
+    /// The section the open Section Analysis dialog would leave, with what it was worked out from
+    /// ([`section_preview_state`]). The model's key, picking, the clip, the dialog's arrow, rings
+    /// and panel all read it every frame: it is worked out once for each change (#28122).
+    section_preview: std::sync::Mutex<Option<SectionPreview>>,
+    /// How many times [`section_preview_state`] worked a preview out.
+    #[cfg(test)]
+    pub(crate) section_previews: std::sync::atomic::AtomicUsize,
     /// The feature that made the face under the pointer (body, face, design revision), for the
     /// Features selection mode, which asks every frame (`selection_mode::feature_of`).
     pub(crate) face_feature: std::sync::Mutex<Option<((String, usize, u64), Option<u64>)>>,
@@ -7587,14 +7594,91 @@ pub fn section_preview(app: &SolveApp, d: &crate::dialogs::Dialog) -> Vec<Sectio
 fn section_preview_state(app: &SolveApp, d: &crate::dialogs::Dialog) -> solidcraft_engine::SectionState {
     // A section joins those on show, or moves the one opened: until its plane is picked (or
     // while it cannot be made) the planes on show stay as they are.
-    let Some((_, p)) = crate::dialogs::apply_commands(app, d).ok().and_then(|cmds| cmds.into_iter().next()) else {
+    let Some((_, mut p)) = crate::dialogs::apply_commands(app, d).ok().and_then(|cmds| cmds.into_iter().next()) else {
         return app.session.section_state();
     };
+    // Save also keeps the cut as a saved section of the design, which copies the whole design
+    // (`doc_mut`) in the scratch session. The preview is the cut alone: Save runs the dialog's
+    // own command, with `save`, on the real session.
+    if let Some(p) = p.as_object_mut() {
+        p.remove("save");
+    }
+    let on_show = app.session.section_state();
+    // Every reader of a frame, and every frame until something it depends on changes, takes the
+    // preview worked out once: worked out for each of them, with Save's copy of the design each
+    // time, it took seconds a frame on a large assembly (#28122).
+    if let Ok(kept) = app.viewport.section_preview.lock()
+        && let Some(kept) = kept.as_ref().filter(|kept| kept.is_for(app, &p, &on_show))
+    {
+        return kept.state.clone();
+    }
+    #[cfg(test)]
+    app.viewport.section_previews.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut scratch = app.session.scratch();
-    scratch.set_section_state(app.session.section_state());
-    match scratch.execute("inspect.section", &p) {
+    scratch.set_section_state(on_show.clone());
+    let state = match scratch.execute("inspect.section", &p) {
         Ok(_) => scratch.section_state(),
-        Err(_) => app.session.section_state(),
+        Err(_) => on_show.clone(),
+    };
+    if let Ok(mut kept) = app.viewport.section_preview.lock() {
+        *kept = Some(SectionPreview::new(app, p, on_show, state.clone()));
+    }
+    state
+}
+
+/// A Section Analysis dialog's preview ([`section_preview_state`]) and what it was worked out
+/// from: the dialog's command, the section on show, and what `inspect.section` reads of the
+/// session, which places a construction plane in the world as the viewport draws it: the design
+/// and its model, the revision, and the world's placement (the active component, and the moves,
+/// poses and drag on show, as the engine's own world state is kept). The design and the model are
+/// held weakly: while held, neither address can come back as another's, and neither is kept
+/// alive by it.
+struct SectionPreview {
+    params: serde_json::Value,
+    on_show: solidcraft_engine::SectionState,
+    doc: std::sync::Weak<solidcraft_engine::doc::Document>,
+    model: std::sync::Weak<solidcraft_engine::doc::ModelState>,
+    revision: u64,
+    active_component: u64,
+    active_occurrence_path: Option<Vec<u64>>,
+    pending_moves: std::collections::BTreeMap<u64, Mat>,
+    pending_poses: Option<Vec<solidcraft_engine::doc::joints::PlacedPose>>,
+    drag_moves: std::collections::BTreeMap<u64, Mat>,
+    state: solidcraft_engine::SectionState,
+}
+
+impl SectionPreview {
+    fn new(app: &SolveApp, params: serde_json::Value, on_show: solidcraft_engine::SectionState, state: solidcraft_engine::SectionState) -> Self {
+        let s = &app.session;
+        SectionPreview {
+            params,
+            on_show,
+            doc: Arc::downgrade(&s.doc),
+            model: Arc::downgrade(&s.model.state()),
+            revision: s.revision,
+            active_component: s.active_component,
+            active_occurrence_path: s.active_occurrence_path.clone(),
+            pending_moves: s.pending_moves.clone(),
+            pending_poses: s.pending_poses.clone(),
+            drag_moves: s.drag_moves().clone(),
+            state,
+        }
+    }
+
+    /// Whether `app`'s session would work out this preview for the command `params` from the
+    /// section `on_show`.
+    fn is_for(&self, app: &SolveApp, params: &serde_json::Value, on_show: &solidcraft_engine::SectionState) -> bool {
+        let s = &app.session;
+        self.params == *params
+            && self.on_show == *on_show
+            && self.revision == s.revision
+            && std::ptr::eq(self.doc.as_ptr(), Arc::as_ptr(&s.doc))
+            && std::ptr::eq(self.model.as_ptr(), Arc::as_ptr(&s.model.state()))
+            && self.active_component == s.active_component
+            && self.active_occurrence_path == s.active_occurrence_path
+            && self.pending_moves == s.pending_moves
+            && self.pending_poses == s.pending_poses
+            && self.drag_moves == *s.drag_moves()
     }
 }
 
