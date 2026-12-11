@@ -820,25 +820,18 @@ fn resting_interval(
     let total: f64 = lengths.iter().sum();
     let spacing = total / options.segments.max(1) as f64;
     let gate = -1.5 * spacing;
-    resting_interval_on(
-        anchors,
-        lengths,
-        &RestingSurface::plane(
-            wall,
-            anchors[0].point,
-            anchors[1].point,
-            free.spans[deepest_crossing(free, wall)?.0].points[deepest_crossing(free, wall)?.1],
-        )?,
-        free,
-        block,
-        gate,
-        options,
-    )
-    .or_else(|| {
-        let (deep_span, deep_node, _) = deepest_crossing(free, wall)?;
-        let deepest = free.spans[deep_span].points[deep_node];
-        resting_interval_on(anchors, lengths, &RestingSurface::cylinder(wall, deepest)?, free, block, gate, options)
-    })
+    // The surface by the wall's own variant - a plane's line, a cylinder's arc - the
+    // construction failure (a chord parallel to the wall, an axis of no length) the
+    // answer then and there. (A plane-first try with a fallback never reached the
+    // cylinder: the plane's own None short-circuited the whole dispatch, and the
+    // cylinder's resting was dead code - the review found it.)
+    let (deep_span, deep_node, _) = deepest_crossing(free, wall)?;
+    let deepest = free.spans[deep_span].points[deep_node];
+    let surface = match wall {
+        Wall::Plane { .. } => RestingSurface::plane(wall, anchors[0].point, anchors[1].point, deepest)?,
+        Wall::Cylinder { .. } => RestingSurface::cylinder(wall, deepest)?,
+    };
+    resting_interval_on(anchors, lengths, &surface, free, block, gate, options)
 }
 
 /// The golden-section search's own dance: the least of `f` over `[lo, hi]`, the bracket
@@ -953,7 +946,7 @@ fn resting_interval_on(
     let at = |t: f64| (surface.at)(t);
     let dir = |t: f64| (surface.dir)(t);
     let t_of = |p: Vec3| (surface.t_of)(p);
-    let t1 = t_of(free.spans[block.span].points[block.first()]);
+    let mut t1 = t_of(free.spans[block.span].points[block.first()]);
     let mut t2 = t_of(free.spans[block.span].points[block.last()]);
     // A cylinder's angle wraps: a block across the branch cut reads reversed. The wrap
     // taken is the short way - the block's own arc, not its complement round the cylinder.
@@ -964,6 +957,12 @@ fn resting_interval_on(
         }
         while t2 > t1 + std::f64::consts::PI {
             t2 -= std::f64::consts::TAU;
+        }
+        // The cable travels the block from its first crossing to its last: a cylinder's
+        // angle runs either way with its axis, and the axis is the caller's to write -
+        // the run's own order is the answer's, not the axis's.
+        if t2 < t1 {
+            std::mem::swap(&mut t1, &mut t2);
         }
     }
     // The block's own extent on the wall's line: the gate's window, where the interval
@@ -1142,17 +1141,23 @@ fn resting_interval_on(
         }
     }
     let sh = best_shape?;
+    let spacing = total / options.segments.max(1) as f64;
 
-    // The three spans back into one: the free arc, the wall's path, the free arc, the joints
-    // shared. The contact is the wall's own path, from the first lift-off point to the last.
-    let (f1, wm, f2) = (&sh.spans[0], &sh.spans[1], &sh.spans[2]);
+    // The three spans back into one: the free arc, the wall's own path, the free arc, the
+    // joints shared. The wall's own path is not the middle span's solved nodes - it is the
+    // surface's exact geometry, sampled at the spacing (a curved wall's solved span sags a
+    // discretisation's own depth inside it; the surface's samples do not). The contact is
+    // the wall's own path, from the first lift-off point to the last.
+    let (f1, _, f2) = (&sh.spans[0], &sh.spans[1], &sh.spans[2]);
+    let steps = ((surface.length)(best.0, best.1) / spacing).ceil().max(1.0) as usize;
+    let path: Vec<Vec3> = (0..=steps).map(|i| (surface.at)(best.0 + (best.1 - best.0) * i as f64 / steps as f64)).collect();
     let mut points = f1.points.clone();
     points.pop();
-    points.extend_from_slice(&wm.points);
+    points.extend_from_slice(&path);
     points.pop();
     points.extend_from_slice(&f2.points);
     let first = f1.points.len() - 1;
-    let last = first + wm.points.len() - 1;
+    let last = first + path.len() - 1;
     let span = SpanShape::from_points(total, points)?;
     Some((Shape { spans: vec![span], energy: sh.energy, iterations: sh.iterations, taut: sh.taut }, WallContact { span: block.span, first, last }))
 }
@@ -1284,6 +1289,11 @@ fn tied(
                     // those, not one dipper more.
                     if round >= 12
                         && let Some(run) = &block
+                        // Only when the block's ends are not already the hold - the same
+                        // set rebuilt from the same seed answers the same, and the rounds
+                        // between would only spend the budget (the review found the
+                        // repeat).
+                        && (run.first(), run.last()) != (on.first(), on.last())
                     {
                         held = Some((wall, run.clone()));
                         continue;
@@ -1816,21 +1826,74 @@ impl Problem {
                         a[row + ci] = step * share_u;
                         a[row + ci + 1] = step * share_v;
                     }
-                    // A stretch's end tangents: their one segment's share along the normal.
+                    // A stretch's end tangents: their one segment's share along the normal -
+                    // each end's row at its OWN end's normal - and, where the wall is
+                    // rounded, the endpoint's own normal TURNING as its position moves (a
+                    // cylinder's normal is its position's: the shape operator 1/r, applied
+                    // to whatever moves the endpoint - the last end's own segment, the
+                    // first end's every earlier one). A plane's normal never turns, and
+                    // these terms are zero there.
                     if on.is_stretch() {
-                        let end_normal = held_normals.first().copied().flatten().unwrap_or_else(|| Vec3::new(0.0, 1.0, 0.0));
                         let end_rows = (self.closure_count() + on.held.len()) * nx;
+                        let curvature = match &self.wall {
+                            Some((Wall::Cylinder { axis, radius, .. }, _)) => Some((*axis, *radius)),
+                            _ => None,
+                        };
                         if i == on.first() {
+                            let end_normal = held_normals.first().copied().flatten().unwrap_or_else(|| Vec3::new(0.0, 1.0, 0.0));
                             let (u, v) = tangent_basis(t);
                             let [share_u, share_v] = tangent_shares(u, v, end_normal);
                             a[end_rows + ci] = share_u;
                             a[end_rows + ci + 1] = share_v;
+                            // The first end's endpoint sits where the EARLIER segments put
+                            // it: each of their direction shares turns the normal the
+                            // tangent row reads.
+                            if let Some((axis, radius)) = curvature
+                                && let Some(n) = held_normals.first().copied().flatten()
+                            {
+                                let step = self.lengths[on.span] / self.n[on.span] as f64;
+                                for j in 0..on.first() {
+                                    let Some(cj) = self.tangent_col[on.span].get(j).copied().flatten() else { continue };
+                                    let (uj, vj) = tangent_basis(st.t[on.span][j]);
+                                    for (dir, col) in [(uj, cj), (vj, cj + 1)] {
+                                        // The normal's turn under the endpoint's move
+                                        // `step · dir`: the shape operator, the tangent's
+                                        // own share of it.
+                                        let delta = step / radius * (t.dot(dir) - t.dot(n) * dir.dot(n) - t.dot(axis) * dir.dot(axis));
+                                        a[end_rows + col] += delta;
+                                    }
+                                }
+                            }
                         }
                         if i + 1 == on.last() {
+                            let end_normal = held_normals.last().copied().flatten().unwrap_or_else(|| Vec3::new(0.0, 1.0, 0.0));
                             let (u, v) = tangent_basis(t);
                             let [share_u, share_v] = tangent_shares(u, v, end_normal);
                             a[end_rows + nx + ci] = share_u;
                             a[end_rows + nx + ci + 1] = share_v;
+                            // The last end's endpoint moves with EVERY segment up to its
+                            // own (the node it lands on is the whole run's end): each
+                            // direction share that moves it also turns the normal the row
+                            // reads - its own segment's (u and v perpendicular to t, the
+                            // tangent's own share of the turn dropping out) and every
+                            // earlier one's.
+                            if let Some((axis, radius)) = curvature
+                                && let Some(n) = held_normals.last().copied().flatten()
+                            {
+                                let step = self.lengths[on.span] / self.n[on.span] as f64;
+                                for (dir, col) in [(u, ci), (v, ci + 1)] {
+                                    let delta = step / radius * (t.dot(dir) - t.dot(n) * dir.dot(n) - t.dot(axis) * dir.dot(axis));
+                                    a[end_rows + nx + col] += delta;
+                                }
+                                for j in 0..on.last() - 1 {
+                                    let Some(cj) = self.tangent_col[on.span].get(j).copied().flatten() else { continue };
+                                    let (uj, vj) = tangent_basis(st.t[on.span][j]);
+                                    for (dir, col) in [(uj, cj), (vj, cj + 1)] {
+                                        let delta = step / radius * (t.dot(dir) - t.dot(n) * dir.dot(n) - t.dot(axis) * dir.dot(axis));
+                                        a[end_rows + nx + col] += delta;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2650,12 +2713,21 @@ mod tests {
                         if pinches && deg < -29.30669 {
                             panic!("the near-sharp guide pinches at {deg}°, not holds: contact {:?}", w.contact.map(|c| (c.first, c.last)));
                         }
+                        // The loaded phase must hold a contact at all - a free answer
+                        // there is a regression the old test would have let pass.
+                        if !pinches && deg <= -29.0 {
+                            assert!(w.contact.is_some(), "the loaded pose holds: {deg}°, {w:?}");
+                        }
                         let Some(touch) = w.contact else { continue };
-                        // The R8 corner's wrap is a stretch, its ends apart; the near-sharp
-                        // R0.5 the cable would rather touch than wrap (a tight corner's
-                        // bend costs more than the bow over it), its ends meeting.
+                        // The loaded phase's wrap is a stretch, its ends apart; a corner the
+                        // cable barely touches (either rounding's shallow poses) it would
+                        // rather touch than wrap - a tight corner's bend costs more than
+                        // the bow over it, and the barely-loaded one's shadow barely
+                        // clears. (The in-plane projection of the guide's clearance
+                        // taught -17° this: its old interval's arc bowed off the plane,
+                        // its shadow cutting the corner the 3D distance excused.)
                         let ends = (&w.shape.spans[touch.span].points[touch.first], &w.shape.spans[touch.span].points[touch.last]);
-                        if !pinches {
+                        if !pinches && deg <= -29.0 {
                             assert!((*ends.1 - *ends.0).len() > 0.5, "a stretch taken, not a touch: {deg}°");
                         }
                         // The prop's claim is the wrap's own: past the reference's
@@ -2745,6 +2817,61 @@ mod tests {
             }
         }
         eprintln!("bow off-plane across poses: {bows:?}");
+    }
+
+    #[test]
+    fn the_end_tangency_rows_jacobian_matches_the_residuals_turn() {
+        // The end-tangency rows' Jacobian carries the normal's own turn under the
+        // endpoint's move on a cylinder (the shape operator 1/r) - the last end's own
+        // segment, the first end's every earlier one. Verified the rigorous way, free of
+        // any solve's convergence: the analytic rows against the residual's own finite
+        // difference, on a helical hold whose tangent carries an axis share (t·â ≠ 0,
+        // where the terms are live; a planar wrap's are zero and proves nothing).
+        let wall = Wall::Cylinder { origin: v(0.0, 0.0, 0.0), axis: v(0.0, 0.0, 1.0), radius: 10.0 };
+        // A helical seed: 40 nodes rising along the cylinder, one turn.
+        let n = 40;
+        let mut points = Vec::with_capacity(n);
+        for k in 0..n {
+            let a = k as f64 / (n - 1) as f64 * std::f64::consts::TAU;
+            points.push(v(10.0 * a.det_cos(), 10.0 * a.det_sin(), 6.0 * k as f64 / (n - 1) as f64));
+        }
+        let polyline: f64 = points.windows(2).map(|w| (w[1] - w[0]).len()).sum();
+        let seed = Shape { spans: vec![SpanShape::from_points(polyline, points.clone()).unwrap()], energy: 0.0, iterations: 0, taut: false };
+        let anchors = vec![
+            ShapeAnchor { point: points[0], hold: Hold::Tied, direction: None },
+            ShapeAnchor { point: points[n - 1], hold: Hold::Tied, direction: None },
+        ];
+        let held = WallOn { span: 0, held: (5..n - 5).step_by(4).collect() };
+        let problem = Problem::new(&anchors, &[polyline], Some(&seed), ShapeOptions::default(), Some((wall, held.clone()))).unwrap();
+        let st = problem.start(Some(&seed));
+        let (_, _, a) = problem.model(&st);
+        let nx = problem.unknowns;
+        let rows = problem.closure_count() + held.held.len();
+        // The finite difference of each tangency row against every segment's (u, v), the
+        // central difference, against the analytic row.
+        let eps = 1e-5;
+        for j in 0..n {
+            let Some(cj) = problem.tangent_col[0].get(j).copied().flatten() else { continue };
+            let t0 = st.t[0][j];
+            let (u, v) = tangent_basis(t0);
+            for (dir, col) in [(u, cj), (v, cj + 1)] {
+                let perturb = |sign: f64| {
+                    let mut t = st.t.clone();
+                    t[0][j] = (t0 + dir * (sign * eps)).normalized().filter(|q| q.is_finite()).unwrap_or(t0);
+                    problem.residual(&State { t, mu: st.mu.clone(), reaction: st.reaction.clone() })
+                };
+                let rp = perturb(1.0);
+                let rm = perturb(-1.0);
+                for (row, name) in [(rows, "first"), (rows + 1, "last")] {
+                    let numeric = (rp[row] - rm[row]) / (2.0 * eps);
+                    let analytic = a[row * nx + col];
+                    assert!(
+                        (numeric - analytic).abs() < 1e-4 * numeric.abs().max(1.0),
+                        "the {name} tangency row's Jacobian at segment {j} column {col}: analytic {analytic:.9}, numeric {numeric:.9}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -3281,8 +3408,18 @@ pub fn shape_with_wall(
     // lean would have to be solved together, and solving either first answers the other wrong.
     // Said so before any of it. A sliding route clear of the wall keeps `shape`'s own answer.
     if deepest_crossing(&free, &wall).is_some_and(|(_, _, depth)| depth < -1e-7 * cable_scale(lengths)) {
-        let sliding = anchors.iter().skip(1).take(anchors.len().saturating_sub(2)).any(|a| a.hold == Hold::Sliding);
-        if sliding {
+        let interior: Vec<&ShapeAnchor> = anchors.iter().skip(1).take(anchors.len().saturating_sub(2)).collect();
+        let sliding = interior.iter().all(|a| a.hold == Hold::Sliding);
+        if !interior.is_empty() && !sliding {
+            // A mixed route - a sliding anchor and a tied one between the ends: the tied
+            // anchor's point is the cable's to pass through, and the ends-only
+            // decomposition would drop it. Said so, never a shape that silently loses a
+            // constraint.
+            return Err(WallError::Unsupported(
+                "a wall across a route of both sliding and tied anchors is not solved yet: the tied anchor between them is not the solve's to drop",
+            ));
+        }
+        if sliding && !interior.is_empty() {
             // The sliding share and the lean are one problem, and the resting interval
             // answers it as one: the wall's own path between two lift-off points, the whole
             // run's length the budget. A sliding anchor holds no position of its own — the
@@ -3304,7 +3441,9 @@ pub fn shape_with_wall(
                     let spacing = total / options.segments.max(1) as f64;
                     let gate = -1.5 * spacing;
                     if let Some((shape, contact)) = resting_interval_on(&ends, &[total], &surface, &free, &block, gate, options) {
-                        return Ok(WallShape { shape, contact: Some(contact) });
+                        // The assembled answer is the run's own single span; the block's
+                        // span was the free solve's, a different counting.
+                        return Ok(WallShape { shape, contact: Some(WallContact { span: 0, ..contact }) });
                     }
                     // The interval collapsed or could not be held: the touch is the other
                     // answer, the ceiling barely taken.

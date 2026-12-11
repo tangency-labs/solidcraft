@@ -5449,8 +5449,12 @@ fn a_small_rounding_touches_the_fold_a_big_one_cannot_hold() {
     );
     let samples = wrapped["shape"]["wall"].as_array().unwrap();
     // The fold would wrap the big rounding - and the wrap is held: the stretch it takes,
-    // its two ends apart (a touch's meet), the cable lying along the wall's own arc. Where
-    // a pose cannot be held it is said so, each honest way, never a silent clear.
+    // its two ends apart (a touch's meet), the cable lying along the wall's own arc. At
+    // least one pose of the sweep must actually hold the wrap - every sample refusing
+    // would pass the honest-outcome arms below without the cylindrical interval ever
+    // running. Where a pose cannot be held it is said so, each honest way, never a silent
+    // clear.
+    let mut wraps = 0;
     for w in samples {
         match w["result"].as_str() {
             Some("contact") => {
@@ -5460,12 +5464,14 @@ fn a_small_rounding_touches_the_fold_a_big_one_cannot_hold() {
                 let dy = from[1].as_f64().unwrap() - to[1].as_f64().unwrap();
                 let apart = (dx * dx + dy * dy).sqrt();
                 assert!(apart > 0.5, "a wrap taken, not a touch: {apart}, {wrapped}");
+                wraps += 1;
             }
             Some("unsupported") => assert!(w["reason"].as_str().is_some_and(|r| r.contains("along a stretch")), "{wrapped}"),
             Some("not_solved") => {}
             other => panic!("an answer not honestly given: {other:?}, {wrapped}"),
         }
     }
+    assert!(wraps > 0, "the wrap is held somewhere in the sweep: {wrapped}");
 }
 
 /// A motion the mechanism stops short of is checked where it actually stopped: the stopped

@@ -1,6 +1,7 @@
 //! A wall a cable leans on: the plane's own geometry, and the least-change turns a solve makes
 //! against it. The solve itself lives in the feature crate; this is the maths it leans on.
 
+use crate::det::DetMath;
 use cad_values::Vec3;
 
 use crate::vec_geom::Vec3Geom;
@@ -161,14 +162,24 @@ impl GuideProfile {
     /// corner through its quarter, beyond the far edge after - the guide's own boundary, one
     /// piece at a time.
     pub fn clearance(&self, p: Vec3) -> f64 {
+        // The guide is a prism: a point's clearance is its own shadow's on the profile's
+        // plane (the out-of-plane part is along the prism, not into it).
         let a = angle_on(self.radial(), self.along, self.centre, p);
         if a <= 0.0 {
             (p - self.join).dot(self.radial())
         } else if a <= std::f64::consts::FRAC_PI_2 {
-            (p - self.centre).len() - self.radius
+            let d = p - self.centre;
+            let in_plane = d - self.prism_dir() * d.dot(self.prism_dir());
+            in_plane.len() - self.radius
         } else {
             (p - self.edge_start()).dot(self.along)
         }
+    }
+
+    /// The prism's own direction: along the profile's plane, away from it - the radial and
+    /// the support's direction both span the plane, and this is the third way.
+    fn prism_dir(&self) -> Vec3 {
+        self.along.cross(self.radial())
     }
 
     /// Whether a straight segment clears the guide's own boundary by `tol`: the segment's
@@ -213,7 +224,7 @@ impl GuideProfile {
         us.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         us.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
         for w in us.windows(2) {
-            let (u0, u1) = (w[0], w[1]);
+            let [u0, u1] = *w else { continue };
             if u1 - u0 < 1e-12 {
                 continue;
             }
@@ -226,14 +237,20 @@ impl GuideProfile {
                     .dot(self.radial())
                     .min((p1 - self.join).dot(self.radial())),
                 1 => {
-                    // The stretch's closest approach to the corner's centre.
+                    // The stretch's closest approach to the corner's centre, in the
+                    // profile's plane (the prism's own direction is along it, not into
+                    // it); a zero-length stretch is its own endpoint's clearance.
                     let Some(dir) = d.normalized() else {
-                        return true;
+                        let dd = p0 - self.centre;
+                        let in_plane = dd - self.prism_dir() * dd.dot(self.prism_dir());
+                        return in_plane.len() - self.radius >= tol;
                     };
                     let c = self.centre - p0;
                     let t = c.dot(dir).clamp(0.0, (p1 - p0).len());
                     let closest = p0 + dir * t;
-                    (closest - self.centre).len() - self.radius
+                    let dd = closest - self.centre;
+                    let in_plane = dd - self.prism_dir() * dd.dot(self.prism_dir());
+                    in_plane.len() - self.radius
                 }
                 _ => (p0 - self.edge_start())
                     .dot(self.along)
@@ -282,13 +299,13 @@ pub fn line_param(base: Vec3, along: Vec3, point: Vec3) -> f64 {
 /// A cylinder's surface point at `angle` round its axis: `origin` plus the radial basis
 /// `(radial, side)` turned by the angle, at `radius`.
 pub fn cyl_point(origin: Vec3, radial: Vec3, side: Vec3, radius: f64, angle: f64) -> Vec3 {
-    origin + (radial * angle.cos() + side * angle.sin()) * radius
+    origin + (radial * angle.det_cos() + side * angle.det_sin()) * radius
 }
 
 /// The cylinder's own tangent at `angle`: the direction of increasing angle, the radial
 /// basis `(radial, side)` turned a quarter turn.
 pub fn cyl_tangent(radial: Vec3, side: Vec3, angle: f64) -> Vec3 {
-    side * angle.cos() - radial * angle.sin()
+    side * angle.det_cos() - radial * angle.det_sin()
 }
 
 /// The angle of a point's own projection on the radial basis `(radial, side)`: `atan2`
@@ -297,12 +314,12 @@ pub fn angle_on(radial: Vec3, side: Vec3, origin: Vec3, point: Vec3) -> f64 {
     let d = point - origin;
     let (x, y) = (d.dot(radial), d.dot(side));
     if x > 0.0 {
-        (y / x).atan()
+        (y / x).det_atan()
     } else if x < 0.0 {
         if y >= 0.0 {
-            (y / x).atan() + std::f64::consts::PI
+            (y / x).det_atan() + std::f64::consts::PI
         } else {
-            (y / x).atan() - std::f64::consts::PI
+            (y / x).det_atan() - std::f64::consts::PI
         }
     } else if y > 0.0 {
         std::f64::consts::FRAC_PI_2
