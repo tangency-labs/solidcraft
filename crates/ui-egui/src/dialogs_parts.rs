@@ -504,7 +504,7 @@ mod tests {
     #[test]
     fn family_names_follow_the_language() {
         crate::i18n::install();
-        let l = families(&solidcraft_engine::Session::default().execute("parts.library", &json!({})).unwrap());
+        let l = families(&solidcraft_engine_app::session().execute("parts.library", &json!({})).unwrap());
         assert!(l.len() >= 7, "{}", l.len());
         let _german = solidcraft_ui_text::scope("de");
         for f in &l {
@@ -538,7 +538,7 @@ mod tests {
     /// of a family that marks none.
     #[test]
     fn the_size_list_opens_on_the_family_s_default() {
-        let l = families(&solidcraft_engine::Session::default().execute("parts.library", &json!({})).unwrap_or_default());
+        let l = families(&solidcraft_engine_app::session().execute("parts.library", &json!({})).unwrap_or_default());
         let opens = |id: &str| l.iter().find(|f| f.id == id).and_then(|f| f.sizes.get(default_size(f))).map(|s| s.0.clone());
         for id in ["button_head_cap_screw", "countersunk_socket_screw", "set_screw"] {
             assert_eq!(opens(id).as_deref(), Some("M3"), "{id}");
@@ -632,7 +632,7 @@ mod tests {
         h.frames(2);
         assert!(chosen(&h).get("thread").is_none(), "unticked, the thread is cosmetic again");
         // A washer has no thread: no checkbox, and nothing sent.
-        let l = families(&solidcraft_engine::Session::default().execute("parts.library", &json!({})).unwrap());
+        let l = families(&solidcraft_engine_app::session().execute("parts.library", &json!({})).unwrap());
         let washer = l.iter().position(|f| f.id == "washer").unwrap();
         let k = Pt { family: washer, size: 0, length: None, name: String::new(), lib: None, flip: false, modeled: true };
         assert!(insert_params(&l, &k, &[]).unwrap().get("thread").is_none());
@@ -674,7 +674,7 @@ mod tests {
     #[test]
     fn every_library_dimension_has_a_label_in_words() {
         crate::i18n::install();
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         let l = families(&s.execute("parts.library", &json!({})).unwrap());
         assert!(l.len() >= 7, "{}", l.len());
         for f in &l {

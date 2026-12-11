@@ -67,7 +67,13 @@ pub fn paper_group(drawing: &Drawing, resolved: &ResolvedSketchFill) -> Result<G
         FillPaint::Solid => group.items.push(Item::Fill { region: resolved.region.clone() }),
         FillPaint::Hatch { pattern, pen_width_mm } => {
             let pattern = drawing.hatch_pattern(*pattern).ok_or_else(|| error("pattern snapshot does not exist".into()))?;
-            let marks = pattern.pattern.marks(&resolved.region).map_err(|e| error(e.to_string()))?;
+            // The hatcher takes a boundary of straight sides or of circles, not both: one that mixes
+            // them (a rectangle with a round hole) is followed by straight sides, as a section's is.
+            let mut segs = resolved.region.loops().flat_map(|ring| &ring.segs);
+            let first_is_line = segs.next().is_some_and(|seg| matches!(seg, Seg2::Line { .. }));
+            let mixed = segs.any(|seg| matches!(seg, Seg2::Line { .. }) != first_is_line);
+            let followed = mixed.then(|| crate::drawing_view::polygonal(&resolved.region));
+            let marks = pattern.pattern.marks(followed.as_ref().unwrap_or(&resolved.region)).map_err(|e| error(e.to_string()))?;
             // Count the complete result before growing paper item storage. D6's
             // 40,000-mark cap does not by itself bound four-record filled dots.
             let records = marks.iter().try_fold(1usize, |count, mark| {

@@ -2195,7 +2195,7 @@ pub struct DragKeys {
     #[serde(default, deserialize_with = "point_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point3")]
     pub point: Option<Point3>,
-    /// Turn the placement instead of moving it by `point - at` (the viewport's right-button
+    /// Turn the placement instead of moving it by `point - at` (Assemble mode's Alt + left
     /// drag): by `angle` radians about the world line through `origin` along `axis`. Not with
     /// `at` and `point`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -2554,10 +2554,6 @@ pub struct MirrorComponentsResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "component_tests.rs"]
-mod tests;
 
 /// Set or clear the mass values robot exports use for a component's own bodies (a bought motor
 /// modelled as a solid block). Its nested components keep theirs. Give none to clear them.

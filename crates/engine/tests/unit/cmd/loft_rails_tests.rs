@@ -4,6 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::Value;
@@ -24,7 +25,7 @@ const C: f64 = 15.0 - R;
 
 /// ∫ √(R² − u²) du over the rail's height (u from −20 to 20).
 fn root_integral() -> f64 {
-    20.0 * (R * R - 400.0).sqrt() + R * R * (20.0 / R).asin()
+    20.0 * (R * R - 400.0).sqrt() + R * R * (20.0 / R).det_asin()
 }
 
 /// Circles `Base` (z = 0) and `Top` (z = 40) of radius 10, lines `Low` and `High` across them
@@ -32,7 +33,7 @@ fn root_integral() -> f64 {
 /// in `Rail` on XZ the arc `arc` from (10, 0, 0) to (10, 0, 40) bulging out to x = 15 halfway,
 /// and a straight `short` one that stops at z = 30.
 fn setup() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (name, z) in [("Base", 0), ("Top", 40)] {
         run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
         run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "c"}));
@@ -97,7 +98,7 @@ fn a_rail_turns_a_loft_into_its_solid_of_revolution_and_stretching_is_an_edit() 
     assert_eq!(face_names(&mut s, "Plain"), face_names(&mut s, "Vase"));
 
     let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
-    let reopened = Session::new(doc);
+    let reopened = crate::session_new(doc);
     assert!((measure(&reopened, "Vase").volume - m.volume).abs() < 1e-9 * volume);
 
     run(&mut s, "timeline.edit", json!({"feature": "Railed", "set": {"rail_fit": "stretch"}}));
@@ -140,7 +141,7 @@ fn a_surface_loft_follows_its_rail() {
 #[test]
 fn a_sections_sketch_facing_does_not_change_a_railed_loft() {
     let hull = |keel_plane: Value, dip: f64| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let sketch = |s: &mut Session, name: &str, plane: Value, cmd: &str, p: Value| {
             run(s, "sketch.create", json!({"name": name, "plane": plane}));
             run(s, cmd, p);
@@ -182,7 +183,7 @@ fn a_sections_sketch_facing_does_not_change_a_railed_loft() {
 /// is followed from where it leaves the first section, along the inner arc.
 #[test]
 fn a_loft_through_a_quarter_turn_follows_rails_of_several_curves() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     // The same quadrilateral either side, its x the distance from the Z axis.
     let start = [[2, 0], [5, 0], [25, 8], [25, 10]];
     let end = [[-2, 0], [-5, 0], [-25, 8], [-25, 10]];
@@ -292,7 +293,7 @@ fn a_loft_to_a_point_follows_its_rail() {
     assert!((m.volume - cone).abs() < 1e-4 * cone, "volume {} vs {cone}", m.volume);
     assert!((m.bbox.max.z - 40.0).abs() < 1e-6, "{:?}", m.bbox);
     assert_eq!(face_names(&mut s, "Cone"), face_names(&mut s, "Railed"));
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert!((measure(&reopened, "Railed").volume - m.volume).abs() < 1e-9 * cone);
 
     run(&mut s, "solid.loft", to_point(json!([{"sketch": "Spine", "curves": ["bow"]}]), "Bowed"));
@@ -325,6 +326,37 @@ fn a_railed_loft_to_a_point_cuts_joins_and_takes_its_sections_either_way_round()
     }
 }
 
+/// A circle lofted to a sketch point along three and along four straight 3D-sketch rails from the
+/// circle to the apex is the cone, π · 10² · 40 / 3 (more than two rails were refused).
+#[test]
+fn a_loft_to_a_point_follows_three_or_four_rails() {
+    let cone = PI * 100.0 * 40.0 / 3.0;
+    for n in [3, 4] {
+        let mut s = setup();
+        apex_sketches(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rails3d"}));
+        run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+        let rails: Vec<Value> = (0..n)
+            .map(|k| {
+                let a = f64::from(k) * 2.0 * PI / f64::from(n);
+                let pts: Vec<[f64; 3]> =
+                    (0..=2).map(|i| f64::from(i) / 2.0).map(|f| [10.0 * (1.0 - f) * a.det_cos(), 10.0 * (1.0 - f) * a.det_sin(), 40.0 * f]).collect();
+                let id = run(&mut s, "sketch.spline3d", json!({ "points": pts }))["curves"][0].as_str().unwrap().to_string();
+                json!({"sketch": "Rails3d", "curves": [id]})
+            })
+            .collect();
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.loft",
+            json!({"sections": [{"sketch": "Base"}, {"sketch": "Tip", "point": "apex"}], "operation": "new", "body_name": "Railed", "rails": rails}),
+        );
+        let m = measure(&s, "Railed");
+        assert!((m.volume - cone).abs() < 1e-3 * cone, "{n} rails: volume {} vs {cone}", m.volume);
+        assert!((m.bbox.max.z - 40.0).abs() < 1e-6, "{n} rails: {:?}", m.bbox);
+    }
+}
+
 /// Six 3D-sketch spline rails around the circles of `Base` and `Top`, each bulging out to
 /// radius 15 halfway up: solid.loft follows all six (the rails' solid of revolution, volume
 /// 4500π + 8000 to the splines' fit of the sine), and seventeen are refused.
@@ -337,8 +369,8 @@ fn six_spline3d_rails_guide_a_solid_loft_and_seventeen_are_refused() {
         let pts: Vec<[f64; 3]> = (0..=16)
             .map(|i| {
                 let z = f64::from(i) * 2.5;
-                let r = 10.0 + 5.0 * (PI * z / 40.0).sin();
-                [r * a.cos(), r * a.sin(), z]
+                let r = 10.0 + 5.0 * (PI * z / 40.0).det_sin();
+                [r * a.det_cos(), r * a.det_sin(), z]
             })
             .collect();
         run(s, "sketch.spline3d", json!({ "points": pts }))["curves"][0].as_str().unwrap().to_string()
@@ -361,7 +393,7 @@ fn six_spline3d_rails_guide_a_solid_loft_and_seventeen_are_refused() {
 /// and edited to all four through timeline.edit; seventeen are refused there too.
 #[test]
 fn four_corner_rails_make_a_frustum_and_are_an_edit() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (name, z, lo, hi) in [("Big", 0, [500, 0], [510, 10]), ("Small", -20, [502, 2], [508, 8])] {
         run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": lo, "p1": hi}));
@@ -399,7 +431,7 @@ fn four_corner_rails_make_a_frustum_and_are_an_edit() {
 /// the offset to open.
 #[test]
 fn a_fuselage_lofted_along_four_rails_can_be_shelled() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let script: Vec<Value> = serde_json::from_str(FUSELAGE).unwrap();
     for c in &script {
         run(&mut s, c["command"].as_str().unwrap(), c["params"].clone());
@@ -456,7 +488,7 @@ fn a_rail_of_curves_from_two_sketches_shapes_a_loft_as_one_sketchs_rail_does() {
     let v: Value = serde_json::from_str(&saved).unwrap();
     let chained = v["features"].as_array().unwrap().iter().find(|f| f["name"] == "Chained").unwrap();
     assert_eq!(chained["rails"][0]["curves"], json!(["lower", {"sketch": upper, "curve": "upper"}]), "{chained}");
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
     assert!((measure(&reopened, "Split").volume - m.volume).abs() < 1e-9 * volume);
 
     let backwards = json!([{"sketch": "UpperRail", "curves": ["upper", {"sketch": "LowerRail", "curve": "lower"}]}]);
@@ -508,7 +540,7 @@ fn a_rail_of_pieces_that_do_not_meet_is_refused() {
 #[test]
 fn a_hull_through_one_spline_a_section_is_one_face() {
     let script: Value = serde_json::from_str(include_str!("../../../../../tests/loft/hull-loft.json")).unwrap();
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.run_script(&script).unwrap();
     assert_eq!(s.world_state().unwrap().body("Body1").unwrap().body.face_count(), 1);
 }
@@ -523,8 +555,8 @@ fn a_hull_through_one_spline_a_section_is_one_face() {
 /// ellipses' near ends) out to the tilted ellipse's far end, and from z = 0 up to that end.
 #[test]
 fn a_loft_to_a_tilted_ellipse_along_two_rails_builds() {
-    let mut s = Session::default();
-    let (c, sn) = (25f64.to_radians().cos(), 25f64.to_radians().sin());
+    let mut s = crate::session();
+    let (c, sn) = (25f64.to_radians().det_cos(), 25f64.to_radians().det_sin());
     for (name, z, x_dir, half, minor) in
         [("E1", 0.0, [1.0, 0.0, 0.0], 35.0, 25.0), ("E2", 200.0, [1.0, 0.0, 0.0], 45.0, 55.0), ("E3", 204.0, [c, 0.0, sn], 50.0, 54.0)]
     {
@@ -557,4 +589,83 @@ fn a_loft_to_a_tilted_ellipse_along_two_rails_builds() {
         assert!(m.bbox.max.x > far[0] - 0.05 && m.bbox.max.z > far[1] - 0.05, "{body}: {:?}", m.bbox);
     }
     assert!(measure(&s, "Solid").volume > 0.0);
+}
+
+/// The half nose of #7746, as reported: six sections on XZ (y = 0 to 128), each a line along the
+/// flat bottom (z = 10), a control point spline over the top and a line down the inner side on
+/// x = 0, lofted with a fit point spline rail over the tops (on YZ, so in x = 0) and one along
+/// the bottom corners (on XY at z = 10), or without rails.
+fn half_nose(s: &mut Session, rails: bool) {
+    // name, y, half width, height (the XZ sketch's y runs down world Z)
+    let sections = [
+        ("Q0", 0.0, 21.0, 40.0),
+        ("Q1", 30.0, 19.5, 39.0),
+        ("Q2", 60.0, 16.5, 36.0),
+        ("Q3", 90.0, 12.5, 31.0),
+        ("Q4", 115.0, 8.5, 23.0),
+        ("Q5", 128.0, 5.5, 18.0),
+    ];
+    if rails {
+        let top: Vec<[f64; 2]> = sections.iter().map(|(_, y, _, h)| [*y, *h]).collect();
+        let side: Vec<[f64; 2]> = sections.iter().map(|(_, y, w, _)| [*w, *y]).collect();
+        for (name, plane, points) in [("TopRail", json!("YZ"), top), ("SideRail", json!("XY"), side)] {
+            let offset = if name == "SideRail" { "10 mm" } else { "0 mm" };
+            run(s, "sketch.create", json!({"plane": plane, "offset": offset, "name": name}));
+            run(s, "sketch.spline.fit_point", json!({"points": points}));
+            run(s, "sketch.finish", json!({}));
+        }
+    }
+    for (name, y, w, h) in sections {
+        run(s, "sketch.create", json!({"plane": "XZ", "offset": format!("{y} mm"), "name": name}));
+        run(s, "sketch.line", json!({"points": [[0.0, -10.0], [w, -10.0]]}));
+        run(s, "sketch.spline.control_point", json!({"points": [[w, -10.0], [w, -10.0 - 0.55 * (h - 10.0)], [0.55 * w, -h], [0.0, -h]]}));
+        run(s, "sketch.line", json!({"points": [[0.0, -h], [0.0, -10.0]]}));
+        run(s, "sketch.finish", json!({}));
+    }
+    let mut p = json!({
+        "sections": sections.iter().map(|(name, ..)| json!({"sketch": name})).collect::<Vec<_>>(),
+        "operation": "new",
+        "body_name": "Nose",
+        "name": "HalfNose",
+    });
+    if rails {
+        p.as_object_mut().unwrap().insert("rails".into(), json!([{"sketch": "TopRail", "curves": ["s1"]}, {"sketch": "SideRail", "curves": ["s1"]}]));
+    }
+    run(s, "solid.loft", p);
+}
+
+/// The half nose of #7746 mirrored about YZ with combine: one body, the two halves meeting on
+/// x = 0, twice the half's volume. With the rails the stations used to turn about the loft's
+/// direction, tilting the inner side up to 0.04 mm past x = 0; the union of the halves, no
+/// longer meeting on one plane, was refused (and before that hung). Each line of lines in the
+/// sections lies in a plane (x = 0, z = 10) a rail lies in, so the stations are sized along x and
+/// z instead and the inner side stays on x = 0. Without rails the plain loft keeps it there too.
+#[test]
+fn a_half_nose_lofted_along_rails_joins_its_mirror_image_on_x_0() {
+    for rails in [true, false] {
+        let mut s = crate::session();
+        half_nose(&mut s, rails);
+        let half = measure(&s, "Nose");
+        assert!(half.bbox.min.x.abs() <= 1e-9, "rails {rails}: the half reaches {:?}", half.bbox);
+        assert!((half.bbox.min.z - 10.0).abs() <= 1e-9, "rails {rails}: the bottom reaches {:?}", half.bbox);
+        assert!((half.bbox.max.x - 21.0).abs() <= 1e-6, "rails {rails}: {:?}", half.bbox);
+        // the inner side a plane on x = 0 and the bottom one on z = 10
+        let world = s.world_state().unwrap();
+        let b = &world.body("Nose").unwrap().body;
+        let planes: Vec<_> = (0..b.face_count())
+            .filter_map(|i| match solidcraft_kernel::face_surface(b, i) {
+                Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) => Some((normal, point)),
+                _ => None,
+            })
+            .collect();
+        let inner = planes.iter().any(|(n, p)| n.x.abs() >= 1.0 - 1e-12 && p.x.abs() <= 1e-9);
+        let bottom = planes.iter().any(|(n, p)| n.z.abs() >= 1.0 - 1e-12 && (p.z - 10.0).abs() <= 1e-9);
+        assert!(inner && bottom, "rails {rails}: plane faces {planes:?}");
+        run(&mut s, "solid.mirror", json!({"bodies": ["Nose"], "plane": "YZ", "combine": true, "name": "MirrorJoin"}));
+        assert_eq!(s.model.state().bodies.len(), 1, "rails {rails}: the halves did not join");
+        assert_eq!(solidcraft_kernel::failing_check(&s.world_state().unwrap().body("Nose").unwrap().body).unwrap(), None, "rails {rails}");
+        let whole = measure(&s, "Nose");
+        assert!((whole.volume - 2.0 * half.volume).abs() <= 1e-6 * whole.volume, "rails {rails}: {} against twice {}", whole.volume, half.volume);
+        assert!((whole.bbox.min.x + whole.bbox.max.x).abs() <= 1e-6, "rails {rails}: {:?}", whole.bbox);
+    }
 }

@@ -22,22 +22,30 @@ mod prompts;
 mod resources;
 mod server;
 mod skill_reference;
+mod step_delta;
+mod step_log;
 mod tools;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::Auto;
 pub use backend::Backend;
 pub use backend::BatchCallError;
+#[cfg(not(target_arch = "wasm32"))]
+pub use backend::ChangeEvent;
 pub use backend::DesignState;
 pub use backend::DesignStructure;
 pub use backend::Headless;
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::Remote;
+#[cfg(not(target_arch = "wasm32"))]
+pub use backend::SubscribeOutcome;
 pub use options::ALL_TOOLS_ENV;
 pub use options::ALL_TOOLS_FLAG;
 pub use options::COMPACT_ENV;
 pub use options::COMPACT_FLAG;
 pub use options::Options;
+pub use options::STEP_MODE_ENV;
+pub use options::STEP_MODE_FLAG;
 pub use options::STRUCTURED_FLAG;
 pub use server::MAX_RESOURCE_SUBSCRIPTIONS;
 pub use server::NotificationSink;
@@ -46,6 +54,9 @@ pub use skill_reference::skill_file;
 pub use skill_reference::skills;
 pub use solidcraft_mcp_server::PROTOCOL_VERSION;
 pub use solidcraft_mcp_server::SUPPORTED_VERSIONS;
+pub use step_log::STEP_LOG_ENV;
+pub use step_log::STEP_LOG_FLAG;
+pub use step_log::StepLog;
 pub use tools::ASSISTANT_TOOLS;
 pub use tools::CORE_TOOLS;
 pub use tools::CallContext;
