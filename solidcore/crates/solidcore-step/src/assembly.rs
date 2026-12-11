@@ -560,9 +560,11 @@ impl<'t> Assembly<'t> {
         if rows.len() < 3 || first.len() < 2 || rows.iter().any(|row| row.len() != first.len()) {
             return Err(unsupported_here());
         }
+        // Written to accept, so a ratio that overflows or a NaN distance refuses.
+        let same = |r: f64| r.is_finite() && r > 0.0 && (r - ratio).abs() <= 1e-9 * ratio;
         for (a, b) in first.iter().zip(last) {
             let (Some(pa), Some(pb)) = (point(a), point(b)) else { return Err(unsupported_here()) };
-            if pa.dist(pb) > self.tol || (b[3] / a[3] - ratio).abs() > 1e-9 * ratio {
+            if !(pa.dist(pb) <= self.tol && same(b[3] / a[3])) {
                 return Err(unsupported_here());
             }
         }
@@ -571,12 +573,12 @@ impl<'t> Assembly<'t> {
             let line: Option<Vec<_>> = rows.iter().map(|row| if side == 0 { row.first() } else { row.last() }).map(|h| h.and_then(point)).collect();
             let line = line.ok_or_else(unsupported_here)?;
             let &p = line.first().ok_or_else(unsupported_here)?;
-            if line.iter().any(|q| q.dist(p) > self.tol) {
+            if !line.iter().all(|q| q.dist(p) <= self.tol) {
                 return Err(unsupported_here());
             }
             *pole = p;
         }
-        if poles[0].dist(poles[1]) <= self.tol {
+        if !(poles[0].dist(poles[1]) > self.tol) {
             return Err(unsupported_here());
         }
         let degree = v_knots.len().checked_sub(first.len() + 1).ok_or_else(unsupported_here)?;
