@@ -14300,7 +14300,6 @@ fn tube_arc(center: [f64; 2], radius: f64, start: f64, end: f64) -> Curve {
 /// right-hand side into the bore up to that first round.
 #[test]
 fn small_tab_side_round_ends_on_its_earlier_round() {
-    use solidcore::surface::procedural_blend::exact::ExactClass;
     use solidcore::topology::face::p2 as face;
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::BooleanOp;
@@ -14369,6 +14368,16 @@ fn small_tab_side_round_ends_on_its_earlier_round() {
     };
     round(end, end_round).unwrap();
     let before = volume(&body);
+    let topology = || {
+        let record = body.to_record().unwrap().0;
+        [
+            record.vertices.len(),
+            record.edges.len(),
+            record.faces.len(),
+            record.shells.len(),
+        ]
+    };
+    assert_eq!(topology(), [14, 21, 9, 1]);
 
     let side = edge_at(
         &body,
@@ -14381,39 +14390,53 @@ fn small_tab_side_round_ends_on_its_earlier_round() {
     let made = round(side, radius).unwrap_or_else(|error| panic!("r {radius}: {error:?}"));
     assert_eq!(made.dropped, [false]);
     assert_eq!(body.solid_count().unwrap(), 1);
-    assert_eq!(body.to_record().unwrap().0.shells.len(), 1);
+    // The bottom corner becomes two rail ends. At the top the old seam vertex
+    // stays and two rail ends are added. The new rails, end ribs and seam
+    // continuation replace the original straight edge and add one face.
+    assert_eq!(topology(), [17, 25, 10, 1]);
     let check = body.check(CheckLevel::All).unwrap();
     assert!(check.is_valid(), "r {radius}: {check}");
-    assert!(volume(&body) > before, "a concave round adds material");
 
-    let (k, brep) = kernel_copy(&body);
-    let rounds_at = |size| {
-        brep.face_list()
-            .iter()
-            .copied()
-            .filter(|&f| {
-                let surface = face::surface(&brep, f).unwrap().unwrap();
-                matches!(surface.procedural_blend(), Some(BlendRef::Exact { round, .. })
-                    if round.radius() == size)
-            })
-            .collect::<Vec<_>>()
+    // The added section between the bore and the R1 arc has area
+    // integral(sqrt(29^2-x^2) - c - sqrt(1-(x-3.5)^2)) over x=2.5..3.625,
+    // where c=sqrt(28^2-3.5^2). It spans at least 10 and at most 13 mm up the tab.
+    let added = volume(&body) - before;
+    let area = 0.277_481_721_81;
+    assert!((10.0 * area..=13.0 * area).contains(&added), "{added}");
+
+    let (_, brep) = kernel_copy(&body);
+    let cylinder_at = |f, expected| {
+        let surface = face::surface(&brep, f).unwrap().unwrap();
+        matches!(surface.kind(), SurfaceKind::Cone(cone)
+            if cone.is_cylinder() && cone.radius(0.0) == expected)
     };
-    let sides = rounds_at(radius);
-    assert_eq!(sides.len(), 1, "one round along the straight side");
-    let surface = face::surface(&brep, sides[0]).unwrap().unwrap();
-    assert!(
-        matches!(surface.procedural_blend(), Some(BlendRef::Exact { round, .. })
-        if round.class == ExactClass::Line)
+    let sides: Vec<_> = brep
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| cylinder_at(f, radius))
+        .collect();
+    assert_eq!(sides.len(), 1, "one cylindrical R1 round");
+
+    // The seam at x=0 still bounds the earlier round and the bore.
+    let seam = edge_at(&body, [0.0, -bore, 10.0 + end_round]);
+    let seam_faces = edge::faces(&brep, brep.edge_list()[seam], None).unwrap();
+    assert_eq!(seam_faces.len(), 2);
+    assert_eq!(
+        seam_faces.iter().filter(|&&f| cylinder_at(f, bore)).count(),
+        1
     );
-    let ends = rounds_at(end_round);
+    let end = seam_faces
+        .into_iter()
+        .find(|&f| !cylinder_at(f, bore))
+        .unwrap();
     assert!(
         brep.edge_list().iter().any(|&e| {
             let neighbors = edge::faces(&brep, e, None).unwrap();
-            neighbors.contains(&sides[0]) && ends.iter().any(|f| neighbors.contains(f))
+            neighbors.contains(&sides[0]) && neighbors.contains(&end)
         }),
         "the side round ends directly on the earlier round"
     );
-    assert!(surface.procedural_blend().unwrap().recertify(&k).is_ok());
 }
 
 fn tube_walls(profile: &[Curve]) -> Body {
