@@ -54,6 +54,10 @@ view.
   including Sheet Metal and Weldments, stays visible by default. Tabs you hide stay hidden in every
   design until you show them again. Hidden tabs keep
   their customised buttons, commands in search and shortcuts; with all tabs hidden, **+** remains.
+  A settings file or settings profile can also rename tabs and change their order: the toolbar
+  settings' `tab_names` (a tab's id, such as `MODEL`, to the name shown, up to 40 characters, in
+  every language) and `tab_order` (tab ids, listed tabs first; the rest follow in their usual
+  order, and Sketch stays right after Model). **Reset All** puts the names and the order back.
 - **Browser** (left). The design as a tree: document settings and units, named views, the
   origin, bodies, sketches, construction planes, canvases, joints and components. The eye at the
   row's right end shows or hides an item (**Preferences › Interface › Eye next to the fold arrow**
