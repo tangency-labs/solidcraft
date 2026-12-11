@@ -909,6 +909,27 @@ pub fn cylinder_wall(_body: &Body, _face: usize) -> Result<solidcraft_kernel_api
     refused("cylinder wall")
 }
 
+/// The point `p` on the unrolled `wall`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn unroll_wall_point(_wall: &solidcraft_kernel_api::record::cell_grid_wall::CylinderWall, _p: [f64; 3]) -> Result<[f64; 2]> {
+    refused("unroll wall point")
+}
+
+/// The annular sectors that cut `cells` into `wall`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn wall_sectors(
+    _wall: &solidcraft_kernel_api::record::cell_grid_wall::CylinderWall,
+    _depth: solidcraft_kernel_api::record::cell_grid_wall::WallDepth,
+    _size: f64,
+    _cells: &[solidcraft_kernel_api::record::cell_grid_wall::WallCell],
+) -> Result<solidcraft_kernel_api::record::cell_grid_wall::WallCellPlan> {
+    refused("wall sectors")
+}
+
 /// The regions where `plane` cuts `body`.
 ///
 /// # Errors

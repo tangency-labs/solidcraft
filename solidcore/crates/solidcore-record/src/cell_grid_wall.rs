@@ -90,3 +90,20 @@ pub struct WallCellPlan {
     /// What the user should know about the plan.
     pub warnings: Vec<String>,
 }
+
+/// One kept cell of the unrolled wall, as the planner made it: the input of the wall's sectors.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WallCell {
+    /// The cell's lattice index along the wall.
+    pub i: i64,
+    /// The cell's lattice index along the axis.
+    pub j: i64,
+    /// The cell is a whole cell of the lattice, a square of the grid's size about `center`.
+    pub whole: bool,
+    /// The cell's lattice centre on the unrolled wall.
+    pub center: [f64; 2],
+    /// The lines of the cell's one outline, each `[start, end]`, on the unrolled wall.
+    pub lines: Vec<[[f64; 2]; 2]>,
+    /// The cell's area on the unrolled wall.
+    pub area: f64,
+}

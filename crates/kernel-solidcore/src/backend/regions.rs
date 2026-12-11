@@ -42,6 +42,20 @@ impl Regions for Solidcore {
         crate::cylinder_wall(body, face)
     }
 
+    fn unroll_wall_point(&self, wall: &solidcore_record::cell_grid_wall::CylinderWall, p: [f64; 3]) -> Result<[f64; 2]> {
+        crate::unroll_wall_point(wall, p)
+    }
+
+    fn wall_sectors(
+        &self,
+        wall: &solidcore_record::cell_grid_wall::CylinderWall,
+        depth: solidcore_record::cell_grid_wall::WallDepth,
+        size: f64,
+        cells: &[solidcore_record::cell_grid_wall::WallCell],
+    ) -> Result<solidcore_record::cell_grid_wall::WallCellPlan> {
+        crate::wall_sectors(wall, depth, size, cells)
+    }
+
     fn regions_overlap(&self, a: &Region2, b: &Region2, eps: f64) -> Option<bool> {
         crate::regions_overlap(a, b, eps)
     }

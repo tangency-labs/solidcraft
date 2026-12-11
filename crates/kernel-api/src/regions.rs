@@ -86,6 +86,24 @@ pub trait Regions: Backend {
     /// or split), in the kernel's words.
     fn cylinder_wall(&self, body: &Self::Form, face: usize) -> Result<solidcore_record::cell_grid_wall::CylinderWall, Self::Error>;
 
+    /// The point `p` on the unrolled `wall`: x the arc length from the wall's angle zero along its
+    /// tangent, in `[0, 2 pi r)`, y the distance along the axis. An error, in the kernel's words,
+    /// for a refused wall, a point that is not finite and a point on the axis.
+    fn unroll_wall_point(&self, wall: &solidcore_record::cell_grid_wall::CylinderWall, p: [f64; 3]) -> Result<[f64; 2], Self::Error>;
+
+    /// The annular sectors that cut `cells` (rectangles of the unrolled `wall`, whole cells squares
+    /// of side `size`) into the wall to `depth`: masters and their placements. The plan's `round`
+    /// and `warnings` are the caller's; with no cells only the wall is checked. An error, in the
+    /// kernel's words, for a refused wall, a depth the wall cannot take, a cell that is not a
+    /// rectangle along the wall and cells at an end of the wall that meets another face.
+    fn wall_sectors(
+        &self,
+        wall: &solidcore_record::cell_grid_wall::CylinderWall,
+        depth: solidcore_record::cell_grid_wall::WallDepth,
+        size: f64,
+        cells: &[solidcore_record::cell_grid_wall::WallCell],
+    ) -> Result<solidcore_record::cell_grid_wall::WallCellPlan, Self::Error>;
+
     /// Whether `a` and `b` share area, by `eps`; `None` where that is not decided.
     fn regions_overlap(&self, a: &Region2, b: &Region2, eps: f64) -> Option<bool>;
 }

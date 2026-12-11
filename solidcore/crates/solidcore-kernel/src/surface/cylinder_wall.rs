@@ -104,6 +104,116 @@ pub fn angle_about(
     det::atan2(dot(w, tangent), dot(w, radial))
 }
 
+/// The point `p` on the unrolled wall of radius `radius` about the axis through `o` (unit
+/// direction `axis`): x the arc length from `radial` towards `tangent`, in `[0, 2 pi radius)`
+/// ([`angle_about`]), y the height along the axis ([`height_along`]). `None` for a point within
+/// `tol` of the axis, which has no angle.
+#[must_use]
+pub fn unroll(
+    p: [f64; 3],
+    o: [f64; 3],
+    axis: [f64; 3],
+    radial: [f64; 3],
+    tangent: [f64; 3],
+    radius: f64,
+    tol: f64,
+) -> Option<[f64; 2]> {
+    let w = sub(p, o);
+    let w = sub(w, scale(axis, dot(w, axis)));
+    if !(det::hypot(dot(w, radial), dot(w, tangent)) > tol) {
+        return None;
+    }
+    let mut angle = angle_about(p, o, axis, radial, tangent);
+    if angle < 0.0 {
+        angle += std::f64::consts::TAU;
+    }
+    if angle >= std::f64::consts::TAU {
+        angle = 0.0;
+    }
+    Some([radius * angle, height_along(p, o, axis)])
+}
+
+/// The sign of a wall frame's tangent: `1.0` when it is `axis x radial` (right-handed about the
+/// axis), `-1.0` when it is the other way.
+///
+/// # Errors
+/// What is wrong with the frame, in words: `axis` and `radial` not unit and square to each other
+/// (to 1e-6), or `tangent` not square to both.
+pub fn frame_sign(
+    axis: [f64; 3],
+    radial: [f64; 3],
+    tangent: [f64; 3],
+) -> Result<f64, &'static str> {
+    let is_unit = |v: [f64; 3]| (length(v) - 1.0).abs() <= 1e-6;
+    if !(is_unit(axis) && is_unit(radial) && dot(axis, radial).abs() <= 1e-6) {
+        return Err("the axis and the x direction must be unit and square to each other");
+    }
+    let along = dot(tangent, cross(axis, radial));
+    if !((along.abs() - 1.0).abs() <= 1e-6) {
+        return Err("the tangent must be square to the axis and the x direction");
+    }
+    Ok(along.signum())
+}
+
+/// The row-major placement that turns by `angle` (right-handed) about the line through `q` along
+/// the unit `k`, then shifts by `shift` along `k`.
+#[must_use]
+pub fn turn_and_shift(q: [f64; 3], k: [f64; 3], angle: f64, shift: f64) -> [[f64; 4]; 4] {
+    let [x, y, z] = k;
+    let (s, c) = (det::sin(angle), det::cos(angle));
+    let d = 1.0 - c;
+    let rows = [
+        [c + x * x * d, x * y * d - z * s, x * z * d + y * s],
+        [y * x * d + z * s, c + y * y * d, y * z * d - x * s],
+        [z * x * d - y * s, z * y * d + x * s, c + z * z * d],
+    ];
+    let turned = rows.map(|row| dot(row, q));
+    let t = [
+        q[0] - turned[0] + k[0] * shift,
+        q[1] - turned[1] + k[1] * shift,
+        q[2] - turned[2] + k[2] * shift,
+    ];
+    let [[a00, a01, a02], [a10, a11, a12], [a20, a21, a22]] = rows;
+    [
+        [a00, a01, a02, t[0]],
+        [a10, a11, a12, t[1]],
+        [a20, a21, a22, t[2]],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// The box `[x0, y0, x1, y1]` of an outline that is one rectangle along the axes: at least four
+/// lines (each `[start, end]`), each along x or y within `tol`, whose box has the area `area`.
+/// `None` otherwise.
+#[must_use]
+pub fn box_of_lines(lines: &[[[f64; 2]; 2]], area: f64, tol: f64) -> Option<[f64; 4]> {
+    if lines.len() < 4 {
+        return None;
+    }
+    let mut b = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for &[a, e] in lines {
+        if !((a[0] - e[0]).abs() <= tol || (a[1] - e[1]).abs() <= tol) {
+            return None;
+        }
+        let [x0, y0, x1, y1] = b;
+        b = [
+            x0.min(a[0]).min(e[0]),
+            y0.min(a[1]).min(e[1]),
+            x1.max(a[0]).max(e[0]),
+            y1.max(a[1]).max(e[1]),
+        ];
+    }
+    let [x0, y0, x1, y1] = b;
+    let boxed = (x1 - x0) * (y1 - y0);
+    (boxed.is_finite() && (boxed - area).abs() <= 1e-9 * boxed + tol * (x1 - x0 + y1 - y0))
+        .then_some(b)
+}
+
 /// Whether the line from `a` to `b` runs along the direction `axis`, to `tol` (and a relative
 /// 1e-7 of its length). An `axis` that is zero or not finite is no direction and is refused.
 ///

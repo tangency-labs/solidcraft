@@ -102,6 +102,27 @@ pub fn cylinder_wall(body: &Body, face: usize) -> Result<solidcore_record::cell_
     })
 }
 
+/// The point `p` on the unrolled `wall`: x the arc length from the wall's angle zero along its
+/// tangent, in `[0, 2 pi r)`, y the distance along the axis. A refused wall, a point that is not
+/// finite and a point on the axis are [`KernelError::Invalid`] in the kernel's words. solidcore's
+/// ([`solidcore_ops::cylinder_wall::unroll_point`]).
+pub fn unroll_wall_point(wall: &solidcore_record::cell_grid_wall::CylinderWall, p: [f64; 3]) -> Result<[f64; 2]> {
+    crate::guard("unroll wall point", || solidcore_ops::cylinder_wall::unroll_point(wall, p).map_err(KernelError::Invalid))
+}
+
+/// The annular sectors that cut `cells` (rectangles of the unrolled `wall`, whole cells squares of
+/// side `size`) into the wall to `depth`: masters and their placements; with no cells only the
+/// wall is checked. A refusal is [`KernelError::Invalid`] in the kernel's words. solidcore's
+/// ([`solidcore_ops::cylinder_wall::wall_sectors`]).
+pub fn wall_sectors(
+    wall: &solidcore_record::cell_grid_wall::CylinderWall,
+    depth: solidcore_record::cell_grid_wall::WallDepth,
+    size: f64,
+    cells: &[solidcore_record::cell_grid_wall::WallCell],
+) -> Result<solidcore_record::cell_grid_wall::WallCellPlan> {
+    crate::guard("wall sectors", || solidcore_ops::cylinder_wall::wall_sectors(wall, depth, size, cells).map_err(KernelError::Invalid))
+}
+
 /// Whether `a` and `b` share area, by `eps`; `None` where that is not decided. solidcore's
 /// ([`solidcore_ops::prism::regions_overlap`]).
 #[must_use]
