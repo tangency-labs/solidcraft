@@ -5939,7 +5939,7 @@ END-ISO-10303-21;
     assert_eq!(tool.face_count(), 14);
     assert!(tool.validity().is_empty(), "{:?}", tool.validity());
     let tool_volume = volume(&s, "Tool");
-    assert!((tool_volume - 84632.030404595498).abs() < 0.05, "{tool_volume}");
+    assert!((tool_volume - 84632.0304045955).abs() < 0.05, "{tool_volume}");
     let cut = s.execute("solid.combine", &json!({"target": "Panel", "tools": ["Tool"], "operation": "cut"}));
     let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
     assert!(cut.is_ok() && errors.is_empty(), "cut: {cut:?}; feature errors: {errors:?}");
@@ -5948,5 +5948,5 @@ END-ISO-10303-21;
     assert_eq!(panel.shell_count(), 1);
     assert_eq!(s.model.state().bodies.len(), 1);
     let remaining = volume(&s, "Panel");
-    assert!((remaining - 106969.547419167066).abs() < 0.05, "{remaining}");
+    assert!((remaining - 106969.547419167).abs() < 0.05, "{remaining}");
 }
