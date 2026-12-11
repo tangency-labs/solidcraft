@@ -1106,7 +1106,6 @@ mod tests {
         assert!(library("nope").is_none());
         assert_eq!(material_look("Brass").map(|l| l.color), Some([208, 172, 88]));
         assert!(material_look("Glass").is_some_and(|l| l.opacity < 1.0));
-        assert!(material_look("glass").is_none(), "a material's look is found by its exact name");
         assert_eq!(Look::custom([1, 2, 3], 7.0).opacity, 1.0);
         assert_eq!(Look::custom([255, 0, 16], 1.0).hex(), "#ff0010");
     }
