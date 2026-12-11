@@ -2,7 +2,7 @@
   "es": {
     "cmd.form.prototype.make_symmetric": "Hacer simétrica la forma",
     "forms.symmetry.current": "Actual",
-    "forms.symmetry.detach_match": "Separa el Match antes de usar esta herramienta.",
+    "forms.symmetry.detach_match": "Separa «Igualar borde» antes de usar esta herramienta.",
     "forms.symmetry.face_picked": "Cara {face} de {body}",
     "forms.symmetry.face_required": "Selecciona una cara plana en la vista.",
     "forms.symmetry.help": "Los puntos se emparejan según la disposición de la jaula. El lado conservado se refleja sobre el otro, los puntos emparejados consigo mismos se mueven al plano y la simetría permanece activa en las ediciones posteriores. El lado positivo es aquel hacia el que apunta la normal del plano: +X, +Y o +Z para los planos propios del Form.",
