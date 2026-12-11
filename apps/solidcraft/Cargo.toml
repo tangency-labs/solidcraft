@@ -68,6 +68,7 @@ solidcraft-cli = { path = "../solidcraft-cli", default-features = false }
 solidcraft-viewport-gpu = { workspace = true }
 # Our own window runner, when asked for (`own_runner`).
 solidcraft-window-gpu = { workspace = true }
+craft-embed = { workspace = true }
 solidcraft-viewport = { workspace = true }
 solidcraft-engine = { workspace = true }
 solidcraft-engine-app = { workspace = true }
