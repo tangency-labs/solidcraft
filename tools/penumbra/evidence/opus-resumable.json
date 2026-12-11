@@ -1,0 +1,30 @@
+{
+  "resume": {
+    "checked_this_run": 5,
+    "phase": "completed",
+    "rendered_this_run": 3,
+    "reused_this_run": 2,
+    "total": 5
+  },
+  "repeat": {
+    "checked_this_run": 5,
+    "phase": "completed",
+    "rendered_this_run": 0,
+    "reused_this_run": 5,
+    "total": 5
+  },
+  "continuous": {
+    "checked_this_run": 5,
+    "phase": "completed",
+    "rendered_this_run": 5,
+    "reused_this_run": 0,
+    "total": 5
+  },
+  "delivery": {
+    "accepted": true,
+    "frames": 5,
+    "plan_sha256": "fbf8bc954fe021da500c4cbe4188d5922f3d6d26575d5c3cba63c0a2dd285f7e",
+    "unique_rgb": 4
+  },
+  "all_native_outputs_bit_identical": true
+}

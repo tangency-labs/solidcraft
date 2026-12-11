@@ -4,8 +4,10 @@
 //! `joint.find_limits` against the same stops met both ways, a slider, the four-bar's toggles
 //! and the Hinge Assembly sample.
 
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use super::{four_bar, meet, occ, part, pin, run};
@@ -46,7 +48,7 @@ fn hinge(s: &Session) -> f64 {
 #[test]
 fn a_door_swings_until_it_meets_the_block() {
     let mut s = door();
-    let corner = |x: f64, y: f64| y.atan2(x) - (4.0 / x.hypot(y)).asin();
+    let corner = |x: f64, y: f64| y.det_atan2(x) - (4.0 / x.det_hypot(y)).det_asin();
     let expected =
         [(60.0, 30.0), (80.0, 30.0), (60.0, 50.0), (80.0, 50.0)].iter().map(|(x, y)| corner(*x, *y)).fold(f64::INFINITY, f64::min).to_degrees();
     let before = s.doc.clone();
@@ -131,7 +133,7 @@ fn a_thin_part_just_inside_a_limit_is_met() {
     );
     run(&mut s, "joint.limits", json!({"joint": "Hinge", "min": -30, "max": 10}));
     // The door's face through the hinge meets the plate's far upper corner (80.5, -26).
-    let expected = (-26.0f64).atan2(80.5).to_degrees();
+    let expected = (-26.0f64).det_atan2(80.5).to_degrees();
     let r = run(&mut s, "joint.sweep", json!({"joint": "Hinge", "from": 0, "to": -1800}));
     let by = &r["stopped_by"];
     assert!(by.is_object() && [&by["a"], &by["b"]].contains(&&json!("Plate:1")), "the plate stops it, not the limit: {r}");
@@ -211,7 +213,7 @@ fn a_sweep_out_of_time_stops_at_the_last_value_checked_clear() {
 fn an_excluded_pair_is_not_checked_and_pairs_name_their_place() {
     let mut s = door();
     block(&mut s, "Post", [20.0, 60.0, 0.0], [10.0, 10.0, 50.0]);
-    let corner = |x: f64, y: f64| y.atan2(x) - (4.0 / x.hypot(y)).asin();
+    let corner = |x: f64, y: f64| y.det_atan2(x) - (4.0 / x.det_hypot(y)).det_asin();
     let expected =
         [(20.0, 60.0), (30.0, 60.0), (20.0, 70.0), (30.0, 70.0)].iter().map(|(x, y)| corner(*x, *y)).fold(f64::INFINITY, f64::min).to_degrees();
     let all = run(&mut s, "joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90}));
@@ -231,6 +233,51 @@ fn an_excluded_pair_is_not_checked_and_pairs_name_their_place() {
             assert_eq!(part["path_ids"].as_array().map(Vec::len), Some(1), "{by}");
         }
     }
+}
+
+/// Places a 1 mm cube 65 × 65 times, well clear of the parts under test: 4225 placements, more
+/// than the 4096 a contact sweep or route check may walk.
+fn place_many_pegs(s: &mut Session) {
+    run(s, "component.activate", json!({"component": "root"}));
+    run(s, "component.create", json!({"name": "Peg", "grounded": true}));
+    run(s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [500, 500, 0]}));
+    run(s, "component.activate", json!({"component": "root"}));
+    run(
+        s,
+        "solid.pattern.rectangular",
+        json!({"components": ["Peg"], "dir1": [1, 0, 0], "count1": 65, "spacing1": 2, "dir2": [0, 1, 0], "count2": 65, "spacing2": 2}),
+    );
+    assert!(s.doc.occurrences.len() > 4096, "{} placements", s.doc.occurrences.len());
+}
+
+/// A sweep of the parts it is given counts only those parts and the way down to them against
+/// its placement budget, not every placement of the design: a design placing a part 4225
+/// times elsewhere refused a sweep of two listed parts (#27045). A sweep of every part still
+/// meets the budget and is refused.
+#[test]
+fn a_sweep_of_listed_parts_is_not_refused_for_the_designs_other_placements() {
+    let mut s = door();
+    place_many_pegs(&mut s);
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", "Block"]}));
+    assert!(by_parts(&r["stopped_by"], "Door:1", "Block:1"), "{r}");
+    let e = s.execute("joint.sweep", &json!({"joint": "Hinge", "from": 0, "to": 90})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("placement budget"), "{e}");
+}
+
+/// A listed part inside a subassembly that is not listed is still checked: the sweep walks the
+/// way down to it while the design's other placements stay out of its budget (#27045). The stop
+/// sits where the block does, so the door meets it.
+#[test]
+fn a_sweep_finds_a_listed_part_inside_an_unlisted_subassembly() {
+    let mut s = door();
+    place_many_pegs(&mut s);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Frame"}));
+    run(&mut s, "component.create", json!({"name": "Stop", "parent": "Frame"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 50, "corner": [60, 30, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", "Stop"]}));
+    assert!(by_parts(&r["stopped_by"], "Door:1", "Stop:1"), "{r}");
 }
 
 /// A contact drive past its sample budget fails, as it always has, unless the call asks it to
@@ -262,7 +309,7 @@ fn a_contact_drive_stops_at_its_budget_only_when_asked() {
 
 /// A point turned about `c` by `a` radians in the XY plane.
 fn turn(p: Vec3, c: Vec3, a: f64) -> Vec3 {
-    let (sin, cos) = a.sin_cos();
+    let (sin, cos) = a.det_sin_cos();
     let d = p - c;
     Vec3::new(c.x + d.x * cos - d.y * sin, c.y + d.x * sin + d.y * cos, p.z)
 }
@@ -315,7 +362,7 @@ fn four_bar_at(v: f64, q0: Vec3) -> (Vec3, Vec3) {
     let (mut p, mut q) = (Vec3::new(0.0, 20.0, 0.0), q0);
     for k in 1..=n {
         let th = (90.0 + v * k as f64 / n as f64).to_radians();
-        p = Vec3::new(20.0 * th.cos(), 20.0 * th.sin(), 0.0);
+        p = Vec3::new(20.0 * th.det_cos(), 20.0 * th.det_sin(), 0.0);
         let [m1, m2] = meet(p, 50.0, O4, 40.0);
         q = if m1.dist(q) <= m2.dist(q) { m1 } else { m2 };
     }
@@ -323,7 +370,7 @@ fn four_bar_at(v: f64, q0: Vec3) -> (Vec3, Vec3) {
 }
 
 fn angle(d: Vec3) -> f64 {
-    d.y.atan2(d.x)
+    d.y.det_atan2(d.x)
 }
 
 /// The four-bar's rocker swings into a stop: the crank stops where the rocker's box first
@@ -351,7 +398,7 @@ fn a_four_bar_rocker_meets_a_stop() {
 #[test]
 fn a_four_bar_sweep_stops_where_its_loop_cannot_close() {
     let (mut s, _, q0) = four_bar();
-    let limit = ((900.0f64 - 3625.0) / 3600.0).acos().to_degrees() - q0.y.atan2(q0.x - 45.0).to_degrees();
+    let limit = ((900.0f64 - 3625.0) / 3600.0).det_acos().to_degrees() - q0.y.det_atan2(q0.x - 45.0).to_degrees();
     let r = run(&mut s, "joint.sweep", json!({"joint": "Rocker", "from": 0, "to": 100, "occurrences": ["Rocker"], "against": ["Ground"]}));
     assert_eq!(r["stopped_by"].as_str(), Some("loop"), "{r}");
     let at = num(&r["stopped_at"]);
@@ -420,9 +467,9 @@ fn by_parts(by: &Value, a: &str, b: &str) -> bool {
 fn find_limits_meets_the_block_both_ways_round() {
     let mut s = door();
     run(&mut s, "joint.limits", json!({"joint": "Hinge", "min": -30, "max": 10}));
-    let corner = |x: f64, y: f64| y.atan2(x) - (4.0 / x.hypot(y)).asin();
+    let corner = |x: f64, y: f64| y.det_atan2(x) - (4.0 / x.det_hypot(y)).det_asin();
     let max = [(60.0, 30.0), (80.0, 30.0), (60.0, 50.0), (80.0, 50.0)].iter().map(|(x, y)| corner(*x, *y)).fold(f64::INFINITY, f64::min).to_degrees();
-    let min = 50f64.atan2(60.0).to_degrees() - 360.0;
+    let min = 50f64.det_atan2(60.0).to_degrees() - 360.0;
     let before = s.doc.clone();
     let r = run(&mut s, "joint.find_limits", json!({"joint": "Hinge", "refine": 0.001}));
     assert_eq!(*s.doc, *before, "the search leaves the design as it was");
@@ -484,9 +531,9 @@ fn find_limits_of_a_slider_leaves_a_free_side_open() {
 #[test]
 fn find_limits_of_a_four_bar_rocker_stops_at_its_toggles() {
     let (mut s, _, q0) = four_bar();
-    let start = q0.y.atan2(q0.x - 45.0).to_degrees();
+    let start = q0.y.det_atan2(q0.x - 45.0).to_degrees();
     // |Q|² = 45² + 40² + 2·45·40·cos φ.
-    let toggle = |q: f64| ((q * q - 3625.0) / 3600.0).acos().to_degrees() - start;
+    let toggle = |q: f64| ((q * q - 3625.0) / 3600.0).det_acos().to_degrees() - start;
     let r = run(&mut s, "joint.find_limits", json!({"joint": "Rocker", "occurrences": ["Rocker"], "against": ["Ground"]}));
     let (lo, hi, lo_by, hi_by) = limits(&r);
     assert_eq!((lo_by, hi_by), (json!("loop"), json!("loop")), "{r}");
@@ -534,8 +581,9 @@ fn find_limits_sees_arms_meet_behind_pins_already_in_each_other() {
     let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, 1]});
     run(&mut s, "joint.create", json!({"type": "revolute", "a": at("Post"), "b": at("Arm"), "flip": true, "name": "Swing"}));
     let corners = [(40.0f64, 10.0f64), (50.0, 10.0), (40.0, 20.0), (50.0, 20.0)];
-    let max = corners.iter().map(|(x, y)| y.atan2(*x) - (2.0 / x.hypot(*y)).asin()).fold(f64::INFINITY, f64::min).to_degrees();
-    let min = corners.iter().map(|(x, y)| y.atan2(*x) + (2.0 / x.hypot(*y)).asin()).fold(f64::NEG_INFINITY, f64::max).to_degrees() - 360.0;
+    let max = corners.iter().map(|(x, y)| y.det_atan2(*x) - (2.0 / x.det_hypot(*y)).det_asin()).fold(f64::INFINITY, f64::min).to_degrees();
+    let min =
+        corners.iter().map(|(x, y)| y.det_atan2(*x) + (2.0 / x.det_hypot(*y)).det_asin()).fold(f64::NEG_INFINITY, f64::max).to_degrees() - 360.0;
     let r = run(&mut s, "joint.find_limits", json!({"joint": "Swing", "refine": 0.001}));
     let (lo, hi, lo_by, hi_by) = limits(&r);
     // The joint's value may grow either way round Z.

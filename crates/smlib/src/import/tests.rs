@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use solidcore_record::brep::{
     Brep as Record, Curve, Curve2, Edge, EdgeUseRef, Face, Loop, OrientedEdge, OrientedFace, Region, Shell, Surface, Vertex,
 };
@@ -179,7 +180,7 @@ fn first_nurbs(a: &Arrays) -> (Surface, [f64; 4]) {
 
 #[test]
 fn revolutions_become_the_same_surface_as_a_rational_spline() {
-    use solidcraft_geom::brep::eval::SurfaceEval;
+    use solidcore_ops::eval_surface::ExactSurface;
     // A quarter-circle profile (rational) away from the axis, so the surface is a torus piece.
     let s = std::f64::consts::FRAC_1_SQRT_2;
     let profile = Curve::RationalSpline {
@@ -197,7 +198,7 @@ fn revolutions_become_the_same_surface_as_a_rational_spline() {
             let mut a = Arrays::default();
             surface(&mut a, &rev, domain, true).unwrap();
             let (nurbs, range) = first_nurbs(&a);
-            let (re, ne) = (SurfaceEval::new(&rev).unwrap(), SurfaceEval::new(&nurbs).unwrap());
+            let (re, ne) = (ExactSurface::new(&rev).unwrap(), ExactSurface::new(&nurbs).unwrap());
             let det = {
                 let col = |c: usize| [matrix[c][0], matrix[c][1], matrix[c][2]];
                 dot(cross(col(0), col(1)), col(2))
@@ -244,7 +245,7 @@ fn arcs_past_a_turn_come_a_turn_back() {
 fn only_a_tube_clear_of_its_axis_is_a_ring_torus() {
     let ring = |major: f64| {
         let frame = solidcore_record::brep::Frame { origin: [major, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 0.0, 1.0] };
-        let (profile, _) = solidcraft_geom::brep::form::curve(&Curve::Circle { frame, radius: 1.0 }, [-1.0, 1.0]).unwrap();
+        let (profile, _) = solidcraft_kernel_services::brep::form::curve(&Curve::Circle { frame, radius: 1.0 }, [-1.0, 1.0]).unwrap();
         let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
         let surface =
             Surface::PlacedRevolution { profile: Box::new(profile), origin: [0.0; 3], axis: [0.0, 0.0, 1.0], matrix: identity, forward: false };
@@ -264,6 +265,46 @@ fn only_a_tube_clear_of_its_axis_is_a_ring_torus() {
     assert!(matches!(ring(1.5), Surface::Torus { .. }));
     for major in [1.0, 1.0 + 4.0 * f64::EPSILON, 0.5] {
         assert!(matches!(ring(major), Surface::PlacedRevolution { .. }), "major {major}");
+    }
+}
+
+/// A ring torus read from a revolved circle takes a tube range SMLib's torus takes: both ends
+/// within one turn either way ([-360°, 360°], `create_circle_segment`), over the tube's own span.
+/// A tube from the outer equator up (a round's quarter, [0, π/2]) starts a rounding error below 0
+/// and went to [360°, 450°]; one across the equator went to [331°, 389°]. Both were refused
+/// ("end angle outside [-360, 360]"), as a part turned by 180° was (tangency-labs/solidcore#3507).
+#[test]
+fn a_ring_torus_from_a_revolution_keeps_its_tube_within_one_turn() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let (c, s) = (PI.det_cos(), PI.det_sin());
+    let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    // 180° about x, as a move builds it (sin π is 1.2e-16, not 0).
+    let half_turn = [[1.0, 0.0, 0.0, 0.0], [0.0, c, s, 0.0], [0.0, -s, c, 0.0], [5.0, 7.0, -3.0, 1.0]];
+    for (t0, t1) in [(0.0, FRAC_PI_2), (-0.5, 0.5), (-FRAC_PI_2, 0.0), (FRAC_PI_2, PI), (-PI, -FRAC_PI_2), (0.2, 1.3), (3.0, 3.5)] {
+        let frame = solidcore_record::brep::Frame { origin: [3.0, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 0.0, 1.0] };
+        let (profile, interval) = solidcraft_kernel_services::brep::form::curve(&Curve::Circle { frame, radius: 1.0 }, [t0, t1]).unwrap();
+        for matrix in [identity, half_turn] {
+            let surface =
+                Surface::PlacedRevolution { profile: Box::new(profile.clone()), origin: [0.0; 3], axis: [0.0, 0.0, 1.0], matrix, forward: false };
+            let face = Face { surface, nurbs: None, domain: [[0.0, 1.0], interval], loops: Vec::new() };
+            let record = Record {
+                version: b::VERSION,
+                tolerance: 1e-6,
+                regions: Vec::new(),
+                shells: Vec::new(),
+                faces: vec![face],
+                edges: Vec::new(),
+                vertices: Vec::new(),
+            };
+            let made = analytic::analytic(&record).unwrap();
+            let face = &made.faces[0];
+            assert!(matches!(face.surface, Surface::Torus { .. }), "tube [{t0}, {t1}]");
+            let [v0, v1] = face.domain[1];
+            // In SMLib's degrees, which snap to ±360° within 1e-9° (`snap_angular_boundary_deg`).
+            let (d0, d1) = (v0.to_degrees(), v1.to_degrees());
+            assert!(d0 >= -360.0 - 1e-9 && d1 <= 360.0 + 1e-9, "tube [{t0}, {t1}]: v [{d0}°, {d1}°] past one turn");
+            assert!(((v1 - v0) - (t1 - t0)).abs() <= 1e-12, "tube [{t0}, {t1}]: v [{v0}, {v1}]");
+        }
     }
 }
 
@@ -314,15 +355,78 @@ fn a_patch_across_an_extruded_circles_seam_is_its_exact_cylinder() {
     let [[a0, a1], [v0, v1]] = f.domain;
     assert!(a0 == 0.0 && (a1 - 2.0 * half).abs() <= 1e-12, "{:?}", f.domain);
     assert!(v0.abs() <= 1e-12 && (v1 - h).abs() <= 1e-12, "{:?}", f.domain);
-    let start = (-half).sin_cos();
+    let start = (-half).det_sin_cos();
     assert!((frame.x_axis[0] - start.1).abs() <= 1e-12 && (frame.x_axis[1] - start.0).abs() <= 1e-12, "x {:?}", frame.x_axis);
+}
+
+/// One face on the rational quadratic arc `profile` (points in x and z with their weights, one
+/// span) extruded `length` along y, trimmed to the whole of it: the record of that face alone.
+fn extruded_arc(profile: [([f64; 2], f64); 3], length: f64) -> Record {
+    let homogeneous = profile.iter().map(|&([x, z], wt)| vec![[x * wt, 0.0, z * wt, wt], [x * wt, length * wt, z * wt, wt]]).collect();
+    let surface = Surface::RationalSpline { u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], v_knots: vec![0.0, 0.0, length, length], homogeneous };
+    let corners = [[0.0, 0.0], [1.0, 0.0], [1.0, length], [0.0, length]];
+    let edges: Vec<OrientedEdge> = (0..4)
+        .map(|k| OrientedEdge {
+            edge: k as u32,
+            forward: true,
+            pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![corners[k], corners[(k + 1) % 4]] },
+        })
+        .collect();
+    let line = Curve::Line { start: [0.0; 3], end: [1.0, 0.0, 0.0] };
+    Record {
+        version: b::VERSION,
+        tolerance: 1e-6,
+        regions: Vec::new(),
+        shells: Vec::new(),
+        faces: vec![Face { surface, nurbs: None, domain: [[0.0, 1.0], [0.0, length]], loops: vec![Loop::Edges { edges }] }],
+        edges: (0..4)
+            .map(|_| Edge { nurbs: None, curve: line.clone(), interval: [0.0, 1.0], vertices: [0, 0], tolerance: 1e-6, uses: Vec::new() })
+            .collect(),
+        vertices: Vec::new(),
+    }
+}
+
+/// A circle of radius 12.5 seen 3e-4 rad off edge-on is an ellipse 12.5 by 0.00375. The 0.38 rad
+/// of it from the end of its short axis, extruded 50, as a CAD system writes it (the circle's
+/// arc squashed, weight cos 0.19): a strip 4.6 wide that rises 7e-5 off flat. Its control
+/// triangle has legs 12.5 tan 0.19 = 2.4040 and 2.2325, and its weight is 0.982 where a circular
+/// arc turning as little has 1 − 1.8e-9: it is not an arc of a circle, and stays the spline it is.
+/// It lies within 4.4e-6 of the circle of radius 40.5 m through three of its points, which is
+/// within 10⁻⁹ of that radius (4.1e-5): read as that cylinder, the kernel did not take the
+/// cylinder back from its own NURBS of it, and no operation could use the body.
+#[test]
+fn a_flat_strip_of_an_ellipse_stays_the_spline_it_is() {
+    let (r, tilt, half) = (12.5_f64, 3e-4_f64, 0.19_f64);
+    let short = r * tilt.det_sin();
+    let profile =
+        [([0.0, short], 1.0), ([r * half.det_tan(), short], half.det_cos()), ([r * (2.0 * half).det_sin(), short * (2.0 * half).det_cos()], 1.0)];
+    let record = extruded_arc(profile, 50.0);
+    let made = analytic::analytic(&record).unwrap();
+    assert!(matches!(made.faces[0].surface, Surface::RationalSpline { .. }), "{:?}", made.faces[0].surface);
+}
+
+/// A 100 degree arc of a circle of radius 7 with its weights scaled along it (1, λ cos 50°, λ²:
+/// the same curve at another speed) is still that circle's: the weights' ratio is cos 50°.
+#[test]
+fn an_extruded_arc_is_its_cylinder_however_its_weights_are_scaled() {
+    let (r, half, speed) = (7.0_f64, 50.0_f64.to_radians(), 1.7_f64);
+    let profile = [
+        ([r * half.det_cos(), -r * half.det_sin()], 1.0),
+        ([r / half.det_cos(), 0.0], speed * half.det_cos()),
+        ([r * half.det_cos(), r * half.det_sin()], speed * speed),
+    ];
+    let record = extruded_arc(profile, 3.0);
+    let made = analytic::analytic(&record).unwrap();
+    let Surface::Cylinder { frame, radius } = &made.faces[0].surface else { panic!("{:?}", made.faces[0].surface) };
+    assert!((radius - r).abs() <= 1e-12, "radius {radius}");
+    assert!(frame.origin[0].abs() <= 1e-12 && frame.origin[2].abs() <= 1e-12, "centre {:?}", frame.origin);
 }
 
 /// Equal plane coefficients mean equal parameters. Projecting the domain corners back onto
 /// the same rounded axes instead grows the box on each record import.
 #[test]
 fn a_plane_import_with_identical_axes_keeps_its_domain() {
-    let (s, c) = 0.37_f64.sin_cos();
+    let (s, c) = 0.37_f64.det_sin_cos();
     for sign_u in [-1.0, 1.0] {
         for sign_v in [-1.0, 1.0] {
             let u = scale([c, s, 0.0], sign_u);

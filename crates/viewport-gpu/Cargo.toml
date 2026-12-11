@@ -11,8 +11,8 @@ workspace = true
 [dependencies]
 log = { workspace = true }
 serde = { workspace = true }
-solidcore-record = { workspace = true }
-solidcore-tess = { workspace = true }
+cad-values = { workspace = true }
+cad-mesh = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-viewport = { workspace = true }
 thiserror = { workspace = true }
@@ -29,6 +29,7 @@ wgpu = { workspace = true, features = ["metal", "vulkan", "dx12"] }
 wgpu = { workspace = true, features = ["gles"] }
 
 [dev-dependencies]
-# The HLSL the D3D12 backend compiles (tests check it suits FXC).
-naga = { workspace = true, features = ["wgsl-in", "hlsl-out"] }
+# The HLSL the D3D12 backend compiles (tests check it suits FXC), and the GLSL the OpenGL
+# backend compiles (tests check fragment shaders omit `invariant gl_FragCoord`).
+naga = { workspace = true, features = ["wgsl-in", "hlsl-out", "glsl-out"] }
 serde_json = { workspace = true }

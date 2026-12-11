@@ -15,10 +15,27 @@ use kernel::{FaceSource, ImportIssue, IssueKind};
 
 /// The import notes about the parts a body was made from (none for a body that no import made).
 pub fn body_import_issues<'a>(model: &'a Model, body: &ModelBody) -> Vec<&'a ImportIssue> {
+    kernel_body_import_issues(model, &body.body)
+}
+
+/// The import notes about the parts a kernel body (or lump) was made from, based strictly on
+/// its own faces' [`FaceSource::Imported`] entries.
+pub fn kernel_body_import_issues<'a>(model: &'a Model, body: &kernel::Body) -> Vec<&'a ImportIssue> {
     let mut out = Vec::new();
-    for (producer, item) in imported_items(&body.body) {
+    for (producer, item) in imported_items(body) {
         let Some(report) = model.result(producer).and_then(|r| r.import_report.as_deref()) else { continue };
         out.extend(report.issues.iter().filter(|i| i.item == Some(item) && body_kind(i.kind)));
+    }
+    out
+}
+
+/// All geometry defect notes for `body`: import notes from its imported faces, plus any
+/// unresolved `NeedsRepair` defect kept on `body` after a partial `Repair` feature.
+pub fn body_issues<'a>(model: &'a Model, body: &'a ModelBody) -> Vec<&'a ImportIssue> {
+    let mut out = body_import_issues(model, body);
+    if let Some(issue) = body.repair_issue.as_deref() {
+        out.retain(|i| i.kind != IssueKind::NeedsRepair);
+        out.push(issue);
     }
     out
 }
@@ -144,5 +161,84 @@ mod tests {
         assert_eq!(holders(&doc, top, &issue, true), BTreeSet::from([left, right]));
         let file = ImportIssue { kind: IssueKind::File, item: None, paths: Vec::new(), ..issue };
         assert_eq!(holders(&doc, top, &file, true), BTreeSet::from([top]));
+    }
+
+    #[test]
+    fn body_issues_reports_unresolved_repair_defect_and_clears_when_resolved() {
+        let model = Model::default();
+        use kernel::api::Vec3;
+        let solid = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let mut body = ModelBody::new("Part".into(), solid, 1);
+        assert!(body_issues(&model, &body).is_empty());
+
+        body.repair_issue = Some(std::sync::Arc::new(ImportIssue {
+            kind: IssueKind::NeedsRepair,
+            item: None,
+            part: "Part".into(),
+            paths: Vec::new(),
+            faces: 0,
+            times: 1,
+            detail: "solid 'Part': needs repair before it can be modelled: SMLib's check fails it: 2 failed tests".into(),
+        }));
+        let issues = body_issues(&model, &body);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].kind, IssueKind::NeedsRepair);
+
+        body.repair_issue = None;
+        assert!(body_issues(&model, &body).is_empty());
+    }
+
+    #[test]
+    fn kernel_body_import_issues_attributes_each_lump_separately() {
+        use kernel::api::Vec3;
+        use std::sync::Arc;
+
+        let healthy = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let defective = kernel::box_solid(Vec3::new(30.0, 0.0, 0.0), Vec3::new(40.0, 10.0, 10.0)).unwrap();
+        let inputs = [
+            kernel::NativeRecordBody { name: "Healthy".into(), body: &healthy, issues: Vec::new() },
+            kernel::NativeRecordBody {
+                name: "Defective".into(),
+                body: &defective,
+                issues: vec![ImportIssue {
+                    kind: IssueKind::FaceLeftOut,
+                    item: Some(2),
+                    part: "Defective".into(),
+                    paths: Vec::new(),
+                    faces: 1,
+                    times: 1,
+                    detail: "solid 'Defective': left out 1 face".into(),
+                }],
+            },
+        ];
+        let (records, _) = kernel::records_from_bodies("Subasm", &inputs).unwrap();
+
+        let mut doc = Document::new("lump-attribution");
+        let kind = crate::FeatureKind::Import {
+            file: "subasm.sc".into(),
+            step: Arc::from(""),
+            components: Vec::new(),
+            skip: Vec::new(),
+            records: Some(records),
+            body_index: None,
+        };
+        doc.add_feature(kind, Some("ImportSubasm")).unwrap();
+        let mut model = Model::default();
+        model.evaluate(&doc);
+        assert_eq!(model.state().bodies.len(), 2);
+        let b0 = &model.state().bodies[0].body;
+        let b1 = &model.state().bodies[1].body;
+
+        // Disconnected Join combines both bodies into one multi-lump body whose lumps carry
+        // distinct FaceSource::Imported items.
+        let joined = kernel::boolean(b0, b1, kernel::BoolOp::Union).unwrap().unwrap();
+        let lumps = joined.lumps().unwrap();
+        assert_eq!(lumps.len(), 2);
+
+        let mut per_lump: Vec<Vec<&ImportIssue>> = lumps.iter().map(|l| kernel_body_import_issues(&model, l)).collect();
+        per_lump.sort_by_key(|v| v.len());
+        assert!(per_lump[0].is_empty());
+        assert_eq!(per_lump[1].len(), 1);
+        assert_eq!(per_lump[1][0].item, Some(2));
     }
 }

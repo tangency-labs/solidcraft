@@ -1,0 +1,20 @@
+{
+  "en": {
+    "ui.annotations": "Annotations"
+  },
+  "ar": {
+    "ui.annotations": "التعليقات التوضيحية"
+  },
+  "he": {
+    "ui.annotations": "ביאורים"
+  },
+  "ja": {
+    "ui.annotations": "注記"
+  },
+  "vi": {
+    "ui.annotations": "Chú thích"
+  },
+  "zh": {
+    "ui.annotations": "标注"
+  }
+}

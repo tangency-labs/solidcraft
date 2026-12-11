@@ -50,11 +50,35 @@ fn features_list_their_kinds_dimensions_and_faces() {
 fn a_cylinder_axis_is_its_expressions_evaluated() {
     let mut doc = holed_doc();
     let Some(solidcraft_doc::FeatureKind::Cylinder { base, axis, .. }) = doc.features.get_mut(1).map(|f| &mut f.kind) else { panic!("the cylinder") };
-    *base = solidcraft_doc::point_expr(solidcore_record::Vec3::new(10.0, 10.0, 11.0));
+    *base = solidcraft_doc::point_expr(cad_values::Vec3::new(10.0, 10.0, 11.0));
     *axis = ["0".into(), "1 - 1".into(), "-2 * 3".into()];
     let s = snap_with(&doc, Vec::new()).unwrap();
     let FeatureKind::Cylinder { axis, .. } = &s.features[1].kind else { panic!("{:?}", s.features[1].kind) };
     assert_eq!(*axis, Direction::new([0.0, 0.0, -1.0]));
+}
+
+/// A mirror across the box's bottom face (a plane through z = 0, normal −Z) gives the reflection
+/// with no translation, and the JSON writes that 0 as 0, not -0 (docs/formats/exchange-snapshot.md).
+#[test]
+fn a_mirror_through_the_origin_writes_no_negative_zero() {
+    let mut doc = box_doc("20 mm");
+    let bottom = cad_values::Plane { origin: cad_values::Vec3::new(5.0, 5.0, 0.0), x: cad_values::Vec3::X, y: cad_values::Vec3::new(0.0, -1.0, 0.0) };
+    doc.add_feature(
+        solidcraft_doc::FeatureKind::Mirror {
+            features: Vec::new(),
+            plane: solidcraft_doc::PlaneRef::Custom { plane: bottom },
+            bodies: vec![solidcraft_doc::BodyName("Body1".into())],
+            combine: false,
+            placements: Vec::new(),
+        },
+        None,
+    )
+    .unwrap();
+    let s = snap_with(&doc, Vec::new()).unwrap();
+    let FeatureKind::Mirror { transform: Some(t), .. } = &s.features[1].kind else { panic!("{:?}", s.features[1].kind) };
+    assert_eq!(t.0, [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+    let json = to_json(&s).unwrap();
+    assert!(!json.contains("-0.0"), "a -0 in {}", serde_json::to_string(&s.features[1].kind).unwrap());
 }
 
 /// Suppressing the hole fills it: six planes, the full volume; the design itself keeps it.

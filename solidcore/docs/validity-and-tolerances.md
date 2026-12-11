@@ -119,6 +119,10 @@ boolean's result is checked with `is_outward_touching_solids` instead, which all
 along an edge or at a vertex, and the boolean returns `None` for an empty result
 ([booleans.md](booleans.md) §3).
 `finish` runs level 0, so the tolerance tests of level 2 are not part of the result contract.
+A blend is the one exception: where the body it is given is a solid that passes the check at
+level 2, its result must pass it too, else it is `Error::NotSolidBecause` naming the failed check
+(`Expect::with_valid`, `solidcore-ops/src/body.rs`). A blend that opens corners into holes
+returns a sheet and is not held to it.
 
 The tests that decide each property, by the test numbers the check reports:
 
@@ -242,7 +246,11 @@ sphere or cone has poles where a whole parameter line is one point. The B-rep ma
   Vertexuse 5 a vertex sector that contains an unmarked seam. These run through
   `has_seam_problem_in_brep_mut`, reported at level 2;
 - **a pole is a vertex.** A pole inside a face must be marked by a vertex (Face 24), and a trim must
-  not turn along the collapsed boundary near it (Edgeuse 20, `has_dog_leg_near_pole`);
+  not turn along the collapsed boundary near it (Edgeuse 20, `has_dog_leg_near_pole`). Every point
+  of the collapsed boundary is the pole, so a vertex there is on the face where its trims meet it:
+  the face check (Face 12) classifies such a vertex at its edge use's trim end, not at its foot on
+  the surface, which a vertex a hair off the pole puts at the parameter of the direction it is off
+  and so outside the face's range (`topology::vertexuse::uv_on_singular_side`);
 - **a trim never jumps** across a periodic boundary (Edgeuse 7, `assert_no_periodic_jump_of`).
 
 A vertex at a shared classification boundary ends a coincident seam interval when that
@@ -287,15 +295,32 @@ make the UV trim curves (and adjust edge and vertex tolerances to the gaps they 
 **`Fix_TolSizes`** (`heal/heal_data/p2.rs`, `fix_tol_sizes`):
 1. The model size is the longest target edge's length (50 when there is none), snapped to the
    centre of its size class (50 for 0.5 to 500, 5000 up to 5e4, 0.05 down to 0.005, and so on).
-2. The body's tolerance is that class's zone tolerance.
+2. The body's tolerance is that class's zone tolerance, raised where an edge this step
+   re-measures would reach the pointer check's limit (1000 times the body's tolerance, §5.1) to
+   hold that edge's enclosed gap: the largest certified bound of such an edge's edge/face gap, with
+   the formula's other terms, over 990, the check's 1% margin under the limit. Under the raise,
+   every edge past the size class's limit holds its certified bound, step 4's, an edge the step
+   would keep at its read tolerance included. The raise is taken only when every such edge has
+   a certified bound under the raised limit (§8: a bound must be a bound), when it
+   stays within §7.1's read clamp (1e-4 of the vertices' size), and when every vertex the raised
+   body leaves at or past the size class's limit, the end vertices of a raised edge among them, is
+   proved clear at the tolerance it gets (§8: a tube must stay clear of what it does not bound);
+   the check proves no ball clear below the raised limit, so the step proves it. Otherwise the
+   class's tolerance stands and the check refuses the edges past the limit.
 3. Every face whose tolerance differs from the computed one takes the body's tolerance.
 4. Every edge whose tolerance differs from the one its gaps call for (`bad_small_zone_tol_3d` or
    `bad_large_zone_tol_3d`, either direction past `EFF_ZERO`) is re-measured with the formula of
    §5.2, its faces' largest tolerance as the floor, and set without the only-grow guard: a stored
-   tolerance larger than its gaps need shrinks. Where the formula's gain on the sampled gap would
-   take the edge to the pointer check's limit (1000 times the body's tolerance, §5.1), the edge
-   takes the certified bound of its edge/face gap instead (`curve_face_gap_bound`) when that
-   bound is under the limit; otherwise the formula stands and the check refuses the edge.
+   tolerance larger than its gaps need shrinks. Its `g_ee` is the larger of the gap between the
+   edges' 3D curves and the gap the loop test measures (Loop 0, invariant 6): between the face's
+   images of the two UV trims that meet at the corner, on the loop use the test walks, where both
+   uses have a trim and both images meet the corner's vertex within their edge's and the vertex's
+   tolerances. So a trim that ends short of its edge's end inside the read tolerance keeps a
+   tolerance that covers the corner. The recorded gaps stay the 3D curves'. Where the formula's gain on the sampled gap would
+   take the edge to the size class's limit (1000 times the size class's tolerance, §5.1, which a
+   raise in step 2 does not move), the edge takes the certified bound of its edge/face gap
+   instead (`curve_face_gap_bound`) when that bound is under the pointer check's limit (1000
+   times the body's tolerance); otherwise the formula stands and the check refuses the edge.
 5. Vertices the same way, the largest edge tolerance at each as the floor.
 
 The original tolerances are kept in the healer's properties (`orig_zone_tol_3d`) for the call, not
@@ -392,11 +417,31 @@ tube covers its own length (Edge 7), two vertices or edges of a face that coinci
 (Face 32, 33, 34). Past that size the stored topology no longer has one meaning, and
 no growth is valid whatever the gap.
 
-**Where the code stands.** Today's growth paths are measured, not proved: `Fix_TolSizes` and
-`validate_and_update_tolerances` take 20-sample gaps; the boolean's imprint grows vertex, edge and
-face tolerances to the distances it measures (`boolean/topology_intersector/p1.rs`, `p2.rs`, through
-`update_object_tolerance`); the stitch grows vertices to the glued gap. None records the growth on the
-body, and none distinguishes imported data from a construction. Each is open work under this rule.
+**Where the code stands.** `Fix_TolSizes` and `validate_and_update_tolerances` take 20-sample gaps, and
+the stitch grows vertices to the glued gap: those are imported data, where the gap is the data's own
+error. In a construction the topology intersector bounds each tolerance update by the entity's current
+(or inherited) tolerance plus the other entity's, `max(current, this_tol) + neighbour_tol` (a current
+tolerance of 1 and a neighbour of 2 give a bound of 3), and refuses a measured gap past it
+(`update_object_tolerance_within` in `geom/tol.rs`);
+a drop onto a face (`make_edge_in_face` without a UV trim, `topology/brep/p5.rs`) states its own
+measured error: the new edge's tolerance covers the drop's distance and its UV curve's
+approximation deviation, so its growth is the construction's measured δ, not a gap between two
+certificates. The merge refuses a gap past the two inputs' tolerances (`merge_edge_interval` and
+`merge_face_interval` in `intersect/curve_class/p6.rs`), because it identifies two existing
+representations of one exact entity and constructs no new approximation between them.
+The merge keeps it along a seam edge too: a seam edge stands for the surface's own parameter
+seam, not for S1 ∩ S2, so a curve it runs along is not a second representation of the edge's
+exact curve and their distance is the merge's own identification of the two. The seam merge and
+the curve imprint (which also serves read-time healing) mark their gaps as imported data's and
+keep upstream's growth, as does the blend's insertion, whose gap is its own δ (the fillet
+surface's approximation and a closed loop's closure residual), which it does not carry in the
+edge's or the face's tolerance yet. The lens collapse
+(`topology/brep/p3.rs`, not upstream) gives the kept edge the larger of the two edges' tolerances,
+within their sum, and can therefore leave an edge its tolerance would cover (invariant 7);
+refusing it would leave the zero-area lens, whose two edges already coincide within tolerance, so
+neither topology meets invariant 7 until the sliver is not built. None records the growth on the
+body, and the general intersection curve carries no δ, so the bound is the two tolerances' sum
+(§10).
 
 ## 9. Invariants
 
@@ -435,7 +480,17 @@ and the tolerance pass.
 
 **Open.**
 - Gaps are sampled (20 samples), not enclosed; every growth path of §8 rests on them.
-- No growth is recorded on the body, and imported data and constructions grow by the same code.
+- No growth is recorded on the body. Imported data (the healer, the stitch) grows to the gap; a
+  construction refuses a measured gap past the tolerances its two inputs certify
+  (`ToleranceGrowthPastBound`, or `EdgeMergeOverreaches` in the imprint), and the lens collapse
+  leaves an edge its tolerance would cover (invariant 7). `make_edge_in_face`'s vertex step
+  (WR-469) grows each end vertex to twice the farthest edge end at it so `AssertValid`'s
+  half-tolerance rule passes, which can exceed the edge's and the vertex's tolerances; that
+  growth is not bounded yet.
+- The blend's insertion keeps upstream's unbounded growth: its gap is its own δ (the fillet
+  surface's approximation to the rolling-ball surface, and a closed loop's closure residual),
+  which the blend does not carry in the edge's or the face's tolerance yet, so their sum does
+  not certify it. Carrying the blend's δ and bounding it is the follow-up.
 - Constructed edges do not carry their δ, so a construction's tolerance cannot be set from its
   certificate yet; the general intersection curve is not certified ([ssi.md](ssi.md) §6.1).
 - The pcurve is not measured against its edge: upstream's Edge/UVTrimCurve tests are not evaluated.

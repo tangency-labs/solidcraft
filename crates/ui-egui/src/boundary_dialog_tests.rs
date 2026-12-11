@@ -7,8 +7,8 @@ use crate::boundary_curves::{CurveSetting, chosen, sent, set};
 use crate::dialogs::Kind;
 use crate::dialogs_surface::Surf;
 use crate::scenario::Harness;
+use cad_values::Vec3;
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{FeatureKind, Operation, kernel::Continuity};
 
@@ -44,6 +44,51 @@ fn a_loop_of_sketch_curves_is_the_loop_patch() {
     assert_eq!(curves, &["s1", "s2", "s3", "s4"]);
     assert!(orders.iter().all(|o| *o == Continuity::G1), "{orders:?}");
     assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 1);
+}
+
+/// The loop patch is a bridge, built up to Curvature change (G3): with a loop picked the
+/// Continuity row offers G3, sends it and an edit brings it back in the row. A curve network
+/// builds up to Curvature (G2), so with one picked the row offers no G3 and comes down to G2.
+#[test]
+fn a_loop_offers_curvature_change_and_a_network_does_not() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Loop"})).unwrap();
+    for (id, a, b) in [("s1", [0, 0], [10, 0]), ("s2", [10, 0], [10, 10]), ("s3", [10, 10], [0, 10]), ("s4", [0, 10], [0, 0])] {
+        h.app.run("sketch.line", json!({"points":[a, b],"ids":[id]})).unwrap();
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let curves: Vec<Sel> = ["s1", "s2", "s3", "s4"].iter().map(|id| Sel::SketchCurve { id: (*id).into(), sketch: None }).collect();
+    started(&mut h, curves.clone(), Vec::new());
+    click(&mut h, "dialog:Continuity");
+    assert!(shown("dialog:Continuity:Curvature change (G3)"), "a loop offers G3");
+    click(&mut h, "dialog:Continuity:Curvature change (G3)");
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::Surface(k) = &d.kind else { panic!("{:?}", d.kind) };
+    assert!(matches!(k, Surf::Boundary { continuity: Continuity::G3, .. }), "{k:?}");
+    let (cmd, p) = crate::dialogs_surface::commands(&h.app, k, &d.inputs, &d.extra).unwrap().remove(0);
+    assert_eq!((cmd.as_str(), &p["continuity"]), ("surface.boundary", &json!("g3")), "{p}");
+    ok(&mut h);
+    let f = h.app.session.doc.features.last().unwrap();
+    let FeatureKind::SurfaceBoundary { orders, .. } = &f.kind else { panic!("{:?}", f.kind) };
+    assert!(orders.iter().all(|o| *o == Continuity::G3), "{orders:?}");
+    let name = f.name.clone();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, Kind::Surface(Surf::Boundary { continuity: Continuity::G3, .. })), "{:?}", d.kind);
+    assert!(!d.extra.contains_key("continuity"), "the row holds G3, not the kept extras: {:?}", d.extra);
+    ok(&mut h);
+
+    // Join makes the picks a network: G2 is its highest, and the row comes down to it.
+    started(&mut h, curves, Vec::new());
+    if let Some(Kind::Surface(Surf::Boundary { continuity, join, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *continuity = Continuity::G3;
+        *join = true;
+    }
+    h.frames(2);
+    click(&mut h, "dialog:Continuity");
+    assert!(shown("dialog:Continuity:Curvature (G2)") && !shown("dialog:Continuity:Curvature change (G3)"), "a network offers up to G2");
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Boundary { continuity: Continuity::G2, .. })));
 }
 
 /// A quarter cylinder sheet (its top edge open at y = 10, z = 0) and a 3D line above it.
@@ -208,6 +253,15 @@ fn the_list_shows_a_named_row_per_curve_and_tags_the_curves() {
     assert!(!shown("dialog:list:Curves:U3:remove"), "two edges that meet are one curve");
     assert!(painted(&h, &format!("U1  {body}, 2 edges")), "the chain's row");
     assert!(painted(&h, "U2  Top t"), "the sketch curve's row");
+    let title = format!("U1  {body}, 2 edges");
+    let header = crate::scenario::rect_of(&format!("dialog:card_header:{title}")).unwrap();
+    let delete = crate::scenario::rect_of("dialog:list:Curves:U1:remove").unwrap();
+    assert!(header.right() <= delete.left());
+    assert_eq!(header.center().y, delete.center().y);
+    if let Some(path) = std::env::var_os("SOLIDCRAFT_BOUNDARY_NORMS_EVIDENCE") {
+        crate::test_support::capture_tool_panel(&mut h.app, path);
+        h.frames(2);
+    }
     // The edge curve has its continuity and (Tangent, the row's) its strength; the sketch curve none.
     assert!(shown("dialog:U1 continuity") && shown("dialog:U1 tangent strength"));
     assert!(!shown("dialog:U2 continuity") && !shown("dialog:U2 tangent strength"));
@@ -242,7 +296,7 @@ fn each_edge_curve_keeps_its_own_continuity_and_strength_through_an_edit() {
     click(&mut h, "dialog:list_toggle:Curves");
     assert!(shown("dialog:U1 tangent strength") && shown("dialog:U2 tangent strength"), "Tangent from the Continuity row");
     click(&mut h, "dialog:U1 continuity");
-    click(&mut h, "dialog:U1 continuity:ui.continuity_position");
+    click(&mut h, "dialog:U1 continuity:Position (G0)");
     assert!(!shown("dialog:U1 tangent strength"), "no strength at Position");
     click(&mut h, "dialog:U2 tangent strength");
     h.step(&json!({"text": "0.5"})).unwrap();
@@ -444,7 +498,7 @@ fn a_curvature_row_keeps_its_strength() {
     started(&mut h, vec![a.clone(), b.clone()], vec![]);
     click(&mut h, "dialog:list_toggle:Curves");
     click(&mut h, "dialog:U1 continuity");
-    click(&mut h, "dialog:U1 continuity:ui.continuity_curvature");
+    click(&mut h, "dialog:U1 continuity:Curvature (G2)");
     assert!(shown("dialog:U1 tangent strength"), "a strength at Curvature");
     click(&mut h, "dialog:U1 tangent strength");
     h.step(&json!({"text": "2"})).unwrap();

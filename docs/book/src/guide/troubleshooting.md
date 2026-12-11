@@ -33,7 +33,9 @@ path tracer. The view says "Started in safe graphics mode"; **Try full graphics*
 full graphics at the next start and offers a restart.
 
 The launch after a single failure tries full graphics again. If two full-graphics launches in a
-row fail, safe graphics mode stays on until you click **Try full graphics**. A full-graphics
+row fail, safe graphics mode stays on until you click **Try full graphics**, or until SolidCraft or
+a graphics driver is updated: a new version or driver tries full graphics again. The log says
+why a launch is in safe graphics mode. A full-graphics
 launch that runs a minute without losing its device clears the failures. To try it yourself, tick
 Preferences › Graphics › **Start in safe graphics mode**; it applies to the next launch only.
 
@@ -67,6 +69,12 @@ your chosen graphics API. It doesn't run when there is nothing to test or it can
 window gets: in safe mode, with the software renderer chosen, with OpenGL chosen on Linux, and
 when `WGPU_BACKEND` names the API (that API is used as it is). `SOLIDCRAFT_GPU_PROBE=off` skips
 it and `SOLIDCRAFT_GPU_PROBE=always` runs it every launch.
+
+The test has 6 seconds. Some drivers, often a laptop's discrete GPU waking up, are slower than that
+to start but work: the log then says the driver "did not finish its start-up test in 6 s". Give it
+longer with `SOLIDCRAFT_GPU_PROBE_TIMEOUT_MS`, in milliseconds from 500 to 60000 (on Windows,
+`setx SOLIDCRAFT_GPU_PROBE_TIMEOUT_MS 20000`, then start SolidCraft again), and press **Try again**
+so the kept result is tested again.
 
 ## A design won't open or hangs while opening
 

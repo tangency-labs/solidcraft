@@ -371,7 +371,7 @@ pub fn paint_navigation_custom(p: &Painter, rect: Rect) {
     let c = rect.center();
     let line = Stroke::new(1.4 * scale, ctx.ink(Ink::Line, 1.0));
     // Draw the lower flange, stem and upper flange from back to front. Curved faces
-    // distinguish a body chosen from the design from a built-in view cube.
+    // distinguish a body chosen from the design from a built-in navigator.
     for (radius, top, bottom) in [(33.0, 15.0, 25.0), (14.0, -16.0, 15.0), (24.0, -25.0, -15.0)] {
         let radius = radius * scale;
         let top = c + vec2(0.0, top * scale);

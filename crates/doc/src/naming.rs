@@ -19,7 +19,7 @@ use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use solidcore_record::{Vec2, Vec3};
+use cad_values::{Vec2, Vec3};
 use solidcraft_geom::{Aabb3, Mesh};
 
 use crate::history_names::Names;
@@ -126,12 +126,21 @@ impl VertexNameIndex {
     }
 }
 
+/// Retired symmetric-Thicken skin spellings, rebuilt only by the reopen migration.
+pub(crate) fn retired_thicken_skins(b: &ModelBody) -> Option<Names> {
+    let origin = b.names.origin.as_ref()?;
+    if !matches!(origin.feature.kind, FeatureKind::Thicken { symmetric: true, .. }) {
+        return None;
+    }
+    crate::history_names::retired_skin_names(b, origin, b.names.lineage.as_deref()?)
+}
+
 /// The lazily computed names of a body, shared by its clones.
 #[derive(Clone, Debug, Default)]
 pub struct NameCell {
     pub origin: Option<Arc<NamingOrigin>>,
-    /// Direct construction verified from identical cached body/name cells during adoption.
-    /// Used only by manual Project compatibility, independently of general naming history.
+    /// Direct construction verified at stamp time or from identical cached body/name cells during
+    /// adoption. Used only by manual Project compatibility, independently of general naming history.
     pub(crate) cached_construction: Option<u64>,
     /// What the body's faces came from, when the feature that made it reports it.
     lineage: Option<Arc<Lineage>>,
@@ -268,6 +277,10 @@ impl NameCell {
     pub(crate) fn retains_ancestors(&self) -> bool {
         self.origin.is_some() || self.copy_of.is_some()
     }
+    /// The model state before the feature that made this body, if retained for naming.
+    pub(crate) fn origin_before(&self) -> Option<&Arc<ModelState>> {
+        self.origin.as_ref().map(|origin| &origin.before)
+    }
     /// The body this cell copies its names from, if any.
     pub(crate) fn copy_source(&self) -> Option<&Arc<ModelBody>> {
         self.copy_of.as_ref()
@@ -310,9 +323,10 @@ impl Drop for NameCell {
     }
 }
 
+pub use crate::history_names::names_split_piece;
 pub use crate::name_lookup::{
-    EdgeHit, FaceHit, LEGACY_MARK, VertexHit, face_has_name, faces_with_stem, legacy_name, locate_edge, locate_face, locate_face_on_body, locate_one,
-    locate_vertex,
+    EdgeHit, FaceHit, LEGACY_MARK, VertexHit, face_has_name, faces_with_stem, is_split_piece_match, legacy_name, locate_edge, locate_face,
+    locate_face_on_body, locate_one, locate_vertex, successor_edge,
 };
 pub use crate::piece_names::parent_piece;
 
@@ -765,6 +779,7 @@ pub(crate) fn inherited_edge_predecessor(b: &ModelBody, edge: usize) -> Option<(
         | FeatureKind::Cone { operation: Operation::Join, .. }
         | FeatureKind::Sphere { operation: Operation::Join, .. }
         | FeatureKind::Torus { operation: Operation::Join, .. }
+        | FeatureKind::Wedge { operation: Operation::Join, .. }
         | FeatureKind::Extrude { operation: Operation::Join, .. }
         | FeatureKind::Revolve { operation: Operation::Join, .. }
         | FeatureKind::Sweep { operation: Operation::Join, .. }
@@ -919,16 +934,8 @@ pub(crate) fn names(b: &ModelBody) -> Arc<Names> {
 
 /// Pairs of faces of a body that share an edge (from its exact B-rep edges).
 pub(crate) fn mesh_adjacency(b: &ModelBody) -> Vec<(usize, usize)> {
-    crate::history_names::face_pairs(b.body.record().edges.iter().map(|e| {
-        let mut faces: Vec<usize> = Vec::with_capacity(e.uses.len());
-        for u in &e.uses {
-            let f = u.face as usize;
-            if !faces.contains(&f) {
-                faces.push(f);
-            }
-        }
-        faces.into_iter()
-    }))
+    let topology = b.body.topology();
+    crate::history_names::face_pairs((0..topology.edge_count()).map(|e| topology.edge_faces(e).into_iter()))
 }
 
 /// Work out a body's face names from the feature that made it and the model before it, by
@@ -965,6 +972,8 @@ pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec
             | FeatureKind::Cylinder { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Sphere { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Torus { operation: crate::Operation::NewBody, .. }
+            | FeatureKind::Wedge { operation: crate::Operation::NewBody, .. }
+            | FeatureKind::CableBody { .. }
             | FeatureKind::Cone { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Extrude { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Revolve { operation: crate::Operation::NewBody, .. }
@@ -1239,7 +1248,7 @@ pub(crate) fn face_centres(b: &ModelBody) -> solidcraft_kernel::Result<Vec<Vec3>
 fn role_name(f: &Feature, before: &ModelState, ps: &[Vec3], ns: &[Vec3], fi: usize, fid: u64, curves: &std::cell::OnceCell<Curves>) -> String {
     let c = ps.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / ps.len().max(1) as f64);
     match &f.kind {
-        FeatureKind::Extrude { sketch, .. } => {
+        FeatureKind::Extrude { sketch, .. } | FeatureKind::SheetBase { sketch, .. } => {
             let Some(ss) = before.sketch(sketch.0) else { return format!("F{fid}:face:{fi}") };
             let n = ss.plane.normal();
             // A face across the extrusion is a cap; others sweep a sketch curve.
@@ -1434,7 +1443,7 @@ pub fn edge_names(b: &ModelBody) -> Vec<String> {
 }
 
 /// Names of a body's edges from its faces' names `faces`.
-fn edge_names_from(b: &ModelBody, faces: &[String]) -> Vec<String> {
+pub(crate) fn edge_names_from(b: &ModelBody, faces: &[String]) -> Vec<String> {
     let name = |fs: &[u32]| {
         let mut n: Vec<&str> = fs.iter().filter_map(|f| faces.get(*f as usize).map(String::as_str)).collect();
         n.sort();
@@ -1469,12 +1478,12 @@ pub fn edge_names_at(b: &ModelBody, pts: &[Vec3]) -> Vec<String> {
 }
 
 /// Incident face indices (sorted, deduplicated) for each B-rep vertex in `record`.
-pub(crate) fn vertex_incident_faces(record: &solidcore_record::brep::Brep) -> Vec<Vec<u32>> {
-    let mut per_vertex = vec![Vec::new(); record.vertices.len()];
-    for edge in &record.edges {
-        for &v in &edge.vertices {
+pub(crate) fn vertex_incident_faces(topology: solidcraft_kernel::topology::BodyTopology<'_>) -> Vec<Vec<u32>> {
+    let mut per_vertex = vec![Vec::new(); topology.vertex_count()];
+    for e in 0..topology.edge_count() {
+        for v in topology.edge_vertices(e).into_iter().flatten() {
             if let Some(fs) = per_vertex.get_mut(v as usize) {
-                fs.extend(edge.uses.iter().map(|u| u.face));
+                fs.extend(topology.edge_uses(e).into_iter().flatten().map(|u| u.face));
             }
         }
     }
@@ -1491,10 +1500,9 @@ pub(crate) fn vertex_name_index(b: &ModelBody) -> Arc<VertexNameIndex> {
         if b.body.is_mesh() {
             return Arc::new(VertexNameIndex::empty());
         }
-        let record = b.body.record();
-        let incident = vertex_incident_faces(record);
+        let incident = vertex_incident_faces(b.body.topology());
         let faces = face_names(b);
-        let names = vertex_names_from_record(record, &incident, &faces);
+        let names = vertex_names_of(&b.body, &incident, &faces);
         Arc::new(VertexNameIndex::from_parts(names, incident))
     };
     let (body, index) = b.names.vertex_names.get_or_init(|| (b.body.clone(), build()));
@@ -1507,8 +1515,8 @@ pub fn vertex_names(b: &ModelBody) -> Vec<String> {
     vertex_name_index(b).names.clone()
 }
 
-/// Names of `record`'s vertices from `incident` face indices and face names `faces`.
-pub(crate) fn vertex_names_from_record(record: &solidcore_record::brep::Brep, incident: &[Vec<u32>], faces: &[String]) -> Vec<String> {
+/// Names of `body`'s vertices from `incident` face indices and face names `faces`.
+pub(crate) fn vertex_names_of(body: &solidcraft_kernel::Body, incident: &[Vec<u32>], faces: &[String]) -> Vec<String> {
     let mut names: Vec<String> = incident
         .iter()
         .map(|fs| {
@@ -1517,28 +1525,24 @@ pub(crate) fn vertex_names_from_record(record: &solidcore_record::brep::Brep, in
             n.join("|")
         })
         .collect();
-    let limit = names.len().min(record.vertices.len());
+    let limit = names.len().min(body.topology().vertex_count());
     if let Some(prefix) = names.get_mut(..limit) {
-        number_pieces_by(prefix, |j| record.vertices.get(j).map(|v| Vec3::new(v.point[0], v.point[1], v.point[2])).unwrap_or(Vec3::ZERO), '~', true);
+        number_pieces_by(prefix, |j| body.vertex_point(j).unwrap_or(Vec3::ZERO), '~', true);
     }
     names
 }
 
 /// Index in `b.body.record().vertices` of the vertex at `at`, within the body's pick reach.
 /// `None` for a mesh body, an orphan vertex with no incident faces, or a non-finite point.
-pub(crate) fn vertex_index_at(b: &ModelBody, at: Vec3) -> Option<usize> {
+pub fn vertex_index_at(b: &ModelBody, at: Vec3) -> Option<usize> {
     if b.body.is_mesh() || !at.is_finite() {
         return None;
     }
-    let record = b.body.record();
-    let incident = vertex_incident_faces(record);
+    let incident = vertex_incident_faces(b.body.topology());
     let reach = (b.body.size() * 2e-3).max(1e-3);
-    record
-        .vertices
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| incident.get(*i).is_some_and(|fs| !fs.is_empty()))
-        .map(|(i, v)| (Vec3::new(v.point[0], v.point[1], v.point[2]).dist(at), i))
+    (0..b.body.topology().vertex_count())
+        .filter(|i| incident.get(*i).is_some_and(|fs| !fs.is_empty()))
+        .filter_map(|i| Some((b.body.vertex_point(i)?.dist(at), i)))
         .filter(|(d, _)| d.is_finite() && *d <= reach)
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, i)| i)
@@ -1572,6 +1576,36 @@ pub fn face_names_at(st: &ModelState, pts: &[Vec3]) -> Vec<String> {
                 }
             }
             best.map(|(_, name)| name).unwrap_or_default()
+        })
+        .collect()
+}
+
+/// [`face_names_at`] for the pick of a face to thread. A pick on a rim of a cylinder lies on the
+/// cylinder and on the face beside it (a boss's top, its chamfer, the body under it), each at a
+/// distance of a rounding error; which one [`face_names_at`] names comes down to the record's
+/// order. The cylinder is the face meant: a thread named after the face beside it moves its pick
+/// into that face, where no cylinder is (#24989). So of the faces that hold the point, each
+/// measured exactly as it is trimmed to within its body's modelling tolerance, the nearest
+/// cylinder over every body is named. A point that no cylinder holds is named as
+/// [`face_names_at`] names it.
+pub fn cylinder_face_names_at(st: &ModelState, pts: &[Vec3]) -> Vec<String> {
+    pts.iter()
+        .map(|p| {
+            let mut best: Option<(f64, &ModelBody, usize)> = None;
+            for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
+                let Ok(faces) = b.body.faces_within(*p, b.body.tolerance()) else { continue };
+                for (f, d) in faces {
+                    if matches!(solidcraft_kernel::face_surface(&b.body, f), Some(solidcraft_kernel::FaceSurface::Cylinder { .. }))
+                        && best.is_none_or(|(bd, _, _)| d < bd)
+                    {
+                        best = Some((d, b, f));
+                    }
+                }
+            }
+            match best {
+                Some((_, b, f)) => face_names(b).get(f).cloned().unwrap_or_default(),
+                None => face_names_at(st, std::slice::from_ref(p)).pop().unwrap_or_default(),
+            }
         })
         .collect()
 }
@@ -1620,7 +1654,7 @@ pub fn carried_face_names(part: &ModelState, imported: &[solidcraft_kernel::Impo
     let carry = |read: &solidcraft_kernel::ImportedBody| -> Vec<String> {
         // Exact B-rep match: when records were preserved directly without a STEP round-trip,
         // face indices agree 1:1 with no tessellation or spatial lookup needed.
-        if let Some(exact) = solids.iter().filter(|b| b.body.record() == read.body.record()).max_by_key(|b| b.name == read.name) {
+        if let Some(exact) = solids.iter().filter(|b| b.body.same_content(&read.body)).max_by_key(|b| b.name == read.name) {
             if exact.names.cached_names().is_none() && exact.names.origin.is_none() && exact.names.copy_of.is_none() {
                 return (0..exact.body.face_count()).map(|k| format!("{}:face:{k}", exact.name)).collect();
             }
@@ -2079,7 +2113,7 @@ mod tests {
         let ss = crate::SolvedSketch {
             feature: 1,
             name: "S".into(),
-            plane: solidcore_record::Plane::XY,
+            plane: cad_values::Plane::XY,
             sketch,
             report,
             profiles,
@@ -2192,8 +2226,8 @@ mod tests {
         let st = ModelState::default().with_bodies(vec![plate, pin]);
         assert!(st.bodies.iter().all(|mb| mb.cached_mesh().is_none()));
         let inputs = [
-            solidcraft_kernel::NativeRecordBody { name: "Plate".into(), body: &a },
-            solidcraft_kernel::NativeRecordBody { name: "Pin".into(), body: &b },
+            solidcraft_kernel::NativeRecordBody { name: "Plate".into(), body: &a, issues: Vec::new() },
+            solidcraft_kernel::NativeRecordBody { name: "Pin".into(), body: &b, issues: Vec::new() },
         ];
         let (_, imp) = solidcraft_kernel::records_from_bodies("Part", &inputs).unwrap();
         let carried = carried_face_names(&st, &imp.bodies);
@@ -2246,7 +2280,7 @@ mod tests {
             return Vec::new();
         }
         let record = b.body.record();
-        let incident = vertex_incident_faces(record);
+        let incident = vertex_incident_faces(b.body.topology());
         let faces = face_names(b);
         let mut out: Vec<String> = incident
             .iter()

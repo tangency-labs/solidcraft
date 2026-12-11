@@ -33,20 +33,21 @@
 //!   and each kind's PDF layer uses ObjectKind::layer, as in DXF. Empty
 //!   groups do not invent layers. Consecutive painted groups of the same kind
 //!   share one marked-content run; empty groups do not interrupt it. All present
-//!   layers start visible.
+//!   layers start visible, in a default configuration named `Layers`, which PDF/A needs.
 //!   Set [`PdfOptions::layers`] to false for the same vector marks without layers.
 //! - **Content size:** every append checks the cumulative byte limit before growing the
 //!   buffer, including inside a path/arc and the final graphics-state restore. Allocation
 //!   failure is an error. The limit is for uncompressed content, not total export memory.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_2;
 use std::io::Write as _;
 
+use cad_values::{Seg2, Vec2};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use pdf_writer::{Date, Filter, Name, Pdf, Rect, Ref, TextStr};
-use solidcore_record::{Seg2, Vec2};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::paper::{
     Clip, Grid, GridDashes, GridGroup, GridItem, GridPath, GridPoint, GridReport, Group, Item, ObjectKind, Picture, Pictures, Piece, Prepared,
@@ -157,6 +158,33 @@ pub fn paper_pdf_pages(scenes: &[Prepared], options: &PdfOptions) -> Result<(Vec
 /// [`paper_pdf_pages`], each page's pictures drawn from its own source in `pictures`. The pictures'
 /// deflated pixels count against the same allowance as the pages' content.
 pub fn paper_pdf_pages_with(scenes: &[Prepared], options: &PdfOptions, pictures: Option<PdfPictures<'_>>) -> Result<(Vec<u8>, Vec<PdfReport>)> {
+    paper_pdf_pages_with_metadata(scenes, options, pictures, None)
+}
+
+/// Document metadata beyond the Title and Producer: an XMP packet for the catalog's `Metadata`
+/// stream (ISO 32000-1 14.3.2, written uncompressed so any reader finds it) and extra Info
+/// dictionary entries, as an export's provenance stamp carries them
+/// ([`crate::export_stamp::ExportStamp`]).
+#[derive(Clone, Copy, Debug)]
+pub struct PdfMetadata<'a> {
+    pub xmp: &'a [u8],
+    /// (key, text): each key a PDF name of letters only.
+    pub info: &'a [(String, String)],
+}
+
+/// [`paper_pdf_pages_with`] with `metadata`. Without it the bytes are exactly those of
+/// [`paper_pdf_pages_with`]: the metadata stream takes the object number after the layers'.
+pub fn paper_pdf_pages_with_metadata(
+    scenes: &[Prepared],
+    options: &PdfOptions,
+    pictures: Option<PdfPictures<'_>>,
+    metadata: Option<PdfMetadata<'_>>,
+) -> Result<(Vec<u8>, Vec<PdfReport>)> {
+    if let Some(metadata) = metadata
+        && metadata.info.iter().any(|(key, _)| key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphabetic()))
+    {
+        return Err(IoError::Invalid("a sheet PDF's Info keys are letters only".into()));
+    }
     let title = options.title.as_deref().filter(|t| !t.is_empty());
     if title.is_some_and(|t| t.chars().count() > MAX_TITLE_CHARS) {
         return Err(IoError::Invalid(format!("a sheet PDF's title is at most {MAX_TITLE_CHARS} characters")));
@@ -199,11 +227,18 @@ pub fn paper_pdf_pages_with(scenes: &[Prepared], options: &PdfOptions, pictures:
     let info = refs.next()?;
     let painted_kinds = scenes.iter().flat_map(|scene| scene.groups()).filter(|group| painted(group, draws_pictures)).map(|group| group.kind);
     let layers = if options.layers { collect_layers(painted_kinds, &mut refs)? } else { Vec::new() };
+    let metadata_ref = match metadata {
+        Some(_) => Some(refs.next()?),
+        None => None,
+    };
 
     let mut pdf = Pdf::new();
     {
         let mut root = pdf.catalog(catalog);
         root.pages(tree);
+        if let Some(reference) = metadata_ref {
+            root.metadata(reference);
+        }
         if options.actual_size {
             // A drawing prints at its true size: a viewer that honours this starts its print
             // dialog at actual size, not shrunk to fit (ISO 32000-1, 12.2, table 150).
@@ -211,10 +246,12 @@ pub fn paper_pdf_pages_with(scenes: &[Prepared], options: &PdfOptions, pictures:
         }
         if !layers.is_empty() {
             // PDF 1.5 optional content: one group per used paper object kind.
-            // The default configuration orders all layers and starts them ON.
+            // The default configuration orders all layers and starts them ON. Its name is optional
+            // in plain PDF, but PDF/A-2 and -3 require one (ISO 19005-2/-3, 6.9; #21837).
             let mut properties = root.insert(Name(b"OCProperties")).dict();
             properties.insert(Name(b"OCGs")).array().items(layers.iter().map(|l| l.reference));
             let mut default = properties.insert(Name(b"D")).dict();
+            default.pair(Name(b"Name"), TextStr("Layers"));
             default.insert(Name(b"Order")).array().items(layers.iter().map(|l| l.reference));
             default.insert(Name(b"ON")).array().items(layers.iter().map(|l| l.reference));
             default.pair(Name(b"BaseState"), Name(b"ON"));
@@ -316,7 +353,15 @@ pub fn paper_pdf_pages_with(scenes: &[Prepared], options: &PdfOptions, pictures:
     if let Some(date) = date {
         doc.creation_date(date).modified_date(date);
     }
+    if let Some(metadata) = metadata {
+        for (key, value) in metadata.info {
+            doc.pair(Name(key.as_bytes()), TextStr(value));
+        }
+    }
     drop(doc);
+    if let (Some(reference), Some(metadata)) = (metadata_ref, metadata) {
+        pdf.metadata(reference, metadata.xmp);
+    }
     book.write(&mut pdf, &mut refs)?;
     for layer in &layers {
         let mut group = pdf.indirect(layer.reference).dict();
@@ -749,8 +794,8 @@ impl Content {
         };
         let n = cubics_for(radius, sweep).ok_or_else(|| IoError::Invalid("the sheet PDF: an arc needs too many cubics".into()))?;
         let h = sweep / n as f64;
-        let k = 4.0 / 3.0 * (h / 4.0).tan() * radius;
-        let tangent = |a: f64| Vec2::new(-a.sin(), a.cos());
+        let k = 4.0 / 3.0 * (h / 4.0).det_tan() * radius;
+        let tangent = |a: f64| Vec2::new(-a.det_sin(), a.det_cos());
         for i in 0..n {
             let (a0, a1) = (start + h * i as f64, start + h * (i + 1) as f64);
             let (p0, p3) = (center + Vec2::from_angle(a0) * radius, center + Vec2::from_angle(a1) * radius);
@@ -773,7 +818,7 @@ impl Content {
 /// point rounded onto the grid moves the curve at most half a step's diagonal more.
 fn cubics_for(radius: f64, sweep: f64) -> Option<usize> {
     let tolerance = ARC_TOLERANCE_MM * PER_MM - std::f64::consts::FRAC_1_SQRT_2;
-    let strays = |theta: f64| radius * (2.0 / 27.0) * (theta / 4.0).sin().powi(6) / (theta / 4.0).cos().powi(2);
+    let strays = |theta: f64| radius * (2.0 / 27.0) * (theta / 4.0).det_sin().det_powi(6) / (theta / 4.0).det_cos().det_powi(2);
     // A quarter turn or less starts at one cubic, as it always has, so those arcs write the same bytes.
     let least = (sweep.abs() / FRAC_PI_2 - 1e-9).ceil().max(1.0);
     (sweep.is_finite() && sweep.abs() <= std::f64::consts::PI + 1e-9 && radius.is_finite())

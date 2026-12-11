@@ -8,6 +8,7 @@
 //! in `crates/color/inputs/palette.toml`; `crates/theme/src/palettes.rs` holds the primary
 //! strokes the UI tokens share with them (`icon_strokes`, held equal by an icon test) and owns the remaining UI-only colour-vision adjustments.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeSet;
 
 use egui::Color32;
@@ -52,11 +53,11 @@ fn eye(mode: ColorVision) -> Eye {
 // ---- the instruments ----
 
 fn to_lin(c: f64) -> f64 {
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).det_powf(2.4) }
 }
 
 fn to_srgb(c: f64) -> f64 {
-    if c <= 0.0031308 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+    if c <= 0.0031308 { 12.92 * c } else { 1.055 * c.det_powf(1.0 / 2.4) - 0.055 }
 }
 
 fn mul(m: &M3, v: V3) -> V3 {
@@ -147,7 +148,7 @@ fn simulate(c: Rgb8, eye: Eye, how: Instrument) -> V3 {
 /// CIELAB (D65) of an sRGB colour.
 fn lab(srgb: V3) -> V3 {
     let [x, y, z] = mul(&XYZ_FROM_LIN, srgb.map(to_lin));
-    let f = |t: f64| if t > (6.0f64 / 29.0).powi(3) { t.cbrt() } else { t / (3.0 * (6.0f64 / 29.0).powi(2)) + 4.0 / 29.0 };
+    let f = |t: f64| if t > (6.0f64 / 29.0).det_powi(3) { t.det_cbrt() } else { t / (3.0 * (6.0f64 / 29.0).det_powi(2)) + 4.0 / 29.0 };
     let (fx, fy, fz) = (f(x / 0.95047), f(y), f(z / 1.08883));
     [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
 }
@@ -155,12 +156,12 @@ fn lab(srgb: V3) -> V3 {
 /// CIEDE2000 (Sharma, Wu, Dalal 2005).
 fn de2000(l1: V3, l2: V3) -> f64 {
     let ([lightness1, a1, b1], [lightness2, a2, b2]) = (l1, l2);
-    let (c1, c2) = (a1.hypot(b1), a2.hypot(b2));
+    let (c1, c2) = (a1.det_hypot(b1), a2.det_hypot(b2));
     let cb = (c1 + c2) / 2.0;
-    let g = 0.5 * (1.0 - (cb.powi(7) / (cb.powi(7) + 25f64.powi(7))).sqrt());
+    let g = 0.5 * (1.0 - (cb.det_powi(7) / (cb.det_powi(7) + 25f64.det_powi(7))).sqrt());
     let (a1p, a2p) = ((1.0 + g) * a1, (1.0 + g) * a2);
-    let (c1p, c2p) = (a1p.hypot(b1), a2p.hypot(b2));
-    let hue = |b: f64, a: f64, c: f64| if c == 0.0 { 0.0 } else { b.atan2(a).to_degrees().rem_euclid(360.0) };
+    let (c1p, c2p) = (a1p.det_hypot(b1), a2p.det_hypot(b2));
+    let hue = |b: f64, a: f64, c: f64| if c == 0.0 { 0.0 } else { b.det_atan2(a).to_degrees().rem_euclid(360.0) };
     let (h1p, h2p) = (hue(b1, a1p, c1p), hue(b2, a2p, c2p));
     let dlp = lightness2 - lightness1;
     let dcp = c2p - c1p;
@@ -173,7 +174,7 @@ fn de2000(l1: V3, l2: V3) -> f64 {
     } else {
         h2p - h1p + 360.0
     };
-    let dhp_big = 2.0 * (c1p * c2p).sqrt() * (dhp / 2.0).to_radians().sin();
+    let dhp_big = 2.0 * (c1p * c2p).sqrt() * (dhp / 2.0).to_radians().det_sin();
     let lbp = (lightness1 + lightness2) / 2.0;
     let cbp = (c1p + c2p) / 2.0;
     let hbp = if c1p * c2p == 0.0 {
@@ -185,15 +186,15 @@ fn de2000(l1: V3, l2: V3) -> f64 {
     } else {
         (h1p + h2p - 360.0) / 2.0
     };
-    let cos = |deg: f64| deg.to_radians().cos();
+    let cos = |deg: f64| deg.to_radians().det_cos();
     let t = 1.0 - 0.17 * cos(hbp - 30.0) + 0.24 * cos(2.0 * hbp) + 0.32 * cos(3.0 * hbp + 6.0) - 0.20 * cos(4.0 * hbp - 63.0);
-    let dtheta = 30.0 * (-((hbp - 275.0) / 25.0).powi(2)).exp();
-    let rc = 2.0 * (cbp.powi(7) / (cbp.powi(7) + 25f64.powi(7))).sqrt();
-    let sl = 1.0 + 0.015 * (lbp - 50.0).powi(2) / (20.0 + (lbp - 50.0).powi(2)).sqrt();
+    let dtheta = 30.0 * (-((hbp - 275.0) / 25.0).det_powi(2)).det_exp();
+    let rc = 2.0 * (cbp.det_powi(7) / (cbp.det_powi(7) + 25f64.det_powi(7))).sqrt();
+    let sl = 1.0 + 0.015 * (lbp - 50.0).det_powi(2) / (20.0 + (lbp - 50.0).det_powi(2)).sqrt();
     let sc = 1.0 + 0.045 * cbp;
     let sh = 1.0 + 0.015 * cbp * t;
-    let rt = -(2.0 * dtheta).to_radians().sin() * rc;
-    ((dlp / sl).powi(2) + (dcp / sc).powi(2) + (dhp_big / sh).powi(2) + rt * (dcp / sc) * (dhp_big / sh)).sqrt()
+    let rt = -(2.0 * dtheta).to_radians().det_sin() * rc;
+    ((dlp / sl).det_powi(2) + (dcp / sc).det_powi(2) + (dhp_big / sh).det_powi(2) + rt * (dcp / sc) * (dhp_big / sh)).sqrt()
 }
 
 fn diff(a: Rgb8, b: Rgb8, eye: Eye, how: Instrument) -> f64 {
@@ -264,6 +265,7 @@ fn groups(t: &Tokens) -> Vec<Group> {
                 ("sketch_lost", t.sketch_lost),
                 ("sketch_construction", t.sketch_construction),
                 ("sketch_centerline", t.sketch_centerline),
+                ("sketch_group", t.sketch_group),
                 ("preview_sketch", t.preview_sketch),
             ],
             &[("viewport_top", t.viewport_top), ("viewport_bottom", t.viewport_bottom)],
@@ -336,6 +338,12 @@ fn groups(t: &Tokens) -> Vec<Group> {
         group("UI text", &[("error", t.error), ("warning", t.warning), ("text", t.text)], &[("panel", t.panel)]),
         // Every axis drawn: origin, view triad, navigator, Move gizmo… (one set, #976).
         group("axes", &[("axis_x", t.axis_x), ("axis_y", t.axis_y), ("axis_z", t.axis_z)], &[("viewport_top", t.viewport_top)]),
+        // The Properties window's principal axes, also labelled (#24488).
+        group(
+            "principal axes",
+            &[("principal_axis_1", t.principal_axis_1), ("principal_axis_2", t.principal_axis_2), ("principal_axis_3", t.principal_axis_3)],
+            &[("viewport_top", t.viewport_top)],
+        ),
         group(
             "assembly Move",
             &[("joint_manipulator", t.joint_manipulator), ("joint_axis", t.joint_axis)],
@@ -622,6 +630,7 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("dialog_label", "dense dialog field label"),
     ("selected_ink", "foreground of selected elements"),
     ("selected_bg", "background of selected elements"),
+    ("card_fill", "neutral nested card ground"),
     ("render_accent", "the Render workspace's identity colour"),
     // The window's chrome: grounds, text and borders (measured as grounds where meaning sits on them).
     ("panel_header", "chrome"),
@@ -645,6 +654,7 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("hover_edge", "hover highlight"),
     ("hover_edge_halo", "hover highlight"),
     ("hover_edge_lit", "hover highlight"),
+    ("hover_feature_edge", "hover highlight"),
     ("sel_profile", "selection highlight"),
     ("sel_profile_edge", "selection highlight"),
     ("hover_profile", "hover highlight"),
@@ -671,6 +681,12 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("navigator_border", "labelled"),
     ("navigator_text", "labelled"),
     ("navigator_hover", "hover highlight"),
+    // Surface Types: each kind of face in a Component Colors hue. Labelled: the legend names every
+    // kind the model has beside its swatch, and the tooltip names the kind of the face under the
+    // pointer, so the colour never carries the kind alone. Measured as a group, 12 hues of that
+    // palette fall under the floor for every colour vision mode (as low as 1.3 to 1.7), and the
+    // owner chose these hues so the view reads like Component Colors.
+    ("kernel_kinds", "labelled: the legend and the face tooltip name each kind"),
     // Not a colour.
     ("analysis.hatch", "a flag: stripes on the failing faces"),
     // Icon colours that are a shade of a measured one, or one mark alone.
@@ -1065,13 +1081,56 @@ fn shipped_themes_draw_dimensions_in_their_own_readable_colour() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Why a sketch group's curves in `sketch_group` would not stand apart in `t`: too little contrast
+/// on the view's ground, or too close to another kind of sketch line or to the dimensions.
+fn group_colour_faults(t: &Tokens) -> Vec<String> {
+    let mut out = Vec::new();
+    for (ground, g) in [("viewport_top", t.viewport_top), ("viewport_bottom", t.viewport_bottom)] {
+        let c = solidcraft_theme::contrast_ratio(t.sketch_group, g);
+        if c < 3.0 {
+            out.push(format!("sketch_group on {ground}: contrast {c:.2}"));
+        }
+    }
+    for (other, o) in [
+        ("sketch", t.sketch),
+        ("sketch_fixed", t.sketch_fixed),
+        ("sketch_locked", t.sketch_locked),
+        ("sketch_conflict", t.sketch_conflict),
+        ("sketch_projected", t.sketch_projected),
+        ("sketch_lost", t.sketch_lost),
+        ("sketch_construction", t.sketch_construction),
+        ("sketch_centerline", t.sketch_centerline),
+        ("dimension", t.dimension),
+    ] {
+        let d = normal(rgb(t.sketch_group), rgb(o));
+        if d < FLOOR {
+            out.push(format!("sketch_group vs {other}: {d:.1}"));
+        }
+    }
+    out
+}
+
+/// A group's curves (#4069) keep a colour of their own in every shipped theme.
+#[test]
+fn shipped_themes_draw_group_curves_in_their_own_readable_colour() {
+    crate::test_support::host_data();
+    use crate::test_support::is_two_colour;
+    use crate::theme_files::{builtin, resolve};
+    let themes = [("light", Tokens::light()), ("dark", Tokens::dark())]
+        .into_iter()
+        .map(|(id, t)| (id.to_string(), t))
+        .chain(builtin().iter().filter(|f| !is_two_colour(&f.id)).map(|f| (f.id.clone(), resolve(f))));
+    let failures: Vec<String> = themes.flat_map(|(id, t)| group_colour_faults(&t).into_iter().map(move |f| format!("{id}: {f}"))).collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[test]
 fn onyx_keeps_gold_dimensions_distinct_from_grey_construction_lines() {
     crate::test_support::host_data();
     use crate::theme_files::{OptionValue, builtin, resolve_with};
     let onyx = builtin().iter().find(|theme| theme.id == "onyx").unwrap();
-    for (foreground, gold, driven) in [("muted", [199, 178, 139], [165, 148, 116]), ("vibrant", [255, 209, 102], [255, 177, 102])] {
-        let values = std::collections::BTreeMap::from([("foreground_colours".into(), OptionValue::Choice(foreground.into()))]);
+    for (foreground, gold, driven) in [("vibrant", [255, 209, 102], [255, 177, 102])] {
+        let values = std::collections::BTreeMap::<String, OptionValue>::new();
         let t = resolve_with(onyx, &values);
         assert_eq!(rgb(t.dimension), gold, "{foreground}: retain authored dimensions");
         assert_eq!(rgb(t.dimension_driven), driven, "{foreground}: retain authored driven dimensions");

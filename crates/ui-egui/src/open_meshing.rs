@@ -308,6 +308,9 @@ pub(crate) fn shown_world(app: &SolveApp) -> Arc<ModelState> {
     if let Some(w) = crate::viewport::joint_motions::world(app) {
         return w;
     }
+    if let Some(w) = crate::dialogs_motion::preview_world(app) {
+        return w;
+    }
     let world = session_world(&app.session);
     let Some(m) = app.open_meshing.as_ref() else { return world };
     if !Arc::ptr_eq(&world, &m.world) {
@@ -380,6 +383,10 @@ pub(crate) fn warm(
     q: solidcraft_engine::doc::display_quality::DisplayQuality,
 ) {
     use solidcraft_engine::doc::display_quality::DisplayQuality;
+    // The plan before the mesh: at Normal quality the mesh takes it, and the body is planned once.
+    if plans || q != DisplayQuality::Normal {
+        b.warm_plan_in_place(q);
+    }
     let (mesh, _) = b.mesh_in_place();
     // A part placed more than once has its shared vertices made with its part ([`warm_part`]).
     if shared && b.placed_definition().is_none_or(|id| !repeated.contains(&id)) {

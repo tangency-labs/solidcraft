@@ -100,7 +100,7 @@ impl ConfigTable {
                     if value.len() > 4096 {
                         return Err(DocError::Invalid("configuration copied value exceeds length limit".into()));
                     }
-                    destination.cells.push(value);
+                    std::sync::Arc::make_mut(destination).cells.push(value);
                 }
             }
         }
@@ -144,21 +144,22 @@ mod tests {
                     body: "Old".into(),
                     origin_feature: 3,
                     name: "F3:+z".into(),
-                    point: solidcore_record::Vec3::new(1., 1., 2.),
+                    point: cad_values::Vec3::new(1., 1., 2.),
                     certificate: None,
                 }),
             ],
-            rows: vec![ConfigRow {
+            rows: vec![std::sync::Arc::new(ConfigRow {
                 id: 1,
                 name: "Default".into(),
                 cells: vec!["d1 * 2 + d2".into(), "4 mm".into(), "d1".into(), String::new(), String::new()],
-            }],
+            })],
             active: Some("Default".into()),
             rules: vec![ConfigRule {
                 id: "Rule1".into(),
                 name: "Rule1".into(),
                 enabled: true,
                 length_unit: Some("mm".into()),
+                enforce_on_edit: false,
                 condition: RuleCondition::Suppression { feature: 3, value: false },
                 effect: RuleEffect::DriveParameter { parameter: "d1".into(), expression: "d2 * 2 + d1".into() },
             }],
@@ -203,11 +204,11 @@ mod tests {
                     body: "Foreign".into(),
                     origin_feature: 3,
                     name: "F3:+z".into(),
-                    point: solidcore_record::Vec3::ZERO,
+                    point: cad_values::Vec3::ZERO,
                     certificate: None,
                 }),
             ],
-            rows: vec![ConfigRow { id: 2, name: "Default".into(), cells: vec!["2 mm".into(), String::new()] }],
+            rows: vec![std::sync::Arc::new(ConfigRow { id: 2, name: "Default".into(), cells: vec!["2 mm".into(), String::new()] })],
             ..Default::default()
         };
         let original = table.clone();
