@@ -803,6 +803,21 @@ fn plane_through_three_points() {
 }
 
 #[test]
+fn plane_tangent_to_an_extruded_circle() {
+    // Refs #3674: use the reported sketch + extrude path, rather than a cylinder primitive.
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "25.4 in", "operation": "new"}));
+    run(&mut s, "construct.plane.tangent", json!({"face": {"body": "Body1", "face": [10, 0, 300]}, "name": "Tangent"}));
+    let t = plane(&s, "Tangent");
+    // The radius-10 circle extruded along Z has tangent plane x = 10 at this pick.
+    assert!(parallel(t.normal(), Vec3::X) && on_plane(&t, Vec3::new(10.0, 0.0, 300.0)), "{t:?}");
+    assert!(on_plane(&t, Vec3::new(10.0, 5.0, 400.0)), "{t:?}");
+}
+
+#[test]
 fn plane_tangent_to_a_cylinder() {
     let mut s = part();
     run(&mut s, "construct.plane.tangent", json!({"face": {"face": [65, 0, 5]}, "name": "T"}));
