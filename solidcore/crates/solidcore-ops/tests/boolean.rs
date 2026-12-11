@@ -8981,7 +8981,10 @@ fn a_box_face_beside_a_sphere_s_seam_meridian_cuts_as_one_clear_of_it() {
                 round_tripped(&turned(slab(gap, side), 40f64.to_radians())),
                 &control,
             );
-            assert!((turned_v - want).abs() <= 1e-8 * want, "{control}: {turned_v} vs {want}");
+            assert!(
+                (turned_v - want).abs() <= 1e-8 * want,
+                "{control}: {turned_v} vs {want}"
+            );
             let (_, v) = cut_counted(ball(), round_tripped(&slab(gap, side)), &what);
             assert!((v - want).abs() <= 1e-8 * want, "{what}: {v} vs {want}");
         }
