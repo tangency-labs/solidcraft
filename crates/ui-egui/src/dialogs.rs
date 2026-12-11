@@ -6014,6 +6014,10 @@ pub(crate) fn clear_input(d: &mut Dialog, i: usize) {
     if let Some(key) = stored_input_reference_key(d, i) {
         d.extra.remove(key);
     }
+    // A cleared Living Hinge Anchor (input 2) drops the anchor an edit loaded with it.
+    if matches!(d.kind, Kind::LivingHinge(_)) && i == 2 {
+        d.extra.remove("anchor");
+    }
     crate::dialogs_cell_grid::input_touched(&d.kind, &mut d.extra, i);
     clear_hole_saved_targets(d, i);
     if d.listed == Some(i) {
@@ -7921,6 +7925,11 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         }
         (Kind::Plastic(crate::dialogs_plastic::Pl::SnapFit { hook, .. }), Kind::Plastic(crate::dialogs_plastic::Pl::SnapFit { hook: fresh, .. })) => {
             *hook = *fresh;
+        }
+        // The Plate and the Bend axis follow the new area, so the next dialog starts from its own.
+        (Kind::LivingHinge(previous), Kind::LivingHinge(fresh)) => {
+            previous.plate_filled = fresh.plate_filled;
+            previous.axis_set = fresh.axis_set;
         }
         // The points an edit loaded belonged to that edit, and the tubes picked to that dialog.
         // Ghost Frame Members is unticked whenever the dialog opens. Corner Type and Flip come

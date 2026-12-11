@@ -1106,6 +1106,53 @@ form_case!(
         "ui.living_hinge.margin"
     ]
 );
+
+/// A remembered Living Hinge brings its sizes back; the Plate pre-fill and the Bend axis preset
+/// belonged to that dialog's area, so the next dialog does both again for its own.
+#[test]
+fn living_hinge_recall_presets_the_plate_and_axis_for_its_own_area() {
+    let mut h = Harness::new();
+    h.app.preferences.remember_dialog_values = true;
+    let mut hinge = Dialog::for_command(&h.app, "solid.living_hinge").unwrap();
+    let Kind::LivingHinge(l) = &mut hinge.kind else { panic!("living hinge") };
+    assert!(!l.plate_filled && !l.axis_set, "a new dialog has done neither");
+    l.bridge = "7 mm".into();
+    (l.plate_filled, l.axis_set) = (true, true);
+    remember(&mut h.app, &hinge);
+    let recalled = Dialog::for_command(&h.app, "solid.living_hinge").unwrap();
+    let Kind::LivingHinge(l) = &recalled.kind else { panic!("living hinge") };
+    assert_eq!(l.bridge, "7 mm", "the sizes come back");
+    assert!(!l.plate_filled && !l.axis_set, "{l:?}");
+}
+
+/// Clearing the Anchor of an edited Living Hinge drops the stored anchor: the command no longer
+/// carries it. Untouched, the edit keeps it.
+#[test]
+fn living_hinge_cleared_anchor_drops_the_stored_anchor() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 120, "width": 80, "height": 3, "body_name": "Wall"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "offset": 3, "name": "HingeArea"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [40, 0], "p1": [80, 80]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let feature = h
+        .app
+        .run(
+            "solid.living_hinge",
+            json!({"sketch": "HingeArea", "slot_length": "20 mm", "bridge": "3 mm", "row_spacing": "1.5 mm", "targets": ["Wall"],
+                "anchor": [60, 40, 3], "name": "Hinge"}),
+        )
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let mut d = for_feature(&h.app, feature, None).unwrap();
+    let args = |app: &SolveApp, d: &Dialog| {
+        let Kind::LivingHinge(l) = &d.kind else { panic!("living hinge") };
+        crate::dialogs_living_hinge::commands(app, l, &d.inputs, &d.extra).unwrap()[0].1.clone()
+    };
+    assert!(args(&h.app, &d).get("anchor").is_some(), "untouched: the stored anchor stays");
+    crate::dialogs::clear_input(&mut d, 2);
+    assert!(args(&h.app, &d).get("anchor").is_none(), "{:?}", d.extra);
+}
 form_case!(mirror, "solid.mirror", ["Operation"]);
 form_case!(end_cap, "frame.end_cap", ["Thickness", "Direction", "Offset", "Corner Chamfer"]);
 form_case!(gusset, "frame.gusset", ["Outline", "First Leg", "Second Leg", "Thickness", "Corner Relief", "Joint Offset", "Thickness Placement"]);

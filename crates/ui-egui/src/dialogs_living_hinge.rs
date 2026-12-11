@@ -152,8 +152,9 @@ fn axis_from_area(app: &SolveApp, inputs: &[SelInput]) -> Option<usize> {
     let ss = st.sketch(sketch)?;
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     for p in ps.iter().filter(|p| p.0 == sketch).filter_map(|p| ss.profiles.get(p.1)) {
-        for q in p.region.outer.polyline(1e-2).into_vec() {
-            (lo[0], lo[1], hi[0], hi[1]) = (lo[0].min(q.x), lo[1].min(q.y), hi[0].max(q.x), hi[1].max(q.y));
+        // Each piece's own box (exact for a line and an arc), not a sampled outline.
+        for b in p.region.outer.segs.iter().map(|seg| seg.bounds()) {
+            (lo[0], lo[1], hi[0], hi[1]) = (lo[0].min(b.min.x), lo[1].min(b.min.y), hi[0].max(b.max.x), hi[1].max(b.max.y));
         }
     }
     (lo[0] <= hi[0]).then(|| usize::from(hi[1] - lo[1] > hi[0] - lo[0]))
