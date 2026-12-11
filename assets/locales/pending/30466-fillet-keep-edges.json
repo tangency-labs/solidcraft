@@ -1,0 +1,10 @@
+{
+  "en": { "ui.fillet_keep_edges_tip": "A round bigger than a face beside its edge ends on that face's far edge, so the edge and the face beyond it stay where they are. Off: the round rolls past the edge and swallows it, as fillets made before this option did." },
+  "de": { "ui.fillet_keep_edges_tip": "Eine Rundung, die größer ist als eine Fläche neben ihrer Kante, endet an der fernen Kante dieser Fläche, sodass die Kante und die Fläche dahinter bleiben, wo sie sind. Aus: Die Rundung läuft über die Kante hinaus und verschluckt sie, wie Verrundungen vor dieser Option." },
+  "ko": { "ui.fillet_keep_edges_tip": "모서리 옆의 면보다 큰 라운드는 그 면의 먼 모서리에서 끝나므로, 그 모서리와 그 너머의 면이 그대로 남습니다. 끄면: 라운드가 모서리를 지나가며 모서리를 삼킵니다. 이 옵션 이전의 필렛과 같습니다." },
+  "ar": { "ui.fillet_keep_edges_tip": "التقويس الأكبر من وجهٍ بجانب حافته ينتهي عند الحافة البعيدة لذلك الوجه، فتبقى الحافة والوجه الذي يليها في مكانهما. عند الإيقاف: يتجاوز التقويس الحافة ويبتلعها، كما كانت التقويسات قبل هذا الخيار." },
+  "he": { "ui.fillet_keep_edges_tip": "עיגול גדול מפאה שליד הקצה שלו מסתיים בקצה הרחוק של אותה פאה, כך שהקצה והפאה שמעבר לו נשארים במקומם. כבוי: העיגול חולף מעבר לקצה ובולע אותו, כמו עיגולי פינות שנוצרו לפני אפשרות זו." },
+  "ja": { "ui.fillet_keep_edges_tip": "エッジ横の面より大きいラウンドは、その面の反対側のエッジで終わるため、そのエッジと先の面はそのまま残ります。オフ: ラウンドはエッジを越えて進み、エッジを飲み込みます（このオプション以前のフィレットと同じ）。" },
+  "vi": { "ui.fillet_keep_edges_tip": "Bo tròn lớn hơn một mặt bên cạnh cạnh của nó sẽ kết thúc ở cạnh xa của mặt đó, nên cạnh đó và mặt phía sau giữ nguyên vị trí. Tắt: bo tròn lăn qua cạnh và nuốt mất cạnh, như các bo tròn được tạo trước tùy chọn này." },
+  "zh": { "ui.fillet_keep_edges_tip": "比边旁的面更大的圆角会止于该面的远端边，使该边及其后的面保持原位。关闭：圆角越过该边并将其吞没，与此选项之前创建的圆角相同。" }
+}

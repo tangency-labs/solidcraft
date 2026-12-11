@@ -102,7 +102,7 @@ pub use canvas_sketch::TracePlacement;
 pub(crate) use component::follow_expressed_moves;
 pub(crate) use component::path_ids;
 pub(crate) use component::refuse_filled_virtual;
-pub(crate) use config::put_row;
+pub(crate) use config::{Failures, put_row};
 pub(crate) use construct::GeoForm;
 pub(crate) use construct::GeoFormError;
 pub(crate) use construct::REF as GEO_REF_FORMS;

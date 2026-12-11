@@ -23,6 +23,7 @@
 //! Points of a curve are placed on each patch by inversion (`invert::Side`),
 //! and each patch's domain clips it by parameters, never by distance.
 
+use solidcore::geom::expansion::{dot2, two_sum};
 use std::f64::consts::{PI, TAU};
 
 use crate::patches::algebraic::{Algebraic, Fitter};
@@ -484,13 +485,6 @@ fn arr(v: Exact3) -> V3 {
     [v.x, v.y, v.z]
 }
 
-/// a + b and its rounding error (Knuth's two-sum).
-fn two_sum(a: f64, b: f64) -> (f64, f64) {
-    let s = a + b;
-    let z = s - a;
-    (s, (a - (s - z)) + (b - z))
-}
-
 /// Σ `x_i` `y_i` as if in twice the precision, rounded once (Ogita, Rump and
 /// Oishi's Dot2, with fused products), plus a rigorous upper bound on the
 /// rounding error (`0.0` ONLY when every product is above the `2^-969` FMA
@@ -530,12 +524,6 @@ fn dot2_with_err(x: &[f64], y: &[f64]) -> (f64, f64) {
         add_up(term_round, underflow_err).max(f64::MIN_POSITIVE)
     };
     (val, err)
-}
-
-/// Σ `x_i` `y_i` as if in twice the precision, rounded once (Ogita, Rump and
-/// Oishi's Dot2, with fused products).
-fn dot2(x: &[f64], y: &[f64]) -> f64 {
-    dot2_with_err(x, y).0
 }
 
 /// Exact three-valued open-interval domain classification for `quadric::clip`:

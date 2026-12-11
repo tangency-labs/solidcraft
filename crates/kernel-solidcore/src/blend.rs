@@ -221,7 +221,18 @@ fn closed(input: &Body, b: Body) -> Result<Body> {
     }
 }
 
+pub use solidcraft_kernel_api::FilletOverflow;
 pub use solidcraft_kernel_api::FilletTurn;
+
+/// Every fillet this thread makes takes `overflow` until the returned scope is dropped (with
+/// none held, [`FilletOverflow::RollPast`], as fillets were built before the choice, #30466):
+/// what a lone round bigger than a face beside its edge does at that face's far edge.
+pub fn fillet_overflow_scope(overflow: FilletOverflow) -> solidcraft_smlib::OverflowScope {
+    solidcraft_smlib::overflow_scope(match overflow {
+        FilletOverflow::KeepEdges => solidcraft_smlib::Overflow::KeepEdges,
+        FilletOverflow::RollPast => solidcraft_smlib::Overflow::RollPast,
+    })
+}
 
 /// Constant-radius fillet of the edges nearest to the given points. A radius too large for the
 /// faces around the edges is refused with [`KernelError::TooLarge`] ([`fillet_max`] finds the
