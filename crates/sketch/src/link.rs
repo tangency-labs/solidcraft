@@ -274,15 +274,17 @@ impl LinkSource {
 }
 
 /// Does `link` read the same reference as `source` read at the occurrence path `placement`, for
-/// Intersect's check of the points a sketch already holds. When both name a placement and they
-/// differ, not: two placements of one part share their bodies' and sketches' names. Otherwise a
-/// source with no body (a plane, an axis, a sketch curve, a construction feature) keeps main's
-/// rule: any link at that spot counts. A source on bodies counts links on the same bodies
-/// (another pick of the same edge has another `at`); a link that names no placement (one made
-/// while the part was placed once) counts for any placement of its body.
+/// Intersect's check of the points a sketch already holds. A pick through a placement is the same
+/// reference only as a link through the same placement: two placements of one part share their
+/// bodies' and sketches' names, and a link with no placement (one made while the part was placed
+/// once, or of a root body) is another reference (main counted no points on this path). A pick
+/// with no placement keeps main's position rule for a source with no body (a plane, an axis, a
+/// sketch curve, a construction feature): any link at that spot counts. For a source on bodies
+/// it counts links on the same bodies (another pick of the same edge has another `at`), whatever
+/// their placement.
 fn same_reference(link: &Link, source: &LinkSource, placement: Option<&[u64]>) -> bool {
-    if let (Some(a), Some(b)) = (link.placement.as_ref().map(|p| p.source.as_slice()), placement)
-        && a != b
+    if let Some(placement) = placement
+        && link.placement.as_ref().map(|p| p.source.as_slice()) != Some(placement)
     {
         return false;
     }
