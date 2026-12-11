@@ -404,6 +404,27 @@ mod tests {
         assert!(lo.abs() < 1e-9 && (hi - 20.0 * s).abs() < 1e-9, "{lo} {hi}");
     }
 
+    /// The pull-side facts through the adapter: a 10 mm cube with a Ø4 hole along y through
+    /// its middle, pulled up from its bottom (z = 0). The four sides lie along the pull, the top
+    /// and bottom across it, and the hole across the pull off the plane, a hole; one plane face
+    /// lies in the plane. A pull with no direction is refused.
+    #[test]
+    fn pull_side_facts_read_each_face_against_the_pull() {
+        use solidcraft_kernel_api::pull_side::{Catch, Lie, Pull, Shape};
+        let block = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let hole = cylinder(Vec3::new(5.0, -1.0, 5.0), Vec3::Y, 2.0, 12.0).unwrap();
+        let holed = boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap();
+        let pull = Pull { origin: Vec3::ZERO, direction: Vec3::Z, on_plane: 1e-9 };
+        let facts = crate::pull_side::pull_side_facts(&holed, &pull).unwrap();
+        let lies = |lie: Lie| facts.iter().filter(|f| f.lie == lie && f.shape == Shape::Plane).count();
+        assert_eq!((lies(Lie::Along), lies(Lie::Across)), (4, 2), "{facts:?}");
+        let holes: Vec<_> = facts.iter().filter(|f| f.shape == Shape::Cylinder).collect();
+        assert!(!holes.is_empty() && holes.iter().all(|f| f.lie == Lie::RoundAcross && f.catch == Catch::Hole), "{holes:?}");
+        assert_eq!(crate::pull_side::faces_on_pull_plane(&holed, &pull).unwrap(), 1);
+        let none = Pull { direction: Vec3::ZERO, ..pull };
+        assert!(crate::pull_side::pull_side_facts(&holed, &none).is_err());
+    }
+
     /// A body's exact box is measured once and its clones share it; a moved copy is a new body
     /// and measures its own.
     #[test]

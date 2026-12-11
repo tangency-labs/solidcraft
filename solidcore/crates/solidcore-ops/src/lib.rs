@@ -115,7 +115,6 @@ pub mod order;
 pub mod ordered_solve;
 pub mod outline;
 pub mod parameter_line;
-pub mod parting_draft;
 pub mod path_plane;
 pub mod pcurve;
 pub mod pick;
@@ -124,6 +123,7 @@ pub mod prism;
 pub mod probe;
 pub mod profile;
 pub mod provenance;
+pub mod pull_side;
 pub mod query;
 pub mod rational_rim;
 #[doc(hidden)]
