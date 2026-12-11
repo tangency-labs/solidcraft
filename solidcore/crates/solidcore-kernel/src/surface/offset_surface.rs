@@ -408,10 +408,6 @@ fn collapsed_boundary_limit(
         Failure::new(OP_EVAL, SurfaceFailure::Defect { why }).into_error()
     };
     let order = hod + 2;
-    // SrfInVolume reports its order cap as invalid input, not as DerivativeOrderTooHigh
-    if order > 3 && matches!(surface.kind(), SurfaceKind::SrfInVolume(_)) {
-        return Ok(false);
-    }
     let m = match surface.evaluate_simple(
         k,
         uv,
@@ -429,8 +425,10 @@ fn collapsed_boundary_limit(
             if matches!(
                 e.surface_failure(),
                 Some(SurfaceFailure::DerivativeOrderTooHigh { .. })
-            ) =>
+            ) || (order > 3 && e.kind() == crate::error::ErrorKind::InvalidInput) =>
         {
+            // SrfInVolume, also under CurveBounded or Step, reports its order cap 3 as
+            // invalid input; each order up to 3 already succeeded at this point
             return Ok(false);
         }
         Err(e) => return Err(e),
@@ -4822,6 +4820,30 @@ mod tests {
         }
         let m = off
             .evaluate_simple(k, uv, 1, 1, flags(false, false))
+            .unwrap();
+        let main_d11 = -30_165_867_485.733_59;
+        assert!(
+            (m[1][1].y - main_d11).abs() < 1e-9 * main_d11.abs(),
+            "{:?}",
+            m[1][1]
+        );
+    }
+
+    /// The same decline when the `SrfInVolume` base is wrapped in a `CurveBounded`.
+    #[test]
+    fn issue_13610_wrapped_srf_in_volume_pole_declines_where_the_base_stops_at_order_3() {
+        use crate::surface::curve_bounded_surface::CurveBoundedSurface;
+        use crate::surface::srf_in_volume::SrfInVolume;
+        use crate::surface::twist_volume::TwistVolume;
+        let k = &Kernel::default();
+        let volume = TwistVolume::create(Vec3::ZERO, Vec3::Z, Vec3::X, 4.0, 1e-3);
+        let base = SrfInVolume::new(k, dome_13610().base_surface().clone(), true, volume, 0, 3);
+        let wrapped =
+            CurveBoundedSurface::new(Surface::from(base.unwrap()), Vec::new(), Vec::new(), true)
+                .unwrap();
+        let off = OffsetSurface::new(k, 0.2, Surface::from(wrapped), true, SS_UMIN).unwrap();
+        let m = off
+            .evaluate_simple(k, Point2::new(0.0, 0.5), 1, 1, flags(false, false))
             .unwrap();
         let main_d11 = -30_165_867_485.733_59;
         assert!(
