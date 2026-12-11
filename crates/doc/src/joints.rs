@@ -1815,12 +1815,21 @@ pub struct OriginResolver<'a> {
     doc: &'a Document,
     st: &'a ModelState,
     by_component: std::cell::OnceCell<HashMap<u64, Vec<&'a crate::ModelBody>>>,
+    worlds: std::cell::OnceCell<placed::Worlds<'a>>,
     params: Params<'a>,
 }
 
 impl<'a> OriginResolver<'a> {
     pub fn new(doc: &'a Document, st: &'a ModelState) -> OriginResolver<'a> {
-        OriginResolver { doc, st, by_component: std::cell::OnceCell::new(), params: Params::new(doc) }
+        OriginResolver { doc, st, by_component: Default::default(), worlds: Default::default(), params: Params::new(doc) }
+    }
+
+    /// What [`Document::origin_world`] gives for `o`, the placements looked up once for all the
+    /// origins asked.
+    pub fn world(&self, o: &JointOrigin) -> Result<Mat> {
+        let on_part = self.resolve(o)?;
+        let placed = if o.occurrence == 0 { IDENTITY } else { self.worlds.get_or_init(|| placed::Worlds::of(self.doc)).world(o.occurrence) };
+        Ok(mat_mul(&placed, &on_part))
     }
 
     /// What [`resolve_origin`] gives for `o`: the same bodies in the same order, the same values.
