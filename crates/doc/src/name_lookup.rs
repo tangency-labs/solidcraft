@@ -3188,7 +3188,16 @@ pub fn locate_one(st: &ModelState, body: Option<&str>, name: &str) -> Result<Fac
         naming::warm_names(bodies.iter().map(|(_, b)| *b));
     }
     locate_in(bodies.iter().copied(), name, None).map_err(|miss| match miss {
-        Miss::Gone => format!("no face is named `{name}` (`model.faces` lists the names)"),
+        Miss::Gone => match st
+            .bodies
+            .iter()
+            .find(|b| b.body.is_mesh() && body.is_none_or(|n| b.name == n) && naming::face_names(b).iter().any(|f| f.as_str() == name))
+        {
+            Some(b) => {
+                format!("`{name}` is a face of mesh body `{}` (a mesh, not a solid): use Convert Mesh to make it a solid first", b.name)
+            }
+            None => format!("no face is named `{name}` (`model.faces` lists the names)"),
+        },
         Miss::Several => {
             format!("`{name}` names more than one face (pieces of a split face, or faces of several bodies): give `body`, or the name of one piece")
         }

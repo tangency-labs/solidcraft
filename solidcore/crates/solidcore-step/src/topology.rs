@@ -1515,7 +1515,8 @@ impl<'b, 'a> Builder<'b, 'a> {
     }
 
     /// An untrimmed ring torus needs both periodic seams. A sphere can also have vertex
-    /// bounds at its poles. Other surfaces need an edge loop to determine their extent.
+    /// bounds at its poles, and so can a spline closed on itself with a pole at each side
+    /// ([`Assembly::whole_spline`]). Other surfaces need an edge loop to determine their extent.
     fn whole_surface(&mut self, surface: &crate::geom::Surface, loops: &[Bound]) -> R<Vec<Bound>> {
         if loops.is_empty()
             && let crate::geom::Surface::Torus { position, major_radius, minor_radius } = surface
@@ -1524,10 +1525,15 @@ impl<'b, 'a> Builder<'b, 'a> {
         {
             return Ok(vec![self.asm.torus_seams(&frame(position), *major_radius, *minor_radius, 0.0, 0.0)?]);
         }
-        let crate::geom::Surface::Sphere { position, radius } = surface else { return Err(unsupported("a face without an edge loop")) };
         // Each pole vertex as its joined set's root ([`Builder::meet`]).
         let loops: Vec<Bound> = loops.iter().map(|l| if let &Bound::Vertex(v) = l { Bound::Vertex(self.find(v)) } else { l.clone() }).collect();
-        self.asm.whole_sphere(position.origin, position.axis, position.ref_direction, *radius, &loops)
+        match surface {
+            crate::geom::Surface::Sphere { position, radius } => {
+                self.asm.whole_sphere(position.origin, position.axis, position.ref_direction, *radius, &loops)
+            }
+            crate::geom::Surface::BSpline(b) if !loops.is_empty() => self.asm.whole_spline(&map_bspline_surface(b)?, &loops),
+            _ => Err(unsupported("a face without an edge loop")),
+        }
     }
 
     /// The plane a plain FACE's loops lie in (ISO 10303-42: a FACE with no face geometry is
