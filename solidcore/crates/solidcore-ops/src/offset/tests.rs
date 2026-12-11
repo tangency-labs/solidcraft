@@ -2653,23 +2653,18 @@ fn a_thin_plate_end_moves_inward_along_its_length() {
     assert_offset_plane(&b, &o, &record, [29.98, 0.004, 10.0], [1.0, 0.0, 0.0]);
 }
 
-/// A split can leave a planar cap's UV domain much larger than its trim. Extending just that
-/// domain leaves the 30 by 20 mm rectangle and the solid's geometry unchanged.
+/// A split can leave a planar cap's UV domain much larger than its trim. Load the cap with
+/// wider plane parameters around its unchanged 30 by 20 mm rectangle.
 #[test]
 fn a_planar_cap_with_a_large_uv_domain_moves_inward() {
-    use solidcore::geom::extent2d::Extent2d;
-
     all_fixes();
-    let b = block();
-    let o = order(&b);
-    let lid = top(&b, &o);
-    {
-        let mut brep = b.lock();
-        let face = brep.face_mut(o.faces[lid]).unwrap();
-        let lo = face.uv_domain.min();
-        let hi = face.uv_domain.max();
-        face.uv_domain = Extent2d::from_bounds(lo.x, lo.y, hi.x + 10_000.0, hi.y + 10_000.0);
+    let input = block();
+    let (mut record, o) = input.to_record().unwrap();
+    for interval in &mut record.faces[top(&input, &o)].domain {
+        interval[1] += 10_000.0;
     }
+    let (b, o) = Body::from_record(&record, true).unwrap();
+    let lid = through(&b, &o, [15.0, 10.0, 10.0]);
     offset_faces_with(&b, &o, &[lid], -0.02, Contract::Closed).unwrap();
 
     let (record, o) = b.to_record().unwrap();
