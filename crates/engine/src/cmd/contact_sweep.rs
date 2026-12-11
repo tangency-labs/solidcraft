@@ -535,6 +535,12 @@ impl ContactGeometry {
         self.pairs.get(i).map(|(a, b, _, _)| (*a, *b))
     }
 
+    /// The size of the larger body of pair `i` (at least 1, as [`ContactGeometry::scale`]).
+    pub(super) fn pair_size(&self, i: usize) -> f64 {
+        let size = |b: usize| self.bodies.get(b).map_or(0.0, |b| b.size);
+        self.pairs.get(i).map_or(1.0, |(a, b, _, _)| size(*a).max(size(*b)).max(1.0))
+    }
+
     /// Move the pairs of set members `take` picks into a geometry of their own (with the same
     /// bodies), leaving the rest here.
     pub(super) fn take_pairs(&mut self, take: impl Fn(&MemberKey, &MemberKey) -> bool) -> ContactGeometry {

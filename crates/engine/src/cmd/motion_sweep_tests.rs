@@ -526,6 +526,46 @@ fn find_limits_of_a_slider_leaves_a_free_side_open() {
     assert!(num(&v["range"]) > 60.0, "the parts reach past the wall: {r}");
 }
 
+/// A bolt whose head rests on a block, its shank in the block's hole, on a cylindrical joint.
+fn bolt_on_block() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Base"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5]}));
+    run(&mut s, "solid.hole", json!({"faces": [[0, 0, 10]], "position": [0, 0, 10], "diameter": 10, "extent": "all"}));
+    run(&mut s, "component.activate.parent", json!({}));
+    run(&mut s, "component.create", json!({"name": "Bolt"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 20, "height": 5, "base": [0, 0, 10]}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 9.6, "height": 20, "base": [0, 0, -10], "operation": "join"}));
+    run(&mut s, "component.activate.parent", json!({}));
+    let joint = json!({"type": "cylindrical", "a": {"occurrence": "Base", "circle": [5, 0, 10]}, "b": {"occurrence": "Bolt", "circle": [10, 0, 10]}, "name": "J"});
+    run(&mut s, "joint.create", joint);
+    s
+}
+
+/// A part already resting on another stops at once on the side that goes into it (#30205): the
+/// bolt's curved faces made the meshes' allowance about 0.11 mm, and the head went that far into
+/// the block, 41° of a 1 mm screw, before contact was reported.
+#[test]
+fn find_limits_of_a_bolt_resting_on_a_block_stops_at_once_going_in() {
+    // Slid along its axis: down into the block it stops where it is.
+    let mut s = bolt_on_block();
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "J", "index": 1}));
+    assert_eq!(r["touching_at_start"].as_array().map(Vec::len), Some(1), "{r}");
+    assert!(num(&r["gap_tolerance_mm"]) > 0.02, "curved faces: the meshes have an allowance: {r}");
+    let v = &r["values"][0];
+    let down = if v["min_by"].is_object() { "min" } else { "max" };
+    let at = num(&v[down]);
+    assert!(at.abs() <= 0.011, "stops within `refine` of where it rests, not {at} mm: {r}");
+    assert!(by_parts(&v[format!("{down}_by")], "Bolt:1", "Base:1"), "{r}");
+    // As a 1 mm screw, turned down into the block: it stops within a degree.
+    run(&mut s, "joint.screw", json!({"joint": "J", "pitch": 1}));
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "J"}));
+    let (lo, hi, lo_by, hi_by) = limits(&r);
+    let (stop, by) = if lo_by.is_object() { (lo, lo_by) } else { (hi, hi_by) };
+    assert!(stop.abs() < 1.0, "stops within a degree of where it rests, not {stop}°: {r}");
+    assert!(by_parts(&by, "Bolt:1", "Base:1"), "{r}");
+}
+
 /// The four-bar's rocker swings between its toggles, where the loop can no longer close (|Q| =
 /// 70 and |Q| = 30, about 69.3° and 139.2° from the ground line): both sides stop there.
 #[test]
