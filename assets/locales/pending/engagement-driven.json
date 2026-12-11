@@ -1,5 +1,20 @@
 {
+  "ar": {
+    "cmd.cam.op.engagement_driven": "تفريغ موجَّه بالتحميل"
+  },
   "en": {
     "cmd.cam.op.engagement_driven": "Engagement-Driven"
+  },
+  "he": {
+    "cmd.cam.op.engagement_driven": "פינוי מונחה עומס"
+  },
+  "ja": {
+    "cmd.cam.op.engagement_driven": "エンゲージメント駆動"
+  },
+  "vi": {
+    "cmd.cam.op.engagement_driven": "Phay hốc theo góc ăn dao"
+  },
+  "zh": {
+    "cmd.cam.op.engagement_driven": "切削接合驱动"
   }
 }
