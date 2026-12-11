@@ -2233,6 +2233,27 @@ impl SolveApp {
         self
     }
 
+    /// Run `steps` as one gesture: all of them or none, and one undo step for all. The engine runs
+    /// them on a copy of the design (`compute_commands`, as a feature dialog's OK does) and the copy
+    /// is kept only when every step ran. So a refused step leaves the design and its undo history as
+    /// they were, and one Undo takes the whole paste or fill back, however many steps it had: the
+    /// undo history's length (`MAX_UNDO`) plays no part.
+    pub(crate) fn run_as_one(&mut self, steps: &[(&str, Value)]) -> Result<(), String> {
+        let [(first, params), rest @ ..] = steps else { return Ok(()) };
+        if rest.is_empty() {
+            return self.run(first, params.clone()).map(|_| ());
+        }
+        // The steps go to one drawing or the model: the view that takes the first takes them all.
+        workspace::command_receiver(self, first, params)?;
+        let commands: Vec<(String, Value)> = steps.iter().map(|(id, params)| ((*id).to_string(), params.clone())).collect();
+        let mut prepared = self.session.scratch().compute_commands(&commands, None).map_err(|e| e.to_string())?;
+        prepared.coalesce_undo(solidcraft_engine::find_command(first).map_or(*first, |spec| spec.label));
+        for (id, reply) in self.session.accept_commands(prepared).map_err(|e| e.to_string())? {
+            self.command_completed(&id, Ok(reply))?;
+        }
+        Ok(())
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub fn with_browser_form_check(mut self, host: std::rc::Rc<dyn forms_prototype::BrowserCheckHost>) -> Self {
         self.browser_form_check = Some(host);
