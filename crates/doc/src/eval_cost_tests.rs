@@ -2763,6 +2763,21 @@ fn saved_pattern_slots_count_toward_the_state_budget() {
     assert!(matches!(saved.final_state(), Err(DocError::Invalid(message)) if message == "saved model: states"));
 }
 
+#[test]
+fn a_saved_bodys_text_counts_toward_the_state_budget() {
+    use serde_json::json;
+    let mut doc = Document::new("Long body text");
+    plate_with_holes(&mut doc, 0, 0, 0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let mut saved = model.saved(&doc).unwrap();
+    assert!(saved.final_state().is_ok());
+    // One body's megabyte of text, held 3,200 times over: each reference clones the text.
+    saved.records["model_bodies"][0]["split_from"] = json!("x".repeat(1 << 20));
+    saved.records["states"][0]["bodies"] = json!(vec![[0, 1]; 3_200]);
+    assert!(matches!(saved.final_state(), Err(DocError::Invalid(message)) if message == "saved model: states"));
+}
+
 /// The dirty check and autosave compare the whole document after every edit; a scanned
 /// part's shared triangles must not be read for that. A coordinate that equals nothing (not a
 /// number) shows whether the shared arrays were read: only reading them makes a mesh differ
@@ -12415,6 +12430,11 @@ fn fingerprint_before_hole_thread_note(
         "loft-joined-sections".hash(&mut h);
         "loft-pairing-16528".hash(&mut h);
     }
+    if let FeatureKind::Loft { rails, .. } = &f.kind
+        && rails.len() >= 3
+    {
+        "loft-many-rails-joined-25084".hash(&mut h);
+    }
     if let FeatureKind::Loft { sections, .. } = &f.kind
         && sections.iter().any(|s| doc.feature(s.sketch.0).is_some_and(|g| g.component != f.component))
     {
@@ -14820,6 +14840,45 @@ fn ok_takes_its_previews_round_and_only_checks_it() {
     let other_model = counted(|| elsewhere.evaluate(&rounded));
     assert_eq!((other_model.blends, other_model.unchecked_builds_taken), (1, 0));
     assert_eq!(elsewhere.state().digest(), fresh.state().digest());
+}
+
+/// Applying a face offset can take the exact geometry of its preview, while running the
+/// same validity check and keeping the same model as a fresh build of the feature.
+#[test]
+fn ok_checks_its_previewed_face_offset_without_building_it_again() {
+    if one_core("ok_checks_its_previewed_face_offset_without_building_it_again") {
+        return;
+    }
+    let mut before = Document::new("offset block");
+    block(&mut before, "Block", Vec3::ZERO, [20.0, 20.0, 20.0]);
+    let mut after = before.clone();
+    let offset = after
+        .add_feature(
+            FeatureKind::OffsetFace { faces: vec![FacePick(Vec3::new(10.0, 10.0, 20.0))], distance: "5".into(), body: Some("Block".into()) },
+            Some("Offset top"),
+        )
+        .unwrap();
+    let mut apply = Model::new();
+    apply.evaluate(&before);
+    let preview = previewed(&apply, &after);
+    let built = preview.result(offset).unwrap();
+    assert!(built.error.is_none() && built.unchecked.as_ref().is_some_and(|b| b.deferred), "{:?}", built.error);
+    let mut fresh = apply.clone();
+    fresh.cache = Arc::new(std::sync::Mutex::new(super::EvalCache::default()));
+    fresh.evaluate(&after);
+    apply.prime_also(&preview);
+    let work = counted(|| apply.evaluate(&after));
+    apply.unprime();
+    assert_eq!((work.unchecked_builds_taken, work.detached_checks, apply.last_recomputed), (1, 1, 0));
+    let applied = apply.result(offset).unwrap();
+    assert!(applied.error.is_none());
+    assert!(applied.unchecked.is_none());
+    assert!(built.results.is_some());
+    assert_eq!(applied.results, built.results);
+    assert_eq!(apply.state().digest(), fresh.state().digest());
+    let state = apply.state();
+    let volume = kernel::measure(&state.bodies[0].body).unwrap().volume;
+    assert!((volume - 20.0 * 20.0 * 25.0).abs() < 1e-6);
 }
 
 /// #27101: a round on a part SMLib's check already refuses (an imported block with an edge off

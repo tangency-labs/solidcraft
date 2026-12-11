@@ -13102,3 +13102,80 @@ fn large_tray_with_small_inner_corner_round_shells() {
     let report = final_body.check(crate::CheckLevel::All).unwrap();
     assert_eq!(report.failures, 0, "{}", report.text);
 }
+
+/// Regression for #30453: offsetting a non-uniformly scaled sphere (ellipsoid) must keep it
+/// a closed, valid manifold solid so Combine -> Cut with a non-zero offset succeeds.
+#[test]
+fn offset_non_uniformly_scaled_sphere_stays_closed_solid() {
+    all_fixes();
+    let scales = [(1.0, 1.0, 2.0), (1.0, 1.5, 2.0), (2.0, 2.0, 0.5)];
+    for (sx, sy, sz) in scales {
+        let scale = [
+            [sx, 0.0, 0.0, 0.0],
+            [0.0, sy, 0.0, 0.0],
+            [0.0, 0.0, sz, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        // Analytic ellipsoid volume: (4/3) pi a b c with a = 10 sx, b = 10 sy, c = 10 sz.
+        let r = 10.0;
+        let expected_base_vol = (4.0 / 3.0) * PI * (r * sx) * (r * sy) * (r * sz);
+        for (d, round) in [(1.0, true), (1.0, false), (-1.0, true), (-1.0, false)] {
+            let s = make_sphere([0.0; 3], r).unwrap();
+            s.transform(&scale).unwrap();
+            assert!(s.is_manifold_solid().unwrap());
+            let base_vol = s.volume(1e-4).unwrap();
+            assert!(
+                (base_vol - expected_base_vol).abs() < 1e-1,
+                "scale=({sx},{sy},{sz}): base vol {base_vol} vs {expected_base_vol}"
+            );
+            let res = offset_solid(&s, d, round);
+            assert!(
+                res.is_ok(),
+                "offset_solid(scale=({sx},{sy},{sz}), d={d}, round={round}) failed: {res:?}"
+            );
+            assert!(s.is_manifold_solid().unwrap());
+            let chk = s.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(
+                chk.failures, 0,
+                "scale=({sx},{sy},{sz}), d={d}, round={round}:\n{}",
+                chk.text
+            );
+            let off_vol = s.volume(1e-4).unwrap();
+            if d > 0.0 {
+                assert!(
+                    off_vol > base_vol,
+                    "outward offset should grow volume: {off_vol} vs {base_vol}"
+                );
+            } else {
+                assert!(
+                    off_vol < base_vol && off_vol > 0.0,
+                    "inward offset should shrink volume: {off_vol} vs {base_vol}"
+                );
+            }
+        }
+    }
+
+    // End-to-end #30453 scenario: Combine -> Cut a disc with an offset non-uniformly scaled sphere.
+    let scale_z2 = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 2.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let disc = make_cylinder([0.0, 0.0, -5.0], 25.0, 10.0).unwrap();
+    let disc_vol = disc.volume(1e-4).unwrap();
+    let tool = make_sphere([0.0; 3], 10.0).unwrap();
+    tool.transform(&scale_z2).unwrap();
+    offset_solid(&tool, 1.0, true).unwrap();
+    let cut = crate::boolean::boolean(disc, tool, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    assert!(cut.is_manifold_solid().unwrap());
+    let chk = cut.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(chk.failures, 0, "Combine Cut check:\n{}", chk.text);
+    let cut_vol = cut.volume(1e-4).unwrap();
+    assert!(
+        cut_vol > 0.0 && cut_vol < disc_vol,
+        "cut volume {cut_vol} should be strictly between 0 and disc volume {disc_vol}"
+    );
+}

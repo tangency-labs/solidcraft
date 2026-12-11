@@ -1538,7 +1538,7 @@ impl Dialog {
                     operation: usize::from(has_bodies),
                     auto_op: true,
                     smart: crate::smart_extrude::Smart { auto_to_object: app.preferences.extrude_auto_to_object, ..Default::default() },
-                    distance2: length_default(s, "10"),
+                    distance2: crate::length_input::default(&s.doc, "10"),
                     taper: "0 deg".into(),
                     taper_present: false,
                     taper2: String::new(),
@@ -3053,8 +3053,10 @@ impl Dialog {
     /// A sketch clicked in the Browser or History while a profile-based feature form is open
     /// (#6106): Profiles takes every profile of what was drawn (`drawn_profiles`), as when the
     /// sketch is selected before the command starts. The island inside another profile's hole is
-    /// left out, or it would fill the hole. False when the click is not one of those (the caller
-    /// selects it as usual).
+    /// left out, or it would fill the hole. Sweep and the surface Extrude, Revolve and Sweep take
+    /// the sketch the same way (#7381); both lofts add its profiles as sections after the ones
+    /// already there, in click order, as picks in the view do. False when the click is not one of
+    /// those (the caller selects it as usual).
     pub fn pick_sketch(&mut self, s: &Session, id: u64) -> bool {
         if self.refuse_sketch(s, id) {
             return true;
@@ -3067,9 +3069,24 @@ impl Dialog {
             self.pick(s, Sel::Feature { id });
             return true;
         }
-        if self.active != 0
-            || !matches!(self.kind, Kind::Extrude { .. } | Kind::Revolve { .. } | Kind::Emboss { .. })
-            || !self.inputs.first().is_some_and(|i| i.accept & PROFILES != 0)
+        use crate::dialogs_surface::Surf;
+        let sections = matches!(self.kind, Kind::Loft { .. } | Kind::Surface(Surf::Loft { .. }));
+        let one_sketch = matches!(
+            self.kind,
+            Kind::Extrude { .. }
+                | Kind::Revolve { .. }
+                | Kind::Emboss { .. }
+                | Kind::Sweep { .. }
+                | Kind::Surface(Surf::Extrude { .. } | Surf::Revolve { .. } | Surf::Sweep(_))
+        );
+        if self.active != 0 || !(sections || one_sketch) || !self.inputs.first().is_some_and(|i| i.accept & PROFILES != 0) {
+            return false;
+        }
+        // A sweep's path is never in its profile's sketch (#2216): the sketch the path is already
+        // drawn in is no profile for it, and the command would refuse the pair.
+        let sweep = matches!(self.kind, Kind::Sweep { .. } | Kind::Surface(Surf::Sweep(_)));
+        if sweep
+            && self.inputs.get(1).is_some_and(|path| path.items.iter().any(|x| matches!(x, Sel::SketchCurve { sketch: Some(k), .. } if *k == id)))
         {
             return false;
         }
@@ -3083,12 +3100,34 @@ impl Dialog {
             self.profile_invert_sketch = Some(id);
         }
         let Some(input) = self.inputs.first_mut() else { return false };
-        input.items = profiles;
+        if sections {
+            // A plain click keeps a sketch already in, as a feature clicked into a list does, and
+            // what it still lacks goes beside its last pick: the loft makes one section of
+            // neighbouring picks of a sketch, and a later return to it another.
+            let mut at = input.items.iter().rposition(|x| matches!(x, Sel::Profile { sketch, .. } if *sketch == id)).map(|i| i + 1);
+            for profile in profiles {
+                if input.items.contains(&profile) {
+                    continue;
+                }
+                match at {
+                    Some(i) => {
+                        input.items.insert(i, profile);
+                        at = Some(i + 1);
+                    }
+                    None => input.items.push(profile),
+                }
+            }
+        } else {
+            input.items = profiles;
+        }
         self.drag_undo.picked();
         if !input.multi {
             self.advance();
         }
-        self.profile_selection_changed = true;
+        // The field the user clicked into has its pick, as after a pick in the view.
+        self.awaiting_pick = false;
+        self.pick_refused = None;
+        self.profile_selection_changed = tracks_profile_selection(&self.kind);
         self.focus = true;
         self.error = None;
         self.sync_thread(s);
@@ -6428,8 +6467,15 @@ fn update_fill_cells(app: &SolveApp, d: &mut Dialog) {
     };
     let planes = fill_planes(&app.session, &tools);
     let found = fill_cells(&st, &names, &planes);
-    let kept: Vec<String> = cells.iter().filter(|c| c.2).map(|c| c.1.clone()).collect();
-    *cells = found.into_iter().map(|(p, label)| (p, label.clone(), kept.is_empty() || kept.contains(&label))).collect();
+    // A cell still there keeps its tick or untick. A new one is ticked while none was.
+    let fresh = !cells.iter().any(|c| c.2);
+    *cells = found
+        .into_iter()
+        .map(|(p, label)| {
+            let ticked = cells.iter().find(|c| c.1 == label).map_or(fresh, |c| c.2);
+            (p, label, ticked)
+        })
+        .collect();
     *of = tools;
 }
 
@@ -8460,12 +8506,13 @@ fn fillet_kind(size: &str, chamfer: bool) -> Kind {
 /// field shows it as the other dialogs show theirs ("20 mm", "20 in"). OK makes the size the bare
 /// number would.
 pub(crate) fn length_default(s: &Session, number: &str) -> String {
-    crate::length_input::default(&s.doc, number)
+    crate::length_input::in_design_unit(&s.doc, number)
 }
 
-/// The distance a new Extrude dialog opens with (`extrude_start`): 10 in the design's unit, as
-/// before, unless the preference asks for the last new extrude's distance or a typed one. A value
-/// that isn't a usable length (none remembered yet, a custom entry that doesn't read) gives the 10.
+/// The distance a new Extrude dialog opens with (`extrude_start`): 10 mm, shown in the design's
+/// unit snapped to a round number of it (#7407), unless the preference asks for the last new
+/// extrude's distance or a typed one. A value that isn't a usable length (none remembered yet, a
+/// custom entry that doesn't read) gives the 10 mm.
 pub(crate) fn extrude_start_distance(app: &SolveApp) -> String {
     use crate::prefs::ExtrudeStart;
     let p = &app.preferences;
@@ -8476,7 +8523,7 @@ pub(crate) fn extrude_start_distance(app: &SolveApp) -> String {
     };
     match wanted {
         Some(text) if usable_extrude_distance(app, text).is_some() => text.to_string(),
-        _ => length_default(&app.session, "10"),
+        _ => crate::length_input::default(&app.session.doc, "10"),
     }
 }
 
@@ -8504,7 +8551,11 @@ fn fillet_radius_default(app: &SolveApp) -> String {
     if let Some(text) = usable_fillet_radius(app, app.last_fillet_radius.trim()) {
         return text;
     }
-    if app.preferences.fillet_legacy_radius { length_default(&app.session, "2") } else { crate::length_input::shown(&app.session.doc, 2.0) }
+    if app.preferences.fillet_legacy_radius {
+        crate::length_input::in_design_unit(&app.session.doc, "2")
+    } else {
+        crate::length_input::shown(&app.session.doc, 2.0)
+    }
 }
 
 /// `text` as a length a new Fillet can start at (finite, greater than zero).
@@ -8545,7 +8596,7 @@ pub(crate) fn stored_length(s: &Session, e: &str) -> String {
 fn round_size(s: &Session, radius: &str) -> (&'static str, String) {
     use solidcraft_engine::doc::expr::is_bare_number;
     match crate::length_input::diameter_of(radius) {
-        Some(diameter) if is_bare_number(diameter) => ("diameter", crate::length_input::default(&s.doc, diameter)),
+        Some(diameter) if is_bare_number(diameter) => ("diameter", crate::length_input::in_design_unit(&s.doc, diameter)),
         Some(diameter) => ("diameter", diameter.to_string()),
         None => ("radius", stored_length(s, radius)),
     }
