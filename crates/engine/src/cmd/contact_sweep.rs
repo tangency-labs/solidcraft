@@ -585,8 +585,10 @@ impl ContactGeometry {
         let (Some(a), Some(b)) = (self.bodies.get(a), self.bodies.get(b)) else { return true };
         let relative = |doc: &Document| Some(mat_mul(&solidcraft_doc::mat_inverse(&Self::frame_in(a, doc).ok()?)?, &Self::frame_in(b, doc).ok()?));
         let (Some(p), Some(q)) = (relative(from), relative(to)) else { return true };
-        // The same placement gives the same frames to rounding.
-        p.iter().flatten().zip(q.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9 * (1.0 + x.abs().max(y.abs())))
+        // The same placement gives the same frames to rounding. An absolute tolerance (unitless for
+        // the axes, mm for the offset), so rounding far from the origin errs towards checking a
+        // pair (an intersection more), never towards skipping one.
+        p.iter().flatten().zip(q.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9)
     }
 
     fn bounds(&self, s: &Session) -> Result<Aabb3> {

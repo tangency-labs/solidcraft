@@ -700,14 +700,13 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                     if open {
                         ran = cut_short(cut_by_time).or(short);
                     }
-                    // That pair, and where it is nearest there (with no cutoff, so always found,
-                    // unless the work cap runs out, which is reported).
+                    // That pair, and where it is nearest there: with no cutoff and a work count of
+                    // its own (one pair, within the budget), so it is found even when the sweep's
+                    // work ran out.
                     t.doc = lo_doc.clone();
                     if let (Some((a, b)), Some(bodies)) = (resting.members(j), resting.pair_bodies(j)) {
                         (hit.a, hit.b, hit.bodies) = (a, b, bodies);
-                        if let Some(g) =
-                            within(resting.only(j).gaps(&t, f64::INFINITY, &mut work, budget), &mut ran)?.and_then(|g| g.into_iter().next())
-                        {
+                        if let Some(g) = resting.only(j).gaps(&t, f64::INFINITY, &mut 0, budget).ok().and_then(|g| g.into_iter().next()) {
                             hit.at = g.at;
                         }
                     }
@@ -789,9 +788,12 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
             && let (Some((a, b)), Some(bodies)) = (resting.members(i), resting.pair_bodies(i))
         {
             t.doc = doc;
-            // Where that pair is nearest (with no cutoff, so always found unless the work cap runs
-            // out, which is reported).
-            let at = within(resting.only(i).gaps(&t, f64::INFINITY, &mut work, budget), &mut ran)?
+            // Where that pair is nearest: with no cutoff and a work count of its own (one pair,
+            // within the budget), so it is found even when the sweep's work ran out.
+            let at = resting
+                .only(i)
+                .gaps(&t, f64::INFINITY, &mut 0, budget)
+                .ok()
                 .and_then(|g| g.into_iter().next())
                 .map_or(Vec3::ZERO, |g| (g.at.0 + g.at.1) * 0.5);
             let (a_part, b_part) = (place(&resting, bodies.0), place(&resting, bodies.1));
