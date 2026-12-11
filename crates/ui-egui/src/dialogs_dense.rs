@@ -806,6 +806,18 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     {
         render(host, [Field::hint("trim_missing_input", &reason).target("dialog:trim_missing_input")]);
     }
+    // Split Face says why OK cannot take what is picked (a direction with a plane or face tool,
+    // curves of two sketches, a curve since deleted) while it is disabled, not only once OK or
+    // Enter is pressed. What is still to pick ("select the faces to split first") the waiting
+    // pick field and the disabled OK already say, as before.
+    if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. }))
+        && d.error.is_none()
+        && app.preview.error.is_none()
+        && let Err(reason) = apply_commands(app, d)
+        && !crate::dialogs::awaiting_selection(&reason)
+    {
+        render(host, [Field::hint("split_face_refusal", &reason).target("dialog:split_face_refusal")]);
+    }
     let manage_hint = match &d.kind {
         Kind::Appearance(_) => Some("manage.appearance_hint"),
         Kind::Sheet(crate::dialogs_sheet::Sm::Rules { .. }) | Kind::Plastic(crate::dialogs_plastic::Pl::Rules { .. }) => Some("manage.rules_hint"),

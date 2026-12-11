@@ -311,6 +311,54 @@ fn the_dialog_refuses_tools_it_cannot_send() {
     assert!(p.get("wires").is_none(), "{p}");
 }
 
+/// Whether the window draws `text` (whole, or as part of a longer text).
+fn drawn(h: &Harness, text: &str) -> bool {
+    fn has(shape: &egui::Shape, text: &str) -> bool {
+        match shape {
+            egui::Shape::Text(t) => t.galley.text().contains(text),
+            egui::Shape::Vec(shapes) => shapes.iter().any(|s| has(s, text)),
+            _ => false,
+        }
+    }
+    h.shapes.iter().any(|s| has(&s.shape, text))
+}
+
+/// The dialog's own refusals are drawn in the window while OK is held back, not only told to the
+/// control port: a direction picked with a plane (as in the app, the YZ plane and the Y axis), a
+/// direction that is no axis, line or edge, 3D curves with a curve of a planar sketch, and a
+/// curve gone from its sketch. Nothing picked yet draws no refusal (the pick fields ask).
+#[test]
+fn the_dialogs_refusals_are_drawn_in_the_window() {
+    let mut h = Harness::new();
+    let (sketch, wires) = sheet_with(&mut h, &[line_on_sheet(30.0), ("sketch.line", json!({"points": [[0, -5], [40, -5]]}))]);
+    let [line] = wires.as_slice() else { panic!("{wires:?}") };
+    let planar = sketch_curves(&h, sketch).1;
+    let [flat] = planar.as_slice() else { panic!("{planar:?}") };
+    let (yz, xy, y) = (
+        Sel::Plane { name: "YZ".into(), feature: None },
+        Sel::Plane { name: "XY".into(), feature: None },
+        Sel::Axis { name: "Y".into(), feature: None },
+    );
+    let cases = [
+        (vec![yz], Some(y), "ui.split_face_direction_needs_curves"),
+        (vec![wire(sketch, line)], Some(xy), "ui.split_face_direction_pick"),
+        (vec![wire(sketch, line), wire(sketch, flat)], None, "ui.split_face_mixed_curves"),
+        (vec![wire(sketch, "gone")], None, "ui.split_face_curve_gone"),
+    ];
+    for (tool, direction, key) in cases {
+        let refusal = h.app.tr(key).to_string();
+        h.app.dialog = Some(split_dialog(&h, ON_SHEET, tool, direction));
+        h.frames(4);
+        let d = h.app.dialog.as_ref().expect("the dialog stays open");
+        assert_eq!(apply_commands(&h.app, d).unwrap_err(), refusal, "{key}");
+        assert!(crate::scenario::rect_of("dialog:split_face_refusal").is_some(), "{key}: the refusal row");
+        assert!(drawn(&h, &refusal), "{key}: {refusal:?} is drawn");
+    }
+    h.app.dialog = Some(Dialog::for_command(&h.app, "solid.split_face").unwrap());
+    h.frames(4);
+    assert!(crate::scenario::rect_of("dialog:split_face_refusal").is_none(), "nothing picked: no refusal");
+}
+
 /// A 3D curve saved in a split but since deleted from its sketch (Edit Feature still picks it) is
 /// refused, alone or with curves that are still there: the split never falls back to the sketch's
 /// planar curves.

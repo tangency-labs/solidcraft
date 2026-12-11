@@ -565,6 +565,39 @@ fn split_face_by_a_3d_line_on_a_placed_body() {
     assert!(close(a[0], 300.0) && close(a[5], 900.0), "{a:?}");
 }
 
+/// A flat sketch and the box it splits in a component turned 90° about Z, the split made at the
+/// top level: the sketch is on the component's XZ plane, whose normal is world X once turned, and
+/// world X is given as the direction. The sketch's lines (x = 10 and x = 30 in the component) cut
+/// the box's 40 × 20 front into 200, 400 and 200 mm², as they do with no direction. The sketch and
+/// the direction are read in the body's frame, so the direction is not taken for one along the
+/// sketch's plane.
+#[test]
+fn a_flat_sketch_in_a_turned_component_splits_along_a_world_direction() {
+    let split = |direction: Option<[f64; 3]>| {
+        let mut s = crate::session();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "B"}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Cuts"}));
+        run(&mut s, "sketch.line", json!({"points": [[10, -30], [10, 30]]}));
+        run(&mut s, "sketch.line", json!({"points": [[30, -30], [30, 30]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "90 deg"}));
+        // The front (y = 0), picked in the frame the body is stored in, as faces are.
+        let mut p = json!({"faces": [[20, 0, 10]], "body": "B", "sketch": "Cuts"});
+        if let Some(d) = direction {
+            p["direction"] = json!(d);
+        }
+        run(&mut s, "solid.split_face", p);
+        body_faces(&mut s, "B")
+    };
+    for direction in [None, Some([1.0, 0.0, 0.0]), Some([-1.0, 0.0, 0.0])] {
+        let a = split(direction);
+        assert_eq!(a.len(), 8, "{direction:?}: {a:?}");
+        assert!(close(a[0], 200.0) && close(a[1], 200.0) && close(a[2], 400.0), "{direction:?}: {a:?}");
+    }
+}
+
 /// The areas of body `b`'s faces, smallest first.
 fn body_faces(s: &mut Session, b: &str) -> Vec<f64> {
     let f = run(s, "model.faces", json!({"body": b}));
