@@ -244,6 +244,8 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             scratch.doc.param_defs().into_iter().map(|p| p.name).chain(scratch.doc.text_params.iter().map(|p| p.name.clone())).collect();
         let text_names: BTreeSet<_> = scratch.doc.text_params.iter().map(|p| p.name.clone()).collect();
         if let Some(added) = scratch.doc_mut().feature_mut(id) {
+            // A copied Tab and Slot keeps its original's plate face history (#26957).
+            added.plate_face_history = feature.plate_face_history;
             for name in &mut added.param_names {
                 if text_names.contains(name) {
                     *name = model_parameter_name(&mut taken)?;
@@ -269,7 +271,8 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let mut feature = original.clone();
         let transform = transforms.get(&original.id).ok_or_else(|| bad(CMD, "missing copied sketch transform"))?;
         // Nonliteral unitless length inputs are interpreted in their design's display units.
-        // Make that unit explicit before moving the expressions to a design with other units.
+        // Make that unit explicit before moving the expressions to a design with other units. A
+        // formula's `=` (`=w`, #4681) is read only at the start, so it stays out of `(…)`.
         if copy.doc.units != s.doc.units {
             for (_, e, kind) in feature.kind.inputs_mut() {
                 if kind == solidcraft_doc::expr::Kind::Length
@@ -280,7 +283,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                     })?
                     .unitless()
                 {
-                    *e = format!("({e}) * {scale} mm").into();
+                    *e = format!("({}) * {scale} mm", e.trim_start().strip_prefix('=').unwrap_or(e.as_str())).into();
                 }
             }
         }

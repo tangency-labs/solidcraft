@@ -5,14 +5,14 @@
 //! two planar faces the band a radius law takes from the faces is checked against the faces
 //! first, which also gives a [`taper`] its room along the edge.
 
+use cad_geom::det::DetMath;
+use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use crate::blend::{Faces, too_large, unsupported};
 use crate::body::Body;
 use crate::{KernelError, Result, guard};
-use solidcraft_kernel_api::OpKind;
 
 /// The two planar faces at an edge, the in-face directions away from it (`t1`, `t2`), the
 /// angle between the directions.
@@ -39,7 +39,7 @@ fn edge_frame(rec: &Faces, e: usize) -> Result<EdgeFrame> {
         rec.direction_into_face(f, u)
     };
     let (Some(t1), Some(t2)) = (into(i1), into(i2)) else { return Err(KernelError::Failed("blend: edge direction".into())) };
-    let phi = t1.dot(t2).clamp(-1.0, 1.0).acos();
+    let phi = t1.dot(t2).clamp(-1.0, 1.0).det_acos();
     let convex = n1.dot(t2) < -1e-9 && n2.dot(t1) < -1e-9;
     let concave = n1.dot(t2) > 1e-9 && n2.dot(t1) > 1e-9;
     if !(phi > 1e-3 && phi < std::f64::consts::PI - 1e-3) || !(convex || concave) {
@@ -175,7 +175,7 @@ impl RadiusSpline {
 
     /// Refused unless it is a clamped B-spline from 0 to 1 of degree 1 to 3 with 2 to 100 control
     /// radii, positive along the edge and zero at most at one end.
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         let (n, deg) = (self.radii.len(), self.degree);
         if !(1..=3).contains(&deg) || !(2..=100).contains(&n) || n <= deg || self.knots.len() != n + deg + 1 {
             return Err(KernelError::Invalid("a radius spline has degree 1…3, 2…100 control radii and as many knots as both and one more".into()));
@@ -224,19 +224,7 @@ pub fn fillet_variable_points(body: &Body, edge_at: Vec3, start: Vec3, points: &
 /// edge is SMLib's refusal ([`KernelError::TooLarge`]).
 pub fn fillet_variable_spline(body: &Body, edge_at: Vec3, start: Vec3, spline: &RadiusSpline) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet_variable_spline");
-    let checked = || -> Result<()> {
-        spline.check()?;
-        if !(edge_at.is_finite() && start.is_finite()) {
-            return Err(KernelError::Invalid("the edge pick and the start point must be finite".into()));
-        }
-        Ok(())
-    };
-    if crate::route::held_by_active(body) {
-        checked()?;
-        if let Some(made) = crate::route::held_one(body, OpKind::Fillet, |k, h| k.fillet_variable(h, edge_at, start, &spline.into())) {
-            return made;
-        }
-    }
+    let checked = || crate::checks::fillet_variable(edge_at, start, spline);
     body.require_brep("fillet")?;
     checked()?;
     crate::blend_smlib::fillet_variable(body, edge_at, start, spline)
@@ -249,19 +237,7 @@ pub fn fillet_variable_spline(body: &Body, edge_at: Vec3, start: Vec3, spline: &
 /// not join end to end, are not supported, and a round SMLib's check refuses is refused.
 pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet_variable_spline_chain");
-    let checked = || -> Result<()> {
-        spline.check()?;
-        if edges.is_empty() || !(edges.iter().all(|p| p.is_finite()) && start.is_finite()) {
-            return Err(KernelError::Invalid("the edge picks and the start point must be finite, and at least one edge picked".into()));
-        }
-        Ok(())
-    };
-    if crate::route::held_by_active(body) {
-        checked()?;
-        if let Some(made) = crate::route::held_one(body, OpKind::Fillet, |k, h| k.fillet_variable_chain(h, edges, start, &spline.into())) {
-            return made;
-        }
-    }
+    let checked = || crate::checks::fillet_variable_chain(edges, start, spline);
     body.require_brep("fillet")?;
     checked()?;
     let made = crate::blend_smlib::fillet_variable_chain(body, edges, start, spline)?;
@@ -305,7 +281,7 @@ impl EdgeSetup {
 
     /// How far a blend of radius `r` reaches into each face from the edge.
     fn back(&self, r: f64) -> f64 {
-        r / (self.fr.phi / 2.0).tan()
+        r / (self.fr.phi / 2.0).det_tan()
     }
 
     /// Whether the band a blend of radius `r` takes from the faces at position `u` (strictly
@@ -351,7 +327,7 @@ impl EdgeSetup {
                 return None;
             }
             let other = if a == v { b } else { a };
-            room = room.min((self.rec.point(other)? - self.rec.point(v)?).dot(t) * (self.fr.phi / 2.0).tan());
+            room = room.min((self.rec.point(other)? - self.rec.point(v)?).dot(t) * (self.fr.phi / 2.0).det_tan());
         }
         Some(room)
     }
@@ -366,7 +342,7 @@ fn edge_points(rec: &Faces, e: usize, tol: f64) -> Option<Vec<Vec3>> {
         return Some(vec![a, b]);
     }
     let edge = rec.rec.edges.get(e)?;
-    let c = CurveEval::new(edge.parameters()).ok()?;
+    let c = ExactCurve::read(edge.parameters()).ok()?;
     let [t0, t1] = edge.interval;
     // Start from 8 pieces (a closed or turning curve's chord says nothing of its middle).
     let mut out = vec![a];
@@ -503,9 +479,6 @@ pub fn taper(body: &Body, edge_at: Vec3, radius: f64) -> Result<Taper> {
 /// edge (in `edges`' order; None where the radius is constant).
 pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body, Vec<Option<Taper>>)> {
     let _span = solidcraft_profile::span("kernel", "fillet_tapered");
-    if let Some(made) = crate::route::held_one_with(body, OpKind::Fillet, |k, h| k.fillet_tapered(h, edges, radius)) {
-        return made.map(|(b, tapers)| (b, tapers.into_iter().map(|t| t.map(|t| Taper { start: t.start, spline: t.law.into() })).collect()));
-    }
     let why = match crate::fillet(body, edges, radius) {
         Err(KernelError::TooLarge(why)) => why,
         other => return other.map(|b| (b, vec![None; edges.len()])),
@@ -543,21 +516,7 @@ pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body,
 /// the flat face it rolls on is built by carrying that face on ([`crate::blend::or_carried_on`]).
 pub fn fillet_chord(body: &Body, edges: &[Vec3], chord: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet_chord");
-    let checked = || -> Result<()> {
-        if !(chord.is_finite() && chord > 1e-6 && chord < 1e6) {
-            return Err(KernelError::Invalid("the chord length must be positive".into()));
-        }
-        if edges.is_empty() || edges.len() > 1000 {
-            return Err(KernelError::Invalid("select 1…1000 edges".into()));
-        }
-        Ok(())
-    };
-    if crate::route::held_by_active(body) {
-        checked()?;
-        if let Some(made) = crate::route::held_one(body, OpKind::Fillet, |k, h| k.fillet_chord(h, edges, chord)) {
-            return made;
-        }
-    }
+    let checked = || crate::checks::fillet_chord(edges, chord);
     body.require_brep("fillet")?;
     checked()?;
     let plain = crate::blend_smlib::fillet_chord(body, edges, chord);
@@ -569,6 +528,7 @@ pub fn fillet_chord(body: &Body, edges: &[Vec3], chord: f64) -> Result<Body> {
 mod tests {
     use super::*;
     use crate::{box_solid, measure};
+    use cad_geom::det::DetMath;
 
     /// The number of edge uses of each face of `b`, and its vertex points.
     fn faces_and_vertices(b: &Body) -> (Vec<usize>, Vec<Vec3>) {
@@ -804,7 +764,7 @@ mod tests {
             if rr > 0.0 && disc >= 0.0 { p - disc.sqrt() } else { f64::INFINITY }
         };
         let rho = |x: f64, t: f64| {
-            let (c, sn) = (t.cos(), t.sin());
+            let (c, sn) = (t.det_cos(), t.det_sin());
             let (lo, hi, scan) = (x - 1.5 * big, x + 1.5 * big, 400);
             let step = (hi - lo) / scan as f64;
             let (mut best, mut at) = (f64::INFINITY, x);
@@ -832,10 +792,10 @@ mod tests {
             let q = std::f64::consts::PI;
             simpson(
                 |u: f64| {
-                    let t = q / 4.0 * (1.0 - (q * u).cos());
+                    let t = q / 4.0 * (1.0 - (q * u).det_cos());
                     let p = rho(x, t).min(room(x, t));
                     let p = if p.is_finite() { p } else { 0.0 };
-                    0.5 * p * p * q * q / 4.0 * (q * u).sin()
+                    0.5 * p * p * q * q / 4.0 * (q * u).det_sin()
                 },
                 0.0,
                 1.0,
@@ -856,7 +816,7 @@ mod tests {
     /// The 10 x 20 x 30 box's section about its edge x = 10, z = 30: 10 along the top, 30 down
     /// the side.
     fn slab(_x: f64, t: f64) -> f64 {
-        (10.0 / t.cos().max(1e-300)).min(30.0 / t.sin().max(1e-300))
+        (10.0 / t.det_cos().max(1e-300)).min(30.0 / t.det_sin().max(1e-300))
     }
 
     /// The material a right-angled blend with the radius `law` removes along an edge of length L
@@ -901,7 +861,7 @@ mod tests {
         // of the 16 × 16 square at the edge outside the circle about (16, 16): integrated along x.
         let cut = |w: f64| {
             let (r, s, t) = (16.0f64, 16.0f64.min(w), 15.0);
-            let f = |v: f64| 0.5 * (v * (r * r - v * v).max(0.0).sqrt() + r * r * (v / r).clamp(-1.0, 1.0).asin());
+            let f = |v: f64| 0.5 * (v * (r * r - v * v).max(0.0).sqrt() + r * r * (v / r).clamp(-1.0, 1.0).det_asin());
             let s1 = (r - (r * r - (r - t) * (r - t)).sqrt()).min(s);
             t * s1 + r * (s - s1) - (f(r - s1) - f(r - s))
         };

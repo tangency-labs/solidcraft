@@ -337,7 +337,7 @@
     "turn": "auto"
    },
    "error": "too large: the largest Radius that fits is 0.69",
-   "refused_as": "too large: the largest Radius that fits is 0.69"
+   "refused_as": "too large: it builds at a Radius of 0.7018"
   }
  ],
  "case": "24997-round-spline-rim-beside-a-boss-r0-8",
@@ -347,7 +347,7 @@
   "sources": [
    "tangency-labs/solidcraft#24997"
   ],
-  "method": "The largest round whose rail on the top face stays on it is the ball touching the side face and the top at the boss circle's point nearest the rim: that circle is 0.7018786 in from the outline at its nearest (the boss axis 2.6018786 from the outline, minimised over the eight Bezier spans, less 1.9), and a 90-degree rim's rail lies r in, so the bound is 0.7018786, open. R0.8 is past it and must be refused naming a radius under it: 0.69 plus a fit margin at most 0.0118786 (the R0.69 case builds)."
+  "method": "The largest round whose rail on the top face stays on it is the ball touching the side face and the top at the boss circle's point nearest the rim: that circle is 0.7018786 in from the outline at its nearest (the boss axis 2.6018786 from the outline, minimised over the eight Bezier spans, less 1.9), and a 90-degree rim's rail lies r in, so the bound is 0.7018786, open. R0.8 is past it and must be refused naming a radius under it that builds: 0.7018, the size next under the bound that a search for the largest takes (its steps are 0.0001 for a round asked at 0.8); the kernel's estimate, the bound less its fit margin of 0.01 (0.6918786), is under it (the R0.69 case builds)."
  },
  "expressible": true,
  "operation_expressible": true,

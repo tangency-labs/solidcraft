@@ -441,21 +441,7 @@ pub(crate) fn rebase(h: &History, later: &Later, body: &Body) -> Option<History>
 
 /// Fillet each edge nearest a point with its own radius.
 pub fn fillet_radii(body: &Body, edges: &[(Vec3, f64)]) -> Result<Body> {
-    let checked = || -> Result<()> {
-        if edges.is_empty() || edges.len() > 1000 {
-            return Err(KernelError::Invalid("select 1…1000 edges".into()));
-        }
-        if edges.iter().any(|(p, r)| !(p.is_finite() && r.is_finite() && *r > 1e-6 && *r < 1e6)) {
-            return Err(KernelError::Invalid("fillet size must be positive".into()));
-        }
-        Ok(())
-    };
-    if crate::route::held_by_active(body) {
-        checked()?;
-        if let Some(made) = crate::route::held_one(body, solidcraft_kernel_api::OpKind::Fillet, |k, h| k.fillet_radii(h, edges)) {
-            return made;
-        }
-    }
+    let checked = || crate::checks::fillet_radii(edges);
     body.require_brep("fillet")?;
     checked()?;
     let (points, radii): (Vec<Vec3>, Vec<f64>) = edges.iter().copied().unzip();
@@ -468,8 +454,9 @@ mod tests {
     use super::*;
     use crate::blend::Faces;
     use crate::{box_solid, fillet, measure};
+    use cad_geom::det::DetMath;
+    use solidcore_ops::eval_curve::ExactCurve;
     use solidcraft_geom::prelude::*;
-    use solidcraft_kernel_services::brep::eval::CurveEval;
 
     /// The 20 mm box and the three edges at its corner (20, 0, 20): `a` along y, `b` along x,
     /// `c` up.
@@ -494,7 +481,7 @@ mod tests {
             let dx = (i as f64 + 0.5) * hh;
             for j in 0..n {
                 let dy = (j as f64 + 0.5) * hh;
-                let tc = rc > 0.0 && dx < rc && dy < rc && (rc - dx).powi(2) + (rc - dy).powi(2) > rc * rc;
+                let tc = rc > 0.0 && dx < rc && dy < rc && (rc - dx).det_powi(2) + (rc - dy).det_powi(2) > rc * rc;
                 let (a, b) = (len(dx, ra).min(l), len(dy, rb).min(l));
                 union += if tc { l } else { a.max(b) };
                 sum += a + b + if tc { l } else { 0.0 };
@@ -514,12 +501,12 @@ mod tests {
             if rec.plane_normal(f).is_some() || rec.plane_normal(g).is_some() {
                 continue;
             }
-            let c = CurveEval::new(e.parameters()).unwrap();
+            let c = ExactCurve::read(e.parameters()).unwrap();
             let [t0, t1] = e.interval;
             for k in 1..10 {
                 let p = c.point(t0 + (t1 - t0) * k as f64 / 10.0).unwrap();
                 let (a, bb) = (rec.normal_at(f, p, 1e-3).unwrap(), rec.normal_at(g, p, 1e-3).unwrap());
-                worst = worst.max(a.dot(bb).abs().min(1.0).acos().to_degrees());
+                worst = worst.max(a.dot(bb).abs().min(1.0).det_acos().to_degrees());
             }
         }
         worst
@@ -690,18 +677,34 @@ mod tests {
         assert!(r.validity().is_empty(), "{:?}", r.validity());
         assert!((vol(&r) - sphere).abs() < 1e-11 * sphere, "{} vs {sphere}", vol(&r));
         assert!(kink(&r) < 0.01);
-        // Different radii: SMLib's setback corner (SmBlendSetback.h). Each round runs whole up to
-        // its section square to its edge at its setback, the owner's rule's (at least 1.5 r, more
-        // where the rails beside it cross later, scaled to the least at which the corner's G1 fill
-        // is certified convex), and the hole between the three sections is filled by the setback
-        // split: one setback patch per round and the triangle between them in three
-        // quadrilaterals, so 6 planes, 3 rounds and 6 patches (15 faces), G1 across every seam.
-        // Outside the box the sections span ([20 - d_b, 20] x [0, d_a] x [20 - d_c, 20], d each
-        // edge's setback) the body is the three strips', so its volume is theirs within that box's.
-        // The rounds a and b of one radius lie mirrored about the plane x + y = 20 with c: one
-        // setback. (2, 2, 3): 3.6155, 3.6155, 4.6485; (2, 3, 4): 4.7745, 5.03975, 6.366 (a, b, c).
-        for (rs, sel) in [((2.0, 2.0, 3.0), fillet(&ab, &[c], 3.0)), ((2.0, 3.0, 4.0), fillet_radii(&bx, &[(a, 2.0), (b, 3.0), (c, 4.0)]))] {
-            let r = sel.unwrap();
+        // Two equal radii meeting a distinct perpendicular third radius `(2, 2, 3)`: exact
+        // rolling-ball ring torus (major radius R - r = 1, minor radius r = 2) around the vertical
+        // R3 cylinder — 6 planes, 3 cylinders, and 1 torus (10 faces), G1 across every seam,
+        // matching the closed-form Pappus volume:
+        //   V = 20^3 - 20 R^2 (1 - pi/4) - 2 (20 - R) r^2 (1 - pi/4)
+        //       - (pi/2) (R r^2 (1 - pi/4) - r^3 (5/6 - pi/4)).
+        {
+            let r = fillet(&ab, &[c], 3.0).unwrap();
+            assert_eq!(r.face_count(), 10);
+            assert_eq!(r.unmeshed_faces(), 0);
+            assert!(r.validity().is_empty(), "{:?}", r.validity());
+            let k = kink(&r);
+            assert!(k < 0.01, "kink {k}°");
+            let (small_r, big_r) = (2.0_f64, 3.0_f64);
+            let pi = std::f64::consts::PI;
+            let spandrel = 1.0 - 0.25 * pi;
+            let want = 8000.0
+                - 20.0 * big_r * big_r * spandrel
+                - 2.0 * (20.0 - big_r) * small_r * small_r * spandrel
+                - 0.5 * pi * (big_r * small_r * small_r * spandrel - small_r.det_powi(3) * (5.0 / 6.0 - 0.25 * pi));
+            assert!((vol(&r) - want).abs() < 1e-11 * want, "{} vs {want}", vol(&r));
+        }
+        // Three distinct radii `(2, 3, 4)`: SMLib's setback corner (SmBlendSetback.h), 6 planes,
+        // 3 rounds, and 6 setback patches (15 faces), G1 across every seam; setbacks 4.7745,
+        // 5.03975, 6.366 (a, b, c).
+        {
+            let rs = (2.0, 3.0, 4.0);
+            let r = fillet_radii(&bx, &[(a, 2.0), (b, 3.0), (c, 4.0)]).unwrap();
             assert_eq!(r.face_count(), 15);
             assert_eq!(r.unmeshed_faces(), 0);
             assert!(r.validity().is_empty(), "{:?}", r.validity());
@@ -720,9 +723,6 @@ mod tests {
             let dc = setback(&|d| [Vec3::new(20.0 - rc, 0.0, 20.0 - d), Vec3::new(20.0, rc, 20.0 - d)], rc);
             eprintln!("{rs:?}: setbacks {da:?} {db:?} {dc:?}");
             let (Some(da), Some(db), Some(dc)) = (da, db, dc) else { panic!("{rs:?}: a round's setback section is missing: {da:?} {db:?} {dc:?}") };
-            if ra == rb {
-                assert!((da - db).abs() < 1e-9, "{da} vs {db}");
-            }
             let (v, s) = (vol(&r), strips(ra, rb, rc));
             assert!((v - s).abs() < db * da * dc, "{v} vs {s}");
         }
@@ -737,7 +737,7 @@ mod tests {
         // takes all of the top, and with it b, which is gone. What is left is R25's alone: the
         // square [0, 20]² inside that circle, with t = x + 5, ∫₅^√600 √(625 − t²) dt − 5 (√600 − 5),
         // along 20.
-        let g = |t: f64| 0.5 * (t * (625.0 - t * t).sqrt() + 625.0 * (t / 25.0).asin());
+        let g = |t: f64| 0.5 * (t * (625.0 - t * t).sqrt() + 625.0 * (t / 25.0).det_asin());
         let w = 600f64.sqrt();
         let want = 20.0 * (g(w) - g(5.0) - 5.0 * (w - 5.0));
         let r = fillet_radii(&bx, &[(a, 25.0), (b, 2.0)]).unwrap();
@@ -768,7 +768,7 @@ mod tests {
             assert!(!mesh.contains(Vec3::new(50.0, 3.9, 29.99)));
             // The small blend removes only a strip at the rim, and never escapes
             // the slab. Topology checks alone do not catch crossed faces.
-            assert!(vol(&basin) - vol(&result) < 2.0_f64.powi(2) * (60.0 + 46.0) * 2.0);
+            assert!(vol(&basin) - vol(&result) < 2.0_f64.det_powi(2) * (60.0 + 46.0) * 2.0);
             for p in vertices(&result) {
                 assert!(p.x >= 0.0 && p.x <= 100.0 && p.y >= 0.0 && p.y <= 60.0 && p.z >= 0.0 && p.z <= 30.0 + 1e-8);
             }
@@ -875,16 +875,16 @@ mod tests {
         let r = 2.0_f64;
         let a = 1.0 - FRAC_PI_4;
         let m = 5.0 / 6.0 - FRAC_PI_4;
-        let dv_loop_mitre = 120.0 * r * r * a - 8.0 * r.powi(3) * m;
-        let dv_loop_swept = 120.0 * r * r * a - (10.0 - FRAC_PI_2) * r.powi(3) * m;
-        let dv_vert_top = (10.0 - r) * r * r * a + (2.0 / 3.0 - PI / 6.0) * r.powi(3);
-        let dv_vert_both = (10.0 - 2.0 * r) * r * r * a + 2.0 * (2.0 / 3.0 - PI / 6.0) * r.powi(3);
+        let dv_loop_mitre = 120.0 * r * r * a - 8.0 * r.det_powi(3) * m;
+        let dv_loop_swept = 120.0 * r * r * a - (10.0 - FRAC_PI_2) * r.det_powi(3) * m;
+        let dv_vert_top = (10.0 - r) * r * r * a + (2.0 / 3.0 - PI / 6.0) * r.det_powi(3);
+        let dv_vert_both = (10.0 - 2.0 * r) * r * r * a + 2.0 * (2.0 / 3.0 - PI / 6.0) * r.det_powi(3);
 
         // Corner B at (15, 15), material bisector (-1/sqrt(2), -1/sqrt(2)), radial distance s = 1:
         let u = FRAC_1_SQRT_2;
         let (bx, by) = (15.0 - u, 15.0 - u);
         let top_swept_pt = Vec3::new(bx, by, 8.0 + 3.0_f64.sqrt());
-        let top_mitre_pt = Vec3::new(bx, by, 8.0 + (4.0 - (2.0 - u).powi(2)).sqrt());
+        let top_mitre_pt = Vec3::new(bx, by, 8.0 + (4.0 - (2.0 - u).det_powi(2)).sqrt());
         let bot_swept_pt = Vec3::new(bx, by, 2.0 - 3.0_f64.sqrt());
         let has_face_at = |b: &Body, p: Vec3| b.face_at_point(p).unwrap().is_some();
 
@@ -938,22 +938,23 @@ mod tests {
         assert!(has_face_at(&h2, top_mitre_pt) && !has_face_at(&h2, top_swept_pt), "top Corner B from f1 must remain Mitred");
         assert!(has_face_at(&h2, bot_swept_pt), "new bottom Corner B from h2 must be Swept");
 
-        // 4. Clean 90° box (`30 x 20 x 10`): two sequential unequal-radius 6-patch Setback corners
-        //    (R=3 vertical after r=2 top loop) followed by the remaining two R=2 vertical corners
-        //    compose and rebase cleanly, leaving every curved seam G1 (`kink < 0.01°`).
+        // 4. Clean 90° box (`30 x 20 x 10`): two sequential unequal-radius exact ring-torus corners
+        //    (R=3 vertical after r=2 top loop, +2 faces per corner) followed by the remaining two
+        //    R=2 vertical corners (+2 faces per corner) compose and rebase cleanly, leaving every
+        //    curved seam G1 (`kink < 0.01°`).
         let bx = box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 10.0)).unwrap();
         let bx_top = [Vec3::new(15.0, 0.0, 10.0), Vec3::new(30.0, 10.0, 10.0), Vec3::new(15.0, 20.0, 10.0), Vec3::new(0.0, 10.0, 10.0)];
         let (v1, v2, v3, v4) = (Vec3::new(30.0, 0.0, 5.0), Vec3::new(30.0, 20.0, 5.0), Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 20.0, 5.0));
         let s1 = crate::blend_smlib::fillet(&bx, &bx_top, 2.0, crate::FilletTurn::Mitre).unwrap();
         let s2 = crate::blend_smlib::fillet(&s1, &[v1], 3.0, crate::FilletTurn::Auto).unwrap();
         assert!(s2.validity().is_empty() && s2.history().is_some());
-        assert_eq!(s2.face_count(), 17);
+        assert_eq!(s2.face_count(), 12);
         let s3 = crate::blend_smlib::fillet(&s2, &[v2], 3.0, crate::FilletTurn::Auto).unwrap();
         assert!(s3.validity().is_empty() && s3.history().is_some());
-        assert_eq!(s3.face_count(), 24);
+        assert_eq!(s3.face_count(), 14);
         let s4 = crate::blend_smlib::fillet(&s3, &[v3, v4], 2.0, crate::FilletTurn::Auto).unwrap();
         assert!(s4.validity().is_empty() && s4.history().is_some());
-        assert_eq!(s4.face_count(), 28);
+        assert_eq!(s4.face_count(), 18);
         assert!(kink(&s4) < 0.01);
         let mut bx_all: Vec<Vec3> = bx_top.to_vec();
         bx_all.extend([v1, v2, v3, v4]);

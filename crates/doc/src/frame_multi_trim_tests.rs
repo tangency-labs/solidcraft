@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -222,7 +223,7 @@ fn an_arc_between_nearly_parallel_lines_keeps_its_arc() {
     // A slot-like end: a half-round arc of radius 5 between two lines 0.001° from parallel. The lines meet about
     // 573 m away; squared, that corner would stand far out of the tube and cut ends nowhere near it. The arc stays,
     // and the tool stays the size of the section.
-    let drift = 100.0 * 0.001_f64.to_radians().tan();
+    let drift = 100.0 * 0.001_f64.to_radians().det_tan();
     let (p0, p1, p2, p3) = (Vec2::new(-100.0, 0.0), Vec2::new(0.0, 0.0), Vec2::new(0.0, 10.0), Vec2::new(-100.0, 10.0 + drift));
     let outer = Loop2 {
         segs: vec![
@@ -247,7 +248,7 @@ fn a_fitted_ends_clip_faces_are_named_for_the_zone() {
     // A tool 3° off the member's line through its end grooves it far back: the end zone clips the tool, and the clip's
     // face left on the member is named `fit_zone:<k>`, not one of the member's own `face:<k>`.
     let m = member(&box_tube(), Vec3::ZERO, Vec3::X * 600.0, 0.0, 600.0);
-    let d = Vec3::new(3.0_f64.to_radians().cos(), 3.0_f64.to_radians().sin(), 0.0);
+    let d = Vec3::new(3.0_f64.to_radians().det_cos(), 3.0_f64.to_radians().det_sin(), 0.0);
     let (a, b) = (Vec3::X * 600.0 - d * 1000.0, Vec3::X * 600.0 + d * 200.0);
     let tool = fit_tool(&square_to(a, b), &box_tube(), 0.0, a.dist(b), &[], 0.0).unwrap();
     let fitted = fit_end(&m, Vec3::X * 600.0, Vec3::X, Vec3::new(300.0, 18.5, 0.0), &[&tool], 0.0, "m").unwrap();

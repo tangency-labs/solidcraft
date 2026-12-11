@@ -975,6 +975,7 @@ fn combine(phi_lo: f64, phi_hi: f64) -> f64 {
 /// # Errors
 ///
 /// A cancellation; those of the pieces' construction other than their being unsupported.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn span_bound(
     k: &Kernel,
     skin: &BezierPatches,
@@ -983,6 +984,7 @@ pub(super) fn span_bound(
     v: [f64; 2],
     tol: f64,
     bi: &Binomials,
+    proved: &mut SpanProofs,
 ) -> Result<f64> {
     let [u0, u1] = u;
     let [v0, v1] = v;
@@ -994,6 +996,10 @@ pub(super) fn span_bound(
     };
     if work.is_empty() {
         return Ok(f64::INFINITY);
+    }
+    let key = proof_key(family, &work, slack, tol);
+    if let Some(&bound) = proved.get(&key) {
+        return Ok(bound);
     }
     let mut made = work.len();
     let mut worst = 0.0_f64;
@@ -1023,7 +1029,46 @@ pub(super) fn span_bound(
             work.extend(piece.quarters()?);
         }
     }
+    proved.insert(key, worst + slack);
     Ok(worst + slack)
+}
+
+/// The bounds [`span_bound`] proved on one curve's skins, kept across the skin check's rounds
+/// (each round builds the skin again from its stations, and a span whose stations, skin and
+/// balls did not change is the same proof): by [`proof_key`].
+pub(super) type SpanProofs = std::collections::HashMap<Vec<u64>, f64>;
+
+/// Everything [`span_bound`]'s bound is a function of, by its bits: the family (its origin,
+/// its correspondence's knots, its centre's and radius's coefficients and its range), the
+/// pieces in their order (their coefficients, their error and their rectangle), the slack
+/// and the tolerance. Two spans with one key have one bound, to the bit.
+fn proof_key(family: &BallFamily, pieces: &[Piece], slack: f64, tol: f64) -> Vec<u64> {
+    let mut key = Vec::new();
+    let mut put = |x: f64| key.push(x.to_bits());
+    let o = family.origin;
+    [o.x, o.y, o.z, slack, tol].into_iter().for_each(&mut put);
+    for (t, tau) in &family.knots {
+        put(*t);
+        put(*tau);
+    }
+    for poly in family.c.iter().chain([&family.r]) {
+        // (each polynomial's length, so the coefficients of one cannot pass for another's)
+        #[allow(clippy::cast_precision_loss)]
+        put(poly.len() as f64);
+        poly.iter().copied().for_each(&mut put);
+    }
+    family.range.into_iter().for_each(&mut put);
+    for piece in pieces {
+        put(piece.err);
+        piece.uv.into_iter().for_each(&mut put);
+        for h in &piece.h {
+            let (du, dv) = h.degrees();
+            #[allow(clippy::cast_precision_loss)]
+            [du as f64, dv as f64].into_iter().for_each(&mut put);
+            h.coefficients().iter().copied().for_each(&mut put);
+        }
+    }
+    key
 }
 
 /// The two halves of a piece in its first parameter (de Casteljau at one half), each with the
@@ -1162,8 +1207,68 @@ pub(super) mod tests {
             [0.0, 1.0],
             tol,
             &Binomials::new(),
+            &mut SpanProofs::new(),
         )
         .unwrap()
+    }
+
+    /// A proof kept from an earlier round is the bound the span proves afresh, to the bit,
+    /// and is taken only for the same skin, family and tolerance: another tube, other balls or
+    /// another tolerance are proved again (and keep their own bounds).
+    #[test]
+    fn a_kept_proof_is_the_fresh_bound_of_the_same_span() {
+        fn bound(skin: &Surface, family: &BallFamily, tol: f64, proved: &mut SpanProofs) -> f64 {
+            let k = &Kernel::default();
+            span_bound(
+                k,
+                &BezierPatches::of(k, skin).unwrap(),
+                family,
+                [0.0, 1.0],
+                [0.0, 1.0],
+                tol,
+                &Binomials::new(),
+                proved,
+            )
+            .unwrap()
+        }
+        let r0 = 2.0;
+        let mut proved = SpanProofs::new();
+        let cases = [
+            (
+                bulged_tube(r0 + 1e-3, 0.0),
+                family(&[0.0, 0.5, 1.0], |_| r0),
+                4e-5,
+            ),
+            (
+                bulged_tube(r0 + 2e-3, 0.0),
+                family(&[0.0, 0.5, 1.0], |_| r0),
+                4e-5,
+            ),
+            (
+                bulged_tube(r0 + 1e-3, 0.0),
+                family(&[0.0, 0.5, 1.0], |x| r0 + 1e-3 * x),
+                4e-5,
+            ),
+            (
+                bulged_tube(r0 + 1e-3, 0.0),
+                family(&[0.0, 0.5, 1.0], |_| r0),
+                1e-2,
+            ),
+        ];
+        let first: Vec<f64> = cases
+            .iter()
+            .map(|(s, f, t)| bound(s, f, *t, &mut proved))
+            .collect();
+        assert_eq!(proved.len(), cases.len());
+        let again: Vec<f64> = cases
+            .iter()
+            .map(|(s, f, t)| bound(s, f, *t, &mut proved))
+            .collect();
+        assert_eq!(proved.len(), cases.len());
+        for ((s, f, t), (a, b)) in cases.iter().zip(first.iter().zip(&again)) {
+            assert_eq!(a.to_bits(), b.to_bits());
+            assert_eq!(a.to_bits(), bound_of(s, f, *t).to_bits());
+        }
     }
 
     /// A tube of radius `r0 + delta` about balls of radius `r0` is `delta` outside their

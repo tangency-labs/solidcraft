@@ -3,7 +3,10 @@
 //!
 //! `status_rows.tsv` lists every row of `intersect.surface_intersector_p2` and `_p3`
 //! whose digest differs from main 6ea034c437's, with the classes of the errors its ops
-//! now return. The test replays each listed case with the runners' [`witness`] on and
+//! now return (but the 36 `r2_bpt` rows of `_p2`, two patches sharing an edge: the end
+//! of a shared boundary that cannot be classified no longer fails
+//! `do_boundary_plane_test`, so those cases return the edge again and have no failed
+//! step to list). The test replays each listed case with the runners' [`witness`] on and
 //! checks that its run returns exactly those error classes, each carrying the
 //! `SmStatus` the record now shows: the moved op status is the real failed step's.
 //!
@@ -83,7 +86,7 @@ fn moved_rows_return_their_failed_steps() {
         rows += 1;
         assert_eq!(classes(&replay(unit, case)), want, "{unit} {case}");
     }
-    assert_eq!(rows, 82, "every moved row is listed");
+    assert_eq!(rows, 46, "every moved row is listed");
 }
 
 /// Prints the table rows for the `unit<TAB>case` lines of `$SC_SIP_ROWS` (how

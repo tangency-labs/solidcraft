@@ -83,7 +83,7 @@ const MIN_IN_PLANE: f64 = 0.2;
 pub fn loft_blend(sections: &[Vec<Frame>], orders: [Continuity; 2], crown: [f64; 2], samples: usize) -> Result<Body> {
     let mut ends = [railed::Continuity::G0; 2];
     for (g, end) in orders.into_iter().zip(ends.iter_mut()) {
-        g.built_by(crate::continuity_order::Construction::Bridge)?;
+        crate::continuity_order::built_by(g, crate::continuity_order::Construction::Bridge)?;
         *end = match g {
             Continuity::G0 => railed::Continuity::G0,
             Continuity::G1 => railed::Continuity::G1,

@@ -4,11 +4,12 @@ use super::{
     support::{BoundaryBinding, BoundaryCoordinate, BoundarySupport},
 };
 use crate::{DocError, ModelBody, ModelState, Result, kernel};
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
+use solidcraft_feature_forms::Cage;
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::subdivision::Cage;
 use solidcraft_geom::tess::{from_kernel, to_kernel};
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::Vec3;
 use std::collections::BTreeSet;
 
 mod partition;
@@ -70,7 +71,7 @@ fn is_false(value: &bool) -> bool {
 impl Profile {
     /// Guide geometry while an exact CAD fit is pending. These are interpolation
     /// guides, so subdivision shrinkage must never move the boundary handles.
-    pub fn preview(&self, cage: &Cage) -> Result<solidcraft_geom::subdivision::SurfacePreview> {
+    pub fn preview(&self, cage: &Cage) -> Result<solidcraft_feature_forms::SurfacePreview> {
         self.validate(cage)?;
         let mut mesh = solidcraft_geom::Mesh { positions: cage.points.clone(), ..Default::default() };
         for (id, face) in cage.faces.iter().enumerate() {
@@ -90,7 +91,7 @@ impl Profile {
             .map(|edge| (edge, vec![cage.points[edge[0]], cage.points[edge[1]]]))
             .collect();
         let index = solidcraft_geom::MeshIndex::new(&mesh);
-        Ok(solidcraft_geom::subdivision::SurfacePreview { mesh, vertices: cage.points.clone(), boundaries, index })
+        Ok(solidcraft_feature_forms::SurfacePreview { mesh, vertices: cage.points.clone(), boundaries, index })
     }
     /// CAD display and editable guide edges evaluated on the same filled surface.
     pub fn display(
@@ -128,7 +129,7 @@ impl Profile {
                 let uv = surface.parameters(point, None, tolerance)?;
                 maximum = maximum.max(from_kernel(surface.surface.eval(uv[0], uv[1]).0).dist(point));
             }
-            exact_guides = super::SelectionGuides::Native(guides.exact);
+            exact_guides = super::SelectionGuides::Native(Box::new(guides.exact));
             guides.samples
         } else if roots.is_none() && patch.face_count() > 1 {
             let (source, face) = self.resolve(state)?;
@@ -137,7 +138,7 @@ impl Profile {
             match quilt::display_routed(&patch, &fit.open, &source.body, &edges, &rim, &original, tolerance) {
                 Ok(sampled) => {
                     mesh = sampled.sampled.mesh;
-                    exact_guides = super::SelectionGuides::Native(sampled.exact);
+                    exact_guides = super::SelectionGuides::Native(Box::new(sampled.exact));
                     sampled.sampled.guides
                 }
                 Err(reason) => {
@@ -553,7 +554,7 @@ impl QuiltRim {
             let coordinates: Vec<_> = distances.iter().map(|d| (phase + sign * d / length).rem_euclid(1.0)).collect();
             let mut error = 0.0;
             for (point, &fraction) in points.iter().zip(&coordinates) {
-                error += point.dist(support.at(fraction)?.0).powi(2);
+                error += point.dist(support.at(fraction)?.0).det_powi(2);
             }
             if !error.is_finite() {
                 return Err(invalid("Form Surface display has invalid fixed rim coordinates"));

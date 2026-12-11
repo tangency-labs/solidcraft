@@ -1,5 +1,6 @@
 use super::*;
 use crate::history::BodyHistory;
+use cad_geom::det::DetMath;
 
 /// `p` moved by the column-major affine `matrix`.
 fn moved(matrix: [[f64; 4]; 4], p: [f64; 3]) -> Vec3 {
@@ -236,7 +237,7 @@ fn rounded_bodies() -> Vec<(&'static str, Body)> {
 /// kernel's own move makes. A pattern of 900 rounded cylinders sent each copy through the kernel.
 #[test]
 fn a_rounded_body_moves_exactly_as_the_kernel_moves_it() {
-    let (c, s) = (0.7f64.cos(), 0.7f64.sin());
+    let (c, s) = (0.7f64.det_cos(), 0.7f64.det_sin());
     let matrices = [
         [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [290., 290., 0., 1.]],
         [[c, s, 0., 0.], [-s, c, 0., 0.], [0., 0., 1., 0.], [10., -20., 30., 1.]],
@@ -308,7 +309,7 @@ fn a_rounded_body_moves_exactly_as_the_kernel_moves_it() {
 fn a_placed_body_is_moved_only_when_its_geometry_is_read() {
     let source = periodic_cylinder();
     assert!(std::sync::Arc::ptr_eq(&source.shared_record(), &source.shared_record()), "sharing a ready record keeps its allocation");
-    let (c, s) = (0.6f64.cos(), 0.6f64.sin());
+    let (c, s) = (0.6f64.det_cos(), 0.6f64.det_sin());
     let turn = [[c, s, 0.0, 0.0], [-s, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, -3.0, 2.0, 1.0]];
     let shift = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, 0.0, 0.0, 1.0]];
     let eager = |m: &[[f64; 4]; 4]| crate::placement::moved(source.record(), &crate::placement::Rigid::of_matrix(m).unwrap()).unwrap();
@@ -373,6 +374,47 @@ fn a_placed_body_is_moved_only_when_its_geometry_is_read() {
     assert!(again.record.pending(), "meshed from the part's display");
 }
 
+#[test]
+fn a_lazy_placement_moves_the_exact_screw_offset_source() {
+    use solidcore_record::brep::{Surface, sweep::NormalOffset};
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+
+    let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let region =
+        Region2 { outer: Loop2::polygon(&[Vec2::new(10.0, -0.5), Vec2::new(11.0, -0.5), Vec2::new(11.0, 0.5), Vec2::new(10.0, 0.5)]), holes: vec![] };
+    let body = crate::helix::sweep_helix(&plane, &region, Vec3::ZERO, Vec3::Z, 2.0, 0.25).unwrap();
+    let mut record = body.record().clone();
+    let far = Rigid::of_matrix(&[[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [1e12 - 32., 0., 0., 1.]]).unwrap();
+    assert!(crate::placement::within_coordinate_ceiling(&record, &far));
+
+    // Exercise the record-only move with a synthetic source. Its points are farther from the
+    // axis than any other stored coordinate, so they alone can cross the ceiling.
+    let offset = NormalOffset { points: [[50., 0., -2.], [50.5, 0., 1.]], parameters: [2., 4.], distance: -0.05 };
+    let (index, definition) = record
+        .faces
+        .iter_mut()
+        .enumerate()
+        .find_map(|(index, face)| match &mut face.surface {
+            Surface::Sweep { definition } => Some((index, definition)),
+            _ => None,
+        })
+        .unwrap();
+    definition.normal_offset = Some(offset);
+    assert!(!crate::placement::within_coordinate_ceiling(&record, &far));
+
+    let source = Body::from_record_unheld(record).unwrap();
+    let motion = [[0., 1., 0., 0.], [-1., 0., 0., 0.], [0., 0., 1., 0.], [5., -3., 2., 1.]];
+    let placed = transform_matrix(&source, motion).unwrap();
+    assert!(placed.record.pending(), "the placement must move the record lazily");
+    let Surface::Sweep { definition } = &placed.record().faces[index].surface else {
+        panic!("the placed face lost its sweep definition");
+    };
+    let actual = definition.normal_offset.unwrap();
+    assert_eq!(actual.points.map(Vec3::from), offset.points.map(|point| moved(motion, point)));
+    assert_eq!(actual.parameters, offset.parameters);
+    assert_eq!(actual.distance, offset.distance);
+}
+
 /// A shell of a spline outline: an oval of four cubic Béziers round the origin, 40 × 28,
 /// extruded 10 and hollowed 1 thick, open at its top. Its inner wall is the outer wall's offset,
 /// a face by its definition.
@@ -420,7 +462,7 @@ fn an_offset_face_moves_with_its_definition_proved_when_read() {
     let kinds = blend_kinds(&body);
     assert!(kinds.contains(&"offset"), "{kinds:?}");
     // The issue's motion: 17° about x.
-    let (c, s) = (17f64.to_radians().cos(), 17f64.to_radians().sin());
+    let (c, s) = (17f64.to_radians().det_cos(), 17f64.to_radians().det_sin());
     let turn = [[1., 0., 0., 0.], [0., c, s, 0.], [0., -s, c, 0.], [0., 0., 0., 1.]];
     let placed = transform_matrix(&body, turn).unwrap();
     assert!(placed.record.pending(), "moved without moving its record or proving a bound");
@@ -579,5 +621,47 @@ fn benchmark_mirror_large_sheet() {
                 }
             }
         }
+    }
+}
+
+/// Regression for #29930: a cylinder of radius 10 and height 30 with a near-full rim fillet
+/// (`r = 9.99999`, leaving a `1e-5` mm offset radius within `inputs.tol = 1e-5`) must build,
+/// keep its exact volume, and still recertify and measure identically after any rigid motion
+/// (translation, quarter turn about Z, quarter turn about X, or a general rotation).
+#[test]
+fn near_full_rim_fillet_measures_after_rotation() {
+    let cyl = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 30.0).unwrap();
+    let rounded = crate::fillet(&cyl, &[Vec3::new(6.0, 8.0, 30.0)], 9.99999).unwrap();
+    let before = crate::measure(&rounded).unwrap();
+    // Exact Pappus volume: pi * R^2 * (H - r) + pi * ((R - r)^2 * r + (R - r) * pi * r^2 / 2 + 2/3 * r^3)
+    let r = 9.99999_f64;
+    let d = 10.0 - r;
+    let pi = std::f64::consts::PI;
+    let expected_vol = pi * 100.0 * (30.0 - r) + pi * (d * d * r + 0.5 * d * pi * r * r + (2.0 / 3.0) * r * r * r);
+    assert!(
+        (before.volume - expected_vol).abs() < 1e-7,
+        "unmoved volume {:.15} != expected {:.15} (faces={})",
+        before.volume,
+        expected_vol,
+        before.faces
+    );
+
+    let trans = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, -7.0, 3.0, 1.0]];
+    let rot_z = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let rot_x = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    // Orthonormal general rotation (0.36, 0.48, -0.8) x (-0.8, 0.6, 0.0) = (0.48, 0.64, 0.6).
+    let rot_gen = [[0.36, 0.48, -0.8, 0.0], [-0.8, 0.6, 0.0, 0.0], [0.48, 0.64, 0.6, 0.0], [5.0, -7.0, 3.0, 1.0]];
+
+    for (label, matrix) in [("translate", trans), ("rot_z", rot_z), ("rot_x", rot_x), ("rot_gen", rot_gen)] {
+        let moved = transform_matrix(&rounded, matrix).unwrap();
+        let after = crate::measure(&moved).unwrap_or_else(|e| panic!("{label}: measure failed: {e}"));
+        assert_eq!(after.faces, before.faces, "{label}: face count changed");
+        assert!((after.volume - expected_vol).abs() < 1e-7, "{label}: volume {:.15} != expected {:.15}", after.volume, expected_vol);
+        let read_back = Body::from_record(moved.record().clone()).unwrap();
+        assert!(
+            matches!(crate::validity(&read_back).smlib, Some(crate::SmlibCheck::Valid)),
+            "{label}: read_back validity {:?}",
+            crate::validity(&read_back).smlib
+        );
     }
 }

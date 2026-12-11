@@ -184,6 +184,11 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
                 ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             let response = ui_kit::multiline_text_field(ui, label, id, value).backing_on_hover_text(help);
             crate::scenario::publish_handle(handle, response.rect.center());
+            // Words that start with `=` are an expression of parameters (sketch text): the box
+            // lists their names as a value field does (#29737). Plain words list nothing.
+            if value.trim_start().starts_with('=') {
+                crate::expression_complete::complete_text(ui, &response, value);
+            }
             if *focus_all {
                 response.request_focus();
                 let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();

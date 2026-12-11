@@ -12,11 +12,11 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{AxisRef, Direction, ExtendTo, FaceAt, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode};
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_engine::kernel::{Construction, Continuity};
+use solidcraft_engine::kernel::{Builds as _, Construction, Continuity};
 use solidcraft_ui_intent::continuity::{self, Levels};
 
 use crate::SolveApp;
-use crate::dialogs::{Kind, OP_LABELS, OPS, op_index};
+use crate::dialogs::{Kind, OPS, op_index};
 use crate::selection::{
     AXES, AXIS_PICKS, BODIES, CURVES, EDGES, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES,
     items, point_value as pt,
@@ -245,6 +245,17 @@ pub(crate) fn levels(allowed: &[Continuity]) -> Levels {
     Levels::new(order(allowed.first()), order(allowed.last()))
 }
 
+/// The levels the active kernel builds for `by` (`Construction::offered`), for the shared
+/// continuity picker, keeping `saved`: a saved level it does not build stays shown and kept, never
+/// lowered, as in [`continuity_row`].
+pub(crate) fn offered_keeping(by: Construction, saved: Option<usize>) -> Levels {
+    let offered = levels(&by.offered());
+    match saved {
+        Some(saved) if !offered.contains(saved) => Levels::new(offered.lowest().min(saved), offered.highest().max(saved)),
+        _ => offered,
+    }
+}
+
 /// The continuity picker's hover text in the user's language: a line per level, then `note`.
 pub(crate) fn continuity_help(levels: Levels, note: Option<&str>) -> String {
     levels.help(|id| solidcraft_ui_text::tr_by_id(id).to_string(), note)
@@ -253,17 +264,18 @@ pub(crate) fn continuity_help(levels: Levels, note: Option<&str>) -> String {
 /// The one control that chooses a continuity order, wherever one is chosen: the shared
 /// continuity picker (`solidcraft_ui_intent::continuity`, also `ui_kit::continuity`) over
 /// `allowed` (what the construction builds, `Construction::offered`). Its labels name the order
-/// and its code, "Curvature (G2)", and its hover text has a line per order; a value not in
-/// `allowed` shows the first. Tokens: `row, dropdown`.
+/// and its code, "Curvature (G2)", and its hover text has a line per order. A saved value not in
+/// `allowed` (one the active kernel does not build) stays shown and kept. Tokens: `row, dropdown`.
 pub(crate) fn continuity_row(host: &mut impl ToolBody, label: &str, id: &str, value: &mut Continuity, allowed: &[Continuity]) {
     continuity_row_noted(host, label, id, value, allowed, None)
 }
 
-/// A loft's two continuity rows, its first section's and its last's (#20545), over what a loft's
-/// ends build (`Construction::Bridge`), as Blend's two are. `id` prefixes the rows' ids.
+/// A loft's two continuity rows, its first section's and its last's (#20545), over what the
+/// active kernel builds for a loft's ends (`Construction::LoftEnds`). A saved level outside them
+/// stays shown and kept ([`continuity_row`]). `id` prefixes the rows' ids.
 pub(crate) fn loft_continuity_rows(host: &mut impl ToolBody, id: &str, continuity: &mut [Continuity; 2]) {
     let [first, last] = continuity;
-    let offered = Construction::Bridge.offered();
+    let offered = Construction::LoftEnds.offered();
     continuity_row(host, "Start continuity", &format!("{id}_cont0"), first, &offered);
     continuity_row(host, "End continuity", &format!("{id}_cont1"), last, &offered);
 }
@@ -278,11 +290,26 @@ pub(crate) fn continuity_row_noted(
     allowed: &[Continuity],
     note: Option<&str>,
 ) {
-    let mut level = value.order();
     let levels = levels(allowed);
     let help = continuity_help(levels, note);
-    continuity::field(id, label, &mut level, levels, &help, |field| render(host, [field]));
-    if let Some(chosen) = Continuity::from_order(level) {
+    let saved = value.order();
+    if levels.contains(saved) {
+        let mut level = saved;
+        continuity::field(id, label, &mut level, levels, &help, |field| render(host, [field]));
+        if let Some(chosen) = Continuity::from_order(level) {
+            *value = chosen;
+        }
+        return;
+    }
+    // A saved level the active kernel does not offer stays shown and kept, never lowered: the
+    // router hands it to solidcore (counted) or refuses it, naming the kernel.
+    let mut options: Vec<usize> = levels.iter().collect();
+    options.push(saved);
+    options.sort_unstable();
+    let labels: Vec<&str> = options.iter().map(|level| continuity::label(*level)).collect();
+    let mut index = options.iter().position(|level| *level == saved).unwrap_or_default();
+    render(host, [Field::choice(id, label, &mut index, &labels).with_help(&help)]);
+    if let Some(chosen) = options.get(index).copied().and_then(Continuity::from_order) {
         *value = chosen;
     }
 }
@@ -422,8 +449,11 @@ const EXTENTS: [&str; 2] = ["Distance", "To Object"];
 const EXTEND_MODES: [&str; 4] = ["natural", "tangent", "curvature", "law"];
 const EXTEND_LAW: usize = 3;
 
-/// The levels an extension builds beside Natural: Tangent (G1) and Curvature (G2).
-const EXTEND_LEVELS: Levels = Levels::new(1, 2);
+/// The levels an extension offers beside Natural, as the active kernel builds them
+/// (`Construction::Extend`): Tangent (G1) and Curvature (G2) in solidcore. `saved` stays shown.
+fn extend_levels(saved: Option<usize>) -> Levels {
+    offered_keeping(Construction::Extend, saved)
+}
 
 /// A stored extension's mode as an index into [`EXTEND_MODES`].
 fn extend_mode_index(mode: solidcraft_engine::doc::ExtendMode) -> usize {
@@ -619,7 +649,10 @@ pub(crate) fn rows(
             let mut dir = usize::from(*symmetric);
             render(host, [Field::segments("symmetric", "Direction", &mut dir, &["One Side", "Symmetric"], &[])]);
             *symmetric = dir == 1;
-            enter |= render(host, [Field::choice("th_op", "Operation", operation, &OP_LABELS).reveals(&[crate::dialogs::targets::TARGETS])]);
+            enter |= render(
+                host,
+                [Field::choice("th_op", "Operation", operation, &crate::dialogs_new_component::LABELS).reveals(&[crate::dialogs::targets::TARGETS])],
+            );
         }
         Surf::Extend { distance, to_object, mode } => {
             let mut extent = usize::from(*to_object);
@@ -634,10 +667,9 @@ pub(crate) fn rows(
             if *mode != EXTEND_LAW {
                 let mut level = (*mode > 0).then_some(*mode);
                 // Natural's own hover line first, then a line per level.
-                let help = format!("{}\n{}", tr!("ui.extend_natural_tip"), continuity_help(EXTEND_LEVELS, None));
-                continuity::field_with_own("sx_cont", "Continuity", "ui.extend_natural", &mut level, EXTEND_LEVELS, &help, |field| {
-                    render(host, [field])
-                });
+                let levels = extend_levels(level);
+                let help = format!("{}\n{}", tr!("ui.extend_natural_tip"), continuity_help(levels, None));
+                continuity::field_with_own("sx_cont", "Continuity", "ui.extend_natural", &mut level, levels, &help, |field| render(host, [field]));
                 *mode = level.unwrap_or(0);
             }
         }
@@ -870,7 +902,7 @@ fn patch_3d_loops(app: &SolveApp, picks: &[Sel]) -> Result<Option<(u64, Vec<usiz
 /// face as {body, point} (its surface extended).
 fn tool(app: &SolveApp, sel: Option<&Sel>) -> Result<(&'static str, Value), String> {
     match sel {
-        Some(Sel::Plane { name }) => Ok(("plane", json!(name))),
+        Some(Sel::Plane { name, feature }) => Ok(("plane", json!(Sel::pick_key(name, *feature)))),
         Some(Sel::Face { body, index, point }) => match crate::dialogs::planar_face(&app.session, body, *index) {
             Some((_, n)) => Ok(("plane", json!({"origin": pt(*point), "normal": pt(n)}))),
             None => Ok(("tool", json!({"body": body, "point": pt(*point)}))),
@@ -1045,7 +1077,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             // it can name a different line than the one the pick highlights (#7452, #3726).
             let profile_sketch = p.get("sketch").and_then(Value::as_u64);
             p["axis"] = match items(inputs, 1).first() {
-                Some(Sel::Axis { name }) => json!(name),
+                Some(Sel::Axis { name, feature }) => json!(Sel::pick_key(name, *feature)),
                 Some(curve @ Sel::SketchCurve { .. }) => crate::dialogs::sketch_curve_axis(app, curve, profile_sketch)?,
                 Some(x) => crate::dialogs::axis_param(app, x)?,
                 None => axis.clone().ok_or("select an axis")?,
@@ -1257,7 +1289,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             // A picked direction, else the one the feature was made with (Edit Feature).
             let kept = extra.get("direction").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2]));
             let dir = match items(inputs, 2).first() {
-                Some(x) => Some(crate::dialogs::axis_of(app, x).ok_or("the direction must be an axis, a sketch line or a straight edge")?.1),
+                Some(x) => Some(crate::dialogs::picked_axis(app, x).ok_or("the direction must be an axis, a sketch line or a straight edge")?.1),
                 None => kept,
             };
             match (mode, dir) {
@@ -1369,7 +1401,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             // goes with Distance, and a null is one Distance dropped.
             let kept = extra.get("up_to").is_some_and(|v| !v.is_null() && v != "bounds");
             match (*to_object, picked) {
-                (true, Some(Sel::Plane { name })) => p["up_to"] = json!(name),
+                (true, Some(Sel::Plane { name, feature })) => p["up_to"] = json!(Sel::pick_key(name, *feature)),
                 (true, Some(Sel::Face { body, point, .. })) => p["up_to"] = json!({"body": body, "point": pt(*point)}),
                 (true, Some(Sel::Body { name })) => p["up_to"] = json!({"body": name}),
                 (true, None) if kept => {}
@@ -1496,7 +1528,10 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
     k.fill_simple_params(&mut p);
     if let Value::Object(m) = &mut p {
         // A ruled surface's kept direction is used above, or dropped with its mode.
-        for (k, v) in extra.iter().filter(|(k, _)| !(cmd == "surface.ruled" && k.as_str() == "direction")) {
+        // The Component name goes with New Component only (`dialogs_new_component::apply`).
+        for (k, v) in
+            extra.iter().filter(|(k, _)| !(cmd == "surface.ruled" && k.as_str() == "direction") && k.as_str() != crate::dialogs_new_component::NAME)
+        {
             m.entry(k.clone()).or_insert_with(|| v.clone());
         }
     }
@@ -1521,11 +1556,12 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
     let (k, fill): (Surf, Vec<Vec<Sel>>) = match kind {
         FeatureKind::SurfaceRevolve { sketch, profiles, curves, axis, angle, angle2, symmetric, .. } => {
             let (pick, stored) = match axis {
-                AxisRef::World { axis } => (Some(Sel::Axis { name: axis.to_ascii_uppercase() }), None),
-                AxisRef::SketchAxis { axis } => (Some(Sel::Axis { name: axis.to_ascii_lowercase() }), None),
+                AxisRef::World { axis } => (Some(Sel::Axis { name: axis.to_ascii_uppercase(), feature: None }), None),
+                AxisRef::SketchAxis { axis } => (Some(Sel::Axis { name: axis.to_ascii_lowercase(), feature: None }), None),
                 AxisRef::SketchLine { curve, sketch: Some(owner) } => (Some(crate::selection::curve_pick(curve, *owner, s.active_sketch)), None),
                 AxisRef::SketchLine { curve, sketch: None } => (Some(crate::selection::curve_pick(curve, sketch.0, s.active_sketch)), None),
-                AxisRef::Construction { name } => (Some(Sel::Axis { name: name.to_string() }), None),
+                // By its id, under the name it has now (#28953).
+                AxisRef::Construction { feature } => (s.doc.feature(feature.0).map(solidcraft_engine::browser_find::construction_sel), None),
                 AxisRef::Line { origin, dir } => (None, Some(crate::dialogs::line_axis_value(s, frame, origin, dir.0))),
                 // An edge or face that is gone stays the reference until another is picked.
                 AxisRef::Model { geo } => match crate::dialogs::model_axis_sel(s, geo) {
@@ -1670,7 +1706,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             let fill = std::iter::once(picked).chain(crate::dialogs_sweep::rail_sels(rails, s.active_sketch)).collect();
             (Surf::Loft { rail_fit: crate::dialogs_sweep::rail_fit_index(*rail_fit), continuity: *continuity }, fill)
         }
-        FeatureKind::SurfaceExtrude { sketch, profiles, curves, extent, to_next } => {
+        FeatureKind::SurfaceExtrude { sketch, profiles, curves, extent, to_next, .. } => {
             let sels = sheet_sels(app, sketch.0, profiles.as_ref(), curves);
             let direction = match extent.direction {
                 Direction::Positive => 0,
@@ -2048,6 +2084,41 @@ mod tests {
     /// their construction builds. Every level reads as its friendly name with its code after it
     /// ("Curvature (G2)", owner's decision of 2026-12-06) in each complete catalogue and the RTL
     /// ones, its hover line names the code, and the kit's word for it is the kernel's.
+    /// A saved level the construction does not offer (one another kernel left out, or that a
+    /// design kept) stays shown in the row and kept, never lowered to the lowest offered: Match
+    /// offers G1 to G3, and a G4 stays G4 until another level is chosen.
+    #[test]
+    fn a_saved_level_that_is_not_offered_stays_shown_and_kept() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.start", json!({"command": "surface.match"}));
+        h.frames(3);
+        if let Some(crate::dialogs::Dialog { kind: Kind::Surface(Surf::Match { order }), .. }) = h.app.dialog.as_mut() {
+            *order = Continuity::G4;
+        }
+        h.frames(3);
+        assert!(h.widget("Smooth curvature change (G4)").is_some(), "the saved level shows");
+        assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Match { order: Continuity::G4 })), "and is kept");
+        h.step(&json!({"click": {"handle": "dialog:Continuity"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "dialog:Continuity:Curvature (G2)"}})).unwrap();
+        h.frames(2);
+        assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Match { order: Continuity::G2 })), "an offered level is chosen");
+    }
+
+    /// A row that asks the kernel for its levels keeps a saved level outside them shown: Match
+    /// builds G1 to G3, and a saved G4 widens the run to it; nothing saved, or a level inside,
+    /// leaves the kernel's run.
+    #[test]
+    fn offered_levels_keep_a_saved_level_shown() {
+        assert_eq!(offered_keeping(Construction::Match, None), Levels::new(1, 3));
+        assert_eq!(offered_keeping(Construction::Match, Some(2)), Levels::new(1, 3));
+        assert_eq!(offered_keeping(Construction::Match, Some(4)), Levels::new(1, 4));
+        assert_eq!(offered_keeping(Construction::Extend, None), Levels::new(1, 2), "Tangent and Curvature beside Natural");
+        assert_eq!(offered_keeping(Construction::LoftEnds, None), Levels::new(0, 3), "a loft's ends, Position to Curvature change");
+        assert_eq!(offered_keeping(Construction::LoftEnds, Some(4)), Levels::new(0, 4));
+    }
+
     #[test]
     fn continuity_rows_name_the_level_then_its_code() {
         crate::i18n::install();

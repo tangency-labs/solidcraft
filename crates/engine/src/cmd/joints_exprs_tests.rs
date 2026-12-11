@@ -288,3 +288,33 @@ fn a_limit_given_one_end_keeps_no_expression() {
     let j = s.doc.assembly.joints.first().cloned().unwrap_or_else(|| panic!("no joint"));
     assert!(j.exprs.is_empty() && j.limits.first().copied().flatten().is_none(), "{j:?}");
 }
+
+/// #28018: a dialog sends an emptied Offset field as `""`. That is the field's default, like
+/// leaving it out, not an expression to refuse.
+#[test]
+fn an_empty_offset_or_angle_is_read_as_left_out() {
+    let z = |s: &Session| place(s, "B", Vec3::new(25.0, 5.0, 0.0)).z;
+    let first = |s: &Session| s.doc.assembly.joints.first().cloned().unwrap_or_else(|| panic!("no joint"));
+    // The joint the same picks give with those fields left out.
+    let mut plain = cubes();
+    run(&mut plain, "joint.create", json!({"type": "rigid", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}}));
+    let plain_joint = first(&plain);
+    for blank in ["", "  "] {
+        let mut s = cubes();
+        run(
+            &mut s,
+            "joint.create",
+            json!({"type": "rigid", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "offset": blank, "offset_x": blank, "offset_y": blank, "angle": blank}),
+        );
+        let j = first(&s);
+        assert_eq!((j.offset, j.offset_xy, j.angle), (plain_joint.offset, plain_joint.offset_xy, plain_joint.angle));
+        assert_eq!((j.offset, j.offset_xy), (0.0, [0.0, 0.0]));
+        assert_eq!((j.exprs.offset, j.exprs.offset_x, j.exprs.offset_y, j.exprs.angle), (None, None, None, None));
+        assert!(near(b_corner(&s), b_corner(&plain)), "{:?} {:?}", b_corner(&s), b_corner(&plain));
+        assert!((z(&s) - 10.0).abs() < 1e-6, "{}", z(&s));
+    }
+    // Text that is not blank and not an expression is still refused.
+    let mut s = cubes();
+    let e = s.execute("joint.create", &json!({"type": "rigid", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "offset": "5 +"}));
+    assert!(e.is_err(), "{e:?}");
+}

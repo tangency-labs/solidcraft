@@ -1323,6 +1323,28 @@ fn rebuilt_face_keeps_constraints_on_edges_that_survive_and_reports_the_rest() {
     assert!(solve(&mut sk).ok());
 }
 
+/// A rebuild that takes a projected edge away releases the pieces cut from it (#8979): they stay
+/// as ordinary curves of the sketch and no longer name a source.
+#[test]
+fn a_rebuild_that_loses_the_source_releases_its_pieces() {
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &chamfered(10.0, 2.0)).unwrap();
+    let cut_edge = LinkGeom::Line(Vec2::new(10.0, 8.0), Vec2::new(8.0, 10.0));
+    let source = sk.link_curves(&link).into_iter().find(|c| sk.curve_link_geom(*c) == Some(cut_edge.clone())).unwrap();
+    let source_id = sk.curves[source].id.clone();
+    let a = sk.add_point(Vec2::new(10.0, 8.0), None).unwrap();
+    let b = sk.add_point(Vec2::new(9.0, 9.0), None).unwrap();
+    let piece = sk.add_line_pts(a, b, None).unwrap();
+    let piece_id = sk.curves[piece].id.clone();
+    sk.curves[piece].cut_from = Some(source_id.clone());
+    assert!(sk.cut_source_of(source));
+    let update = sk.update_link_detail(&link, &square(10.0)).unwrap();
+    assert!(update.rebuilt);
+    assert!(sk.curve_index(&source_id).is_none(), "the chamfer edge is gone from the face");
+    let piece = sk.curve_index(&piece_id).expect("the piece stays where it lies");
+    assert!(sk.curves[piece].cut_from.is_none(), "and names no source");
+}
+
 /// A 0.5 mm chamfer cut into a corner of a 1000 mm face leaves two new points, each 0.5 mm from
 /// the old corner: neither is clearly the nearer, so neither takes its id. The constraint on the
 /// corner is reported dropped, not kept on one of the chamfer's ends. The other corners keep
@@ -1797,4 +1819,563 @@ fn a_saved_face_arc_keeps_its_two_curve_ids_when_read_whole() {
     assert_eq!(profiles.len(), 1);
     let minor_area = 12.5 * (std::f64::consts::FRAC_PI_2 - 1.0);
     assert!((profiles[0].area - minor_area).abs() < 1e-9);
+}
+
+/// `build_link` before #28863, to compare with: each new point and curve id searched the whole
+/// sketch (`add_point`, `fresh`).
+fn build_link_one_id_at_a_time(sk: &mut Sketch, id: &str, lay: &Layout) -> Result<Vec<Option<usize>>> {
+    if sk.curves.len().saturating_add(lay.curves.len()) > crate::limits::max_curves() {
+        return Err(SketchError::TooLarge);
+    }
+    let mut idx: Vec<Option<usize>> = vec![None; lay.pts.len()];
+    let mut point = |sk: &mut Sketch, li: usize| -> Result<usize> {
+        if let Some(Some(i)) = idx.get(li) {
+            return Ok(*i);
+        }
+        let p = lay.pts.get(li).copied().ok_or_else(|| SketchError::Invalid("link point".into()))?;
+        let i = sk.add_point(p, None)?;
+        if let Some(sp) = sk.points.get_mut(i) {
+            sp.fixed = true;
+            sp.link = Some(id.to_string());
+        }
+        if let Some(slot) = idx.get_mut(li) {
+            *slot = Some(i);
+        }
+        Ok(i)
+    };
+    for c in &lay.curves {
+        let (kind, prefix) = match *c {
+            LCurve::Line(a, b) => (CurveKind::Line { a: point(sk, a)?, b: point(sk, b)? }, "l"),
+            LCurve::Circle(c, r) => (CurveKind::Circle { c: point(sk, c)?, r }, "c"),
+            LCurve::Arc(c, a, b) => (CurveKind::Arc { c: point(sk, c)?, a: point(sk, a)?, b: point(sk, b)? }, "a"),
+            LCurve::Conic(a, b, x, rho) => (CurveKind::Conic { a: point(sk, a)?, b: point(sk, b)?, apex: point(sk, x)?, rho }, "n"),
+            LCurve::Ellipse(c, m, r) => (CurveKind::Ellipse { c: point(sk, c)?, m: point(sk, m)?, r }, "e"),
+            LCurve::Spline(a, b, f, n, control, degree, periodic, ref nurbs) => {
+                let mut pts = vec![point(sk, a)?];
+                for i in f..f + n {
+                    pts.push(point(sk, i)?);
+                }
+                pts.push(point(sk, b)?);
+                (CurveKind::Spline { pts, control, degree, periodic, nurbs: nurbs.clone(), handles: Vec::new() }, "s")
+            }
+        };
+        let cid = sk.fresh(prefix)?;
+        sk.curves.push(Curve {
+            id: cid,
+            kind,
+            construction: false,
+            reversed: false,
+            link: Some(id.to_string()),
+            centerline: false,
+            fixed: false,
+            infinite: false,
+            spline_handle_of: None,
+            spline_control_polygon_of: None,
+            cut_from: None,
+        });
+    }
+    for li in &lay.lone {
+        point(sk, *li)?;
+    }
+    Ok(idx)
+}
+
+/// #28863: building a link searched the whole sketch for each new point and curve id, so a long
+/// text took time in proportion to its size times the sketch's. A batch searches it for none and
+/// gives the same entities, ids and counters as before, past ids the counters would reuse too.
+#[test]
+fn a_link_gets_the_ids_one_at_a_time_gave_without_searching_the_sketch_for_them() {
+    let mut base = Sketch::new();
+    for id in ["p1", "p2", "l1", "c1", "a1", "n1", "e1", "s1"] {
+        base.add_point(Vec2::ZERO, Some(id)).unwrap();
+    }
+    let mut geom = crate::text_geometry("Ag8", Vec2::ZERO, 10.0, 0.0).unwrap();
+    geom.extend([
+        LinkGeom::Circle(Vec2::new(40.0, 0.0), 3.0),
+        LinkGeom::Arc { c: Vec2::new(50.0, 0.0), a: Vec2::new(53.0, 0.0), b: Vec2::new(50.0, 3.0) },
+        LinkGeom::Conic { a: Vec2::new(60.0, 0.0), apex: Vec2::new(62.0, 4.0), b: Vec2::new(64.0, 0.0), rho: 0.5 },
+        LinkGeom::Ellipse { c: Vec2::new(70.0, 0.0), major: Vec2::new(74.0, 0.0), minor: 2.0 },
+        LinkGeom::Spline {
+            pts: vec![Vec2::new(80.0, 0.0), Vec2::new(82.0, 3.0), Vec2::new(84.0, 0.0)],
+            control: false,
+            degree: 3,
+            periodic: false,
+            nurbs: None,
+        },
+        LinkGeom::Point(Vec2::new(90.0, 5.0)),
+    ]);
+    let lay = layout(&geom, LinkKind::Project).unwrap();
+    let (mut batched, mut one_by_one) = (base.clone(), base);
+    crate::tests::take_id_scans();
+    let made = batched.build_link("j1", &lay).unwrap();
+    assert_eq!(crate::tests::take_id_scans(), 0, "searches of the whole sketch for an id");
+    let before = build_link_one_id_at_a_time(&mut one_by_one, "j1", &lay).unwrap();
+    assert!(crate::tests::take_id_scans() >= lay.curves.len() + lay.pts.len(), "one search per entity before");
+    assert_eq!(made, before);
+    assert_eq!(batched, one_by_one, "the same entities and ids");
+    for prefix in ["p", "l", "c", "a", "n", "e", "s"] {
+        assert_eq!(batched.fresh(prefix).unwrap(), one_by_one.fresh(prefix).unwrap(), "the counters carry on alike");
+    }
+}
+
+/// The batch refuses the same point at the point limit, after the same entities.
+#[test]
+fn a_link_past_the_point_limit_is_refused_at_the_same_point_as_before() {
+    let max = crate::limits::max_points();
+    // With the origin, three points short of the limit: the square's first two sides fit, the
+    // third side's new corner is refused.
+    let mut base = Sketch::new();
+    {
+        let mut batch = base.batch();
+        for _ in 4..max {
+            batch.add_point(Vec2::ZERO, None).unwrap();
+        }
+    }
+    let lay = layout(&square(1.0), LinkKind::Project).unwrap();
+    let (mut batched, mut one_by_one) = (base.clone(), base);
+    assert!(matches!(batched.build_link("j1", &lay), Err(SketchError::TooLarge)));
+    assert!(matches!(build_link_one_id_at_a_time(&mut one_by_one, "j1", &lay), Err(SketchError::TooLarge)));
+    assert_eq!((batched.points.len(), batched.curves.len()), (max, 2));
+    assert_eq!(batched, one_by_one, "the same entities before the refusal");
+}
+
+/// #28652: `update_link_read` numbers the fresh layout's points with a table and finds the held
+/// points by binary search, where it scanned `order` and the link's points for each use.
+mod first_use {
+    use super::*;
+    use crate::tests::Lcg;
+
+    /// The numbering before #28652, kept as the reference: `order` by `contains`, each place by
+    /// `position`. `compared` counts the entries those scans read.
+    fn old_numbering(lay: &Layout, probe: &[usize], compared: &mut usize) -> (Vec<usize>, Vec<usize>) {
+        let mut order: Vec<usize> = Vec::new();
+        let mut find = |order: &[usize], i: usize| {
+            let hit = order.iter().position(|q| *q == i);
+            *compared += hit.map_or(order.len(), |k| k + 1);
+            hit
+        };
+        for c in &lay.curves {
+            let used: Vec<usize> = match *c {
+                LCurve::Line(a, b) => vec![a, b],
+                LCurve::Circle(c, _) => vec![c],
+                LCurve::Arc(c, a, b) => vec![c, a, b],
+                LCurve::Conic(a, b, x, _) => vec![a, b, x],
+                LCurve::Ellipse(c, m, _) => vec![c, m],
+                LCurve::Spline(a, b, f, n, ..) => std::iter::once(a).chain(f..f + n).chain([b]).collect(),
+            };
+            for i in used {
+                if find(&order, i).is_none() {
+                    order.push(i);
+                }
+            }
+        }
+        for i in &lay.lone {
+            if find(&order, *i).is_none() {
+                order.push(*i);
+            }
+        }
+        let places = probe.iter().map(|i| find(&order, *i).unwrap_or(usize::MAX)).collect();
+        (order, places)
+    }
+
+    fn new_numbering(lay: &Layout, probe: &[usize]) -> (Vec<usize>, Vec<usize>) {
+        let (order, place) = first_use_order(lay);
+        (order, probe.iter().map(|i| place.get(i).copied().unwrap_or(usize::MAX)).collect())
+    }
+
+    /// Random geometry on a coarse grid, so points are shared, repeated and dropped: every kind
+    /// of curve, lone points on curves and apart, repeated and degenerate lines, non-finite input.
+    fn random_geom(rng: &mut Lcg, n: usize) -> Vec<LinkGeom> {
+        let p = |rng: &mut Lcg| Vec2::new((rng.next() * 8.0).floor(), (rng.next() * 8.0).floor());
+        (0..n)
+            .map(|_| match (rng.next() * 9.0) as usize {
+                0 => LinkGeom::Line(p(rng), p(rng)),
+                1 => LinkGeom::Circle(p(rng), 1.0 + rng.next()),
+                2 => {
+                    let c = p(rng);
+                    LinkGeom::Arc { c, a: c + Vec2::new(2.0, 0.0), b: c + Vec2::new(0.0, 2.0) }
+                }
+                3 => LinkGeom::Conic { a: p(rng), apex: p(rng) + Vec2::new(0.5, 0.5), b: p(rng), rho: 0.5 },
+                4 => LinkGeom::Ellipse { c: p(rng), major: p(rng) + Vec2::new(0.25, 0.0), minor: 0.5 },
+                5 => {
+                    let pts = (0..2 + (rng.next() * 4.0) as usize).map(|_| p(rng) + Vec2::new(rng.next(), rng.next())).collect();
+                    LinkGeom::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None }
+                }
+                6 => LinkGeom::Point(p(rng)),
+                7 => LinkGeom::Line(Vec2::new(f64::NAN, 0.0), p(rng)),
+                _ => LinkGeom::Line(Vec2::ZERO, Vec2::new(1.0, 0.0)),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_table_numbers_points_as_the_scans_did() {
+        let mut rng = Lcg(28652);
+        let mut layouts = 0;
+        for round in 0..300 {
+            let geom = random_geom(&mut rng, 1 + round % 40);
+            for kind in [LinkKind::Project, LinkKind::Intersect] {
+                let Ok(lay) = layout(&geom, kind) else { continue };
+                // Every point, and indices past the end that neither numbering holds.
+                let probe: Vec<usize> = (0..lay.pts.len() + 3).chain([usize::MAX]).collect();
+                assert_eq!(new_numbering(&lay, &probe), old_numbering(&lay, &probe, &mut 0), "round {round} {kind:?}");
+                layouts += 1;
+            }
+        }
+        assert!(layouts > 500);
+        let empty = Layout { pts: Vec::new(), lone: Vec::new(), curves: Vec::new() };
+        assert_eq!(new_numbering(&empty, &[0]), (Vec::new(), vec![usize::MAX]));
+    }
+
+    /// A long chain of conics (a line of text's outline, say) moved: the link keeps its curves
+    /// and points, each at its fresh place, and the numbering looks each use up once.
+    #[test]
+    fn a_moved_long_chain_keeps_its_entities_and_is_numbered_in_linear_work() {
+        let chain = |by: Vec2| -> Vec<LinkGeom> {
+            (0..4000)
+                .map(|k| {
+                    let x = f64::from(k);
+                    LinkGeom::Conic { a: Vec2::new(x, 0.0) + by, apex: Vec2::new(x + 0.5, 0.5) + by, b: Vec2::new(x + 1.0, 0.0) + by, rho: 0.5 }
+                })
+                .collect()
+        };
+        let mut sk = Sketch::new();
+        // A point of the sketch's own first, and a second link after: the link's points are a
+        // run in the middle of the sketch's.
+        sk.add_point(Vec2::new(-5.0, -5.0), None).unwrap();
+        let link = sk.add_link(LinkKind::Project, LinkSource::Edge { body: "Label".into(), at: Vec3::ZERO }, &chain(Vec2::ZERO)).unwrap();
+        sk.add_link(LinkKind::Project, LinkSource::Edge { body: "Other".into(), at: Vec3::ZERO }, &square(50.0)).unwrap();
+        let points = sk.link_points(&link);
+        assert_eq!(points.len(), 8001);
+        for pi in 0..sk.points.len() {
+            assert_eq!(points.binary_search(&pi).ok(), points.iter().position(|q| *q == pi));
+        }
+        let ids = |sk: &Sketch| sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect::<Vec<_>>();
+        let before = (ids(&sk), sk.link_points(&link));
+        let by = Vec2::new(0.25, 0.75);
+        let fresh = chain(by);
+        ORDER_LOOKUPS.with(|n| n.set(0));
+        let update = sk.update_link_detail(&link, &fresh).unwrap();
+        let lookups = ORDER_LOOKUPS.with(std::cell::Cell::get);
+        assert!(!update.rebuilt && update.dropped.is_empty());
+        assert_eq!((ids(&sk), sk.link_points(&link)), before);
+        for (ci, g) in sk.link_curves(&link).into_iter().zip(&fresh) {
+            let (CurveKind::Conic { a, b, apex, .. }, LinkGeom::Conic { a: fa, apex: fx, b: fb, .. }) = (&sk.curves[ci].kind, g) else { panic!() };
+            assert_eq!((sk.points[*a].pos, sk.points[*b].pos, sk.points[*apex].pos), (*fa, *fb, *fx));
+        }
+        // Three uses per conic, once each; the scans read about half the order per use.
+        let lay = layout(&fresh, LinkKind::Project).unwrap();
+        let mut compared = 0;
+        let probe: Vec<usize> = lay.curves.iter().flat_map(curve_points).collect();
+        assert_eq!(new_numbering(&lay, &probe), old_numbering(&lay, &probe, &mut compared));
+        println!("first-use numbering of 4000 conics: {lookups} table lookups, the scans read {compared} entries");
+        assert_eq!(lookups, 12_000);
+        assert!(compared > 1000 * lookups, "{compared}");
+    }
+}
+
+#[test]
+fn renewing_a_face_link_refuses_curves_made_construction_or_followed_by_a_text() {
+    // A reading the held one cannot be matched to (`ambiguous_face_refresh_preserves_last_geometry_and_marks_link_lost`).
+    let (held, fresh) = (ring(true, 10.0, 9.9), ring(false, 10.0, 2.0));
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &held).unwrap();
+    assert!(sk.renew_unheld_link(&link, &fresh, &[]).unwrap().rebuilt);
+    assert!(!sk.link(&link).unwrap().lost);
+    for hold in ["construction", "text path"] {
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, face(), &held).unwrap();
+        let first = sk.link_curves(&link)[0];
+        if hold == "construction" {
+            sk.curves.get_mut(first).unwrap().construction = true;
+        } else {
+            let style = crate::TextStyle { path: Some(sk.curves[first].id.clone()), ..Default::default() };
+            let text = LinkSource::Text { text: "O".into(), at: Vec2::ZERO, height: 1.0, angle: 0.0, font: None, style, exprs: Default::default() };
+            sk.add_link(LinkKind::Text, text, &[LinkGeom::Circle(Vec2::new(30.0, 0.0), 0.5)]).unwrap();
+        }
+        let before = sk.clone();
+        assert!(sk.renew_unheld_link(&link, &fresh, &[]).is_err(), "{hold}");
+        assert_eq!(sk, before, "{hold}");
+    }
+}
+
+/// #29086: a projected face whose `curve_edges` has unique persistent names for most edges and
+/// empty names for a few unnamed curves (such as small corner fillets) must still match the face
+/// across a parameter resize instead of discarding all names, rebuilding with fresh arc ids, and
+/// dropping `PointOnCurve` constraints on the projected arcs.
+#[test]
+fn partially_named_face_keeps_arc_ids_and_constraints_across_resize_and_rebuild() {
+    // Quarter-ring plate with two small corner arcs (radius 4) and two big concentric arcs
+    // (inner radius `r_in`, outer radius `r_out`), plus connecting straight segments (12 curves).
+    let quarter_ring = |r_in: f64, r_out: f64, flip_line: bool| -> (Vec<LinkGeom>, Vec<String>) {
+        let cr = 4.0;
+        let line = |a: Vec2, b: Vec2, flip: bool| if flip { LinkGeom::Line(b, a) } else { LinkGeom::Line(a, b) };
+        let p0 = Vec2::new(r_in, 0.0);
+        let p1 = Vec2::new(r_out - cr, 0.0);
+        let p2 = Vec2::new(r_out, cr);
+        let c_br = Vec2::new(r_out - cr, cr);
+        let p3 = Vec2::new(r_out, 10.0);
+        let p4 = Vec2::new(10.0, r_out);
+        let p5 = Vec2::new(cr, r_out);
+        let p6 = Vec2::new(0.0, r_out - cr);
+        let c_tl = Vec2::new(cr, r_out - cr);
+        let p7 = Vec2::new(0.0, r_in);
+        let m_bot = Vec2::new((r_in + r_out - cr) * 0.5, 0.0);
+        let m_top = Vec2::new(0.0, (r_in + r_out - cr) * 0.5);
+        let geom = vec![
+            LinkGeom::Arc { c: Vec2::ZERO, a: p3, b: p4 },
+            LinkGeom::Arc { c: Vec2::ZERO, a: p0, b: p7 },
+            LinkGeom::Arc { c: c_br, a: p1, b: p2 },
+            LinkGeom::Arc { c: c_tl, a: p5, b: p6 },
+            line(p0, m_bot, flip_line),
+            LinkGeom::Line(m_bot, p1),
+            LinkGeom::Line(p2, p3),
+            LinkGeom::Line(p4, p5),
+            LinkGeom::Line(p6, m_top),
+            LinkGeom::Line(m_top, p7),
+        ];
+        let names = vec![
+            "F8:side:a1|F8:top".into(),
+            "F8:side:a2|F8:top".into(),
+            String::new(),
+            String::new(),
+            "F8:side:l1|F8:top".into(),
+            "F8:side:l2|F8:top".into(),
+            "F8:side:l3|F8:top".into(),
+            "F8:side:l4|F8:top".into(),
+            "F8:side:l5|F8:top".into(),
+            "F8:side:l6|F8:top".into(),
+        ];
+        (geom, names)
+    };
+
+    let (initial, initial_names) = quarter_ring(60.0, 80.0, false);
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &initial).unwrap();
+    sk.set_link_curve_edges(&link, &initial, &initial_names);
+    let initial_ids: Vec<String> = sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect();
+    let outer_arc = sk.link_curves(&link)[0];
+    let inner_arc = sk.link_curves(&link)[1];
+
+    // Tie 4 user points onto the two big projected arcs via PointOnCurve.
+    let mut held_pts = Vec::new();
+    for (arc_idx, r, ang) in [
+        (outer_arc, 80.0_f64.det_hypot(10.0), 0.5_f64),
+        (outer_arc, 80.0_f64.det_hypot(10.0), 1.0_f64),
+        (inner_arc, 60.0_f64, 0.5_f64),
+        (inner_arc, 60.0_f64, 1.0_f64),
+    ] {
+        let p = sk.add_point(Vec2::new(r * ang.det_cos(), r * ang.det_sin()), None).unwrap();
+        sk.add_constraint(ConstraintKind::PointOnCurve { p, c: arc_idx }, None).unwrap();
+        held_pts.push((sk.points[p].id.clone(), arc_idx == outer_arc));
+    }
+    assert_eq!(sk.constraints.len(), 4);
+
+    // Case 1: shrink parameter strongly (60..80 -> 25..45) with curves arriving in a rotated order
+    // and one named line reversed end-for-end. Must update in place with zero dropped constraints.
+    let mut sk_resize = sk.clone();
+    let (resized, resized_names) = quarter_ring(25.0, 45.0, true);
+    let shift = 3;
+    let fresh: Vec<LinkGeom> = (0..resized.len()).map(|i| resized[(i + shift) % resized.len()].clone()).collect();
+    let fresh_names: Vec<String> = (0..resized_names.len()).map(|i| resized_names[(i + shift) % resized_names.len()].clone()).collect();
+    let update = sk_resize.update_link_named_detail(&link, &fresh, &fresh_names).unwrap();
+    assert!(!update.rebuilt, "partially named same-topology resize should update in place, not rebuild");
+    assert!(update.dropped.is_empty(), "no constraints should be dropped: {:?}", update.dropped);
+    let after_ids: Vec<String> = sk_resize.link_curves(&link).iter().map(|c| sk_resize.curves[*c].id.clone()).collect();
+    assert_eq!(after_ids, initial_ids, "every curve (named and unnamed) keeps its id");
+    assert_eq!(sk_resize.link(&link).unwrap().curve_edges, initial_names);
+    assert_eq!(sk_resize.constraints.len(), 4);
+    assert!(solve(&mut sk_resize).ok());
+    let new_r_out = 45.0_f64.det_hypot(10.0);
+    for (pid, is_outer) in &held_pts {
+        let pos = sk_resize.points[sk_resize.point_index(pid).unwrap()].pos;
+        let want = if *is_outer { new_r_out } else { 25.0 };
+        assert!((pos.len() - want).abs() < 1e-6, "{pid}: radius {} vs {want}", pos.len());
+    }
+
+    // Case 2: genuine topology change (extra split on a named line -> 11 curves, forcing rebuild)
+    // combined with the same large parameter resize (60..80 -> 25..45). The uniquely named arcs
+    // must keep their ids and all 4 PointOnCurve constraints must survive the rebuild.
+    let mut sk_rebuild = sk;
+    let (mut changed, mut changed_names) = quarter_ring(25.0, 45.0, false);
+    // Split line index 5 (`F8:side:l2|F8:top`) into two segments so curve count changes (10 -> 11).
+    let LinkGeom::Line(la, lb) = changed[5] else { panic!() };
+    let mid = la.lerp(lb, 0.5);
+    changed[5] = LinkGeom::Line(la, mid);
+    changed.push(LinkGeom::Line(mid, lb));
+    changed_names[5] = "F8:side:l2a|F8:top".into();
+    changed_names.push("F8:side:l2b|F8:top".into());
+    let update = sk_rebuild.update_link_named_detail(&link, &changed, &changed_names).unwrap();
+    assert!(update.rebuilt);
+    assert!(update.dropped.is_empty(), "named resized arcs should keep PointOnCurve across rebuild: {:?}", update.dropped);
+    assert!(sk_rebuild.curve_index(&initial_ids[0]).is_some(), "outer arc keeps id {}", initial_ids[0]);
+    assert!(sk_rebuild.curve_index(&initial_ids[1]).is_some(), "inner arc keeps id {}", initial_ids[1]);
+    assert_eq!(sk_rebuild.constraints.len(), 4);
+    assert!(solve(&mut sk_rebuild).ok());
+
+    // Case 3: safety control — two isolated unnamed sibling holes that both move ambiguously
+    // (rotating 90 deg) must NOT be guessed by partial-name matching.
+    let plate = |c1: Vec2, c2: Vec2| {
+        let mut g = square(10.0);
+        g.push(LinkGeom::Circle(c1, 1.0));
+        g.push(LinkGeom::Circle(c2, 1.0));
+        g
+    };
+    let partial_hole_names: Vec<String> = ["o0", "o1", "o2", "o3", "", ""].map(String::from).to_vec();
+    let mut amb = Sketch::new();
+    let h0 = plate(Vec2::new(-3.0, 0.0), Vec2::new(3.0, 0.0));
+    let hlink = amb.add_link(LinkKind::Project, face(), &h0).unwrap();
+    amb.set_link_curve_edges(&hlink, &h0, &partial_hole_names);
+    let saved_amb = amb.clone();
+    let h1 = plate(Vec2::new(0.0, -3.0), Vec2::new(0.0, 3.0));
+    assert!(amb.update_link_named(&hlink, &h1, &partial_hole_names).is_err());
+    assert!(amb.link(&hlink).unwrap().lost);
+    assert_eq!(amb.points, saved_amb.points);
+    assert_eq!(amb.curves, saved_amb.curves);
+
+    // Case 4: stationary isolated unnamed hole alongside resized named outer edges IS matched
+    // unambiguously by exact unchanged geometry.
+    let mut stat = saved_amb;
+    let h_resized = {
+        let mut g = square(25.0);
+        g.push(LinkGeom::Circle(Vec2::new(-3.0, 0.0), 1.0));
+        g.push(LinkGeom::Circle(Vec2::new(3.0, 0.0), 1.0));
+        g
+    };
+    let stat_ids: Vec<String> = stat.link_curves(&hlink).iter().map(|c| stat.curves[*c].id.clone()).collect();
+    assert_eq!(stat.update_link_named(&hlink, &h_resized, &partial_hole_names).map_err(|e| e.to_string()), Ok(false));
+    assert_eq!(stat.link_curves(&hlink).iter().map(|c| stat.curves[*c].id.clone()).collect::<Vec<_>>(), stat_ids);
+
+    // Case 5: rounded-end quarter-ring slot — two named concentric arcs bridged directly by two
+    // unnamed semicircular end-arcs. Arc start/end roles distinguish the two unnamed caps even
+    // when both bridge the exact same pair of named arcs.
+    let slot_ring = |r_in: f64, r_out: f64| -> (Vec<LinkGeom>, Vec<String>) {
+        let r_mid = 0.5 * (r_in + r_out);
+        let geom = vec![
+            LinkGeom::Arc { c: Vec2::ZERO, a: Vec2::new(r_out, 0.0), b: Vec2::new(0.0, r_out) },
+            LinkGeom::Arc { c: Vec2::ZERO, a: Vec2::new(r_in, 0.0), b: Vec2::new(0.0, r_in) },
+            LinkGeom::Arc { c: Vec2::new(r_mid, 0.0), a: Vec2::new(r_in, 0.0), b: Vec2::new(r_out, 0.0) },
+            LinkGeom::Arc { c: Vec2::new(0.0, r_mid), a: Vec2::new(0.0, r_out), b: Vec2::new(0.0, r_in) },
+        ];
+        let names = vec!["F8:side:a1|F8:top".into(), "F8:side:a2|F8:top".into(), String::new(), String::new()];
+        (geom, names)
+    };
+    let (s0, s0_names) = slot_ring(60.0, 80.0);
+    let mut ssk = Sketch::new();
+    let slink = ssk.add_link(LinkKind::Project, face(), &s0).unwrap();
+    ssk.set_link_curve_edges(&slink, &s0, &s0_names);
+    let sids: Vec<String> = ssk.link_curves(&slink).iter().map(|c| ssk.curves[*c].id.clone()).collect();
+    let (s1, s1_names) = slot_ring(20.0, 40.0);
+    let s1_rev: Vec<LinkGeom> = s1.into_iter().rev().collect();
+    let s1_names_rev: Vec<String> = s1_names.into_iter().rev().collect();
+    let update = ssk.update_link_named_detail(&slink, &s1_rev, &s1_names_rev).unwrap();
+    assert!(!update.rebuilt);
+    assert!(update.dropped.is_empty());
+    assert_eq!(ssk.link_curves(&slink).iter().map(|c| ssk.curves[*c].id.clone()).collect::<Vec<_>>(), sids);
+
+    // Case 6: named circle A moves while a new unnamed circle B takes A's old centre in a rebuild.
+    // Both the saved curve ID and constraints (PointOnCurve) must resolve consistently to A.
+    let mut csk = Sketch::new();
+    let c0 = vec![LinkGeom::Circle(Vec2::new(0.0, 0.0), 5.0)];
+    let c0_names = vec!["hole-A".to_string()];
+    let clink = csk.add_link(LinkKind::Project, face(), &c0).unwrap();
+    csk.set_link_curve_edges(&clink, &c0, &c0_names);
+    let old_a_idx = csk.link_curves(&clink)[0];
+    let old_a_id = csk.curves[old_a_idx].id.clone();
+    let rider = csk.add_point(Vec2::new(5.0, 0.0), None).unwrap();
+    csk.add_constraint(ConstraintKind::PointOnCurve { p: rider, c: old_a_idx }, None).unwrap();
+    let c1 = vec![LinkGeom::Circle(Vec2::new(0.0, 0.0), 5.0), LinkGeom::Circle(Vec2::new(30.0, 0.0), 5.0)];
+    let c1_names = vec!["hole-B".to_string(), "hole-A".to_string()];
+    let update = csk.update_link_named_detail(&clink, &c1, &c1_names).unwrap();
+    assert!(update.rebuilt);
+    assert!(update.dropped.is_empty());
+    let new_a_idx = csk.curve_index(&old_a_id).expect("hole-A kept its saved curve id");
+    let CurveKind::Circle { c: centre_a, .. } = csk.curves[new_a_idx].kind else { panic!("expected circle") };
+    assert!(csk.points[centre_a].pos.dist(Vec2::new(30.0, 0.0)) < 1e-9, "saved id followed named hole-A");
+    assert!(
+        csk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::PointOnCurve { c, .. } if c == new_a_idx)),
+        "PointOnCurve must point to the same curve as saved id (hole-A, not hole-B): {:?}",
+        csk.constraints
+    );
+
+    // Case 7: a lone named line moves and reverses `(0,0)->(4,0)` to `(4,10)->(0,10)` in a
+    // rebuild. Because its traversal direction is unknown, an offset referencing it is reported as
+    // unresolved instead of silently flipping to the opposite side.
+    let mut osk = Sketch::new();
+    let l0 = vec![LinkGeom::Line(Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0))];
+    let l0_names = vec!["edge-1".to_string()];
+    let olink = osk.add_link(LinkKind::Intersect, face(), &l0).unwrap();
+    osk.set_link_curve_edges(&olink, &l0, &l0_names);
+    let src_id = osk.curves[osk.link_curves(&olink)[0]].id.clone();
+    let out = osk.add_line(Vec2::new(0.0, 1.0), Vec2::new(4.0, 1.0), None, None, None).unwrap();
+    let out_id = osk.curves[out].id.clone();
+    osk.offsets.push(crate::offset::OffsetChain {
+        sources: vec![(src_id.clone(), true)],
+        outputs: vec![out_id],
+        distance: 1.0,
+        closed: false,
+        topology: None,
+    });
+    osk.refresh_offsets().unwrap();
+    let l1 = vec![LinkGeom::Line(Vec2::new(4.0, 10.0), Vec2::new(0.0, 10.0)), LinkGeom::Line(Vec2::new(20.0, 0.0), Vec2::new(24.0, 0.0))];
+    let l1_names = vec!["edge-1".to_string(), "edge-2".to_string()];
+    osk.update_link_named_detail(&olink, &l1, &l1_names).unwrap();
+    assert!(osk.curve_index(&src_id).is_some(), "curve id itself is preserved");
+    assert!(osk.refresh_offsets().is_err(), "offset must report unresolved when moved line direction is unknown");
+
+    // Case 8: a named spline reversed with a different degree (or reversed with the same degree)
+    // must NOT be updated in place by `named_point_map` so a constraint on its left end cannot
+    // jump to the opposite end.
+    let mut spl = Sketch::new();
+    let sp0 = vec![LinkGeom::Spline {
+        pts: vec![Vec2::new(0.0, 0.0), Vec2::new(5.0, 1.0), Vec2::new(10.0, 0.0)],
+        control: true,
+        degree: 2,
+        periodic: false,
+        nurbs: None,
+    }];
+    let sp_names = vec!["spl-1".to_string()];
+    let splink = spl.add_link(LinkKind::Project, face(), &sp0).unwrap();
+    spl.set_link_curve_edges(&splink, &sp0, &sp_names);
+    let CurveKind::Spline { pts: ref sp_pts, .. } = spl.curves[spl.link_curves(&splink)[0]].kind else {
+        panic!("expected spline");
+    };
+    let left_end = sp_pts[0];
+    let pin = spl.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    spl.add_constraint(ConstraintKind::Coincident { p: pin, q: left_end }, None).unwrap();
+    let sp1 = vec![LinkGeom::Spline {
+        pts: vec![Vec2::new(10.0, 0.0), Vec2::new(5.0, 2.0), Vec2::new(0.0, 0.0)],
+        control: true,
+        degree: 1,
+        periodic: false,
+        nurbs: None,
+    }];
+    let update = spl.update_link_named_detail(&splink, &sp1, &sp_names).unwrap();
+    assert!(update.rebuilt, "reversed/re-degreed spline must take the rebuild path, not in-place index pairing");
+    assert!(solve(&mut spl).ok());
+    let pin_now = spl.points[pin].pos;
+    assert!(pin_now.dist(Vec2::new(0.0, 0.0)) < 1e-6, "left-end constraint stayed at x=0, not x=10: {pin_now:?}");
+
+    // Case 9: far from the origin (`x = 1_000_000`), two unnamed holes spaced 0.5 mm apart that
+    // both shift 0.9 mm must NOT pass Pass B's exact-geometry fallback (unscaled tolerance).
+    let far = |shift: f64, half: f64| {
+        let cx = 1_000_000.0;
+        vec![
+            LinkGeom::Line(Vec2::new(cx - half, -half), Vec2::new(cx + half, -half)),
+            LinkGeom::Line(Vec2::new(cx + half, -half), Vec2::new(cx + half, half)),
+            LinkGeom::Line(Vec2::new(cx + half, half), Vec2::new(cx - half, half)),
+            LinkGeom::Line(Vec2::new(cx - half, half), Vec2::new(cx - half, -half)),
+            LinkGeom::Circle(Vec2::new(cx - 0.25 + shift, 0.0), 0.1),
+            LinkGeom::Circle(Vec2::new(cx + 0.25 + shift, 0.0), 0.1),
+        ]
+    };
+    let mut fsk = Sketch::new();
+    let f0 = far(0.0, 2.0);
+    let flink = fsk.add_link(LinkKind::Project, face(), &f0).unwrap();
+    fsk.set_link_curve_edges(&flink, &f0, &partial_hole_names);
+    let saved_fsk = fsk.clone();
+    let f1 = far(0.9, 4.0);
+    assert!(fsk.update_link_named(&flink, &f1, &partial_hole_names).is_err(), "0.9 mm shift at x=1e6 must not match as stationary");
+    assert_eq!(fsk.points, saved_fsk.points);
+    assert_eq!(fsk.curves, saved_fsk.curves);
 }
