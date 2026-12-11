@@ -12890,9 +12890,22 @@ fn recipe_of(tools: &[Traced]) -> Option<u64> {
 /// Many cut tools clear of each other (a pattern's copies, the circles of a vent field in one
 /// sketch) as one tool of many pieces, so the target is cut once instead of rebuilding an ever
 /// more complex body for every tool (#261, #368). Tools that may meet are left as they are.
-/// More than [`MAX_JOINED_TOOLS`] tools are joined in even groups, one tool for each (#8765).
+/// Whole sets proved apart bypass the historical group cap. Other sets retain
+/// even groups of at most [`MAX_JOINED_TOOLS`] tools (#8765).
 fn clear_tools_as_one(tools: Vec<Traced>) -> Result<Vec<Traced>> {
     let limit = joined_tools_limit().max(1);
+    // Prove separation for the whole set before imposing the historical group cap.
+    // This keeps the target out of every intermediate union and preserves each
+    // tool's face lineage through the existing disjoint-union operation.
+    if limit > 1 && tools.len() > limit {
+        let operands: Vec<&Traced> = tools.iter().collect();
+        if let Some(mut one) = union_all_apart(&operands) {
+            one.recipe = recipe_of(&tools);
+            #[cfg(test)]
+            cost_tests::count(|c| c.cut_tools += 1);
+            return Ok(vec![one]);
+        }
+    }
     if tools.len() <= limit {
         return clear_group_as_one(tools);
     }
