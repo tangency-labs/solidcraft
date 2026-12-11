@@ -532,6 +532,8 @@ struct Agent {
     notification_sink: Option<NotificationSink>,
     /// Bounded queue of notifications awaiting flush in `serve` or `take_notifications`.
     pending_notifications: VecDeque<Value>,
+    /// Where each step that gets a `delta` is logged (`--step-log`).
+    step_log: Option<crate::StepLog>,
     /// True while [`Server::serve`] manages remote change subscriptions, avoiding a redundant
     /// synchronous `document.revision` baseline probe inside `on_initialized` / `subscribe_resource`.
     defer_remote_baseline: bool,
@@ -733,7 +735,7 @@ impl Tools for Agent {
             self.ensure_design_baseline();
         }
         let options = self.listed;
-        let ctx = CallContext { progress: progress.cloned(), cancel: self.cancel.clone() };
+        let ctx = CallContext { progress: progress.cloned(), cancel: self.cancel.clone(), step_log: self.step_log.clone() };
         self.backend.set_progress(progress.cloned());
         self.backend.set_cancel_flag(self.cancel.clone());
         let backend = self.backend.as_mut();
@@ -943,6 +945,7 @@ impl Server {
             own_tabs: true,
             notification_sink: None,
             pending_notifications: VecDeque::new(),
+            step_log: None,
             defer_remote_baseline: false,
             #[cfg(not(target_arch = "wasm32"))]
             remote_call_succeeded: false,
@@ -973,6 +976,11 @@ impl Server {
     /// turn an option on too ([`Server::options`]).
     pub fn with_options(mut self, options: Options) -> Self {
         self.inner.tools().options = options;
+        self
+    }
+    /// Log each step that gets a `delta` to `log` (`--step-log`, `crate::step_log`).
+    pub fn with_step_log(mut self, log: Option<crate::StepLog>) -> Self {
+        self.inner.tools().step_log = log;
         self
     }
     /// Attach a sink that receives every server-to-client JSON-RPC notification as it is emitted.

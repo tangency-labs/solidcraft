@@ -1386,3 +1386,159 @@ fn compact_planar_faces_beside_a_curved_one_keep_the_mesh_closed() {
     let (vc, vs) = (enclosed_volume(&wc), enclosed_volume(&ws));
     assert!((vc - vs).abs() < 1e-6 * vs, "{vc} against {vs}");
 }
+
+/// Face `face` on the bilinear patch of its plane over `domain`, a rational spline with the
+/// plane's own (u, v), so its pcurves stay as they are.
+fn on_a_patch(face: &mut brep::Face, domain: [[f64; 2]; 2]) {
+    let (plane, _) = super::surface::eval_surface(&face.surface, domain).expect("a plane");
+    let corner = |u: f64, v: f64| {
+        let p = plane.derivs(u, v).expect("evaluates").0;
+        [p.x, p.y, p.z, 1.0]
+    };
+    let [[u0, u1], [v0, v1]] = domain;
+    face.domain = domain;
+    face.surface = brep::Surface::RationalSpline {
+        u_knots: vec![u0, u0, u1, u1],
+        v_knots: vec![v0, v0, v1, v1],
+        homogeneous: vec![vec![corner(u0, v0), corner(u0, v1)], vec![corner(u1, v0), corner(u1, v1)]],
+    };
+}
+
+fn straight([t0, t1]: [f64; 2], from: [f64; 2], to: [f64; 2]) -> brep::Curve2 {
+    brep::Curve2::Spline { knots: vec![t0, t0, t1, t1], points: vec![from, to] }
+}
+
+/// The mesh of `b`, a box of 10 x 20 x 30 with something of no volume added: closed, and the
+/// box's volume.
+fn meshes_as_the_box(b: &brep::Brep, what: &str) -> WeldedMesh {
+    let (plan, _) = meshed(b, &MeshSpec::chord(0.01), 1400f64.sqrt(), None);
+    let (w, refused) = plan.welded().unwrap();
+    assert!(refused.is_empty(), "{what}: {refused:?}");
+    assert_closed(&w, what);
+    let volume = enclosed_volume(&w);
+    assert!((volume - 6000.0).abs() < 1e-6, "{what}: volume {volume}");
+    w
+}
+
+/// A box whose edge is two straight edges between the same two vertices with a sliver face
+/// between them, 0.02 mm wide at one end, where that vertex's tolerance takes in its short side
+/// (a STEP file's sliver faces, imported). A straight edge's nodes lie evenly between its
+/// vertices, so both edges have the same ones and every triangle of the sliver has two corners
+/// on one point: the body was refused ("triangulation does not follow the boundary"). The
+/// sliver has no triangles, and the faces either side of it meet along the edges' nodes.
+#[test]
+fn a_sliver_between_two_lines_on_the_same_vertices_meshes_closed() {
+    const GAP: f64 = 0.02;
+    for patch in [false, true] {
+        let what = if patch { "a rational spline sliver" } else { "a plane sliver" };
+        let mut b = record(&make_box([0.0; 3], [10.0, 20.0, 30.0]).expect("box"));
+        let sliver = b.faces.len() as u32;
+        let twin = b.edges.len() as u32;
+        let first = b.edges[0].clone();
+        let [p, q] = first.vertices.map(|v| b.vertices[v as usize].point).map(|[x, y, z]| P::new(x, y, z));
+        let length = length(sub(q, p));
+        let along = (q - p) * (1.0 / length);
+        let across = if along.x.abs() < 0.5 { P::new(1.0, 0.0, 0.0) } else { P::new(0.0, 1.0, 0.0) };
+        let xyz = |p: P| [p.x, p.y, p.z];
+        b.vertices[first.vertices[1] as usize].tolerance = GAP;
+        // The second edge, in the place of the first on the second of its faces.
+        let moved = first.uses[1];
+        let used = |face: u32, position: u32, upper: bool| brep::EdgeUseRef { face, r#loop: 0, position, upper };
+        let brep::Loop::Edges { edges } = &mut b.faces[moved.face as usize].loops[moved.r#loop as usize] else { panic!("edges") };
+        edges[moved.position as usize].edge = twin;
+        b.edges[0].uses[1] = used(sliver, 0, false);
+        b.edges.push(brep::Edge {
+            curve: brep::Curve::Line { start: xyz(p), end: xyz(q + across * GAP) },
+            nurbs: None,
+            interval: [0.0, 1.0],
+            uses: vec![moved, used(sliver, 1, true)],
+            ..first.clone()
+        });
+        let brep::Loop::Edges { edges } = &mut b.faces[moved.face as usize].loops[moved.r#loop as usize] else { panic!("edges") };
+        // That face's pcurve of it, on the second edge's interval.
+        let brep::Curve2::Spline { knots, points } = &edges[moved.position as usize].pcurve else { panic!("a line's pcurve") };
+        assert_eq!((knots.len(), points.len()), (4, 2));
+        edges[moved.position as usize].pcurve = straight([0.0, 1.0], points[0], points[1]);
+        let mut face = brep::Face {
+            surface: brep::Surface::Plane { origin: xyz(p), u_axis: xyz(along), v_axis: xyz(across) },
+            nurbs: None,
+            domain: [[0.0, length], [0.0, GAP]],
+            loops: vec![brep::Loop::Edges {
+                edges: vec![
+                    brep::OrientedEdge { edge: 0, forward: true, pcurve: straight(first.interval, [0.0, 0.0], [length, 0.0]) },
+                    brep::OrientedEdge { edge: twin, forward: false, pcurve: straight([0.0, 1.0], [0.0, 0.0], [length, GAP]) },
+                ],
+            }],
+        };
+        if patch {
+            on_a_patch(&mut face, [[0.0, length], [0.0, GAP]]);
+        }
+        b.faces.push(face);
+        let Some(brep::Shell::Faces { faces, .. }) = b.shells.first_mut() else { panic!("a shell of faces") };
+        faces.push(brep::OrientedFace { face: sliver, forward: true });
+        let w = meshes_as_the_box(&b, what);
+        assert!(!w.tri_face.contains(&sliver), "{what}: no area in space");
+    }
+}
+
+/// A box with a face whose loop runs out from a corner, away from the face, and straight back (a
+/// seam line a STEP file keeps past the face's trim): the line has the face on neither side, so
+/// no triangle, and the body was refused ("triangulation does not follow the boundary").
+#[test]
+fn a_line_run_out_of_a_face_and_back_bounds_nothing() {
+    for patch in [false, true] {
+        let what = if patch { "a rational spline face" } else { "a plane face" };
+        let mut b = record(&make_box([0.0; 3], [10.0, 20.0, 30.0]).expect("box"));
+        let (spur, tip) = (b.edges.len() as u32, b.vertices.len() as u32);
+        let face = &mut b.faces[0];
+        let (plane, _) = super::surface::eval_surface(&face.surface, face.domain).expect("a plane");
+        let [[u0, u1], [v0, v1]] = face.domain;
+        let brep::Loop::Edges { edges } = &mut face.loops[0] else { panic!("edges") };
+        let (next, last) = (&edges[0], edges.last().expect("four edges"));
+        // Each use's ends in (u, v), in the loop's order.
+        let ends = |oe: &brep::OrientedEdge| {
+            let brep::Curve2::Spline { points, .. } = &oe.pcurve else { panic!("a line's pcurve") };
+            let (a, b) = (points[0], *points.last().expect("points"));
+            if oe.forward { (a, b) } else { (b, a) }
+        };
+        let ((corner, after), (before, _)) = (ends(next), ends(last));
+        let corner_vertex = b.edges[next.edge as usize].vertices[usize::from(!next.forward)];
+        let out = [0, 1].map(|d| corner[d] + 0.1 * (2.0 * corner[d] - before[d] - after[d]));
+        let at = |q: [f64; 2]| {
+            let p = plane.derivs(q[0], q[1]).expect("evaluates").0;
+            [p.x, p.y, p.z]
+        };
+        let run = |forward| brep::OrientedEdge { edge: spur, forward, pcurve: straight([0.0, 1.0], corner, out) };
+        edges.splice(0..0, [run(true), run(false)]);
+        let used = |position, upper| brep::EdgeUseRef { face: 0, r#loop: 0, position, upper };
+        b.edges.push(brep::Edge {
+            curve: brep::Curve::Line { start: at(corner), end: at(out) },
+            nurbs: None,
+            interval: [0.0, 1.0],
+            vertices: [corner_vertex, tip],
+            uses: vec![used(0, false), used(1, true)],
+            ..b.edges[0].clone()
+        });
+        b.vertices.push(brep::Vertex { point: at(out), ..b.vertices[0].clone() });
+        let (du, dv) = (u1 - u0, v1 - v0);
+        let wide = [[u0 - du, u1 + du], [v0 - dv, v1 + dv]];
+        b.faces[0].domain = wide;
+        if patch {
+            on_a_patch(&mut b.faces[0], wide);
+        }
+        let _ = meshes_as_the_box(&b, what);
+    }
+}
+
+/// A slit inside the face that no triangle follows is missing, not outside it.
+#[test]
+fn a_slit_inside_a_face_needs_its_triangles() {
+    let fixed = |uvs: &[[f64; 2]]| uvs.iter().map(|q| Vec3::new(q[0], q[1], 0.0)).collect::<Vec<_>>();
+    let square = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]];
+    for (tip, follows) in [([1.0, 1.5], false), ([-1.0, -1.5], true)] {
+        // The square's loop from its corner, run out to `tip` and back first.
+        let uvs: Vec<[f64; 2]> = [square[0], tip].into_iter().chain(square).collect();
+        let ranges = [std::ops::Range { start: 0, end: uvs.len() }];
+        assert_eq!(super::closed_boundary(&ranges, &fixed(&uvs), &uvs, &[[0, 3, 4], [0, 4, 5]]), follows, "a slit to {tip:?}");
+    }
+}
