@@ -4722,10 +4722,8 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     // followed Orbit around already; Traced keeps turning the 3D mouse that way through its own
     // Orbit around, so the mouse and the 3D mouse each turn as they did.
     if p.space_mouse_model_pivot {
-        if p.orbit_around != OrbitAround::Traced {
-            p.space_mouse_orbit_differs = true;
-            p.space_mouse_orbit_around = OrbitAround::Traced;
-        }
+        p.space_mouse_orbit_differs = true;
+        p.space_mouse_orbit_around = OrbitAround::Traced;
         p.space_mouse_model_pivot = false;
     }
     if !crate::space_mouse::drives_each_once(p.space_mouse_axis_source) {
@@ -5062,7 +5060,11 @@ fn prepare_preferences(
     if p.get("mass_unit").is_some() && !mass_units().contains(&new.mass_unit.as_str()) {
         return Err(format!("`mass_unit` must be one of {}", mass_units().join(", ")));
     }
-    let new = migrate(new);
+    let mut new = migrate(new);
+    // The old 3D mouse switch asked for by name: Classic (`false`) follows Orbit around again.
+    if p.get("space_mouse_model_pivot") == Some(&serde_json::Value::Bool(false)) {
+        new.space_mouse_orbit_differs = false;
+    }
     crate::plugins::host_limits(&new)
         .validate()
         .map_err(|e| format!("plugin_max_fuel / plugin_max_memory_mib / plugin_max_host_calls / plugin_max_deadline_ms: {e}"))?;
@@ -5232,7 +5234,6 @@ fn prepare_preferences(
             return Err("`nav_button_map` maps left, middle, right, extra1, extra2 or button6 to button16 to orbit, pan, zoom or none, after shift+, ctrl+ or alt+".into());
         }
     }
-    let mut new = new;
     for grants in new.plugin_grants.values_mut() {
         grants.folders.sort_by(|a, b| a.name.cmp(&b.name));
     }
@@ -14936,6 +14937,24 @@ mod tests {
             let classic = migrate(serde_json::from_value::<Prefs>(json!({"space_mouse_model_pivot": false, "orbit_around": around})).unwrap());
             assert!(!classic.space_mouse_orbit_differs, "{around}: Classic followed Orbit around and still does");
             assert_eq!(classic.space_mouse_orbit(), classic.orbit_around);
+        }
+        // The old key still works over the control channel: true gives the 3D mouse Traced, false
+        // (Classic) has it follow Orbit around again, whatever Navigation is set to.
+        for around in [OrbitAround::ViewCentre, OrbitAround::Traced] {
+            let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            app.preferences.orbit_around = around;
+            set(&mut app, &json!({"space_mouse_model_pivot": true})).unwrap();
+            assert_eq!(
+                (app.preferences.space_mouse_orbit_differs, app.preferences.space_mouse_orbit_around),
+                (true, OrbitAround::Traced),
+                "{around:?}"
+            );
+            set(&mut app, &json!({"space_mouse_model_pivot": false})).unwrap();
+            assert!(!app.preferences.space_mouse_orbit_differs, "{around:?}: Classic follows Navigation");
+            assert_eq!(app.preferences.space_mouse_orbit(), around);
+            set(&mut app, &json!({"space_mouse_orbit_differs": true, "space_mouse_orbit_around": "origin"})).unwrap();
+            set(&mut app, &json!({"zoom_to_cursor": true})).unwrap();
+            assert_eq!(app.preferences.space_mouse_orbit(), OrbitAround::Origin, "{around:?}: other settings leave the 3D mouse's own choice");
         }
         let new = migrate(serde_json::from_value::<Prefs>(json!({"orbit_around": "traced"})).unwrap());
         assert_eq!((new.orbit_around, new.space_mouse_orbit_differs), (OrbitAround::Traced, false));
