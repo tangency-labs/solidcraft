@@ -4278,11 +4278,7 @@ mod tests {
 
     /// The simple and the exact evaluation at `uv` give `want`, each `((i, j), component,
     /// value)`, within 1e-9.
-    fn assert_dome_limit(
-        off: &OffsetSurface,
-        uv: Point2,
-        want: [((usize, usize), usize, f64); 3],
-    ) {
+    fn assert_dome_limit(off: &OffsetSurface, uv: Point2, want: [((usize, usize), usize, f64); 3]) {
         let k = &Kernel::default();
         for m in [
             off.evaluate_simple(k, uv, 1, 1, flags(false, false))
@@ -4291,7 +4287,10 @@ mod tests {
         ] {
             for ((i, j), c, value) in want {
                 let got = [m[i][j].x, m[i][j].y, m[i][j].z][c];
-                assert!((got - value).abs() < 1e-9, "({i},{j})[{c}] = {got}, want {value}");
+                assert!(
+                    (got - value).abs() < 1e-9,
+                    "({i},{j})[{c}] = {got}, want {value}"
+                );
             }
         }
     }
@@ -4457,12 +4456,7 @@ mod tests {
     /// limit (`point` within 1e-6 of `want_point`, first derivatives within 1e-6 of those at
     /// `inside`); second-order ones need the base's order 4, so the limit declines and they
     /// keep main's status, `NoNormal`.
-    fn assert_capped_base_pole(
-        off: &OffsetSurface,
-        uv: Point2,
-        inside: Point2,
-        want_point: Vec3,
-    ) {
+    fn assert_capped_base_pole(off: &OffsetSurface, uv: Point2, inside: Point2, want_point: Vec3) {
         let k = &Kernel::default();
         assert_eq!(
             off.base_surface()
@@ -4555,8 +4549,8 @@ mod tests {
         );
         let off = step_offset_13610(Surface::from(cone));
         assert_ne!(off.singularities() & SS_VMAX, 0);
-        let (s, c) = (60.0_f64.to_radians().sin(), 60.0_f64.to_radians().cos());
-        // the apex (0, 0, 4) plus 2 along the ruling's normal (4 cos, 4 sin, 3) / 5
+        // the apex (0, 0, 4) plus 2 along the ruling's normal (4 cos 60, 4 sin 60, 3) / 5
+        let (c, s) = (0.5, 0.866_025_403_784_438_6);
         assert_capped_base_pole(
             &off,
             Point2::new(60.0, 4.0),
