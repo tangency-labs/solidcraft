@@ -148,7 +148,7 @@ fn config(width: u32, height: u32, tool_sets: Vec<String>) -> HostConfig {
 }
 
 fn spawn(gpu: &Gpu, test: &str, config: HostConfig) -> Host {
-    Host::spawn(guest_command(test), &gpu.device, &gpu.adapter, config, || {}).expect("spawn guest")
+    Host::spawn(guest_command(test), &gpu.device, &gpu.queue, &gpu.adapter, config, || {}).expect("spawn guest")
 }
 
 /// Poll `step` until it returns something, failing after [`TIMEOUT`] with `what`.
@@ -613,6 +613,7 @@ fn guest_panel_shows_and_forwards() {
     let mut host = Host::spawn(
         guest_command("guest_panel_shows_and_forwards"),
         &window.render_state.device,
+        &window.render_state.queue,
         &window.render_state.adapter,
         config(SIZE.0, SIZE.1, Vec::new()),
         || {},
@@ -712,7 +713,7 @@ fn host_close_ends_guest_cleanly() {
     let _ = std::fs::remove_file(&marker);
     let mut command = guest_command("host_close_ends_guest_cleanly");
     command.env(ENV_MARKER, &marker);
-    let mut host = Host::spawn(command, &gpu.device, &gpu.adapter, config(SIZE.0, SIZE.1, Vec::new()), || {}).expect("spawn guest");
+    let mut host = Host::spawn(command, &gpu.device, &gpu.queue, &gpu.adapter, config(SIZE.0, SIZE.1, Vec::new()), || {}).expect("spawn guest");
     until_frame(&gpu, &mut host, SIZE, bgra(BASE), "the first frame");
     let started = Instant::now();
     drop(host);
