@@ -1421,6 +1421,7 @@ fn base_scene_key_with_names(
     app.preview.effective_replaced().hash(&mut h);
     app.preview.rolled_back.hash(&mut h);
     frame_ghosting(app).hash(&mut h);
+    crate::occurrence_drag::ghosted(app).hash(&mut h);
     app.preferences.cosmetic_threads.hash(&mut h);
     app.preferences.section_hatch.hash(&mut h);
     solidcraft_theme::is_dark().hash(&mut h);
@@ -1949,6 +1950,13 @@ pub(crate) fn frame_ghosted(app: &SolveApp, body: &solidcraft_engine::doc::Model
             .doc
             .feature(body.feature)
             .is_some_and(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameEndCap { .. } | FeatureKind::FrameEndPlate { .. }))
+}
+
+/// A body of the part being dragged or turned in Assemble mode: drawn see-through, as Ghost Frame
+/// Members draws a member, so the faces behind it show while it is lined up. Only drawn so: it is
+/// still picked as before.
+pub(crate) fn assemble_ghosted(app: &SolveApp, body: &solidcraft_engine::doc::ModelBody) -> bool {
+    crate::occurrence_drag::ghosted(app).is_some_and(|names| names.binary_search(&body.name).is_ok())
 }
 
 /// How the view can show what an Isolate hid, with each choice's id and label (#8120).
@@ -2632,7 +2640,7 @@ fn face_classes(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, active_bo
     if body_faded(app, b, active_bodies) || app.session.body_disabled(&b.name) {
         return vec![crate::gpu::TriClass::Faded; b.body.face_count()];
     }
-    if frame_ghosted(app, b) {
+    if frame_ghosted(app, b) || assemble_ghosted(app, b) {
         return vec![crate::gpu::TriClass::Glass; b.body.face_count()];
     }
     let preview_doc = crate::dialogs_motion::preview_doc(app);
@@ -4297,7 +4305,7 @@ fn body_scene(
             }
         }
         // Ghost Frame Members: see-through in the plain body colour, whatever its appearance.
-        let ghosted = !faded && frame_ghosted(app, b);
+        let ghosted = !faded && (frame_ghosted(app, b) || assemble_ghosted(app, b));
         let base = if ghosted { tk.body } else { resolved.component.or(resolved.body).unwrap_or(tk.body) };
         let col = if faded { at_display(faded_colour(c4(base)), display) } else { c4(base) };
         set_palette_color(&mut arena, &mut sc.palette, slots.body, col);
@@ -9460,6 +9468,8 @@ fn highlight_key_with_projection_and_scene(app: &SolveApp, model_key: u64, route
     crate::dim_view::preview_solve(app).is_some().hash(&mut h);
     // A construction plane's handle being dragged: its quad is drawn at the live size.
     crate::plane_resize::live_key().hash(&mut h);
+    // The faces a dragged part came flush with are lit.
+    app.viewport.occurrence_drag.as_ref().and_then(|d| d.flush.as_ref()).map(|f| (&f.own, &f.target)).hash(&mut h);
     for p in preview_points(app) {
         [p.x, p.y, p.z].map(f64::to_bits).hash(&mut h);
     }
@@ -10316,6 +10326,14 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     {
         let faces: std::collections::BTreeSet<usize> = corner.faces.iter().flatten().copied().collect();
         light_preview_faces(&mut feedback, app, &t, &corner.body, &corner.mesh, hover_edge, |face| faces.contains(&face));
+    }
+    // The two faces a part dragged in Assemble mode came flush with, both lit as a selected face is.
+    if let Some(flush) = app.viewport.occurrence_drag.as_ref().and_then(|d| d.flush.as_ref()) {
+        for (name, face) in [&flush.own, &flush.target] {
+            if let Some(b) = st.body(name).filter(|_| app.body_visible(name)) {
+                face_tris(&mut feedback, &shown(b), *face, c4(t.sel_face), true);
+            }
+        }
     }
     // The plate or members of the dialog row under the pointer, whole, and the one under it in the view.
     for name in row_lit_bodies(app) {

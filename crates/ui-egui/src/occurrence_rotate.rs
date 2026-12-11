@@ -53,6 +53,8 @@ pub struct Turn {
     step: Option<Arc<Document>>,
     /// The document the turn began in: switching documents (Ctrl+Tab) stops it.
     document: String,
+    /// The bodies that turn, drawn see-through while the turn lasts.
+    ghost: Arc<Vec<String>>,
     /// The turn has stopped (Finish, Esc, undo, a document switch) while the button is still
     /// down: the drag stays the turn's until it is let go, so nothing else takes it.
     spent: bool,
@@ -121,7 +123,7 @@ pub fn start(app: &mut SolveApp, proj: &Proj, a: Pos2, about_face: bool) -> bool
         return false;
     }
     let Some((body, face, at)) = crate::occurrence_drag::grabbed(app, proj, a) else { return false };
-    let Ok((path, _)) = crate::occurrence_drag::assemble_placement_of(app, &body) else { return false };
+    let Ok((path, group)) = crate::occurrence_drag::assemble_placement_of(app, &body) else { return false };
     let picked = about_face.then(|| face_axis(app, &body, face, at)).flatten();
     let Some((pivot, axis)) = picked.or_else(|| centre_of(app, &path).and_then(|c| view_axis(proj, c).map(|n| (c, n)))) else {
         return false;
@@ -129,8 +131,9 @@ pub fn start(app: &mut SolveApp, proj: &Proj, a: Pos2, about_face: bool) -> bool
     let Some(grip) = crate::place_gizmo::ring_angle(proj, a, pivot, axis, 0.0) else { return false };
     let checkpoint = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64());
     let document = app.session.document_id.clone();
+    let ghost = Arc::new(crate::occurrence_drag::moving_bodies(app, &path, &group));
     app.viewport.occurrence_turn =
-        Some(Turn { path, pivot, axis, grip, pointer: grip, swept: 0.0, turned: 0.0, checkpoint, step: None, document, spent: false });
+        Some(Turn { path, pivot, axis, grip, pointer: grip, swept: 0.0, turned: 0.0, checkpoint, step: None, document, ghost, spent: false });
     true
 }
 
@@ -170,6 +173,11 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         t.turned = turned;
         t.step = undo;
     }
+}
+
+/// The bodies drawn see-through while the turn runs.
+pub(crate) fn ghost(t: &Turn) -> Option<&[String]> {
+    (!t.spent).then_some(t.ghost.as_slice())
 }
 
 /// The turn ring about the axis while a part turns, its grip under the pointer.
