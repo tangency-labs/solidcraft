@@ -277,6 +277,24 @@ impl LinkSource {
     }
 }
 
+/// Does `link` read the same reference as `source` read at the occurrence path `placement`, for
+/// Intersect's check of the points a sketch already holds. For a pick through a placement, only a
+/// link through the same placement with the same source: two placements of one part share their
+/// bodies' and sketches' names, a link with no placement (one made while the part was placed
+/// once, or of a root body) is another reference, and two edges of one body are two references.
+/// For a pick with no placement, a source with no body (a plane, an axis, a sketch curve, a
+/// construction feature) matches any link at that spot, and a source on bodies matches links on
+/// the same bodies (another pick of the same edge has another `at`), whatever their placement.
+fn same_reference(link: &Link, source: &LinkSource, placement: Option<&[u64]>) -> bool {
+    match placement {
+        Some(placement) => link.placement.as_ref().map(|p| p.source.as_slice()) == Some(placement) && link.source == *source,
+        None => {
+            let bodies = source.bodies();
+            bodies.is_empty() || link.source.bodies() == bodies
+        }
+    }
+}
+
 /// The description of a source that names a body: "face of Body1", or the kind alone when the
 /// reference names no body (a picked face is found by its geometry, and the body it belongs
 /// to is not named in the reference).
@@ -1588,19 +1606,27 @@ impl Sketch {
     /// and ends; other curves, and points on their own (the origin, a vertex), never count as
     /// present.
     pub fn link_geometry_present(&self, geom: &[LinkGeom]) -> bool {
-        self.geometry_present(geom, LinkKind::Project, false)
+        self.geometry_present(geom, LinkKind::Project, None)
     }
 
-    /// [`Sketch::link_geometry_present`], where a point on its own counts too when a linked
-    /// point on its own already sits there: Intersect cuts a curve or an edge at points, and
-    /// cutting the same one again would stack a second point on the first. The end of a linked
-    /// curve (a corner of the face's border) does not count.
-    pub fn link_geometry_or_points_present(&self, geom: &[LinkGeom]) -> bool {
-        self.geometry_present(geom, LinkKind::Intersect, true)
+    /// [`Sketch::link_geometry_present`] for Intersect cutting `source`, where a point on its own
+    /// counts too when a linked point on its own already sits there: cutting the same curve or
+    /// edge again would stack a second point on the first. The end of a linked curve (a corner of
+    /// the face's border) does not count. A linked curve counts wherever it came from, as for
+    /// Project. A linked point counts only when its link reads the same reference as `source`
+    /// (see [`same_reference`]; `placement` is the occurrence path of the copy `source` is read
+    /// from, `None` when it is not read through one): another body's edge, or another copy's,
+    /// crossing the plane at the same spot is a reference of its own, which must follow that body
+    /// (#30182).
+    pub fn link_geometry_or_points_present(&self, geom: &[LinkGeom], source: &LinkSource, placement: Option<&[u64]>) -> bool {
+        self.geometry_present(geom, LinkKind::Intersect, Some((source, placement)))
     }
 
-    /// `kind` lays `geom` out as a new link of that kind would be (see [`layout`]).
-    fn geometry_present(&self, geom: &[LinkGeom], kind: LinkKind, points: bool) -> bool {
+    /// `kind` lays `geom` out as a new link of that kind would be (see [`layout`]). With
+    /// `source` (Intersect), points on their own count, and only those of links that read the
+    /// same reference as `source` (see [`same_reference`]).
+    fn geometry_present(&self, geom: &[LinkGeom], kind: LinkKind, source: Option<(&LinkSource, Option<&[u64]>)>) -> bool {
+        let points = source.is_some();
         let Ok(lay) = layout(geom, kind) else { return false };
         if lay.curves.is_empty() && lay.lone.is_empty() {
             return false;
@@ -1625,8 +1651,14 @@ impl Sketch {
         // Only a linked point on its own counts: the end or centre of a linked curve (the border
         // of the sketch's face, an edge projected before) is not a cut an earlier Intersect left.
         let on_curves: std::collections::HashSet<usize> = self.curves.iter().filter(|k| k.link.is_some()).flat_map(|k| k.kind.point_ids()).collect();
-        let point_present =
-            |i: usize| self.points.iter().enumerate().any(|(pi, p)| p.link.is_some() && !on_curves.contains(&pi) && near(i, Some(p.pos)));
+        // A point of a link counts when no source is given, or when its link reads the same
+        // reference (the ids of those links, worked out once).
+        let same: Option<std::collections::HashSet<&str>> =
+            source.map(|(src, placement)| self.links.iter().filter(|l| same_reference(l, src, placement)).map(|l| l.id.as_str()).collect());
+        let from_source = |link: Option<&str>| link.is_some_and(|l| same.as_ref().is_none_or(|ids| ids.contains(l)));
+        let point_present = |i: usize| {
+            self.points.iter().enumerate().any(|(pi, p)| near(i, Some(p.pos)) && !on_curves.contains(&pi) && from_source(p.link.as_deref()))
+        };
         lay.lone.iter().all(|i| point_present(*i))
     }
 

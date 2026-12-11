@@ -2975,9 +2975,13 @@ fn placement_frame(doc: &Document, component: u64, path: &[u64], what: &str) -> 
     Ok(frame)
 }
 
-/// Is `m` a rotation (or a reflection) and a translation, as a placement is?
-fn is_rigid(m: &Mat) -> bool {
-    solidcraft_kernel::affine::is_rigid(m, 1e-6, 1e-12)
+/// Is `m`, the product of `placements` placements, a rotation (or a reflection) and a
+/// translation? The document takes each placement within [`crate::ROTATION_TOLERANCE`] of a
+/// rotation (a design file's rotation written to a few decimals), so their product is taken
+/// within that much for each of them.
+fn is_rigid(m: &Mat, placements: usize) -> bool {
+    let tolerance = crate::ROTATION_TOLERANCE * placements.saturating_add(1) as f64;
+    solidcraft_kernel::affine::is_rigid(m, tolerance, 1e-12)
 }
 
 /// The transform from the source's own frame (its body's frame, or its sketch's component
@@ -2995,7 +2999,7 @@ pub fn placement_relative(doc: &Document, author: u64, placement: &LinkPlacement
     }
     let inverse = crate::mat_inverse(&author_frame).ok_or_else(|| DocError::Invalid("the sketch's placement is singular".into()))?;
     let relative = crate::mat_mul(&inverse, &source);
-    if !is_rigid(&relative) {
+    if !is_rigid(&relative, placement.author.len() + placement.source.len()) {
         return Err(DocError::Invalid("the placements between the source and the sketch are not rigid".into()));
     }
     Ok(relative)
@@ -3334,6 +3338,17 @@ pub(crate) fn refresh_sketch_links_with(
             }
             if recovered_rim.is_none() {
                 let Some((body, hit)) = found else {
+                    // An edge between two pieces of a face its feature now builds whole (#25084)
+                    // lies inside that face: no edge is taken for it, the projection keeps the
+                    // curve it had, and the sketch builds.
+                    if l.kind == LinkKind::Project
+                        && relative.is_none()
+                        && let Some(face) = st.body(body).and_then(|b| crate::name_lookup::edge_inside_whole_face(b, name, *at))
+                    {
+                        sk.set_link_lost(&l.id, true);
+                        warn.push(format!("projected edge `{name}` now lies inside face `{face}`; last geometry retained"));
+                        continue;
+                    }
                     lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
                     continue;
                 };
@@ -3464,7 +3479,8 @@ pub(crate) fn refresh_sketch_links_with(
                 // A source that turned or moved within the sketch plane since the link was read
                 // is matched where it was, then moved: its curves keep their ids.
                 let motion = relative.as_ref().and_then(|now| {
-                    let seen = l.placement.as_ref()?.seen.filter(is_rigid)?;
+                    let placement = l.placement.as_ref()?;
+                    let seen = placement.seen.filter(|m| is_rigid(m, placement.author.len() + placement.source.len()))?;
                     in_plane_motion(&seen, now, sketch_plane)
                 });
                 let read_into = |sk: &mut Sketch, r: &Resolved, warn: &mut Vec<String>, renew: bool| {

@@ -53,6 +53,7 @@ pub mod command_help;
 pub mod command_sketch;
 pub mod context_menu;
 mod context_menu_browser;
+mod context_menu_history;
 mod context_menu_view;
 pub mod control;
 mod control_click;
@@ -182,6 +183,9 @@ mod kit_gallery_tests;
 #[cfg(test)]
 mod kit_host_tests;
 mod length_input;
+mod library_places;
+#[cfg(test)]
+mod library_places_tests;
 pub mod link_folders_prompt;
 mod linked_source;
 pub mod links;
@@ -297,6 +301,7 @@ mod boundary_dialog_tests;
 pub(crate) mod display_lod;
 mod drawing_detail_tool_panel;
 pub mod drawing_jobs;
+mod drawing_parts_list_tool_panel;
 pub mod drawing_sheet_page;
 mod drawing_tool_panel;
 pub mod drawing_workspace;
@@ -562,10 +567,10 @@ pub struct UiState {
     pub layout: ui_kit::LayoutMode,
     /// Ribbon tab; SHEET METAL and the contextual SKETCH join the seven design tabs.
     pub tab: String,
-    /// The toolbar tab a sketch was started from; finishing the sketch goes back to it (#3250).
-    /// Not saved: it only lives while a sketch is open.
+    /// The toolbar tab a sketch or Assemble mode was started from; finishing goes back to it
+    /// (#3250). Not saved: it only lives while a sketch or Assemble mode is open.
     #[serde(skip)]
-    pub sketch_return_tab: Option<String>,
+    pub mode_return_tab: Option<String>,
     /// The folded ribbon's panels are open over the view (`ribbon_tabs_only`, #10112). Not saved:
     /// a tab click opens them, and a command starting or the pointer leaving closes them.
     #[serde(skip)]
@@ -644,7 +649,7 @@ impl UiState {
     /// Palette's display choices and the open ribbon state back to their defaults.
     pub(crate) fn keep_session_only(&mut self, now: &UiState) {
         let UiState {
-            sketch_return_tab,
+            mode_return_tab,
             ribbon_open,
             spline_degree,
             spline_degree_last,
@@ -655,7 +660,7 @@ impl UiState {
             sketch_open_view,
             ..
         } = now;
-        self.sketch_return_tab.clone_from(sketch_return_tab);
+        self.mode_return_tab.clone_from(mode_return_tab);
         self.ribbon_open = *ribbon_open;
         self.spline_degree.clone_from(spline_degree);
         self.spline_degree_last = *spline_degree_last;
@@ -673,7 +678,7 @@ impl Default for UiState {
             layout: Default::default(),
             tab: "MODEL".into(),
             ribbon_context: None,
-            sketch_return_tab: None,
+            mode_return_tab: None,
             ribbon_open: false,
             spline_degree: "3".into(),
             spline_degree_last: 3,
@@ -1091,6 +1096,8 @@ pub struct SolveApp {
     pub toolbar_custom: toolbar_custom::ToolbarCustom,
     /// Named settings profiles (#6237).
     pub settings_profiles: settings_profiles::Profiles,
+    /// The library places every session reads, and their scans (#12982).
+    library_places: library_places::Places,
     /// Preferences kept between runs, and their window.
     pub preferences: prefs::Prefs,
     pub prefs_window: prefs::PrefsWindow,
@@ -1442,6 +1449,22 @@ impl Drop for SolveApp {
 }
 
 impl SolveApp {
+    /// For a host that ends the process without dropping the app: waits for the GPU work
+    /// dropping it waits for, the Home pictures and the plan evaluation's compile. Either one cut
+    /// off can crash the graphics driver.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn finish_gpu_work(&mut self) {
+        // One wait for both.
+        let within = std::time::Duration::from_secs(10);
+        let start = std::time::Instant::now();
+        home::finish_pictures(&mut self.home, within);
+        if let Some(rs) = self.plugin_shaders.render_state()
+            && !solidcraft_viewport_egui::finish_tessellation(rs, within.saturating_sub(start.elapsed()))
+        {
+            log::warn!("the GPU tessellation was still compiling as the app closed");
+        }
+    }
+
     /// What a click on a face picks now, seen as the selection filter's `"face"`, `"body"` or
     /// `"component"`. In the Render workspace that is Render's own choice; elsewhere Modelling's
     /// selection mode ([`selection_mode::picks`]).
@@ -1584,6 +1607,7 @@ impl SolveApp {
             install_steps: None,
             toolbar_custom: toolbar_custom::ToolbarCustom::default(),
             settings_profiles: settings_profiles::Profiles::default(),
+            library_places: library_places::Places::default(),
             preferences: prefs::Prefs::default(),
             prefs_window: prefs::PrefsWindow::default(),
             slicer_menu: dialogs_save_mesh::SlicerMenu::default(),
@@ -2611,6 +2635,7 @@ impl SolveApp {
                     }
                 }
                 "view.fit" | "view.home" => self.frame_view(id == "view.home"),
+                "view.level" => crate::navigation::level(self),
                 "view.tool" => {
                     self.viewport.nav = match v.get("tool").and_then(Value::as_str) {
                         Some("orbit") => Some(viewport::NavMode::Orbit),
@@ -2867,6 +2892,13 @@ impl SolveApp {
         // Settings profiles live in the app: the engine only checked the parameters.
         let r = match r {
             Ok(v) if id.starts_with("settings.profile.") => settings_profiles::command(self, id, &v),
+            // So do the library places.
+            Ok(v) if id.starts_with("library.places.") => library_places::command(self, id, &v),
+            // A library write read its library again: the app keeps that.
+            Ok(v) if library_places::writes(id) => {
+                library_places::adopt(self);
+                Ok(v)
+            }
             // The view navigator is the app's too.
             Ok(v) if id == "view.navigator" => view_gizmo::command(self, &v),
             // The History timeline bar is a panel of the layout: closing it from its host menu
@@ -3003,8 +3035,12 @@ impl SolveApp {
                     self.fit_view();
                     history_folds::load(self);
                     timeline_scope::reset(self);
-                    // A design read from its file gets back the views it was closed with, as the
-                    // window's own open gives them (the browser runs `doc.open` here, #23271).
+                    // A design read from its file comes up at its own Home view (#28968), and gets
+                    // back the views it was closed with, as the window's own open gives them (the
+                    // browser runs `doc.open` here, #23271).
+                    if id == "doc.open" {
+                        documents::show_opened_home(self);
+                    }
                     if id == "doc.open"
                         && let Some(path) = self.session.path.clone()
                     {
@@ -3623,6 +3659,7 @@ impl SolveApp {
         let choice = match id {
             "view.visual_style" => Some(context_menu::Target::VisualStyle),
             "view.apply" => Some(context_menu::Target::RestoreView),
+            "view.frame" => Some(context_menu::Target::SetViewOrientation),
             "view.tool" => Some(context_menu::Target::ViewTool),
             "select.filter" => Some(context_menu::Target::SelectionFilter),
             "select.mode" => Some(context_menu::Target::SelectionMode),
@@ -3998,7 +4035,7 @@ impl SolveApp {
         let starts_edit = solidcraft_engine_app::find_command(id).is_some_and(|spec| self.session.command_starts_edit(spec, &Value::Null));
         let previous_sketch = self.session.active_sketch.filter(|_| starts_edit);
         self.pre_command_cam = previous_sketch.is_some().then(|| self.settled_cam());
-        if let (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus") = (previous_sketch, id) {
+        if let (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge") = (previous_sketch, id) {
             for sel in &mut self.session.selection {
                 if let solidcraft_engine::Sel::SketchPoint { id } = sel {
                     *sel = solidcraft_engine::Sel::ExternalSketchPoint { sketch, id: id.clone() };
@@ -4017,20 +4054,24 @@ impl SolveApp {
         self.prepared_edit_starts.remove(&self.session.uid);
         // Finishing the sketch puts the timeline back and drops the selection, because a face
         // picked on a later feature would no longer exist. A profile of this sketch still does,
-        // and Extrude and Revolve are started to use it (#22673).
-        let kept_profiles = if matches!(id, "solid.extrude" | "solid.revolve") {
-            previous_sketch
-                .map(|sketch| {
-                    self.session
-                        .selection
-                        .iter()
-                        .filter(|sel| matches!(sel, solidcraft_engine::Sel::Profile { sketch: owner, .. } if *owner == sketch))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
+        // and Extrude and Revolve are started to use it (#22673); a point of this sketch likewise
+        // places Box, Sphere, Torus and Wedge (#9403).
+        let kept_sketch_sels: Vec<_> = match (previous_sketch, id) {
+            (Some(sketch), "solid.extrude" | "solid.revolve") => self
+                .session
+                .selection
+                .iter()
+                .filter(|sel| matches!(sel, solidcraft_engine::Sel::Profile { sketch: owner, .. } if *owner == sketch))
+                .cloned()
+                .collect(),
+            (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge") => self
+                .session
+                .selection
+                .iter()
+                .filter(|sel| matches!(sel, solidcraft_engine::Sel::ExternalSketchPoint { sketch: owner, .. } if *owner == sketch))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
         };
         let finished = match crate::sketch_view::prepare_edit(self, id, &Value::Null) {
             Ok(event) => event,
@@ -4039,7 +4080,7 @@ impl SolveApp {
                 return;
             }
         };
-        for sel in kept_profiles {
+        for sel in kept_sketch_sels {
             if !self.session.selection.iter().any(|have| crate::selection::same_item(have, &sel)) {
                 self.session.selection.push(sel);
             }
@@ -4119,7 +4160,7 @@ impl SolveApp {
                 let Some(sketch) = self.session.active_sketch else { return };
                 self.ink_sketches.insert(self.session.uid, sketch);
                 // Started from the Annotate tab, it stays there: its panel has Done.
-                if self.ui.tab == "SKETCH" && self.ui.sketch_return_tab.as_deref() == Some("ANNOTATE") {
+                if self.ui.tab == "SKETCH" && self.ui.mode_return_tab.as_deref() == Some("ANNOTATE") {
                     self.ui.tab = "ANNOTATE".into();
                 }
             }
@@ -4785,6 +4826,8 @@ impl SolveApp {
         v.extend(agent_chat::model_changes_targets(self));
         v.extend(sketch_text::highlighted(self));
         v.extend(sketch_text_move::highlighted(self));
+        // Redefine Sketch Plane lights the face or plane the sketch is on now (#30297).
+        v.extend(sketch_attachment_ui::highlighted(self));
         // A picked joint lights the faces, edges and planes it uses (#27919).
         if !self.tree.picked_joints.is_empty() {
             v.extend(joint_references::references_of(self, self.tree.picked_joints.iter().copied()));
@@ -4820,9 +4863,18 @@ impl SolveApp {
     /// picks a plane ([`SolveApp::picking_plane`]) the Origin is always shown, drawn through the
     /// model (a plane inside a body stays visible), even when the browser hides it — except the
     /// origin planes for Project ([`SolveApp::picking_project_geometry`], #10778), which keep a
-    /// hidden Origin hidden.
+    /// hidden Origin hidden. While a dialog picks an axis ([`SolveApp::picking_axis`]) the origin
+    /// axes are shown the same way (#28555); the planes stay as they are.
     pub fn origin_visible(&self) -> bool {
-        self.origin_shown() || self.picking_plane()
+        self.origin_shown() || self.picking_plane() || self.picking_axis()
+    }
+
+    /// Is a dialog waiting for an axis: one whose active input takes origin axes (Circular
+    /// Pattern's axis, Revolve's, Plane at Angle's)? The origin axes are shown for it, drawn
+    /// through the model, so one can be picked in the view rather than only in the browser, as
+    /// the origin planes are for a plane (#28555).
+    pub fn picking_axis(&self) -> bool {
+        self.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.accept & selection::AXES != 0)
     }
 
     /// Is Create Sketch open, waiting for its plane?
@@ -5080,7 +5132,8 @@ impl SolveApp {
         let r = self.run("doc.open", params)?;
         // An opened design comes up at the home view, not at the angle the design before it
         // was left at: `prepare_open` keeps the camera when it reuses a blank design. One that
-        // got back the camera it was closed with keeps that (#23271).
+        // got back the camera it was closed with keeps that (#23271), and one with a Home view
+        // of its own is already at it (#28968).
         if !self.docs.camera_recalled {
             self.cam.set_view(StandardView::Iso);
             self.fit_view();
@@ -5144,12 +5197,14 @@ impl SolveApp {
     /// Open a chosen file read-only (`solidcraft --read-only`): a design's Save then asks for a new
     /// file. A file the format registry imports (STEP, mesh, KiCad, DXF, ...) opens as
     /// [`Self::open_chosen_file`] opens it: it becomes a new, unsaved design, with no file of its own
-    /// to protect. Any other file is read as a design, whatever its name (`part.sc.bak`), so it opens
-    /// read-only too.
+    /// to protect, and so does a file an installed importer plugin claims (it takes the same route as
+    /// File > Open, including a `file_first` importer's form). Any other file is read as a design,
+    /// whatever its name (`part.sc.bak`), so it opens read-only too.
     pub fn open_chosen_file_read_only(&mut self, path: &str) {
         use solidcraft_engine::io::formats::{ImportTarget, import_for_path};
         let import = import_for_path(path).and_then(|f| f.import.as_ref()).map(|i| i.target);
-        if import.is_none_or(|target| target == ImportTarget::Design) {
+        let plugin = solidcraft_engine::cmd::runs_plugin_importer(&self.session, "doc.open", &json!({"path": path}));
+        if !plugin && import.is_none_or(|target| target == ImportTarget::Design) {
             self.open_path_async_with_options(path, json!({"read_only": true}));
         } else {
             self.open_chosen_file(path);
@@ -5744,6 +5799,7 @@ impl SolveApp {
             }
         }
         prefs::apply(self, ctx);
+        library_places::sync(self, ctx);
         control_switch::tick(self, ctx.input(|i| i.time), Some(ctx));
         self.apply_look(ctx);
         self.publish_tab_accent(ctx);
@@ -6129,6 +6185,11 @@ impl SolveApp {
         }
         let mut slots = documents::live_view_picture_slots(self);
         slots.extend(view_windows::retain_picture_slots(self));
+        // The last design's picture goes with it: the blank design has the same slot, but behind
+        // the start page its view draws nothing to replace it.
+        if std::mem::take(&mut self.docs.last_closed) {
+            slots.clear();
+        }
         if let Some(state) = state
             && let Some(renderer) = state.renderer.write().callback_resources.get_mut::<solidcraft_viewport_gpu::view::Renderer>()
         {

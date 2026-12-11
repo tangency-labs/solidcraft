@@ -46,7 +46,7 @@ const AUTO_PROJECT_CONTRACT: TypedContract<AutoProjectParams> = TypedContract::n
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("sketch.project", "Project", crate::checked!("sketch.project", project_cmd)).at("SKETCH", "REFERENCE").icon("project").key("P").enabled(in_sketch).contract(&PROJECT_CONTRACT).output(output_schema_for::<ProjectResult>).params(
-        concat!(refs_doc!(), "; projection_link?: bool (default true); construction?: bool (default the session's preference, off: the created curves are construction geometry)", occurrence_doc!(), created_doc!()),
+        concat!(refs_doc!(), "; projection_link?: bool (default true); construction?: bool (default the session's preference, off: the created curves are construction geometry)", occurrence_doc!(), sketch_target_doc!(), created_doc!()),
     ),
     CommandSpec::new("sketch.intersect", "Intersect", crate::checked!("sketch.intersect", intersect_cmd)).at("SKETCH", "REFERENCE").icon("intersect").enabled(in_sketch).contract(&INTERSECT_CONTRACT).output(output_schema_for::<ProjectResult>).params(
         concat!("refs: [{body}, {face: [x,y,z], body?}, {edge: [x,y,z], body?}, {sketch, curve}]: section curves (or points) with the sketch plane; projection_link?: bool (default true); construction?: bool (default the session's preference, off: the created curves are construction geometry)", occurrence_doc!(), created_doc!()),
@@ -221,7 +221,7 @@ fn source_into(s: &Session, v: &Value, cmd: &str, target: Option<u64>) -> Result
         RefForm::Face { body, at } => Ok(LinkSource::Face { body, at }),
         RefForm::Vertex { body, at } => Ok(LinkSource::Vertex { body, at }),
         RefForm::Sketch { key, curve, point } => {
-            let f = s.doc.find_feature(&key).ok_or_else(|| bad(cmd, format!("no sketch `{key}`")))?;
+            let f = super::features::sketch_or_feature(s, &key, cmd)?.ok_or_else(|| bad(cmd, format!("no sketch `{key}`")))?;
             if !matches!(f.kind, FeatureKind::Sketch { .. }) {
                 return Err(bad(cmd, format!("`{key}` is not a sketch")));
             }
@@ -664,8 +664,9 @@ fn state_for_sketch_scoped<'a>(
 /// name, component, occurrence path and frame.
 pub(super) type PlacedBodies = Vec<(String, String, u64, Vec<u64>, solidcraft_doc::Mat)>;
 
-/// Sketch links and combine tools keep a further placement's body by the name the world gives it
-/// (`Block (Part:2)`, #9957), which a rename of the body or of its component changes: each link naming one of
+/// Sketch links and 3D constraints' faces, combine tools and Split Body's other surface bodies keep a
+/// further placement's body by the name the world gives it (`Block (Part:2)`, #9957), which a rename
+/// of the body or of its component changes: each reference naming one of
 /// `before` (the placed bodies before the rename) now names what that body is called in `doc`.
 /// `renamed` is the body renamed (old name, new name), if one was.
 pub(super) fn follow_placed_renames(doc: &mut Document, st: &solidcraft_doc::ModelState, before: &PlacedBodies, renamed: Option<(&str, &str)>) {
@@ -734,9 +735,17 @@ fn apply_placed_rename_map(doc: &mut Document, renames: &std::collections::HashM
                         changed = true;
                     }
                 }
+                // So do the model faces its 3D constraints hold points to (#9957).
+                for constraint in &mut sketch.wire_constraints {
+                    if let Some(solidcraft_sketch::PlaneOf::Model(plane)) = constraint.kind.plane_mut()
+                        && rename_link_body(&mut plane.source, renames)
+                    {
+                        changed = true;
+                    }
+                }
             }
-            // So do a combine's tools (#20040).
-            FeatureKind::Combine { tools, .. } => {
+            // So do a combine's tools (#20040), and a Split Body's other surface bodies.
+            FeatureKind::Combine { tools, .. } | FeatureKind::Split { tool_bodies: tools, .. } => {
                 for tool in tools {
                     if let Some(new) = renames.get(tool.0.as_str()) {
                         tool.0.clone_from(new);
@@ -1053,7 +1062,11 @@ fn add_link_unless_present(
     if let Some(placement) = placement {
         let new = resolve_new_placed(s, doc, id, kind, &src, &placement)?;
         let r = new.resolved;
-        if skip_present && r.wires.is_empty() && sk.link_geometry_present(&r.geom) {
+        let present = match kind {
+            LinkKind::Intersect => sk.link_geometry_or_points_present(&r.geom, &r.source, Some(placement.source.as_slice())),
+            _ => sk.link_geometry_present(&r.geom),
+        };
+        if skip_present && r.wires.is_empty() && present {
             return Ok(None);
         }
         let link = sk.add_link_with_wires(kind, r.source, &r.geom, &r.wires)?;
@@ -1080,7 +1093,7 @@ fn add_link_unless_present(
     let frame = sketch_frame(s, &doc, id);
     let r = resolve_at(&doc, &vals, &st, &plane, kind, &src, frame.as_ref())?;
     let present = match kind {
-        LinkKind::Intersect => sk.link_geometry_or_points_present(&r.geom),
+        LinkKind::Intersect => sk.link_geometry_or_points_present(&r.geom, &r.source, None),
         _ => sk.link_geometry_present(&r.geom),
     };
     if skip_present && r.wires.is_empty() && present {
