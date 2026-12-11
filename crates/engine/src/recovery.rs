@@ -128,6 +128,20 @@ fn read_entry(path: &Path) -> Option<Entry> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Which drawings are kept in drawing files of their own, by drawing id.
+type DrawingFiles = std::collections::BTreeMap<u64, String>;
+const DRAWINGS_EXT: &str = "drawings";
+
+/// An entry's [`DrawingFiles`]: those of `doc`'s drawings that name a drawing file. Empty when the
+/// entry has none, or its list is damaged or too large.
+pub(crate) fn drawing_files(dir: &Path, id: &str, doc: &Document) -> DrawingFiles {
+    let path = file(dir, id, DRAWINGS_EXT);
+    let small = fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_ENTRY_BYTES as u64);
+    let mut list: DrawingFiles = small.then(|| fs::read(&path).ok()).flatten().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    list.retain(|id, path| doc.drawing(*id).is_some() && solidcraft_io::is_drawing_path(path));
+    list
+}
+
 /// An entry's design: `<id>.sc`, or `<id>.solidcraft` for an autosave an earlier release wrote (compatibility shim, docs/compatibility.md).
 fn design_file(dir: &Path, id: &str) -> PathBuf {
     solidcraft_io::DESIGN_EXTS.iter().map(|ext| file(dir, id, ext)).find(|p| p.is_file()).unwrap_or_else(|| file(dir, id, solidcraft_io::DESIGN_EXT))
@@ -333,7 +347,7 @@ pub fn remove(dir: &Path, id: &str) -> Result<()> {
     if !is_entry {
         return Err(EngineError::Other(format!("no recovered design `{id}`")));
     }
-    for ext in ["json", "lock"].into_iter().chain(solidcraft_io::DESIGN_EXTS) {
+    for ext in ["json", "lock", DRAWINGS_EXT].into_iter().chain(solidcraft_io::DESIGN_EXTS) {
         let _ = fs::remove_file(file(dir, id, ext));
     }
     Ok(())
@@ -535,6 +549,8 @@ struct Writing {
 #[derive(Clone)]
 struct SavedSource {
     doc: Arc<Document>,
+    /// [`Session::drawing_files`], kept in `<id>.drawings` beside the entry.
+    drawing_files: DrawingFiles,
     visibility: crate::Visibility,
     dimension_values: crate::DimensionValues,
     path: Option<String>,
@@ -545,6 +561,7 @@ struct SavedSource {
 impl SavedSource {
     fn matches(&self, s: &Session) -> bool {
         (Arc::ptr_eq(&self.doc, &s.doc) || *self.doc == *s.doc)
+            && self.drawing_files == s.drawing_files
             && self.visibility == s.visibility
             && self.path == s.path
             && self.linked_bodies == s.linked_bodies
@@ -615,6 +632,13 @@ impl Snapshot {
         let bytes = encode(&design, self.draft, previous.as_deref())?;
         drop(previous);
         solidcraft_io::write_atomic(&path, &bytes, false).map_err(io)?;
+        let drawings = file(&self.dir, &self.id, DRAWINGS_EXT);
+        if self.source.drawing_files.is_empty() {
+            let _ = fs::remove_file(&drawings);
+        } else {
+            let list = serde_json::to_vec(&self.source.drawing_files).map_err(|e| EngineError::Other(e.to_string()))?;
+            solidcraft_io::write_atomic(&drawings, &list, false).map_err(io)?;
+        }
         let entry = Entry {
             id: self.id.clone(),
             path: self.source.path,
@@ -692,6 +716,7 @@ impl Autosaver {
             id: self.id.clone(),
             source: SavedSource {
                 doc: s.doc.clone(),
+                drawing_files: s.drawing_files.clone(),
                 visibility: s.visibility.clone(),
                 dimension_values: s.dimension_values.clone(),
                 path: s.path.clone(),
@@ -709,6 +734,9 @@ impl Autosaver {
 
     fn last_matches(&self, s: &Session) -> bool {
         let Some(source) = &self.last else { return false };
+        if source.drawing_files != s.drawing_files {
+            return false;
+        }
         if source.visibility != s.visibility || source.path != s.path || source.linked_bodies != s.linked_bodies || source.form != form_revision(s) {
             return false;
         }
@@ -787,7 +815,7 @@ impl Autosaver {
         self.last_at = Instant::now();
         if !s.is_dirty() {
             if self.has_entry {
-                for ext in ["json"].into_iter().chain(solidcraft_io::DESIGN_EXTS) {
+                for ext in ["json", DRAWINGS_EXT].into_iter().chain(solidcraft_io::DESIGN_EXTS) {
                     let _ = fs::remove_file(file(&self.dir, &self.id, ext));
                 }
                 self.has_entry = false;
@@ -848,7 +876,7 @@ impl Autosaver {
         if let Some(w) = self.writing.take() {
             let _ = w.done.recv();
         }
-        for ext in ["json"].into_iter().chain(solidcraft_io::DESIGN_EXTS) {
+        for ext in ["json", DRAWINGS_EXT].into_iter().chain(solidcraft_io::DESIGN_EXTS) {
             let _ = fs::remove_file(file(&self.dir, &self.id, ext));
         }
         self.release_lock();
