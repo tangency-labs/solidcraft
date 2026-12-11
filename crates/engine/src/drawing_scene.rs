@@ -3152,11 +3152,10 @@ fn assemble<D: Borrow<Drawn>>(
     let total_records =
         views.iter().filter_map(|(_, _, d)| d.borrow().group.as_ref().map(|g| g.records())).fold(assembly.records, usize::saturating_add);
     let compact_sheet = total_records > MAX_RECORDS;
-    let first_view_group = assembly.groups.len();
-    // Each view's centre and how many groups it added.
-    let mut joined: Vec<(Vec2, usize)> = Vec::with_capacity(views.len());
+    let (first_group, first_object) = (assembly.groups.len(), assembly.objects.len());
+    let mut joined: Vec<ViewRun> = Vec::with_capacity(views.len());
     for (view, centre, drawn) in views {
-        let before = assembly.groups.len();
+        let (groups_before, objects_before) = (assembly.groups.len(), assembly.objects.len());
         let drawn: &Drawn = drawn.borrow();
         let mut status = drawn.status.clone();
         let (mut lines, mut records) = (None, None);
@@ -3203,20 +3202,43 @@ fn assemble<D: Borrow<Drawn>>(
             hatches: drawn.hatches.clone(),
             records,
         });
-        joined.push((centre, assembly.groups.len() - before));
+        // What tells two views at one centre apart without their ids: what they drew.
+        let bounds = lines.map_or([0.0; 4], |b| [b.min.y, b.min.x, b.max.y, b.max.x]);
+        let key = [centre.y, centre.x, bounds[0], bounds[1], bounds[2], bounds[3], records.map_or(0.0, |n| n as f64)];
+        joined.push(ViewRun { key, groups: assembly.groups.len() - groups_before, objects: assembly.objects.len() - objects_before });
     }
-    paint_by_position(&mut assembly.groups, first_view_group, &joined);
+    paint_by_position(&mut assembly.groups, &mut assembly.objects, (first_group, first_object), &joined);
     Ok(assembly)
 }
 
-/// Reorders the views' groups, which start at `first` in the runs `joined` gives, to paint from the
-/// top of the sheet down, then left to right. The views arrive in id order, and ids are random: the
-/// same drawing made twice would otherwise export two different files (#30857).
-fn paint_by_position(groups: &mut Vec<(u8, Group)>, first: usize, joined: &[(Vec2, usize)]) {
-    let mut own = groups.split_off(first).into_iter();
-    let mut runs: Vec<(Vec2, Vec<(u8, Group)>)> = joined.iter().map(|(centre, count)| (*centre, own.by_ref().take(*count).collect())).collect();
-    runs.sort_by(|(a, _), (b, _)| b.y.total_cmp(&a.y).then(a.x.total_cmp(&b.x)));
-    groups.extend(runs.into_iter().flat_map(|(_, run)| run));
+/// One view's place in the paint order: its centre and what it drew (see [`paint_by_position`]),
+/// and how many groups and objects it added to the sheet.
+struct ViewRun {
+    key: [f64; 7],
+    groups: usize,
+    objects: usize,
+}
+
+/// Reorders the views' groups and objects, which start at `first` in the runs `joined` gives, to
+/// paint from the top of the sheet down, then left to right, and by what they drew where two share
+/// a centre. The views arrive in id order, and ids are random: the same drawing made twice would
+/// otherwise export two different files (#30857). Objects follow the groups, as a pick takes the
+/// last of equal ones, which is the one painted last.
+fn paint_by_position(groups: &mut Vec<(u8, Group)>, objects: &mut Vec<(u8, SheetObject)>, first: (usize, usize), joined: &[ViewRun]) {
+    let mut order: Vec<usize> = (0..joined.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (a, b) = (&joined[a].key, &joined[b].key);
+        // Top of the sheet first: the larger y.
+        b[0].total_cmp(&a[0])
+            .then_with(|| a[1..].iter().zip(&b[1..]).map(|(x, y)| x.total_cmp(y)).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    fn reorder<T>(items: &mut Vec<T>, first: usize, counts: impl Iterator<Item = usize>, order: &[usize]) {
+        let mut own = items.split_off(first).into_iter();
+        let mut runs: Vec<Option<Vec<T>>> = counts.map(|count| Some(own.by_ref().take(count).collect())).collect();
+        items.extend(order.iter().flat_map(|&at| runs[at].take().unwrap_or_default()));
+    }
+    reorder(groups, first.0, joined.iter().map(|run| run.groups), &order);
+    reorder(objects, first.1, joined.iter().map(|run| run.objects), &order);
 }
 
 // Existing private sketch admission cases use this adapter over the canonical Assembly.
