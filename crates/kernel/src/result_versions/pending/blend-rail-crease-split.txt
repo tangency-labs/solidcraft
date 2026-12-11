@@ -1,0 +1,1 @@
+blend: a round over a tangent chain is split where its rails turn by more than a degree at a C0 station, so it passes the check

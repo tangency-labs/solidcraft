@@ -104,10 +104,11 @@ pub(super) struct RadiusCornerSurface {
     surface: Surface,
     /// Its kept pieces where a law corner dips or peaks: the faces are rebuilt there.
     pieces: Option<LawCornerPieces>,
-    /// The knots `(u, v)` it turns at: a round's law corners (#22141) or (#16651) a
-    /// chamfer's creases.
+    /// The knots `(u, v)` it turns at: a round's law corners (#22141), (#16651) a chamfer's
+    /// creases, or a round's rail creases at a C0 station of a tangent chain.
     knots: (Vec<f64>, Vec<f64>),
-    /// A chamfer noted at its creases (#16651), found again by its definition too.
+    /// Noted at its creases: a chamfer's chord creases (#16651) or a round's rail creases,
+    /// found again by its definition too.
     chord_creases: bool,
 }
 
@@ -185,7 +186,13 @@ impl FilletSession<'_> {
                 let SurfaceKind::ProceduralBlend(pb) = surface.kind() else {
                     continue;
                 };
-                let creases = pb.chord_creases()?;
+                // a chamfer at its chord's creases; a round where a rail turns at a station
+                // of its net (a tangent chain's vertex where its edges meet at a small angle)
+                let creases = if pb.chamfer().is_some() {
+                    pb.chord_creases()?
+                } else {
+                    pb.rail_creases()?
+                };
                 if creases.0.is_empty() && creases.1.is_empty() {
                     continue;
                 }
