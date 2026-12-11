@@ -47,18 +47,16 @@ Not yet: Windows has never been compiled or run.
 
 ## Known gaps, in the order to fix them
 
-1. **A texture goes back to the guest as soon as the next frame arrives**, while the host's GPU may
-   still be reading it. It must go back once the work that read it has completed.
-2. **macOS shares textures by global IOSurface id.** Apple deprecated it as insecure: any process
+1. **macOS shares textures by global IOSurface id.** Apple deprecated it as insecure: any process
    of the same user that guesses an id can read the frames, and sandboxed builds cannot use it.
    Version 2 sends Mach ports.
-3. **The guest waits for its GPU on the CPU before each frame goes out.** Shared fences remove the
+2. **The guest waits for its GPU on the CPU before each frame goes out.** Shared fences remove the
    wait (version 2's `fences`).
-4. **Vulkan ownership of each texture is not handed over formally** (`VK_QUEUE_FAMILY_EXTERNAL`).
-5. **Guest popups are cut at the panel's edge**, and the cursor shape and input method position do
+3. **Vulkan ownership of each texture is not handed over formally** (`VK_QUEUE_FAMILY_EXTERNAL`).
+4. **Guest popups are cut at the panel's edge**, and the cursor shape and input method position do
    not reach the host (version 2's `popups`, `CursorChanged`, `ime`).
-6. **The host does not learn which tool sets the guest turned on by default.**
-7. **Input is `egui::Event` as JSON**, so both apps need the same egui (version 2: postcard and W3C
+5. **The host does not learn which tool sets the guest turned on by default.**
+6. **Input is `egui::Event` as JSON**, so both apps need the same egui (version 2: postcard and W3C
    key names).
-8. **The guest renders at one sample with no depth buffer.** Running SolidCraft or FieldCraft as a
+7. **The guest renders at one sample with no depth buffer.** Running SolidCraft or FieldCraft as a
    guest needs their MSAA and depth formats, for the 3D view's paint callbacks.

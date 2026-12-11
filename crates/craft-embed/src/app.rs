@@ -242,7 +242,7 @@ impl<A: EmbeddableApp> Shell<A> {
             let ctx = ctx.clone();
             move || ctx.request_repaint()
         };
-        match Host::spawn(Command::new(&partner.executable), &render_state.device, &render_state.adapter, config, wake) {
+        match Host::spawn(Command::new(&partner.executable), &render_state.device, &render_state.queue, &render_state.adapter, config, wake) {
             Ok(host) => {
                 self.status = format!("Starting {}…", partner.label);
                 self.hosted = Some(Hosted { host, panel: GuestPanel::default(), offered: Vec::new(), enabled: partner.tool_sets.clone() });

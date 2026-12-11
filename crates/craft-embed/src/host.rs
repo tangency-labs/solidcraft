@@ -60,6 +60,11 @@ pub struct Host {
     tx: Sender,
     rx: mpsc::Receiver<Option<(GuestToHost, Vec<Fd>)>>,
     device: wgpu::Device,
+    queue: wgpu::Queue,
+    /// Textures no longer on show, as their keys, sent here by the queue once every GPU command
+    /// submitted when they were replaced has finished: only then can the guest draw into them.
+    released_tx: mpsc::Sender<(u32, u32)>,
+    released_rx: mpsc::Receiver<(u32, u32)>,
     adapter: AdapterId,
     config: HostConfig,
     pool: Vec<SharedTexture>,
@@ -82,11 +87,13 @@ impl Host {
     pub fn spawn(
         command: Command,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         adapter: &wgpu::Adapter,
         config: HostConfig,
         wake: impl Fn() + Send + 'static,
     ) -> Result<Host> {
         let (child, tx, mut receiver) = channel::spawn(command)?;
+        let (released_tx, released_rx) = mpsc::channel();
         let (forward, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("craft-embed host reader".into())
@@ -112,6 +119,9 @@ impl Host {
             tx,
             rx,
             device: device.clone(),
+            queue: queue.clone(),
+            released_tx,
+            released_rx,
             adapter: AdapterId::of(adapter),
             config,
             pool: Vec::new(),
@@ -129,6 +139,7 @@ impl Host {
     /// Handle everything the guest sent since the last call. Never blocks.
     pub fn poll(&mut self) -> Vec<HostEvent> {
         let mut events = Vec::new();
+        self.send_releases(&mut events);
         while !self.exited {
             let Ok(message) = self.rx.try_recv() else { break };
             let Some((message, fds)) = message else {
@@ -189,8 +200,7 @@ impl Host {
                     };
                     self.frame_rate.frame(&[]);
                     if let Some(previous) = self.frame.replace(shown) {
-                        let release = HostToGuest::FrameRelease { generation: previous.key.0, index: previous.key.1 };
-                        self.send(&mut events, &release);
+                        self.release_when_done(previous.key);
                     }
                     events.push(HostEvent::Frame);
                 }
@@ -225,6 +235,27 @@ impl Host {
     fn send_quietly(&mut self, message: &HostToGuest) {
         if self.connected && !self.exited {
             let _ = self.tx.send(message);
+        }
+    }
+
+    /// Give a texture back to the guest once the host's GPU is done with it. The frames that drew
+    /// it have all been submitted by now (it is replaced while the host reads the guest's
+    /// messages, before it draws again), so the queue's next "work done" covers the last of them.
+    fn release_when_done(&self, key: (u32, u32)) {
+        let released = self.released_tx.clone();
+        self.queue.on_submitted_work_done(move || {
+            let _ = released.send(key);
+        });
+    }
+
+    /// Send `FrameRelease` for every texture the GPU has finished with. Checks the device without
+    /// waiting, so the queue's callbacks run even in a host that never polls the device itself.
+    fn send_releases(&mut self, events: &mut Vec<HostEvent>) {
+        if let Err(e) = self.device.poll(wgpu::PollType::Poll) {
+            events.push(HostEvent::Warning(format!("checking the GPU for finished work failed: {e}")));
+        }
+        while let Ok((generation, index)) = self.released_rx.try_recv() {
+            self.send(events, &HostToGuest::FrameRelease { generation, index });
         }
     }
 
