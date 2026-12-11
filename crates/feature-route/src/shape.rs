@@ -1912,6 +1912,23 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "the band map, run by hand when the convergence work moves: 30 s of solves"]
+    fn probe_band_map() {
+        // The convergence band, mapped: which dips the interval solve holds and which come
+        // back honestly unsettled. The open work's own record.
+        let (anchors, lengths) = r20();
+        for delta in [0.36, 0.8, 1.0, 1.2, 1.5, 2.0, 2.5, 3.0, 4.0, 4.86] {
+            let wall = chord_wall(delta);
+            let r = shape_with_wall(&anchors, &lengths, None, &wall, ShapeOptions::default());
+            let desc = match &r {
+                Ok(w) => format!("contact {}..{}", w.contact.map(|c| c.first).unwrap_or(0), w.contact.map(|c| c.last).unwrap_or(0)),
+                Err(e) => format!("{e:?}"),
+            };
+            eprintln!("delta {delta}: {desc}");
+        }
+    }
+
+    #[test]
     fn the_stretch_rests_node_by_node_not_two_touches_spanned() {
         // The stretch the reply names is one the cable rests on, every node between its ends
         // on the wall's surface — not two touches with a hovering middle spanned as one
