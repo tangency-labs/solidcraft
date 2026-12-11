@@ -223,7 +223,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "radius: expr (required except with type: two_distance); ",
             "tangent_chain?: bool (default true: each picked edge's tangent chain is rounded with it; false: exactly the picked edges); ",
             "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them); ",
-            "type?: constant|curvature (alias g2: curvature-continuous quintic between planar faces along straight edges, one planar end face at each end (including sloped ends); radius sets the equivalent circular setback, not constant curvature; exact fit only)|chord (radius is the width across)|two_distance (a tangent conic between two face setbacks)|variable (radius at the end nearest start, radius2 at the other; one end may be 0, where the round closes to the corner)|spline (the radius along the edge is a clamped B-spline from the end nearest start: radius is its first control radius, radii the rest, knots its knot vector from 0 to 1; one end may be 0); a variable or spline radius runs along each picked edge's whole tangent chain when tangent_chain is on and the chain has two ends (a chain that closes on itself takes the picked edge alone); ",
+            "type?: constant|curvature (alias g2: curvature-continuous section between planar faces, with the same area as the circular one, along straight edges, one planar end face at each end (including sloped ends); radius sets the equivalent circular setback, not constant curvature; exact fit only)|chord (radius is the width across)|two_distance (a tangent conic between two face setbacks)|variable (radius at the end nearest start, radius2 at the other; one end may be 0, where the round closes to the corner)|spline (the radius along the edge is a clamped B-spline from the end nearest start: radius is its first control radius, radii the rest, knots its knot vector from 0 to 1; one end may be 0); a variable or spline radius runs along each picked edge's whole tangent chain when tangent_chain is on and the chain has two ends (a chain that closes on itself takes the picked edge alone); ",
             "distance?, distance2?: two positive setback expressions with type: two_distance; flip?: bool swaps their faces; ",
             "radius2?; ",
             "start?: [x,y,z]; ",
@@ -3607,7 +3607,10 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
         return fillet(s, &q);
     }
     let face = p.get("face").ok_or_else(|| bad(cmd, "needs `face` or `edges`"))?;
-    let d = s.doc.eval(&distance, Kind::Length).map_err(|e| bad(cmd, format!("distance: {e}")))?;
+    // Read as the extrude below reads it: a unit-less number in a formula is in the design's
+    // units, so `=1-w` pulls out in an inch design with `w` = 10 mm.
+    let d = solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), &distance, Kind::Length)
+        .map_err(|e| bad(cmd, format!("distance: {e}")))?;
     if d.abs() < 1e-9 {
         return Err(bad(cmd, "the distance must not be zero"));
     }
@@ -3633,6 +3636,13 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => return Err(bad(cmd, "that face is not a fillet's or a chamfer's")),
             };
             // A bare number stored in the feature is millimetres; the distance's, the design's units.
+            // The stored one says so here: beside a unit-less formula `length_operands` writes no
+            // unit, and an inch design would read a stored 4 as 4 in.
+            let old = if solidcraft_doc::expr::is_bare_number(&old) && typed_length_unit(s) != "mm" {
+                Expr::new(format!("{} mm", solidcraft_doc::expr::without_formula_marker(&old).trim()))
+            } else {
+                old
+            };
             let [old, more] = length_operands(s, [(&old, "mm"), (&distance, &typed_length_unit(s))]);
             let new = format!("({old}) + ({more})");
             let r = super::find_command("timeline.edit").ok_or_else(|| bad(cmd, "timeline.edit"))?;

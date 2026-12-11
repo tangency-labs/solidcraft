@@ -171,3 +171,74 @@ fn the_point_window_builds_a_point_from_two_crossing_construction_axes() {
     assert_eq!(d.inputs[0].items, vec![axis_a]);
     assert_eq!(d.inputs[1].items, vec![axis_b]);
 }
+
+/// #30164: a construction plane's Edit Feature form has the Type row. Another method there makes
+/// the same feature that method's plane, so the offset plane built on it follows it.
+#[test]
+fn edit_feature_changes_a_planes_method_and_keeps_what_is_built_on_it() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Box"})).unwrap();
+    let datum = h.app.run("construct.plane.offset", json!({"base":"XY","offset":5,"name":"Datum"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("construct.plane.offset", json!({"base":"Datum","offset":10,"name":"Upper"})).unwrap();
+    h.app.edit_feature(datum);
+    h.settle();
+    h.frames(30);
+    let mut d = h.app.dialog.take().expect("the plane's editor opens");
+    let (family, now) = methods(&d).expect("the editor has the Type row");
+    assert_eq!(now.map(|i| family[i].id), Some("construct.plane.offset"), "it shows the plane's own method");
+    set_method(&h.app, &mut d, "construct.plane.three_points");
+    assert_eq!(d.command(), Some("construct.plane.three_points"));
+    assert_eq!(d.editing.map(|(id, _)| id), Some(datum), "it is still the edit of the plane");
+    assert_eq!(d.extra.get("feature_edit_name"), Some(&json!("Datum")), "with its name");
+    let corner = |x: f64, y: f64| Sel::Vertex { body: "Box".into(), point: Vec3::new(x, y, 20.0) };
+    for (input, pick) in d.inputs.iter_mut().zip([corner(0.0, 0.0), corner(40.0, 0.0), corner(40.0, 30.0)]) {
+        input.items = vec![pick];
+    }
+    h.app.dialog = Some(d);
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.settle();
+    h.frames(30);
+    assert!(h.app.dialog.is_none(), "OK closes the editor");
+    let f = h.app.session.doc.find_feature("Datum").unwrap();
+    assert_eq!(f.id, datum, "the same feature");
+    assert!(
+        matches!(&f.kind, solidcraft_engine::doc::FeatureKind::ConstructionPlane { plane: solidcraft_engine::doc::PlaneRef::ThreePoints { .. } }),
+        "{:?}",
+        f.kind
+    );
+    let height = |name: &str| {
+        solidcraft_engine::view::construction_planes(&h.app.session).into_iter().find(|p| p.1 == name).map(|p| p.2.origin.z).unwrap_or(f64::NAN)
+    };
+    assert!((height("Datum") - 20.0).abs() < 1e-6, "{}", height("Datum"));
+    assert!((height("Upper") - 30.0).abs() < 1e-6, "the offset plane follows: {}", height("Upper"));
+}
+
+/// #30164: Automatic in a construction plane's Edit Feature form hands the method back to the
+/// picks, as in the Plane tool: with its rows cleared, three corners picked make the same
+/// feature a plane through three points.
+#[test]
+fn automatic_in_edit_feature_lets_the_picks_choose_the_method() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Box"})).unwrap();
+    let datum = h.app.run("construct.plane.offset", json!({"base":"XY","offset":5,"name":"Datum"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.edit_feature(datum);
+    h.settle();
+    h.frames(30);
+    let mut d = h.app.dialog.take().expect("the plane's editor opens");
+    for input in &mut d.inputs {
+        input.items.clear();
+    }
+    set_automatic(&h.app, &mut d);
+    assert_eq!(d.editing.map(|(id, _)| id), Some(datum), "still the edit of the plane");
+    for (x, y) in [(0.0, 0.0), (40.0, 0.0), (40.0, 30.0)] {
+        d.pick(&h.app.session, Sel::Vertex { body: "Box".into(), point: Vec3::new(x, y, 20.0) });
+        sync(&h.app, &mut d);
+    }
+    assert_eq!(d.command(), Some("construct.plane.three_points"), "the picks chose the method");
+    assert_eq!(d.editing.map(|(id, _)| id), Some(datum), "and it is still the edit of the plane");
+    let cmds = apply_commands(&h.app, &d).expect("it builds");
+    assert_eq!(cmds.first().map(|c| (c.0.as_str(), c.1["feature"].as_u64())), Some(("timeline.redefine", Some(datum))), "{cmds:?}");
+}

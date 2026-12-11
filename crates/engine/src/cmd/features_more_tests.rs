@@ -8042,3 +8042,23 @@ fn referenced_shallow_hole_can_enlarge_an_existing_bore() {
     let expected = 52500.0 - (25.0 * 10.0 + 121.0 * 5.0) * std::f64::consts::PI;
     assert!((volume(&mut s) - expected).abs() < 1e-5);
 }
+
+/// #29619: a feature made from a face can be redefined: the new sketch of the face goes before
+/// the feature that reads it.
+#[test]
+fn redefining_a_sweep_or_extrude_of_a_face_keeps_its_sketch_before_it() {
+    for (command, params) in [
+        ("solid.extrude", json!({"face": [5, 5, 5], "face_body": "Base", "distance": 3, "operation": "new"})),
+        ("solid.sweep", json!({"face": [5, 5, 5], "face_body": "Base", "path_sketch": "Sketch1", "path": ["l1"], "operation": "new"})),
+    ] {
+        let mut s = Session::default();
+        let mut run = |id: &str, p: serde_json::Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        run("solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [0, 0, 0], "body_name": "Base"}));
+        run("sketch.create", json!({"plane": "XZ"}));
+        run("sketch.line", json!({"points": [[5, 5], [5, 25]]}));
+        run("sketch.finish", json!({}));
+        let made = run(command, params.clone())["feature"].as_u64().unwrap();
+        run("timeline.redefine", json!({"feature": made, "command": command, "params": params}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command}");
+    }
+}

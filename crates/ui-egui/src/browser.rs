@@ -146,6 +146,20 @@ pub(crate) fn reveal_sketch(app: &mut SolveApp, id: u64) {
     open_found_item_rows(app, component, &path, "sketches", &id.to_string());
 }
 
+/// Show the Browser and open the Joints folder that lists joint `id`: the design's own, or the
+/// one of the subassembly that holds both its parts, with the placements above it.
+pub(crate) fn reveal_joint(app: &mut SolveApp, id: u64) {
+    let path = app.session.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.owner_path(&app.session.doc)).unwrap_or_default();
+    reveal_joints(app);
+    if path.is_empty() {
+        return;
+    }
+    for depth in 1..=path.len() {
+        set_open(app, &occurrence_key(&path[..depth]), true, true);
+    }
+    set_open(app, &format!("{}/own-joints", occurrence_key(&path)), true, true);
+}
+
 /// Show the Browser and open the root Joints folder.
 pub(crate) fn reveal_joints(app: &mut SolveApp) {
     sync_reveals(app);
@@ -2399,6 +2413,9 @@ fn component_rows_inner(
     let d = depth + 1;
     let render = crate::render_workspace::active(app);
     if id == 0 && !render {
+        // The design's joints head the tree: in a hybrid design part and assembly features share
+        // one history, so the folder can't sit between them.
+        acts.hover_joint = crate::dialogs_assembly::browser_joints(app, rows, d);
         if !searching {
             doc_settings(app, rows, d);
             named_view_rows(app, rows, d, acts);
@@ -2423,9 +2440,6 @@ fn component_rows_inner(
         if let Some(menu) = crate::model_annotations::browser_rows(app, rows, id, d) {
             acts.menu = Some(menu);
         }
-    }
-    if id == 0 && !render {
-        acts.hover_joint = crate::dialogs_assembly::browser_joints(app, rows, d);
     }
     for path in &root.children {
         occurrence_rows(app, rows, path, d, acts, cache);
@@ -2736,6 +2750,14 @@ fn occurrence_rows_inner(
     }
     let render = crate::render_workspace::active(app);
     if !render {
+        // The joints that attach this placement come first, above its Origin (#9130).
+        if let Some(joint) = crate::dialogs_assembly::component_joints(app, rows, path, key, depth + 1) {
+            acts.hover_joint = Some(joint);
+        }
+        // Then a subassembly's own joints, those between the parts inside it.
+        if let Some(joint) = crate::dialogs_assembly::assembly_joints(app, rows, path, placement.component, key, depth + 1) {
+            acts.hover_joint = Some(joint);
+        }
         origin_rows_at(app, rows, depth + 1, acts, path);
     }
     for (slot, folder) in placement.folders.iter_mut().zip(["bodies", "sketches", "construction"]) {
@@ -2747,10 +2769,6 @@ fn occurrence_rows_inner(
     }
     if !render {
         features::rows(app, rows, placement.component, path, depth + 1, acts);
-        // The joints that attach this placement, as the root's Joints folder lists them (#9130).
-        if let Some(joint) = crate::dialogs_assembly::component_joints(app, rows, path, key, depth + 1) {
-            acts.hover_joint = Some(joint);
-        }
     }
     if path.len() < 64 {
         for child in &placement.children {
@@ -3628,9 +3646,11 @@ fn dialog_takes_body(app: &SolveApp) -> bool {
     app.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.accept & crate::selection::BODIES != 0)
 }
 
-/// A plain click on a sketch (a Browser row or a History item) while Extrude, Revolve or Emboss
-/// is open gives the dialog every profile of that sketch (#6106). False when it is not one: the
-/// click then selects as usual.
+/// A plain click on a sketch (a Browser row or a History item) while a form that takes profiles
+/// is open (Extrude, Revolve, Emboss, Sweep, Loft, and the surface Extrude, Revolve, Sweep and
+/// Loft) gives the dialog every
+/// profile of that sketch (#6106, #7381). False when it is not one: the click then selects as
+/// usual.
 pub(crate) fn pick_sketch_into_dialog(app: &mut SolveApp, id: u64) -> bool {
     let Some(mut d) = app.dialog.take() else { return false };
     let taken = d.pick_sketch(&app.session, id);
@@ -4479,7 +4499,7 @@ fn entry_row(
             && let Some(Sel::Feature { id }) = e.sel
             && pick_sketch_into_dialog(app, id)
         {
-            // Extrude, Revolve or Emboss took all the sketch's profiles (#6106).
+            // The open form took all the sketch's profiles (#6106, #7381).
             dialog_pick = true;
         } else {
             click_select(app, r.how.as_ref(), e.sel.clone());
