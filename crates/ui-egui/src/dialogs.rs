@@ -8226,17 +8226,11 @@ fn reference_pick(s: &Session, r: &solidcraft_engine::doc::ObjectRef) -> Option<
 }
 
 /// The `to` that sends a Revolve's stored To Object reference `r` back unchanged (it is shown as
-/// the point `shown`; `at` is the stored point): a face as `face`; any other as `saved`, as it is
-/// stored in the component's frame, so it keeps its kind and place exactly. `None` when the
-/// reference no longer resolves: OK then sends the point, as it did before.
-fn kept_revolve_to(s: &Session, component: u64, r: &solidcraft_engine::doc::ObjectRef, at: Vec3, shown: Vec3) -> Option<Value> {
+/// the point `shown`): a planar face's plane as `face`. Any other reference is sent as its point,
+/// and the redefine puts the stored reference back for that same point (`timeline.redefine`).
+fn kept_revolve_to(r: &solidcraft_engine::doc::ObjectRef, shown: Vec3) -> Option<Value> {
     use solidcraft_engine::doc::{PlaneRef, construct::GeoRef};
-    if matches!(r.0, GeoRef::Plane { plane: PlaneRef::Face { .. } }) {
-        return Some(json!({"face": pt(shown)}));
-    }
-    let (vals, _) = s.doc.param_values();
-    solidcraft_engine::doc::construct::object_at_in(&s.doc, &vals, &*s.world_state().ok()?, component, r).ok()?;
-    Some(json!({"saved": serde_json::to_value(&r.0).ok()?, "at": pt(at)}))
+    matches!(r.0, GeoRef::Plane { plane: PlaneRef::Face { .. } }).then(|| json!({"face": pt(shown)}))
 }
 
 /// A To Object input filled from a stored place (editing).
@@ -12850,10 +12844,10 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     let pick = to_ref.as_ref().and_then(|r| reference_pick(s, r));
                     let shown = solidcraft_engine::doc::apply_point(&frame, point.0);
                     // A reference the dialog cannot show (a planar face's plane, a fixed or script
-                    // plane) shows at its point; OK unchanged sends it as it was: a face as `face`,
-                    // any other as its saved form, so it keeps its kind.
+                    // plane) shows at its point; OK unchanged sends a face as `face` and
+                    // any other as its point, which the redefine matches to the stored reference.
                     if pick.is_none() {
-                        let send = to_ref.as_ref().and_then(|r| kept_revolve_to(s, f.component, r, point.0, shown));
+                        let send = to_ref.as_ref().and_then(|r| kept_revolve_to(r, shown));
                         if let Some(send) = send {
                             d.extra.insert(REVOLVE_TO_FACE.into(), json!({"shown": pt(shown), "send": send}));
                         }

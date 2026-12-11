@@ -4251,6 +4251,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.entry("join_profile_arcs").or_insert_with(|| json!(join_profile_arcs));
         parameters.entry("join_profile_curves").or_insert_with(|| json!(join_profile_curves));
     }
+    let mut swapped_revolve_to = false;
     // The Revolve dialog reopens a To reference as the point stored with it and sends that point
     // back (#8527; the frames step has already put a component's point back as stored). The
     // trial turns to the reference itself, as the revolve will. As a plain point the stored point
@@ -4260,10 +4261,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && cid == "solid.revolve"
         && params.get("to").and_then(crate::params::vec3).is_some_and(|to| to.dist(stored.0) < 1e-6)
         && !revolve_reference_gone(s, &old)
-        && let Ok(reference) = serde_json::to_value(&r.0)
         && let Some(parameters) = params.as_object_mut()
     {
-        parameters.insert("to".into(), reference);
+        // A redefine in a component runs with its frame already applied to the picks (`frames`), so
+        // the stored reference, which is in that frame, goes in as it is. The trial only checks
+        // that the revolve builds; the stored reference itself is put back after it, so it keeps
+        // exactly what it was (a plane of a moved component is never mapped again).
+        if let Ok(reference) = serde_json::to_value(&r.0) {
+            parameters.insert("to".into(), reference);
+            swapped_revolve_to = true;
+        }
     }
     if let FeatureKind::SurfaceRevolve { faced, stays_surface, whole_curves, .. } = &old.kind
         && cid == "surface.revolve"
@@ -4699,6 +4706,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         None => bad(cmd, format!("`{cid}` did not make a feature")),
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
+    // The trial turned to the reference to see that the revolve builds. The feature keeps the
+    // reference as it is stored, and its point.
+    if swapped_revolve_to
+        && let (FeatureKind::Revolve { to: was, to_ref: was_ref, .. }, FeatureKind::Revolve { to, to_ref, .. }) = (&old.kind, &mut new.kind)
+    {
+        *to = *was;
+        *to_ref = was_ref.clone();
+    }
     if let FeatureKind::Pattern { components, occurrences, .. } = &old.kind
         && !occurrences.is_empty()
     {

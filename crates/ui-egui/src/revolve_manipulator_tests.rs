@@ -548,6 +548,8 @@ fn edit_keeps_to_object(corner: Option<[i32; 3]>, to: Value, sent: Option<Value>
         h.app.run("solid.box", json!({"length":40,"width":40,"height":8,"corner":corner,"body_name":"Stop"})).unwrap();
     }
     let mut h = fixture(h, json!({ "to": to }));
+    // A form the schema refuses is a refusal for a control or MCP client too.
+    h.app.session.param_check = solidcraft_engine::schema::ParamCheck::Strict;
     let before = stored_to_ref(&h);
     assert!(before.is_some(), "{to}: the reference is stored");
     let volume_before = volume(&h);
@@ -557,8 +559,15 @@ fn edit_keeps_to_object(corner: Option<[i32; 3]>, to: Value, sent: Option<Value>
     }
     let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     let FeatureKind::Revolve { to: Some(at), .. } = h.app.session.doc.find_feature("Turn").unwrap().kind.clone() else { panic!("revolve") };
-    let want = sent.unwrap_or_else(|| json!({"saved": serde_json::to_value(&before.as_ref().unwrap().0).unwrap(), "at": [at.0.x, at.0.y, at.0.z]}));
-    assert_eq!(commands[0].1["params"]["to"], want, "{to}: OK sends the stored reference, not the point");
+    match sent {
+        Some(want) => assert_eq!(commands[0].1["params"]["to"], want, "{to}: OK sends the face"),
+        // Any other reference is sent as its point: the redefine puts the stored reference back.
+        None => {
+            let sent: Vec<f64> = serde_json::from_value(commands[0].1["params"]["to"].clone()).expect("a point");
+            let at = [at.0.x, at.0.y, at.0.z];
+            assert!(sent.iter().zip(at).all(|(a, b)| (a - b).abs() < 1e-9), "{to}: OK sends the stored point: {sent:?} {at:?}");
+        }
+    }
     h.step(&json!({"widget":"OK"})).unwrap();
     assert!(h.app.dialog.is_none(), "{to}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
     assert_eq!(stored_to_ref(&h), before, "{to}: an unchanged OK keeps the reference");
@@ -581,6 +590,18 @@ fn edit_feature_ok_keeps_a_revolves_fixed_and_script_plane_to_object() {
     edit_keeps_to_object(Some([5, -20, 8]), json!({"plane": {"origin": [0, 0, 8], "normal": [0, 0, 1]}}), None);
     edit_keeps_to_object(Some([-20, -20, 8]), json!({"plane": {"origin": [0, 0, 8], "normal": [0, 0, 1]}}), None);
     edit_keeps_to_object(None, json!({"plane": {"origin": [0, 0, "8 mm"], "normal": [0, 0, 1]}}), None);
+    // Offset and At Angle planes, saved as such.
+    let offset = json!({"type": "plane", "plane": {"type": "offset", "base": {"type": "origin", "name": "XY"}, "distance": "8 mm"}});
+    edit_keeps_to_object(None, offset.clone(), None);
+    let at_angle = json!({"type": "plane", "plane": {"type": "at_angle", "base": offset["plane"], "axis_origin": [0, 0, 8], "axis_dir": [1, 0, 0], "angle": "5 deg"}});
+    edit_keeps_to_object(None, at_angle, None);
+    // A plane through a point.
+    use solidcraft_engine::doc::{PlaneRef, construct::GeoRef};
+    let through = PlaneRef::ThroughPoint {
+        base: Box::new(PlaneRef::Origin { name: "XY".into() }),
+        point: Box::new(GeoRef::Point { p: cad_values::Vec3::new(30.0, 30.0, 8.0) }),
+    };
+    edit_keeps_to_object(None, json!({"type": "plane", "plane": serde_json::to_value(through).unwrap()}), None);
 }
 
 /// A Placed plane To Object in a moved component, and one whose construction plane was deleted:
@@ -594,10 +615,11 @@ fn edit_feature_ok_keeps_a_revolves_placed_plane_in_a_moved_component() {
         let created = h.app.run("component.create", json!({"name": "Owner", "grounded": false})).unwrap();
         let occurrence = created["occurrence"].as_u64().unwrap();
         let mut h = fixture(h, json!({"to": {"plane": {"origin": [0, 0, "H"], "normal": [0, 0, 1]}}}));
+        h.app.session.param_check = solidcraft_engine::schema::ParamCheck::Strict;
         let mut moved = json!({"occurrence": occurrence, "translate": translate});
         if let Some(degrees) = turn {
             moved["axis"] = json!([0, 0, 1]);
-            moved["angle"] = json!(degrees);
+            moved["angle"] = json!(format!("{degrees} deg"));
         }
         h.app.run("occurrence.move", moved).unwrap();
         h.frames(4);
@@ -624,6 +646,7 @@ fn edit_feature_ok_sends_the_point_of_a_deleted_construction_plane_to_object() {
     h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 8, "name": "Stop"})).unwrap();
     let mut h = fixture(h, json!({"to": "Stop"}));
     h.app.run("timeline.delete", json!({"feature":"Stop"})).unwrap();
+    h.app.session.param_check = solidcraft_engine::schema::ParamCheck::Strict;
     assert!(h.app.session.doc.find_feature("Turn").is_some(), "the revolve stays");
     h.frames(4);
     open(&mut h);
