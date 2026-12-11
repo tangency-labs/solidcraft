@@ -32,8 +32,8 @@ macro_rules! unpaged_preferences {
             /// A 3D Brush stroke that starts on a face lies on that face, half the brush width off it
             /// (the brush panel's Draw on faces). A mode of the 3D Brush, set in its panel while it runs
             /// and kept for the next time, across restarts too; no Preferences page shows or resets it.
-            /// Off: every stroke lies on a sheet that faces the view, as before.
-            brush_draw_on_faces: bool = true;
+            /// Off (the default, as before faces): every stroke lies on a sheet that faces the view.
+            brush_draw_on_faces: bool = false;
             /// With `brush_draw_on_faces`, a 3D Brush stroke follows the model under the pointer, over
             /// curved faces and from face to face (the brush panel's Follow curvature), and is kept for
             /// the next time like Draw on faces. Off (the default): a stroke keeps to the face it starts on.

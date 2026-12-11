@@ -6605,6 +6605,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-feature-ink"
+version = "0.58.0"
+dependencies = [
+ "cad-values",
+ "solidcraft-math",
+]
+
+[[package]]
 name = "solidcraft-feature-mesh-fit"
 version = "0.58.0"
 dependencies = [
@@ -7054,6 +7062,7 @@ dependencies = [
  "solidcraft-feature-cell-grid",
  "solidcraft-feature-drawing",
  "solidcraft-feature-frames",
+ "solidcraft-feature-ink",
  "solidcraft-feature-weld",
  "solidcraft-gpu",
  "solidcraft-io",

@@ -29,6 +29,7 @@
   {"move": {"world": [24, -20, 0]}},
   {"key": "W"},
   {"expect": {"sketching": true, "tool": "sketch.brush_3d"}},
+  {"call": "ui.prefs", "params": {"brush_draw_on_faces": true}},
   {"call": "ui.view", "params": {"view": "top"}},
   {"call": "ui.camera", "params": {"target": [0, -9, 0], "distance": 120}},
   {"drag": [{"world": [13, -9, 0]}, {"world": [31, -9, 0]}], "steps": 8},
