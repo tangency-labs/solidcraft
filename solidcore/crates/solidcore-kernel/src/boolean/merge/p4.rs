@@ -3396,6 +3396,28 @@ fn editing_stages(
     }
     put_outer_shells_first(kernels, primary, operation)?;
     intersector.propagate_regions(kernels, primary, other, attributes, operation)?;
+    // #2963: classification at a near-coincident cone can retain both copies of a
+    // patch. Once result membership has propagated, a face with void on both
+    // sides is no boundary of the regularized solid. Remove it by region
+    // membership, without sampling either side or changing contact tolerances.
+    // Imprint, merge and sheet slicing deliberately retain lower-dimensional data.
+    if matches!(
+        operation,
+        BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
+    ) {
+        let mut sheets = Vec::new();
+        for f in bp::faces(primary, None)? {
+            if let Some(fu) = face::faceuses(primary, f)?.0 {
+                let (a, b) = region_pair(primary, fu)?;
+                if void(primary, a)? == 1 && void(primary, b)? == 1 {
+                    sheets.push(f);
+                }
+            }
+        }
+        if !sheets.is_empty() {
+            intersector.delete_faces(kernels, primary, attributes, &sheets, Some(&keep_wires))?;
+        }
+    }
     if options.boolean_post_process
         && matches!(
             operation,
