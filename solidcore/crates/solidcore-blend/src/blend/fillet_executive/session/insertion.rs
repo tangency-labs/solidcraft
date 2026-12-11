@@ -127,15 +127,29 @@ pub fn edge_attribute_users(
     let serial = intermediate
         .notify_serial()
         .ok_or_else(|| invalid("intermediate body has no kernel identity"))?;
-    let mut edges = Vec::new();
-    for user in attributes.users(attribute)? {
-        if let Some((edge, _)) = intermediate.edges().iter().find(|(edge, _)| {
-            crate::topology::brep::p3::topology_ref(serial, EntityRef::Edge(*edge)).key == user
-        }) {
-            edges.push(edge);
-        }
+    // (not upstream, #6478) each edge's key read once, then each user looked up: upstream
+    // walked the edges for every user, and the insertion asks for the users at every rail and
+    // side edge, so a face with hundreds of filleted edges took seconds. Keys are unique to their
+    // edge, so the first edge of a key is its only one, and the users keep their order.
+    let mut by_key = std::collections::BTreeMap::new();
+    for (edge, _) in intermediate.edges().iter() {
+        #[cfg(test)]
+        SCANNED.with(|n| n.set(n.get() + 1));
+        by_key
+            .entry(crate::topology::brep::p3::topology_ref(serial, EntityRef::Edge(edge)).key)
+            .or_insert(edge);
     }
-    Ok(edges)
+    Ok(attributes
+        .users(attribute)?
+        .iter()
+        .filter_map(|user| by_key.get(user).copied())
+        .collect())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many edges [`edge_attribute_users`] read on this thread: its work.
+    static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// One actual face marker, owned by `with_face_marker` until its scope ends.
@@ -586,6 +600,52 @@ mod tests {
             .change_face(key(pseudo_serial, EntityRef::Face(pseudo_face)))
             .unwrap_err();
         assert!(!error.is_unported());
+    }
+
+    /// #6478: the attribute's users are the edges of the intermediate body that carry them, in
+    /// the users' order and a user on another body left out, as the
+    /// walk over the edges for each user gave; and the edges are read once, not once per user.
+    #[test]
+    fn edge_attribute_users_read_each_edge_once_and_keep_the_users_order() {
+        let mut k = Kernel::default();
+        let mut target = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let a = target.add_vertex(Vec3::new(0., 0., 0.)).unwrap();
+        let b = target.add_vertex(Vec3::new(1., 0., 0.)).unwrap();
+        let target_edge = target.add_edge(a, b).unwrap();
+        let mut session = FilletSession::new(&mut k, &mut target).unwrap();
+        let mut intermediate = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let mut edges = Vec::new();
+        for i in 0..6 {
+            let a = intermediate
+                .add_vertex(Vec3::new(f64::from(i), 1., 0.))
+                .unwrap();
+            let b = intermediate
+                .add_vertex(Vec3::new(f64::from(i), 2., 0.))
+                .unwrap();
+            edges.push(intermediate.add_edge(a, b).unwrap());
+        }
+        session.objects.intermediate = Some(intermediate);
+        let state = session.insertion_state().unwrap();
+        let serial = state.intermediate.notify_serial().unwrap();
+        let key = |e: EdgeId| topology_ref(serial, EntityRef::Edge(e)).key;
+        let other = topology_ref(state.target_serial, EntityRef::Edge(target_edge)).key;
+        for user in [key(edges[4]), key(edges[1]), other, key(edges[0])] {
+            state
+                .attributes
+                .add_attribute(user, state.edge_attribute)
+                .unwrap();
+        }
+        SCANNED.with(|n| n.set(0));
+        let users =
+            edge_attribute_users(state.attributes, state.edge_attribute, state.intermediate)
+                .unwrap();
+        assert_eq!(users, vec![edges[4], edges[1], edges[0]]);
+        // the walk per user read 5 + 2 + 6 + 1 = 14 edges
+        assert_eq!(
+            SCANNED.with(std::cell::Cell::get),
+            edges.len(),
+            "each edge read once"
+        );
     }
 
     #[test]
