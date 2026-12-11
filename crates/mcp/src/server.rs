@@ -244,17 +244,18 @@ Build, check, fix: before building, write down the checks the result must pass, 
 dimensions and fits (an M6 clearance hole 6.4 to 6.6 mm), hole count and positions, walls and minimum thickness, clearance \
 and interference, joint travel and dof, mass only against a weight budget, capacity only for a container, manufacturability, \
 and that it still rebuilds after a parameter change. Build, run the checks with analysis commands (numbers, not screenshots), \
-fix and repeat until all pass. Report each result and say plainly what still fails; never say done without a passing check. \
+fix and repeat until all pass, then change the key parameters, rebuild and run the checks again. Report each result and say plainly what still fails; never say done without a passing check. \
 The command for each check: `skill_reference {\"skill\":\"solidcraft-checking\",\"file\":\"reference/check-loop.md\"}`.\n\n\
 Each step: before a command, say what it should change; read what it did (`delta: true` on a call, `report: true` on a \
 `batch`, or step mode) and compare. Then judge that step: a refusal, a failing feature, or a result that succeeded but is \
 wrong. Give the cause in one line and fix the cause before building anything on top of it: never continue past an \
 unexpected result.\n\n\
 Plan: work the numbers out first (the parameters and the checks above, the world point you will use for each edge or face \
-pick). Then build in small steps: one feature, or a sketch and the feature made from it, per call (a `batch` is \
-all-or-nothing and its reply names the failing step; `save`, `measure` and `set_parameter` can be steps). Group several \
-edits in one `batch` only when they are independent and easy to predict, such as parameter changes, and check the result \
-before going on. Use `verbose: false`. Name every feature. `list_commands {\"filter\": word}` \
+pick). Then build in small steps sized by what you can check: one call is one thing whose outcome you can predict as \
+numbers, such as a sketch and the feature made from it (a known bbox) or a hole pattern (a known count and centres). A `batch` is \
+all-or-nothing and its reply names the failing step; `save`, `measure` and `set_parameter` can be steps. No error is not a pass: a fillet that ate an edge or a cut through the \
+wrong face succeeds. Take `edit.checkpoint` before a risky operation. Group several edits in one `batch` only to replay a \
+proven design or for independent, easy-to-predict edits such as parameter changes, and check the result before going on. Use `verbose: false`. Name every feature. `list_commands {\"filter\": word}` \
 gives ids and one-line parameter docs (never unfiltered: it also takes prefix, panel, compact: true and limit); `describe_command` gives one command's docs and schemas.\n\n\
 Routes: a plate, block, boss, standoff or hole is cheapest as a primitive with expression fields (`solid.box`, `solid.cylinder`, \
 `solid.hole`, `solid.fillet`, `solid.shell`, patterns and mirror), no sketch. Sketch when the profile is not a box or a circle. \
@@ -267,8 +268,8 @@ or face and follows it when parameters change.\n\n\
 Verify: `ok: true` alone proves nothing: a cut whose delta shows no body changed has missed, a join that adds a separate body \
 did not touch. Sizes and positions of holes and bosses come from `body_topology` (cylinder origin, axis and radius) or \
 `inspect.holes`, walls from `inspect.thickness`, overlaps from `inspect.interference`, extents from `measure {}` (bbox). \
-`screenshot {}` returns a picture of the design as an image, with no window too: look at the shape with it, and use it \
-whenever the user asks to see the part. To check \
+`screenshot {}` returns a picture of the design as an image, with no window too: look at the shape with it at milestones \
+(some errors only show in a picture), and use it whenever the user asks to see the part. To check \
 that the design follows its parameters, `check_parameters {\"set\": {name: value}}` tries the values and puts the design \
 back (errors, cylinder axes), or change them in one `batch` with `coalesce_parameters: true` (one rebuild), `measure`, \
 then set them back the same way before saving.\n\n\
@@ -293,17 +294,18 @@ Build, check, fix: before building, write down the checks the result must pass, 
 dimensions and fits (an M6 clearance hole 6.4 to 6.6 mm), hole count and positions, walls and minimum thickness, clearance \
 and interference, joint travel and dof, mass only against a weight budget, capacity only for a container, manufacturability, \
 and that it still rebuilds after a parameter change. Build, run the checks with analysis commands (numbers, not screenshots), \
-fix and repeat until all pass. Report each result and say plainly what still fails; never say done without a passing check. \
+fix and repeat until all pass, then change the key parameters, rebuild and run the checks again. Report each result and say plainly what still fails; never say done without a passing check. \
 The command for each check: `skill_reference {\"skill\":\"solidcraft-checking\",\"file\":\"reference/check-loop.md\"}`.\n\n\
 Each step: before a command, say what it should change; read what it did (`delta: true` on a call, `report: true` on a \
 `batch`, or step mode) and compare. Then judge that step: a refusal, a failing feature, or a result that succeeded but is \
 wrong. Give the cause in one line and fix the cause before building anything on top of it: never continue past an \
 unexpected result.\n\n\
 Plan: work the numbers out first (the parameters and the checks above, the world point you will use for each edge or face \
-pick). Then build in small steps: one feature, or a sketch and the feature made from it, per call (a `batch` is \
-all-or-nothing and its reply names the failing step; `save`, `measure` and `set_parameter` can be steps). Group several \
-edits in one `batch` only when they are independent and easy to predict, such as parameter changes, and check the result \
-before going on. Use `verbose: false`. Name every feature. `find_commands {\"query\": words}` \
+pick). Then build in small steps sized by what you can check: one call is one thing whose outcome you can predict as \
+numbers, such as a sketch and the feature made from it (a known bbox) or a hole pattern (a known count and centres). A `batch` is \
+all-or-nothing and its reply names the failing step; `save`, `measure` and `set_parameter` can be steps. No error is not a pass: a fillet that ate an edge or a cut through the \
+wrong face succeeds. Take `edit.checkpoint` before a risky operation. Group several edits in one `batch` only to replay a \
+proven design or for independent, easy-to-predict edits such as parameter changes, and check the result before going on. Use `verbose: false`. Name every feature. `find_commands {\"query\": words}` \
 gives the matching command ids with their parameters; `call_command {\"id\", \"params\"}` runs one, checked against its schema first.\n\n\
 Routes: a plate, block, boss, standoff or hole is cheapest as a primitive with expression fields (`solid.box`, `solid.cylinder`, \
 `solid.hole`, `solid.fillet`, `solid.shell`, patterns and mirror), no sketch. Sketch when the profile is not a box or a circle. \
@@ -316,8 +318,8 @@ or face and follows it when parameters change.\n\n\
 Verify: `ok: true` alone proves nothing: a cut whose delta shows no body changed has missed, a join that adds a separate body \
 did not touch. Sizes and positions of holes and bosses come from `body_topology` (cylinder origin, axis and radius) or \
 `inspect.holes`, walls from `inspect.thickness`, overlaps from `inspect.interference`, extents from `measure {}` (bbox). \
-`screenshot {}` returns a picture of the design as an image, with no window too: look at the shape with it, and use it \
-whenever the user asks to see the part. To check that the design follows its parameters, change them in one `batch` with \
+`screenshot {}` returns a picture of the design as an image, with no window too: look at the shape with it at milestones \
+(some errors only show in a picture), and use it whenever the user asks to see the part. To check that the design follows its parameters, change them in one `batch` with \
 `coalesce_parameters: true` (one rebuild), `measure`, then set them back the same way before saving.\n\n\
 Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
 (`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
