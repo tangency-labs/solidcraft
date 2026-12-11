@@ -16,7 +16,7 @@ fn face_column(s: &mut Session, body: &str, point: Value) -> String {
 
 #[test]
 fn component_appearance_shared_definition_inheritance_and_delete() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let component = run(&mut s, "component.create", json!({"name":"Part"}))["component"].as_u64().unwrap();
     let body = block(&mut s);
     run(&mut s, "material.assign", json!({"bodies":[body],"material":"Steel"}));
@@ -44,7 +44,7 @@ fn component_appearance_shared_definition_inheritance_and_delete() {
 
 #[test]
 fn strict_face_rows_resize_rename_preview_suppress_and_roundtrip() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let body = block(&mut s);
     let key = face_column(&mut s, &body, json!([5, 5, 10]));
     let feature = s.doc.features[0].name.clone();
@@ -96,7 +96,7 @@ fn strict_face_rows_resize_rename_preview_suppress_and_roundtrip() {
 
 #[test]
 fn strict_face_split_pieces_share_lineage_without_index_targets() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let body = block(&mut s);
     let key = face_column(&mut s, &body, json!([5, 5, 10]));
     run(&mut s, "config.row", json!({"name":"Paint","values":{key:"ABS - Red"}}));
@@ -112,7 +112,7 @@ fn strict_face_split_pieces_share_lineage_without_index_targets() {
 
 #[test]
 fn strict_face_missing_lineage_never_retargets_and_rolls_back() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let body = block(&mut s);
     let key = face_column(&mut s, &body, json!([5, 5, 10]));
     run(&mut s, "config.row", json!({"name":"Paint","values":{key:"ABS - Red"}}));
@@ -124,11 +124,17 @@ fn strict_face_missing_lineage_never_retargets_and_rolls_back() {
     let before = s.doc.clone();
     let revision = s.revision;
     let history = s.undo.len();
-    assert!(s.execute("config.activate", &json!({"row":"Paint"})).is_err());
-    assert!(s.execute("config.preview", &json!({"row":"Paint"})).is_err());
+    assert!(s.execute("config.activate", &json!({"row":"Paint", "refuse_failures": true})).is_err());
+    assert!(s.execute("config.preview", &json!({"row":"Paint", "refuse_failures": true})).is_err());
     assert_eq!(s.doc, before);
     assert_eq!(s.revision, revision);
     assert_eq!(s.undo.len(), history);
+    // Not asked to refuse, a preview goes ahead and names the face colour it can't place
+    // (#28994); the design is unchanged.
+    let preview = run(&mut s, "config.preview", json!({"row":"Paint"}));
+    let row = preview["rows"].as_array().unwrap().iter().find(|r| r["name"] == "Paint").cloned().unwrap();
+    assert!(row["failures"].as_array().is_some_and(|f| f.iter().any(|m| m.as_str().is_some_and(|m| m.starts_with("Face colours: ")))), "{row}");
+    assert_eq!(s.doc, before);
     let look = solidcraft_doc::appearance::library("ABS - Red").unwrap();
     s.doc_mut().appearances.faces.push(solidcraft_doc::appearance::FaceLook {
         body: body.clone(),
@@ -145,7 +151,7 @@ fn strict_face_missing_lineage_never_retargets_and_rolls_back() {
 
 #[test]
 fn face_occurrence_pick_uses_definition_identity_and_coordinates() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let component = run(&mut s, "component.create", json!({"name":"Part"}))["component"].as_u64().unwrap();
     let body = block(&mut s);
     run(&mut s, "occurrence.copy", json!({"component":component,"translate":[30,0,0]}));
@@ -165,7 +171,7 @@ fn face_occurrence_pick_uses_definition_identity_and_coordinates() {
 #[test]
 fn extrude_cap_certification_follows_actual_positive_negative_and_symmetric_names() {
     for direction in ["positive", "negative", "symmetric"] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane":"xy"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]}));
         run(&mut s, "sketch.finish", json!({}));
@@ -193,7 +199,7 @@ fn extrude_cap_certification_follows_actual_positive_negative_and_symmetric_name
 
 #[test]
 fn ordinary_extent_edits_never_transfer_strict_cap_paint_to_ambiguous_caps() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane":"xy"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -205,13 +211,13 @@ fn ordinary_extent_edits_never_transfer_strict_cap_paint_to_ambiguous_caps() {
     run(&mut s, "timeline.redefine", json!({"feature":"PadFeature","command":"solid.extrude","params":{"distance":10,"start_offset":5}}));
     assert!(s.doc.face_colors(s.model.state().body("Pad").unwrap()).is_empty(), "ordinary offset edit must not paint both new top-named caps");
     let before = s.doc.clone();
-    assert!(s.execute("config.activate", &json!({"row":"Paint"})).is_err());
+    assert!(s.execute("config.activate", &json!({"row":"Paint", "refuse_failures": true})).is_err());
     assert_eq!(s.doc, before);
 }
 
 #[test]
 fn hostile_and_uncertified_face_targets_are_rejected() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let body = block(&mut s);
     let id = s.doc.features[0].id;
     let target =
@@ -230,7 +236,7 @@ fn hostile_and_uncertified_face_targets_are_rejected() {
 
 #[test]
 fn configuration_face_indices_verifies_exact_planar_faces() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let body_name = block(&mut s);
     let state = s.model.state();
     let mb = state.body(&body_name).unwrap();
@@ -251,7 +257,7 @@ fn configuration_face_indices_verifies_exact_planar_faces() {
 /// body's name, and a later feature (a pattern) finds that body by the name in every row.
 #[test]
 fn a_row_can_pick_between_alternative_features_and_a_later_feature_still_finds_the_body_by_name() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"}));
     let cube_name = s.doc.features[0].name.clone();
     run(&mut s, "timeline.suppress", json!({"feature": cube_name, "suppressed": true}));
@@ -279,7 +285,7 @@ fn a_catalogue_of_hundreds_of_rows_inserts_any_row_and_the_limit_is_stated() {
     let dir = std::env::temp_dir().join(format!("solidcraft-config-rows-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("bar.sc");
-    let mut part = Session::default();
+    let mut part = crate::session();
     run(&mut part, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
     run(&mut part, "solid.box", json!({"length": 10, "width": "w", "height": 5, "body_name": "Bar"}));
     run(&mut part, "config.configure", json!({"params": ["w"]}));
@@ -287,11 +293,11 @@ fn a_catalogue_of_hundreds_of_rows_inserts_any_row_and_the_limit_is_stated() {
         part.doc_mut().add_configuration_row(format!("R{i}"), vec![format!("{} mm", 10 + i)]).unwrap();
     }
     run(&mut part, "file.save", json!({"path": file}));
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "component.insert_design", json!({"path": file, "configuration": "R479"}));
     let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
     assert!((volume - 10.0 * 489.0 * 5.0).abs() < 1e-6, "{volume}");
-    let mut full = Session::default();
+    let mut full = crate::session();
     for i in 0..solidcraft_doc::config::MAX_ROWS {
         full.doc_mut().add_configuration_row(format!("R{i}"), Vec::new()).unwrap();
     }
@@ -301,7 +307,7 @@ fn a_catalogue_of_hundreds_of_rows_inserts_any_row_and_the_limit_is_stated() {
 /// A rule names its feature by name, and a limit or a suppression needs no configured column.
 #[test]
 fn a_rule_names_a_feature_and_a_limit_needs_no_column() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "w", "expression": "4 mm"}));
     run(&mut s, "solid.box", json!({"length": 10, "width": "w", "height": 5, "body_name": "Bar"}));
     let (id, name) = (s.doc.features[0].id, s.doc.features[0].name.clone());

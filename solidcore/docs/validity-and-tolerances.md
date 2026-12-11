@@ -417,11 +417,31 @@ tube covers its own length (Edge 7), two vertices or edges of a face that coinci
 (Face 32, 33, 34). Past that size the stored topology no longer has one meaning, and
 no growth is valid whatever the gap.
 
-**Where the code stands.** Today's growth paths are measured, not proved: `Fix_TolSizes` and
-`validate_and_update_tolerances` take 20-sample gaps; the boolean's imprint grows vertex, edge and
-face tolerances to the distances it measures (`boolean/topology_intersector/p1.rs`, `p2.rs`, through
-`update_object_tolerance`); the stitch grows vertices to the glued gap. None records the growth on the
-body, and none distinguishes imported data from a construction. Each is open work under this rule.
+**Where the code stands.** `Fix_TolSizes` and `validate_and_update_tolerances` take 20-sample gaps, and
+the stitch grows vertices to the glued gap: those are imported data, where the gap is the data's own
+error. In a construction the topology intersector bounds each tolerance update by the entity's current
+(or inherited) tolerance plus the other entity's, `max(current, this_tol) + neighbour_tol` (a current
+tolerance of 1 and a neighbour of 2 give a bound of 3), and refuses a measured gap past it
+(`update_object_tolerance_within` in `geom/tol.rs`);
+a drop onto a face (`make_edge_in_face` without a UV trim, `topology/brep/p5.rs`) states its own
+measured error: the new edge's tolerance covers the drop's distance and its UV curve's
+approximation deviation, so its growth is the construction's measured δ, not a gap between two
+certificates. The merge refuses a gap past the two inputs' tolerances (`merge_edge_interval` and
+`merge_face_interval` in `intersect/curve_class/p6.rs`), because it identifies two existing
+representations of one exact entity and constructs no new approximation between them.
+The merge keeps it along a seam edge too: a seam edge stands for the surface's own parameter
+seam, not for S1 ∩ S2, so a curve it runs along is not a second representation of the edge's
+exact curve and their distance is the merge's own identification of the two. The seam merge and
+the curve imprint (which also serves read-time healing) mark their gaps as imported data's and
+keep upstream's growth, as does the blend's insertion, whose gap is its own δ (the fillet
+surface's approximation and a closed loop's closure residual), which it does not carry in the
+edge's or the face's tolerance yet. The lens collapse
+(`topology/brep/p3.rs`, not upstream) gives the kept edge the larger of the two edges' tolerances,
+within their sum, and can therefore leave an edge its tolerance would cover (invariant 7);
+refusing it would leave the zero-area lens, whose two edges already coincide within tolerance, so
+neither topology meets invariant 7 until the sliver is not built. None records the growth on the
+body, and the general intersection curve carries no δ, so the bound is the two tolerances' sum
+(§10).
 
 ## 9. Invariants
 
@@ -460,7 +480,17 @@ and the tolerance pass.
 
 **Open.**
 - Gaps are sampled (20 samples), not enclosed; every growth path of §8 rests on them.
-- No growth is recorded on the body, and imported data and constructions grow by the same code.
+- No growth is recorded on the body. Imported data (the healer, the stitch) grows to the gap; a
+  construction refuses a measured gap past the tolerances its two inputs certify
+  (`ToleranceGrowthPastBound`, or `EdgeMergeOverreaches` in the imprint), and the lens collapse
+  leaves an edge its tolerance would cover (invariant 7). `make_edge_in_face`'s vertex step
+  (WR-469) grows each end vertex to twice the farthest edge end at it so `AssertValid`'s
+  half-tolerance rule passes, which can exceed the edge's and the vertex's tolerances; that
+  growth is not bounded yet.
+- The blend's insertion keeps upstream's unbounded growth: its gap is its own δ (the fillet
+  surface's approximation to the rolling-ball surface, and a closed loop's closure residual),
+  which the blend does not carry in the edge's or the face's tolerance yet, so their sum does
+  not certify it. Carrying the blend's δ and bounding it is the follow-up.
 - Constructed edges do not carry their δ, so a construction's tolerance cannot be set from its
   certificate yet; the general intersection curve is not certified ([ssi.md](ssi.md) §6.1).
 - The pcurve is not measured against its edge: upstream's Edge/UVTrimCurve tests are not evaluated.

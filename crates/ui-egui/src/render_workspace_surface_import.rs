@@ -1,6 +1,7 @@
 //! Thin file/provenance controls. Native codecs run once on a scratch-session worker;
 //! only a complete, still-current command transaction reaches the displayed design.
 use super::*;
+use cad_geom::det::DetMath;
 
 #[derive(Clone, Debug)]
 pub(super) struct View {
@@ -95,7 +96,7 @@ pub(super) fn request(app: &mut SolveApp, view: &super::View) -> Result<Value, S
     let max: Vec3 = serde_json::from_value(body["bounds"]["max"].clone()).map_err(|e| e.to_string())?;
     let center = (min + max) * 0.5;
     let [width, height] = input.repeat_mm;
-    let (sin, cos) = view.mapping_angle_deg.to_radians().sin_cos();
+    let (sin, cos) = view.mapping_angle_deg.to_radians().det_sin_cos();
     let (u, v) = match view.mapping_plane {
         1 => ([0.0, cos * width, sin * width], [0.0, -sin * height, cos * height]),
         2 => ([sin * width, 0.0, cos * width], [cos * height, 0.0, -sin * height]),
