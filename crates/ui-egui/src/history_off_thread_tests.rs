@@ -1026,7 +1026,7 @@ fn an_agent_batch_computes_off_the_window_thread() {
 #[test]
 fn an_agent_export_runs_on_a_copy() {
     let (mut h, tx) = agent_harness();
-    let dir = std::env::temp_dir().join(format!("sc-agent-export-{}", std::process::id()));
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("sc-agent-export-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("part.stl").to_string_lossy().to_string();
     let export = ask(&tx, "engine.execute", json!({"command": "file.export", "params": {"path": path}}));
@@ -1661,7 +1661,7 @@ fn a_batch_the_cursor_acts_out_computes_nothing_on_the_window_thread() {
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn plugin_package_for_worker_test(tag: &str) -> std::path::PathBuf {
-    let root = std::env::temp_dir().join(format!("solidcraft-plugin-worker-{}-{tag}", std::process::id()));
+    let root = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-plugin-worker-{}-{tag}", std::process::id()));
     let dir = root.join("sample");
     std::fs::create_dir_all(&dir).unwrap();
     let (package, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();

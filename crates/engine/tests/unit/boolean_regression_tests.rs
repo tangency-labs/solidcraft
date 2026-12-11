@@ -3741,10 +3741,9 @@ fn a_twisted_strip_joins_its_turned_copy_through_the_end_faces_branch_point() {
 
 /// A cube with a 20 mm bore through its middle, cut by a Two Sides revolve, 90° each way, of
 /// the bore's own circle about the cube's bottom edge 40 mm away. The torus meets the bore
-/// tangentially along that circle, and the boolean refuses it ("no radial sector of the edge
-/// takes the new edge use"), as it does at 100°/100°, while 120°/80° works
-/// ([T-73](https://tickets.solidcraft.io/t/73)). The same cuts made the other way round (the
-/// revolve first, then the bore) build, so the volume must match that.
+/// tangentially along that circle. The boolean used to refuse the bore-first order with
+/// "no radial sector of the edge takes the new edge use"
+/// ([T-73](https://tickets.solidcraft.io/t/73)). Both cut orders must give the same volume.
 #[test]
 fn two_sided_revolve_cut_tangent_to_a_bore_matches_the_other_order() {
     let revolve = json!({"sketch": "S", "profiles": [{"curves": ["c1"]}], "axis": "l4", "angle": "90 deg", "angle2": "90 deg", "operation": "cut", "targets": ["Cube"]});
@@ -3912,6 +3911,42 @@ fn a_hole_in_a_notched_cross_cut_large_half_torus_is_cut() {
     let want = half_torus - cross - holes - notch;
     let got = volume(&s, "Part");
     assert!((got - want).abs() < 5e-5, "volume {got}, want {want} (notch {notch}, cross {cross}, holes {holes})");
+}
+
+/// #29925: a ball r 0.1 with a hole r 0.05 cut through it, the hole's axis 0.05001 from the
+/// centre, so it breaks out through the side by 1e-5 and leaves of the ball's seam two arcs
+/// 1e-5 long, from each pole to the hole. Moved by (100000, -200000, 50000), it measured as
+/// before only up to about 1e5 from the origin: SMLib's circle test scales its zero with the
+/// distance (2e-5 there), so the arcs went in as circles it calls points, and were refused.
+/// The volume is Viviani's remainder a³ (2π/3 + 8/9) for a = 0.1 with the hole g = 1e-5 off
+/// it, plus (4/3) a² g to first order: 0.0029834173246, the rest second order in g (below 2e-10);
+/// inside the bracket the issue gives, [0.0029834172960, 0.0029834201531]. A translation changes
+/// it by rounding alone.
+#[test]
+fn a_ball_with_a_hole_breaking_out_by_a_tolerance_measures_after_a_long_move() {
+    let measured = |dx: f64, dy: f64, dz: f64| {
+        let script = json!({"commands": [
+            {"command": "solid.sphere", "params": {"center": [0.0, 0.0, 0.0], "radius": 0.1, "operation": "new", "body_name": "A"}},
+            {"command": "solid.cylinder", "params": {"radius": 0.05, "height": 0.3, "base": [0.05001, 0.0, -0.15], "axis": [0, 0, 1], "operation": "cut", "targets": ["A"]}},
+            {"command": "solid.move", "params": {"bodies": ["A"], "matrix": [[1.0, 0.0, 0.0, dx], [0.0, 1.0, 0.0, dy], [0.0, 0.0, 1.0, dz]]}}
+        ]});
+        let s = replay(&script.to_string());
+        let state = s.model.state();
+        let body = &state.body("A").unwrap().body;
+        match solidcraft_kernel::measure(body) {
+            Ok(m) => m.volume,
+            Err(e) => panic!("moved by ({dx}, {dy}, {dz}): {e:?}"),
+        }
+    };
+    let (a, g, pi) = (0.1_f64, 1e-5, std::f64::consts::PI);
+    let want = a * a * a * (2.0 * pi / 3.0 + 8.0 / 9.0) + 4.0 / 3.0 * a * a * g;
+    let still = measured(0.0, 0.0, 0.0);
+    let moved = measured(100000.0, -200000.0, 50000.0);
+    for got in [still, moved] {
+        assert!((got - want).abs() < 2e-10, "volume {got}, want {want}");
+        assert!(0.0029834172960 < got && got < 0.0029834201531, "volume {got}");
+    }
+    assert!((moved - still).abs() < 1e-12, "moved {moved}, still {still}");
 }
 
 /// A through-all cut whose joints are rounded to 9 decimals, the straight edge lying on

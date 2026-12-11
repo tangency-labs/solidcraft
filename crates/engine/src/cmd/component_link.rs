@@ -43,6 +43,7 @@ mod extract;
 mod link_parameters;
 pub(super) use extract::extract as extract_component;
 pub(super) use extract::extract_for_split;
+pub(super) use extract::file_in_use;
 pub(crate) use extract::unlinked;
 #[path = "component_link_tree.rs"]
 mod tree;
@@ -295,6 +296,10 @@ struct StepImportMode {
     flat_skip: bool,
     /// Use [`solidcraft_io::flat_body_names`] (`flatten: true`: no child components under the link).
     flat_names: bool,
+    /// The one body occurrence of the file the import reads (`body_index`), which its feature keeps.
+    body_index: Option<usize>,
+    /// Read by cadmpeg (`reader: cadmpeg`): the only reader whose STEP import holds records.
+    cadmpeg: bool,
 }
 
 fn step_import_mode(doc: &Document, comp: u64, link: &DesignLink) -> StepImportMode {
@@ -303,7 +308,11 @@ fn step_import_mode(doc: &Document, comp: u64, link: &DesignLink) -> StepImportM
     }
     let flat_skip = step_import_flat(doc, link);
     let flat_names = flat_skip && !doc.components.iter().any(|c| c.parent == comp);
-    StepImportMode { flat_skip, flat_names }
+    let (body_index, cadmpeg) = match doc.feature(link.feature).map(|f| &f.kind) {
+        Some(FeatureKind::Import { body_index, records, .. }) => (*body_index, records.is_some()),
+        _ => (None, false),
+    };
+    StepImportMode { flat_skip, flat_names, body_index, cadmpeg }
 }
 
 /// `design`, the copy of `doc` a save writes, without the bodies of its linked designs and
@@ -2483,8 +2492,9 @@ fn source_bodies(
     STEP_READS.with(|n| n.set(n.get() + 1));
     let parsed_names = solidcraft_io::StepNames::parse(names).ok_or_else(|| EngineError::Other("invalid linked STEP naming policy".into()))?;
     let shown = file.to_string_lossy();
-    let mut feature =
-        solidcraft_io::step_import_feature_named(bytes, &shown, parsed_names).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
+    let reader = if mode.cadmpeg { solidcraft_io::StepReader::Cadmpeg } else { solidcraft_io::StepReader::SolidCraft };
+    let mut feature = solidcraft_io::step_import_feature_selection(bytes, &shown, parsed_names, reader, mode.body_index)
+        .map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
     // Assembly body slots and offsets are retained by the Import feature, like body names.
     // Repeated placements must remain skipped rather than being imported a second time, where
     // components below the link's show them; a flattened import has none, and builds them all.
@@ -6899,7 +6909,7 @@ fn timeline_group_at_slot(doc: &Document, slot: usize) -> Option<u64> {
 
 /// Move `moving_ids` earlier in `doc.features` to `raw_target` while keeping `doc.marker` and
 /// every `doc.timeline_groups` folder contiguous and ordered by timeline index.
-fn move_features_to(doc: &mut Document, moving_ids: &[u64], raw_target: usize) {
+pub(super) fn move_features_to(doc: &mut Document, moving_ids: &[u64], raw_target: usize) {
     if moving_ids.is_empty() {
         return;
     }
@@ -11283,8 +11293,8 @@ mod tests {
         let FeatureKind::Import { step: prod_step, records: prod_rec, .. } = &feat_product.kind else { panic!("expected import") };
         let bytes_hash = digest(step_bytes.as_bytes());
         let faces_hash = digest::<[Vec<String>]>(&[]);
-        let nested_mode = StepImportMode { flat_skip: true, flat_names: false };
-        let flat_mode = StepImportMode { flat_skip: true, flat_names: true };
+        let nested_mode = StepImportMode { flat_skip: true, flat_names: false, ..Default::default() };
+        let flat_mode = StepImportMode { flat_skip: true, flat_names: true, ..Default::default() };
 
         remember_read(&step_path, None, Some("solid"), nested_mode, bytes_hash, &feat_solid, &[], &[], &Default::default(), &[], &[]);
         assert!(

@@ -439,6 +439,24 @@ impl PreviewState {
         self.evaluated.as_ref().filter(|e| e.cmds == cmds && e.revision == revision).map(|e| &e.model)
     }
 
+    /// A plugin dialog's preview run has been under way for `ms` or longer (#29076): its dialog
+    /// says so, as a slow preview otherwise looks like one that failed.
+    pub(crate) fn plugin_working_for(&self, ms: f64) -> bool {
+        self.busy && self.running_plugin && self.running.is_some() && crate::now_ms() - self.started >= ms
+    }
+
+    /// Tests: a plugin preview run that started `ago_ms` ago and has not answered; the returned
+    /// sender ends it.
+    #[cfg(test)]
+    pub(crate) fn plugin_run_for_tests(&mut self, ago_ms: f64) -> std::sync::mpsc::Sender<Job> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.running = Some((u64::MAX, rx));
+        self.running_plugin = true;
+        self.busy = true;
+        self.started = crate::now_ms() - ago_ms;
+        tx
+    }
+
     /// What the preview of the inputs last polled came to: `None` while it computes them (or
     /// none were polled), else whether they built, and why not. A result shown for inputs a drag
     /// has since left is not their answer.
