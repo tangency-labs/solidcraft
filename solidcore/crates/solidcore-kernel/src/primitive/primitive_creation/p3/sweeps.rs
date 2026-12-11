@@ -622,6 +622,17 @@ impl PrimitiveCreation {
     ) -> Result<()> {
         self.init_entity_maps();
         let _ = target(self, brep)?;
+        // Not upstream (#30535): a full revolution bypasses the partial-turn cap checks, so
+        // a closed profile lying in a plane square to the axis (such as a circle in z = 0
+        // turned a full turn about Z) would otherwise sweep a flat self-overlapping surface
+        // of revolution that folds back onto itself with no volume and broken topology.
+        let tolerance = a.brep(brep)?.tolerance();
+        if closed_profile_normal_to_axis(a.kernel(brep)?, curves, axis, tolerance)? {
+            return Err(SolidError::primitive(
+                OP,
+                PrimitiveFailure::AxisNormalToProfile,
+            ));
+        }
         a.set_editing(brep, true)?;
         // Not upstream (#1491): fork 9853e54 deletes the one-curve special case
         // (sm_CreateAnalyticRotationalSweep), whose whole-circle torus puts its seam a
@@ -1049,6 +1060,227 @@ fn turn_keeps_face_in_plane(
             + (1.0 + std::f64::consts::SQRT_2) * normal.cross(direction).length() * reach;
         Ok(lift.is_finite() && lift <= tolerance)
     })
+}
+
+/// Exact certified upper bound `[lo, hi]` on `(p - ref_pt) · unit_axis` over the control
+/// polygon of a B-spline curve with strictly positive finite weights. Returns `Ok(None)`
+/// when the curve has no control points or any non-positive/non-finite weight, so callers
+/// never falsely refuse a curve whose convex-hull bound does not hold.
+fn bspline_axial_range(
+    bs: &BSplineCurve,
+    ref_pt: Point3,
+    unit_axis: Vec3,
+) -> Result<Option<(f64, f64)>> {
+    let cpts = bs.nurb_ref()?.cpts();
+    if cpts.is_empty() {
+        return Ok(None);
+    }
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for cp in cpts {
+        let p = if cp.w == NOW {
+            Point3::new(cp.x, cp.y, if cp.z == NOZ { 0.0 } else { cp.z })
+        } else if cp.w > 0.0 && cp.w.is_finite() {
+            let inv_w = 1.0 / cp.w;
+            Point3::new(
+                cp.x * inv_w,
+                cp.y * inv_w,
+                if cp.z == NOZ { 0.0 } else { cp.z * inv_w },
+            )
+        } else {
+            return Ok(None);
+        };
+        let h = (p - ref_pt).dot(unit_axis);
+        if !h.is_finite() {
+            return Ok(None);
+        }
+        if h < lo {
+            lo = h;
+        }
+        if h > hi {
+            hi = h;
+        }
+    }
+    Ok(Some((lo, hi)))
+}
+
+/// Exact certified upper bound `[lo, hi]` on `(p - ref_pt) · unit_axis` over `curve`:
+/// - `Line`: exact endpoint projections.
+/// - `Ellipse`: exact full-ellipse support `hc ± sqrt(ax² + ay²)` where `ax = rx · (X · a)`
+///   and `ay = ry · (Y · a)`.
+/// - B-spline-backed kinds (`BSpline`, `Hyperbola`, `Parabola`): convex hull of the
+///   control polygon when all weights are positive.
+///
+/// Other curve kinds return `Ok(None)` so valid curves are never falsely refused.
+fn curve_axial_range(
+    k: &Kernel,
+    curve: &Curve,
+    ref_pt: Point3,
+    unit_axis: Vec3,
+) -> Result<Option<(f64, f64)>> {
+    match curve.kind() {
+        CurveKind::Line(_) => {
+            let ends = curve.ends(k)?;
+            let h0 = (ends.start - ref_pt).dot(unit_axis);
+            let h1 = (ends.end - ref_pt).dot(unit_axis);
+            if h0.is_finite() && h1.is_finite() {
+                Ok(Some((h0.min(h1), h0.max(h1))))
+            } else {
+                Ok(None)
+            }
+        }
+        CurveKind::Ellipse(e) => {
+            if !e.radius_x.is_finite() || !e.radius_y.is_finite() {
+                return Ok(None);
+            }
+            let hc = (e.position.origin() - ref_pt).dot(unit_axis);
+            let ax = e.radius_x * e.position.x_axis().dot(unit_axis);
+            let ay = e.radius_y * e.position.y_axis().dot(unit_axis);
+            let amp = (ax * ax + ay * ay).sqrt();
+            let lo = hc - amp;
+            let hi = hc + amp;
+            if lo.is_finite() && hi.is_finite() {
+                Ok(Some((lo, hi)))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => match curve.bspline_part(k)? {
+            Some(bs) => bspline_axial_range(&bs, ref_pt, unit_axis),
+            None => Ok(None),
+        },
+    }
+}
+
+/// Not upstream (#30535): whether `curves` contains any connected closed profile component
+/// whose entire axial extent along `axis` fits within `tolerance`.
+///
+/// Rotation about `axis` leaves every point's axial coordinate `(p - ref_pt) · unit_axis`
+/// invariant. A closed loop contained in a slab perpendicular to `axis` of thickness at most
+/// `tolerance` therefore sweeps a flat self-overlapping sheet in its own plane enclosing no
+/// volume. Open profiles in that plane (such as a radial line segment sweeping a flat annular
+/// disk) have unmatched endpoints and are not refused. Profiles containing a missing (`None`)
+/// slot or a degenerate zero-length curve return `Ok(false)` so the sweep's own input errors
+/// keep precedence.
+fn closed_profile_normal_to_axis(
+    k: &Kernel,
+    curves: &[Option<Curve>],
+    axis: Vec3,
+    tolerance: f64,
+) -> Result<bool> {
+    if curves.is_empty() || !tolerance.is_finite() || tolerance < 0.0 {
+        return Ok(false);
+    }
+    let Ok(unit_axis) = axis.unitize() else {
+        return Ok(false);
+    };
+    let mut endpoints: Vec<(Point3, Point3)> = Vec::new();
+    for slot in curves {
+        let Some(curve) = slot.as_ref() else {
+            return Ok(false);
+        };
+        let ends = curve.ends(k)?;
+        endpoints.push((ends.start, ends.end));
+    }
+
+    let n = endpoints.len();
+    let mut visited = vec![false; n];
+    let mut queue: Vec<usize> = Vec::new();
+    let mut component: Vec<usize> = Vec::new();
+
+    for start_idx in 0..n {
+        if visited.get(start_idx).copied().unwrap_or(true) {
+            continue;
+        }
+        queue.clear();
+        component.clear();
+        if let Some(flag) = visited.get_mut(start_idx) {
+            *flag = true;
+        }
+        queue.push(start_idx);
+
+        while let Some(cur) = queue.pop() {
+            component.push(cur);
+            let Some(&(ca, cb)) = endpoints.get(cur) else {
+                continue;
+            };
+            for (other, &(oa, ob)) in endpoints.iter().enumerate() {
+                if visited.get(other).copied().unwrap_or(true) {
+                    continue;
+                }
+                if ca.distance(oa) <= tolerance
+                    || ca.distance(ob) <= tolerance
+                    || cb.distance(oa) <= tolerance
+                    || cb.distance(ob) <= tolerance
+                {
+                    if let Some(flag) = visited.get_mut(other) {
+                        *flag = true;
+                    }
+                    queue.push(other);
+                }
+            }
+        }
+
+        // First check whether the component's certified axial span fits within `tolerance`.
+        let Some(&(ref_pt, _)) = component.first().and_then(|&i| endpoints.get(i)) else {
+            continue;
+        };
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        let mut range_known = true;
+        for &idx in &component {
+            let Some(curve) = curves.get(idx).and_then(Option::as_ref) else {
+                range_known = false;
+                break;
+            };
+            if let Some((c_lo, c_hi)) = curve_axial_range(k, curve, ref_pt, unit_axis)? {
+                if c_lo < lo {
+                    lo = c_lo;
+                }
+                if c_hi > hi {
+                    hi = c_hi;
+                }
+            } else {
+                range_known = false;
+                break;
+            }
+        }
+        if !(range_known && lo.is_finite() && hi.is_finite() && hi - lo <= tolerance) {
+            continue;
+        }
+
+        // Check whether every endpoint in this flat component meets another endpoint in the
+        // component within `tolerance` (a single closed curve matches its own start and end).
+        let mut pts: Vec<Point3> = Vec::new();
+        for &idx in &component {
+            if let Some(&(a, b)) = endpoints.get(idx) {
+                pts.push(a);
+                pts.push(b);
+            }
+        }
+        let is_closed = !pts.is_empty()
+            && pts.iter().enumerate().all(|(ai, &pa)| {
+                pts.iter()
+                    .enumerate()
+                    .any(|(bi, &pb)| bi != ai && pa.distance(pb) <= tolerance)
+            });
+        if !is_closed {
+            continue;
+        }
+
+        // Preserve `"degenerate revolved curve"` error precedence when any input curve has
+        // vanishing length.
+        for slot in curves {
+            if let Some(curve) = slot.as_ref() {
+                if curve.length(k, &curve.natural_interval(), 0.001)? < EFF_ZERO {
+                    return Ok(false);
+                }
+            }
+        }
+        return Ok(true);
+    }
+
+    Ok(false)
 }
 
 #[cfg(test)]
