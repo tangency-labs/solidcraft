@@ -1,1 +1,0 @@
-boolean: We resolve circular segments beside parallel planes before classifying Boolean operands.
