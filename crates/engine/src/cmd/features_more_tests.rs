@@ -6819,6 +6819,37 @@ fn draft_boss_merging_into_curved_pocket_wall_builds_exact_volume() {
     assert!(b.validity().is_empty(), "{:?}", b.validity());
 }
 
+#[test]
+fn draft_on_extruded_hollow_rectangle_keeps_the_open_section() {
+    // Refs #5643: sketch a hollow rectangle, extrude, then draft an outside wall 45°.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [50, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [48, 48]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": 1, "distance": 40}));
+    run(&mut s, "solid.extrude", json!({"sketch": 2, "distance": 40, "operation": "cut"}));
+    run(
+        &mut s,
+        "solid.draft",
+        json!({
+            "faces": [[50, 25, 20]], "angle": "45 deg",
+            "neutral": {"origin": [0, 0, 40], "normal": [0, 0, 1]}
+        }),
+    );
+    // The unchanged opening is 46 × 46 × 40. The wall moves outward by
+    // 40 mm at the bottom, adding a triangular prism of 40 × 40 / 2 × 50.
+    let want = (50.0 * 50.0 - 46.0 * 46.0) * 40.0 + 40.0 * 40.0 / 2.0 * 50.0;
+    let volume = body_volume(&s, "Body1");
+    assert!((volume - want).abs() < 1e-3, "got {volume}, want {want}");
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.body("Body1").unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
 // ---- Emboss and deboss on any body whose target face is a cylinder or plane patch ----
 
 /// A cylinder r = 10, h = 20 named `Sleeve` with `n` 1 x 1 pockets (5 faces each) cut 3 mm into its top.
