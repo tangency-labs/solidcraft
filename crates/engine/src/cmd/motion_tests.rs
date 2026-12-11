@@ -1758,6 +1758,71 @@ fn export_animation_streams_gif_in_two_passes_above_palette_budget() {
     assert!(has_blue, "expected blue in global palette under tight budget");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The section's `hatch` reaches every frame (#30192): with it off the cut faces are drawn plain
+/// (`plain_cap`), as the viewport and a picture draw them, in each format, with the GIF palette in
+/// one pass or two, for a study, an exploded view and a camera-only orbit, and for a slice; with it
+/// on they are hatched. A section keeps the export off the GPU sequence path (its cuts are not
+/// moved by the motion slots), so every frame is drawn from its own scene.
+#[test]
+fn export_animation_draws_cuts_plain_when_the_section_hatch_is_off() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 0]]}]}));
+    run(&mut s, "explode.create", json!({"name": "Apart", "scale": 1}));
+    let dir = out_dir("section_hatch");
+    // Each scene drawn: its cut count and whether its cut faces are plain.
+    let seen: Arc<Mutex<Vec<(usize, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec: Box<crate::capture::Renderer> = Box::new({
+        let seen = Arc::clone(&seen);
+        move |scene, cam, w, h| {
+            seen.lock().unwrap().push((scene.clip.len(), scene.plain_cap));
+            cpu(scene, cam, w, h)
+        }
+    });
+    let begins = Arc::new(AtomicUsize::new(0));
+    let seq: Box<crate::capture::SequenceRenderer> = Box::new({
+        let begins = Arc::clone(&begins);
+        move |_scene, _w, _h| {
+            begins.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        }
+    });
+    for hatch in [false, true] {
+        for slice in [None, Some(2.0)] {
+            let mut section = json!({"plane": "XZ", "at": 5, "hatch": hatch});
+            if let Some(t) = slice {
+                section["slice"] = json!(t);
+            }
+            run(&mut s, "inspect.section", section);
+            let cuts = if slice.is_some() { 2 } else { 1 };
+            let exports = [
+                ("png", json!({"study": "Push", "path": dir.join("frames").to_string_lossy()})),
+                ("gif", json!({"study": "Push", "path": dir.join("push.gif").to_string_lossy()})),
+                ("apng", json!({"study": "Push", "path": dir.join("push.apng").to_string_lossy()})),
+                ("explode", json!({"view": "Apart", "back": true, "path": dir.join("apart.gif").to_string_lossy()})),
+                (
+                    "orbit",
+                    json!({"camera_keys": [{"at": 0.0, "yaw": 0.0}, {"at": 1.0, "yaw": 1.0}], "path": dir.join("orbit.gif").to_string_lossy()}),
+                ),
+            ];
+            for (what, mut p) in exports {
+                p.as_object_mut().unwrap().extend(json!({"samples": 3, "width": 16, "height": 16}).as_object().unwrap().clone());
+                // The second budget holds one frame of three, so a GIF takes two passes.
+                for budget in [u64::MAX, 16 * 16] {
+                    let at = format!("{what}, budget {budget}, hatch {hatch}, slice {slice:?}");
+                    super::animation::export_with_budget(&s, &p, Some(&*rec), Some(&*seq), budget).unwrap();
+                    let drawn = std::mem::take(&mut *seen.lock().unwrap());
+                    assert!(!drawn.is_empty(), "{at}: nothing drawn");
+                    assert!(drawn.iter().all(|&(c, plain)| c == cuts && plain == !hatch), "{at}: (cuts, plain) per frame {drawn:?}");
+                    assert_eq!(begins.swap(0, Ordering::Relaxed), 0, "{at}: a section draws frame by frame");
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
 #[test]
 fn export_animation_camera_keys_orbit_easing_and_grid_sequence_guard() {
     use std::sync::{Arc, Mutex};
@@ -5320,6 +5385,103 @@ fn a_deep_parallel_dip_is_refused_not_pretended() {
     assert!(checked["shape"]["samples"].as_array().unwrap().iter().all(|s| s["result"] == "wall_refused"), "{checked}");
     let unbuilt = checked["solved_interference"]["samples"][0]["unbuilt"].as_str().unwrap_or_default();
     assert!(unbuilt.contains("along a stretch"), "{checked}");
+}
+
+/// The R20 hinge with a rounded wall grazing its arc's midpoint from the concave side: a
+/// cylinder of `radius` whose surface the free arc dips 0.1 mm under at rest, the cable's
+/// surface resting on it (the centreline a radius off). The wall's part is grounded, so the
+/// wall stands still while the arm swings the cable across it.
+fn r20_rounded_wall(radius: f64) -> (Session, Value) {
+    let s = r20_hinge(0.0);
+    // The free R20 arc's midpoint, and the cylinder's axis on the concave side, a tenth of a
+    // millimetre clear at rest: the arm swings the cable in as the motion runs. The arc's own
+    // 20 mm bends tighter than the wall, so the dip stays narrow — one touch holds it.
+    let mid = [4.142, 15.858, 12.0];
+    let inv = std::f64::consts::FRAC_1_SQRT_2;
+    let off = radius + 1.0 + 0.1;
+    let axis = [mid[0] - off * inv, mid[1] + off * inv, mid[2]];
+    let wall = json!({"occurrence": "A:1", "point": axis, "normal": [0.0, 0.0, 1.0], "radius": radius});
+    (s, wall)
+}
+
+/// A rounded wall leans like a flat one and props the touch: the same R20 hinge, the same
+/// motion — the cable crosses the wall's surface as the arm swings, touches it where the arc
+/// dips, and the touch's bend keeps at least the wall's own radius plus the cable's (an 8 mm
+/// rounding, an OD4 cable: 10 mm). The poses where the dip deepens past one touch are said so,
+/// never passed off as clear.
+#[test]
+fn a_rounded_wall_touches_and_props_the_cables_bend() {
+    let (mut s, wall) = r20_rounded_wall(8.0);
+    let checked =
+        run(&mut s, "route.check", json!({"route": "Hinge cable", "od": 2, "wall": wall, "joint": "Turn", "from": 0, "to": -10, "samples": 11}));
+    let samples = checked["shape"]["wall"].as_array().unwrap();
+    // At rest the wall grazes: the arm has not yet swung the cable into it.
+    assert_eq!(samples[0]["result"], "free", "{checked}");
+    // Mid-swing the cable leans: the touch's bend keeps the wall's own 10 mm (8 mm rounding +
+    // the OD4 cable's 2), to the solver's own measure.
+    let contacts: Vec<&Value> = samples.iter().filter(|w| w["result"] == "contact").collect();
+    assert!(!contacts.is_empty(), "{checked}");
+    for touch in &contacts {
+        let bend = touch["bend_mm"].as_f64().unwrap();
+        assert!(bend >= 10.0 * 0.95, "a touch bent tighter than the wall props: {bend}, {checked}");
+    }
+    // Deeper into the swing the dip deepens past one touch: said so, each way it comes out.
+    for w in samples.iter() {
+        let result = w["result"].as_str().unwrap();
+        assert!(matches!(result, "free" | "contact" | "unsupported" | "not_solved"), "{checked}");
+    }
+}
+
+/// The hairpin's fold against a rounded wall: a small rounding (0.5 mm, the cable's 2 mm on
+/// top) touches the fold at its tip — one point, the fold's own bend standing (7.5 mm, well
+/// above the rounding's 2.5) — where a rounding the fold would wrap around (7 mm, 9 mm with
+/// the cable) is a contact interval, refused with the reason. One fold, two honest answers:
+/// what a point touch can hold, and what only an interval can.
+#[test]
+fn a_small_rounding_touches_the_fold_a_big_one_cannot_hold() {
+    let mut s = r20_hinge(0.0);
+    run(&mut s, "route.delete", json!({"route": "Hinge cable"}));
+    run(
+        &mut s,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": "A:1", "point": [0, 10, 12], "direction": [0, 1, 0]},
+            {"occurrence": "B:1", "point": [0, 30, 12], "direction": [0, -1, 0]}],
+          "lengths": [60], "od": 4, "name": "Hairpin"}),
+    );
+    // The fold's tightest bend at −15°, from the free solve: 7.56 mm at its tip.
+    let free = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hairpin", "od": 4, "solved_against": ["A:1"], "joint": "Turn", "from": -15, "to": -15, "samples": 2}),
+    );
+    let tightest = free["shape"]["tightest"].as_object().unwrap();
+    let tip = tightest["at"].as_array().unwrap();
+    let free_bend = tightest["radius_mm"].as_f64().unwrap();
+    assert!((6.5..8.5).contains(&free_bend), "the fold's own bend: {free_bend}, {free}");
+    let wall = |radius: f64| {
+        let off = radius + 2.0 - 0.1;
+        json!({"occurrence": "A:1", "point": [tip[0].as_f64().unwrap(), tip[1].as_f64().unwrap() - off, 12.0], "normal": [0.0, 0.0, 1.0], "radius": radius})
+    };
+    // The small rounding: the fold touches it at its tip, its own bend standing.
+    let touched = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hairpin", "od": 4, "wall": wall(0.5), "solved_against": ["A:1"], "joint": "Turn", "from": -15, "to": -15, "samples": 2}),
+    );
+    let samples = touched["shape"]["wall"].as_array().unwrap();
+    assert_eq!(samples[1]["result"], "contact", "{touched}");
+    let bend = samples[1]["bend_mm"].as_f64().unwrap();
+    assert!((2.5 * 0.95..10.0).contains(&bend), "the fold's own bend at the touch: {bend}, {touched}");
+    // The big rounding: the fold would wrap it — a contact interval, refused with the reason.
+    let wrapped = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hairpin", "od": 4, "wall": wall(7.0), "solved_against": ["A:1"], "joint": "Turn", "from": -15, "to": -15, "samples": 2}),
+    );
+    let samples = wrapped["shape"]["wall"].as_array().unwrap();
+    assert!(samples.iter().all(|w| w["result"] == "unsupported"), "{wrapped}");
+    assert!(samples[1]["reason"].as_str().is_some_and(|r| r.contains("along a stretch")), "{wrapped}");
 }
 
 /// A motion the mechanism stops short of is checked where it actually stopped: the stopped

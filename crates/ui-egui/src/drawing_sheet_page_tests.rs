@@ -2689,11 +2689,14 @@ fn sheet_colour_is_screen_only() {
         let (stage, paper) = stage_and_paper(paper, t.viewport_top);
         assert_eq!((&p["stage"], &p["paper"]), (&json!(hex(stage)), &json!(hex(paper))), "{colour:?}");
         assert_eq!(p["ink"], json!(hex(ink)), "{colour:?}");
-        seen.push(p["paper"].clone());
+        seen.push((colour, p["paper"].clone()));
         assert_eq!(svg(&mut h), first, "{colour:?}");
     }
-    assert_ne!(seen[1], seen[2], "White and Blueprint differ");
-    assert_ne!(seen[2], seen[3], "Blueprint and Prussian Blue differ");
+    // By name, not by place in `ALL`: a colour added to the list must not shift what is compared.
+    let paper = |c: SheetColour| seen.iter().find(|(s, _)| *s == c).map(|(_, p)| p.clone());
+    assert_eq!(paper(SheetColour::White), paper(SheetColour::WhiteOneInk), "White in one ink is on the same white paper");
+    assert_ne!(paper(SheetColour::White), paper(SheetColour::Blueprint), "White and Blueprint differ");
+    assert_ne!(paper(SheetColour::Blueprint), paper(SheetColour::PrussianBlue), "Blueprint and Prussian Blue differ");
     assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (doc, undo));
     let bad = h.call("ui.prefs", json!({"drawing_sheet_colour": "blue"}));
     assert_eq!(bad["ok"], false, "{bad}");
@@ -2822,6 +2825,118 @@ fn every_sheet_colour_stands_off_the_backdrop() {
     assert_eq!(SheetColour::parse("warm"), None);
 }
 
+/// The white and dark sheets show each kind of line in its own colour (#18989); White, one ink,
+/// Blueprint and Prussian Blue show every line in their one ink, as a blueprint is.
+#[test]
+fn a_sheet_colours_its_lines_unless_it_is_one_ink() {
+    for t in [Tokens::light(), Tokens::dark()] {
+        assert_eq!(SheetColour::White.lines(&t, true), Some(t.paper_lines));
+        assert_eq!(SheetColour::Auto.lines(&t, false), Some(t.paper_lines));
+        assert_eq!(SheetColour::Auto.lines(&t, true), Some(t.paper_dark_lines));
+        for one in [SheetColour::WhiteOneInk, SheetColour::Blueprint, SheetColour::PrussianBlue] {
+            assert_eq!(one.lines(&t, false), None, "{one:?}");
+        }
+        assert_eq!(SheetColour::WhiteOneInk.paper(&t, true), SheetColour::White.paper(&t, true), "white paper, its ink");
+    }
+    assert_eq!(SheetColour::parse("white_one_ink"), Some(SheetColour::WhiteOneInk));
+}
+
+/// A sheet's line colours (#18991): yours where you chose one, else the theme file's, else
+/// SolidCraft's ([`SheetLines`]); a one-ink sheet stays one ink whatever you chose.
+#[test]
+fn your_line_colour_comes_before_the_themes_and_ours() {
+    let rgb = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
+    let mut prefs = crate::prefs::Prefs::default();
+    assert_eq!(line_colours(&prefs, &Tokens::light(), SheetColour::White, false), Some(SheetLines::LIGHT.all().map(rgb)), "ours");
+    assert_eq!(line_colours(&prefs, &Tokens::dark(), SheetColour::Auto, true), Some(SheetLines::DARK.all().map(rgb)), "ours, dark");
+    let theirs = Color32::from_rgb(1, 2, 3);
+    let mut themed = Tokens::light();
+    themed.paper_lines = [theirs; 5];
+    assert_eq!(line_colours(&prefs, &themed, SheetColour::White, false), Some([theirs; 4]), "a theme file's");
+    prefs.drawing_hidden_line_colour = Some([0x12, 0x34, 0x56]);
+    let mine = rgb([0x12, 0x34, 0x56]);
+    assert_eq!(line_colours(&prefs, &themed, SheetColour::White, false), Some([mine, theirs, theirs, theirs]), "yours, then the theme's");
+    assert_eq!(line_colours(&prefs, &Tokens::dark(), SheetColour::Auto, true).map(|c| c[0]), Some(mine), "on the dark sheet too");
+    assert_eq!(line_colours(&prefs, &themed, SheetColour::Blueprint, false), None, "one ink");
+}
+
+/// Every colour a path or mesh in `shapes` is painted in, in paint order.
+fn painted_colours(shapes: &[egui::epaint::ClippedShape]) -> Vec<Color32> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<Color32>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+            egui::Shape::Path(p) => {
+                if let egui::epaint::ColorMode::Solid(c) = p.stroke.color {
+                    out.push(c);
+                }
+            }
+            egui::Shape::Mesh(mesh) => out.extend(mesh.vertices.iter().map(|v| v.color)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    shapes.iter().for_each(|s| walk(&s.shape, &mut out));
+    out
+}
+
+/// A view's hidden line, cut into dashes and by its clip, keeps its role in every piece, and a
+/// dimension's line and words theirs; each is painted in its colour, and what is lit all in the
+/// accent.
+#[test]
+fn each_kind_of_line_is_painted_in_its_colour() {
+    use solidcraft_engine::io::paper::LineRole;
+    let line = |y: f64, lengths_mm: Option<Vec<f64>>| Item::Stroke {
+        path: vec![Seg2::Line { a: Vec2::new(10.0, y), b: Vec2::new(90.0, y) }],
+        closed: false,
+        width_mm: 0.5,
+        pattern: lengths_mm.map(|lengths_mm| Dashes { lengths_mm, phase_mm: 0.0 }),
+    };
+    let head = Loop2::polygon(&[Vec2::new(10.0, 20.0), Vec2::new(12.0, 21.0), Vec2::new(12.0, 19.0)]);
+    let groups = vec![
+        Group { object: 1, kind: ObjectKind::View, items: vec![line(50.0, None), line(60.0, Some(vec![3.0, 1.0]))] },
+        Group {
+            object: 2,
+            kind: ObjectKind::Dimension,
+            items: vec![line(20.0, None), Item::Fill { region: Region2 { outer: head, holes: vec![] } }],
+        },
+    ];
+    // The view cut short by its clip, so its dashes are cut too.
+    let clips = vec![(1, Clip::Rect { min: Vec2::new(0.0, 0.0), max: Vec2::new(55.0, 100.0) })];
+    let scene = Scene { size_mm: Vec2::new(100.0, 100.0), groups, fonts: Vec::new(), clips };
+    let marks = Marks::of(&scene, 1, 0.01);
+    let roles: Vec<(u64, LineRole)> = marks.groups.iter().flat_map(|group| group.roles.iter().map(|role| (group.owner, *role))).collect();
+    let dashes = roles.iter().filter(|(owner, role)| *owner == 1 && *role == LineRole::Hidden).count();
+    assert!(dashes > 5, "the hidden line's dashes, cut at the clip: {roles:?}");
+    assert_eq!(roles.iter().filter(|(owner, _)| *owner == 1).count(), dashes + 1, "and the visible line: {roles:?}");
+    assert!(roles.iter().filter(|(owner, _)| *owner == 2).all(|(_, role)| *role == LineRole::Line), "{roles:?}");
+
+    let ctx = egui::Context::default();
+    // On the screen: the sheet's lines are tessellated within the painter's clip, which drops what
+    // lies off it (paper y 20 to 60 mm is screen y 400 to 800 here).
+    let at = OnScreen { centre: Pos2::new(0.0, 1000.0), target: Vec2::ZERO, scale: 10.0 };
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let [ink, hidden, centre, annotation, text] = [Color32::BLACK, Color32::RED, Color32::GREEN, Color32::BLUE, Color32::YELLOW];
+    let palette = [ink, hidden, centre, annotation, text];
+    // Each mark's shape, before the sheet tessellates them: one stroke per dash.
+    let shapes: Vec<_> = marks
+        .ink_shapes(&at, visible, palette, 1.0, None, false)
+        .into_iter()
+        .map(|s| egui::epaint::ClippedShape::new(egui::Rect::EVERYTHING, s))
+        .collect();
+    let colours = painted_colours(&shapes);
+    assert_eq!(colours.iter().filter(|c| **c == hidden).count(), dashes, "{colours:?}");
+    assert!(colours.contains(&ink) && colours.contains(&annotation) && !colours.contains(&centre) && !colours.contains(&text), "{colours:?}");
+    // The sheet paints them as meshes, in the same colours.
+    let painted = frame_on(&ctx, egui::RawInput::default(), |ui| marks.paint(ui.painter(), &at, visible, palette, 1.0, &PictureTextures::default()));
+    let painted = painted_colours(&painted.shapes);
+    assert!([ink, hidden, annotation].iter().all(|c| painted.contains(c)) && !painted.contains(&centre) && !painted.contains(&text), "{painted:?}");
+    let accent = Color32::from_rgb(1, 2, 3);
+    let lit = frame_on(&ctx, egui::RawInput::default(), |ui| {
+        marks.paint_lit(ui.painter(), &at, visible, 1.0, &PictureTextures::default(), &[], &[1, 2], accent)
+    });
+    assert!(painted_colours(&lit.shapes).iter().all(|c| *c == accent), "what is lit is all accent");
+}
+
 fn square(at: Vec2, side: f64) -> Loop2 {
     let p = [at, at + Vec2::new(side, 0.0), at + Vec2::new(side, side), at + Vec2::new(0.0, side)];
     Loop2 { segs: (0..4).map(|i| Seg2::Line { a: p[i], b: p[(i + 1) % 4] }).collect() }
@@ -2933,17 +3048,17 @@ fn a_sheets_lines_are_tessellated_once_until_it_moves() {
     let meshes = |shapes: &[egui::epaint::ClippedShape]| -> Vec<std::sync::Arc<egui::Mesh>> {
         shapes.iter().filter_map(|clipped| if let egui::Shape::Mesh(mesh) = &clipped.shape { Some(mesh.clone()) } else { None }).collect()
     };
-    let first = meshes(&run(&|painter| marks.paint(painter, &at, visible, Color32::BLACK, 1.0, &pictures)));
+    let first = meshes(&run(&|painter| marks.paint(painter, &at, visible, [Color32::BLACK; 5], 1.0, &pictures)));
     assert!(!first.is_empty(), "the marks are painted as meshes");
-    let second = meshes(&run(&|painter| marks.paint(painter, &at, visible, Color32::BLACK, 1.0, &pictures)));
+    let second = meshes(&run(&|painter| marks.paint(painter, &at, visible, [Color32::BLACK; 5], 1.0, &pictures)));
     assert_eq!(first.len(), second.len());
     assert!(first.iter().zip(&second).all(|(a, b)| std::sync::Arc::ptr_eq(a, b)), "the next frame paints the kept meshes");
     let zoomed = OnScreen { scale: 20.0, ..at };
-    let after_zoom = meshes(&run(&|painter| marks.paint(painter, &zoomed, visible, Color32::BLACK, 1.0, &pictures)));
+    let after_zoom = meshes(&run(&|painter| marks.paint(painter, &zoomed, visible, [Color32::BLACK; 5], 1.0, &pictures)));
     assert!(after_zoom.iter().all(|a| first.iter().all(|b| !std::sync::Arc::ptr_eq(a, b))), "a zoom tessellates again");
     // The kept meshes sample only the font atlas's white texel, never a disc prepared in it: those
     // texture coordinates are fractions of the atlas's size, which text can grow later.
-    let kept_shapes = run(&|painter| marks.paint(painter, &zoomed, visible, Color32::BLACK, 1.0, &pictures));
+    let kept_shapes = run(&|painter| marks.paint(painter, &zoomed, visible, [Color32::BLACK; 5], 1.0, &pictures));
     let uvs: Vec<Pos2> = meshes(&kept_shapes).iter().flat_map(|mesh| mesh.vertices.iter().map(|v| v.uv)).collect();
     assert!(!uvs.is_empty() && uvs.iter().all(|uv| *uv == egui::epaint::WHITE_UV), "kept meshes use no atlas discs");
     // Stroked every frame, then tessellated the same way: the same vertices.
@@ -2954,7 +3069,7 @@ fn a_sheets_lines_are_tessellated_once_until_it_moves() {
         meshes.flat_map(|mesh| mesh.vertices.iter().map(|v| [v.pos.x, v.pos.y])).collect()
     };
     let kept = vertices(kept_shapes);
-    let stroked = vertices(run(&|painter| marks.paint_some(painter, &zoomed, visible, Color32::BLACK, 1.0, &pictures, &[], None, false)));
+    let stroked = vertices(run(&|painter| marks.paint_some(painter, &zoomed, visible, [Color32::BLACK; 5], 1.0, &pictures, &[], None, false)));
     assert!(!kept.is_empty());
     assert_eq!(kept, stroked, "the kept meshes are what stroking the marks paints");
 }
@@ -3150,7 +3265,7 @@ fn a_pictures_own_clip_reaches_its_mark() {
 fn painted(ctx: &egui::Context, marks: &Marks, pictures: &PictureTextures) -> Vec<egui::epaint::ClippedShape> {
     let at = OnScreen { centre: Pos2::ZERO, target: Vec2::ZERO, scale: 10.0 };
     let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
-    frame_on(ctx, egui::RawInput::default(), |ui| marks.paint(ui.painter(), &at, visible, Color32::BLACK, 1.0, pictures)).shapes
+    frame_on(ctx, egui::RawInput::default(), |ui| marks.paint(ui.painter(), &at, visible, [Color32::BLACK; 5], 1.0, pictures)).shapes
 }
 
 /// Each text shape's words in `shapes`.
@@ -4150,6 +4265,59 @@ fn right_click_on_a_line_hides_its_body_in_that_view() {
     h.frames(4);
     assert!(menu_labels(&h).iter().any(|label| label == "Hide in This View"), "{:?}", menu_labels(&h));
     h.call("ui.menu", json!({"close": true}));
+}
+
+/// Edit View keeps a body that a view leaves out on its own when it is the only body of its
+/// component: unticking another body and Apply leaves both out, each on its own, and `hide` stays
+/// as it was.
+#[test]
+fn edit_view_apply_keeps_a_body_left_out_on_its_own_when_it_is_its_components_only_body() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Carcass"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [200, 0, 0], "body_name": "Door", "operation": "new"})).unwrap();
+    let part = h.app.run("component.create", json!({"name": "Handle"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [300, 0, 0], "body_name": "Knob", "operation": "new"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [200, 150]})).unwrap();
+    let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+
+    // The knob is the only body of the handle, and the view leaves it out on its own.
+    let knob = solidcraft_engine::doc::drawing_view::HiddenBody { path: vec![part], body: "Knob".into() };
+    let door = solidcraft_engine::doc::drawing_view::HiddenBody { path: Vec::new(), body: "Door".into() };
+    crate::drawing_workspace::hide_body_in_view(&mut h.app, view, knob.clone()).unwrap();
+    settle(&mut h);
+    assert_eq!(hidden_bodies(&h, view), Some(vec![knob.clone()]));
+
+    // Unticking the door and applying leaves the door out and keeps the knob out on its own.
+    crate::drawing_workspace::edit_object(&mut h.app, "view", view);
+    h.frames(4);
+    let tick = h.widget("Door").expect("the door has a row");
+    h.step(&json!({"click": tick})).unwrap();
+    h.frames(2);
+    let apply = h.widget("Apply").unwrap();
+    h.step(&json!({"click": apply})).unwrap();
+    settle(&mut h);
+
+    let inspected = h.app.session.execute("drawing.view.inspect", &json!({"view": solidcraft_engine::doc::ids::encode(view)})).unwrap();
+    let mut drawn: Vec<(String, bool)> = inspected["bodies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|body| (body["body"].as_str().unwrap().to_owned(), body["drawn"].as_bool().unwrap()))
+        .collect();
+    drawn.sort();
+    assert_eq!(drawn, vec![("Carcass".to_owned(), true), ("Door".to_owned(), false), ("Knob".to_owned(), false)], "the knob stays out with the door");
+
+    let mut left_out = hidden_bodies(&h, view).unwrap_or_default();
+    left_out.sort_by(|a, b| a.body.cmp(&b.body));
+    assert_eq!(left_out, vec![door, knob], "each on its own");
+    let hide = h.app.session.drawing("drawing.inspect").unwrap().resolve_view(view).unwrap().hide.value.map(|p| p.to_vec()).unwrap_or_default();
+    assert!(hide.is_empty(), "the view leaves out no component whole: {hide:?}");
 }
 
 /// Edit View lists the bodies of a view's source with a tick each (#22107). A projected view shows

@@ -265,6 +265,28 @@ pub fn stored_name_refusal(name: &str, reserved: &[&str]) -> Option<String> {
     None
 }
 
+/// Does a stored-design rename still being stored (`pending`, as old and new names) involve `name`?
+fn renaming(pending: &[(String, String)], name: &str) -> bool {
+    pending.iter().any(|(from, to)| from == name || to == name)
+}
+
+/// Why renaming `from` to `to` must wait, if it must: a rename still being stored has one of
+/// them as its old or new name. Two renames to one new name would store both under it and
+/// remove both originals.
+pub fn rename_waits(pending: &[(String, String)], from: &str, to: &str) -> Option<String> {
+    if renaming(pending, to) {
+        return Some(format!("{to} is being renamed: try again in a moment"));
+    }
+    renaming(pending, from).then(|| format!("{from} is being renamed: try again in a moment"))
+}
+
+/// Why a save to the stored design `name` must wait, if it must: a rename still being stored has
+/// it as its old or new name. The save would bring back the old file after the rename removes
+/// it, or overwrite the copy.
+pub fn save_waits(pending: &[(String, String)], name: &str) -> Option<String> {
+    renaming(pending, name).then(|| format!("{name} is being renamed: save again in a moment"))
+}
+
 #[cfg(target_arch = "wasm32")]
 pub use web::*;
 
@@ -686,6 +708,22 @@ mod tests {
         for name in ["Bracket v2.sc", "..sc", ".hidden.sc", "recovery copy.sc", "keep-notes.sc"] {
             assert_eq!(stored_name_refusal(name, &reserved), None, "`{name}` is a design's own name");
         }
+    }
+
+    /// While A.sc is being renamed to C.sc, nothing else may rename to or from either name, or
+    /// save to either: a second rename to C.sc would store over the first and remove both
+    /// originals, and a save to A.sc would bring it back after the rename removes it.
+    #[test]
+    fn a_rename_being_stored_holds_both_its_names() {
+        let pending = [("A.sc".to_string(), "C.sc".to_string())];
+        assert!(rename_waits(&pending, "B.sc", "C.sc").is_some(), "a second rename to the same name");
+        assert!(rename_waits(&pending, "C.sc", "D.sc").is_some(), "renaming the copy before it is stored");
+        assert!(rename_waits(&pending, "A.sc", "D.sc").is_some(), "renaming the original again");
+        assert!(rename_waits(&pending, "B.sc", "A.sc").is_some(), "taking the original's name");
+        assert_eq!(rename_waits(&pending, "B.sc", "D.sc"), None, "other designs rename freely");
+        assert!(save_waits(&pending, "A.sc").is_some() && save_waits(&pending, "C.sc").is_some());
+        assert_eq!(save_waits(&pending, "B.sc"), None);
+        assert_eq!((rename_waits(&[], "A.sc", "C.sc"), save_waits(&[], "A.sc")), (None, None), "nothing pending");
     }
 
     #[test]

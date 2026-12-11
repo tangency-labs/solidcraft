@@ -2980,7 +2980,7 @@ mod tests {
     }
 
     /// The sheet settings' "Title block reads the design": a new drawing's sheet reads it, unticking
-    /// stops the sheet documenting the design, ticking it again starts.
+    /// stops the sheet documenting the design, ticking it again starts; a linked design greys it out.
     #[test]
     fn title_block_reads_the_design_ticks_on_and_off() {
         let mut h = Harness::new();
@@ -2998,6 +2998,24 @@ mod tests {
         h.step(&serde_json::json!({"click":{"handle":"drawing:settings:title_reads_design"}})).unwrap();
         h.frames(3);
         assert!(documents(&h).is_some(), "{:?}", h.app.status);
+        // A drawing of a linked design, whose file can't be read yet: its sheet reads nothing and the
+        // tick is greyed out, so a click leaves it unticked without a refusal.
+        let dir = std::env::temp_dir().join(format!("solidcraft-title-reads-linked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plate.solidcraft").to_string_lossy().into_owned();
+        h.app.run("file.save", serde_json::json!({"path": path})).unwrap();
+        h.app.run("file.save", serde_json::json!({"path": dir.join("case.solidcraft").to_string_lossy()})).unwrap();
+        h.app.run("drawing.close", serde_json::json!({})).unwrap();
+        h.app.run("drawing.create", serde_json::json!({"source": path})).unwrap();
+        assert!(documents(&h).is_none(), "a linked design's sheet reads nothing");
+        h.app.status = None;
+        assert!(start(&mut h.app, "drawing.sheet.set"));
+        h.frames(4);
+        h.step(&serde_json::json!({"click":{"handle":"drawing:settings:title_reads_design"}})).unwrap();
+        h.frames(3);
+        assert!(documents(&h).is_none(), "the greyed tick stays off: {:?}", h.app.status);
+        assert!(h.app.status.as_ref().is_none_or(|(_, _, error)| !error), "and the click is no refusal: {:?}", h.app.status);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,0 +1,12 @@
+{
+  "es": {
+    "cmd.config_rebuild_all": "Reconstruir todas las configuraciones",
+    "cmd.view_level": "Nivelar vista",
+    "config.fails_to_rebuild": "Error al reconstruir: {features}",
+    "config.rebuild_all": "Reconstruir todo",
+    "config.rebuild_all_tip": "Reconstruye todas las configuraciones, sin cambiar el diseño, y marca las que tengan operaciones o bocetos con errores o advertencias",
+    "config.rebuilt_with_warnings": "Reconstruida con advertencias: {features}",
+    "config.sketches_not_solved": "Boceto sin resolver: {sketches}",
+    "ui.fillet_keep_edges_tip": "Un redondeo mayor que una cara contigua a su arista termina en la arista opuesta de esa cara, así que esa arista y la cara que hay al otro lado se quedan donde están. Desactivado: el redondeo sobrepasa la arista y la absorbe, como los redondeos hechos antes de esta opción."
+  }
+}
