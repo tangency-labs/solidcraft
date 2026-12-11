@@ -789,7 +789,10 @@ fn drive_with_contact_within(
         }
         // A drive moves nothing in a joined group nothing fixed reaches (#26373): the solve places
         // the group's parts, but the trial keeps them where the design has them.
-        place_grounded(s, &held)
+        let sol = place_grounded(s, &held);
+        // A part kept at the mirror image of a moved one follows it, as a refresh places it.
+        super::component::mirror::follow_in_drive(s);
+        sol
     };
     // With contact sets enabled, place at t = 0 before building contact geometry. Otherwise skip
     // the t = 0 solve unless the target pose has conflicts and needs to distinguish pre-existing
@@ -1385,7 +1388,7 @@ fn drive_report(cmd: &str, out: Value) -> Result<DriveReport> {
 pub(crate) fn apply_study_model_step(t: &mut Session, study: &MotionStudy, step: f64, cmd: &str) -> Result<()> {
     let failing_before: BTreeMap<u64, String> = t.model.results.iter().filter_map(|r| Some((r.id, r.error.clone()?))).collect();
     if let Some(cfg) = study.active_config_at(step) {
-        crate::cmd::config::put_row(t, solidcraft_doc::config::RowKey::Name(cfg), cmd)?;
+        crate::cmd::config::put_row(t, solidcraft_doc::config::RowKey::Name(cfg), cmd, crate::cmd::config::Failures::Refuse)?;
     }
     let active_params = study.active_params_at(step);
     if !active_params.is_empty() {
@@ -1837,6 +1840,9 @@ fn sample_trace(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<Vec3>, TraceRu
     let mut points = Vec::new();
     let mut stop = (None, Value::Null, Value::Null);
     for k in 0..n {
+        if s.stop.is_stopped() {
+            return Err(EngineError::Other("the motion trace was stopped".into()));
+        }
         let want = plan(&mut t, k, n)?;
         let (r, _) = drive_with_contact(&mut t, &want, &given)?;
         points.push(solidcraft_doc::apply_point(&world(&t)?, local));
