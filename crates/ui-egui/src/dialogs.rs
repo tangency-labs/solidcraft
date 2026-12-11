@@ -1517,7 +1517,7 @@ impl Dialog {
                     operation: usize::from(has_bodies),
                     auto_op: true,
                     smart: crate::smart_extrude::Smart { auto_to_object: app.preferences.extrude_auto_to_object, ..Default::default() },
-                    distance2: length_default(s, "10"),
+                    distance2: crate::length_input::default(&s.doc, "10"),
                     taper: "0 deg".into(),
                     taper_present: false,
                     taper2: String::new(),
@@ -8150,12 +8150,13 @@ fn fillet_kind(size: &str, chamfer: bool) -> Kind {
 /// field shows it as the other dialogs show theirs ("20 mm", "20 in"). OK makes the size the bare
 /// number would.
 pub(crate) fn length_default(s: &Session, number: &str) -> String {
-    crate::length_input::default(&s.doc, number)
+    crate::length_input::in_design_unit(&s.doc, number)
 }
 
-/// The distance a new Extrude dialog opens with (`extrude_start`): 10 in the design's unit, as
-/// before, unless the preference asks for the last new extrude's distance or a typed one. A value
-/// that isn't a usable length (none remembered yet, a custom entry that doesn't read) gives the 10.
+/// The distance a new Extrude dialog opens with (`extrude_start`): 10 mm, shown in the design's
+/// unit snapped to a round number of it (#7407), unless the preference asks for the last new
+/// extrude's distance or a typed one. A value that isn't a usable length (none remembered yet, a
+/// custom entry that doesn't read) gives the 10 mm.
 pub(crate) fn extrude_start_distance(app: &SolveApp) -> String {
     use crate::prefs::ExtrudeStart;
     let p = &app.preferences;
@@ -8166,7 +8167,7 @@ pub(crate) fn extrude_start_distance(app: &SolveApp) -> String {
     };
     match wanted {
         Some(text) if usable_extrude_distance(app, text).is_some() => text.to_string(),
-        _ => length_default(&app.session, "10"),
+        _ => crate::length_input::default(&app.session.doc, "10"),
     }
 }
 

@@ -11,11 +11,12 @@ pub(crate) fn unit(doc: &Document) -> &str {
     solidcraft_engine::doc::expr::length_unit_or_mm(&doc.units)
 }
 
-/// A new field follows the same numeric-default policy as the primitive and sketch dialogs: the
-/// descriptor's number is millimetres, written in the design's unit. A bare `10` used to become
-/// `10 in` in an imperial design, an extrude 25 mm deep instead of 10. Converting it gives
-/// `0.394 in`, which is right but reads like a measured size, so an imperial default snaps to a
-/// round inch number instead: `0.5 in`. A millimetre design keeps the descriptor's number.
+/// The starting distance a new Extrude dialog opens with, whose number is millimetres: a bare
+/// `10` used to become `10 in` in an imperial design, an extrude 10 in deep instead of 10 mm
+/// (#7407). Converting gives `0.394 in`, which is right but reads like a measured size, so the
+/// value snaps to a round number of the design's unit instead: `0.5 in`. A millimetre design
+/// keeps the number. Other dialogs' starting numbers are in the design's unit by design
+/// (#12418) and go through [`in_design_unit`] instead.
 pub(crate) fn default(doc: &Document, number: &str) -> String {
     match number.trim().parse::<f64>() {
         Ok(mm) if mm.is_finite() => {
@@ -53,7 +54,7 @@ pub(crate) fn defaults(doc: &Document, mut kind: crate::dialogs::Kind) -> crate:
         if let Some(number) = value.strip_suffix(" mm")
             && solidcraft_engine::doc::expr::is_literal(number)
         {
-            *value = default(doc, number);
+            *value = in_design_unit(doc, number);
         }
     }
     kind
