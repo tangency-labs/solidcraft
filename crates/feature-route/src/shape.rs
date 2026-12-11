@@ -544,7 +544,6 @@ pub fn shape_along_guide(
         }
         (p1 - a).len() + (surface.length)(t1, t2) + (b - p2).len()
     };
-    const GOLD: f64 = 0.618_033_988_749_894_8;
     let t1 = t_of(free.spans[deep_span].points[block.first()]);
     let t2 = t_of(free.spans[deep_span].points[block.last()]);
     let width = (t2 - t1).abs().max(1.0);
@@ -561,40 +560,15 @@ pub fn shape_along_guide(
     for _round in 0..16 {
         let before = (best.0, best.1);
         for which in 0..2 {
-            let (mut lo, mut hi) = if which == 0 { (best.0 - width, best.1) } else { (best.0, best.1 + width) };
+            let (lo, hi) = if which == 0 { (best.0 - width, best.1) } else { (best.0, best.1 + width) };
             if !(hi > lo) {
                 continue;
             }
             let point = |t: f64| if which == 0 { (t, best.1) } else { (best.0, t) };
-            let mut x1 = hi - GOLD * (hi - lo);
-            let mut x2 = lo + GOLD * (hi - lo);
-            let mut f1 = {
-                let (u, v) = point(x1);
+            let (t, v) = golden_least(lo, hi, 1e-4 * width, 30, |t| {
+                let (u, v) = point(t);
                 needed(u, v)
-            };
-            let mut f2 = {
-                let (u, v) = point(x2);
-                needed(u, v)
-            };
-            for _ in 0..30 {
-                if hi - lo <= 1e-4 * width {
-                    break;
-                }
-                if f1 <= f2 {
-                    hi = x2;
-                    (x2, f2) = (x1, f1);
-                    x1 = hi - GOLD * (hi - lo);
-                    let (u, v) = point(x1);
-                    f1 = needed(u, v);
-                } else {
-                    lo = x1;
-                    (x1, f1) = (x2, f2);
-                    x2 = lo + GOLD * (hi - lo);
-                    let (u, v) = point(x2);
-                    f2 = needed(u, v);
-                }
-            }
-            let (t, v) = if f1 <= f2 { (x1, f1) } else { (x2, f2) };
+            });
             if v < best.2 {
                 best = if which == 0 { (t, best.1, v) } else { (best.0, t, v) };
             }
@@ -867,11 +841,39 @@ fn resting_interval(
     })
 }
 
+/// The golden-section search's own dance: the least of `f` over `[lo, hi]`, the bracket
+/// narrowing by the golden ratio until `tol` or `steps`, answered as the station and its
+/// value. (The runs' length sharing searches the same way - its own copy predates this
+/// helper, kept as it was.)
+fn golden_least(mut lo: f64, mut hi: f64, tol: f64, steps: usize, mut f: impl FnMut(f64) -> f64) -> (f64, f64) {
+    const GOLD: f64 = 0.618_033_988_749_894_8;
+    let (mut x1, mut x2) = (hi - GOLD * (hi - lo), lo + GOLD * (hi - lo));
+    let (mut f1, mut f2) = (f(x1), f(x2));
+    for _ in 0..steps {
+        if hi - lo <= tol {
+            break;
+        }
+        if f1 <= f2 {
+            hi = x2;
+            (x2, f2) = (x1, f1);
+            x1 = hi - GOLD * (hi - lo);
+            f1 = f(x1);
+        } else {
+            lo = x1;
+            (x1, f1) = (x2, f2);
+            x2 = lo + GOLD * (hi - lo);
+            f2 = f(x2);
+        }
+    }
+    if f1 <= f2 { (x1, f1) } else { (x2, f2) }
+}
+
 /// The touch on a surface: a cable that passes over one point of it and bows clear - for a
 /// wall the cable would rather touch than wrap (a tight corner's bend costs more than the
 /// bow; a shallow dip's ceiling barely engaged). The station searched along the surface, the
 /// length split inside, exactly the interval's own goldens with the wall's own span fallen
-/// away. The arcs must clear the surface through the window given (the block's own extent).
+/// away. The arcs must clear the surface everywhere they run - the gate's tolerance reads
+/// the local physics (the node spacing's own scale), passed by the caller.
 fn resting_touch(ends: &[ShapeAnchor; 2], total: f64, surface: &RestingSurface, gate: f64, options: ShapeOptions) -> Option<(f64, Shape)> {
     let (a, b) = (ends[0].point, ends[1].point);
     let spacing = total / options.segments.max(1) as f64;
@@ -892,8 +894,7 @@ fn resting_touch(ends: &[ShapeAnchor; 2], total: f64, surface: &RestingSurface, 
         // wall anywhere is a violation. The tolerance is the same local physics as the
         // interval's, a shade wider (the touch's arcs approach from farther round).
         let clears = |sh: &Shape| sh.spans.iter().flat_map(|sp| sp.points.iter()).all(|q| (surface.clearance)(*q) >= gate);
-        const GOLD: f64 = 0.618_033_988_749_894_8;
-        let (mut lo, mut hi) = (chord1, total - chord2);
+        let (lo, hi) = (chord1, total - chord2);
         if !(hi > lo) {
             return None;
         }
@@ -908,27 +909,9 @@ fn resting_touch(ends: &[ShapeAnchor; 2], total: f64, surface: &RestingSurface, 
                 _ => f64::INFINITY,
             }
         };
-        let (mut x1, mut x2) = (hi - GOLD * (hi - lo), lo + GOLD * (hi - lo));
-        let (mut f1, mut f2) = (split(x1), split(x2));
-        for _ in 0..40 {
-            if hi - lo <= 1e-5 * total.max(1.0) {
-                break;
-            }
-            if f1 <= f2 {
-                hi = x2;
-                (x2, f2) = (x1, f1);
-                x1 = hi - GOLD * (hi - lo);
-                f1 = split(x1);
-            } else {
-                lo = x1;
-                (x1, f1) = (x2, f2);
-                x2 = lo + GOLD * (hi - lo);
-                f2 = split(x2);
-            }
-        }
+        let _ = golden_least(lo, hi, 1e-5 * total.max(1.0), 40, &mut split);
         last.filter(|sh| sh.energy < f64::INFINITY)
     };
-    const GOLD: f64 = 0.618_033_988_749_894_8;
     // The station's search range: the dip's own width on the surface (the touch lies
     // where the cable would cross), with room either side.
     let span = (-gate).max(spacing).max(1.0);
@@ -943,29 +926,9 @@ fn resting_touch(ends: &[ShapeAnchor; 2], total: f64, surface: &RestingSurface, 
         }
     }
     let (t, seed_shape) = best.as_ref()?;
-    let mut lo = t - width;
-    let mut hi = t + width;
-    let mut x1 = hi - GOLD * (hi - lo);
-    let mut x2 = lo + GOLD * (hi - lo);
-    let mut f1 = touch(x1).map_or(f64::INFINITY, |sh| sh.energy);
-    let mut f2 = touch(x2).map_or(f64::INFINITY, |sh| sh.energy);
-    for _ in 0..30 {
-        if hi - lo <= 1e-4 * width {
-            break;
-        }
-        if f1 <= f2 {
-            hi = x2;
-            (x2, f2) = (x1, f1);
-            x1 = hi - GOLD * (hi - lo);
-            f1 = touch(x1).map_or(f64::INFINITY, |sh| sh.energy);
-        } else {
-            lo = x1;
-            (x1, f1) = (x2, f2);
-            x2 = lo + GOLD * (hi - lo);
-            f2 = touch(x2).map_or(f64::INFINITY, |sh| sh.energy);
-        }
-    }
-    let (t_new, e_new) = if f1 <= f2 { (x1, f1) } else { (x2, f2) };
+    let lo = t - width;
+    let hi = t + width;
+    let (t_new, e_new) = golden_least(lo, hi, 1e-4 * width, 30, |t| touch(t).map_or(f64::INFINITY, |sh| sh.energy));
     if e_new < seed_shape.energy
         && let Some(sh) = touch(t_new)
     {
@@ -1041,8 +1004,7 @@ fn resting_interval_on(
             ShapeAnchor { point: p2, hold: Hold::Tied, direction: Some(dir(t2)) },
             ShapeAnchor { point: b, hold: Hold::Tied, direction: anchors[1].direction },
         ];
-        const GOLD: f64 = 0.618_033_988_749_894_8;
-        let (mut lo, mut hi) = (chord1, free_len - chord2);
+        let (lo, hi) = (chord1, free_len - chord2);
         if !(hi - lo > 1e-9 * free_len.max(1.0)) {
             return f64::INFINITY;
         }
@@ -1064,25 +1026,7 @@ fn resting_interval_on(
                 _ => f64::INFINITY,
             }
         };
-        let (mut x1, mut x2) = (hi - GOLD * (hi - lo), lo + GOLD * (hi - lo));
-        let (mut f1, mut f2) = (split(x1), split(x2));
-        for _ in 0..40 {
-            if hi - lo <= 1e-5 * free_len.max(1.0) {
-                break;
-            }
-            if f1 <= f2 {
-                hi = x2;
-                (x2, f2) = (x1, f1);
-                x1 = hi - GOLD * (hi - lo);
-                f1 = split(x1);
-            } else {
-                lo = x1;
-                (x1, f1) = (x2, f2);
-                x2 = lo + GOLD * (hi - lo);
-                f2 = split(x2);
-            }
-        }
-        f1.min(f2)
+        golden_least(lo, hi, 1e-5 * free_len.max(1.0), 40, &mut split).1
     };
 
     // Each lift-off point in turn, golden: the pair with the least energy.
@@ -1122,40 +1066,15 @@ fn resting_interval_on(
     for _round in 0..24 {
         let before = (best.0, best.1);
         for which in 0..2 {
-            let (mut lo, mut hi) = if which == 0 { (best.0.min(t_a) - bound, best.1 - 1e-3) } else { (best.0 + 1e-3, best.1 + bound) };
+            let (lo, hi) = if which == 0 { (best.0.min(t_a) - bound, best.1 - 1e-3) } else { (best.0 + 1e-3, best.1 + bound) };
             if !(hi > lo) {
                 continue;
             }
             let point = |t: f64| if which == 0 { (t, best.1) } else { (best.0, t) };
-            let mut x1 = hi - GOLD * (hi - lo);
-            let mut x2 = lo + GOLD * (hi - lo);
-            let mut f1 = {
-                let (u, v) = point(x1);
+            let (t, f) = golden_least(lo, hi, 1e-4 * width.max(1.0), 40, |t| {
+                let (u, v) = point(t);
                 evaluate(u, v)
-            };
-            let mut f2 = {
-                let (u, v) = point(x2);
-                evaluate(u, v)
-            };
-            for _ in 0..40 {
-                if hi - lo <= 1e-4 * width.max(1.0) {
-                    break;
-                }
-                if f1 <= f2 {
-                    hi = x2;
-                    (x2, f2) = (x1, f1);
-                    x1 = hi - GOLD * (hi - lo);
-                    let (u, v) = point(x1);
-                    f1 = evaluate(u, v);
-                } else {
-                    lo = x1;
-                    (x1, f1) = (x2, f2);
-                    x2 = lo + GOLD * (hi - lo);
-                    let (u, v) = point(x2);
-                    f2 = evaluate(u, v);
-                }
-            }
-            let (t, f) = if f1 <= f2 { (x1, f1) } else { (x2, f2) };
+            });
             if f < best.2 {
                 best = if which == 0 { (t, best.1, f) } else { (best.0, t, f) };
             }
@@ -2689,6 +2608,19 @@ mod tests {
     /// R0.5 or R8, the hinge swept +15° to −60°. The R8 guide props the cable round its
     /// corner (the bend keeping the corner's own 10 mm); the R0.5 guide pinches it past
     /// −29.30669°, short by the reference's own numbers.
+    #[test]
+    fn a_guide_of_no_radius_is_said_so() {
+        // The guide's own geometry is checked before any of it: a corner of no radius is not
+        // a guide, and the reason is the reply's own.
+        let profile = GuideProfile { join: v(-1.0, 2.0, 0.0), along: v(1.0, 0.0, 0.0), centre: v(-1.0, -1.0, 0.0), radius: 0.0 };
+        let anchors = vec![
+            ShapeAnchor { point: v(-48.0, 2.0, 0.0), hold: Hold::Tied, direction: None },
+            ShapeAnchor { point: v(55.0, 0.0, 0.0), hold: Hold::Tied, direction: None },
+        ];
+        let err = shape_along_guide(&anchors, &[104.0], None, profile, ShapeOptions::default()).unwrap_err();
+        assert_eq!(err, WallError::Unsupported("a guide's corner radius must be a finite mm above 0"));
+    }
+
     #[test]
     fn the_fixed_cut_reference_r8_props_and_r05_pinches() {
         for (rounding, pinches) in [(0.5, true), (8.0, false)] {
