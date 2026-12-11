@@ -374,8 +374,6 @@ fn brep_regions(b: &Brep) -> Result<Vec<RegionId>> {
 ///
 /// Those of the edge, curve and seam queries.
 fn ray_target_round(k: &Kernel, b: &mut Brep, edge_id: EdgeId) -> Result<usize> {
-    #[cfg(test)]
-    RANKED.with(|n| n.set(n.get() + 1));
     let record = b.edge(edge_id)?;
     let curve = required(record.curve.as_ref(), "ray target edge without curve")?;
     let big_tolerance = record.tolerance > 1.01 * b.tolerance();
@@ -398,12 +396,6 @@ fn ray_target_round(k: &Kernel, b: &mut Brep, edge_id: EdgeId) -> Result<usize> 
     } else {
         5
     })
-}
-
-#[cfg(test)]
-thread_local! {
-    /// How many edges [`ray_target_round`] ranked on this thread: the aiming's work.
-    static RANKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// (not upstream, #11615) The direction `FindInfiniteRegion` aims at, found without ranking
@@ -432,6 +424,19 @@ fn aim_nearest_first(
     edges: &[EdgeId],
     ray_start: Point3,
     parameters: &[f64],
+) -> Result<Vec3> {
+    aim_nearest_first_counting(k, b, edges, ray_start, parameters, &mut 0)
+}
+
+/// [`aim_nearest_first`], adding to `ranked` each edge it ranks ([`ray_target_round`]): the
+/// aiming's work, which the tests read; the count is the caller's own, not shared state.
+fn aim_nearest_first_counting(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    ray_start: Point3,
+    parameters: &[f64],
+    ranked: &mut usize,
 ) -> Result<Vec3> {
     // Each edge's nearest sample (the first of equal ones) and its round once ranked, and the
     // edges a sample of failed, with the error.
@@ -479,6 +484,7 @@ fn aim_nearest_first(
                 known
             } else {
                 k.check_cancelled(OP)?;
+                *ranked += 1;
                 let known = match ray_target_round(k, b, *edge_id) {
                     Ok(known) => known,
                     // upstream ranks every edge in its first pass, in edge order, so it fails
@@ -500,6 +506,7 @@ fn aim_nearest_first(
     let mut first: Option<(usize, usize, SolidError)> = None;
     for (index, edge_id, e) in &failed {
         k.check_cancelled(OP)?;
+        *ranked += 1;
         let round = match ray_target_round(k, b, *edge_id) {
             Ok(round) => round,
             // an edge upstream cannot rank stops its first pass, which may meet an earlier
@@ -3657,9 +3664,10 @@ mod tests {
                     }
                 }
             }
-            RANKED.with(|n| n.set(0));
-            let got = aim_nearest_first(&k, &mut b, &edges, start, &parameters).unwrap();
-            let ranked = RANKED.with(std::cell::Cell::get);
+            let mut ranked = 0;
+            let got =
+                aim_nearest_first_counting(&k, &mut b, &edges, start, &parameters, &mut ranked)
+                    .unwrap();
             let bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
             assert_eq!(
                 bits(got),
