@@ -945,6 +945,16 @@ pub fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn)
     crate::blend_smlib::fillet_each(body, edges, radii, turn).and_then(|b| closed(body, b))
 }
 
+/// The edges a blend picks at `pts` (each point's nearest edge), in groups whose rounds may meet:
+/// edges that share a face or a vertex, directly or through other picked edges. Indices into
+/// `pts`, each in exactly one group. Edges in different groups touch no common face or vertex, so
+/// one blend of all of them changes each group's faces as a blend of that group alone does (a
+/// pattern's copies of a round are blended together on this, #27889). `None` when a point has no
+/// edge near it or the body is not a B-rep.
+pub fn blend_edge_groups(body: &Body, pts: &[Vec3]) -> Option<Vec<Vec<usize>>> {
+    interacting_groups(body, pts)
+}
+
 /// The points' edges (each the edge a blend's pick there takes) grouped where they share a face
 /// or a vertex, directly or through other points' edges: indices into `pts`. `None` when a point
 /// has no edge near it.
