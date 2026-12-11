@@ -1012,6 +1012,20 @@ fn deleted_timeline_group_ids_are_not_reused_after_reopening() {
     assert!(s.execute("timeline.rename_group", &json!({"group": first, "name": "Stale reference"})).is_err());
 }
 
+/// A new folder's automatic name skips the names folders have: once the first of two folders went,
+/// the next new folder was a second `Folder2`.
+#[test]
+fn automatic_folder_names_skip_names_in_use() {
+    let mut s = Session::default();
+    let first = run(&mut s, "timeline.group", json!({}))["group"].as_u64().unwrap();
+    run(&mut s, "timeline.group", json!({}));
+    run(&mut s, "timeline.ungroup", json!({"group": first}));
+    assert_eq!(run(&mut s, "timeline.group", json!({}))["name"], "Folder3");
+    let made = super::new_folder(&mut s, "", Vec::new(), Vec::new(), None, "timeline.group").unwrap();
+    let name = s.doc.timeline_groups.iter().find(|folder| folder.id == made).map(|folder| folder.name.clone());
+    assert_eq!(name.as_deref(), Some("Folder4"));
+}
+
 #[test]
 fn timeline_move_many_is_atomic_and_one_undo_step() {
     let mut s = Session::default();
@@ -5254,4 +5268,28 @@ fn redefining_an_auto_extrude_still_cuts_the_part_it_cut() {
     assert_eq!(state.bodies.len(), 1);
     let volume = state.bodies[0].volume().unwrap();
     assert!((volume - 988.0).abs() < 1e-6, "{volume}");
+}
+
+#[test]
+fn redefining_a_join_with_another_touching_choice_takes_it() {
+    // Two boxes that meet along one edge: separate bodies unless the join says `one_body`.
+    let made = |touching: &str| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"corner": [10, 0, 10], "length": 10, "width": 10, "height": 10, "operation": "new_body", "body_name": "B"}));
+        run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join", "touching": touching, "name": "Join"}));
+        s
+    };
+    let redefined = |from: &str, params: Value| {
+        let mut s = made(from);
+        run(&mut s, "timeline.redefine", json!({"feature": "Join", "command": "solid.combine", "params": params}));
+        s.model.state().bodies.len()
+    };
+    let join = |touching: &str| json!({"target": "A", "tools": ["B"], "operation": "join", "touching": touching});
+    assert_eq!(made("separate").model.state().bodies.len(), 2);
+    assert_eq!(made("one_body").model.state().bodies.len(), 1);
+    assert_eq!(redefined("separate", join("one_body")), 1);
+    assert_eq!(redefined("one_body", join("separate")), 2);
+    // An edit that doesn't name it keeps the feature's own.
+    assert_eq!(redefined("one_body", json!({"target": "A", "tools": ["B"], "operation": "join"})), 1);
 }

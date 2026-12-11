@@ -3914,6 +3914,42 @@ fn a_hole_in_a_notched_cross_cut_large_half_torus_is_cut() {
     assert!((got - want).abs() < 5e-5, "volume {got}, want {want} (notch {notch}, cross {cross}, holes {holes})");
 }
 
+/// #29925: a ball r 0.1 with a hole r 0.05 cut through it, the hole's axis 0.05001 from the
+/// centre, so it breaks out through the side by 1e-5 and leaves of the ball's seam two arcs
+/// 1e-5 long, from each pole to the hole. Moved by (100000, -200000, 50000), it measured as
+/// before only up to about 1e5 from the origin: SMLib's circle test scales its zero with the
+/// distance (2e-5 there), so the arcs went in as circles it calls points, and were refused.
+/// The volume is Viviani's remainder a³ (2π/3 + 8/9) for a = 0.1 with the hole g = 1e-5 off
+/// it, plus (4/3) a² g to first order: 0.0029834173246, the rest second order in g (below 2e-10);
+/// inside the bracket the issue gives, [0.0029834172960, 0.0029834201531]. A translation changes
+/// it by rounding alone.
+#[test]
+fn a_ball_with_a_hole_breaking_out_by_a_tolerance_measures_after_a_long_move() {
+    let measured = |dx: f64, dy: f64, dz: f64| {
+        let script = json!({"commands": [
+            {"command": "solid.sphere", "params": {"center": [0.0, 0.0, 0.0], "radius": 0.1, "operation": "new", "body_name": "A"}},
+            {"command": "solid.cylinder", "params": {"radius": 0.05, "height": 0.3, "base": [0.05001, 0.0, -0.15], "axis": [0, 0, 1], "operation": "cut", "targets": ["A"]}},
+            {"command": "solid.move", "params": {"bodies": ["A"], "matrix": [[1.0, 0.0, 0.0, dx], [0.0, 1.0, 0.0, dy], [0.0, 0.0, 1.0, dz]]}}
+        ]});
+        let s = replay(&script.to_string());
+        let state = s.model.state();
+        let body = &state.body("A").unwrap().body;
+        match solidcraft_kernel::measure(body) {
+            Ok(m) => m.volume,
+            Err(e) => panic!("moved by ({dx}, {dy}, {dz}): {e:?}"),
+        }
+    };
+    let (a, g, pi) = (0.1_f64, 1e-5, std::f64::consts::PI);
+    let want = a * a * a * (2.0 * pi / 3.0 + 8.0 / 9.0) + 4.0 / 3.0 * a * a * g;
+    let still = measured(0.0, 0.0, 0.0);
+    let moved = measured(100000.0, -200000.0, 50000.0);
+    for got in [still, moved] {
+        assert!((got - want).abs() < 2e-10, "volume {got}, want {want}");
+        assert!(0.0029834172960 < got && got < 0.0029834201531, "volume {got}");
+    }
+    assert!((moved - still).abs() < 1e-12, "moved {moved}, still {still}");
+}
+
 /// A through-all cut whose joints are rounded to 9 decimals, the straight edge lying on
 /// the tube's end face. Those literals are the rounded input, not a stand-in for `SQRT_2`.
 /// The same notch with √2 at full precision builds the same solid. Tube R 10, r 9, height 12
@@ -4899,6 +4935,82 @@ fn joining_thin_plates_with_a_slightly_shifted_corner_builds() {
     let expected = 70.0 * 35.0 * 0.3 + (70.0 * 35.0 - d * (70.0 + 35.0) / 2.0) * 0.6;
     let got = solidcraft_kernel::measure(body).unwrap().volume;
     assert!((got - expected).abs() <= 1e-8 * expected, "volume {got} vs {expected}");
+}
+
+/// A slot 6 × 1.5 mm with half-round ends, debossed 0.3 mm into a solid cylinder of radius
+/// 30 and its floor edges chamfered 0.3 mm (the full depth, so the chamfers meet the rim),
+/// cut from a revolved band (radii 29 to 30, z 11 to 19) whose outer face lies on the
+/// cylinder's, keeping the cylinder. The cut leaves the band where the pocket is. With one
+/// half-round end drawn as two quarter arcs the cut failed (tangency-labs/solidcraft#29265):
+/// "boolean::merge::p2::make_faceuse: the radial sector search at a common edge found no
+/// face use of the other operand".
+#[test]
+fn a_band_cut_by_a_cylinder_with_a_full_depth_chamfered_pocket_split_at_an_arc_builds() {
+    const R: f64 = 30.0;
+    const HEIGHT: f64 = 40.0;
+    const DEPTH: f64 = 0.3;
+    const HALF: f64 = 3.0;
+    const ZLO: f64 = 14.25;
+    const ZHI: f64 = 15.75;
+    fn band_and_sleeve(split_end: bool) -> (f64, f64) {
+        let (end, zc) = ((ZHI - ZLO) / 2.0, (ZHI + ZLO) / 2.0);
+        let q = std::f64::consts::FRAC_1_SQRT_2 * end;
+        let right_end = if split_end {
+            vec![
+                json!({"start": [HALF, ZLO], "end": [HALF + end, zc], "through": [HALF + q, zc - q]}),
+                json!({"start": [HALF + end, zc], "end": [HALF, ZHI], "through": [HALF + q, zc + q]}),
+            ]
+        } else {
+            vec![json!({"start": [HALF, ZLO], "end": [HALF, ZHI], "through": [HALF + end, zc]})]
+        };
+        let mut s = Session::default();
+        let mut steps = vec![
+            ("solid.cylinder", json!({"radius": R, "height": HEIGHT, "body_name": "Sleeve"})),
+            ("sketch.create", json!({"plane": {"origin": [0, R, 0], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]}})),
+            ("sketch.line", json!({"points": [[-HALF, ZLO], [HALF, ZLO]]})),
+        ];
+        steps.extend(right_end.into_iter().map(|p| ("sketch.arc.three_point", p)));
+        steps.extend([
+            ("sketch.line", json!({"points": [[HALF, ZHI], [-HALF, ZHI]]})),
+            ("sketch.arc.three_point", json!({"start": [-HALF, ZHI], "end": [-HALF, ZLO], "through": [-HALF - end, zc]})),
+            ("sketch.finish", json!({})),
+            ("solid.emboss", json!({"profiles": "all", "face": [0, R, zc], "depth": DEPTH, "mode": "deboss", "targets": ["Sleeve"]})),
+            ("solid.chamfer", json!({"body": "Sleeve", "edges": [[0, R - DEPTH, ZLO]], "distance": "0.3 mm", "tangent_chain": true})),
+            ("sketch.create", json!({"plane": "XZ"})),
+            ("sketch.line", json!({"points": [[R - 1.0, -11], [R, -11], [R, -19], [R - 1.0, -19]], "closed": true})),
+            ("sketch.finish", json!({})),
+            (
+                "solid.revolve",
+                json!({"axis": "y", "angle": "360 deg", "operation": "new", "body_name": "Band", "profiles": [{"point": [R - 0.5, -15]}]}),
+            ),
+            ("solid.combine", json!({"operation": "cut", "target": "Band", "tools": ["Sleeve"], "keep_tools": true})),
+        ]);
+        for (command, params) in steps {
+            let result = s.execute(command, &params);
+            assert!(result.is_ok(), "split end {split_end}, {command}: {result:?}");
+        }
+        let state = s.model.state();
+        for b in &state.bodies {
+            assert!(b.body.validity().is_empty(), "split end {split_end}, {}: {:?}", b.name, b.body.validity());
+        }
+        (volume(&s, "Band"), volume(&s, "Sleeve"))
+    }
+
+    let (band, sleeve) = band_and_sleeve(true);
+    let (band_whole_end, sleeve_whole_end) = band_and_sleeve(false);
+    // Drawing a half-round end as two quarter arcs changes no geometry.
+    assert!((band - band_whole_end).abs() < 1e-6, "band {band} vs {band_whole_end} with the end drawn whole");
+    assert!((sleeve - sleeve_whole_end).abs() < 1e-6, "sleeve {sleeve} vs {sleeve_whole_end} with the end drawn whole");
+    // The band keeps exactly the pocket, which the cylinder (kept) lost.
+    let cylinder = std::f64::consts::PI * R * R * HEIGHT;
+    assert!((band + sleeve - cylinder).abs() < 1e-6 * cylinder, "band {band} + sleeve {sleeve} vs cylinder {cylinder}");
+    // The slot wrapped onto the cylinder, DEPTH deep with radial walls: area / R * (R² - (R-DEPTH)²) / 2.
+    // A chamfer on its floor edges fills in less than DEPTH² / 2 times the outline's length at the rim.
+    let (length, width) = (2.0 * HALF, ZHI - ZLO);
+    let area = length * width + std::f64::consts::PI * (width / 2.0).det_powi(2);
+    let pocket = area / R * (R * R - (R - DEPTH).det_powi(2)) / 2.0;
+    let fill_bound = DEPTH * DEPTH / 2.0 * (2.0 * length + std::f64::consts::PI * width);
+    assert!(band < pocket && band > pocket - fill_bound, "band {band} outside ({}, {pocket})", pocket - fill_bound);
 }
 
 /// #28719: cutting a revolved ring with a coaxial cylinder whose debossed slot's floor chamfer

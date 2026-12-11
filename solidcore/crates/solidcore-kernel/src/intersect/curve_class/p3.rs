@@ -63,6 +63,18 @@
 //!   unknown, say) is merged as upstream. Upstream compares the two gaps as they are,
 //!   rounding noise: which loop owned a seam crossing then changed with the model's
 //!   scale (#18342, `query.face_p4` gen0381).
+//! - **A split edge's halves by an interval's ends (solidcore-native, #29150).** When a
+//!   vertex splits an edge, `MergePointClass` moves each interval that runs along the old
+//!   edge to one of the two halves by dropping its midpoint onto both, for every interval
+//!   at every split: a curve along an edge in `n` intervals costs of the order of `n²`
+//!   closest-point solves. Here an interval whose two ends are both on one half, and not
+//!   both on the other (an end classified to a half is on it; an end at a vertex is on
+//!   each half that vertex ends), takes that half with no drop; any other is dropped as
+//!   upstream, after a cancellation poll. The two agree wherever the interval
+//!   does run along the edge. They differ for an interval whose midpoint is off the edge
+//!   by more than the tolerance (a curve that doubles back, classified as along the edge
+//!   all the same): upstream then takes the nearer of two missed drops, which can be the
+//!   half that neither end is on.
 //! - **Out-params.** `FindInterval` returns a [`FoundInterval`]; `InsertPointClass` returns
 //!   `rbInsertionMade`; `sm_ChangeEdgePointClassToNearVertex` returns
 //!   `rbChangedToVertexFlag`; `MergePointClass`'s optional output arrays are
@@ -412,6 +424,109 @@ fn cc_curve<'g, O: ClassObject, G: ClassGeometry<O>>(
         .curve()
         .ok_or_else(|| SolidError::invalid_input(op, "no classification curve"))?;
     geometry.curve(c).ok_or_else(|| unresolved(op))
+}
+
+/// Not upstream (#29150): the handles of the vertices that end `edge`, one of the two
+/// halves of a split edge (`None` for an end the edge or the adapter does not have, which
+/// then matches no classification).
+fn half_ends<O: ClassObject>(geometry: &impl ClassGeometry<O>, edge: O) -> Result<[Option<O>; 2]> {
+    let (b, e) = edge_of(geometry, edge, "SmEdge::GetVertex")?;
+    let v1 = topo_edge::vertex(b, e)?;
+    let v2 = topo_edge::other_vertex(b, e, v1)?;
+    Ok([v1, v2].map(|v| v.and_then(|v| geometry.topology_handle_in(b, EntityRef::Vertex(v)))))
+}
+
+/// Not upstream (#29150): the half of a split edge that an interval along the old edge
+/// runs along, where its two ends say. An end classified to a half is on it; an end at a
+/// vertex is on each half that vertex ends (the split vertex ends both). The interval
+/// runs along the one half both its ends are on. `None` where the ends leave it open: an
+/// end on neither half (in a face, say), both ends at vertices of both halves (a closed
+/// edge), or ends on different halves (a curve that doubles back past the split).
+fn half_between<O: ClassObject>(
+    start: &PointClassification<O>,
+    end: &PointClassification<O>,
+    halves: &[(O, [Option<O>; 2]); 2],
+) -> Option<O> {
+    let on =
+        |pc: &PointClassification<O>, (half, ends): &(O, [Option<O>; 2])| match pc.point_class() {
+            PointClassType::Edge => pc.object() == Some(*half),
+            PointClassType::Vertex => pc.object().is_some() && ends.contains(&pc.object()),
+            _ => false,
+        };
+    let [first, second] = halves;
+    match (
+        on(start, first) && on(end, first),
+        on(start, second) && on(end, second),
+    ) {
+        (true, false) => Some(first.0),
+        (false, true) => Some(second.0),
+        _ => None,
+    }
+}
+
+/// `MergePointClass`'s drops of an interval's midpoint `mid_pnt` onto the two halves
+/// `new_e1` and `new_e2` of a split edge, with progressively larger tolerances until it
+/// classifies to one of them: the half, or `None` when no tolerance up to 64 times the
+/// intersection tolerance classified it (the interval then keeps the old edge, as
+/// upstream).
+fn half_by_drops<O: ClassObject, G: ClassGeometry<O>>(
+    k: &Kernel,
+    geometry: &G,
+    mid_pnt: Point3,
+    src_zone_tol_3d: f64,
+    new_e1: O,
+    new_e2: O,
+) -> Result<Option<O>> {
+    // XSectTol3d(SrcCurve, pNewEdge)
+    let mut this_xsect_tol_3d = xsect_tol_3d_from_zones(
+        k,
+        src_zone_tol_3d,
+        object_zone_tol_3d(k, geometry, Some(new_e1))?,
+    );
+    let drop_onto = |edge: O, tol: f64| {
+        edge_curve(geometry, edge)?
+            .ok_or_else(|| SolidError::intersect(OP_MERGE, IntersectFailure::EdgeWithoutCurve))?
+            .drop_point(
+                k,
+                &edge_interval(geometry, edge)?,
+                mid_pnt,
+                None,
+                tol,
+                None,
+                SolverOperation::Normalize,
+            )
+    };
+
+    // drop interval midPoint to newE1 and newE2 with progressively larger
+    // tolerances until it can be classified to one of the new edges
+    let mut scale_tol = 1.0;
+    while scale_tol < 100.0 {
+        // when Ivl MidPt drops to NewE1 to tight tol - using normalize to
+        // stop short Ivls classifying to neighbor Ivl EndPts
+        let drop1 = drop_onto(new_e1, this_xsect_tol_3d)?;
+        if drop1.success && drop1.distance < this_xsect_tol_3d {
+            return Ok(Some(new_e1));
+        }
+
+        // drop interval midPoint to NewE2
+        let drop2 = drop_onto(new_e2, this_xsect_tol_3d)?;
+        if drop2.success && drop2.distance < this_xsect_tol_3d {
+            return Ok(Some(new_e2));
+        }
+        // both drops worked but were out of XSectTol3d - use the closest one
+        if drop1.success && drop2.success {
+            return Ok(Some(if drop1.distance < drop2.distance {
+                new_e1
+            } else {
+                new_e2
+            }));
+        }
+
+        // arrive here when both Drop attempts failed - increase dropTol and try again
+        scale_tol *= 2.0;
+        this_xsect_tol_3d *= 2.0;
+    } // end while dropping to NewE1 and NewE2
+    Ok(None)
 }
 
 /// `m_cpSurface1` (`None` for none).
@@ -1688,6 +1803,11 @@ impl<O: ClassObject> CurveClassification<O> {
         // when a vertex splits an existing edge - set interval m_pObject = One of NewEdges
         if let [new_e1, new_e2] = new_edges[..] {
             let (k, geometry) = (a.kernel(), a.geometry());
+            // Not upstream (#29150): the vertices that end each half
+            let halves = [
+                (new_e1, half_ends(geometry, new_e1)?),
+                (new_e2, half_ends(geometry, new_e2)?),
+            ];
             // update old edge pointers
 
             // for every classification interval
@@ -1734,85 +1854,31 @@ impl<O: ClassObject> CurveClassification<O> {
 
                 // update CurveInterval.m_vMid PtClassification EDGE ptr
                 if self.at(i)?.mid.object() == old_edge {
-                    // evaluate interval midPoint position
-                    let curve = cc_curve(self, geometry, OP_MERGE)?;
-                    let mid_pnt = curve.evaluate_point(k, self.at(i)?.interval.evaluate(0.5))?;
-
-                    // XSectTol3d(SrcCurve, pNewEdge)
-                    let mut this_xsect_tol_3d = xsect_tol_3d_from_zones(
-                        k,
-                        src_zone_tol_3d,
-                        object_zone_tol_3d(k, geometry, Some(new_e1))?,
-                    );
-
-                    // drop interval midPoint to newE1 and newE2 with progressively larger
-                    // tolerances until it can be classified to one of the new edges
-                    let mut scale_tol = 1.0;
-                    while scale_tol < 100.0 {
-                        // when Ivl MidPt drops to NewE1 to tight tol - using normalize to
-                        // stop short Ivls classifying to neighbor Ivl EndPts
-                        let drop1 = edge_curve(geometry, new_e1)?
-                            .ok_or_else(|| {
-                                SolidError::intersect(OP_MERGE, IntersectFailure::EdgeWithoutCurve)
-                            })?
-                            .drop_point(
-                                k,
-                                &edge_interval(geometry, new_e1)?,
-                                mid_pnt,
-                                None,
-                                this_xsect_tol_3d,
-                                None,
-                                SolverOperation::Normalize,
-                            )?;
-
-                        if drop1.success && drop1.distance < this_xsect_tol_3d {
-                            // update midInterval Classification - and quit
-                            self.at_mut(i)?
-                                .mid
-                                .set_class_object(PointClassType::Edge, Some(new_e1));
-                            break;
-                        }
-
-                        // drop interval midPoint to NewE2
-                        let drop2 = edge_curve(geometry, new_e2)?
-                            .ok_or_else(|| {
-                                SolidError::intersect(OP_MERGE, IntersectFailure::EdgeWithoutCurve)
-                            })?
-                            .drop_point(
-                                k,
-                                &edge_interval(geometry, new_e2)?,
-                                mid_pnt,
-                                None,
-                                this_xsect_tol_3d,
-                                None,
-                                SolverOperation::Normalize,
-                            )?;
-                        if drop2.success && drop2.distance < this_xsect_tol_3d {
-                            // update midInterval Classification to NewE2
-                            self.at_mut(i)?
-                                .mid
-                                .set_class_object(PointClassType::Edge, Some(new_e2));
-                            break;
-                        }
-                        // both drops worked but were out of XSectTol3d - use the closest
-                        // one
-                        else if drop1.success && drop2.success {
-                            let closest = if drop1.distance < drop2.distance {
-                                new_e1
-                            } else {
-                                new_e2
-                            };
-                            self.at_mut(i)?
-                                .mid
-                                .set_class_object(PointClassType::Edge, Some(closest));
-                            break;
-                        }
-
-                        // arrive here when both Drop attempts failed - increase dropTol and
-                        // try again
-                        scale_tol *= 2.0;
-                        this_xsect_tol_3d *= 2.0;
-                    } // end while dropping to NewE1 and NewE2
+                    // Not upstream (#29150): an interval whose two ends are on one half
+                    // runs along that half. Upstream drops the midpoint of every interval
+                    // on the old edge onto the halves at every split, so a curve along an
+                    // edge in n intervals cost n * n / 2 closest-point solves and more;
+                    // only an interval whose ends leave it open is dropped now.
+                    let by_ends = {
+                        let ivl = self.at(i)?;
+                        half_between(&ivl.start, &ivl.end, &halves)
+                    };
+                    let half = if by_ends.is_some() {
+                        by_ends
+                    } else {
+                        k.check_cancelled(OP_MERGE)?;
+                        // evaluate interval midPoint position
+                        let curve = cc_curve(self, geometry, OP_MERGE)?;
+                        let mid_pnt =
+                            curve.evaluate_point(k, self.at(i)?.interval.evaluate(0.5))?;
+                        half_by_drops(k, geometry, mid_pnt, src_zone_tol_3d, new_e1, new_e2)?
+                    };
+                    if let Some(half) = half {
+                        // update midInterval Classification
+                        self.at_mut(i)?
+                            .mid
+                            .set_class_object(PointClassType::Edge, Some(half));
+                    }
                 } // end need to update midInterval edge classification check
             } // end iter each classification interval
         } // end split edge with new vertex check
@@ -5095,6 +5161,264 @@ mod tests {
         );
         let edge = geo.handle(EntityRef::Edge(edge));
         (k, geo, cc, edge)
+    }
+
+    /// A handle that is its entity (the vertices and edges a split makes have theirs), or
+    /// the classification's curve.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum T {
+        Entity(EntityRef),
+        Curve,
+    }
+
+    impl ClassObject for T {
+        fn class_kind(&self) -> ClassObjectKind {
+            match self {
+                Self::Entity(EntityRef::Vertex(_)) => ClassObjectKind::Vertex,
+                Self::Entity(EntityRef::Edge(_)) => ClassObjectKind::Edge,
+                Self::Entity(_) => ClassObjectKind::Face,
+                Self::Curve => ClassObjectKind::Curve,
+            }
+        }
+    }
+
+    /// A unit box that a classification's merges edit, and the classification's curve.
+    struct EditedBox {
+        brep: crate::topology::Brep,
+        curve: Curve,
+        records: crate::topology::topology::NotifyRecords,
+        attributes: crate::geom::attribute::AttributeStore,
+    }
+
+    fn entity_key(e: EntityRef) -> crate::geom::object::ObjectRef {
+        let (kind, index) = match e {
+            EntityRef::Brep(v) => (16011, v.index()),
+            EntityRef::Shell(v) => (16013, v.index()),
+            EntityRef::Face(v) => (16002, v.index()),
+            EntityRef::Loop(v) => (16003, v.index()),
+            EntityRef::Edge(v) => (16016, v.index()),
+            EntityRef::Vertex(v) => (16021, v.index()),
+            EntityRef::Region(v) => (16012, v.index()),
+            EntityRef::Faceuse(v) => (16022, v.index()),
+            EntityRef::Loopuse(v) => (16004, v.index()),
+            EntityRef::Edgeuse(v) => (16005, v.index()),
+            EntityRef::Vertexuse(v) => (16006, v.index()),
+        };
+        crate::geom::object::ObjectRef {
+            key: crate::geom::attribute::ObjectKey((kind as u64) << 32 | u64::from(index)),
+            type_code: kind,
+        }
+    }
+
+    fn edge_curve_key(e: crate::topology::EdgeId, kind: i64) -> crate::geom::object::ObjectRef {
+        crate::geom::object::ObjectRef {
+            key: crate::geom::attribute::ObjectKey((1 << 48) | u64::from(e.index())),
+            type_code: kind,
+        }
+    }
+
+    impl ClassGeometry<T> for EditedBox {
+        fn curve(&self, o: T) -> Option<&Curve> {
+            (o == T::Curve).then_some(&self.curve)
+        }
+        fn surface(&self, _: T) -> Option<&Surface> {
+            None
+        }
+        fn volume(&self, _: T) -> Option<&crate::surface::volume::Volume> {
+            None
+        }
+        fn point(&self, _: T) -> Option<Point3> {
+            None
+        }
+        fn topology_entity(&self, o: T) -> Option<(&crate::topology::Brep, EntityRef)> {
+            match o {
+                T::Entity(e) => Some((&self.brep, e)),
+                T::Curve => None,
+            }
+        }
+        fn topology_handle(&self, e: EntityRef) -> Option<T> {
+            Some(T::Entity(e))
+        }
+    }
+
+    impl crate::intersect::curve_class::p5::ClassGeometryMut<T> for EditedBox {
+        fn curve_mut(&mut self, o: T) -> Option<&mut Curve> {
+            (o == T::Curve).then_some(&mut self.curve)
+        }
+        fn topology_entity_mut(&mut self, o: T) -> Option<(&mut crate::topology::Brep, EntityRef)> {
+            match o {
+                T::Entity(e) => Some((&mut self.brep, e)),
+                T::Curve => None,
+            }
+        }
+    }
+
+    impl MergeIntervalBrep<T> for EditedBox {
+        fn merge_context(
+            &mut self,
+            o: T,
+        ) -> Option<crate::intersect::curve_class::p6::MergeContext<'_, T>> {
+            let T::Entity(target) = o else {
+                return None;
+            };
+            Some(crate::intersect::curve_class::p6::MergeContext {
+                brep: &mut self.brep,
+                target,
+                handle: Box::new(T::Entity),
+                notifications: topo_edge::NotifyEnv {
+                    records: &mut self.records,
+                    attributes: &mut self.attributes,
+                    context: None,
+                    key_of: &entity_key,
+                },
+                curve_ref: &edge_curve_key,
+            })
+        }
+    }
+
+    /// A curve along the unit box's top edge from (0, 0, 1) to (1, 0, 1), classified in `n`
+    /// intervals that all run along that edge, their inner ends on it; then those ends
+    /// merged in turn, each splitting the edge. Returns the polls the merges made, having
+    /// checked that every interval ended up on the piece of the edge between its own ends.
+    fn polls_of_splitting_an_edge_under(n: usize) -> u64 {
+        let mut k = Kernel::default();
+        let mut brep = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            1.0,
+            1.0,
+            1.0,
+        )
+        .expect("box");
+        brep.set_editing_enabled(true);
+        let at = |p: Point3| {
+            crate::topology::brep::p1::vertices(&brep, None)
+                .expect("vertices")
+                .into_iter()
+                .find(|&v| topo_vertex::point(&brep, v).expect("point").distance(p) < 1e-12)
+                .expect("a vertex there")
+        };
+        let (from, to) = (
+            at(Point3::new(0.0, 0.0, 1.0)),
+            at(Point3::new(1.0, 0.0, 1.0)),
+        );
+        let ends_of = |b: &crate::topology::Brep, e| {
+            [
+                topo_edge::start_vertex(b, e).expect("vertex"),
+                topo_edge::end_vertex(b, e).expect("vertex"),
+            ]
+        };
+        let edge = crate::topology::brep::p1::edges(&brep, None)
+            .expect("edges")
+            .into_iter()
+            .find(|&e| {
+                let ends = ends_of(&brep, e);
+                ends.contains(&Some(from)) && ends.contains(&Some(to))
+            })
+            .expect("the top edge along x");
+        let faces_of = |v| topo_vertex::faces(&brep, v).expect("faces");
+        let far = at(Point3::new(0.0, 1.0, 1.0));
+        let face = faces_of(from)
+            .into_iter()
+            .find(|f| faces_of(to).contains(f) && faces_of(far).contains(f))
+            .expect("the top face");
+        // the classification's curve runs the way the edge does, over [0, 1]
+        let span = topo_edge::interval(&brep, edge).expect("interval");
+        let on_edge = |s: f64| span.evaluate(s);
+        let [origin, end] = [0.0, 1.0].map(|s| {
+            topo_edge::curve(&brep, edge)
+                .expect("curve")
+                .expect("a curve")
+                .evaluate_point(&k, on_edge(s))
+                .expect("point")
+        });
+        let (first, last) = if origin.distance(Point3::new(0.0, 0.0, 1.0)) < 1e-12 {
+            (from, to)
+        } else {
+            (to, from)
+        };
+        let mut geo = EditedBox {
+            curve: Curve::from(Line::from_points(origin, end, 3)),
+            brep,
+            records: crate::topology::topology::NotifyRecords::default(),
+            attributes: crate::geom::attribute::AttributeStore::default(),
+        };
+        let mut cc = CurveClassification::<T>::new(&k);
+        cc.set_curve(Some(T::Curve), false);
+        cc.set_face(Some(T::Entity(EntityRef::Face(face))));
+        cc.set_size(&k, n).expect("size");
+        let whole = T::Entity(EntityRef::Edge(edge));
+        let bound = |j: usize| j as f64 / n as f64;
+        for i in 0..n {
+            let ivl = cc.at_mut(i).expect("interval");
+            ivl.interval = Extent1d::from_min_max(bound(i), bound(i + 1));
+            ivl.mid.set_class_object(PointClassType::Edge, Some(whole));
+            if i == 0 {
+                let v = T::Entity(EntityRef::Vertex(first));
+                ivl.start.set_class_object(PointClassType::Vertex, Some(v));
+            } else {
+                ivl.start
+                    .set_class_object(PointClassType::Edge, Some(whole));
+                ivl.start.set_t_param(on_edge(bound(i)), false);
+            }
+            if i + 1 == n {
+                let v = T::Entity(EntityRef::Vertex(last));
+                ivl.end.set_class_object(PointClassType::Vertex, Some(v));
+            } else {
+                ivl.end.set_class_object(PointClassType::Edge, Some(whole));
+                ivl.end.set_t_param(on_edge(bound(i + 1)), false);
+            }
+        }
+
+        let counted = crate::kernel::CancelToken::after_polls(u64::MAX);
+        k.cancel = Some(counted.clone());
+        let mut pieces = Vec::new();
+        for index in 1..n {
+            cc.merge_point_class_mut(&mut k, &mut geo, index, Some(&mut pieces), None)
+                .expect("merge");
+        }
+        k.cancel = None;
+
+        // every interval runs along the piece between its own two ends
+        assert_eq!(pieces.len(), n, "the edge in {n} pieces");
+        for i in 0..n {
+            let ivl = cc.at(i).expect("interval");
+            assert_eq!(ivl.mid.point_class(), PointClassType::Edge, "interval {i}");
+            let Some(T::Entity(EntityRef::Edge(piece))) = ivl.mid.object() else {
+                panic!("interval {i} is on {:?}", ivl.mid.object());
+            };
+            let mut xs: Vec<f64> = ends_of(&geo.brep, piece)
+                .into_iter()
+                .map(|v| topo_vertex::point(&geo.brep, v.expect("an end")).expect("point"))
+                .map(|p| p.distance(origin))
+                .collect();
+            xs.sort_by(f64::total_cmp);
+            assert!(
+                (xs[0] - bound(i)).abs() < 1e-9 && (xs[1] - bound(i + 1)).abs() < 1e-9,
+                "interval {i} of {n} is on the piece from {} to {}",
+                xs[0],
+                xs[1]
+            );
+        }
+        counted.polls().expect("a counting token")
+    }
+
+    /// Merging the ends of a curve that runs along an edge in many intervals splits the edge
+    /// once per end. An interval's own ends say which piece it runs along, so a split does
+    /// not send every interval's midpoint through a closest-point solve against both
+    /// pieces (#29150: 191 intervals along a wall's top edge). The work grows with the
+    /// intervals, not with their square: four times the intervals poll about four times as
+    /// often, where it was eleven times (56 polls for 8 intervals, 620 for 32).
+    #[test]
+    fn splitting_an_edge_under_many_intervals_drops_none_of_them_again() {
+        let (few, many) = (
+            polls_of_splitting_an_edge_under(8),
+            polls_of_splitting_an_edge_under(32),
+        );
+        assert!(
+            many <= 6 * few.max(1),
+            "{few} polls for 8 intervals, {many} for 32"
+        );
     }
 
     /// The curve `(x1 - len (1 - t), curv (len (1 - t))^2 / 2, 1)` over `[0, 1]`: a parabola

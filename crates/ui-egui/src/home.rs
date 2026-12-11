@@ -1200,6 +1200,7 @@ fn recovery_body(app: &SolveApp) -> start_page::Reviews<'_, FileAction> {
 fn export_tiles(app: &SolveApp) -> start_page::Tiles<'_, FileAction> {
     let formats = [
         ("step", "STEP", Some("home.export_step_hint"), FileAction::Export("step")),
+        ("igs", "IGES", None, FileAction::Export("igs")),
         ("mesh", "Mesh", Some("home.export_mesh_hint"), FileAction::Mesh),
         ("view_dxf", "DXF", None, FileAction::ViewDxf),
         ("obj", "OBJ", None, FileAction::Export("obj")),
@@ -2145,6 +2146,15 @@ mod tests {
         h.settle();
         let glb = std::fs::read(h.dir.join(format!("{}.glb", h.app.session.doc.name))).unwrap_or_default();
         assert!(glb.starts_with(b"glTF"), "{} bytes", glb.len());
+        assert_eq!(h.app.session.doc.to_json(), original, "export leaves the design unchanged");
+        // The IGES tile (#29685) writes an IGES file: column 73 of its first line is the Start
+        // section's `S`.
+        h.app.home.show(0);
+        click_file(&mut h, "home:export");
+        click_file(&mut h, "home:export:igs");
+        h.settle();
+        let iges = std::fs::read_to_string(h.dir.join(format!("{}.igs", h.app.session.doc.name))).unwrap_or_default();
+        assert_eq!(iges.lines().next().and_then(|line| line.chars().nth(72)), Some('S'), "{iges}");
         assert_eq!(h.app.session.doc.to_json(), original, "export leaves the design unchanged");
     }
 
