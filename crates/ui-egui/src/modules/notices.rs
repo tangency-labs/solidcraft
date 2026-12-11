@@ -17,7 +17,7 @@ struct Notice {
 }
 
 impl Notice {
-    fn button(&mut self, key: &str, label: Text, action: ActionRef, emphasis: Option<Emphasis>, help: Option<Text>) {
+    fn action(&mut self, key: &str, label: Text, action: ActionRef, emphasis: Option<Emphasis>, help: Option<Text>) {
         if let Ok(id) = self.id.child(key) {
             self.actions.push(Node {
                 id,
@@ -38,11 +38,11 @@ impl Notice {
     }
 
     fn respond(&mut self, key: &str, label: Text, emphasis: Option<Emphasis>, help: Option<Text>) {
-        self.button(key, label, ActionRef::Ui(UiAction::RespondToNotice { notice: self.id.clone() }), emphasis, help);
+        self.action(key, label, ActionRef::Ui(UiAction::RespondToNotice { notice: self.id.clone() }), emphasis, help);
     }
 
     fn dismiss(&mut self) {
-        self.button("dismiss", message("ui.close"), ActionRef::Ui(UiAction::Dismiss { node: self.id.clone() }), None, None);
+        self.action("dismiss", message("ui.close"), ActionRef::Ui(UiAction::Dismiss { node: self.id.clone() }), None, None);
     }
 
     fn node(self) -> Node {
@@ -153,14 +153,14 @@ impl Notices {
                     n.severity = Severity::Error;
                 }
                 if app.status_undo {
-                    n.button("undo", message("Undo"), ActionRef::Command { id: "edit.undo".into(), params: Some(serde_json::json!({})) }, None, None);
+                    n.action("undo", message("Undo"), ActionRef::Command { id: "edit.undo".into(), params: Some(serde_json::json!({})) }, None, None);
                 } else {
                     if app.status_save_sc {
                         n.respond("save", message("document.save_as_sc"), primary, None);
                     } else if *error && crate::issue_report::toast_offers_report(app) {
                         n.respond("report", message("report.report_action"), None, None);
                     }
-                    n.button("messages", message("messages.chip_hint"), ActionRef::Ui(UiAction::OpenPanel { panel: "messages".into() }), None, None);
+                    n.action("messages", message("messages.chip_hint"), ActionRef::Ui(UiAction::OpenPanel { panel: "messages".into() }), None, None);
                 }
                 n.dismiss();
             });
