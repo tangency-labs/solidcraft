@@ -789,7 +789,7 @@ fn curved_seam_uv(
     } else {
         (old.max(), full.max(), old.max())
     };
-    if !(a < z) {
+    if !a.is_finite() || !z.is_finite() || a >= z {
         return Ok(None);
     }
     let range = Extent1d::from_min_max(a, z);
@@ -802,8 +802,11 @@ fn curved_seam_uv(
     // Both charts must use the same periodic branch at the join.
     let prior = uv_trim.evaluate_point(k, join)?;
     let next = uv.evaluate_point(k, join)?;
-    let dv = prior.distance(next);
-    if !(dv <= solver.conversion_tol() * (1.0 + prior.max_dimension())) {
+    let size = dom.size();
+    let resolution = solver.conversion_tol();
+    if !((prior.x - next.x).abs() <= resolution * size.x
+        && (prior.y - next.y).abs() <= resolution * size.y)
+    {
         return Ok(None);
     }
     let bound =

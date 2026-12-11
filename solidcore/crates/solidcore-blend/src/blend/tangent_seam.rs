@@ -70,7 +70,7 @@ pub(super) fn continuation(
     if !(size.x.is_finite() && size.y.is_finite() && size.x > 0.0 && size.y > 0.0) {
         return Ok(None);
     }
-    let middle = domain.mid();
+    let middle = domain.min + size * 0.5;
     let (fixed, value, from, to, start, stop) =
         if (a.x - z.x).abs() / size.x < (a.y - z.y).abs() / size.y {
             let u = if a.x < middle.x {
