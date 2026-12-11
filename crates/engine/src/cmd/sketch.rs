@@ -2657,7 +2657,7 @@ fn rect_rounded(s: &mut Session, p: &Value) -> Result<Value> {
     let ((a, _), (b, _)) = (corner_arg(&s.doc, &sk, p, "p0", cmd, s.sheet_sketching())?, corner_arg(&s.doc, &sk, p, "p1", cmd, s.sheet_sketching())?);
     let b = if equal { square_corner(a, b, false, cmd)? } else { b };
     let r_expr = req_expr(cmd, p, "radius")?;
-    let r = s.doc.eval(&r_expr, Kind::Length).map_err(|e| bad(cmd, format!("radius: {e}")))?;
+    let r = drawn_value(&s.doc, &r_expr, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("radius: {e}")))?;
     if !(r > 1e-9 && r < 1e8) {
         return Err(bad(cmd, "radius must be positive"));
     }
@@ -2973,12 +2973,24 @@ fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String
     Ok((r, e.map(|e| (e, key == "diameter"))))
 }
 
+/// What `e` comes to as the sketch reads it when the design is rebuilt: a bare number beside a
+/// parameter is in the design's units (`1 - w` in an inch design is 1 in less `w`, #9015), where
+/// [`solidcraft_doc::Document::eval`] reads it as mm. A drawing sheet (`paper`) reads its own
+/// expressions in mm.
+pub(super) fn drawn_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind, paper: bool) -> solidcraft_doc::Result<f64> {
+    if paper || solidcraft_doc::expr::references(e).is_empty() {
+        doc.eval(e, kind)
+    } else {
+        solidcraft_doc::Document::eval_as_features(&doc.evaluation_values(), e, kind)
+    }
+}
+
 /// A length `key` typed as an expression over the design's parameters: what it comes to, and
 /// the expression when it names a parameter (then a dimension driven by them). A bare number
 /// reads in the design's unit, and an expression naming no parameter is just the number.
 pub(super) fn length_expr(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<(f64, Option<String>)> {
     let e = s.doc.with_design_unit(req_expr(cmd, p, key)?.as_str(), Kind::Length);
-    let v = s.doc.eval(&e, Kind::Length).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
+    let v = drawn_value(&s.doc, &e, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
     let driven = !solidcraft_doc::expr::references(&e).is_empty();
     Ok((v, driven.then_some(e)))
 }
@@ -2992,7 +3004,7 @@ pub(super) fn slot_width(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Opti
     let (w, driven) = match p.get("width") {
         Some(Value::String(_)) => {
             let e = s.doc.with_design_unit(req_expr(cmd, p, "width")?.as_str(), Kind::Length);
-            let w = s.doc.eval(&e, Kind::Length).map_err(|e| bad(cmd, format!("width: {e}")))?;
+            let w = drawn_value(&s.doc, &e, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("width: {e}")))?;
             let driven = !solidcraft_doc::expr::references(&e).is_empty();
             (w, driven.then_some(e))
         }

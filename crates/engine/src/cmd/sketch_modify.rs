@@ -3694,7 +3694,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         for q in &corners {
             refuse_group_corner(sk, q, cmd)?;
         }
-        let r = doc.eval(&r_expr, solidcraft_doc::expr::Kind::Length).map_err(|e| bad(cmd, format!("radius: {e}")))?;
+        let r = super::sketch::drawn_value(doc, &r_expr, solidcraft_doc::expr::Kind::Length, on_sheet).map_err(|e| bad(cmd, format!("radius: {e}")))?;
         if !(r > 1e-9 && r < 1e8) {
             return Err(bad(cmd, "radius must be positive"));
         }
@@ -5003,7 +5003,7 @@ fn offset_length(s: &Session, p: &Value, key: &str, positive: bool) -> Result<(f
         None => expr(p, key).ok_or_else(|| bad(cmd, format!("`{key}` must be a length expression")))?.into_string(),
     };
     let expression = s.doc.with_design_unit(&expression, solidcraft_doc::expr::Kind::Length);
-    let value = s.doc.eval(&expression, solidcraft_doc::expr::Kind::Length)?;
+    let value = super::sketch::drawn_value(&s.doc, &expression, solidcraft_doc::expr::Kind::Length, s.sheet_sketching())?;
     if !value.is_finite() || value.abs() <= 1e-9 || value.abs() > solidcraft_sketch::MAX_COORD || (positive && value < 0.0) {
         return Err(bad(cmd, format!("`{key}` must be a {}length within the sketch bounds", if positive { "positive " } else { "finite nonzero " })));
     }
