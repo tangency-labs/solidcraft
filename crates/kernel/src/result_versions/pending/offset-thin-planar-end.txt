@@ -1,0 +1,1 @@
+offset: an inward planar face offset can find room along a part narrower than the room search's initial ball

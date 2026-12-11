@@ -330,7 +330,7 @@ pub fn shell_wall_room(
     open: &[FaceId],
     wall: f64,
 ) -> Result<WallRoom> {
-    wall_room(k, b, open, wall, false, Margin::resolution)
+    wall_room(k, b, open, wall, false, false, Margin::resolution)
 }
 
 /// [`shell_wall_room`] asking whether a feature is one the wall fills (taken off a shell
@@ -348,7 +348,7 @@ pub(crate) fn feature_wall_room(
     open: &[FaceId],
     wall: f64,
 ) -> Result<WallRoom> {
-    wall_room(k, b, open, wall, false, Margin::wall_fraction)
+    wall_room(k, b, open, wall, false, false, Margin::wall_fraction)
 }
 
 /// [`shell_wall_room`] for a body its caller has proved a valid solid facing out
@@ -364,10 +364,39 @@ pub fn shell_wall_room_of_proved(
     open: &[FaceId],
     wall: f64,
 ) -> Result<WallRoom> {
-    wall_room(k, b, open, wall, true, Margin::resolution)
+    wall_room(k, b, open, wall, true, false, Margin::resolution)
+}
+
+/// Room behind the selected faces of a face offset on a solid whose orientation the caller
+/// takes as given. A planar face can move inward along a thin wall even when the wall is too
+/// narrow for the usual first ball of the climb.
+///
+/// # Errors
+/// As [`shell_wall_room_of_proved`].
+pub fn face_offset_room_of_proved(
+    k: &mut Kernel,
+    b: &mut Brep,
+    picked: &[FaceId],
+    wall: f64,
+) -> Result<WallRoom> {
+    let open: Vec<_> = b
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|f| !picked.contains(f))
+        .collect();
+    let fit_seed = match picked {
+        [face] => matches!(
+            b.face(*face)?.surface.as_ref().map(|s| s.kind()),
+            Some(SurfaceKind::Plane(_))
+        ),
+        _ => false,
+    };
+    wall_room(k, b, &open, wall, true, fit_seed, Margin::resolution)
 }
 
 /// [`shell_wall_room`]; `proved`: the caller has proved `b` a valid solid facing out;
+/// `fit_seed`: fit the climb's first ball between nearby stationary walls;
 /// `margin`: what a witness must show beyond the wall, from the wall and the body's tolerance.
 fn wall_room(
     k: &mut Kernel,
@@ -375,6 +404,7 @@ fn wall_room(
     open: &[FaceId],
     wall: f64,
     proved: bool,
+    fit_seed: bool,
     margin: fn(f64, f64) -> Margin,
 ) -> Result<WallRoom> {
     if !(wall.is_finite() && wall > 0.0) {
@@ -544,7 +574,16 @@ fn wall_room(
     // middle to well within the tolerance.
     let creep = |d: f64| (1e-9 * d).min(0.01 * tol);
     for &(s, n, _) in &samples {
-        let (inside, mut c, mut r) = ball(s, n, (m.step - wall).max(1e3 * tol))?;
+        let min_seed = m.step - wall;
+        let mut seed = min_seed.max(1e3 * tol);
+        let (mut inside, mut c, mut r) = ball(s, n, seed)?;
+        // The size of an inscribed ball across the part does not bound how far it extends
+        // along the move. Find a starting ball that fits before climbing along the part.
+        while fit_seed && !inside && seed > min_seed && min_seed > 0.0 {
+            k.check_cancelled(OP)?;
+            seed = (0.5 * seed).max(min_seed);
+            (inside, c, r) = ball(s, n, seed)?;
+        }
         if !inside {
             continue;
         }
