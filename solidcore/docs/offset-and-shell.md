@@ -294,10 +294,11 @@ closed sheet thickened inward; a body with room that no sample finds is refused.
 no proof that there is none. Whether a feature is one the wall fills (`thin_features`, taken off
 before the shell) keeps the old margin, `feature_wall_room`.
 
-For one planar face moved inward, the first ball of the climb can be halved down to the room
-test's resolution. A plate can be too thin for the usual ball across its thickness and still
-have room along its length. The smaller first ball gives the same clearance certificate once
-the climb reaches far enough behind the moved face.
+For one planar face moved inward, a grid that finds no interior sample is also tried over the
+certified trim box. A split can leave a small cap on a plane with a much larger UV domain.
+The first ball of the climb can also be halved down to the room test's resolution. A plate
+can be too thin for the usual ball across its thickness and still have room along its length.
+Every witness still has to pass the same clearance certificate.
 
 ## 5. The construction
 
