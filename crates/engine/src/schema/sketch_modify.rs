@@ -31,10 +31,10 @@
 use std::borrow::Cow;
 
 use cad_values::Vec2;
-use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use solidcraft_doc::Expr;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
@@ -568,6 +568,7 @@ impl ExtendParams {
 pub struct FilletParams {
     /// Pick on a circle: the side retained when rounding it with a line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Point2")]
     pub at: Option<Vec2>,
     /// The radius: a number in mm or a length expression, above 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
