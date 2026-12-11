@@ -4570,6 +4570,28 @@ mod tests {
         assert!(error.is_cancelled(), "{error}");
     }
 
+    #[test]
+    fn a_plane_cylinder_gap_requires_a_strict_finite_bound() {
+        let cylinder = |axis, radius| Implicit::Cone {
+            origin: Vec3::ZERO,
+            axis,
+            radius,
+            tan_angle: 0.0,
+        };
+        let apart = |z, q: Implicit, reach| {
+            quadric::plane_cylinder_apart_in_ball(Vec3::Z * z, Vec3::Z, &q, Vec3::Z, reach)
+        };
+        let unit = cylinder(Vec3::X, 1.0);
+        assert!(apart(1.25, unit, 2.0));
+        assert!(!apart(1.0, unit, 2.0));
+        assert!(!apart(0.75, unit, 2.0));
+        for reach in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e200] {
+            assert!(!apart(1.25, unit, reach));
+        }
+        assert!(!apart(1.25, cylinder(Vec3::X, 1e200), 2.0));
+        assert!(!apart(1.25, cylinder(Vec3::X * 1e-200, 1.0), 2.0));
+    }
+
     /// The basin's ruled side: rows 46 long at its rim and 20 at its floor.
     #[test]
     fn a_narrowing_side_is_short_of_its_distance_where_it_narrows() {
