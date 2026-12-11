@@ -1483,14 +1483,23 @@ fn cut_grouped(st: &ModelState, selected: &[ThreadOn], continuous_flanks: bool) 
     Ok(Some(next))
 }
 
-/// The box one tap's groove tool lies in: the groove reaches at most the major radius and
-/// overruns a free end by one pitch.
+/// How far from its axis one tap's groove tool reaches: the major radius, moved out by the
+/// thread's clearance (`shift`, #4087), and one pitch more.
+fn tap_tool_reach(major_diameter: f64, pitch: f64, shift: f64) -> f64 {
+    major_diameter * 0.5 + shift.max(0.0) + pitch
+}
+
+/// The box one tap's groove tool lies in: the groove reaches at most the major radius, moved out
+/// by the thread's clearance, and overruns a free end by one pitch.
 fn tap_tool_box(on: &ThreadOn) -> Option<solidcraft_geom::Aabb3> {
     let pad = on.info.pitch + on.ease[0] + on.ease[1];
     let (lo, hi) = (on.info.start.min(on.info.end) - pad, on.info.start.max(on.info.end) + pad);
     let axis = *on.info.axis;
-    let bounds = solidcraft_geom::Aabb3::from_iter([on.info.axis_point + axis * lo, on.info.axis_point + axis * hi])
-        .inflated(on.info.major_diameter * 0.5 + on.info.pitch);
+    let bounds = solidcraft_geom::Aabb3::from_iter([on.info.axis_point + axis * lo, on.info.axis_point + axis * hi]).inflated(tap_tool_reach(
+        on.info.major_diameter,
+        on.info.pitch,
+        on.shift,
+    ));
     (bounds.min.is_finite() && bounds.max.is_finite() && !bounds.is_empty()).then_some(bounds)
 }
 
@@ -2148,6 +2157,21 @@ pub(super) fn replace_empty_trim_for_test(value: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #28937 review: the box that tells two taps' groove tools apart, before they are joined
+    /// without a check, reaches past the groove's root once a clearance moved it out (#4087). A
+    /// custom 10 x 1 thread with a 20° flank is 1.772 mm deep, so a clearance of 1.1 mm is allowed,
+    /// and its groove's root lies at 5 + 1.1 = 6.1 mm from the axis. Before, the box reached the
+    /// major radius plus one pitch, 6 mm, short of that root, so two such holes 12.1 mm apart
+    /// were taken as apart while their roots could meet. A shaft's clearance moves its groove in
+    /// and leaves the reach as it was.
+    #[test]
+    fn a_tap_tools_reach_covers_the_root_its_clearance_moved_out() {
+        let root = 5.0 + 1.1;
+        assert!(tap_tool_reach(10.0, 1.0, 1.1) >= root, "the box stops short of the moved root");
+        assert!((tap_tool_reach(10.0, 1.0, 0.0) - 6.0).abs() < 1e-12, "no clearance: as before");
+        assert!((tap_tool_reach(10.0, 1.0, -0.2) - 6.0).abs() < 1e-12, "a shaft's clearance moves in");
+    }
     use cad_geom::det::DetMath;
     use std::cell::Cell;
 
