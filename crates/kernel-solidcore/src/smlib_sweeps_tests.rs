@@ -246,6 +246,66 @@ fn a_sweep_round_a_closed_path_has_no_caps() {
     assert!(o.iter().all(|x| x.contains("Profile")), "no caps round a closed path: {o:?}");
 }
 
+/// #19621: a closed path of tangent arcs that turn both ways, a six-lobed flower round (60, 60)
+/// in z = 0. Six lobes of radius 12 about the points 30 from the centre at 0°, 60°, ..., and six
+/// valleys of radius d - 12 about the points 40 from it at 30°, 90°, ..., where d, the distance
+/// between neighbouring lobe and valley centres, is sqrt(30² + 40² - 2·30·40·cos 30°), so each
+/// valley touches its two lobes. A lobe turns left through 2π - 2α and a valley right through 2β,
+/// with α and β the triangle's angles at the lobe and valley centres. The profile, 8 wide and 25
+/// high, is square to the path and centred on it, and every radius is more than its half-width 4,
+/// so the volume is the area times the path's length (Pappus): 200 · L, with
+/// L = 6 (12 (2π - 2α) + 2 (d - 12) β) = 277.22588372877. The issue measured the closed path
+/// 3e-5 too small (main at 32efab6cf), wherever it started, while the same arcs left open swept
+/// exactly; both starts are held here. The measurement is within 2e-7 on these faces
+/// (`solidcraft_smlib::MEASURE_ACCURACY`), hence 1e-6.
+#[test]
+fn a_sweep_round_a_closed_path_of_arcs_that_turn_both_ways_keeps_its_volume() {
+    let centre = Vec3::new(60.0, 60.0, 0.0);
+    let at = |r: f64, deg: f64| centre + Vec3::new(r * deg.to_radians().det_cos(), r * deg.to_radians().det_sin(), 0.0);
+    let d = (2500.0 - 1200.0 * 3.0f64.sqrt()).sqrt();
+    let alpha = ((900.0 + d * d - 1600.0) / (60.0 * d)).det_acos();
+    let beta = ((1600.0 + d * d - 900.0) / (80.0 * d)).det_acos();
+    let length = 6.0 * (12.0 * (TAU - 2.0 * alpha) + 2.0 * (d - 12.0) * beta);
+    close(length, 277.22588372877, 1e-12, "the flower's length");
+    let lobe = |k: usize| at(30.0, 60.0 * k as f64);
+    let valley = |k: usize| at(40.0, 30.0 + 60.0 * k as f64);
+    // Where lobe `k` touches valley `j`: 12 from the lobe's centre towards the valley's.
+    let touch = |k: usize, j: usize| {
+        let (p, q) = (lobe(k), valley(j));
+        p + (q - p) * (12.0 / d)
+    };
+    // A lobe turns left (about +z), a valley right (about -z), each by a positive angle.
+    let arc = |a: Vec3, center: Vec3, axis: Vec3, angle: f64| crate::PathSeg::Arc { a, center, axis, angle };
+    // Lobe k from valley k - 1 to valley k, then valley k to lobe k + 1, round the six lobes.
+    let round_from = |first: usize| -> Vec<crate::PathSeg> {
+        let mut path = Vec::new();
+        for i in 0..6 {
+            let k = (first + i) % 6;
+            path.push(arc(touch(k, (k + 5) % 6), lobe(k), Vec3::Z, TAU - 2.0 * alpha));
+            path.push(arc(touch(k, k), valley(k), -Vec3::Z, 2.0 * beta));
+        }
+        path
+    };
+    let rect = region(Loop2::polygon(&[Vec2::new(-4.0, -12.5), Vec2::new(4.0, -12.5), Vec2::new(4.0, 12.5), Vec2::new(-4.0, 12.5)]));
+    // The profile square to the path at `start`, heading along `along`: x to the left, y up.
+    let swept = |path: &[crate::PathSeg], start: Vec3, along: Vec3| {
+        let plane = Plane { origin: start, x: Vec3::Z.cross(along), y: Vec3::Z };
+        volume(&smlib_sweeps::sweep(&plane, &pieces_of(&rect), path, false).unwrap())
+    };
+    // Starting where lobe 0 meets valley 5 (lobe 0 whole), heading along the lobe there.
+    let from_a_join = round_from(0);
+    let start = touch(0, 5);
+    let along = Vec3::Z.cross(start - lobe(0)).normalized().unwrap();
+    close(swept(&from_a_join, start, along), 200.0 * length, 1e-6, "closed flower, starting at a join");
+    // Starting half way round lobe 0, at its outermost point (102, 60), heading +y: lobe 0 is
+    // split there, its second half first and its first half last (13 arcs).
+    let mid = at(42.0, 0.0);
+    let mut from_mid = vec![arc(mid, lobe(0), Vec3::Z, PI - alpha)];
+    from_mid.extend(round_from(0).into_iter().skip(1));
+    from_mid.push(arc(touch(0, 5), lobe(0), Vec3::Z, PI - alpha));
+    close(swept(&from_mid, mid, Vec3::Y), 200.0 * length, 1e-6, "closed flower, starting mid-lobe");
+}
+
 #[test]
 fn a_loft_through_holed_sections_keeps_the_hole_and_names_its_walls() {
     let ring = |z: f64| {

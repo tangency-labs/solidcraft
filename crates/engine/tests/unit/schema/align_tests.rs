@@ -182,8 +182,6 @@ fn keys_the_handler_does_not_read_are_not_checked() {
 fn the_contract_refuses_what_the_handler_ignores() {
     let cases = [
         (call(json!({"from": [50, 0, 20], "to": [0, 0, 0], "flip": "yes"})), "flip"),
-        (call(json!({"from": [50, 0, 20], "to": [0, 0, 0], "angle": true})), "angle"),
-        (call(json!({"from": [50, 0, 20], "to": [0, 0, 0], "angle": []})), "angle"),
         (call(json!({"from_face": "junk", "from": [50, 0, 20], "to": [0, 0, 0]})), "from_face"),
         (call(json!({"from": {"snap": 5, "at": [50, 0, 20]}, "to": [0, 0, 0]})), "from.snap"),
     ];
@@ -193,6 +191,14 @@ fn the_contract_refuses_what_the_handler_ignores() {
         assert!(warned["param_warnings"].to_string().contains(key), "{p}: {warned}");
         let error = scene(ParamCheck::Strict).execute("solid.align", &p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains(&format!("`{key}`")), "{p}: {error}");
+    }
+    // An angle of the wrong kind is refused by the handler too, never read as no turn.
+    for angle in [json!(true), json!([])] {
+        let p = call(json!({"from": [50, 0, 20], "to": [0, 0, 0], "angle": angle}));
+        for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+            let error = scene(level).execute("solid.align", &p).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(error.contains("`angle`"), "{p}: {error}");
+        }
     }
 }
 

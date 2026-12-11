@@ -80,6 +80,30 @@ pub struct RouteAnchorParam {
     pub slides: bool,
 }
 
+/// A planar wall the cable leans on, anchored to a part.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = wall_occurrence_and_plane)]
+pub struct RouteWallParam {
+    // `occurrence`, `point` and `normal` are optional in the type and required in the schema,
+    // as an anchor's are: left out, the handler refuses the call with its own message.
+    #[serde(default, deserialize_with = "some_occurrence", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "anchor_occurrence_schema")]
+    pub occurrence: Option<Value>,
+    #[serde(default, deserialize_with = "some_point", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "point_schema")]
+    pub point: Option<Value>,
+    /// The plane's normal, `[x, y, z]` of any length above 0, naming the cable's own side of
+    /// the wall. Read where `point` is.
+    #[serde(default)]
+    pub normal: Option<[f64; 3]>,
+}
+
+fn wall_occurrence_and_plane(schema: &mut Schema) {
+    require(schema, "occurrence");
+    require(schema, "point");
+    require(schema, "normal");
+}
+
 /// Check a cable, hose or wire route along a motion, on a copy: the design is not changed.
 /// The route is either `anchors` given here, or a saved `route` by id or name — exactly one
 /// of the two.
@@ -110,6 +134,15 @@ pub struct RouteCheckParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<PartRef>")]
     pub against: Option<Vec<PartRef>>,
+    /// A planar wall the cable leans on: a plane through `point` with `normal` (any length
+    /// above 0), both read where the part `occurrence` places them and turning with it. The
+    /// cable's own side of the plane is the one `normal` names. The solve at each pose the
+    /// motion reaches finds the cable's equilibrium leaning on the wall: one touch, pushed and
+    /// never pulled. Where the cable would take the wall along a stretch (a contact interval),
+    /// the pose says so and is never passed off as clear. Needs the route's `lengths`; the
+    /// bends, the self-contact and `solved_against` all read the leaned shape.
+    #[serde(default)]
+    pub wall: Option<RouteWallParam>,
     /// Check the solved cable's body for overlap against these parts and their descendants, at
     /// each pose the motion reaches: the same shape `shape` reports, swept into a solid. Needs
     /// the route's `lengths` and an `od`, and cannot be given with `against` (call twice to
@@ -348,6 +381,7 @@ pub struct RouteChecked {
     pub clearance: Option<RouteClearance>,
     /// With lengths (the call's or the saved route's): the shape the cable takes at every pose
     /// — the curve of least bending through the anchors that holds the lengths — and its bends.
+    /// With a `wall`: the shape leans on it, and `shape.wall` says what the cable did.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shape: Option<RouteShape>,
     /// With `solved_against`: the solved cable's body against the parts listed, at every pose
@@ -386,6 +420,26 @@ pub struct RouteShape {
     /// it), so the solve started cold; `null`: the route holds no acceptance.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub followed_accepted: Option<bool>,
+    /// With a `wall`: what the cable did at every pose the motion reached.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wall: Option<Vec<RouteWallSample>>,
+}
+
+/// One pose's wall, when `route.check` was given one.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum RouteWallSample {
+    /// The cable stands clear of the wall: nothing to lean on.
+    Free { sample: usize },
+    /// The cable leans on the wall: the touch, in world mm at that pose — the cable's
+    /// centreline where it rests, a cable radius off the wall's own surface.
+    Contact { sample: usize, at: [f64; 3] },
+    /// The wall cannot be held as asked: the reason. The pose has no solved shape, and is
+    /// never passed off as clear.
+    Unsupported { sample: usize, reason: String },
+    /// The pose's shape itself did not solve (too short, unsettled, straightened): read it in
+    /// `shape.samples`.
+    NotSolved { sample: usize },
 }
 
 /// One pose's shape.
@@ -402,6 +456,9 @@ pub enum RouteShapeSample {
     /// Span `span` is pulled straight, so the cable cannot leave anchor `anchor` along that
     /// anchor's direction: it needs more length to turn there.
     Straightened { sample: usize, span: usize, anchor: usize },
+    /// The wall the cable would lean on cannot be held as asked: the reason. The pose has no
+    /// solved shape — the wall block says the same.
+    WallRefused { sample: usize, reason: String },
 }
 
 /// A bend of the solved cable.
