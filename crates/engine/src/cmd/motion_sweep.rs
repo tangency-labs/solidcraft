@@ -523,6 +523,11 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     // Set when an intersection failed (or the cap on them ran out) before a pair's step was found:
     // that pair's onset is unknown, so another pair's stop is reported as cut short.
     let exact_failed = std::cell::Cell::new(false);
+    // Why a search over the resting pairs did not check every one: the deadline (`by_time`, which
+    // stopped it before a pair) or a failed intersection. Either comes before a chosen onset's own
+    // status, since the pair not checked could go in before it; with no onset, the stop (or the
+    // sweep's end) was not checked against every pair.
+    let cut_short = |by_time: bool| if by_time { Some("time") } else { exact_failed.get().then_some("intersections") };
     let mut booleans = MAX_EXACT_BOOLEANS;
     let mut exact_onset = |t: &mut Session, i: usize, steps: &[(Arc<Document>, f64)], gap: Option<usize>| -> Result<Option<Onset>> {
         let (Some((a, b)), Some(first), Some(last)) = (resting.members(i), steps.first(), steps.last()) else { return Ok(None) };
@@ -659,7 +664,10 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                         cut_by_time = true;
                     } else {
                         let (placements, gap) = reached_steps(&early, &late, let_go, (lo_doc.clone(), lo_v));
-                        for j in std::iter::once(caught).chain((0..rest_depth.len()).filter(|&j| j != caught)) {
+                        // Pairs whose faces are all flat need no intersection (`exact_onset`): left
+                        // out before the deadline is asked, so they never count as cut off.
+                        let curved = |j: &usize| resting.pair_chord(*j) > 0.0;
+                        for j in std::iter::once(caught).chain((0..rest_depth.len()).filter(|&j| j != caught)).filter(curved) {
                             if out_of_time() {
                                 cut_by_time = true;
                                 break;
@@ -675,7 +683,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                 if let Some((j, (doc, v, short))) = onset {
                     (lo_doc, lo_v, refined_to) = (doc, v, Some(v));
                     if ran.is_none() {
-                        ran = short.or(if cut_by_time { Some("time") } else { exact_failed.get().then_some("intersections") });
+                        ran = cut_short(cut_by_time).or(short);
                     }
                     // That pair, and where it touches there. Where that can't be measured, the pair
                     // the meshes caught and its point stand, so the name and point always agree.
@@ -684,8 +692,8 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                     if let (Some(g), Some((a, b)), Some(bodies)) = (gap, resting.members(j), resting.pair_bodies(j)) {
                         (hit.a, hit.b, hit.bodies, hit.at) = (a, b, bodies, g.at);
                     }
-                } else if cut_by_time && ran.is_none() {
-                    ran = Some("time");
+                } else if ran.is_none() {
+                    ran = cut_short(cut_by_time);
                 }
                 t.doc = lo_doc.clone();
                 let at = (hit.at.0 + hit.at.1) * 0.5;
@@ -750,7 +758,8 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
         let mut cut_by_time = false;
         for i in 0..rest_depth.len() {
             let start_depth = rest_depth.get(i).copied().unwrap_or(0.0);
-            if depths.get(i).is_none_or(|d| *d <= start_depth + touch) {
+            // (A flat pair needs no intersection: left out before the deadline is asked.)
+            if depths.get(i).is_none_or(|d| *d <= start_depth + touch) || resting.pair_chord(i) <= 0.0 {
                 continue;
             }
             if out_of_time() {
@@ -777,10 +786,10 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
             stop = Some((v, Stop::Contact { a: a.1, b: b.1, at: [at.x, at.y, at.z], a_part: Box::new(a_part), b_part: Box::new(b_part) }));
             refined_to = Some(v);
             if ran.is_none() {
-                ran = short.or(if cut_by_time { Some("time") } else { exact_failed.get().then_some("intersections") });
+                ran = cut_short(cut_by_time).or(short);
             }
-        } else if cut_by_time && ran.is_none() {
-            ran = Some("time");
+        } else if ran.is_none() {
+            ran = cut_short(cut_by_time);
         }
     }
     // Samples the meshes found clear past where the exact volume stops it are not clear.
