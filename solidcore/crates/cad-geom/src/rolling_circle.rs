@@ -120,14 +120,8 @@ pub fn rolling_circle_cut(
                 continue;
             }
             let (lo, hi) = bracket(i)?;
-            let nearest = |q: [f64; 2]| {
-                narrowed(
-                    &|s| centre(s).map_or(f64::INFINITY, |c| distance(q, c)),
-                    lo,
-                    hi,
-                )
-            };
-            let (s, clearance) = nearest(p);
+            let nearest = |q: [f64; 2]| narrowed(&|s| centre(s).map(|c| distance(q, c)), lo, hi);
+            let (s, clearance) = nearest(p)?;
             keep(RollingCut {
                 centre_at: s,
                 contact_at: *params.get(j)?,
@@ -137,43 +131,41 @@ pub fn rolling_circle_cut(
             // the path narrowed between this run's neighbours.
             let (t_lo, t_hi) = bracket(j)?;
             let (t, _) = narrowed(
-                &|t| contact(t).map_or(f64::INFINITY, |q| nearest(q).1),
+                &|t| contact(t).and_then(|q| nearest(q).map(|(_, d)| d)),
                 t_lo,
                 t_hi,
-            );
-            if let Some(q) = contact(t) {
-                let (s, clearance) = nearest(q);
-                keep(RollingCut {
-                    centre_at: s,
-                    contact_at: t,
-                    clearance,
-                });
-            }
+            )?;
+            let (s, clearance) = nearest(contact(t)?)?;
+            keep(RollingCut {
+                centre_at: s,
+                contact_at: t,
+                clearance,
+            });
         }
     }
     deepest
 }
 
 /// The parameter in `[lo, hi]` where `f` is least, and its value there, by golden-section search:
-/// a minimum of `f` in the bracket, the least where it has only one.
-fn narrowed(f: &dyn Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> (f64, f64) {
+/// a minimum of `f` in the bracket, the least where it has only one. `None` where `f` gives none.
+fn narrowed(f: &dyn Fn(f64) -> Option<f64>, mut lo: f64, mut hi: f64) -> Option<(f64, f64)> {
     let g = (5.0_f64.sqrt() - 1.0) / 2.0;
     let (mut a, mut b) = (hi - g * (hi - lo), lo + g * (hi - lo));
-    let (mut fa, mut fb) = (f(a), f(b));
+    let (mut fa, mut fb) = (f(a)?, f(b)?);
     for _ in 0..NARROWING_STEPS {
         if fa <= fb {
             hi = b;
             (b, fb) = (a, fa);
             a = hi - g * (hi - lo);
-            fa = f(a);
+            fa = f(a)?;
         } else {
             lo = a;
             (a, fa) = (b, fb);
             b = lo + g * (hi - lo);
-            fb = f(b);
+            fb = f(b)?;
         }
     }
-    if fa <= fb { (a, fa) } else { (b, fb) }
+    Some(if fa <= fb { (a, fa) } else { (b, fb) })
 }
 
 fn squared(a: [f64; 2], b: [f64; 2]) -> f64 {
@@ -248,9 +240,22 @@ mod tests {
         assert!((apart - 180.0).abs() < 1e-6, "{cut:?}");
     }
 
-    /// Fewer than three samples, or a point the path does not give, give no answer.
+    /// Fewer than three samples, or a point the path does not give, give no answer: also a point
+    /// missing only between the samples, where the narrowing looks (the cutting circle of radius 3
+    /// above, its path given only at the samples).
     #[test]
     fn fewer_than_three_samples_or_a_missing_point_give_none() {
+        let params: Vec<f64> = (0..72).map(|k| f64::from(k) * 5.0).collect();
+        let at_samples = |t: f64| (t.rem_euclid(5.0) == 0.0).then(|| polar(2.0, t));
+        let between = rolling_circle_cut(
+            &at_samples,
+            &|t| Some(polar(-1.0, t)),
+            360.0,
+            &params,
+            3.0,
+            1e-9,
+        );
+        assert_eq!(between, None);
         let at = |t: f64| Some([t, 0.0]);
         assert_eq!(
             rolling_circle_cut(&at, &at, 1.0, &[0.0, 0.5], 1.0, 0.0),
