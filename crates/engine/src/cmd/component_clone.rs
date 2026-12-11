@@ -307,6 +307,161 @@ pub(super) struct Copied {
     pub parameters: BTreeMap<String, String>,
 }
 
+/// The rule a sheet metal feature names; `None` inside: the design's own default.
+fn sheet_rule_pick(kind: &FeatureKind) -> Option<&Option<String>> {
+    match kind {
+        FeatureKind::SheetBase { rule, .. }
+        | FeatureKind::SheetContour { rule, .. }
+        | FeatureKind::SheetConvert { rule, .. }
+        | FeatureKind::SheetSurfaceConvert { rule, .. }
+        | FeatureKind::SheetRecognize { rule, .. } => Some(rule),
+        _ => None,
+    }
+}
+
+/// Another design's sheet metal features keep their rule: where this design would give them a
+/// different one, the source's rule comes along and the copied feature names it. This design's
+/// rules and default stay as they are.
+fn bring_sheet_rules(
+    scratch: &mut Session,
+    source: &Document,
+    feats: &[Feature],
+    features: &BTreeMap<u64, u64>,
+    parameters: &BTreeMap<String, String>,
+    generated: &BTreeSet<&str>,
+) -> Result<()> {
+    // A rule name the target's own features hold is taken, though its rule may be gone: they
+    // read the default until a rule has that name again.
+    let held: BTreeSet<String> = scratch
+        .doc
+        .features
+        .iter()
+        .filter(|f| !features.values().any(|id| *id == f.id))
+        .filter_map(|f| sheet_rule_pick(&f.kind)?.clone())
+        .chain(scratch.doc.sheet.active.clone())
+        .collect();
+    for old in feats {
+        let Some(pick) = sheet_rule_pick(&old.kind) else { continue };
+        let mut rule = source.sheet_rule(pick.as_deref());
+        // The user parameters it reads have come along; another feature's parameter has not,
+        // and a parameter of that name here is a different one.
+        for (field, expr, _) in rule.fields() {
+            let outside = solidcraft_doc::sheet::rule_references(field, expr)
+                .into_iter()
+                .find(|name| !parameters.contains_key(name) && generated.contains(name.as_str()));
+            if let Some(name) = outside {
+                return Err(bad(CMD, format!("the sheet metal rule {} reads {name}, a parameter of a feature that isn't copied", rule.name)));
+            }
+        }
+        for (field, expr) in rule.fields_mut() {
+            let mut map = parameters.clone();
+            if field != "thickness" {
+                // Outside the thickness itself, `Thickness` is the rule's own.
+                map.remove("Thickness");
+            }
+            *expr = solidcraft_doc::clone_expression(expr, &map);
+        }
+        if scratch.doc.sheet_rule(pick.as_deref()) == rule {
+            continue;
+        }
+        // `name (2)` as `copy_name` spells it: no space after a name ending in `)`.
+        let numbered = format!("{}{}(", rule.name, if rule.name.ends_with(')') { "" } else { " " });
+        let is_numbered = |name: &str| {
+            name.strip_prefix(&numbered)
+                .and_then(|rest| rest.strip_suffix(')'))
+                .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        };
+        let same = scratch.doc.sheet.rules.iter().find(|r| {
+            let mut renamed = (*r).clone();
+            renamed.name.clone_from(&rule.name);
+            (r.name == rule.name || is_numbered(&r.name)) && renamed == rule
+        });
+        let name = match same {
+            Some(same) => same.name.clone(),
+            None => {
+                let doc = scratch.doc_mut();
+                // The first rule is the default of a design with no active one: keep it so.
+                if doc.sheet.rules.is_empty() {
+                    doc.sheet.rules.push(solidcraft_doc::sheet::SheetRule::steel());
+                }
+                let taken = |name: &str| held.contains(name) || doc.sheet.rules.iter().any(|r| r.name == name);
+                if taken(&rule.name) {
+                    rule.name = solidcraft_doc::copy_name(&rule.name, taken);
+                }
+                let name = rule.name.clone();
+                doc.sheet.rules.push(rule);
+                name
+            }
+        };
+        let id = features.get(&old.id).copied().ok_or_else(|| bad(CMD, "missing feature mapping"))?;
+        if let Some(
+            FeatureKind::SheetBase { rule, .. }
+            | FeatureKind::SheetContour { rule, .. }
+            | FeatureKind::SheetConvert { rule, .. }
+            | FeatureKind::SheetSurfaceConvert { rule, .. }
+            | FeatureKind::SheetRecognize { rule, .. },
+        ) = scratch.doc_mut().feature_mut(id).map(|f| &mut f.kind)
+        {
+            *rule = Some(name);
+        }
+    }
+    Ok(())
+}
+
+/// The physical materials the source design defines come with the copied bodies that use them:
+/// this design's of that name where its values are the same, else a copy, numbered where the
+/// name is taken.
+fn bring_materials(scratch: &mut Session, source: &Document, bodies: &BTreeMap<String, String>) -> Result<()> {
+    let mut brought: BTreeMap<&str, String> = BTreeMap::new();
+    for (old, new) in bodies {
+        let Some(used) = source.materials.get(old) else { continue };
+        let Some(definition) = source.user_materials.iter().find(|m| m.name.eq_ignore_ascii_case(used)) else { continue };
+        let name = match brought.get(definition.name.as_str()) {
+            Some(name) => name.clone(),
+            None => {
+                // Short enough that a number keeps it within a material name's 128 characters.
+                let stem: String = definition.name.chars().take(120).collect::<String>().trim().to_string();
+                // `stem (2)` as `copy_name` spells it: no space after a name ending in `)`.
+                let numbered = format!("{stem}{}(", if stem.ends_with(')') { "" } else { " " });
+                let is_numbered = |name: &str| {
+                    name.strip_prefix(&numbered)
+                        .and_then(|rest| rest.strip_suffix(')'))
+                        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+                };
+                let same_values = |m: &&solidcraft_doc::UserMaterial| {
+                    m.density == definition.density && m.appearance == definition.appearance && m.physical_card == definition.physical_card
+                };
+                let materials = &scratch.doc.user_materials;
+                // Its own name first, then a numbered copy an earlier paste made.
+                let same = materials
+                    .iter()
+                    .filter(same_values)
+                    .find(|m| m.name.eq_ignore_ascii_case(&definition.name))
+                    .or_else(|| materials.iter().filter(same_values).find(|m| is_numbered(&m.name)));
+                let name = match same {
+                    Some(material) => material.name.clone(),
+                    None => {
+                        if scratch.doc.user_materials.len() >= solidcraft_doc::MAX_USER_MATERIALS {
+                            return Err(bad(CMD, format!("a design defines at most {} materials", solidcraft_doc::MAX_USER_MATERIALS)));
+                        }
+                        let mut material = definition.clone();
+                        if scratch.doc.material_name(&material.name).is_some() {
+                            material.name = solidcraft_doc::copy_name(&stem, |name| scratch.doc.material_name(name).is_some());
+                        }
+                        let name = material.name.clone();
+                        scratch.doc_mut().user_materials.push(material);
+                        name
+                    }
+                };
+                brought.insert(definition.name.as_str(), name.clone());
+                name
+            }
+        };
+        scratch.doc_mut().materials.insert(new.clone(), name);
+    }
+    Ok(())
+}
+
 /// What the body `old` is drawn with (`body.edge_lines`, `body.triangle_edges`) and its plastic
 /// rule, for its copy `new`. A rule the source design made or edited comes along where this
 /// design has none of its name, naming the parameters by their names here.
@@ -777,8 +932,13 @@ fn build_to(
         }
     }
     let source_roots = source.occurrences.iter().filter(|o| o.component == component).map(|o| o.id).collect();
+    // From a design with other units, lengths typed without a unit keep that design's unit.
+    let other_units = (origin.other_design && source.units != scratch.doc.units).then(|| (source.units.clone(), source.param_values().0));
     for old in &feats {
         let mut f = old.clone();
+        if let Some((units, values)) = &other_units {
+            super::clipboard_foreign::keep_length_units(&mut f.kind, units, values);
+        }
         f.id = *features.get(&old.id).ok_or_else(|| bad(CMD, "missing feature mapping"))?;
         f.name = names.get(&old.name).cloned().ok_or_else(|| bad(CMD, "missing feature name"))?;
         f.component = *components.get(&old.component).ok_or_else(|| bad(CMD, "missing component mapping"))?;
@@ -928,6 +1088,10 @@ fn build_to(
                 scratch.doc_mut().body_offsets.insert(new.clone(), *offset);
             }
         }
+    }
+    if origin.other_design {
+        bring_sheet_rules(&mut scratch, source, &feats, &features, &parameters, &generated_parameters)?;
+        bring_materials(&mut scratch, source, &bodies)?;
     }
     for (old, new) in &components {
         // A component copied into keeps its own part record and look.
@@ -1478,6 +1642,11 @@ fn copy_user_parameters(
             .flatten(),
     );
     pending.extend(parameters.keys().filter_map(|old| source.params.iter().find(|p| p.model && p.name == *old)).map(|p| p.expr.clone()));
+    // The parameters read by the sheet metal rules that come along.
+    for pick in feats.iter().filter_map(|f| sheet_rule_pick(&f.kind)) {
+        let rule = source.sheet_rule(pick.as_deref());
+        pending.extend(rule.fields().into_iter().flat_map(|(field, e, _)| solidcraft_doc::sheet::rule_references(field, e)));
+    }
     pending.extend(others);
     let mut used: BTreeSet<&str> = BTreeSet::new();
     let mut work = 0usize;
