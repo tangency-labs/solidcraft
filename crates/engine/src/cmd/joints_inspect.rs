@@ -7,10 +7,12 @@ use serde_json::Value;
 use solidcraft_doc::joints::{self, Joint, JointOrigin, Snap, XRef};
 use solidcraft_doc::naming::legacy_name;
 use solidcraft_doc::persistent_name::{Base, EdgeName, FaceName, Role};
-use solidcraft_doc::{Document, MAX_PLACEMENT_DEPTH, ModelState};
+use solidcraft_doc::{Document, IDENTITY, MAX_PLACEMENT_DEPTH, Mat, ModelState, Occurrence};
+use std::cell::OnceCell;
+use std::collections::HashMap;
 
 use super::filter::{Row, RowFilter, contents_groups, omit};
-use super::{active_joint_values, component_of, joint_id, link_info, named_value_list, occurrence_name, reply};
+use super::{active_joint_values, joint_id, link_info, named_value_list, reply};
 use crate::schema::joints::{
     EdgeReference, FaceReference, InspectJointResult, InspectedJoint, JointLink, JointSide, LinkRole, MadeBy, Omitted, Reference, ReferenceRole,
     Referent, SketchPointReference, SweptFrom, WorldFrame,
@@ -40,18 +42,70 @@ pub(super) fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.model.state();
     let sol = joints::solve(&s.doc, &st);
     let vals = active_joint_values(&s.doc);
+    let found = Lookup::of(&s.doc, &st);
+    let mut joints_by_id = HashMap::new();
+    for j in &s.doc.assembly.joints {
+        joints_by_id.entry(j.id).or_insert(j);
+    }
     let out: Vec<InspectedJoint> = ids
         .iter()
-        .filter_map(|id| s.doc.assembly.joints.iter().find(|j| j.id == *id))
+        .filter_map(|id| joints_by_id.get(id).copied())
         .map(|j| {
             let q = vals.get(&j.id).map(Vec::as_slice).unwrap_or(&j.values);
-            joint_json(s, &st, &sol, j, q)
+            joint_json(s, &found, &sol, j, q)
         })
         .collect();
     reply(cmd, InspectJointResult { joints: out, omitted: omitted.some(), param_warnings: Vec::new() })
 }
 
-fn joint_json(s: &Session, st: &ModelState, sol: &joints::Solution, j: &Joint, q: &[f64]) -> InspectedJoint {
+/// What a reply about many joints asks of the design for each side, looked up once: searching the
+/// design for each side's occurrence, component, path and place made `joint.inspect` of a large
+/// design take seconds. Where an id comes more than once, the first is kept, as a search finds.
+struct Lookup<'a> {
+    doc: &'a Document,
+    st: &'a ModelState,
+    occurrences: HashMap<u64, &'a Occurrence>,
+    first_of: HashMap<u64, &'a Occurrence>,
+    components: HashMap<u64, &'a str>,
+    worlds: OnceCell<HashMap<u64, Mat>>,
+    origins: joints::OriginResolver<'a>,
+}
+
+impl<'a> Lookup<'a> {
+    fn of(doc: &'a Document, st: &'a ModelState) -> Self {
+        let (mut occurrences, mut first_of, mut components) = (HashMap::new(), HashMap::new(), HashMap::new());
+        for o in &doc.occurrences {
+            occurrences.entry(o.id).or_insert(o);
+            first_of.entry(o.component).or_insert(o);
+        }
+        for c in &doc.components {
+            components.entry(c.id).or_insert(c.name.as_str());
+        }
+        Lookup { doc, st, occurrences, first_of, components, worlds: OnceCell::new(), origins: joints::OriginResolver::new(doc, st) }
+    }
+
+    /// The component `occurrence` places (0 for the root or an occurrence the design lacks).
+    fn component_of(&self, occurrence: u64) -> u64 {
+        if occurrence == 0 { 0 } else { self.occurrences.get(&occurrence).map_or(0, |o| o.component) }
+    }
+
+    /// Where `o` is in the world, as `Document::origin_world` says.
+    fn origin_world(&self, o: &JointOrigin) -> solidcraft_doc::Result<Mat> {
+        let on_part = self.origins.resolve(o)?;
+        let worlds = self.worlds.get_or_init(|| {
+            let mut at = HashMap::new();
+            for (x, world) in self.doc.occurrences.iter().zip(joints::occurrence_worlds(self.doc)) {
+                at.entry(x.id).or_insert(world);
+            }
+            at
+        });
+        let placed = if o.occurrence == 0 { IDENTITY } else { worlds.get(&o.occurrence).copied().unwrap_or(IDENTITY) };
+        Ok(solidcraft_doc::mat_mul(&placed, &on_part))
+    }
+}
+
+fn joint_json(s: &Session, found: &Lookup, sol: &joints::Solution, j: &Joint, q: &[f64]) -> InspectedJoint {
+    let st = found.st;
     let links: Vec<JointLink> = s
         .doc
         .assembly
@@ -62,7 +116,7 @@ fn joint_json(s: &Session, st: &ModelState, sol: &joints::Solution, j: &Joint, q
         .map(|(i, l)| JointLink { index: i, role: if l.b == j.id { LinkRole::Driven } else { LinkRole::Driver }, link: link_info(s, st, l) })
         .collect();
     let why = |list: &[(u64, String, String)]| list.iter().filter(|(id, ..)| *id == j.id).map(|(.., why)| why.clone()).collect::<Vec<_>>();
-    let a = side_json(s, st, &j.a, Some(j));
+    let a = side_json(found, &j.a, Some(j));
     // `offset` is measured along a's frame z, which the lateral offsets leave as it is.
     let offset_axis_world = a.frame.as_ref().map(|f| f.z);
     InspectedJoint {
@@ -79,7 +133,7 @@ fn joint_json(s: &Session, st: &ModelState, sol: &joints::Solution, j: &Joint, q
         values: named_value_list(j, q),
         dofs: j.kind.dofs().iter().map(|d| (*d).to_string()).collect(),
         a,
-        b: side_json(s, st, &j.b, None),
+        b: side_json(found, &j.b, None),
         links,
         errors: why(&sol.errors),
         conflicts: why(&sol.conflicts),
@@ -90,28 +144,30 @@ fn joint_json(s: &Session, st: &ModelState, sol: &joints::Solution, j: &Joint, q
 }
 
 /// One of a joint's origins: what it sits on, what it refers to, and where it is now.
-fn side_json(s: &Session, st: &ModelState, o: &JointOrigin, joint: Option<&Joint>) -> JointSide {
-    let component = component_of(s, o.occurrence);
-    let component_name = if component == 0 {
+fn side_json(found: &Lookup, o: &JointOrigin, joint: Option<&Joint>) -> JointSide {
+    let doc = found.doc;
+    let component = found.component_of(o.occurrence);
+    let component_name =
+        if component == 0 { "root".to_string() } else { found.components.get(&component).map(|n| (*n).to_string()).unwrap_or_default() };
+    let occurrence_name = if o.occurrence == 0 {
         "root".to_string()
     } else {
-        s.doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_default()
+        found.occurrences.get(&o.occurrence).map_or_else(|| o.occurrence.to_string(), |x| x.name.clone())
     };
-    let occurrence_name = if o.occurrence == 0 { "root".to_string() } else { occurrence_name(s, o.occurrence) };
     let mut v = JointSide {
         occurrence: o.occurrence,
         occurrence_name,
         component,
         component_name,
-        path: occurrence_path(&s.doc, o.occurrence),
+        path: occurrence_path(found, o.occurrence),
         inside: o.inside.clone(),
         snap: o.snap.clone(),
-        references: references(&s.doc, &o.snap),
+        references: references(doc, &o.snap),
         resolves: false,
         frame: None,
         error: None,
     };
-    match s.doc.origin_world(st, o) {
+    match found.origin_world(o) {
         Ok(m) => {
             let m = joint.map_or(m, |j| j.offset_frame_a(m));
             v.resolves = true;
@@ -124,13 +180,13 @@ fn side_json(s: &Session, st: &ModelState, o: &JointOrigin, joint: Option<&Joint
 
 /// The occurrence names from the top of the assembly down to `occurrence` (`/` between); a
 /// nested component's parent is taken at its first placement. Empty for the root.
-fn occurrence_path(doc: &Document, occurrence: u64) -> String {
+fn occurrence_path(found: &Lookup, occurrence: u64) -> String {
     let mut names = Vec::new();
     let mut id = occurrence;
     for _ in 0..=MAX_PLACEMENT_DEPTH {
-        let Some(o) = doc.occurrences.iter().find(|o| o.id == id) else { break };
+        let Some(o) = found.occurrences.get(&id) else { break };
         names.push(o.name.as_str());
-        let Some(parent) = (o.parent != 0).then(|| doc.occurrence_of(o.parent)).flatten() else { break };
+        let Some(parent) = (o.parent != 0).then(|| found.first_of.get(&o.parent)).flatten() else { break };
         id = parent.id;
     }
     names.reverse();

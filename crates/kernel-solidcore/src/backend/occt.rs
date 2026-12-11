@@ -22,6 +22,7 @@
 //! history is not carried yet, so a result has none ([`Exported::history`] is `None`), which the
 //! record's rules allow: a kernel that can't report history exactly reports none.
 
+use cad_geom::det::DetMath;
 use std::sync::OnceLock;
 
 use occt_capi::{Boolean, Shape};
@@ -67,7 +68,7 @@ fn ends(c: &Curve) -> Option<([f64; 3], [f64; 3])> {
                 axis[2] * reference[0] - axis[0] * reference[2],
                 axis[0] * reference[1] - axis[1] * reference[0],
             ];
-            let at = |t: f64| [0, 1, 2].map(|i| center[i] + radius * (t.cos() * reference[i] + t.sin() * y[i]));
+            let at = |t: f64| [0, 1, 2].map(|i| center[i] + radius * (t.det_cos() * reference[i] + t.det_sin() * y[i]));
             Some((at(*start), at(*end)))
         }
         Curve::Nurbs { points, .. } => {
@@ -88,7 +89,7 @@ fn encode_profile(curves: &[Curve]) -> Result<Vec<f64>, BackendError> {
         .fold(0.0_f64, f64::max);
     let far = points.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
     let tolerance = (1e-9 * span.max(1.0)).max(16.0 * f64::EPSILON * far);
-    let near = |a: [f64; 3], b: [f64; 3]| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt() <= tolerance;
+    let near = |a: [f64; 3], b: [f64; 3]| (0..3).map(|i| (a[i] - b[i]).det_powi(2)).sum::<f64>().sqrt() <= tolerance;
     let mut loops: Vec<Vec<f64>> = Vec::new();
     let mut current: Vec<f64> = Vec::new();
     let (mut count, mut first) = (0usize, None);
@@ -343,6 +344,10 @@ impl Modelling for Occt {
         unsupported("a chamfer")
     }
 
+    fn chamfer_end(&self, _body: &Shape, _end: &solidcraft_kernel_api::EndChamfer) -> Result<Shape, BackendError> {
+        unsupported("a chamfer")
+    }
+
     fn shell(&self, body: &Shape, open: &[Vec3], thickness: f64) -> Result<Shape, BackendError> {
         // A closed hollow (no open face) is one solid inside another: OCCT makes it, the record
         // takes it, but solidcore's shell is what the app's checks expect, so it stays there.
@@ -508,6 +513,7 @@ impl Modelling for Occt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// The kernel a test asks, as the router's choice (crates/kernel's `foreign`) would send an
     /// operation: Open CASCADE unless a test chooses solidcore. Per thread; the tests that count
@@ -824,8 +830,8 @@ mod tests {
         assert!((ours.0 - theirs.0).abs() <= 1e-9 * volume, "{what}: volume {} against {}", theirs.0, ours.0);
         assert!((ours.1 - theirs.1).abs() <= 1e-9 * ours.1, "{what}: area {} against {}", theirs.1, ours.1);
         assert_eq!((ours.2, ours.3), (theirs.2, theirs.3), "{what}: faces and edges");
-        let apart = ((ours.4.x - theirs.4.x).powi(2) + (ours.4.y - theirs.4.y).powi(2) + (ours.4.z - theirs.4.z).powi(2)).sqrt();
-        assert!(apart <= 1e-9 * volume.cbrt(), "{what}: centroid {:?} against {:?}", theirs.4, ours.4);
+        let apart = ((ours.4.x - theirs.4.x).det_powi(2) + (ours.4.y - theirs.4.y).det_powi(2) + (ours.4.z - theirs.4.z).det_powi(2)).sqrt();
+        assert!(apart <= 1e-9 * volume.det_cbrt(), "{what}: centroid {:?} against {:?}", theirs.4, ours.4);
     }
 
     #[test]
@@ -844,7 +850,7 @@ mod tests {
         same_solid("a face moved out", 1200.0, || routed!(offset_faces, &cube()?, &[v(5.0, 5.0, 10.0)], 2.0));
         // The side at x = 10 tilted 0.1 rad about its line on z = 0, leaning in going up: the
         // cube less a wedge of section 10 · 10 tan(0.1) / 2, 10 deep.
-        let wedge = 10.0 * 10.0 * 0.1_f64.tan() / 2.0 * 10.0;
+        let wedge = 10.0 * 10.0 * 0.1_f64.det_tan() / 2.0 * 10.0;
         same_solid("a side drafted", 1000.0 - wedge, || routed!(draft, &cube()?, &[v(10.0, 5.0, 5.0)], &Plane::XY, v(0.0, 0.0, 1.0), 0.1));
         same_solid("a face moved in", 900.0, || routed!(offset_faces, &cube()?, &[v(10.0, 5.0, 5.0)], -1.0));
     }
@@ -925,8 +931,8 @@ mod tests {
             assert!((t.0 - v).abs() <= 1e-9 * v, "{what}: volume {} against {v}", t.0);
             assert!((o.1 - t.1).abs() <= 1e-9 * o.1, "{what}: area {} against {}", t.1, o.1);
             assert_eq!((o.2, o.3), (t.2, t.3), "{what}: faces and edges");
-            let apart = ((o.4.x - t.4.x).powi(2) + (o.4.y - t.4.y).powi(2) + (o.4.z - t.4.z).powi(2)).sqrt();
-            assert!(apart <= 1e-9 * v.cbrt(), "{what}: centroid {:?} against {:?}", t.4, o.4);
+            let apart = ((o.4.x - t.4.x).det_powi(2) + (o.4.y - t.4.y).det_powi(2) + (o.4.z - t.4.z).det_powi(2)).sqrt();
+            assert!(apart <= 1e-9 * v.det_cbrt(), "{what}: centroid {:?} against {:?}", t.4, o.4);
         }
     }
 

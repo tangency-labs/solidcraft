@@ -35,7 +35,9 @@ pub mod build;
 pub mod checks;
 /// solidcore's fillets and chamfers, made by solidcore: the router's (`crates/kernel`) ask a
 /// registered kernel first.
-pub use blend::{chamfer, chamfer_carrying_face, chamfer_sides, chamfer_sides_carrying_face, fillet, fillet_each, fillet_removing, fillet_setback};
+pub use blend::{
+    chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, fillet, fillet_each, fillet_removing, fillet_setback,
+};
 /// solidcore's primitives, made by solidcore: the router's (`crates/kernel`) ask a registered
 /// kernel first.
 pub use build::{box_solid, cylinder, sphere, torus, wedge};
@@ -78,7 +80,6 @@ mod coplanar_tests;
 mod corner_g2;
 mod curvature_comb;
 mod cylinder_clear;
-pub mod datum;
 #[cfg(test)]
 mod datum_tests;
 mod delete_face;
@@ -87,6 +88,7 @@ mod draft_corners;
 pub use solidcore_ops::endpoint_incidence;
 mod eval_geometry;
 pub mod exact;
+mod face_debug;
 mod face_flux;
 #[cfg(test)]
 mod face_source_tests;
@@ -263,6 +265,7 @@ pub use blend::ChamferSide;
 pub use blend::FilletTurn;
 pub use blend::FitSearch;
 pub use blend::SETBACK_AT_LEAST;
+pub use blend::blend_edge_groups;
 pub use blend::blend_edge_middles;
 pub use blend::blend_edges;
 pub use blend::built_fit_note;
@@ -316,6 +319,7 @@ pub use body::MeshTolerance;
 pub use body::OUTLINE_TRIM_SAMPLES;
 pub use body::Paint;
 pub use body::PlanStats;
+pub use body::PlanarFaces;
 pub use body::PointClass;
 pub use body::RayPick;
 pub use body::Refusal;
@@ -333,7 +337,7 @@ pub use body::placed_mesh;
 pub use body::record_curve_heap_bytes;
 pub use body::straight_direction;
 pub use body::transformed_plan;
-pub use body::{KernelFormMask, KernelForms, WeakBodyIdentity};
+pub use body::{KernelFormMask, KernelForms, LetGoForm, WeakBodyIdentity};
 pub use boundary::Boundary;
 pub use boundary::boundary_patch;
 pub use boundary_network::BoundaryCurve;
@@ -357,6 +361,7 @@ pub use bridge::sample_grid;
 pub use bridge::tangent_face_chain_of_faces;
 pub use build::PathSeg;
 pub use build::canonical_revolve_axis;
+pub use build::half_planes_about;
 pub use build::level_on_plane;
 pub use build::offset_loop;
 pub use build::path_nearest;
@@ -427,6 +432,13 @@ pub use eval_geometry::face_geometry;
 pub use eval_geometry::face_parameter_span;
 pub use eval_geometry::has_rectangular_trim;
 pub use eval_geometry::trimmed_guides;
+pub use face_debug::BlendKind;
+pub use face_debug::CurveKind;
+pub use face_debug::FaceDebug;
+pub use face_debug::FaceKind;
+pub use face_debug::SplineNet;
+pub use face_debug::face_debug;
+pub use face_debug::face_kinds;
 pub use faces_solid::solid_from_faces;
 pub use failure::ErrorCode;
 pub use fair::FairCurve;
@@ -645,6 +657,7 @@ pub use step_in::StepImport;
 pub use step_in::StepMetadata;
 pub use step_in::StepNode;
 pub use step_in::StepReading;
+pub use step_in::finish_kept_imports;
 pub use step_in::forget_recent_step_imports;
 /// The memory a STEP file may need, checked before it is opened to warn about it (#15588).
 pub use step_in::p21::check_memory as step_check_memory;
@@ -746,7 +759,9 @@ pub use surface_ruled::RuledMode;
 pub use surface_ruled::ruled_far_handles;
 pub use surface_ruled::ruled_surface;
 pub use surface_ruled::ruled_surface_with;
+pub use surface_trim::ToNextEnd;
 pub use surface_trim::TrimKeep;
+pub use surface_trim::extrude_to_next;
 pub use surface_trim::mutual_trim;
 pub use surface_trim::split_sheet_where_it_cuts;
 pub use surface_trim::stop_at_bodies;

@@ -307,6 +307,46 @@ pub(super) struct Copied {
     pub parameters: BTreeMap<String, String>,
 }
 
+/// What the body `old` is drawn with (`body.edge_lines`, `body.triangle_edges`) and its plastic
+/// rule, for its copy `new`. A rule the source design made or edited comes along where this
+/// design has none of its name, naming the parameters by their names here.
+fn copy_body_settings(scratch: &mut Session, source: &Document, old: &str, new: &str, parameters: &BTreeMap<String, String>) {
+    if source.edgeless_bodies.contains(old) {
+        scratch.doc_mut().edgeless_bodies.insert(new.to_string());
+    }
+    if source.triangle_edge_bodies.contains(old) {
+        scratch.doc_mut().triangle_edge_bodies.insert(new.to_string());
+    }
+    if let Some(name) = source.plastic.assigned.get(old) {
+        if scratch.doc.plastic_rule(name).is_none()
+            && let Some(mut rule) = source.plastic_rule(name)
+        {
+            for (field, expr) in rule.fields_mut() {
+                let mut map = parameters.clone();
+                if field != "thickness" {
+                    // Outside the thickness itself, `Thickness` is the rule's own.
+                    map.remove("Thickness");
+                }
+                *expr = solidcraft_doc::clone_expression(expr, &map);
+            }
+            scratch.doc_mut().plastic.rules.push(rule);
+        }
+        scratch.doc_mut().plastic.assigned.insert(new.to_string(), name.clone());
+    }
+}
+
+/// The print face of `old`, held on its copy `new` by the same face of the copied features.
+fn copy_print_face(scratch: &mut Session, source: &Document, old: &str, new: &str, features: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) {
+    let Some(mut face) = source.print_faces.get(old).cloned() else { return };
+    face.body = new.to_string();
+    face.name = solidcraft_doc::remap_topology(&face.name, features, bodies);
+    face.origin_feature = features.get(&face.origin_feature).copied().unwrap_or(face.origin_feature);
+    if let Some(certificate) = &mut face.certificate {
+        certificate.remap_features(features);
+    }
+    scratch.doc_mut().print_faces.insert(new.to_string(), face);
+}
+
 /// An independent copy of `component` (and what it holds), from the session's own design, into
 /// `parent`.
 pub(super) fn paste(
@@ -593,7 +633,8 @@ fn build_to(
         } else {
             unique(&format!("{} Base", body.name), &mut used_features, false)
         };
-        let id = scratch.doc_mut().add_feature(
+        let into = *components.get(&baseline_component).ok_or_else(|| bad(CMD, "reassigned baseline is outside copied component graph"))?;
+        let id = scratch.doc_mut().add_feature_in(
             FeatureKind::Import {
                 file: format!("{} independent base", body.name),
                 step,
@@ -603,9 +644,9 @@ fn build_to(
                 body_index: None,
             },
             Some(&feature_name),
+            into,
         )?;
         if let Some(f) = scratch.doc_mut().feature_mut(id) {
-            f.component = *components.get(&baseline_component).ok_or_else(|| bad(CMD, "reassigned baseline is outside copied component graph"))?;
             f.body_names = vec![new_name];
         }
         // The writer identifies each source B-rep face, and the reader retains that STEP
@@ -655,7 +696,8 @@ fn build_to(
         // has none of the original ones).
         let mut kind = f.kind.clone();
         transfer_into_copy(&mut kind, &components)?;
-        let id = scratch.doc_mut().add_feature(kind, Some(&name))?;
+        let into = *components.get(&f.component).ok_or_else(|| bad(CMD, "missing component mapping"))?;
+        let id = scratch.doc_mut().add_feature_in(kind, Some(&name), into)?;
         if let Some(new) = scratch.doc.feature(id) {
             for (old, pn) in f.param_names.iter().zip(&new.param_names) {
                 parameters.insert(old.clone(), pn.clone());
@@ -710,7 +752,15 @@ fn build_to(
     // From another design, the user parameters the copy uses come along (and the ones they use),
     // renamed `w_2` where this design has a `w` already.
     if origin.other_design {
-        copy_user_parameters(&mut scratch, source, &feats, &mut parameters)?;
+        // The plastic rules that come along with the bodies use parameters too.
+        let rules: Vec<_> = bodies
+            .keys()
+            .filter_map(|old| source.plastic.assigned.get(old))
+            .filter(|name| scratch.doc.plastic_rule(name).is_none())
+            .filter_map(|name| source.plastic_rule(name))
+            .collect();
+        let rule_expressions = rules.iter().flat_map(|rule| rule.fields().map(|(_, e, _)| e.clone()));
+        copy_user_parameters(&mut scratch, source, &feats, rule_expressions.collect(), &mut parameters)?;
     }
     for (old, new) in &parameters {
         if let Some(comment) = source.param_comments.get(old) {
@@ -732,6 +782,8 @@ fn build_to(
         f.id = *features.get(&old.id).ok_or_else(|| bad(CMD, "missing feature mapping"))?;
         f.name = names.get(&old.name).cloned().ok_or_else(|| bad(CMD, "missing feature name"))?;
         f.component = *components.get(&old.component).ok_or_else(|| bad(CMD, "missing component mapping"))?;
+        // A copied insert made the copy of the component its original made, or nothing copied.
+        f.made_component = old.made_component.and_then(|made| components.get(&made).copied());
         if let Some(names) = shown.get(&old.id) {
             // Stored as `X`, `X`, `X` and built as `X`, `X (2)`, `X (3)`: the copy is stored under the
             // names of the bodies, so that it builds the names the copied features after it use.
@@ -866,7 +918,9 @@ fn build_to(
         if let Some(look) = source.appearances.bodies.get(old) {
             scratch.doc_mut().appearances.bodies.insert(new.clone(), look.clone());
         }
+        copy_body_settings(&mut scratch, source, old, new, &parameters);
         if !frozen.contains(old) {
+            copy_print_face(&mut scratch, source, old, new, &features, &bodies);
             if let Some(comp) = source.body_components.get(old).and_then(|c| components.get(c)) {
                 scratch.doc_mut().body_components.insert(new.clone(), *comp);
             }
@@ -900,10 +954,8 @@ fn build_to(
         .collect();
     if !moved_out.is_empty() {
         let name = unique("Assigned-out bodies", &mut used_features, origin.other_design);
-        let id = scratch.doc_mut().add_feature(FeatureKind::Remove { bodies: moved_out.into_iter().map(BodyName).collect() }, Some(&name))?;
-        if let Some(f) = scratch.doc_mut().feature_mut(id) {
-            f.component = root;
-        }
+        let id =
+            scratch.doc_mut().add_feature_in(FeatureKind::Remove { bodies: moved_out.into_iter().map(BodyName).collect() }, Some(&name), root)?;
         new_ids.push(id);
     }
     for face in &source.appearances.faces {
@@ -1006,8 +1058,16 @@ fn build_to(
                         }
                         pending.push(from);
                     }
-                    L::Plane { name } if source.find_feature(name).is_some() && !names.contains_key(name) => {
-                        notices.push(format!("{} retains external linked plane {name}", feature.name));
+                    L::ConstructionPlane { feature: plane } if source.feature(*plane).is_some() && !features.contains_key(plane) => {
+                        notices.push(format!("{} retains external linked plane {}", feature.name, source.feature_label(*plane)));
+                    }
+                    // An axis or point the copy does not take keeps its id, which the destination
+                    // may give to another feature (#28953).
+                    L::ConstructionAxis { feature: axis } if !features.contains_key(axis) => {
+                        notices.push(format!("{} retains external linked axis {}", feature.name, source.feature_label(*axis)));
+                    }
+                    L::ConstructionPoint { feature: point } if !features.contains_key(point) => {
+                        notices.push(format!("{} retains external linked point {}", feature.name, source.feature_label(*point)));
                     }
                     _ => {}
                 }
@@ -1069,8 +1129,8 @@ fn build_to(
                 | solidcraft_doc::frame::TrimTarget::Body { .. } => None,
             });
             for member in members.iter().chain(targets) {
-                if source.find_feature(&member.feature.0).is_some() && !names.contains_key(&member.feature.0) {
-                    notices.push(format!("{} retains external feature reference {}", feature.name, member.feature.0));
+                if source.feature(member.feature.0).is_some() && !features.contains_key(&member.feature.0) {
+                    notices.push(format!("{} retains external feature reference {}", feature.name, member.feature));
                 }
             }
             for target in to {
@@ -1238,7 +1298,9 @@ fn build_to(
         }
     }
     // What the source placement hides, its copy hides (#25107).
-    if let Some(o) = source_occurrence.as_ref().filter(|_| !origin.other_design && into.is_none()) {
+    if let Some(o) = source_occurrence.as_ref().filter(|_| !origin.other_design && into.is_none())
+        && !s.visibility.hidden_bodies.is_empty()
+    {
         let from = super::component::occurrence_path(s, params, o.id, CMD).unwrap_or_else(|_| [s.doc.first_path(o.parent), vec![o.id]].concat());
         let before = s.placed_body_names();
         scratch.hide_copied_bodies(
@@ -1396,7 +1458,13 @@ fn outside_references(notices: &[String], feats: &[Feature], bodies: &BTreeMap<S
 /// The user parameters copied features use (their expressions, their dimensions' and those placing
 /// 3D sketch points), and the ones those use, copied from `source` into `scratch`: named as they
 /// were where that name is free, else `w_2`, `w_3`…; `parameters` maps each to its copy.
-fn copy_user_parameters(scratch: &mut Session, source: &Document, feats: &[Feature], parameters: &mut BTreeMap<String, String>) -> Result<()> {
+fn copy_user_parameters(
+    scratch: &mut Session,
+    source: &Document,
+    feats: &[Feature],
+    others: Vec<String>,
+    parameters: &mut BTreeMap<String, String>,
+) -> Result<()> {
     let user: BTreeMap<&str, &solidcraft_doc::Param> = source.params.iter().filter(|p| !p.model).map(|p| (p.name.as_str(), p)).collect();
     let mut pending: Vec<String> = feats.iter().flat_map(|f| f.kind.expressions()).map(str::to_string).collect();
     // The expressions placing 3D sketch points (#10608), which `remap_clone` renames with the rest.
@@ -1410,6 +1478,7 @@ fn copy_user_parameters(scratch: &mut Session, source: &Document, feats: &[Featu
             .flatten(),
     );
     pending.extend(parameters.keys().filter_map(|old| source.params.iter().find(|p| p.model && p.name == *old)).map(|p| p.expr.clone()));
+    pending.extend(others);
     let mut used: BTreeSet<&str> = BTreeSet::new();
     let mut work = 0usize;
     while let Some(expr) = pending.pop() {

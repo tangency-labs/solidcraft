@@ -35,12 +35,12 @@ use super::vec::VecExt as _;
 use crate::math::Vec3;
 
 pub use super::spline::MAX_SPLINE_DEGREE;
-/// The knot span search and the basis on a span, shared with the applications: `cad-nurbs`.
-pub use cad_nurbs::{basis_ders, span_of};
-use cad_nurbs::{basis_ders_into, basis_funs};
+/// The knot span search and the basis on a span, shared with the applications: `solidcore-nurbs`.
+pub use solidcore_nurbs::{basis_ders, span_of};
+use solidcore_nurbs::{basis_ders_into, basis_funs};
 
-/// B-spline basis functions, shared with the applications: `cad-nurbs`, which belongs to no kernel.
-pub use cad_nurbs::basis;
+/// B-spline basis functions, shared with the applications: `solidcore-nurbs`, which belongs to no kernel.
+pub use solidcore_nurbs::basis;
 pub mod partials;
 pub mod uv;
 
@@ -48,7 +48,7 @@ mod differential;
 mod normal;
 pub use differential::{CurveJet, SurfaceJet};
 
-pub use cad_nurbs::{MAX_EVAL_KNOTS, MAX_EVAL_POINTS, W};
+pub use solidcore_nurbs::{MAX_EVAL_KNOTS, MAX_EVAL_POINTS, W};
 
 /// A rational B-spline curve: homogeneous control points `[x·w, y·w, z·w, w]`. Outside its
 /// domain it continues as the polynomial of the end span (a line extends for ever).
