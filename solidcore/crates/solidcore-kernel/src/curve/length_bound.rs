@@ -42,6 +42,9 @@
 //! halving does not narrow, so the halving stops where the widest piece's narrowable part
 //! is no more than its rounding (measured: a bracket 4.9e-9 wide, 16384 pieces, on a
 //! rational arc of length 4 at the origin; 5.6e-9 on a cubic).
+//! For a quadratic piece with speed proved positive, Simpson's rule with an interval
+//! remainder also bounds its length. It narrows faster than the tangent cone, so many
+//! fewer pieces need to carry the rounding of their control points.
 //!
 //! **Rounding.** The points are taken in difference form, `w_s (P_s - P_0)` on a span (to
 //! `2u` relative by Kahan's products), so that their rounding scales with the span's size,
@@ -87,6 +90,8 @@ use crate::math::PI;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
 use crate::surface::side::Bracket;
+
+mod quadratic;
 
 const OP: &str = "curve::length_bound";
 
@@ -426,8 +431,8 @@ struct Piece {
     b: f64,
     lower: f64,
     upper: f64,
-    /// The part of the width halving narrows, `c / cos phi - c` (infinite without an
-    /// upper bound); the rest is rounding, which halving does not narrow.
+    /// The part of the width halving narrows (the cone's `c / cos phi - c` or the width
+    /// of the quadrature remainder). The rest is rounding, which halving does not narrow.
     geometric: f64,
 }
 
@@ -636,6 +641,26 @@ impl Span {
             )
             .into_error());
         }
+        let pts = self.bezier(a, b);
+        let cone = self.cone_piece(a, b, &pts);
+        if let Some((length, geometric)) = quadratic::length(&pts, self.rounding, self.rounding_w) {
+            let lower = cone.lower.max(length.lo);
+            let upper = cone.upper.min(length.hi);
+            if lower <= upper && length.hi - length.lo < cone.upper - cone.lower {
+                return Ok(Piece {
+                    a,
+                    b,
+                    lower,
+                    upper,
+                    geometric: geometric.min(upper - lower),
+                });
+            }
+        }
+        Ok(cone)
+    }
+
+    /// The chord and tangent cone enclosure for the given homogeneous Bezier controls.
+    fn cone_piece(&self, a: f64, b: f64, pts: &[H]) -> Piece {
         let open = |lower: f64| Piece {
             a,
             b,
@@ -643,9 +668,8 @@ impl Span {
             upper: f64::INFINITY,
             geometric: f64::INFINITY,
         };
-        let pts = self.bezier(a, b);
         let (Some(&h0), Some(&h1)) = (pts.first(), pts.last()) else {
-            return Ok(open(0.0));
+            return open(0.0);
         };
         // the ends, Euclidean (from P_0), and their rounding
         let (e, ew, wl) = (self.rounding, self.rounding_w, self.w_min);
@@ -657,7 +681,7 @@ impl Span {
         let slack = 2.0 * 3.0_f64.sqrt() * e_point + gamma(4) * c;
         let lower = (c - slack).max(0.0);
         if c <= slack {
-            return Ok(open(lower));
+            return open(lower);
         }
         let unit = chord * (1.0 / c);
         // the chord's own direction to its rounding
@@ -726,11 +750,11 @@ impl Span {
             let len = v.length();
             let err = input + gamma(4 * p + 8) * terms;
             if len <= err {
-                return Ok(open(lower));
+                return open(lower);
             }
             let along = unit.dot(v);
             if along <= 0.0 {
-                return Ok(open(lower));
+                return open(lower);
             }
             // the angle to the chord as atan2 of its sine and cosine parts (an acos near 1
             // knows a small angle only to sqrt(eps)), widened by the coefficient's and the
@@ -738,20 +762,20 @@ impl Span {
             let phi =
                 det::atan2(unit.cross(v).length(), along) + det::asin((err / len).min(1.0)) + du;
             if phi >= 0.5 * PI {
-                return Ok(open(lower));
+                return open(lower);
             }
             cos_phi = cos_phi.min(det::cos(phi));
         }
         if !(cos_phi.is_finite() && cos_phi > 0.0) {
-            return Ok(open(lower));
+            return open(lower);
         }
-        Ok(Piece {
+        Piece {
             a,
             b,
             lower,
             upper: (c + slack) / cos_phi * (1.0 + gamma(8)),
             geometric: c / cos_phi - c,
-        })
+        }
     }
 }
 

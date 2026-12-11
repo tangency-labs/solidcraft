@@ -266,17 +266,11 @@ fn cone_arc() -> Curve {
     Curve::from(BSplineCurve::from_gw_nurb(3, &nurb))
 }
 
-/// The floor law (#14434): halving stops where the widest piece's narrowable part `g`, about
-/// `kappa c^3` for a piece of chord `c`, is no more than its rounding `r`; with `x = g / r` in
-/// `(1/8, 1]` there (a halving divides `g` by 8), the floor over a length `L` is `L (kappa
-/// r^2)^(1/3) (1 + x) / x^(1/3)`, the last factor within `[1.89, 2.25]`. So the floor goes as
-/// `r^(2/3)`. #3184 bounded a blossom level by `gamma_3 (1 + 6 K / S) 2 M`: on this arc (`p`
-/// 2, `K / S` 5) the points' rounding `375 u M`; #14434 by `gamma_(9p+3) M`, `21 u M`. Its
-/// floor is then #3184's, 9.672e-8 at 10784 pieces (measured, 3184-12), times `(21 /
-/// 375)^(2/3)`, within the ratio of the last factor's ends, `[0.84, 1.19]`; and a bracket a
-/// thousandth of the corner's tolerance (4e-5) wide, which #3184 refused, is certified.
+/// The cone frustum's quarter arc has length `π r / 2`. The length certificate must fit
+/// within a thousandth of the corner's tolerance (`4e-5`) and still refuse a zero-width
+/// request: `π r / 2` cannot be represented exactly as a binary float.
 #[test]
-fn the_cone_frustum_arc_floor_follows_the_floor_law() {
+fn the_cone_frustum_arc_certifies_its_closed_form_length() {
     let k = Kernel::default();
     let arc = cone_arc();
     let ivl = Extent1d::from_min_max(1.0, 1.25);
@@ -296,13 +290,8 @@ fn the_cone_frustum_arc_floor_follows_the_floor_law() {
         },
         other => panic!("not refused: {other:?}"),
     };
-    let predicted = 9.672_260_325_999_105e-8 * det::powf(21.0_f64 / 375.0, 2.0 / 3.0);
-    println!("FLOOR cone arc floor={floor:e} pieces={pieces} predicted={predicted:e}");
-    let ratio = floor / predicted;
-    assert!(
-        (0.84..=1.19).contains(&ratio),
-        "floor {floor:e}, predicted {predicted:e}"
-    );
+    println!("FLOOR cone arc floor={floor:e} pieces={pieces}");
+    assert!(floor > 0.0 && floor <= 4e-8, "floor {floor:e}");
     assert!(pieces <= MAX_PIECES, "{pieces}");
 }
 
