@@ -1,0 +1,749 @@
+//! Every path of craft-embed, with two real processes and no window.
+//!
+//! Each test runs twice: as the host when the test binary is started normally, and as the guest
+//! when the host starts the same binary again, filtered to the same test, with the channel in
+//! its environment (`craft_embed::is_embedded`). The host checks what arrives by reading frames
+//! back from its own GPU device, so every assertion is about pixels the host could show.
+//!
+//! Paths covered:
+//! - raw transport: handshake, texture export and import, frame handoff ([`raw_frames_cycle_the_pool`]);
+//! - the texture pool over many frames, with releases ([`raw_frames_cycle_the_pool`]);
+//! - egui drawn offscreen by the app shell's embedded loop ([`app_frame_reaches_host`]);
+//! - resize to a new size and scale ([`app_resizes`]);
+//! - input forwarded by `Host::send_input` ([`app_takes_input`]);
+//! - tool sets both ways ([`tool_sets_travel_both_ways`]);
+//! - the host's `GuestPanel` drawing the guest in a host egui pass and forwarding the host's own
+//!   pointer and keyboard ([`guest_panel_shows_and_forwards`]);
+//! - a guest that dies, a host that closes, and a guest of another protocol version
+//!   ([`guest_crash_is_reported`], [`host_close_ends_guest_cleanly`], [`protocol_mismatch_is_refused`]).
+
+// The helpers outside the test functions print why a test was skipped (no GPU of the platform's
+// backend) and which GPU ran it; the allowance for tests covers only the test functions.
+#![allow(clippy::print_stderr)]
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use craft_embed::app::{AppEnv, EmbeddableApp};
+use craft_embed::protocol::{GuestToHost, HostToGuest};
+use craft_embed::ui::GuestPanel;
+use craft_embed::{Guest, GuestEvent, Host, HostConfig, HostEvent, ToolSet};
+
+const SIZE: (u32, u32) = (64, 64);
+const TIMEOUT: Duration = Duration::from_secs(30);
+/// egui-wgpu dithers by default, which moves a channel by up to one step.
+const TOLERANCE: u8 = 2;
+/// Where `host_close_ends_guest_cleanly`'s guest writes that it left through `Close`.
+const ENV_MARKER: &str = "CRAFT_EMBED_TEST_MARKER";
+
+// ---------------------------------------------------------------------------------------------
+// The test app the guests run (through craft_embed::app::run, the embedded shell)
+// ---------------------------------------------------------------------------------------------
+
+const BASE: egui::Color32 = egui::Color32::from_rgb(200, 100, 50);
+const CLICKED: egui::Color32 = egui::Color32::from_rgb(50, 200, 100);
+const CLICKED_TYPED: egui::Color32 = egui::Color32::from_rgb(100, 50, 200);
+const BLUE_SET: egui::Color32 = egui::Color32::from_rgb(20, 40, 220);
+
+/// Fills the whole panel with one colour that says what it has seen: a click, the text "x", and
+/// whether the host switched on the "blue" tool set. A click also switches on the "clicked" tool
+/// set from inside, which the shell reports to the host.
+#[derive(Default)]
+struct TestApp {
+    clicked: bool,
+    typed: bool,
+}
+
+impl EmbeddableApp for TestApp {
+    fn name(&self) -> &'static str {
+        "TestApp"
+    }
+
+    fn tool_sets(&self) -> Vec<ToolSet> {
+        ["base", "blue", "clicked"].into_iter().map(|id| ToolSet { id: id.into(), name: id.into(), description: format!("the {id} set") }).collect()
+    }
+
+    fn embedded_default(&self) -> Vec<String> {
+        vec!["base".into()]
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, env: &mut AppEnv) {
+        let rect = ui.max_rect();
+        let response = ui.interact(rect, egui::Id::unique("test area"), egui::Sense::click());
+        if response.clicked() {
+            self.clicked = true;
+            env.set_enabled("clicked", true);
+        }
+        if ui.input(|input| input.events.iter().any(|event| matches!(event, egui::Event::Text(text) if text == "x"))) {
+            self.typed = true;
+        }
+        let colour = if env.is_enabled("blue") {
+            BLUE_SET
+        } else {
+            match (self.clicked, self.typed) {
+                (false, _) => BASE,
+                (true, false) => CLICKED,
+                (true, true) => CLICKED_TYPED,
+            }
+        };
+        ui.painter().rect_filled(rect, 0.0, colour);
+    }
+}
+
+/// The guest side of every test that runs the app shell.
+fn run_app_guest() {
+    craft_embed::app::run(TestApp::default(), None).expect("embedded app");
+}
+
+/// The colour as the shared `Bgra8Unorm` texture stores it.
+fn bgra(colour: egui::Color32) -> [u8; 4] {
+    [colour.b(), colour.g(), colour.r(), colour.a()]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Host-side helpers
+// ---------------------------------------------------------------------------------------------
+
+fn backend() -> wgpu::Backends {
+    if cfg!(windows) {
+        wgpu::Backends::DX12
+    } else if cfg!(target_vendor = "apple") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::VULKAN
+    }
+}
+
+struct Gpu {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+/// The host's GPU on the platform's sharing backend, or `None` (and the test is skipped) on a
+/// machine without one.
+fn host_gpu() -> Option<Gpu> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: backend(), ..wgpu::InstanceDescriptor::new_without_display_handle() });
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+        eprintln!("skipped: no {:?} adapter on this machine", backend());
+        return None;
+    };
+    eprintln!("host GPU: {} ({:?})", adapter.get_info().name, adapter.get_info().backend);
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("host device");
+    Some(Gpu { instance, adapter, device, queue })
+}
+
+/// This test binary, filtered to `test`, to start as the guest.
+fn guest_command(test: &str) -> Command {
+    let mut command = Command::new(std::env::current_exe().expect("test binary path"));
+    command.args(["--exact", test, "--nocapture", "--test-threads=1"]);
+    command
+}
+
+fn config(width: u32, height: u32, tool_sets: Vec<String>) -> HostConfig {
+    HostConfig { width, height, pixels_per_point: 1.0, dark_mode: true, tool_sets }
+}
+
+fn spawn(gpu: &Gpu, test: &str, config: HostConfig) -> Host {
+    Host::spawn(guest_command(test), &gpu.device, &gpu.adapter, config, || {}).expect("spawn guest")
+}
+
+/// Poll `step` until it returns something, failing after [`TIMEOUT`] with `what`.
+fn until<T>(what: &str, mut step: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(value) = step() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// One host frame without a window, in the order a host window runs it: read what the guest
+/// sent (frames, and its request for the next), then let it draw if it asked to.
+fn pump(host: &mut Host) -> Vec<HostEvent> {
+    let events = host.poll();
+    host.begin_frame();
+    events
+}
+
+/// One host frame; any `Warning` or `Exited` fails the test.
+fn poll(host: &mut Host, seen: &mut Vec<HostEvent>) {
+    for event in pump(host) {
+        match &event {
+            HostEvent::Warning(message) => panic!("host warning: {message}"),
+            HostEvent::Exited(reason) => panic!("guest exited: {reason}"),
+            _ => {}
+        }
+        seen.push(event);
+    }
+}
+
+/// Copy the top-left `width` × `height` pixels of a BGRA texture into memory, tightly packed.
+fn read_back(gpu: &Gpu, texture: &wgpu::Texture, width: u32, height: u32) -> Vec<u8> {
+    let row = width * 4;
+    let padded = row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("read back"),
+        size: u64::from(padded * height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(height) },
+        },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+    );
+    gpu.queue.submit([encoder.finish()]);
+    buffer.slice(..).map_async(wgpu::MapMode::Read, |result| result.expect("map read-back buffer"));
+    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("wait for read-back");
+    let mapped = buffer.slice(..).get_mapped_range().expect("mapped range");
+    mapped.chunks_exact(padded as usize).flat_map(|line| line[..row as usize].iter().copied()).collect()
+}
+
+fn pixel(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let at = ((y * width + x) * 4) as usize;
+    pixels[at..at + 4].try_into().expect("four bytes")
+}
+
+fn close_to(got: [u8; 4], want: [u8; 4]) -> bool {
+    got.iter().zip(want).all(|(got, want)| got.abs_diff(want) <= TOLERANCE)
+}
+
+/// Every pixel at least two pixels in from the edge (egui feathers the edges of a filled rect).
+fn inner_pixels(pixels: &[u8], width: u32, height: u32) -> impl Iterator<Item = [u8; 4]> + '_ {
+    (2..height - 2).flat_map(move |y| (2..width - 2).map(move |x| pixel(pixels, width, x, y)))
+}
+
+/// Wait until the host shows a frame of `size` whose inside is `want` everywhere.
+fn until_frame(gpu: &Gpu, host: &mut Host, size: (u32, u32), want: [u8; 4], what: &str) {
+    let mut seen = Vec::new();
+    let mut last = None;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        poll(host, &mut seen);
+        if let Some(frame) = host.frame()
+            && (frame.width, frame.height) == size
+        {
+            let pixels = read_back(gpu, frame.view.texture(), frame.width, frame.height);
+            let centre = pixel(&pixels, size.0, size.0 / 2, size.1 / 2);
+            if inner_pixels(&pixels, size.0, size.1).all(|p| close_to(p, want)) {
+                return;
+            }
+            last = Some(centre);
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}: last centre pixel {last:?}, want {want:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Ask the guest to close and wait until the host reports that it has.
+fn close(host: &mut Host) {
+    host.close();
+    until("the guest to leave after Close", || {
+        let exited = pump(host).into_iter().any(|event| matches!(event, HostEvent::Exited(_)));
+        exited.then_some(())
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Raw transport and the texture pool
+// ---------------------------------------------------------------------------------------------
+
+const RAW_FRAMES: u32 = 240;
+
+/// The guest draws `RAW_FRAMES` frames with plain clears, each colour encoding the frame's number.
+/// It can only run ahead of the host by the pool's three textures, so finishing at all proves the
+/// host releases them; every frame the host sees must be whole, one colour, and newer than the last.
+#[test]
+fn raw_frames_cycle_the_pool() {
+    if craft_embed::is_embedded() {
+        let mut guest = Guest::connect("raw", Vec::new()).expect("guest handshake");
+        for n in 0..RAW_FRAMES {
+            let index = loop {
+                if let Some(index) = guest.acquire() {
+                    break index;
+                }
+                if guest.wait(Duration::from_millis(5)).iter().any(|event| matches!(event, GuestEvent::Close)) {
+                    return;
+                }
+            };
+            let colour = wgpu::Color { r: f64::from(n % 256) / 255.0, g: f64::from(n / 256) / 255.0, b: 77.0 / 255.0, a: 1.0 };
+            let mut encoder = guest.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("raw clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: guest.view(index),
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(colour), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            guest.queue.submit([encoder.finish()]);
+            guest.present(index).expect("present");
+        }
+        while !guest.wait(Duration::from_secs(1)).iter().any(|event| matches!(event, GuestEvent::Close)) {}
+        guest.goodbye();
+        return;
+    }
+
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "raw_frames_cycle_the_pool", config(SIZE.0, SIZE.1, Vec::new()));
+    let mut seen = Vec::new();
+    let mut last: Option<u32> = None;
+    let mut shown = 0;
+    until("the last raw frame", || {
+        poll(&mut host, &mut seen);
+        let frame = host.frame()?;
+        assert_eq!((frame.width, frame.height), SIZE);
+        let pixels = read_back(&gpu, frame.view.texture(), frame.width, frame.height);
+        let first = pixel(&pixels, SIZE.0, 0, 0);
+        assert!(pixels.as_chunks::<4>().0.iter().all(|p| *p == first), "a frame of more than one colour (torn?)");
+        assert_eq!(first[0], 77, "blue channel of frame {first:?}");
+        let n = u32::from(first[2]) + 256 * u32::from(first[1]);
+        if last != Some(n) {
+            assert!(last.is_none_or(|last| n > last), "frame {n} after frame {last:?}");
+            last = Some(n);
+            shown += 1;
+        }
+        (n == RAW_FRAMES - 1).then_some(())
+    });
+    assert!(seen.iter().any(|event| matches!(event, HostEvent::Connected { app, .. } if app == "raw")));
+    eprintln!("raw: the host saw {shown} of {RAW_FRAMES} frames");
+    close(&mut host);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The app shell (egui offscreen), resize, input, tool sets
+// ---------------------------------------------------------------------------------------------
+
+/// egui runs in the guest with no window, through `app::run`; its first frame reaches the host,
+/// whole, in the colour the app painted. The guest offered its tool sets in `Hello`.
+#[test]
+fn app_frame_reaches_host() {
+    if craft_embed::is_embedded() {
+        return run_app_guest();
+    }
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "app_frame_reaches_host", config(SIZE.0, SIZE.1, Vec::new()));
+    let mut seen = Vec::new();
+    until("Connected", || {
+        poll(&mut host, &mut seen);
+        seen.iter()
+            .find_map(|event| match event {
+                HostEvent::Connected { app, tool_sets } => Some((app.clone(), tool_sets.len())),
+                _ => None,
+            })
+            .map(|(app, sets)| {
+                assert_eq!(app, "TestApp");
+                assert_eq!(sets, 3);
+            })
+    });
+    until_frame(&gpu, &mut host, SIZE, bgra(BASE), "the app's first frame");
+    close(&mut host);
+}
+
+fn texture_size(host: &Host) -> (u32, u32) {
+    let frame = host.frame().expect("a frame on show");
+    (frame.texture_width, frame.texture_height)
+}
+
+/// A resize reaches the guest, which draws its next frame at the new size and scale. Inside its
+/// textures it keeps them and fills more or less of each; past them it makes larger ones.
+#[test]
+fn app_resizes() {
+    if craft_embed::is_embedded() {
+        return run_app_guest();
+    }
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "app_resizes", config(SIZE.0, SIZE.1, Vec::new()));
+    until_frame(&gpu, &mut host, SIZE, bgra(BASE), "the first frame");
+    let first = texture_size(&host);
+    assert!(first.0 >= SIZE.0 && first.1 >= SIZE.1, "textures {first:?} smaller than the panel {SIZE:?}");
+
+    // Inside the textures: the same ones, filled to the new size.
+    for size in [(160, 96), (40, 200), (101, 77)] {
+        host.resize(size.0, size.1, 2.0);
+        until_frame(&gpu, &mut host, size, bgra(BASE), &format!("a frame at {size:?}"));
+        assert_eq!(texture_size(&host), first, "a resize to {size:?} inside the textures replaced them");
+    }
+
+    // Past them: larger textures, and the frame still fills exactly the panel.
+    let large = (first.0 + 300, first.1 + 50);
+    host.resize(large.0, large.1, 1.0);
+    until_frame(&gpu, &mut host, large, bgra(BASE), "a frame past the first textures");
+    let grown = texture_size(&host);
+    assert!(grown.0 >= large.0 && grown.1 >= large.1, "textures {grown:?} smaller than the panel {large:?}");
+    close(&mut host);
+}
+
+/// The guest draws on the host's frames: at most one frame per `begin_frame`, and none at all
+/// while the host stops calling it (a hidden panel), although the test app animates.
+#[test]
+fn guest_draws_on_host_frames_only() {
+    if craft_embed::is_embedded() {
+        return run_animated_guest();
+    }
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "guest_draws_on_host_frames_only", config(SIZE.0, SIZE.1, Vec::new()));
+    until_frame(&gpu, &mut host, SIZE, bgra(BASE), "the first frame");
+
+    let count = |events: Vec<HostEvent>| events.into_iter().filter(|event| matches!(event, HostEvent::Frame)).count();
+    let host_frames = 30;
+    let mut guest_frames = 0;
+    for _ in 0..host_frames {
+        guest_frames += count(pump(&mut host));
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    guest_frames += count(host.poll());
+    assert!(guest_frames <= host_frames + 1, "{guest_frames} guest frames for {host_frames} host frames");
+    assert!(guest_frames >= host_frames / 2, "only {guest_frames} guest frames for {host_frames} host frames of an animating guest");
+
+    // Hidden: no host frames. At most the frame already asked for arrives.
+    let mut hidden_frames = 0;
+    for _ in 0..20 {
+        hidden_frames += count(host.poll());
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    assert!(hidden_frames <= 1, "{hidden_frames} frames drawn while the panel was hidden");
+    eprintln!("paced: {guest_frames} guest frames for {host_frames} host frames, {hidden_frames} while hidden");
+    close(&mut host);
+}
+
+/// The test app, animating: it asks egui for a new pass every frame.
+fn run_animated_guest() {
+    struct Animated(TestApp);
+    impl EmbeddableApp for Animated {
+        fn name(&self) -> &'static str {
+            self.0.name()
+        }
+        fn tool_sets(&self) -> Vec<ToolSet> {
+            self.0.tool_sets()
+        }
+        fn embedded_default(&self) -> Vec<String> {
+            self.0.embedded_default()
+        }
+        fn ui(&mut self, ui: &mut egui::Ui, env: &mut AppEnv) {
+            self.0.ui(ui, env);
+            ui.ctx().request_repaint();
+        }
+    }
+    craft_embed::app::run(Animated(TestApp::default()), None).expect("embedded app");
+}
+
+/// A click and typed text sent with `Host::send_input` reach the guest's egui, which redraws.
+#[test]
+fn app_takes_input() {
+    if craft_embed::is_embedded() {
+        return run_app_guest();
+    }
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "app_takes_input", config(SIZE.0, SIZE.1, Vec::new()));
+    until_frame(&gpu, &mut host, SIZE, bgra(BASE), "the first frame");
+
+    let at = egui::pos2(30.0, 30.0);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    host.send_input(vec![egui::Event::PointerMoved(at), button(true)], true);
+    // egui reports a click on the release, in a later pass than the press.
+    std::thread::sleep(Duration::from_millis(50));
+    host.send_input(vec![button(false)], true);
+    until_frame(&gpu, &mut host, SIZE, bgra(CLICKED), "the frame after the click");
+
+    host.send_input(vec![egui::Event::Text("x".into())], true);
+    until_frame(&gpu, &mut host, SIZE, bgra(CLICKED_TYPED), "the frame after typing");
+    close(&mut host);
+}
+
+/// The host's choice of tool sets reaches the guest (in `Welcome` and later), and the guest's own
+/// change reaches the host.
+#[test]
+fn tool_sets_travel_both_ways() {
+    if craft_embed::is_embedded() {
+        return run_app_guest();
+    }
+    let Some(gpu) = host_gpu() else { return };
+    // Asked for at Welcome: the guest starts with "blue" on.
+    let mut host = spawn(&gpu, "tool_sets_travel_both_ways", config(SIZE.0, SIZE.1, vec!["blue".into()]));
+    until_frame(&gpu, &mut host, SIZE, bgra(BLUE_SET), "the first frame with the blue set from Welcome");
+
+    // Changed later by the host.
+    host.set_tool_sets(vec!["base".into()]);
+    until_frame(&gpu, &mut host, SIZE, bgra(BASE), "the frame after the host turned blue off");
+
+    // Changed by the guest: a click switches on "clicked" from inside, which the host hears.
+    let at = egui::pos2(30.0, 30.0);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    host.send_input(vec![egui::Event::PointerMoved(at), button(true)], true);
+    std::thread::sleep(Duration::from_millis(50));
+    host.send_input(vec![button(false)], true);
+    let enabled = until("ToolSetsChanged from the guest", || {
+        pump(&mut host).into_iter().find_map(|event| match event {
+            HostEvent::ToolSetsChanged(enabled) => Some(enabled),
+            HostEvent::Exited(reason) => panic!("guest exited: {reason}"),
+            _ => None,
+        })
+    });
+    assert_eq!(enabled, vec!["base".to_string(), "clicked".to_string()]);
+    close(&mut host);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The host's GuestPanel inside a host egui pass
+// ---------------------------------------------------------------------------------------------
+
+/// The host's own window, drawn offscreen: `WINDOW` points at one pixel per point.
+const WINDOW: (u32, u32) = (200, 100);
+/// The guest panel's place in the host window: everything right of x = 40.
+const PANEL_LEFT: f32 = 40.0;
+const HOST_BACKGROUND: egui::Color32 = egui::Color32::from_rgb(10, 10, 10);
+
+struct HostWindow {
+    gpu: Gpu,
+    render_state: egui_wgpu::RenderState,
+    target: wgpu::Texture,
+    ctx: egui::Context,
+    started: Instant,
+}
+
+impl HostWindow {
+    fn new(gpu: Gpu) -> Self {
+        let renderer = egui_wgpu::Renderer::new(&gpu.device, craft_embed::surface::FORMAT, egui_wgpu::RendererOptions::default());
+        let render_state = egui_wgpu::RenderState {
+            adapter: gpu.adapter.clone(),
+            available_adapters: vec![gpu.adapter.clone()],
+            instance: gpu.instance.clone(),
+            device: gpu.device.clone(),
+            queue: gpu.queue.clone(),
+            target_format: craft_embed::surface::FORMAT,
+            renderer: Arc::new(egui::mutex::RwLock::new(renderer)),
+        };
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("host window"),
+            size: wgpu::Extent3d { width: WINDOW.0, height: WINDOW.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: craft_embed::surface::FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        Self { gpu, render_state, target, ctx: egui::Context::default(), started: Instant::now() }
+    }
+
+    /// One host frame with `events` as its input: a dark strip on the left, the guest panel on the
+    /// right. Returns the window's pixels.
+    fn frame(&mut self, host: &mut Host, panel: &mut GuestPanel, events: Vec<egui::Event>) -> Vec<u8> {
+        self.frame_shown(host, panel, events, true)
+    }
+
+    /// One host frame, with the window `visible` or covered by another window.
+    fn frame_shown(&mut self, host: &mut Host, panel: &mut GuestPanel, events: Vec<egui::Event>, visible: bool) -> Vec<u8> {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WINDOW.0 as f32, WINDOW.1 as f32))),
+            time: Some(self.started.elapsed().as_secs_f64()),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        let root = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        root.minimized = Some(false);
+        root.occluded = Some(!visible);
+        let render_state = self.render_state.clone();
+        let output = self.ctx.run_ui(input, |ui| {
+            let window = ui.max_rect();
+            ui.painter().rect_filled(window, 0.0, HOST_BACKGROUND);
+            let panel_rect = egui::Rect::from_min_max(egui::pos2(PANEL_LEFT, window.top()), window.max);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(panel_rect), |ui| {
+                panel.show(ui, host, &render_state);
+            });
+        });
+        let mut renderer = self.render_state.renderer.write();
+        let mut output = output;
+        for (id, deltas) in output.textures_delta.set.drain() {
+            for delta in deltas {
+                renderer.update_texture(&self.gpu.device, &self.gpu.queue, id, &delta);
+            }
+        }
+        let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
+        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [WINDOW.0, WINDOW.1], pixels_per_point: output.pixels_per_point };
+        let view = self.target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let callbacks = renderer.update_buffers(&self.gpu.device, &self.gpu.queue, &mut encoder, &primitives, &screen);
+        {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("host window"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            renderer.render(&mut pass.forget_lifetime(), &primitives, &screen);
+        }
+        self.gpu.queue.submit(callbacks.into_iter().chain(std::iter::once(encoder.finish())));
+        for id in output.textures_delta.free.drain() {
+            renderer.free_texture(&id);
+        }
+        drop(renderer);
+        read_back(&self.gpu, &self.target, WINDOW.0, WINDOW.1)
+    }
+}
+
+/// The whole host path: `GuestPanel` sizes the guest to its rectangle, shows the guest's frame in
+/// the host's own egui pass in the guest's true colours, turns the host's pointer and keyboard
+/// into the guest's input, and asks an animating guest for no frames while the window is covered.
+#[test]
+fn guest_panel_shows_and_forwards() {
+    if craft_embed::is_embedded() {
+        return run_animated_guest();
+    }
+    let Some(gpu) = host_gpu() else { return };
+    let mut window = HostWindow::new(gpu);
+    let mut host = Host::spawn(
+        guest_command("guest_panel_shows_and_forwards"),
+        &window.render_state.device,
+        &window.render_state.adapter,
+        config(SIZE.0, SIZE.1, Vec::new()),
+        || {},
+    )
+    .expect("spawn guest");
+    let mut panel = GuestPanel::default();
+    let panel_size = ((WINDOW.0 as f32 - PANEL_LEFT) as u32, WINDOW.1);
+    let inside = (PANEL_LEFT as u32 + panel_size.0 / 2, WINDOW.1 / 2);
+    let outside = (PANEL_LEFT as u32 / 2, WINDOW.1 / 2);
+    let mut seen = Vec::new();
+
+    let mut show_until =
+        |window: &mut HostWindow, host: &mut Host, panel: &mut GuestPanel, mut events: Vec<egui::Event>, want: egui::Color32, what: &str| {
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                poll(host, &mut seen);
+                let pixels = window.frame(host, panel, std::mem::take(&mut events));
+                let sized = host.frame().is_some_and(|frame| (frame.width, frame.height) == panel_size);
+                let got = pixel(&pixels, WINDOW.0, inside.0, inside.1);
+                if sized && close_to(got, bgra(want)) {
+                    assert!(close_to(pixel(&pixels, WINDOW.0, outside.0, outside.1), bgra(HOST_BACKGROUND)), "the host's own strip was drawn over");
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {what}: panel centre {got:?}, want {:?}, guest frame {:?}",
+                    bgra(want),
+                    host.frame().map(|f| (f.width, f.height))
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+    show_until(&mut window, &mut host, &mut panel, Vec::new(), BASE, "the guest at the panel's size");
+
+    let at = egui::pos2(inside.0 as f32, inside.1 as f32);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    window.frame(&mut host, &mut panel, vec![egui::Event::PointerMoved(at)]);
+    window.frame(&mut host, &mut panel, vec![button(true)]);
+    show_until(&mut window, &mut host, &mut panel, vec![button(false)], CLICKED, "the guest after a click in the panel");
+    // The click focused the panel, so typed text goes to the guest.
+    show_until(&mut window, &mut host, &mut panel, vec![egui::Event::Text("x".into())], CLICKED_TYPED, "the guest after typing in the panel");
+
+    // Covered: the host keeps running passes, the animating guest is asked for nothing.
+    let mut frames_while_covered = 0;
+    for _ in 0..15 {
+        frames_while_covered += host.poll().into_iter().filter(|event| matches!(event, HostEvent::Frame)).count();
+        window.frame_shown(&mut host, &mut panel, Vec::new(), false);
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    assert!(frames_while_covered <= 1, "{frames_while_covered} guest frames while the host window was covered");
+
+    panel.reset(&window.render_state);
+    close(&mut host);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ending: crash, close, protocol mismatch
+// ---------------------------------------------------------------------------------------------
+
+/// A guest that dies without a word is reported as exited.
+#[test]
+fn guest_crash_is_reported() {
+    if craft_embed::is_embedded() {
+        let mut guest = Guest::connect("crasher", Vec::new()).expect("guest handshake");
+        let index = guest.acquire().expect("free texture");
+        let encoder = guest.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        guest.queue.submit([encoder.finish()]);
+        guest.present(index).expect("present");
+        std::process::exit(3);
+    }
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "guest_crash_is_reported", config(SIZE.0, SIZE.1, Vec::new()));
+    let reason = until("Exited after the crash", || {
+        pump(&mut host).into_iter().find_map(|event| match event {
+            HostEvent::Exited(reason) => Some(reason),
+            HostEvent::Warning(message) => panic!("host warning: {message}"),
+            _ => None,
+        })
+    });
+    assert!(host.has_exited());
+    eprintln!("crash reported as: {reason}");
+}
+
+/// Dropping the host asks the guest to close; the guest leaves through `Close` by itself (it
+/// writes a marker on the way out) within the 500 ms the host gives it before killing it.
+#[test]
+fn host_close_ends_guest_cleanly() {
+    if craft_embed::is_embedded() {
+        run_app_guest();
+        let marker = std::env::var_os(ENV_MARKER).expect("marker path");
+        std::fs::write(marker, b"left through Close").expect("write marker");
+        return;
+    }
+    let Some(gpu) = host_gpu() else { return };
+    let marker: PathBuf = std::env::temp_dir().join(format!("craft-embed-marker-{}", std::process::id()));
+    let _ = std::fs::remove_file(&marker);
+    let mut command = guest_command("host_close_ends_guest_cleanly");
+    command.env(ENV_MARKER, &marker);
+    let mut host = Host::spawn(command, &gpu.device, &gpu.adapter, config(SIZE.0, SIZE.1, Vec::new()), || {}).expect("spawn guest");
+    until_frame(&gpu, &mut host, SIZE, bgra(BASE), "the first frame");
+    let started = Instant::now();
+    drop(host);
+    let took = started.elapsed();
+    let written = std::fs::read(&marker);
+    let _ = std::fs::remove_file(&marker);
+    assert_eq!(written.expect("the guest wrote its marker, so it left through Close"), b"left through Close");
+    eprintln!("the guest left {took:?} after the host was dropped");
+}
+
+/// A guest of another protocol version is refused at `Hello`.
+#[test]
+fn protocol_mismatch_is_refused() {
+    if craft_embed::is_embedded() {
+        let (mut tx, mut rx) = craft_embed::channel::connect_to_host().expect("channel");
+        tx.send(&GuestToHost::Hello { protocol: 999, app: "future".into(), tool_sets: Vec::new() }).expect("send Hello");
+        // The host never welcomes it: what arrives, if anything, is `Close` from the host's `Drop`,
+        // then the end of the channel.
+        while let Ok((message, _)) = rx.recv_with_fds::<HostToGuest>() {
+            assert!(!matches!(message, HostToGuest::Welcome { .. }), "the host welcomed a guest of another version");
+        }
+        return;
+    }
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "protocol_mismatch_is_refused", config(SIZE.0, SIZE.1, Vec::new()));
+    let reason = until("Exited for the version", || {
+        pump(&mut host).into_iter().find_map(|event| match event {
+            HostEvent::Exited(reason) => Some(reason),
+            HostEvent::Connected { .. } => panic!("a guest of protocol 999 was welcomed"),
+            _ => None,
+        })
+    });
+    assert!(reason.contains("999"), "the reason names the version: {reason}");
+}
