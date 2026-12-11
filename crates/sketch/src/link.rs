@@ -274,15 +274,23 @@ impl LinkSource {
 }
 
 /// Does `link` read the same reference as `source` read at the occurrence path `placement`, for
-/// Intersect's check of what a sketch already holds: a source on bodies when it reads the same
-/// bodies at the same placement (another pick of the same edge has another `at`, and two
-/// placements of one part share the body's name), any other source when it is the same one.
+/// Intersect's check of what a sketch already holds. A source with no body has nothing to follow,
+/// so any link counts, as by position alone. A source on bodies counts links on the same bodies
+/// (another pick of the same edge has another `at`), and when both name a placement, at the same
+/// one: two placements of one part share the body's name. A link that names no placement (the
+/// border of the face the sketch sits on, one made while the part was placed once) counts for
+/// any placement of its body.
 fn same_reference(link: &Link, source: &LinkSource, placement: Option<&[u64]>) -> bool {
-    if link.placement.as_ref().map(|p| p.source.as_slice()) != placement {
+    let bodies = source.bodies();
+    if bodies.is_empty() {
+        return true;
+    }
+    if let (Some(a), Some(b)) = (link.placement.as_ref().map(|p| p.source.as_slice()), placement)
+        && a != b
+    {
         return false;
     }
-    let (bodies_a, bodies_b) = (link.source.bodies(), source.bodies());
-    if bodies_a.is_empty() && bodies_b.is_empty() { link.source == *source } else { bodies_a == bodies_b }
+    link.source.bodies() == bodies
 }
 
 /// The description of a source that names a body: "face of Body1", or the kind alone when the
@@ -1602,11 +1610,12 @@ impl Sketch {
     /// [`Sketch::link_geometry_present`] for Intersect cutting `source`, where a point on its own
     /// counts too when a linked point on its own already sits there: cutting the same curve or
     /// edge again would stack a second point on the first. The end of a linked curve (a corner of
-    /// the face's border) does not count. Only geometry of links that read the same body as
-    /// `source`, at the same `placement` (the occurrence path of the copy it is read from, `None`
-    /// when it is not read through a placement), counts: another body's edge, or another copy's,
-    /// crossing the plane at the same spot is a reference of its own, which must follow that body
-    /// (#30182). Another edge or vertex of the same body at that spot still counts.
+    /// the face's border) does not count. For a `source` on a body, only geometry of links on the
+    /// same body counts, and of a link read through another placement (`placement` is the
+    /// occurrence path of the copy `source` is read from, `None` when it is not read through
+    /// one) not: another body's edge, or another copy's, crossing the plane at the same spot is a
+    /// reference of its own, which must follow that body (#30182). Another edge or vertex of the
+    /// same body at that spot still counts. For a source with no body, all linked geometry counts.
     pub fn link_geometry_or_points_present(&self, geom: &[LinkGeom], source: &LinkSource, placement: Option<&[u64]>) -> bool {
         self.geometry_present(geom, LinkKind::Intersect, Some((source, placement)))
     }
