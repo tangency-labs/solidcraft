@@ -561,7 +561,7 @@ pub fn faces_on_side(
     let pull = &pull;
     let p = pull.direction;
     let surfaces: Vec<Option<Analytic>> = faces.iter().map(|f| f.surface).collect();
-    let mut out = Vec::with_capacity(faces.len());
+    let mut out = Vec::new();
     for (i, face) in faces.iter().enumerate() {
         let surface = face.surface.as_ref();
         let lie = lie(surface, pull);
