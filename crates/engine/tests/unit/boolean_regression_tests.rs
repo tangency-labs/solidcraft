@@ -5033,7 +5033,7 @@ fn rim_hole_removes_a_full_height_cylinder_from_the_shell() {
     let body = &state.bodies[0].body;
     assert!(body.validity().is_empty(), "{:?}", body.validity());
     assert_eq!(body.shell_count(), 1);
-    let expected = 19992.0 - 30.0 * std::f64::consts::PI * 0.5_f64.powi(2);
+    let expected = 19992.0 - 30.0 * std::f64::consts::PI * cad_geom::det::powi(0.5_f64, 2);
     let actual = volume(&s, "Body1");
     assert!((actual - expected).abs() < 1e-5, "{actual} expected {expected}");
 }
