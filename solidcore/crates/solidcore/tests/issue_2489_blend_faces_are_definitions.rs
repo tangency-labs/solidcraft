@@ -37,9 +37,11 @@ use solidcore::geom::object::ObjectRef;
 use solidcore::kernel::{KernelOptions, UpstreamFixes};
 use solidcore::math::Point3;
 use solidcore::offset::offset_executive::p2::{offset_brep_simple, OffsetOptions};
-use solidcore::primitive::api_primitives::{create_box, create_cylinder, create_sphere};
+use solidcore::primitive::api_primitives::{
+    create_box, create_cone, create_cylinder, create_sphere,
+};
 use solidcore::query::api_queries::edge_closest_point;
-use solidcore::surface::procedural_blend::chamfer::ChamferDefinition;
+use solidcore::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 use solidcore::surface::procedural_blend::convert::{exact_rebuild, exact_to_record};
 use solidcore::surface::procedural_blend::exact::ExactClass;
 use solidcore::surface::procedural_blend::BlendRef;
@@ -375,6 +377,33 @@ fn cases() -> Vec<Case> {
         );
         out.push(case);
     }
+
+    // #15243: a two-distance (conic) fillet of a narrowing cone's base rim is built by its
+    // exact class, which holds no conic's weight yet, so its face is bare: the ledger's
+    // `exact-round` entry, until #30689 stores its definition.
+    let mut k = kernel();
+    let mut b = create_cone(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 5.0, 15.0).unwrap();
+    let rim = pick(&k, &b, [0.0, 10.0, 0.0]);
+    {
+        let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+        s.prepare_conics_along(&k, &[rim], &[ChamferSize::Distances([2.0, 1.0])], &[])
+            .unwrap();
+        s.do_fillet(&mut k).unwrap();
+    }
+    stitch_and_orient(&mut k, &mut b, &StitchAndOrientOptions::default()).unwrap();
+    let case = checked(
+        "cone rim, two-distance conic fillet 2 and 1",
+        &b,
+        &self::made(&k),
+    );
+    assert!(
+        case.bare
+            .iter()
+            .any(|f| f.kind == solidcore::blend::definition_check::BlendFaceKind::ExactRound),
+        "the conic face is a bare exact round: {:?}",
+        case.bare
+    );
+    out.push(case);
 
     out
 }
