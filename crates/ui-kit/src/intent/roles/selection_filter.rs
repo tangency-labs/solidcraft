@@ -1,8 +1,7 @@
 //! Classic placements of the selection filter inside the ribbon and navigation menus.
 use crate::Item;
 use crate::menu::MenuActivation;
-use solidcraft_ui_intent::{Action, Availability, Described, Node, NodeKind};
-use solidcraft_ui_text::tr_by_id;
+use solidcraft_ui_intent::{Action, Availability, Described, Node, NodeKind, TextRole};
 
 use super::super::text::{label, reason, resolve};
 
@@ -12,14 +11,14 @@ pub enum Placement {
     Navigation,
 }
 
-fn actions(root: &Node) -> impl Iterator<Item = (&str, &Node, &Action)> {
+fn entries(root: &Node) -> impl Iterator<Item = (&str, &Node)> {
     let children = match &root.kind {
         NodeKind::Group { children, .. } => children.as_slice(),
         _ => &[],
     };
     children.iter().filter_map(|node| match &node.kind {
-        NodeKind::Action(action) if action.availability != Availability::Hidden => Some((node.id.as_str().rsplit('/').next()?, node, action)),
-        _ => None,
+        NodeKind::Action(action) if action.availability == Availability::Hidden => None,
+        _ => Some((node.id.as_str().rsplit('/').next()?, node)),
     })
 }
 
@@ -35,7 +34,8 @@ fn row(module: &Described, node: &Node, action: &Action, id: &str) -> Item {
 /// The ribbon uses longer sketch labels because it has no Sketch section heading.
 fn ribbon(module: &Described) -> Vec<Item> {
     let mut rows = vec![Item::heading(&label(&module.root))];
-    for (key, node, action) in actions(&module.root) {
+    for (key, node) in entries(&module.root) {
+        let NodeKind::Action(action) = &node.kind else { continue };
         let mut item = if let Some(mode) = key.strip_prefix("toggle:") {
             row(module, node, action, &format!("selection_mode:{mode}"))
         } else if let Some(filter) = key.strip_prefix("filter:") {
@@ -56,10 +56,32 @@ fn ribbon(module: &Described) -> Vec<Item> {
 }
 
 fn navigation(module: &Described) -> Vec<Item> {
-    let mut rows = vec![Item::heading(tr_by_id("navbar.selection.heading"))];
-    let mut filters = vec![Item::heading(tr_by_id("navbar.filters_solid"))];
-    let mut off = 0;
-    for (key, node, action) in actions(&module.root) {
+    let mut rows = Vec::new();
+    let mut filters = Vec::new();
+    for (key, node) in entries(&module.root) {
+        let action = match &node.kind {
+            NodeKind::Text { role: TextRole::Heading, text } => {
+                let heading = Item::heading(&resolve(text));
+                if key == "selection_heading" {
+                    rows.push(heading);
+                } else {
+                    if !filters.is_empty() {
+                        filters.push(Item::sep());
+                    }
+                    filters.push(heading);
+                }
+                continue;
+            }
+            NodeKind::Readout { label, value } if key == "pick_filters" => {
+                let mut submenu = Item::submenu(key, &resolve(label), "filter", std::mem::take(&mut filters)).alias("nav:selection:pick_filters");
+                submenu.keep_open = true;
+                submenu.shortcut = resolve(value);
+                rows.extend([Item::sep(), submenu]);
+                continue;
+            }
+            NodeKind::Action(action) => action,
+            _ => continue,
+        };
         if let Some(mode) = key.strip_prefix("mode:") {
             if mode == "sketch" {
                 rows.push(Item::sep());
@@ -69,20 +91,11 @@ fn navigation(module: &Described) -> Vec<Item> {
             item.radio = true;
             rows.push(item);
         } else if let Some(filter) = key.strip_prefix("filter:") {
-            if filter == "sketch" {
-                filters.extend([Item::sep(), Item::heading(tr_by_id("navbar.filters_sketch"))]);
-            }
             let mut item = row(module, node, action, key).alias(&format!("nav:{key}"));
             item.indent = usize::from(matches!(filter, "sketch_curves" | "sketch_points"));
-            off += usize::from(action.checked == Some(false));
             filters.push(item);
         } else if let Some(shape) = key.strip_prefix("shape:") {
-            let id = if shape == "rectangle" {
-                filters.extend([Item::sep(), Item::heading(tr_by_id("navbar.filters_shape"))]);
-                "shape:0"
-            } else {
-                "shape:1"
-            };
+            let id = if shape == "rectangle" { "shape:0" } else { "shape:1" };
             let mut item = row(module, node, action, id).alias(&format!("nav:{key}"));
             item.radio = true;
             item.keep_open = true;
@@ -91,12 +104,6 @@ fn navigation(module: &Described) -> Vec<Item> {
             filters.extend([Item::sep(), row(module, node, action, "filters_reset").alias("nav:filter:reset")]);
         }
     }
-    let mut submenu = Item::submenu("pick_filters", tr_by_id("navbar.pick_filters"), "filter", filters).alias("nav:selection:pick_filters");
-    submenu.keep_open = true;
-    if off > 0 {
-        submenu.shortcut = solidcraft_ui_text::format("navbar.filters_off", &[("count", &off.to_string())]);
-    }
-    rows.extend([Item::sep(), submenu]);
     rows
 }
 

@@ -4,6 +4,8 @@ use crate::ui_intent::*;
 use solidcraft_engine::PickMode;
 
 enum Choice {
+    Heading,
+    FilterSummary,
     Mode { mode: PickMode, toggle: bool },
     Filter { key: &'static str, standalone_label: Option<&'static str> },
     Lasso,
@@ -31,20 +33,26 @@ impl SelectionFilter {
             entries.push(Entry { id: id.as_node_id().child(key)?, label, icon, choice });
             Ok(())
         };
+        add("selection_heading", "navbar.selection.heading", None, Choice::Heading)?;
         for (mode, icon) in crate::navigation_slots::selection_mode_icons() {
             add(&format!("mode:{}", selection_mode::id(mode)), selection_mode::label_id(mode), Some(icon), Choice::Mode { mode, toggle: false })?;
         }
         add("toggle:bodies", "Select bodies (a face picks its body)", None, Choice::Mode { mode: PickMode::Bodies, toggle: true })?;
         add("toggle:parts", "ui.select_components_by_face", None, Choice::Mode { mode: PickMode::Parts, toggle: true })?;
-        let solids = selection_mode::SOLID_FILTERS.map(|(key, label)| (key, label, None));
-        let sketch = selection_mode::SKETCH_FILTERS.map(|(key, label, long)| (key, label, Some(long)));
-        for (key, label, standalone_label) in solids.into_iter().chain(sketch) {
-            add(&format!("filter:{key}"), label, None, Choice::Filter { key, standalone_label })?;
+        add("solid_heading", "navbar.filters_solid", None, Choice::Heading)?;
+        for (key, label) in selection_mode::SOLID_FILTERS {
+            add(&format!("filter:{key}"), label, None, Choice::Filter { key, standalone_label: None })?;
+        }
+        add("sketch_heading", "navbar.filters_sketch", None, Choice::Heading)?;
+        for (key, label, long) in selection_mode::SKETCH_FILTERS {
+            add(&format!("filter:{key}"), label, None, Choice::Filter { key, standalone_label: Some(long) })?;
         }
         add("lasso", "ui.lasso_select", None, Choice::Lasso)?;
+        add("shape_heading", "navbar.filters_shape", None, Choice::Heading)?;
         add("shape:rectangle", "navbar.shape_rectangle", None, Choice::Shape(false))?;
         add("shape:lasso", "navbar.shape_lasso", None, Choice::Shape(true))?;
         add("reset", "navbar.filters_reset", Some("reset"), Choice::Reset)?;
+        add("pick_filters", "navbar.pick_filters", None, Choice::FilterSummary)?;
         Ok(Self { id, entries })
     }
 }
@@ -59,7 +67,22 @@ fn mode_target(current: PickMode, mode: PickMode, toggle: bool) -> PickMode {
 
 impl Entry {
     fn describe(&self, app: &SolveApp) -> Node {
+        Node { id: self.id.clone(), kind: self.kind(app), hints: Hints::default() }
+    }
+
+    fn kind(&self, app: &SolveApp) -> NodeKind {
+        let label_by_id = || Text::Msg { id: MessageId(self.label.into()), args: Default::default() };
         let (checked, action, help) = match self.choice {
+            Choice::Heading => return NodeKind::Text { role: TextRole::Heading, text: label_by_id() },
+            Choice::FilterSummary => {
+                let count = selection_mode::filters_off(app);
+                let value = if count == 0 {
+                    Text::User(String::new())
+                } else {
+                    Text::Msg { id: MessageId("navbar.filters_off".into()), args: [("count".into(), Arg::Integer(count as i64))].into() }
+                };
+                return NodeKind::Readout { label: label_by_id(), value };
+            }
             Choice::Mode { mode, toggle } => {
                 let target = mode_target(app.ui.pick_mode, mode, toggle);
                 let command = ActionRef::Command { id: "select.mode".into(), params: Some(serde_json::json!({"mode":target})) };
@@ -72,21 +95,17 @@ impl Entry {
             Choice::Lasso => (Some(app.ui.lasso_select), ActionRef::Ui(UiAction::Toggle), None),
             Choice::Reset => (None, ActionRef::Ui(UiAction::ApplyPreset), None),
         };
-        Node {
-            id: self.id.clone(),
-            kind: NodeKind::Action(Action {
-                label: message(self.label),
-                icon: self.icon.map(|name| IconRef(name.into())),
-                action,
-                availability: Availability::Enabled,
-                checked,
-                pressed: false,
-                busy: false,
-                help,
-                shortcut: None,
-            }),
-            hints: Hints::default(),
-        }
+        NodeKind::Action(Action {
+            label: message(self.label),
+            icon: self.icon.map(|name| IconRef(name.into())),
+            action,
+            availability: Availability::Enabled,
+            checked,
+            pressed: false,
+            busy: false,
+            help,
+            shortcut: None,
+        })
     }
 }
 
@@ -121,6 +140,7 @@ impl Module<SolveApp> for SelectionFilter {
         }
         let Some(entry) = self.entries.iter().find(|entry| entry.id == intent.node) else { return Outcome::default() };
         match entry.choice {
+            Choice::Heading | Choice::FilterSummary => return Outcome::default(),
             Choice::Mode { mode, toggle } => {
                 let target = mode_target(app.ui.pick_mode, mode, toggle);
                 selection_mode::set(app, target);
