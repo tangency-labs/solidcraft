@@ -2057,8 +2057,17 @@ fn snap_touches(
             let Some(slot) = nodes.get_mut(*e as usize) else {
                 continue;
             };
+            if !can_snap_within_cap(slot, points) {
+                continue;
+            }
+            let before_len = slot.points.len();
             edges::snap(*e as usize, slot, points)?;
-            redo.extend(edge_faces.get(*e as usize).into_iter().flatten().copied());
+            if slot.points.len() > before_len {
+                redo.extend(edge_faces.get(*e as usize).into_iter().flatten().copied());
+            }
+        }
+        if redo.is_empty() {
+            break;
         }
         redo.extend(tangled.iter().copied());
         redo.sort_unstable();
@@ -2214,55 +2223,74 @@ fn winding_number(poly: &[[f64; 2]], pt: [f64; 2]) -> i32 {
     wn
 }
 
-/// Strictly interior point of simple polygon `poly` using ear-cutting from a lexicographically
-/// extreme convex vertex.
+/// Whether snapping `points` into edge `slot` keeps its node count within [`edges::MAX_EDGE_NODES`]
+/// after filtering and parameter deduplication (matching [`edges::snap`]).
+fn can_snap_within_cap(slot: &edges::Nodes, points: &[(f64, Vec3)]) -> bool {
+    let mut params: Vec<f64> = points
+        .iter()
+        .filter(|(t, p)| t.is_finite() && p.is_finite())
+        .map(|(t, _)| *t)
+        .collect();
+    params.sort_unstable_by(f64::total_cmp);
+    params.dedup();
+    slot.points.len().saturating_add(params.len()) <= edges::MAX_EDGE_NODES
+}
+
+/// Strictly interior point of simple polygon `poly` via horizontal scanline across vertex `y`-gaps.
 fn interior_point(poly: &[[f64; 2]]) -> Option<[f64; 2]> {
     let n = poly.len();
-    if n < 3 {
+    if n < 3 || poly.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
         return None;
     }
     if n == 3 {
         let (a, b, c) = (poly.first()?, poly.get(1)?, poly.get(2)?);
-        return Some([(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0]);
+        let pt = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0];
+        return (pt[0].is_finite() && pt[1].is_finite() && winding_number(poly, pt) != 0)
+            .then_some(pt);
     }
-    let cross2 = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
-        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-    };
-    let (idx, prev, curr, next, area) = (0..n)
-        .filter_map(|k| {
-            let prev = *poly.get((k + n - 1) % n)?;
-            let curr = *poly.get(k)?;
-            let next = *poly.get((k + 1) % n)?;
-            let area = cross2(prev, curr, next);
-            (area != 0.0).then_some((k, prev, curr, next, area))
-        })
-        .min_by(|a, b| a.2[0].total_cmp(&b.2[0]).then(a.2[1].total_cmp(&b.2[1])))?;
-    let sign = area.signum();
-    let prev_idx = (idx + n - 1) % n;
-    let next_idx = (idx + 1) % n;
-    let closest = (0..n)
-        .filter(|&j| j != prev_idx && j != idx && j != next_idx)
-        .filter_map(|j| {
-            let q = *poly.get(j)?;
-            if q == prev || q == curr || q == next {
-                return None;
+    let mut ys: Vec<f64> = poly.iter().map(|p| p[1]).collect();
+    ys.sort_unstable_by(f64::total_cmp);
+    ys.dedup();
+    let mut gaps: Vec<(f64, f64)> = ys
+        .windows(2)
+        .filter_map(|w| if let &[a, b] = w { Some((a, b)) } else { None })
+        .collect();
+    gaps.sort_by(|a, b| (b.1 - b.0).total_cmp(&(a.1 - a.0)));
+    for (y_lo, y_hi) in gaps {
+        let y = 0.5 * (y_lo + y_hi);
+        if !(y_lo < y && y < y_hi && y.is_finite()) {
+            continue;
+        }
+        let mut xs: Vec<f64> = Vec::new();
+        for k in 0..n {
+            let (Some(&a), Some(&b)) = (poly.get(k), poly.get((k + 1) % n)) else {
+                continue;
+            };
+            let crosses = (a[1] <= y && b[1] > y) || (b[1] <= y && a[1] > y);
+            if crosses {
+                let x = a[0] + ((y - a[1]) / (b[1] - a[1])) * (b[0] - a[0]);
+                if x.is_finite() {
+                    xs.push(x);
+                }
             }
-            let c1 = cross2(prev, curr, q) * sign;
-            let c2 = cross2(curr, next, q) * sign;
-            let c3 = cross2(next, prev, q) * sign;
-            (c1 >= 0.0 && c2 >= 0.0 && c3 >= 0.0).then(|| {
-                let (dx, dy) = (q[0] - curr[0], q[1] - curr[1]);
-                (dx * dx + dy * dy, q)
+        }
+        xs.sort_unstable_by(f64::total_cmp);
+        let mut spans: Vec<(f64, f64)> = xs
+            .windows(2)
+            .filter_map(|w| match w {
+                &[x0, x1] if x1 > x0 => Some((x0, x1)),
+                _ => None,
             })
-        })
-        .min_by(|a, b| a.0.total_cmp(&b.0));
-    match closest {
-        Some((_, q)) => Some([0.5 * (curr[0] + q[0]), 0.5 * (curr[1] + q[1])]),
-        None => Some([
-            (prev[0] + curr[0] + next[0]) / 3.0,
-            (prev[1] + curr[1] + next[1]) / 3.0,
-        ]),
+            .collect();
+        spans.sort_by(|a, b| (b.1 - b.0).total_cmp(&(a.1 - a.0)));
+        for (x0, x1) in spans {
+            let x = 0.5 * (x0 + x1);
+            if x.is_finite() && winding_number(poly, [x, y]) != 0 {
+                return Some([x, y]);
+            }
+        }
     }
+    None
 }
 
 /// Non-crossing exterior sub-tolerance pinched sub-cycles of `fb` whose `(u, v)` winding opposes
@@ -2405,7 +2433,7 @@ fn snap_inverted_pinches(
             let Some(slot) = nodes.get_mut(*e as usize) else {
                 continue;
             };
-            if slot.points.len().saturating_add(points.len()) > edges::MAX_EDGE_NODES {
+            if !can_snap_within_cap(slot, points) {
                 continue;
             }
             let before_len = slot.points.len();
@@ -2459,6 +2487,39 @@ fn touch_inverted_cycle(
     if m == 0 {
         return None;
     }
+    let pt_key = |q: Vec3| [(q.x + 0.0).to_bits(), (q.y + 0.0).to_bits(), (q.z + 0.0).to_bits()];
+    // Index each receiving edge's existing points once for O(log n) membership tests.
+    let mut edge_pts: HashMap<u32, Vec<[u64; 3]>> = HashMap::new();
+    for &k in cyc {
+        if let Some(&(e, _)) = segs.get(k) {
+            edge_pts.entry(e).or_insert_with(|| {
+                let mut keys: Vec<[u64; 3]> = nodes
+                    .get(e as usize)
+                    .into_iter()
+                    .flat_map(|n| n.points.iter().copied())
+                    .map(pt_key)
+                    .collect();
+                keys.sort_unstable();
+                keys.dedup();
+                keys
+            });
+        }
+    }
+    // Sort finite cycle nodes by `x` so each chord checks only points within `tol` of its bounds.
+    let mut cands: Vec<(Vec3, [Option<u32>; 2], [u64; 3], usize)> = Vec::with_capacity(cyc.len());
+    for (pos, &o) in cyc.iter().enumerate() {
+        let p = *lp.pts.get(o)?;
+        if !p.is_finite() {
+            continue;
+        }
+        let edges_at = [
+            segs.get(o).map(|s| s.0),
+            segs.get((o + m - 1) % m).map(|s| s.0),
+        ];
+        cands.push((p, edges_at, pt_key(p), pos));
+    }
+    cands.sort_unstable_by(|x, y| x.0.x.total_cmp(&y.0.x).then_with(|| x.3.cmp(&y.3)));
+
     let mut best: Option<(f64, u32, u32, Vec<(f64, Vec3)>)> = None;
     for &k in cyc {
         let &(e, j) = segs.get(k)?;
@@ -2471,22 +2532,42 @@ fn touch_inverted_cycle(
         if !(len2 > 0.0) {
             continue;
         }
-        let mut snaps: Vec<(f64, Vec3)> = Vec::new();
-        for &o in cyc {
-            let p = *lp.pts.get(o)?;
-            let edges_at = [
-                segs.get(o).map(|s| s.0),
-                segs.get((o + m - 1) % m).map(|s| s.0),
-            ];
-            if edges_at.contains(&Some(e)) || n.points.contains(&p) {
+        let existing = edge_pts.get(&e);
+        let slice = if tol.is_finite() && tol >= 0.0 {
+            let pad = tol * (1.0 + 1e-12) + 1e-12 * a.x.abs().max(c.x.abs()).max(1.0);
+            let min_x = a.x.min(c.x) - pad;
+            let max_x = a.x.max(c.x) + pad;
+            let lo = cands.partition_point(|cand| cand.0.x < min_x);
+            let hi = cands.partition_point(|cand| cand.0.x <= max_x);
+            cands.get(lo..hi).unwrap_or(&[])
+        } else {
+            cands.as_slice()
+        };
+        let min_y = a.y.min(c.y) - tol;
+        let max_y = a.y.max(c.y) + tol;
+        let min_z = a.z.min(c.z) - tol;
+        let max_z = a.z.max(c.z) + tol;
+        let mut hits: Vec<(usize, f64, Vec3)> = Vec::new();
+        for &(p, edges_at, ref pkey, pos) in slice {
+            if p.y < min_y || p.y > max_y || p.z < min_z || p.z > max_z {
+                continue;
+            }
+            if edges_at.contains(&Some(e))
+                || existing.is_some_and(|keys| keys.binary_search(pkey).is_ok())
+            {
                 continue;
             }
             let f = (p - a).dot(ac) / len2;
             let d = p.dist_to_segment(a, c);
             let t = ta + f * (tc - ta);
-            if f > 0.0 && f < 1.0 && t > ta && t < tc && p != a && p != c && d <= tol
-                && !snaps.iter().any(|(_, q)| *q == p)
-            {
+            if f > 0.0 && f < 1.0 && t > ta && t < tc && p != a && p != c && d <= tol {
+                hits.push((pos, t, p));
+            }
+        }
+        hits.sort_unstable_by_key(|h| h.0);
+        let mut snaps: Vec<(f64, Vec3)> = Vec::with_capacity(hits.len());
+        for (_, t, p) in hits {
+            if !snaps.iter().any(|(_, q)| *q == p) {
                 snaps.push((t, p));
             }
         }

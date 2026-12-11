@@ -145,7 +145,8 @@ fn indexed(m: &MeshObject) -> (Vec<[f64; 3]>, Vec<Tri>) {
 
 /// Make a tessellation watertight: merge vertices closer than `eps` (or bit-equal vertices
 /// including `-0.0` / `+0.0` when `eps <= 0.0` or non-finite) and split triangles at vertices
-/// lying on their open sides (T-junctions between separately meshed faces, when `eps > 0.0`).
+/// lying on their open sides (T-junctions between separately meshed faces, when `eps` is finite
+/// and positive).
 pub fn weld(positions: &[Vec3], triangles: &[[u32; 3]], eps: f64) -> (Vec<Vec3>, Vec<[u32; 3]>) {
     let (v, t, _) = weld_tagged(positions, triangles, &[], eps);
     (v, t)
@@ -168,16 +169,29 @@ pub fn weld_tagged_lines(
     eps: f64,
     lines: &[Vec<Vec3>],
 ) -> (Vec<Vec3>, Vec<[u32; 3]>, Vec<u32>, Vec<Vec<u32>>) {
-    let spatial = eps.is_finite() && eps > 0.0;
+    let is_finite = |p: Vec3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+    let origin = positions.iter().copied().find(|&p| is_finite(p)).unwrap_or(Vec3::ZERO);
+    const MAX_CELL: f64 = 4.5e18;
+    let scaled = |p: Vec3, limit: f64| -> Option<[f64; 3]> {
+        let d = p - origin;
+        let q = [d.x / eps, d.y / eps, d.z / eps];
+        q.into_iter().all(|c| c.is_finite() && c.abs() < limit).then_some(q)
+    };
+    let spatial = eps.is_finite() && eps > 0.0 && positions.iter().all(|&p| !is_finite(p) || scaled(p, MAX_CELL).is_some());
     let mut verts: Vec<Vec3> = Vec::new();
     let mut remap = Vec::with_capacity(positions.len());
     let mut paths: Vec<Vec<u32>>;
     if spatial {
-        // Merge on a grid of cell `eps` (a vertex joins one already in its own or a neighbour cell).
-        let cell = |p: Vec3| [(p.x / eps).round() as i64, (p.y / eps).round() as i64, (p.z / eps).round() as i64];
+        // Merge on a mesh-local grid of cell `eps` so large world translations cannot saturate `i64`.
         let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
         for p in positions {
-            let c = cell(*p);
+            let Some(q) = scaled(*p, MAX_CELL) else {
+                let i = u32::try_from(verts.len()).unwrap_or(u32::MAX);
+                verts.push(*p);
+                remap.push(i);
+                continue;
+            };
+            let c = [q[0].round() as i64, q[1].round() as i64, q[2].round() as i64];
             let mut found = None;
             'search: for dx in -1..=1 {
                 for dy in -1..=1 {
@@ -204,7 +218,8 @@ pub fn weld_tagged_lines(
         }
         // The lines' points: the vertex each was welded to.
         let find = |p: &Vec3| -> Option<u32> {
-            let c = cell(*p);
+            let q = scaled(*p, MAX_CELL + 2.0)?;
+            let c = [q[0].round() as i64, q[1].round() as i64, q[2].round() as i64];
             for dx in -1..=1 {
                 for dy in -1..=1 {
                     for dz in -1..=1 {
@@ -257,10 +272,11 @@ pub fn weld_tagged_lines(
             if pass > 0 {
                 (tris, tags) = cancel_folds(tris, tags);
             }
-            let mut half: HashMap<(u32, u32), usize> = HashMap::new();
+            let mut half: HashMap<(u32, u32), (usize, u32)> = HashMap::new();
             for t in &tris {
-                for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-                    *half.entry((a, b)).or_default() += 1;
+                for (a, b, opp) in [(t[0], t[1], t[2]), (t[1], t[2], t[0]), (t[2], t[0], t[1])] {
+                    let entry = half.entry((a, b)).or_insert((0, opp));
+                    entry.0 += 1;
                 }
             }
             let open: Vec<(u32, u32)> = half.keys().filter(|(a, b)| !half.contains_key(&(*b, *a))).copied().collect();
@@ -282,11 +298,12 @@ pub fn weld_tagged_lines(
                     continue;
                 }
                 // The open-side vertices near the side, in the order of `cand`; all of them when the
-                // grid cannot narrow it down.
+                // grid cannot narrow it down. Exclude the owning triangle's opposite corner.
+                let single_opp = half.get(&(a, b)).and_then(|&(count, opp)| (count == 1).then_some(opp));
                 let looked = near.as_ref().is_some_and(|g| g.around(*pa, *pb, cand.len(), &mut around));
                 let mut on: Vec<(f64, u32)> = if looked { around.as_slice() } else { cand.as_slice() }
                     .iter()
-                    .filter(|v| **v != a && **v != b)
+                    .filter(|v| **v != a && **v != b && Some(**v) != single_opp)
                     .filter_map(|v| {
                         let p = *verts.get(*v as usize)?;
                         let t = (p - *pa).dot(d) / l2;
@@ -309,15 +326,15 @@ pub fn weld_tagged_lines(
             for (t, tag) in tris.iter().zip(&tags) {
                 // Rotate so the split side (if any) is (t0, t1); split one side per pass.
                 let rot = [[t[0], t[1], t[2]], [t[1], t[2], t[0]], [t[2], t[0], t[1]]];
-                match rot.iter().find_map(|r| splits.get(&(r[0], r[1])).map(|s| (r, s))) {
+                match rot.iter().find_map(|r| splits.get(&(r[0], r[1])).filter(|s| s.iter().any(|(_, v)| *v != r[2])).map(|s| (r, s))) {
                     Some((r, s)) => {
                         let mut prev = r[0];
                         for (_, v) in s {
                             if prev != *v && *v != r[2] && r[2] != prev {
                                 next.push([prev, *v, r[2]]);
                                 next_tags.push(*tag);
+                                prev = *v;
                             }
-                            prev = *v;
                         }
                         if prev != r[1] && r[1] != r[2] && r[2] != prev {
                             next.push([prev, r[1], r[2]]);
@@ -2777,7 +2794,24 @@ pub(crate) mod tests {
         let (_, tris, out_tags, _) = weld_tagged_lines(&positions, &triangles, &tags, 0.01, &[]);
         assert!(tris.iter().all(|t| t[0] != t[1] && t[1] != t[2] && t[2] != t[0]), "degenerate split emitted: {tris:?}");
         assert_eq!(tris.len(), out_tags.len());
+        assert_eq!(out_tags.iter().filter(|&&t| t == 7).count(), 1, "sliver triangle 7 must be preserved intact: {out_tags:?}");
         assert_eq!(out_tags.iter().filter(|&&t| t == 8).count(), 2, "side 3-4 splits cleanly into 2 triangles: {out_tags:?}");
         assert!(out_tags.contains(&9));
+
+        // Translated mesh near (1e8, 1e8, 1e8) at small retry tolerance must keep distinct vertices
+        // separate instead of saturating the weld grid.
+        let far = Vec3::new(1e8, 1e8, 1e8);
+        let far_pos = vec![
+            far + Vec3::new(0.0, 0.0, 0.0),
+            far + Vec3::new(1.0, 0.0, 0.0),
+            far + Vec3::new(0.0, 1.0, 0.0),
+            far + Vec3::new(2.0, 0.0, 0.0),
+            far + Vec3::new(2.0, 0.0, 1e-5),
+            far + Vec3::new(3.0, 0.0, 0.0),
+            far + Vec3::new(2.0, 1.0, 0.0),
+        ];
+        let (far_verts, far_tris, _, _) = weld_tagged_lines(&far_pos, &[[0, 1, 2], [4, 5, 6]], &[1, 2], 1e-11, &[]);
+        assert_eq!(far_verts.len(), 7, "distant distinct vertices must not merge at eps=1e-11");
+        assert_eq!(far_tris.len(), 2);
     }
 }

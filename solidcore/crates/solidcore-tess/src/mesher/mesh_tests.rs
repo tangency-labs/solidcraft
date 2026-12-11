@@ -1683,6 +1683,27 @@ fn thin_planar_crescent_brep() -> (brep::Brep, f64) {
     (brep, size)
 }
 
+/// Check consistent outward winding: positive signed enclosed volume and no triangle facing
+/// opposite its surface normals (allowing floating-point roundoff around zero for constant-axis
+/// boundary chord triangles orthogonal to an extruded cylinder's normal).
+fn assert_outward_normals(mesh: &Mesh, welded: &WeldedMesh, what: &str) {
+    let vol = enclosed_volume(welded);
+    assert!(vol > 0.0, "{what}: expected positive outward volume, got {vol}");
+    for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
+        let [a, b, c] = corners(mesh, t);
+        let facet = cross(sub(b, a), sub(c, a));
+        let n = t
+            .iter()
+            .map(|&i| mesh.normals[i as usize])
+            .fold([0.0; 3], |s, n| [s[0] + n.x, s[1] + n.y, s[2] + n.z]);
+        let scale = (dot(facet, facet) * dot(n, n)).sqrt();
+        assert!(
+            dot(facet, n) >= -1e-6 * scale,
+            "{what}: triangle {t:?} of face {f} faces opposite its surface normal: facet {facet:?}, surface {n:?}"
+        );
+    }
+}
+
 /// #20804: a solid whose boolean cut leaves a thin planar crescent (where opposite boundary sides
 /// snap onto an exterior slit across a narrow band of chords) must mesh closed without boundary
 /// refusals across the affected chords (`0.0044`, `0.0051`, `0.0061`).
@@ -1692,11 +1713,12 @@ fn thin_planar_crescent_meshes_without_boundary_refusal() {
     let chord = 0.0061;
     let (plan, stats) = meshed(&brep, &MeshSpec::chord(chord), size, None);
     assert!(stats.unmeshed.is_empty(), "chord {chord}: {:?}", stats.unmeshed);
-    let (_, refused) = plan.evaluate();
+    let (mesh, refused) = plan.evaluate();
     assert!(refused.is_empty(), "chord {chord}: {refused:?}");
     let (welded, refused) = plan.welded().expect("welded");
     assert!(refused.is_empty(), "chord {chord} welded: {refused:?}");
     assert_closed(&welded, &format!("thin planar crescent at chord {chord}"));
+    assert_outward_normals(&mesh, &welded, &format!("thin planar crescent at chord {chord}"));
 }
 
 /// #20804: the same thin planar crescent solid on `PlanarFaces::Shaped` at chord `0.012` must
@@ -1713,6 +1735,7 @@ fn thin_planar_crescent_shaped_chord_0012_has_consistent_winding() {
     let (welded, refused) = plan.welded().expect("welded");
     assert!(refused.is_empty(), "chord {chord} welded: {refused:?}");
     assert_closed(&welded, &format!("thin planar crescent at chord {chord}"));
+    assert_outward_normals(&mesh, &welded, &format!("thin planar crescent at chord {chord}"));
 
     // Check exact bit-equality edge winding across the entire evaluated mesh too.
     let mut bit_map: BTreeMap<[u64; 3], u32> = BTreeMap::new();

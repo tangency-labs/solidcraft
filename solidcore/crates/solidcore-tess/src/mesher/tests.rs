@@ -1499,4 +1499,18 @@ fn inverted_pinch_cycles_detects_inside_out_lobe_and_ignores_valid_pinches() {
         inverted_exterior_pinch_cycles(&plane, &make_boundary(&annulus), 10.0).is_empty(),
         "valid slit-connected CW hole inside outer CCW loop must not be flagged"
     );
+
+    // 6. Non-convex polygon whose old closest-ear chord fell outside at winding 0 still gets
+    // a strictly interior point.
+    let recess = [
+        [0.0, 0.0],
+        [1.0, -100.0],
+        [0.1, -5.0],
+        [0.1, 5.0],
+        [0.8, 0.0],
+        [2.0, 8.0],
+        [1.0, 100.0],
+    ];
+    let pt = interior_point(&recess).expect("non-convex recess must produce an interior witness");
+    assert_ne!(winding_number(&recess, pt), 0, "witness {pt:?} fell outside polygon");
 }
