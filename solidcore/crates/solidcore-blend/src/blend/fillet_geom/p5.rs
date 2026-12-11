@@ -416,7 +416,7 @@ fn continued_curved_seam(
     };
     let (Some(rail), Some(uv)) = (
         b.face(rail_face)?.surface.as_ref(),
-        eu1::uv_trim_curve_pointer(b, rail_use)?,
+        eu1::uv_trim_curve(b, rail_use)?.0,
     ) else {
         return Ok(None);
     };
