@@ -20,13 +20,15 @@ pub(crate) struct Rows<'a> {
     pub(crate) typed: Option<(&'a mut String, &'a mut String)>,
     /// The tag shows a revision whose row is gone: its text can't be changed.
     pub(crate) lost: bool,
+    /// Why the size typed is refused, if it is: OK waits, and the card says why.
+    pub(crate) refused: Option<&'a str>,
 }
 
 /// The tool's card while placing (`placing`: Finish only, D08), else a placed tag's, with Cancel
 /// and OK.
 pub(crate) fn card(app: &mut SolveApp, ctx: &egui::Context, placing: bool, rows: Rows<'_>) -> Option<Action> {
     let title = tr!("ui.drawing_panel.revision_tag");
-    let Rows { note, typed, lost } = rows;
+    let Rows { note, typed, lost, refused } = rows;
     let body = |_: &mut SolveApp, body: &mut crate::dialogs::tool_body::DesktopToolBody<'_>| {
         let mut fields = vec![Field::hint("drawing_revision_tag_note", note)];
         if let Some((size, text)) = typed {
@@ -40,10 +42,13 @@ pub(crate) fn card(app: &mut SolveApp, ctx: &egui::Context, placing: bool, rows:
                 fields.push(Field::hint("drawing_revision_tag_text_hint", tr!("ui.drawing_revision_tag.text_hint")));
             }
         }
+        if let Some(why) = refused {
+            fields.push(Field::error_status("refused", why));
+        }
         body.fields(fields);
     };
     if placing {
         return drawing_tool_panel::placing(app, ctx, CARD, COMMAND, title, None, body);
     }
-    drawing_tool_panel::show(app, ctx, Card { key: CARD, command: COMMAND, title, actions: ToolActions::confirm(true) }, body)
+    drawing_tool_panel::show(app, ctx, Card { key: CARD, command: COMMAND, title, actions: ToolActions::confirm(refused.is_none()) }, body)
 }

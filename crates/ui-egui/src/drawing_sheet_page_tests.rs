@@ -2861,6 +2861,39 @@ fn a_lost_revision_tags_text_field_is_off() {
     assert_eq!((tags(&h)[0].text.clone(), h.app.session.undo.len()), (None, steps));
 }
 
+/// A size that isn't a number of millimetres is refused in the tag's card, in the card's own words,
+/// before anything is sent: OK waits, the card stays open and the tag keeps its size. With the tool
+/// in hand, a click then places nothing. (The card used to send the text on, and the command's
+/// reply, "`set.size_mm` must be f64", was all the user saw.)
+#[test]
+fn a_revision_tag_size_that_is_no_number_is_refused_in_its_card() {
+    let (mut h, [_, newest]) = revised_sheet();
+    tag_at(&mut h, newest, [300.0, 200.0]);
+    h.frames(60);
+    h.step(&json!({"click": on_screen(300.0, 200.0), "double": true})).unwrap();
+    h.frames(3);
+    let steps = h.app.session.undo.len();
+    let why = format!("dialog:status:{}", tr!("ui.drawing_parts_list.number"));
+    for bad in ["abc", "NaN", "inf", "1e400", "9".repeat(400).as_str()] {
+        retype(&mut h, "drawing:revision_tag:size", bad);
+        assert!(crate::scenario::rect_of(&why).is_some(), "{bad}: the card says why");
+        h.step(&json!({"widget": tr!("ui.heading_ok")})).unwrap();
+        h.frames(2);
+        assert_eq!(crate::drawing_workspace::inspector_title(&h.app), tr!("ui.drawing_panel.revision_tag"), "{bad}: OK waits");
+        assert_eq!((tags(&h)[0].size_mm, h.app.session.undo.len(), status(&h)), (8.3, steps, None), "{bad}");
+    }
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.revision.tag.add.planned"));
+    h.frames(4);
+    retype(&mut h, "drawing:revision_tag:size", "abc");
+    assert!(crate::scenario::rect_of(&why).is_some(), "the placing card says why");
+    h.frames(30);
+    h.step(&json!({"click": on_screen(60.0, 250.0)})).unwrap();
+    h.frames(2);
+    assert_eq!((tags(&h).len(), h.app.session.undo.len(), status(&h)), (1, steps, None), "a click places nothing");
+}
+
 /// One double-click on empty paper with the tool in hand places one tag, not one for each click.
 #[test]
 fn a_double_click_with_the_tag_tool_on_places_one_tag() {
