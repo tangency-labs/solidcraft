@@ -666,24 +666,34 @@ fn numbered(b: &Body, sb: &Brep, order: Option<&Order>, faces: &[usize]) -> Resu
 }
 
 /// The SMLib face of each face `faces` of `b`, where SMLib numbers its faces apart from `b`'s
-/// record (an import that re-shared topology): the SMLib face whose own inside point lies on it.
+/// record (an import that re-shared topology): the SMLib face whose own inside point lies on it
+/// ([`one_each`]).
 fn numbered_apart(op: &str, b: &Body, sb: &Brep, faces: &[usize]) -> Result<Vec<usize>> {
     let inside = sb.face_points().map_err(|e| failed(op, "a point inside each face", e))?;
     let reach = exact_pick_reach(b);
-    let mut found: Vec<Option<usize>> = vec![None; faces.len()];
-    for (j, p) in inside.iter().enumerate() {
-        if found.iter().all(Option::is_some) {
-            break;
-        }
-        if let Some(g) = b.face_within(Vec3::new(p[0], p[1], p[2]), reach)? {
-            for (slot, f) in found.iter_mut().zip(faces) {
-                if *f == g {
-                    slot.get_or_insert(j);
-                }
-            }
-        }
+    let mut on = Vec::new();
+    for p in &inside {
+        on.push(b.face_within(Vec3::new(p[0], p[1], p[2]), reach)?);
     }
-    faces.iter().zip(found).map(|(f, j)| j.ok_or_else(|| KernelError::Failed(format!("{op}: face {f} has no face in SMLib's numbering")))).collect()
+    one_each(op, &on, faces)
+}
+
+/// The SMLib face of each face `faces`, from `on`, the face of `b` each SMLib face's inside point
+/// lies on (by SMLib's number). Each face must be met by exactly one SMLib face: none, or two (a
+/// point that fell on a neighbour, as one on a tip's edge can), is refused rather than guessed,
+/// so a draft never tilts a face it wasn't asked to.
+pub(crate) fn one_each(op: &str, on: &[Option<usize>], faces: &[usize]) -> Result<Vec<usize>> {
+    faces
+        .iter()
+        .map(|&f| {
+            let mut meeting = on.iter().enumerate().filter(|(_, g)| **g == Some(f)).map(|(j, _)| j);
+            match (meeting.next(), meeting.next()) {
+                (Some(j), None) => Ok(j),
+                (None, _) => Err(KernelError::Failed(format!("{op}: face {f} has no face in SMLib's numbering"))),
+                (Some(_), Some(_)) => Err(KernelError::Failed(format!("{op}: face {f} matches more than one face in SMLib's numbering"))),
+            }
+        })
+        .collect()
 }
 
 /// The draft of the faces `picked` of `b` (`sb` its SMLib form, `order` its numbering) about

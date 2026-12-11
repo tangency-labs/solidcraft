@@ -1159,4 +1159,21 @@ mod smlib {
         let measured = volume(&final_body);
         assert!((measured - expected).abs() / expected < 1e-10, "measured={measured} expected={expected}");
     }
+
+    /// Faces given by number to a body SMLib numbers apart: each wanted face must be met by
+    /// exactly one SMLib face's inside point. Met once, it's that SMLib face; not met, or met by
+    /// two (a point that fell on a neighbour), the draft is refused rather than guessed.
+    #[test]
+    fn numbered_faces_match_one_smlib_face_each_or_are_refused() {
+        use crate::offset_backend::one_each;
+        // SMLib faces 0..4 lie on body faces 2, 0, 3, (none), 1
+        let on = [Some(2), Some(0), Some(3), None, Some(1)];
+        assert_eq!(one_each("draft", &on, &[0, 3, 1]).unwrap(), vec![1, 2, 4]);
+        assert!(one_each("draft", &on, &[4]).is_err(), "no SMLib face lies on face 4");
+        // a second SMLib face whose point fell on face 3 makes face 3 ambiguous
+        let twice = [Some(2), Some(0), Some(3), Some(3), Some(1)];
+        let e = one_each("draft", &twice, &[3]).unwrap_err().to_string();
+        assert!(e.contains("more than one"), "{e}");
+        assert_eq!(one_each("draft", &twice, &[0, 2]).unwrap(), vec![1, 0]);
+    }
 }
