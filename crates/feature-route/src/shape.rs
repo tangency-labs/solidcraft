@@ -2739,6 +2739,38 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "the scale record, the review's own counterexample: a 502 mm cable's interval answer carries 7.4 mm of penetration through the wall - the gates' tolerances and window scale with the fixture, not the physics. Fix before ready"]
+    fn the_scale_record_a_long_cables_interval_penetrates() {
+        // 对抗审查的最小对照：500mm 线缆、同 R20 局部几何（深 3mm 凹坑）——
+        // 闸门容差 0.005*500 = 2.5mm 会放过什么？
+        let r = 20.0;
+        let chord = 2.0 * r * (std::f64::consts::FRAC_PI_2).sin();
+        let bulge = r - (r * r - chord * chord / 4.0).sqrt();
+        // 长路线：两端锚相距 480，中段凹坑几何同 R20（用大半径弧近似）
+        // 直接复用 r20 放大：锚距离 ×16、长度 ×16 —— 局部曲率变小，凹坑同深
+        let k = 16.0;
+        let anchors = vec![
+            ShapeAnchor { point: v(-10.0 * k, 10.0 * k, 12.0), hold: Hold::Tied, direction: Some(v(1.0, 0.0, 0.0)) },
+            ShapeAnchor { point: v(10.0 * k, 30.0 * k, 12.0), hold: Hold::Tied, direction: Some(v(0.0, 1.0, 0.0)) },
+        ];
+        let lengths = vec![10.0 * std::f64::consts::PI * k];
+        let inv = 1.0 / 2.0f64.sqrt();
+        let wall = Wall::Plane { point: v(0.0, 20.0 * k, 12.0) + v(inv, -inv, 0.0) * 2.0 * k, normal: v(-inv, inv, 0.0) };
+        let solved = shape_with_wall(&anchors, &lengths, None, &wall, ShapeOptions::default());
+        match solved {
+            Ok(w) => {
+                // The record: at this scale the answer is an interval whose free arcs dip
+                // millimetres through the wall outside the gate's window. The short
+                // fixtures never show it; the scaled one does. (Run with --nocapture.)
+                let touch = w.contact.expect("an interval at this scale");
+                let worst = w.shape.spans.iter().flat_map(|sp| sp.points.iter()).map(|p| wall.clearance(*p)).fold(f64::INFINITY, f64::min);
+                eprintln!("the scale record: contact {}..{}, worst clearance {worst:.4} mm", touch.first, touch.last);
+            }
+            Err(e) => panic!("the scale record expected the interval answer, got {e:?}"),
+        }
+    }
+
+    #[test]
     fn the_stretch_rests_node_by_node_not_two_touches_spanned() {
         // The stretch the reply names is one the cable rests on, every node between its ends
         // on the wall's surface — not two touches with a hovering middle spanned as one
