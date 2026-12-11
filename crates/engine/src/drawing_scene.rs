@@ -222,6 +222,8 @@ pub struct HatchState {
     pub angle: f64,
     /// Its lines' spacing on paper, in millimetres.
     pub spacing_mm: f64,
+    /// The material whose hatch it is drawn with (#30410); none for plain lines.
+    pub material: Option<String>,
     /// Painted solid: too thin to hatch.
     pub filled: bool,
     /// How many hatch lines it drew.
@@ -1587,7 +1589,11 @@ fn draw(
         styles.leave_shaded_to_pictures(&mut lines);
         let phantom = drawn_overlays().filter(|(_, set)| !set.bodies.is_empty()).map(overlaid).collect::<Result<Vec<_>>>()?;
         let hatched = match &view.cut {
-            Some(cut) => crate::drawing_view::hatches(&set, cut, &frame, view.line_group.value),
+            Some(cut) => {
+                let list = view.material_hatches.as_deref().map_or(&[][..], Vec::as_slice);
+                let material = |body: &str| s.doc.resolved_body_material(body).map(str::to_string);
+                crate::drawing_view::hatches_by_material(&set, cut, &frame, view.line_group.value, list, &material)
+            }
             None => crate::drawing_view::Hatching::default(),
         };
         let outlines = if styles.display == VisualStyle::Shaded {
@@ -1664,7 +1670,12 @@ fn draw(
                 let name = set.bodies.get(*at).map_or("a body", |b| b.body.as_str());
                 format!("{name}: {why}")
             });
-            let says = why.clone().into_iter().chain(refused).chain(doubted).reduce(|a, b| format!("{a}; {b}"));
+            // A body of a listed material drawn with plain lines, too.
+            let plain = hatched.plain.iter().map(|(at, why)| {
+                let name = set.bodies.get(*at).map_or("a body", |b| b.body.as_str());
+                format!("{name} has plain lines: {why}")
+            });
+            let says = why.clone().into_iter().chain(refused).chain(doubted).chain(plain).reduce(|a, b| format!("{a}; {b}"));
             let hatches = hatched
                 .bodies
                 .iter()
@@ -1672,6 +1683,7 @@ fn draw(
                     body: set.bodies.get(h.shown).map(|b| b.body.clone()).unwrap_or_default(),
                     angle: h.angle,
                     spacing_mm: h.spacing_mm,
+                    material: h.material.clone(),
                     filled: h.filled,
                     strokes: h.strokes.len(),
                 })

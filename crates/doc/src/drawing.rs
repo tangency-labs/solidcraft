@@ -87,6 +87,7 @@ pub mod hole_callout;
 pub mod image;
 pub mod length_format;
 pub mod line_maths;
+pub mod material_hatch;
 pub mod measure;
 mod newer;
 pub mod note;
@@ -254,6 +255,10 @@ pub struct Drawing {
     /// Imported or original pattern snapshots; names need not be unique.
     #[serde(default, skip_serializing_if = "Vec::is_empty", serialize_with = "fill::serialize_patterns")]
     pub patterns: Vec<Arc<PatternSnapshot>>,
+    /// The hatch a section view gives each cut part of a listed material
+    /// ([`material_hatch`]). Saved only when the list has an entry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub material_hatches: Vec<material_hatch::MaterialHatch>,
     /// Set when a newer SolidCraft saved the file this came from.
     #[serde(skip)]
     pub newer_file: Option<Arc<NewerDrawing>>,
@@ -288,6 +293,7 @@ const RECORD_FIELDS: &[&str] = &[
     "sketches",
     "fills",
     "patterns",
+    "material_hatches",
     "tables",
     "notes",
     "centre_marks",
@@ -551,6 +557,7 @@ impl Drawing {
             sketches: Vec::new(),
             fills: Vec::new(),
             patterns: Vec::new(),
+            material_hatches: Vec::new(),
         };
         drawing.validate()?;
         Ok(drawing)
@@ -968,6 +975,7 @@ impl Drawing {
             require(is_length_unit(unit), || "the drawing's unit is not a length unit (such as `mm` or `in`)".into())?;
         }
         require(self.length_format.validate().is_ok(), || "the drawing's length format rounds to 1/2, 1/4, 1/8, 1/16, 1/32 or 1/64".into())?;
+        material_hatch::validate_list(&self.material_hatches).map_err(DocError::Invalid)?;
         for record in &self.sketches {
             require(self.sketch_sheet(record).is_some(), || "drawing sketch owner is not one of this drawing's sheets or views".into())?;
         }
@@ -1318,6 +1326,8 @@ struct DrawingWire<'a> {
     fills: Vec<Arc<SketchFill>>,
     #[serde(default)]
     patterns: Vec<Arc<PatternSnapshot>>,
+    #[serde(default)]
+    material_hatches: Vec<material_hatch::MaterialHatch>,
     #[serde(borrow, default, deserialize_with = "deserialize_present_raw")]
     image_files: Option<&'a serde_json::value::RawValue>,
     #[serde(borrow, default, deserialize_with = "deserialize_present_raw")]
@@ -1363,6 +1373,7 @@ impl DrawingWire<'_> {
             sketches: self.sketches,
             fills: self.fills,
             patterns: self.patterns,
+            material_hatches: self.material_hatches,
             newer_file: None,
             load_warnings: Vec::new(),
         };

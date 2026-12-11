@@ -1,0 +1,42 @@
+{
+  "en": {
+    "cmd.drawing.material_hatch.list": "List Material Hatches",
+    "cmd.drawing.material_hatch.remove": "Remove Material Hatch",
+    "cmd.drawing.material_hatch.set": "Set Material Hatch"
+  },
+  "ar": {
+    "cmd.drawing.material_hatch.list": "عرض تهشيرات المواد",
+    "cmd.drawing.material_hatch.remove": "إزالة تهشير المادة",
+    "cmd.drawing.material_hatch.set": "تعيين تهشير المادة"
+  },
+  "de": {
+    "cmd.drawing.material_hatch.list": "Werkstoffschraffuren auflisten",
+    "cmd.drawing.material_hatch.remove": "Werkstoffschraffur entfernen",
+    "cmd.drawing.material_hatch.set": "Werkstoffschraffur festlegen"
+  },
+  "he": {
+    "cmd.drawing.material_hatch.list": "הצגת קווקווי חומרים",
+    "cmd.drawing.material_hatch.remove": "הסרת קווקוו חומר",
+    "cmd.drawing.material_hatch.set": "הגדרת קווקוו חומר"
+  },
+  "ja": {
+    "cmd.drawing.material_hatch.list": "材料ハッチングの一覧",
+    "cmd.drawing.material_hatch.remove": "材料ハッチングを削除",
+    "cmd.drawing.material_hatch.set": "材料ハッチングを設定"
+  },
+  "ko": {
+    "cmd.drawing.material_hatch.list": "재료 해칭 목록",
+    "cmd.drawing.material_hatch.remove": "재료 해칭 제거",
+    "cmd.drawing.material_hatch.set": "재료 해칭 설정"
+  },
+  "vi": {
+    "cmd.drawing.material_hatch.list": "Liệt kê mặt cắt vật liệu",
+    "cmd.drawing.material_hatch.remove": "Xóa mặt cắt vật liệu",
+    "cmd.drawing.material_hatch.set": "Đặt mặt cắt vật liệu"
+  },
+  "zh": {
+    "cmd.drawing.material_hatch.list": "列出材料剖面线",
+    "cmd.drawing.material_hatch.remove": "删除材料剖面线",
+    "cmd.drawing.material_hatch.set": "设置材料剖面线"
+  }
+}

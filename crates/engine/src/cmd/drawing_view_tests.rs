@@ -6608,6 +6608,110 @@ fn hatch_lines_end_on_the_true_outline_within_the_flattening() {
     }
 }
 
+/// Section view `id`'s hatching as its sheet draws it ([`drawn_hatches`]), each part of a material
+/// the drawing gives a hatch drawn with that hatch's pattern (#30410).
+fn drawn_material_hatches(s: &Session, id: u64) -> (ShownSet, crate::drawing_view::Hatching) {
+    let view = crate::drawing_view::drawn_view(s, s.drawing("test").unwrap(), id).unwrap();
+    let shown = crate::drawing_view::shown(s);
+    let (set, extents) = crate::drawing_view::measured(&shown, &view).unwrap();
+    let frame = crate::drawing_view::view_frame(&view, &extents.model, Vec2::ZERO, "test").unwrap();
+    let list = view.material_hatches.as_deref().map_or(&[][..], Vec::as_slice);
+    let material = |body: &str| s.doc.resolved_body_material(body).map(str::to_string);
+    let hatching = crate::drawing_view::hatches_by_material(&set, view.cut.as_ref().unwrap(), &frame, view.line_group.value, list, &material);
+    (set.into_owned(), hatching)
+}
+
+/// The directions a hatch's strokes run on paper, in degrees from 0 up to 180, each once.
+fn stroke_directions(h: &crate::drawing_view::BodyHatch) -> Vec<i64> {
+    let mut out: Vec<i64> = h
+        .strokes
+        .iter()
+        .map(stroke_ends)
+        .map(|(a, b)| ((b - a).y.atan2((b - a).x).to_degrees().rem_euclid(180.0).round() as i64) % 180)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// A cabinet in section (#30410): two plywood panels that touch, an MDF panel apart from them and a
+/// part with no material. The drawing gives plywood the 45° lines at twice their spacing, turned 30°,
+/// and MDF the crossed lines. Each plywood panel is drawn with plywood's pattern, the touching one
+/// told apart by a quarter turn or another spacing as plain lines are; the MDF panel has both
+/// directions of the crossed lines; the part with no material keeps plain lines. Every line stays on
+/// its own cut face. Removed, plywood's parts go back to plain lines. The list is saved with the
+/// drawing, kept by a template made from it, and a name the list doesn't have is refused.
+#[test]
+fn a_section_hatches_each_part_by_its_materials_hatch() {
+    let mut s = Session::default();
+    let block = |s: &mut Session, x: f64, name: &str| {
+        run(s, "solid.box", json!({"length": 30, "width": 20, "height": 20, "corner": [x, 0, 0], "operation": "new", "body_name": name}));
+    };
+    block(&mut s, 0.0, "Side");
+    block(&mut s, 30.0, "Shelf");
+    block(&mut s, 80.0, "Back");
+    block(&mut s, 130.0, "Pin");
+    run(&mut s, "material.create", json!({"name": "Plywood", "density_g_cm3": 0.6}));
+    run(&mut s, "material.create", json!({"name": "MDF", "density_g_cm3": 0.75}));
+    run(&mut s, "material.assign", json!({"bodies": ["Side", "Shelf"], "material": "Plywood"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Back"], "material": "MDF"}));
+    let (mut s, cut) = front_section(s, &[[-10.0, 10.0], [170.0, 10.0]]);
+
+    // With no list, every part has plain lines.
+    let (set, plain) = drawn_material_hatches(&s, cut);
+    assert!(plain.bodies.iter().all(|h| h.material.is_none()), "{plain:?}");
+    let plain_side = hatch_of(&set, &plain.bodies, "Side").clone();
+
+    let set_reply = run(&mut s, "drawing.material_hatch.set", json!({"material": "plywood", "pattern": "lines_45", "scale": 2, "angle_deg": 30}));
+    assert_eq!(set_reply["material_hatches"][0]["material"], json!("plywood"), "{set_reply}");
+    run(&mut s, "drawing.material_hatch.set", json!({"material": "MDF", "pattern": "cross_hatch", "scale": 3}));
+    let listed = run(&mut s, "drawing.material_hatch.list", json!({}));
+    assert_eq!(listed["material_hatches"].as_array().map(Vec::len), Some(2), "{listed}");
+
+    let (set, hatching) = drawn_material_hatches(&s, cut);
+    assert_eq!((&hatching.refused, &hatching.plain), (&vec![], &vec![]), "{hatching:?}");
+    let (side, shelf) = (hatch_of(&set, &hatching.bodies, "Side"), hatch_of(&set, &hatching.bodies, "Shelf"));
+    let (back, pin) = (hatch_of(&set, &hatching.bodies, "Back"), hatch_of(&set, &hatching.bodies, "Pin"));
+    for h in [side, shelf, back, pin] {
+        assert!(!h.filled && h.strokes.len() >= 3, "{h:?}");
+        assert_hatching_inside(h);
+    }
+    assert_eq!((side.material.as_deref(), shelf.material.as_deref()), (Some("plywood"), Some("plywood")));
+    assert_eq!((back.material.as_deref(), pin.material.as_deref()), (Some("MDF"), None));
+    // Plywood's lines run at 45° + 30°, or a quarter turn further on a touching panel, at 2 mm or a
+    // plain hatch's other spacings of 2 mm.
+    for h in [side, shelf] {
+        assert!(stroke_directions(h) == [75] || stroke_directions(h) == [165], "{:?}", stroke_directions(h));
+        assert!([2.0, 1.2, 3.2].iter().any(|mm| (h.spacing_mm - mm).abs() < 1e-9), "{h:?}");
+    }
+    assert_ne!((side.angle, side.spacing_mm), (shelf.angle, shelf.spacing_mm), "touching panels are told apart");
+    assert_eq!(stroke_directions(back), [45, 135]);
+    assert!(stroke_directions(pin) == [45] || stroke_directions(pin) == [135], "{:?}", stroke_directions(pin));
+
+    // The list is saved with the drawing and kept by a template made from it.
+    let saved = s.drawing("test").unwrap().to_json().unwrap();
+    assert!(saved.contains(r#""material_hatches""#), "{saved}");
+    let template = solidcraft_doc::drawing::template::from_drawing(s.drawing("test").unwrap()).unwrap();
+    assert_eq!(template.material_hatches.len(), 2);
+
+    // Refused: a material with no hatch to remove, an unknown pattern, a bad scale. Nothing changes.
+    for (id, p) in [
+        ("drawing.material_hatch.remove", json!({"material": "Oak"})),
+        ("drawing.material_hatch.set", json!({"material": "Oak", "pattern": "zigzag"})),
+        ("drawing.material_hatch.set", json!({"material": "Oak", "pattern": "lines_45", "scale": 0})),
+        ("drawing.material_hatch.set", json!({"material": "Oak", "pattern": "lines_45", "angle_deg": f64::MAX})),
+        ("drawing.material_hatch.set", json!({"material": " ", "pattern": "lines_45"})),
+    ] {
+        assert!(s.execute(id, &p).is_err(), "{id} {p}");
+    }
+    assert_eq!(s.drawing("test").unwrap().material_hatches.len(), 2);
+
+    run(&mut s, "drawing.material_hatch.remove", json!({"material": "PLYWOOD"}));
+    let (set, after) = drawn_material_hatches(&s, cut);
+    let side = hatch_of(&set, &after.bodies, "Side");
+    assert_eq!((side.material.as_ref(), side.angle, side.spacing_mm), (None, plain_side.angle, plain_side.spacing_mm));
+}
+
 /// A view turned on its sheet (#13044) turns its box about its centre: a quarter turn swaps the
 /// box's width and height. It saves its turn, inspect and the edit's reply say it, and it gets its
 /// letter, its label reading the angle. Turned while lined up with it, the right view is placed apart

@@ -63,6 +63,7 @@ mod drawing_fill;
 pub(crate) mod drawing_gdt;
 mod drawing_hardware_callout;
 mod drawing_image;
+mod drawing_material_hatch;
 mod drawing_model_dimensions;
 mod drawing_note;
 mod drawing_object;
@@ -981,6 +982,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_file::COMMANDS.iter());
     v.extend(export_stamp::COMMANDS.iter());
     v.extend(drawing_fill::COMMANDS.iter());
+    v.extend(drawing_material_hatch::COMMANDS.iter());
     v.extend(drawing_revision::COMMANDS.iter());
     v.extend(drawing_table::COMMANDS.iter());
     v.extend(drawing_template_import::COMMANDS.iter());

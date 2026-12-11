@@ -30,6 +30,7 @@ use solidcraft_geom::revision::RevisionRecord;
 use solidcraft_geom::title_block::{self, CellKind, TitleBlock};
 
 use super::image::ImageFile;
+use super::material_hatch::same_material;
 use super::note::{Anchor, Note};
 use super::sketch::{Owner, SheetSketch};
 use super::table::Kind;
@@ -291,6 +292,15 @@ pub fn apply(drawing: &Drawing, template: &Drawing, id_source: &mut IdSource) ->
         sheet.border = from.border;
         let lost = sheet.set_title_block(block);
         changed.push(Restyled { sheet: sheet.id, paper, border, title_block, format, lost });
+    }
+    // The template's material hatches come along: one for a material the drawing lists already
+    // replaces the drawing's, so a shop's changed hatch reaches an older drawing. The drawing's own
+    // others stay.
+    for hatch in &template.material_hatches {
+        match d.material_hatches.iter_mut().find(|own| same_material(&own.material, &hatch.material)) {
+            Some(own) => *own = hatch.clone(),
+            None => d.material_hatches.push(hatch.clone()),
+        }
     }
     // A logo goes with the block that showed it.
     d.drop_unused_images();
