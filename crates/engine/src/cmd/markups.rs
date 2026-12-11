@@ -388,7 +388,12 @@ fn capture(s: &Session, p: &Value, cmd: &str) -> Result<Option<Anchor>> {
     if let Some(feature) = p.get("feature").filter(|v| !v.is_null()) {
         let f = match feature {
             Value::Number(n) => n.as_u64().and_then(|id| s.doc.features.iter().find(|f| f.id == id)),
-            Value::String(t) => s.doc.features.iter().find(|f| f.name == *t),
+            // By the rule every name lookup follows (#11258, #28953): a name several features
+            // share is refused with their ids, never read as the first of them.
+            Value::String(t) => s.doc.find_one_feature_in(t, Some(s.active_component), |_| true).map_err(|ids| {
+                let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                bad(cmd, format!("several features are called `{t}` (ids {ids}): give the feature's id"))
+            })?,
             _ => None,
         }
         .ok_or_else(|| bad(cmd, "`feature` must name a feature of the timeline, by id or name"))?;

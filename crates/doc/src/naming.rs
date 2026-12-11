@@ -225,7 +225,7 @@ impl NameCell {
         {
             let stem = format!("{old}:face:");
             let faces = names.faces.iter().map(|n| n.strip_prefix(&stem).map_or_else(|| n.clone(), |k| format!("{new}:face:{k}"))).collect();
-            let mut cell = Self::saved(Arc::new(crate::history_names::Names { faces: Arc::new(faces), info: names.info.clone() }), self.saved_depth);
+            let mut cell = Self::saved(Arc::new(crate::history_names::Names::new(faces, names.info.clone())), self.saved_depth);
             cell.lineage = self.lineage.clone();
             return cell;
         }
@@ -863,6 +863,18 @@ fn resolve_names_no_mesh(b: &ModelBody, limit: usize) -> Option<Arc<Names>> {
     Some(derived)
 }
 
+/// Whether a feature of this kind makes a new body on its own, so that the body, until a later
+/// feature changes it, carries only that feature's faces: a box, an extrusion or a solid loft
+/// (#25084). [`NameCell::cached_construction`] keeps it for a body the cache detaches.
+pub(crate) fn makes_body_alone(kind: &FeatureKind) -> bool {
+    matches!(
+        kind,
+        FeatureKind::Box { operation: crate::Operation::NewBody, .. }
+            | FeatureKind::Extrude { operation: crate::Operation::NewBody, .. }
+            | FeatureKind::Loft { operation: crate::Operation::NewBody, .. }
+    )
+}
+
 /// Returns a detached `NameCell` for storing `b` inside `EvalCache` without pinning
 /// `NamingOrigin::before` or `copy_of` chains, when `b`'s exact names can be materialized
 /// without meshing and no downstream compatibility path needs its live `origin`.
@@ -878,13 +890,7 @@ pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
     resolve_names_no_mesh(b, 16)?;
     let cached_construction = b.names.cached_construction.or_else(|| {
         let o = b.names.origin.as_ref()?;
-        (o.feature.id == b.feature
-            && matches!(
-                &o.feature.kind,
-                FeatureKind::Box { operation: crate::Operation::NewBody, .. } | FeatureKind::Extrude { operation: crate::Operation::NewBody, .. }
-            )
-            && o.before.body(&b.name).is_none())
-        .then_some(o.feature.id)
+        (o.feature.id == b.feature && makes_body_alone(&o.feature.kind) && o.before.body(&b.name).is_none()).then_some(o.feature.id)
     });
     Some(NameCell {
         origin: None,
@@ -1443,7 +1449,7 @@ pub fn edge_names(b: &ModelBody) -> Vec<String> {
 }
 
 /// Names of a body's edges from its faces' names `faces`.
-fn edge_names_from(b: &ModelBody, faces: &[String]) -> Vec<String> {
+pub(crate) fn edge_names_from(b: &ModelBody, faces: &[String]) -> Vec<String> {
     let name = |fs: &[u32]| {
         let mut n: Vec<&str> = fs.iter().filter_map(|f| faces.get(*f as usize).map(String::as_str)).collect();
         n.sort();

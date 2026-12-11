@@ -931,7 +931,7 @@ pub enum PaperLine {
     Dimension,
     /// Dimension text.
     DimensionText,
-    /// Note text and leaders.
+    /// Note text, in the dimension text's colour (a note's leader takes the dimension lines').
     Note,
 }
 
@@ -1458,7 +1458,7 @@ pub struct Tokens {
     /// does. Each colour stays apart from the others and from the ink for normal vision and for
     /// every colour vision mode, so no mode changes them, and reads on its paper (WCAG: 3:1 for a
     /// line, 4.5:1 for text). The line types still carry the meaning: a colour is extra help (D26
-    /// of #13159).
+    /// of #13159). The values are [`solidcraft_color::SheetLines`], which the paper writers read too.
     pub paper_lines: [Color32; 5],
     pub paper_dark_lines: [Color32; 5],
     /// Interference: the clash fill, before its shading.

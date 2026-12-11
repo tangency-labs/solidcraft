@@ -168,7 +168,8 @@ fn bounded_display(display: &Display, logical: &Cage, unowned_face: Option<u32>)
 /// Remove only the coordinate fields the existing target commands may change.
 /// Everything else, including private cap ownership/retired slots, is compared
 /// with the locally captured source before accepting a materialized result.
-fn structure(definition: &doc::forms::Definition) -> Result<Value> {
+/// `turned`: the source's mirror plane stands on no coordinate axis.
+fn structure(definition: &doc::forms::Definition, turned: bool) -> Result<Value> {
     let mut value = serde_json::to_value(definition).map_err(error)?;
     let object = value.as_object_mut().ok_or_else(|| error("invalid Form transform source"))?;
     object.remove("placement");
@@ -177,6 +178,12 @@ fn structure(definition: &doc::forms::Definition) -> Result<Value> {
     }
     if let Some(symmetry) = object.get_mut("symmetry").and_then(Value::as_object_mut) {
         symmetry.remove("origin");
+        // A scale also turns a plane that stands on no coordinate axis, and may bring it to stand
+        // on one.
+        if turned {
+            symmetry.remove("normal");
+            symmetry.remove("axis");
+        }
     }
     if let Some(pipe) = object.get_mut("pipe").and_then(Value::as_object_mut) {
         pipe.remove("follow_path");
@@ -308,6 +315,7 @@ impl FormTransformJob {
         let mut form = self.form;
         let changed = materialized.is_some();
         if let Some(data) = materialized {
+            let turned = form.symmetry.as_ref().is_some_and(|symmetry| symmetry.normal.is_some());
             if !bounded_definition(&data.definition, data.levels)
                 || !bounded_cage(&data.logical)
                 || !finite(&data.local_vertices)
@@ -318,7 +326,7 @@ impl FormTransformJob {
                 || data.logical.vertex_creases != form.logical.vertex_creases
                 || data.definition.cage.points.len() != form.cage.points.len()
                 || data.levels != form.levels
-                || structure(&data.definition)? != structure(&form.definition())?
+                || structure(&data.definition, turned)? != structure(&form.definition(), turned)?
                 || !bounded_display(&data.surface, &data.logical, form.profile.as_ref().filter(|profile| !profile.partition).map(|_| u32::MAX))
                 || data.surface.vertices.len() != form.surface.vertices.len()
                 || data.surface.boundaries.iter().map(|(edge, _)| edge).ne(form.surface.boundaries.iter().map(|(edge, _)| edge))
@@ -590,5 +598,40 @@ mod tests {
         assert!(session.prepare_form_transform(FormTargetSpace::Surface, other).unwrap().with_browser_reply(&response).is_err());
         assert!(BrowserTransform::run(&vec![b' '; BrowserTransform::MAX_REQUEST + 1]).is_err());
         assert!(session.prepare_form_transform(FormTargetSpace::Surface, given).unwrap().with_browser_reply(b"{}").is_err());
+    }
+
+    /// A plane 2e-12 off the Form's YZ plane is saved with its normal. Stretched four times along Y
+    /// it comes within 1e-12 of the YZ plane and is saved as that plane: the same mirror written
+    /// the other way, so the reply is taken. A mirror about the YZ plane itself stays there.
+    #[test]
+    fn browser_scale_may_turn_a_tilted_mirror_plane_onto_a_coordinate_plane() {
+        let stretched = |normal: [f64; 3]| {
+            let mut session = Session::default();
+            session.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[20,20,20],"segments":[2,1,1],"levels":1})).unwrap();
+            session.execute("form.prototype.make_symmetric", &json!({"plane":{"normal":normal}})).unwrap();
+            let form = session.forms_prototype.as_ref().unwrap();
+            let ids: Vec<usize> = (0..form.cage.points.len()).collect();
+            let positions: Vec<_> = form.control_positions().iter().map(|p| [p.x, 4.0 * p.y, p.z]).collect();
+            (session, json!({"vertices":ids,"positions":positions,"checkpoint":true}))
+        };
+        let (mut session, given) = stretched([1.0, 2e-12, 0.0]);
+        assert!(session.forms_prototype.as_ref().unwrap().symmetry.as_ref().unwrap().normal.is_some());
+        let job = session.prepare_form_transform(FormTargetSpace::Control, given).unwrap();
+        let response = BrowserTransform::run(&job.browser_request().unwrap()).unwrap();
+        let ready = job.with_browser_reply(&response).unwrap();
+        assert!(session.accept_form_transform(ready).unwrap().0);
+        let form = session.forms_prototype.as_ref().unwrap();
+        let symmetry = form.symmetry.as_ref().unwrap();
+        assert_eq!((symmetry.axis, symmetry.origin, symmetry.normal), (0, 0.0, None));
+        assert!(form.control_positions().iter().all(|p| (p.y.abs() - 40.0).abs() < 1e-9));
+        // A reply that puts the YZ mirror on another axis is not the source's mirror.
+        let (session, given) = stretched([1.0, 0.0, 0.0]);
+        let job = session.prepare_form_transform(FormTargetSpace::Control, given).unwrap();
+        let response = BrowserTransform::run(&job.browser_request().unwrap()).unwrap();
+        let mut reply: Value = serde_json::from_slice(&response).unwrap();
+        let axis = &mut reply["outcome"]["Ok"]["materialized"]["definition"]["symmetry"]["axis"];
+        assert_eq!(*axis, json!(0));
+        *axis = json!(1);
+        assert!(job.with_browser_reply(&serde_json::to_vec(&reply).unwrap()).is_err());
     }
 }

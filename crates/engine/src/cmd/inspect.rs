@@ -135,7 +135,8 @@ pub static COMMANDS: &[CommandSpec] = &[
              unsaved (changes its file does not hold, as document.inspect's dirty), disk ({len, modified_ns}: size in bytes and \
              modification time in nanoseconds since the Unix epoch as a decimal string, when it was opened or last saved; \
              null without a file, in the browser, or when they could not be read), \
-             document_id (as document.revision). In a plugin run: the design the run started on, as it was before the run. Read-only",
+             document_id (as document.revision), version (the SolidCraft version that answers this, \
+             from its running build). In a plugin run: the design the run started on, as it was before the run. Read-only",
         ),
     CommandSpec::new("sketch.inspect", "Inspect Sketch", crate::checked!("sketch.inspect", sketch_inspect))
         .at("SKETCH", "INSPECT")
@@ -286,7 +287,7 @@ pub(super) fn measure_body(
     Ok(measured)
 }
 
-fn measure_sheet(b: &solidcraft_doc::ModelBody, definitions: Option<&solidcraft_doc::ModelState>) -> BodyMeasurement {
+pub(crate) fn measure_sheet(b: &solidcraft_doc::ModelBody, definitions: Option<&solidcraft_doc::ModelState>) -> BodyMeasurement {
     let name = b.name.clone();
     match measure_body(b, definitions) {
         Ok(m) => {
@@ -373,7 +374,24 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.world_state()?;
     let mut selected: Vec<_> = st.bodies.iter().filter(|b| want.is_empty() || want.contains(&b.name)).collect();
     if !want.is_empty() && selected.len() != want.len() {
-        return Err(bad(cmd, "unknown body name"));
+        // A body its feature failed to build is named by the feature's error, not as unknown
+        // (a Cable body at a pose its sweep failed at, #30248). The name asked for may be the
+        // body's own or, for a component placed more than once, its name in a placement
+        // (`Box (Part:2)`), which the design gives it as it gives the bodies that are built.
+        let placements = s.doc.placements();
+        let names = |f: &solidcraft_doc::Feature, name: &str| {
+            f.body_names.iter().any(|own| {
+                own == name || placements.iter().any(|(c, path, _)| *c == f.component && s.doc.world_body_name(&definitions, own, *c, path) == name)
+            })
+        };
+        let missing = want.iter().filter(|name| !selected.iter().any(|b| &b.name == *name));
+        let failed = missing.into_iter().find_map(|name| {
+            s.doc.features.iter().filter(|f| !f.suppressed && names(f, name)).find_map(|f| {
+                let error = s.model.result(f.id)?.error.as_ref()?;
+                Some(format!("body `{name}` is not built: feature `{}` failed: {error}", f.name))
+            })
+        });
+        return Err(bad(cmd, failed.unwrap_or_else(|| "unknown body name".into())));
     }
     if let Some((region, inside)) = region {
         let bounds_list: Vec<solidcraft_kernel::Result<solidcraft_geom::Aabb3>> = if selected.len() > 1 {
@@ -772,6 +790,7 @@ impl Session {
             unsaved: self.is_dirty(),
             disk: self.disk.map(|d| DiskStamp { len: d.len, modified_ns: d.modified_ns.map(|ns| ns.to_string()) }),
             document_id: self.document_id.clone(),
+            version: env!("CARGO_PKG_VERSION").into(),
             param_warnings: Vec::new(),
         }
     }
@@ -813,7 +832,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                 let r = s.model.result(f.id);
                 let (error, warning) = (r.and_then(|r| r.error.clone()), r.and_then(|r| r.warning.clone()));
                 let error_code = r.and_then(|r| r.error_code.as_ref()).map(Into::into);
-                let note = r.and_then(solidcraft_doc::FeatureResult::hole_start_note);
+                let note = r.and_then(solidcraft_doc::FeatureResult::info_note);
                 if timeline_detail == TimelineDetail::Summary {
                     return TimelineRow::Summary(TimelineSummary {
                         id: f.id,
@@ -1181,11 +1200,22 @@ fn physical_material(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`bodies` must list existing bodies"));
     }
     let doc = s.doc_mut();
+    let assigned: std::collections::HashSet<&str> = bodies.iter().map(String::as_str).collect();
+    let mut deferred_copies = Vec::new();
     for b in &bodies {
-        if canonical == solidcraft_doc::DEFAULT_MATERIAL && !doc.has_copy_material_lineage(b) {
+        if doc.copy_material_sources_covered_by(b, &assigned) {
+            doc.materials.remove(b);
+            deferred_copies.push(b.as_str());
+        } else if canonical == solidcraft_doc::DEFAULT_MATERIAL && !doc.has_copy_material_lineage(b) {
             doc.materials.remove(b);
         } else {
             doc.materials.insert(b.clone(), canonical.clone());
+        }
+    }
+    for b in deferred_copies {
+        let resolved = doc.resolved_body_material(b).unwrap_or(solidcraft_doc::DEFAULT_MATERIAL);
+        if !resolved.eq_ignore_ascii_case(&canonical) {
+            doc.materials.insert(b.to_string(), canonical.clone());
         }
     }
     typed_reply(cmd, MaterialAssignResult { bodies, material: canonical, param_warnings: Vec::new() })
@@ -1288,18 +1318,30 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
             (b.clone(), *pt, n)
         })
         .collect();
-    let a = &mut s.doc_mut().appearances;
+    let previous_body_looks: Vec<(String, Option<solidcraft_doc::appearance::Look>)> =
+        bodies.iter().map(|b| (b.clone(), s.doc.appearances.bodies.get(b).cloned())).collect();
+    let doc = s.doc_mut();
     for b in &bodies {
         match &look {
-            Some(l) => a.bodies.insert(b.clone(), l.clone()),
-            None => a.bodies.remove(b),
+            Some(l) => doc.appearances.bodies.insert(b.clone(), l.clone()),
+            None => doc.appearances.bodies.remove(b),
         };
         // A mesh body has one face, the whole body: a look on that face would hide every body
         // look from then on, so the body's look replaces it (#22573).
         if st.body(b).is_some_and(|mb| mb.body.is_mesh()) {
-            a.faces.retain(|f| f.body != *b);
+            doc.appearances.faces.retain(|f| f.body != *b);
         }
     }
+    if !previous_body_looks.is_empty() {
+        let changed: Vec<(&str, Option<solidcraft_doc::appearance::Look>)> =
+            previous_body_looks.iter().map(|(b, old)| (b.as_str(), old.clone())).collect();
+        for copy in doc.propagate_copy_appearances(&changed) {
+            if st.body(&copy).is_some_and(|mb| mb.body.is_mesh()) {
+                doc.appearances.faces.retain(|f| f.body != copy);
+            }
+        }
+    }
+    let a = &mut doc.appearances;
     for (body, pt) in &faces {
         // One entry per face: a new one replaces any at the same spot.
         a.faces.retain(|f| !(f.body == *body && f.point.dist(*pt) < 1e-9));
@@ -1389,7 +1431,7 @@ fn appearance_look_kept(cmd: &str, p: &Value, kept: Option<&str>) -> Result<Opti
     // appearance selector separate so an owned look may have any recipe's ID as its name.
     let copied_name = match p.get("name") {
         None | Some(Value::Null) => None,
-        Some(Value::String(name)) if !name.is_empty() && name.chars().count() <= 128 && !name.chars().any(char::is_control) => Some(name),
+        Some(Value::String(name)) if is_label(name) => Some(name),
         _ => return Err(bad(cmd, "`name` must be a nonempty label of at most 128 characters without controls")),
     };
     if copied_name.is_some() && (p.get("color").is_none_or(Value::is_null) || p.get("appearance").is_some_and(|value| !value.is_null())) {
@@ -1498,6 +1540,25 @@ fn dist_to(b: &solidcraft_doc::ModelBody, p: cad_values::Vec3) -> f64 {
     let bb = b.body.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
     let c = cad_values::Vec3::new(p.x.clamp(bb.min.x, bb.max.x), p.y.clamp(bb.min.y, bb.max.y), p.z.clamp(bb.min.z, bb.max.z));
     c.dist(p)
+}
+
+/// Whether `name` is a label `name` takes: nonempty, at most 128 characters, without controls.
+fn is_label(name: &str) -> bool {
+    !name.is_empty() && name.chars().count() <= 128 && !name.chars().any(char::is_control)
+}
+
+/// The parameters that give a look a design holds (its [`look_json`]) again. Its name goes back as
+/// `name`, unless the label rule refuses it: an `appearance` given with a `color` keeps any name
+/// (an empty one, or one with a control character), so such a name goes back as that `appearance`,
+/// as it was given.
+pub(super) fn held_look_params(mut look: Value) -> Value {
+    if let Some(fields) = look.as_object_mut()
+        && fields.get("name").and_then(Value::as_str).is_some_and(|name| !is_label(name))
+        && let Some(name) = fields.remove("name")
+    {
+        fields.insert("appearance".into(), name);
+    }
+    look
 }
 
 pub(super) fn look_json(l: &solidcraft_doc::appearance::Look) -> Value {
@@ -1696,7 +1757,7 @@ fn appearance_list(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn material_list(s: &mut Session, _p: &Value) -> Result<Value> {
-    let built_in = solidcraft_doc::MATERIALS.iter().map(|(n, d)| ListedMaterial::BuiltIn { name: n.to_string(), density_g_cm3: *d });
+    let built_in = solidcraft_doc::MATERIALS.iter().map(|(n, d, _)| ListedMaterial::BuiltIn { name: n.to_string(), density_g_cm3: *d });
     let user = s
         .doc
         .user_materials
