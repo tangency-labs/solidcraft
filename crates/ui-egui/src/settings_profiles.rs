@@ -59,6 +59,7 @@ const PROFILE_KEYS: &[&str] = &[
     "design_sub_tab_sheets",
     "design_views_as_tabs",
     "dialog_buttons",
+    "dialog_side",
     "direct_interaction",
     "escape_twice_finishes_sketch",
     "free_orbit",

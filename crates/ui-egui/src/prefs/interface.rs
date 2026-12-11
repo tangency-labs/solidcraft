@@ -718,6 +718,26 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         app.preferences.dialog_buttons = *placement;
                     }
                 });
+                ui_kit::row(ui, tr!(app, "prefs.layout_page.dialog_side"), |ui| {
+                    let sides = [crate::prefs::DialogSide::Right, crate::prefs::DialogSide::Left];
+                    let mut selected = sides.iter().position(|s| *s == app.preferences.dialog_side).unwrap_or(0);
+                    if ui_kit::segmented(
+                        ui,
+                        &mut selected,
+                        &[app.tr_label("Right"), tr!(app, "prefs.left")],
+                        ui_kit::Segments { intrinsic: true, ..Default::default() },
+                    ) && let Some(side) = sides.get(selected)
+                    {
+                        app.preferences.dialog_side = *side;
+                    }
+                });
+                // Handles that don't depend on the language, by the saved value.
+                let side_row = tr!(app, "prefs.layout_page.dialog_side");
+                for (label, key) in [(app.tr_label("Right"), "right"), (tr!(app, "prefs.left"), "left")] {
+                    if let Some(at) = crate::scenario::handle_at(&format!("dialog:{side_row}:{label}")) {
+                        crate::scenario::publish_handle(&format!("prefs:dialog_side:{key}"), at);
+                    }
+                }
                 // Handles that don't depend on the language, by the saved value.
                 let row = tr!(app, "prefs.layout_page.ok_cancel");
                 for (label, key) in [("prefs.bottom", "bottom"), ("prefs.top", "top")] {

@@ -6007,6 +6007,34 @@ fn a_box_that_takes_nothing_keeps_drafts_faces() {
     assert_eq!(faces(&h), 3, "Shift+click adds one more face");
 }
 
+#[test]
+fn a_dialog_docks_on_the_left_over_the_browser_when_chosen() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width":1600,"height":1000}));
+    h.call("ui.prefs", json!({"language":"en"}));
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.frames(4);
+    h.step(&json!({"start":"solid.fillet"})).unwrap();
+    h.frames(4);
+    let view = h.app.viewport.rect.expect("the view");
+    let right = h.app.viewport.dialog_rect.expect("the Fillet window");
+    assert!(right.center().x > view.center().x, "a dialog docks on the right by default: {right:?} in {view:?}");
+    h.app.dialog = None;
+    h.frames(2);
+    assert!(h.call("ui.prefs", json!({"dialog_side":"left"}))["error"].is_null());
+    assert_eq!(h.app.preferences.dialog_side, crate::prefs::DialogSide::Left);
+    h.step(&json!({"start":"solid.fillet"})).unwrap();
+    h.frames(4);
+    let left = h.app.viewport.dialog_rect.expect("the Fillet window on the left");
+    assert!(left.center().x < view.center().x, "the dialog docks on the left: {left:?} in {view:?}");
+    if let Some(tree) = crate::shell::left_panels(&h.app).into_iter().map(|p| p.intersect(view)).find(|p| p.is_positive()) {
+        assert!((left.left() - tree.left()).abs() <= 2.0, "it takes the Browser's place: {left:?} over {tree:?}");
+        assert!(left.width() + 1.0 >= tree.width(), "and covers its width: {left:?} over {tree:?}");
+    }
+    assert!(h.call("ui.prefs", json!({"dialog_side":"sideways"}))["error"].is_string(), "only right or left");
+}
+
 /// The window shows no box for a surface offset's tolerance, so OK keeps the stored one.
 #[test]
 fn editing_a_surface_offset_keeps_its_tolerance() {

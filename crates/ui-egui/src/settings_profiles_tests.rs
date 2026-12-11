@@ -49,10 +49,11 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // 117 -> 119 because touch_twist_turns and touch_twist_snap (two-finger twist and its snap
     // step) are two more portable Pen & Touch preferences; 119 -> 121 because arcball_orbit and
     // arcball_sensitivity (the Rounded Arcball orbit and its speed) are two more portable
-    // Navigation preferences.
+    // Navigation preferences; 121 -> 122 because dialog_side (feature dialogs on the left, over
+    // the Browser) is one more portable Layout preference.
     assert_eq!(
         keys.len(),
-        121,
+        122,
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
@@ -835,6 +836,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "design_sub_tab_sheets",
         "design_views_as_tabs",
         "dialog_buttons",
+        "dialog_side",
         "direct_interaction",
         "escape_twice_finishes_sketch",
         "free_orbit",
@@ -956,7 +958,8 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: two more portable keys, ribbon_small_icons and ribbon_help (#6165).
     // Touchscreen twist and its snap step add two portable Pen & Touch preferences.
     // Test change: two more portable keys, arcball_orbit and arcball_sensitivity (Rounded Arcball orbit).
-    assert_eq!(expected.len(), 121);
+    // Test change: one more portable key, dialog_side (feature dialogs on the left, over the Browser).
+    assert_eq!(expected.len(), 122);
     assert_eq!(actual, expected);
 }
 

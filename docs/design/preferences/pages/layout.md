@@ -42,8 +42,8 @@ Source today: Interface page (`prefs/interface.rs`, `prefs/navbar.rs`).
 
 | Label | Control | Edits | Default | Hover | Figure | Notes |
 |---|---|---|---|---|---|---|
-| Open | Segmented: At the view's edge / In the left column | `Prefs.dialog_place` (`dialog_column::DialogPlace`: Edge, LeftColumn) | Edge | none | none | |
 | OK and Cancel | Segmented: Bottom / Top | `Prefs.dialog_buttons` (`ui_kit::DialogButtons`) | Bottom | none | none | |
+| Dialog side | Segmented: Right / Left | `Prefs.dialog_side` (`prefs::DialogSide`) | Right | none | none | Left docks a feature dialog over the Browser, in its place |
 | Also in the view's corner | Checkbox | `Prefs.view_confirm_corner` | `false` | "While a dialog or sketch is open." | none | |
 
 ## Toolbar tabs
