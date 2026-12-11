@@ -279,32 +279,95 @@ fn member<'a>(
 ) -> Result<Option<((Vec3, Vec3), &'a solidcraft_kernel::Body, (f64, f64, f64))>> {
     let Some(source) = doc.feature(m.feature.0) else { return Ok(None) };
     let FeatureKind::FrameMember { profile, .. } = &source.kind else { return Ok(None) };
-    // By its line, as Gusset finds a member (`frame_members` keeps only members built without corners).
-    // A Split's other pieces belong to the Split, without the line: the piece found keeps it.
-    let Some(body) = st.bodies.iter().find(|b| b.feature == source.id && b.frame_member_line.as_deref() == Some(m.line.as_str())) else {
-        return Ok(None);
-    };
+    let Some(body) = line_body(st, source.id, &m.line) else { return Ok(None) };
     // The member's line, its body and the face are then all in `f`'s component's frame.
     if source.component != f.component || doc.model_body_component(body) != f.component || doc.model_body_offset(body).is_some() {
         return Err(invalid("not supported yet: a joint plate on members of another component"));
     }
+    let section = section(vals, profile)?;
+    let lines = match segments.entry(source.id) {
+        btree_map::Entry::Occupied(e) => e.into_mut(),
+        btree_map::Entry::Vacant(e) => e.insert(component_lines(doc, st, source, to_component)?),
+    };
+    let Some((_, a, b)) = lines.iter().find(|(id, ..)| *id == m.line) else { return Ok(None) };
+    Ok(Some(((*a, *b), &body.body, section)))
+}
+
+/// The body of `source`'s member on `line`, found by its line as Gusset finds a member
+/// (`frame_members` keeps only members built without corners). A Split's other pieces belong to
+/// the Split, without the line: the piece found keeps it.
+pub fn line_body<'a>(st: &'a ModelState, source: u64, line: &str) -> Option<&'a crate::ModelBody> {
+    st.bodies.iter().find(|b| b.feature == source && b.frame_member_line.as_deref() == Some(line))
+}
+
+/// The stored width, height and outer corner radius of a member's section, which must be a
+/// rectangular hollow section's.
+fn section(vals: &BTreeMap<String, Value>, profile: &MemberProfile) -> Result<(f64, f64, f64)> {
     let rhs = || invalid("not supported yet: a joint plate takes rectangular hollow sections");
     let MemberProfile::Library { profile } = profile else { return Err(rhs()) };
     let profile = profile.resolve(|name, e, kind| crate::eval::val(vals, e, kind).map_err(|err| invalid(format!("profile `{name}`: {err}"))))?;
     let Profile::RectTube { width, height, outer_radius: Some(outer_radius), .. } = profile.filled() else { return Err(rhs()) };
-    let lines = match segments.entry(source.id) {
-        btree_map::Entry::Occupied(e) => e.into_mut(),
-        // `st` is later than `member_segments` asks for (the state before `source`), which a
-        // feature's evaluation doesn't have. A sketch's lines are the same in both; a pair's
-        // point on a body a later feature changed is read where it is now.
-        // ponytail: the state before `source` if pair-point frames ever need it.
-        btree_map::Entry::Vacant(e) => {
-            let place = |p: Vec3| crate::apply_point(to_component, p);
-            e.insert(crate::frame::member_segments(doc, st, source)?.into_iter().map(|(id, a, b)| (id, place(a), place(b))).collect())
-        }
+    Ok((width, height, outer_radius))
+}
+
+/// Member feature `source`'s lines, by id, in the frame `to_component` maps the world into.
+// `st` is later than `member_segments` asks for (the state before `source`), which a feature's
+// evaluation doesn't have. A sketch's lines are the same in both; a pair's point on a body a
+// later feature changed is read where it is now.
+// ponytail: the state before `source` if pair-point frames ever need it.
+fn component_lines(doc: &Document, st: &ModelState, source: &Feature, to_component: &crate::Mat) -> Result<Lines3> {
+    let place = |p: Vec3| crate::apply_point(to_component, p);
+    Ok(crate::frame::member_segments(doc, st, source)?.into_iter().map(|(id, a, b)| (id, place(a), place(b))).collect())
+}
+
+/// Every joint of `component`'s frame in the plane of `plane`, a face picked on a frame member:
+/// the 2 to [`MAX_MEMBERS`] members whose lines meet at one point, lying within the picked
+/// member's section depth below the face, nearest the picked point first. Each joint's members
+/// come in feature order, then line order.
+pub fn joints_in_plane(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    component: u64,
+    plane: &PlaneRef,
+) -> Result<Vec<Vec<Member>>> {
+    let not_member = || invalid("pick a face of a frame member");
+    let PlaneRef::Face { anchor: Some(anchor), at, .. } = plane else { return Err(not_member()) };
+    let picked = st.body(&anchor.target.body).filter(|b| b.frame_member_line.is_some()).and_then(|b| doc.feature(b.feature));
+    let Some(Feature { kind: FeatureKind::FrameMember { profile, .. }, component: picked_component, .. }) = picked else {
+        return Err(not_member());
     };
-    let Some((_, a, b)) = lines.iter().find(|(id, ..)| *id == m.line) else { return Ok(None) };
-    Ok(Some(((*a, *b), &body.body, (width, height, outer_radius))))
+    if *picked_component != component {
+        return Err(invalid("not supported yet: a joint plate on members of another component"));
+    }
+    let face = doc.resolve_face_anchor(anchor, component, st)?;
+    let (width, height, _) = section(vals, profile)?;
+    let to_component =
+        crate::mat_inverse(&doc.component_transform(component)).ok_or_else(|| invalid("the joint plate's component frame is degenerate"))?;
+    let mut members = Vec::new();
+    let mut lines = Vec::new();
+    for f in &doc.features {
+        let FeatureKind::FrameMember { profile: member_profile, .. } = &f.kind else { continue };
+        let built = || st.bodies.iter().any(|b| b.feature == f.id);
+        // A member the plate can't take (a round tube, a bar) is in no joint it offers.
+        if f.component != component || !built() || section(vals, member_profile).is_err() {
+            continue;
+        }
+        for (line, a, b) in component_lines(doc, st, f, &to_component)? {
+            let here = |b: &crate::ModelBody| doc.model_body_component(b) == component && doc.model_body_offset(b).is_none();
+            if line_body(st, f.id, &line).is_some_and(here) {
+                members.push(Member { feature: f.id.into(), line });
+                lines.push((a, b));
+            }
+        }
+    }
+    let found = solidcraft_feature_frames::frames_route::joint_plate_find_joints(&face, &lines, width.max(height), *at).map_err(geometry_error)?;
+    // Two straight lines meet at most once, so a joint whose members are a strict subset of
+    // another's only comes of near-concurrent lines: it is dropped. Only the few joints of more
+    // than two members can hold another, so a grid of crossings isn't compared pair by pair.
+    let larger: Vec<&Vec<usize>> = found.iter().filter(|k| k.len() > 2).collect();
+    let within = |j: &Vec<usize>| larger.iter().any(|k| k.len() > j.len() && j.iter().all(|i| k.contains(i)));
+    Ok(found.iter().filter(|j| !within(j)).map(|j| j.iter().filter_map(|&i| members.get(i).cloned()).collect()).collect())
 }
 
 /// Most pieces one member's packer on one side may come in: each has a body-name slot.

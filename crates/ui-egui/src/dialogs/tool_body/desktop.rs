@@ -155,6 +155,10 @@ impl ToolBody for DesktopToolBody<'_> {
         crate::end_plate_canvas::show(app, self.ui, k);
     }
 
+    fn joint_plate_rows(&mut self, app: &mut crate::SolveApp, d: &mut crate::dialogs::Dialog) -> bool {
+        crate::dialogs_joint_plate::rows(app, self.ui, d)
+    }
+
     fn gdt_fields(
         &mut self,
         draft: &mut crate::drawing_workspace::gdt::Draft,

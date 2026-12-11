@@ -732,6 +732,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// Trim/Extend of frame members (`dialogs_frame`).
             FrameTrim(crate::dialogs_frame::Trim),
             Gusset(crate::dialogs_gusset::Gusset),
+            /// Joint Plate (`dialogs_joint_plate`).
+            JointPlate(crate::dialogs_joint_plate::JointPlate),
             FramePlate(crate::dialogs_frame_plate::Plate),
             /// Capture Position (`dialogs_capture`).
             CapturePosition(crate::dialogs_capture::CapturePosition),
@@ -1933,6 +1935,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_living_hinge::start(app, id))
                     .or_else(|| crate::dialogs_rotate_member::start(app, id))
                     .or_else(|| crate::dialogs_gusset::start(app, id))
+                    .or_else(|| crate::dialogs_joint_plate::start(app, id))
                     .or_else(|| crate::dialogs_frame_plate::start(app, id))
                     .or_else(|| crate::dialogs_appearance::start(app, id))
                     .or_else(|| crate::dialogs_motion::start(app, id))
@@ -2076,6 +2079,15 @@ impl Dialog {
                 if !inp.items.contains(sel) {
                     inp.items.push(sel.clone());
                 }
+                continue;
+            }
+            // A Joint Plate finds its joints from a member's face: a selected face is its Face, not
+            // a member body.
+            if matches!(d.kind, Kind::JointPlate(_))
+                && matches!(sel, Sel::Face { .. })
+                && let Some(inp) = d.inputs.iter_mut().find(|i| i.items.is_empty() && fits(i.accept, sel))
+            {
+                inp.items.push(sel.clone());
                 continue;
             }
             let as_body = match sel {
@@ -2416,7 +2428,8 @@ impl Dialog {
             | Kind::FramePlate(_)
             | Kind::FrameTrim(_)
             | Kind::Gusset(_)
-            | Kind::TabSlot(_) => return true,
+            | Kind::TabSlot(_)
+            | Kind::JointPlate(_) => return true,
             Kind::Part(_) | Kind::PartSize(_) | Kind::InsertDrawing(_) | Kind::InsertAirfoil(_) => return true,
             Kind::Pulley(_) => return true,
             // Web previews run synchronously; a modelled thread can take seconds.
@@ -4817,6 +4830,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::RotateMember(_) => "ui.rotate_member_title",
         Kind::FrameTrim(_) => "TRIM/EXTEND",
         Kind::Gusset(_) => "ui.gusset_title",
+        Kind::JointPlate(_) => "ui.joint_plate_title",
         Kind::FramePlate(_) => "ui.mounting_plate_title",
         Kind::CapturePosition(_) => "ui.capture_position_title",
         Kind::Appearance(_) => "APPEARANCE",
@@ -11876,6 +11890,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
         Kind::RotateMember(k) => return crate::dialogs_rotate_member::commands(app, k, &d.inputs, &d.extra, d.editing.is_some()),
         Kind::FrameTrim(k) => return crate::dialogs_frame::trim_commands(app, k, &d.inputs, &d.extra),
         Kind::Gusset(k) => return crate::dialogs_gusset::commands(app, k, &d.inputs, &d.extra),
+        Kind::JointPlate(k) => return crate::dialogs_joint_plate::commands(app, k, &d.inputs, &d.extra),
         Kind::FramePlate(k) => return crate::dialogs_frame_plate::commands(app, k, &d.inputs, &d.extra),
         Kind::CapturePosition(k) => return crate::dialogs_capture::commands(app, k),
         Kind::Appearance(k) => return Ok(crate::dialogs_appearance::commands(k, &d.inputs)),
@@ -15309,6 +15324,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 .or_else(|| crate::dialogs_rotate_member::for_feature(app, id, other))
                 .or_else(|| crate::dialogs_frame::trim_for_feature(app, other))
                 .or_else(|| crate::dialogs_gusset::for_feature(app, other, f.component, &feature_frame(s, f.component)))
+                .or_else(|| crate::dialogs_joint_plate::for_feature(app, id, other, f.component, &feature_frame(s, f.component)))
                 .or_else(|| crate::dialogs_frame_plate::for_feature(app, other, f.component, &feature_frame(s, f.component)))
                 .or_else(|| crate::dialogs_surface::for_feature(app, other, &feature_frame(s, f.component)))?;
             let mut d = Dialog::new(kind, inputs);

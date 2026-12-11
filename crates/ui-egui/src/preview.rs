@@ -206,6 +206,8 @@ pub struct Built {
     /// The model the preview evaluated, with the commands it ran and the design's revision: OK
     /// takes its build of a round or chamfer and only checks it (#27101).
     pub evaluated: Option<Evaluation>,
+    /// The checks of a previewed Joint Plate (`dialogs_frame::joint_plate_checks`).
+    pub joint_plate_checks: Option<Vec<solidcraft_engine::doc::joint_plate::Check>>,
 }
 
 /// A preview's evaluation ([`Built::evaluated`]).
@@ -437,6 +439,8 @@ pub struct PreviewState {
     /// The boxes of `plates` and `members` by body, worked out once per result: the view tries a
     /// body's mesh under the pointer only where the ray meets its box.
     row_boxes: Vec<(String, Aabb3)>,
+    /// The checks of the previewed Joint Plate, for its dialog (see [`Built::joint_plate_checks`]).
+    pub joint_plate_checks: Option<Vec<solidcraft_engine::doc::joint_plate::Check>>,
     straight: crate::extrude_preview::StraightPreview,
     moving: crate::move_preview::MovePreview,
     /// PreviewReselect: Primary held - hide the preview and restore replaced bodies for picks.
@@ -657,6 +661,7 @@ impl PreviewState {
         self.points.clear();
         self.centrelines.clear();
         self.flange_corners.clear();
+        self.joint_plate_checks = None;
         self.sketches.clear();
         self.busy = false;
         self.rolled_back = false;
@@ -789,6 +794,7 @@ impl PreviewState {
                 self.members = b.members;
                 let bodies = self.plates.iter().map(|(n, m)| (n, m)).chain(self.members.iter().map(|(_, n, m)| (n, m)));
                 self.row_boxes = bodies.map(|(n, m)| (n.clone(), solidcraft_engine::geom::MeshGeom::bounds(&**m))).collect();
+                self.joint_plate_checks = b.joint_plate_checks;
                 match b.layer {
                     // The scenes of this key are up: only the motion changes, nothing is uploaded.
                     Some(Layer { key, scenes: None, motion }) if self.layer_shown() == Some(key) => self.layer = Some((key, motion)),
@@ -835,6 +841,7 @@ impl PreviewState {
                 self.points.clear();
                 self.pose = None;
                 self.centrelines.clear();
+                self.joint_plate_checks = None;
             }
         }
     }
@@ -1752,6 +1759,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     b.evaluated = evaluated;
     b.plates = plates(&p.after, b.report.as_ref());
     b.members = crate::dialogs_frame::member_bodies(&p);
+    b.joint_plate_checks = crate::dialogs_frame::joint_plate_checks(&p);
     WorkerResult::settled(Ok(b))
 }
 
@@ -1974,6 +1982,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
+        joint_plate_checks: None,
     }
 }
 
@@ -2074,6 +2083,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
+        joint_plate_checks: None,
     }
 }
 
@@ -2510,6 +2520,7 @@ fn build_scene(
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
+        joint_plate_checks: None,
     }
 }
 
@@ -3157,6 +3168,7 @@ mod tests {
             centrelines: Vec::new(),
             routes: None,
             evaluated: None,
+            joint_plate_checks: None,
         }
     }
 

@@ -718,3 +718,96 @@ fn circle_loops_are_one_clockwise_arc_each() {
         assert!(circle_loops(&[v(0.0, 0.0)], r).is_empty(), "{r}");
     }
 }
+
+/// A line from `a` to `b` with its unit direction, as [`line_meets_inside`] takes it.
+fn line(a: Vec2, b: Vec2) -> (Vec2, Vec2, Vec2) {
+    (a, b, (b - a) * (1.0 / (b - a).length()))
+}
+
+#[test]
+fn line_meets_inside_gives_meets_on_both_lines_or_just_past_an_end() {
+    // Two crossing segments meet at their crossing point.
+    let x = line_meets_inside(
+        &[
+            line(v(-5.0, 1.0), v(5.0, 1.0)),
+            line(v(2.0, -4.0), v(2.0, 6.0)),
+        ],
+        0.1,
+    );
+    assert_eq!(x, [v(2.0, 1.0)]);
+    // A meet at an end, or past one by less than `tol`, is a meet; past it by more is not.
+    let near_end = [
+        line(v(0.0, 0.0), v(10.0, 0.0)),
+        line(v(10.05, -5.0), v(10.05, 5.0)),
+    ];
+    assert_eq!(line_meets_inside(&near_end, 0.1), [v(10.05, 0.0)]);
+    assert!(line_meets_inside(&near_end, 0.01).is_empty());
+    let on_end = [
+        line(v(0.0, 0.0), v(10.0, 0.0)),
+        line(v(4.0, 0.0), v(4.0, 5.0)),
+    ];
+    assert_eq!(line_meets_inside(&on_end, 0.1), [v(4.0, 0.0)]);
+    // Two branches starting 0.4 short of where their lines meet, pointing away.
+    let apart = [
+        line(v(0.4, 0.0), v(300.0, 0.0)),
+        line(v(0.0, 0.4), v(0.0, 300.0)),
+    ];
+    assert_eq!(line_meets_inside(&apart, 0.5), [v(0.0, 0.0)]);
+    assert!(line_meets_inside(&apart, 0.3).is_empty());
+    // Segments whose lines meet beyond them don't cross.
+    let short = [
+        line(v(0.0, 0.0), v(1.0, 0.0)),
+        line(v(4.0, -1.0), v(4.0, 1.0)),
+    ];
+    assert!(line_meets_inside(&short, 0.1).is_empty());
+    // Every pair, in order: three lines of a triangle's sides extended.
+    let three = [
+        line(v(-10.0, 0.0), v(10.0, 0.0)),
+        line(v(-1.0, -10.0), v(-1.0, 10.0)),
+        line(v(3.0, -10.0), v(3.0, 10.0)),
+    ];
+    assert_eq!(line_meets_inside(&three, 0.1), [v(-1.0, 0.0), v(3.0, 0.0)]);
+    // Degenerate: parallel lines, no lines, a NaN direction.
+    let parallel = [
+        line(v(0.0, 0.0), v(10.0, 0.0)),
+        line(v(0.0, 1.0), v(10.0, 1.0)),
+    ];
+    assert!(line_meets_inside(&parallel, 0.1).is_empty());
+    assert!(line_meets_inside(&[], 0.1).is_empty());
+    let nan = (v(-5.0, 1.0), v(5.0, 1.0), v(f64::NAN, 0.0));
+    assert!(line_meets_inside(&[nan, line(v(2.0, -4.0), v(2.0, 6.0))], 0.1).is_empty());
+}
+
+#[test]
+fn lines_near_finds_every_segment_through_a_point() {
+    // A star of 7 lines through (3, 4): all 7, in order.
+    let c = v(3.0, 4.0);
+    let star: Vec<(Vec2, Vec2)> = (0..7)
+        .map(|k| {
+            let d = Vec2::new(det::cos(f64::from(k) * 0.4), det::sin(f64::from(k) * 0.4));
+            (c - d * 10.0, c + d * 10.0)
+        })
+        .collect();
+    assert_eq!(lines_near(&star, c, 1e-6), [0, 1, 2, 3, 4, 5, 6]);
+    // As segments: one ending short of the point is not near it; one ending at it is.
+    let segs = [
+        (v(0.0, 0.0), v(10.0, 0.0)),
+        (v(5.0, 1.0), v(5.0, 9.0)),
+        (v(5.0, 0.05), v(5.0, 9.0)),
+        (v(-5.0, 0.0), v(5.0, 0.0)),
+    ];
+    assert_eq!(lines_near(&segs, v(5.0, 0.0), 0.1), [0, 2, 3]);
+    // Degenerate: no lines, a NaN point, a zero-length line at the point.
+    assert!(lines_near(&[], c, 0.1).is_empty());
+    assert!(lines_near(&star, v(f64::NAN, 0.0), 0.1).is_empty());
+    assert_eq!(lines_near(&[(c, c)], c, 0.1), [0]);
+}
+
+#[test]
+fn distances_to_measures_each_point() {
+    let d = distances_to(&[v(3.0, 4.0), v(0.0, 0.0), v(-6.0, 8.0)], v(0.0, 0.0));
+    assert_eq!(d, [5.0, 0.0, 10.0]);
+    assert!(distances_to(&[], v(1.0, 1.0)).is_empty());
+    // Degenerate: a NaN point's distance is NaN; nothing panics.
+    assert!(distances_to(&[v(f64::NAN, 0.0)], v(0.0, 0.0))[0].is_nan());
+}

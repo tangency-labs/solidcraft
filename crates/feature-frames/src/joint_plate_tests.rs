@@ -1347,3 +1347,118 @@ fn levels_stack_the_plates_and_gaps() {
     bad[1].top = f64::INFINITY;
     assert!(levels(&bad, 10.0).is_err());
 }
+
+/// The plane z = 0 with normal +z: the members lie below it.
+fn top_face() -> Frame {
+    Frame { origin: [0.0, 0.0, 0.0], ..face() }
+}
+
+/// A line from `(ax, ay)` to `(bx, by)` at z = −50.
+fn low(ax: f64, ay: f64, bx: f64, by: f64) -> (Point3, Point3) {
+    (p3(ax, ay, -50.0), p3(bx, by, -50.0))
+}
+
+/// The chord, the braces from the origin at 45° and 135°, and a top line joining their far ends.
+fn k_truss() -> Vec<(Point3, Point3)> {
+    vec![low(-500.0, 0.0, 500.0, 0.0), low(0.0, 0.0, 300.0, 300.0), low(0.0, 0.0, -300.0, 300.0), low(-300.0, 300.0, 300.0, 300.0)]
+}
+
+#[test]
+fn find_joints_finds_a_k_joint_and_the_corners() {
+    let at_origin = find_joints(&top_face(), &k_truss(), 100.0, p3(0.0, 0.0, 0.0)).unwrap();
+    assert_eq!(at_origin, [vec![0, 1, 2], vec![1, 3], vec![2, 3]]);
+    let near_corner = find_joints(&top_face(), &k_truss(), 100.0, p3(290.0, 290.0, 0.0)).unwrap();
+    assert_eq!(near_corner, [vec![1, 3], vec![0, 1, 2], vec![2, 3]]);
+}
+
+/// A set found at two points sorts by the nearer: the branch pair at J (found first at the end
+/// 0.3 off it) before the crossing that is nearer that end than the pick is to J.
+#[test]
+fn find_joints_sorts_a_joint_by_its_nearest_point() {
+    let lines = [low(-0.3, 0.0, -200.0, 0.0), low(0.0, 0.0, 100.0, 100.0), low(0.0, 100.0, 100.0, 0.0)];
+    let got = find_joints(&top_face(), &lines, 100.0, p3(24.95, 24.95, 0.0)).unwrap();
+    assert_eq!(got, [vec![0, 1], vec![1, 2]]);
+}
+
+/// Branches starting 0.4 mm short of where their lines meet, pointing away: a joint, as the
+/// layout takes it.
+#[test]
+fn find_joints_finds_branches_starting_just_short_of_their_meet() {
+    let lines = [low(0.4, 0.0, 300.0, 0.0), low(0.0, 0.4, 0.0, 300.0)];
+    let got = find_joints(&top_face(), &lines, 100.0, p3(0.0, 0.0, 0.0)).unwrap();
+    assert_eq!(got, [vec![0, 1]]);
+}
+
+/// Near-collinear lines sharing an end meet far off, past the end of one: the layout refuses
+/// them, so they are no joint. A true T at a shared end still is.
+#[test]
+fn find_joints_skips_sets_the_layout_refuses() {
+    let lines = [low(-500.0, 0.0, 0.0, 0.0), low(0.0, 0.2, 500.0, 0.3)];
+    assert!(find_joints(&top_face(), &lines, 100.0, p3(0.0, 0.0, 0.0)).unwrap().is_empty());
+    let t = [low(-500.0, 0.0, 0.0, 0.0), low(0.0, 0.0, 0.0, 300.0)];
+    assert_eq!(find_joints(&top_face(), &t, 100.0, p3(0.0, 0.0, 0.0)).unwrap(), [vec![0, 1]]);
+}
+
+#[test]
+fn find_joints_finds_a_cross_of_two_through_lines() {
+    let lines = [low(-100.0, 0.0, 100.0, 0.0), low(0.0, -100.0, 0.0, 100.0)];
+    let got = find_joints(&top_face(), &lines, 100.0, p3(0.0, 0.0, 0.0)).unwrap();
+    assert_eq!(got, [vec![0, 1]]);
+}
+
+#[test]
+fn find_joints_skips_lines_off_the_plane_or_too_deep() {
+    let mut lines = k_truss();
+    // Through J, but rising out of the plane.
+    lines.push((p3(0.0, 0.0, -50.0), p3(300.0, -300.0, 0.0)));
+    // Through J in plan, but 200 deep with a 100 band.
+    lines.push((p3(0.0, 0.0, -200.0), p3(0.0, -300.0, -200.0)));
+    let got = find_joints(&top_face(), &lines, 100.0, p3(0.0, 0.0, 0.0)).unwrap();
+    assert_eq!(got, [vec![0, 1, 2], vec![1, 3], vec![2, 3]]);
+}
+
+#[test]
+fn find_joints_caps_only_the_lines_in_the_plane() {
+    // 600 lines, of which only the K truss's 4 lie in the plane: the rest are 500 deep.
+    let mut lines: Vec<_> = (0..596)
+        .map(|i| {
+            let x = f64::from(i);
+            (p3(x, 0.0, -500.0), p3(x, 100.0, -500.0))
+        })
+        .collect();
+    lines.extend(k_truss());
+    let got = find_joints(&top_face(), &lines, 100.0, p3(0.0, 0.0, 0.0)).unwrap();
+    assert_eq!(got, [vec![596, 597, 598], vec![597, 599], vec![598, 599]]);
+}
+
+#[test]
+fn find_joints_skips_a_point_where_seven_meet() {
+    let lines: Vec<_> = (0..7)
+        .map(|i| {
+            let a = f64::from(i) * TAU / 7.0;
+            low(0.0, 0.0, 300.0 * det::cos(a), 300.0 * det::sin(a))
+        })
+        .collect();
+    let got = find_joints(&top_face(), &lines, 100.0, p3(0.0, 0.0, 0.0)).unwrap();
+    assert!(got.is_empty(), "{got:?}");
+}
+
+#[test]
+fn find_joints_refuses_bad_input() {
+    let o = p3(0.0, 0.0, 0.0);
+    let reason = |r: Result<Vec<Vec<usize>>>| match r {
+        Err(Refused { reason, .. }) => reason,
+        other => panic!("{other:?}"),
+    };
+    let k = k_truss();
+    for band in [f64::NAN, 0.0, 2e6] {
+        assert_eq!(reason(find_joints(&top_face(), &k, band, o)), "a band not finite or not in (0, 1e6] mm", "{band}");
+    }
+    assert_eq!(reason(find_joints(&top_face(), &k, 100.0, p3(f64::NAN, 0.0, 0.0))), "a near point not finite or past 1e6 mm");
+    let in_plane = vec![low(-100.0, 0.0, 100.0, 0.0); MAX_FIND_LINES + 1];
+    assert_eq!(reason(find_joints(&top_face(), &in_plane, 100.0, o)), "more than 512 lines in the face's plane to search for joints");
+    let many = vec![(p3(0.0, 0.0, -500.0), p3(1.0, 0.0, -500.0)); MAX_FIND_INPUT + 1];
+    assert_eq!(reason(find_joints(&top_face(), &many, 100.0, o)), "more than 8192 lines to search for joints");
+    let skew = Frame { y_axis: [1.0, 0.0, 0.0], ..top_face() };
+    assert_eq!(reason(find_joints(&skew, &k, 100.0, o)), "a face frame that is not orthonormal");
+}

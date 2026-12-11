@@ -199,6 +199,17 @@ pub fn joint_plate_joint(face: &Plane, lines: &[(Vec3, Vec3)]) -> Result<jp::Joi
     })
 }
 
+/// Every joint in the picked `face`'s plane, as ascending indices into `lines`: those within
+/// `band` below the face, nearest `near` first.
+pub fn joint_plate_find_joints(
+    face: &Plane,
+    lines: &[(Vec3, Vec3)],
+    band: f64,
+    near: Vec3,
+) -> Result<Vec<Vec<usize>>, JointPlateFailure<KernelError>> {
+    joint_plate::find_joints(face, lines, band, near)
+}
+
 /// The plates and packers at `joint` for its members' bodies `measured` (one per line, in
 /// line order), laid out by `settings`.
 pub fn joint_plate_layout(
