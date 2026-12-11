@@ -1120,6 +1120,7 @@ fn refused_at_throat(
             face,
             why,
             builds: false,
+            below: None,
         },
         (_, out) => out,
     })
