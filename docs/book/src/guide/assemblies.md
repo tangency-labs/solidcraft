@@ -71,16 +71,30 @@ anything. A grounded part refuses Move until it is ungrounded, and `component.cr
 `grounded: true` or `false` to choose for itself.
 
 **Assemble mode: drag and spin parts into place.** Parts move loosely only in Assemble mode, so an
-assembly never moves when you didn't mean it to. Click **Assemble › Assemble Mode › Start**. Leave
-with **Finish** or Esc twice. Starting a sketch or Annotate mode also leaves it. Outside the mode, a
-drag on a free part draws a selection box, and Move, Align and Joints still place parts from
-anywhere. In the mode, a right drag on a free part spins it about its centre like a trackball, as
-one undo step.
+assembly never moves when you didn't mean it to. Click **Assemble › Assemble Mode › Start**: the
+ribbon opens an **Assemble Mode** tab, as a sketch opens the Sketch tab, with Joint, Rigid Group,
+As-built Joint, Ground, Move, Explode and Drive, and **Finish** and **Cancel** at its right end where
+Finish Sketch is. Leave with **Finish** or Esc twice: everything you did in the mode becomes one
+undo step, and the ribbon goes back to the tab you started from. **Cancel** leaves it and puts
+every part back where it was when the mode began; Undo brings the work back. Starting a sketch or Annotate mode also leaves it, keeping what you did.
+While the mode is open, commands that make or change geometry (Extrude, Fillet, construction
+planes, sheet metal, Forms) are greyed with "Finish Assemble first"; components, joints, positions,
+the view, drawings and rendering still work. Outside the mode, a drag on a free part draws a
+selection box, and Move, Align and Joints still place parts from anywhere. A part that joints hold
+to something grounded still drags along its joints outside the mode: a hinge swings and a slider
+slides, so it never leaves its place. In the mode, Alt + left
+drag on a free part turns it about one steady axis: the world axis that points most at you, through
+the part's centre. Hold Shift too (Shift + Alt) to turn it about the face you grabbed: a flat
+face's normal through its centre, or a round face's own axis. The turn ring shows the axis and the
+angle, which sticks to multiples of 5°. The right button keeps the camera and the context menu. A
+camera preset that already uses Alt + left drag (Maya, HFSS, or Shift + Alt in Alias) keeps it. On
+Linux, some window managers (Xfce, older GNOME, some KDE setups) take Alt + drag to move the
+window; set their window-move key to Super, or the drag never reaches SolidCraft.
 
 **Drag a part to put it somewhere else.** In Assemble mode, press the left button on a part and
 drag: the part follows the pointer, the point you grabbed moving in the plane through it that
 faces the view, and stays where you let go, with its position captured. The whole drag is one
-undo step, and Escape during the drag puts the part back. The drag moves the outermost placement
+step while the mode is open, and Escape during the drag puts the part back. The drag moves the outermost placement
 holding the part that is not grounded, whichever component is active: a part inside a free
 subassembly moves the whole subassembly, and a part inside a grounded one moves inside it. Moving a
 definition shared by several placements moves it in all of them, as Move does. A grounded part
@@ -103,8 +117,19 @@ centers of its holes and round edges (a pin's end centers) land exactly on the s
 points of another part when you bring them within a few pixels. Center to center, center to middle
 and corner to corner all snap, and a hole's or pin's center also slides onto another part's
 parallel axis. A marker shows the point it snapped to, and letting go there keeps that position,
-in the drag's one undo step. The **Snap** rows in the mode's options panel turn Centers, Middles,
-Corners and Axes on or off.
+in the drag's one undo step. While you drag or turn a part it is drawn see-through, so you can see
+the faces behind it. A flat face of the dragged part that comes within a few pixels of a flat face
+of another part that it faces and overlaps lands flush on it: both faces light up and the part goes
+on until the two lie in one plane. The **Snap** rows in the mode's options panel turn Centers,
+Middles, Corners, Axes and Faces on or off.
+
+**Align on the Assemble Mode tab.** **Align** opens the Align dialog for components, ready for
+From: pick a flat face on the part to move, then a flat face on another part, and the part holding
+the first face is the one that moves. It turns and moves so the first face lies flush on the
+second, facing it; tick **Flip** to put them back to back in one plane instead. Points, edges and
+planes work as in Align from the model. It is one undo step, made with `occurrence.align`
+(`from_face`, `to_face`, `flip`). Flat faces with round edges (discs, rings) meet flush by their
+rims, too.
 
 **Move along the joint's free axes.** Select a face or a single assembly part, then choose
 **Assemble → Move**, or right-click the selected face and choose **Move**. Thick straight

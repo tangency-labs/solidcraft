@@ -55,7 +55,8 @@ fn the_selection_mode_slot_shows_each_modes_icon_and_name() {
     // The menus whose icon shows the setting they hold offer "Shows: Icon and value / Icon only".
     let holds_value = |id| !find(id).unwrap().value_icons.is_empty();
     assert!(holds_value("selection_mode") && holds_value("visual_style") && !holds_value("display"));
-    assert_eq!(NavigationBar::default().menu_display("selection_mode"), MenuDisplay::IconAndValue);
+    // The selection menu is a small icon like the bar's other buttons; its tooltip names the mode.
+    assert_eq!(NavigationBar::default().menu_display("selection_mode"), MenuDisplay::IconOnly);
 }
 
 #[test]
@@ -363,7 +364,7 @@ fn navigation_menu_options_round_trip_and_old_lists_load() {
     let old: NavigationBar = serde_json::from_value(json!({"slots":["visual_style","display","future"]})).unwrap();
     assert_eq!(old.slots, ["visual_style", "display", "future"]);
     assert_eq!(old.menu_display("visual_style"), MenuDisplay::IconOnly);
-    assert_eq!(old.menu_display("selection_mode"), MenuDisplay::IconAndValue);
+    assert_eq!(old.menu_display("selection_mode"), MenuDisplay::IconOnly);
     assert_eq!(old.menu_display("render_mode"), MenuDisplay::IconAndValue);
     let value = json!({"slots":["visual_style","display"], "slot_options":{"visual_style":{"shows":"icon_and_value"}}});
     validate(&value).unwrap();

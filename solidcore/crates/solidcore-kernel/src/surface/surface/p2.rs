@@ -754,6 +754,19 @@ impl Clone for Surface {
 }
 
 impl Surface {
+    /// Copies an extension for a standalone intersection. A screw support's identical net
+    /// keeps its geometry memos between edges. The copied surface owns its own trim cache.
+    #[must_use]
+    pub fn copy_for_extension_intersection(&self) -> Self {
+        let mut copy = self.clone();
+        if self.is_unowned_normal_offset_screw()
+            && matches!(self.kind(), SurfaceKind::BSpline(net) if net.copies_as_is_for_queries())
+        {
+            copy.continuity_memo = self.continuity_memo.share();
+        }
+        copy
+    }
+
     /// A temporary evaluation copy: retain the owner and exact NURBS data rather
     /// than invoking the upstream copy constructor's knot fix-up.
     pub fn clone_for_evaluation(&self) -> Result<Self> {
@@ -1472,6 +1485,17 @@ impl Surface {
             (Some(KeptDefinition::Sweep(sweep)), SurfaceKind::BSpline(_)) => Some(sweep),
             _ => None,
         }
+    }
+
+    /// A live offset screw with no owner or pending face trim context.
+    pub(super) fn is_unowned_normal_offset_screw(&self) -> bool {
+        self.owner().is_none()
+            && self.cache_slot.with(|slot| {
+                slot.cleared_for.is_empty() && matches!(slot.trim, TrimCacheSlot::Empty)
+            })
+            && self
+                .kept_sweep()
+                .is_some_and(|sweep| !sweep.is_label() && sweep.normal_offset_source().is_some())
     }
 
     /// Whether the stored net is a fitted approximation of a definition rather than the
@@ -2608,6 +2632,35 @@ impl Surface {
                 s.evaluate(k, uv, highest_u_deriv, highest_v_deriv, flags)
             }
         }
+    }
+
+    /// Not upstream (#29960): the domain [`Surface::evaluate`] clamps `uv` into, kind by kind
+    /// as it dispatches: past it the point and partials are those on its boundary. `None`
+    /// where the evaluation takes `uv` as given (out-of-bounds evaluation enabled, a
+    /// power-basis B-spline) or where the kind does not say (an offset surface, a STEP
+    /// surface, a surface in a volume).
+    ///
+    /// # Errors
+    ///
+    /// Those of making a lazy kind's NURB.
+    pub fn evaluation_domain(&self, k: &Kernel) -> Result<Option<Extent2d>> {
+        Ok(match self.kind_with_nurb(k)? {
+            SurfaceKind::BSpline(s) => s.evaluation_domain(),
+            SurfaceKind::BallPatch(s) => s.net().evaluation_domain(),
+            SurfaceKind::ProceduralBlend(s) => s.evaluation_domain(k),
+            SurfaceKind::CurveBounded(s) => s.basis().evaluation_domain(k)?,
+            SurfaceKind::Plane(s) => s.evaluation_domain(),
+            SurfaceKind::Cone(s) => s.rev().base().evaluation_domain(),
+            SurfaceKind::SurfOfRevolution(s) => s.base().evaluation_domain(),
+            SurfaceKind::SurfOfExtrusion(_) => {
+                self.extrusion_base_with_nurb(k)?.evaluation_domain()
+            }
+            SurfaceKind::Sphere(s) => s.base().base().evaluation_domain(),
+            SurfaceKind::Torus(s) => s.base().base().evaluation_domain(),
+            SurfaceKind::Step(_) | SurfaceKind::SrfInVolume(_) | SurfaceKind::OffsetSurface(_) => {
+                None
+            }
+        })
     }
 
     /// [`Surface::evaluate`] for a caller that ignores its status: the derivative array
@@ -8633,7 +8686,7 @@ impl Surface {
             match surface.kind() {
                 SurfaceKind::BSpline(s) => {
                     d.tag(1);
-                    s.content(d)?;
+                    s.write_evaluation_content(d)?;
                 }
                 SurfaceKind::Plane(s) => {
                     d.tag(2);

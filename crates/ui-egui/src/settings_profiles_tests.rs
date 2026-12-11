@@ -1203,3 +1203,26 @@ fn a_profile_carries_the_view_navigators_body_and_one_without_leaves_it_alone() 
     assert_eq!(sanitize(&broken).unwrap()["view_navigator"], json!({"home": true}), "only what this version reads");
     assert_eq!(checked["preferences"]["navigator_style"], "custom");
 }
+
+/// A profile that follows the system's light or dark setting wears its Day and Night themes, so
+/// the imported ones travel with it to another computer.
+#[test]
+fn a_follow_system_profile_carries_its_imported_day_and_night_themes() {
+    let mut h = Harness::new();
+    for name in ["Day Mine", "Night Mine"] {
+        let out = h.call("ui.prefs", json!({"theme_import":{"format":"solidcraft-theme/1","name":name,"base":"dark"}}));
+        assert!(out["error"].is_null(), "{out}");
+    }
+    let out = h.call("ui.prefs", json!({"theme":"system", "theme_day":"day-mine", "theme_night":"night-mine"}));
+    assert!(out["error"].is_null(), "{out}");
+    run(&mut h, "settings.profile.save", json!({"name":"Follow"}));
+    let profile = run(&mut h, "settings.profile.export", json!({"name":"Follow"}))["profile"].clone();
+
+    let mut other = Harness::new();
+    run(&mut other, "settings.profile.import", json!({"profile":profile}));
+    let out = run(&mut other, "settings.profile.apply", json!({"name":"Follow"}));
+    assert_eq!(out["skipped"], json!([]));
+    let themes: Vec<&str> = other.app.preferences.custom_themes.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(themes, ["day-mine", "night-mine"]);
+    assert_eq!((other.app.preferences.theme_day.as_str(), other.app.preferences.theme_night.as_str()), ("day-mine", "night-mine"));
+}

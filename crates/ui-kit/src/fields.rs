@@ -741,6 +741,15 @@ pub fn searchable_dropdown_fitting(
     )
 }
 
+/// The family reached by arrow navigation while this searchable dropdown is open.
+pub fn searchable_dropdown_highlight(ui: &Ui, id: &str) -> Option<String> {
+    let widget = ui.make_persistent_id(egui::IdSalt::new(id));
+    if !egui::ComboBox::is_open(ui.ctx(), widget) {
+        return None;
+    }
+    ui.data(|data| data.get_temp(widget.with("search_keyboard").with("cursor")))
+}
+
 struct SearchMenu<'a> {
     custom: Option<&'a str>,
     pending: Option<&'a str>,
