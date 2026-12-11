@@ -863,6 +863,18 @@ fn resolve_names_no_mesh(b: &ModelBody, limit: usize) -> Option<Arc<Names>> {
     Some(derived)
 }
 
+/// Whether a feature of this kind makes a new body on its own, so that the body, until a later
+/// feature changes it, carries only that feature's faces: a box, an extrusion or a solid loft
+/// (#25084). [`NameCell::cached_construction`] keeps it for a body the cache detaches.
+pub(crate) fn makes_body_alone(kind: &FeatureKind) -> bool {
+    matches!(
+        kind,
+        FeatureKind::Box { operation: crate::Operation::NewBody, .. }
+            | FeatureKind::Extrude { operation: crate::Operation::NewBody, .. }
+            | FeatureKind::Loft { operation: crate::Operation::NewBody, .. }
+    )
+}
+
 /// Returns a detached `NameCell` for storing `b` inside `EvalCache` without pinning
 /// `NamingOrigin::before` or `copy_of` chains, when `b`'s exact names can be materialized
 /// without meshing and no downstream compatibility path needs its live `origin`.
@@ -878,13 +890,7 @@ pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
     resolve_names_no_mesh(b, 16)?;
     let cached_construction = b.names.cached_construction.or_else(|| {
         let o = b.names.origin.as_ref()?;
-        (o.feature.id == b.feature
-            && matches!(
-                &o.feature.kind,
-                FeatureKind::Box { operation: crate::Operation::NewBody, .. } | FeatureKind::Extrude { operation: crate::Operation::NewBody, .. }
-            )
-            && o.before.body(&b.name).is_none())
-        .then_some(o.feature.id)
+        (o.feature.id == b.feature && makes_body_alone(&o.feature.kind) && o.before.body(&b.name).is_none()).then_some(o.feature.id)
     });
     Some(NameCell {
         origin: None,
