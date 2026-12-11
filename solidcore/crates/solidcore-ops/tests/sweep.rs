@@ -4578,6 +4578,9 @@ fn full_revolve_closes_a_circular_arc_at_the_axis() {
 /// other falls short of its joint by 1e-10 mm in the input circle's coordinates.
 #[test]
 fn full_revolve_closes_a_circular_arc_with_two_axis_ends() {
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore_ops::eval_surface::ExactSurface;
+
     rig_fixes();
     let profile = [
         Curve::Arc {
@@ -4594,6 +4597,28 @@ fn full_revolve_closes_a_circular_arc_with_two_axis_ends() {
     let report = body.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{}", report.text);
     assert!(body.is_manifold_solid().unwrap());
+    // The chord sweeps no face. The wall has a single seam between its two poles.
+    assert_eq!(body.counts().unwrap(), [1, 1, 2]);
+    {
+        let native = body.kernel();
+        let face = native.face(*native.face_list().first().unwrap()).unwrap();
+        assert!(matches!(
+            face.surface.as_ref().unwrap().kind(),
+            SurfaceKind::SurfOfRevolution(_)
+        ));
+    }
+    let (record, _) = body.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    let wall = record.faces.first().unwrap();
+    let [[u0, u1], [v0, v1]] = wall.domain;
+    let surface = ExactSurface::new(&wall.surface).unwrap();
+    let corners = [[u0, v0], [u0, v1], [u1, v0], [u1, v1]];
+    assert!(corners.into_iter().all(|uv| {
+        surface.pole(uv).unwrap().into_iter().any(|pole| pole)
+            && surface
+                .point(uv)
+                .is_some_and(|p| (p.x + p.y - 5.0).abs() <= 32.0 * f64::EPSILON * 5.0)
+    }));
 
     // At distance x along the chord from its midpoint, the radius is
     // sqrt(25 - x*x) - d with d = 5/sqrt(2). Integrate pi times its square
