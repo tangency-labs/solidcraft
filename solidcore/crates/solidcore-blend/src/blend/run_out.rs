@@ -27,7 +27,7 @@
 //! the face by its depth is the part with them carried on exactly ([`RunOut::backing_slabs`],
 //! tangency-labs/solidcraft#22821).
 
-use crate::blend::carried_face::plane_normal;
+use crate::blend::carried_face::{face_normal_at, plane_normal};
 use crate::blend::straight_wedge::{straight_wedge, StraightWedge};
 use crate::error::SolidError;
 use crate::eval::Frame;
@@ -675,12 +675,14 @@ fn narrow_end(
     Ok(false)
 }
 
-/// Whether the flat face `f` (outward normal `n`) at the end `at` of `w` is narrower than the
-/// blend's band and turns into a curved face: a contact point, `reach` in from `at` along one
-/// of the edge's faces, lies in `f`'s plane (within [`IN_PLANE`]) but off `f` (the band runs past `f`'s far edge),
-/// and a face sharing an edge with `f` is curved (a tab's side running tangentially into the
-/// wall it stands out of). A flat face as wide as the band holds the contact point on its
-/// edge, and is the executives' to settle.
+/// Whether the flat face `f` (plane normal `n`, not necessarily outward) at the end `at` of `w` is
+/// narrower than the blend's band and turns tangentially into a curved face: a contact point,
+/// `reach` in from `at` along one of the edge's faces, lies in `f`'s plane (within [`IN_PLANE`])
+/// but off `f` (the band runs past `f`'s far edge), and a face sharing an edge with `f` is curved
+/// and tangent to `f` along that edge (outward normal matching `f`'s outward normal within
+/// [`TANGENT`], as a tab's side running tangentially into the wall it stands out of, not a sharp
+/// crease into an overhanging boss). A flat face as wide as the band holds the contact point on
+/// its edge, and is the executives' to settle.
 #[allow(clippy::too_many_arguments)]
 fn narrow_end_into_curve(
     k: &Kernel,
@@ -708,14 +710,33 @@ fn narrow_end_into_curve(
     if !narrow {
         return Ok(false);
     }
+    let Some(outward) = face_normal_at(k, b, f, at, tolerance)? else {
+        return Ok(false);
+    };
     for e in face_edges(b, f)? {
+        let Some(mid) = edge_midpoint(k, b, e)? else {
+            continue;
+        };
         for g in edge::faces(b, e, None)? {
-            if g != f && plane_normal(k, b, g, tolerance)?.is_none() {
+            if g != f
+                && plane_normal(k, b, g, tolerance)?.is_none()
+                && face_normal_at(k, b, g, mid, tolerance)?
+                    .is_some_and(|ng| ng.dot(outward) >= TANGENT)
+            {
                 return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+/// The midpoint of `e`'s curve over its interval, or `None` when `e` has no curve.
+fn edge_midpoint(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<Point3>> {
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None);
+    };
+    let interval = edge::interval(b, e)?;
+    Ok(Some(curve.evaluate_point(k, interval.evaluate(0.5))?))
 }
 
 /// The greatest sine between a direction and a face's plane for [`narrow_end_into_curve`] to
@@ -915,6 +936,163 @@ mod tests {
         // depth would open a gap wider than the tolerance the part keeps
         let leaning = leaning_box(&mut k, zone * 50.0)?;
         assert!(!slab_is_prism(&k, &leaning, &along_z)?);
+        Ok(())
+    }
+
+    /// #30526: a flat end face narrower than the chamfer that meets a curved cylinder at a sharp
+    /// concave crease (not tangentially) must not be planned by [`plan_past_narrow_ends`].
+    #[test]
+    fn narrow_end_meeting_curved_boss_at_sharp_crease_is_not_run_out() -> Result<()> {
+        use crate::primitive::api_primitives::create_cylinder;
+        use crate::topology::brep::mirror::transform_matrix;
+
+        let mut k = Kernel::default();
+        let shaft = create_box(&mut k, Point3::new(-6.5, -6.75, -33.0), 13.0, 13.5, 29.0)?;
+        let mut rod = create_cylinder(&mut k, Point3::new(0.0, 0.0, -7.5), 7.5, 15.0)?;
+        let rot = [
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        transform_matrix(&mut k, &mut rod, &rot, true)?;
+        let mut part = crate::boolean::api_brep::boolean(
+            &mut k,
+            rod,
+            shaft,
+            crate::geom::a_object::BooleanOperation::Union,
+        )?
+        .result;
+        // Find the four upright edges at x = +-6.5, y = +-6.75.
+        let mut upright = Vec::new();
+        for e in part.edges().ids().collect::<Vec<_>>() {
+            let (Some(s), Some(t)) = (edge::start_vertex(&part, e)?, edge::end_vertex(&part, e)?)
+            else {
+                continue;
+            };
+            let (p, q) = (vertex::point(&part, s)?, vertex::point(&part, t)?);
+            if (p.x - q.x).abs() < 1e-9 && (p.y - q.y).abs() < 1e-9 && (p.z - q.z).abs() > 20.0 {
+                upright.push(e);
+            }
+        }
+        assert_eq!(upright.len(), 4);
+        for d in [0.45, 0.7, 1.0] {
+            let planned =
+                plan_past_narrow_ends(&k, &mut part, &upright, RunOutKind::Chamfer, &[d; 4])?;
+            assert!(
+                planned.is_none(),
+                "d={d}: sharp concave boss crease must not trigger plan_past_narrow_ends"
+            );
+        }
+        Ok(())
+    }
+
+    /// A narrow flat end face tangent to a cylinder still qualifies for [`plan_past_narrow_ends`]
+    /// even when its raw surface plane normal points inward (opposite to its outward face normal).
+    #[test]
+    fn narrow_end_tangent_to_cylinder_with_inward_raw_plane_normal_is_run_out() -> Result<()> {
+        use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+        use crate::primitive::api_primitives::create_cylinder;
+        use crate::topology::face::p1::swap_uv;
+        use crate::topology::face::p2::outer_faceuse;
+
+        let mut k = Kernel::default();
+        // Cylinder centered at (0, 0) of radius 5, height 10, unioned with a tangent tab extending
+        // to x = 6 across y in [-5, 5]. Swap UV on the y = +5 flat tangent face so its raw plane
+        // normal points inward (outer faceuse = OrientType::Opposite) while the y = -5 face keeps
+        // an outward raw plane normal (OrientType::Same).
+        let cyl = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 5.0, 10.0)?;
+        let tab = create_box(&mut k, Point3::new(0.0, -5.0, 0.0), 6.0, 10.0, 10.0)?;
+        let mut part = crate::boolean::api_brep::boolean(
+            &mut k,
+            cyl,
+            tab,
+            crate::geom::a_object::BooleanOperation::Union,
+        )?
+        .result;
+        let tol = brep_zone_tol_3d(&k, &part, SmallTopoType::default());
+        let mut flipped_one = false;
+        for f in part.faces().ids().collect::<Vec<_>>() {
+            let Some(n) = plane_normal(&k, &part, f, tol)? else {
+                continue;
+            };
+            if n.y.abs() < 0.99 {
+                continue;
+            }
+            if !flipped_one {
+                swap_uv(&k, &mut part, f)?;
+                flipped_one = true;
+            }
+        }
+        assert!(flipped_one, "expected tangent flat side face");
+        let mut saw_inward_raw_normal = false;
+        for f in part.faces().ids().collect::<Vec<_>>() {
+            let Some(n) = plane_normal(&k, &part, f, tol)? else {
+                continue;
+            };
+            if n.y.abs() < 0.99 {
+                continue;
+            }
+            if let Some(fu) = outer_faceuse(&part, f)? {
+                if part.faceuse(fu)?.orientation == OrientType::Opposite {
+                    saw_inward_raw_normal = true;
+                }
+            }
+        }
+        assert!(
+            saw_inward_raw_normal,
+            "test setup must include a tangent flat face whose raw plane normal points inward"
+        );
+        // Chamfering the top horizontal edge at (x = 6, y in [-5, 5], z = 10) with distance 7
+        // (wider than the 6 mm flat end faces y = +-5) must trigger run-out past both tangent
+        // flat ends — including the one whose raw plane normal points inward.
+        let mut top_front = None;
+        for e in part.edges().ids().collect::<Vec<_>>() {
+            let (Some(s), Some(t)) = (edge::start_vertex(&part, e)?, edge::end_vertex(&part, e)?)
+            else {
+                continue;
+            };
+            let (p, q) = (vertex::point(&part, s)?, vertex::point(&part, t)?);
+            if (p.x - 6.0).abs() < 1e-6
+                && (q.x - 6.0).abs() < 1e-6
+                && (p.z - 10.0).abs() < 1e-6
+                && (q.z - 10.0).abs() < 1e-6
+            {
+                top_front = Some(e);
+            }
+        }
+        let top_front =
+            top_front.ok_or_else(|| SolidError::invalid_input("test", "no top edge"))?;
+        let w = straight_wedge(&k, &mut part, top_front, tol)?
+            .ok_or_else(|| SolidError::invalid_input("test", "no wedge"))?;
+        // Check narrow_end_into_curve directly on BOTH y = +5 and y = -5 flat tangent faces.
+        let mut checked_inward = false;
+        let mut checked_outward = false;
+        for (v, at) in w.vertices.into_iter().zip([w.start, w.end]) {
+            for f in vertex::faces(&part, v)? {
+                if w.faces.contains(&f) {
+                    continue;
+                }
+                let Some(n) = plane_normal(&k, &part, f, tol)? else {
+                    continue;
+                };
+                if n.y.abs() < 0.99 {
+                    continue;
+                }
+                assert!(
+                    narrow_end_into_curve(&k, &mut part, &w, f, at, n, 7.0, tol)?,
+                    "narrow flat end tangent to cylinder must qualify regardless of raw plane sign"
+                );
+                let fu = outer_faceuse(&part, f)?
+                    .ok_or_else(|| SolidError::invalid_input("test", "no outer faceuse"))?;
+                if part.faceuse(fu)?.orientation == OrientType::Opposite {
+                    checked_inward = true;
+                } else {
+                    checked_outward = true;
+                }
+            }
+        }
+        assert!(checked_inward && checked_outward);
         Ok(())
     }
 }

@@ -60,6 +60,10 @@ impl SurfaceAxes for Solidcore {
         })
     }
 
+    fn revolution_axis(&self, body: &Body) -> Result<Option<([f64; 3], [f64; 3])>> {
+        sk::revolution_axis(body)
+    }
+
     fn faces_about_axis(&self, body: &Body, faces: &[usize], on: Vec3, dir: Vec3) -> Result<AxisSpread> {
         let ops::AxisSpread { near, far, gap, lean } = sk::faces_about_axis(body, faces, on, dir)?;
         Ok(AxisSpread { near, far, gap, lean })
