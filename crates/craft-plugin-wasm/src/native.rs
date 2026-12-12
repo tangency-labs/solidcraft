@@ -63,6 +63,13 @@ struct ExecutionLimits {
 }
 
 fn link_host_query<H: PluginHost + 'static>(linker: &mut Linker<State<H>>, granted: &[String]) -> wasmtime::Result<()> {
+    linker.instance("craft:host/programs@0.1.0")?.func_wrap(
+        "run",
+        |mut context: wasmtime::StoreContextMut<'_, State<H>>, (name, args): (String, Vec<String>)| {
+            let response = context.data_mut().run_installed_program(&name, &args);
+            Ok((response.map_err(|e| serde_json::to_string(&e).unwrap_or_else(|_| "{\"code\":\"io\",\"reason\":\"serialization\"}".into())),))
+        },
+    )?;
     if granted.iter().any(|capability| capability.starts_with("host@")) {
         host_bindings::HostQuery::add_to_linker::<_, wasmtime::component::HasSelf<_>>(linker, |s| s)?;
         linker.instance("craft:host/limits@0.1.0")?.func_wrap("get", |mut context: wasmtime::StoreContextMut<'_, State<H>>, (): ()| {
@@ -279,6 +286,7 @@ struct PendingWrite {
 }
 struct State<H> {
     host: H,
+    program_names: BTreeSet<String>,
     commands: BTreeMap<String, CommandSchema>,
     /// Sensitive command groups both the manifest requests and the app grants.
     groups: BTreeSet<String>,
@@ -326,6 +334,34 @@ struct ImportState {
     evaluating: bool,
 }
 impl<H: PluginHost> State<H> {
+    fn run_installed_program(&mut self, name: &str, args: &[String]) -> std::result::Result<String, craft_plugin::programs::Error> {
+        self.check().map_err(|e| match e {
+            PluginError::Cancelled => craft_plugin::programs::Error::new("cancelled", "plugin run cancelled"),
+            PluginError::LimitExceeded(reason) => {
+                craft_plugin::programs::Error::new(if reason.contains("deadline") { "timeout" } else { "limit_exceeded" }, reason)
+            }
+            other => craft_plugin::programs::Error::new("permission_denied", format!("{other:?}")),
+        })?;
+        if !self.program_names.contains(name) {
+            return Err(craft_plugin::programs::Error::new("permission_denied", "program not declared"));
+        }
+        let limit = self.deadline.remaining;
+        let began = Instant::now();
+        let result = self.host.run_program(name, args, limit);
+        self.deadline.remaining = limit.saturating_sub(began.elapsed());
+        let mut output = result?;
+        let path = PathBuf::from(&output.folder);
+        let dir = Dir::open_ambient_dir(&path, cap_std::ambient_authority()).map_err(|e| craft_plugin::programs::Error::new("io", e))?;
+        let mut serial = self.folders.len();
+        while self.folders.contains_key(&format!("program-{serial}")) {
+            serial += 1;
+        }
+        let grant = format!("program-{serial}");
+        self.folders.insert(grant.clone(), Folder { dir, path, read: true, write: false });
+        output.folder = grant;
+        serde_json::to_string(&output).map_err(|e| craft_plugin::programs::Error::new("io", e))
+    }
+
     /// The clock this call's time limit (`deadline_ms`) reads: the wall clock, unless a test host
     /// stopped it. The time limit is wall-clock time the guest holds the thread, so on a busy
     /// machine a guest that did little work can overrun it; fuel is the budget that counts the
@@ -1289,6 +1325,7 @@ fn execute<H: PluginHost + 'static>(
         if entry.job { (options.job_deadline_ms, limits.host_calls.max(MAX_JOB_CALLS as u64)) } else { (limits.deadline_ms, limits.host_calls) };
     let stopped_at = stopped_clock(&host);
     let state = State {
+        program_names: runtime.permissions.programs.iter().map(|p| p.name.clone()).collect(),
         host,
         commands,
         groups,
@@ -1318,6 +1355,10 @@ fn execute<H: PluginHost + 'static>(
     let outcome = (|| {
         prepare_store(&mut store, limits)?;
         let wit = check_imports(&engine, &component)?;
+        if runtime.permissions.programs.is_empty() && component.component_type().imports(&engine).any(|(name, _)| name == "craft:host/programs@0.1.0")
+        {
+            return Err(HostError::PermissionDenied { permission: "programs import requires permissions.programs".into() });
+        }
         ui::check_imports(&engine, &component, runtime)?;
         if wit == Wit::V0_1 && ui::enabled(runtime) {
             return Err(component_error("ui requires the current WIT version"));
@@ -1604,6 +1645,9 @@ pub(super) fn check_component(manifest: &Manifest, bytes: &[u8], options: Runtim
     let importer = runtime.is_importer();
     let (engine, component, _) = compile_fresh(bytes, stack_bytes(&runtime.limits, options, importer || runtime.is_exporter())?, cache().disk())?;
     let wit = check_imports(&engine, &component)?;
+    if runtime.permissions.programs.is_empty() && component.component_type().imports(&engine).any(|(name, _)| name == "craft:host/programs@0.1.0") {
+        return Err(HostError::PermissionDenied { permission: "programs import requires permissions.programs".into() });
+    }
     ui::check_imports(&engine, &component, runtime)?;
     let link = |e: wasmtime::Error| component_error(format!("{e:#}"));
     let hook = check_dialog_export(manifest, &engine, &component)?;
@@ -2234,6 +2278,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
     let limits = open_limits.as_ref().unwrap_or(&runtime.limits);
     let stopped_at = stopped_clock(&host);
     let state = State {
+        program_names: runtime.permissions.programs.iter().map(|p| p.name.clone()).collect(),
         host,
         commands: BTreeMap::new(),
         groups: BTreeSet::new(),
@@ -2266,6 +2311,10 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         let wit = check_imports(&engine, &component)?;
         if dialog && wit != Wit::Current {
             return Err(component_error("dialog@0.1 needs the current WIT package"));
+        }
+        if runtime.permissions.programs.is_empty() && component.component_type().imports(&engine).any(|(name, _)| name == "craft:host/programs@0.1.0")
+        {
+            return Err(HostError::PermissionDenied { permission: "programs import requires permissions.programs".into() });
         }
         ui::check_imports(&engine, &component, runtime)?;
         let response = with_interrupts(&engine, || match wit {
@@ -2397,6 +2446,7 @@ pub(super) fn run_export<H: PluginHost + 'static>(
     let limits = &runtime.limits;
     let stopped_at = stopped_clock(&host);
     let state = State {
+        program_names: runtime.permissions.programs.iter().map(|p| p.name.clone()).collect(),
         host,
         commands,
         groups: BTreeSet::new(),

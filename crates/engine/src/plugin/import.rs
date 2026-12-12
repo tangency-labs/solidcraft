@@ -301,6 +301,9 @@ fn run_importer<R>(
         let host = SolidCraftHost {
             session: scratch,
             input_folders,
+            program_declarations: runtime.permissions.programs.clone(),
+            program_approvals: session.plugin_state.grants.get(&package.manifest.id).map(|g| g.programs.clone()).unwrap_or_default(),
+            program_dirs: Vec::new(),
             transaction: None,
             sketch_exits: Vec::new(),
             view: None,
@@ -517,6 +520,9 @@ pub fn import_dialog(
         let host = SolidCraftHost {
             session: scratch,
             input_folders: Vec::new(),
+            program_declarations: Vec::new(),
+            program_approvals: Vec::new(),
+            program_dirs: Vec::new(),
             transaction: None,
             sketch_exits: Vec::new(),
             view: None,

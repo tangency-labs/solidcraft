@@ -717,7 +717,8 @@ fn tick_at(app: &mut SolveApp, ctx: &egui::Context, wait: bool, now: web_time::I
         }
     };
     let result = result.and_then(|(reply, state)| {
-        if job.command == "plugin.remove"
+        if job.command == "plugin.approve_program"
+            || job.command == "plugin.remove"
             || (job.command == "plugin.install" && reply.get("installed").and_then(serde_json::Value::as_bool) == Some(true))
         {
             let id = reply["id"].as_str().ok_or_else(|| tr!(app, "prefs.plugin_reply_invalid").to_owned())?;
@@ -768,7 +769,7 @@ fn tick_at(app: &mut SolveApp, ctx: &egui::Context, wait: bool, now: web_time::I
         if let PackageAction::Describe { path } = &job.action {
             crate::plugin_install::described(app, path.clone(), reply.clone());
         }
-        if matches!(job.action, PackageAction::Install) {
+        if matches!(job.action, PackageAction::Install) && job.command != "plugin.approve_program" {
             crate::plugin_install::installed(app, &reply);
         }
         Ok(reply)
@@ -800,8 +801,9 @@ pub(crate) fn offload_control(
         return Some(request);
     }
     let Ok(execute) = crate::control_params::parse::<crate::control_params::Execute>(&request.params) else { return Some(request) };
-    let Some(command) =
-        solidcraft_engine::find_command(&execute.command).map(|spec| spec.id).filter(|id| matches!(*id, "plugin.install" | "plugin.remove"))
+    let Some(command) = solidcraft_engine::find_command(&execute.command)
+        .map(|spec| spec.id)
+        .filter(|id| matches!(*id, "plugin.install" | "plugin.remove" | "plugin.approve_program"))
     else {
         return Some(request);
     };
@@ -1077,6 +1079,9 @@ pub(crate) fn approved_text(app: &SolveApp, plugin: &Plugin) -> String {
         });
         parts.push(tr!("prefs.plugin_folder", name = &folder.name, access = access));
     }
+    for program in &grants.programs {
+        parts.push(tr!("plugin_program.approved", name = &program.name, path = &program.path, version = &program.version));
+    }
     if let Some(fuel) = grants.fuel {
         parts.push(tr!("prefs.plugin_approved_fuel", fuel = &fuel.to_string()));
     }
@@ -1128,6 +1133,13 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
         ui.add_space(t.space_12);
         ui.label(RichText::new(approved).size(t.font_small).color(t.text_dim));
     });
+    let program_grants = app.session.plugin_state.grants.get(&plugin.id).map(|g| g.programs.clone()).unwrap_or_default();
+    for program in program_grants {
+        if ui_kit::button(ui, tr!("plugin_program.review"), ui_kit::Button::Normal).clicked() {
+            app.plugin_install.program_review =
+                Some(json!({"path":plugin.path,"approval":plugin.approval,"program":{"name":program.name,"path":program.path,"version":""}}));
+        }
+    }
     if let Some(error) = app.session.plugin_state.listener_failures.get(&plugin.id) {
         let text = tr!("prefs.plugin_listener_failed", error = error);
         ui.horizontal_wrapped(|ui| {
@@ -1804,6 +1816,7 @@ mod tests {
         h.app.session.plugin_state.plugins_dir = Some(root.clone());
         let approved = |groups: &[&str]| Grants {
             package_hash: Some("b".repeat(64)),
+            programs: Vec::new(),
             command_groups: groups.iter().map(|g| g.to_string()).collect(),
             ..Default::default()
         };

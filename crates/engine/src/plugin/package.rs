@@ -14,6 +14,7 @@ fn check(path: &Path) -> Result<()> {
 fn requested(manifest: &Manifest) -> Grants {
     manifest.runtime.as_ref().map_or_else(Grants::default, |rt| Grants {
         package_hash: None,
+        programs: Vec::new(),
         command_groups: rt.permissions.command_groups.clone(),
         folders: rt
             .permissions
@@ -28,6 +29,13 @@ fn requested(manifest: &Manifest) -> Grants {
 }
 pub fn validate_grants(manifest: &Manifest, grants: &Grants) -> Result<()> {
     let asked = requested(manifest);
+    let declarations = manifest.runtime.as_ref().map(|r| r.permissions.programs.as_slice()).unwrap_or_default();
+    let mut program_names = BTreeSet::new();
+    for approval in &grants.programs {
+        if !program_names.insert(&approval.name) || !declarations.iter().any(|p| p.name == approval.name) {
+            return Err(HostError::PermissionDenied { permission: "unrequested or duplicate programs grant".into() }.into());
+        }
+    }
     let deny = || HostError::PermissionDenied { permission: "approval contains an unrequested, duplicate, invalid or excessive grant".into() };
     if grants.command_groups.len() > 4 || grants.folders.len() > 32 || !grants.command_groups.is_subset(&asked.command_groups) {
         return Err(deny().into());
@@ -74,6 +82,14 @@ pub fn store_grants(s: &mut Session, package: &install::Unpacked, mut grants: Gr
     validate_grants(manifest, &grants)?;
     if !s.plugin_state.grants.contains_key(&manifest.id) && s.plugin_state.grants.len() >= 256 {
         return Err(invalid("at most 256 stored plugin grants"));
+    }
+    for approval in &mut grants.programs {
+        let declaration = manifest
+            .runtime
+            .as_ref()
+            .and_then(|r| r.permissions.programs.iter().find(|p| p.name == approval.name))
+            .ok_or_else(|| invalid("undeclared program"))?;
+        *approval = super::programs::approve(declaration, approval).map_err(|e| invalid(e.to_string()))?;
     }
     grants.folders.sort_by(|a, b| a.name.cmp(&b.name));
     grants.package_hash = Some(package.approval.clone());

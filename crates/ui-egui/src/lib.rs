@@ -2562,7 +2562,7 @@ impl SolveApp {
         };
         // A grant taken back here that the shared store still holds is not taken back: say so.
         let r = match r {
-            Ok(v) if matches!(id.to_ascii_lowercase().as_str(), "plugin.install" | "plugin.remove" | "plugin.revoke") => {
+            Ok(v) if matches!(id.to_ascii_lowercase().as_str(), "plugin.install" | "plugin.remove" | "plugin.revoke" | "plugin.approve_program") => {
                 if id.eq_ignore_ascii_case("plugin.remove")
                     && let Some(plugin) = v.get("id").and_then(Value::as_str)
                 {

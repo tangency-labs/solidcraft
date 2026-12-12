@@ -64,6 +64,7 @@ impl Rng {
 fn random_grants(rng: &mut Rng, base: &Path) -> Grants {
     let mut grants = Grants {
         package_hash: Some(format!("{:064x}", rng.next())),
+        programs: Vec::new(),
         command_groups: ["app", "doc", "file", "plugin"].iter().filter(|_| rng.below(2) == 0).map(|g| g.to_string()).collect(),
         ..Default::default()
     };
@@ -96,6 +97,7 @@ fn respell(grants: &mut Grants) {
 fn approved(groups: &[&str], folder: &Path) -> Grants {
     Grants {
         package_hash: Some("a".repeat(64)),
+        programs: Vec::new(),
         command_groups: groups.iter().map(|g| g.to_string()).collect(),
         folders: vec![FileGrant { name: "work".into(), folder: folder.to_path_buf(), read: true, write: false }],
         ..Default::default()
@@ -182,7 +184,7 @@ fn a_folder_spelt_another_way_is_copied() {
 /// or `FileGrant` stops this test from building, until it is checked there too.
 #[test]
 fn same_grants_knows_every_field() {
-    let Grants { package_hash: _, command_groups: _, folders: _, fuel: _, memory_mib: _, input_folder: _ } = Grants::default();
+    let Grants { programs: Vec::new(), package_hash: _, command_groups: _, folders: _, fuel: _, memory_mib: _, input_folder: _ } = Grants::default();
     let FileGrant { name: _, folder: _, read: _, write: _ } = FileGrant { name: String::new(), folder: PathBuf::new(), read: true, write: false };
     let grants = BTreeMap::from([("gears".to_string(), approved(&["file"], &std::env::temp_dir()))]);
     assert!(super::same_grants(&grants, &grants));
