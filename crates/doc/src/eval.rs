@@ -1906,6 +1906,7 @@ impl GrownFaces {
         let why = match (self.growth, n) {
             (kernel::Growth::Enclosed, 1) => "the face closed in by the pick",
             (kernel::Growth::Enclosed, _) => "the faces closed in by the pick",
+            (kernel::Growth::Lump, _) => "the rest of this boss or pocket",
             (kernel::Growth::Stranded, 1) => "the face left with nothing to close against",
             (kernel::Growth::Stranded, _) => "the faces left with nothing to close against",
             (kernel::Growth::Emptied, 1) => "the face the heal shrank to nothing",
@@ -3875,6 +3876,19 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // taken from the loops' summed area (solidcore#3659) rebuild once: neither calls a
         // numbered kernel family, so no result number covers them.
         "planar-loops-area-3659".hash(&mut h);
+    }
+    if matches!(
+        f.kind,
+        FeatureKind::Loft { .. }
+            | FeatureKind::SheetBase { .. }
+            | FeatureKind::SheetFlange { .. }
+            | FeatureKind::SurfaceExtrude { .. }
+            | FeatureKind::SurfaceRevolve { .. }
+            | FeatureKind::SurfaceSweep { .. }
+            | FeatureKind::SurfaceRuled { .. }
+    ) {
+        // These paths can save SMLib bodies without a kernel result-family tag.
+        "smlib-plane-record-21927".hash(&mut h);
     }
     if let FeatureKind::Extrude { thin: Some(_), extent, .. } = &f.kind
         && extent.taper.is_some()
@@ -8302,6 +8316,18 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                 }
             }
         }
+        // Split Face by a tool face moves the tool body from its own frame into the frame of the
+        // faces it splits, and cuts there (#30986): moving the tool's placement, or the faces'
+        // body's, relative to the other splits again. Without a named body it splits the one
+        // nearest its faces, so every body's placement is read.
+        FeatureKind::SplitFace { body, tool: Some(t), .. } => {
+            match (st, body) {
+                (_, Some(name)) => reads.placed_body(st, name),
+                (Some(st), None) => reads.bodies.extend(st.bodies.iter().map(|b| b.name.clone())),
+                (None, None) => reads.all = true,
+            }
+            reads.placed_body(st, &t.body);
+        }
         // Split Face by 3D curves moves the curves (from their sketch's frame) and its direction
         // (from its own) into the frame the target body is stored in, its offset included: moving
         // the body, or the sketch's component, relative to this feature splits it again. Without
@@ -10805,6 +10831,10 @@ impl Model {
                         absorb_sheet_cuts(eval_doc, &state, &mut next, f, validation, &mut warning)
                             .map_err(|e| kernel::KernelError::Failed(e.to_string()))
                     });
+                    // Only once the cut is kept: a refused sheet cut leaves the bodies in the model.
+                    if r.is_ok() {
+                        note_cut_removed(doc, &state, &next, f, &mut warning);
+                    }
                 }
                 let ms = match (&cached, refused) {
                     (Some(c), _) => c.ms,
@@ -10818,6 +10848,13 @@ impl Model {
                     // (an import kept from an earlier read calls no exchange operation).
                     None if matches!(f.kind, FeatureKind::Import { .. }) => {
                         Some(kernel::result_versions::take_used().with(kernel::result_versions::Family::Exchange))
+                    }
+                    // A Delete Face is of the offset family wherever it stopped (a pick it could not
+                    // resolve, a heal turned off), so its saved result always names that family:
+                    // a saved Delete Face without it is from before it did, and is made again
+                    // (`SavedModel::up_to_first_changed`).
+                    None if matches!(f.kind, FeatureKind::DeleteFace { .. }) => {
+                        Some(kernel::result_versions::take_used().with(kernel::result_versions::Family::Offset))
                     }
                     None => Some(kernel::result_versions::take_used()),
                 };
@@ -12859,6 +12896,61 @@ fn note_cut_cavity(doc: &Document, before: &ModelState, after: &ModelState, f: &
 /// The closed voids of a body: its shells beyond the one outside each of its pieces.
 fn voids(b: &Body) -> usize {
     b.shell_count().saturating_sub(b.lumps().map_or(1, |l| l.len()))
+}
+
+/// A cut whose tool covers a whole body takes that body out of the design: almost never what a
+/// cut means, so it says which bodies are gone, as a hole does (#10702). So do the copies of cuts
+/// a Mirror or Pattern of features makes. A Hole says it itself; a Combine removes its tools.
+fn note_cut_removed(doc: &Document, before: &ModelState, after: &ModelState, f: &Feature, warning: &mut Option<String>) {
+    let what = match &f.kind {
+        FeatureKind::Hole { .. } => return,
+        FeatureKind::Mirror { .. } | FeatureKind::Pattern { .. } => "the copies remove",
+        _ => "the cut removes",
+    };
+    if before.bodies.is_empty() || !only_cuts(doc, f, 0) {
+        return;
+    }
+    // A Boundary Fill told to remove its tools takes them away on purpose.
+    let discarded: &[crate::BodyName] = match &f.kind {
+        FeatureKind::BoundaryFill { tools, remove_tools: true, .. } => tools,
+        _ => &[],
+    };
+    let after_by_name = after.bodies_by_name();
+    let mut gone: Vec<&str> = Vec::new();
+    for name in before.bodies.iter().map(|b| b.name.as_str()) {
+        if !after_by_name.contains_key(name) && !gone.contains(&name) && !discarded.iter().any(|t| *t == name) {
+            gone.push(name);
+        }
+    }
+    if !gone.is_empty() {
+        append_warning(warning, format!("{what} all of {}", backticked(&gone)));
+    }
+}
+
+/// Whether feature `f` only cuts: a feature with Cut picked, a cut Cell Grid, a Hole, or a Mirror
+/// or Pattern of features that copies only those (and sketches), through copies of copies `depth`
+/// deep, as deep as their copies are replayed (`copy_plan`). A copy of a Join or a Combine can
+/// merge or remove bodies without cutting them away.
+fn only_cuts(doc: &Document, f: &Feature, depth: usize) -> bool {
+    match &f.kind {
+        FeatureKind::Hole { .. }
+        | FeatureKind::CellGrid { mode: crate::CellGridMode::Cut, .. }
+        | FeatureKind::Form { operation: Operation::Cut, .. } => true,
+        FeatureKind::Mirror { features, bodies, .. } | FeatureKind::Pattern { features, bodies, .. } if bodies.is_empty() => {
+            // A feature listed many times is replayed once, and checked once.
+            let mut seen = std::collections::BTreeSet::new();
+            let copied: Vec<&Feature> = features
+                .iter()
+                .filter(|id| seen.insert(id.0))
+                .filter_map(|id| doc.feature(id.0))
+                .filter(|g| !g.suppressed && !matches!(g.kind, FeatureKind::Sketch { .. }))
+                .collect();
+            // The outermost copy is not counted: `copy_plan` replays copies of copies until the
+            // copy it starts from lies `MAX_NESTING` deep.
+            depth <= MAX_NESTING && !copied.is_empty() && copied.iter().all(|g| only_cuts(doc, g, depth + 1))
+        }
+        _ => feature_operation(f) == Some(Operation::Cut),
+    }
 }
 
 /// The operation of a feature that makes or changes bodies with one.
@@ -30571,9 +30663,23 @@ fn eval_feature_kind(
                     picked_at.push(p.0);
                 }
             }
+            let moved_tool: ModelBody;
             let split_tool = match (tool, sketch) {
                 (Some(t), _) => {
-                    let tb = st.body(&t.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", t.body)))?;
+                    let mut tb = st.body(&t.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", t.body)))?;
+                    // The tool cuts where it is shown. Its point is in the frame of the faces it
+                    // splits, so a tool body placed apart from them is moved into that frame
+                    // first; left where it was made, a tool placed less than its pick tolerance
+                    // away was found there and cut there, with no word (#30986).
+                    let (source, target) = (body_world(doc, tb), body_world(doc, &mb));
+                    if source != target {
+                        let inverse = crate::mat_inverse(&target)
+                            .ok_or_else(|| DocError::Invalid(format!("the placement of `{}` cannot be inverted", mb.name)))?;
+                        moved_tool = st
+                            .body_in_frame(tb, &crate::mat_mul(&inverse, &source))
+                            .map_err(|e| DocError::Invalid(format!("the tool body `{}` cannot be moved to where it is shown: {e}", t.body)))?;
+                        tb = &moved_tool;
+                    }
                     let face = crate::appearance::face_index_at(tb, t.point.0)
                         .ok_or_else(|| DocError::Invalid(format!("no face of `{}` at the tool point", t.body)))?;
                     kernel::SplitTool::Face { body: &tb.body, face }

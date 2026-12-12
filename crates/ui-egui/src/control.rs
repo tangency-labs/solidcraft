@@ -3000,6 +3000,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn control_selection_filter_describes_and_toggles_an_entity_kind() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"nav:slot:selection_mode"}})).unwrap();
+        let describe = |h: &mut crate::scenario::Harness| {
+            let reply = h.call("ui.describe", json!({}));
+            reply["result"]["modules"].as_array().unwrap().iter().find(|module| module["role"] == "selection_filter").unwrap().clone()
+        };
+        let module = describe(&mut h);
+        assert_eq!(module["visible"], true);
+        let edges = |module: &Value| {
+            module["root"]["kind"]["group"]["children"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|node| node["id"] == "selection_filter/filter:edges")
+                .unwrap()
+                .clone()
+        };
+        let node = edges(&module);
+        assert_eq!(node["kind"]["action"]["availability"], "enabled");
+        assert_eq!(node["kind"]["action"]["checked"], true);
+        let (reply, _) = h.call_queued("ui.intent", json!({"node":node["id"], "instance":module["instance"], "act":"activate", "phase":"commit"}));
+        assert_eq!(reply["result"]["results"][0]["outcome"], "handled");
+        assert!(h.app.ui.pick_off.iter().any(|key| key == "edges"));
+        assert_eq!(edges(&describe(&mut h))["kind"]["action"]["checked"], false);
+    }
+
+    #[test]
     fn control_describe_status_visibility_and_translated_action() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
