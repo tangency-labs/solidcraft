@@ -169,10 +169,10 @@ pub fn gather(bodies: &[&Body]) -> Result<Body> {
                 merge_brep(k, env, g, &copy, &source_key, None, None, true)
             })?;
         }
-        // (only ever lower: an item under the new tolerance is raised to it, as set_tolerance
-        // does, and none of a body's items is under its own)
+        // The body's own value alone: every item keeps its tolerance in either order, and none
+        // is under the tightest body's (a body's items are not under its own).
         if tightest.is_finite() && tightest > 0. && tightest < gathered.tolerance() {
-            solidcore::topology::brep::p2::set_tolerance(k, &mut gathered, tightest, true, true)?;
+            gathered.set_tolerance(tightest);
         }
         gathered.refresh_cached_topology();
         finish(k, gathered, Expect::FACES)

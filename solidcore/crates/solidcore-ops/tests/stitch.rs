@@ -240,14 +240,24 @@ fn trimmed_square(x0: f64) -> Body {
 }
 
 /// #31023: a modelled unit square (tolerance 1e-5) and a trimmed one beside it (0.01) sew into
-/// the same body whichever comes first, and it passes the check. With the trimmed sheet first
-/// the sewn body took its 0.01, which left the modelled square's items far under it, and the
-/// check refused them (`SmBrep` Tests #6, #60, #83).
+/// the same body, with the same face, edge and vertex tolerances, whichever comes first, and it
+/// passes the check. With the trimmed sheet first the sewn body took its 0.01, which left the
+/// modelled square's items far under it, and the check refused them (`SmBrep` Tests #6, #60,
+/// #83).
 #[test]
 fn a_tight_and_a_loose_sheet_sew_the_same_in_either_order() {
     all_fixes();
     let (tight, loose) = (square(0.0, 1.0), trimmed_square(1.0));
     assert!(tight.tolerance().unwrap() < loose.tolerance().unwrap());
+    // The sewn body's tolerance, and its faces', edges' and vertices' in order of size.
+    let tolerances_of = |b: &Body| {
+        let g = b.lock();
+        let mut items: Vec<f64> = g.faces().iter().map(|(_, f)| f.tolerance).collect();
+        items.extend(g.edges().iter().map(|(_, e)| e.tolerance));
+        items.extend(g.vertices().iter().map(|(_, v)| v.tolerance));
+        items.sort_by(f64::total_cmp);
+        (g.tolerance(), items)
+    };
     let mut tolerances = Vec::new();
     for (order, bodies) in [
         ("modelled first", [&tight, &loose]),
@@ -260,8 +270,8 @@ fn a_tight_and_a_loose_sheet_sew_the_same_in_either_order() {
             .check(solidcore_ops::check::CheckLevel::All)
             .unwrap();
         assert!(check.is_valid(), "{order}: {check}");
-        tolerances.push(sewn.body.tolerance().unwrap());
+        tolerances.push(tolerances_of(&sewn.body));
     }
     assert_eq!(tolerances[0], tolerances[1]);
-    assert!(tolerances[0] < 1e-4, "{tolerances:?}");
+    assert!(tolerances[0].0 < 1e-4, "{tolerances:?}");
 }
