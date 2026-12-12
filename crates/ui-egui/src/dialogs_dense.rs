@@ -82,6 +82,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
             crate::dialogs_surface::Surf::Extrude { .. } => "surface.extrude",
             crate::dialogs_surface::Surf::Revolve { .. } => "surface.revolve",
             crate::dialogs_surface::Surf::Sweep(_) => "surface.sweep",
+            crate::dialogs_surface::Surf::Midsurface(_) => "surface.midsurface",
             crate::dialogs_surface::Surf::Loft { .. } => "surface.loft",
             crate::dialogs_surface::Surf::Blend { .. } => "surface.blend",
             crate::dialogs_surface::Surf::Boundary { .. } => "surface.boundary",
@@ -169,7 +170,7 @@ const FILLET_SHOWN_TYPES: [usize; 5] = [0, 1, 2, 4, 5];
 /// The continuity levels of a constant round, as the active kernel builds them
 /// (`Construction::Fillet`): Tangent (G1), the circular round (the default, not sent), and
 /// Curvature (G2), `type: curvature`, in solidcore. `saved` stays shown.
-fn fillet_levels(saved: usize) -> solidcraft_panel_layout::continuity::Levels {
+fn fillet_levels(saved: usize) -> solidcraft_ui_intent::continuity::Levels {
     crate::dialogs_surface::offered_keeping(solidcraft_engine::kernel::Construction::Fillet, Some(saved))
 }
 
@@ -199,12 +200,12 @@ fn setback_factor() -> String {
 /// The Corners row's levels, as the active kernel builds a fillet's corners
 /// (`Construction::FilletCorner`): Tangent (G1) and Curvature (G2) in solidcore. `saved` stays
 /// shown.
-fn fillet_corner_levels(saved: usize) -> solidcraft_panel_layout::continuity::Levels {
+fn fillet_corner_levels(saved: usize) -> solidcraft_ui_intent::continuity::Levels {
     crate::dialogs_surface::offered_keeping(solidcraft_engine::kernel::Construction::FilletCorner, Some(saved))
 }
 
 /// The Corners row's hover text: a line for each choice `levels` offers.
-fn fillet_corner_tip(levels: solidcraft_panel_layout::continuity::Levels) -> String {
+fn fillet_corner_tip(levels: solidcraft_ui_intent::continuity::Levels) -> String {
     let factor = setback_factor();
     let lines: Vec<String> = FILLET_CORNERS
         .iter()
@@ -290,7 +291,7 @@ fn fillet_corner_rows(
     let mut level = if patch { Continuity::G2 } else { Continuity::G1 }.order();
     let levels = fillet_corner_levels(level);
     // Its hover text says what each level builds at a corner, naming the codes as the labels do.
-    solidcraft_panel_layout::continuity::field("fi_corner", "ui.corners", &mut level, levels, &fillet_corner_tip(levels), |field| {
+    solidcraft_ui_intent::continuity::field("fi_corner", "ui.corners", &mut level, levels, &fillet_corner_tip(levels), |field| {
         render(host, [field.enabled(available)])
     });
     let smooth = level == Continuity::G2.order();
@@ -483,7 +484,7 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let key = PATTERN_OFFSETS[index];
             let label = if index == 0 { "ui.pattern_offset_from" } else { "ui.pattern_offset_from_2" };
             let mut offset = d.extra.get(key).and_then(Value::as_str).unwrap_or("0").to_owned();
-            enter |= render(host, [Field::expr(key, label, &mut offset, "").with_quantity(solidcraft_panel_layout::form::Quantity::Length)]);
+            enter |= render(host, [Field::expr(key, label, &mut offset, "").with_quantity(solidcraft_ui_intent::form::Quantity::Length)]);
             d.extra.insert(key.into(), json!(offset));
             return enter;
         }
@@ -689,22 +690,25 @@ fn variable_fillet_rows(
     let n = mids.len();
     let mut removed = vec![false; n];
     station_ids.resize_with(n, Default::default);
-    let ids: Vec<_> = station_ids.iter().map(|id| ["mid_heading", "mid_position", "mid_radius"].map(|role| id.key(role))).collect();
-    for (((position, value), [heading, position_id, radius_id]), remove) in mids.iter_mut().zip(&ids).zip(&mut removed) {
-        fields.extend([
-            Field::accessory(
-                heading,
-                crate::tool_form::Accessory::RemovableHeading {
-                    title: "Mid Radius",
-                    action_name: heading,
-                    tooltip: solidcraft_ui_text::tr_label("Remove this point"),
-                    removed: remove,
-                },
-            ),
-            Field::numeric(position_id, crate::tool_form::Numeric::Number("Position", position, 0.01..=0.99, 0.01, ""))
-                .with_help(solidcraft_ui_text::tr_label("Position along the edge, 0 at the start end, 1 at the other")),
-            Field::positive(radius_id, "Mid Radius", value, ""),
-        ]);
+    let identities: Vec<_> = station_ids
+        .iter()
+        .map(|id| {
+            let [heading, position, radius] = ["mid_heading", "mid_position", "mid_radius"].map(|role| id.key(role));
+            let target = format!("dialog:button:{heading}:Delete");
+            [heading, position, radius, target]
+        })
+        .collect();
+    for (((position, value), [heading, position_id, radius_id, target]), remove) in mids.iter_mut().zip(&identities).zip(&mut removed) {
+        fields.push(Field::removable_group(
+            heading,
+            "Mid Radius",
+            vec![
+                Field::numeric(position_id, crate::tool_form::Numeric::Number("Position", position, 0.01..=0.99, 0.01, ""))
+                    .with_help(solidcraft_ui_text::tr_label("Position along the edge, 0 at the start end, 1 at the other")),
+                Field::positive(radius_id, "Mid Radius", value, ""),
+            ],
+            solidcraft_ui_intent::form::CardDelete { tooltip: solidcraft_ui_text::tr_label("Remove this point"), target, clicked: remove },
+        ));
     }
     let mut add = false;
     let previous_smooth = extra.get("smooth").and_then(Value::as_bool).unwrap_or(false);
@@ -1233,9 +1237,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     let note = tr!("ui.fillet_continuity_curvature_note");
                     let levels = fillet_levels(level);
                     let help = crate::dialogs_surface::continuity_help(levels, Some(note));
-                    solidcraft_panel_layout::continuity::field("fi_continuity", "Continuity", &mut level, levels, &help, |field| {
-                        render(host, [field])
-                    });
+                    solidcraft_ui_intent::continuity::field("fi_continuity", "Continuity", &mut level, levels, &help, |field| render(host, [field]));
                     rtype = if level >= 2 { FILLET_CURVATURE } else { FILLET_CONSTANT };
                 }
                 if previous != rtype {
@@ -2272,6 +2274,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 d.extra.insert("new_component".into(), json!(new_component));
             }
         }
+        Kind::Surface(crate::dialogs_surface::Surf::Midsurface(o)) => enter |= crate::dialogs_midsurface::rows(app, host, o, &d.inputs),
         Kind::FingerJoint { count, clearance, inverted, edge_offset } => {
             enter |= finger_joint_count_row(host, app, count);
             enter |= render(host, [Field::expr("ui_finger_joint_clearance", "ui.finger_joint_clearance", clearance, "")]);
@@ -2597,7 +2600,7 @@ fn measure_rows(
     }
     let readouts = rows
         .iter()
-        .map(|(key, name, value, choice, copy)| solidcraft_panel_layout::form::Readout {
+        .map(|(key, name, value, choice, copy)| solidcraft_ui_intent::form::Readout {
             key: key.clone(),
             name: name.clone(),
             value: value.clone(),

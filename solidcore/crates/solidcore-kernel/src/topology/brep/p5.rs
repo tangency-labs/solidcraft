@@ -895,6 +895,15 @@ fn prepare_vertex_join(
         return Err(named(TopologyFailure::EdgeNotOnVertex));
     }
     let survivor = if *first == deleted { *last } else { *first };
+    // Reject closed edges before `apply_vertex_join` mutates `survivor`: `squeeze_edge`
+    // refuses closed loops (`TopologyFailure::ClosedEdge`), and failing after
+    // `set_joined_edge_curve` would leave `survivor` with a replaced curve and cleared UV
+    // trims (#30924).
+    if crate::topology::edge::is_closed(b, deleted)?
+        || crate::topology::edge::is_closed(b, survivor)?
+    {
+        return Err(named(TopologyFailure::ClosedEdge));
+    }
     let join_survivor = crate::topology::edge::start_vertex(b, survivor)? != Some(vertex);
     let join_deleted = crate::topology::edge::start_vertex(b, deleted)? != Some(vertex);
     let max_gap = crate::math::max3(

@@ -243,7 +243,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "feature: id|name, set: {fields to change, merged into the feature's definition as timeline.inspect returns it, \
          e.g. {\"extent\": {\"distance\": \"30\"}} (extrude), {\"angle\": \"90 deg\"} (revolve); \
          a dotted key names a nested field ({\"plane.distance\": \"8 mm\"} = {\"plane\": {\"distance\": \"8 mm\"}}); \
-         expressions are text, or a number in mm or degrees; a hole's `direction: null` clears its direction: it drills along the normal of the face its position lies on again, as a hole made without `direction`} → recomputed: features rebuilt, restored: features whose earlier result for the same inputs was reused, \
+         expressions are text, or a number in mm or degrees; a hole's `direction: null` clears its direction: it drills along the normal of the face its position lies on again, as a hole made without `direction`; a change to `name`, `suppressed` or `component` is refused: timeline.rename, timeline.suppress and component.move_features make it} → recomputed: features rebuilt, restored: features whose earlier result for the same inputs was reused, \
          failing?: [{feature, error}] lists features that worked before the change and now fail",
     ),
     CommandSpec::new("timeline.inspect", "Inspect Feature", crate::checked!("timeline.inspect", inspect_feature))
@@ -2023,6 +2023,18 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let id = feature_id(s, p.get("feature"), cmd)?;
     let set = p.get("set").filter(|v| v.is_object()).ok_or_else(|| bad(cmd, "`set` must be an object of fields"))?;
     let f = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?;
+    // A feature's name, its suppression and the component that holds it are not its definition:
+    // their own commands change them, with their checks (a name taken, a feature others read).
+    // One given at the value it has is no change.
+    for (field, now, command) in [
+        ("name", Value::from(f.name.as_str()), "timeline.rename"),
+        ("suppressed", Value::from(f.suppressed), "timeline.suppress"),
+        ("component", Value::from(f.component), "component.move_features"),
+    ] {
+        if set.get(field).is_some_and(|given| *given != now) {
+            return Err(bad(cmd, format!("an edit does not change a feature's `{field}`: {command} does")));
+        }
+    }
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     // In a run of edits a batch evaluates once (`Session::set_defer_edit_refreshes`), an edit whose
     // picks are read from the model evaluates the edits before it first (`flush_deferred_edits`);
@@ -4282,6 +4294,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+    }
+    // Split Body's dialog omits the script's body-local name selector. Keep it when the split
+    // still targets the same body. An explicit point or null takes precedence.
+    if let FeatureKind::Split { body, keep_name_at: Some(point), .. } = &old.kind
+        && cid == "solid.split_body"
+        && str_(&params, "body") == Some(body.as_ref())
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("keep_name_at").or_insert_with(|| json!(point));
     }
     if let FeatureKind::Revolve { convention, join_profile_arcs, join_profile_curves, .. } = &old.kind
         && cid == "solid.revolve"
