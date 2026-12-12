@@ -580,6 +580,9 @@ pub fn shape_along_guide(
         }
     }
     if best.2 > total + 1e-7 * total.max(1.0) {
+        // `first` and `last` zero: no span of the route fails - the guide's own verdict,
+        // the length short of wrapping it. (A span's own too-short carries its span's
+        // anchors; the handler reads the difference.)
         return Err(WallError::Free(ShapeError::TooShort { first: 0, last: 0, deficit_mm: best.2 - total }));
     }
     Err(WallError::Unsettled { iterations: options.max_iterations, residual_mm: 0.0 })

@@ -5649,9 +5649,11 @@ fn a_guide_on_the_moving_part_is_carried_by_it() {
     );
     let wall = checked["shape"]["wall"].as_array().expect("the guide's samples");
     assert_eq!(wall.len(), 3, "{checked}");
-    // Each pose answers honestly - a contact, a clear, or its own said-so reason - never a
-    // crash, never a silent gap.
-    for w in wall {
+    // The swing's start is the identity: the guide engaged exactly as it stands still. The
+    // poses after, honest each - the part carrying its guide away, the cable's answer said
+    // so, never a silent gap.
+    assert_eq!(wall[0]["result"], "contact", "the guide engaged at the swing's start: {checked}");
+    for w in wall.iter().skip(1) {
         assert!(w["result"].as_str().is_some_and(|r| ["free", "contact", "unsupported", "not_solved"].contains(&r)), "{checked}");
     }
 }
@@ -5677,6 +5679,9 @@ fn a_route_off_the_guide_plane_reads_by_its_shadow() {
         json!({"route": "Off plane", "od": 4, "guide": {"occurrence": "A:1", "point": [0, 0, 12], "along": [1, 0, 0], "normal": [0, 1, 0], "radius": 8.0}, "joint": "Turn", "from": 0, "to": -30, "samples": 2}),
     );
     let wall = checked["shape"]["wall"].as_array().expect("the guide's samples");
+    // The shadow is read: the off-plane route engages the guide as its shadow would, at
+    // least one pose holding a contact - an all-clear here would be the prism unread.
+    assert!(wall.iter().any(|w| w["result"] == "contact"), "the off-plane route's shadow engages the guide: {checked}");
     for w in wall {
         assert!(w["result"].as_str().is_some_and(|r| ["free", "contact", "unsupported", "not_solved"].contains(&r)), "{checked}");
     }

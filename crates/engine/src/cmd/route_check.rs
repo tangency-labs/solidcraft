@@ -693,6 +693,8 @@ fn shapes(
             .zip(flags)
             .map(|((&point, &direction), &(_, slides))| ShapeAnchor { point, hold: if slides { Hold::Sliding } else { Hold::Tied }, direction })
             .collect();
+        // The leaning surface, one a pose: a guide or a wall, never both (the handler
+        // refuses the call that gives both) - the guide read first for the same reason.
         let solved = match guides.get(sample).filter(|g| g.is_some()) {
             Some(Some(guide)) => match shape_along_guide(&anchors, lengths, seed.as_ref(), *guide, ShapeOptions::default()) {
                 Ok(leaned) => PoseSolved::Leaned { shape: leaned.shape, contact: leaned.contact },
@@ -785,7 +787,9 @@ fn shapes(
                     // way; a wall's too-short is the anchors' own, not the wall's, and stays
                     // a not_solved.)
                     let entry = match (&e, guides.first().is_some_and(Option::is_some)) {
-                        (ShapeError::TooShort { deficit_mm, .. }, true) => RouteWallSample::Unsupported {
+                        // The guide's own verdict, not a span's reach: its marker is no
+                        // failing span (first and last zero, said at the verdict's source).
+                        (ShapeError::TooShort { deficit_mm, first: 0, last: 0, .. }, true) => RouteWallSample::Unsupported {
                             sample,
                             reason: format!("the cable is {deficit_mm:.3} mm too short to wrap the guide at this pose"),
                         },
