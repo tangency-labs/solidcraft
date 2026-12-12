@@ -602,7 +602,7 @@ fn sample<T: Copy>(v: &[T], max: usize) -> Vec<T> {
 }
 
 /// An origin plane (XY, XZ, YZ) or a construction plane's point and normal.
-pub(super) fn plane_named(s: &Session, name: &str, feature: Option<u64>) -> Option<(Vec3, Vec3)> {
+pub(crate) fn plane_named(s: &Session, name: &str, feature: Option<u64>) -> Option<(Vec3, Vec3)> {
     match (name, feature) {
         ("XY", None) => Some((Vec3::ZERO, Vec3::Z)),
         ("XZ", None) => Some((Vec3::ZERO, Vec3::Y)),
@@ -625,7 +625,7 @@ pub(super) fn construction_point_at(s: &Session, name: &str, feature: Option<u64
 }
 
 /// An origin axis (X, Y, Z) or a construction axis's point and unit direction.
-pub(super) fn axis_named(s: &Session, name: &str, feature: Option<u64>) -> Option<(Vec3, Vec3)> {
+pub(crate) fn axis_named(s: &Session, name: &str, feature: Option<u64>) -> Option<(Vec3, Vec3)> {
     match (name, feature) {
         // The construction axis picked, by its id: another can share its name (#28984).
         (_, Some(id)) => crate::view::construction_axes(s).into_iter().find(|(f, ..)| *f == id).map(|(_, _, origin, dir)| (origin, dir)),
