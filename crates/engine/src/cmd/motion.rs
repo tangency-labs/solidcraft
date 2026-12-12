@@ -738,6 +738,13 @@ fn closest(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     a + ab * (vb / den) + ac * (vc / den)
 }
 
+/// Whether joint `id` keeps its value when a study or a drive asks for another: it is suppressed,
+/// so it places nothing, and a value stored now would turn its part when it is unsuppressed
+/// (#9742). A suppressed joint in a motion link still carries its value to the joints it drives.
+fn keeps_value(doc: &solidcraft_doc::Document, id: u64) -> bool {
+    doc.assembly.joints.iter().any(|j| j.id == id && j.suppressed) && !doc.assembly.links.iter().any(|l| l.a == id || l.b == id)
+}
+
 /// Set joint values, stopping short where contact sets would collide or a closed loop could no
 /// longer close: the values are moved from where they are toward `want` as far as they go. The
 /// `given` values (joint, index) are driven; in a closed loop the others follow. Returns the
@@ -773,6 +780,7 @@ fn drive_with_contact_within(
             ((id, i), from.unwrap_or(0.0))
         })
         .collect();
+    let idle: BTreeSet<u64> = want.iter().map(|(id, _)| *id).filter(|id| keeps_value(&baseline, *id)).collect();
     let set = |s: &mut Session, t: f64| {
         // Trial order must not affect free anchors or linked joint placements.
         s.doc = baseline.clone();
@@ -781,6 +789,9 @@ fn drive_with_contact_within(
         s.pending_move_records.clone_from(&moves0.2);
         let doc = s.doc_mut();
         for ((id, a), (_, b)) in start.iter().zip(want) {
+            if idle.contains(id) {
+                continue;
+            }
             if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == *id) {
                 let mut q: Vec<f64> = b.iter().enumerate().map(|(i, bv)| a.get(i).copied().unwrap_or(0.0) * (1.0 - t) + bv * t).collect();
                 joints::clamp(j, &mut q);
@@ -1558,7 +1569,7 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
         let want = values_at(s, &m, clamped, cmd)?;
         let given = keyed(&m);
         let driven_exprs: Vec<(u64, usize)> =
-            given.iter().copied().filter(|(id, idx)| want.iter().any(|(w, q)| *w == *id && *idx < q.len())).collect();
+            given.iter().copied().filter(|(id, idx)| want.iter().any(|(w, q)| *w == *id && *idx < q.len()) && !keeps_value(&s.doc, *id)).collect();
         if !driven_exprs.is_empty()
             && s.doc.assembly.joints.iter().any(|j| driven_exprs.iter().any(|&(id, idx)| id == j.id && j.exprs.value(idx).is_some()))
         {
