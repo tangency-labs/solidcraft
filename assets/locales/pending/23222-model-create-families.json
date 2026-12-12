@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.model_create_family_primitives": "Primitives",
+    "ui.model_create_family_along_path": "Along Path",
+    "ui.model_create_family_at_face": "At Face"
+  },
+  "de": {
+    "ui.model_create_family_primitives": "Grundkörper",
+    "ui.model_create_family_along_path": "Entlang Pfad",
+    "ui.model_create_family_at_face": "An Fläche"
+  },
+  "ar": {
+    "ui.model_create_family_primitives": "الأشكال الأولية",
+    "ui.model_create_family_along_path": "على طول المسار",
+    "ui.model_create_family_at_face": "عند الوجه"
+  },
+  "he": {
+    "ui.model_create_family_primitives": "צורות בסיסיות",
+    "ui.model_create_family_along_path": "לאורך מסלול",
+    "ui.model_create_family_at_face": "על פאה"
+  },
+  "ja": {
+    "ui.model_create_family_primitives": "基本形状",
+    "ui.model_create_family_along_path": "パスに沿って",
+    "ui.model_create_family_at_face": "面上"
+  },
+  "vi": {
+    "ui.model_create_family_primitives": "Khối nguyên thủy",
+    "ui.model_create_family_along_path": "Dọc theo đường dẫn",
+    "ui.model_create_family_at_face": "Trên mặt"
+  },
+  "zh": {
+    "ui.model_create_family_primitives": "基本体",
+    "ui.model_create_family_along_path": "沿路径",
+    "ui.model_create_family_at_face": "在面上"
+  },
+  "ko": {
+    "ui.model_create_family_primitives": "기본 형상",
+    "ui.model_create_family_along_path": "경로 따라",
+    "ui.model_create_family_at_face": "면에서"
+  }
+}
