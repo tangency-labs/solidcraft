@@ -1091,6 +1091,12 @@ impl PendingChecks {
 #[derive(serde::Deserialize)]
 struct SavedFaceInfo(Vec<String>, std::collections::BTreeSet<String>, bool, Vec<String>, #[serde(default)] Option<String>);
 
+/// `T` read from a saved record where it is: `serde_json::from_value` would take a copy of the
+/// record's whole JSON first.
+fn decode<'a, T: serde::Deserialize<'a>>(v: &'a Json) -> serde_json::Result<T> {
+    T::deserialize(v)
+}
+
 /// Whether a saved sketch record's 3D wire solve failed (`report.wires.ok` is not `true`).
 fn sketch_wires_failed(sk: &Json) -> bool {
     sk.get("report").and_then(|rep| rep.get("wires")).and_then(Json::as_object).is_some_and(|w| w.get("ok").and_then(Json::as_bool) != Some(true))
@@ -1173,11 +1179,14 @@ impl SavedModel {
         };
         let text =
             |v: Option<&Json>| v.and_then(Json::as_str).filter(|s| s.len() <= MAX_TEXT).map(str::to_owned).ok_or_else(|| bad("saved model: text"));
-        let parse = |v: Option<&Json>| v.cloned().ok_or_else(|| bad("saved model: missing"));
+        // A field the record must have, decoded where it is (`decode`), not copied first.
+        fn parse(v: Option<&Json>) -> Result<&Json> {
+            v.ok_or_else(|| bad("saved model: missing"))
+        }
         let mut names = Vec::new();
         for n in list("names")? {
-            let faces: Vec<String> = serde_json::from_value(parse(n.get("faces"))?).map_err(|_| bad("saved model: names"))?;
-            let info: Vec<SavedFaceInfo> = serde_json::from_value(parse(n.get("info"))?).map_err(|_| bad("saved model: names"))?;
+            let faces: Vec<String> = decode(parse(n.get("faces"))?).map_err(|_| bad("saved model: names"))?;
+            let info: Vec<SavedFaceInfo> = decode(parse(n.get("info"))?).map_err(|_| bad("saved model: names"))?;
             if info.len() != faces.len() {
                 return Err(bad("saved model: names"));
             }
@@ -1188,13 +1197,13 @@ impl SavedModel {
             names.push(Arc::new(Names::new(faces, info)));
         }
         let sketches: Vec<Arc<SolvedSketch>> = kernel::map_on_threads(list("sketches")?, 16, |s: &Json| -> Result<Arc<SolvedSketch>> {
-            let sketch: solidcraft_sketch::Sketch = serde_json::from_value(parse(s.get("sketch"))?).map_err(|_| bad("saved model: sketch"))?;
-            let plane: Plane = serde_json::from_value(parse(s.get("plane"))?).map_err(|_| bad("saved model: sketch"))?;
+            let sketch: solidcraft_sketch::Sketch = decode(parse(s.get("sketch"))?).map_err(|_| bad("saved model: sketch"))?;
+            let plane: Plane = decode(parse(s.get("plane"))?).map_err(|_| bad("saved model: sketch"))?;
             Ok(Arc::new(SolvedSketch {
                 feature: s.get("feature").and_then(Json::as_u64).ok_or_else(|| bad("saved model: sketch"))?,
                 name: text(s.get("name"))?,
                 plane,
-                report: serde_json::from_value(parse(s.get("report"))?).map_err(|_| bad("saved model: sketch"))?,
+                report: decode(parse(s.get("report"))?).map_err(|_| bad("saved model: sketch"))?,
                 profiles: find_profiles(&sketch),
                 profiles_3d: solidcraft_sketch::find_planar_3d_profiles(&sketch, plane),
                 ends: solidcraft_sketch::loose_ends(&sketch),
@@ -1219,14 +1228,14 @@ impl SavedModel {
             );
             b.source_name = r.get("source_name").map(|s| text(Some(s))).transpose()?;
             if let Some(m) = r.get("source_transform") {
-                let m: crate::Mat = serde_json::from_value(m.clone()).map_err(|_| bad("saved model: transform"))?;
+                let m: crate::Mat = decode(m).map_err(|_| bad("saved model: transform"))?;
                 if m.iter().flatten().any(|x| !x.is_finite()) {
                     return Err(bad("saved model: transform"));
                 }
                 b.source_transform = m.into();
             }
             if let Some(m) = r.get("support_frame") {
-                let m: crate::Mat = serde_json::from_value(m.clone()).map_err(|_| bad("saved model: support frame"))?;
+                let m: crate::Mat = decode(m).map_err(|_| bad("saved model: support frame"))?;
                 if m.iter().flatten().any(|x| !x.is_finite()) {
                     return Err(bad("saved model: support frame"));
                 }
@@ -1239,7 +1248,7 @@ impl SavedModel {
             // design is evaluated again.
             b.split_from = r.get("split_from").map(|v| text(Some(v))).transpose()?;
             if let Some(record) = r.get("round_member") {
-                let data: crate::frame_cope::RoundMember = serde_json::from_value(record.clone()).map_err(|_| bad("saved model: round member"))?;
+                let data: crate::frame_cope::RoundMember = decode(record).map_err(|_| bad("saved model: round member"))?;
                 data.validate()?;
                 b.certify_round_member(data);
             }
@@ -1248,14 +1257,14 @@ impl SavedModel {
             // panels' sketches as the model's frames, until the design is evaluated again.
             b.sheet = r.get("sheet").and_then(Json::as_bool).unwrap_or(false);
             if let Some(frames) = r.get("sketch_frames") {
-                let frames: Vec<Option<Plane>> = serde_json::from_value(frames.clone()).map_err(|_| bad("saved model: sketch frames"))?;
+                let frames: Vec<Option<Plane>> = decode(frames).map_err(|_| bad("saved model: sketch frames"))?;
                 if frames.len() > b.body.face_count() {
                     return Err(bad("saved model: sketch frames"));
                 }
                 b.sketch_frames = Some(Arc::new(frames));
             }
             if let Some(faces) = r.get("unchecked_faces") {
-                let faces: Vec<usize> = serde_json::from_value(faces.clone()).map_err(|_| bad("saved model: unchecked faces"))?;
+                let faces: Vec<usize> = decode(faces).map_err(|_| bad("saved model: unchecked faces"))?;
                 if faces.iter().any(|&f| f >= b.body.face_count()) {
                     return Err(bad("saved model: unchecked faces"));
                 }
@@ -1264,32 +1273,35 @@ impl SavedModel {
             // Measured once here, so every state holding it adds it up for the cache's budget.
             b.bytes = b.body.retained_bytes();
             if let Some(look) = r.get("imported") {
-                let faces: Vec<(String, [f32; 3], f32)> = serde_json::from_value(parse(look.get("faces"))?).map_err(|_| bad("saved model: look"))?;
+                let faces: Vec<(String, [f32; 3], f32)> = decode(parse(look.get("faces"))?).map_err(|_| bad("saved model: look"))?;
                 let colour_name = |v: Option<&Json>| -> Result<Option<String>> {
-                    let name: Option<String> = serde_json::from_value(v.cloned().unwrap_or(Json::Null)).map_err(|_| bad("saved model: look"))?;
+                    let name: Option<String> = decode(v.unwrap_or(&Json::Null)).map_err(|_| bad("saved model: look"))?;
                     Ok(name.as_deref().and_then(solidcraft_kernel::colour_name))
                 };
-                let face_names: BTreeMap<String, String> =
-                    serde_json::from_value(look.get("face_names").cloned().unwrap_or_else(|| json!({}))).map_err(|_| bad("saved model: look"))?;
+                let face_names: BTreeMap<String, String> = match look.get("face_names") {
+                    Some(v) => decode(v).map_err(|_| bad("saved model: look"))?,
+                    None => BTreeMap::new(),
+                };
                 b.imported = Some(Arc::new(crate::appearance::ImportedLook {
-                    color: serde_json::from_value(parse(look.get("color"))?).map_err(|_| bad("saved model: look"))?,
-                    opacity: serde_json::from_value(parse(look.get("opacity"))?).map_err(|_| bad("saved model: look"))?,
+                    color: decode(parse(look.get("color"))?).map_err(|_| bad("saved model: look"))?,
+                    opacity: decode(parse(look.get("opacity"))?).map_err(|_| bad("saved model: look"))?,
                     faces: faces.into_iter().map(|(name, color, opacity)| (name, (color, opacity))).collect(),
                     name: colour_name(look.get("name"))?,
                     face_names: face_names.into_iter().filter_map(|(face, name)| Some((face, solidcraft_kernel::colour_name(&name)?))).collect(),
                 }));
             }
             if let Some(issue) = r.get("repair_issue") {
-                let issue: kernel::ImportIssue = serde_json::from_value(issue.clone()).map_err(|_| bad("saved model: repair issue"))?;
+                let issue: kernel::ImportIssue = decode(issue).map_err(|_| bad("saved model: repair issue"))?;
                 b.repair_issue = Some(Arc::new(issue));
             }
             if let Some(names) = r.get("paint_names")
                 && let Some(paint) = b.body.paint()
             {
-                let body: Option<String> =
-                    serde_json::from_value(names.get("body").cloned().unwrap_or(Json::Null)).map_err(|_| bad("saved model: paint"))?;
-                let faces: Vec<(usize, String)> =
-                    serde_json::from_value(names.get("faces").cloned().unwrap_or_else(|| json!([]))).map_err(|_| bad("saved model: paint"))?;
+                let body: Option<String> = decode(names.get("body").unwrap_or(&Json::Null)).map_err(|_| bad("saved model: paint"))?;
+                let faces: Vec<(usize, String)> = match names.get("faces") {
+                    Some(v) => decode(v).map_err(|_| bad("saved model: paint"))?,
+                    None => Vec::new(),
+                };
                 let mut paint = paint.clone();
                 paint.name = body.as_deref().and_then(solidcraft_kernel::colour_name);
                 for f in &mut paint.faces {
@@ -1304,13 +1316,13 @@ impl SavedModel {
         let (mut surface_sheets, mut surface_weight) = (Vec::new(), Vec::new());
         if records.get("surface_sheets").is_some() {
             for s in list("surface_sheets")? {
-                surface_sheets.push(serde_json::from_value::<crate::SurfaceSheet>(s.clone()).map_err(|_| bad("saved model: sheet"))?);
+                surface_sheets.push(decode::<crate::SurfaceSheet>(s).map_err(|_| bad("saved model: sheet"))?);
                 surface_weight.push(1usize.saturating_add(serde_json::to_vec(s).map_or(usize::MAX, |b| b.len()) / 64));
             }
         }
         let mut threads = Vec::new();
         for t in list("threads")? {
-            threads.push(serde_json::from_value::<ThreadInfo>(t.clone()).map_err(|_| bad("saved model: tap marking"))?);
+            threads.push(decode::<ThreadInfo>(t).map_err(|_| bad("saved model: tap marking"))?);
         }
         // Bound the whole table before decoding any point lists, including unused entries.
         // Older caches lack this table: refuse them so opening evaluates the missing points.
@@ -1327,7 +1339,7 @@ impl SavedModel {
         let mut face_weight = vec![0usize];
         for r in face_records {
             let feature = r.get(0).and_then(Json::as_u64).ok_or_else(|| bad("saved model: face points"))?;
-            let points: Vec<Vec3> = serde_json::from_value(parse(r.get(1))?).map_err(|_| bad("saved model: face points"))?;
+            let points: Vec<Vec3> = decode(parse(r.get(1))?).map_err(|_| bad("saved model: face points"))?;
             if points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite()) {
                 return Err(bad("saved model: face points"));
             }
@@ -1477,12 +1489,12 @@ impl SavedModel {
                         .collect::<Result<Vec<_>>>()?,
                     None => Vec::new(),
                 },
-                construct: serde_json::from_value(field("construct")?).map_err(invalid)?,
+                construct: decode(field("construct")?).map_err(invalid)?,
                 threads: ids("threads", threads.len())?.into_iter().filter_map(|i| threads.get(i).cloned()).collect(),
                 // Older saved models have none: they were cut before the thread was recorded.
                 modelled_threads: match s.get("modelled_threads") {
                     Some(v) => {
-                        let map: BTreeMap<u64, Vec<ThreadInfo>> = serde_json::from_value(v.clone()).map_err(invalid)?;
+                        let map: BTreeMap<u64, Vec<ThreadInfo>> = decode(v).map_err(invalid)?;
                         if map.values().any(|threads| threads.len() > MAX_ITEMS) {
                             return Err(bad("saved model: modelled threads"));
                         }
@@ -1493,24 +1505,24 @@ impl SavedModel {
                 // Kept since frame trims (#4003); a model saved before keeps no members.
                 frame_members: match s.get("frame_members") {
                     None => Vec::new(),
-                    v => serde_json::from_value(parse(v)?).map_err(invalid)?,
+                    v => decode(parse(v)?).map_err(invalid)?,
                 },
                 sketch_keys,
-                blend_edges: serde_json::from_value(field("blend_edges")?).map_err(invalid)?,
-                fitted: serde_json::from_value(field("fitted")?).map_err(invalid)?,
-                tapered: serde_json::from_value(field("tapered")?).map_err(invalid)?,
+                blend_edges: decode(field("blend_edges")?).map_err(invalid)?,
+                fitted: decode(field("fitted")?).map_err(invalid)?,
+                tapered: decode(field("tapered")?).map_err(invalid)?,
                 // Older saved models have none: their patterns left no body out.
                 pattern_left_out: match s.get("pattern_left_out") {
-                    Some(v) => serde_json::from_value(v.clone()).map_err(invalid)?,
+                    Some(v) => decode(v).map_err(invalid)?,
                     None => BTreeMap::new(),
                 },
                 pattern_body_layouts: match s.get("pattern_body_layouts") {
-                    Some(v) => serde::Deserialize::deserialize(v).map_err(invalid)?,
+                    Some(v) => decode(v).map_err(invalid)?,
                     None => BTreeMap::new(),
                 },
                 // Older saved models have none: a cache is read back only by the source that wrote it.
                 member_ends: match s.get("member_ends") {
-                    Some(v) => serde_json::from_value(v.clone()).map_err(invalid)?,
+                    Some(v) => decode(v).map_err(invalid)?,
                     None => BTreeMap::new(),
                 },
                 named_faces,

@@ -6481,6 +6481,7 @@ version = "0.62.0"
 dependencies = [
  "cad-geom",
  "cad-values",
+ "dhat",
  "getrandom 0.2.17",
  "log",
  "serde",
