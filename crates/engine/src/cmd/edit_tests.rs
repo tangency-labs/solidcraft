@@ -5229,25 +5229,6 @@ fn redo_brings_an_undone_feature_back_with_its_id() {
     assert!(b > a, "ids {a}, {b}");
 }
 
-/// Going back to a checkpoint puts back the design as it was, but not its id counter: a feature
-/// or component made after it takes an id nothing in the session had before (#28014).
-#[test]
-fn going_back_to_a_checkpoint_never_gives_an_id_twice() {
-    let mut s = Session::default();
-    let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].as_u64().unwrap();
-    let plane = offset_plane(&mut s, 10, "A");
-    run(&mut s, "component.create", json!({"name": "K", "parent": 0}));
-    let component = s.doc.find_component("K").unwrap();
-    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
-    assert!(s.doc.feature(plane).is_none() && s.doc.find_component("K").is_none());
-    let later = offset_plane(&mut s, 20, "B");
-    run(&mut s, "component.create", json!({"name": "L", "parent": 0}));
-    let later_component = s.doc.find_component("L").unwrap();
-    for id in [later, later_component] {
-        assert!(id != plane && id != component, "id {id} was given before: plane {plane}, component {component}");
-    }
-}
-
 /// #5228: old shell picks numbered the cylindrical wall inside the inner-face name.
 /// Today that wall is whole; rolling must not lose the round saved on its foot.
 #[test]
@@ -5277,5 +5258,24 @@ fn roll_forward_recovers_a_numbered_inner_wall_fillet() {
         assert_eq!(s.model.result(round.id).unwrap().error, None);
         let after = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
         assert!((after - before).abs() < 1e-6, "{after} != {before}");
+    }
+}
+
+/// Going back to a checkpoint puts back the design as it was, but not its id counter: a feature
+/// or component made after it takes an id nothing in the session had before (#28014).
+#[test]
+fn going_back_to_a_checkpoint_never_gives_an_id_twice() {
+    let mut s = Session::default();
+    let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].as_u64().unwrap();
+    let plane = offset_plane(&mut s, 10, "A");
+    run(&mut s, "component.create", json!({"name": "K", "parent": 0}));
+    let component = s.doc.find_component("K").unwrap();
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
+    assert!(s.doc.feature(plane).is_none() && s.doc.find_component("K").is_none());
+    let later = offset_plane(&mut s, 20, "B");
+    run(&mut s, "component.create", json!({"name": "L", "parent": 0}));
+    let later_component = s.doc.find_component("L").unwrap();
+    for id in [later, later_component] {
+        assert!(id != plane && id != component, "id {id} was given before: plane {plane}, component {component}");
     }
 }
