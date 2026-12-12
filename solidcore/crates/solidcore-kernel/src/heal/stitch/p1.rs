@@ -2237,13 +2237,23 @@ impl<'c> Stitch<'c> {
                     .ok_or_else(past)?;
             }
 
-            // Now glue pVtx1 and pVtx2ToGlue; pVtx2ToGlue will be deleted. First set the
-            // surviving vertex to the midpoint, if they are far enough apart.
+            // Now glue `vtx1` and `vtx2_to_glue`; `vtx2_to_glue` will be deleted. First set
+            // the surviving vertex to the midpoint, if they are far enough apart — unless
+            // exactly one of the two sits on a closed face's singular pole, in which case
+            // keep the pole position so gluing does not expose an unedged seam stub.
             let mut check_gaps = false;
             let tol2 = vertex::tolerance(b, vtx2_to_glue)?;
-            if min_dist > (tol2 + tol2) / 4.0 {
-                let mid = (vertex::point(b, vtx1)? + point2) * 0.5;
-                self.edit_set_point(k, b, vtx1, mid)?;
+            let point1 = vertex::point(b, vtx1)?;
+            let pole1 = !vertex::poles_at(k, b, vtx1, point1)?.is_empty();
+            let pole2 = !vertex::poles_at(k, b, vtx2_to_glue, point2)?.is_empty();
+            if pole2 && !pole1 {
+                self.edit_set_point(k, b, vtx1, point2)?;
+                check_gaps = true;
+            } else if min_dist > (tol2 + tol2) / 4.0 {
+                if !pole1 || pole2 {
+                    let mid = (point1 + point2) * 0.5;
+                    self.edit_set_point(k, b, vtx1, mid)?;
+                }
                 check_gaps = true;
             }
 
@@ -3768,5 +3778,50 @@ mod tests {
             "{result:?}"
         );
         assert!(k.context.user_notify_callback().is_some());
+    }
+
+    #[test]
+    fn stitch_vertex_pairs_preserves_closed_sphere_pole() {
+        use crate::primitive::api_primitives::create_sphere;
+        use crate::topology::brep::p2::make_shell_vertex_topology;
+
+        let center = Point3::new(50.0, 0.0, 0.0);
+        let r = 2.5;
+        let north = Point3::new(50.0, 0.0, r);
+        let off_pole = Point3::new(50.0 + 3.74e-6, 1.0e-8, r - 2.8e-12);
+
+        for pole_in_keep_list in [true, false] {
+            let mut k = Kernel::default();
+            let mut b = create_sphere(&mut k, center, r).unwrap();
+            b.set_editing_enabled(true);
+            let pole_v = b
+                .vertex_list()
+                .iter()
+                .copied()
+                .find(|&v| b.vertex(v).unwrap().point.distance(north) < 1e-9)
+                .expect("north pole vertex");
+            let inf = b.infinite_region();
+            let (_, off_v) = make_shell_vertex_topology(&mut b, inf).unwrap();
+            b.vertex_mut(off_v).unwrap().point = off_pole;
+            b.vertex_mut(off_v).unwrap().tolerance = 1e-6;
+
+            let mut callback = DefaultStitchCallback::new();
+            let mut stitch = Stitch::new(&mut callback, 1e-4, false, false);
+            let (mut list1, mut list2) = if pole_in_keep_list {
+                (vec![Some(pole_v)], vec![Some(off_v)])
+            } else {
+                (vec![Some(off_v)], vec![Some(pole_v)])
+            };
+            let out = stitch
+                .stitch_vertex_pairs(&mut k, &mut b, &mut list1, &mut list2)
+                .unwrap();
+            assert_eq!(out.processed.len(), 1);
+            let survivor = out.processed[0];
+            assert!(
+                b.vertex(survivor).unwrap().point.distance(north) < 1e-12,
+                "pole_in_keep_list={pole_in_keep_list}: survivor moved to {:?}",
+                b.vertex(survivor).unwrap().point
+            );
+        }
     }
 }
