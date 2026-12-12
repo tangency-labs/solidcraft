@@ -723,6 +723,50 @@ fn view_dxf_arcs_keep_an_almost_straight_edge_as_lines() {
     assert!(file.entities().iter().all(|entity| matches!(entity.geometry(), DxfShape::Line(..))), "{:?}", file.entities());
 }
 
+/// A gentle curve too big for the file stays lines: a 2000 x 100 plate whose long side bows by
+/// 0.05 mm through eight chords exports with arcs on. The bow sags more than the tolerance, so it
+/// is a curve, but of a circle 10 km in radius, past the 9,000,000 mm a DXF file holds; as an arc
+/// the writer refused it and wrote no file (#30869, after #30929). The same side bowed 0.1 mm, a
+/// circle 5 km in radius, is within the file's range and stays one arc.
+#[test]
+fn view_dxf_arcs_keep_a_gentle_curve_too_big_for_the_file_as_lines() {
+    let side = |radius: f64| -> Vec<[f64; 2]> {
+        let below = |dx: f64| dx * dx / (radius + (radius * radius - dx * dx).sqrt());
+        (0..=8).map(|i| 250.0 * f64::from(i)).map(|x| [x, below(x - 1000.) - below(1000.)]).collect()
+    };
+    let chords = |points: &[[f64; 2]]| -> Vec<(Vec2, Vec2)> {
+        points.windows(2).map(|w| (Vec2::new(w[0][0], w[0][1]), Vec2::new(w[1][0], w[1][1]))).collect()
+    };
+    let shapes = arcs::recognise(chords(&side(1e7)), 0.01);
+    assert!(shapes.len() == 8 && shapes.iter().all(|shape| matches!(shape, DxfShape::Line(..))), "{shapes:?}");
+    let shapes = arcs::recognise(chords(&side(5e6)), 0.01);
+    assert!(matches!(shapes.as_slice(), [DxfShape::Arc { r, .. }] if (r - 5e6).abs() < 1.), "{shapes:?}");
+
+    let export = |radius: f64| -> Vec<DxfShape> {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"Plate"}));
+        let mut points = side(radius);
+        points.extend([[2000., 100.], [0., 100.]]);
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch":"Plate","distance":5,"body_name":"Plate"}));
+        let mut top = camera(StandardView::Top);
+        top.target = Vec3::new(1000., 50., 2.5);
+        let exported = s.execute(CMD, &json!({"camera": top, "curves": "arcs", "tolerance": 0.01})).unwrap_or_else(|e| panic!("R{radius}: {e}"));
+        let file = solidcraft_io::read_dxf_file(exported["dxf"].as_str().unwrap()).unwrap();
+        file.entities().iter().map(|entity| entity.geometry().clone()).collect()
+    };
+    // The bowed side's eight chords and the three straight sides are all in the file, as lines.
+    let shapes = export(1e7);
+    assert!(shapes.len() >= 11 && shapes.iter().all(|shape| matches!(shape, DxfShape::Line(..))), "{shapes:?}");
+    // The drawing's points are rounded a little, and so gentle a curve's radius moves a lot with
+    // them (about 4,999,840 mm here): it is checked to within a thousandth.
+    let shapes = export(5e6);
+    let arcs: Vec<_> = shapes.iter().filter(|shape| !matches!(shape, DxfShape::Line(..))).collect();
+    assert!(matches!(arcs.as_slice(), [DxfShape::Arc { r, .. }] if (r / 5e6 - 1.).abs() < 1e-3), "{shapes:?}");
+    assert!(shapes.len() >= 4, "{shapes:?}");
+}
+
 /// An outline of straight edges and rounded corners is one closed chain: its corners are arcs and
 /// its edges lines, wherever the chain happens to begin (#29064).
 #[test]

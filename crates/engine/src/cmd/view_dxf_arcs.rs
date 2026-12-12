@@ -98,7 +98,8 @@ fn runs(mut chain: Chain, tolerance: f64, out: &mut Vec<DxfShape>) {
 /// The longest arc that begins at point `from` of `points`, with the index of its last point. A
 /// run that is an arc stays one when it is cut short, so the end is found by doubling the run's
 /// length and then halving the gap, not by trying every length. A short piece of a wide arc is
-/// nearly straight, so the search takes straight runs too; the arc it ends with must not be one.
+/// nearly straight, so the search takes straight runs too; the arc it ends with must not be one,
+/// and must fit in the file.
 fn arc_from(points: &[Vec2], from: usize, tolerance: f64) -> Option<(DxfShape, usize)> {
     let arc_to = |end: usize| points.get(from..=end).and_then(|run| circle(run, false, tolerance));
     let last = points.len().checked_sub(1)?;
@@ -124,7 +125,7 @@ fn arc_from(points: &[Vec2], from: usize, tolerance: f64) -> Option<(DxfShape, u
         }
     }
     let run = points.get(from..=good)?;
-    (!straight(run, &found, tolerance)).then_some((found, good))
+    (fits_the_file(&found) && !straight(run, &found, tolerance)).then_some((found, good))
 }
 
 /// Moves every point to the first point seen within `reach` of it, so near-coincident points of the
@@ -201,9 +202,27 @@ fn chain_from(
 
 /// The circle or arc a chain of points is a tessellation of, or `None`. An open chain that is
 /// straight within the fit's slack stays lines: an almost straight edge fits a circle of any size,
-/// and as an arc its centre can lie past what a DXF file holds (#30869).
+/// and as an arc its centre can lie past what a DXF file holds (#30869). So can a gentle curve
+/// that sags more than the slack, so a circle the file can't hold stays lines too.
 pub(super) fn fit(points: &[Vec2], closed: bool, tolerance: f64) -> Option<DxfShape> {
-    circle(points, closed, tolerance).filter(|shape| closed || !straight(points, shape, tolerance))
+    circle(points, closed, tolerance).filter(|shape| fits_the_file(shape) && (closed || !straight(points, shape, tolerance)))
+}
+
+/// The largest length a DXF file holds: `solidcraft_io`'s writer refuses any coordinate, radius or
+/// extent past it, and with it the whole file.
+const MAX_DXF_LENGTH: f64 = 9_000_000.0;
+
+/// Whether the DXF writer can hold `shape`. It writes an arc's centre and radius, so each must be
+/// within the file's range: a 2 m edge that bows 0.05 mm is an arc of a 10 km circle, whose radius
+/// it refuses. The arc itself runs within about the tolerance of the drawing's own points. A circle
+/// it bounds by its whole extent, so that must be within range too.
+fn fits_the_file(shape: &DxfShape) -> bool {
+    let within = |value: f64| value.abs() <= MAX_DXF_LENGTH;
+    match shape {
+        DxfShape::Arc { c, r, .. } => within(c.x) && within(c.y) && within(*r),
+        DxfShape::Circle { c, r } => within(c.x.abs() + r) && within(c.y.abs() + r),
+        _ => true,
+    }
 }
 
 /// How far a point may lie off a fitted circle of radius `r` and still be on it.
