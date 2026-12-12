@@ -220,21 +220,27 @@ pub fn lies_on_conic(form: &BSplineSurface, c: &ConicSection) -> Result<bool> {
     // homogeneous denominator vanishes), or a section origin that is not a number lies on no
     // section: checked on the stored values first, since an axis the section does not read is
     // set aside patch by patch below, and without a size bound, so a long finite extent the
-    // section ignores is still left to the residual (#30695 review).
-    let origin = match *c {
-        ConicSection::Sweep { origin, .. } | ConicSection::Turn { origin, .. } => origin,
+    // section ignores is still left to the residual (#30695 review). A section weight whose
+    // `4 w^2` is not a normal double (it underflows or overflows) is refused too: the residual
+    // reads that product, and once rounded to zero it would hold on patches off the conic.
+    // A surface with no NURBS data goes on to the traversal, which reports it.
+    let (origin, weight) = match *c {
+        ConicSection::Sweep { origin, weight, .. } | ConicSection::Turn { origin, weight, .. } => {
+            (origin, weight)
+        }
     };
     let refused = |c: &crate::nurbs::math::CPoint| {
         let w = if c.w == NOW { 1.0 } else { c.w };
         let z = if c.z == NOZ { 0.0 } else { c.z };
         !(c.x.is_finite() && c.y.is_finite() && z.is_finite() && w.is_finite() && w > 0.0)
     };
-    if !(origin.x.is_finite() && origin.y.is_finite() && origin.z.is_finite())
-        || form
-            .gw_nurb()
-            .is_some_and(|nurb| nurb.rows().flatten().any(refused))
-    {
-        return Ok(false);
+    if let Some(nurb) = form.gw_nurb() {
+        if !(origin.x.is_finite() && origin.y.is_finite() && origin.z.is_finite())
+            || !(4.0 * weight * weight).is_normal()
+            || nurb.rows().flatten().any(refused)
+        {
+            return Ok(false);
+        }
     }
     every_patch_on(form, c, OP_CONIC)
 }
@@ -4049,7 +4055,9 @@ fn euclidean_net(form: &BSplineSurface) -> Result<(Vec<Vec<Vec3>>, usize, usize)
                 )
             })?;
             let w = if c.w == NOW { 1.0 } else { c.w };
-            row.push(Vec3::new(c.x, c.y, c.z) * (1.0 / w));
+            // a net in the XY plane stores no Z: it is 0, as the residual reads it (#30695 review)
+            let z = if c.z == NOZ { 0.0 } else { c.z };
+            row.push(Vec3::new(c.x, c.y, z) * (1.0 / w));
         }
     }
     Ok((
@@ -5012,6 +5020,40 @@ mod tests {
             assert!(
                 !lies_on_conic(&net, &nan_origin).unwrap(),
                 "shift {shift:?}: NaN origin"
+            );
+            // #30695 review: the same net with its second V column's weights negated (the
+            // Euclidean points kept) holds the section's equation, but its denominator
+            // vanishes at v = 1/2, so it is refused; and the net extruded to the largest
+            // double along Z, which the forms do not read, still lies on the section.
+            let canonical = |points: &[Point3], weights: &[f64]| {
+                BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                    u_degree: 2,
+                    v_degree: 1,
+                    control_points: points,
+                    form: BSplineSurfaceForm::Unspecified,
+                    u_multiplicities: &[3, 3],
+                    v_multiplicities: &[2, 2],
+                    u_knots: &[0.0, 1.0],
+                    v_knots: &[0.0, 1.0],
+                    knot_type: KnotType::Unspecified,
+                    weights: Some(weights),
+                    uv_domain: None,
+                })
+                .unwrap()
+            };
+            let mixed = canonical(&points, &[1.0, -1.0, w, -w, 1.0, -1.0]);
+            assert!(
+                !lies_on_conic(&mixed, &sweep(f0, w)).unwrap(),
+                "shift {shift:?}: a weight column negated"
+            );
+            let long: Vec<Point3> = [f0, [0.0, 0.0], f2]
+                .iter()
+                .flat_map(|&p| [at(p, 0.0), at(p, f64::MAX)])
+                .collect();
+            let long = canonical(&long, &[1.0, 1.0, w, w, 1.0, 1.0]);
+            assert!(
+                lies_on_conic(&long, &sweep(f0, w)).unwrap(),
+                "shift {shift:?}: extruded to f64::MAX"
             );
         }
     }
