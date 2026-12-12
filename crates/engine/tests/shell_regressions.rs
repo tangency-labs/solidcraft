@@ -167,6 +167,26 @@ fn a_shell_that_opens_no_face_seals_its_void() {
     }
 }
 
+/// #29727: a cone from R2 down to R1, 3 mm tall, with a variable round (0.14 to 0.28 mm) on its
+/// top rim, shelled 0.12 mm with no face opened. The shell came back as the solid it started from
+/// (21.96 mm³) with no error. The kernel does not build this hollow yet, so the shell is refused
+/// and the solid stays. When it builds, expect two shells and between 4 and 5.46 mm³: the outside
+/// is about 45.5 mm² (base 4π, top under π, side 3π√10) and the wall 0.12 mm.
+#[test]
+fn a_closed_shell_of_a_cone_with_a_variable_rim_round_is_never_the_solid_unchanged() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cone", json!({"radius": 2, "top_radius": 1, "height": 3, "base": [0, 0, 0], "body_name": "Part"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[0, -1, 3]], "radius": 0.14, "type": "variable", "radius2": 0.14, "start": [1, 0, 3], "mid": [[0.5, 0.28]]}),
+    );
+    let solid = volume(&s);
+    let error = s.execute("solid.shell", &json!({"faces": [], "thickness": 0.12, "body": "Part"})).unwrap_err().to_string();
+    assert!(error.contains("cavity"), "{error}");
+    assert_eq!(volume(&s), solid, "the solid stays as it was");
+}
+
 /// #17158: a box with a round pocket cut into its top through two of its sides, and the two
 /// edges where the pocket's wall meets those sides rounded, so each round is tangent to the
 /// pocket's wall. An outside shell moves the round and the wall out together: they stay
