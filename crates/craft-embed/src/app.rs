@@ -209,7 +209,7 @@ impl<A: EmbeddableApp> Shell<A> {
                 HostEvent::Warning(message) => log::warn!("{message}"),
                 HostEvent::Exited(reason) => self.status = format!("The embedded app stopped: {reason}"),
                 // This shell never asks its partner to save or run anything.
-                HostEvent::Saved { .. } | HostEvent::Ran { .. } => {}
+                HostEvent::Saved { .. } | HostEvent::Ran { .. } | HostEvent::Design { .. } => {}
             }
         }
     }

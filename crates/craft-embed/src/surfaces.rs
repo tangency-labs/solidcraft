@@ -21,6 +21,23 @@ pub fn viewport_id(role: Role) -> egui::ViewportId {
     egui::ViewportId::from_hash_of(("craft_embed::surfaces", role))
 }
 
+#[derive(Clone, Default)]
+struct HostCamera(Option<crate::protocol::Camera>);
+
+fn camera_id() -> egui::Id {
+    egui::Id::unique("craft_embed::surfaces::camera")
+}
+
+/// The host's camera, for drawing the `Layer3d` part (feature `layer3d`), once it sent one.
+pub fn camera(ctx: &egui::Context) -> Option<crate::protocol::Camera> {
+    ctx.data(|data| data.get_temp::<HostCamera>(camera_id())).and_then(|camera| camera.0)
+}
+
+/// The runner: the host's camera moved.
+pub(crate) fn give_camera(ctx: &egui::Context, camera: crate::protocol::Camera) {
+    ctx.data_mut(|data| data.insert_temp(camera_id(), HostCamera(Some(camera))));
+}
+
 /// The parts the host shows on their own in this pass, with their sizes in points.
 #[derive(Clone, Default)]
 struct Placed(Vec<(Role, egui::Vec2)>);

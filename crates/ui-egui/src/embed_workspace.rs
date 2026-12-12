@@ -7,6 +7,15 @@
 //! switcher: one ribbon. Another workspace hides FieldCraft, still running, so coming back is
 //! instant; `app.embed.close` (Close FieldCraft, in command search) ends it.
 //!
+//! The design open in SolidCraft is FieldCraft's geometry (feature `design`): entering the
+//! workspace names its file to FieldCraft, the saved file or, with unsaved changes, a copy written
+//! to SolidCraft's cache folder, again only when the design changed since; FieldCraft opens it as its
+//! own Open would and keeps its mesh and setup across changes.
+//!
+//! Back in Design, FieldCraft's results show on the design (feature `layer3d`): SolidCraft sends its
+//! camera and lays FieldCraft's 3D layer, drawn from that camera on a transparent background, over
+//! its own view. FieldCraft draws nothing there until it has results.
+//!
 //! File › Save (and Save As) saves FieldCraft's simulation too, while FieldCraft runs inside, shown
 //! or not: SolidCraft asks it (`Save`, feature `document`) and says how it went in the status line.
 //!
@@ -37,20 +46,6 @@ pub fn active(app: &SolveApp) -> bool {
     {
         let state = &app.embed_workspace.desktop;
         state.shown && state.hosted.is_some()
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = app;
-        false
-    }
-}
-
-/// Whether the Workspace menu offers FieldCraft: it is on this computer and the window draws
-/// with the GPU, whose device its textures are opened on.
-pub(crate) fn available(app: &SolveApp) -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        desktop::available(app)
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -172,6 +167,15 @@ pub(crate) fn ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect) {
     let _ = (app, ui, rect);
 }
 
+/// Lay the app's 3D layer over SolidCraft's own view (its results on the design), after the view
+/// is drawn. Call every frame the 3D view is shown and [`active`] is not.
+pub fn layer(app: &mut SolveApp, ui: &egui::Ui) {
+    #[cfg(not(target_arch = "wasm32"))]
+    desktop::layer(app, ui);
+    #[cfg(target_arch = "wasm32")]
+    let _ = (app, ui);
+}
+
 /// Fill the viewport with the other app, below the ribbon. Call every frame while [`active`].
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     #[cfg(not(target_arch = "wasm32"))]
@@ -214,8 +218,13 @@ mod desktop {
         panel: GuestPanel,
         /// FieldCraft's ribbon, in SolidCraft's ribbon card.
         ribbon: GuestPanel,
+        /// FieldCraft's 3D layer, over SolidCraft's view.
+        layer: GuestPanel,
         /// Why the app stopped, once it has.
         stopped: Option<String>,
+        /// The design last named to the app: its session, revision, file and whether it had unsaved
+        /// changes then.
+        design: Option<(u64, u64, Option<String>, bool)>,
     }
 
     fn known(which: EmbedApp) -> Known {
@@ -224,7 +233,9 @@ mod desktop {
         }
     }
 
-    pub(super) fn available(app: &SolveApp) -> bool {
+    /// Whether the Workspace menu offers FieldCraft: it is on this computer and the window draws
+    /// with the GPU, whose device its textures are opened on.
+    fn available(app: &SolveApp) -> bool {
         let state = &app.embed_workspace.desktop;
         state.hosted.is_some() || (state.render_state.is_some() && craft_embed::locate::locate(&known(EmbedApp::Fieldcraft)).is_some())
     }
@@ -335,7 +346,9 @@ mod desktop {
             host,
             panel: GuestPanel::default(),
             ribbon: GuestPanel::part(Role::Ribbon),
+            layer: GuestPanel::part(Role::Layer3d),
             stopped: None,
+            design: None,
         });
         state.shown = true;
         Ok(program)
@@ -350,6 +363,7 @@ mod desktop {
             if let Some(render_state) = &state.render_state {
                 hosted.panel.reset(render_state);
                 hosted.ribbon.reset(render_state);
+                hosted.layer.reset(render_state);
             }
             log::info!("embed: closed {}", hosted.known.label);
         }
@@ -456,6 +470,11 @@ mod desktop {
                         SaveOutcome::Failed { reason } => (tr!("ui.embed_save_failed", app = label, reason = &reason).to_string(), true),
                     });
                 }
+                HostEvent::Design { result: Err(reason), .. } => {
+                    log::warn!("embed: {label} could not open the design: {reason}");
+                    said.push((tr!("ui.embed_design_refused", app = label, reason = &reason).to_string(), true));
+                }
+                HostEvent::Design { result: Ok(()), .. } => log::info!("embed: {label} opened the design"),
                 HostEvent::Ran { serial: answered, result } if answered == serial && serial != 0 => answer = Some(result),
                 HostEvent::Ran { serial: answered, .. } => log::warn!("embed: {label} answered command {answered}, which nobody waits for"),
                 HostEvent::Frame | HostEvent::ToolSetsChanged(_) => {}
@@ -488,7 +507,68 @@ mod desktop {
         }
     }
 
+    /// Name the design open in SolidCraft to the app as its geometry, when it changed since it was
+    /// last named (feature `design`): the saved file, or, with unsaved changes or none saved yet, a
+    /// copy written to SolidCraft's cache folder for the app to read.
+    fn share_design(app: &mut SolveApp) {
+        let Some(hosted) = &app.embed_workspace.desktop.hosted else { return };
+        if !hosted.host.is_connected() || !hosted.host.speaks(craft_embed::protocol::DESIGN) {
+            return;
+        }
+        let session = &app.session;
+        let key = (session.uid, session.revision, session.path.clone(), session.is_dirty());
+        if hosted.design.as_ref() == Some(&key) {
+            return;
+        }
+        let name = session.path.as_deref().and_then(|path| std::path::Path::new(path).file_stem()).map_or_else(|| "Untitled".to_owned(), |stem| stem.to_string_lossy().into_owned());
+        let path = match &session.path {
+            Some(path) if !key.3 => Ok(path.clone()),
+            _ => write_design_copy(app, key.0),
+        };
+        let Some(hosted) = &mut app.embed_workspace.desktop.hosted else { return };
+        hosted.design = Some(key);
+        let label = hosted.known.label;
+        match path.map_err(|e| e.to_string()).and_then(|path| hosted.host.set_design(&path, &name, Vec::new()).map_err(|e| e.to_string())) {
+            Ok(_) => {}
+            Err(reason) => {
+                log::warn!("embed: the design was not given to {label}: {reason}");
+                let text = tr!(app, "ui.embed_design_refused", app = label, reason = &reason).to_string();
+                app.set_localized_status(text, true);
+            }
+        }
+    }
+
+    /// Write the design as it is now to SolidCraft's cache folder, for the app inside to read, and
+    /// return the file. The open design keeps its own file and its unsaved changes.
+    fn write_design_copy(app: &SolveApp, uid: u64) -> Result<String, String> {
+        let dir = solidcraft_engine::recovery::cache_dir().ok_or("no cache folder")?.join("embed");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let path = dir.join(format!("design-{uid}.solidcraft"));
+        let mut copy = app.session.scratch();
+        copy.execute("file.save_as", &json!({"path": path.display().to_string(), "overwrite": true})).map_err(|e| e.to_string())?;
+        Ok(path.display().to_string())
+    }
+
+    pub(super) fn layer(app: &mut SolveApp, ui: &egui::Ui) {
+        let Some(rect) = app.viewport.rect.filter(|rect| rect.is_positive() && rect.is_finite()) else { return };
+        let aspect = f64::from(rect.width()) / f64::from(rect.height()).max(1.0);
+        let (near, far) = app.cam.clip(crate::viewport::scene_radius(app));
+        let camera = craft_embed::protocol::Camera {
+            view: app.cam.view().to_f32(),
+            projection: app.cam.proj(aspect, near, far).to_f32(),
+            reversed_z: false,
+        };
+        let state = &mut app.embed_workspace.desktop;
+        let (Some(hosted), Some(render_state)) = (&mut state.hosted, &state.render_state) else { return };
+        if hosted.stopped.is_some() || !hosted.host.offered_parts().iter().any(|part| part.role == Role::Layer3d) {
+            return;
+        }
+        hosted.host.set_camera(camera);
+        hosted.layer.show_layer(ui, &mut hosted.host, render_state, rect);
+    }
+
     pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
+        share_design(app);
         // The ribbon floats over the top of the central area: the app starts below its cards.
         let area = ui.max_rect();
         let top = app.shell.cards.iter().map(egui::Rect::bottom).fold(area.top(), f32::max);

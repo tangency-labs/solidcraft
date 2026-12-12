@@ -33,6 +33,9 @@ pub struct Options {
     /// The app runs the host's commands (feature `commands`): it takes the requests with
     /// [`crate::commands::take_runs`] and answers each.
     pub commands: bool,
+    /// The app takes the host's design as its geometry (feature `design`): it takes the messages
+    /// with [`crate::design::take_requests`] and answers each.
+    pub design: bool,
 }
 
 /// The app a window would run, made from the creation context.
@@ -51,6 +54,12 @@ pub fn run(app_name: &str, tool_sets: Vec<ToolSet>, options: Options, creator: C
     }
     if options.commands {
         features.push(crate::protocol::COMMANDS);
+    }
+    if options.design {
+        features.push(crate::protocol::DESIGN);
+    }
+    if options.parts.iter().any(|part| part.role == crate::protocol::Role::Layer3d) {
+        features.push(crate::protocol::LAYER3D);
     }
     let default_device = |_: &wgpu::Adapter| wgpu::DeviceDescriptor { label: Some("craft-embed guest"), ..Default::default() };
     let parts = options.parts.clone();
@@ -74,6 +83,7 @@ pub fn run(app_name: &str, tool_sets: Vec<ToolSet>, options: Options, creator: C
         let close = step.closing;
         crate::document::give(&offscreen.ctx, step.saves);
         crate::commands::give(&offscreen.ctx, step.runs);
+        crate::design::give(&offscreen.ctx, step.designs);
         if let Some(enabled) = step.tool_sets {
             crate::tool_sets::give(&offscreen.ctx, enabled);
         }
@@ -94,6 +104,9 @@ pub fn run(app_name: &str, tool_sets: Vec<ToolSet>, options: Options, creator: C
         for (serial, result) in crate::commands::answers(&offscreen.ctx) {
             guest.ran(serial, result)?;
         }
+        for (serial, result) in crate::design::answers(&offscreen.ctx) {
+            guest.design_answer(serial, result)?;
+        }
         if let Some(text) = &output.copied {
             log::debug!("the app copied {} bytes (not passed to the host yet)", text.len());
         }
@@ -113,6 +126,8 @@ pub(crate) struct Step {
     pub saves: Vec<u32>,
     /// The commands the host asked the app to run (feature `commands`).
     pub runs: Vec<crate::commands::RunRequest>,
+    /// What the host said about its design (feature `design`).
+    pub designs: Vec<crate::design::DesignRequest>,
 }
 
 /// What one drawn frame asked for.
@@ -142,6 +157,7 @@ pub(crate) fn pace(
     let mut tool_sets = None;
     let mut saves = Vec::new();
     let mut runs = Vec::new();
+    let mut designs = Vec::new();
     let mut changed = true;
     let mut may_draw = true;
     let mut requested = false;
@@ -190,10 +206,18 @@ pub(crate) fn pace(
                     runs.push(crate::commands::RunRequest { serial, command, params });
                     changed = true;
                 }
+                GuestEvent::Design(request) => {
+                    designs.push(request);
+                    changed = true;
+                }
+                GuestEvent::Camera(camera) => {
+                    crate::surfaces::give_camera(&offscreen.ctx, camera);
+                    changed = true;
+                }
             }
         }
         if closing {
-            let step = Step { closing: true, tool_sets: tool_sets.take(), saves: std::mem::take(&mut saves), runs: std::mem::take(&mut runs) };
+            let step = Step { closing: true, tool_sets: tool_sets.take(), saves: std::mem::take(&mut saves), runs: std::mem::take(&mut runs), designs: std::mem::take(&mut designs) };
             draw(guest, offscreen, None, step)?;
             if !guest.host_gone() {
                 guest.goodbye();
@@ -203,8 +227,8 @@ pub(crate) fn pace(
         // A save or a command is due even while the panel is hidden, when no `DrawNext` comes: a
         // pass that draws nothing hands it to the app. (A save that needs a file chosen in the
         // panel waits until the panel shows.)
-        if (!saves.is_empty() || !runs.is_empty()) && !(changed && may_draw && guest.acquire().is_some()) {
-            let step = Step { closing: false, tool_sets: tool_sets.take(), saves: std::mem::take(&mut saves), runs: std::mem::take(&mut runs) };
+        if (!saves.is_empty() || !runs.is_empty() || !designs.is_empty()) && !(changed && may_draw && guest.acquire().is_some()) {
+            let step = Step { closing: false, tool_sets: tool_sets.take(), saves: std::mem::take(&mut saves), runs: std::mem::take(&mut runs), designs: std::mem::take(&mut designs) };
             let pass = draw(guest, offscreen, None, step)?;
             if pass.close {
                 guest.goodbye();
@@ -229,7 +253,7 @@ pub(crate) fn pace(
         let Some(index) = guest.acquire() else { continue };
 
         let started = Instant::now();
-        let step = Step { closing: false, tool_sets: tool_sets.take(), saves: std::mem::take(&mut saves), runs: std::mem::take(&mut runs) };
+        let step = Step { closing: false, tool_sets: tool_sets.take(), saves: std::mem::take(&mut saves), runs: std::mem::take(&mut runs), designs: std::mem::take(&mut designs) };
         let pass = draw(guest, offscreen, Some(index), step)?;
         frame_rate.frame(&[("frame", started.elapsed()), ("on the GPU, from submission", guest.last_gpu_time())]);
         if pass.close {

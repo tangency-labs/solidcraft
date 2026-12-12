@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::Result;
 use crate::channel::{self, Fd, Sender};
-use crate::protocol::{AdapterId, COMMANDS, DOCUMENT, GuestToHost, HostToGuest, PROTOCOL_VERSION, Part, Role, SURFACES, SaveOutcome, Surface, ToolSet};
+use crate::protocol::{AdapterId, COMMANDS, Camera, DESIGN, DOCUMENT, LAYER3D, GuestToHost, HostToGuest, PROTOCOL_VERSION, Part, Role, SURFACES, SaveOutcome, Surface, ToolSet};
 use crate::surface::{self, ImportSource, SharedTexture};
 
 /// What the host tells a guest at `Welcome`.
@@ -44,6 +44,11 @@ pub enum HostEvent {
     Saved {
         serial: u32,
         outcome: SaveOutcome,
+    },
+    /// The guest's answer to [`Host::set_design`] number `serial`: `Ok` when it opened the design.
+    Design {
+        serial: u32,
+        result: std::result::Result<(), String>,
     },
     /// The guest's answer to [`Host::run`] number `serial`.
     Ran {
@@ -99,8 +104,12 @@ pub struct Host {
     exited: bool,
     /// The features the guest listed in `Hello`, with their versions.
     features: Vec<(String, u32)>,
-    /// The serial of the last `Save` or `Run` sent.
+    /// The serial of the last `Save`, `Run` or design message sent.
     save_serial: u32,
+    /// The design file last named to the guest (feature `design`).
+    design: Option<String>,
+    /// The camera last sent (feature `layer3d`).
+    camera: Option<Camera>,
 }
 
 impl Host {
@@ -158,6 +167,8 @@ impl Host {
             exited: false,
             features: Vec::new(),
             save_serial: 0,
+            design: None,
+            camera: None,
         })
     }
 
@@ -253,6 +264,8 @@ impl Host {
                 GuestToHost::RequestFrame => self.frame_requested = true,
                 GuestToHost::Saved { serial, outcome } => events.push(HostEvent::Saved { serial, outcome }),
                 GuestToHost::Ran { serial, result } => events.push(HostEvent::Ran { serial, result }),
+                GuestToHost::DesignTaken { serial } => events.push(HostEvent::Design { serial, result: Ok(()) }),
+                GuestToHost::DesignRefused { serial, reason } => events.push(HostEvent::Design { serial, result: Err(reason) }),
             }
         }
         events
@@ -445,6 +458,47 @@ impl Host {
         let message = HostToGuest::Run { serial, command: command.to_owned(), params };
         self.tx.send(&message).map_err(|e| crate::Error(format!("the guest stopped listening ({e})")))?;
         Ok(serial)
+    }
+
+    /// Name the host's design file as the guest's geometry (feature `design`): `DesignOpened` the
+    /// first time or for another file, `DesignChanged` after, for the same file changed. `bodies`:
+    /// the bodies the user works on (empty: all). Returns the serial of the guest's
+    /// [`HostEvent::Design`] answer. Refused when the guest is not connected or does not speak
+    /// [`DESIGN`].
+    pub fn set_design(&mut self, path: &str, name: &str, bodies: Vec<String>) -> Result<u32> {
+        if !self.is_connected() {
+            return Err(crate::Error("the guest is not running".into()));
+        }
+        if !self.speaks(DESIGN) {
+            return Err(crate::Error("this version of the guest cannot take the host's design".into()));
+        }
+        self.save_serial = self.save_serial.wrapping_add(1);
+        let serial = self.save_serial;
+        let message = if self.design.as_deref() == Some(path) {
+            HostToGuest::DesignChanged { serial, path: path.to_owned(), bodies }
+        } else {
+            HostToGuest::DesignOpened { serial, path: path.to_owned(), name: name.to_owned(), bodies }
+        };
+        self.tx.send(&message).map_err(|e| crate::Error(format!("the guest stopped listening ({e})")))?;
+        self.design = Some(path.to_owned());
+        Ok(serial)
+    }
+
+    /// The host's camera, for the `Layer3d` part (feature `layer3d`). Cheap to call every frame: it
+    /// only sends when the camera moved, and only to a guest that speaks [`LAYER3D`].
+    pub fn set_camera(&mut self, camera: Camera) {
+        if self.camera == Some(camera) || !self.speaks(LAYER3D) {
+            return;
+        }
+        self.camera = Some(camera);
+        self.send_quietly(&HostToGuest::Camera(camera));
+    }
+
+    /// The host's design is gone (feature `design`); the guest keeps its model.
+    pub fn clear_design(&mut self) {
+        if self.design.take().is_some() && self.speaks(DESIGN) {
+            self.send_quietly(&HostToGuest::DesignClosed);
+        }
     }
 
     /// Ask the guest to close. It answers by exiting, which `poll` reports as `Exited`.

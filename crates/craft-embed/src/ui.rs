@@ -186,6 +186,8 @@ impl OffscreenUi {
             for (role, part) in &mut parts {
                 let Some(role) = *role else { continue };
                 let surface = Surface::Part(role);
+                // The 3D layer goes over the host's view: what it does not draw is transparent.
+                let clear = if role == Role::Layer3d { [0.0; 4] } else { clear };
                 if let Some(index) = guest.acquire_on(surface) {
                     let shapes = std::mem::take(&mut part.shapes);
                     if let Err(e) = self.draw(guest, surface, index, shapes, part.pixels_per_point, clear) {
@@ -324,6 +326,24 @@ impl GuestPanel {
     /// (feature `surfaces`); the guest then draws it there instead of inside its panel.
     pub fn part(role: Role) -> Self {
         Self { surface: Surface::Part(role), ..Self::default() }
+    }
+
+    /// Lay the guest's `Layer3d` part over `rect` of the host's own 3D view (feature `layer3d`): it
+    /// is placed at that size, drawn when the guest has a frame, and takes no input, which stays
+    /// the host's view's. Call every frame the view is shown, after [`Host::poll`] and after the
+    /// host drew its view into `rect`.
+    pub fn show_layer(&mut self, ui: &egui::Ui, host: &mut Host, render_state: &egui_wgpu::RenderState, rect: egui::Rect) {
+        let pixels_per_point = ui.ctx().pixels_per_point();
+        self.track_size(host, rect, pixels_per_point);
+        host.begin_frame();
+        let Some(frame) = host.frame_of(self.surface) else { return };
+        let id = self.texture_id(render_state, frame.key, &frame.view);
+        let uv = egui::Rect::from_min_max(
+            egui::Pos2::ZERO,
+            egui::pos2(frame.width as f32 / frame.texture_width as f32, frame.height as f32 / frame.texture_height as f32),
+        );
+        let shown = egui::Rect::from_min_size(rect.min, egui::vec2(frame.width as f32, frame.height as f32) / pixels_per_point);
+        ui.painter_at(rect).image(id, shown, uv, egui::Color32::WHITE);
     }
 
     /// Fill the rest of `ui` with the guest's surface. Call every frame, after [`Host::poll`].
