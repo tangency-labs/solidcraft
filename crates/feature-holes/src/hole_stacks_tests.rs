@@ -82,6 +82,36 @@ fn circular_rims_give_depth_in_either_face_parameter_order() {
     }
 }
 
+/// A wall whose form puts the angle in `v` and whose top rim is not one whole circle (two half
+/// circles, as a cut across the rim leaves it) is as high as its edges reach, 2 mm: its `v`
+/// domain then spans its circumference (2π × 2.5), not its height.
+#[test]
+fn a_wall_with_its_angle_in_v_and_a_split_rim_measures_its_height() {
+    let mut record = round_hole();
+    record.edges[2] = arc_edge([0.0, 0.0, 2.0], 2.5, [0.0, std::f64::consts::PI]);
+    record.edges.push(arc_edge([0.0, 0.0, 2.0], 2.5, [std::f64::consts::PI, std::f64::consts::TAU]));
+    record.faces[0].loops =
+        vec![Loop::Edges { edges: vec![use_of(1, 0.0, 0.0), use_of(0, 0.0, 2.0), use_of(2, 2.0, 2.0), use_of(3, 2.0, 2.0), use_of(0, 0.0, 2.0)] }];
+    for swapped in [false, true] {
+        let holes = bores(&record).unwrap();
+        assert_eq!(holes.len(), 1, "swapped={swapped}: {holes:?}");
+        let [lo, hi] = holes[0].t;
+        assert!(lo.abs() < 1e-9 && (hi - 2.0).abs() < 1e-9, "swapped={swapped}: {holes:?}");
+        let f = &mut record.faces[0];
+        f.domain.swap(0, 1);
+        for lp in &mut f.loops {
+            let Loop::Edges { edges } = lp else { continue };
+            for edge in edges {
+                if let Curve2::Spline { points, .. } = &mut edge.pcurve {
+                    for point in points {
+                        point.swap(0, 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A record of one obround slot: two half-cylinder ends, Ø6 and 3 mm thick, their centres 6 mm
 /// apart along +y, so the slot is 12 mm long overall. The end at the origin bulges −y, the end
 /// at (0, 6, 0) bulges +y.
