@@ -380,7 +380,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::sketch_selection::symmetry)
         .contract(&SYMMETRY_CONTRACT)
         .output(output_schema_for::<SymmetryResult>)
-        .params(concat!("a, b: two points or two curves (circles/arcs mirror their centres); mode?: endpoints (default) mirrors line ends, lines mirrors two supporting lines about an axis and leaves their ends free to slide; line: symmetry line id, or x / y for the sketch's own axes (a curve with that id wins; an axis becomes a linked construction line on it, reported in created); or point (or a point id as line, \"origin\" too): symmetric about that point, each pair joined by a construction line it is the midpoint of", sketch_target_doc!(), model_operand_doc!())),
+        .params(concat!("a, b: two points or two curves (circles/arcs mirror their centres); mode?: endpoints mirrors line ends, lines mirrors two supporting lines about an axis and leaves their ends free to slide (left out: endpoints, or lines for two lines whose ends cannot mirror, such as lines with different dimensioned lengths); line: symmetry line id, or x / y for the sketch's own axes (a curve with that id wins; an axis becomes a linked construction line on it, reported in created); or point (or a point id as line, \"origin\" too): symmetric about that point, each pair joined by a construction line it is the midpoint of", sketch_target_doc!(), model_operand_doc!())),
     CommandSpec::new("sketch.constraint.horizontal", "Horizontal", crate::checked!("sketch.constraint.horizontal", c_horizontal))
         .in_sketch_part()
         .at("SKETCH", "CONSTRAINTS")
@@ -4959,7 +4959,9 @@ fn arc_end(sk: &Sketch, c: usize, q: usize) -> bool {
 fn c_symmetry(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.symmetry";
     let mode = SymmetryMode::read(p.get("mode")).map_err(|err| bad(cmd, err))?;
+    let mode_left_out = p.get("mode").is_none();
     let p = &super::sketch_project::project_operands(s, p, cmd, &["a", "b", "line", "point"])?;
+    let mut mirrored_lines_instead = false;
     let (ids, info) = edit(s, p, cmd, true, |sk, _| {
         let center = symmetry_center(sk, p, cmd)?;
         if matches!(mode, SymmetryMode::Lines) {
@@ -4977,9 +4979,11 @@ fn c_symmetry(s: &mut Session, p: &Value) -> Result<Value> {
         let l = line_or_axis_ref(sk, p.get("line"), cmd, "line")?;
         let ra = p.get("a").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`a` must be a point or curve"))?;
         let rb = p.get("b").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`b` must be a point or curve"))?;
-        let rep = solve(&mut sk.clone());
+        let before = sk.clone();
+        let rep = solve(&mut before.clone());
         let order = ent(sk, ra).zip(ent(sk, rb));
         let mut out = Vec::new();
+        let mut lines = None;
         match (sk.resolve_point(ra), sk.resolve_point(rb)) {
             (Some(a), Some(b)) => out.push(add_c(sk, ConstraintKind::Symmetric { p: a, q: b, l })?),
             _ => {
@@ -4994,6 +4998,7 @@ fn c_symmetry(s: &mut Session, p: &Value) -> Result<Value> {
                         let (p0, p1) = if mirror_pairing_is_crossed(sk, l, [a0, a1], [b0, b1]) { (b1, b0) } else { (b0, b1) };
                         out.push(add_c(sk, ConstraintKind::Symmetric { p: a0, q: p0, l })?);
                         out.push(add_c(sk, ConstraintKind::Symmetric { p: a1, q: p1, l })?);
+                        lines = mode_left_out.then_some((ca, cb));
                     }
                     (Some(_), Some(_)) => {
                         let pa = round_center(sk, ca).ok_or_else(|| bad(cmd, "symmetry needs two lines or two circles/arcs"))?;
@@ -5006,13 +5011,26 @@ fn c_symmetry(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         // The first entity and the symmetry line stay; the second mirrors onto it.
-        if let Some((a, b)) = order {
-            apply_in_order(sk, &rep, &[a, Ent::Curve(l)], b, cmd, &out)?;
+        if let Some((a, b)) = order
+            && let Err(refused) = apply_in_order(sk, &rep, &[a, Ent::Curve(l)], b, cmd, &out)
+        {
+            // Two lines whose ends cannot mirror (they keep different lengths, say) may still
+            // mirror as lines, when the call left the mode open (#30210). The refusal stays the
+            // one about the ends, the mode the call was read in.
+            let Some((ca, cb)) = lines else { return Err(refused) };
+            *sk = before;
+            mirrored_lines_instead = true;
+            return symmetry_lines(sk, ca, cb, l, cmd).map_err(|_| refused);
         }
         Ok(out)
     })?;
-    reply(cmd, SymmetryResult { constraints: ids, sketch: info, param_warnings: Vec::new() })
+    let note = mirrored_lines_instead.then(|| LINES_MIRRORED_INSTEAD.to_string());
+    reply(cmd, SymmetryResult { constraints: ids, sketch: info, note, param_warnings: Vec::new() })
 }
+
+/// What Symmetry says when it mirrored two lines whose ends could not mirror.
+const LINES_MIRRORED_INSTEAD: &str =
+    "The ends of the two lines cannot mirror, so the lines are mirrored and their ends stay free to slide along them";
 
 /// Mirror the supporting lines. Keep the first line and the axis where possible.
 fn symmetry_lines(sk: &mut Sketch, a: usize, b: usize, l: usize, cmd: &str) -> Result<Vec<String>> {
