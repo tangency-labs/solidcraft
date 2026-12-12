@@ -11,9 +11,40 @@ pub(crate) fn unit(doc: &Document) -> &str {
     solidcraft_engine::doc::expr::length_unit_or_mm(&doc.units)
 }
 
-/// A new field follows the same numeric-default policy as the primitive and sketch dialogs.
+/// The starting distance a new Extrude dialog opens with, whose number is millimetres: a bare
+/// `10` used to become `10 in` in an imperial design, an extrude 10 in deep instead of 10 mm
+/// (#7407). Converting gives `0.394 in`, which is right but reads like a measured size, so the
+/// value snaps to a round number of the design's unit instead: `0.5 in`. A millimetre design
+/// keeps the number. Other dialogs' starting numbers are in the design's unit by design
+/// (#12418) and go through [`in_design_unit`] instead.
 pub(crate) fn default(doc: &Document, number: &str) -> String {
+    match number.trim().parse::<f64>() {
+        Ok(mm) if mm.is_finite() => {
+            let name = unit(doc);
+            let scale = unit_info(name).map(|(_, scale)| scale).unwrap_or(1.0);
+            let mm = if name == "mm" { mm } else { round_default(mm / scale) * scale };
+            shown(doc, mm)
+        }
+        _ => format!("{} {}", number.trim(), unit(doc)),
+    }
+}
+
+/// A number already meant in the design's unit, with the unit written out, its size unchanged:
+/// a stored bare diameter (kept as the design read it before #779) and the legacy Fillet radius
+/// preference, which deliberately keeps the old design-unit default. New-field defaults go
+/// through [`default`] instead.
+pub(crate) fn in_design_unit(doc: &Document, number: &str) -> String {
     format!("{} {}", number.trim(), unit(doc))
+}
+
+/// The nearest round number in a design unit: `1`, `2` or `5` times a power of ten, so `0.394`
+/// lands on `0.5` and `0.787` on `1`. Values that are not usable numbers come back unchanged.
+fn round_default(value: f64) -> f64 {
+    if !(value > 0.0) || !value.is_finite() {
+        return value;
+    }
+    let decade = 10f64.det_powf(value.det_log10().floor());
+    [1.0, 2.0, 5.0, 10.0].iter().map(|multiple| multiple * decade).min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs())).unwrap_or(value)
 }
 
 /// Apply the design unit to numeric defaults from declarative dialog descriptors.
@@ -23,7 +54,7 @@ pub(crate) fn defaults(doc: &Document, mut kind: crate::dialogs::Kind) -> crate:
         if let Some(number) = value.strip_suffix(" mm")
             && solidcraft_engine::doc::expr::is_literal(number)
         {
-            *value = default(doc, number);
+            *value = in_design_unit(doc, number);
         }
     }
     kind
@@ -435,6 +466,21 @@ pub(crate) fn extra(extra: &mut serde_json::Map<String, serde_json::Value>, mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_imperial_default_is_a_round_inch_number() {
+        let inches = Document { units: "in".into(), ..Document::default() };
+        for (mm, expected) in [("10", "0.5 in"), ("20", "1 in"), ("2", "0.1 in"), ("1", "0.05 in")] {
+            assert_eq!(default(&inches, mm), expected, "{mm} mm");
+        }
+        // A number meant in the design's unit keeps its size, label only.
+        assert_eq!(in_design_unit(&inches, "2"), "2 in");
+        // Millimetre designs keep the descriptor's own number.
+        let mm = Document::default();
+        assert_eq!(unit(&mm), "mm");
+        assert_eq!(default(&mm, "10"), "10 mm");
+        assert_eq!(default(&mm, "0"), "0 mm");
+    }
 
     #[test]
     fn a_decimal_comma_survives_the_design_unit() {
