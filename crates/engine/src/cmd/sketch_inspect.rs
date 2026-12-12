@@ -47,7 +47,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&RADIUS_CONTRACT)
         .output(output_schema_for::<MinimumRadii>)
-        .params("curves?: [sketch curve ids] (sketch?) | edges?: [[x,y,z]…] | faces?: [[x,y,z]…] (default: every face of every body); the smallest radius of curvature of each and where it is"),
+        .params("curves?: [sketch curve ids] (sketch?) | edges?: [[x,y,z]…] | faces?: [[x,y,z]…] (default: every face of every shown body; hidden bodies are left out); the smallest radius of curvature of each and where it is"),
     CommandSpec::new("inspect.isocurve", "Isocurve Analysis", crate::checked!("inspect.isocurve", isocurves))
         .at("SKETCH", "INSPECT")
         .icon("iso_analysis")
@@ -266,10 +266,10 @@ fn min_of(teeth: &[(Vec3, f64, Vec3)]) -> Option<(f64, Vec3)> {
     teeth.iter().filter(|t| t.1.abs() > 1e-9).max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).map(|t| (1.0 / t.1.abs(), t.0))
 }
 
-/// The face of a body at `at` (nearest triangle): (body index, face index).
-fn face_at(st: &solidcraft_doc::ModelState, at: Vec3) -> Option<(usize, u32)> {
+/// The face at `at` (nearest triangle) of a body `shown` takes: (body index, face index).
+fn face_at(st: &solidcraft_doc::ModelState, at: Vec3, shown: impl Fn(&solidcraft_doc::ModelBody) -> bool) -> Option<(usize, u32)> {
     let mut best: Option<(f64, usize, u32)> = None;
-    for (bi, b) in st.bodies.iter().enumerate() {
+    for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| shown(b)) {
         let m = b.mesh();
         for (ti, t) in m.triangles.iter().enumerate() {
             let [a, bb, c] = t.map(|i| m.positions.get(i as usize).copied().unwrap_or_default());
@@ -346,7 +346,8 @@ fn face_min_radius(m: &solidcraft_geom::Mesh, first: u32, count: u32) -> Vec<Opt
 fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.minimum_radius";
     // Curves, edges and faces are read, and every face listed, as they are shown: a placed
-    // component's where its occurrence puts it, each body placement once.
+    // component's where its occurrence puts it, each body placement once. A hidden body's faces
+    // are neither picked nor listed, as the other analyses leave hidden bodies out.
     let world = s.world_state()?;
     let mut items: Vec<(String, Option<(f64, Vec3)>)> = Vec::new();
     let curves = string_list(cmd, p, "curves")?;
@@ -373,13 +374,13 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
         None => Vec::new(),
     };
     for at in &faces {
-        let (bi, f) = face_at(&world, *at).ok_or_else(|| bad(cmd, "no face there"))?;
+        let (bi, f) = face_at(&world, *at, |b| s.body_visible(&b.name)).ok_or_else(|| bad(cmd, "no face there"))?;
         let m = world.bodies.get(bi).map(|b| b.mesh()).ok_or_else(|| bad(cmd, "body"))?;
         items.push((format!("face@{},{},{}", at.x, at.y, at.z), face_min_radius(&m, f, 1).into_iter().next().flatten()));
     }
     if items.is_empty() {
         // Every face of every body, each body's faces in one pass over its mesh.
-        for b in &world.bodies {
+        for b in world.bodies.iter().filter(|b| s.body_visible(&b.name)) {
             let m = b.mesh();
             let n = m.tri_face.iter().copied().max().map(|x| x + 1).unwrap_or(0);
             for (f, found) in face_min_radius(&m, 0, n.min(100_000)).into_iter().enumerate() {
@@ -732,6 +733,27 @@ mod tests {
             assert!(!at.is_empty() && at.iter().all(|x| (95.0..=105.0).contains(x)), "found on the moved cylinder: {r}");
             assert!((r["min_radius"].as_f64().unwrap() - 5.0).abs() < 1e-6, "{r}");
         }
+    }
+
+    /// Minimum Radius Analysis leaves a hidden body out, as Isocurve Analysis and the other
+    /// analyses do: with nothing picked it listed the hidden body's faces and answered its smaller
+    /// radius, and a point on the hidden body picked one of its faces. Shown again, it is measured.
+    #[test]
+    fn minimum_radius_leaves_hidden_bodies_out() {
+        let mut s = Session::default();
+        s.execute("solid.cylinder", &json!({"radius": 8, "height": 10, "body_name": "Wide"})).unwrap();
+        s.execute("solid.cylinder", &json!({"base": [50, 0, 0], "radius": 2, "height": 10, "operation": "new_body", "body_name": "Thin"})).unwrap();
+        s.execute("browser.visibility", &json!({"items": ["Thin"], "visible": false})).unwrap();
+        let r = s.execute("inspect.minimum_radius", &json!({})).unwrap();
+        assert!((r["min_radius"].as_f64().unwrap() - 8.0).abs() < 0.4, "the shown cylinder's radius: {r}");
+        let listed: Vec<&str> = r["items"].as_array().unwrap().iter().map(|i| i["item"].as_str().unwrap()).collect();
+        assert!(!listed.is_empty() && listed.iter().all(|i| i.starts_with("Wide:")), "{listed:?}");
+        assert!(s.execute("inspect.minimum_radius", &json!({"faces": [[52, 0, 5]]})).is_err(), "no shown face there");
+        s.execute("browser.visibility", &json!({"items": ["Thin"], "visible": true})).unwrap();
+        let r = s.execute("inspect.minimum_radius", &json!({})).unwrap();
+        assert!((r["min_radius"].as_f64().unwrap() - 2.0).abs() < 0.2, "shown again: {r}");
+        let r = s.execute("inspect.minimum_radius", &json!({"faces": [[52, 0, 5]]})).unwrap();
+        assert!((r["min_radius"].as_f64().unwrap() - 2.0).abs() < 0.2, "{r}");
     }
 
     /// A body name that is no body is refused, not left out of the answer.
