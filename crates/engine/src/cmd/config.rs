@@ -33,7 +33,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONFIGURE_CONTRACT)
         .output(output_schema_for::<ConfigTableReply>)
         .params(
-        "params?: [parameter names]; features?: [feature names or ids]; joints?: [joint ids or names]; materials?: [body names]; appearances?: [body names]; folders?: [folder ids or names] (columns to add; with no rows yet, a \"Default\" row takes the current values)",
+        "params?: [parameter names]; features?: [feature names or ids]; joints?: [joint ids or names]; materials?: [body names]; appearances?: [body names]; folders?: [folder ids or names]; welds?: [weld ids] (columns to add; with no rows yet, a \"Default\" row takes the current values)",
     ),
     CommandSpec::new("config.table", "Display Configuration Table", crate::checked!("config.table", show))
         .at("SOLID", "CONFIGURE")
@@ -41,12 +41,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&TABLE_CONTRACT)
         .output(output_schema_for::<ConfigTableReply>)
-        .params("→ columns (param:<name>, suppress:<feature>, suppress_joint:<joint>, suppress_folder:<folder>, …), rows (each with its fixed id), the active row's name and whether the design still matches it"),
+        .params("→ columns (param:<name>, suppress:<feature>, suppress_joint:<joint>, suppress_folder:<folder>, suppress_weld:<weld>, …), rows (each with its fixed id), the active row's name and whether the design still matches it"),
     CommandSpec::new("config.column", "Configuration Column", crate::checked!("config.column", column))
         .icon("configuration_table")
         .contract(&COLUMN_CONTRACT)
         .output(output_schema_for::<ConfigTableReply>)
-        .params("param? | feature? | joint? | material? | appearance? | folder? (target name or id); delete?: bool"),
+        .params("param? | feature? | joint? | material? | appearance? | folder? (target name or id) | weld? (weld id); delete?: bool"),
     CommandSpec::new("config.row", "Configuration Row", crate::checked!("config.row", row))
         .icon("configuration_table")
         .contract(&ROW_EDIT_CONTRACT)
@@ -112,7 +112,7 @@ fn folder_id(s: &Session, value: &Value, cmd: &str) -> Result<u64> {
 }
 
 fn column_of(s: &Session, p: &Value, cmd: &str) -> Result<Column> {
-    const TARGETS: &[&str] = &["param", "feature", "joint", "material", "appearance", "component_appearance", "face_appearance", "folder"];
+    const TARGETS: &[&str] = &["param", "feature", "joint", "material", "appearance", "component_appearance", "face_appearance", "folder", "weld"];
     if TARGETS.iter().filter(|k| p.get(**k).is_some()).count() != 1 {
         let named = TARGETS.iter().map(|k| format!("`{k}`")).collect::<Vec<_>>();
         let mut message = format!("give exactly one configuration target: {} or {}", named[..named.len() - 1].join(", "), named[named.len() - 1]);
@@ -230,6 +230,13 @@ fn column_of(s: &Session, p: &Value, cmd: &str) -> Result<Column> {
     if let Some(id) = p.get("feature").and_then(Value::as_u64) {
         return s.doc.feature(id).map(|_| Column::Suppress(id)).ok_or_else(|| bad(cmd, format!("no feature {id}")));
     }
+    if let Some(value) = p.get("weld") {
+        let id = value.as_u64().ok_or_else(|| bad(cmd, "`weld` must be a weld's id, as weld.create returned it"))?;
+        if !s.doc.welds.iter().any(|w| w.id == id) {
+            return Err(bad(cmd, format!("weld {id} does not exist")));
+        }
+        return Ok(Column::SuppressWeld(id));
+    }
     let f = str_(p, "feature").ok_or_else(|| bad(cmd, "give `param` or `feature`"))?;
     feature_id(s, f, cmd).map(Column::Suppress)
 }
@@ -297,9 +304,13 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
             add_column(s, c, cmd)?;
         }
     }
-    for (plural, singular) in
-        [("joints", "joint"), ("component_appearances", "component_appearance"), ("face_appearances", "face_appearance"), ("folders", "folder")]
-    {
+    for (plural, singular) in [
+        ("joints", "joint"),
+        ("component_appearances", "component_appearance"),
+        ("face_appearances", "face_appearance"),
+        ("folders", "folder"),
+        ("welds", "weld"),
+    ] {
         if let Some(values) = p.get(plural) {
             let values = values
                 .as_array()
@@ -368,6 +379,14 @@ fn table(s: &Session, cmd: &str) -> Result<ConfigTable> {
                         solidcraft_doc::persistent_name::split_feature(&target.name).map(|(_, role)| role).unwrap_or(&target.name)
                     )
                 }
+                Column::SuppressWeld(id) => format!(
+                    "Suppress Weld: {}",
+                    s.doc
+                        .welds
+                        .iter()
+                        .find(|w| w.id == *id)
+                        .map_or_else(|| id.to_string(), |w| w.label.clone().unwrap_or_else(|| format!("W{}", w.number)))
+                ),
                 Column::SuppressFolder(id) => {
                     format!("Suppress Folder: {}", s.doc.timeline_group(*id).map(|g| g.name.clone()).unwrap_or_else(|| id.to_string()))
                 }
@@ -497,6 +516,7 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
                                     .is_some_and(|f| f.name == *k && s.doc.features.iter().filter(|other| other.name == f.name).count() == 1)
                         }
                         Column::SuppressJoint(id) => *k == format!("suppress_joint:{id}") || s.doc.joint(*id).is_some_and(|j| j.name == *k),
+                        Column::SuppressWeld(id) => *k == format!("suppress_weld:{id}"),
                         Column::SuppressFolder(id) => s
                             .doc
                             .timeline_group(*id)
@@ -530,7 +550,7 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "configuration name already exists"));
     }
     for (column, value) in s.doc.configs.columns.iter().zip(&cells) {
-        if matches!(column, Column::Suppress(_) | Column::SuppressJoint(_) | Column::SuppressFolder(_)) {
+        if matches!(column, Column::Suppress(_) | Column::SuppressJoint(_) | Column::SuppressFolder(_) | Column::SuppressWeld(_)) {
             solidcraft_doc::config::suppression_cell(value).map_err(|e| bad(cmd, e.to_string()))?;
         }
     }
@@ -2872,6 +2892,44 @@ mod tests {
         let angle30 = arm_angle_deg(&s, arm_occ);
         assert!((angle30 - 150.0).abs() < 1e-4 || (angle30 - 210.0).abs() < 1e-4, "angle30={angle30}");
         assert!(s.doc.configuration_matches());
+    }
+
+    /// #24180 W36: a configuration can suppress a weld: its column is keyed by the weld's label or
+    /// W-number, a row turns it off or on, the table says whether the design matches, the column is
+    /// saved, and deleting the weld removes its column.
+    #[test]
+    fn a_configuration_suppresses_a_weld() {
+        let mut s = Session::default();
+        let w1 = run(&mut s, "weld.create", json!({"weld_type": "fillet"}))["id"].as_u64().unwrap();
+        let w2 = run(&mut s, "weld.create", json!({"weld_type": "fillet"}))["id"].as_u64().unwrap();
+        // labelled as the weld panel's Q210 label names it
+        s.doc_mut().welds[1].label = Some("Root".into());
+        let table = run(&mut s, "config.configure", json!({"welds": [w1, w2]}));
+        assert_eq!(s.doc.configs.columns, vec![super::Column::SuppressWeld(w1), super::Column::SuppressWeld(w2)]);
+        assert!(table.to_string().contains("suppress_weld:W1") && table.to_string().contains("suppress_weld:Root"), "{table}");
+        run(&mut s, "config.row", json!({"name": "Without W1", "values": {"suppress_weld:W1": true}}));
+
+        run(&mut s, "config.activate", json!({"row": "Without W1"}));
+        let on = |s: &Session, id: u64| s.doc.welds.iter().find(|w| w.id == id).map(|w| w.suppressed);
+        assert_eq!((on(&s, w1), on(&s, w2)), (Some(true), Some(false)));
+        assert!(s.doc.configuration_matches());
+        run(&mut s, "weld.suppress", json!({"ids": [w2], "suppressed": true}));
+        assert!(!s.doc.configuration_matches(), "W2 off is not the row");
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!((on(&s, w1), on(&s, w2)), (Some(false), Some(false)));
+        assert!(s.doc.configuration_matches());
+
+        let bad = s.execute("config.row", &json!({"name": "Bad", "values": {"suppress_weld:W1": "maybe"}}));
+        assert!(matches!(bad, Err(crate::EngineError::BadParams { .. })), "{bad:?}");
+        let gone = s.execute("config.column", &json!({"weld": w2 + 1000}));
+        assert!(matches!(gone, Err(crate::EngineError::BadParams { .. })), "{gone:?}");
+
+        let read = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+        assert_eq!(read.configs.columns, s.doc.configs.columns);
+
+        run(&mut s, "weld.delete", json!({"id": w1}));
+        assert_eq!(s.doc.configs.columns, vec![super::Column::SuppressWeld(w2)]);
+        assert!(s.doc.configs.rows.iter().all(|r| r.cells.len() == 1));
     }
 
     #[test]

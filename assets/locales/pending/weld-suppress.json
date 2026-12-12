@@ -1,0 +1,9 @@
+{
+  "en": { "cmd.weld.suppress": "Suppress Weld" },
+  "ar": { "cmd.weld.suppress": "إخماد اللحام" },
+  "de": { "cmd.weld.suppress": "Schweißnaht unterdrücken" },
+  "he": { "cmd.weld.suppress": "השבתת ריתוך" },
+  "ja": { "cmd.weld.suppress": "溶接を抑制" },
+  "vi": { "cmd.weld.suppress": "Tạm tắt mối hàn" },
+  "zh": { "cmd.weld.suppress": "抑制焊缝" }
+}
