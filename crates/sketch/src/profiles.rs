@@ -544,7 +544,68 @@ fn join_point(a: Seg2, b: Seg2, tol: f64) -> Option<Vec2> {
     }
 }
 
-fn close_graph_joints(mut segs: Vec<Seg2>, edge_nodes: &[(usize, usize)], edge_analytic: &[bool], tol: f64) -> Vec<Seg2> {
+/// Where the loops through each node close their corner there: one point for the node, so every
+/// loop through it carries each piece with the same ends and two regions beside one piece share
+/// it exactly (#31100). A polygon whose corners lie a few nanometres off a circle meets it at
+/// nodes of two sides and two arc pieces: the polygon's loop closed its corner where the sides
+/// meet and each circle segment's loop where its side meets the arc, so a side lay 3e-6 mm apart
+/// in the two loops and the holes they bound did not merge. The point is where the arc pieces
+/// end, on their circle (the middle of their ends when those differ, as two arcs of one circle
+/// join), or the middle of the lines' ends at a node of lines only. `None` where a node has a
+/// free-form piece or arcs of more than one circle: its corners are closed loop by loop.
+fn node_joints(n: usize, edges: &[Edge], alive: &[bool]) -> Vec<Option<Vec2>> {
+    let mut line_ends: Vec<Vec<Vec2>> = vec![Vec::new(); n];
+    let mut arc_ends: Vec<Vec<(Vec2, Vec2, f64)>> = vec![Vec::new(); n];
+    let mut open = vec![false; n];
+    for (e, _) in edges.iter().zip(alive).filter(|(_, a)| **a) {
+        for (node, end) in [(e.u, e.seg.start()), (e.v, e.seg.end())] {
+            match e.seg {
+                Seg2::Line { .. } if e.analytic => {
+                    if let Some(v) = line_ends.get_mut(node) {
+                        v.push(end);
+                    }
+                }
+                Seg2::Arc { center, radius, .. } if e.analytic => {
+                    if let Some(v) = arc_ends.get_mut(node) {
+                        v.push((end, center, radius));
+                    }
+                }
+                _ => {
+                    if let Some(o) = open.get_mut(node) {
+                        *o = true;
+                    }
+                }
+            }
+        }
+    }
+    (0..n)
+        .map(|k| {
+            if open.get(k).copied().unwrap_or(true) {
+                return None;
+            }
+            let arcs = arc_ends.get(k)?;
+            let Some(&(first, center, radius)) = arcs.first() else {
+                return line_ends.get(k).filter(|ends| ends.len() > 1).and_then(|ends| middle_of(ends.iter().copied()));
+            };
+            if !arcs.iter().all(|&(_, c, r)| same_circle(center, radius, c, r, MERGE_TOL)) {
+                return None;
+            }
+            if arcs.iter().all(|&(p, ..)| p.dist(first) <= 1e-12) {
+                return Some(first);
+            }
+            let mid = middle_of(arcs.iter().map(|&(p, ..)| p))?;
+            Some(center + Vec2::from_angle((mid - center).angle()) * radius)
+        })
+        .collect()
+}
+
+/// The middle of `points` (their sum over their count; for two, `(a + b) * 0.5`), `None` for none.
+fn middle_of(points: impl Iterator<Item = Vec2>) -> Option<Vec2> {
+    let (sum, count) = points.fold((Vec2::ZERO, 0u32), |(s, k), p| (s + p, k + 1));
+    (count > 0).then(|| sum * (1.0 / f64::from(count)))
+}
+
+fn close_graph_joints(mut segs: Vec<Seg2>, edge_nodes: &[(usize, usize)], edge_analytic: &[bool], joints: &[Option<Vec2>], tol: f64) -> Vec<Seg2> {
     let n = segs.len();
     for i in 0..n {
         let j = (i + 1) % n;
@@ -553,6 +614,30 @@ fn close_graph_joints(mut segs: Vec<Seg2>, edge_nodes: &[(usize, usize)], edge_a
             continue;
         }
         let (Some(a), Some(b)) = (segs.get(i).copied(), segs.get(j).copied()) else { continue };
+        if let Some(point) = joints.get(*end_node).copied().flatten() {
+            // An arc's end within round-off of the node's point stays as it is, and a line
+            // meeting it ends there, so a corner already closed keeps its bits.
+            let at = |s: Seg2, p: Vec2| -> Vec2 { if matches!(s, Seg2::Arc { .. }) && p.dist(point) <= 1e-12 { p } else { point } };
+            let (end, start) = (at(a, a.end()), at(b, b.start()));
+            let (end, start) = match (a, b) {
+                (Seg2::Line { .. }, Seg2::Arc { .. }) => (start, start),
+                (Seg2::Arc { .. }, Seg2::Line { .. }) => (end, end),
+                _ => (end, start),
+            };
+            let (moved_end, moved_start) = (a.end().dist(end), b.start().dist(start));
+            if moved_end > tol || moved_start > tol || (moved_end <= 1e-12 && moved_start <= 1e-12) {
+                continue;
+            }
+            let a = if a.end() == end { a } else { with_end(a, end) };
+            let b = if b.start() == start { b } else { set_start(b, start) };
+            if let Some(slot) = segs.get_mut(i) {
+                *slot = a;
+            }
+            if let Some(slot) = segs.get_mut(j) {
+                *slot = b;
+            }
+            continue;
+        }
         if a.end().dist(b.start()) <= 1e-12 || a.end().dist(b.start()) > tol {
             continue;
         }
@@ -2586,6 +2671,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         // whether it is thinner than [`LOBE_WIDTH`].
         let mut lobe_twins: HashSet<usize> = HashSet::new();
         let mut traced: Vec<(usize, Vec<usize>, bool)> = Vec::new();
+        let joints = node_joints(n, &edges, &alive);
         let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); n];
         for (ei, a) in alive.iter().enumerate() {
             if !*a {
@@ -2674,7 +2760,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 kept(&mut ptags, &keep);
                 kept(&mut coverage_tags, &keep);
             }
-            let segs = close_graph_joints(segs, &edge_nodes, &edge_analytic, TANGENT_JOIN_TOL);
+            let segs = close_graph_joints(segs, &edge_nodes, &edge_analytic, &joints, TANGENT_JOIN_TOL);
             let lp = Loop2 { segs: close_line_joints(restore_exact(segs, &ptags, &exact), ENDPOINT_JOIN_TOL) };
             let area = lp.signed_area();
             let perimeter: f64 = lp.segs.iter().map(Seg2::length).sum();

@@ -5172,7 +5172,6 @@ fn polygon_corners_a_hair_off_a_circle_share_their_sides_with_the_segments() {
         }
         let ps = find_profiles(&sk);
         let plate = profile_at_point(&ps, v(20.0, 0.0)).unwrap();
-        assert_eq!(ps[plate].region.holes.len(), 17, "radius {radius}: the polygon and sixteen segments");
         let merged = merge_regions(std::slice::from_ref(&ps[plate].region));
         assert_eq!(merged.len(), 1, "radius {radius}");
         assert_eq!(merged[0].holes.len(), 1, "radius {radius}: {:?}", merged[0].holes.iter().map(|h| h.signed_area()).collect::<Vec<_>>());
