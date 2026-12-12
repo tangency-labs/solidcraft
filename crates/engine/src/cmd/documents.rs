@@ -42,7 +42,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&CLOSE_CONTRACT)
         .output(output_schema_for::<DocumentCloseResult>)
-        .params("document_id?: optional guard naming the expected active design's id (from document.list or document.revision); then_activate?: optional id of another open design to activate after closing → closed_document_id, document_id, active_document_id, documents; closes the clean design tab without discarding unsaved changes, returning to then_activate or the most recently active tab (falling back to a neighbour, or a fresh blank design if it was the last tab). Refuses unsaved changes, active file operations or prompts, a mismatched document_id, or an invalid then_activate"),
+        .params("document_id?: optional guard naming the expected active design's id (from document.list or document.revision); then_activate?: optional id of another open design to activate after closing; discard?: bool (default false; true closes even with unsaved changes instead of saving) → closed_document_id, document_id, active_document_id, documents; closes the design tab, returning to then_activate or the most recently active tab (falling back to a neighbour, or a fresh blank design if it was the last tab). Refuses unsaved changes unless discard is true, active file operations or prompts, a mismatched document_id, or an invalid then_activate"),
 ];
 
 /// `p` as the contract type `P`; no parameters at all (`null`) is the empty object.
@@ -101,11 +101,12 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
     if request.then_activate.is_some() {
         return Err(bad(cmd, "no open design has that then_activate document_id (document.list names the open designs)"));
     }
-    if s.is_dirty() {
+    let discard = request.discard.unwrap_or(false);
+    if s.is_dirty() && !discard {
         let msg = if s.read_only {
-            "the design was opened read-only and has unsaved changes; save it to another file with file.save_as before document.close"
+            "the design was opened read-only and has unsaved changes; save it to another file with file.save_as, or pass discard: true to document.close"
         } else {
-            "the design has unsaved changes; save it before document.close"
+            "the design has unsaved changes; save it or pass discard: true to document.close"
         };
         return Err(bad(cmd, msg));
     }

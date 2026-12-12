@@ -138,9 +138,25 @@ fn propagate_writes(params: &Value) -> bool {
     !matches!(params.get("dry_run"), None | Some(Value::Null) | Some(Value::Bool(true)))
 }
 
+/// What "Always allow" remembers for `document.close` with `discard: true`: distinct from plain
+/// `document.close` so allowing clean-tab closes never silently discards unsaved edits.
+const CLOSE_DISCARD_KEY: &str = "document.close (discard)";
+
+/// Whether `document.close` asks to discard unsaved changes (`discard` true, or any non-false
+/// value the engine will validate/refuse).
+fn close_discards(params: &Value) -> bool {
+    !matches!(params.get("discard"), None | Some(Value::Null) | Some(Value::Bool(false)))
+}
+
 /// The key "Always allow" remembers for the command `id` (registered) run with `params`.
 fn approval_key(id: &str, params: &Value) -> String {
-    if id == "assembly.propagate" && propagate_writes(params) { PROPAGATE_WRITE_KEY.into() } else { id.into() }
+    if id == "assembly.propagate" && propagate_writes(params) {
+        PROPAGATE_WRITE_KEY.into()
+    } else if id == "document.close" && close_discards(params) {
+        CLOSE_DISCARD_KEY.into()
+    } else {
+        id.into()
+    }
 }
 
 /// Parameter names that are a file in some commands and geometry in others (`path`: a sweep's or
@@ -457,6 +473,10 @@ pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> V
         let shown =
             |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default().chars().filter(|c| !c.is_control()).take(200).collect::<String>();
         return Verdict::Ask(format!("{id}: update and save the designs under {} that link {}", shown("root"), shown("path")));
+    }
+    // Discarding unsaved changes on close has its own distinct prompt and approval key.
+    if id == "document.close" && close_discards(params) {
+        return Verdict::Ask(format!("{id}: discard unsaved changes"));
     }
     if let Some(p) = names_a_file(id, params) {
         return Verdict::Ask(with_slicer(format!("{id}: {p}")));

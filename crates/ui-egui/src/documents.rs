@@ -3311,7 +3311,8 @@ pub(crate) fn close_clean_tab(
     {
         return Err("finish the file operation or save prompt before closing a document".into());
     }
-    if dirty(app, at) {
+    let discard = request.discard.unwrap_or(false);
+    if !discard && dirty(app, at) {
         return Err(dirty_close_error(slot.session.read_only));
     }
     let closed = slot.session.document_id.clone();
@@ -3323,7 +3324,7 @@ pub(crate) fn close_clean_tab(
         let landing = activate_after.unwrap_or_else(|| app.docs.active_tab());
         crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, landing);
     }
-    close(app, at, false);
+    close(app, at, discard);
     if app.docs.tab_open(tab_id) {
         return Err("the targeted design could not be closed".into());
     }
@@ -3385,7 +3386,8 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
     if app.docs.count() == 1 && active_is_blank(app) {
         return Err("no open design to close".into());
     }
-    if dirty(app, app.docs.active) {
+    let discard = request.discard.unwrap_or(false);
+    if !discard && dirty(app, app.docs.active) {
         return Err(dirty_close_error(app.session.read_only));
     }
     // Agents act for the user and may close any tab, including one whose assistant is busy: the
@@ -3395,7 +3397,7 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
         app.docs.busy_close_confirmed = Some(tab);
     }
     let closed = app.session.document_id.clone();
-    close_with_next(app, app.docs.active, false, next_override);
+    close_with_next(app, app.docs.active, discard, next_override);
     if app.session.document_id == closed {
         return Err("the active design could not be closed".into());
     }
@@ -3411,9 +3413,10 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
 
 fn dirty_close_error(read_only: bool) -> String {
     if read_only {
-        "the design was opened read-only and has unsaved changes; save it to another file with file.save_as before document.close".into()
+        "the design was opened read-only and has unsaved changes; save it to another file with file.save_as, or pass discard: true to document.close"
+            .into()
     } else {
-        "the design has unsaved changes; save it before document.close".into()
+        "the design has unsaved changes; save it or pass discard: true to document.close".into()
     }
 }
 

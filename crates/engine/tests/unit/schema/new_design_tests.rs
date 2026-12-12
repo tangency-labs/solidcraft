@@ -109,3 +109,31 @@ fn a_misspelt_key_is_reported_in_warn() {
     let schema = output_schema_for::<NewDesignResult>();
     assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
 }
+
+/// `document.close` accepts `discard: true` to close dirty or edited read-only designs in the
+/// headless engine, while `discard: false` / omitted keeps refusing unsaved changes.
+#[test]
+fn document_close_discard_closes_dirty_and_read_only_designs() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+    let first = s.document_id.clone();
+
+    let refused = s.execute("document.close", &json!({"document_id": first, "discard": false})).unwrap_err().to_string();
+    assert!(refused.contains("unsaved"), "{refused}");
+    assert_eq!(s.document_id, first);
+
+    let closed = s.execute("document.close", &json!({"document_id": first, "discard": true})).unwrap();
+    assert_eq!(closed["closed_document_id"], json!(first), "{closed}");
+    assert_ne!(s.document_id, first);
+    assert!(!s.is_dirty());
+
+    // Edited read-only design also closes when `discard: true` is passed.
+    s.execute("solid.box", &json!({"length": 3, "width": 4, "height": 5})).unwrap();
+    s.read_only = true;
+    let ro_id = s.document_id.clone();
+    let ro_refused = s.execute("document.close", &json!({})).unwrap_err().to_string();
+    assert!(ro_refused.contains("file.save_as"), "{ro_refused}");
+    let ro_closed = s.execute("document.close", &json!({"document_id": ro_id, "discard": true})).unwrap();
+    assert_eq!(ro_closed["closed_document_id"], json!(ro_id), "{ro_closed}");
+    assert!(!s.is_dirty());
+}

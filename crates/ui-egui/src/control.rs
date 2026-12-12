@@ -4715,6 +4715,57 @@ pub(crate) mod tests {
         assert!(crate::control_job::changes_the_design("document.close"), "it must wait for computation");
     }
 
+    /// `document.close { discard: true }` closes dirty active tabs (including unsaved imports and
+    /// edited read-only tabs) as well as dirty background tabs without opening a save modal, while
+    /// `discard: false` / omitted still refuses.
+    #[test]
+    fn document_close_discard_closes_dirty_active_and_background_tabs() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+
+        // Clean base tab kept open so we can test active + background closes.
+        h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 4})).unwrap();
+        let base_path = h.dir.join("base.solidcraft");
+        h.app.run("file.save_as", json!({"path": base_path.to_string_lossy()})).unwrap();
+        let base_id = h.app.session.document_id.clone();
+
+        // Tab 2: edited read-only tab (dirty).
+        assert_eq!(h.call("ui.documents", json!({"action": "new"}))["ok"], true);
+        h.app.run("solid.box", json!({"length": 6, "width": 6, "height": 6})).unwrap();
+        h.app.session.read_only = true;
+        let ro_id = h.app.session.document_id.clone();
+
+        let refused = h.call("document.close", json!({"document_id": ro_id, "discard": false}));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(refused["error"].as_str().unwrap().contains("file.save_as"), "{refused}");
+        assert!(h.app.docs.closing.is_none());
+
+        let closed_ro = h.call("document.close", json!({"document_id": ro_id, "discard": true}));
+        assert_eq!(closed_ro["ok"], true, "{closed_ro}");
+        assert_eq!(closed_ro["result"]["closed_document_id"], json!(ro_id), "{closed_ro}");
+        assert_eq!(h.app.session.document_id, base_id);
+        assert!(h.app.docs.closing.is_none());
+
+        // Tab 3: dirty unsaved tab targeted as a background tab via `document`.
+        assert_eq!(h.call("ui.documents", json!({"action": "new"}))["ok"], true);
+        h.app.run("solid.box", json!({"length": 8, "width": 8, "height": 8})).unwrap();
+        let trial_id = h.app.session.document_id.clone();
+        assert_eq!(h.call("document.activate", json!({"document_id": base_id}))["ok"], true);
+        assert_eq!(h.app.docs.count(), 2);
+
+        let bg_refused = h.call("document.close", json!({"document": trial_id, "document_id": trial_id}));
+        assert_eq!(bg_refused["ok"], false, "{bg_refused}");
+        assert!(bg_refused["error"].as_str().unwrap().contains("unsaved"), "{bg_refused}");
+        assert_eq!(h.app.docs.count(), 2);
+
+        let bg_closed = h.call("document.close", json!({"document": trial_id, "document_id": trial_id, "discard": true}));
+        assert_eq!(bg_closed["ok"], true, "{bg_closed}");
+        assert_eq!(bg_closed["result"]["closed_document_id"], json!(trial_id), "{bg_closed}");
+        assert_eq!(h.app.docs.count(), 1);
+        assert_eq!(h.app.session.document_id, base_id);
+        assert!(h.app.docs.closing.is_none());
+    }
+
     /// #6646: `document.revision` names the active design and what it holds. The revision moves on
     /// an edit, a parameter, a hide, an undo and a redo, never on a read or a selection, and never
     /// comes back; the id stays through edits and is another for another tab of the same name.
