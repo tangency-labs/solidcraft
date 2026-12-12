@@ -194,7 +194,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
          contents?: bool (with tree_folders of groups, Bodies folders or Sketches folders only, such as c0/g7, c0/bodies or o:4/sketches: also the groups inside them and every item in them, in one step); \
          or paths?: [[occurrence ids]] (exact placements and descendants), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
-         or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). Saved with the design and undone like any other change (the camera is not)",
+         or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). Saved with the design and undone like any other change (the camera is not). \
+         → changed: how many hide or show settings really changed (a body, placement, sketch, construction or origin item, joint, folder or group already as asked is not counted; not given by an isolate)",
     ),
     CommandSpec::new("browser.opacity", "Opacity", crate::checked!("browser.opacity", opacity))
         .icon("style_translucent")
@@ -1020,6 +1021,8 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
     if bool_(p, "unisolate").unwrap_or(false) {
         return unisolate(s, p, visible);
     }
+    // `changed` counts the settings the call really changes, not the targets it names.
+    let before = OwnStates::of(&s.visibility);
     if p.get("path").is_some_and(|v| !v.is_null()) && p.get("features").is_none_or(Value::is_null) {
         return Err(bad(cmd, "`path` goes with `features`; use `paths` to show or hide occurrences"));
     }
@@ -1070,9 +1073,9 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         set_items_visible(s, &items, visible);
+        let changed = Some(before.changed(&s.visibility));
         s.refresh_display();
         let visibility = VisibilityState::from(&s.visibility);
-        let changed = Some(keys.len() + items.len());
         return reply(cmd, BrowserVisibilityResult { visible, changed, isolated: None, visibility, param_warnings: Vec::new() });
     }
     if let Some(value) = p.get("paths") {
@@ -1130,9 +1133,10 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
                 s.visibility.hidden_occurrences.push(path.clone());
             }
         }
+        let changed = Some(before.changed(&s.visibility));
         s.refresh_display();
         let visibility = VisibilityState::from(&s.visibility);
-        return reply(cmd, BrowserVisibilityResult { visible, changed: Some(paths.len()), isolated: None, visibility, param_warnings: Vec::new() });
+        return reply(cmd, BrowserVisibilityResult { visible, changed, isolated: None, visibility, param_warnings: Vec::new() });
     }
     if bool_(p, "isolate").unwrap_or(false) {
         return isolate_bodies(s, p, visible);
@@ -1208,9 +1212,63 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         _ => {}
     }
     set_items_visible(s, &items, visible);
+    let changed = Some(before.changed(&s.visibility));
     s.refresh_display();
     let visibility = VisibilityState::from(&s.visibility);
-    reply(cmd, BrowserVisibilityResult { visible, changed: Some(items.len()), isolated: None, visibility, param_warnings: Vec::new() })
+    reply(cmd, BrowserVisibilityResult { visible, changed, isolated: None, visibility, param_warnings: Vec::new() })
+}
+
+/// The settings of [`Visibility`](crate::Visibility) that `browser.visibility` sets one by one, as
+/// they were before a call, so that its `changed` counts what really changed: a target already
+/// hidden (or shown) as asked is no change.
+struct OwnStates {
+    bodies: Vec<String>,
+    occurrences: Vec<Vec<u64>>,
+    origin: Vec<String>,
+    hidden_sketches: Vec<u64>,
+    shown_sketches: Vec<u64>,
+    joints: Vec<u64>,
+    folders: Vec<String>,
+    component_origins: Vec<Vec<u64>>,
+    origin_hidden: Option<bool>,
+}
+
+impl OwnStates {
+    fn of(v: &crate::Visibility) -> Self {
+        Self {
+            bodies: v.hidden_bodies.clone(),
+            occurrences: v.hidden_occurrences.clone(),
+            origin: v.hidden_origin.clone(),
+            hidden_sketches: v.hidden_sketches.clone(),
+            shown_sketches: v.shown_sketches.clone(),
+            joints: v.hidden_joints.clone(),
+            folders: v.hidden_folders.clone(),
+            component_origins: v.shown_component_origins.clone(),
+            origin_hidden: v.origin_hidden,
+        }
+    }
+
+    /// How many bodies, placements, construction and origin items, joints, sketches, browser
+    /// folders and groups are hidden or shown in `v` and were not before, each counted once.
+    fn changed(&self, v: &crate::Visibility) -> usize {
+        fn moved<'a, T: Eq + std::hash::Hash>(before: &'a [T], after: &'a [T]) -> HashSet<&'a T> {
+            if before == after {
+                return HashSet::new();
+            }
+            let (before, after): (HashSet<&T>, HashSet<&T>) = (before.iter().collect(), after.iter().collect());
+            before.symmetric_difference(&after).copied().collect()
+        }
+        // A sketch has two settings (hidden, shown although a feature uses it) but one state.
+        let sketches = moved(&self.hidden_sketches, &v.hidden_sketches).union(&moved(&self.shown_sketches, &v.shown_sketches)).count();
+        moved(&self.bodies, &v.hidden_bodies).len()
+            + moved(&self.occurrences, &v.hidden_occurrences).len()
+            + moved(&self.origin, &v.hidden_origin).len()
+            + sketches
+            + moved(&self.joints, &v.hidden_joints).len()
+            + moved(&self.folders, &v.hidden_folders).len()
+            + moved(&self.component_origins, &v.shown_component_origins).len()
+            + usize::from(self.origin_hidden != v.origin_hidden)
+    }
 }
 
 /// Set each item to `visible`, as `browser.visibility` does for `items`.
@@ -6358,7 +6416,7 @@ mod tests {
         // Showing the contents shows A, B and the inner group; C stays hidden. One undo step.
         let undo = s.undo.len();
         let r = run(&mut s, "browser.visibility", json!({"tree_folders": [outer_key.clone()], "contents": true, "visible": true}));
-        assert_eq!(r["changed"], 4, "two groups and two bodies: {r}");
+        assert_eq!(r["changed"], 2, "the inner group and A; the outer group and B were shown already: {r}");
         assert_eq!(shown(&s), [true, true, false]);
         assert!(s.visibility.hidden_folders.is_empty(), "{:?}", s.visibility.hidden_folders);
         assert_eq!(s.undo.len(), undo + 1, "one undo step");
@@ -6395,7 +6453,7 @@ mod tests {
         run(&mut s, "browser.visibility", json!({"tree_folders": [sketches_key.clone()], "visible": false}));
         let (bodies, undo) = (s.visibility.hidden_bodies.clone(), s.undo.len());
         let r = run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/sketches"], "contents": true, "visible": false}));
-        assert_eq!(r["changed"], 4, "the folder, its group and two sketches: {r}");
+        assert_eq!(r["changed"], 3, "the folder and two sketches; its group was hidden already: {r}");
         assert!(s.visibility.hidden_sketches.contains(&sketch) && s.visibility.hidden_sketches.contains(&loose));
         assert!(s.folder_hidden("c0/sketches") && s.folder_hidden(&sketches_key));
         assert_eq!((s.visibility.hidden_bodies.clone(), s.undo.len()), (bodies, undo + 1), "bodies stay; one undo step");
@@ -6408,7 +6466,7 @@ mod tests {
         run(&mut s, "browser.visibility", json!({"items": [loose], "visible": false}));
         let (sketches_before, undo) = (s.visibility.hidden_sketches.clone(), s.undo.len());
         let r = run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/bodies"], "contents": true, "visible": false}));
-        assert_eq!(r["changed"], 6, "the folder, two groups and three bodies: {r}");
+        assert_eq!(r["changed"], 4, "the folder, the inner group, B and C; the outer group and A were hidden already: {r}");
         assert_eq!(shown(&s), [false, false, false]);
         assert!(s.folder_hidden("c0/bodies") && s.folder_hidden(&outer_key) && s.folder_hidden(&inner_key));
         assert_eq!((s.visibility.hidden_sketches.clone(), s.undo.len()), (sketches_before, undo + 1), "sketches stay; one undo step");
@@ -6416,7 +6474,7 @@ mod tests {
         assert!(!s.folder_hidden("c0/bodies") && s.folder_hidden(&outer_key) && !s.folder_hidden(&inner_key));
         assert_eq!(s.visibility.hidden_bodies, ["A"]);
         let r = run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/bodies"], "contents": true, "visible": true}));
-        assert_eq!(r["changed"], 6, "the folder, two groups and three bodies: {r}");
+        assert_eq!(r["changed"], 2, "the outer group and A, the only ones hidden: {r}");
         assert_eq!(shown(&s), [true, true, true]);
         assert!(!s.folder_hidden("c0/bodies") && !s.folder_hidden(&outer_key) && !s.folder_hidden(&inner_key));
         assert_eq!(s.visibility.hidden_sketches, [loose], "sketches keep their state");
