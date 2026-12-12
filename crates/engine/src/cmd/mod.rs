@@ -86,6 +86,7 @@ mod drawing_template_import;
 mod drawing_ui;
 mod drawing_view;
 mod edit;
+mod embed;
 mod envelopes;
 mod export_stamp;
 mod extrude_component;
@@ -1011,6 +1012,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(view_navigation::COMMANDS.iter());
     v.extend(tab_layouts::COMMANDS.iter());
     v.extend(tab_views::COMMANDS.iter());
+    v.extend(embed::COMMANDS.iter());
     v.extend(documents::COMMANDS.iter());
     v.extend(generator::COMMANDS.iter());
     v.extend(view_pick::COMMANDS.iter());
