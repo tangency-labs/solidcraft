@@ -146,6 +146,57 @@ fn a_value_edit_never_takes_in_a_changed_file() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The top face a joint is on and where its frame stands in the world.
+fn joint_on_top(s: &Session) -> (Option<String>, solidcraft_kernel::api::record::Vec3) {
+    use solidcraft_doc::joints::{Snap, occurrence_world, resolve_origin};
+    use solidcraft_kernel::api::record::Vec3;
+    let joint = s.doc.assembly.joints.iter().find(|j| j.name == "PinOnTop").expect("the joint");
+    let Snap::FaceCenter { face, .. } = &joint.a.snap else { panic!("on a face: {:?}", joint.a.snap) };
+    let frame = resolve_origin(&s.doc, &s.model.state(), &joint.a).unwrap_or_else(|e| panic!("{e}"));
+    let local = solidcraft_doc::apply_point(&frame, Vec3::ZERO);
+    (face.clone(), solidcraft_doc::apply_point(&occurrence_world(&s.doc, joint.a.occurrence), local))
+}
+
+/// The lowest z of the pin's body, as the world shows it.
+fn pin_bottom(s: &Session) -> f64 {
+    let world = s.world_state().unwrap();
+    let pin = world.bodies.iter().find(|b| b.name == "PinBody").expect("the pin");
+    solidcraft_kernel::measure(&pin.body).unwrap().bbox.min.z
+}
+
+#[test]
+fn a_joint_on_a_driven_links_face_follows_the_face_by_name() {
+    let dir = folder("joint");
+    let part = dir.join("plate.sc");
+    save_plate(&part);
+    let mut s = driven_assembly(&part);
+    run(&mut s, "component.link_parameters", json!({"component": "Plate", "set": {"h": "lift"}}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Plate:1", "grounded": true}));
+    // A pin standing apart, then jointed onto the middle of the 12 mm plate's top face.
+    run(&mut s, "solid.cylinder", json!({"diameter": 4, "height": 10, "base": [50, 0, 0], "operation": "new", "body_name": "PinBody"}));
+    run(&mut s, "component.create", json!({"name": "Pin", "parent": "root", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["PinBody"], "component": "Pin"}));
+    let joint = json!({"type": "rigid", "name": "PinOnTop",
+        "a": {"occurrence": "Plate:1", "face": [5, 10, 12]},
+        "b": {"occurrence": "Pin:1", "face": [50, 0, 0]}});
+    run(&mut s, "joint.create", joint);
+    let (top, at) = joint_on_top(&s);
+    let top = top.expect("the joint names the face it is on");
+    assert!((at.z - 12.0).abs() < 1e-6, "on the top face: {at:?}");
+    assert!((pin_bottom(&s) - 12.0).abs() < 1e-6, "the pin stands on it: {}", pin_bottom(&s));
+
+    // The value the link passes makes the plate 7 mm high: the joint stays on the same face by
+    // name, its frame goes down with it, and the pin with the frame.
+    let changed = run(&mut s, "parameters.change", json!({"name": "lift", "expression": "7 mm"}));
+    assert_eq!(changed["linked"], json!(["Plate"]), "{changed}");
+    let (face, at) = joint_on_top(&s);
+    assert_eq!(face.as_deref(), Some(top.as_str()));
+    assert!((at.z - 7.0).abs() < 1e-6, "on the lowered top face: {at:?}");
+    assert!((at.x - 5.0).abs() < 1e-6 && (at.y - 10.0).abs() < 1e-6, "still the face's middle: {at:?}");
+    assert!((pin_bottom(&s) - 7.0).abs() < 1e-6, "the pin follows: {}", pin_bottom(&s));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_linked_design_drives_the_designs_it_links_in_turn() {
     let dir = folder("nested");
