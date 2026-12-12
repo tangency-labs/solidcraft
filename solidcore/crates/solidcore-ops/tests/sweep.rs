@@ -4646,6 +4646,124 @@ fn full_turn_revolve_of_circle_about_normal_axis_is_refused() {
     );
 }
 
+/// #31025: circular rims of round holes extruded through a planar plate must be bounded
+/// against their coaxial cylinder walls in closed form (`0` bisection pieces) rather than
+/// falling through to ~2,460-piece bisection per rim.
+#[test]
+fn extruded_round_hole_rims_bound_against_cylinder_walls_in_zero_pieces() {
+    use solidcore::curve::curve::p2::CurveKind;
+    use solidcore::query::curve_surface_gap::curve_face_gap_bound_within_counted;
+    use solidcore::topology::{edge, edgeuse::p3::fit_tolerance};
+    use solidcore_ops::session;
+
+    rig_fixes();
+
+    let plate = |w: f64, h: f64, n: usize| {
+        let mut curves = vec![
+            Curve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [w, 0.0, 0.0],
+            },
+            Curve::Line {
+                start: [w, 0.0, 0.0],
+                end: [w, h, 0.0],
+            },
+            Curve::Line {
+                start: [w, h, 0.0],
+                end: [0.0, h, 0.0],
+            },
+            Curve::Line {
+                start: [0.0, h, 0.0],
+                end: [0.0, 0.0, 0.0],
+            },
+        ];
+        let (dx, dy) = (w / (n as f64 + 1.0), h / (n as f64 + 1.0));
+        for i in 1..=n {
+            for j in 1..=n {
+                curves.push(Curve::Arc {
+                    center: [i as f64 * dx, j as f64 * dy, 0.0],
+                    axis: [0.0, 0.0, -1.0],
+                    reference: [1.0, 0.0, 0.0],
+                    radius: 3.0,
+                    start: 0.0,
+                    end: TAU,
+                });
+            }
+        }
+        curves
+    };
+
+    for (w, h, n) in [
+        (600.0, 300.0, 1usize),
+        (600.0, 300.0, 3),
+        (600.0, 300.0, 10),
+    ] {
+        let profile = plate(w, h, n);
+        let body = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            10.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let chk = body.check(CheckLevel::All).unwrap();
+        assert!(chk.is_valid(), "{w}x{h} {n}x{n}: {}", chk.text);
+        let holes = n * n;
+        assert_eq!(body.counts().unwrap()[0], 6 + holes);
+        let want = w * h * 10.0 - (holes as f64) * PI * 9.0 * 10.0;
+        let vol = body.volume(1e-8).unwrap();
+        assert!(
+            (vol - want).abs() <= 1e-6 * want,
+            "{w}x{h} {n}x{n}: vol={vol} != want={want}"
+        );
+        // Every circular rim edge against its coaxial Cone face must prove its gap in 0 pieces.
+        let mut checked_cone_rims = 0usize;
+        session::with_body("rims", &body, |k, brep| {
+            for e in brep.edge_list().to_vec() {
+                let rec = brep.edge(e)?.clone();
+                let Some(CurveKind::Ellipse(circle)) =
+                    rec.curve.as_ref().map(solidcore::curve::curve::Curve::kind)
+                else {
+                    continue;
+                };
+                let fit = fit_tolerance(k, brep, e)?;
+                for f in edge::faces(brep, e, None)? {
+                    let is_cone = brep.face(f)?.surface.as_ref().is_some_and(|s| {
+                        matches!(s.kind(), solidcore::surface::surface::SurfaceKind::Cone(_))
+                    });
+                    if !is_cone {
+                        continue;
+                    }
+                    let (gap, pieces) = curve_face_gap_bound_within_counted(
+                        k,
+                        brep,
+                        f,
+                        circle.base(),
+                        [rec.interval.min(), rec.interval.max()],
+                        1e-3 * fit,
+                        [rec.tolerance, f64::INFINITY],
+                    )?;
+                    assert_eq!(
+                        pieces, 0,
+                        "{w}x{h} {n}x{n}: rim {e:?} against cone {f:?} fell back to {pieces} bisection pieces (gap={gap:?})"
+                    );
+                    assert!(
+                        gap.is_some_and(|g| g <= rec.tolerance),
+                        "{w}x{h} {n}x{n}: rim {e:?} gap {gap:?} exceeded tol {}",
+                        rec.tolerance
+                    );
+                    checked_cone_rims += 1;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(checked_cone_rims, 2 * holes);
+    }
+}
+
 /// #31030: uncapped linear sweeps orient every wall along `t x d`, regardless of whether
 /// `linear_sweep_arc_is_cylinder` is enabled, which direction the arc or circle is swept,
 /// or which curve of a multi-curve loop is listed first.
