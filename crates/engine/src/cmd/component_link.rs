@@ -96,7 +96,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          parameters?: {name: expression} values to build the design with on top of the row (kept with the link; refused outside the limits the design declares); \
          name? (default: the design's name); parent?: component id or name (default: the active one); \
          translate?: [x,y,z] in mm from the destination parent's origin (default [0,0,0], also with reuse); \
-         axis?: [x,y,z], angle?: radians or \"30 deg\", origin?: [x,y,z]; \
+         axis?: [x,y,z], angle?: radians (a plain number; the reply adds angle_note saying so) or \"30 deg\", origin?: [x,y,z]; \
          matrix?: [12 or 16 numbers] (row-major 3x4 or 4x4, its translation column numbers or length expressions) or to_matrix?: [12 or 16 numbers]; \
          tolerance?: largest accepted |RᵀR − I| (default 1e-9, at most 1e-3); \
          reuse?: bool (default false): insert a free occurrence, reusing an existing link to the same file and configuration when available; \
@@ -4490,7 +4490,11 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
             }
             return reply(
                 cmd,
-                InsertDesignResult { inserted: DesignInserted::Reused { occurrence, component, joints, warnings }, param_warnings: Vec::new() },
+                InsertDesignResult {
+                    inserted: DesignInserted::Reused { occurrence, component, joints, warnings },
+                    angle_note: radians_note(p),
+                    param_warnings: Vec::new(),
+                },
             );
         }
     }
@@ -4663,7 +4667,21 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         subcomponents: (kept.components > 0).then_some(kept.components),
         joints: (kept.joints > 0).then_some(kept.joints),
     };
-    reply(cmd, InsertDesignResult { inserted, param_warnings: Vec::new() })
+    reply(cmd, InsertDesignResult { inserted, angle_note: radians_note(p), param_warnings: Vec::new() })
+}
+
+/// `component.insert_design`'s note when `angle` is a plain nonzero number: other commands
+/// (joints, patterns, `joint.drive`) read a plain angle as degrees, this one as radians.
+fn radians_note(p: &Value) -> Option<String> {
+    let value = match p.get("angle") {
+        Some(Value::Number(n)) => n.as_f64()?,
+        _ => return None,
+    };
+    if value == 0.0 || !value.is_finite() {
+        return None;
+    }
+    let degrees = (value.to_degrees() * 1e4).round() / 1e4;
+    Some(format!("angle {value} was read as radians ({degrees} deg): write \"{value} deg\" for degrees"))
 }
 
 /// The importer plugin that reads the file `component.insert_design` is given: the one `format`
