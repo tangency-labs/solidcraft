@@ -718,58 +718,25 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         if faces.is_empty() {
             return Ok(());
         }
-        match brep.brep_delete_faces_batch(k, faces, opt_keep_as_wires) {
-            Ok(Some((deleted_edges, deleted_vertices))) => {
-                for &f in faces {
-                    if let Some(o_face) = self.other_mate(Some(f)) {
-                        self.remove_relationship(Some(f), Some(o_face))?;
-                    }
+        if let Some((deleted_edges, deleted_vertices)) =
+            brep.brep_delete_faces_batch(k, faces, opt_keep_as_wires)?
+        {
+            for &f in faces {
+                if let Some(o_face) = self.other_mate(Some(f)) {
+                    self.remove_relationship(Some(f), Some(o_face))?;
                 }
-                for e in deleted_edges {
-                    if let Some(o_e) = self.other_mate(Some(e)) {
-                        self.remove_relationship(Some(e), Some(o_e))?;
-                    }
-                }
-                for v in deleted_vertices {
-                    if let Some(o_v) = self.other_mate(Some(v)) {
-                        self.remove_relationship(Some(v), Some(o_v))?;
-                    }
-                }
-                return Ok(());
             }
-            Ok(None) => {}
-            Err(err) => {
-                // If the batch edit failed partway through (e.g. a PreEdit handler error
-                // after earlier faces/wires/vertices were destroyed), clear mates for any
-                // entity no longer alive in the B-rep before propagating the error.
-                for &f in faces {
-                    if brep.face_brep(f).ok().flatten().is_none() {
-                        if let Some(o_face) = self.other_mate(Some(f)) {
-                            let _ = self.remove_relationship(Some(f), Some(o_face));
-                        }
-                    }
+            for e in deleted_edges {
+                if let Some(o_e) = self.other_mate(Some(e)) {
+                    self.remove_relationship(Some(e), Some(o_e))?;
                 }
-                if let Some(map) = self.b_to_o.as_ref() {
-                    let stale: Vec<(O, O)> = map
-                        .iter()
-                        .filter_map(|(&b_obj, &o_opt)| {
-                            let o_obj = o_opt?;
-                            let gone = match b_obj.class_kind() {
-                                ClassObjectKind::Edge => brep.edge_is_wire(b_obj).is_err(),
-                                ClassObjectKind::Vertex => {
-                                    brep.vertex_is_shell_vertex(b_obj).is_err()
-                                }
-                                _ => false,
-                            };
-                            gone.then_some((b_obj, o_obj))
-                        })
-                        .collect();
-                    for (b_obj, o_obj) in stale {
-                        let _ = self.remove_relationship(Some(b_obj), Some(o_obj));
-                    }
-                }
-                return Err(err);
             }
+            for v in deleted_vertices {
+                if let Some(o_v) = self.other_mate(Some(v)) {
+                    self.remove_relationship(Some(v), Some(o_v))?;
+                }
+            }
+            return Ok(());
         }
 
         let mut faces_vertices: Vec<O> = Vec::new();

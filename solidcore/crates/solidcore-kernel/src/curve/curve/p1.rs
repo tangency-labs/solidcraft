@@ -1919,22 +1919,6 @@ fn drop_point_fast<O: Copy>(
             charge_query_work(k, Some(512 + 24), OP_GLOBAL)?;
             l.drop_point_fast(interval, op, point, tol, target_distance, handle)
         }
-        CurveKind::BSpline(_) => {
-            // Metered optional proofs must not scan knot storage before debiting
-            // `ProofWork`; keep the existing `FastDropUnavailable` path for them.
-            if k.context.proof_work().is_none() {
-                if let Some(l) = curve.single_linear_span(interval) {
-                    charge_query_work(k, Some(512 + 24), OP_GLOBAL)?;
-                    return l.drop_point_fast(interval, op, point, tol, target_distance, handle);
-                }
-            }
-            Err(SolidError::curve(
-                "curve::curve::p1::drop_point_fast",
-                CurveFailure::FastDropUnavailable {
-                    reason: FastDropBlock::CurveKind,
-                },
-            ))
-        }
         CurveKind::Ellipse(e) => e.drop_point_fast(
             k,
             interval,

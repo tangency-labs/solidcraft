@@ -133,85 +133,104 @@ fn smooth_polygon_prism_chamfer_avoids_cached_curve_intersections() {
     use solidcore_ops::pick;
     use std::f64::consts::PI;
 
-    let n = 64_usize;
     let apothem = 50.0_f64;
     let height = 10.0_f64;
     let chamfer = 0.5_f64;
-    let r = apothem / (PI / n as f64).cos();
-    let v = |i: usize| {
-        let a = TAU * (i % n) as f64 / n as f64;
-        [r * a.cos(), r * a.sin(), 0.0]
-    };
-    let lines: Vec<Curve> = (0..n)
-        .map(|i| Curve::Line {
-            start: v(i),
-            end: v(i + 1),
-        })
-        .collect();
-    let mids: Vec<[f64; 3]> = (0..n)
-        .map(|i| {
-            [
-                (v(i)[0] + v(i + 1)[0]) * 0.5,
-                (v(i)[1] + v(i + 1)[1]) * 0.5,
-                height,
-            ]
-        })
-        .collect();
-
-    // Closed-form chamfered regular n-gon prism volume:
-    //   V = n * tan(pi/n) * (H * a^2 - (a * d^2 - d^3 / 3))
-    let k_poly = (n as f64) * (PI / n as f64).tan();
-    let exact_volume = k_poly
-        * (height * apothem * apothem - (apothem * chamfer * chamfer - chamfer.powi(3) / 3.0));
-
     let all_fixes: Vec<&str> = solidcore::kernel::UpstreamFixes::NAMES.to_vec();
     for (label, fixes) in [("all-fixes", all_fixes.as_slice()), ("no-fixes", &[][..])] {
         session::set_thread_fixes(fixes.iter().copied()).unwrap();
-        let body = extrude(
-            &lines,
-            [0.0, 0.0, 1.0],
-            height,
-            0.0,
-            DraftCorner::Curvature,
-            true,
-        )
-        .unwrap();
-        let edges = pick::edges(&body, &mids, 1e-6).unwrap().unwrap();
-        assert_eq!(edges.len(), n, "{label}: picked top edges");
+        let mut cci_counts = Vec::new();
+        for n in [64_usize, 128_usize] {
+            let r = apothem / (PI / n as f64).cos();
+            let v = |i: usize| {
+                let a = TAU * (i % n) as f64 / n as f64;
+                [r * a.cos(), r * a.sin(), 0.0]
+            };
+            let lines: Vec<Curve> = (0..n)
+                .map(|i| Curve::Line {
+                    start: v(i),
+                    end: v(i + 1),
+                })
+                .collect();
+            let mids: Vec<[f64; 3]> = (0..n)
+                .map(|i| {
+                    [
+                        (v(i)[0] + v(i + 1)[0]) * 0.5,
+                        (v(i)[1] + v(i + 1)[1]) * 0.5,
+                        height,
+                    ]
+                })
+                .collect();
 
-        let (blended, calls) = session::profiled(|| {
-            blend(
-                &body,
-                Blend::Chamfer,
-                &edges,
-                &[chamfer],
-                &[],
-                Corners::Filled,
+            // Closed-form chamfered regular n-gon prism volume:
+            //   V = n * tan(pi/n) * (H * a^2 - (a * d^2 - d^3 / 3))
+            let k_poly = (n as f64) * (PI / n as f64).tan();
+            let exact_volume = k_poly
+                * (height * apothem * apothem
+                    - (apothem * chamfer * chamfer - chamfer.powi(3) / 3.0));
+
+            let body = extrude(
+                &lines,
+                [0.0, 0.0, 1.0],
+                height,
+                0.0,
+                DraftCorner::Curvature,
+                true,
             )
-            .unwrap()
-        });
-        assert_eq!(blended.made.len(), n, "{label}: chamfer face count");
-        assert_eq!(blended.dropped, vec![false; n], "{label}: dropped edges");
-        assert!(blended.holes.is_empty(), "{label}: unexpected blend holes");
-        assert_eq!(
-            body.counts().unwrap(),
-            [2 * n + 2, 5 * n, 3 * n],
-            "{label}: topology counts"
-        );
-        let report = body.check(CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "{label}: {report}");
+            .unwrap();
+            let edges = pick::edges(&body, &mids, 1e-6).unwrap().unwrap();
+            assert_eq!(edges.len(), n, "{label} n={n}: picked top edges");
 
-        let vol = body.volume(1e-7).unwrap();
+            let (blended, calls) = session::profiled(|| {
+                blend(
+                    &body,
+                    Blend::Chamfer,
+                    &edges,
+                    &[chamfer],
+                    &[],
+                    Corners::Filled,
+                )
+                .unwrap()
+            });
+            assert_eq!(blended.made.len(), n, "{label} n={n}: chamfer face count");
+            assert_eq!(
+                blended.dropped,
+                vec![false; n],
+                "{label} n={n}: dropped edges"
+            );
+            assert!(
+                blended.holes.is_empty(),
+                "{label} n={n}: unexpected blend holes"
+            );
+            assert_eq!(
+                body.counts().unwrap(),
+                [2 * n + 2, 5 * n, 3 * n],
+                "{label} n={n}: topology counts"
+            );
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label} n={n}: {report}");
+
+            let vol = body.volume(1e-7).unwrap();
+            assert!(
+                (vol - exact_volume).abs() < 1e-4,
+                "{label} n={n}: volume={vol:.6} vs exact {exact_volume:.6}"
+            );
+            // Certified hull-box culling skips all non-adjacent edge pairs, keeping cached
+            // curve-curve solves linear in `n` (~3*n^2 without the cull).
+            let cached_cci = runs(&calls, "curve::global_curve_intersect::cached", None);
+            let limit = u64::try_from(16 * n).unwrap();
+            assert!(
+                cached_cci <= limit,
+                "{label} n={n}: expected linear cached CCI solves (<= {limit}), got {cached_cci}"
+            );
+            cci_counts.push(cached_cci);
+        }
+        // Doubling n from 64 to 128 must scale cached CCI linearly (~2x), never quadratically (~4x).
         assert!(
-            (vol - exact_volume).abs() < 1e-4,
-            "{label}: volume={vol:.6} vs exact {exact_volume:.6}"
-        );
-        // Every joined polyline edge is handled on its active linear span with certified
-        // hull-box culling, so no cached subdivision curve-curve solves run.
-        assert_eq!(
-            runs(&calls, "curve::global_curve_intersect::cached", None),
-            0,
-            "{label}: expected zero cached CCI solves"
+            cci_counts[1] <= cci_counts[0] * 2 + 64,
+            "{label}: cached CCI grew superlinearly from n=64 ({}) to n=128 ({})",
+            cci_counts[0],
+            cci_counts[1]
         );
     }
     session::set_thread_fixes([]).unwrap();

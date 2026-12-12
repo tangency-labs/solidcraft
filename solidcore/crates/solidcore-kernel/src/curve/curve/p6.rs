@@ -709,52 +709,6 @@ impl Curve {
         }
         Some((lo, hi))
     }
-
-    /// When `self` is a degree-1 B-spline curve whose `interval` lies inside a single
-    /// non-degenerate knot span with polynomial or equal positive weights, returns the
-    /// identically parameterized analytic [`Line`](crate::curve::line::Line) over that span.
-    #[must_use]
-    pub(crate) fn single_linear_span(
-        &self,
-        interval: &Extent1d,
-    ) -> Option<crate::curve::line::Line> {
-        use crate::curve::line::Line;
-        use crate::nurbs::math::NOW;
-        let CurveKind::BSpline(bs) = self.kind() else {
-            return None;
-        };
-        let nurb = bs.nurb.as_ref()?;
-        if nurb.degree() != 1 {
-            return None;
-        }
-        let (c_lo, c_hi) = nurb.active_cpts_range(interval.min(), interval.max())?;
-        if c_hi != c_lo + 1 {
-            return None;
-        }
-        let knots = nurb.knots();
-        let u0 = *knots.get(c_lo + 1)?;
-        let u1 = *knots.get(c_lo + 2)?;
-        if !(u0.is_finite() && u1.is_finite() && u1 > u0 && (u1 - u0).is_finite()) {
-            return None;
-        }
-        let c0 = *nurb.cpts().get(c_lo)?;
-        let c1 = *nurb.cpts().get(c_hi)?;
-        let same_weight =
-            (c0.w == NOW && c1.w == NOW) || (c0.w > 0.0 && c0.w.is_finite() && c0.w == c1.w);
-        if !same_weight {
-            return None;
-        }
-        let p0 = c0.to_euclid();
-        let p1 = c1.to_euclid();
-        if ![p0.x, p0.y, p0.z, p1.x, p1.y, p1.z]
-            .iter()
-            .all(|v| v.is_finite())
-        {
-            return None;
-        }
-        let span_ivl = Extent1d::from_min_max(u0, u1);
-        Line::create_line_segment(self.dim(), p0, p1, Some(&span_ivl)).ok()
-    }
 }
 
 /// Whether two axis-aligned boxes `[a_lo, a_hi]` and `[b_lo, b_hi]` are separated by
@@ -3291,7 +3245,7 @@ mod tests {
     }
 
     #[test]
-    fn single_linear_span_and_interval_hull_box_isolate_joined_polyline_span() {
+    fn interval_hull_box_isolates_joined_polyline_span() {
         use crate::nurbs::crv_basic::Curve as NurbCurve;
         use crate::nurbs::math::{CPoint, NOW};
 
@@ -3317,17 +3271,5 @@ mod tests {
         assert!((lo6.x - 60.0).abs() < 1e-12 && (hi6.x - 70.0).abs() < 1e-12);
         assert!(boxes_apart(lo2, hi2, lo6, hi6, 1e-3));
         assert!(!boxes_apart(lo2, hi2, lo6, hi6, 35.0));
-
-        let line = poly.single_linear_span(&span2).unwrap();
-        for t in [2.0, 2.25, 2.5, 2.9, 3.0] {
-            let p_bs = poly.evaluate_point(&k, t).unwrap();
-            let p_ln = line.evaluate_point(t);
-            assert!(
-                p_bs.distance(p_ln) < 1e-12,
-                "t={t}: bs={p_bs:?} line={p_ln:?}"
-            );
-        }
-        let multi = Extent1d::from_min_max(2.0, 4.0);
-        assert!(poly.single_linear_span(&multi).is_none());
     }
 }

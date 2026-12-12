@@ -639,54 +639,6 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
         let (r, f) = fid(object)?;
         crate::query::face::p1::calculate_bounding_box(k, self.body(r), f, tight)
     }
-    fn brep_delete_faces_batch(
-        &mut self,
-        k: &mut Kernel,
-        faces: &[FilletObject],
-        keep_wires: Option<&[FilletObject]>,
-    ) -> Result<Option<(Vec<FilletObject>, Vec<FilletObject>)>> {
-        let Some(&first) = faces.first() else {
-            return Ok(Some((Vec::new(), Vec::new())));
-        };
-        let (first_role, _) = fid(first)?;
-        let mut role_faces: Vec<FaceId> = Vec::new();
-        for &f in faces {
-            let (role, face_id) = fid(f)?;
-            if role != first_role {
-                return Ok(None);
-            }
-            if self
-                .body(role)
-                .faces()
-                .get(face_id)
-                .and_then(|rec| rec.faceuse)
-                .is_none()
-            {
-                return Ok(None);
-            }
-            role_faces.push(face_id);
-        }
-        let role_keep: Option<Vec<EdgeId>> = keep_wires.map(|ws| {
-            ws.iter()
-                .filter_map(|&w| match Self::topology(w) {
-                    Some((r, EntityRef::Edge(e))) if r == first_role => Some(e),
-                    _ => None,
-                })
-                .collect()
-        });
-        let (edges, verts) = self.with_edit(first_role, |b, env| {
-            brep::p3::delete_faces_batch(k, b, env, &role_faces, role_keep.as_deref())
-        })?;
-        let deleted_edges = edges
-            .into_iter()
-            .map(|e| Self::handle(first_role, EntityRef::Edge(e)))
-            .collect();
-        let deleted_verts = verts
-            .into_iter()
-            .map(|v| Self::handle(first_role, EntityRef::Vertex(v)))
-            .collect();
-        Ok(Some((deleted_edges, deleted_verts)))
-    }
 }
 
 impl IntersectorBrepP2<FilletObject> for InsertionGeometry<'_> {
