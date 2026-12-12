@@ -214,6 +214,14 @@ pub fn lies_on(form: &BSplineSurface, a: &Implicit) -> Result<bool> {
 ///
 /// `SM_ERR` without NURB data; those of the Bézier decomposition.
 pub fn lies_on_conic(form: &BSplineSurface, c: &ConicSection) -> Result<bool> {
+    // A control point or weight that is not a number lies on no section: checked on the whole
+    // net first, since an axis the section does not read is set aside patch by patch below
+    // (#30695 review).
+    if let Some(nurb) = form.gw_nurb()
+        && net_size(nurb, Vec3::ZERO).is_none()
+    {
+        return Ok(false);
+    }
     every_patch_on(form, c)
 }
 
@@ -325,7 +333,8 @@ impl ConicSection {
             } => {
                 let v = x - origin;
                 let z = v.dot(axis);
-                let rho = (v - axis * z).length();
+                // scaled, so a radius past sqrt(f64::MAX) does not overflow (#30695 review)
+                let rho = (v - axis * z).length_and_unit().map_or(0.0, |(length, _)| length);
                 let at = |r: f64| {
                     first_order(
                         forms.map(|[a, b, c]| a * r + b * z + c),
@@ -363,10 +372,14 @@ fn first_order_at(t: [f64; 3], g: [Vec3; 3], weight: f64) -> Option<f64> {
     let k = 4.0 * weight * weight;
     let ([t0, t1, t2], [g0, g1, g2]) = (t, g);
     let f = t1 * t1 - k * t0 * t2;
+    let gradient = g1 * (2.0 * t1) - (g0 * t2 + g2 * t0) * k;
+    // a component that overflowed is no zero gradient: the caller scales and tries again
+    // (#30695 review)
+    if !(gradient.x.is_finite() && gradient.y.is_finite() && gradient.z.is_finite()) {
+        return None;
+    }
     // scaled, so components past sqrt(f64::MAX) do not overflow the norm (#30689 review)
-    let grad = (g1 * (2.0 * t1) - (g0 * t2 + g2 * t0) * k)
-        .length_and_unit()
-        .map_or(0.0, |(length, _)| length);
+    let grad = gradient.length_and_unit().map_or(0.0, |(length, _)| length);
     if !(f.is_finite() && grad.is_finite()) {
         return None;
     }
@@ -5200,7 +5213,7 @@ mod tests {
     /// common power of two, the estimate is about sqrt(1/2) again, as at ordinary sizes.
     #[test]
     fn a_sweep_s_distance_holds_past_the_largest_double() {
-        for a in [1.0, 1e154, 1e200] {
+        for a in [1e154, 1e200] {
             let sweep = ConicSection::Sweep {
                 origin: Vec3::ZERO,
                 forms: [
@@ -5212,13 +5225,8 @@ mod tests {
                 weight: std::f64::consts::FRAC_1_SQRT_2,
             };
             let d = sweep.distance(Vec3::new(1.0, 1.0, 0.0));
-            let want = if a == 1.0 {
-                d
-            } else {
-                std::f64::consts::FRAC_1_SQRT_2
-            };
             assert!(
-                d.is_finite() && (d - want).abs() < 1e-6,
+                d.is_finite() && (d - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6,
                 "forms of {a:e}: {d}"
             );
         }
