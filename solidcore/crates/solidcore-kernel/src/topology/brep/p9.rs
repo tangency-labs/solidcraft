@@ -428,6 +428,10 @@ fn aim_nearest_first(
     aim_nearest_first_counting(k, b, edges, ray_start, parameters, &mut 0)
 }
 
+/// An edge's nearest sample in the aiming: squared distance, edge index, edge, ray, and its
+/// rounds in upstream's first and later passes once ranked.
+type RankedSample = (f64, usize, EdgeId, Vec3, Option<(usize, usize)>);
+
 /// [`aim_nearest_first`], adding to `count` each edge it ranks ([`ray_target_round`]): the
 /// aiming's work, which the tests read; the count is the caller's own, not shared state.
 fn aim_nearest_first_counting(
@@ -438,92 +442,168 @@ fn aim_nearest_first_counting(
     parameters: &[f64],
     count: &mut usize,
 ) -> Result<Vec3> {
-    // Each edge's nearest sample (the first of equal ones) and its round once ranked, and the
-    // edges a sample of failed, with the error.
-    let mut samples: Vec<(f64, usize, EdgeId, Vec3, Option<usize>)> = Vec::new();
+    // Each edge's nearest sample (the first of equal ones) and its rounds once ranked (upstream's
+    // first pass and every later one: [`ray_target_rounds`]), and the edges a sample of failed,
+    // with the error.
+    let mut samples: Vec<RankedSample> = Vec::new();
     let mut failed: Vec<(usize, EdgeId, SolidError)> = Vec::new();
-    'edges: for (index, edge_id) in edges.iter().enumerate() {
+    for (index, edge_id) in edges.iter().enumerate() {
         k.check_cancelled(OP)?;
-        let record = b.edge(*edge_id)?;
-        // an edge with no curve is kept with its error as one that cannot be evaluated: upstream
-        // meets it where it ranks the edge (#28923 review)
-        let curve = match required(record.curve.as_ref(), "ray target edge without curve") {
-            Ok(curve) => curve,
-            Err(e) => {
-                failed.push((index, *edge_id, e));
-                continue 'edges;
-            }
-        };
-        let mut nearest = (crate::math::BIG_DOUBLE, Vec3::new(1.0, 1.0, 1.0));
-        for parameter in parameters {
-            let point = match curve.evaluate_point(k, record.interval.evaluate(*parameter)) {
-                Ok(point) => point,
-                Err(e) => {
-                    failed.push((index, *edge_id, e));
-                    continue 'edges;
-                }
-            };
-            let ray = point - ray_start;
-            let squared = ray.length_squared();
-            if squared < nearest.0 {
-                nearest = (squared, ray);
-            }
-        }
-        // An edge with no sample nearer than BIG_DOUBLE is never aimed at upstream.
-        if nearest.0 < crate::math::BIG_DOUBLE {
-            samples.push((nearest.0, index, *edge_id, nearest.1, None));
+        match nearest_sample(k, b, *edge_id, ray_start, parameters) {
+            Ok(Some((squared, ray))) => samples.push((squared, index, *edge_id, ray, None)),
+            // An edge with no sample nearer than BIG_DOUBLE is never aimed at upstream.
+            Ok(None) => {}
+            // an edge with no curve, or a sample that cannot be evaluated, is kept with its error:
+            // upstream meets it where it ranks the edge (#28923 review)
+            Err(e) => failed.push((index, *edge_id, e)),
         }
     }
-    samples.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.cmp(&q.1)));
+    let order = |samples: &mut Vec<RankedSample>| {
+        samples.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.cmp(&q.1)));
+    };
+    order(&mut samples);
     // The round aimed in and its direction; none where no edge has a sample, upstream's
     // default direction after all six rounds.
     let mut aimed = (5, Vec3::new(1.0, 1.0, 1.0));
     'passes: for pass in 0..6 {
-        for (_, _, edge_id, ray, ranked) in &mut samples {
-            let round = if let Some(known) = *ranked {
-                known
-            } else {
-                k.check_cancelled(OP)?;
-                *count += 1;
-                let known = match ray_target_round(k, b, *edge_id) {
-                    Ok(known) => known,
-                    // upstream ranks every edge in its first pass, in edge order, so it fails
-                    // there: on the first edge it cannot rank, or before it on a round-0 edge
-                    // whose samples failed (#28923 review)
-                    Err(e) => return Err(first_pass_failure(k, b, edges, &failed)?.unwrap_or(e)),
+        // a ranking that shortens its edge moves the edge's sample: upstream samples an edge
+        // after ranking it, so the edge is sampled again and the pass scans the new order
+        // (#28923 review)
+        'scan: loop {
+            for at in 0..samples.len() {
+                let Some(&(_, index, edge_id, ray, ranked)) = samples.get(at) else {
+                    break;
                 };
-                *ranked = Some(known);
-                known
-            };
-            if round == pass {
-                aimed = (pass, *ray);
-                break 'passes;
+                let (first, later) = if let Some(known) = ranked {
+                    known
+                } else {
+                    k.check_cancelled(OP)?;
+                    let (first, later, shortened) = match ray_target_rounds(k, b, edge_id, count) {
+                        Ok(known) => known,
+                        // upstream ranks every edge in its first pass, in edge order, so it fails
+                        // there: on the first edge it cannot rank, or before it on a round-0 edge
+                        // whose samples failed (#28923 review)
+                        Err(e) => {
+                            return Err(first_pass_failure(k, b, edges, &failed)?.unwrap_or(e))
+                        }
+                    };
+                    if shortened {
+                        samples.retain(|entry| entry.2 != edge_id);
+                        match nearest_sample(k, b, edge_id, ray_start, parameters) {
+                            Ok(Some((squared, ray))) => {
+                                samples.push((squared, index, edge_id, ray, Some((first, later))));
+                            }
+                            Ok(None) => {}
+                            Err(e) => failed.push((index, edge_id, e)),
+                        }
+                        order(&mut samples);
+                        continue 'scan;
+                    }
+                    if let Some(entry) = samples.get_mut(at) {
+                        entry.4 = Some((first, later));
+                    }
+                    (first, later)
+                };
+                let round = if pass == 0 { first } else { later };
+                if round == pass {
+                    aimed = (pass, ray);
+                    break 'passes;
+                }
             }
+            break 'scan;
         }
     }
-    // the failure upstream meets first: the lowest round up to the one aimed in, then edge order;
-    // an edge it cannot rank fails in its first pass, where it ranks every edge
+    // the failure upstream meets first: the lowest pass up to the one aimed in, then edge order;
+    // an edge it cannot rank fails in its first pass, where it ranks every edge. A failed edge is
+    // sampled in the first pass its round matches: its first-pass round, or its later one.
     let mut first: Option<(usize, usize, SolidError)> = None;
     for (index, edge_id, e) in &failed {
         k.check_cancelled(OP)?;
-        *count += 1;
-        let round = match ray_target_round(k, b, *edge_id) {
-            Ok(round) => round,
-            // an edge upstream cannot rank stops its first pass, which may meet an earlier
-            // edge's failure first (#28923 review)
-            Err(rank) => return Err(first_pass_failure(k, b, edges, &failed)?.unwrap_or(rank)),
+        let (round_first, round_later) = match samples.iter().find(|entry| entry.2 == *edge_id) {
+            Some(&(_, _, _, _, Some(known))) => known,
+            _ => match ray_target_rounds(k, b, *edge_id, count) {
+                Ok((round_first, round_later, _)) => (round_first, round_later),
+                // an edge upstream cannot rank stops its first pass, which may meet an earlier
+                // edge's failure first (#28923 review)
+                Err(rank) => return Err(first_pass_failure(k, b, edges, &failed)?.unwrap_or(rank)),
+            },
         };
+        let met = if round_first == 0 {
+            Some(0)
+        } else {
+            (round_later >= 1).then_some(round_later)
+        };
+        let Some(pass) = met else { continue };
         let earlier = first
             .as_ref()
-            .is_none_or(|&(r, i, _)| (round, *index) < (r, i));
-        if round <= aimed.0 && earlier {
-            first = Some((round, *index, e.clone()));
+            .is_none_or(|&(r, i, _)| (pass, *index) < (r, i));
+        if pass <= aimed.0 && earlier {
+            first = Some((pass, *index, e.clone()));
         }
     }
     match first {
         Some((_, _, e)) => Err(e),
         None => Ok(aimed.1),
     }
+}
+
+/// The nearest of `edge_id`'s samples at `parameters` of its interval, as the squared distance
+/// and the ray from `ray_start`; `None` when none is nearer than `BIG_DOUBLE` (upstream never
+/// aims at such an edge).
+///
+/// # Errors
+///
+/// An edge without curve, or a sample that cannot be evaluated.
+fn nearest_sample(
+    k: &Kernel,
+    b: &Brep,
+    edge_id: EdgeId,
+    ray_start: Point3,
+    parameters: &[f64],
+) -> Result<Option<(f64, Vec3)>> {
+    let record = b.edge(edge_id)?;
+    let curve = required(record.curve.as_ref(), "ray target edge without curve")?;
+    let mut nearest = (crate::math::BIG_DOUBLE, Vec3::new(1.0, 1.0, 1.0));
+    for parameter in parameters {
+        let ray = curve.evaluate_point(k, record.interval.evaluate(*parameter))? - ray_start;
+        let squared = ray.length_squared();
+        if squared < nearest.0 {
+            nearest = (squared, ray);
+        }
+    }
+    Ok((nearest.0 < crate::math::BIG_DOUBLE).then_some(nearest))
+}
+
+/// The rounds upstream gives `edge_id` in its first pass and in every later one, and whether
+/// ranking shortened the edge, adding each ranking to `count`. Ranking may make a missing UV trim
+/// of a seam ([`edge::is_seam`]), which can shorten the edge or raise its tolerance; upstream
+/// ranks every edge again in each pass, so its later passes see the edge as the first ranking
+/// left it. Where that ranking changed the edge, it is ranked once more for the later passes
+/// (#28923 review); a second ranking finds the trims made and changes nothing.
+///
+/// # Errors
+///
+/// Those of [`ray_target_round`].
+fn ray_target_rounds(
+    k: &Kernel,
+    b: &mut Brep,
+    edge_id: EdgeId,
+    count: &mut usize,
+) -> Result<(usize, usize, bool)> {
+    let state = |b: &Brep| -> Result<(Extent1d, f64)> {
+        let record = b.edge(edge_id)?;
+        Ok((record.interval, record.tolerance))
+    };
+    let before = state(b)?;
+    *count += 1;
+    let first = ray_target_round(k, b, edge_id)?;
+    let after = state(b)?;
+    if after == before {
+        return Ok((first, first, false));
+    }
+    *count += 1;
+    let later = ray_target_round(k, b, edge_id)?;
+    Ok((first, later, after.0 != before.0))
 }
 
 /// The error upstream's first pass of [`aim_nearest_first`] meets, once an edge is known to fail
