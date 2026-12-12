@@ -114,13 +114,30 @@ fn a_failed_piece_reports_the_same_failure_on_every_read() {
 /// degrees off x, its root rounded r 2; the round, a definition on the pipe and the plate.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 fn wr698_circle_root() -> (Kernel, Surface) {
+    use crate::topology::face;
+    let (k, b) = wr698_rooted_pipe();
+    let def = b
+        .faces()
+        .ids()
+        .filter_map(|f| face::p2::surface(&b, f).unwrap())
+        .find(|s| {
+            s.procedural_blend()
+                .is_some_and(|d| (0..2).all(|i| d.support(i).is_some()))
+        })
+        .expect("the round, a definition on the pipe and the plate")
+        .clone();
+    (k, def)
+}
+
+/// The body of [`wr698_circle_root`]: the plate and the pipe, the pipe's root rounded.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+pub(super) fn wr698_rooted_pipe() -> (Kernel, crate::topology::Brep) {
     use crate::blend::fillet_executive::api::fillet_edges;
     use crate::boolean::api_brep::boolean_union;
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::math::{Point3, Vec3};
     use crate::primitive::api_primitives::{create_box, create_cylinder};
     use crate::query::api_queries::{edge_closest_point, get_edges};
-    use crate::topology::face;
     let mut k = Kernel::default();
     let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 60.0, 40.0, 10.0).unwrap();
     let mut pipe = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 60.0).unwrap();
@@ -146,15 +163,5 @@ fn wr698_circle_root() -> (Kernel, Surface) {
         .expect("the root edge")
         .0;
     fillet_edges(&mut k, &mut b, &[root], 2.0, 1, 1, 1.0).unwrap();
-    let def = b
-        .faces()
-        .ids()
-        .filter_map(|f| face::p2::surface(&b, f).unwrap())
-        .find(|s| {
-            s.procedural_blend()
-                .is_some_and(|d| (0..2).all(|i| d.support(i).is_some()))
-        })
-        .expect("the round, a definition on the pipe and the plate")
-        .clone();
-    (k, def)
+    (k, b)
 }
