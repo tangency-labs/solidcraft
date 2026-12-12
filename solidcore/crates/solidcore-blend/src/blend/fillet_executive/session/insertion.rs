@@ -127,15 +127,36 @@ pub fn edge_attribute_users(
     let serial = intermediate
         .notify_serial()
         .ok_or_else(|| invalid("intermediate body has no kernel identity"))?;
-    let mut edges = Vec::new();
-    for user in attributes.users(attribute)? {
-        if let Some((edge, _)) = intermediate.edges().iter().find(|(edge, _)| {
-            crate::topology::brep::p3::topology_ref(serial, EntityRef::Edge(*edge)).key == user
-        }) {
-            edges.push(edge);
-        }
+    users_among(
+        attributes,
+        attribute,
+        intermediate.edges().iter().map(|(edge, _)| edge),
+        serial,
+    )
+}
+
+/// [`edge_attribute_users`] over `edges`, the intermediate body's (not upstream, #6478): each
+/// edge's key read once, then each user looked up. Upstream walked the edges for every user, and
+/// the insertion asks for the users at every rail and side edge, so a face with hundreds of
+/// filleted edges took seconds. Keys are unique to their edge, so the first edge of a key is its
+/// only one, and the users keep their order.
+fn users_among(
+    attributes: &AttributeStore,
+    attribute: AttributeHandle,
+    edges: impl Iterator<Item = EdgeId>,
+    serial: u64,
+) -> Result<Vec<EdgeId>> {
+    let mut by_key = std::collections::BTreeMap::new();
+    for edge in edges {
+        by_key
+            .entry(crate::topology::brep::p3::topology_ref(serial, EntityRef::Edge(edge)).key)
+            .or_insert(edge);
     }
-    Ok(edges)
+    Ok(attributes
+        .users(attribute)?
+        .iter()
+        .filter_map(|user| by_key.get(user).copied())
+        .collect())
 }
 
 /// One actual face marker, owned by `with_face_marker` until its scope ends.
@@ -336,6 +357,43 @@ impl<'a> TargetTopologyChanges<'a> {
         self.split_box = Some((face, box_));
         Ok(box_)
     }
+    /// Whether a split of `face` can classify an edge of `geometry`: only a rail or side edge
+    /// whose original face is `face` is classified against the split-off face
+    /// (`update_edge_split_face_apart_from`), so for any other geometry its box is not worked
+    /// out. A pegboard's chamfer pattern splits faces hundreds of times, and most of its
+    /// geometries have no edge on the face split (#6478). `true` wherever a record cannot be
+    /// read, so the update meets the same error as before; a foreign rail (withheld from the
+    /// update) may answer `true` too, which only works the box out as before.
+    fn classifies_on(
+        &self,
+        geometry: crate::blend::fillet_geom::p1::FilletGeomId,
+        face: FaceId,
+    ) -> bool {
+        let Ok(geom) = self.pseudo.geom(geometry) else {
+            return true;
+        };
+        let on = |edge: EdgeId| {
+            self.pseudo
+                .fillet_edge(edge)
+                .map_or(true, |e| e.original_face() == Some(face))
+        };
+        let rails = [geom.rail(0), geom.rail(1)];
+        if rails.iter().any(Option::is_none) {
+            return true;
+        }
+        rails.into_iter().flatten().any(on)
+            || geom
+                .other_rails1
+                .iter()
+                .chain(&geom.other_rails2)
+                .any(|&e| on(e))
+            || geom.side_eus.iter().any(|&feu| {
+                self.pseudo.brep().edgeuse(feu).map_or(true, |u| {
+                    u.edge
+                        .is_some_and(|fe| self.pseudo.fillet_edge(fe).is_ok() && on(fe))
+                })
+            })
+    }
     fn target_face(&self, face: FilletObject) -> Result<FaceId> {
         let FilletObject::Topology(FilletBody::Target, EntityRef::Face(face)) = face else {
             return Err(invalid("split-face update needs actual target faces"));
@@ -353,22 +411,20 @@ impl TopologyChangesAccess<FilletObject> for TargetTopologyChanges<'_> {
         self.attributes.users(attribute)
     }
     fn change_face(&self, user: ObjectKey) -> Result<Option<FilletObject>> {
-        for (face, _) in self.target.faces().iter() {
+        // The key names its entity (`topology_entity`), so a live face of the target is found
+        // without scanning every face and edge for each user, which a blend splitting one face
+        // hundreds of times did per split (#6478); a live target edge or any other target
+        // entity is not a face, as before.
+        if let Some(EntityRef::Face(face)) =
+            crate::topology::brep::p3::topology_entity(self.target_serial, user)
+        {
             let actual =
                 crate::topology::brep::p3::topology_ref(self.target_serial, EntityRef::Face(face));
-            if actual.key == user {
+            if self.target.face(face).is_ok() && actual.key == user {
                 return Ok(Some(FilletObject::Topology(
                     FilletBody::Target,
                     EntityRef::Face(face),
                 )));
-            }
-        }
-        for (edge, _) in self.target.edges().iter() {
-            if crate::topology::brep::p3::topology_ref(self.target_serial, EntityRef::Edge(edge))
-                .key
-                == user
-            {
-                return Ok(None);
             }
         }
         // `SM_CAST_PTR(SmFace, sAllObjects[ii])` is NULL for every other kind of
@@ -420,7 +476,12 @@ impl TopologyChangesAccess<FilletObject> for TargetTopologyChanges<'_> {
         };
         let old = self.target_face(old)?;
         let new = self.target_face(new)?;
-        let new_face_box = self.new_face_box(k, new)?;
+        // the split-off face's box only where an edge of this geometry may be classified on it
+        let new_face_box = if self.classifies_on(geometry, old) {
+            self.new_face_box(k, new)?
+        } else {
+            None
+        };
         // The other base B-rep's rails are not on the split face: withhold their
         // original faces from the update.
         let mut withheld = Vec::new();
@@ -586,6 +647,54 @@ mod tests {
             .change_face(key(pseudo_serial, EntityRef::Face(pseudo_face)))
             .unwrap_err();
         assert!(!error.is_unported());
+    }
+
+    /// #6478: the attribute's users are the edges of the intermediate body that carry them, in
+    /// the users' order and a user on another body left out, as the
+    /// walk over the edges for each user gave; and the edges are read once, not once per user.
+    #[test]
+    fn edge_attribute_users_read_each_edge_once_and_keep_the_users_order() {
+        let mut k = Kernel::default();
+        let mut target = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let a = target.add_vertex(Vec3::new(0., 0., 0.)).unwrap();
+        let b = target.add_vertex(Vec3::new(1., 0., 0.)).unwrap();
+        let target_edge = target.add_edge(a, b).unwrap();
+        let mut session = FilletSession::new(&mut k, &mut target).unwrap();
+        let mut intermediate = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let mut edges = Vec::new();
+        for i in 0..6 {
+            let a = intermediate
+                .add_vertex(Vec3::new(f64::from(i), 1., 0.))
+                .unwrap();
+            let b = intermediate
+                .add_vertex(Vec3::new(f64::from(i), 2., 0.))
+                .unwrap();
+            edges.push(intermediate.add_edge(a, b).unwrap());
+        }
+        session.objects.intermediate = Some(intermediate);
+        let state = session.insertion_state().unwrap();
+        let serial = state.intermediate.notify_serial().unwrap();
+        let key = |e: EdgeId| topology_ref(serial, EntityRef::Edge(e)).key;
+        let other = topology_ref(state.target_serial, EntityRef::Edge(target_edge)).key;
+        for user in [key(edges[4]), key(edges[1]), other, key(edges[0])] {
+            state
+                .attributes
+                .add_attribute(user, state.edge_attribute)
+                .unwrap();
+        }
+        let users =
+            edge_attribute_users(state.attributes, state.edge_attribute, state.intermediate)
+                .unwrap();
+        assert_eq!(users, vec![edges[4], edges[1], edges[0]]);
+        // the same edges, counted as they are read: the walk per user read 5 + 2 + 6 + 1 = 14
+        let read = std::cell::Cell::new(0);
+        let counted = state.intermediate.edges().iter().map(|(edge, _)| {
+            read.set(read.get() + 1);
+            edge
+        });
+        let again = users_among(state.attributes, state.edge_attribute, counted, serial).unwrap();
+        assert_eq!(again, users);
+        assert_eq!(read.get(), edges.len(), "each edge read once");
     }
 
     #[test]
