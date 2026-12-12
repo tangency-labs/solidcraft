@@ -1620,6 +1620,19 @@ fn paste_new_and_move_copy_keep_external_hole_on_reassigned_component() {
         let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert!(reopened.doc.features.iter().all(|f| reopened.model.result(f.id).is_some_and(|r| r.error.is_none())));
         near(volume(&mut reopened, new_comp), expected_volume);
+
+        let hole_diam = s
+            .doc
+            .features
+            .iter()
+            .find(|f| f.component == new_comp && matches!(f.kind, solidcraft_doc::FeatureKind::Hole { .. }))
+            .unwrap()
+            .param_names[0]
+            .clone();
+        run(&mut s, "parameters.change", json!({"name":hole_diam,"expression":"10 mm"}));
+        let wider_hole = 40.0 * 40.0 * 20.0 - std::f64::consts::PI * 25.0 * 20.0;
+        near(volume(&mut s, new_comp), wider_hole);
+        near(volume(&mut s, part), expected_volume);
     }
 }
 
@@ -1657,6 +1670,16 @@ fn paste_new_and_move_copy_keep_external_move_on_reassigned_component() {
         let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert!(reopened.doc.features.iter().all(|f| reopened.model.result(f.id).is_some_and(|r| r.error.is_none())));
         near(volume(&mut reopened, new_comp), 100_000.0);
+
+        let copied_move =
+            s.doc.features.iter().find(|f| f.component == new_comp && matches!(f.kind, solidcraft_doc::FeatureKind::Move { .. })).unwrap().id;
+        let move_z = s.doc.feature(copied_move).unwrap().param_names[2].clone();
+        run(&mut s, "parameters.change", json!({"name":move_z,"expression":"50 mm"}));
+        let props = run(&mut s, "component.properties", json!({"component":new_comp}));
+        near(props["total"]["bbox"]["min"][2].as_f64().unwrap(), 50.0);
+        near(props["total"]["bbox"]["max"][2].as_f64().unwrap(), 70.0);
+        let orig_props = run(&mut s, "component.properties", json!({"component":part}));
+        near(orig_props["total"]["bbox"]["min"][2].as_f64().unwrap(), 30.0);
     }
 }
 
@@ -1671,7 +1694,10 @@ fn paste_new_keeps_external_hole_and_move_on_owned_component_body() {
 
     let expected_volume = 40.0 * 40.0 * 20.0 - std::f64::consts::PI * 9.0 * 20.0;
     let before = s.doc.to_json();
-    let new_comp = run(&mut s, "component.paste_new", json!({"component":part,"translate":[0,80,0]}))["component"].as_u64().unwrap();
+    let reply = run(&mut s, "component.paste_new", json!({"component":part,"translate":[0,80,0]}));
+    assert_eq!(reply["frozen_bodies"], json!([]));
+    assert_eq!(reply["notices"], json!([]));
+    let new_comp = reply["component"].as_u64().unwrap();
     near(volume(&mut s, new_comp), expected_volume);
     near(volume(&mut s, part), expected_volume);
     let props = run(&mut s, "component.properties", json!({"component":new_comp}));
@@ -1687,6 +1713,25 @@ fn paste_new_keeps_external_hole_and_move_on_owned_component_body() {
     let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert!(reopened.doc.features.iter().all(|f| reopened.model.result(f.id).is_some_and(|r| r.error.is_none())));
     near(volume(&mut reopened, new_comp), expected_volume);
+
+    // Every feature in the copy's timeline edits the result, before and after the outside edits.
+    let box_len =
+        s.doc.features.iter().find(|f| f.component == new_comp && matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap().param_names[0]
+            .clone();
+    let hole_diam =
+        s.doc.features.iter().find(|f| f.component == new_comp && matches!(f.kind, solidcraft_doc::FeatureKind::Hole { .. })).unwrap().param_names[0]
+            .clone();
+    let move_z =
+        s.doc.features.iter().find(|f| f.component == new_comp && matches!(f.kind, solidcraft_doc::FeatureKind::Move { .. })).unwrap().param_names[2]
+            .clone();
+    run(&mut s, "parameters.change", json!({"name":box_len,"expression":"50 mm"}));
+    near(volume(&mut s, new_comp), 50.0 * 40.0 * 20.0 - std::f64::consts::PI * 9.0 * 20.0);
+    run(&mut s, "parameters.change", json!({"name":hole_diam,"expression":"10 mm"}));
+    near(volume(&mut s, new_comp), 50.0 * 40.0 * 20.0 - std::f64::consts::PI * 25.0 * 20.0);
+    run(&mut s, "parameters.change", json!({"name":move_z,"expression":"30 mm"}));
+    let props = run(&mut s, "component.properties", json!({"component":new_comp}));
+    near(props["total"]["bbox"]["min"][2].as_f64().unwrap(), 30.0);
+    near(volume(&mut s, part), expected_volume);
 }
 
 #[test]
@@ -1708,16 +1753,20 @@ fn paste_new_keeps_later_owned_fillet_editable_after_external_cut() {
         run(&mut s, "solid.fillet", json!({"edges":[[20,0,5]],"radius":2}));
         run(&mut s, "component.activate", json!({"component":0}));
 
-        let expected = |radius: f64| {
-            let removed_fillet = radius * radius * (1.0 - std::f64::consts::FRAC_PI_4) * 40.0;
+        let expected = |len: f64, radius: f64| {
+            let removed_fillet = radius * radius * (1.0 - std::f64::consts::FRAC_PI_4) * len;
             let removed_hole = std::f64::consts::PI * 4.0 * 5.0;
-            40.0 * 30.0 * 5.0 - removed_hole - removed_fillet
+            len * 30.0 * 5.0 - removed_hole - removed_fillet
         };
-        near(volume(&mut s, part), expected(2.0));
+        near(volume(&mut s, part), expected(40.0, 2.0));
 
-        let new_comp = run(&mut s, "component.paste_new", json!({"component":part,"translate":[0,-60,0]}))["component"].as_u64().unwrap();
-        near(volume(&mut s, new_comp), expected(2.0));
-        near(volume(&mut s, part), expected(2.0));
+        let reply = run(&mut s, "component.paste_new", json!({"component":part,"translate":[0,-60,0]}));
+        if !reassigned {
+            assert_eq!(reply["frozen_bodies"], json!([]));
+        }
+        let new_comp = reply["component"].as_u64().unwrap();
+        near(volume(&mut s, new_comp), expected(40.0, 2.0));
+        near(volume(&mut s, part), expected(40.0, 2.0));
 
         let copied_radius = s
             .doc
@@ -1728,8 +1777,22 @@ fn paste_new_keeps_later_owned_fillet_editable_after_external_cut() {
             .param_names[0]
             .clone();
         run(&mut s, "parameters.change", json!({"name":copied_radius,"expression":"1 mm"}));
-        near(volume(&mut s, new_comp), expected(1.0));
-        near(volume(&mut s, part), expected(2.0));
+        near(volume(&mut s, new_comp), expected(40.0, 1.0));
+        near(volume(&mut s, part), expected(40.0, 2.0));
+
+        if !reassigned {
+            let copied_box_len = s
+                .doc
+                .features
+                .iter()
+                .find(|f| f.component == new_comp && matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. }))
+                .unwrap()
+                .param_names[0]
+                .clone();
+            run(&mut s, "parameters.change", json!({"name":copied_box_len,"expression":"50 mm"}));
+            near(volume(&mut s, new_comp), expected(50.0, 1.0));
+            near(volume(&mut s, part), expected(40.0, 2.0));
+        }
     }
 }
 
@@ -1826,7 +1889,9 @@ fn paste_new_refuses_mesh_body_modified_outside_component_clearly() {
     run(&mut s, "file.insert_mesh", json!({"path":path.to_string_lossy()}));
     run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"Solid"}));
     run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "component.move_bodies", json!({"component":0,"bodies":["X"]}));
     run(&mut s, "solid.move", json!({"bodies":["X"],"translate":[0,0,5]}));
+    run(&mut s, "component.move_bodies", json!({"component":part,"bodies":["X"]}));
 
     let err = s.execute("component.paste_new", &json!({"component":part})).unwrap_err().to_string();
     assert!(err.contains("mesh body modified outside the component"), "{err}");
@@ -1917,6 +1982,19 @@ fn paste_new_keeps_reentry_after_external_departure_and_move() {
         let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert!(reopened.doc.features.iter().all(|f| reopened.model.result(f.id).is_some_and(|r| r.error.is_none())));
         near(volume(&mut reopened, new_comp), expected_volume);
+
+        let hole_diam = s
+            .doc
+            .features
+            .iter()
+            .find(|f| f.component == new_comp && matches!(f.kind, solidcraft_doc::FeatureKind::Hole { .. }))
+            .unwrap()
+            .param_names[0]
+            .clone();
+        run(&mut s, "parameters.change", json!({"name":hole_diam,"expression":"10 mm"}));
+        let wider_hole = 40.0 * 40.0 * 20.0 - std::f64::consts::PI * 25.0 * 20.0;
+        near(volume(&mut s, new_comp), wider_hole);
+        near(volume(&mut s, part), expected_volume);
     }
 }
 
@@ -1956,7 +2034,11 @@ fn paste_new_rebinds_sketch_face_anchor_after_external_move() {
         near(volume(&mut s, part), expected(10.0));
         let before = s.doc.to_json();
 
-        let new_comp = run(&mut s, "component.paste_new", json!({"component":part,"translate":[80,0,0]}))["component"].as_u64().unwrap();
+        let reply = run(&mut s, "component.paste_new", json!({"component":part,"translate":[80,0,0]}));
+        let new_comp = reply["component"].as_u64().unwrap();
+        if !reassigned {
+            assert_eq!(reply["frozen_bodies"], json!([]));
+        }
         near(volume(&mut s, new_comp), expected(10.0));
         let props = run(&mut s, "component.properties", json!({"component":new_comp}));
         near(props["total"]["bbox"]["min"][2].as_f64().unwrap(), 20.0);
@@ -1970,7 +2052,11 @@ fn paste_new_rebinds_sketch_face_anchor_after_external_move() {
             _ => panic!("expected sketch"),
         })
         .unwrap();
-        assert!(matches!(first_anchor.target.certificate, Some(solidcraft_doc::config::FaceCertificate::Imported { .. })), "{first_anchor:?}");
+        if reassigned {
+            assert!(matches!(first_anchor.target.certificate, Some(solidcraft_doc::config::FaceCertificate::Imported { .. })), "{first_anchor:?}");
+        } else {
+            assert!(matches!(first_anchor.target.certificate, Some(solidcraft_doc::config::FaceCertificate::Box { .. })), "{first_anchor:?}");
+        }
         let second_anchor = crate::cmd::sketch::face::anchor(match &copied_sketches[1].kind {
             solidcraft_doc::FeatureKind::Sketch { plane, .. } => plane,
             _ => panic!("expected sketch"),
@@ -2089,4 +2175,182 @@ fn paste_new_handles_owned_body_departed_and_removed_externally() {
     let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert!(reopened.doc.features.iter().all(|f| reopened.model.result(f.id).is_some_and(|r| r.error.is_none())));
     near(volume(&mut reopened, new_comp), 1000.0);
+}
+
+#[test]
+fn paste_new_brings_external_edits_in_on_rotated_component_and_sketch_cut() {
+    let mut s = Session::default();
+    let part = component(&mut s, "RotatedPart");
+    let occ = s.doc.occurrence_of(part).unwrap().id;
+    run(&mut s, "occurrence.move", json!({"occurrence":occ,"translate":[50,0,0],"angle":"90 deg","axis":[0,0,1],"capture":true}));
+    run(&mut s, "solid.box", json!({"length":40,"width":20,"height":10,"body_name":"Plate"}));
+
+    // Outside edits from root: picked-position hole, component-frame cylinder cut, move, and root sketch extrude cut.
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "solid.hole", json!({"position":[40,10,10],"diameter":4}));
+    run(&mut s, "solid.cylinder", json!({"base":[40,20,0],"radius":3,"height":10,"operation":"cut","targets":["Plate"]}));
+    run(&mut s, "solid.move", json!({"bodies":["Plate"],"translate":[0,0,5]}));
+    let sk = run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,15],"x_dir":[1,0,0],"y_dir":[0,1,0]}}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center":[40,30],"radius":2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":sk,"distance":-10,"operation":"cut","targets":["Plate"]}));
+
+    let expected = |len: f64, hole_diam: f64| {
+        let box_vol = len * 20.0 * 10.0;
+        let r = hole_diam * 0.5;
+        let hole_vol = std::f64::consts::PI * r * r * 10.0;
+        let cyl_vol = std::f64::consts::PI * 9.0 * 10.0;
+        let ext_vol = std::f64::consts::PI * 4.0 * 10.0;
+        box_vol - hole_vol - cyl_vol - ext_vol
+    };
+    near(volume(&mut s, part), expected(40.0, 4.0));
+    let before = s.doc.to_json();
+
+    let reply = run(&mut s, "component.paste_new", json!({"component":part,"translate":[0,80,0]}));
+    assert_eq!(reply["frozen_bodies"], json!([]));
+    assert_eq!(reply["notices"], json!([]), "{reply}");
+    let new_comp = reply["component"].as_u64().unwrap();
+    near(volume(&mut s, new_comp), expected(40.0, 4.0));
+
+    let props = run(&mut s, "component.properties", json!({"component":new_comp}));
+    near(props["total"]["bbox"]["min"][2].as_f64().unwrap(), 5.0);
+    near(props["total"]["bbox"]["max"][2].as_f64().unwrap(), 15.0);
+
+    // Cross-design Paste from Design works with the pulled-in external features and sketch.
+    let mut target =
+        Session { foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occ]]).unwrap())), ..Session::default() };
+    let pasted = run(&mut target, "component.paste_from_design", json!({"translate":[0,80,0]}));
+    let paths = pasted["paths"].as_array().unwrap();
+    let foreign_comp = target.doc.occurrences.iter().find(|o| o.id == paths[0][0].as_u64().unwrap()).unwrap().component;
+    near(volume(&mut target, foreign_comp), expected(40.0, 4.0));
+
+    // Editing Part's own earlier Box AND brought-in Hole/Move all update `new_comp` independently.
+    let box_len =
+        s.doc.features.iter().find(|f| f.component == new_comp && matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap().param_names[0]
+            .clone();
+    let hole_diam =
+        s.doc.features.iter().find(|f| f.component == new_comp && matches!(f.kind, solidcraft_doc::FeatureKind::Hole { .. })).unwrap().param_names[0]
+            .clone();
+    let move_z =
+        s.doc.features.iter().find(|f| f.component == new_comp && matches!(f.kind, solidcraft_doc::FeatureKind::Move { .. })).unwrap().param_names[2]
+            .clone();
+    run(&mut s, "parameters.change", json!({"name":box_len,"expression":"50 mm"}));
+    near(volume(&mut s, new_comp), expected(50.0, 4.0));
+    run(&mut s, "parameters.change", json!({"name":hole_diam,"expression":"6 mm"}));
+    near(volume(&mut s, new_comp), expected(50.0, 6.0));
+    run(&mut s, "parameters.change", json!({"name":move_z,"expression":"20 mm"}));
+    let props = run(&mut s, "component.properties", json!({"component":new_comp}));
+    near(props["total"]["bbox"]["min"][2].as_f64().unwrap(), 20.0);
+    near(volume(&mut s, part), expected(40.0, 4.0));
+
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "edit.redo", json!({}));
+    near(volume(&mut s, new_comp), expected(40.0, 4.0));
+
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(reopened.doc.features.iter().all(|f| reopened.model.result(f.id).is_some_and(|r| r.error.is_none())));
+    near(volume(&mut reopened, new_comp), expected(40.0, 4.0));
+}
+
+#[test]
+fn paste_new_folds_earlier_features_with_notice_when_external_combine_uses_outside_tool() {
+    let mut s = Session::default();
+    let part = component(&mut s, "PlatePart");
+    let occ = s.doc.occurrence_of(part).unwrap().id;
+    run(&mut s, "solid.box", json!({"length":40,"width":40,"height":10,"body_name":"Plate"}));
+    run(&mut s, "solid.fillet", json!({"edges":[[20,0,10]],"radius":2}));
+
+    // Outside Combine using an outside tool body cannot be brought in as PlatePart's own feature.
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "solid.cylinder", json!({"base":[20,20,0],"radius":5,"height":10,"body_name":"Cutter"}));
+    run(&mut s, "solid.combine", json!({"target":"Plate","tools":["Cutter"],"operation":"cut","name":"ExternalCut"}));
+
+    // Later own features on Plate after the outside Combine stay live and editable.
+    run(&mut s, "component.activate", json!({"component":part}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[40,20,0]],"distance":1}));
+    let top = run(&mut s, "sketch.create", json!({"plane":{"face":[20,30,10]}}));
+    assert_eq!(top["attachment"], json!("exact_face"), "{top}");
+    let sk = top["sketch"].as_u64().unwrap();
+    let plane = s.model.state().sketch(sk).unwrap().plane;
+    let c = cad_values::Vec3::new(30.0, 30.0, 10.0) - plane.origin;
+    run(&mut s, "sketch.circle.center", json!({"center":[c.dot(plane.x),c.dot(plane.y)],"radius":3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":sk,"distance":5,"operation":"join"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+
+    let expected = |chamfer_d: f64, boss_h: f64| {
+        let base = 40.0 * 40.0 * 10.0;
+        let fillet = 2.0 * 2.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 40.0;
+        let cut = std::f64::consts::PI * 25.0 * 10.0;
+        let chamfer = 0.5 * chamfer_d * chamfer_d * 40.0;
+        let boss = std::f64::consts::PI * 9.0 * boss_h;
+        base - fillet - cut - chamfer + boss
+    };
+    near(volume(&mut s, part), expected(1.0, 5.0));
+    let before = s.doc.to_json();
+
+    let reply = run(&mut s, "component.paste_new", json!({"component":part,"translate":[80,0,0]}));
+    assert_eq!(reply["frozen_bodies"], json!(["Plate"]));
+    let notices: Vec<String> = serde_json::from_value(reply["notices"].clone()).unwrap();
+    assert!(notices.iter().any(|n| n.contains("Plate copied as it was after ExternalCut") && n.contains("folded into the copy")), "{notices:?}");
+    let new_comp = reply["component"].as_u64().unwrap();
+    near(volume(&mut s, new_comp), expected(1.0, 5.0));
+
+    // Zero dead earlier Box or pre-cut Fillet in the copy's timeline.
+    assert!(
+        !s.doc.features.iter().any(
+            |f| f.component == new_comp && matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. } | solidcraft_doc::FeatureKind::Fillet { .. })
+        ),
+        "folded earlier features must be dropped, not left dead"
+    );
+
+    // Post-cut Sketch is rebound onto the Import certificate and has zero lost links.
+    let copied_sketch =
+        s.doc.features.iter().find(|f| f.component == new_comp && matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })).unwrap();
+    let anchor = crate::cmd::sketch::face::anchor(match &copied_sketch.kind {
+        solidcraft_doc::FeatureKind::Sketch { plane, .. } => plane,
+        _ => panic!("expected sketch"),
+    })
+    .unwrap();
+    assert!(matches!(anchor.target.certificate, Some(solidcraft_doc::config::FaceCertificate::Imported { .. })), "{anchor:?}");
+    assert!(matches!(s.placed_document().sketch_face_attachment(copied_sketch.id, &s.model), solidcraft_doc::FaceAttachmentStatus::Healthy { .. }));
+    let state = s.model.state();
+    assert!(state.sketch(copied_sketch.id).unwrap().sketch.links.iter().all(|l| !l.lost));
+
+    // Later Chamfer and Extrude both edit the copy independently.
+    let chamfer_dist =
+        s.doc.features.iter().find(|f| f.component == new_comp && matches!(f.kind, solidcraft_doc::FeatureKind::Chamfer { .. })).unwrap().param_names
+            [0]
+        .clone();
+    let ext_dist =
+        s.doc.features.iter().find(|f| f.component == new_comp && matches!(f.kind, solidcraft_doc::FeatureKind::Extrude { .. })).unwrap().param_names
+            [0]
+        .clone();
+    run(&mut s, "parameters.change", json!({"name":chamfer_dist,"expression":"2 mm"}));
+    near(volume(&mut s, new_comp), expected(2.0, 5.0));
+    run(&mut s, "parameters.change", json!({"name":ext_dist,"expression":"10 mm"}));
+    near(volume(&mut s, new_comp), expected(2.0, 10.0));
+    near(volume(&mut s, part), expected(1.0, 5.0));
+
+    let mut target =
+        Session { foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occ]]).unwrap())), ..Session::default() };
+    let pasted = run(&mut target, "component.paste_from_design", json!({"translate":[80,0,0]}));
+    let paths = pasted["paths"].as_array().unwrap();
+    let foreign_comp = target.doc.occurrences.iter().find(|o| o.id == paths[0][0].as_u64().unwrap()).unwrap().component;
+    near(volume(&mut target, foreign_comp), expected(1.0, 5.0));
+
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "edit.redo", json!({}));
+    near(volume(&mut s, new_comp), expected(1.0, 5.0));
+
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(reopened.doc.features.iter().all(|f| reopened.model.result(f.id).is_some_and(|r| r.error.is_none())));
+    near(volume(&mut reopened, new_comp), expected(1.0, 5.0));
 }

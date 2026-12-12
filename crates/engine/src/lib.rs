@@ -650,6 +650,42 @@ impl CopiedModel {
                 }
             }
         }
+        let mut external_dep_ids: BTreeSet<u64> = BTreeSet::new();
+        let mut frontier: Vec<u64> = external_feature_bodies.keys().copied().collect();
+        for _ in 0..16 {
+            let mut next = Vec::new();
+            for id in frontier {
+                let Some(f) = session.doc.feature(id) else { continue };
+                let mut refs = f.kind.referenced_features();
+                if let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &f.kind {
+                    for link in &sketch.links {
+                        for pin in &link.sketch_placements {
+                            refs.push(pin.sketch);
+                        }
+                    }
+                }
+                for dep_id in refs {
+                    if !owned_all.contains(&dep_id)
+                        && !external_feature_bodies.contains_key(&dep_id)
+                        && let Some(dep) = session.doc.feature(dep_id)
+                        && matches!(
+                            dep.kind,
+                            solidcraft_doc::FeatureKind::Sketch { .. }
+                                | solidcraft_doc::FeatureKind::ConstructionPlane { .. }
+                                | solidcraft_doc::FeatureKind::ConstructionAxis { .. }
+                                | solidcraft_doc::FeatureKind::ConstructionPoint { .. }
+                        )
+                        && external_dep_ids.insert(dep_id)
+                    {
+                        next.push(dep_id);
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
         let mut results: BTreeMap<u64, CopiedFeatureResult> = BTreeMap::new();
         for f in &session.doc.features {
             if let Some(r) = session.model.result(f.id) {
@@ -674,8 +710,15 @@ impl CopiedModel {
                         },
                     );
                 } else if let Some(changed) = external_feature_bodies.get(&f.id) {
-                    let external_after = Self::filter_bodies(&r.state, changed);
-                    let external_before = Self::filter_bodies(&session.model.state_before(f.id), changed);
+                    let mut keep_bodies = changed.clone();
+                    let before = session.model.state_before(f.id);
+                    for name in f.kind.input_bodies().into_iter().chain(solidcraft_doc::feature_face_anchor_bodies(f)) {
+                        if before.body(&name).is_some_and(|b| selected_all.contains(&body_comp(b))) {
+                            keep_bodies.insert(name);
+                        }
+                    }
+                    let external_after = Self::filter_bodies(&r.state, &keep_bodies);
+                    let external_before = Self::filter_bodies(&before, &keep_bodies);
                     results.insert(
                         f.id,
                         CopiedFeatureResult {
@@ -684,6 +727,39 @@ impl CopiedModel {
                             created_bodies: Vec::new(),
                             edited_body: None,
                             external_after,
+                            external_before,
+                        },
+                    );
+                } else if external_dep_ids.contains(&f.id) {
+                    let mut dep_bodies: BTreeSet<String> = solidcraft_doc::feature_face_anchor_bodies(f).into_iter().collect();
+                    dep_bodies.extend(f.kind.input_bodies());
+                    if let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &f.kind {
+                        for link in &sketch.links {
+                            for b in link.source.bodies() {
+                                dep_bodies.insert(b.to_string());
+                            }
+                        }
+                        for constraint in &sketch.wire_constraints {
+                            if let Some(solidcraft_sketch::PlaneOf::Model(plane)) = constraint.kind.plane() {
+                                for b in plane.source.bodies() {
+                                    dep_bodies.insert(b.to_string());
+                                }
+                            }
+                        }
+                    }
+                    if !dep_bodies.is_empty() {
+                        dep_bodies.extend(external_body_names.iter().cloned());
+                    }
+                    let external_before =
+                        if dep_bodies.is_empty() { None } else { Self::filter_bodies(&session.model.state_before(f.id), &dep_bodies) };
+                    results.insert(
+                        f.id,
+                        CopiedFeatureResult {
+                            skipped: r.skipped,
+                            has_error: r.error.is_some(),
+                            created_bodies: Vec::new(),
+                            edited_body: None,
+                            external_after: None,
                             external_before,
                         },
                     );
