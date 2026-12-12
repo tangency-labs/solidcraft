@@ -4809,9 +4809,12 @@ fn export_to_stamped(
             return Err(bad(cmd, "design JSON exports the complete document; omit bodies"));
         }
         solidcraft_io::write_design(&s.design()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
-    } else if format == Format::Step && !s.doc.occurrences.is_empty() && is_whole_design(s, bodies) {
+    } else if format == Format::Step && !s.doc.occurrences.is_empty() && bodies.is_empty() {
         let bytes;
         (bytes, warnings) = solidcraft_io::step_assembly(&s.doc, &s.doc.painted(&s.model.state()), &name)?;
+        if s.moved_uncaptured() {
+            warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
+        }
         bytes
     } else {
         // Bodies carry the colour they are shown in (appearance, material or imported), and the
@@ -4831,16 +4834,6 @@ fn export_to_stamped(
     };
     let (bytes, stamped) = if stamp && format == Format::Step { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
     write_export_reply(path, format, &bytes, warnings, proof_notes, stamped)
-}
-
-/// Whether `bodies` asks for the whole design: none named, or every body of the model and nothing
-/// else (the Browser's Export… on the top row names them all), so it keeps the assembly (#31156).
-fn is_whole_design(s: &Session, bodies: &[String]) -> bool {
-    if bodies.is_empty() {
-        return true;
-    }
-    let state = s.model.state();
-    state.bodies.iter().all(|b| bodies.contains(&b.name)) && bodies.iter().all(|n| state.bodies.iter().any(|b| &b.name == n))
 }
 
 /// Writes the file and replies; `proof_notes` are the blends an exact export could not prove
