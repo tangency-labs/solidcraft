@@ -14946,6 +14946,121 @@ fn small_tab_side_round_ends_on_its_earlier_round() {
     );
 }
 
+/// A 5 mm wide tab sits inside a 29 mm radius bore. The tab's 10.2 mm end
+/// round consumes its top face and meets the bore along a curved tangent seam.
+/// The R1 round on the tab's side must meet that seam past the old corner.
+#[test]
+fn tab_side_round_reaches_the_curved_seam_of_an_earlier_round() {
+    use solidcore::topology::face::p2 as face;
+
+    // The continuation does not depend on the rail-trace switch.
+    solidcore_ops::session::set_thread_fixes(
+        solidcore::kernel::UpstreamFixes::NAMES
+            .iter()
+            .copied()
+            .filter(|&name| name != "fillet_trace_reaches_rails"),
+    )
+    .unwrap();
+    // SolidCraft construction from a thin extruded circle and a joined rectangle,
+    // saved immediately after rounding their concave end edge by 10.2 mm.
+    let body = Body::from_smb(
+        include_bytes!("data/tab_with_a_curved_bore_seam.smb").to_vec(),
+        false,
+    )
+    .unwrap();
+    let topology = || {
+        let record = body.to_record().unwrap().0;
+        [
+            record.vertices.len(),
+            record.edges.len(),
+            record.faces.len(),
+            record.shells.len(),
+        ]
+    };
+    assert_eq!(topology(), [12, 18, 8, 1]);
+    let before = volume(&body);
+    let bore: f64 = 29.0;
+    let half_width: f64 = 2.5;
+    let side = edge_at(
+        &body,
+        [
+            half_width,
+            5.0,
+            (bore * bore - half_width * half_width).sqrt(),
+        ],
+    );
+    // "Certify geometry" is off for new designs (the app's default).
+    let result = solidcore_ops::session::certifying(false, || {
+        blend_with(
+            &body,
+            Blend::Round,
+            &[side],
+            &[1.0],
+            &[],
+            Corners::Filled,
+            BlendOptions {
+                turn: Turn::MitreFirst,
+                ..BlendOptions::default()
+            },
+        )
+    })
+    .unwrap();
+    assert_eq!(result.dropped, [false]);
+    assert_eq!(body.solid_count().unwrap(), 1);
+    // Each end vertex is replaced by two rail vertices. Two rails and two
+    // ribs replace the original side edge and bound one new face.
+    assert_eq!(topology(), [14, 21, 9, 1]);
+    let check = body.check(CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "{check}");
+    // The added area per full section is the integral of the bore arc less
+    // the R1 arc over x in [2.5, 3.625]. The first 10 mm of the tab have the
+    // full section, and the rib closes before 10 + 10.2 mm along the bore.
+    let area = 0.277_481_721_81;
+    let added = volume(&body) - before;
+    assert!((10.0 * area..=20.2 * area).contains(&added), "{added}");
+
+    let (_, brep) = kernel_copy(&body);
+    let round_faces: Vec<_> = brep
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| {
+            let surface = face::surface(&brep, f).unwrap().unwrap();
+            matches!(surface.kind(), SurfaceKind::Cone(cone)
+                if cone.is_cylinder() && cone.radius(0.0) == 1.0)
+        })
+        .collect();
+    let [round_face] = round_faces.as_slice() else {
+        panic!("expected one cylindrical R1 round along the side: {round_faces:?}");
+    };
+    // The R1 rail meets the bore where the round's axis, at 1 mm from the side
+    // and 28 mm from the bore's axis, projects onto the bore: past the old seam's
+    // end at x = 2.5.
+    let rim_contact = (half_width + 1.0) * bore / (bore - 1.0);
+    assert!(
+        brep.edge_list().iter().any(|&e| {
+            let neighbors = edge::faces(&brep, e, None).unwrap();
+            neighbors.contains(round_face)
+                && neighbors.iter().any(|&f| {
+                    matches!(
+                        face::surface(&brep, f).unwrap().unwrap().kind(),
+                        SurfaceKind::BSpline(_)
+                    )
+                })
+                && {
+                    let (a, z) = edge::start_end_vertices(&brep, e).unwrap();
+                    let tol = edge::tolerance(&brep, e).unwrap();
+                    [a, z].into_iter().flatten().any(|vertex| {
+                        let point = brep.vertex(vertex).unwrap().point;
+                        (point.x - rim_contact).abs() <= tol
+                            && ((point.x * point.x + point.z * point.z).sqrt() - bore).abs() <= tol
+                    })
+                }
+        }),
+        "the new round must end on the earlier spline round"
+    );
+}
+
 fn tube_walls(profile: &[Curve]) -> Body {
     extrude(profile, TUBE_Z, 10.0, 0.0, DraftCorner::default(), false).unwrap()
 }
