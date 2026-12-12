@@ -251,7 +251,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 77;
+const COUNTERS: usize = 80;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -322,6 +322,9 @@ pub struct WorkCounters {
     contact_stretch_certifications: Cell<u64>,
     uv_trim_builds: Cell<u64>,
     trim_deviation_bounds: Cell<u64>,
+    face_gap_pieces: Cell<u64>,
+    ball_patch_gap_bounds: Cell<u64>,
+    ball_patch_gap_pieces: Cell<u64>,
     split_face_classifications: Cell<u64>,
     fillet_split_face_classifications: Cell<u64>,
     face_intersections: Cell<u64>,
@@ -762,6 +765,29 @@ impl WorkCounters {
         self.trim_deviation_bounds.get()
     }
 
+    /// Pieces the bisection of a curve-to-face gap bound bounded
+    /// (`query::curve_surface_gap::curve_face_gap_bound_within_counted`): the work a closed bound
+    /// that answers at once spares (none where the plane bound or the ball patch's does). Not
+    /// the fork's (#21124).
+    #[must_use]
+    pub fn face_gap_pieces(&self) -> u64 {
+        self.face_gap_pieces.get()
+    }
+
+    /// Closed bounds of a curve's gap to a ball patch face that answered
+    /// (`query::ball_patch_gap`), each in place of a bisection. Not the fork's (#21124).
+    #[must_use]
+    pub fn ball_patch_gap_bounds(&self) -> u64 {
+        self.ball_patch_gap_bounds.get()
+    }
+
+    /// Pieces the closed bound of a curve's gap to a ball patch face bounded
+    /// (`query::ball_patch_gap`), answered or not. Not the fork's (#21124).
+    #[must_use]
+    pub fn ball_patch_gap_pieces(&self) -> u64 {
+        self.ball_patch_gap_pieces.get()
+    }
+
     /// Points a boolean's imprint classifies on the two faces a face was just split into,
     /// to tell which of them a definition still to be imprinted lies on
     /// (`ProtoTopologyManager::update_faces`): one for each classification past the faces'
@@ -1036,6 +1062,9 @@ impl WorkCounters {
         self.contact_stretch_certifications.set(0);
         self.uv_trim_builds.set(0);
         self.trim_deviation_bounds.set(0);
+        self.face_gap_pieces.set(0);
+        self.ball_patch_gap_bounds.set(0);
+        self.ball_patch_gap_pieces.set(0);
         self.split_face_classifications.set(0);
         self.fillet_split_face_classifications.set(0);
         self.face_intersections.set(0);
@@ -1169,6 +1198,24 @@ impl WorkCounters {
     pub(crate) fn add_trim_deviation_bound(&self) {
         self.trim_deviation_bounds
             .set(self.trim_deviation_bounds.get().saturating_add(1));
+    }
+
+    /// Counts the pieces a curve-to-face gap bisection bounded.
+    pub(crate) fn add_face_gap_pieces(&self, n: usize) {
+        self.face_gap_pieces
+            .set(self.face_gap_pieces.get().saturating_add(n as u64));
+    }
+
+    /// Counts one closed bound of a curve's gap to a ball patch that answered.
+    pub(crate) fn add_ball_patch_gap_bound(&self) {
+        self.ball_patch_gap_bounds
+            .set(self.ball_patch_gap_bounds.get().saturating_add(1));
+    }
+
+    /// Counts the pieces a ball patch gap bound bounded.
+    pub(crate) fn add_ball_patch_gap_pieces(&self, n: usize) {
+        self.ball_patch_gap_pieces
+            .set(self.ball_patch_gap_pieces.get().saturating_add(n as u64));
     }
 
     /// Counts one point classified on the two faces a face was split into.
@@ -1412,6 +1459,9 @@ impl WorkCounters {
             contact_stretch_certifications,
             uv_trim_builds,
             trim_deviation_bounds,
+            face_gap_pieces,
+            ball_patch_gap_bounds,
+            ball_patch_gap_pieces,
             split_face_classifications,
             fillet_split_face_classifications,
             face_intersections,
@@ -1491,6 +1541,9 @@ impl WorkCounters {
             contact_stretch_certifications,
             uv_trim_builds,
             trim_deviation_bounds,
+            face_gap_pieces,
+            ball_patch_gap_bounds,
+            ball_patch_gap_pieces,
             split_face_classifications,
             fillet_split_face_classifications,
             face_intersections,

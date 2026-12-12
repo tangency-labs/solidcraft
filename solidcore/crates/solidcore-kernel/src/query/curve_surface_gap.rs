@@ -55,9 +55,10 @@ use crate::geom::nurbs_enclosure::{
 use crate::kernel::Kernel;
 use crate::math::Point2;
 use crate::nurbs::b_spline_curve::BSplineCurve;
+pub(super) use crate::surface::surface::trim_row_gap::bezier_chain;
 use crate::surface::surface::trim_row_gap::{
-    bezier_chain, end_row, minus, norm_upper, point_of, psi_shift, row_lipschitz,
-    row_piece_trim_gap_bound, swapped_uv,
+    end_row, minus, norm_upper, point_of, psi_shift, row_lipschitz, row_piece_trim_gap_bound,
+    swapped_uv,
 };
 use crate::surface::surface::Surface;
 use crate::{Result, SolidError};
@@ -3422,11 +3423,27 @@ pub fn curve_face_gap_bound_within_counted(
                         return Ok((Some(g), 0));
                     }
                 }
+                let (shown, ball_pieces) = crate::query::ball_patch_gap::ball_patch_gap_bound(
+                    k,
+                    &surface,
+                    &rec.uv_domain,
+                    curve,
+                    range,
+                    [enough, over],
+                )?;
+                if ball_pieces > 0 {
+                    k.work_counters.add_ball_patch_gap_pieces(ball_pieces);
+                }
+                if let Some(g) = shown {
+                    k.work_counters.add_ball_patch_gap_bound();
+                    return Ok((Some(g), 0));
+                }
             }
         }
     }
     let pieces = Cell::new(0_usize);
     let gap = bisected_face_gap_bound(k, brep, face, curve, range, floor, [enough, over], &pieces)?;
+    k.work_counters.add_face_gap_pieces(pieces.get());
     Ok((gap, pieces.get()))
 }
 
@@ -4728,7 +4745,7 @@ const COMPOSED_CUT_PAST: f64 = 1.0e-10;
 /// [`composed_segment_bound`] on one piece of a segment: the curve's homogeneous points `cw`
 /// and the trim's `tw` (enclosures of the exact points), cut where the trim crosses a knot
 /// line of the net while `cuts` lasts, each part bounded and the larger bound kept.
-fn composed_piece_bound(
+pub(super) fn composed_piece_bound(
     cw: &[[Ivl; 4]],
     mut tw: Vec<[Ivl; 3]>,
     net: &Nurbs,
@@ -4957,7 +4974,7 @@ fn knot_crossing(tw: &[[Ivl; 3]], knots: &[Vec<f64>; 2]) -> Option<f64> {
 /// `x0 + s (x1 - x0)` is a convex combination of the two it comes from, so its enclosure is
 /// cut to their hull: a coordinate the points share stays exact (a trim along its net's end
 /// row stays on it).
-fn split_bezier<const N: usize>(
+pub(super) fn split_bezier<const N: usize>(
     pts: &[[Ivl; N]],
     s: impl Into<Ivl>,
 ) -> (Vec<[Ivl; N]>, Vec<[Ivl; N]>) {
@@ -5139,11 +5156,16 @@ fn patch_speeds(
     (lu.is_finite() && lv.is_finite()).then_some((lu, lv))
 }
 
-/// Pascal's triangle up to [`COMPOSED_MAX_DEGREE`] (0 past each row's end), made once. Each
+/// Largest binomial row stored in [`BINOMIALS`]: [`composed_trim_gap_bound`] stops at
+/// [`COMPOSED_MAX_DEGREE`] (`32`), while `query::ball_patch_gap` composes up to `40`.
+pub(super) const BINOMIAL_MAX_DEGREE: usize = 40;
+
+/// Pascal's triangle up to [`BINOMIAL_MAX_DEGREE`] (0 past each row's end), made once. Each
 /// `C(n, k)` is the product `Π_{i=1..k} (n - k + i) / i` in integers: after `i` factors it is
 /// `C(n - k + i, i)`, so each division is exact, and the largest value before one,
-/// `i C(n - k + i, i)`, is at most `32 C(32, 16)`, far below `2^53` (each is exact as an `f64`).
-static BINOMIALS: std::sync::LazyLock<[[f64; COMPOSED_MAX_DEGREE + 1]; COMPOSED_MAX_DEGREE + 1]> =
+/// `i C(n - k + i, i)`, is at most `40 C(40, 20)` (`~5.5e12`), far below `2^53` (each is exact as
+/// an `f64`).
+static BINOMIALS: std::sync::LazyLock<[[f64; BINOMIAL_MAX_DEGREE + 1]; BINOMIAL_MAX_DEGREE + 1]> =
     std::sync::LazyLock::new(|| {
         core::array::from_fn(|n| {
             core::array::from_fn(|k| {
@@ -5155,8 +5177,8 @@ static BINOMIALS: std::sync::LazyLock<[[f64; COMPOSED_MAX_DEGREE + 1]; COMPOSED_
         })
     });
 
-/// `C(n, k)`, exactly; `None` past [`COMPOSED_MAX_DEGREE`] or for `k > n`.
-fn binomial(n: usize, k: usize) -> Option<f64> {
+/// `C(n, k)`, exactly; `None` past [`BINOMIAL_MAX_DEGREE`] or for `k > n`.
+pub(super) fn binomial(n: usize, k: usize) -> Option<f64> {
     if k > n {
         return None;
     }
@@ -5208,7 +5230,7 @@ fn cross(a: V3<Ivl>, b: V3<Ivl>) -> V3<Ivl> {
 /// # Errors
 ///
 /// Those of [`curve_face_gap_bound_within`].
-fn bisected_face_gap_bound(
+pub(super) fn bisected_face_gap_bound(
     k: &Kernel,
     brep: &crate::topology::Brep,
     face: crate::topology::FaceId,
