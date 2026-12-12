@@ -170,7 +170,7 @@ const FILLET_SHOWN_TYPES: [usize; 5] = [0, 1, 2, 4, 5];
 /// The continuity levels of a constant round, as the active kernel builds them
 /// (`Construction::Fillet`): Tangent (G1), the circular round (the default, not sent), and
 /// Curvature (G2), `type: curvature`, in solidcore. `saved` stays shown.
-fn fillet_levels(saved: usize) -> solidcraft_panel_layout::continuity::Levels {
+fn fillet_levels(saved: usize) -> solidcraft_ui_intent::continuity::Levels {
     crate::dialogs_surface::offered_keeping(solidcraft_engine::kernel::Construction::Fillet, Some(saved))
 }
 
@@ -200,12 +200,12 @@ fn setback_factor() -> String {
 /// The Corners row's levels, as the active kernel builds a fillet's corners
 /// (`Construction::FilletCorner`): Tangent (G1) and Curvature (G2) in solidcore. `saved` stays
 /// shown.
-fn fillet_corner_levels(saved: usize) -> solidcraft_panel_layout::continuity::Levels {
+fn fillet_corner_levels(saved: usize) -> solidcraft_ui_intent::continuity::Levels {
     crate::dialogs_surface::offered_keeping(solidcraft_engine::kernel::Construction::FilletCorner, Some(saved))
 }
 
 /// The Corners row's hover text: a line for each choice `levels` offers.
-fn fillet_corner_tip(levels: solidcraft_panel_layout::continuity::Levels) -> String {
+fn fillet_corner_tip(levels: solidcraft_ui_intent::continuity::Levels) -> String {
     let factor = setback_factor();
     let lines: Vec<String> = FILLET_CORNERS
         .iter()
@@ -291,7 +291,7 @@ fn fillet_corner_rows(
     let mut level = if patch { Continuity::G2 } else { Continuity::G1 }.order();
     let levels = fillet_corner_levels(level);
     // Its hover text says what each level builds at a corner, naming the codes as the labels do.
-    solidcraft_panel_layout::continuity::field("fi_corner", "ui.corners", &mut level, levels, &fillet_corner_tip(levels), |field| {
+    solidcraft_ui_intent::continuity::field("fi_corner", "ui.corners", &mut level, levels, &fillet_corner_tip(levels), |field| {
         render(host, [field.enabled(available)])
     });
     let smooth = level == Continuity::G2.order();
@@ -484,7 +484,7 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let key = PATTERN_OFFSETS[index];
             let label = if index == 0 { "ui.pattern_offset_from" } else { "ui.pattern_offset_from_2" };
             let mut offset = d.extra.get(key).and_then(Value::as_str).unwrap_or("0").to_owned();
-            enter |= render(host, [Field::expr(key, label, &mut offset, "").with_quantity(solidcraft_panel_layout::form::Quantity::Length)]);
+            enter |= render(host, [Field::expr(key, label, &mut offset, "").with_quantity(solidcraft_ui_intent::form::Quantity::Length)]);
             d.extra.insert(key.into(), json!(offset));
             return enter;
         }
@@ -690,22 +690,25 @@ fn variable_fillet_rows(
     let n = mids.len();
     let mut removed = vec![false; n];
     station_ids.resize_with(n, Default::default);
-    let ids: Vec<_> = station_ids.iter().map(|id| ["mid_heading", "mid_position", "mid_radius"].map(|role| id.key(role))).collect();
-    for (((position, value), [heading, position_id, radius_id]), remove) in mids.iter_mut().zip(&ids).zip(&mut removed) {
-        fields.extend([
-            Field::accessory(
-                heading,
-                crate::tool_form::Accessory::RemovableHeading {
-                    title: "Mid Radius",
-                    action_name: heading,
-                    tooltip: solidcraft_ui_text::tr_label("Remove this point"),
-                    removed: remove,
-                },
-            ),
-            Field::numeric(position_id, crate::tool_form::Numeric::Number("Position", position, 0.01..=0.99, 0.01, ""))
-                .with_help(solidcraft_ui_text::tr_label("Position along the edge, 0 at the start end, 1 at the other")),
-            Field::positive(radius_id, "Mid Radius", value, ""),
-        ]);
+    let identities: Vec<_> = station_ids
+        .iter()
+        .map(|id| {
+            let [heading, position, radius] = ["mid_heading", "mid_position", "mid_radius"].map(|role| id.key(role));
+            let target = format!("dialog:button:{heading}:Delete");
+            [heading, position, radius, target]
+        })
+        .collect();
+    for (((position, value), [heading, position_id, radius_id, target]), remove) in mids.iter_mut().zip(&identities).zip(&mut removed) {
+        fields.push(Field::removable_group(
+            heading,
+            "Mid Radius",
+            vec![
+                Field::numeric(position_id, crate::tool_form::Numeric::Number("Position", position, 0.01..=0.99, 0.01, ""))
+                    .with_help(solidcraft_ui_text::tr_label("Position along the edge, 0 at the start end, 1 at the other")),
+                Field::positive(radius_id, "Mid Radius", value, ""),
+            ],
+            solidcraft_ui_intent::form::CardDelete { tooltip: solidcraft_ui_text::tr_label("Remove this point"), target, clicked: remove },
+        ));
     }
     let mut add = false;
     let previous_smooth = extra.get("smooth").and_then(Value::as_bool).unwrap_or(false);
@@ -842,6 +845,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     } else if matches!(d.kind, Kind::PatternRect { .. }) {
         // Each direction's pick shows in its own group, with its quantity and spacing (#9634).
         picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
+    } else if matches!(d.kind, Kind::Align { .. }) {
+        enter |= align_rows(app, d, host);
     } else if matches!(d.kind, Kind::Move { .. }) {
         // Object (above), Selection, then the Move Type and its own picks.
         picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
@@ -1234,9 +1239,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     let note = tr!("ui.fillet_continuity_curvature_note");
                     let levels = fillet_levels(level);
                     let help = crate::dialogs_surface::continuity_help(levels, Some(note));
-                    solidcraft_panel_layout::continuity::field("fi_continuity", "Continuity", &mut level, levels, &help, |field| {
-                        render(host, [field])
-                    });
+                    solidcraft_ui_intent::continuity::field("fi_continuity", "Continuity", &mut level, levels, &help, |field| render(host, [field]));
                     rtype = if level >= 2 { FILLET_CURVATURE } else { FILLET_CONSTANT };
                 }
                 if previous != rtype {
@@ -1798,6 +1801,55 @@ fn degrees(text: &str) -> Option<f64> {
     matches!(kind, solidcraft_engine::doc::expr::Kind::Angle).then(|| value * per_unit * 180.0 / std::f64::consts::PI)
 }
 
+/// Align (#21331): From, To, Flip and Angle on top; the axes, Object Type and the bodies or
+/// components that move besides the From pick's under Options; the snaps under Advanced.
+fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
+    picks_range(host, d, &app.session, 1..d.inputs.len().min(3), PickLayout::Inline);
+    let blocked = crate::dialogs_align::flip_blocked(app, d);
+    let Kind::Align { flip, components, axes, angle } = &mut d.kind else { return false };
+    let (mut on, components, mut xyz, mut turn) = (*flip, *components, *axes, angle.clone());
+    // Flip is drawn off and disabled with the reason it has no effect; its ticked value is kept.
+    let mut off = false;
+    let flip_field = Field::toggle("flip", "Flip", if blocked.is_some() { &mut off } else { &mut on }).enabled(blocked.is_none());
+    render(
+        host,
+        [match blocked {
+            Some(why) => flip_field.with_help(solidcraft_ui_text::tr_by_id(why)),
+            None => flip_field,
+        }],
+    );
+    // A turn about the target's direction after the move (#6257).
+    let enter = !components && render(host, [Field::expr("angle", "Angle", &mut turn, solidcraft_ui_text::tr_label("none"))]);
+    if let Kind::Align { flip, angle, .. } = &mut d.kind {
+        (*flip, *angle) = (on, turn);
+    }
+    if host.expanded("align_options", "Options", false) {
+        if !components {
+            let [x, y, z] = &mut xyz;
+            render(host, [Field::toggle("x", "X", x), Field::toggle("y", "Y", y), Field::toggle("z", "Z", z)]);
+        }
+        align_object_type_row(d, host);
+        picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
+    }
+    // Auto takes what each pick is: a face its plane, a round edge or face its circle, a point
+    // itself. The snaps only change that for a face (its centre, or a joint origin).
+    let snaps = &crate::dialogs_align::SNAPS[..if components { 2 } else { 3 }];
+    if host.expanded("align_advanced", "Advanced", false) {
+        for (label, key) in [("From Snap", "from_snap"), ("To Snap", "to_snap")] {
+            extra_choice(host, &mut d.extra, label, key, key, snaps);
+        }
+    }
+    if let Kind::Align { axes, .. } = &mut d.kind {
+        *axes = xyz;
+    }
+    // A part inside a subassembly placed more than once sits where that shared definition says:
+    // aligning it moves it in every placement.
+    if components && align_moves_shared(&app.session, d.inputs.first().map_or(&[], |i| i.items.as_slice())) {
+        render(host, [Field::warning("shared_alignment", tr(ALIGN_SHARED_WARNING))]);
+    }
+    enter
+}
+
 fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     if matches!(d.kind, Kind::ScanAlign(_)) {
         crate::dialogs_scan_align::fields(host, app, d);
@@ -1961,51 +2013,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
         }
         // The angle turns the plane from its reference, so it shows once one is picked.
-        Kind::Align { flip, components, axes: [ax, ay, az], angle } => {
-            // Where on the picked face or edge to snap: as picked (a face turns to meet
-            // the other, an edge at its middle), its center, a round one's center, or, for bodies,
-            // the joint origin the Joint dialog makes of it (found again as the part changes, #6257).
-            let snaps: &[(&str, &str)] = if *components {
-                &[("As Picked", "picked"), ("Center", "center"), ("Circle Center", "circle")]
-            } else {
-                &[("As Picked", "picked"), ("Center", "center"), ("Circle Center", "circle"), ("Joint Origin", "origin")]
-            };
-            // A planar To face as the plane it lies in: the moved face comes onto it along its
-            // normal only, without sliding across to the picked point.
-            let to_snaps: &[(&str, &str)] = if *components {
-                snaps
-            } else {
-                &[("As Picked", "picked"), ("Center", "center"), ("Circle Center", "circle"), ("Joint Origin", "origin"), ("Onto Plane", "plane")]
-            };
-            for (label, key, choices) in [("From Snap", "from_snap", snaps), ("To Snap", "to_snap", to_snaps)] {
-                extra_choice(host, &mut d.extra, label, key, key, choices);
-            }
-            if *components {
-                render(host, [Field::section("feature_options", "Options", true, vec![Field::toggle("flip", "Flip", flip)])]);
-            } else {
-                // A turn about the target's direction after the move (#6257).
-                enter |= render(host, [Field::expr("angle", "Angle", angle, solidcraft_ui_text::tr_label("none"))]);
-                render(
-                    host,
-                    [Field::section(
-                        "feature_options",
-                        "Options",
-                        true,
-                        vec![
-                            Field::toggle("flip", "Flip", flip),
-                            Field::toggle("x", "X", ax),
-                            Field::toggle("y", "Y", ay),
-                            Field::toggle("z", "Z", az),
-                        ],
-                    )],
-                );
-            }
-            // A part inside a subassembly placed more than once sits where that shared
-            // definition says: aligning it moves it in every placement.
-            if *components && align_moves_shared(&app.session, d.inputs.first().map_or(&[], |i| i.items.as_slice())) {
-                render(host, [Field::warning("shared_alignment", tr(ALIGN_SHARED_WARNING))]);
-            }
-        }
+        // Its rows are drawn with its picks (`align_rows`).
+        Kind::Align { .. } => {}
         Kind::BoundaryFill { operation, cells, .. } => {
             render(host, [Field::value("cell_count", "Cells", &cells.len().to_string())]);
             if cells.is_empty() {
@@ -2599,7 +2608,7 @@ fn measure_rows(
     }
     let readouts = rows
         .iter()
-        .map(|(key, name, value, choice, copy)| solidcraft_panel_layout::form::Readout {
+        .map(|(key, name, value, choice, copy)| solidcraft_ui_intent::form::Readout {
             key: key.clone(),
             name: name.clone(),
             value: value.clone(),

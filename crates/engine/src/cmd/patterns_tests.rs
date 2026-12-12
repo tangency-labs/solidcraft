@@ -7324,6 +7324,40 @@ fn a_pattern_count_below_one_is_refused() {
     assert!(failed, "a count of 0 must be refused");
 }
 
+/// A body pattern redefined to a component's first, root-level placement, or to the component by
+/// name, becomes a pattern of that component: the same timeline feature, still editable (#22942).
+#[test]
+fn a_body_pattern_redefined_to_components_stays_in_the_timeline() {
+    for by_name in [false, true] {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part"}));
+        let (component, occurrence) = (part["component"].as_u64().unwrap(), part["occurrence"].as_u64().unwrap());
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,0,0],"body_name":"PartBox"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[30,0,0],"body_name":"Block"}));
+        run(&mut s, "solid.pattern.rectangular", json!({"bodies":["Block"],"dir1":[0,0,1],"count1":3,"spacing1":20,"name":"Row"}));
+        let id = s.doc.features.iter().find(|f| f.name == "Row").unwrap().id;
+        let mut params = json!({"dir1":[0,0,1],"count1":3,"spacing1":20});
+        if by_name {
+            params["components"] = json!(["Part"]);
+        } else {
+            params["occurrences"] = json!([[occurrence]]);
+        }
+        run(&mut s, "timeline.redefine", json!({"feature":"Row","command":"solid.pattern.rectangular","params":params}));
+        let placed = |s: &Session| s.doc.occurrences.iter().filter(|o| o.component == component).count();
+        assert!(s.doc.is_component_pattern(id), "the same feature, now of components");
+        assert_eq!(placed(&s), 3, "the seed and two copies");
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        run(
+            &mut reopened,
+            "timeline.redefine",
+            json!({"feature":"Row","command":"solid.pattern.rectangular",
+            "params":{"components":["Part"],"dir1":[0,0,1],"count1":4,"spacing1":20}}),
+        );
+        assert_eq!(placed(&reopened), 4, "it can still be edited after reload");
+    }
+}
+
 /// A pattern of picked placements adds them again once and keeps no timeline feature, so a body
 /// pattern redefined into one says so instead of "did not make a feature" (#22942).
 #[test]
@@ -7335,6 +7369,9 @@ fn a_body_pattern_redefined_to_picked_placements_says_why_it_is_refused() {
     run(&mut s, "component.activate", json!({"component": 0}));
     run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[30,0,0],"body_name":"Block"}));
     run(&mut s, "solid.pattern.rectangular", json!({"bodies":["Block"],"dir1":[0,0,1],"count1":3,"spacing1":20,"name":"Pattern"}));
+    // A later placement of the component is not what a pattern of components repeats.
+    let component = s.doc.occurrences.iter().find(|o| o.id == occurrence).unwrap().component;
+    let occurrence = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [0, 50, 0]}))["occurrence"].as_u64().unwrap();
     let (doc, occurrences) = (s.doc.clone(), s.doc.occurrences.len());
     let err = s
         .execute(
