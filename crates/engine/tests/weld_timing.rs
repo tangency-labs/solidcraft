@@ -7,6 +7,7 @@ use solidcraft_doc::kernel::Body;
 use solidcraft_doc::weld::{WeldPick, WeldRecord, WeldSettings};
 use solidcraft_doc::weld_joints::{DEFAULT_REACH_MM, find_joints_among, welds_on_joints};
 use solidcraft_engine::Session;
+use solidcraft_engine::doc::ModelState;
 use solidcraft_engine::weld_beads::{build_weld_preview_noted, weld_groove_shape, weld_runs_closed};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -61,6 +62,9 @@ fn face_kinds(beads: &[Body]) -> String {
 #[test]
 #[ignore = "a timing probe on the playground models: run by hand"]
 fn weld_timing_on_the_playground_models() {
+    // this binary names nothing else of the command families, so their load-time install is
+    // not linked in
+    solidcraft_engine_app::install();
     let ms = |start: Instant| start.elapsed().as_secs_f64() * 1e3;
     let mid = |a: f64, b: f64| 0.5 * (a + b);
     let down = [0.0, 0.0, -1.0];
@@ -296,7 +300,14 @@ fn weld_timing_on_the_playground_models() {
         };
         for (k, w) in placed.iter().enumerate() {
             let n = u32::try_from(k + 1).unwrap();
-            s.doc_mut().welds.push(WeldRecord { id: 1_000_000 + u64::from(n), number: n, label: None, settings: w.clone(), symbol: None, symbol_place: None });
+            s.doc_mut().welds.push(WeldRecord {
+                id: 1_000_000 + u64::from(n),
+                number: n,
+                label: None,
+                settings: w.clone(),
+                symbol: None,
+                symbol_place: None,
+            });
         }
         let start = Instant::now();
         let shown = s.with_weld_beads(world.clone());
@@ -326,5 +337,229 @@ fn weld_timing_on_the_playground_models() {
     println!("WT TABLE | weld | preview ms (sum) | groove read ms | runs closed ms | build ms | result |");
     for row in table {
         println!("{row}");
+    }
+}
+
+/// pg2 group 8: what one kernel cylinder costs, by radius, length and axis (a curved spot builds
+/// 16, each about 127 ms on 12 Dec, where a box extrude costs 1-4 ms), and the sizes of the
+/// curved sheets a spot's cylinders reach across. Run with
+/// `cargo test -p solidcraft-engine --test weld_timing probe_cylinder_cost -- --ignored --nocapture`.
+#[test]
+#[ignore = "a timing probe: run by hand"]
+fn probe_cylinder_cost() {
+    solidcraft_engine_app::install();
+    for axis in [[0.0, 0.0, 1.0], [0.3, 0.2, 0.932_737_905_308_881_5]] {
+        for radius in [0.5, 2.5, 25.0] {
+            for height in [10.0, 100.0, 1000.0] {
+                let start = Instant::now();
+                let made = (0..5).filter(|_| solidcraft_kernel::cylinder([1.0, 2.0, 3.0].into(), axis.into(), radius, height).is_ok()).count();
+                let each = start.elapsed().as_secs_f64() * 1e3 / 5.0;
+                println!("CYL axis {axis:?} r {radius} h {height}: {each:.1} ms each ({made} of 5 built)");
+            }
+        }
+    }
+    let path = r"F:\Solidcraft Fork\claude-code-kit\weld-playground-models\sc\all-weld-types-with-pipes.sc";
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    let world = s.world_state().unwrap();
+    for end in ["upper sheet", "lower sheet"] {
+        if let Some((name, b, (min, max))) = part_of(&world, "Sheets on a curve", end) {
+            println!("CYL {name}: box {:.1} x {:.1} x {:.1}, {} faces", max[0] - min[0], max[1] - min[1], max[2] - min[2], b.face_count());
+        }
+    }
+}
+
+/// The part of `world` named `set: …end`, with its box.
+fn part_of<'a>(world: &'a ModelState, set: &str, end: &str) -> Option<(&'a str, &'a Body, Box3)> {
+    let b = world.bodies.iter().find(|b| b.name.starts_with(set) && b.name.ends_with(end))?;
+    let a = b.body.exact_bounds().ok()?;
+    Some((b.name.as_str(), &b.body, ([a.min.x, a.min.y, a.min.z], [a.max.x, a.max.y, a.max.z])))
+}
+
+/// The face of `b` a ray from `from` along `dir` meets first, as a click on it.
+fn face_hit(name: &str, b: &Body, from: [f64; 3], dir: [f64; 3]) -> Option<WeldPick> {
+    let h = b.face_hits_by_ray(from, dir).ok()?.into_iter().min_by(|x, y| x.distance.total_cmp(&y.distance))?;
+    Some(WeldPick { face: Some(h.point), body: Some(name.to_owned()), index: Some(h.face), ..pick() })
+}
+
+/// A fillet from one click on the edge of `set: …end` at its box's bottom, middle of x, side of
+/// least y (a web's or a tube's foot on its plate).
+fn foot_fillet(world: &ModelState, set: &str, end: &str, edit: impl FnOnce(&mut WeldSettings)) -> Option<WeldSettings> {
+    let (n, b, (min, max)) = part_of(world, set, end)?;
+    let p = [0.5 * (min[0] + max[0]), min[1], min[2]];
+    let (index, _) = b.nearest_edge(p.into(), 0.05).ok()??;
+    let click = WeldPick { edge: Some(p), body: Some(n.to_owned()), index: Some(index), ..pick() };
+    Some(weld("fillet", &[("a", 3.0)], vec![("line", vec![click])], edit))
+}
+
+/// `template` put on the first joint found between the parts of `set`.
+fn on_first_joint(world: &ModelState, set: &str, template: &WeldSettings) -> Option<WeldSettings> {
+    let members: Vec<_> = world.bodies.iter().filter(|b| b.name.starts_with(set)).collect();
+    let names: Vec<&str> = members.iter().map(|b| b.name.as_str()).collect();
+    let bodies: Vec<&Body> = members.iter().map(|b| &b.body).collect();
+    let joints = find_joints_among(&bodies, DEFAULT_REACH_MM).ok()?;
+    welds_on_joints(template, &joints, &bodies, &names).welds.into_iter().next().map(|(_, w)| w)
+}
+
+/// `n` spot clicks on the top of `set`'s upper sheet, spread along x over its middle half, as the
+/// Weld panel sends them (points only: the sheet under them is the builder's to find).
+fn spots(world: &ModelState, set: &str, n: usize) -> Option<WeldSettings> {
+    let (un, ub, (min, max)) = part_of(world, set, "upper sheet")?;
+    let y = 0.5 * (min[1] + max[1]);
+    let at = |k: usize| min[0] + (max[0] - min[0]) * (0.25 + 0.5 * k as f64 / (n.max(2) - 1) as f64);
+    let points = (0..n).map(|k| face_hit(un, ub, [at(k), y, max[2] + 10.0], [0.0, 0.0, -1.0])).collect::<Option<Vec<_>>>()?;
+    Some(weld("spot", &[("d", 5.0)], vec![("point", points)], |_| ()))
+}
+
+/// A butt weld with the pass layout `layout` on the first joint of `set`.
+fn butt_on(world: &ModelState, set: &str, layout: Vec<u32>) -> Option<WeldSettings> {
+    on_first_joint(world, set, &weld("butt", &[("h", 1.0)], Vec::new(), passes(layout)))
+}
+
+/// A pass layout shown (none: one pass), the face flat.
+fn passes(layout: Vec<u32>) -> impl FnOnce(&mut WeldSettings) {
+    move |w| {
+        w.face = "flat".into();
+        w.passes_shown = !layout.is_empty();
+        w.passes = layout;
+    }
+}
+
+/// One case of [`weld_interactions_timing`]: the weld's settings on the opened model, one per
+/// pointer step of a drag.
+type Case = Box<dyn Fn(&ModelState) -> Option<Vec<WeldSettings>>>;
+
+/// pg2 group 8 (#24180 W6): what the Weld panel spends on each action Alexander found slow on 12 Dec,
+/// stage by stage as `dialogs_weld.rs` runs them off the window thread: the type told from the
+/// clicks, the groove read, the closed read, the bead build, then the view's mesh of each bead.
+/// Each case is measured cold (the model opened afresh) and warm (the same preview again); a drag
+/// (several settings in a row) is its first step cold, then each step warm, as the pointer moves.
+/// `WT_ONLY` keeps the cases whose name holds it. Run with
+/// `cargo test -p solidcraft-engine --test weld_timing weld_interactions_timing -- --ignored --nocapture`.
+#[test]
+#[ignore = "a timing probe on the playground model: run by hand"]
+fn weld_interactions_timing() {
+    solidcraft_engine_app::install();
+    use solidcraft_doc::kernel::MeshTolerance;
+    use solidcraft_doc::weld::WeldSpans;
+    use solidcraft_engine::weld_beads::build_weld_preview_saving;
+    let ms = |start: Instant| start.elapsed().as_secs_f64() * 1e3;
+    let path = std::env::var("WT_MODEL_A")
+        .unwrap_or_else(|_| r"F:\Solidcraft Fork\claude-code-kit\weld-playground-models\sc\all-weld-types-with-pipes.sc".into());
+    if !std::path::Path::new(&path).is_file() {
+        println!("WI MODEL {path}: not found");
+        return;
+    }
+    let open = || {
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": path.as_str()})).unwrap();
+        s.world_state().unwrap()
+    };
+    // one preview: [tell, groove, closed, build, mesh] ms and what it built
+    let preview = |w: &WeldSettings, world: &ModelState| -> ([f64; 5], String) {
+        let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+        let clicks: Vec<(&str, usize, bool, [f64; 3])> =
+            w.picks.values().flatten().filter_map(|p| Some((p.body.as_deref()?, p.index?, p.edge.is_some(), p.edge.or(p.face)?))).collect();
+        let start = Instant::now();
+        let _ = solidcraft_doc::weld_build::weld_type_for(&parts, &clicks);
+        let tell = ms(start);
+        let start = Instant::now();
+        let _ = weld_groove_shape(w, world);
+        let groove = ms(start);
+        let start = Instant::now();
+        let _ = weld_runs_closed(w, world);
+        let closed = ms(start);
+        let mut settings = w.clone();
+        let start = Instant::now();
+        let built = build_weld_preview_saving(&mut settings, world);
+        let build = ms(start);
+        let start = Instant::now();
+        let outcome = match &built {
+            Ok(p) => {
+                let meshed = p.beads.iter().filter(|b| b.mesh(&MeshTolerance::chord((b.size() * 2e-3).max(1e-3))).is_ok()).count();
+                format!("{} beads ({meshed} meshed), faces {}", p.beads.len(), face_kinds(&p.beads))
+            }
+            Err(why) => format!("REFUSED: {why}"),
+        };
+        ([tell, groove, closed, build, ms(start)], outcome)
+    };
+    let stages = |t: [f64; 5]| {
+        let sum: f64 = t.iter().sum();
+        format!("tell {:.0} groove {:.0} closed {:.0} build {:.0} mesh {:.0} = {sum:.0}", t[0], t[1], t[2], t[3], t[4])
+    };
+    let spans = || {
+        solidcraft_profile::report()
+            .sorted()
+            .iter()
+            .take(8)
+            .map(|r| format!("{:.0} ms {}/{} x{}", r.self_time.as_secs_f64() * 1e3, r.category, r.name, r.count))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let one = |f: fn(&ModelState) -> Option<WeldSettings>| -> Case { Box::new(move |w: &ModelState| f(w).map(|s| vec![s])) };
+    let drag = |f: fn(&ModelState, u32) -> Option<WeldSettings>| -> Case { Box::new(move |w: &ModelState| (0..8).map(|k| f(w, k)).collect()) };
+    let cases: Vec<(&str, Case)> = vec![
+        // 1, 2: spot clicks on flat and on curved sheets
+        ("1 spot flat, 1 click", one(|w| spots(w, "Spot lap sheets", 1))),
+        ("1 spot flat, 3 clicks", one(|w| spots(w, "Spot lap sheets", 3))),
+        ("2 spot curved, 1 click", one(|w| spots(w, "Sheets on a curve", 1))),
+        ("2 spot curved, 3 clicks", one(|w| spots(w, "Sheets on a curve", 3))),
+        // 3: All around off, then ticked
+        ("3 all around off, box section foot", one(|w| foot_fillet(w, "Box section on plate", "tube 60x40x5", |_| ()))),
+        ("3 all around on, box section foot", one(|w| foot_fillet(w, "Box section on plate", "tube 60x40x5", |s| s.all_around = true))),
+        ("3 all around off, tube foot", one(|w| foot_fillet(w, "Tube on plate", "tube 60x4", |_| ()))),
+        ("3 all around on, tube foot", one(|w| foot_fillet(w, "Tube on plate", "tube 60x4", |s| s.all_around = true))),
+        ("3 all around off, Fillet T web foot", one(|w| foot_fillet(w, "Fillet T", "web", |_| ()))),
+        ("3 all around on, Fillet T web foot", one(|w| foot_fillet(w, "Fillet T", "web", |s| s.all_around = true))),
+        // 4: one pass, then a pass layout
+        ("4 passes none, thick butt", one(|w| butt_on(w, "Passes thick butt", vec![]))),
+        ("4 passes 1,2,3, thick butt", one(|w| butt_on(w, "Passes thick butt", vec![1, 2, 3]))),
+        ("4 passes none, T bevel groove", one(|w| butt_on(w, "Groove 9 T bevel", vec![]))),
+        ("4 passes 1,2,3, T bevel groove", one(|w| butt_on(w, "Groove 9 T bevel", vec![1, 2, 3]))),
+        ("4 passes none, Fillet T a6", one(|w| foot_fillet(w, "Fillet T", "web", |s| s.size = [("a".to_owned(), 6.0)].into()))),
+        (
+            "4 passes 1,2,2, Fillet T a6",
+            one(|w| {
+                foot_fillet(w, "Fillet T", "web", |s| {
+                    s.size = [("a".to_owned(), 6.0)].into();
+                    passes(vec![1, 2, 2])(s);
+                })
+            }),
+        ),
+        // 5: a From/To length and an intermittent length dragged, 8 pointer steps each
+        ("5 drag From/To length, Fillet T", drag(|w, k| foot_fillet(w, "Fillet T", "web", |s| s.extent = Some([5.0, 20.0 + 10.0 * f64::from(k)])))),
+        (
+            "5 drag intermittent length, Fillet T",
+            drag(|w, k| {
+                let length_mm = 10.0 + 2.0 * f64::from(k);
+                foot_fillet(w, "Fillet T", "web", |s| s.spans = Some(WeldSpans { count: 3, length_mm, pitch_mm: 40.0 }))
+            }),
+        ),
+    ];
+    for (name, case) in &cases {
+        if std::env::var("WT_ONLY").is_ok_and(|only| !name.contains(only.as_str())) {
+            continue;
+        }
+        let opened = open();
+        let world: &ModelState = &opened;
+        let Some(steps) = case(world) else {
+            println!("WI | {name} | parts, faces or joint not found |");
+            continue;
+        };
+        solidcraft_profile::reset();
+        solidcraft_profile::set_enabled(true);
+        let (cold, outcome) = preview(&steps[0], world);
+        solidcraft_profile::set_enabled(false);
+        let cold_spans = spans();
+        if steps.len() == 1 {
+            let (warm, _) = preview(&steps[0], world);
+            println!("WI | {name} | cold {} | warm {} | {outcome} |", stages(cold), stages(warm));
+        } else {
+            let warm: Vec<f64> = steps[1..].iter().map(|w| preview(w, world).0.iter().sum()).collect();
+            let mean = warm.iter().sum::<f64>() / warm.len() as f64;
+            let (lo, hi) = warm.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), &t| (lo.min(t), hi.max(t)));
+            println!("WI | {name} | cold {} | warm steps {lo:.0}/{mean:.0}/{hi:.0} ms (min/mean/max of {}) | {outcome} |", stages(cold), warm.len());
+        }
+        println!("WI   spans (cold) {cold_spans}");
     }
 }
