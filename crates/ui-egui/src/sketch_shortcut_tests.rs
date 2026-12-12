@@ -143,7 +143,7 @@ fn sketch_keys_outside_a_sketch_sketch_on_the_selected_plane_and_start_their_too
         [("C", "sketch.circle.center"), ("L", "sketch.line"), ("R", "sketch.rectangle.two_point"), ("D", "sketch.dimension"), ("P", "sketch.project")]
     {
         let mut h = Harness::new();
-        h.app.session.selection = vec![Sel::Plane { name: "XZ".into() }];
+        h.app.session.selection = vec![Sel::Plane { name: "XZ".into(), feature: None }];
         press(&mut h, key);
         assert!(h.app.session.active_sketch.is_some(), "{key}: no sketch opened");
         assert_eq!(h.app.session.world_state().unwrap().sketches.len(), 1, "{key}");
@@ -663,7 +663,7 @@ fn the_kept_sketch_tab_sits_after_model_and_its_tools_start_a_sketch() {
     assert!(!info(&h, "sketch.dimension").enabled && !info(&h, "sketch.trim").enabled && !info(&h, "sketch.finish").enabled);
 
     // A plane selected first: the sketch opens on it and the tool is out.
-    h.app.session.selection = vec![Sel::Plane { name: "XZ".into() }];
+    h.app.session.selection = vec![Sel::Plane { name: "XZ".into(), feature: None }];
     h.settle();
     h.step(&json!({"click":{"handle":"tab:SKETCH"}})).unwrap();
     h.step(&json!({"click":{"handle":"button:sketch.line"}})).unwrap();

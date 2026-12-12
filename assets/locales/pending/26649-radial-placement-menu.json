@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.dimension_placement.switch_to_diameter": "Switch to Diameter",
+    "ui.dimension_placement.switch_to_radius": "Switch to Radius"
+  },
+  "ar": {
+    "ui.dimension_placement.switch_to_diameter": "التبديل إلى القطر",
+    "ui.dimension_placement.switch_to_radius": "التبديل إلى نصف القطر"
+  },
+  "de": {
+    "ui.dimension_placement.switch_to_diameter": "Zu Durchmesser wechseln",
+    "ui.dimension_placement.switch_to_radius": "Zu Radius wechseln"
+  },
+  "es": {
+    "ui.dimension_placement.switch_to_diameter": "Cambiar a diámetro",
+    "ui.dimension_placement.switch_to_radius": "Cambiar a radio"
+  },
+  "fr": {
+    "ui.dimension_placement.switch_to_diameter": "Passer au diamètre",
+    "ui.dimension_placement.switch_to_radius": "Passer au rayon"
+  },
+  "he": {
+    "ui.dimension_placement.switch_to_diameter": "מעבר לקוטר",
+    "ui.dimension_placement.switch_to_radius": "מעבר לרדיוס"
+  },
+  "ja": {
+    "ui.dimension_placement.switch_to_diameter": "直径に切り替え",
+    "ui.dimension_placement.switch_to_radius": "半径に切り替え"
+  },
+  "ko": {
+    "ui.dimension_placement.switch_to_diameter": "지름으로 전환",
+    "ui.dimension_placement.switch_to_radius": "반지름으로 전환"
+  },
+  "vi": {
+    "ui.dimension_placement.switch_to_diameter": "Chuyển sang đường kính",
+    "ui.dimension_placement.switch_to_radius": "Chuyển sang bán kính"
+  },
+  "zh": {
+    "ui.dimension_placement.switch_to_diameter": "切换为直径",
+    "ui.dimension_placement.switch_to_radius": "切换为半径"
+  }
+}

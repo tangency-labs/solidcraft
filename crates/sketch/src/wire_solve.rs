@@ -12,7 +12,9 @@
 //! group by connected group with Levenberg–Marquardt, each constraint's exact Jacobian coming
 //! from the same formula as its residuals ([`dual`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
+
+use cad_geom::det::DetMath;
 
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
@@ -26,9 +28,9 @@ use crate::wire::{Wire, arc_from_3_points, arc_polyline};
 
 #[path = "wire_dual.rs"]
 mod dual;
+use cad_geom::constraint::values::{arc_circle_points, circle_points, plane_normal, plane_point};
+use cad_geom::constraint::{self, circumcenter, circumradius, size, unit, weight};
 use dual::{Dual, Num, V};
-use solidcraft_kernel::planar::{arc_circle_points, circle_points, plane_normal, plane_point};
-use solidcraft_kernel::services::constraint::{self, circumcenter, circumradius, size, unit, weight};
 
 /// Every residual below this (mm) ends the solve.
 const TOL: f64 = 1e-10;
@@ -168,8 +170,8 @@ impl OriginPlane {
     }
 }
 
-/// A plane of the model a 3D constraint is held to (#10616): an origin or construction plane by
-/// name (`LinkSource::Plane`), or a planar face of a body (`LinkSource::Face`, kept by its face
+/// A plane of the model a 3D constraint is held to (#10616): an origin plane by name
+/// (`LinkSource::Plane`), a construction plane by id (`LinkSource::ConstructionPlane`), or a planar face of a body (`LinkSource::Face`, kept by its face
 /// name like other face references). The document resolves it, exactly, whenever the sketch's
 /// links are refreshed; until then it is unresolved and the constraint does not solve.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -179,7 +181,7 @@ pub struct ModelPlane {
     pub face_name: Option<String>,
     /// Where it is now, in the 3D curves' component coordinates. Not saved.
     #[serde(skip)]
-    pub resolved: Option<solidcraft_kernel::api::record::Plane>,
+    pub resolved: Option<cad_values::Plane>,
     /// Face index in the same current body as `resolved`, for duplicate-target checks. Not saved.
     #[serde(skip)]
     pub resolved_face: Option<usize>,
@@ -492,7 +494,7 @@ impl WireConstraintKind {
             }
             WireConstraintKind::Angle { a_reversed, b_reversed, .. } => {
                 let (u, v) = (directed(p(0), p(1), *a_reversed), directed(p(2), p(3), *b_reversed));
-                u.cross(v).len().atan2(u.dot(v))
+                u.cross(v).len().det_atan2(u.dot(v))
             }
             WireConstraintKind::Radius { .. } => {
                 let (a, b, c) = (p(0), p(1), p(2));
@@ -523,7 +525,7 @@ impl WireConstraintKind {
         match self {
             WireConstraintKind::Coincident { .. } => out.extend((p(0) - p(1)).xyz()),
             WireConstraintKind::PointOnLine { .. } => {
-                out.extend(constraint::point_on_curve(p(0), at.get(1..).unwrap_or(&[])));
+                out.extend(constraint::values::point_on_curve(p(0), at.get(1..).unwrap_or(&[])));
             }
             WireConstraintKind::Fix { at, .. } => out.extend((p(0) - dual::of(*at)).xyz()),
             WireConstraintKind::AlongAxis { axis, .. } => {
@@ -609,7 +611,7 @@ impl WireConstraintKind {
                 out.push(if *reversed { -d } else { d } - T::num(*value));
             }
             WireConstraintKind::PointOnCurve { .. } => {
-                out.extend(constraint::point_on_curve(p(0), at.get(1..).unwrap_or(&[])));
+                out.extend(constraint::values::point_on_curve(p(0), at.get(1..).unwrap_or(&[])));
             }
             WireConstraintKind::PlaneAngle { plane, reversed, value, .. } => {
                 out.extend(constraint::plane_angle_residual(p(0), p(1), dual::of(plane_frame(plane).1), *reversed, *value));
@@ -794,17 +796,59 @@ enum Pt {
     At(Vec3),
 }
 
+/// What a solver block constrains: a user-facing 3D constraint or an internal gauge.
+enum BlockKind<'a> {
+    Constraint(&'a WireConstraintKind),
+    /// Keeps a fillet arc's middle point centered on the chord bisector so it cannot slide
+    /// along the circle or collapse onto an endpoint (no user-facing constraint id).
+    ArcMidpoint,
+}
+
+impl BlockKind<'_> {
+    fn in_mm(&self) -> bool {
+        match self {
+            BlockKind::Constraint(k) => k.in_mm(),
+            BlockKind::ArcMidpoint => true,
+        }
+    }
+
+    fn rows(&self, operands: usize) -> usize {
+        match self {
+            BlockKind::Constraint(k) => k.rows(operands),
+            BlockKind::ArcMidpoint => 1,
+        }
+    }
+
+    fn residuals<T: Num>(&self, at: &[V<T>], out: &mut Vec<T>) {
+        match self {
+            BlockKind::Constraint(k) => k.residuals(at, out),
+            BlockKind::ArcMidpoint => {
+                if let (Some(&s), Some(&m), Some(&e)) = (at.first(), at.get(1), at.get(2)) {
+                    out.push(constraint::arc_midpoint(s, m, e));
+                } else {
+                    out.push(T::num(f64::NAN));
+                }
+            }
+        }
+    }
+}
+
 /// One constraint of a group, its points as unknowns or constants.
 struct Block<'a> {
-    id: &'a str,
-    kind: &'a WireConstraintKind,
+    id: Option<&'a str>,
+    kind: BlockKind<'a>,
     pts: Vec<Pt>,
     /// The distinct unknowns it reads, in the order its derivatives are seeded.
     vars: Vec<usize>,
 }
 
 impl Block<'_> {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new<'a>(id: &'a str, kind: &'a WireConstraintKind, pts: Vec<Pt>) -> Block<'a> {
+        Self::with_kind(Some(id), BlockKind::Constraint(kind), pts)
+    }
+
+    fn with_kind<'a>(id: Option<&'a str>, kind: BlockKind<'a>, pts: Vec<Pt>) -> Block<'a> {
         let mut vars = Vec::new();
         for p in &pts {
             if let Pt::Var(v) = p
@@ -870,12 +914,13 @@ impl Sketch {
     }
 
     /// The fit point a reference names: `<wire>.start`, `<wire>.end`, `<wire>.through` (an
-    /// arc's middle point), `<wire>.<n>` (fit point n), or a 3D point's own id.
+    /// arc's middle point), `<wire>.<n>` (fit point n), or a 3D point's own id. `@` works
+    /// like `.` (`<wire>@<n>`, the notation `sketch.move` documents, #31004).
     pub fn wire_point(&self, r: &str) -> Option<WirePoint> {
         if let Some(w) = self.drawn_wire(r).filter(|w| w.fit.len() == 1) {
             return Some(WirePoint { wire: w.id.clone(), index: 0 });
         }
-        let (id, role) = r.rsplit_once('.')?;
+        let (id, role) = r.rsplit_once(['.', '@'])?;
         let w = self.drawn_wire(id)?;
         let n = w.fit.len();
         let index = match role {
@@ -896,6 +941,11 @@ impl Sketch {
     /// ([`Sketch::wire_point`]), the start or end of a 3D curve included from the model
     /// (`<curve>.start`, `.end`, or an included point's own id), or a 2D point of the sketch.
     pub fn point_operand(&self, r: &str) -> Option<WirePoint> {
+        // A 2D point whose own id has an `@` in it keeps its name: `wire_point` would read the `@`
+        // as a separator (#31004).
+        if r.contains('@') && self.point_index(r).is_some() {
+            return Some(WirePoint { wire: r.to_string(), index: 0 });
+        }
         if let Some(p) = self.wire_point(r) {
             return Some(p);
         }
@@ -1347,31 +1397,89 @@ impl Sketch {
         before - self.wire_constraints.len()
     }
 
+    /// How many points of a [`Sketch::wire_point_fixed`] walk rescan the constraints each. Most
+    /// walks end there (a fixed point, one joined to nothing or to a few curve ends), with no
+    /// index to build; a longer walk reads the constraints once and goes on from where it is.
+    const WIRE_WALK_DIRECT: usize = 8;
+
     /// Whether a fit point is fixed, itself or through the points joined to it.
     pub fn wire_point_fixed(&self, p: &WirePoint) -> bool {
-        let mut joined = vec![p.clone()];
+        // The points reached, in walk order.
+        let mut joined = vec![p];
+        // The index, built the first time the walk goes past the direct scans, and the points it
+        // has reached (`joined` as a set).
+        let mut index: Option<(_, _, std::collections::HashSet<&WirePoint>)> = None;
         let mut k = 0;
-        while let Some(q) = joined.get(k).cloned() {
+        while let Some(&q) = joined.get(k) {
             k += 1;
             if k > 4096 {
                 break;
             }
-            for c in &self.wire_constraints {
-                match &c.kind {
-                    WireConstraintKind::Fix { p, .. } if *p == q => return true,
-                    // Joined to fixed geometry (an included curve's end, a 2D point).
-                    WireConstraintKind::Coincident { a, b }
-                        if (*a == q && self.drawn_wire(&b.wire).is_none()) || (*b == q && self.drawn_wire(&a.wire).is_none()) =>
-                    {
-                        return true;
+            if k <= Self::WIRE_WALK_DIRECT {
+                for c in &self.wire_constraints {
+                    #[cfg(test)]
+                    point_fixed_tests::SCANS.with(|n| n.set(n.get() + 1));
+                    match &c.kind {
+                        WireConstraintKind::Fix { p, .. } if p == q => return true,
+                        // Joined to fixed geometry (an included curve's end, a 2D point).
+                        WireConstraintKind::Coincident { a, b }
+                            if (a == q && self.drawn_wire(&b.wire).is_none()) || (b == q && self.drawn_wire(&a.wire).is_none()) =>
+                        {
+                            return true;
+                        }
+                        WireConstraintKind::Coincident { a, b } if a == q && !joined.contains(&b) => joined.push(b),
+                        WireConstraintKind::Coincident { a, b } if b == q && !joined.contains(&a) => joined.push(a),
+                        _ => {}
                     }
-                    WireConstraintKind::Coincident { a, b } if *a == q && !joined.contains(b) => joined.push(b.clone()),
-                    WireConstraintKind::Coincident { a, b } if *b == q && !joined.contains(a) => joined.push(a.clone()),
-                    _ => {}
+                }
+                continue;
+            }
+            let (fixed, adj, visited) = index.get_or_insert_with(|| {
+                let (fixed, adj) = self.wire_joins();
+                (fixed, adj, joined.iter().copied().collect())
+            });
+            if fixed.contains(q) {
+                return true;
+            }
+            for &n in adj.get(q).into_iter().flatten() {
+                if visited.insert(n) {
+                    joined.push(n);
                 }
             }
         }
         false
+    }
+
+    /// The 3D constraints read once for a long [`Sketch::wire_point_fixed`] walk: the points
+    /// fixed on their own (a `Fix`, or joined to fixed geometry: an included curve's end, a 2D
+    /// point) and each point's joined points, in constraint order.
+    fn wire_joins(&self) -> (std::collections::HashSet<&WirePoint>, HashMap<&WirePoint, Vec<&WirePoint>>) {
+        #[cfg(test)]
+        point_fixed_tests::INDEXES.with(|n| n.set(n.get() + 1));
+        let drawn: std::collections::HashSet<&str> =
+            self.wires.iter().filter(|w| w.link.is_none() && !w.fit.is_empty()).map(|w| w.id.as_str()).collect();
+        let (mut fixed, mut adj) = (std::collections::HashSet::new(), HashMap::<_, Vec<_>>::new());
+        for c in &self.wire_constraints {
+            #[cfg(test)]
+            point_fixed_tests::SCANS.with(|n| n.set(n.get() + 1));
+            match &c.kind {
+                WireConstraintKind::Fix { p, .. } => {
+                    fixed.insert(p);
+                }
+                WireConstraintKind::Coincident { a, b } => {
+                    if !drawn.contains(b.wire.as_str()) {
+                        fixed.insert(a);
+                    }
+                    if !drawn.contains(a.wire.as_str()) {
+                        fixed.insert(b);
+                    }
+                    adj.entry(a).or_default().push(b);
+                    adj.entry(b).or_default().push(a);
+                }
+                _ => {}
+            }
+        }
+        (fixed, adj)
     }
 
     /// The driving 3D constraints that hold as the curves are now (no solve): what a move or an
@@ -1523,6 +1631,7 @@ impl Sketch {
         let mut solved: HashMap<usize, Vec3> = HashMap::new();
         let mut rank = 0usize;
         let mut work = 0.0;
+        let mut fillet_cache: Option<(Vec<FilletArc<'_>>, HashSet<WirePoint>, HashMap<usize, Vec<usize>>)> = None;
         // Each group's classes and constraints, for a curve that fails to rebuild below.
         let mut group_of: HashMap<usize, usize> = HashMap::new();
         let mut group_cons: Vec<Vec<String>> = Vec::new();
@@ -1530,7 +1639,7 @@ impl Sketch {
         // The solved groups, counted once every group is solved: the count must not use up
         // the work a later group needs to solve.
         let mut to_count = Vec::new();
-        for members in groups.values() {
+        for (&group_root, members) in &groups {
             let mut vars: Vec<usize> = Vec::new();
             let mut var_of: HashMap<usize, usize> = HashMap::new();
             let mut blocks = Vec::with_capacity(members.len());
@@ -1552,14 +1661,14 @@ impl Sketch {
                         }
                     })
                     .collect();
-                blocks.push(Block::new(id, k, pts));
+                blocks.push(Block::with_kind(Some(id), BlockKind::Constraint(k), pts));
             }
             let n = vars.len().saturating_mul(3);
-            let rows: usize = blocks.iter().map(|b| b.kind.rows(b.pts.len())).sum();
+            let mut rows: usize = blocks.iter().map(|b| b.kind.rows(b.pts.len())).sum();
             for c in &vars {
                 group_of.insert(*c, group_cons.len());
             }
-            group_cons.push(blocks.iter().map(|b| b.id.to_string()).collect());
+            group_cons.push(blocks.iter().filter_map(|b| b.id.map(str::to_string)).collect());
             group_reads.push(
                 members
                     .iter()
@@ -1579,7 +1688,65 @@ impl Sketch {
             }
             if group_reads.last().is_some_and(|reads| reads.iter().any(|c| failed.contains(c))) {
                 rep.ok = false;
-                rep.failing.extend(blocks.iter().map(|b| b.id.to_string()));
+                rep.failing.extend(blocks.iter().filter_map(|b| b.id.map(str::to_string)));
+                failed.extend(vars.iter().copied());
+                continue;
+            }
+            let (fillets, point_constrained, fillets_by_group) = fillet_cache.get_or_insert_with(|| {
+                let fillets = collect_fillets(self, &cons);
+                let point_constrained = collect_point_constrained(&cons);
+                let mut by_group: HashMap<usize, Vec<usize>> = HashMap::new();
+                for (fi, f) in fillets.iter().enumerate() {
+                    let mut group_roots: [Option<usize>; 3] = [None; 3];
+                    for idx in 0..3 {
+                        let Some(s) = slot(&WirePoint { wire: f.arc.to_string(), index: idx }) else { continue };
+                        let Some(&c) = class.get(s) else { continue };
+                        if fixed.contains_key(&c) {
+                            continue;
+                        }
+                        let root = find(&mut gparent, c);
+                        if !group_roots.contains(&Some(root)) {
+                            if let Some(dst) = group_roots.get_mut(idx) {
+                                *dst = Some(root);
+                            }
+                            by_group.entry(root).or_default().push(fi);
+                        }
+                    }
+                }
+                (fillets, point_constrained, by_group)
+            });
+            let group_fillet_indices = fillets_by_group.get(&group_root).map(Vec::as_slice).unwrap_or(&[]);
+            // Hold each filleted arc's midpoint on its chord bisector unless a constraint or drag
+            // already pins it, removing its 1-DOF slide along the circle (#27442).
+            for &fi in group_fillet_indices {
+                let Some(f) = fillets.get(fi) else { continue };
+                let mid = WirePoint { wire: f.arc.to_string(), index: 1 };
+                if point_constrained.contains(&mid) {
+                    continue;
+                }
+                let Some(mid_class) = slot(&mid).and_then(|s| class.get(s).copied()) else { continue };
+                if Some(mid_class) == held_class || fixed.contains_key(&mid_class) || !var_of.contains_key(&mid_class) {
+                    continue;
+                }
+                let pt_of = |index: usize| -> Option<Pt> {
+                    let s = slot(&WirePoint { wire: f.arc.to_string(), index })?;
+                    let c = class.get(s).copied()?;
+                    match fixed.get(&c) {
+                        Some(at) => Some(Pt::At(*at)),
+                        None => var_of.get(&c).copied().map(Pt::Var),
+                    }
+                };
+                if let (Some(p0), Some(p1), Some(p2)) = (pt_of(0), pt_of(1), pt_of(2)) {
+                    blocks.push(Block::with_kind(None, BlockKind::ArcMidpoint, vec![p0, p1, p2]));
+                    rows += 1;
+                }
+            }
+            if rows > MAX_WIRE_ROWS {
+                rep.ok = false;
+                if rep.oversized.unwrap_or(0) <= n {
+                    rep.oversized = Some(n);
+                    rep.oversized_rows = Some(rows);
+                }
                 failed.extend(vars.iter().copied());
                 continue;
             }
@@ -1590,6 +1757,18 @@ impl Sketch {
                 x = lm(&blocks, n, &x0, Some(h), &mut work);
                 if matches!(&x, Lm::Done(x) if !blocks.iter().all(|b| b.holds(x))) {
                     x = Lm::Diverged;
+                }
+            }
+            if matches!(x, Lm::Diverged) && hold_var.is_none() && !blocks.iter().all(|b| b.holds(&x0)) {
+                let mut x_seed = x0.clone();
+                let group_fillets: Vec<&FilletArc<'_>> = group_fillet_indices.iter().filter_map(|&fi| fillets.get(fi)).collect();
+                if seed_fillets(&group_fillets, &cons, &slot, &class, &fixed, &start, &var_of, &mut x_seed) {
+                    let seeded = lm(&blocks, n, &x_seed, None, &mut work);
+                    match &seeded {
+                        Lm::Done(sol) if blocks.iter().all(|b| b.holds(sol)) => x = seeded,
+                        Lm::OutOfTime => x = seeded,
+                        _ => {}
+                    }
                 }
             }
             if matches!(x, Lm::Diverged) {
@@ -1606,12 +1785,12 @@ impl Sketch {
                 }
                 Lm::Done(x) => {
                     rep.ok = false;
-                    rep.failing.extend(blocks.iter().filter(|b| !b.holds(&x)).map(|b| b.id.to_string()));
+                    rep.failing.extend(blocks.iter().filter(|b| !b.holds(&x)).filter_map(|b| b.id.map(str::to_string)));
                     failed.extend(vars.iter().copied());
                 }
                 Lm::Diverged => {
                     rep.ok = false;
-                    rep.failing.extend(blocks.iter().map(|b| b.id.to_string()));
+                    rep.failing.extend(blocks.iter().filter_map(|b| b.id.map(str::to_string)));
                     failed.extend(vars.iter().copied());
                 }
                 // Out of work: this group and the ones after it stay where they are, and their
@@ -1909,7 +2088,7 @@ fn validate_in(sk: &Sketch, ids: &Ids, k: &WireConstraintKind, driven: bool) -> 
         return bad("a 3D curve fixed in the world cannot be held to a component-space model plane".into());
     }
     if let Some(m) = k.model_plane()
-        && !matches!(m.source, crate::LinkSource::Plane { .. } | crate::LinkSource::Face { .. })
+        && !matches!(m.source, crate::LinkSource::Plane { .. } | crate::LinkSource::ConstructionPlane { .. } | crate::LinkSource::Face { .. })
     {
         return bad("a 3D constraint is held to an origin or construction plane or a planar model face".into());
     }
@@ -2231,6 +2410,200 @@ fn nudge(blocks: &[Block], x: &mut [f64], round: usize) -> bool {
     moved
 }
 
+/// A drawn 3D arc rounding the corner between two lines via two Tangent constraints.
+struct FilletArc<'a> {
+    arc: &'a str,
+    line_a: &'a str,
+    end_a: usize,
+    line_b: &'a str,
+    end_b: usize,
+    radius: f64,
+}
+
+/// Drawn 3D arcs tangent to two distinct lines (at `arc_end == 0` and `arc_end == 2`), with
+/// their target radius from `Radius`, propagated across `Equal { arcs: true }`, or the arc's
+/// current radius.
+fn collect_fillets<'a>(sk: &'a Sketch, cons: &[(&str, &'a WireConstraintKind, Vec<Ref>)]) -> Vec<FilletArc<'a>> {
+    let mut radii: HashMap<&'a str, f64> = HashMap::new();
+    let mut seeds: Vec<&'a str> = Vec::new();
+    let mut eq_adj: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+    let mut tangents: HashMap<&'a str, (Option<(&'a str, usize)>, Option<(&'a str, usize)>)> = HashMap::new();
+
+    for (_, k, _) in cons {
+        match k {
+            WireConstraintKind::Radius { arc, value } => {
+                if !radii.contains_key(arc.as_str()) {
+                    seeds.push(arc.as_str());
+                }
+                radii.insert(arc.as_str(), *value);
+            }
+            WireConstraintKind::Equal { a, b, arcs: true } => {
+                eq_adj.entry(a.as_str()).or_default().push(b.as_str());
+                eq_adj.entry(b.as_str()).or_default().push(a.as_str());
+            }
+            WireConstraintKind::Tangent { line, arc, line_end, arc_end } => {
+                let ends = tangents.entry(arc.as_str()).or_insert((None, None));
+                if *arc_end == 0 && ends.0.is_none() {
+                    ends.0 = Some((line.as_str(), *line_end));
+                } else if *arc_end == 2 && ends.1.is_none() {
+                    ends.1 = Some((line.as_str(), *line_end));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut queue: VecDeque<&'a str> = seeds.into();
+    while let Some(arc) = queue.pop_front() {
+        let Some(&r) = radii.get(arc) else { continue };
+        let Some(neighbors) = eq_adj.get(arc) else { continue };
+        for &next in neighbors {
+            if let Entry::Vacant(slot) = radii.entry(next) {
+                slot.insert(r);
+                queue.push_back(next);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for w in sk.wires.iter().filter(|w| w.link.is_none() && w.arc.is_some() && w.fit.len() == 3) {
+        if let Some(&(Some((line_a, end_a)), Some((line_b, end_b)))) = tangents.get(w.id.as_str())
+            && line_a != line_b
+            && let Some(radius) = radii.get(w.id.as_str()).copied().or_else(|| w.arc.map(|a| a.radius))
+        {
+            out.push(FilletArc { arc: w.id.as_str(), line_a, end_a, line_b, end_b, radius });
+        }
+    }
+    out
+}
+
+/// Drawn 3D points directly referenced by a point-level constraint (excluding curve-level
+/// `Tangent`, `Radius`, and `Equal { arcs: true }`).
+fn collect_point_constrained(cons: &[(&str, &WireConstraintKind, Vec<Ref>)]) -> HashSet<WirePoint> {
+    let mut set = HashSet::new();
+    for (_, k, _) in cons {
+        if !matches!(k, WireConstraintKind::Tangent { .. } | WireConstraintKind::Radius { .. } | WireConstraintKind::Equal { arcs: true, .. }) {
+            set.extend(k.points());
+        }
+    }
+    set
+}
+
+/// Re-seed filleted 3D corners from their moved virtual corners and far anchors before LM runs
+/// (#27442), writing only free variables belonging to `var_of`. Returns whether `x_seed` changed.
+#[allow(clippy::too_many_arguments)]
+fn seed_fillets(
+    fillets: &[&FilletArc<'_>],
+    cons: &[(&str, &WireConstraintKind, Vec<Ref>)],
+    slot: &dyn Fn(&WirePoint) -> Option<usize>,
+    class: &[usize],
+    fixed: &HashMap<usize, Vec3>,
+    start: &HashMap<usize, Vec3>,
+    var_of: &HashMap<usize, usize>,
+    x_seed: &mut [f64],
+) -> bool {
+    if fillets.is_empty() {
+        return false;
+    }
+    // Every `PointOnLine` virtual corner candidate indexed by line id: `(class, wire_point, position, is_fixed)`.
+    type OnLine<'b> = (Option<usize>, &'b WirePoint, Vec3, bool);
+    let mut on_lines_by_line: HashMap<&str, Vec<OnLine<'_>>> = HashMap::new();
+    for (_, k, pts) in cons {
+        if let WireConstraintKind::PointOnLine { p, line } = k {
+            match pts.first() {
+                Some(Ref::Slot(s)) => {
+                    let Some(c) = class.get(*s).copied() else { continue };
+                    if let Some(&at) = fixed.get(&c) {
+                        on_lines_by_line.entry(line.as_str()).or_default().push((Some(c), p, at, true));
+                    } else if let Some(&at) = start.get(&c) {
+                        on_lines_by_line.entry(line.as_str()).or_default().push((Some(c), p, at, false));
+                    }
+                }
+                Some(Ref::At(at)) => {
+                    on_lines_by_line.entry(line.as_str()).or_default().push((None, p, *at, true));
+                }
+                None => {}
+            }
+        }
+    }
+    let same_corner =
+        |(c1, p1): (Option<usize>, &WirePoint), (c2, p2): (Option<usize>, &WirePoint)| -> bool { (c1.is_some() && c1 == c2) || p1 == p2 };
+    let mut changed = false;
+    for f in fillets {
+        let arc_in_group = (0..3)
+            .any(|idx| slot(&WirePoint { wire: f.arc.to_string(), index: idx }).and_then(|s| class.get(s)).is_some_and(|c| var_of.contains_key(c)));
+        if !arc_in_group {
+            continue;
+        }
+        let Some(on_a_line) = on_lines_by_line.get(f.line_a) else { continue };
+        let Some(on_b_line) = on_lines_by_line.get(f.line_b) else { continue };
+        // Find the virtual corner shared by `line_a` and `line_b`, preferring a fixed one.
+        let corner = on_a_line
+            .iter()
+            .filter_map(|&(ca, pa, pos_a, fix_a)| {
+                on_b_line.iter().find(|&&(cb, pb, _, _)| same_corner((ca, pa), (cb, pb))).map(|&(_, _, _, fix_b)| (ca, pa, pos_a, fix_a || fix_b))
+            })
+            .max_by_key(|&(_, _, _, is_fix)| is_fix);
+        let Some((c_corner, p_corner, corner_pos, _)) = corner else { continue };
+
+        let far_for = |line_id: &str, corner_end: usize| -> Option<Vec3> {
+            let opp = WirePoint { wire: line_id.to_string(), index: 1 - corner_end };
+            let opp_class = slot(&opp).and_then(|s| class.get(s).copied());
+            if let Some(pos) = opp_class.and_then(|c| fixed.get(&c).copied())
+                && constraint::values::distinct_points(pos, corner_pos, ACCEPT)
+            {
+                return Some(pos);
+            }
+            let candidates = on_lines_by_line.get(line_id).map(Vec::as_slice).unwrap_or(&[]);
+            if let Some(pos) = candidates
+                .iter()
+                .find(|&&(c2, p2, pos2, fix2)| {
+                    fix2 && !same_corner((c_corner, p_corner), (c2, p2)) && constraint::values::distinct_points(pos2, corner_pos, ACCEPT)
+                })
+                .map(|&(_, _, pos2, _)| pos2)
+            {
+                return Some(pos);
+            }
+            if let Some(pos) = opp_class.and_then(|c| start.get(&c).copied())
+                && constraint::values::distinct_points(pos, corner_pos, ACCEPT)
+            {
+                return Some(pos);
+            }
+            candidates
+                .iter()
+                .find(|&&(c2, p2, pos2, _)| {
+                    !same_corner((c_corner, p_corner), (c2, p2)) && constraint::values::distinct_points(pos2, corner_pos, ACCEPT)
+                })
+                .map(|&(_, _, pos2, _)| pos2)
+        };
+
+        let (Some(far_a), Some(far_b)) = (far_for(f.line_a, f.end_a), far_for(f.line_b, f.end_b)) else {
+            continue;
+        };
+        let Ok(([on_a, middle, on_b], _)) = constraint::values::corner_round_fit(corner_pos, far_a, far_b, f.radius) else {
+            continue;
+        };
+        let mut write_var = |wire: &str, index: usize, pos: Vec3| {
+            let Some(s) = slot(&WirePoint { wire: wire.to_string(), index }) else { return };
+            let Some(c) = class.get(s).copied() else { return };
+            let Some(&v) = var_of.get(&c) else { return };
+            if let Some(dst) = x_seed.get_mut(3 * v..3 * v + 3) {
+                let target = xyz(pos);
+                if dst != target {
+                    dst.copy_from_slice(&target);
+                    changed = true;
+                }
+            }
+        };
+        write_var(f.line_a, f.end_a, on_a);
+        write_var(f.arc, 0, on_a);
+        write_var(f.arc, 1, middle);
+        write_var(f.arc, 2, on_b);
+        write_var(f.line_b, f.end_b, on_b);
+    }
+    changed
+}
+
 /// A point's coordinates.
 fn xyz(p: Vec3) -> [f64; 3] {
     [p.x, p.y, p.z]
@@ -2260,3 +2633,7 @@ fn group_rank(blocks: &[Block], n: usize, rows: usize, x: &[f64], work: &mut f64
 #[cfg(test)]
 #[path = "wire_solve_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "wire_point_fixed_tests.rs"]
+mod point_fixed_tests;

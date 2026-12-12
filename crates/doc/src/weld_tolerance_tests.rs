@@ -98,6 +98,51 @@ fn a_butt_s_high_low_follows_iso_5817_row_3_1_and_aws_d1_1() {
 }
 
 #[test]
+fn an_aluminium_weld_follows_iso_10042_rows_1_12_1_13_3_1_and_3_2() {
+    let al = Family::IsoAluminium;
+    let named = |b: Band| b.source.starts_with("ISO 10042:2018");
+    // row 3.2 (617): B 0.5 + 0.1a max 3, C 0.5 + 0.15a max 4, D 1 + 0.2a max 5, no split by t;
+    // refused past D
+    let a = 6.0 / std::f64::consts::SQRT_2;
+    for (level, want) in [(Level::B, 0.5 + 0.1 * a), (Level::C, 0.5 + 0.15 * a), (Level::D, 1.0 + 0.2 * a)] {
+        let b = fillet(al, level, 10.0, 6.0);
+        assert!(close(b.silent, want) && close(b.refused_past.unwrap(), 1.0 + 0.2 * a) && named(b), "{level:?}: {b:?}");
+    }
+    // the caps: a 40 mm leg is a 28.3 mm throat, past every level's cap
+    assert!(close(fillet(al, Level::B, 10.0, 40.0).silent, 3.0));
+    assert!(close(fillet(al, Level::C, 10.0, 40.0).silent, 4.0));
+    assert!(close(fillet(al, Level::C, 10.0, 40.0).refused_past.unwrap(), 5.0));
+    let thin = tolerance(al, Joint::Fillet, Deviation::Gap, Sizes { t: 2.0, a: Some(2.0), ..Sizes::default() }, Level::C).unwrap();
+    assert!(close(thin.silent, 0.8), "no thin-sheet row: {}", thin.silent);
+    // row 1.12 (503): 1.5 mm + B 0.1b max 3, C 0.15b max 4, D 0.3b max 5; outside past D
+    let convex = |b, level| tolerance(al, Joint::Fillet, Deviation::Convexity, Sizes { t: 10.0, b: Some(b), ..Sizes::default() }, level).unwrap();
+    for (level, want) in [(Level::B, 2.3), (Level::C, 2.7), (Level::D, 3.9)] {
+        let b = convex(8.0, level);
+        assert!(close(b.silent, want) && close(b.outside.unwrap(), 3.9) && named(b), "{level:?}: {b:?}");
+    }
+    assert!(close(convex(30.0, Level::B).silent, 3.0) && close(convex(30.0, Level::C).outside.unwrap(), 5.0));
+    // row 1.13 (5213): still short imperfections only, so a whole-length short throat is outside
+    let b = tolerance(al, Joint::Fillet, Deviation::Concavity, Sizes::default(), Level::B).unwrap();
+    assert!(b.outside == Some(ACCURACY) && named(b));
+    // row 3.1 (507): plates B 0.2t max 2, C 0.3t max 4, D 0.4t max 8; circumferential max 4 / 6 / 10
+    let high_low = |t, tube, level| tolerance(al, Joint::Butt, Deviation::Misalignment, Sizes { t, tube, ..Sizes::default() }, level).unwrap();
+    for (t, tube, want) in
+        [(10.0, false, [2.0, 3.0, 4.0]), (40.0, false, [2.0, 4.0, 8.0]), (40.0, true, [4.0, 6.0, 10.0]), (2.0, false, [0.4, 0.6, 0.8])]
+    {
+        for (level, want) in [Level::B, Level::C, Level::D].into_iter().zip(want) {
+            let b = high_low(t, tube, level);
+            assert!(close(b.silent, want) && named(b), "t {t} tube {tube} {level:?}: {}", b.silent);
+        }
+        assert!(close(high_low(t, tube, Level::B).outside.unwrap(), want[2]));
+    }
+    // rows ISO 10042 leaves to the others stay the ISO ones
+    for (joint, deviation) in [(Joint::Butt, Deviation::Tilt), (Joint::Butt, Deviation::Gap), (Joint::Plug, Deviation::Gap)] {
+        let sizes = Sizes { t: 5.0, ..Sizes::default() };
+        assert_eq!(tolerance(al, joint, deviation, sizes, Level::C), tolerance(Family::Iso, joint, deviation, sizes, Level::C));
+    }
+}
+
+#[test]
 fn angles_follow_iso_13920_class_b_and_beam_welds_iso_13919_1() {
     let tilt = |joint, l, level| tolerance(Family::Iso, joint, Deviation::Tilt, Sizes { t: 5.0, l, ..Sizes::default() }, level).unwrap();
     assert!(close(tilt(Joint::Butt, None, Level::C).silent, 0.75));
@@ -143,7 +188,7 @@ fn the_other_rows_read_their_sizes_and_name_their_refusal_point() {
 #[test]
 fn every_band_is_finite_with_a_source() {
     let sizes = Sizes { t: 4.0, a: Some(3.0), reach: Some(4.0), l: Some(300.0), tube: false, b: Some(8.0) };
-    for family in [Family::Iso, Family::Aws] {
+    for family in [Family::Iso, Family::IsoAluminium, Family::Aws] {
         for joint in JOINTS {
             for deviation in Deviation::ALL {
                 for level in [Level::B, Level::C, Level::D] {
@@ -179,5 +224,10 @@ fn keys_and_families() {
     assert_eq!(Family::of("aws_a2_4_2020"), Family::Aws);
     assert_eq!(Family::of("iso2553_2019_a"), Family::Iso);
     assert_eq!(Family::of("iso2553_2019_b"), Family::Iso);
+    // the weld's quality picks ISO 10042's rows in an ISO document only
+    assert_eq!(Family::of_weld("iso2553_2019_a", Some("ISO 10042-B")), Family::IsoAluminium);
+    assert_eq!(Family::of_weld("iso2553_2019_a", Some("ISO 5817-B")), Family::Iso);
+    assert_eq!(Family::of_weld("iso2553_2019_a", None), Family::Iso);
+    assert_eq!(Family::of_weld("aws_a2_4_2020", Some("ISO 10042-C")), Family::Aws);
     assert_eq!(Level::default(), Level::C);
 }

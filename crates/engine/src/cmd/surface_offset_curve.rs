@@ -52,7 +52,3 @@ fn offset_curve(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(OffsetCurveResult { made, deviation: report.deviation, clipped: report.clipped, created: None, param_warnings: Vec::new() })
         .map_err(|e| bad(cmd, e.to_string()))
 }
-
-#[cfg(test)]
-#[path = "surface_offset_curve_tests.rs"]
-mod tests;

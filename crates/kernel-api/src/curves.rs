@@ -4,7 +4,7 @@
 //! values are the record's (`solidcore_record::brep`, `solidcore_record::curve_query`,
 //! `solidcore_record::projection`), so the application holds no kernel type.
 
-use cad_values::{Plane, Seg2, Vec2};
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 pub use solidcore_record::brep::Curve;
 use solidcore_record::brep::Curve2;
 use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlaneSection};
@@ -17,6 +17,37 @@ use crate::Backend;
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct CurveRefused(pub String);
+
+/// One chain of [`Curves::join_bezier_chains`]: its pieces in order, each the index of a given
+/// piece and whether it runs backwards, and the one spline they join into or why they do not.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BezierChain {
+    /// The pieces in the order they run, each with whether it runs backwards.
+    pub pieces: Vec<(usize, bool)>,
+    /// The pieces joined as [`Curves::join_bezier_pieces`] joins them.
+    pub curve: Result<Curve, CurveRefused>,
+}
+
+/// A rational B-spline borrowed for a continuous gap query.
+#[derive(Clone, Copy, Debug)]
+pub struct RationalCurveRef<'a> {
+    pub degree: usize,
+    pub knots: &'a [f64],
+    /// Homogeneous coefficients `[x*w, y*w, z*w, w]`.
+    pub controls: &'a [[f64; 4]],
+}
+
+/// A fitted restriction and the interval it covers on its logical rim.
+pub type RimPiece<'a> = ([f64; 2], RationalCurveRef<'a>);
+
+/// A rim proof refused its input or exhausted the caller's work allowance.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RimError {
+    #[error("invalid spline: {0}")]
+    Invalid(String),
+    #[error("spline too large: {0}")]
+    TooLarge(String),
+}
 
 /// Point and unit tangent sampled along a free curve at a given arc length.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -31,8 +62,90 @@ pub struct CurveSample {
     pub past_end: bool,
 }
 
+/// The elliptical arc a rational quadratic conic runs on: its points are
+/// `center + major cos t + major.perp() ratio sin t` for `t` from `start` to `end`, and
+/// `end < start` runs clockwise. The arc's ends are the conic's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EllipseArc {
+    /// The centre.
+    pub center: Vec2,
+    /// The major semi-axis, as a vector from the centre.
+    pub major: Vec2,
+    /// The minor semi-axis's length over the major's, in (0, 1].
+    pub ratio: f64,
+    /// The starting parameter in radians.
+    pub start: f64,
+    /// The ending parameter in radians, keeping the direction.
+    pub end: f64,
+}
+
+/// How far [`Curves::curve_at`] differentiates a curve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CurveOrder {
+    /// The point only.
+    Point,
+    /// The point and the first derivative along the curve's own parameter.
+    Velocity,
+    /// The point, unit tangent and curvature vector ([`CurveAt::Jet`]).
+    Jet,
+}
+
+/// A curve at one parameter ([`Curves::curve_at`]), as far as the [`CurveOrder`] asked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CurveAt {
+    /// The point.
+    Point(Vec3),
+    /// The point and the first derivative along the curve's parameter.
+    Velocity {
+        /// The point.
+        point: Vec3,
+        /// The first derivative.
+        first: Vec3,
+    },
+    /// The curve's differential geometry.
+    Jet {
+        /// The point.
+        point: Vec3,
+        /// The unit tangent, along the curve's parameter.
+        tangent: Vec3,
+        /// The curvature vector `κ N`, 1/mm: towards the centre of curvature, its length the
+        /// curvature; zero where the curve is straight.
+        curvature: Vec3,
+    },
+}
+
+impl CurveAt {
+    /// The point, whatever the order.
+    pub fn point(&self) -> Vec3 {
+        match *self {
+            CurveAt::Point(point) | CurveAt::Velocity { point, .. } | CurveAt::Jet { point, .. } => point,
+        }
+    }
+}
+
 /// The curves and fitting of one kernel ([`crate::OpKind::Curves`]).
 pub trait Curves: Backend {
+    /// Certify the maximum gap across both complete fitted rims. Each flag reverses the
+    /// corresponding rim. `None` means the given tolerance could not be certified.
+    fn rational_rim_gap(
+        &self,
+        first: &mut dyn ExactSizeIterator<Item = RimPiece<'_>>,
+        second: &mut dyn ExactSizeIterator<Item = RimPiece<'_>>,
+        reversed: [bool; 2],
+        tolerance: f64,
+        work: &mut usize,
+    ) -> Result<Option<f64>, RimError>;
+    /// As [`Self::rational_rim_gap`], against a native unit-domain spline whose
+    /// interior knots need not form Bézier spans. Both queries debit the same caller budget.
+    fn rational_rim_to_native_gap(
+        &self,
+        fitted: &mut dyn ExactSizeIterator<Item = RimPiece<'_>>,
+        native: RationalCurveRef<'_>,
+        reversed: [bool; 2],
+        tolerance: f64,
+        work: &mut usize,
+    ) -> Result<Option<f64>, RimError>;
+
     /// Where each piece (a curve over its interval) crosses `plane`, in the plane's coordinates.
     fn piece_plane_crossings(&self, pieces: &[(&Curve, [f64; 2])], plane: &Plane) -> Result<Vec<Vec2>, CurveRefused>;
     /// Where `curve` over `interval` meets `plane`: lying in it, or its isolated points and parts.
@@ -57,15 +170,31 @@ pub trait Curves: Backend {
     /// circle's angles, a line's fraction). `None` where the two forms cannot be matched.
     fn curve_interval(&self, curve: &Curve, nurbs: Option<&Curve>, interval: [f64; 2]) -> Option<[f64; 2]>;
     fn arc_length(&self, curve: &Curve, interval: Option<[f64; 2]>) -> Result<f64, CurveRefused>;
+    /// Exact length of the whole ellipse about `center` in the plane of unit `normal`, its major
+    /// axis running to `major_end` and its minor radius `minor_radius`.
+    fn ellipse_length_in_plane(&self, center: [f64; 3], major_end: [f64; 3], normal: [f64; 3], minor_radius: f64) -> Result<f64, CurveRefused>;
     /// Sample `curve` over `interval` (or its natural range when `None`) at `distance` arc length
     /// from its start (or from its end when `from_end` is `true`).
     fn point_at_arc_length(&self, curve: &Curve, interval: Option<[f64; 2]>, from_end: bool, distance: f64) -> Result<CurveSample, CurveRefused>;
+    /// `curve` at the parameter `t`, differentiated as far as `order` asks, exactly: closed form
+    /// on a line or conic, the basis functions' own on a spline (weights divided out), the
+    /// segment's on a polyline. `None` where it has no such value there: `t` not finite, a
+    /// vanishing tangent ([`CurveOrder::Jet`]), a traced intersection's derivative
+    /// ([`CurveOrder::Velocity`]). Refused where the kernel cannot evaluate the record.
+    fn curve_at(&self, curve: &Curve, t: f64, order: CurveOrder) -> Result<Option<CurveAt>, CurveRefused>;
     /// What a fit spline of cubic `pieces` certifies against the points `near` its fit points.
     fn fit_spline_bounds(&self, pieces: &[[[f64; 3]; 4]], near: &[(usize, [f64; 3])]) -> Result<FitSplineBounds, CurveRefused>;
     /// How far apart the spline curves `a` and `b` are at the same parameter, at most, over their
     /// common domain: a certified bound, every rounding counted. For a caller that fits a curve
     /// of its own and must know it lies within a tolerance of what it fits.
     fn curve_distance(&self, a: &Curve, b: &Curve) -> Result<f64, CurveRefused>;
+    /// The elliptical arc of the conic from `a` to `b` with control point `apex` and middle
+    /// weight `w` (ends weighted 1), from its conjugate semi-diameters
+    /// `(m - centre) / w` and `(b - m) / sin(acos w)` (`m` the chord's midpoint,
+    /// `centre = m - (apex - m) w² / (1 - w²)`). `None` for a parabola or hyperbola (`w >= 1`),
+    /// a weight within 1e-6 of 1, a degenerate or non-finite conic, or one whose construction the
+    /// kernel cannot certify at its rounding; the caller keeps the conic then.
+    fn conic_ellipse_arc(&self, a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<EllipseArc>;
     /// Planar Bézier `pieces` of one degree (each its control points), each starting where the one
     /// before ends, as the one clamped spline they are with the joints it does not need taken out.
     /// The pieces are joined exactly, each on the knot width that keeps the speed through its
@@ -75,11 +204,20 @@ pub trait Curves: Backend {
     /// spans) the removals are exact but for rounding, and the spline holds as few control points
     /// as its smoothness allows; a corner's knot stays. Its ends do not move.
     fn join_bezier_pieces(&self, pieces: &[Vec<[f64; 2]>], tolerance: f64) -> Result<Curve, CurveRefused>;
-    /// `curve` (a clamped, unweighted spline) with the joints it does not need taken out: at each
-    /// knot held as many times as its degree, copies removed one at a time while the kernel's
-    /// certified bounds of the moves add up to at most `tolerance`. On its own knots, so only
+    /// `curve` (a clamped spline or rational spline) with the joints it does not need taken out: at
+    /// each knot held as many times as its degree, copies removed one at a time while the kernel's
+    /// certified bounds of the moves (a rational curve's bounding its own points, not the
+    /// homogeneous ones) add up to at most `tolerance`. On its own knots, so only
     /// joints the curve crosses with one derivative in its own parameter lose copies.
     fn without_smooth_joints(&self, curve: &Curve, tolerance: f64) -> Result<Curve, CurveRefused>;
+    /// Loose planar Bézier `pieces` of one degree (each its control points, in any order, any
+    /// of them backwards) sorted into the chains that run on smoothly, and each chain joined as
+    /// [`Curves::join_bezier_pieces`] joins it. A piece follows another where one of its ends
+    /// lies within `tolerance` of the other's end and leaves it the way the other arrives (within
+    /// about a microradian), so a chain never turns a corner. The pieces one curve was cut into
+    /// (a profile split into faces, a sketch spline kept as its spans) come back as that curve,
+    /// with as few control points as its smoothness allows; every piece is in one chain.
+    fn join_bezier_chains(&self, pieces: &[Vec<[f64; 2]>], tolerance: f64) -> Vec<BezierChain>;
     /// `curve` (a clamped spline) refitted as a clamped spline of `degree` on `[0, 1]` within
     /// `tolerance` of it at every parameter, through its ends (leaving along `start`, reaching
     /// along `end`, where given), with the certified bound of how far it is from `curve`.

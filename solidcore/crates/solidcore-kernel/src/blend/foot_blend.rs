@@ -63,7 +63,7 @@ use crate::blend::fillet_executive::supported::is_radius_supported;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
-use crate::error::{Failure, Fit, FitMeasure, Result, Site, SolidError, TargetEdge};
+use crate::error::{Bound, Failure, Fit, FitMeasure, Result, Site, SolidError, TargetEdge};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
@@ -178,7 +178,8 @@ pub struct FootStation {
     pub tangent: Vec3,
     /// The feet on support 1 and support 2: solved to rounding, except a foot taken at the
     /// edge of its support's domain (`rim_foot`), which is the support's point there, within
-    /// twice `FOOT_ROOT_GAP` (a micrometre) of the foot its equations name.
+    /// twice `FOOT_ROOT_GAP` (a micrometre) of the foot its equations name: proved where the
+    /// support's NURBS form is the support and the proof decides, otherwise to first order.
     pub feet: [Point3; 2],
     /// Each foot's parameters on its support.
     pub uv: [Point2; 2],
@@ -899,6 +900,18 @@ impl FootBlend {
         Ok(det::atan2(a.cross(b).length(), a.dot(b)))
     }
 
+    /// The root at the middle of the leader, where [`FootBlend::middle_angle`] reads the angle.
+    /// (not upstream, #28032: the point a weld reads its parts' thickness at, on the stretch two
+    /// parts' faces really meet along, where a part ends before the other's edge does.)
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluation.
+    pub fn middle_root(&self, k: &Kernel) -> Result<Point3> {
+        self.root_at(k, self.interval.evaluate(0.5))
+            .map(|(root, _)| root)
+    }
+
     /// Support `i`'s foot at the root `root` (tangent `tangent`) at the leg `z`: from the
     /// root's direction into the face, and, where that misses, from `near`'s foot (the
     /// previous station's). The foot, its parameters and the root's, or why it was missed.
@@ -943,7 +956,7 @@ impl FootBlend {
                 miss = miss.or(Some(MissKind::Stage));
                 continue;
             };
-            match newton(k, surface, root, tangent, b, z, uv, tol)? {
+            match newton(k, surface, &domain, root, tangent, b, z, uv, tol)? {
                 Newton::Found(p, w) => return Ok(Ok((p, w, root_uv))),
                 Newton::WrongSide | Newton::Singular => miss = Some(MissKind::NoToe),
                 // stopped on the edge of the support's domain: the support ends within the leg,
@@ -961,7 +974,8 @@ impl FootBlend {
                         z,
                         tol,
                     };
-                    if let Some((p, w)) = rim_foot(k, surface, &edge, uv)? {
+                    let support = ProofSupport::of(k, surface)?;
+                    if let Some((p, w)) = rim_foot(k, surface, support.as_ref(), &edge, uv)? {
                         return Ok(Ok((p, w, root_uv)));
                     }
                     miss = Some(MissKind::NoToe);
@@ -1082,7 +1096,7 @@ impl FootBlend {
         let Some(start) = dropped(k, surface, &domain, middle, near_foot.or(Some(root_uv)))? else {
             return Ok(Err(MissKind::Stage));
         };
-        match newton(k, surface, root, tangent, b, z, start, tol)? {
+        match newton(k, surface, &domain, root, tangent, b, z, start, tol)? {
             Newton::Found(p, w) if ivl_gap(held, p) <= 1e-8 * size => Ok(Ok((p, w, root_uv))),
             Newton::Found(..) | Newton::WrongSide | Newton::Singular => Ok(Err(off)),
             // stopped on the edge of the support's domain, the foot past it by no more than
@@ -1099,7 +1113,7 @@ impl FootBlend {
                     z,
                     tol,
                 };
-                match rim_foot(k, surface, &edge, uv)? {
+                match rim_foot(k, surface, Some(form), &edge, uv)? {
                     Some((p, w)) if ivl_gap(held, p) <= 1e-8 * size => Ok(Ok((p, w, root_uv))),
                     _ => Ok(Err(off)),
                 }
@@ -1232,7 +1246,7 @@ impl FootBlend {
                         )
                         .or_at(Site { face, ..site(at) });
                         match fit {
-                            Some(size) => f.with_fit(Fit::new(size, FitMeasure::Leg, edge)),
+                            Some(size) => f.with_fit(Fit::closed(size, FitMeasure::Leg, Bound::AtMost, edge)),
                             None => f,
                         }
                     }
@@ -1272,7 +1286,9 @@ impl FootBlend {
                 )
                 .or_at(site(Some(root)));
                 match fit {
-                    Some(size) => f.with_fit(Fit::new(size, FitMeasure::Sagitta, edge)),
+                    Some(size) => {
+                        f.with_fit(Fit::closed(size, FitMeasure::Sagitta, Bound::AtMost, edge))
+                    }
                     None => f,
                 }
             }
@@ -1756,8 +1772,12 @@ impl FootBlend {
             SolidError::Failed(failure) => failure,
             other => return Ok(other),
         };
-        let Some(fit) = failure.fit else {
-            return Ok(SolidError::Failed(failure));
+        // where no size builds, the search runs as for a size of 0, below which it finds none;
+        // an error of its evaluations is returned as for any size
+        let fit = match (failure.fit, failure.none_builds) {
+            (Some(fit), _) => fit,
+            (None, Some(measure)) => Fit::closed(0.0, measure, Bound::AtMost, None),
+            (None, None) => return Ok(SolidError::Failed(failure)),
         };
         let size = match fit.measure {
             FitMeasure::Leg if no_toe => {
@@ -1787,7 +1807,10 @@ impl FootBlend {
                 .min(self.sagitta_that_fits(k, legs, sagitta, within)?),
             _ => fit.size,
         };
-        failure.fit = Some(Fit::new(size, fit.measure, fit.edge));
+        // the same fit at the size found: its bound and whether it is met hold for it too
+        let mut fit = fit;
+        fit.size = size;
+        failure.set_fit(fit);
         Ok(SolidError::Failed(failure))
     }
 
@@ -2475,7 +2498,7 @@ impl FootBlend {
             at: foot,
             ..Site::default()
         })
-        .with_fit(Fit::new(lo, FitMeasure::Leg, edge))
+        .with_fit(Fit::closed(lo, FitMeasure::Leg, Bound::AtMost, edge))
         .into_error())
     }
 
@@ -3558,15 +3581,19 @@ fn check_legs(legs: [f64; 2]) -> Result<()> {
 /// The foot on `surface` in the plane through `root` square to the unit `tangent`, at
 /// distance `z` from `root`, on the branch along the unit direction `b` (square to `tangent`,
 /// into the face): Newton on `F1 = (P - root) . tangent`, `F2 = |P - root|^2 - z^2` in the
-/// surface's parameters, from `uv`.
+/// surface's parameters, from `uv`. A step out of `domain` across a periodic direction's seam
+/// is moved back into it by whole periods ([`wrapped`]; the periods are read only then): the
+/// surface holds its parameters to its domain, so a foot just past the seam would otherwise
+/// be evaluated at the seam at every step and never met (#24180 W80).
 ///
 /// # Errors
 ///
-/// Those of the evaluations.
+/// Those of the evaluations and of the periodicity test.
 #[allow(clippy::too_many_arguments)]
 fn newton(
     k: &Kernel,
     surface: &Surface,
+    domain: &Extent2d,
     root: Point3,
     tangent: Vec3,
     b: Vec3,
@@ -3577,6 +3604,7 @@ fn newton(
     let mut uv = uv;
     let mut residual = f64::INFINITY;
     let mut step = f64::INFINITY;
+    let mut periods: Option<[Option<f64>; 2]> = None;
     for _ in 0..NEWTON_STEPS {
         let d = surface.evaluate(k, uv, 1, 1, EvaluateFlags::default())?;
         let (Some(&p), Some(&du), Some(&dv)) = (
@@ -3606,6 +3634,14 @@ fn newton(
         let sv = (a11 * f2 - a21 * f1) / det;
         step = det::hypot(su, sv);
         uv = Point2::new(uv.x - su, uv.y - sv);
+        let (lo, hi) = (domain.min(), domain.max());
+        if uv.x < lo.x || uv.x > hi.x || uv.y < lo.y || uv.y > hi.y {
+            let periods = match periods {
+                Some(p) => p,
+                None => *periods.insert(periods_of(k, surface, domain)?),
+            };
+            uv = wrapped(domain, periods, uv);
+        }
     }
     Ok(Newton::NotConverged { residual, step, uv })
 }
@@ -3643,26 +3679,37 @@ struct RimEdge<'a> {
 /// root at an end of the edge can lie past the face's end by that much, and its foot with it.
 ///
 /// The point returned is the support's point at `uv` held to the domain. It is not judged by
-/// how nearly it meets the foot's equations but by how far it is from the foot they name:
-/// their Newton correction from that point, as a length on the support (`|S_u su + S_v sv|`),
-/// is that distance to first order, the remainder of the order of its square over the leg.
-/// The point is the foot only where the root is off the support by at most
-/// [`FOOT_ROOT_GAP`], that correction is at most twice the root's gap plus the solve's
-/// tolerance (the gap moves the foot by as much; the factor is the margin for the two not
-/// being parallel), and the point lies on the face's side. So a foot taken here is within
-/// `2 FOOT_ROOT_GAP + tol` of the equations' foot, a bound a caller can rely on
-/// ([`FootStation::feet`]); a foot further past the edge is no toe, as before. Inside the
-/// domain the feet stay solved to rounding: this reads only the edge.
+/// how nearly it meets the foot's equations but by how far it is from the foot they name,
+/// and that distance is enclosed, not estimated: the foot is proved on the support's NURBS
+/// form `support` (whose end pieces go on past the domain, where this foot lies) by
+/// Krawczyk's test about the point's place on the form, which holds the equations' only
+/// foot near the point in a box; the form is enclosed over that box and the distance is the
+/// largest from the point to that enclosure, rounding included. The point is the foot only
+/// where the root is off the support by at most [`FOOT_ROOT_GAP`], that distance is at most
+/// twice the root's gap plus the solve's tolerance (the gap moves the foot by as much; the
+/// factor is the margin for the two not being parallel) plus the enclosure's own spread (the
+/// form's rounding, a few nanometres on a plane's wide net), that distance is at most
+/// `2 FOOT_ROOT_GAP + tol`, and the point lies on the face's side. So a foot taken here on a
+/// proof is within `2 FOOT_ROOT_GAP + tol` of the equations' foot, a bound a caller can rely
+/// on ([`FootStation::feet`]); a foot whose proved enclosure is further off, and a foot further
+/// past the edge, are no toe, as before. Where the proof cannot decide (a support with no
+/// NURBS form, or whose form is only a net near it ([`form_is_the_surface`]), a point not
+/// placed on the form, no box held by the test, or the box not enclosed), the foot is judged
+/// by its Newton correction, as before the proof ([`rim_foot_estimated`]), so a weld that
+/// built before still builds. Inside the domain the feet stay solved to rounding:
+/// this reads only the edge.
 ///
 /// # Errors
 ///
-/// Those of the evaluations.
+/// Those of the evaluations and the enclosures.
 fn rim_foot(
     k: &Kernel,
     surface: &Surface,
+    support: Option<&ProofSupport>,
     edge: &RimEdge<'_>,
     uv: Point2,
 ) -> Result<Option<(Point3, Point2)>> {
+    use crate::blend::fillet_section::series::V3;
     let Some(on) = surface
         .evaluate(k, edge.root_uv, 0, 0, EvaluateFlags::default())?
         .first()
@@ -3677,6 +3724,101 @@ fn rim_foot(
     }
     let (lo, hi) = (edge.domain.min(), edge.domain.max());
     let uv = Point2::new(uv.x.max(lo.x).min(hi.x), uv.y.max(lo.y).min(hi.y));
+    let Some(p) = surface
+        .evaluate(k, uv, 0, 0, EvaluateFlags::default())?
+        .first()
+        .and_then(|r| r.first())
+        .copied()
+    else {
+        return Ok(None);
+    };
+    if (p - edge.root).dot(edge.b) <= 0.0 {
+        return Ok(None);
+    }
+    // where the proof cannot decide (no form, or a form that is only near the face), the
+    // foot is judged as before the proof came: by its Newton correction
+    let support = match support {
+        Some(s) if form_is_the_surface(k, surface)? => s,
+        _ => return rim_foot_estimated(k, surface, edge, uv, gap),
+    };
+    // so too where the point cannot be placed on the form, the test holds no box, or the box
+    // cannot be enclosed: the proof has not decided, so the foot is not refused for it
+    let Some(x0) = support.place(k, p, None)? else {
+        return rim_foot_estimated(k, surface, edge, uv, gap);
+    };
+    // the foot's equations on the form, `w = S − e`: `G₁ = w·e′`, `G₂ = |w|² − z²`
+    let root = V3::<Ivl>::from_vec3(Vec3::new(edge.root.x, edge.root.y, edge.root.z));
+    let tangent = V3::<Ivl>::from_vec3(edge.tangent);
+    let zz = Ivl::from(edge.z) * Ivl::from(edge.z);
+    let two = Ivl::from(2.0);
+    let read = |x: [Ivl; 2]| -> Result<Option<[V3<Ivl>; 3]>> {
+        Ok(support
+            .partials(x, 1)?
+            .map(|s| [isub(s.at(0, 0), root), s.at(1, 0), s.at(0, 1)]))
+    };
+    let value = |x: [Ivl; 2]| -> Result<Option<[Ivl; 2]>> {
+        Ok(read(x)?.map(|[w, _, _]| [idot(w, tangent), idot(w, w) - zz]))
+    };
+    let jacobian = |x: [Ivl; 2]| -> Result<Option<[[Ivl; 2]; 2]>> {
+        Ok(read(x)?.map(|[w, su, sv]| {
+            [
+                [idot(su, tangent), two * idot(w, su)],
+                [idot(sv, tangent), two * idot(w, sv)],
+            ]
+        }))
+    };
+    let Some((held, _)) = krawczyk_about([x0.x, x0.y], &value, &jacobian)? else {
+        return rim_foot_estimated(k, surface, edge, uv, gap);
+    };
+    let Some(foot) = support.partials(held, 0)? else {
+        return rim_foot_estimated(k, surface, edge, uv, gap);
+    };
+    // the largest distance from the point to the foot the equations name, enclosed, and how
+    // wide the form's own enclosure of the foot is (its rounding: a plane's form is a wide net)
+    let foot = foot.at(0, 0);
+    let off = ivl_off(foot, p);
+    let (_, spread) = ivl_mid(foot);
+    let near = off.is_finite()
+        && off <= 2.0 * gap + edge.tol + spread
+        && off <= 2.0 * FOOT_ROOT_GAP + edge.tol;
+    Ok(near.then_some((p, uv)))
+}
+
+/// Whether `surface`'s NURBS form ([`ProofSupport::of`]) is the surface itself, to rounding,
+/// so that a foot proved on the form is a foot on the surface. A procedural blend's form and
+/// a ball patch's are their nets, only near their definitions (a procedural blend's within
+/// its bound): near a tangency a foot on the net can lie farther from the definition's foot
+/// than that bound, so [`rim_foot`] proves no foot on them (it estimates it instead).
+///
+/// # Errors
+///
+/// Those of reading the surface's kind.
+fn form_is_the_surface(k: &Kernel, surface: &Surface) -> Result<bool> {
+    use crate::surface::surface::SurfaceKind;
+    Ok(!matches!(
+        surface.kind_with_nurb(k)?,
+        SurfaceKind::ProceduralBlend(_) | SurfaceKind::BallPatch(_)
+    ))
+}
+
+/// [`rim_foot`] where the foot cannot be proved on a form that is the face: the point at
+/// `uv` (already held to the domain) is judged by the foot's Newton correction from it, as
+/// a length on the support (`|S_u su + S_v sv|`), which is its distance from the foot the
+/// equations name to first order, the remainder of the order of its square over the leg.
+/// It is the foot where that correction is at most twice the root's `gap` plus the solve's
+/// tolerance and the point lies on the face's side. This is the check rim feet had before
+/// the proof, kept so that welds on such faces build as they did.
+///
+/// # Errors
+///
+/// Those of the evaluation.
+fn rim_foot_estimated(
+    k: &Kernel,
+    surface: &Surface,
+    edge: &RimEdge<'_>,
+    uv: Point2,
+    gap: f64,
+) -> Result<Option<(Point3, Point2)>> {
     let d = surface.evaluate(k, uv, 1, 1, EvaluateFlags::default())?;
     let (Some(&p), Some(&du), Some(&dv)) = (
         d.first().and_then(|r| r.first()),
@@ -4658,7 +4800,6 @@ impl FootBlend {
         use crate::blend::fillet_cliff_overflow::{face_of_loop, LoopCurve};
         use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
         use crate::surface::plane::Plane;
-
         let [lo, hi] = span;
         let (a, b) = (self.interval.min(), self.interval.max());
         let gap = 1e-12 * (1.0 + a.abs().max(b.abs()));
@@ -5150,10 +5291,19 @@ fn rung_off_support(
 /// tube's seam) has its parameters on one side of it: the face's domain is the samples' box
 /// in a periodic direction (the natural domain otherwise, or where the box spans a period).
 ///
+/// A strip that crosses the support's seam (its box does not fit in the natural domain
+/// however it is moved by whole periods: a strip whose end runs across the seam at a slant)
+/// is built on the support turned about its own axis so that its seam lies in the middle of
+/// the strip's gap ([`seam_into_widest_gap`]): the same surface, its parameter starting
+/// elsewhere, and the strip's samples taken again on it (#24180 W80). A support of a kind that
+/// cannot be turned so keeps the natural domain, as before.
+///
 /// # Errors
 ///
-/// A defect where a sample does not drop onto the support; those of the samples and the face
-/// construction.
+/// A defect where a sample does not drop onto the support; those of the samples, of the
+/// turn and of the face construction.
+///
+/// [`seam_into_widest_gap`]: crate::surface::step_seam::seam_into_widest_gap
 fn strip_face(
     k: &mut Kernel,
     body: &mut Brep,
@@ -5161,6 +5311,36 @@ fn strip_face(
     lp: Vec<crate::blend::fillet_cliff_overflow::LoopCurve>,
     start: Point2,
 ) -> Result<FaceId> {
+    let (mut uvs, mut domain, across) = strip_samples(k, &surface, &lp, Some(start))?;
+    let mut surface = surface;
+    if across {
+        if let Some(turned) = seam_away(k, &surface, &lp)? {
+            let (again, over, still) = strip_samples(k, &turned, &lp, None)?;
+            if !still {
+                (uvs, domain, surface) = (again, over, turned);
+            }
+        }
+    }
+    // the turn by the samples' winding and the face construction: `face_of_loop`'s
+    crate::blend::fillet_cliff_overflow::face_over_uv_loop(k, body, surface, lp, &uvs, &domain)?
+        .ok_or_else(|| defect("making a bead face from its boundary curves returned no face, though the call succeeded"))
+}
+
+/// The samples of the loop `lp` on `surface` that [`strip_face`] builds the strip's face
+/// from, dropped each near the one before from `start` (the first one dropped with no guess
+/// where none is given), with a periodic direction's jumps taken out; the strip's own domain;
+/// and whether the samples cross the seam in a periodic direction (their box does not fit in
+/// the natural domain, which is then the domain there).
+///
+/// # Errors
+///
+/// A defect where a sample does not drop onto the support; those of the samples.
+fn strip_samples(
+    k: &Kernel,
+    surface: &Surface,
+    lp: &[crate::blend::fillet_cliff_overflow::LoopCurve],
+    start: Option<Point2>,
+) -> Result<(Vec<Point2>, Extent2d, bool)> {
     use crate::nurbs::b_spline_surface::SurfParamType;
     use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     let natural = surface.natural_uv_domain_with_nurb(k)?;
@@ -5184,7 +5364,7 @@ fn strip_face(
     };
     let mut uvs: Vec<Point2> = Vec::new();
     let mut prev = start;
-    for c in &lp {
+    for c in lp {
         let ivl = c.curve.natural_interval();
         let mut along = Vec::with_capacity(9);
         for i in 0..=8 {
@@ -5198,18 +5378,21 @@ fn strip_face(
         }
         let count = along.len().saturating_sub(1);
         for &p in along.iter().take(count) {
-            let guess = Point2::new(wrap(prev.x, lo.x, pu), wrap(prev.y, lo.y, pv));
-            let Some(uv) = dropped(k, &surface, &natural, p, Some(guess))? else {
+            let guess = prev.map(|q| Point2::new(wrap(q.x, lo.x, pu), wrap(q.y, lo.y, pv)));
+            let Some(uv) = dropped(k, surface, &natural, p, guess)? else {
                 return Err(defect("dropping a point of a bead face's boundary curve onto that face's surface found no parameter, though the curve was built on it"));
             };
-            let uv = Point2::new(unwrap(uv.x, prev.x, pu), unwrap(uv.y, prev.y, pv));
+            let uv = match prev {
+                Some(q) => Point2::new(unwrap(uv.x, q.x, pu), unwrap(uv.y, q.y, pv)),
+                None => uv,
+            };
             uvs.push(uv);
-            prev = uv;
+            prev = Some(uv);
         }
     }
     // the strip's own domain in a periodic direction: its samples' box moved by whole periods
     // into the natural domain, a little wider, inside it; the natural domain where the box
-    // does not fit in it (a strip across the seam)
+    // does not fit in it (a strip across the seam), told as such
     let span = |get: fn(&Point2) -> f64, period: Option<f64>, (nlo, nhi): (f64, f64)| {
         let (mut a, mut b) = (f64::INFINITY, f64::NEG_INFINITY);
         for uv in &uvs {
@@ -5226,24 +5409,55 @@ fn strip_face(
                 let (a, b) = (a + shift, b + shift);
                 let slack = 1e-9 * p;
                 if a < nlo - slack || b > nhi + slack {
-                    return (nlo, nhi);
+                    return ((nlo, nhi), true);
                 }
                 // a twentieth of the period's free part on each side keeps the strip's
                 // boundary off the edge of its own domain; the two margins together take a
                 // tenth of the free part, so they never meet round the period. Chosen, not
                 // derived
                 let m = 0.05 * (p - (b - a));
-                ((a - m).max(nlo), (b + m).min(nhi))
+                (((a - m).max(nlo), (b + m).min(nhi)), false)
             }
-            _ => (nlo, nhi),
+            _ => ((nlo, nhi), false),
         }
     };
-    let (u0, u1) = span(|uv| uv.x, pu, (lo.x, hi.x));
-    let (v0, v1) = span(|uv| uv.y, pv, (lo.y, hi.y));
+    let ((u0, u1), across_u) = span(|uv| uv.x, pu, (lo.x, hi.x));
+    let ((v0, v1), across_v) = span(|uv| uv.y, pv, (lo.y, hi.y));
     let domain = Extent2d::from_bounds(u0, v0, u1, v1);
-    // the turn by the samples' winding and the face construction: `face_of_loop`'s
-    crate::blend::fillet_cliff_overflow::face_over_uv_loop(k, body, surface, lp, &uvs, &domain)?
-        .ok_or_else(|| defect("making a bead face from its boundary curves returned no face, though the call succeeded"))
+    Ok((uvs, domain, across_u || across_v))
+}
+
+/// `surface` turned about its own axis so that its seam lies in the middle of the gap the
+/// loop `lp` leaves round it ([`seam_into_widest_gap`], to the weld's fit tolerance, which
+/// the loop's fitted curves keep to the surface), or `None` where it does not move (no gap)
+/// or the surface is of a kind that is not turned so (not closed about an axis).
+///
+/// # Errors
+///
+/// Those of the turn other than its refusal of the surface or of the loop.
+///
+/// [`seam_into_widest_gap`]: crate::surface::step_seam::seam_into_widest_gap
+fn seam_away(
+    k: &Kernel,
+    surface: &Surface,
+    lp: &[crate::blend::fillet_cliff_overflow::LoopCurve],
+) -> Result<Option<Surface>> {
+    use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    use crate::surface::step_seam::seam_into_widest_gap;
+    use crate::surface::step_window::BoundaryEdge;
+    let edges: Vec<BoundaryEdge<'_>> = lp
+        .iter()
+        .map(|c| BoundaryEdge {
+            curve: &c.curve,
+            interval: c.curve.natural_interval(),
+            forward: c.orient != OrientType::Opposite,
+        })
+        .collect();
+    match seam_into_widest_gap(k, surface, &[edges], &[], None, WELD_FIT_TOLERANCE) {
+        Ok(placed) => Ok(placed.u.angle.map(|_| placed.surface)),
+        Err(SolidError::InvalidInput { .. } | SolidError::Unsupported { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Closes the weld bead faces added to `body` ([`FootBlend::add_span`]): stitched within
@@ -5258,7 +5472,11 @@ pub fn close_bead_body(k: &mut Kernel, body: &mut Brep, tol: f64) -> Result<()> 
     use crate::topology::brep::p3::{orient_trimmed_surfaces, with_kernel_callbacks};
     use crate::topology::topology_traverser::Marks;
     let tolerance = body.tolerance().max(tol);
-    let stitched = crate::topology::brep::p4::stitch_faces(k, body, tolerance, None, false)?;
+    // (T349: the bead's new trims are proved closing at the largest gap, about a second each
+    // otherwise: `Caches::close_trim_proofs_at_largest_gap`)
+    let stitched = k.with_trim_proofs_closed_at_largest_gap(|k| {
+        crate::topology::brep::p4::stitch_faces(k, body, tolerance, None, false)
+    })?;
     let mut open = stitched.lamina_edges != 0;
     if !open {
         let oriented = with_kernel_callbacks(k, body, |k, b, env| {
@@ -5878,6 +6096,154 @@ mod tests {
         assert!((w.x - 0.3).abs() <= 1e-12 && w.y == 1.5, "{w:?}");
         let w = wrapped(&domain, periodic_u, Point2::new(-0.5, 0.2));
         assert!((w.x - (tau - 0.5)).abs() <= 1e-12, "{w:?}");
+    }
+
+    /// A foot past the edge of its support's domain is taken at the edge only where its
+    /// distance from the foot the equations name is proved within twice the root's gap plus
+    /// the solve's tolerance (and the form's own rounding): a plane whose domain ends `past`
+    /// short of the foot at the leg 5 from a root `gap` above the plane. Taken a tenth of a
+    /// micrometre past with the root as far off, refused three times as far past and with the
+    /// root off by more than `FOOT_ROOT_GAP`. With no NURBS form to prove it on, the foot is
+    /// judged by its Newton correction, as before the proof: taken and refused alike.
+    #[test]
+    fn a_foot_past_the_face_s_edge_is_taken_only_where_it_is_proved_near() {
+        use super::{rim_foot, ProofSupport, RimEdge, FOOT_ROOT_GAP};
+        use crate::geom::vector3d::{Point3, Vec3};
+        use crate::kernel::{Kernel, KernelOptions};
+        use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+        use crate::surface::plane::Plane;
+        use crate::surface::surface::Surface;
+        let k = Kernel::new(&KernelOptions::default());
+        let n = Vec3::new(0.0, 0.0, 1.0);
+        let surface = Surface::from(Plane::from_normal(Point3::ZERO, n));
+        let at = |u: f64, v: f64| {
+            surface
+                .evaluate(&k, Point2::new(u, v), 0, 0, EvaluateFlags::default())
+                .unwrap()[0][0]
+        };
+        let origin = at(0.0, 0.0);
+        let du = at(1.0, 0.0) - origin;
+        let scale = du.length();
+        let b = du.unitize().unwrap();
+        let tangent = n.cross(b);
+        let z = 5.0;
+        let tol = 1e-11 * (1.0 + z);
+        let support = ProofSupport::of(&k, &surface).unwrap();
+        assert!(support.is_some(), "a plane has a NURBS form");
+        let take = |gap: f64, past: f64, support: Option<&ProofSupport>| {
+            let root = origin + n * gap;
+            let reach = (z * z - gap * gap).sqrt();
+            let end = (reach - past) / scale;
+            let domain = Extent2d::from_bounds(-10.0 / scale, -10.0, end, 10.0);
+            let edge = RimEdge {
+                domain: &domain,
+                root,
+                root_uv: Point2::new(0.0, 0.0),
+                tangent,
+                b,
+                z,
+                tol,
+            };
+            let got = rim_foot(&k, &surface, support, &edge, Point2::new(end + 1.0, 0.0)).unwrap();
+            got.map(|(p, uv)| (p, uv, origin + b * reach))
+        };
+        let gap = 1e-7;
+        let Some((p, uv, foot)) = take(gap, gap, support.as_ref()) else {
+            panic!("past by the root's gap: not taken");
+        };
+        assert!(p.distance(foot) <= 2.0 * gap + tol, "{p:?} {foot:?}");
+        assert!(
+            p.distance(foot) <= 2.0 * FOOT_ROOT_GAP + tol,
+            "{p:?} {foot:?}"
+        );
+        assert!(uv.y == 0.0, "{uv:?}");
+        let Some((p, _, foot)) = take(gap, gap, None) else {
+            panic!("no form: the estimate did not take it");
+        };
+        assert!(p.distance(foot) <= 2.0 * gap + tol, "{p:?} {foot:?}");
+        assert!(
+            take(gap, 3.0 * gap, support.as_ref()).is_none(),
+            "past by more than twice the gap"
+        );
+        assert!(
+            take(gap, 3.0 * gap, None).is_none(),
+            "no form, past by more than twice the gap"
+        );
+        assert!(
+            take(2.0 * FOOT_ROOT_GAP, gap, support.as_ref()).is_none(),
+            "the root off the support"
+        );
+    }
+
+    /// A foot just past a procedural blend's edge still lands: the blend's NURBS form is its
+    /// net, only near its definition, so the foot is not proved on it but judged by its Newton
+    /// correction, as before the proof. The root is a tenth of a micrometre off the blend at
+    /// the middle of its domain, the foot on the far u edge at the same v, and the domain ends
+    /// that far short of the foot: taken, near the foot; three times as far short: refused. A
+    /// plane's form is the plane, so its feet are proved.
+    #[test]
+    fn a_foot_just_past_a_procedural_blend_s_edge_still_lands() {
+        use super::{form_is_the_surface, rim_foot, ProofSupport, RimEdge};
+        use crate::geom::vector3d::{Point3, Vec3};
+        use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+        use crate::surface::plane::Plane;
+        use crate::surface::surface::Surface;
+        let (k, pb) = crate::surface::extend::test_support::round_blend(1, true);
+        let blend = Surface::from(pb);
+        let support = ProofSupport::of(&k, &blend).unwrap();
+        assert!(support.is_some(), "a procedural blend has a form: its net");
+        assert!(
+            !form_is_the_surface(&k, &blend).unwrap(),
+            "its net is not it"
+        );
+        let plane = Surface::from(Plane::from_normal(Point3::ZERO, Vec3::new(0.0, 0.0, 1.0)));
+        assert!(
+            form_is_the_surface(&k, &plane).unwrap(),
+            "a plane's form is the plane"
+        );
+        let natural = blend.natural_uv_domain_with_nurb(&k).unwrap();
+        let (lo, hi) = (natural.min(), natural.max());
+        let jet = |uv: Point2| {
+            let d = blend
+                .evaluate(&k, uv, 1, 1, EvaluateFlags::default())
+                .unwrap();
+            (d[0][0], d[1][0], d[0][1])
+        };
+        let v = 0.5 * (lo.y + hi.y);
+        let root_uv = Point2::new(0.5 * (lo.x + hi.x), v);
+        let foot_uv = Point2::new(hi.x, v);
+        let (on, ru, rv) = jet(root_uv);
+        let (foot, fu, _) = jet(foot_uv);
+        let gap = 1e-7;
+        let root = on + ru.cross(rv).unitize().unwrap() * gap;
+        // the foot's equations hold at `foot`: `|foot − root| = z`, `(foot − root)·tangent = 0`
+        let w = foot - root;
+        let z = w.length();
+        let b = w.unitize().unwrap();
+        let tangent = (rv - b * rv.dot(b)).unitize().unwrap();
+        let tol = 1e-11 * (1.0 + root.max_dimension() + z);
+        let take = |past: f64| {
+            let domain = Extent2d::from_bounds(lo.x, lo.y, hi.x - past / fu.length(), hi.y);
+            let edge = RimEdge {
+                domain: &domain,
+                root,
+                root_uv,
+                tangent,
+                b,
+                z,
+                tol,
+            };
+            rim_foot(&k, &blend, support.as_ref(), &edge, foot_uv).unwrap()
+        };
+        let Some((p, uv)) = take(gap) else {
+            panic!("a foot just past a procedural blend's edge did not land");
+        };
+        assert!(p.distance(foot) <= 2.0 * gap + tol, "{p:?} {foot:?}");
+        assert!(uv.x < hi.x && uv.y == v, "{uv:?}");
+        assert!(
+            take(3.0 * gap).is_none(),
+            "past by three times the root's gap"
+        );
     }
 
     /// The quarter circle's weight at its middle control point.
@@ -6702,9 +7068,24 @@ impl ProofSupport {
         x: [Ivl; 2],
         lk: usize,
     ) -> Result<Option<crate::blend::fillet_section::station::Partials<Ivl>>> {
+        self.partials_shifted(x, lk, None)
+    }
+
+    /// [`ProofSupport::partials`] of the form moved by `−about` where given: the partials of
+    /// `S − about` (`nurbs_partials_over_piece_about`), those of order above 0 the same as
+    /// `S`'s. About a point near the box they are far narrower on a rational form far from the
+    /// origin (T348): the quotient's terms are of the size of `S − about`, not of `S`'s
+    /// distance from the origin.
+    fn partials_shifted(
+        &self,
+        x: [Ivl; 2],
+        lk: usize,
+        about: Option<[f64; 3]>,
+    ) -> Result<Option<crate::blend::fillet_section::station::Partials<Ivl>>> {
         use crate::blend::fillet_section::certificate::{
             knot_cuts, nurbs_partials_over_piece, partials_hull,
         };
+        use crate::geom::nurbs_enclosure::nurbs_partials_over_piece_about;
         let cn = &self.cn;
         // one direction's parts with their pieces: (from, to, piece)
         let parts = |iv: Ivl,
@@ -6761,7 +7142,11 @@ impl ProofSupport {
         let mut out = None;
         for &(a0, a1, ku) in &us {
             for &(b0, b1, kv) in &vs {
-                let part = match nurbs_partials_over_piece(cn, ku, kv, a0, a1, b0, b1, lk) {
+                let part = match about {
+                    None => nurbs_partials_over_piece(cn, ku, kv, a0, a1, b0, b1, lk),
+                    Some(o) => nurbs_partials_over_piece_about(cn, ku, kv, a0, a1, b0, b1, lk, o),
+                };
+                let part = match part {
                     Ok(p) => p,
                     Err(e) if e.is_cancelled() => return Err(e),
                     Err(_) => return Ok(None),
@@ -6774,6 +7159,30 @@ impl ProofSupport {
         }
         Ok(out)
     }
+}
+
+/// The joint's point at `t`, the point the feet's proofs enclose the joint and the support
+/// about (T348): their `S − e` is then `(S − o) − (e − o)`, whose enclosures are of the size of
+/// the leg, not of the joint's distance from the origin. About the origin they widened with
+/// that distance until a joint far from it ran out of halvings ("the blend could not be
+/// certified within its tolerance in the work allowed"). `None` where it is not finite.
+///
+/// # Errors
+///
+/// As [`curve_derivs_over`](crate::blend::fillet_section::certificate::curve_derivs_over).
+fn joint_point(
+    leader: &crate::blend::fillet_section::certificate::NurbsCurve,
+    t: f64,
+) -> Result<Option<[f64; 3]>> {
+    use crate::blend::fillet_section::certificate::curve_derivs_over;
+    let Some(o) = curve_derivs_over(leader, Ivl::from(t), 0, None)?
+        .first()
+        .copied()
+    else {
+        return Ok(None);
+    };
+    let about = [o.x.mid(), o.y.mid(), o.z.mid()];
+    Ok(about.iter().all(|c| c.is_finite()).then_some(about))
 }
 
 /// `w`, its rate `w′` along the path, `S_u` and `S_v`, and `w` at the piece's middle, as
@@ -7858,7 +8267,7 @@ impl FootBlend {
     /// stretch of the edge); [`BlendFailure::NotCertified`], with no size, where its sign is
     /// not decided over a piece after the halvings; those of the evaluations.
     fn prove_rise(&self, k: &Kernel, segment: [f64; 2]) -> Result<()> {
-        use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
+        use crate::blend::fillet_section::certificate::{curve_derivs_over_about, NurbsCurve};
         let [one, two] = &self.sides;
         let (Some(first), Some(second)) = (
             ProofSupport::of(k, &one.surface)?,
@@ -7886,7 +8295,13 @@ impl FootBlend {
                 self.root_normal_over(k, &second, &leader, lo, hi)?,
             );
             let sign = if let (Some(n1), Some(n2)) = normals {
-                let over = curve_derivs_over(&leader, Ivl::new(lo, hi), 1, None)?;
+                // the rate alone, enclosed about the piece's joint point ([`joint_point`])
+                let Some(about) = joint_point(&leader, 0.5 * (lo + hi))? else {
+                    return Err(defect(
+                        "the leader's point at a piece of its own interval is not finite",
+                    ));
+                };
+                let over = curve_derivs_over_about(&leader, Ivl::new(lo, hi), 1, None, about)?;
                 let Some(&d) = over.get(1) else {
                     return Err(defect("the leader's derivatives over a piece of its own interval came back without the first"));
                 };
@@ -7950,8 +8365,11 @@ impl FootBlend {
         let Some(held) = Self::root_box(k, support, leader, [from, to], [lo, hi])? else {
             return Ok(None);
         };
+        let Some(about) = joint_point(leader, 0.5 * (lo + hi))? else {
+            return Ok(None);
+        };
         Ok(support
-            .partials(held, 1)?
+            .partials_shifted(held, 1, Some(about))?
             .map(|p| icross(p.at(1, 0), p.at(0, 1))))
     }
 
@@ -7977,7 +8395,7 @@ impl FootBlend {
         ends: [Point3; 2],
         piece: [f64; 2],
     ) -> Result<Option<[Ivl; 2]>> {
-        use crate::blend::fillet_section::certificate::curve_derivs_over;
+        use crate::blend::fillet_section::certificate::curve_derivs_over_about;
         use crate::blend::fillet_section::series::V3;
         use crate::geom::krawczyk::{inverse_of_columns2, krawczyk_region};
         let ([from, to], [lo, hi]) = (ends, piece);
@@ -7996,15 +8414,19 @@ impl FootBlend {
         let dt = Ivl::new(lo, hi) - Ivl::from(tm);
         let mid = [0.5 * (ua.x + ub.x), 0.5 * (ua.y + ub.y)];
         let slope = [(ub.x - ua.x) / span, (ub.y - ua.y) / span];
-        let at_mid = curve_derivs_over(leader, Ivl::from(tm), 1, None)?;
-        let over = curve_derivs_over(leader, Ivl::new(lo, hi), 1, None)?;
+        // the joint and the support about the joint's point at t̃ ([`joint_point`])
+        let Some(about) = joint_point(leader, tm)? else {
+            return Ok(None);
+        };
+        let at_mid = curve_derivs_over_about(leader, Ivl::from(tm), 1, None, about)?;
+        let over = curve_derivs_over_about(leader, Ivl::new(lo, hi), 1, None, about)?;
         let (Some(&em), Some(&rate_e)) = (at_mid.first(), over.get(1)) else {
             return Ok(None);
         };
         let [m0, m1] = mid.map(Ivl::from);
         let [s0, s1] = slope.map(Ivl::from);
         // the two fixed directions: the form's partials at the path's middle
-        let Some(here) = support.partials([m0, m1], 1)? else {
+        let Some(here) = support.partials_shifted([m0, m1], 1, Some(about))? else {
             return Ok(None);
         };
         let fixed = |v: V3<Ivl>| V3 {
@@ -8027,11 +8449,11 @@ impl FootBlend {
         // box the path sweeps with δ
         let centred = |delta: [Ivl; 2]| -> Result<Option<[V3<Ivl>; 4]>> {
             let [d0, d1] = delta;
-            let Some(at) = support.partials([m0 + d0, m1 + d1], 0)? else {
+            let Some(at) = support.partials_shifted([m0 + d0, m1 + d1], 0, Some(about))? else {
                 return Ok(None);
             };
             let swept = [m0 + d0 + s0 * dt, m1 + d1 + s1 * dt];
-            let Some(p) = support.partials(swept, 1)? else {
+            let Some(p) = support.partials_shifted(swept, 1, Some(about))? else {
                 return Ok(None);
             };
             let (su, sv) = (p.at(1, 0), p.at(0, 1));
@@ -8094,7 +8516,7 @@ impl FootBlend {
         fb: Point3,
         guess: &mut Option<Point2>,
     ) -> Result<Option<ProvedPiece>> {
-        use crate::blend::fillet_section::certificate::curve_derivs_over;
+        use crate::blend::fillet_section::certificate::curve_derivs_over_about;
         use crate::blend::fillet_section::series::V3;
         use crate::geom::krawczyk::{inverse_of_columns2, krawczyk_region};
         // the feet on the form, the second placed near the first (one side of a seam)
@@ -8125,8 +8547,11 @@ impl FootBlend {
         }
         let mid = [0.5 * (ua.x + ub.x), 0.5 * (ua.y + ub.y)];
         let slope = [(ub.x - ua.x) / span, (ub.y - ua.y) / span];
-        let at_mid = curve_derivs_over(leader, Ivl::from(tm), 1, None)?;
-        let over = curve_derivs_over(leader, Ivl::new(lo, hi), 2, None)?;
+        let Some(about) = joint_point(leader, tm)? else {
+            return Ok(None);
+        };
+        let at_mid = curve_derivs_over_about(leader, Ivl::from(tm), 1, None, about)?;
+        let over = curve_derivs_over_about(leader, Ivl::new(lo, hi), 2, None, about)?;
         let (Some(&em), Some(&dm), Some(&d), Some(&dd)) =
             (at_mid.first(), at_mid.get(1), over.get(1), over.get(2))
         else {
@@ -8148,12 +8573,12 @@ impl FootBlend {
         // first partials over the box x(T) + δ they are read on; and w at t̃
         let centred = |delta: [Ivl; 2]| -> Result<Option<Centred>> {
             let [d0, d1] = delta;
-            let Some(here) = support.partials([m0 + d0, m1 + d1], 0)? else {
+            let Some(here) = support.partials_shifted([m0 + d0, m1 + d1], 0, Some(about))? else {
                 return Ok(None);
             };
             let [s0, s1] = s;
             let swept = [m0 + d0 + s0 * dt, m1 + d1 + s1 * dt];
-            let Some(p) = support.partials(swept, 1)? else {
+            let Some(p) = support.partials_shifted(swept, 1, Some(about))? else {
                 return Ok(None);
             };
             let (su, sv) = (p.at(1, 0), p.at(0, 1));
@@ -8261,7 +8686,7 @@ impl FootBlend {
         foot: PiecePath,
         mut cover: Option<&mut StripCover>,
     ) -> Result<Option<crate::blend::fillet_section::series::V3<Ivl>>> {
-        use crate::blend::fillet_section::certificate::curve_derivs_over;
+        use crate::blend::fillet_section::certificate::curve_derivs_over_about;
         use crate::blend::fillet_section::series::{v_add, v_scale, v_sub, V3};
         let Some(side) = self.sides.get(i) else {
             return Ok(None);
@@ -8287,8 +8712,13 @@ impl FootBlend {
         let mr = [0.5 * (ra.x + rb.x), 0.5 * (ra.y + rb.y)];
         let [mr0, mr1] = mr;
         let sr = [(rb.x - ra.x) / span, (rb.y - ra.y) / span];
-        let at_mid = curve_derivs_over(leader, Ivl::from(tm), 1, None)?;
-        let over = curve_derivs_over(leader, Ivl::new(lo, hi), 2, None)?;
+        // the joint and the support about the joint's point at t̃ ([`joint_point`]): the gap
+        // and every test below read only differences and partials of order above 0
+        let Some(about) = joint_point(leader, tm)? else {
+            return Ok(None);
+        };
+        let at_mid = curve_derivs_over_about(leader, Ivl::from(tm), 1, None, about)?;
+        let over = curve_derivs_over_about(leader, Ivl::new(lo, hi), 2, None, about)?;
         let (Some(&em), Some(&dm), Some(&d), Some(&dd)) =
             (at_mid.first(), at_mid.get(1), over.get(1), over.get(2))
         else {
@@ -8297,8 +8727,10 @@ impl FootBlend {
         let [m0, m1] = mr.map(Ivl::from);
         let [s0, s1] = sr.map(Ivl::from);
         let path = [m0 + s0 * dt, m1 + s1 * dt];
-        let (Some(pm), Some(pr)) = (support.partials([m0, m1], 1)?, support.partials(path, 2)?)
-        else {
+        let (Some(pm), Some(pr)) = (
+            support.partials_shifted([m0, m1], 1, Some(about))?,
+            support.partials_shifted(path, 2, Some(about))?,
+        ) else {
             return Ok(None);
         };
         // the gap S(r(t)) − e(t), to second order about t̃ (to first, the root's travel along
@@ -8406,7 +8838,7 @@ impl FootBlend {
         let lift = |y: [Ivl; 2]| -> Result<Option<[V3<Ivl>; 3]>> {
             let [y0, y1] = y;
             Ok(support
-                .partials([p0 + reach * y0, p1 + reach * y1], 1)?
+                .partials_shifted([p0 + reach * y0, p1 + reach * y1], 1, Some(about))?
                 .map(|p| {
                     let (su, sv) = (p.at(1, 0), p.at(0, 1));
                     let w = v_add(lifted_gap, v_add(v_scale(su, y0), v_scale(sv, y1)));
@@ -8445,16 +8877,18 @@ impl FootBlend {
             };
             c.boxes.push(([lo, hi], q.at(0, 0)));
             // nearer the root than `start`, the strip's points are within `start` of `e(t)`
+            // (`over` is `e − about`: the cover holds the points themselves)
             let Some(&e) = over.first() else {
                 return Ok(None);
             };
             let ball = Ivl::new(-start, start);
+            let [ox, oy, oz] = about.map(Ivl::from);
             c.boxes.push((
                 [lo, hi],
                 V3 {
-                    x: e.x + ball,
-                    y: e.y + ball,
-                    z: e.z + ball,
+                    x: e.x + ox + ball,
+                    y: e.y + oy + ball,
+                    z: e.z + oz + ball,
                 },
             ));
         }
@@ -8566,15 +9000,19 @@ impl FootBlend {
         along: [f64; 2],
         out: [f64; 2],
     ) -> Result<Option<([Ivl; 2], [Ivl; 2])>> {
-        use crate::blend::fillet_section::certificate::curve_derivs_over;
+        use crate::blend::fillet_section::certificate::curve_derivs_over_about;
         use crate::blend::fillet_section::series::{v_add, v_scale, V3};
         let [lo, hi] = t;
         let [r0, r1] = r;
         let dt = Ivl::new(lo, hi) - Ivl::from(tm);
         let rho = Ivl::new(r0, r1);
         let dr = rho - Ivl::from(rm);
-        let at_mid = curve_derivs_over(leader, Ivl::from(tm), 1, None)?;
-        let over = curve_derivs_over(leader, Ivl::new(lo, hi), 2, None)?;
+        // the joint and the support about the joint's point at t̃ ([`joint_point`])
+        let Some(about) = joint_point(leader, tm)? else {
+            return Ok(None);
+        };
+        let at_mid = curve_derivs_over_about(leader, Ivl::from(tm), 1, None, about)?;
+        let over = curve_derivs_over_about(leader, Ivl::new(lo, hi), 2, None, about)?;
         let (Some(&em), Some(&dm), Some(&d), Some(&dd)) =
             (at_mid.first(), at_mid.get(1), over.get(1), over.get(2))
         else {
@@ -8588,11 +9026,11 @@ impl FootBlend {
         // joint and out along the leg; S's first partials over the swept box; w at (t̃, rm)
         let centred = |delta: [Ivl; 2]| -> Result<Option<[V3<Ivl>; 6]>> {
             let [d0, d1] = delta;
-            let Some(here) = support.partials([m0 + d0, m1 + d1], 0)? else {
+            let Some(here) = support.partials_shifted([m0 + d0, m1 + d1], 0, Some(about))? else {
                 return Ok(None);
             };
             let swept = [m0 + d0 + s0 * dt + q0 * dr, m1 + d1 + s1 * dt + q1 * dr];
-            let Some(p) = support.partials(swept, 1)? else {
+            let Some(p) = support.partials_shifted(swept, 1, Some(about))? else {
                 return Ok(None);
             };
             let (su, sv) = (p.at(1, 0), p.at(0, 1));
@@ -9125,7 +9563,7 @@ impl FootBlend {
         sagitta: f64,
         tol: f64,
     ) -> Result<Chord> {
-        use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
+        use crate::blend::fillet_section::certificate::{curve_derivs_over_about, NurbsCurve};
         use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
         use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceData};
         let leader = NurbsCurve::of(&self.leader)?;
@@ -9155,7 +9593,15 @@ impl FootBlend {
                 let Some(feet) = self.feet_series(k, legs, lo, hi)? else {
                     return Ok(Chord::NotEnclosed);
                 };
-                let d = curve_derivs_over(&leader, Ivl::new(lo, hi), FEET_SERIES_ORDER + 1, None)?;
+                // the leader's rates alone are read: enclosed about c₀ (T348), as narrow far
+                // from the origin as near it
+                let d = curve_derivs_over_about(
+                    &leader,
+                    Ivl::new(lo, hi),
+                    FEET_SERIES_ORDER + 1,
+                    None,
+                    [about.x, about.y, about.z],
+                )?;
                 // a span too long for its rows' enclosure: more stations
                 let Some(r) = arc_rows_series(&feet, &d, side, sagitta, about)? else {
                     return Ok(Chord::Over(f64::INFINITY));
@@ -9317,7 +9763,7 @@ fn foot_series_over(
     x: [Ivl; 2],
     w0: crate::blend::fillet_section::series::V3<Ivl>,
 ) -> Result<Option<FootSeries>> {
-    use crate::blend::fillet_section::certificate::curve_derivs_over;
+    use crate::blend::fillet_section::certificate::curve_derivs_over_about;
     use crate::blend::fillet_section::series::{Ser, Trunc, VSer, V3};
     use crate::geom::krawczyk::inverse_of_columns2;
     const N: usize = FEET_SERIES_ORDER;
@@ -9327,10 +9773,15 @@ fn foot_series_over(
         y: Ivl::from(0.0),
         z: Ivl::from(0.0),
     };
-    let Some(p) = support.partials(x, N)? else {
+    // the form and the leader about the joint's point at t's middle ([`joint_point`]): `w`
+    // reads their difference; the foot's own series has the point added back below
+    let Some(about) = joint_point(leader, t.mid())? else {
         return Ok(None);
     };
-    let d = curve_derivs_over(leader, t, N + 1, None)?;
+    let Some(p) = support.partials_shifted(x, N, Some(about))? else {
+        return Ok(None);
+    };
+    let d = curve_derivs_over_about(leader, t, N + 1, None, about)?;
     // the leader e and its rate e′ as series: e_k = D_k / k!, e′_k = D_(k+1) / k!
     let mut e = VSer::constant(zero);
     let mut de = VSer::constant(zero);
@@ -9439,6 +9890,15 @@ fn foot_series_over(
             x: sx.at(kk, 0),
             y: sy.at(kk, 0),
             z: sz.at(kk, 0),
+        };
+    }
+    // the foot itself: `S − about` plus `about`
+    if let Some(o) = out.first_mut() {
+        let [ax, ay, az] = about.map(Ivl::from);
+        *o = V3 {
+            x: o.x + ax,
+            y: o.y + ay,
+            z: o.z + az,
         };
     }
     Ok(Some(out))

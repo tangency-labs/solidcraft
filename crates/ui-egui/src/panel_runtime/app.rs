@@ -591,6 +591,10 @@ impl AppPanelRuntime {
         }
         Ok(())
     }
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn desktop_adapter(&self) -> Option<super::DesktopNativeAdapter> {
+        self.desktop.clone()
+    }
 
     /// `drawn`: the windows that drew the open menu (#19364).
     #[cfg(not(target_arch = "wasm32"))]
@@ -1541,6 +1545,17 @@ pub(crate) fn tick_app(app: &mut crate::SolveApp, ctx: &egui::Context) {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn show_desktop_windows(app: &mut crate::SolveApp, ctx: &egui::Context) {
+    if super::production::document_stale(app)
+        && let Err(reason) = super::production::refresh_production(app)
+        && let Some(integration) = &mut app.panel_runtime
+    {
+        integration.last_error = Some(reason);
+    }
+    if let Err(reason) = super::plugin::refresh_document_if_stale(app)
+        && let Some(integration) = &mut app.panel_runtime
+    {
+        integration.last_error = Some(reason);
+    }
     let Some(mut integration) = app.panel_runtime.take() else { return };
     let enabled = !crate::ui_kit::Container::modal_input_blocked(ctx);
     let mut drawn = Vec::new();
@@ -1779,14 +1794,20 @@ impl crate::SolveApp {
         let force_opaque = self.services.reduce_transparency.as_ref().and_then(|read| read(true)) == Some(true);
         let direction = crate::i18n::panel_direction(&self.preferences.language);
         let shortcuts = crate::keymap::panel_shortcuts(self);
+        let axis_home = crate::viewport::axis_home(self, ui.ctx(), render_domain, &chrome);
         if visible {
             self.shell.cards = cards;
             self.shell.status_bar = status_bar;
         }
-        // Home can open a document after the services tick. Bind the restored panel
-        // visibility to that document before the host delivers its lifecycle events.
+        // Home can open a document, or the app bar can switch tabs, after the
+        // services tick. Refresh the document snapshots before the host reconciles
+        // so docked and popped-out panels stay available on the switch frame.
         let restoring = self.panel_runtime.as_ref().and_then(|runtime| runtime.preferences.as_ref()).is_some_and(|prefs| prefs.pending.is_some());
-        let refresh = if restoring { super::production::refresh_production(self) } else { Ok(()) };
+        let refresh = if restoring || super::production::document_stale(self) {
+            super::production::refresh_production(self).and_then(|()| super::plugin::refresh_document_if_stale(self))
+        } else {
+            super::plugin::refresh_document_if_stale(self)
+        };
         match &mut self.panel_runtime {
             Some(integration) => {
                 let result = (|| {
@@ -1796,6 +1817,7 @@ impl crate::SolveApp {
                     if let Some(host) = &mut integration.host {
                         host.note_egui_context(ui.ctx(), force_opaque);
                         host.set_gap(gap)?;
+                        host.set_keep_clear(axis_home.map(|home| home.0), axis_home.map(|home| home.1));
                     }
                     integration.prepare_host_in_domain(&self.session, logical_rect(render_domain), logical_rect(placement), &chrome)
                 })();
@@ -1855,6 +1877,7 @@ impl crate::SolveApp {
         self.shell.browser = None;
         self.shell.history = None;
         self.shell.workspace_panels.clear();
+        crate::review_pins::register(self);
         self.publish_tab_accent(ui.ctx());
         crate::browser::publish_row_prefs(self, ui.ctx());
         let prepared = self.prepare_workspace_panels(ui, render_domain, true);
@@ -1914,6 +1937,7 @@ impl crate::SolveApp {
             crate::drawing_workspace::chrome(self, ui, render_domain);
         }
         crate::drawing_workspace::show_add_sheet(self, ui.ctx());
+        crate::drawing_workspace::tool_card(self, ui.ctx());
         if self.panel_runtime.as_ref().is_some_and(|integration| integration.production.is_some()) && !self.preferences.agent_chat_popped {
             crate::agent_chat::finish_shared(self, ui.ctx());
         }

@@ -4,20 +4,30 @@
 //! line is stroked in, where a board's drilled hole reaches, whether a path runs through a
 //! profile's inside, and a sketch plane's normal and points
 //! as a sketch solver holds them.
+// The stub build answers without reading the arguments.
+#![cfg_attr(not(feature = "solidcore"), allow(unused_variables))]
 
+use solidcraft_kernel_api::OpKind;
+#[cfg(feature = "solidcore")]
+use solidcraft_kernel_api::Planar;
 use solidcraft_kernel_api::record::{Loop2, Plane, Vec2, Vec3};
-use solidcraft_kernel_api::{OpKind, Planar};
 
 pub use solidcraft_kernel_api::planar::PlanarRefused;
 
+#[cfg(not(feature = "solidcore"))]
+use crate::stub::{NO_KERNEL, unanswered};
 use crate::{Which, which};
+#[cfg(feature = "solidcore")]
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// The unit direction from `from` to `to`; `None` where they coincide or are not finite.
 #[must_use]
 pub fn unit_between(from: [f64; 2], to: [f64; 2]) -> Option<[f64; 2]> {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.unit_between(from, to),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -26,7 +36,10 @@ pub fn unit_between(from: [f64; 2], to: [f64; 2]) -> Option<[f64; 2]> {
 #[must_use]
 pub fn left_normal_between(from: [f64; 2], to: [f64; 2]) -> Option<[f64; 2]> {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.left_normal_between(from, to),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -35,7 +48,10 @@ pub fn left_normal_between(from: [f64; 2], to: [f64; 2]) -> Option<[f64; 2]> {
 #[must_use]
 pub fn tangent_arc_centre(from: [f64; 2], other: [f64; 2], dir: [f64; 2]) -> Option<([f64; 2], f64)> {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.tangent_arc_centre(from, other, dir),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -44,7 +60,10 @@ pub fn tangent_arc_centre(from: [f64; 2], other: [f64; 2], dir: [f64; 2]) -> Opt
 #[must_use]
 pub fn bisector_centre(start: [f64; 2], end: [f64; 2], p: [f64; 2]) -> Option<[f64; 2]> {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.bisector_centre(start, end, p),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -53,7 +72,10 @@ pub fn bisector_centre(start: [f64; 2], end: [f64; 2], p: [f64; 2]) -> Option<[f
 #[must_use]
 pub fn is_square_to_radius(centre: [f64; 2], p: [f64; 2], dir: [f64; 2]) -> bool {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.is_square_to_radius(centre, p, dir),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("planar::is_square_to_radius", false),
     }
 }
 
@@ -62,7 +84,10 @@ pub fn is_square_to_radius(centre: [f64; 2], p: [f64; 2], dir: [f64; 2]) -> bool
 #[must_use]
 pub fn on_line(p: [f64; 2], origin: [f64; 2], dir: [f64; 2], tol: f64) -> bool {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.on_line(p, origin, dir, tol),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("planar::on_line", false),
     }
 }
 
@@ -70,7 +95,10 @@ pub fn on_line(p: [f64; 2], origin: [f64; 2], dir: [f64; 2], tol: f64) -> bool {
 #[must_use]
 pub fn circumcentre(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<[f64; 2]> {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.circumcentre(a, b, c),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -82,7 +110,10 @@ pub fn circumcentre(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<[f64; 2]> {
 #[must_use]
 pub fn lines_on_circle(lines: &[[[f64; 2]; 2]], tol: f64) -> Option<([f64; 2], f64)> {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.lines_on_circle(lines, tol),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -91,7 +122,10 @@ pub fn lines_on_circle(lines: &[[[f64; 2]; 2]], tol: f64) -> Option<([f64; 2], f
 #[must_use]
 pub fn three_point_circle(s: [f64; 2], e: [f64; 2], t: [f64; 2]) -> Option<([f64; 2], f64, f64)> {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.three_point_circle(s, e, t),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -101,7 +135,10 @@ pub fn three_point_circle(s: [f64; 2], e: [f64; 2], t: [f64; 2]) -> Option<([f64
 #[must_use]
 pub fn arc_third_point(s: [f64; 2], e: [f64; 2], h: [f64; 2], radius: Option<f64>, sweep: Option<f64>) -> Option<[f64; 2]> {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.arc_third_point(s, e, h, radius, sweep),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -109,7 +146,10 @@ pub fn arc_third_point(s: [f64; 2], e: [f64; 2], h: [f64; 2], radius: Option<f64
 #[must_use]
 pub fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.distance(a, b),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("planar::distance", f64::NAN),
     }
 }
 
@@ -119,7 +159,10 @@ pub fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
 #[must_use]
 pub fn left_side_along_line(a: [f64; 2], b: [f64; 2], p: [f64; 2], q: [f64; 2], tol: f64) -> Option<bool> {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.left_side_along_line(a, b, p, q, tol),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -130,7 +173,25 @@ pub fn left_side_along_line(a: [f64; 2], b: [f64; 2], p: [f64; 2], q: [f64; 2], 
 #[must_use]
 pub fn left_side_inside_circle(centre: [f64; 2], radius: f64, sweep: f64, c: [f64; 2], r: f64, tol: f64) -> Option<bool> {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.left_side_inside_circle(centre, radius, sweep, c, r, tol),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// The middle of the shorter piece the circle about `c` of radius `r` is cut into by a crossing `x`
+/// and its mirror image across the line from `c` towards `toward`: the piece that faces `toward`
+/// when the crossings lie within a right angle of it, else the one facing away. Where two circles
+/// cross, the piece of one inside the other faces the other's centre. `None` where `toward` is on
+/// `c`.
+#[must_use]
+pub fn shorter_piece_middle(c: [f64; 2], r: f64, toward: [f64; 2], x: [f64; 2]) -> Option<[f64; 2]> {
+    match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.shorter_piece_middle(c, r, toward, x),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -142,7 +203,10 @@ pub fn left_side_inside_circle(centre: [f64; 2], radius: f64, sweep: f64, c: [f6
 /// The kernel's refusal, in its words.
 pub fn joint_turn(before: [f64; 2], after: [f64; 2]) -> Result<f64, PlanarRefused> {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.joint_turn(before, after),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(PlanarRefused(NO_KERNEL.into())),
     }
 }
 
@@ -151,7 +215,10 @@ pub fn joint_turn(before: [f64; 2], after: [f64; 2]) -> Result<f64, PlanarRefuse
 #[must_use]
 pub fn inside_corner_arcs(outline: &Loop2) -> Vec<bool> {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.inside_corner_arcs(outline),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("planar::inside_corner_arcs", Vec::new()),
     }
 }
 
@@ -160,7 +227,10 @@ pub fn inside_corner_arcs(outline: &Loop2) -> Vec<bool> {
 #[must_use]
 pub fn is_open(outline: &Loop2) -> bool {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.is_open(outline),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("planar::is_open", false),
     }
 }
 
@@ -171,7 +241,10 @@ pub fn is_open(outline: &Loop2) -> bool {
 #[must_use]
 pub fn reach_through_box(end: Vec3, toward: Vec3, sections: &[[Vec3; 4]], rect: [Vec3; 4]) -> Option<f64> {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.reach_through_box(end, toward, sections, rect),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -186,7 +259,10 @@ pub fn reach_through_box(end: Vec3, toward: Vec3, sections: &[[Vec3; 4]], rect: 
 /// radius for a bar the end lies in.
 pub fn reach_through_rounds(end: Vec3, toward: Vec3, sections: &[[Vec3; 4]], rounds: &[(Vec3, Vec3, f64)], most: f64) -> Result<f64, PlanarRefused> {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.reach_through_rounds(end, toward, sections, rounds, most),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(PlanarRefused(NO_KERNEL.into())),
     }
 }
 
@@ -198,7 +274,10 @@ pub fn reach_through_rounds(end: Vec3, toward: Vec3, sections: &[[Vec3; 4]], rou
 #[must_use]
 pub fn path_runs_inside(path: &[[f64; 2]], regions: &[Vec<Vec<[f64; 2]>>], margin: f64) -> bool {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.path_runs_inside(path, regions, margin),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("planar::path_runs_inside", false),
     }
 }
 
@@ -207,7 +286,10 @@ pub fn path_runs_inside(path: &[[f64; 2]], regions: &[Vec<Vec<[f64; 2]>>], margi
 #[must_use]
 pub fn circle_points(c: Vec3, x: Vec3, y: Vec3, radius: f64, from: f64) -> [Vec3; 3] {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.circle_points(c, x, y, radius, from),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("planar::circle_points", [Vec3::new(f64::NAN, f64::NAN, f64::NAN); 3]),
     }
 }
 
@@ -216,7 +298,10 @@ pub fn circle_points(c: Vec3, x: Vec3, y: Vec3, radius: f64, from: f64) -> [Vec3
 #[must_use]
 pub fn arc_circle_points(c: [f64; 2], start: [f64; 2], plane: &Plane) -> [Vec3; 3] {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.arc_circle_points(c, start, plane),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("planar::arc_circle_points", [Vec3::new(f64::NAN, f64::NAN, f64::NAN); 3]),
     }
 }
 
@@ -224,7 +309,10 @@ pub fn arc_circle_points(c: [f64; 2], start: [f64; 2], plane: &Plane) -> [Vec3; 
 #[must_use]
 pub fn same_plane(a: &Plane, b: &Plane) -> bool {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.same_plane(a, b),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("planar::same_plane", false),
     }
 }
 
@@ -232,7 +320,10 @@ pub fn same_plane(a: &Plane, b: &Plane) -> bool {
 #[must_use]
 pub fn plane_normal(plane: &Plane) -> Vec3 {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.plane_normal(plane),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("planar::plane_normal", Vec3::new(f64::NAN, f64::NAN, f64::NAN)),
     }
 }
 
@@ -240,6 +331,9 @@ pub fn plane_normal(plane: &Plane) -> Vec3 {
 #[must_use]
 pub fn plane_point(plane: &Plane, point: Vec2) -> Vec3 {
     match which(OpKind::Planar) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.plane_point(plane, point),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("planar::plane_point", Vec3::new(f64::NAN, f64::NAN, f64::NAN)),
     }
 }

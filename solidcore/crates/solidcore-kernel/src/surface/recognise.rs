@@ -19,8 +19,9 @@
 //!   to the axis (a cylinder), any line (a cone), a circle (a torus).
 //!
 //! The first candidate, in that order, that holds every sample within the screening tolerance
-//! names the kind. Where the form has that kind's standard structure (rational quadratic
-//! circles), [`AnalyticSupport::derive`] reads the exact numbers and frame off its control
+//! with numbers within [`NUMBERS_REL`] of the form's size names the kind. Where the form has
+//! that kind's standard structure (rational quadratic circles), [`AnalyticSupport::derive`]
+//! reads the exact numbers and frame off its control
 //! points; otherwise the fitted numbers stand. Either is then proved on the form: [`lies_on`]
 //! (the form is the shape to the rounding of its stored points, `exact`), or, failing that,
 //! every point of a grid of at least four samples per control point and direction within the
@@ -107,6 +108,19 @@ const GRID: usize = 12;
 /// lie on its shape to the rounding of evaluating the form (a few hundred ulps of its size),
 /// and the fitted numbers are that close, far inside this.
 const SCREEN_REL: f64 = 1e-9;
+
+/// The largest multiple of the form's size a fitted number may be (#30527). A number past it
+/// has an ulp of its own above the smallest screening tolerance (`SCREEN_REL * size`): the
+/// rounding of the number alone then exceeds what a candidate must hold every sample to, so
+/// it can hold them only through the cancellation of its equation, not geometry — a cubic
+/// Bezier profile extruded and turned about an axis came back an exact torus of major radius
+/// 1.4e17 and minor radius 6.1e18 on a 100 mm patch, and a loft wall a cylinder of radius
+/// 1.6e19. A least-squares fit of such numbers is ill-conditioned: the meridian or normal
+/// data is degenerate enough for the solution to run away, and the cancellation in the
+/// implicit equation (which grows with the fourth power of a torus's radii) swallows the
+/// residual. The limit is `2^52 * SCREEN_REL` (~4.5e6), rounded down to 1e6; a comparison
+/// with it is false for NaN and infinite, which a run-away fit also produces.
+const NUMBERS_REL: f64 = 1e6;
 
 /// The analytic surface `s` is within `tol`: its own kind and numbers when it is a plane,
 /// cylinder, cone, sphere or torus, else the one its NURBS form is ([`analytic_of_form`]).
@@ -263,10 +277,29 @@ impl Samples {
         self.points.iter().all(|p| at_most(a.distance(*p), tol))
     }
 
+    /// Whether `a`'s numbers are within [`NUMBERS_REL`] of the samples' scale (see the
+    /// constant's derivation): a plane's origin is a sample point, the rest are a centre or
+    /// axis point measured from the samples' centroid, and the radii.
+    fn sane(&self, a: &Implicit) -> bool {
+        let d = NUMBERS_REL * self.size;
+        let near = |p: Vec3| (p - self.centroid).length() <= d;
+        match a {
+            Implicit::Plane { .. } => true,
+            Implicit::Sphere { centre, radius } => near(*centre) && *radius <= d,
+            Implicit::Cone { origin, radius, .. } => near(*origin) && *radius <= d,
+            Implicit::Torus {
+                centre,
+                major,
+                minor,
+                ..
+            } => near(*centre) && *major <= d && *minor <= d,
+        }
+    }
+
     /// The first of a plane, sphere, cylinder, cone or torus that holds every sample within
-    /// `tol`.
+    /// `tol` and whose numbers are within [`NUMBERS_REL`] of the samples' scale.
     fn fit(&self, tol: f64) -> Result<Option<Implicit>> {
-        let fits = |a: Implicit| self.holds(&a, tol).then_some(a);
+        let fits = |a: Implicit| (self.sane(&a) && self.holds(&a, tol)).then_some(a);
         if let Some(a) = self.plane().and_then(fits) {
             return Ok(Some(a));
         }

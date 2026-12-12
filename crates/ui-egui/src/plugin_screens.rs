@@ -907,6 +907,7 @@ fn corners(app: &SolveApp, plugin: &str, aspect: f32) -> Result<Placement, Strin
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use serde_json::json;
 
     fn app() -> crate::SolveApp {
@@ -942,7 +943,7 @@ mod tests {
         assert_eq!(placement.tiles.len(), super::CURVED_TILES[0] * super::CURVED_TILES[1]);
         for (corners, _) in &placement.tiles {
             for [x, y, _] in corners {
-                let r = x.hypot(*y);
+                let r = x.det_hypot(*y);
                 assert!((50.0..50.5).contains(&r), "a corner {r} mm from the axis, not on the side");
             }
         }

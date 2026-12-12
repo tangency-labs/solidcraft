@@ -388,6 +388,66 @@ fn a_revolution_form_validates_its_angle_without_limiting_its_profile_parameter(
     }
 }
 
+/// A revolution placed far from the world origin keeps its form on its axis (#27204): a half
+/// ellipse (10 across, 12.5 along) turned about the axis k = (0.768, -0.576, 0.28) through the
+/// centre C = (1e5, -2e5, 5e4). The record's origin is the foot of the world origin on that
+/// axis, C - (C·k) k with C·k = 76 800 + 115 200 + 14 000 = 206 000, so (-58 208, -81 344,
+/// -7 680), 206 000 mm along the axis from the profile. Every ring of the form's net is the
+/// profile turned about the axis: the pole control points of every ring are the poles
+/// C ∓ 12.5 k, and each equator arc's end points lie 10 from C, to the rounding of
+/// coordinates near 2.2e5 (an ulp is 2.9e-11), not to the 1e-12 lean of the frame's x axis
+/// times that 206 000 mm.
+#[test]
+fn a_revolution_far_from_the_origin_keeps_its_poles_on_its_axis() {
+    let c = Vec3::new(1.0e5, -2.0e5, 5.0e4);
+    let k = Vec3::new(0.768, -0.576, 0.28);
+    // Square to k: 0.6 · 0.768 - 0.8 · 0.576 = 0.
+    let x0 = Vec3::new(0.6, 0.8, 0.0);
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let (a, b) = (k * 12.5, x0 * 10.0);
+    let points = [
+        (c - a, 1.0),
+        (c - a + b, w),
+        (c + b, 1.0),
+        (c + a + b, w),
+        (c + a, 1.0),
+    ];
+    let s = Surface::PlacedRevolution {
+        profile: Box::new(Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+            homogeneous: points
+                .iter()
+                .map(|(p, w)| [p.x * w, p.y * w, p.z * w, *w])
+                .collect(),
+        }),
+        origin: [-58_208.0, -81_344.0, -7_680.0],
+        axis: [0.768, -0.576, 0.28],
+        matrix: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        forward: false,
+    };
+    let (made, _) = form::surface(&s, [[0.0, TAU], [0.0, 1.0]]).unwrap();
+    let Surface::RationalSpline { homogeneous, .. } = &made else {
+        panic!("a rational form: {made:?}");
+    };
+    let at = |h: [f64; 4]| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+    for (i, ring) in homogeneous.iter().enumerate() {
+        assert_eq!(ring.len(), 5, "ring {i}");
+        for (j, pole) in [(0, c - a), (4, c + a)] {
+            let off = at(ring[j]).dist(pole);
+            assert!(off <= 1e-9, "ring {i}, pole {j}: {off:e} off");
+        }
+        if i % 2 == 0 {
+            let r = at(ring[2]).dist(c);
+            assert!((r - 10.0).abs() <= 1e-9, "ring {i}: equator radius {r}");
+        }
+    }
+}
+
 /// An exact form's points are its label's at the same angles: the form parameter of angle θ is
 /// `form::param(θ)`, and `form::angle` maps it back.
 #[test]
@@ -2479,4 +2539,63 @@ fn a_half_sphere_lune_is_the_half_on_its_loops_left() {
             );
         }
     }
+}
+
+/// A parameter line on an open spline has the end span's derivatives at the corner, the
+/// partials combined along its direction (`d1 = S_u u' + S_v v'`, `d2` and `d3` by the binomial
+/// expansion); an interior knot is left to the caller, and an analytic surface has none.
+#[test]
+fn a_spline_parameter_line_has_its_end_span_derivatives_and_other_kinds_none() {
+    let spline = SurfaceEval::new(&Surface::Spline {
+        u_knots: vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: (0..4)
+            .map(|i| {
+                (0..2)
+                    .map(|j| [i as f64, j as f64, (i * i + j) as f64 * 0.25])
+                    .collect()
+            })
+            .collect(),
+    })
+    .unwrap();
+    let (uv, [a, b]) = ([0.0, 0.0], [1.0, -1.0]);
+    let d = spline.partials(uv[0], uv[1]).unwrap();
+    let want = [
+        d[1][0] * a + d[0][1] * b,
+        d[2][0] * (a * a) + d[1][1] * (2.0 * a * b) + d[0][2] * (b * b),
+        d[3][0] * (a * a * a)
+            + d[2][1] * (3.0 * a * a * b)
+            + d[1][2] * (3.0 * a * b * b)
+            + d[0][3] * (b * b * b),
+    ];
+    assert_eq!(spline.spline_line_derivatives(uv, [a, b]), Some(want));
+    assert_eq!(spline.spline_line_derivatives([0.5, 0.3], [a, b]), None);
+    let cylinder = SurfaceEval::new(&Surface::Cylinder {
+        frame: a_frame(),
+        radius: 2.0,
+    })
+    .unwrap();
+    assert_eq!(cylinder.spline_line_derivatives([0.3, 0.5], [a, b]), None);
+}
+
+/// A parameter line on a spline runs on the end span's derivatives up to and at the corner, and
+/// on each span's own inside it: the bilinear sheet `(x(u), v, 0)`, `x` running from -1 to 0 over
+/// `u` in [-1, 0] and from 0 to 2 over [0, 1], has the line `(u, v) + t (1, -1)` moving at
+/// `(x', -1, 0)` (1 on the first span, 2 on the second) with no second or third derivative. At
+/// the interior knot `u = 0` the spans disagree, so the caller chooses a side.
+#[test]
+fn a_parameter_line_uses_the_end_span_and_leaves_an_interior_knot_to_its_caller() {
+    let s = SurfaceEval::new(&Surface::Spline {
+        u_knots: vec![-1.0, -1.0, 0.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: [-1.0, 0.0, 2.0]
+            .map(|x| vec![[x, 0.0, 0.0], [x, 1.0, 0.0]])
+            .to_vec(),
+    })
+    .unwrap();
+    for (u, speed) in [(-1.0, 1.0), (-0.25, 1.0), (0.25, 2.0), (1.0, 2.0)] {
+        let d = s.spline_line_derivatives([u, 0.0], [1.0, -1.0]).unwrap();
+        assert_eq!(d, [Vec3::new(speed, -1.0, 0.0), Vec3::ZERO, Vec3::ZERO]);
+    }
+    assert!(s.spline_line_derivatives([0.0, 0.0], [1.0, -1.0]).is_none());
 }

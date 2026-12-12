@@ -1,10 +1,7 @@
 //! Directed stations on the accepted native Form Surface routes and cells.
 use super::*;
-use crate::kernel::{Body, DisplayGuidePoint};
-use solidcraft_geom::{
-    brep::eval::{CurveEval, SurfaceEval},
-    tess::EvalSurface,
-};
+use crate::kernel::{Body, DisplayGuidePoint, RecordEvaluator, RecordSurface};
+use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _, SurfaceEval as _, SurfaceForm};
 use solidcraft_kernel::api::record::brep::{Brep, Curve, Curve2, Edge, Loop, OrientedEdge, Shell, Surface};
 use solidcraft_kernel::curves::pcurve_eval;
 
@@ -20,8 +17,9 @@ pub(super) fn frames(definition: &Definition, body: &Body, owners: Option<&[usiz
     if definition.profile.is_none() || definition.placement.validate().is_err() || native.edges.len() > MAX_GUIDES {
         return out;
     }
+    let Ok(native_record) = native.body.try_record() else { return out };
     let mut remaining = WORK;
-    let Some(mut eval) = Eval::new(native.body.record(), &mut remaining) else { return out };
+    let Some(mut eval) = Eval::new(native_record, &mut remaining) else { return out };
     let local = |axes: [Vec3; 3]| axes.map(|axis| definition.placement.local_vector(axis));
     let mut routes = BTreeMap::new();
     for route in &native.edges {
@@ -31,7 +29,7 @@ pub(super) fn frames(definition: &Definition, body: &Body, owners: Option<&[usiz
     }
     let mut points = BTreeMap::<_, PointFrame>::new();
     for (&edge, guide) in &routes {
-        let segments = segments(native.body.record(), guide, &mut remaining);
+        let segments = segments(native_record, guide, &mut remaining);
         if let Some(frame) = segments.as_deref().and_then(|segments| eval.mid_axes(segments, &mut remaining)) {
             out.edges.insert(edge, local(frame));
         }
@@ -55,7 +53,7 @@ pub(super) fn frames(definition: &Definition, body: &Body, owners: Option<&[usiz
     }
     // Legacy display-only cells may give exact guides on a different body.
     // They cannot confer selectable cell ownership on the unpartitioned skin.
-    if std::ptr::eq(body.record(), native.body.record())
+    if body.same_shape(&native.body)
         && let Some(owners) = owners.filter(|owners| owners.len() == body.face_count())
     {
         let mut cells = BTreeMap::new();
@@ -132,7 +130,7 @@ fn vertex(body: &Brep, station: DisplayGuidePoint) -> Option<u32> {
 struct Eval<'a> {
     body: &'a Brep,
     sense: BTreeMap<usize, Option<bool>>,
-    surfaces: BTreeMap<usize, SurfaceEval>,
+    surfaces: BTreeMap<usize, RecordSurface>,
 }
 impl<'a> Eval<'a> {
     fn new(body: &'a Brep, remaining: &mut usize) -> Option<Self> {
@@ -167,18 +165,19 @@ impl<'a> Eval<'a> {
                     // native Profile guide routes. No display UV remapping.
                     _ => return None,
                 }
-                entry.insert(SurfaceEval::new(source).ok()?)
+                entry.insert(RecordEvaluator::default().surface(source).ok()?)
             }
         };
-        let uv = match surface {
-            SurfaceEval::Eval(EvalSurface::Plane { .. }, _) => {
+        let uv = match surface.form() {
+            SurfaceForm::Plane { .. } => {
                 spend(remaining, 12)?;
                 uv
             }
-            SurfaceEval::Eval(EvalSurface::Nurbs { degree, knots, .. }, domain) => {
+            SurfaceForm::Nurbs { degree, knots, .. } => {
+                let domain = solidcraft_kernel::api::eval::SurfaceEval::domain(surface);
                 let [(u0, u1), (v0, v1)] = [domain.range[0]?, domain.range[1]?];
                 let uv = [bounded(uv[0], [u0, u1])?, bounded(uv[1], [v0, v1])?];
-                if !(0..2).all(|d| regular_knot(&knots[d], degree[d], uv[d])) {
+                if !(0..2).all(|d| regular_knot(knots[d], degree[d], uv[d])) {
                     return None;
                 }
                 spend(remaining, 4 * (degree[0] + 1) * (degree[1] + 1))?;
@@ -248,7 +247,7 @@ impl<'a> Eval<'a> {
             }
             _ => return None,
         }
-        let (point, derivative) = CurveEval::new(curve).ok()?.derivs(parameter)?;
+        let (point, derivative) = RecordEvaluator::default().curve(curve).ok()?.derivs(parameter)?;
         let tangent = unit(derivative)? * direction;
         let tolerance = edge.tolerance.max(1e-7);
         if !point.is_finite() || !edge.tolerance.is_finite() || !(0.0..=1.0).contains(&edge.tolerance) {

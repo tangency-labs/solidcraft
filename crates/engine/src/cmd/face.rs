@@ -46,20 +46,27 @@ pub(super) fn face_normal_in(s: &Session, p: Vec3, body: Option<&str>) -> Option
 }
 
 /// The outward normal of face `f` of body `name` in `st` from the face's exact plane, as the
-/// kernel gives it: `Some(None)` for a curved face, which the display mesh's first triangle gave
-/// a normal too. A blend or a revolution the kernel finds flat (a disc a record keeps as a
-/// revolution) is a plane, as New Sketch's picker takes it (`Body::sketch_plane_of_face`).
-/// `None` for a mesh body, which has no exact faces, for no body of that name, and when the
-/// kernel stopped before it decided: the face's triangles answer then, as they did before.
+/// kernel gives it: `Some(None)` for a face that is not a plane ([`flat_normal`]), which the
+/// display mesh's first triangle gave a normal too. A blend or a revolution the kernel finds flat
+/// (a disc a record keeps as a revolution) is a plane, as New Sketch's picker takes it
+/// (`Body::sketch_plane_of_face`). `None` for a mesh body, which has no exact faces (its
+/// triangles answer), and for no body of that name.
 fn exact_plane_normal(st: &solidcraft_doc::ModelState, name: &str, f: u32) -> Option<Option<Vec3>> {
     let b = st.body(name)?;
     if b.body.is_mesh() {
         return None;
     }
-    match b.body.sketch_plane_of_face(f as usize) {
-        SketchPlane::Flat(plane) => Some(Some(plane.normal())),
-        SketchPlane::NotFlat => Some(None),
-        SketchPlane::Undecided => None,
+    Some(flat_normal(b.body.sketch_plane_of_face(f as usize)))
+}
+
+/// A B-rep face's plane normal from the kernel's answer, `None` when it is not a plane. A face the
+/// kernel stopped on before it decided (cancelled, re-entered or out of fuel) is not taken as a
+/// plane either: only a blend or a revolution goes undecided, and a triangle of its display mesh
+/// would give a curved one a normal.
+fn flat_normal(plane: SketchPlane) -> Option<Vec3> {
+    match plane {
+        SketchPlane::Flat(plane) => Some(plane.normal()),
+        SketchPlane::NotFlat | SketchPlane::Undecided => None,
     }
 }
 
@@ -88,6 +95,23 @@ pub(super) fn face_normal_world(s: &Session, p: Vec3) -> Option<Vec3> {
         .filter(|(_, tf)| **tf == f)
         .filter_map(|(t, _)| m.tri(t))
         .find_map(|[a, b, c]| (b - a).cross(c - a).normalized())
+}
+
+/// The body and outward normal of the mesh body's facet at the world point `p` of `st`; `None`
+/// when the face there belongs to a B-rep body, or is not near `p`.
+pub(crate) fn mesh_facet(st: &solidcraft_doc::ModelState, p: Vec3) -> Option<(String, Vec3)> {
+    let (m, f, d, name) = face_at_state(st, p, None).ok().flatten()?;
+    if !near_face(&m, d) || !st.body(&name)?.body.is_mesh() {
+        return None;
+    }
+    let normal = m
+        .triangles
+        .iter()
+        .zip(&m.tri_face)
+        .filter(|(_, tf)| **tf == f)
+        .filter_map(|(t, _)| m.tri(t))
+        .find_map(|[a, b, c]| (b - a).cross(c - a).normalized());
+    normal.map(|n| (name, n))
 }
 
 /// Is the face at `p` of `body` (any body when `None`) planar (`None`: no face there)? A face
@@ -329,6 +353,13 @@ pub(super) fn face_at_state(st: &solidcraft_doc::ModelState, p: Vec3, only: Opti
     let mut best: Option<FacePick> = None;
     let mut tied: Vec<String> = Vec::new();
     for b in st.bodies.iter().filter(|b| only.is_none_or(|n| b.name == n)) {
+        // A body out of reach of the best face so far, ties included, holds no face as near: its
+        // triangles are not read.
+        if best.as_ref().is_some_and(|x| super::features::out_of_pick_reach(&b.mesh_bounds(), p, x.2 + 1e-8)) {
+            continue;
+        }
+        #[cfg(test)]
+        tests::count_body_scan();
         let m = b.mesh();
         let mut near: Option<(u32, f64)> = None;
         for (t, f) in m.triangles.iter().zip(&m.tri_face) {
@@ -618,7 +649,3 @@ pub(super) fn sketch_of_face(s: &mut Session, point: Vec3, cmd: &str, face_body:
 #[cfg(test)]
 #[path = "face_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "face_join_tests.rs"]
-mod join_tests;

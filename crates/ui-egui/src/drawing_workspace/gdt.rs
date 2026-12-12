@@ -12,7 +12,11 @@
 //! Every field with options is the kit's searchable combobox ([`ui_kit::search_picker`]): each option
 //! with its symbol, drawn with #7362's own geometry, found by its name or a common alias, and greyed
 //! with the reason when the pick or the standard refuses it ([`choices`]).
+//!
+//! The model's own Datum Feature and Feature Control Frame tools (RFC 0025, `model_gdt`) show these
+//! same fields ([`fields`]) on a [`Draft`] of their own: one editor for both.
 
+use cad_geom::det::DetMath;
 use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::drawing::gdt::{Controls, choices};
@@ -55,21 +59,22 @@ struct Picked {
 }
 
 /// One frame or datum feature being made or edited.
-pub(crate) struct Draft {
-    kind: Kind,
+#[derive(Clone, Debug)]
+pub struct Draft {
+    pub(crate) kind: Kind,
     /// The placed one being edited.
     editing: Option<u64>,
     /// Its view and what it controls: the record's when editing, until picked again.
     view: Option<u64>,
     picked: Option<Picked>,
     /// Whether the pick is a size dimension, for the grammar: the record's when editing.
-    size: bool,
+    pub(crate) size: bool,
     /// Its place, in millimetres of paper from its view's centre.
     at: Option<[f64; 2]>,
     /// The next click on a view picks again / places again.
     repick: bool,
     moving: bool,
-    characteristic: Characteristic,
+    pub(crate) characteristic: Characteristic,
     tolerance: String,
     diameter: bool,
     material: Option<MaterialModifier>,
@@ -77,13 +82,13 @@ pub(crate) struct Draft {
     datums: [String; 3],
     /// Each datum compartment's own modifier, kept from the record (the panel doesn't offer one yet).
     datum_materials: [Option<MaterialModifier>; 3],
-    letters: String,
+    pub(crate) letters: String,
     /// The last refusal from the engine, shown in the panel until a field changes.
-    refused: Option<String>,
+    pub(crate) refused: Option<String>,
 }
 
 impl Draft {
-    fn new(kind: Kind) -> Draft {
+    pub(crate) fn new(kind: Kind) -> Draft {
         Draft {
             kind,
             editing: None,
@@ -119,8 +124,35 @@ impl Draft {
         if self.size { Feature::DerivedFeatureOfSize } else { Feature::Surface }
     }
 
+    /// The fields of a placed frame: its type, zone and datums.
+    pub(crate) fn set_frame(&mut self, characteristic: Characteristic, zone: &Zone, datums: &[DatumReference]) {
+        self.characteristic = characteristic;
+        self.tolerance = drawing_scene::gdt::tolerance_text(zone.value_mm).map(|(t, _)| t).unwrap_or_default();
+        self.diameter = zone.shape != ZoneShape::Width;
+        self.material = zone.material;
+        self.projected = zone.projected_height_mm.map(|h| h.to_string()).unwrap_or_default();
+        self.datums = Default::default();
+        self.datum_materials = [None; 3];
+        for (i, datum) in datums.iter().take(3).enumerate() {
+            self.datums[i] = datum.identifier.clone();
+            self.datum_materials[i] = datum.material;
+        }
+    }
+
+    /// What is wrong with the fields as they stand, in `standard`: the fields' own problem first,
+    /// then the engine's last refusal.
+    pub(crate) fn problem(&self, standard: Standard) -> Option<String> {
+        match self.kind {
+            Kind::Frame => self.frame(standard).err(),
+            Kind::Datum => {
+                solidcraft_engine::doc::drawing::gdt::check_letters(&self.letters).err().map(|e| crate::i18n::tr_diagnostic(&e.to_string()))
+            }
+        }
+        .or_else(|| self.refused.clone())
+    }
+
     /// The frame the fields make, in `standard`: or why they make none yet.
-    fn frame(&self, standard: Standard) -> Result<gdt::Frame, String> {
+    pub(crate) fn frame(&self, standard: Standard) -> Result<gdt::Frame, String> {
         let value: f64 = self.tolerance.trim().parse().map_err(|_| tr!("ui.drawing_gdt.tolerance_number").to_owned())?;
         let projected = match self.projected.trim() {
             "" => None,
@@ -251,7 +283,7 @@ pub(crate) fn paint_layout(painter: &egui::Painter, rect: egui::Rect, layout: &g
                             let points = (0..=steps)
                                 .map(|i| {
                                     let a = start + sweep * i as f64 / steps as f64;
-                                    to(center + Vec2::new(a.cos(), a.sin()) * radius)
+                                    to(center + Vec2::new(a.det_cos(), a.det_sin()) * radius)
                                 })
                                 .collect();
                             painter.add(egui::Shape::line(points, stroke));
@@ -301,15 +333,7 @@ pub(super) fn start(app: &mut SolveApp, kind: Kind, editing: Option<u64>) {
             Kind::Frame => d.feature_frame(id).map(|f| {
                 draft.view = Some(f.view);
                 draft.at = Some(f.at);
-                draft.characteristic = f.characteristic;
-                draft.tolerance = drawing_scene::gdt::tolerance_text(f.zone.value_mm).map(|(t, _)| t).unwrap_or_default();
-                draft.diameter = f.zone.shape != ZoneShape::Width;
-                draft.material = f.zone.material;
-                draft.projected = f.zone.projected_height_mm.map(|h| h.to_string()).unwrap_or_default();
-                for (i, datum) in f.datums.iter().take(3).enumerate() {
-                    draft.datums[i] = datum.identifier.clone();
-                    draft.datum_materials[i] = datum.material;
-                }
+                draft.set_frame(f.characteristic, &f.zone, &f.datums);
                 f.controls.clone()
             }),
             Kind::Datum => d.datum_feature(id).map(|x| {
@@ -472,7 +496,15 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     let letters: Vec<String> =
         app.session.drawing("drawing.inspect").map(|d| d.datum_features.iter().map(|x| x.letters.clone()).collect()).unwrap_or_default();
     let Some(mut draft) = app.drawing_workspace.gdt.take() else { return };
+    // A datum being edited: its own letters, and how many frames name them.
+    let own = match draft.kind {
+        Kind::Datum => draft.editing.and_then(|id| app.session.drawing("drawing.inspect").ok()?.datum_feature(id).map(|d| d.letters.clone())),
+        Kind::Frame => None,
+    };
+    let naming = own.as_ref().map_or(0, |old| app.session.drawing("drawing.inspect").map(|d| d.frames_naming(old).len()).unwrap_or(0));
+    let given = Given { standard, letters: &letters, own, naming, on_model: false };
     let mut action = None;
+    let mut chosen = None;
     super::inset(ui, |ui| {
         // What it controls, and the step the tool waits for.
         let step = if draft.picking() {
@@ -499,27 +531,18 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
         }
         ui.separator();
-        match draft.kind {
-            Kind::Frame => frame_fields(ui, &mut draft, standard, &letters),
-            Kind::Datum => datum_fields(app, ui, &mut draft, &letters),
-        }
-        standard_field(app, ui, standard);
-        // Problems inline: the fields' own first, then the engine's last refusal.
-        let problem = match draft.kind {
-            Kind::Frame => draft.frame(standard).err(),
-            Kind::Datum => {
-                solidcraft_engine::doc::drawing::gdt::check_letters(&draft.letters).err().map(|e| crate::i18n::tr_diagnostic(&e.to_string()))
-            }
-        }
-        .or_else(|| draft.refused.clone());
-        if let Some(problem) = &problem {
-            ui_kit::text(ui, problem, ui_kit::Text::Error("drawing_gdt_problem"));
-        }
-        let ready = problem.is_none() && !draft.picking() && !draft.placing();
+        chosen = fields(ui, &mut draft, &given);
+        let ready = draft.problem(standard).is_none() && !draft.picking() && !draft.placing();
         ui.separator();
         action = footer(ui, draft.editing.is_some(), ready);
     });
     app.drawing_workspace.gdt = Some(draft);
+    // ISO or ASME is the drawing's own choice, set at once (as Sheet Settings applies at once).
+    if let Some(chosen) = chosen
+        && let Err(error) = app.run("drawing.gdt.standard", json!({"standard": chosen}))
+    {
+        app.set_status(error, true);
+    }
     match action {
         Some(Footer::Cancel) => {
             close_panel(app);
@@ -529,6 +552,33 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         Some(_) | None => {}
     }
+}
+
+/// What the fields read from where the frame or datum lives (a drawing, or a component of the
+/// model): its standard and the datum letters it has; for a datum being edited, its own letters and
+/// how many frames name them.
+pub struct Given<'a> {
+    pub(crate) standard: Standard,
+    pub(crate) letters: &'a [String],
+    pub(crate) own: Option<String>,
+    pub(crate) naming: usize,
+    /// On the model, not on a drawing: the words say so.
+    pub(crate) on_model: bool,
+}
+
+/// The fields of a frame (type, tolerance, modifiers, datums) or a datum (its letters), then the
+/// standard, then what is wrong, if anything: the one editor the drawing's tools and the model's
+/// show. Returns the standard picked (`asme` or `iso`) when another one was; the caller sets it.
+pub(crate) fn fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) -> Option<&'static str> {
+    match draft.kind {
+        Kind::Frame => frame_fields(ui, draft, given),
+        Kind::Datum => datum_fields(ui, draft, given),
+    }
+    let chosen = standard_field(ui, given.standard);
+    if let Some(problem) = draft.problem(given.standard) {
+        ui_kit::text(ui, &problem, ui_kit::Text::Error("drawing_gdt_problem"));
+    }
+    chosen
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -564,7 +614,8 @@ fn footer(ui: &mut egui::Ui, editing: bool, ready: bool) -> Option<Footer> {
     .inner
 }
 
-fn frame_fields(ui: &mut egui::Ui, draft: &mut Draft, standard: Standard, letters: &[String]) {
+fn frame_fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) {
+    let (standard, letters) = (given.standard, given.letters);
     let open = choices(standard, draft.feature(), draft.characteristic);
     // Type: every characteristic, with its symbol, greyed with the reason where the pick or the
     // standard refuses it.
@@ -715,7 +766,8 @@ fn frame_fields(ui: &mut egui::Ui, draft: &mut Draft, standard: Standard, letter
     ui_kit::section_heading(ui, tr!("ui.drawing_gdt.datums"));
     let datums_why = open.datums.as_deref().map(reason);
     if letters.is_empty() && datums_why.is_none() {
-        ui_kit::text(ui, tr!("ui.drawing_gdt.no_datums"), ui_kit::Text::Note("drawing_gdt_no_datums"));
+        let none = if given.on_model { tr!("ui.model_gdt.no_datums") } else { tr!("ui.drawing_gdt.no_datums") };
+        ui_kit::text(ui, none, ui_kit::Text::Note("drawing_gdt_no_datums"));
     }
     for (i, slot) in ["ui.drawing_gdt.primary", "ui.drawing_gdt.secondary", "ui.drawing_gdt.tertiary"].into_iter().enumerate() {
         // A letter already in another compartment is greyed: a datum is named once.
@@ -764,9 +816,10 @@ fn frame_fields(ui: &mut egui::Ui, draft: &mut Draft, standard: Standard, letter
     }
 }
 
-fn datum_fields(app: &SolveApp, ui: &mut egui::Ui, draft: &mut Draft, letters: &[String]) {
+fn datum_fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) {
     // Letters: every free one up to the first two-letter ones, the taken ones greyed.
-    let own = draft.editing.and_then(|id| app.session.drawing("drawing.inspect").ok()?.datum_feature(id).map(|d| d.letters.clone()));
+    let (letters, own) = (given.letters, &given.own);
+    let taken_why = if given.on_model { tr!("ui.model_gdt.letter_taken") } else { tr!("ui.drawing_gdt.letter_taken") };
     let all: Vec<String> = {
         let mut taken: Vec<&str> = Vec::new();
         let mut out = Vec::new();
@@ -777,10 +830,8 @@ fn datum_fields(app: &SolveApp, ui: &mut egui::Ui, draft: &mut Draft, letters: &
         }
         out
     };
-    let reasons: Vec<Option<String>> = all
-        .iter()
-        .map(|l| (letters.contains(l) && own.as_deref() != Some(l.as_str())).then(|| tr!("ui.drawing_gdt.letter_taken").to_owned()))
-        .collect();
+    let reasons: Vec<Option<String>> =
+        all.iter().map(|l| (letters.contains(l) && own.as_deref() != Some(l.as_str())).then(|| taken_why.to_owned())).collect();
     let rows: Vec<ui_kit::SearchChoice<'_>> = all
         .iter()
         .zip(&reasons)
@@ -811,17 +862,16 @@ fn datum_fields(app: &SolveApp, ui: &mut egui::Ui, draft: &mut Draft, letters: &
         None => {}
     }
     // Frames naming its old letter need attention once it changes: said before OK, never after.
-    if let Some(old) = own.filter(|old| *old != draft.letters) {
-        let naming = app.session.drawing("drawing.inspect").map(|d| d.frames_naming(&old).len()).unwrap_or(0);
-        if naming > 0 {
-            let text = solidcraft_ui_text::format("ui.drawing_gdt.letter_change_warning", &[("count", &naming.to_string()), ("letter", &old)]);
-            ui_kit::text(ui, &text, ui_kit::Text::Note("drawing_gdt_letter_change"));
-        }
+    if let Some(old) = own.as_ref().filter(|old| **old != draft.letters)
+        && given.naming > 0
+    {
+        let text = solidcraft_ui_text::format("ui.drawing_gdt.letter_change_warning", &[("count", &given.naming.to_string()), ("letter", old)]);
+        ui_kit::text(ui, &text, ui_kit::Text::Note("drawing_gdt_letter_change"));
     }
 }
 
-/// ISO or ASME: the drawing's own choice, set at once (as Sheet Settings applies at once).
-fn standard_field(app: &mut SolveApp, ui: &mut egui::Ui, standard: Standard) {
+/// ISO or ASME: the one picked when it is another, for the caller to set.
+fn standard_field(ui: &mut egui::Ui, standard: Standard) -> Option<&'static str> {
     ui.separator();
     let rows = [
         ui_kit::SearchChoice { value: "asme", label: tr!("ui.drawing_gdt.standard_asme"), aliases: &["ansi", "y14.5", "us"], ..Default::default() },
@@ -852,12 +902,25 @@ fn standard_field(app: &mut SolveApp, ui: &mut egui::Ui, standard: Standard) {
         )
         .inner
     });
-    if let Some(ui_kit::Picked::Listed(chosen)) = picked
-        && chosen != value
-        && let Err(error) = app.run("drawing.gdt.standard", json!({"standard": chosen}))
-    {
-        app.set_status(error, true);
+    match picked {
+        Some(ui_kit::Picked::Listed(chosen)) if chosen != value => Some(if chosen == "iso" { "iso" } else { "asme" }),
+        _ => None,
     }
+}
+
+/// A frame's values as `drawing.gdt.frame.*` and `annotation.frame.*` take them, the place apart:
+/// its type, zone and datums. An edit takes `projected_height_mm` 0 as none; an add leaves it out.
+pub(crate) fn frame_values(frame: &gdt::Frame) -> Value {
+    let word_of = |m: Option<MaterialModifier>| m.map_or("none", |m| if m == MaterialModifier::Maximum { "maximum" } else { "least" });
+    let datums: Vec<Value> = frame.datums.iter().map(|d| json!({"letters": d.identifier, "material": word_of(d.material)})).collect();
+    json!({
+        "characteristic": word(frame.characteristic),
+        "tolerance_mm": frame.zone.value_mm,
+        "diameter": frame.zone.shape == ZoneShape::Diameter,
+        "material": word_of(frame.zone.material),
+        "projected_height_mm": frame.zone.projected_height_mm.unwrap_or(0.0),
+        "datums": datums,
+    })
 }
 
 /// Runs the add or the edit the draft makes. Whether it went in; a refusal stays in the panel.
@@ -868,21 +931,8 @@ fn commit(app: &mut SolveApp, standard: Standard) -> bool {
     let (command, params) = match draft.kind {
         Kind::Frame => {
             let Ok(frame) = draft.frame(standard) else { return false };
-            let datums: Vec<Value> = frame
-                .datums
-                .iter()
-                .map(|d| json!({"letters": d.identifier, "material": d.material.map_or("none", |m| if m == MaterialModifier::Maximum { "maximum" } else { "least" })}))
-                .collect();
-            let material = frame.zone.material.map_or("none", |m| if m == MaterialModifier::Maximum { "maximum" } else { "least" });
-            let fields = json!({
-                "at": at,
-                "characteristic": word(frame.characteristic),
-                "tolerance_mm": frame.zone.value_mm,
-                "diameter": frame.zone.shape == ZoneShape::Diameter,
-                "material": material,
-                "projected_height_mm": frame.zone.projected_height_mm.unwrap_or(0.0),
-                "datums": datums,
-            });
+            let mut fields = frame_values(&frame);
+            fields["at"] = json!(at);
             match draft.editing {
                 Some(id) => {
                     let mut set = fields;

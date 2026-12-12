@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 
 /// A chamfer refused for room is told about its offset, not a fillet's rolling ball (#12128);
 /// a round keeps the ball's words.
@@ -9,12 +10,13 @@ fn a_chamfer_refused_for_room_is_worded_as_a_chamfer() {
         for why in
             [RoomReason::BallDoesNotFit, RoomReason::BallsFold, RoomReason::OffsetCollapses, RoomReason::FaceConsumed, RoomReason::RailLeavesFace]
         {
-            let text = Error::TooLarge { size: 2.5, kind, at, face: None, why: Some(why) }.to_string();
+            let text = Error::TooLarge { size: 2.5, kind, at, face: None, why: Some(why), builds: false }.to_string();
             assert!(!text.contains("ball") && !text.contains("roll"), "{kind:?} {why:?}: {text}");
             assert!(text.contains("chamfer") || text.contains("offset"), "{kind:?} {why:?}: {text}");
         }
     }
-    let round = Error::TooLarge { size: 2.5, kind: FitKind::Radius, at, face: None, why: Some(RoomReason::BallDoesNotFit) }.to_string();
+    let round =
+        Error::TooLarge { size: 2.5, kind: FitKind::Radius, at, face: None, why: Some(RoomReason::BallDoesNotFit), builds: false }.to_string();
     assert!(round.contains("the rolling ball does not fit a face it rolls on"), "{round}");
 }
 
@@ -27,6 +29,7 @@ fn a_sized_blend_refusal_names_the_limiting_face() {
         at: Some([5.0, 0.0, 10.0]),
         face: Some([5.0, 0.5, 10.0]),
         why: Some(RoomReason::BandsOverlap),
+        builds: false,
     };
     let text = e.to_string();
     assert!(text.contains("the edge at (5.000, 0.000, 10.000)"), "{text}");
@@ -131,7 +134,7 @@ fn in_own_process(test: &str, f: impl FnOnce()) {
 }
 
 /// Entry points that ask no kernel, so have nothing to say here.
-const NO_KERNEL: [&str; 17] = [
+const NO_KERNEL: [&str; 19] = [
     "inertia_tensor",
     "is_valid",
     "failed_tests",
@@ -149,6 +152,9 @@ const NO_KERNEL: [&str; 17] = [
     "hold_a_kernel",
     "start",
     "write_kernel_profiles",
+    // a thread's blend overflow (#30466): a setting the next blend reads, no kernel call
+    "overflow_scope",
+    "overflow",
 ];
 
 const ANSWERING: &[&str] = &[
@@ -169,6 +175,7 @@ const ANSWERING: &[&str] = &[
     "union_all_tagged",
     "boolean2d",
     "imprint",
+    "imprint_edges",
     "solid_count",
     "fillet",
     "chamfer",
@@ -187,9 +194,13 @@ const ANSWERING: &[&str] = &[
     "fillet_variable_chain_edges",
     "chamfer_sides",
     "chamfer_sides_edges",
+    "chamfer_sides_firsts",
+    "chamfer_sides_firsts_edges",
+    "chamfer_end",
     "fillet_two_distances",
     "shell",
     "shell_faces",
+    "offset_faces_by_index",
     "offset_faces",
     "transform_face",
     "thicken",
@@ -198,6 +209,7 @@ const ANSWERING: &[&str] = &[
     "merge_faces",
     "merge_faces_keeping_edges",
     "draft",
+    "draft_faces",
     "split_faces",
     "split_body",
     "split_body_by_sheet",
@@ -206,7 +218,6 @@ const ANSWERING: &[&str] = &[
     "untrim_face",
     "extend_sheet",
     "face_points",
-    "face_points_of",
     "trim_by_dropped_curves",
     "stitch",
     "stitch_uncovered",
@@ -332,6 +343,7 @@ fn every_entry_point_answers() {
     says("union_all_tagged", Brep::union_all_tagged(&[&a, &t]));
     says("boolean2d", a.boolean2d(&t, BooleanOp::Union));
     says("imprint", a.imprint(&t));
+    says("imprint_edges", a.imprint_edges(&t));
     says("solid_count", a.solid_count());
     says("fillet", a.fillet(&edge, 0.1, 1.0));
     says("chamfer", a.chamfer(&edge, 0.1, 1.0));
@@ -359,11 +371,16 @@ fn every_entry_point_answers() {
     says("fillet_variable_chain_edges", a.fillet_variable_chain_edges(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("chamfer_sides", a.chamfer_sides(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
     says("chamfer_sides_edges", a.chamfer_sides_edges(&[0], 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
+    says("chamfer_sides_firsts", a.chamfer_sides_firsts(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), &[p(0.0, 0.0, 1.0)]));
+    says("chamfer_sides_firsts_edges", a.chamfer_sides_firsts_edges(&[0], 1.0, ChamferSecond::Distance(2.0), &[p(0.0, 0.0, 1.0)]));
+    says("chamfer_end", a.chamfer_end(p(5.0, 5.0, 10.0), p(0.0, 0.0, 1.0), 2.0, 1.0, 1.0, false, f64::INFINITY));
     says("fillet_two_distances", a.fillet_two_distances(&edge, 0.1, [1.0, 2.0], false));
     says("shell", a.shell(&top, 0.1, 1.0));
     says("shell_faces", a.shell_faces(&[0], 1.0));
     assert!(a.shell_faces(&[usize::MAX], 1.0).is_err());
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
+    says("offset_faces_by_index", a.offset_faces_by_index(&[0], 1.0));
+    assert!(a.offset_faces_by_index(&[usize::MAX], 1.0).is_err());
     let lost_face = crate::PickedFace { index: usize::MAX, at: top[0], tolerance: 0.1 };
     assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());
     says("thicken", a.thicken(1.0, false));
@@ -371,6 +388,9 @@ fn every_entry_point_answers() {
     says("merge_faces", a.merge_faces(&top, 0.1));
     says("merge_faces_keeping_edges", a.merge_faces_keeping_edges(&[0]));
     says("draft", a.draft(&[p(5.0, 10.0, 5.0)], 0.1, [0.0; 3], p(0.0, 0.0, 1.0), p(0.0, 0.0, 1.0), 0.1));
+    says("draft_faces", a.draft_faces(&[0], [0.0; 3], p(0.0, 0.0, 1.0), p(0.0, 0.0, 1.0), 0.1));
+    assert!(a.draft_faces(&[], [0.0; 3], p(0.0, 0.0, 1.0), p(0.0, 0.0, 1.0), 0.1).is_err());
+    assert!(a.draft_faces(&[usize::MAX], [0.0; 3], p(0.0, 0.0, 1.0), p(0.0, 0.0, 1.0), 0.1).is_err());
     let tool =
         says("Surface::plane", ssi::Surface::plane(p(0.0, 0.0, 5.0), p(1.0, 0.0, 0.0), p(0.0, 1.0, 0.0), [-50.0, 50.0], [-50.0, 50.0])).unwrap();
     says("split_faces", a.split_faces(&[0], &[&tool]));
@@ -384,8 +404,6 @@ fn every_entry_point_answers() {
     says("untrim_face", sheet.untrim_face(p(5.0, 5.0, 5.0), 0.1, Holes::All, true, false));
     says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));
     says("face_points", a.face_points());
-    says("face_points_of", a.face_points_of(&[0]));
-    assert!(matches!(a.face_points_of(&[usize::MAX]), Err(crate::Error::Argument)));
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
     says("stitch", sheet.stitch(0.1));
     says("stitch_uncovered", sheet.stitch_uncovered(0.1));
@@ -731,7 +749,7 @@ fn bodies_move_between_kernels_and_calls_run_side_by_side() {
                     let cut = shared.boolean(&tool, BooleanOp::Subtract).unwrap().unwrap();
                     let rounded = Brep::make_box([0.0; 3], [10.0; 3]).unwrap().fillet(&[[5.0, 0.0, 0.0]], 1e-6, 1.0).unwrap();
                     let lost = (1.0 - std::f64::consts::FRAC_PI_4) * 10.0;
-                    assert!((cut.volume(1e-7).unwrap() - (1000.0 - side.powi(3))).abs() < 1e-5);
+                    assert!((cut.volume(1e-7).unwrap() - (1000.0 - side.det_powi(3))).abs() < 1e-5);
                     assert!((rounded.volume(1e-7).unwrap() - (1000.0 - lost)).abs() < 1e-4);
                 }
             })

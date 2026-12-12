@@ -11,6 +11,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion: the panels are reached by a
 //! breadth-first walk over the joints, each joint followed once.
+use cad_geom::det::DetMath;
 use std::collections::VecDeque;
 
 use super::chart::Flatten;
@@ -83,7 +84,7 @@ impl Wrap {
     /// on the material's side where the bend turns toward it.
     pub(crate) fn at(&self, along: f64, phi: f64, depth: f64) -> Vec3 {
         let rho = self.sheet - self.sign * depth;
-        Vec3::new(along, self.sign * (self.sheet - rho * phi.cos()), rho * phi.sin() - self.setback)
+        Vec3::new(along, self.sign * (self.sheet - rho * phi.det_cos()), rho * phi.det_sin() - self.setback)
     }
 }
 
@@ -125,14 +126,14 @@ impl Bent {
         // In the frame, a point turned `phi` at radius `rho` lies at (along, sign (sheet -
         // rho cos phi), rho sin phi - setback); deeper, `rho` falls (sign 1) or grows.
         let (c, s) = (w.sheet - w.sign * q.y, q.z + w.setback);
-        let rho = c.hypot(s);
+        let rho = c.det_hypot(s);
         if !(rho > 0.0) {
             return None;
         }
-        let phi = s.atan2(c);
+        let phi = s.det_atan2(c);
         let (o, d) = self.flat;
         let flat = o + d * q.x + Vec2::new(d.y, -d.x) * (phi * w.neutral - w.setback);
-        let deeper = self.frame.vector(Vec3::new(0.0, phi.cos(), -w.sign * phi.sin()));
+        let deeper = self.frame.vector(Vec3::new(0.0, phi.det_cos(), -w.sign * phi.det_sin()));
         Some((flat, (w.sheet - rho) * w.sign, deeper))
     }
 
@@ -152,6 +153,21 @@ impl Bent {
     pub fn flat_way(&self) -> Vec2 {
         self.flat.1
     }
+}
+
+/// The point `radius` from the axis `(on, way)` (`way` a unit vector) on the half plane from the
+/// axis through `p`: where a point of a bend's round surface lies on another of its round faces,
+/// such as the inside one. None when `p` lies on the axis.
+pub fn round_axis(p: Vec3, axis: (Vec3, Vec3), radius: f64) -> Option<Vec3> {
+    let (on, way) = axis;
+    let foot = on + way * (p - on).dot(way);
+    (p - foot).normalized().map(|out| foot + out * radius)
+}
+
+/// Whether two axes, each a point and a unit direction, are one line: parallel (either way) and
+/// within `tol` of each other.
+pub fn same_axis(a: (Vec3, Vec3), b: (Vec3, Vec3), tol: f64) -> bool {
+    a.1.cross(b.1).len() <= 1e-6 && (b.0 - a.0).cross(a.1).len() <= tol
 }
 
 impl Fold {
@@ -364,7 +380,7 @@ pub fn fold(sheet: &Sheet, dev: &Development, roots: &[Rigid3]) -> Result<Fold, 
 /// line, less its setback back along the `b` panel.
 fn bent_across(bend: &Bend, thickness: f64, k_factor: f64) -> Rigid3 {
     let w = Wrap::of(bend, thickness, k_factor);
-    let (sin, cos) = bend.angle.sin_cos();
+    let (sin, cos) = bend.angle.det_sin_cos();
     let on = Vec3::new(0.0, w.sign * sin, cos);
     let up = Vec3::new(0.0, cos, -w.sign * sin);
     Rigid3 { x: Vec3::X, y: up, z: on, shift: w.at(0.0, bend.angle, 0.0) - on * w.setback }
@@ -392,14 +408,14 @@ fn embed(surface: &Surface, q: Vec2, depth: f64) -> Option<(Vec3, Vec3)> {
         Surface::Plane => Some((Vec3::new(q.x, q.y, depth), Vec3::Z)),
         Surface::Cylinder { radius, material_inward } => {
             let s = turn_sign(material_inward);
-            let out = Vec3::new(q.y.cos(), s * q.y.sin(), 0.0);
+            let out = Vec3::new(q.y.det_cos(), s * q.y.det_sin(), 0.0);
             let normal = out * -s;
             Some((out * radius + Vec3::Z * q.x + normal * depth, normal))
         }
         Surface::Cone { half_angle, material_inward } => {
             let s = turn_sign(material_inward);
-            let (sa, ca) = half_angle.sin_cos();
-            let out = Vec3::new(q.y.cos(), s * q.y.sin(), 0.0);
+            let (sa, ca) = half_angle.det_sin_cos();
+            let out = Vec3::new(q.y.det_cos(), s * q.y.det_sin(), 0.0);
             let normal = (out * ca - Vec3::Z * sa) * -s;
             Some(((out * sa + Vec3::Z * ca) * q.x + normal * depth, normal))
         }
@@ -417,7 +433,7 @@ pub(crate) fn metric(surface: &Surface, q: Vec2) -> [f64; 3] {
         Surface::Plane => [1.0, 0.0, 1.0],
         Surface::Cylinder { radius, .. } => [1.0, 0.0, radius * radius],
         Surface::Cone { half_angle, .. } => {
-            let round = q.x * half_angle.sin();
+            let round = q.x * half_angle.det_sin();
             [1.0, 0.0, round * round]
         }
     }
@@ -429,13 +445,13 @@ fn tangent(surface: &Surface, q: Vec2, dir: Vec2) -> Option<Vec3> {
         Surface::Plane => Vec3::new(dir.x, dir.y, 0.0),
         Surface::Cylinder { radius, material_inward } => {
             let s = turn_sign(material_inward);
-            Vec3::Z * dir.x + Vec3::new(-q.y.sin(), s * q.y.cos(), 0.0) * (radius * dir.y)
+            Vec3::Z * dir.x + Vec3::new(-q.y.det_sin(), s * q.y.det_cos(), 0.0) * (radius * dir.y)
         }
         Surface::Cone { half_angle, material_inward } => {
             let s = turn_sign(material_inward);
-            let (sa, ca) = half_angle.sin_cos();
-            let out = Vec3::new(q.y.cos(), s * q.y.sin(), 0.0);
-            (out * sa + Vec3::Z * ca) * dir.x + Vec3::new(-q.y.sin(), s * q.y.cos(), 0.0) * (q.x * sa * dir.y)
+            let (sa, ca) = half_angle.det_sin_cos();
+            let out = Vec3::new(q.y.det_cos(), s * q.y.det_sin(), 0.0);
+            (out * sa + Vec3::Z * ca) * dir.x + Vec3::new(-q.y.det_sin(), s * q.y.det_cos(), 0.0) * (q.x * sa * dir.y)
         }
     };
     along.normalized()

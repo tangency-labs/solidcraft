@@ -14,7 +14,7 @@ fn run(s: &mut Session, id: &str, p: Value) {
 }
 
 fn cube_with_a_rounded_corner() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "operation": "new", "body_name": "B"}));
     run(&mut s, "solid.fillet", json!({"edges": [[10, 0, 20], [20, 10, 20]], "radius": 2}));
     s

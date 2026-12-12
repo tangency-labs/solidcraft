@@ -45,7 +45,7 @@ fn preflight_without_memory_observations(mut reply: serde_json::Value) -> serde_
 fn saved_targeted_aging_reaches_preflight_and_start_after_cold_reopen() {
     let Some(executor) = executor() else { return };
     assert!(executor.supports_aging());
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("solid.box", &json!({"body_name":"Decoy","length":1,"width":1,"height":1})).unwrap();
     session.execute("solid.box", &json!({"body_name":"Target panel","length":20,"width":15,"height":6})).unwrap();
     let state = session.model.state();
@@ -64,7 +64,7 @@ fn saved_targeted_aging_reaches_preflight_and_start_after_cold_reopen() {
         )
         .unwrap();
     let native = solidcraft_io::write_design_container(&session.doc).unwrap();
-    session = solidcraft_engine::Session::new(solidcraft_io::read_design(&native).unwrap());
+    session = solidcraft_engine_app::session_new(solidcraft_io::read_design(&native).unwrap());
     let host = ImageHost::with_executor(Arc::new(executor)).unwrap();
     session.register_render_job_host(host.clone()).unwrap();
     let document = session.doc.clone();
@@ -260,7 +260,7 @@ fn photographic_and_ordered_colour_effects_change_png_not_raw_master_and_regrade
     assert_ne!(base.0, photo.0);
     assert_eq!(base.1, photo.1);
     let host = ImageHost::with_executor(Arc::new(executor)).unwrap();
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.register_render_job_host(host).unwrap();
     session.execute("solid.box", &json!({"length":20,"width":15,"height":6})).unwrap();
     let request =
@@ -288,11 +288,11 @@ fn photographic_and_ordered_colour_effects_change_png_not_raw_master_and_regrade
 /// not by a raster-backed test double claiming an unsupported capability.
 #[test]
 fn saved_aging_identity_reaches_real_gpu_after_cold_reopen() {
-    use solidcraft_engine::{Session, doc, io};
+    use solidcraft_engine::{doc, io};
     let Some(executor) = executor() else { return };
     assert!(executor.supports_aging());
     let host = ImageHost::with_executor(Arc::new(executor)).unwrap();
-    let mut source = Session::default();
+    let mut source = solidcraft_engine_app::session();
     source.execute("solid.box", &json!({"body_name":"Before","length":1,"width":1,"height":1})).unwrap();
     let created = source.execute("solid.box", &json!({"body_name":"Target panel","length":2,"width":2,"height":1})).unwrap();
     let target = doc::render_surface::RenderBodyTarget {
@@ -319,7 +319,7 @@ fn saved_aging_identity_reaches_real_gpu_after_cold_reopen() {
     let bytes = io::write_design_container(&source.doc).unwrap();
     let reopened = io::read_design(&bytes).unwrap();
     assert_eq!(reopened.render, source.doc.render);
-    let mut session = Session::new(reopened);
+    let mut session = solidcraft_engine_app::session_new(reopened);
     session.set_render_job_host(Some(ImageHost::cooperative())).unwrap();
     session.register_render_job_host(host).unwrap();
     let first = session.execute("render.preflight", &json!({"setup":"Aging"})).unwrap();
@@ -803,7 +803,7 @@ fn saved_coat_gpu_capture_reopen_and_actual_render_match_independent_normal_inci
     }
     use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
     let Some(executor) = executor() else { return };
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("solid.box", &json!({"body_name":"Panel","corner":[-10,-10,-2],"length":20,"width":20,"height":2})).unwrap();
     session
         .execute(
@@ -823,7 +823,7 @@ fn saved_coat_gpu_capture_reopen_and_actual_render_match_independent_normal_inci
         )
         .unwrap();
     let container = solidcraft_io::write_design_container(&session.doc).unwrap();
-    session = solidcraft_engine::Session::new(solidcraft_io::read_design(&container).unwrap());
+    session = solidcraft_engine_app::session_new(solidcraft_io::read_design(&container).unwrap());
     session.execute("render.scene", &json!({})).unwrap();
     let host = ImageHost::with_executor(Arc::new(executor)).unwrap();
     session.register_render_job_host(host.clone()).unwrap();
@@ -898,7 +898,7 @@ fn saved_coat_gpu_capture_reopen_and_actual_render_match_independent_normal_inci
 #[test]
 fn saved_gpu_coat_survives_builtin_maps_aging_and_guided_filter_without_changing_the_raw_master() {
     let Some(executor) = executor() else { return };
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("solid.box", &json!({"body_name":"Panel","corner":[-10,-10,-2],"length":20,"width":20,"height":2})).unwrap();
     session
         .execute("appearance.assign", &json!({"bodies":["Panel"],"color":[128,64,32],"pbr":{"metallic":0,"roughness":0.5,"dielectric_ior":1}}))
@@ -912,7 +912,7 @@ fn saved_gpu_coat_survives_builtin_maps_aging_and_guided_filter_without_changing
         .execute("render.library.surface.bind", &json!({"name":"Coat","surface":{"id":"SURF-001","body_index":0,"body_name":"Panel","scale":10}}))
         .unwrap();
     let bytes = solidcraft_io::write_design_container(&session.doc).unwrap();
-    session = solidcraft_engine::Session::new(solidcraft_io::read_design(&bytes).unwrap());
+    session = solidcraft_engine_app::session_new(solidcraft_io::read_design(&bytes).unwrap());
     session.execute("render.scene", &json!({})).unwrap();
     let host = ImageHost::with_executor(Arc::new(executor)).unwrap();
     session.register_render_job_host(host).unwrap();

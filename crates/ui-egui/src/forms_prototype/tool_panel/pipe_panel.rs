@@ -1,7 +1,7 @@
 //! Pipe source selection and bounded expression fields for the shared modal preview.
 use super::*;
 use solidcraft_engine::doc::forms::PipeSource;
-use solidcraft_engine::geom::subdivision::pipe_network::PipeSettings;
+use solidcraft_feature_forms::pipe_network::PipeSettings;
 
 // An out-of-range selection leaves the kit dropdown blank until the user chooses a source.
 const UNRESOLVED: usize = usize::MAX;

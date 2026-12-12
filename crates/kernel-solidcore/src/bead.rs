@@ -5,7 +5,7 @@
 //! joint between parts [`angle_between`]). The parts are only read.
 //! Edges and faces are named by their indices in the body's record, as every other pick is.
 
-pub use solidcore_ops::bead::{Between, CutShort, End, Meet, MeetRead, Placed, Run, Size};
+pub use solidcore_ops::bead::{Between, CutShort, End, Meet, MeetRead, Placed, Run, Size, legs_and_throat};
 use solidcore_record::Vec3;
 
 use crate::body::Body;

@@ -17,7 +17,10 @@ fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("solidcraft-link-tree-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    // macOS's temporary folder is under /var, a link to /private/var, and a design opened from
+    // it names its links by their real path; the folder's own real path keeps the two alike.
+    // (Windows' real path is a `\\?\` path, so only macOS.)
+    if cfg!(target_os = "macos") { dir.canonicalize().unwrap_or(dir) } else { dir }
 }
 
 fn open(path: &Path) -> Session {
@@ -1636,6 +1639,31 @@ fn a_previewed_study_shows_a_flexible_occurrences_parts_without_changing_the_des
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `motion.play` with `preview` shows a flexible occurrence's parts the same way: the arm turns
+/// by the copy's poses, which counts as moving, while the design and its history stay. Applying
+/// a step ends the preview's poses with it.
+#[test]
+fn motion_play_preview_shows_a_flexible_occurrences_parts_without_changing_the_design() {
+    let dir = scratch("play-preview-poses");
+    let (mut s, top, first, _) = two_hinges(&dir);
+    let (_, name) = joint_of(&s, top, first);
+    let saved = mm(&[[0, 0, 0, 40, 20, 5], [0, 8, 5, 30, 12, 9]]);
+    let up = mm(&[[0, 0, 0, 40, 20, 5], [-2, 10, 5, 2, 40, 9]]);
+    let at_rest = together(shifted(&saved, [0, 0, 50]), shifted(&saved, [0, 100, 50]));
+    let turned = together(shifted(&up, [0, 0, 50]), shifted(&saved, [0, 100, 50]));
+    run(&mut s, "motion.study", json!({"name": "Swing", "steps": 10, "keys": [{"joint": name, "points": [[0, 0], [10, 90]]}]}));
+    let (design, undo) = (s.doc.clone(), s.undo.len());
+    let r = run(&mut s, "motion.play", json!({"study": "Swing", "step": 10, "preview": true}));
+    assert_eq!(r["moved"], true, "a turned pose is a move: {r}");
+    assert_eq!(boxes(&s), turned, "the arm is shown turned");
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &design) && s.undo.len() == undo, "the design and its history stay");
+    assert!(s.play_preview.as_ref().is_some_and(|p| p.poses) && s.pending_poses.is_some());
+    run(&mut s, "motion.play", json!({"study": "Swing", "step": 0}));
+    assert!(s.play_preview.is_none() && s.pending_poses.is_none(), "applying a step ends the preview's poses");
+    assert_eq!(boxes(&s), at_rest);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A feature reads every part where the design has it, and the world shows the parts of a
 /// flexible occurrence where its joints stand. A reference picked on a part that stands in a
 /// pose would be looked for where the part is not shown, so the command is refused and says how
@@ -2716,6 +2744,162 @@ fn insert_design_carries_body_groups_through_save_collisions_updates_and_structu
     assert_eq!(wing_groups.len(), 1, "{wing_groups:?}");
     assert_eq!(wing_groups[0].name, "Framing");
     assert_eq!(wing_groups[0].item_keys().collect::<Vec<_>>(), vec!["Beam"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #29358: with `structure`, a linked assembly shows each placement as it saved it. A hidden copy
+/// of its part stays hidden, a hidden first placement hides that one only, and either comes as
+/// a hidden placement, which its own eye shows again.
+#[test]
+fn a_linked_assembly_shows_each_placement_as_it_saved_it() {
+    let dir = scratch("hidden-placements");
+    let shown = |s: &Session| -> Vec<[i64; 6]> {
+        let world = s.world_state().unwrap();
+        let mut out: Vec<[i64; 6]> = world
+            .bodies
+            .iter()
+            .filter(|b| s.body_visible(&b.name))
+            .map(|b| {
+                let x = b.body.exact_bounds().unwrap();
+                [x.min.x, x.min.y, x.min.z, x.max.x, x.max.y, x.max.z].map(|v| (v * 1e3).round() as i64)
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    };
+    let mut unit = Session::default();
+    run(&mut unit, "solid.box", json!({"length": 40, "width": 20, "height": 5, "body_name": "Plate"}));
+    let first = run(&mut unit, "component.create", json!({"name": "Pin"}))["occurrence"].as_u64().unwrap();
+    run(&mut unit, "solid.box", json!({"length": 4, "width": 6, "height": 10, "corner": [5, 5, 5], "body_name": "Pin"}));
+    run(&mut unit, "component.activate", json!({"component": 0}));
+    let second = run(&mut unit, "occurrence.copy", json!({"component": "Pin", "translate": [20, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let all = mm(&[[0, 0, 0, 40, 20, 5], [5, 5, 5, 9, 11, 15], [25, 5, 5, 29, 11, 15]]);
+    for hidden in [second, first] {
+        let path = dir.join(format!("unit-{hidden}.sc"));
+        run(&mut unit, "browser.visibility", json!({"visible": false, "paths": [[hidden]]}));
+        run(&mut unit, "file.save_as", json!({"path": path}));
+        run(&mut unit, "browser.visibility", json!({"visible": true, "paths": [[hidden]]}));
+        let saved = shown(&open(&path));
+        assert_eq!(saved.len(), 2, "the plate and one pin: {saved:?}");
+        let mut s = Session::default();
+        let top = run(&mut s, "component.insert_design", json!({"path": path, "translate": [100, 0, 0], "structure": true}))["occurrence"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(shown(&s), shifted(&saved, [100, 0, 0]), "placement {hidden} hidden in the design");
+        let placement = s.visibility.hidden_occurrences.clone();
+        assert!(placement.len() == 1 && placement[0].len() == 2 && placement[0][0] == top, "{placement:?}");
+        assert!(s.visibility.hidden_bodies.is_empty(), "{:?}", s.visibility.hidden_bodies);
+        run(&mut s, "browser.visibility", json!({"visible": true, "paths": placement}));
+        assert_eq!(shown(&s), shifted(&all, [100, 0, 0]));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #29450: a linked subassembly's pin, a component placed three times in it, keeps its body's
+/// name in the design that links it, and its other placements are named from it, not from the
+/// subassembly's name.
+#[test]
+fn a_linked_subassembly_keeps_the_names_of_its_components_bodies() {
+    let dir = scratch("placed-names");
+    let sub = dir.join("sub.sc");
+    let mut source = Session::default();
+    run(&mut source, "solid.box", json!({"length": 40, "width": 4, "height": 4, "body_name": "Tube"}));
+    run(&mut source, "component.create", json!({"name": "Pin"}));
+    run(&mut source, "solid.box", json!({"length": 2, "width": 2, "height": 6, "corner": [0, 0, 4], "body_name": "Body1"}));
+    run(&mut source, "component.activate", json!({"component": "root"}));
+    run(&mut source, "solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10}));
+    run(&mut source, "file.save", json!({"path": &sub}));
+
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": &sub, "name": "SUB", "structure": true}));
+    let measured = run(&mut s, "inspect.measure", json!({"names_only": true}));
+    let names: Vec<&str> = measured["bodies"].as_array().unwrap().iter().map(|b| b["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Tube", "Body1", "Body1 (SUB:1/Pin:2)", "Body1 (SUB:1/Pin:3)"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #29575: when intermediate assemblies are saved without linked bodies (`linked_bodies: false`),
+/// adding or removing bodies in a leaf part or adding a component to a reused subassembly must
+/// propagate to every placement of that subassembly when opened or updated from a deeper assembly.
+#[test]
+fn update_links_propagates_added_bodies_and_components_through_left_out_reused_subassemblies() {
+    let dir = scratch("left-out-reused-chain");
+    let (p_path, s_path, l1_path, l2_path, l3_path, l3_kept_path) =
+        (dir.join("P.sc"), dir.join("S.sc"), dir.join("L1.sc"), dir.join("L2.sc"), dir.join("L3.sc"), dir.join("L3_kept.sc"));
+
+    // P: one box B1 at [0..10, 0..10, 0..10].
+    let mut p = Session::default();
+    run(&mut p, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "B1"}));
+    run(&mut p, "file.save", json!({"path": p_path}));
+
+    // S: places P (structured), saved without linked bodies.
+    let mut s_asm = Session::default();
+    run(&mut s_asm, "component.insert_design", json!({"path": p_path, "name": "P", "structure": true}));
+    run(&mut s_asm, "file.save", json!({"path": s_path, "linked_bodies": false}));
+
+    // L1: places S twice (reused, second translated +100 X), saved without linked bodies.
+    let mut l1 = Session::default();
+    run(&mut l1, "component.insert_design", json!({"path": s_path, "name": "S", "structure": true}));
+    run(&mut l1, "component.insert_design", json!({"path": s_path, "reuse": true, "translate": [100, 0, 0]}));
+    run(&mut l1, "file.save", json!({"path": l1_path, "linked_bodies": false}));
+
+    // L2: places L1 (structured), saved without linked bodies.
+    let mut l2 = Session::default();
+    run(&mut l2, "component.insert_design", json!({"path": l1_path, "name": "L1", "structure": true}));
+    run(&mut l2, "file.save", json!({"path": l2_path, "linked_bodies": false}));
+
+    // L3: places L2 (structured), saved both without and with linked bodies.
+    let mut l3 = Session::default();
+    run(&mut l3, "component.insert_design", json!({"path": l2_path, "name": "L2", "structure": true}));
+    let initial = mm(&[[0, 0, 0, 10, 10, 10], [100, 0, 0, 110, 10, 10]]);
+    assert_eq!(boxes(&l3), initial);
+    run(&mut l3, "file.save_as", json!({"path": l3_path, "linked_bodies": false}));
+    run(&mut l3, "file.save_as", json!({"path": l3_kept_path, "linked_bodies": true}));
+
+    // 1. Add a second body B2 to P.sc without re-saving S, L1, or L2.
+    run(&mut p, "solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "B2"}));
+    run(&mut p, "file.save", json!({"path": p_path}));
+
+    let with_b2 = mm(&[[0, 0, 0, 10, 10, 10], [20, 0, 0, 30, 10, 10], [100, 0, 0, 110, 10, 10], [120, 0, 0, 130, 10, 10]]);
+    let mut l3_reopened = open(&l3_path);
+    assert_eq!(boxes(&l3_reopened), with_b2, "opening L3 must place B2 at both S:1 and S:2");
+    run(&mut l3_reopened, "component.update_links", json!({}));
+    assert_eq!(boxes(&l3_reopened), with_b2, "Update Links on reopened L3 keeps all four bodies");
+
+    let mut l3_kept = open(&l3_kept_path);
+    assert_eq!(boxes(&l3_kept), initial, "L3 with kept bodies holds the pre-update snapshot before Update Links");
+    let updated = run(&mut l3_kept, "component.update_links", json!({}));
+    assert_eq!(updated["updated"], json!(["L2"]), "{updated}");
+    assert_eq!(boxes(&l3_kept), with_b2, "Update Links on L3_kept must place B2 at both S:1 and S:2");
+    let again = run(&mut l3_kept, "component.update_links", json!({}));
+    assert_eq!(again["unchanged"], json!(["L2"]), "a second Update Links finds nothing else changed: {again}");
+    assert_eq!(boxes(&l3_kept), with_b2);
+
+    // 2. Remove B2 from P.sc without re-saving S, L1, or L2: both S:1 and S:2 drop B2.
+    run(&mut p, "selection.delete", json!({"items": [{"type": "body", "name": "B2"}]}));
+    run(&mut p, "file.save", json!({"path": p_path}));
+
+    let l3_after_delete = open(&l3_path);
+    assert_eq!(boxes(&l3_after_delete), initial, "opening L3 drops deleted B2 from both placements");
+    let updated = run(&mut l3_kept, "component.update_links", json!({}));
+    assert_eq!(updated["updated"], json!(["L2"]), "{updated}");
+    assert_eq!(boxes(&l3_kept), initial, "Update Links on L3_kept drops deleted B2 from both placements");
+
+    // 3. Add a new child component Extra (with body E1) to S.sc without re-saving L1 or L2.
+    let mut s_edit = open(&s_path);
+    run(&mut s_edit, "component.update_links", json!({}));
+    run(&mut s_edit, "component.create", json!({"name": "Extra"}));
+    run(&mut s_edit, "solid.box", json!({"corner": [0, 30, 0], "length": 5, "width": 5, "height": 5, "operation": "new", "body_name": "E1"}));
+    run(&mut s_edit, "file.save", json!({"path": s_path, "linked_bodies": false}));
+
+    let with_extra = mm(&[[0, 0, 0, 10, 10, 10], [0, 30, 0, 5, 35, 5], [100, 0, 0, 110, 10, 10], [100, 30, 0, 105, 35, 5]]);
+    let l3_with_extra = open(&l3_path);
+    assert_eq!(boxes(&l3_with_extra), with_extra, "opening L3 must place Extra at both S:1 and S:2");
+    let updated = run(&mut l3_kept, "component.update_links", json!({}));
+    assert_eq!(updated["updated"], json!(["L2"]), "{updated}");
+    assert_eq!(boxes(&l3_kept), with_extra, "Update Links on L3_kept must place Extra at both S:1 and S:2");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

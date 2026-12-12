@@ -175,10 +175,11 @@ pub(crate) fn body(doc: &Document, b: &ModelBody, tolerance: Tolerance, mass: bo
     })
 }
 
-/// The material assigned to a body (by its definition's name, so every placement of a
-/// component's body has it), as the library or the design spells it.
+/// The material assigned to a body (or inherited from its copy-lineage seed), by its
+/// definition's name so every placement of a component's body has it, as the library or
+/// the design spells it.
 fn assigned_material(doc: &Document, b: &ModelBody) -> Option<String> {
-    let assigned = doc.materials.get(b.definition_name()).or_else(|| doc.materials.get(&b.name))?;
+    let assigned = doc.resolved_body_material(b.definition_name()).or_else(|| doc.resolved_body_material(&b.name))?;
     doc.material_name(assigned)
 }
 

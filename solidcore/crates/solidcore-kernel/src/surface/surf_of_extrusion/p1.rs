@@ -2556,6 +2556,42 @@ mod tests {
         Curve::from(BSplineCurve::from_nurb(cur, 3, false))
     }
 
+    /// check-once: a face whose surface is an extrusion (a plane or cylinder fillet's round
+    /// among them) has a content digest, so the incremental body check keeps it clean: the same
+    /// for its copy, another for another extrusion.
+    #[test]
+    fn an_extrusion_surface_has_a_digest() {
+        use crate::geom::content::{Content, Digest};
+        use crate::surface::surface::Surface;
+        let k = k();
+        let extruded = |along: Vec3| {
+            Surface::from(
+                SurfOfExtrusion::new(
+                    &k,
+                    arc_gen(),
+                    Point3::ZERO,
+                    along,
+                    Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+                    false,
+                )
+                .unwrap(),
+            )
+        };
+        let digest = |s: &Surface| {
+            let mut d = Digest::new();
+            s.content(&mut d).map(|()| d.finish())
+        };
+        let a = extruded(Vec3::new(0.0, 0.0, 2.0));
+        let id = digest(&a);
+        assert!(id.is_some(), "an extrusion of a spline has a digest");
+        assert_eq!(id, digest(&a.clone()), "its copy has the same");
+        assert_ne!(
+            id,
+            digest(&extruded(Vec3::new(0.0, 0.0, 3.0))),
+            "another extrusion"
+        );
+    }
+
     #[test]
     fn canonical_extrusion_makes_a_lazy_line_nurb() {
         let k = k();

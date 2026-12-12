@@ -19,6 +19,9 @@
 //! demo and typical designs in `tests/action_matrix/designs`, the reference recipes), the sample
 //! designs, the engine's design fixtures and the older designs kept by the hole matrix, taper
 //! and projection tests.
+// The checks shared by the sample and the whole corpus print what they report and skip;
+// clippy.toml `allow-print-in-tests` covers only #[test] functions.
+#![allow(clippy::print_stderr)]
 
 use solidcraft_engine::geom::prelude::*;
 use std::path::{Path, PathBuf};
@@ -79,7 +82,7 @@ fn designs() -> Vec<(String, Source)> {
 /// Builds a design. A design file (also a design saved as JSON) is opened, and a script is run. A
 /// `.sc` file (or one of an older extension) is opened whether it holds a container or JSON.
 fn load(source: &Source) -> Result<Session, String> {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     let script = match source {
         Source::Sample(script) => script(),
         Source::File(path) if solidcraft_engine::io::is_design_container_path(path) => {
@@ -435,54 +438,96 @@ fn compare(ours: &[String], other: &[String]) -> (Compared, Vec<String>) {
 fn kernel_report(results: &[(String, Result<(Build, Build), String>)]) -> Option<(Option<String>, Result<(), String>)> {
     let kernel = std::env::var("NAMING_CORPUS_KERNEL").ok().filter(|k| !k.trim().is_empty())?;
     let kernel = kernel.trim();
+    // `NAMING_CORPUS_KERNEL_ROUTE=fillet=<name>`: only the operations the route names on the
+    // kernel (`SOLIDCRAFT_KERNEL_ROUTE`), every other one on solidcore; several routes apart
+    // (`fillet=<name>;boolean=<name>`) are a run each, all against this one solidcore build.
+    let routes: Vec<Option<String>> = match std::env::var("NAMING_CORPUS_KERNEL_ROUTE") {
+        Ok(spec) if !spec.trim().is_empty() => spec.split(';').map(str::trim).filter(|r| !r.is_empty()).map(|r| Some(r.to_owned())).collect(),
+        _ => vec![None],
+    };
+    let mut reports = Vec::new();
+    let mut off_on = Vec::new();
+    let verdict = routes.iter().try_for_each(|route| {
+        let on = match route {
+            Some(route) => format!("{kernel} (route {route})"),
+            None => kernel.to_owned(),
+        };
+        let (report, off) = kernel_run(results, kernel, route.as_deref(), &on)?;
+        reports.push(report);
+        if off > 0 {
+            off_on.push(format!("{off} on {on}"));
+        }
+        Ok::<(), String>(())
+    });
+    let report = reports.join("\n");
     let mut printed = None;
-    let verdict = (|| {
-        let dir = std::env::temp_dir().join(format!("naming-corpus-{}-{kernel}", std::process::id()));
-        std::fs::create_dir_all(&dir).map_err(|e| format!("NAMING_CORPUS_KERNEL: {}: {e}", dir.display()))?;
-        let other_dump = dir.join("dump.txt");
-        let exe = std::env::current_exe().map_err(|e| format!("NAMING_CORPUS_KERNEL: this test's binary: {e}"))?;
-        let run = Command::new(exe)
-            .args(["corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone", "--exact", "--nocapture"])
-            .env_remove("NAMING_CORPUS_KERNEL")
-            .env_remove("NAMING_CORPUS_KERNEL_REPORT")
-            .env_remove("NAMING_CORPUS_KERNEL_STRICT")
-            .env("SOLIDCRAFT_KERNEL", kernel)
-            .env("NAMING_CORPUS_DUMP", &other_dump)
-            .output()
-            .map_err(|e| format!("NAMING_CORPUS_KERNEL: the run on {kernel} did not start: {e}"))?;
-        let text = std::fs::read_to_string(&other_dump).map_err(|e| {
-            format!("NAMING_CORPUS_KERNEL: the run on {kernel} wrote no dump ({e}); it said:\n{}", String::from_utf8_lossy(&run.stderr))
-        })?;
-        let _ = std::fs::remove_file(&other_dump);
-        let _ = std::fs::remove_dir(&dir);
-        let mut theirs: std::collections::BTreeMap<&str, Vec<String>> = std::collections::BTreeMap::new();
-        for line in text.lines() {
-            theirs.entry(line.split('\t').next().unwrap_or_default()).or_default().push(line.to_string());
-        }
-        let mut counts = std::collections::BTreeMap::new();
-        let mut details = String::new();
-        for (name, got) in results {
-            let (how, apart) = compare(&dump_lines(name, got), theirs.get(name.as_str()).map(Vec::as_slice).unwrap_or_default());
-            *counts.entry(how).or_insert(0usize) += 1;
-            if how != Compared::Identical {
-                details.push_str(&format!("{name}: {}\n  {}\n", how.words(), apart.join("\n  ")));
-            }
-        }
-        let summary: Vec<String> = counts.iter().map(|(how, n)| format!("{n} {}", how.words())).collect();
-        let report = format!("naming corpus on {kernel} against solidcore, {} designs: {}\n{details}", results.len(), summary.join(", "));
+    let verdict = verdict.and_then(|()| {
         match std::env::var_os("NAMING_CORPUS_KERNEL_REPORT") {
             Some(path) => std::fs::write(&path, &report)
                 .map_err(|e| format!("NAMING_CORPUS_KERNEL_REPORT: could not write {}: {e}", Path::new(&path).display()))?,
             None => printed = Some(report),
         }
         let strict = std::env::var("NAMING_CORPUS_KERNEL_STRICT").is_ok_and(|v| v.trim() == "1");
-        let off = results.len() - counts.get(&Compared::Identical).copied().unwrap_or(0);
-        if strict && off > 0 {
-            return Err(format!("NAMING_CORPUS_KERNEL_STRICT: {off} design(s) not identical on {kernel}"));
+        if strict && !off_on.is_empty() {
+            return Err(format!("NAMING_CORPUS_KERNEL_STRICT: design(s) not identical: {}", off_on.join(", ")));
         }
         Ok(())
-    })();
+    });
     Some((printed, verdict))
+}
+
+/// One run of [`kernel_report`]: the corpus built again in a child process on `kernel` (or, with
+/// `route`, with only the operations it names on the kernel), compared with `results`. The report
+/// (`on` naming the run) and how many designs were not identical.
+fn kernel_run(results: &[(String, Result<(Build, Build), String>)], kernel: &str, route: Option<&str>, on: &str) -> Result<(String, usize), String> {
+    let dir = std::env::temp_dir().join(format!("naming-corpus-{}-{kernel}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("NAMING_CORPUS_KERNEL: {}: {e}", dir.display()))?;
+    let other_dump = dir.join("dump.txt");
+    let exe = std::env::current_exe().map_err(|e| format!("NAMING_CORPUS_KERNEL: this test's binary: {e}"))?;
+    let mut child = Command::new(exe);
+    child
+        .args(["corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone", "--exact", "--nocapture"])
+        .env_remove("NAMING_CORPUS_KERNEL")
+        .env_remove("NAMING_CORPUS_KERNEL_REPORT")
+        .env_remove("NAMING_CORPUS_KERNEL_STRICT")
+        .env_remove("NAMING_CORPUS_KERNEL_ROUTE")
+        .env("NAMING_CORPUS_DUMP", &other_dump);
+    // With a route, solidcore makes every body the route does not send to the kernel, and the
+    // kernel takes only the operations the route names (importing their operands).
+    match route {
+        Some(route) => child.env_remove("SOLIDCRAFT_KERNEL").env("SOLIDCRAFT_KERNEL_ROUTE", route),
+        None => child.env("SOLIDCRAFT_KERNEL", kernel),
+    };
+    let run = child.output().map_err(|e| format!("NAMING_CORPUS_KERNEL: the run on {on} did not start: {e}"))?;
+    let text = std::fs::read_to_string(&other_dump)
+        .map_err(|e| format!("NAMING_CORPUS_KERNEL: the run on {on} wrote no dump ({e}); it said:\n{}", String::from_utf8_lossy(&run.stderr)))?;
+    let _ = std::fs::remove_file(&other_dump);
+    let _ = std::fs::remove_dir(&dir);
+    let mut theirs: std::collections::BTreeMap<&str, Vec<String>> = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        theirs.entry(line.split('\t').next().unwrap_or_default()).or_default().push(line.to_string());
+    }
+    let mut counts = std::collections::BTreeMap::new();
+    let mut details = String::new();
+    for (name, got) in results {
+        let (how, apart) = compare(&dump_lines(name, got), theirs.get(name.as_str()).map(Vec::as_slice).unwrap_or_default());
+        *counts.entry(how).or_insert(0usize) += 1;
+        if how != Compared::Identical {
+            details.push_str(&format!("{name}: {}\n  {}\n", how.words(), apart.join("\n  ")));
+        }
+    }
+    let summary: Vec<String> = counts.iter().map(|(how, n)| format!("{n} {}", how.words())).collect();
+    // What the run on the kernel fell back to solidcore for, by kind, as it counted them: the
+    // operations it has yet to take.
+    let said = String::from_utf8_lossy(&run.stderr);
+    let fell: Vec<&str> = said
+        .lines()
+        .skip_while(|l| !(l.starts_with("kernel ") && l.contains("fallback(s) to solidcore")))
+        .take_while(|l| l.starts_with("kernel ") || l.starts_with("  "))
+        .collect();
+    let fell = if fell.is_empty() { String::new() } else { format!("{}\n", fell.join("\n")) };
+    let report = format!("naming corpus on {on} against solidcore, {} designs: {}\n{details}{fell}", results.len(), summary.join(", "));
+    Ok((report, results.len() - counts.get(&Compared::Identical).copied().unwrap_or(0)))
 }
 
 /// When another kernel held bodies in this run (`SOLIDCRAFT_KERNEL=loopback`, say), where their
@@ -584,8 +629,52 @@ const HEAVIEST: [&str; 23] = [
     "oracle/60-pipe-flange",                           // 3.7 s
 ];
 
+/// The designs every merge checks: the full corpus (about 230 designs, over two minutes on a CI
+/// runner) runs nightly (`.config/nextest.toml`). One or two of each kind of stored name and of
+/// each way a design is read: fillet and chamfer edges, split pieces, faces a shell, hole, lip or
+/// boss picks, sketches on faces (projected, stacked), sheet metal flanges and hems, patterns, a
+/// revolve, files from before 0.9 and 1.0, a design container, a reference recipe and the samples.
+const SAMPLE: [&str; 13] = [
+    "corpus/naming-split-pieces",
+    "corpus/m0-box-fillet-hole",
+    "corpus/m0-revolve-primitives",
+    "corpus/issue-489-stacked-join",
+    "corpus/modern-path-pattern",
+    "hole_matrix/mirror_bottom_blind",
+    "taper/two_tapered_bosses_filleted",
+    "projection/engraved_face_sketched",
+    "fixtures/shell-outer-sketch-timeline",
+    "typical/filleted-shelled-box",
+    "oracle/73-sm-hem",
+    "samples/sheet-metal-bracket",
+    "samples/plastic-enclosure",
+];
+
+/// A sample of the corpus ([`SAMPLE`]), checked as the whole corpus is.
+#[test]
+fn a_sample_of_the_corpus_names_alike_every_build_and_fails_where_a_reference_is_gone() {
+    let designs: Vec<(String, Source)> = designs().into_iter().filter(|(name, _)| SAMPLE.contains(&name.as_str())).collect();
+    let found: Vec<&str> = designs.iter().map(|(name, _)| name.as_str()).collect();
+    for name in SAMPLE {
+        assert!(found.contains(&name), "SAMPLE lists `{name}`, which is not in the corpus any more");
+    }
+    check(designs, false);
+}
+
+/// The whole corpus. Nightly only (`.config/nextest.toml`); every merge checks [`SAMPLE`].
 #[test]
 fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
+    let designs = designs();
+    for heavy in HEAVIEST {
+        assert!(designs.iter().any(|(name, _)| name == heavy), "HEAVIEST lists `{heavy}`, which is not in the corpus any more");
+    }
+    check(designs, true);
+}
+
+/// Every design of `designs` loads, two builds name it alike and its stored names find what they
+/// name. With `whole` (the whole corpus) it also writes `NAMING_CORPUS_DUMP` and compares with
+/// `NAMING_CORPUS_KERNEL`.
+fn check(designs: Vec<(String, Source)>, whole: bool) {
     // Comparing with another kernel (`NAMING_CORPUS_KERNEL`), this run is the reference: solidcore.
     let asked = std::env::var("SOLIDCRAFT_KERNEL").unwrap_or_default();
     assert!(
@@ -596,11 +685,7 @@ fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
     // the loopback, which the router handles itself, unless `SOLIDCRAFT_LOOPBACK_OPERATIONS=1`
     // registers its operations).
     let registered = solidcraft_cli::install_kernel();
-    let designs = designs();
     // Every design is built twice, as two jobs: (design, which build). The heaviest go first.
-    for heavy in HEAVIEST {
-        assert!(designs.iter().any(|(name, _)| name == heavy), "HEAVIEST lists `{heavy}`, which is not in the corpus any more");
-    }
     let rank = |name: &str| HEAVIEST.iter().position(|h| *h == name).unwrap_or(HEAVIEST.len());
     let mut jobs: Vec<(usize, usize)> = (0..designs.len()).flat_map(|d| [(d, 0), (d, 1)]).collect();
     jobs.sort_by_key(|&(d, build)| (rank(&designs[d].0), d, build));
@@ -628,7 +713,8 @@ fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
         })
         .collect();
     results.sort_by(|a, b| a.0.cmp(&b.0));
-    if let Err(e) = dump(&results) {
+    // The dump and the comparison with another kernel are of the whole corpus.
+    if let Err(e) = if whole { dump(&results) } else { Ok(()) } {
         eprintln!("{e}");
     }
     if let Some(report) = record_reads_report() {
@@ -642,9 +728,23 @@ fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
         for (what, n) in &fallbacks {
             eprintln!("  {n:>6}  {what}");
         }
+        // Per operation, what the kernel made of what it was asked, and the operands it imported
+        // (a route of single operations) with the time that took.
+        for ((op, by), c) in solidcraft_kernel::held_kernel::counts() {
+            eprintln!(
+                "  {op} on {by}: {} made, {} declined, {} failed ({} refused by solidcore too), {} on operands not its own, {} imported in {:.3} s",
+                c.made,
+                c.declined,
+                c.failed,
+                c.refused_too,
+                c.not_held,
+                c.imported,
+                std::time::Duration::from_nanos(c.import_nanos).as_secs_f64()
+            );
+        }
     }
     let mut problems = Vec::new();
-    if let Some((report, verdict)) = kernel_report(&results) {
+    if let Some((report, verdict)) = if whole { kernel_report(&results) } else { None } {
         if let Some(report) = report {
             eprintln!("{report}");
         }

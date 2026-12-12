@@ -1549,3 +1549,145 @@ fn a_weld_between_two_parts_runs_on_across_a_split_face() {
         );
     }
 }
+
+/// `body` with the bottom edge of a block from z = 13 up (wider than the rod of radius 15 round
+/// x = y = 50) imprinted on it: the rod's side, a cylinder from z = 10, is split in two along the
+/// circle at z = 13, 3 mm above the rod's foot.
+fn rod_split_at_13(body: Body) -> Body {
+    let block = make_box([20.0, 20.0, 13.0], [60.0, 60.0, 100.0]).unwrap();
+    let (split, changed) = imprint(body, block).unwrap();
+    assert!(changed, "the imprint split no face");
+    split
+}
+
+/// The leg that fits of a leg refusal `got`.
+fn leg_fit<T>(got: Result<T, Error>, name: &str) -> f64 {
+    let Err(Error::TooLarge { size, kind, .. }) = got else {
+        panic!("{name}: {:?}", got.map(|_| "built"))
+    };
+    assert_eq!(kind, FitKind::Leg, "{name}");
+    size
+}
+
+/// The beads of legs `legs` round the foot of the rod of `part` (a rod of radius 15 round
+/// x = y = 50 standing on a plate at z = 10, as one part), the first leg up the rod, picked at
+/// (50, 65, 10) (off the rod's seam, where two edges of the foot meet).
+fn round_the_rod_s_foot(part: &Body, legs: [f64; 2]) -> Result<Vec<Body>, Error> {
+    let e = edge_at(part, [50.0, 65.0, 10.0]);
+    let faces = edge_faces_along(part, e, [0.0, 0.0, 1.0]).unwrap();
+    // the plate's top faces up, the rod's side sideways
+    let [side, top] = if faces[0].1 > faces[1].1 {
+        [faces[1].0, faces[0].0]
+    } else {
+        [faces[0].0, faces[1].0]
+    };
+    beads(
+        &[part],
+        &[Joint::Edge {
+            body: 0,
+            edge: e,
+            legs,
+            faces: Some([side, top]),
+        }],
+        0.0,
+    )
+}
+
+/// T362: a toe that crosses a split of a curved face runs on onto the next piece, as on a flat
+/// one (T205). A rod of radius 15 standing on a plate, as one part, its side split 3 mm above
+/// the foot: a bead of legs 6 round the foot runs up the rod past the split (a point at height
+/// 4 is inside it, one at 7 outside), and a leg along the rod past its whole side is refused
+/// with the leg that fits on the same part with its side whole, not the 3 mm piece.
+#[test]
+fn a_toe_across_a_split_curved_face_runs_on_onto_the_next_piece() {
+    let rod_on_plate = || {
+        let rod = solidcore_ops::make_cylinder([50.0, 50.0, 10.0], 15.0, 50.0).unwrap();
+        let plate = make_box([0.0; 3], [100.0, 100.0, 10.0]).unwrap();
+        union_all(vec![plate, rod]).unwrap()
+    };
+    let part = rod_split_at_13(rod_on_plate());
+    let before = part.to_smb(false).unwrap();
+    let got = round_the_rod_s_foot(&part, [LEG, LEG]).unwrap();
+    got[0].check_solid().unwrap();
+    let classes = got[0]
+        .classify_points(&[[50.0, 65.5, 14.0], [50.0, 65.5, 17.0]])
+        .unwrap();
+    assert_eq!(
+        classes.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+        [PointClass::Inside, PointClass::Outside]
+    );
+    let split = leg_fit(round_the_rod_s_foot(&part, [60.0, LEG]), "split");
+    let whole = leg_fit(round_the_rod_s_foot(&rod_on_plate(), [60.0, LEG]), "whole");
+    assert!(
+        split > 10.0 && (split - whole).abs() <= 1e-3,
+        "fits at {split}, {whole} on the whole side"
+    );
+    assert_eq!(part.to_smb(false).unwrap(), before, "the part changed");
+}
+
+/// T362 between two separate parts ([`weld_among`]): a rod of radius 15 standing on a plate, its
+/// side split 3 mm above the foot, the rod's side and the plate's top welded round the foot. The
+/// toe up the rod crosses the split onto the other piece: the bead is the ring of the triangle of
+/// legs 6 round the rod (Pappus), past the split. In place and with both parts turned by 37
+/// degrees about z and about (1, 2, 3) and read back from their records, where the pieces'
+/// surfaces may no longer be stored alike; neither part changes. In place, a leg along the rod
+/// past its whole side is refused with the leg that fits with the rod's side whole.
+#[test]
+fn a_weld_between_two_parts_runs_on_across_a_split_curved_face() {
+    let pappus = LEG * LEG / 2.0 * std::f64::consts::TAU * (15.0 + LEG / 3.0);
+    for (name, a, shift) in SPLIT_TURNS {
+        let at = |p: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|j| p[0] * a[0][j] + p[1] * a[1][j] + p[2] * a[2][j] + shift[j])
+        };
+        let new_rod = || solidcore_ops::make_cylinder([50.0, 50.0, 10.0], 15.0, 50.0).unwrap();
+        let rod = turned(&rod_split_at_13(new_rod()), a, shift);
+        let plate = turned(&make_box([0.0; 3], [100.0, 100.0, 10.0]).unwrap(), a, shift);
+        let (top, plate_order) = record_face_at(&plate, at([30.0, 50.0, 10.0]));
+        let before = [rod.to_smb(false).unwrap(), plate.to_smb(false).unwrap()];
+        // the rod's side at the foot and the plate's top welded, the first leg up the rod
+        let weld = |rod: &Body, legs: [f64; 2]| {
+            let (side, rod_order) = record_face_at(rod, at([65.0, 50.0, 11.0]));
+            let meet = Placed::Meet(Meet {
+                parts: [0, 1],
+                faces: [side, top],
+                size: Size::Legs(legs),
+            });
+            weld_among(
+                &[(rod, &rod_order), (&plate, &plate_order)],
+                &[meet],
+                0.0,
+                &[],
+                [End::Square; 2],
+            )
+        };
+        let bead = weld(&rod, [LEG, LEG]).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        bead.check_solid().unwrap();
+        let v = bead.volume(1e-9).unwrap();
+        assert!(
+            (v - pappus).abs() <= 1e-3 * pappus,
+            "{name}: {v} against {pappus}"
+        );
+        let got = bead
+            .classify_points(&[at([65.5, 50.0, 14.0]), at([65.5, 50.0, 17.0])])
+            .unwrap();
+        assert_eq!(
+            got.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+            [PointClass::Inside, PointClass::Outside],
+            "{name}"
+        );
+        // in place only: each refusal round the rod takes minutes (all three turns took 36 min)
+        if name == "in place" {
+            let split = leg_fit(weld(&rod, [60.0, LEG]), name);
+            let whole = leg_fit(weld(&turned(&new_rod(), a, shift), [60.0, LEG]), name);
+            assert!(
+                split > 10.0 && (split - whole).abs() <= 1e-3,
+                "{name}: fits at {split}, {whole} on the whole side"
+            );
+        }
+        assert_eq!(
+            [rod.to_smb(false).unwrap(), plate.to_smb(false).unwrap()],
+            before,
+            "{name}: a part changed"
+        );
+    }
+}

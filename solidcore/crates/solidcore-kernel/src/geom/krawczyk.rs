@@ -172,22 +172,47 @@ pub fn contraction<T: KNumber, const N: usize>(
     y: &[[f64; N]; N],
     jac: &[[T; N]; N],
 ) -> ([[T; N]; N], f64) {
-    let mut cm = [[T::lift(0.0); N]; N];
-    let mut q = 0.0_f64;
-    for (i, (yi, ci)) in y.iter().zip(cm.iter_mut()).enumerate() {
-        let mut row = 0.0_f64;
-        for (j, cij) in ci.iter_mut().enumerate() {
+    contraction_matrix(
+        |i, j| {
             let mut c = T::lift(if i == j { 1.0 } else { 0.0 });
-            for (&yik, jk) in yi.iter().zip(jac) {
-                // never read: `j < N` and every row of `jac` holds N entries
+            // Both indices come from arrays of length N.
+            for (&yik, jk) in y.get(i).into_iter().flatten().zip(jac) {
                 let jkj = jk.get(j).copied().unwrap_or_else(|| T::lift(0.0));
                 c = c - jkj.scaled(yik);
             }
-            *cij = c;
-            row = round_up(row + c.hull().mag());
-        }
-        q = cmax(q, row);
-    }
+            c
+        },
+        |c: T| c.hull().mag(),
+        |a, b| round_up(a + b),
+    )
+}
+
+/// Assemble an operator matrix and its outward upper infinity norm.
+/// `entry(i, j)` encloses `(I − Y J)[i,j]` in the caller's directed arithmetic;
+/// `mag` bounds its magnitude and `sum_up` rounds an addition up. This lets
+/// interval clients requiring tightly preserved zeros use the same proof
+/// structure without changing the legacy interval or Taylor-model bits.
+#[must_use]
+pub fn contraction_matrix<T: Copy, const N: usize>(
+    mut entry: impl FnMut(usize, usize) -> T,
+    mut mag: impl FnMut(T) -> f64,
+    mut sum_up: impl FnMut(f64, f64) -> f64,
+) -> ([[T; N]; N], f64) {
+    let mut q = 0.0_f64;
+    let cm = std::array::from_fn(|i| {
+        let mut norm = 0.0;
+        let row = std::array::from_fn(|j| {
+            let c = entry(i, j);
+            norm = sum_up(norm, mag(c));
+            c
+        });
+        q = if norm.is_nan() || q.is_nan() {
+            f64::INFINITY
+        } else {
+            cmax(q, norm)
+        };
+        row
+    });
     (cm, q)
 }
 
@@ -243,7 +268,7 @@ pub(crate) fn scaled_contraction<T: KNumber, const N: usize>(c: &[[T; N]; N], d:
 /// narrow the box, while `C` contracts by far less than 1 in the norm that weighs each
 /// unknown by its own scale. Both are norms, so either proves the theorem; a caller bounds
 /// `x = b + C x` in the norm `q` was taken in ([`radii_in`]).
-pub(crate) fn contraction_in<T: KNumber, const N: usize>(
+pub fn contraction_in<T: KNumber, const N: usize>(
     y: &[[f64; N]; N],
     jac: &[[T; N]; N],
     jm: &[[f64; N]; N],
@@ -267,12 +292,13 @@ pub(crate) fn contraction_in<T: KNumber, const N: usize>(
 /// `gap <= 1 - q`, `q` the norm of `C` in the norm [`contraction_in`] gave (`scales`): in
 /// the maximum norm (`None`) every radius is `max_i |b_i| / gap`, the certificate's and the
 /// tube's bound as before; in the scaled one `r_j = d_j max_i (|b_i| / d_i) / gap`. Every
-/// operation is rounded up.
-pub(crate) fn radii_in<const N: usize>(
-    b_mag: &[f64; N],
-    gap: f64,
-    scales: Option<&[f64; N]>,
-) -> [f64; N] {
+/// operation is rounded up. Infinite radii (no bound) where `gap` is not positive or a
+/// magnitude or scale is NaN.
+pub fn radii_in<const N: usize>(b_mag: &[f64; N], gap: f64, scales: Option<&[f64; N]>) -> [f64; N] {
+    let nan = |x: &[f64; N]| x.iter().any(|v| v.is_nan());
+    if gap.is_nan() || gap <= 0.0 || nan(b_mag) || scales.is_some_and(nan) {
+        return [f64::INFINITY; N];
+    }
     match scales {
         None => {
             let mut rho = 0.0_f64;
@@ -539,5 +565,22 @@ mod tests {
         }
         // the scale-blind radius of the turn's unknown is a thousand times the scaled one
         assert!(r[0] < 1.0e-3 * plain_r[0] * 1.01, "{r:?} {plain_r:?}");
+    }
+
+    /// [`radii_in`] bounds nothing from a gap that is not positive or a NaN input: a
+    /// negative gap would give negative radii, and the maximum drops a NaN magnitude.
+    #[test]
+    fn radii_from_a_gap_not_positive_or_a_nan_are_infinite() {
+        let inf = [f64::INFINITY; 2];
+        assert_eq!(radii_in(&[1.0, 1.0], -1.0, None), inf);
+        assert_eq!(radii_in(&[1.0, 1.0], 0.0, None), inf);
+        assert_eq!(radii_in(&[1.0, 1.0], f64::NAN, None), inf);
+        assert_eq!(radii_in(&[1.0, f64::NAN], 1.0, None), inf);
+        assert_eq!(radii_in(&[1.0, 1.0], 0.5, Some(&[1.0, f64::NAN])), inf);
+        let r = radii_in(&[1.0, 1.0], 0.5, Some(&[1.0, 1.0]));
+        assert!(
+            r.iter().all(|&x| (2.0..2.0 + 1.0e-12).contains(&x)),
+            "{r:?}"
+        );
     }
 }

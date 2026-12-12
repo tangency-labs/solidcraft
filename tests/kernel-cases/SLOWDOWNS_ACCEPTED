@@ -20,3 +20,4 @@
 # base's; a raised limit needs the label too, a reworded reason does not): once it
 # is in main, main's own runs have the slowdown too, and the line stays as the record of why the case
 # got slower. A line for a case the change does not make slower or worse fails the gate.
+fillets/2852-fillet-outer-round-r30-past-inner-round-refused 15x main's 0.03 s was the app's analytic hollow shortcut, which this change deletes (one implementation in solidcore); solidcore's break-through check gives the same refusal and named size in 0.34 s, under the 1 s fillet budget

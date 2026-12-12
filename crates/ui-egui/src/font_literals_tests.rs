@@ -9,6 +9,7 @@ use syn::{Expr, Item, Lit};
 const ALLOWED_LITERALS: &[(&str, usize, &str)] = &[
     ("dialogs.rs", 2, "preview spinners: graphic diameter, not typography"),
     ("ui_kit/file_preview.rs", 1, "the 4:3 units a preview picture is laid out in, scaled to its slot: not a form metric"),
+    ("ui_kit/intent/roles/notices.rs", 1, "the returned-views strip sits 64 points above the viewport's bottom edge, where view_windows placed it"),
     ("ui_kit/settings_search.rs", 2, "hidden off-screen areas that measure search matches: never drawn"),
 ];
 

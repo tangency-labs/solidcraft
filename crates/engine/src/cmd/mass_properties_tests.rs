@@ -1,6 +1,7 @@
 //! `assembly.mass_properties` against closed-form values: a box, a cylinder, two boxes apart
 //! (parallel axis), a turned occurrence, a rigid group, and inputs that must not panic.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::Value;
@@ -94,7 +95,7 @@ fn a_box_has_its_closed_form_mass_centre_and_inertia() {
 }
 
 #[test]
-fn a_cylinder_matches_its_closed_form_within_the_tessellation() {
+fn a_cylinder_in_a_component_has_its_closed_form_mass_centre_and_inertia() {
     let mut s = Session::default();
     run(&mut s, "component.create", json!({"name": "Shaft", "grounded": false}));
     run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40}));
@@ -106,11 +107,130 @@ fn a_cylinder_matches_its_closed_form_within_the_tessellation() {
     let o = &r["occurrences"][1];
     assert_eq!(o["bodies"][0]["material"], s.doc.body_material(&body));
     let mass = &o["mass"];
-    near(num(&mass["mass_kg"]), m, 1e-3);
-    near(num(&mass["center_of_mass_mm"][2]), 20.0, 1e-3);
-    assert!(num(&mass["center_of_mass_mm"][0]).abs() < 1e-3);
+    near(num(&mass["mass_kg"]), m, 1e-9);
+    near(num(&mass["center_of_mass_mm"][2]), 20.0, 1e-9);
+    assert!(num(&mass["center_of_mass_mm"][0]).abs() < 1e-9);
     let side = m * (3.0 * r_ * r_ + h * h) / 12.0;
-    diag(&tensor(&mass["inertia_world_kg_mm2"]), [side, side, m * r_ * r_ / 2.0], 2e-3);
+    diag(&tensor(&mass["inertia_world_kg_mm2"]), [side, side, m * r_ * r_ / 2.0], 1e-6);
+}
+
+/// The 60 × 40 × 25 box turned by R (columns (0.6, 0.8, 0), (−0.224, 0.168, 0.96) and
+/// (0.768, −0.576, 0.28): orthonormal, determinant +1) has R diag(Ixx, Iyy, Izz) Rᵀ about its
+/// centre, the negated products of inertia off the diagonal. At 1.29 g/cm³ (m = 0.0774 kg) its
+/// moments are 14.35125, 27.25125 and 33.54 kg·mm², and worked by hand
+/// xx = 14.35125·0.36 + 27.25125·0.050176 + 33.54·0.589824 = 26.31650568, and so on. The B-rep box
+/// moved there by `solid.move` (its tensor integrated on the exact faces) and a mesh body of the
+/// same box turned the same way (its tensor summed over its triangles) both give every entry,
+/// so the two sources keep one sign convention (#27197).
+#[test]
+fn a_turned_box_has_every_entry_of_its_tensor_from_either_source() {
+    // At m = 0.0774 kg, row by row.
+    let hand = [[26.31650568, -8.97394176, 1.3523328], [-8.97394176, 21.08170632, -1.0142496], [1.3523328, -1.0142496, 27.744288]];
+    let rows = [[0.6, -0.224, 0.768], [0.8, 0.168, -0.576], [0.0, 0.96, 0.28]];
+    let at = |k: f64| hand.map(|row| row.map(|x| x * k / 0.0774));
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 25, "center": [0, 0, 0], "operation": "new", "body_name": "A"}));
+    // R, then a move to (100000, -200000, 50000), as #27196's script places it.
+    let matrix = json!([[0.6, -0.224, 0.768, 100000.0], [0.8, 0.168, -0.576, -200000.0], [0.0, 0.96, 0.28, 50000.0]]);
+    run(&mut s, "solid.move", json!({"bodies": ["A"], "matrix": matrix}));
+    let m = 60000.0 * s.doc.density("A") * 1e-6;
+    let r = run(&mut s, "assembly.mass_properties", json!({}));
+    let mass = &r["groups"][0]["mass"];
+    near(num(&mass["mass_kg"]), m, 1e-9);
+    tensors_near(&tensor(&mass["inertia_world_kg_mm2"]), &at(m), 1e-9);
+
+    // The same box as triangles, turned by R about its centre at (100, -50, 30).
+    let (a, b, c) = (30.0f64, 20.0f64, 12.5f64);
+    let centre = Vec3::new(100.0, -50.0, 30.0);
+    let p = |x: f64, y: f64, z: f64| {
+        let v = [x * a, y * b, z * c];
+        centre
+            + Vec3::new(
+                rows[0].iter().zip(v).map(|(r, v)| r * v).sum(),
+                rows[1].iter().zip(v).map(|(r, v)| r * v).sum(),
+                rows[2].iter().zip(v).map(|(r, v)| r * v).sum(),
+            )
+    };
+    let positions = [
+        p(-1.0, -1.0, -1.0),
+        p(1.0, -1.0, -1.0),
+        p(1.0, 1.0, -1.0),
+        p(-1.0, 1.0, -1.0),
+        p(-1.0, -1.0, 1.0),
+        p(1.0, -1.0, 1.0),
+        p(1.0, 1.0, 1.0),
+        p(-1.0, 1.0, 1.0),
+    ];
+    let triangles: [[u32; 3]; 12] =
+        [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+    let mesh = solidcraft_kernel::mesh_body(&positions, &triangles).expect("a closed box mesh");
+    let unit = solidcraft_io::inertia_properties(&mesh).expect("measured").expect("a closed mesh has a tensor");
+    near(unit.volume, 60000.0, 1e-9);
+    // At unit density the tensor is in mm⁵: the hand values per kilogram times the volume.
+    tensors_near(&unit.inertia, &at(unit.volume), 1e-9);
+}
+
+/// A ball, a cylinder, a cone and a torus at the origin have their closed-form moments about the
+/// centre of mass to 1e-6, as their volume is: the inertia is integrated on the exact surfaces
+/// with the volume, not summed over a mesh inside them. From the mesh they came out 0.01% to
+/// 0.05% low (#27197): the ball's Ixx 0.2160542 kg·mm² where it has 0.2161416, the torus's Izz
+/// 46.325268 where it has 46.347789. The cylinder again with its base at (100000, -200000,
+/// 50000) keeps the same moments: from the mesh they were -4021, -1183 and -4732 (#27196).
+#[test]
+fn round_bodies_have_moments_of_inertia_as_exact_as_their_volume() {
+    // (what, command, its parameters, volume, centre of mass, [Ixx, Iyy, Izz] per unit mass)
+    let (r, h) = (10.0f64, 30.0f64);
+    let (rc, hc) = (15.0f64, 20.0f64);
+    let (big, small) = (30.0f64, 8.0f64);
+    let cases: [(&str, &str, Value, f64, [f64; 3], [f64; 3]); 5] = [
+        ("ball", "solid.sphere", json!({"radius": r}), 4.0 / 3.0 * PI * r.det_powi(3), [0.0; 3], [0.4 * r * r; 3]),
+        (
+            "cylinder",
+            "solid.cylinder",
+            json!({"radius": r, "height": h, "base": [0, 0, 0], "axis": [0, 0, 1]}),
+            PI * r * r * h,
+            [0.0, 0.0, h / 2.0],
+            [(3.0 * r * r + h * h) / 12.0, (3.0 * r * r + h * h) / 12.0, r * r / 2.0],
+        ),
+        (
+            "cylinder far away",
+            "solid.cylinder",
+            json!({"radius": r, "height": h, "base": [100000, -200000, 50000], "axis": [0, 0, 1]}),
+            PI * r * r * h,
+            [100000.0, -200000.0, 50000.0 + h / 2.0],
+            [(3.0 * r * r + h * h) / 12.0, (3.0 * r * r + h * h) / 12.0, r * r / 2.0],
+        ),
+        (
+            "cone",
+            "solid.cone",
+            json!({"radius": rc, "top_radius": 0, "height": hc}),
+            PI * rc * rc * hc / 3.0,
+            [0.0, 0.0, hc / 4.0],
+            [3.0 * rc * rc / 20.0 + 3.0 * hc * hc / 80.0, 3.0 * rc * rc / 20.0 + 3.0 * hc * hc / 80.0, 0.3 * rc * rc],
+        ),
+        (
+            "torus",
+            "solid.torus",
+            json!({"major": big, "minor": small}),
+            2.0 * PI * PI * big * small * small,
+            [0.0; 3],
+            [big * big / 2.0 + 5.0 * small * small / 8.0, big * big / 2.0 + 5.0 * small * small / 8.0, big * big + 0.75 * small * small],
+        ),
+    ];
+    for (what, cmd, params, volume, centre, per_mass) in cases {
+        let mut s = Session::default();
+        run(&mut s, cmd, params);
+        let body = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap_or_default();
+        let m = volume * s.doc.density(&body) * 1e-6;
+        let r = run(&mut s, "assembly.mass_properties", json!({}));
+        let mass = &r["groups"][0]["mass"];
+        near(num(&mass["mass_kg"]), m, 1e-9);
+        for (k, c) in centre.iter().enumerate() {
+            assert!((num(&mass["center_of_mass_mm"][k]) - c).abs() < 1e-6, "{what}: centre {k} in {mass}");
+        }
+        diag(&tensor(&mass["inertia_world_kg_mm2"]), per_mass.map(|i| m * i), 1e-6);
+    }
 }
 
 #[test]
@@ -130,7 +250,7 @@ fn two_boxes_apart_combine_by_the_parallel_axis_theorem() {
     near(num(&mass["mass_kg"]), m, 1e-9);
     near(num(&mass["center_of_mass_mm"][0]), cx, 1e-9);
     let own = |mi: f64| mi / 12.0 * 200.0;
-    let shift = m1 * (cx - 5.0).powi(2) + m2 * (35.0 - cx).powi(2);
+    let shift = m1 * (cx - 5.0).det_powi(2) + m2 * (35.0 - cx).det_powi(2);
     diag(&tensor(&mass["inertia_world_kg_mm2"]), [own(m1) + own(m2), own(m1) + own(m2) + shift, own(m1) + own(m2) + shift], 1e-9);
 }
 
@@ -296,6 +416,31 @@ fn repeated_occurrences_report_world_body_names_matching_measure() {
     let names: Vec<&str> = measured["bodies"].as_array().unwrap().iter().filter_map(|b| b["name"].as_str()).collect();
     assert!(names.contains(&"Bolt (2)"), "{names:?}");
     assert!(names.contains(&"Bolt (2) (Part:2)"), "{names:?}");
+}
+
+/// A body its feature failed to build is measured as not built, with the feature's error, under
+/// its own name and under its name in the component's second placement (#30248).
+#[test]
+fn measuring_a_body_its_feature_failed_to_build_names_the_failure_in_every_placement() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    let comp = part["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": "w", "width": 10, "height": 10, "name": "Box", "body_name": "Box"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": comp, "translate": [0, 40, 0]}));
+    let measured = run(&mut s, "inspect.measure", json!({"names_only": true}));
+    let names: Vec<&str> = measured["bodies"].as_array().unwrap().iter().filter_map(|b| b["name"].as_str()).collect();
+    assert!(names.contains(&"Box") && names.contains(&"Box (Part:2)"), "{names:?}");
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "0 mm"}));
+    let feature = s.doc.features.iter().find(|f| f.name == "Box").map(|f| f.id).unwrap();
+    assert!(s.model.result(feature).is_some_and(|r| r.error.is_some()), "the box of no length fails");
+    for name in ["Box", "Box (Part:2)"] {
+        let e = s.execute("inspect.measure", &json!({"bodies": [name]})).unwrap_err().to_string();
+        assert!(e.contains(&format!("body `{name}` is not built: feature `Box` failed")), "{name}: {e}");
+    }
+    let e = s.execute("inspect.measure", &json!({"bodies": ["Box (Part:3)"]})).unwrap_err().to_string();
+    assert!(e.contains("unknown body name"), "{e}");
 }
 
 #[test]

@@ -103,3 +103,52 @@ fn blurred_backdrop_keeps_focus_requested_during_a_viewport_click() {
     });
     assert_eq!(text, "37", "typing after the click reaches the dimension field");
 }
+
+#[test]
+fn long_toolbar_tooltip_keeps_native_placement_below_button() {
+    long_help_with_room_below(false);
+}
+
+#[test]
+fn long_dialog_help_with_room_below_keeps_native_placement() {
+    long_help_with_room_below(true);
+}
+
+fn long_help_with_room_below(dialog: bool) {
+    let ctx = crate::test_support::context();
+    ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    let help = "This is a long description of a control with enough room underneath it. The help should continue to open below the control when it does not reach the dialog actions. We preserve the usual placement for this ordinary case.";
+    let mut button = egui::Rect::NOTHING;
+    let mut painted = None;
+    for frame in 0..8 {
+        let mut input = raw_input();
+        input.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0)));
+        input.time = Some(frame as f64);
+        if frame > 1 {
+            input.events.push(egui::Event::PointerMoved(button.center()));
+        }
+        let output = crate::test_support::raw_frame(&ctx, input, |ui| {
+            if dialog {
+                crate::Window::new(ui.scope_id().with("help_dialog"), "settings", "Options").show(ui.ctx(), true, |ui| {
+                    crate::row(ui, "Field", |ui| {
+                        let response = ui.button("Control");
+                        button = response.rect;
+                        response.backing_on_hover_help(help);
+                    });
+                    ui.add_space(200.0);
+                });
+            } else {
+                let response = ui.button("Control");
+                button = response.rect;
+                response.backing_on_hover_text(help);
+            }
+        });
+        for text in crate::test_support::text_shapes(&output) {
+            if text.galley.text() == help {
+                painted = Some(egui::Rect::from_min_size(text.pos, text.galley.size()));
+            }
+        }
+    }
+    let painted = painted.expect("long tooltip is painted");
+    assert!(painted.top() >= button.bottom(), "help {painted:?} stays below {button:?}");
+}

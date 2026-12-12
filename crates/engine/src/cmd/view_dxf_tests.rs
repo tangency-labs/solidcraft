@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::{Vec2, Vec3};
@@ -272,7 +273,7 @@ fn view_dxf_draws_a_bends_arcs_once() {
         let lines = lines(&export(&mut s, c, "omit"));
         // The bend's axis, 4 mm (radius and thickness) above the plate's underside, where the flange's
         // outside meets the edge flanged: on the view, less the camera's target.
-        let axis = Vec2::new(60. - 4. * (degrees / 2.).to_radians().tan() - 30., 4. - 5.);
+        let axis = Vec2::new(60. - 4. * (degrees / 2.).to_radians().det_tan() - 30., 4. - 5.);
         for radius in [2., 4.] {
             let on = |p: Vec2| (p.dist(axis) - radius).abs() < 1e-3;
             let drawn: f64 = lines.iter().filter(|&&(a, b)| on(a) && on(b)).map(|(a, b)| a.dist(*b)).sum();
@@ -466,7 +467,7 @@ fn view_dxf_zero_origin_puts_the_model_origin_at_the_drawing_zero() {
 fn ring(c: Vec2, r: f64, n: usize, from: f64, to: f64) -> Vec<(Vec2, Vec2)> {
     let at = |i: usize| {
         let t = from + (to - from) * i as f64 / n as f64;
-        Vec2::new(c.x + r * t.cos(), c.y + r * t.sin())
+        Vec2::new(c.x + r * t.det_cos(), c.y + r * t.det_sin())
     };
     (0..n).map(|i| (at(i), at(i + 1))).collect()
 }
@@ -483,7 +484,7 @@ fn view_dxf_sketch_arcs_keep_projected_centers_radii_angles_and_rectangle_corner
     run(&mut s, "sketch.circle.center", json!({"center":[30,20],"radius":8}));
     run(&mut s, "sketch.arc.center_point", json!({"center":[45,20],"start":[51,20],"end":[45,26]}));
     let top = camera(StandardView::Top);
-    let (sin, cos) = top.pitch.sin_cos();
+    let (sin, cos) = top.pitch.det_sin_cos();
     let projected_y = |world_y: f64| (world_y - 15.) * sin - 5. * cos;
     let center_y = projected_y(20.);
     let near = |a: Vec2, b: Vec2| a.dist(b) < 1e-9;
@@ -697,6 +698,96 @@ fn view_dxf_arcs_turn_a_run_of_lines_into_an_arc_that_runs_counter_clockwise() {
     assert_eq!(arcs::recognise(ring(c, 10., 3, 0., quarter), 0.01).len(), 3);
 }
 
+/// An almost straight edge stays lines: an 80 x 10 plate whose long edge bows by 0.00005 mm exports
+/// with arcs on. Its edge fits a circle about 16 km across as well as it fits a line, and as an
+/// arc its centre was past what the DXF writer takes, so no file was written (#30869).
+#[test]
+fn view_dxf_arcs_keep_an_almost_straight_edge_as_lines() {
+    let corners = [(0., 0.), (20., 0.000_037_5), (40., 0.000_05), (60., 0.000_037_5), (80., 0.), (80., 10.), (0., 10.)];
+    let at = |i: usize| Vec2::new(corners[i % corners.len()].0, corners[i % corners.len()].1);
+    let outline: Vec<(Vec2, Vec2)> = (0..corners.len()).map(|i| (at(i), at(i + 1))).collect();
+    let shapes = arcs::recognise(outline, 0.01);
+    assert!(shapes.len() == 7 && shapes.iter().all(|shape| matches!(shape, DxfShape::Line(..))), "{shapes:?}");
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Plate"}));
+    let points: Vec<[f64; 2]> = corners.iter().map(|(x, y)| [*x, *y]).collect();
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Plate","distance":5,"body_name":"Plate"}));
+    let mut top = camera(StandardView::Top);
+    top.target = Vec3::new(40., 5., 2.5);
+    let exported = s.execute(CMD, &json!({"camera": top, "curves": "arcs"})).unwrap_or_else(|e| panic!("{e}"));
+    let file = solidcraft_io::read_dxf_file(exported["dxf"].as_str().unwrap()).unwrap();
+    assert!(!file.entities().is_empty());
+    assert!(file.entities().iter().all(|entity| matches!(entity.geometry(), DxfShape::Line(..))), "{:?}", file.entities());
+}
+
+/// An outline of straight edges and rounded corners is one closed chain: its corners are arcs and
+/// its edges lines, wherever the chain happens to begin (#29064).
+#[test]
+fn view_dxf_arcs_find_the_rounded_corners_of_an_outline_and_keep_its_edges_as_lines() {
+    let quarter = std::f64::consts::FRAC_PI_2;
+    // An 80 x 60 plate with R5 corners, each corner 16 chords, going round counter-clockwise.
+    let corners = [(35., 25., 0.), (-35., 25., 1.), (-35., -25., 2.), (35., -25., 3.)];
+    let mut outline: Vec<(Vec2, Vec2)> = Vec::new();
+    for (x, y, turn) in corners {
+        outline.extend(ring(Vec2::new(x, y), 5., 16, turn * quarter, (turn + 1.) * quarter));
+    }
+    for corner in 0..4 {
+        let (from, to) = (outline[corner * 16 + 15].1, outline[(corner * 16 + 16) % 64].0);
+        outline.push((from, to));
+    }
+    for begin in [0, 7, 16, 40, 65] {
+        let mut turned = outline.clone();
+        turned.rotate_left(begin);
+        let shapes = arcs::recognise(turned, 0.01);
+        let arcs: Vec<_> =
+            shapes.iter().filter_map(|shape| if let DxfShape::Arc { c, r, a0, a1 } = shape { Some((*c, *r, *a0, *a1)) } else { None }).collect();
+        let lines = shapes.iter().filter(|shape| matches!(shape, DxfShape::Line(..))).count();
+        assert_eq!((arcs.len(), lines, shapes.len()), (4, 4, 8), "begun at {begin}: {shapes:?}");
+        for (x, y, turn) in corners {
+            let found = arcs.iter().find(|(c, ..)| (*c - Vec2::new(x, y)).len() < 1e-6).unwrap_or_else(|| panic!("no arc about {x}, {y}: {arcs:?}"));
+            assert!(
+                (found.1 - 5.).abs() < 1e-6
+                    && (found.2 - turn * 90.).abs() < 1e-6
+                    && ((found.3 - (turn + 1.) * 90. + 180.).rem_euclid(360.) - 180.).abs() < 1e-6,
+                "{found:?}"
+            );
+        }
+    }
+    // A disc with a flat cut across it: one arc and one line, the arc meeting the line at sharp corners.
+    let mut cut = ring(Vec2::new(0., 0.), 25., 96, 0.3, std::f64::consts::TAU - 0.3);
+    cut.push((cut[95].1, cut[0].0));
+    let shapes = arcs::recognise(cut, 0.01);
+    assert_eq!(shapes.len(), 2, "{shapes:?}");
+    assert!(shapes.iter().any(|shape| matches!(shape, DxfShape::Arc { r, .. } if (r - 25.).abs() < 1e-6)), "{shapes:?}");
+    // A short arc closed by a line, the chain beginning halfway along the arc: too few of its
+    // chords lie on either side of the seam to be found there, so it is found round the seam.
+    let mut wedge = ring(Vec2::new(0., 0.), 5., 4, 0., std::f64::consts::FRAC_PI_3);
+    wedge.push((wedge[3].1, wedge[0].0));
+    wedge.rotate_left(2);
+    let shapes = arcs::recognise(wedge, 0.1);
+    assert_eq!(shapes.len(), 2, "{shapes:?}");
+    assert!(shapes.iter().any(|shape| matches!(shape, DxfShape::Arc { a0, a1, .. } if a0.abs() < 1e-6 && (a1 - 60.).abs() < 1e-6)), "{shapes:?}");
+    // A long arc before a straight run ends where the arc ends, to the chord.
+    let mut long = ring(Vec2::new(0., 0.), 500., 2999, 0., 3.);
+    long.push((long[2998].1, long[2998].1 + Vec2::new(-40., -300.)));
+    let shapes = arcs::recognise(long, 0.01);
+    assert_eq!(shapes.len(), 2, "{} shapes", shapes.len());
+    assert!(shapes.iter().any(|shape| matches!(shape, DxfShape::Arc { a0, a1, .. } if a0.abs() < 1e-6 && (a1 - 3_f64.to_degrees()).abs() < 1e-6)));
+    // A polygon's sides are no arcs run by run either, and a slot's two half circles are two arcs.
+    let hexagon = arcs::recognise(ring(Vec2::new(0., 0.), 10., 6, 0., std::f64::consts::TAU), 0.01);
+    assert!(hexagon.iter().all(|shape| matches!(shape, DxfShape::Line(..))) && hexagon.len() == 6, "{hexagon:?}");
+    let mut slot = ring(Vec2::new(10., 0.), 4., 32, -quarter, quarter);
+    slot.extend(ring(Vec2::new(-10., 0.), 4., 32, quarter, 3. * quarter));
+    slot.push((slot[31].1, slot[32].0));
+    slot.push((slot[63].1, slot[0].0));
+    let shapes = arcs::recognise(slot, 0.01);
+    assert_eq!(shapes.iter().filter(|shape| matches!(shape, DxfShape::Arc { .. })).count(), 2, "{shapes:?}");
+    assert_eq!(shapes.len(), 4, "{shapes:?}");
+}
+
 #[test]
 fn view_dxf_curves_arcs_write_a_round_hole_as_one_circle_and_the_default_still_writes_lines() {
     let mut s = sample();
@@ -717,6 +808,28 @@ fn view_dxf_curves_arcs_write_a_round_hole_as_one_circle_and_the_default_still_w
     assert!(as_lines.len() > 40);
     let err = s.execute(CMD, &json!({"camera": top, "curves": "splines"})).unwrap_err().to_string();
     assert!(err.contains("curves must be lines or arcs"), "{err}");
+}
+
+/// A plate with rounded corners and a hole, seen from above: four lines, four arcs and a circle (#29064).
+#[test]
+fn view_dxf_curves_arcs_write_a_plates_rounded_corners_as_arcs() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":80,"width":60,"height":5,"body_name":"Plate"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 2.5], [80, 0, 2.5], [80, 60, 2.5], [0, 60, 2.5]], "radius": 5}));
+    run(&mut s, "solid.cylinder", json!({"radius":10,"height":5,"base":[40,30,0],"operation":"cut","targets":["Plate"]}));
+    let top = camera(StandardView::Top);
+    for tolerance in [0.01, 0.1] {
+        let shapes =
+            solidcraft_io::read_dxf(run(&mut s, CMD, json!({"camera": top, "curves": "arcs", "tolerance": tolerance}))["dxf"].as_str().unwrap())
+                .unwrap();
+        let count = |kind: fn(&solidcraft_io::Geom2) -> bool| shapes.iter().filter(|g| kind(g)).count();
+        let (lines, arcs, circles) = (
+            count(|g| matches!(g, solidcraft_io::Geom2::Line(..))),
+            count(|g| matches!(g, solidcraft_io::Geom2::Arc { .. })),
+            count(|g| matches!(g, solidcraft_io::Geom2::Circle(..))),
+        );
+        assert_eq!((lines, arcs, circles, shapes.len()), (4, 4, 1, 9), "tolerance {tolerance}: {shapes:?}");
+    }
 }
 
 /// With `curves: "arcs"` and dashed hidden lines, each kind of entity sits on its own layer: the
@@ -911,4 +1024,205 @@ fn view_dxf_exports_the_view_as_the_section_cuts_it() {
     assert!(refused(&mut s, json!([{"origin":[0,0,0],"normal":[0,0,0]}])).contains("normal that isn't zero"));
     assert!(refused(&mut s, json!([{"origin":[0,0,-1],"normal":[0,0,1]}])).contains("cuts away every visible body"));
     assert!(refused(&mut s, json!([{"origin":[0,0,0]}])).contains("each with an origin and a normal"));
+}
+
+/// #28635: `sectioned` cuts the shown bodies side by side. The bodies it leaves, their lines, the
+/// cuts it makes and its errors are those of the loop that cut them one at a time.
+mod sectioned_side_by_side {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The loop before #28635, kept as the reference: each shown body cloned, then cut by each
+    /// plane in turn, one body after another.
+    fn one_at_a_time(
+        world: Arc<ModelState>,
+        planes: &[Plane],
+        shown: impl Fn(&ModelBody) -> bool,
+        cut: impl Fn(&ModelBody, &Plane) -> solidcraft_doc::Result<Option<ModelBody>>,
+    ) -> Result<(Arc<ModelState>, usize)> {
+        if planes.is_empty() {
+            return Ok((world, 0));
+        }
+        let mut state = ModelState::clone(&world);
+        let (mut keep, mut meshes, mut cuts, mut left) = (Vec::new(), 0, 0, 0);
+        for body in &mut state.bodies {
+            if !shown(body) || body.body.is_mesh() {
+                meshes += usize::from(shown(body));
+                keep.push(true);
+                continue;
+            }
+            cuts += 1;
+            let mut kept = Some(body.clone());
+            for plane in planes {
+                let Some(whole) = kept else { break };
+                kept = cut(&whole, plane).map_err(|e| bad(CMD, format!("the section can't cut {}: {e}", body.name)))?;
+            }
+            keep.push(kept.is_some());
+            if let Some(kept) = kept {
+                left += 1;
+                *body = kept;
+            }
+        }
+        if cuts > 0 && left == 0 && meshes == 0 {
+            return Err(bad(CMD, "the section cuts away every visible body: move or flip its planes"));
+        }
+        let mut kept = keep.into_iter();
+        state.bodies.retain(|_| kept.next().unwrap_or(true));
+        Ok((Arc::new(state), meshes))
+    }
+
+    /// `n` 10 x 30 x 10 mm blocks in a row along x, 20 mm apart, each with a 4 mm hole through it
+    /// at y = 15; block 1 hidden; and a mesh tetrahedron at x = -30..-20.
+    fn row(n: usize) -> Session {
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        let mut s = Session::default();
+        for i in 0..n {
+            let (name, x) = (format!("Block {i}"), 20. * i as f64);
+            let hole = [x + 5., 15., 0.];
+            run(&mut s, "solid.box", json!({"length":10,"width":30,"height":10,"corner":[x,0,0],"operation":"new","body_name":name}));
+            run(&mut s, "solid.cylinder", json!({"radius":2,"height":10,"base":hole,"operation":"cut","targets":[name]}));
+        }
+        if n > 1 {
+            run(&mut s, "browser.visibility", json!({"items":["Block 1"],"visible":false}));
+        }
+        let facet = |[a, b, c]: [[i32; 3]; 3]| {
+            let v: String = [a, b, c].iter().map(|[x, y, z]| format!("vertex {x} {y} {z}\n")).collect();
+            format!("facet normal 0 0 0\nouter loop\n{v}endloop\nendfacet\n")
+        };
+        let (o, x, y, z) = ([-30, 0, 0], [-20, 0, 0], [-30, 10, 0], [-30, 0, 10]);
+        let stl = format!("solid tetra\n{}{}{}{}endsolid tetra\n", facet([o, y, x]), facet([o, x, z]), facet([o, z, y]), facet([x, y, z]));
+        // The mesh body is named after its file: the same name in every session, each file in its own folder.
+        let dir = std::env::temp_dir().join(format!("solidcraft-dxf-sectioned-{}-{}", std::process::id(), MADE.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Tetra.stl");
+        std::fs::write(&path, stl).unwrap();
+        run(&mut s, "file.insert_mesh", json!({"path": path}));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(s.world_state().unwrap().bodies.iter().filter(|b| b.body.is_mesh()).count(), 1);
+        s
+    }
+
+    fn planes(s: &Session, section: Value) -> Vec<Plane> {
+        section_planes(s, &json!({ "section": section })).unwrap()
+    }
+
+    /// The lines of `world` seen from the front, hidden ones included, to the bit.
+    fn drawn(s: &Session, world: &ModelState) -> Vec<[u64; 5]> {
+        let meshes = mesh_lines::prepare(s, world, CMD, 0.01, mesh_lines::Ask::default(), |b| s.body_visible(&b.name), refused).unwrap();
+        let parts = sketch::parts(s, 0.01).unwrap();
+        let drawing = mesh_lines::drawing(&meshes, &parts, &View::from_camera(&camera(StandardView::Front))).unwrap();
+        drawing.lines.iter().map(|l| [l.a.x.to_bits(), l.a.y.to_bits(), l.b.x.to_bits(), l.b.y.to_bits(), u64::from(l.hidden)]).collect()
+    }
+
+    type Outcome = std::result::Result<(Vec<String>, usize, Vec<[u64; 5]>), String>;
+
+    /// What a sectioning gave: the bodies' names in order, the mesh bodies drawn whole and the
+    /// lines; or its error.
+    fn outcome(s: &Session, sectioned: Result<(Arc<ModelState>, usize)>) -> Outcome {
+        sectioned.map(|(world, meshes)| (world.bodies.iter().map(|b| b.name.clone()).collect(), meshes, drawn(s, &world))).map_err(|e| e.to_string())
+    }
+
+    /// [`ModelBody::section`], counting the cuts. How many run at once is not checked: the cuts
+    /// may all run on the calling thread when no worker starts (`map_on_threads`).
+    #[derive(Default)]
+    struct Counted {
+        calls: AtomicUsize,
+    }
+
+    impl Counted {
+        fn cut(&self, body: &ModelBody, plane: &Plane) -> solidcraft_doc::Result<Option<ModelBody>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            body.section(plane)
+        }
+    }
+
+    /// Both ways on two sessions built alike, so neither reuses the other's remembered cuts.
+    fn both(n: usize, section: &Value, shown: fn(&Session, &ModelBody) -> bool) -> (Outcome, Outcome, [Counted; 2]) {
+        let (a, b) = (row(n), row(n));
+        let counted = [Counted::default(), Counted::default()];
+        let (old_planes, new_planes) = (planes(&a, section.clone()), planes(&b, section.clone()));
+        let old = one_at_a_time(a.world_state().unwrap(), &old_planes, |body| shown(&a, body), |body, plane| counted[0].cut(body, plane));
+        let new = sectioned(b.world_state().unwrap(), &new_planes, |body| shown(&b, body), |body, plane| counted[1].cut(body, plane));
+        (outcome(&a, old), outcome(&b, new), counted)
+    }
+
+    fn visible(s: &Session, body: &ModelBody) -> bool {
+        s.body_visible(&body.name)
+    }
+
+    #[test]
+    fn side_by_side_cuts_leave_the_same_bodies_and_lines_with_the_same_cuts() {
+        // Past x = 50 left out (block 2 lies against it, on the kept side), then through the holes'
+        // axes, then above z = 7.
+        let section = json!([{"origin":[50,0,0],"normal":[1,0,0]},{"origin":[0,15,0],"normal":[0,-1,0]},{"origin":[0,0,7],"normal":[0,0,1]}]);
+        let (old, new, [old_cuts, new_cuts]) = both(8, &section, visible);
+        assert_eq!(old, new);
+        let (names, meshes, lines) = new.unwrap();
+        // Blocks 0 and 2 cut, block 1 hidden and whole, blocks 3 to 7 gone, the mesh drawn whole.
+        assert_eq!(names.iter().filter(|n| n.starts_with("Block")).collect::<Vec<_>>(), ["Block 0", "Block 1", "Block 2"]);
+        assert_eq!((names.len(), meshes), (4, 1));
+        assert!(!lines.is_empty());
+        // Blocks 0 and 2 by the three planes, blocks 3 to 7 by the first one only: 11 cuts either way.
+        let calls = |c: &Counted| c.calls.load(Ordering::SeqCst);
+        assert_eq!((calls(&old_cuts), calls(&new_cuts)), (11, 11));
+    }
+
+    #[test]
+    fn one_body_no_planes_and_everything_cut_away_match_the_loop() {
+        let through = json!([{"origin":[0,15,0],"normal":[0,-1,0]}]);
+        // One body to cut: cut on the calling thread.
+        let (old, new, _) = both(1, &through, visible);
+        assert_eq!(old, new);
+        assert_eq!(new.unwrap().0.len(), 2);
+        // Every block left out: the mesh is drawn whole, or with no mesh shown the section is refused.
+        let away = json!([{"origin":[-100,0,0],"normal":[1,0,0]}]);
+        let (old, new, _) = both(4, &away, visible);
+        assert_eq!(old, new);
+        assert_eq!(new.unwrap().0.len(), 2, "the hidden block and the mesh");
+        let (old, new, _) = both(4, &away, |s, b| !b.body.is_mesh() && s.body_visible(&b.name));
+        assert_eq!(old, new);
+        assert!(new.unwrap_err().contains("cuts away every visible body"));
+        // No planes: the world as it is.
+        let s = row(2);
+        let world = s.world_state().unwrap();
+        let (same, meshes) = sectioned(world.clone(), &[], |b| visible(&s, b), ModelBody::section).unwrap();
+        assert!(Arc::ptr_eq(&world, &same) && meshes == 0);
+    }
+
+    #[test]
+    fn the_first_failing_body_in_order_is_the_error() {
+        let through = json!([{"origin":[0,15,0],"normal":[0,-1,0]}]);
+        fn fails(b: &ModelBody, p: &Plane) -> solidcraft_doc::Result<Option<ModelBody>> {
+            if b.name == "Block 4" || b.name == "Block 6" {
+                return Err(solidcraft_doc::DocError::Invalid(format!("no cut for {}", b.name)));
+            }
+            b.section(p)
+        }
+        let (a, b) = (row(8), row(8));
+        let old = one_at_a_time(a.world_state().unwrap(), &planes(&a, through.clone()), |body| visible(&a, body), fails).unwrap_err().to_string();
+        let new = sectioned(b.world_state().unwrap(), &planes(&b, through), |body| visible(&b, body), fails).unwrap_err().to_string();
+        assert_eq!(old, new);
+        assert!(new.contains("the section can't cut Block 4: ") && new.contains("no cut for Block 4"), "{new}");
+        // Cancelled: every cut stops, on the workers too, and the first body's error is the one given.
+        struct Cancelled;
+        impl solidcraft_kernel::watch::Watch for Cancelled {
+            fn cancelled(&self) -> bool {
+                true
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let (a, b) = (row(8), row(8));
+        let through = json!([{"origin":[0,15,0],"normal":[0,-1,0]}]);
+        let (old_world, new_world) = (a.world_state().unwrap(), b.world_state().unwrap());
+        let (old_planes, new_planes) = (planes(&a, through.clone()), planes(&b, through));
+        let old = solidcraft_kernel::watch::watching(Arc::new(Cancelled), || {
+            one_at_a_time(old_world, &old_planes, |body| visible(&a, body), ModelBody::section).map(|_| ())
+        });
+        let new = solidcraft_kernel::watch::watching(Arc::new(Cancelled), || {
+            sectioned(new_world, &new_planes, |body| visible(&b, body), ModelBody::section).map(|_| ())
+        });
+        let (old, new) = (old.unwrap_err().to_string(), new.unwrap_err().to_string());
+        assert_eq!(old, new);
+        assert!(new.contains("the section can't cut Block 0: ") && new.contains("cancel"), "{new}");
+    }
 }

@@ -15,6 +15,7 @@
 
 use super::{invalid, FilletExecutive, FilletObject, FilletSession, SessionObjects, SolverObject};
 use crate::blend::fillet_cliff_overflow::Refusal;
+use crate::blend::fillet_executive::p3::{FaceFit, NoRoomReason, SolverGeometryAccess};
 use crate::blend::fillet_geom::p1::{FilletGeomId, FilletSurfaceStorage};
 use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use crate::error::blend::{BlendFailure, OverflowInput};
@@ -64,6 +65,78 @@ impl FilletSession<'_> {
     /// `GetFilletErrorInfo()->NoteError(code, comment)` of a [`Refusal`].
     pub(super) fn note_refusal(&mut self, refusal: Refusal) {
         self.executive.note_trim_refusal(refusal);
+    }
+}
+
+impl FilletSession<'_> {
+    /// Not the fork's (SolidCraft #27668): a cliff overflow whose trim at its creases failed
+    /// or refused it (`trimmed`), where a chamfer of it overflows a face into the body's
+    /// material at an end of mixed convexity
+    /// ([`FilletExecutive::end_runs`](crate::blend::fillet_executive::p3::FilletExecutive::end_runs)):
+    /// refused as running past its face into the material
+    /// ([`NoRoomReason::RailRunsPastFaceIntoMaterial`]), naming the largest size at which
+    /// those blends stay on their faces, the least of where a rail passes the far end of
+    /// its side at such an end and of [`FilletExecutive::note_fit_on_its_faces`]: below it
+    /// the overflow, the trim's cause, is absent. Open, so less the fit margin. Just past
+    /// that size the flat the trim would leave on the wall beyond the face is smaller than
+    /// the tolerance its pieces are sewn to, and the trim does not sew. A cancelled call,
+    /// and a trim with no such blend or no size named, keep the trim's result.
+    ///
+    /// # Errors
+    /// The refusal, or `trimmed`'s; those of the sizing.
+    pub(super) fn refuse_end_overflow_not_trimmed(
+        &mut self,
+        k: &mut Kernel,
+        trimmed: Result<()>,
+    ) -> Result<()> {
+        let Err(failed) = trimmed else {
+            return Ok(());
+        };
+        if failed.is_unported_or_cancelled() {
+            return Err(failed);
+        }
+        let noted = self.executive.error.clone();
+        let mut site: Option<(FilletObject, FaceFit<FilletObject>)> = None;
+        for (solver, run) in self.executive.end_runs.clone() {
+            let Some(fit) = run.fit.filter(|_| run.into_material) else {
+                continue;
+            };
+            if !self.objects.geometry_generator_is_linear(solver)? {
+                continue;
+            }
+            self.executive
+                .note_open_fit(&self.objects, true, fit.size, fit.kind, solver)?;
+            let mut least = fit;
+            if let Some(on_faces) =
+                self.executive
+                    .note_fit_on_its_faces(k, &mut self.objects, solver)?
+            {
+                if on_faces.size < least.size {
+                    least = on_faces;
+                }
+            }
+            if site.as_ref().is_none_or(|(_, s)| least.size < s.size) {
+                site = Some((solver, least));
+            }
+        }
+        let Some((solver, fit)) = site.filter(|_| self.executive.fit_radius >= 0.0) else {
+            self.executive.error = noted;
+            return Err(failed);
+        };
+        let edge = self.objects.geometry_edge(solver)?;
+        let refused = self.executive.record_no_room(
+            NoRoomReason::RailRunsPastFaceIntoMaterial,
+            "Fillet Error: a rail runs off the face it rolls on into the body's material at an end of the blend, and the blend past the face does not trim into the body",
+        );
+        self.executive.error.edge = Some(edge);
+        if let (Some(face), Some(at)) = (fit.face, fit.at) {
+            self.executive.error.vertex = None;
+            self.executive.error.end_face = None;
+            self.executive.error.side_face = Some(face);
+            self.executive.error.location = Some(at);
+            self.executive.error.no_room_without_site = false;
+        }
+        refused
     }
 }
 

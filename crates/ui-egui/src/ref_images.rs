@@ -24,6 +24,9 @@ type Decoded = (u64, [u32; 2], Arc<Vec<u8>>);
 struct Cached {
     /// Retain the immutable source so its allocation cannot be reused for a different picture.
     data: Blob,
+    /// The orientation the pixels were turned by (#19112): a canvas can share its data with one turned
+    /// otherwise (another open document's, or one saved before orientations were).
+    orientation: u8,
     decoded: Option<Decoded>,
 }
 
@@ -41,10 +44,10 @@ thread_local! {
 /// The part of a canvas on a face that the face shows, in image coordinates (`None`: all of it).
 type Cover = Option<Arc<Vec<[[f32; 2]; 3]>>>;
 
-/// A canvas's [`Cover`] with what it was worked out from: the model (kept, so its allocation is
-/// not reused for another) and the canvas's placement.
+/// A canvas's [`Cover`] with what it was worked out from: the model (held weakly: its allocation is
+/// not reused for another, and a closed design's is freed) and the canvas's placement.
 struct CachedCover {
-    state: Arc<solidcraft_engine::doc::ModelState>,
+    state: std::sync::Weak<solidcraft_engine::doc::ModelState>,
     placed: Canvas,
     cover: Cover,
 }
@@ -58,15 +61,18 @@ fn decode_reference(bytes: &[u8]) -> Option<image::DynamicImage> {
     }
 }
 
+/// `c`'s picture decoded and turned by its orientation (#19112), at most `MAX_SIDE` on a side.
 fn pixels(c: &Canvas) -> Option<Decoded> {
     PIXELS.with(|m| {
         let mut m = m.borrow_mut();
         if let Some(cached) = m.get(&c.id)
             && std::ptr::eq(cached.data.as_bytes(), c.bytes())
+            && cached.orientation == c.orientation
         {
             return cached.decoded.clone();
         }
-        let d = decode_reference(c.bytes()).map(|i| {
+        let d = decode_reference(c.bytes()).map(|mut i| {
+            solidcraft_engine::render::image_orientation::turn(&mut i, c.orientation);
             let i = if i.width() > MAX_SIDE || i.height() > MAX_SIDE { i.thumbnail(MAX_SIDE, MAX_SIDE) } else { i };
             let rgba = i.to_rgba8();
             let v = VERSION.with(|v| {
@@ -75,7 +81,7 @@ fn pixels(c: &Canvas) -> Option<Decoded> {
             });
             (v, [rgba.width(), rgba.height()], Arc::new(rgba.into_raw()))
         });
-        m.insert(c.id, Cached { data: c.data.clone(), decoded: d.clone() });
+        m.insert(c.id, Cached { data: c.data.clone(), orientation: c.orientation, decoded: d.clone() });
         d
     })
 }
@@ -104,7 +110,7 @@ fn cover(app: &SolveApp, c: &Canvas, state: &Arc<solidcraft_engine::doc::ModelSt
     let placed = Canvas { data: Default::default(), ..c.clone() };
     COVER.with(|m| {
         if let Some(cached) = m.borrow().get(&c.id)
-            && Arc::ptr_eq(&cached.state, state)
+            && std::ptr::eq(cached.state.as_ptr(), Arc::as_ptr(state))
             && cached.placed == placed
         {
             return cached.cover.clone();
@@ -113,7 +119,7 @@ fn cover(app: &SolveApp, c: &Canvas, state: &Arc<solidcraft_engine::doc::ModelSt
         let (vals, _) = doc.param_values();
         let cover =
             doc.canvas_face_cover(&vals, c, state).map(|tris| Arc::new(tris.into_iter().map(|t| t.map(|p| p.map(|x| x as f32))).collect::<Vec<_>>()));
-        m.borrow_mut().insert(c.id, CachedCover { state: state.clone(), placed, cover: cover.clone() });
+        m.borrow_mut().insert(c.id, CachedCover { state: Arc::downgrade(state), placed, cover: cover.clone() });
         cover
     })
 }
@@ -208,8 +214,10 @@ fn placed_canvases(app: &SolveApp) -> Vec<(&Canvas, solidcraft_engine::doc::canv
             continue;
         }
         // Moved off its face in the Canvas panel, the picture being edited shows whole, so the
-        // edit stays in sight.
-        let shown = if decal { cover(app, c, &state).filter(|region| !(edited && region.is_empty())) } else { None };
+        // edit stays in sight. So does one whose points are being picked (Calibrate and
+        // Straighten): they can lie outside the face (#30270).
+        let picking = edited && app.tree.canvas_panel.as_ref().is_some_and(|p| p.picks_points());
+        let shown = if decal && !picking { cover(app, c, &state).filter(|region| !(edited && region.is_empty())) } else { None };
         // A picture on a plane derived from a face hides with the body only under an Isolate (#24879).
         let face_own = face_own.filter(|_| decal || isolated);
 
@@ -641,8 +649,8 @@ mod codec_tests {
 
         // A region's triangles in image coordinates, their area, and whether one of them holds a
         // point, as the kernel reads them.
+        use cad_values::{Loop2, Vec2};
         use solidcraft_kernel::affine::{loop_holds, loop_signed_area};
-        use solidcraft_kernel::api::record::{Loop2, Vec2};
         let loops = |r: &[[[f32; 5]; 3]]| -> Vec<Loop2> {
             r.iter().map(|tri| Loop2::polygon(&tri.map(|[_, _, _, s, t]| Vec2::new(f64::from(s), f64::from(t))))).collect()
         };
@@ -698,6 +706,28 @@ mod codec_tests {
         assert!(images[0].region.is_none(), "the decal being edited shows whole");
     }
 
+    /// A decal reaching past its face shows whole while Calibrate picks its points, and is cut
+    /// to the face again afterwards (#30270).
+    #[test]
+    fn a_decal_shows_whole_while_it_is_calibrated() {
+        use serde_json::json;
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(4, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::scenario::image_file(png.get_ref());
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
+        h.app.run("canvas.decal", json!({"path": data, "face": [20, 15, 10], "width": 100, "name": "Decal"})).unwrap();
+        let id = h.app.session.doc.canvases[0].id;
+        assert!(super::gpu_images(&h.app)[0].region.is_some(), "cut to the face");
+
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, id, true));
+        assert!(super::gpu_images(&h.app)[0].region.is_none(), "whole while its points are picked");
+
+        h.app.tree.canvas_panel = None;
+        assert!(super::gpu_images(&h.app)[0].region.is_some(), "cut to the face again");
+    }
+
     /// A decal is part of its body's look (#25562): it hides with the body and in Wireframe,
     /// which draws no faces. A canvas on an origin plane, or on a plane offset from a face, is a
     /// reference and stays in both.
@@ -747,6 +777,33 @@ mod codec_tests {
         let mut png = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgba8(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
         assert!(decode_reference(png.get_ref()).is_some());
+    }
+
+    /// A canvas of a photo stored on its side with an EXIF orientation is drawn upright (#19112): its
+    /// texture is the size the photo shows at, on a quad of that shape.
+    #[test]
+    fn a_turned_photo_canvas_is_drawn_upright() {
+        use image::ImageEncoder;
+        use serde_json::json;
+
+        let mut out = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut out);
+        // A big-endian TIFF block whose IFD0 has one entry: Orientation (0x0112) = 6.
+        encoder.set_exif_metadata([b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06".as_slice(), &[0; 6]].concat()).unwrap();
+        encoder.write_image(&[128; 32 * 16 * 3], 32, 16, image::ExtendedColorType::Rgb8).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("canvas.insert", json!({"path": crate::scenario::image_file(&out), "plane": "XY", "width": 60})).unwrap();
+        let images = super::gpu_images(&h.app);
+        let [image] = images.as_slice() else { panic!("one canvas: {}", images.len()) };
+        assert_eq!(image.size, [16, 32], "the texture is upright");
+        assert_eq!(image.corners, [[-30.0, -60.0, 0.0], [30.0, -60.0, 0.0], [30.0, 60.0, 0.0], [-30.0, 60.0, 0.0]], "60 mm wide, 120 high");
+
+        // Another open document's canvas with this id and these bytes, saved before orientations were
+        // (#19112): its pixels are as stored, not the cached turned ones.
+        std::sync::Arc::make_mut(&mut h.app.session.doc).canvases[0].orientation = 1;
+        let images = super::gpu_images(&h.app);
+        let [image] = images.as_slice() else { panic!("one canvas: {}", images.len()) };
+        assert_eq!(image.size, [32, 16], "the texture as stored");
     }
 
     /// A decal on an inserted part draws on every copied and patterned occurrence, hides with a

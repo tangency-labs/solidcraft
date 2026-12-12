@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use serde_json::json;
@@ -62,7 +63,7 @@ fn scene(runs: Vec<TextRun>, fonts: Vec<Font>) -> Scene {
 fn ring(n: usize) -> Loop2 {
     let at = |i: usize| {
         let turn = TAU * (i % n) as f64 / n as f64;
-        p(50.0 * turn.cos(), 50.0 * turn.sin())
+        p(50.0 * turn.det_cos(), 50.0 * turn.det_sin())
     };
     Loop2 { segs: (0..n).map(|i| Seg2::Line { a: at(i), b: at(i + 1) }).collect() }
 }

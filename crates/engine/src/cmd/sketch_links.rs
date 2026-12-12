@@ -793,7 +793,7 @@ fn update_references(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if sk != before {
             sketch_store::write(&mut doc, *id, sk)?;
-            *s.doc_mut() = doc;
+            s.set_doc(doc);
             s.refresh();
         }
         if !warnings.is_empty() {
@@ -843,7 +843,7 @@ fn resume_link(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let warnings = super::sketch_project::refresh(s, &doc, id, &mut sk);
     sketch_store::write(&mut doc, id, sk)?;
-    *s.doc_mut() = doc;
+    s.set_doc(doc);
     reply(ResumeLinkResult { resumed: links, warnings, param_warnings: Vec::new() })
 }
 
@@ -876,6 +876,7 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         l.source = new.source;
         l.face_name = new.face_name;
         l.edge_name = new.edge_name;
+        l.vertex_name = new.vertex_name;
         l.placement = new.placement;
         // The new source's captured sketch frames (#17980), none when it is not another sketch.
         l.sketch_placements = new.sketch_placements;
@@ -888,9 +889,9 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         l.curve_edges.clear();
     }
     sk.set_link_wires(&link, &wires)?;
-    let update = sk.update_link_named_detail(&link, &geom, &new.curve_edges)?;
+    let update = sk.relink(&link, &geom, &new.curve_edges)?;
     sketch_store::write(&mut doc, id, sk)?;
-    *s.doc_mut() = doc;
+    s.set_doc(doc);
     let sk = sketch_store::read(&s.doc, id)?;
     let curves: Vec<String> = sk.link_curves(&link).iter().filter_map(|c| sk.curves.get(*c)).map(|c| c.id.clone()).collect();
     let points: Vec<String> = sk.link_points(&link).iter().filter_map(|q| sk.points.get(*q)).map(|q| q.id.clone()).collect();
@@ -933,10 +934,6 @@ fn link_visibility(s: &mut Session, p: &Value) -> Result<Value> {
     let (links, visible) = out;
     reply(LinkVisibilityResult { links, visible, sketch: solve_info(&info), param_warnings: Vec::new() })
 }
-
-#[cfg(test)]
-#[path = "sketch_placed_link_tests.rs"]
-mod placed_tests;
 
 #[cfg(test)]
 #[path = "sketch_link_manage_tests.rs"]

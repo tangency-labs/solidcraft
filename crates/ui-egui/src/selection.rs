@@ -269,13 +269,15 @@ impl SelInput {
                 Some(Sel::Face { body: body.clone(), index: *index, point: *point })
             }
             Hit::Face { body, .. } if a & BODIES != 0 => Some(Sel::Body { name: body.clone() }),
-            Hit::Plane { name, .. } if a & PLANES != 0 => Some(Sel::Plane { name: name.clone() }),
-            Hit::Axis { name } if a & AXES != 0 => Some(Sel::Axis { name: name.clone() }),
-            Hit::ConstructionPoint { name } if a & CONSTRUCTION_POINTS != 0 => Some(Sel::ConstructionPoint { name: name.clone() }),
-            Hit::ConstructionPoint { name }
+            Hit::Plane { name, feature, .. } if a & PLANES != 0 => Some(Sel::Plane { name: name.clone(), feature: *feature }),
+            Hit::Axis { name, feature } if a & AXES != 0 => Some(Sel::Axis { name: name.clone(), feature: *feature }),
+            Hit::ConstructionPoint { name, feature } if a & CONSTRUCTION_POINTS != 0 => {
+                Some(Sel::ConstructionPoint { name: name.clone(), feature: *feature })
+            }
+            Hit::ConstructionPoint { name, feature }
                 if solidcraft_engine::origins::item(name).is_some_and(|(_, item)| item == "O") && a & (ORIGIN | SNAP_POINTS) != 0 =>
             {
-                Some(Sel::ConstructionPoint { name: name.clone() })
+                Some(Sel::ConstructionPoint { name: name.clone(), feature: *feature })
             }
             Hit::SketchPoint3d { sketch, id, .. } if a & POINTS != 0 => Some(Sel::SketchPoint { id: format!("{sketch}:{id}") }),
             // A straight sketch line stands for an axis only in an input that takes axes for
@@ -631,9 +633,9 @@ mod tests {
         assert!(planes.accepts(&face, None, |_, _| true).is_some());
         assert!(planes.accepts(&face, None, |_, _| false).is_none());
         let mut one = SelInput::new("Plane", PLANES, false);
-        one.toggle(vec![Sel::Plane { name: "XY".into() }]);
-        one.toggle(vec![Sel::Plane { name: "YZ".into() }]);
-        assert_eq!(one.items, vec![Sel::Plane { name: "YZ".into() }]);
+        one.toggle(vec![Sel::Plane { name: "XY".into(), feature: None }]);
+        one.toggle(vec![Sel::Plane { name: "YZ".into(), feature: None }]);
+        assert_eq!(one.items, vec![Sel::Plane { name: "YZ".into(), feature: None }]);
     }
 }
 

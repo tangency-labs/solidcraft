@@ -1,0 +1,247 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b2": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b5": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b7": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 5.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "end": 3.553109499657281,
+              "radius": 62.5,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": -0.411516846067488
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -38.951893407125,
+                -67.0,
+                0.0
+              ],
+              "start": [
+                -57.282196186948,
+                -25.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                -49.999999999999446,
+                0.0
+              ],
+              "end": -0.4115168460674967,
+              "radius": 42.50000000000055,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": -2.730075807522297
+            }
+          },
+          {
+            "line": {
+              "end": [
+                57.282196186948,
+                -25.0,
+                0.0
+              ],
+              "start": [
+                38.951893407125,
+                -67.0,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b4"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 15.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                5.0
+              ],
+              "end": 6.896285307179586,
+              "radius": 62.5,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.6131
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2",
+        "b5"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b6"
+      ],
+      "params": {
+        "op": "union"
+      }
+    },
+    {
+      "inputs": [
+        "b7"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b9"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b9"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b10"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b10"
+      ],
+      "op": "blend_dropping",
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [],
+              "index": 12
+            }
+          ]
+        },
+        "kind": "round",
+        "sizes": [
+          3.0
+        ],
+        "turn": "mitre"
+      },
+      "outputs": [
+        "b11"
+      ]
+    }
+  ],
+  "case": "28037-fillet-ledge-tangent-ends",
+  "expected": {
+    "body_count": 1,
+    "method": "Base profile (the R62.5 arc about the origin from -23.578 to 203.578 deg, the side lines to (+-38.951893, -67) and the R42.5 arc about (0, -50) through (0, -92.5)) has area 14649.063872689 by Green's theorem, so V0 = 5 * 14649.063872689 + 15 pi 62.5^2 = 257323.013909724. The round adds the spandrel between the wall rho = 62.5 and the ledge z = 5 outside the ball's circle about (65.5, 8) R3: at rho its height is h(rho) = 3 - sqrt(9 - (rho - 65.5)^2), area 9 (1 - pi/4). Over the arc's 132.8436 deg (2.318558961 rad) Pappus gives 2.318558961 * integral of rho h(rho) d rho = 282.882237897. Near each end the ledge at radius rho lies inside the tangent side line only acos(62.5/rho) or more into the arc, so each end takes off the integral of acos(62.5/rho) rho h(rho) d rho = 16.085771285 (both integrals by the midpoint rule in u, rho = 65.5 - 3 cos u, 200000 points). V = 257323.013909724 + 282.882237897 - 2 * 16.085771285 = 257573.724605050 mm3. v0.44.0 built 257573.7244. Topology by hand: 8 faces (the bottom, the cylinder's top, the ledge, the two side planes, the R42.5 side, the R62.5 side, where the base's outer side and the cylinder's wall are one surface, and the round); 18 edges (the bottom's 4 profile edges with the R62.5 arc split at its seam, the seam, the cylinder's top circle, 4 vertical edges where the side planes meet the R42.5 and R62.5 sides, the ledge's 3 outer edges, the round's edges on the wall and the ledge, and its two ends cut by the side planes); 12 vertices (the bottom's 4 corners and its seam vertex, the seam's top vertex, the ledge's 2 corners on the R42.5 side, and 2 at each end of the round); V - E + F = 12 - 18 + 8 = 2.",
+    "outcome": "solid",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#28037"
+    ],
+    "tolerance": {
+      "rel": 1e-07
+    },
+    "volume_mm3": 257573.72460505,
+    "what": "#28037: an R3 round on the concave arc where a cylinder R62.5 (z 5 to 20) stands on a 5 mm base whose ledge runs out at both ends of the arc, where the base's straight sides are tangent to the cylinder in plan. The arc is 132.84 degrees, from (57.282196, -25, 5) through (0, -62.5, 5) to (-57.282196, -25, 5); each side line is tangent to the circle R62.5 at that end. The round ends on each side plane where its section is tangent to it (a tangent-end rib). v0.44.0 built it; from v0.45.0 it is refused as not certified.",
+    "faces": 8,
+    "edges": 18,
+    "vertices": 12,
+    "valid_after_reimport": true
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "28037-fillet-ledge-tangent-ends.bodies.json.gz",
+  "result": [
+    {
+      "body": "part",
+      "made": "b11"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#28037"
+  ],
+  "ungraded": [],
+  "what": "#28037: an R3 round on the concave arc where a cylinder R62.5 (z 5 to 20) stands on a 5 mm base whose ledge runs out at both ends of the arc, where the base's straight sides are tangent to the cylinder in plan. The arc is 132.84 degrees, from (57.282196, -25, 5) through (0, -62.5, 5) to (-57.282196, -25, 5); each side line is tangent to the circle R62.5 at that end. The round ends on each side plane where its section is tangent to it (a tangent-end rib). v0.44.0 built it; from v0.45.0 it is refused as not certified.",
+  "why_not": []
+}

@@ -472,6 +472,11 @@ impl<T: Tools> Server<T> {
             }
             return None;
         };
+        // MCP: a request id is a string or an integer, never null. Another id is not one the
+        // client can match a reply to or cancel, so the request is refused unrun.
+        if !is_token(&id) {
+            return Some(error(Value::Null, INVALID_REQUEST, "`id` must be a string or an integer"));
+        }
         Some(match self.request(method, &params) {
             Ok(r) => response(id, r),
             Err((code, m)) => error(id, code, m),

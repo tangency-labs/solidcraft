@@ -115,7 +115,10 @@ fn world_pick(
             return Err(bad(cmd, format!("give `{pk}` or `{fk}`, not both")));
         }
         let fp = vec3(fv).ok_or_else(|| bad(cmd, format!("`{fk}` must be [x, y, z]")))?;
-        let n = super::super::face::face_normal_world(s, fp).ok_or_else(|| bad(cmd, format!("`{fk}` must be on a planar face")))?;
+        let world = s.world_state()?;
+        let n = super::super::features_more::planar_face_normal(&world, fp)
+            .or_else(|| super::super::face::face_normal_world(s, fp))
+            .ok_or_else(|| bad(cmd, format!("`{fk}` must be on a planar face of a solid body")))?;
         return Ok((fp, Some(n)));
     }
     if p.get(pk).and_then(Value::as_str).is_some_and(|o| o.eq_ignore_ascii_case("origin")) {
@@ -130,8 +133,8 @@ fn world_pick(
             Some(Value::String(k)) if matches!(k.as_str(), "vertex" | "edge_mid" | "face_center" | "circle_center") => k.as_str(),
             _ => return Err(bad(cmd, format!("`{pk}.snap` must be vertex, edge_mid, face_center or circle_center"))),
         };
-        return super::super::features_more::snap_point(&*s.world_state()?, kind, at)
-            .map(|q| (q, None))
+        return super::super::features_more::snap_pick(&*s.world_state()?, kind, at, &|_| true)
+            .map_err(|why| bad(cmd, why))?
             .ok_or_else(|| bad(cmd, format!("no {kind} to snap to near `{pk}`")));
     }
     p.get(pk)
@@ -154,6 +157,7 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(&id) = path.last() else {
             return Err(bad(cmd, "occurrence path is empty"));
         };
+        super::mirror::placed_by_mirror(s, id, cmd)?;
         let o = s.doc.occurrences.iter().find(|o| o.id == id).ok_or_else(|| bad(cmd, "no occurrence"))?;
         if o.grounded && !move_grounded {
             return Err(bad(
@@ -183,19 +187,37 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
     let (vals, _) = s.doc.param_values();
     let (from, from_normal) = world_pick(s, p, "from", "from_face", &from_plane, &vals, cmd)?;
     let (to, to_normal) = world_pick(s, p, "to", "to_face", &to_plane, &vals, cmd)?;
+    if flip && from_normal.is_none() && to_normal.is_none() {
+        return Err(bad(cmd, super::super::features_more::FLIP_NEEDS));
+    }
+    // Coaxial only (a round side face picked): two circle centres, onto the target's axis.
+    let coaxial = opt_bool(p, "coaxial", false, cmd)?;
+    let circle = |key: &str| p.get(key).and_then(|v| v.get("snap")).and_then(Value::as_str) == Some("circle_center");
+    if coaxial && !(circle("from") && circle("to")) {
+        return Err(bad(cmd, super::super::features_more::COAXIAL_NEEDS));
+    }
+    let (from_normal, to_normal) = super::super::features_more::mate_ways(from_normal, to_normal, None, None);
 
     let (mut axis, mut ang) = (Vec3::Z, 0.0);
     if let (Some(a), Some(b)) = (from_normal.and_then(Vec3::normalized), to_normal.and_then(Vec3::normalized)) {
-        let want = if flip { b } else { b * -1.0 };
-        let cross = a.cross(want);
-        let theta = cross.len().atan2(a.dot(want));
-        if theta.abs() > 1e-12 {
-            axis = cross.normalized().unwrap_or_else(|| a.any_perp());
+        // Coaxial, the least turn onto the axis; `flip` turns it over from there.
+        let meet = if coaxial && a.dot(b) >= 0.0 { b } else { b * -1.0 };
+        let want = if flip { meet * -1.0 } else { meet };
+        if let Some((turn_axis, theta)) = solidcraft_kernel::affine::turn_between([a.x, a.y, a.z], [want.x, want.y, want.z])
+            && theta.abs() > 1e-12
+        {
+            axis = Vec3::new(turn_axis[0], turn_axis[1], turn_axis[2]);
             ang = theta;
         }
     }
-    let d = match (&to_plane, to_normal.and_then(Vec3::normalized)) {
-        (Some(_), Some(n)) => n * (to - from).dot(n),
+    // Onto a plane or a face the component goes straight along its normal, keeping where it is
+    // across it (#21331); onto a point it lands on it.
+    let onto = to_plane.is_some() || p.get("to_face").is_some();
+    let along = |n: Vec3| solidcraft_kernel::affine::distance_along(from.into(), n.into(), to.into());
+    let d = match to_normal.and_then(Vec3::normalized) {
+        Some(n) if onto => n * along(n),
+        // Coaxial: across the target's axis only, keeping the place along it.
+        Some(n) if coaxial => (to - from) - n * along(n),
         _ => to - from,
     };
     if !(d.is_finite() && from.is_finite() && axis.is_finite() && ang.is_finite()) {

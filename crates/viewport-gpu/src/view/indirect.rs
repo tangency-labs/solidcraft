@@ -271,11 +271,6 @@ impl Indirect {
         self.on_gpu = true;
     }
 
-    /// Whether a GPU cull last filled its arguments and placements, rather than the CPU.
-    pub(super) fn culls_on_gpu(&self) -> bool {
-        self.on_gpu
-    }
-
     fn args_usage() -> wgpu::BufferUsages {
         let base = wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST;
         if cfg!(test) { base | wgpu::BufferUsages::COPY_SRC } else { base }

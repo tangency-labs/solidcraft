@@ -19,6 +19,7 @@
 //! | [`create_curve_sweep_from_edges`]            | `SmApiCreateCurveSweepFromEdges`               |
 //! | [`create_taper_extrude`]                     | `SmApiCreateTaperExtrude`                      |
 //! | [`create_taper_extrude_with_corner`], [`TaperExtrude`] | `SmApiCreateTaperExtrude` (fork: `eCorner`, `pOptRefusal`, `pOptRefusedCorner`) |
+//! | [`create_taper_extrude_along`]               | `SmApiCreateTaperExtrude` (not upstream: the normal given, #29562) |
 //! | [`create_linear_sweep_with_repetitions`]     | `SmApiCreateLinearSweepWithRepetitions`        |
 //! | [`create_rotational_sweep_with_repetitions`] | `SmApiCreateRotationalSweepWithRepetitions`    |
 //! | `selection_is_owned_by` (private)            | `smApiSweepSelectionIsOwnedBy` (static template) |
@@ -793,14 +794,59 @@ pub fn create_taper_extrude_with_corner(
     end_caps: i32,
     corner: OffsetCornerType,
 ) -> Result<TaperExtrude> {
+    create_taper_extrude_along(
+        k,
+        curves,
+        Vec3::ZERO,
+        height,
+        draft_angle_deg,
+        end_caps,
+        corner,
+    )
+}
+
+/// [`create_taper_extrude_with_corner`] along a given unit `normal` of the profile's plane
+/// (not upstream, #29562): the extrusion rises `height` along it. With the zero vector the
+/// normal is worked out from the curves, as upstream does, and one within about 11.5° of
+/// ±Z (a z over 0.98) is snapped to ±Z there, so a profile on a plane tilted less than
+/// that rises straight up. A caller that knows the plane gives its normal, which is taken
+/// as it is (the curves are reversed when they run the other way round it), except that one
+/// within the kernel's angular zero of ±Z ([`crate::math::EFF_ZERO_RAD`]) is ±Z, as a
+/// normal along it to rounding is.
+///
+/// # Errors
+///
+/// `InvalidInput` for a normal with a component that is not finite; else as
+/// [`create_taper_extrude_with_corner`].
+pub fn create_taper_extrude_along(
+    k: &mut Kernel,
+    curves: &[Option<&Curve>],
+    normal: Vec3,
+    height: f64,
+    draft_angle_deg: f64,
+    end_caps: i32,
+    corner: OffsetCornerType,
+) -> Result<TaperExtrude> {
     if curves.is_empty() {
         return Err(SolidError::invalid_input(OP_TAPER, "no curves"));
+    }
+    if ![normal.x, normal.y, normal.z].iter().all(|x| x.is_finite()) {
+        return Err(SolidError::invalid_input(
+            OP_TAPER,
+            "a normal that is not finite",
+        ));
     }
 
     // Sweep copies of the inputs: CreateTaperExtrude consumes the curves.
     let curve_copies = copy_curves_for_consuming_sweep(k, curves)?;
 
-    let mut normal = Vec3::new(0.0, 0.0, 0.0);
+    let mut normal = if normal != Vec3::ZERO
+        && crate::math::det::hypot(normal.x, normal.y) <= crate::math::EFF_ZERO_RAD
+    {
+        Vec3::new(0.0, 0.0, normal.z.signum())
+    } else {
+        normal
+    };
     let (mut brep, refusal) = PrimitiveModel::build_new(k, |pc, model| {
         pc.create_taper_extrude_with_refusal(
             model,
@@ -2367,5 +2413,48 @@ mod tests {
         let z = Vec3::new(0.0, 0.0, 1.0);
         let body = create_linear_sweep(&mut k, &[Some(&triangle)], z, 10.0, true).unwrap();
         assert_eq!(body.face_list().len(), 5, "three walls and two caps");
+    }
+
+    /// solidcore#3659: a square with a sliver hole (a triangle 20 long and 3e-6 wide,
+    /// whose last line ends 5e-6 from where its first starts) extrudes 10 mm. Its end
+    /// cap's plane, 10 mm above the sketch, is the sketch's, so the sweep is a solid
+    /// with a wall per line and two caps.
+    #[test]
+    fn issue_3659_a_square_with_a_sliver_hole_extrudes() {
+        let mut k = Kernel::default();
+        let segment = |a: [f64; 2], b: [f64; 2]| {
+            Curve::from(
+                api_curves::create_line_segment(
+                    Point3::new(a[0], a[1], 0.0),
+                    Point3::new(b[0], b[1], 0.0),
+                )
+                .expect("line"),
+            )
+        };
+        let profile = [
+            segment([-100.0, -100.0], [100.0, -100.0]),
+            segment([100.0, -100.0], [100.0, 100.0]),
+            segment([100.0, 100.0], [-100.0, 100.0]),
+            segment([-100.0, 100.0], [-100.0, -100.0]),
+            segment([60.0, 20.0], [80.0, 20.0]),
+            segment([80.0, 20.0], [70.0, 20.0 + 3e-6]),
+            segment([70.0, 20.0 + 3e-6], [60.0, 20.0 + 5e-6]),
+        ];
+        let curves: Vec<Option<&Curve>> = profile.iter().map(Some).collect();
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let mut body = create_linear_sweep(&mut k, &curves, z, 10.0, true).unwrap();
+        // A wall per line and two caps; a bottom, a top and a side edge per line; a
+        // bottom and a top vertex per line end.
+        assert_eq!(body.face_list().len(), 9, "seven walls and two caps");
+        assert_eq!(body.edge_list().len(), 21);
+        assert_eq!(body.vertex_list().len(), 14);
+        assert!(crate::topology::brep::p2::is_manifold_solid(&body).unwrap());
+        let check = crate::topology::brep::validation::check_brep(
+            &mut k,
+            &mut body,
+            crate::topology::brep::validation::CheckLevel::Level0,
+        )
+        .unwrap();
+        assert!(check.is_valid(), "{:?}", check.lines());
     }
 }

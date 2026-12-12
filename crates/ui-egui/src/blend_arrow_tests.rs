@@ -5,6 +5,7 @@
 use crate::canvas::{anchor, blend_grow_dir};
 use crate::dialogs::Kind;
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::Sel;
@@ -79,7 +80,7 @@ fn plate_with_hole() -> Harness {
 fn hole_rim(h: &Harness) -> Sel {
     let st = h.app.session.world_state().unwrap();
     let m = st.body("Body1").unwrap().mesh();
-    let on_rim = |p: &Vec3| (p.z - 20.0).abs() < 1e-6 && (((p.x - 10.0).powi(2) + (p.y - 10.0).powi(2)).sqrt() - 5.0).abs() < 0.05;
+    let on_rim = |p: &Vec3| (p.z - 20.0).abs() < 1e-6 && (((p.x - 10.0).det_powi(2) + (p.y - 10.0).det_powi(2)).sqrt() - 5.0).abs() < 0.05;
     let (index, rim) = m.edges.iter().enumerate().find(|(_, e)| e.iter().all(on_rim)).expect("the hole's top rim");
     Sel::Edge { body: "Body1".into(), index, point: rim[0] }
 }
@@ -106,8 +107,8 @@ fn chamfer_arrow_on_a_hole_rim_points_at_the_upper_edge() {
     let d = value(&h);
     let tip = at + dir * d;
     assert!((tip.z - 20.0).abs() < 1e-9, "the tip is on the top face: {tip:?}");
-    let rim = ((at.x - 10.0).powi(2) + (at.y - 10.0).powi(2)).sqrt();
-    let radius = ((tip.x - 10.0).powi(2) + (tip.y - 10.0).powi(2)).sqrt();
+    let rim = ((at.x - 10.0).det_powi(2) + (at.y - 10.0).det_powi(2)).sqrt();
+    let radius = ((tip.x - 10.0).det_powi(2) + (tip.y - 10.0).det_powi(2)).sqrt();
     assert!((radius - (rim + d)).abs() < 0.05, "the tip is one distance out from the rim: {radius} vs {}", rim + d);
 }
 

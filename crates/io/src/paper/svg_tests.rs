@@ -233,7 +233,7 @@ fn symbols_and_a_right_to_left_line_are_written() {
 }
 
 fn picture(source: u64, min: Vec2, max: Vec2, opacity: f64) -> Item {
-    Item::Picture(Picture { source, rect: Aabb2 { min, max }, opacity })
+    Item::Picture(Picture { source, rect: Aabb2 { min, max }, opacity, clip: None })
 }
 
 fn pictured(scene: &Scene, dpi: f64, pictures: &Provider) -> String {
@@ -246,6 +246,13 @@ fn clipped_picture(clip: Clip, rect: Aabb2, small: bool) -> Scene {
     let size = if small { p(30.0, 20.0) } else { p(420.0, 297.0) };
     let group = Group { object: 1, kind: ObjectKind::View, items: vec![picture(1, rect.min, rect.max, 1.0)] };
     Scene { clips: vec![(1, clip)], ..Scene::new(size, vec![group]) }
+}
+
+/// Source 1's picture (all red) in `rect`, cut to its own `clip` as a detail view's window cuts it
+/// (#25425), on a 30 × 20 mm sheet.
+fn own_clipped_picture(clip: Clip, rect: Aabb2) -> Scene {
+    let item = Item::Picture(Picture { source: 1, rect, opacity: 1.0, clip: Some(clip) });
+    Scene::new(p(30.0, 20.0), vec![Group { object: 1, kind: ObjectKind::View, items: vec![item] }])
 }
 
 /// A picture crossing its clip holds only the pixels that meet the clip's box and is cut by a
@@ -272,6 +279,23 @@ fn a_picture_crossing_its_clip_is_cut_by_a_clip_path() {
     assert!(text.contains("<clipPath id=\"clip2\"><circle cx=\"110\" cy=\"277\" r=\"5.5\"/></clipPath>"), "{text:.400}");
     assert_eq!(text.matches("<clipPath").count(), 2, "the third lies wholly inside");
     assert_eq!(images(&text).iter().filter(|image| image.contains("clip-path")).count(), 2);
+}
+
+/// A picture's own clip, a detail view's window (#25425), is written as its object's clip is, in
+/// its place: a `<clipPath>`, with only the clip's pixels asked for, though its object's clip holds
+/// all of it.
+#[test]
+fn a_pictures_own_clip_is_cut_by_a_clip_path() {
+    let rect = Aabb2 { min: p(10.0, 10.0), max: p(30.0, 30.0) };
+    let own = Clip::Circle { center: p(20.0, 20.0), radius: 5.0 };
+    let item = Item::Picture(Picture { source: 1, rect, opacity: 1.0, clip: Some(own) });
+    let group = Group { object: 1, kind: ObjectKind::View, items: vec![item] };
+    let scene = Scene { clips: vec![(1, Clip::Rect { min: p(0.0, 0.0), max: p(50.0, 50.0) })], ..Scene::new(p(420.0, 297.0), vec![group]) };
+    let provider = Provider::default();
+    let text = pictured(&scene, 254.0, &provider);
+    assert!(text.contains("<clipPath id=\"clip1\"><circle cx=\"20\" cy=\"277\" r=\"5\"/></clipPath>"), "{text:.400}");
+    assert_eq!(images(&text).iter().filter(|image| image.contains("clip-path=\"url(#clip1)\"")).count(), 1);
+    assert_eq!(provider.asked.borrow()[0].2, GridWindow { x0: 50, y0: 50, x1: 150, y1: 150 });
 }
 
 /// How far `q` is inside `clip`, worked out apart from the writers: below 0 outside.
@@ -362,6 +386,8 @@ fn fuzzed_clips_cut_pictures_in_both_writers() {
         };
         let scene = clipped_picture(clip, rect, true);
         check_pixels(case, &scene, &clip, rect);
+        // The same clip as the picture's own cuts the PNG's pixels alike.
+        check_pixels(case, &own_clipped_picture(clip, rect), &clip, rect);
 
         let provider = Provider::default();
         let text = pictured(&scene, 300.0, &provider);
@@ -436,7 +462,7 @@ fn a_picture_is_a_png_of_its_own_grid() {
     let provider = Provider::default();
     let text = pictured(&sheet(vec![picture(0, rect.min, rect.max, 1.0)]), 300.0, &provider);
     assert_eq!(images(&text), ["<image x=\"20.3\" y=\"216.262\" width=\"100.076\" height=\"50.038\" preserveAspectRatio=\"none\""]);
-    let grid = Picture { source: 0, rect, opacity: 1.0 }.grid(300.0).unwrap();
+    let grid = Picture { source: 0, rect, opacity: 1.0, clip: None }.grid(300.0).unwrap();
     assert_eq!(provider.asked.borrow().as_slice(), [(0, grid, GridWindow { x0: 0, y0: 0, x1: 1182, y1: 591 })]);
     let image = embedded(&text);
     assert_eq!((image.info.width, image.info.height, image.info.color_type), (1182, 591, png::ColorType::Rgba));
@@ -528,7 +554,7 @@ fn what_cannot_be_embedded_is_refused() {
     assert!(refused(&sheet(vec![picture(666, p(4.0, 6.0), p(6.0, 7.0), 1.0)]), 254.0, &Provider::default()).contains("picture 666: boom"));
     assert!(refused(&small, 254.0, &NoPictures).contains("no pixels for picture 1"));
     // 40 × 40 px of noise is over 6 KB as a PNG: refused at 1000 bytes, written with room.
-    let grid = Picture { source: 4, rect: Aabb2 { min: p(0.0, 0.0), max: p(4.0, 4.0) }, opacity: 1.0 }.grid(254.0).unwrap();
+    let grid = Picture { source: 4, rect: Aabb2 { min: p(0.0, 0.0), max: p(4.0, 4.0) }, opacity: 1.0, clip: None }.grid(254.0).unwrap();
     let window = GridWindow { x0: 0, y0: 0, x1: 40, y1: 40 };
     let e = crate::paper::png::picture_png(4, &grid, window, &Provider::default(), 1000).unwrap_err().to_string();
     assert!(e.contains("picture 4: its PNG would be over 1000 bytes"), "{e}");

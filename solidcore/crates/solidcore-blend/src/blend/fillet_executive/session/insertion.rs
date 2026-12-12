@@ -243,6 +243,9 @@ pub struct TargetTopologyChanges<'a> {
     /// [`Self::change_corner`] and a proved box holding it, computed once for all its
     /// geometries and corners (#2811).
     split_box: Option<(FaceId, Option<Extent3d>)>,
+    /// [`crate::query::face::p1::proved_face_box`]'s copy of the target, where the trims
+    /// a face's classification can make are made (one per B-rep, as that function asks).
+    split_box_scratch: Option<Brep>,
 }
 impl<'a> TargetTopologyChanges<'a> {
     /// In a surface/surface fillet with a second base B-rep, the rail side whose base
@@ -306,24 +309,30 @@ impl<'a> TargetTopologyChanges<'a> {
             corners,
             base_side: None,
             split_box: None,
+            split_box_scratch: None,
         })
     }
     /// A proved box holding every point of `face` within its face, edge and vertex
-    /// tolerances, computed once per split face: a rail whose curve lies apart from it
-    /// cannot lie on that face, so it needs no classification (#2811). `None` when no
-    /// box is proved (then the rail is classified as upstream); a saving only.
+    /// tolerances, and the tolerances a classification's later trims can raise, computed
+    /// once per split face: a rail whose curve lies apart from it cannot lie on that face,
+    /// so it needs no classification (#2811). `None` when no box is proved (then the rail
+    /// is classified as upstream); a saving only.
     fn new_face_box(&mut self, k: &Kernel, face: FaceId) -> Result<Option<Extent3d>> {
         if let Some((cached, box_)) = self.split_box {
             if cached == face {
                 return Ok(box_);
             }
         }
-        let box_ =
-            match crate::query::face::p1::calculate_bounding_box(k, &*self.target, face, false) {
-                Ok(box_) => Some(box_),
-                Err(error) if error.is_unported_or_cancelled() => return Err(error),
-                Err(_) => None,
-            };
+        let box_ = match crate::query::face::p1::proved_face_box(
+            k,
+            &*self.target,
+            face,
+            &mut self.split_box_scratch,
+        ) {
+            Ok(box_) => box_,
+            Err(error) if error.is_unported_or_cancelled() => return Err(error),
+            Err(_) => None,
+        };
         self.split_box = Some((face, box_));
         Ok(box_)
     }

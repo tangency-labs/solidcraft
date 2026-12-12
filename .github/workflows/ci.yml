@@ -12,7 +12,8 @@
 # checks (no archive to upload and download). The GPU path tracer's tests run one at a time
 # (.config/nextest.toml), so they have a job of their own in four shards (GPU path tests). A few
 # heavy tests (see .config/nextest.toml) are skipped on pull requests and run on pushes to main and
-# nightly. The reference tests and the doc tests run in the merge queue, on main and nightly, not
+# nightly; the slowest geometry tests and the whole naming corpus run only nightly and in Run
+# workflow (the `ci-merge` profile there). The reference tests and the doc tests run in the merge queue, on main and nightly, not
 # on pull requests (the fast lane, in Select checks); a break there is fixed forward on main. The
 # Windows jobs (D3D12 shaders and app startup) run nightly, and in the merge queue only for a group
 # that changes what they exercise. The wasm check and browser smoke (up to 45 minutes) run nightly and in
@@ -27,12 +28,20 @@
 # commit, or when nothing a build reads changed since the last push to main whose run passed.
 # Otherwise it runs everything; it also does when it changes a cache key (the toolchain, Cargo.lock,
 # the cache settings here), so that main saves the caches the next runs restore.
+# A release's version PR (docs/releasing.md: the owner's account, a release-<version> branch, and a tree
+# that is exactly the version bump and format fold, scripts/ci/release_pr.py) tests nothing: it runs only
+# Select checks (which proves that) and the `Release version PR` marker job. Its batch
+# (batch/<id>-release-jump) runs only Select checks, which proves the batch is that head merged onto the
+# very main it was cut from, so `ci` passes at once; if main moved since the cut it fails and asks for a
+# re-cut. The tree is tested main plus a deterministic edit; the release build proves it compiles. The push
+# to main after it builds the caches (`warm`).
 # Heavy checks wait for review: a pull request without the `approved-for-ci` label runs only
 # Select checks, the format and repository checks and a quick compile. Adding the label (after
 # review) runs everything above, and every later push to the PR does too, except a push that only
 # merges main into a change that already passed (scripts/ci/main_merge.py): it carries that
 # result and runs the repository checks. Merge groups, the nightly run and Run workflow are not
-# pull requests and always run the full suite.
+# pull requests and always run the full suite, except a merge group or batch of documentation only
+# (*.md and docs/, nothing a crate reads), which runs the repository checks only.
 # On a pull request the heavy jobs also wait for the cheap gate, Format and repository checks and
 # Native Linux Clippy (see `checks`), and are skipped when either fails: the fix's push runs them.
 # Everything else runs them side by side, as the merge queue and batches must not wait.
@@ -41,7 +50,8 @@
 # `ci` job still runs and reports the commit's real result (see the `ci` job): the merge queue
 # reads `ci` from the newest run of a commit, so a run without it would block a PR that passed.
 # SolidCore checks run SolidCore's own required checks (its fmt, Clippy, panic-site inventory, tests,
-# kernel rig, goldens and wasm compile, as solidcore/.github/workflows/ci.yml defines them) from
+# kernel rig and wasm compile, as solidcore/.github/workflows/ci.yml defines them; the goldens run
+# nightly, solidcore-nightly.yml) from
 # solidcore/, on a pull request (once approved), merge group or push to main that changes
 # solidcore/** (main saves their caches), with SolidCore's cargo-deny (licences, bans, sources,
 # advisories): solidcore/ is outside the workspace, so the workspace's cargo-deny never sees it.
@@ -187,6 +197,10 @@ jobs:
       solidcore: ${{ steps.paths.outputs.solidcore }}
       # The passing run a merge of main carries forward (its URL), when this push is only that.
       carried: ${{ steps.paths.outputs.carried }}
+      # The version, when this pull request is a release's version PR (scripts/ci/release_pr.py).
+      release_pr: ${{ steps.paths.outputs.release_pr }}
+      # The version, when this batch is a release PR alone on the main it was cut from: no other job runs.
+      release_batch: ${{ steps.paths.outputs.release_batch }}
       # A batch branch's base (where it leaves main), for the jobs that read a merge group's base.
       batch_base: ${{ steps.paths.outputs.batch_base }}
       # A push to main whose commit the merge queue (or a Tickets batch) already tested and passed:
@@ -224,6 +238,9 @@ jobs:
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           RENDER_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'render-tests') }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          # The only account that opens release version PRs (docs/releasing.md).
+          RELEASE_AUTHOR: bherbruck
           REPO: ${{ github.repository }}
           APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'approved-for-ci') }}
           REPO_ID: ${{ github.repository_id }}
@@ -243,6 +260,8 @@ jobs:
           warm=false
           solidcore_key=
           solidcore_reused=
+          release_pr=
+          release_batch=
           # Whether the NUL-separated paths in $1 reach any code: scripts/ci/affected.py selects
           # something or the whole workspace. Documentation, packaging, other workflows and the bots'
           # scripts select nothing. Pull requests and pushes to main share it.
@@ -384,6 +403,25 @@ jobs:
                   | grep -c '"head_branch": *"batch/' || echo 0)
               fi
             fi
+            # A release's version PR changes Cargo.lock (a cache key) and its batch already passed this very
+            # commit: build the caches (`warm`, below) instead of testing it again. Only when the pushed tree is
+            # exactly main before the push (BEFORE) plus the release steps (scripts/ci/release_pr.py; a merge
+            # commit or a fast-forward to the release head alike) and a passing batch run had this commit.
+            if [ -n "$cache_key" ] && [ "$GITHUB_REF_NAME" = main ] \
+              && git merge-base --is-ancestor "$BEFORE_SHA" "$PUSH_SHA" 2>/dev/null; then
+              release=$(python3 -I scripts/ci/release_pr.py --base "$BEFORE_SHA" --head "$PUSH_SHA" | sed -n 's/^release=//p')
+              if [ -n "$release" ]; then
+                tested=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                  "https://api.github.com/repos/$REPO/actions/workflows/ci.yml/runs?event=push&head_sha=$PUSH_SHA&status=success&per_page=100" \
+                  | grep -c '"head_branch": *"batch/' || echo 0)
+                if [ "${tested:-0}" -gt 0 ]; then
+                  echo "Release $release: its batch already tested $PUSH_SHA; the cache key change ($cache_key) only rebuilds the caches."
+                  cache_key=
+                else
+                  echo "Release $release: no passing batch run of $PUSH_SHA found; testing it."
+                fi
+              fi
+            fi
             if [ -n "$cache_key" ]; then
               echo "$BEFORE_SHA..$PUSH_SHA changes a cache key ($cache_key): running the build jobs to save their caches."
               full=true
@@ -434,6 +472,34 @@ jobs:
               if [ "$gpu_paths" = false ] && group_has_render_label "$GROUP_BASE_SHA..$GROUP_HEAD_SHA"; then
                 gpu_paths=true
               fi
+              # A group of documentation only (every path a *.md file or under docs/, the plugin
+              # example crates aside, and nothing scripts/ci/affected.py maps to a package): the
+              # repository checks only, as such a pull request gets. The full suite proves nothing new
+              # for it, and main's push after it only warms the caches.
+              docs_only=false
+              if [ -s "$RUNNER_TEMP/ci-paths" ]; then
+                docs_only=true
+                while IFS= read -r -d '' path; do
+                  case "$path" in
+                    docs/book/plugin-examples/*) docs_only=false ;;
+                    *.md|docs/*) ;;
+                    *) docs_only=false ;;
+                  esac
+                done < "$RUNNER_TEMP/ci-paths"
+              fi
+              if [ "$docs_only" = true ]; then
+                select_packages "$RUNNER_TEMP/ci-paths"
+                if [ "$full" != true ] && [ -z "$packages" ]; then
+                  echo "Documentation only: repository checks only, no native jobs."
+                  native=false
+                  windows=false
+                  gpu_paths=false
+                  deps=false
+                  wasm=false
+                fi
+                full=true
+                packages=
+              fi
             else
               windows=true
               gpu_paths=true
@@ -442,6 +508,42 @@ jobs:
               solidcore=true
             fi
             echo "windows=$windows gpu_paths=$gpu_paths deps=$deps wasm=$wasm solidcore=$solidcore for $GROUP_BASE_SHA...$GROUP_HEAD_SHA"
+            # A release's batch (Tickets: batch/<id>-release-jump, the release PR alone on main): when it is
+            # exactly one merge onto main of a head that scripts/ci/release_pr.py proves is that main plus the
+            # version bump and format fold, its tree is tested main plus a deterministic edit, so nothing is
+            # tested again: `ci` passes on Select checks alone (main's required check). The head must be cut
+            # from this very main: if main moved since the cut, the fold would sit on main the release never saw,
+            # so this fails and asks for a re-cut. The tip may be a merge commit or the release head itself (a
+            # fast-forward): its tree is what is proven. A batch whose tip is not exactly a release runs everything.
+            case "$GITHUB_REF" in
+              refs/heads/batch/*-release-jump)
+                # A merge onto main (parent 1 = main) of a release head cut from an older main: re-cut.
+                if [ "$(git rev-parse -q --verify "$GROUP_HEAD_SHA^1" 2>/dev/null)" = "$GROUP_BASE_SHA" ] \
+                  && pr_head=$(git rev-parse -q --verify "$GROUP_HEAD_SHA^2" 2>/dev/null) \
+                  && [ "$(git merge-base "$GROUP_BASE_SHA" "$pr_head")" != "$GROUP_BASE_SHA" ] \
+                  && cut=$(python3 -I scripts/ci/release_pr.py --base "$GROUP_BASE_SHA" --head "$pr_head" | sed -n 's/^release=//p') \
+                  && [ -n "$cut" ]; then
+                  msg="Release $cut was cut from $(git merge-base "$GROUP_BASE_SHA" "$pr_head"), but main is now $GROUP_BASE_SHA. Re-cut the version PR on current main (release/version-pr.sh, or the version bump and scripts/fold-format-pending.sh again) and push it."
+                  echo "::error title=Re-cut the release version PR::$msg"
+                  echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+                  exit 1
+                fi
+                # The batch tip itself, whatever its shape (a merge commit onto main, or main fast-forwarded to
+                # the release head): its tree must be exactly main plus the release steps.
+                release=$(python3 -I scripts/ci/release_pr.py --base "$GROUP_BASE_SHA" --head "$GROUP_HEAD_SHA" | sed -n 's/^release=//p')
+                if [ -n "$release" ]; then
+                  echo "Release $release batch: tested main $GROUP_BASE_SHA plus the version bump and format fold; nothing to test."
+                  release_batch=$release
+                  native=false
+                  windows=false
+                  gpu_paths=false
+                  deps=false
+                  wasm=false
+                  solidcore=false
+                  python=false
+                  typescript=false
+                fi ;;
+            esac
           elif [ "$EVENT_NAME" != pull_request ]; then
             # The nightly run and Run workflow: everything, Windows included.
             native=true
@@ -510,6 +612,27 @@ jobs:
               solidcore=false
               python=false
               typescript=false
+            fi
+          fi
+          # A release's version PR (docs/releasing.md): opened by the release account from this repository
+          # on its release-<version> branch, with a tree that is exactly its merge base plus the version
+          # bump and the format fold (scripts/ci/release_pr.py replays them; a title proves nothing). Its
+          # merge batch runs alone and runs the full suite before it lands, so here only the repository
+          # checks run, and `Release version PR` marks the head for the merge tooling.
+          if [ "$EVENT_NAME" = pull_request ] && [ "$HEAD_REPO" = "$REPO" ] && [ "$PR_AUTHOR" = "$RELEASE_AUTHOR" ] \
+            && [[ "$HEAD_REF" =~ ^release-[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+            release_pr=$(python3 -I scripts/ci/release_pr.py --base "$BASE_SHA" --head "$HEAD_SHA" --branch "$HEAD_REF" | sed -n 's/^release=//p')
+            if [ -n "$release_pr" ]; then
+              echo "Release $release_pr version PR: repository checks only; its merge batch runs the full suite."
+              native=false
+              quick=false
+              solidcore=false
+              python=false
+              typescript=false
+              deps=false
+              windows=false
+              oracle=false
+              doctests=false
             fi
           fi
           # The build-variant checks guard the manifests and the feature-gated code. On a pull request
@@ -595,6 +718,8 @@ jobs:
             echo "wasm=$wasm"
             echo "solidcore=$solidcore"
             echo "carried=$carried"
+            echo "release_pr=$release_pr"
+            echo "release_batch=$release_batch"
             echo "batch_base=${batch_base:-}"
             echo "queue_tested=$queue_tested"
             echo "warm=$warm"
@@ -617,7 +742,8 @@ jobs:
   checks:
     name: Format and repository checks
     needs: changes
-    if: github.event_name == 'pull_request' && !github.event.pull_request.draft && (github.event.action != 'labeled' || github.event.label.name == 'approved-for-ci')
+    # Not for a release's version PR (Select checks' `release_pr`): nothing runs for it but the marker.
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft && (github.event.action != 'labeled' || github.event.label.name == 'approved-for-ci') && needs.changes.outputs.release_pr == ''
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-4vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 75 || 25 }}
     steps: &repo-checks-steps
@@ -692,6 +818,8 @@ jobs:
           cargo test -p xtask skills --locked
       - name: Design format pending changes
         run: bash scripts/test-format-pending.sh
+      - name: Kernel result pending changes
+        run: bash scripts/test-result-versions-pending.sh
       - name: Web app offline use and updates (headless Chrome)
         # Not blocking while #14591 is open: the check "the open v3 page was given another build's
         # file after the update" fails in about one queue batch in a few, with no PR to blame. A
@@ -702,6 +830,8 @@ jobs:
         run: python3 -I scripts/ci/test_affected.py
       - name: Merge-of-main detection self-test
         run: python3 -I scripts/ci/test_main_merge.py
+      - name: Release version PR detection self-test
+        run: python3 -I scripts/ci/test_release_pr.py
       - name: SolidCore publish-list self-test
         run: python3 -I scripts/ci/test_solidcore_publish.py
       # Static acceptance recipes are checked on every non-draft CI run; tests/fixtures
@@ -722,7 +852,7 @@ jobs:
   checks-queue:
     name: Format and repository checks (queue and main)
     needs: changes
-    if: github.event_name != 'pull_request' && needs.changes.outputs.queue_tested != 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.queue_tested != 'true' && needs.changes.outputs.release_batch == ''
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-4vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 75 || 25 }}
     steps: *repo-checks-steps
@@ -913,8 +1043,14 @@ jobs:
         run: |
           # Pull requests archive only the affected packages (scripts/ci/affected.py).
           scope=(--workspace)
-          if [ "$FULL" != true ]; then scope=(); for p in $PACKAGES; do scope+=(-p "$p"); done; fi
-          cargo nextest archive "${scope[@]}" --cargo-profile ci --locked --archive-file tests.tar.zst
+          # `--lib` only when a selected package has a library: cargo refuses it otherwise.
+          kinds=(--lib --bins --tests)
+          if [ "$FULL" != true ]; then
+            scope=(); for p in $PACKAGES; do scope+=(-p "$p"); done
+            read -ra pkgs <<< "$PACKAGES"
+            flags=$(python3 -I scripts/ci/affected.py --test-targets "${pkgs[@]}"); read -ra kinds <<< "$flags"
+          fi
+          cargo nextest archive "${scope[@]}" "${kinds[@]}" --cargo-profile ci --locked --archive-file tests.tar.zst
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextest-archive
@@ -1026,7 +1162,7 @@ jobs:
           tool: cargo-nextest
       - name: Build the tests for the target/ disk (a push to main the queue already tested)
         if: needs.changes.outputs.warm == 'true'
-        run: cargo nextest run --workspace --cargo-profile ci --locked --no-run
+        run: cargo nextest run --workspace --lib --bins --tests --cargo-profile ci --locked --no-run
       - name: Run tests
         if: needs.changes.outputs.warm != 'true'
         env:
@@ -1036,21 +1172,27 @@ jobs:
           GPU_SHARDS: ${{ needs.changes.outputs.gpu }}
           WARM_DISK: ${{ steps.target.outputs.warm }}
         run: |
-          # Pull requests skip the heavy tests (default-filter in .config/nextest.toml); `default()`
-          # below is that filter, so a pull request still runs only what it ran before.
+          # Pull requests skip the heavy and the nightly tests (the `ci` profile's default-filter in
+          # .config/nextest.toml); `default()` below is the profile's filter, so a pull request
+          # still runs only what it ran before. The merge queue and pushes to main skip only the
+          # nightly tests (the `ci-merge` profile); the nightly run and Run workflow run them all.
+          profile=ci
           base='default()'
           if [ "$EVENT_NAME" = pull_request ]; then
             # The action matrix sample (about 6 minutes on all cores) runs in the merge queue, on
             # main and nightly, not on every pull request push.
             base='default() & not (binary(action_matrix) & test(=action_matrix_sample))'
-          fi
-          if [ "$EVENT_NAME" != pull_request ]; then
+          else
             # The boolean property tests draw new random inputs every run; they run only in the
             # nightly property-tests job, so a known kernel bug cannot turn main red at random.
             base='not (package(solidcraft-kernel-solidcore) & binary(boolean_props))'
+            if [ "$EVENT_NAME" != schedule ] && [ "$EVENT_NAME" != workflow_dispatch ]; then
+              profile=ci-merge
+              base="default() & $base"
+            fi
           fi
-          junit=${CARGO_TARGET_DIR:-target}/nextest/ci/junit.xml
-          rm -f "$junit"
+          junit=${CARGO_TARGET_DIR:-target}/nextest/$profile/junit.xml
+          rm -f "$junit" "${CARGO_TARGET_DIR:-target}/nextest/ci/junit.xml"
           # Pull requests test the affected packages (scripts/ci/affected.py). They build the whole
           # workspace and select the packages' tests with a filter: `-p` for a few packages resolves
           # features for those alone, so most crates got other metadata than main's build and were
@@ -1058,13 +1200,18 @@ jobs:
           # disk the whole workspace costs only what changed, which is what those packages are.
           # Without a warm disk (a new key, or one Blacksmith evicted) the whole workspace is a cold
           # build, so a pull request then builds only its packages, as before.
+          # With `-p`, `--lib` only when a selected package has a library: cargo refuses it when none
+          # has one (apps/solidcraft alone is binaries only), so the kinds come from cargo metadata.
           scope=(--workspace)
+          kinds=(--lib --bins --tests)
           picked=
           if [ "$FULL" != true ] && [ "$WARM_DISK" = true ]; then
             for p in $PACKAGES; do picked="${picked:+$picked | }package(=$p)"; done
             base="($base) & ($picked)"
           elif [ "$FULL" != true ]; then
             scope=(); for p in $PACKAGES; do scope+=(-p "$p"); done
+            read -ra pkgs <<< "$PACKAGES"
+            flags=$(python3 -I scripts/ci/affected.py --test-targets "${pkgs[@]}"); read -ra kinds <<< "$flags"
           fi
           # The GPU path tracer's tests run in their own job (GPU path tests): one at a time, they
           # took about 36 of this job's 45 minutes.
@@ -1079,9 +1226,17 @@ jobs:
           # that passes. nextest's exit code 100 is "tests failed"; any other is its own error
           # (a build error, a bad filter) and fails the step at once.
           status=0
-          cargo nextest run "${scope[@]}" --cargo-profile ci --locked --profile ci --no-tests=pass \
+          # Test targets only (--lib --bins --tests): no example has tests, and building the
+          # workspace's ~100 examples (85 in solidcraft-gpu) only linked binaries nothing runs.
+          # Clippy (--all-targets) still checks that every example compiles.
+          cargo nextest run "${scope[@]}" "${kinds[@]}" --cargo-profile ci --locked --profile "$profile" --no-tests=pass \
             --ignore-default-filter -E "($base) & not ($excluded)" || status=$?
           if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
+          # The timings are uploaded from the `ci` profile's place, whichever profile ran.
+          if [ "$profile" != ci ] && [ -f "$junit" ]; then
+            mkdir -p "${CARGO_TARGET_DIR:-target}/nextest/ci"
+            cp "$junit" "${CARGO_TARGET_DIR:-target}/nextest/ci/junit.xml"
+          fi
           cargo xtask known-failing --junit "$junit" --nextest-exit "$status"
       # Every command label needs an English catalog entry (#8542). The label table is the CLI's
       # command registry, so this reads it from the CLI the test build made: the tests build the
@@ -1403,7 +1558,12 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: doc-tests
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
+          # Only this job's own later runs on main read what it saves: pull requests skip it, and the
+          # merge queue's batch/* pushes cannot read main's cache on Blacksmith (no default-branch
+          # fallback for push events). Those saves, 1.6-2 GB a push, were most of what filled the
+          # repository's cache store, which then dropped every entry within about 1.5 hours,
+          # including the ones pull requests restore. The job keeps its compiler cache (sticky disk).
+          save-if: false
       - name: Set up compiler cache
         id: sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
@@ -1472,7 +1632,12 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: oracle
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
+          # Only this job's own later runs on main read what it saves: pull requests skip it, and the
+          # merge queue's batch/* pushes cannot read main's cache on Blacksmith (no default-branch
+          # fallback for push events). Those saves, 1.6-2 GB a push, were most of what filled the
+          # repository's cache store, which then dropped every entry within about 1.5 hours,
+          # including the ones pull requests restore. The job keeps its compiler cache (sticky disk).
+          save-if: false
       - name: Set up compiler cache
         id: sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
@@ -1533,12 +1698,16 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: windows-fxc
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
+          # No run ever restores what this job saves: it runs only in the merge queue (batch/* pushes,
+          # which cannot read main's cache on Blacksmith) and nightly, and the store drops entries
+          # within about 1.5 hours, long before the next night.
+          save-if: false
       # One test at a time: WARP's shader JIT crashes now and then (a null read in
       # d3d10warp.dll's JIT optimizer, about 1 run in 60) when several devices compile compute
       # pipelines at once, which the parallel tests do. Minidumps showed it in WARP itself, not
       # in SolidCraft or FXC; serial runs never hit it.
-      - run: cargo test -p solidcraft-gpu --profile ci --locked -- --test-threads=1
+      # Test targets only: the crate's 85 examples have no tests (clippy checks they compile).
+      - run: cargo test -p solidcraft-gpu --lib --bins --tests --profile ci --locked -- --test-threads=1
 
   # The Windows app starts D3D12 first and only the backend it uses (a Vulkan driver crashed the
   # app at startup on Intel). Start the real app on the runner (its D3D12 adapter is WARP) with
@@ -1560,14 +1729,23 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: windows-build
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
+          # No run ever restores what this job saves: it runs only in the merge queue (batch/* pushes,
+          # which cannot read main's cache on Blacksmith) and nightly, and the store drops entries
+          # within about 1.5 hours, long before the next night.
+          save-if: false
       - name: Backend order and probing on Windows
         run: cargo test -p solidcraft --profile ci --locked -- startup::tests gpu_probe::tests native_crash::tests native_frame::tests
       # On Windows a reset loses the reply sent before it, so only here does this test see one (#10967).
       - name: Control channel refusals on Windows
         run: cargo test -p solidcraft-control --profile ci --locked -- server::tests::a_connection_past_the_limit_reads_why
+      # With the feature its tests turn on (the app's dev-dependency on solidcraft-ui-kit enables
+      # `test-support`, which only adds test helpers), so this reuses the test step's build instead
+      # of compiling solidcraft-ui-kit, solidcraft-look, solidcraft-ui-egui and the app again
+      # (3-4.5 minutes on this runner). ui-kit is selected too: the app reaches it only through
+      # solidcraft-ui-egui outside its tests, and `--features dep/feature` reaches only a selected
+      # package or a direct dependency, so without `-p solidcraft-ui-kit` the feature was dropped.
       - name: Build the app
-        run: cargo build -p solidcraft --profile ci --locked
+        run: cargo build -p solidcraft -p solidcraft-ui-kit --profile ci --locked --features solidcraft-ui-kit/test-support
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-app
@@ -1610,16 +1788,16 @@ jobs:
     needs: [changes, checks, clippy]
     if: >-
       ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (github.event_name == 'merge_group' ||
-      (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/batch/')) ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/batch/') && needs.changes.outputs.release_batch == '') ||
       (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'approved-for-ci') &&
-      needs.changes.outputs.carried == '')) }}
+      needs.changes.outputs.carried == '' && needs.changes.outputs.release_pr == '')) }}
     uses: ./.github/workflows/kernel-rig.yml
     with:
       # A batch branch: grade the areas its diff from main reaches, as for a merge group.
       batch_base: ${{ needs.changes.outputs.batch_base }}
     permissions:
       contents: read
-      # The rig's speed and quality gate downloads main's recorded results (another run's artifacts).
+      # The rig's result-number check downloads main's recorded results (another run's artifacts).
       actions: read
 
   # A build without the `usage-stats` feature (distribution packagers, universities; see
@@ -1656,8 +1834,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
       - name: Build the app and the web app without the feature
         run: |
-          cargo build -p solidcraft --no-default-features --profile ci --locked
-          cargo check -p solidcraft-web --target wasm32-unknown-unknown --no-default-features --locked
+          cargo build -p solidcraft --no-default-features --features solidcore --profile ci --locked
+          cargo check -p solidcraft-web --target wasm32-unknown-unknown --no-default-features --features solidcore --locked
       - name: The binary has no usage statistics endpoint
         run: |
           endpoint=$(sed -n 's/^pub const ENDPOINT: &str = "\(.*\)";$/\1/p' crates/ui-egui/src/usage_stats.rs)
@@ -1671,12 +1849,30 @@ jobs:
         if: success() && github.ref == 'refs/heads/main'
         run: python3 -I scripts/ci/warm_target.py seal --target target
 
+  # A release's version PR (Select checks' `release_pr`): its merge batch runs the full suite, so this
+  # run tests nothing heavy. This job's success on the head is what readycheck and Tickets read to
+  # accept the skipped heavy jobs; it runs nowhere else.
+  release-pr:
+    name: Release version PR
+    needs: changes
+    if: needs.changes.outputs.release_pr != ''
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
+    timeout-minutes: 5
+    steps:
+      - name: Say what runs where
+        env:
+          VERSION: ${{ needs.changes.outputs.release_pr }}
+        run: |
+          msg="Release $VERSION version PR: the tree is exactly the version bump and format fold (scripts/ci/release_pr.py). This run did the repository checks; the merge batch runs the full suite before it lands."
+          echo "$msg"
+          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+
   ci:
     # On a run another label starts (every other job skipped), this job reports the result of the
     # commit's real run instead: the merge queue reads `ci` from the newest run of a commit, so a
     # run without a passing `ci` would block a pull request that passed (#1850, #3182, #3252).
     name: ci
-    needs: [changes, checks, checks-queue, quick-compile, clippy, clippy-queue, shared-crates, build-tests, tests, gpu-path-tests, doc-tests, oracle, windows-fxc, windows-build, windows-startup, dependency-advisories, wasm, solidcore, solidcore-tests, solidcore-standalone, kernel-rig, no-usage-stats]
+    needs: [changes, checks, checks-queue, quick-compile, clippy, clippy-queue, shared-crates, build-tests, tests, gpu-path-tests, doc-tests, oracle, windows-fxc, windows-build, windows-startup, dependency-advisories, wasm, solidcore, solidcore-tests, solidcore-standalone, kernel-rig, no-usage-stats, release-pr]
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     permissions:
@@ -1738,7 +1934,7 @@ jobs:
       - name: Report the pull request gate
         if: >-
           github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'approved-for-ci') &&
-          needs.changes.result == 'success' && (needs.checks.result != 'success' || !contains(fromJSON('["success", "skipped"]'), needs.clippy.result))
+          needs.changes.result == 'success' && needs.changes.outputs.release_pr == '' && (needs.checks.result != 'success' || !contains(fromJSON('["success", "skipped"]'), needs.clippy.result))
         env:
           CHECKS: ${{ needs.checks.result }}
           CLIPPY: ${{ needs.clippy.result }}
@@ -1754,6 +1950,7 @@ jobs:
           # The pull request gate's copies, or the queue and main ones (see `checks`).
           CHECKS: ${{ github.event_name == 'pull_request' && needs.checks.result || needs.checks-queue.result }}
           QUEUE_TESTED: ${{ needs.changes.outputs.queue_tested }}
+          RELEASE_BATCH: ${{ needs.changes.outputs.release_batch }}
           NATIVE: ${{ needs.changes.outputs.native }}
           QUICK: ${{ needs.changes.outputs.quick }}
           QUICK_COMPILE: ${{ needs.quick-compile.result }}
@@ -1789,13 +1986,16 @@ jobs:
           # The same condition as the kernel-rig job's `if` (after Select checks passed, which is
           # tested first).
           RIG_RUN: >-
-            ${{ github.event_name == 'merge_group' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/batch/')) ||
-            (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'approved-for-ci') && needs.changes.outputs.carried == '') }}
+            ${{ github.event_name == 'merge_group' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/batch/') && needs.changes.outputs.release_batch == '') ||
+            (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'approved-for-ci') && needs.changes.outputs.carried == '' && needs.changes.outputs.release_pr == '') }}
           RIG: ${{ needs.kernel-rig.result }}
           NO_USAGE_STATS: ${{ needs.no-usage-stats.result }}
+          RELEASE_PR: ${{ needs.changes.outputs.release_pr }}
+          RELEASE_PR_JOB: ${{ needs.release-pr.result }}
         run: |
           test "$CHANGES" = success
-          if [ "$QUEUE_TESTED" = true ]; then
+          # A push to main the queue tested, a release's version PR or its batch: no repository checks.
+          if [ "$QUEUE_TESTED" = true ] || [ -n "$RELEASE_PR" ] || [ -n "$RELEASE_BATCH" ]; then
             test "$CHECKS" = skipped
           else
             test "$CHECKS" = success
@@ -1852,6 +2052,10 @@ jobs:
           if [ "$RIG_RUN" = true ]; then
             test "$RIG" = success
           fi
+          # A release's version PR: its marker job.
+          if [ -n "$RELEASE_PR" ]; then
+            test "$RELEASE_PR_JOB" = success
+          fi
       - name: Note a reused SolidCore result
         if: needs.changes.outputs.solidcore_reused != ''
         env:
@@ -1859,6 +2063,12 @@ jobs:
           KEY: ${{ needs.changes.outputs.solidcore_key }}
         run: |
           echo "SolidCore: reused the passing result for ${KEY#solidcore-pass-} from $REUSED; its build, tests and checks were not repeated." >> "$GITHUB_STEP_SUMMARY"
+      - name: Note a release batch
+        if: needs.changes.outputs.release_batch != ''
+        env:
+          VERSION: ${{ needs.changes.outputs.release_batch }}
+        run: |
+          echo "Release $VERSION: this batch is the main it was cut from plus the version bump and format fold (scripts/ci/release_pr.py), so nothing was tested again." >> "$GITHUB_STEP_SUMMARY"
       - name: Note a carried result
         if: needs.changes.outputs.carried != ''
         env:
@@ -1909,13 +2119,13 @@ jobs:
       - name: Test browser startup, frames and opening a design
         run: cargo xtask web-api-test --smoke --site dist/web
 
-  # SolidCore's own checks (its required fmt, clippy, test, kernel-rig, goldens and wasm, and its
+  # SolidCore's own checks (its required fmt, clippy, test, kernel-rig and wasm, and its
   # deny and publish-dry-run, in solidcore/.github/workflows/ci.yml, which GitHub does not run from
   # a subfolder), with its commands, its toolchain (solidcore/rust-toolchain.toml) and solidcore/ as
   # the working directory. For a pull request, merge group or push to main that changes
-  # solidcore/** (Select checks' `solidcore`), where `ci` requires it; skipped otherwise. Its build,
-  # kernel-rig and goldens jobs are one entry here, so the rig and goldens binaries are built once
-  # without an artifact between jobs.
+  # solidcore/** (Select checks' `solidcore`), where `ci` requires it; skipped otherwise. Its build
+  # and kernel-rig jobs are one entry here, so the rig binary is built without an artifact between
+  # jobs. The goldens' workloads run nightly instead (solidcore-nightly.yml).
   # solidcore/ exported alone (as the mirror to tangency-labs/solidcore carries it) must still check: the
   # `layers` rule reads the manifests, this builds them without the rest of the repository around.
   solidcore-standalone:
@@ -1959,7 +2169,7 @@ jobs:
           - check: fmt and clippy
             key: lint
             runner: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
-          - check: kernel rig and goldens
+          - check: kernel rig
             key: rig
             runner: ${{ vars.CI_RUNNER || 'blacksmith-16vcpu-ubuntu-2404' }}
           - check: wasm
@@ -1993,7 +2203,7 @@ jobs:
       # .github/actions/upstream, run from solidcore/ (a composite action's steps would run from the
       # repository root): usd-brep at the pin in scripts/upstream-pin.env, for upstream/TestFiles.
       - name: Upstream sources (TestFiles)
-        if: matrix.check == 'kernel rig and goldens'
+        if: matrix.check == 'kernel rig'
         run: |
           while IFS='=' read -r k v; do
             case "$k" in
@@ -2041,11 +2251,12 @@ jobs:
             python3 -I scripts/ci/check_panic_sites.py
           fi
 
-      # build, kernel-rig and goldens: the rig's test binary and the goldens binary (goldens
-      # profile), the rig run from its crate's directory, then every unit against its golden.
-      - name: Build the rig and goldens binaries (goldens profile)
+      # build and kernel-rig: the rig's test binary (goldens profile), run from its crate's
+      # directory. The goldens' workloads are not run here: they run nightly
+      # (solidcore-nightly.yml, crates/goldens/README.md).
+      - name: Build the rig binary (goldens profile)
         id: binaries
-        if: matrix.check == 'kernel rig and goldens'
+        if: matrix.check == 'kernel rig'
         run: |
           mkdir -p dist
           rig=$(cargo test --profile goldens -p solidcore-ops --test kernel_cases --no-run \
@@ -2054,10 +2265,8 @@ jobs:
                                 and .profile.test) | .executable' | tail -n 1)
           test -x "$rig"
           cp "$rig" dist/kernel_cases
-          cargo build --profile goldens -p goldens
-          cp bin/goldens/goldens dist/goldens
       - name: Kernel rig
-        if: matrix.check == 'kernel rig and goldens'
+        if: matrix.check == 'kernel rig'
         env:
           KERNEL_CASES_REPORT: ${{ github.workspace }}/solidcore/reports/kernel-rig/table.md
           # each case in a process of its own, one per vCPU of the 16-vCPU, 64 GB runner, with a
@@ -2068,17 +2277,13 @@ jobs:
           cd crates/solidcore-ops
           "$GITHUB_WORKSPACE/solidcore/dist/kernel_cases" --ignored --nocapture
       - name: Upload the kernel rig table
-        if: always() && matrix.check == 'kernel rig and goldens'
+        if: always() && matrix.check == 'kernel rig'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: solidcore-kernel-rig
           path: solidcore/reports/kernel-rig/
           if-no-files-found: ignore
           retention-days: 30
-      # Also when the rig failed: SolidCore runs the two as separate jobs.
-      - name: Every unit against its golden
-        if: ${{ !cancelled() && matrix.check == 'kernel rig and goldens' && steps.binaries.outcome == 'success' }}
-        run: dist/goldens --all --goldens --jobs 0 --no-report
 
       - name: Compile solidcore for wasm32
         if: matrix.check == 'wasm'
@@ -2152,7 +2357,7 @@ jobs:
         with:
           tool: cargo-nextest@0.9.150
       - name: Compile the workspace's tests into an archive (goldens profile)
-        run: cargo nextest archive --workspace --cargo-profile goldens --archive-file tests.tar.zst
+        run: cargo nextest archive --workspace --exclude goldens --cargo-profile goldens --archive-file tests.tar.zst
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: solidcore-nextest-archive
@@ -2250,7 +2455,7 @@ jobs:
           git -C upstream checkout --detach "$UPSTREAM_COMMIT"
 
       - name: Doctests (goldens profile)
-        run: cargo test --workspace --profile goldens --doc
+        run: cargo test --workspace --exclude goldens --profile goldens --doc
       # The solids report exits 1 while any primitive fails, so only a crash or a missing JSON fails.
       - name: Solids report (primitives example)
         run: |

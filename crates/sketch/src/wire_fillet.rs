@@ -8,8 +8,8 @@
 //! a dimension to it, a third curve joined there) goes to a 3D point kept at the corner on both
 //! lines, the way the planar Fillet keeps a virtual corner.
 
+use cad_geom::constraint::values as constraint;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::services::constraint;
 
 use crate::model::{Result, Sketch, SketchError};
 use crate::wire::{arc_from_3_points, drawn_polyline};
@@ -220,6 +220,7 @@ impl Sketch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
@@ -386,7 +387,7 @@ mod tests {
         // Lines that barely turn: within a millionth of a radian they are one straight line, and
         // at a hundred-thousandth the arc would be 0.0002 mm long, too slight to hold as built.
         for turn in [1e-8_f64, 1e-5] {
-            let (mut sk, ids) = path(&[v(0.0, 0.0, 0.0), v(100.0, 0.0, 0.0), v(100.0 + 100.0 * turn.cos(), 100.0 * turn.sin(), 0.0)]);
+            let (mut sk, ids) = path(&[v(0.0, 0.0, 0.0), v(100.0, 0.0, 0.0), v(100.0 + 100.0 * turn.det_cos(), 100.0 * turn.det_sin(), 0.0)]);
             refused(&mut sk, &ids[0], &ids[1], 20.0, "straight line");
         }
         // A line already tangent to an arc at the corner end.

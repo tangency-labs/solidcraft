@@ -53,6 +53,10 @@ const MAX_BODIES: usize = 20_000;
 const MAX_REFINEMENTS: usize = 60;
 /// Slack added to the boxes the culling compares (mm), so a pair that only touches is tested.
 const BOX_SLACK: f64 = 1e-6;
+/// Most bodies of the occurrence a joint sweep keeps placed, over every position it keeps: the
+/// copies posed for the boxes are measured rather than posed again, while they stay within this
+/// (each holds its own design and placed bodies); the positions past them are posed again.
+const MAX_KEPT_PLACEMENTS: usize = 64;
 
 /// How the occurrence moves.
 enum Motion {
@@ -64,6 +68,8 @@ enum Motion {
 
 /// A copy of the design with the occurrence at position `x` of its travel.
 fn pose(s: &Session, motion: &Motion, x: f64, cache: &Arc<Mutex<PairCache>>) -> Result<Session> {
+    #[cfg(test)]
+    pose_counts::record();
     let mut t = s.scratch();
     // The sweep's own pair cache: its many positions must not push the design's pairs out of the
     // session's.
@@ -354,6 +360,14 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     // Each body's box over the whole travel: bodies whose boxes stay apart are never tested.
     let relevant: HashSet<&str> = moving.iter().chain(&candidates).map(String::as_str).collect();
     let mut swept: HashMap<String, Aabb3> = HashMap::new();
+    // A joint sweep's copies, posed for the boxes, in the order of `positions`: the first of them
+    // are measured below instead of being posed again. They are the same copies: each pose starts
+    // from `s.scratch()` (nothing changes `s` meanwhile) and the drive resets every trial to that
+    // design, so a position depends on `s` and `x` alone; what the copies share is keyed by
+    // content (placed bodies by source body and matrix bits, the sweep's pairs by geometry key,
+    // which the boxes do not touch), and the world the measurement reads is the one the box pass
+    // placed with the same function.
+    let mut kept: Vec<Session> = Vec::new();
     match &motion {
         Motion::Slide { direction, .. } => {
             let (lowest, highest) = positions.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| (lo.min(x), hi.max(x)));
@@ -368,6 +382,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         Motion::Joint { .. } => {
+            let keep = MAX_KEPT_PLACEMENTS.checked_div(moving.len()).unwrap_or(0);
             for &x in &positions {
                 if cancelled() {
                     return Err(bad(CMD, "cancelled"));
@@ -378,6 +393,9 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                     let bx = world_box(b);
                     let entry = swept.entry(b.name.clone()).or_insert(Aabb3::EMPTY);
                     *entry = entry.union(&bx);
+                }
+                if kept.len() < keep {
+                    kept.push(t);
                 }
             }
         }
@@ -415,6 +433,8 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     let mut measurements = 0usize;
+    // One copy per position, from the first: the kept copy of position `i` is taken at step `i`.
+    let mut kept = kept.into_iter();
     for &x in &positions {
         if cancelled() {
             return Err(bad(CMD, "cancelled"));
@@ -423,7 +443,10 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         if live.is_empty() {
             break;
         }
-        let mut t = pose(s, &motion, x, &cache)?;
+        let mut t = match kept.next() {
+            Some(t) => t,
+            None => pose(s, &motion, x, &cache)?,
+        };
         let seen = measure(&mut t, &live)?;
         measurements += live.len();
         for st in states.iter_mut().filter(|st| !st.frozen) {
@@ -434,6 +457,8 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    // The copies of positions not measured (every pair stopped early) are let go before refining.
+    drop(kept);
 
     // First contacts: the first position in contact, or with `contact_tolerance` the middle of
     // the interval, halved until it is that small, between it and the clear position before it.
@@ -534,6 +559,24 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| bad(CMD, e.to_string()))
 }
 
+/// Per-thread count of the positions posed, for the tests; no production instrumentation.
 #[cfg(test)]
-#[path = "sweep_clearance_tests.rs"]
-mod tests;
+mod pose_counts {
+    use std::cell::Cell;
+
+    thread_local! {
+        static POSES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record() {
+        POSES.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn take() -> usize {
+        POSES.with(|c| c.replace(0))
+    }
+}
+
+#[cfg(test)]
+#[path = "sweep_clearance_pose_tests.rs"]
+mod pose_tests;

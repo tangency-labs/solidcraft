@@ -2,7 +2,6 @@
 # one a line: `<crate path> -> <solidcore crate>  <reason, naming the solidcore issue or plan step
 # that removes it>`. `cargo xtask layers` (xtask/src/layers.rs, seam_check) fails on a use this
 # list does not name, and on a listed use that is gone: remove its line in the same pull request.
-# Never add a line: call solidcore-ops or solidcore-tess (solidcore docs/layers.md).
-crates/smlib -> solidcore  the kernel wrapper calls the kernel crate directly until the switch commit of the solidcore ops stage 3b plan
-crates/feature-mesh-fit -> solidcore  mesh reconstruction left solidcore and still calls it directly until it is ported onto kernel-api (stage B of #25258)
-crates/feature-mesh-fit -> solidcore-convert  mesh reconstruction left solidcore and still calls it directly until it is ported onto kernel-api (stage B of #25258)
+# Never add a line: call solidcore-ops or solidcore-tess (solidcore docs/layers.md). The kernel adapter
+# (crates/kernel-solidcore, crates/smlib) may use any solidcore crate, and any crate may use the open
+# maths crates (NEUTRAL_CRATES in xtask/src/layers.rs); neither needs a line.

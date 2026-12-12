@@ -290,6 +290,36 @@ fn plate_views() -> (Session, Value, Value) {
     (s, front, left)
 }
 
+/// Each sheet says what it holds of the record limit and what each view's lines count, so a sheet
+/// near the limit is seen before an export refuses it (#28280).
+#[test]
+fn each_sheet_reports_its_records_against_the_limit() {
+    let (mut s, front, left) = plate_views();
+    let empty = run(&mut s, "drawing.sheet.add", json!({}))["sheet"].clone();
+    let reply = checked(&mut s, json!({}));
+    let sheets = reply["records"].as_array().unwrap();
+    assert_eq!(sheets.len(), 2, "{reply}");
+    assert_eq!((&sheets[1]["sheet"], sheets[1]["views"].as_array().map(Vec::len)), (&empty, Some(0)), "{reply}");
+    let limit = solidcraft_geom::paper::MAX_RECORDS as u64;
+    assert!(sheets.iter().all(|sheet| sheet["limit"] == json!(limit)), "{reply}");
+    let views = sheets[0]["views"].as_array().unwrap();
+    // A sheet's views come in id order, and ids are random, so the two views are compared as a set.
+    let mut listed: Vec<_> = views.iter().map(|v| v["view"].as_str().unwrap()).collect();
+    let mut placed = [front.as_str().unwrap(), left.as_str().unwrap()];
+    listed.sort_unstable();
+    placed.sort_unstable();
+    assert_eq!(listed, placed, "{reply}");
+    let of = |v: &Value| v["records"].as_u64().unwrap();
+    // A view's group, and at least the four lines of the plate's outline with their stroke.
+    assert!(views.iter().all(|v| of(v) >= 6), "{reply}");
+    // The sheet holds its views and its border besides; a sheet with no view still holds its border.
+    assert!(of(&sheets[0]) > views.iter().map(of).sum::<u64>() && of(&sheets[0]) < limit, "{reply}");
+    assert!(of(&sheets[1]) > 0, "{reply}");
+    // One sheet asked for is one sheet reported.
+    let one = checked(&mut s, json!({"sheet": empty}));
+    assert_eq!(one["records"], json!([sheets[1]]), "{one}");
+}
+
 /// Change the plate's length in the model, then reopen its drawing.
 fn change_plate_length(s: &mut Session, expression: &str) {
     let drawing = ids::encode(s.drawing("test").unwrap().id);
@@ -483,10 +513,30 @@ fn each_status_gives_its_kind() {
         assert_eq!(finding.as_ref().map(|f| f.kind), kind, "{status:?}");
         assert!(finding.is_none_or(|f| !f.why.is_empty() && f.sheet == ids::encode(7) && f.object == dimension), "{status:?}");
     }
-    let failed = ViewState { view: 9, status: ViewStatus::Failed("too many lines".into()), stats: None, why: None, label: None, hatches: Vec::new() };
+    let failed = ViewState {
+        view: 9,
+        status: ViewStatus::Failed("too many lines".into()),
+        stats: None,
+        why: None,
+        label: None,
+        hatches: Vec::new(),
+        records: None,
+    };
     let finding = view_finding(7, &failed).unwrap();
     assert_eq!((finding.kind, finding.why.as_str(), finding.object), (FindingKind::Failed, "too many lines", object_of(CheckedKind::View, 9)));
-    assert!(view_finding(7, &ViewState { view: 9, status: ViewStatus::Drawn, stats: None, why: None, label: None, hatches: Vec::new() }).is_none());
+    assert!(
+        view_finding(7, &ViewState { view: 9, status: ViewStatus::Drawn, stats: None, why: None, label: None, hatches: Vec::new(), records: None })
+            .is_none()
+    );
+    // A table the sheet leaves out is a finding with its reason; one drawn with a remark is none.
+    let table = |drawn, failed, why: &str| TableState { table: 4, drawn, failed, why: Some(why.into()) };
+    for left_out in [table(false, true, "its parts list is gone"), table(false, false, "too many records")] {
+        let finding = table_finding(7, &left_out).unwrap();
+        assert_eq!((finding.kind, finding.object, finding.sheet), (FindingKind::Failed, object_of(CheckedKind::Table, 4), ids::encode(7)));
+        assert_eq!(Some(finding.why), left_out.why);
+    }
+    assert!(table_finding(7, &table(true, false, "two rows are hidden")).is_none());
+    assert!(!table_finding(7, &TableState { table: 4, drawn: false, failed: true, why: None }).unwrap().why.is_empty());
 }
 
 /// A note on the chamfer's edge is lost with it; a note on the sheet reads no model.
@@ -1049,6 +1099,51 @@ fn a_note_that_prints_nothing_is_not_outside_the_sheet() {
     run(&mut s, "drawing.note.add", json!({"anchor": {"sheet": ids::encode(sheet)}, "at": [20, 20], "content": content}));
     let reply = checked(&mut s, json!({}));
     assert!(of_kind(&reply, "outside_sheet").is_empty(), "{reply}");
+    assert!(of_kind(&reply, "failed").is_empty(), "{reply}");
+}
+
+/// The stored field parts are small; only their expanded value crosses the paper-text limit.
+/// Trailing spaces in the sheet name keep glyph work small and are preserved by its name rule.
+#[test]
+fn a_sheet_note_refused_after_field_expansion_is_reported_when_checking_and_exporting() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    let sheet_name = format!("I{}", " ".repeat(64));
+    let limit = solidcraft_sketch::MAX_PAPER_TEXT_CHARS;
+    assert_eq!(63 * sheet_name.chars().count() + 1, limit);
+    run(&mut s, "drawing.create", json!({"standard_views": false, "first_sheet_name": sheet_name, "omit_first_sheet_title_block": true}));
+    let sheet = ids::encode(s.drawing(CHECK).unwrap().sheets[0].id);
+    let content = |tail: &str| {
+        let mut parts = vec![Part::Field { source: Source::Sheet, key: "name".into(), format: Format::default() }; 63];
+        parts.push(Part::Text(tail.into()));
+        Content(parts)
+    };
+    let [drawn, refused] = [(20, "I"), (40, "II")].map(|(y, tail)| {
+        let stored = content(tail);
+        assert_eq!(stored.0.len(), solidcraft_geom::cell::MAX_PARTS);
+        stored.validate().unwrap();
+        run(&mut s, "drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": [20, y], "content": stored, "cap_mm": 0.5}))["note"].clone()
+    });
+    s.drawing(CHECK).unwrap().validate().unwrap();
+    let drawing = s.open_drawing.unwrap();
+    let mut s = reopened(&mut s, drawing, "expanded-sheet-note.sc");
+    s.drawing(CHECK).unwrap().validate().unwrap();
+    for (note, tail) in [(&drawn, "I"), (&refused, "II")] {
+        let saved = run(&mut s, "drawing.note.inspect", json!({"note": note}));
+        assert_eq!(saved["record"]["content"], json!(content(tail)), "{saved}");
+        assert_eq!(saved["text"].as_str().unwrap().chars().count(), limit + tail.len() - 1, "{saved}");
+    }
+    let reply = checked(&mut s, json!({}));
+    assert_eq!(of_kind(&reply, "failed"), [named("note", &refused)], "{reply}");
+    let finding = reply["findings"].as_array().unwrap().iter().find(|f| f["kind"] == "failed").unwrap();
+    assert!(finding["why"].as_str().unwrap().contains(&format!("a text on paper is at most {limit} characters")), "{finding}");
+    let export = run(&mut s, "drawing.export", json!({"sheet": sheet, "format": "svg"}));
+    let notes = export["notes"].as_array().unwrap();
+    let state = |id: &Value| notes.iter().find(|entry| &entry["note"] == id).unwrap();
+    assert_eq!(state(&drawn)["drawn"], true);
+    assert_eq!(state(&refused)["drawn"], false);
+    assert_eq!(state(&refused)["status"], "ok");
+    assert_eq!(state(&refused)["why"], finding["why"]);
 }
 
 /// [`plate`] with a component, Bolt, a 10 mm cube above it, on revolute joint Turn about Z, and an

@@ -88,7 +88,7 @@
 use crate::boolean::merge::p1::MergeState;
 use crate::boolean::merge::p2::MergeOperand;
 use crate::boolean::topology_intersector::p1::TopologyIntersector;
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::heal::HealFailure;
 use crate::error::{ignore_status, ignored, EntityRef, Failure, SM_ERR_NULL_POINTER};
 use crate::geom::attribute::{AttributeStore, ObjectKey};
@@ -508,28 +508,101 @@ pub fn select_topology_to_keep<C: StitchCallback + ?Sized>(
 
         // Otherwise just do the standard simple selection of the best edge defined as
         // the edge with the most faces or the curve with the fewest knots
-        if faces2.len() > faces1.len() {
-            out.keep_first = false;
-            return Ok(out);
-        }
-        if faces1.len() > faces2.len() {
-            return Ok(out);
-        }
-
-        // knot counts (statuses ignored upstream, where a failing call leaves its list
-        // empty; passed on here, WR-658)
-        let knots1 = curve_of(b, edge1)?.knots(k, None)?.0.len();
-        let knots2 = curve_of(b, edge2)?.knots(k, None)?.0.len();
-
-        // when knot counts vary - keep the smallest count
-        if knots2 != knots1 {
-            out.keep_first = knots1 < knots2;
-        }
-        return Ok(out);
+        return simple_edge_choice(k, b, edge1, edge2, faces1.len(), faces2.len(), out);
     }
 
     // all done
     Ok(out)
+}
+
+/// The tail of [`select_topology_to_keep`] for two edges: the one with the most faces (of
+/// `faces1` and `faces2`), else the curve with the fewest knots, else `out` as it is.
+fn simple_edge_choice(
+    k: &Kernel,
+    b: &Brep,
+    edge1: EdgeId,
+    edge2: EdgeId,
+    faces1: usize,
+    faces2: usize,
+    mut out: KeepChoice,
+) -> Result<KeepChoice> {
+    if faces2 > faces1 {
+        out.keep_first = false;
+        return Ok(out);
+    }
+    if faces1 > faces2 {
+        return Ok(out);
+    }
+
+    // knot counts (statuses ignored upstream, where a failing call leaves its list
+    // empty; passed on here, WR-658)
+    let knots1 = curve_of(b, edge1)?.knots(k, None)?.0.len();
+    let knots2 = curve_of(b, edge2)?.knots(k, None)?.0.len();
+
+    // when knot counts vary - keep the smallest count
+    if knots2 != knots1 {
+        out.keep_first = knots1 < knots2;
+    }
+    Ok(out)
+}
+
+/// Not upstream: the keep choice of a stitch whose faces were built on shared curves (a
+/// skin's walls and caps: each cap edge is its wall's iso curve, and neighbouring walls
+/// share their boundary rows). Two edges on the same B-spline (equal degree, knots,
+/// control points and weights) over the same interval are one curve: the drop distances
+/// [`select_topology_to_keep`] measures from each to the other's faces then only weigh
+/// rounding against rounding, and keeping either glues the same geometry, so the choice is
+/// its simple selection (more faces, then fewer knots, then the first) without measuring,
+/// at a distance of 0. Every other pair is [`select_topology_to_keep`]'s.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SharedCurveStitchCallback;
+
+impl StitchCallback for SharedCurveStitchCallback {
+    fn select_topology_to_keep(
+        &mut self,
+        k: &Kernel,
+        b: &Brep,
+        first: EntityRef,
+        second: EntityRef,
+        dist_between: f64,
+    ) -> Result<KeepChoice> {
+        if let (EntityRef::Edge(edge1), EntityRef::Edge(edge2)) = (first, second) {
+            if one_curve(b, edge1, edge2)? {
+                let faces1 = edge::faces(b, edge1, None)?.len();
+                let faces2 = edge::faces(b, edge2, None)?.len();
+                let out = KeepChoice {
+                    max_distance: 0.0,
+                    keep_first: true,
+                };
+                return simple_edge_choice(k, b, edge1, edge2, faces1, faces2, out);
+            }
+        }
+        select_topology_to_keep(self, k, b, first, second, dist_between)
+    }
+}
+
+/// Whether edges `edge1` and `edge2` lie on the same B-spline over the same interval, to
+/// the bit.
+fn one_curve(b: &Brep, edge1: EdgeId, edge2: EdgeId) -> Result<bool> {
+    let (i1, i2) = (edge::interval(b, edge1)?, edge::interval(b, edge2)?);
+    if i1.min() != i2.min() || i1.max() != i2.max() {
+        return Ok(false);
+    }
+    let (Some(c1), Some(c2)) = (edge::curve(b, edge1)?, edge::curve(b, edge2)?) else {
+        return Ok(false);
+    };
+    let (CurveKind::BSpline(s1), CurveKind::BSpline(s2)) = (c1.kind(), c2.kind()) else {
+        return Ok(false);
+    };
+    let (Ok(a), Ok(z)) = (s1.canonical(), s2.canonical()) else {
+        return Ok(false);
+    };
+    Ok(a.dim == z.dim
+        && a.degree == z.degree
+        && a.knot_multiplicities == z.knot_multiplicities
+        && a.knots == z.knots
+        && a.weights == z.weights
+        && a.control_points == z.control_points)
 }
 
 // ---- file-static helpers -------------------------------------------------------------

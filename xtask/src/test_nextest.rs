@@ -239,6 +239,19 @@ mod tests {
         assert!(local_ci.get("junit").is_none(), "{}: [profile.local-ci.junit] would hide xtask's report", path.display());
     }
 
+    /// Pull requests (`ci`) leave out the nightly tests too: the `ci-merge` profile's default
+    /// filter, which ci.yml runs in the merge queue and on main, is in `ci`'s word for word.
+    #[test]
+    fn nightly_tests_are_left_out_of_pull_requests_too() {
+        let path = crate::root().join(".config/nextest.toml");
+        let config: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let filter = |profile: &str| config["profile"][profile]["default-filter"].as_str().unwrap_or_default().trim().to_owned();
+        let (pr, merge) = (filter("ci"), filter("ci-merge"));
+        assert_eq!(config["profile"]["ci-merge"]["inherits"].as_str(), Some("ci"));
+        assert!(merge.starts_with("not ("), "{}: ci-merge's default-filter leaves out the nightly tests", path.display());
+        assert!(pr.ends_with(&format!("& {merge}")), "{}: ci's default-filter must end with `& <ci-merge's default-filter>`", path.display());
+    }
+
     #[cfg(unix)]
     #[test]
     fn local_ci_fixture() {

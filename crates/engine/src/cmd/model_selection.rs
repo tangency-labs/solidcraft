@@ -82,7 +82,7 @@ pub(super) fn sketch_plane(s: &Session) -> Option<Value> {
         return None;
     }
     match s.selection.as_slice() {
-        [Sel::Plane { name }] => Some(json!({"plane": name})),
+        [Sel::Plane { name, feature }] => Some(json!({"plane": Sel::pick_key(name, *feature)})),
         [Sel::Face { body, index, point }] => Some(json!({"plane": {"face": xyz(point), "body": body, "index": index}})),
         _ => None,
     }

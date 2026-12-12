@@ -167,7 +167,7 @@ fn finish_h(i: u32, hatch: u32) -> u32 {
 }
 
 /// Palette entry `i`'s turn axis in the scene's frame: a point on it (w 1 when the entry has one,
-/// 0 for none) and its direction.
+/// 2 for a sphere about it, 0 for none) and its direction.
 struct Turn {
     at: vec4<f32>,
     along: vec3<f32>,
@@ -210,8 +210,8 @@ struct TOut {
     // every vertex shader that gives none: a struct's fields start at zero).
     @location(4) v: f32,
     @location(5) @interpolate(flat) hv: u32,
-    // The face's turn axis in the world (`turn_of`): a point on it, w 1 when it has one (0 for
-    // every vertex shader that gives none), and its direction.
+    // The face's turn axis in the world (`turn_of`): a point on it, w 1 when it has one (2 for a
+    // sphere about it; 0 for every vertex shader that gives none), and its direction.
     @location(6) @interpolate(flat) turn_at: vec4<f32>,
     @location(7) @interpolate(flat) turn_along: vec3<f32>,
 };
@@ -1160,6 +1160,21 @@ fn px_per_mm(p: vec3<f32>, d: vec3<f32>) -> f32 {
     return length((b.xy / b.w - a.xy / a.w) * 0.5 * u.screen.xy);
 }
 
+/// One octave of brushed-metal grain. Taken as fixed components rather than indexing `const vec3`
+/// with a loop counter: Intel's Ivy Bridge OpenGL 4.0 driver (`ig7icd64.dll`) dereferences null in
+/// `glLinkProgram` when a `const vec3` is indexed dynamically.
+fn brush_octave(s: f32, px: f32, along: Along, period: f32, length: f32, weight: f32, seed: f32) -> f32 {
+    let fade = smoothstep(BRUSH_MIN_PX.x, BRUSH_MIN_PX.y, px * period);
+    if (fade <= 0.0) { return 0.0; }
+    // Each line has its own scratch; a pixel between two blends them over a sharp step, so
+    // lines read as lines, not as soft bands.
+    let x = s / period;
+    let g = floor(x);
+    let w = smoothstep(0.3, 0.7, x - g);
+    let line = mix(scratch(g, seed, period, length, along), scratch(g + 1.0, seed, period, length, along), w);
+    return fade * weight * line;
+}
+
 fn brushing(p: vec3<f32>, n: vec3<f32>, metallic: f32, roughness: f32, turn_at: vec4<f32>, turn_along: vec3<f32>) -> Brush {
     // shortcut: no appearance says "brushed", so every metal between polished and blasted is; a
     // brushed flag in the look is the upgrade if polished-but-rough metals need to stay plain.
@@ -1181,7 +1196,13 @@ fn brushing(p: vec3<f32>, n: vec3<f32>, metallic: f32, roughness: f32, turn_at: 
         // The turn about the axis, 0..1, from a frame square to it.
         let e1 = normalize(cross(a, select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(a.x) > 0.9)));
         let turn = atan2(dot(radial, cross(a, e1)), dot(radial, e1)) / 6.2831853 + 0.5;
-        if (abs(dot(n, a)) > 0.7 && dot(flat_across, flat_across) > 1e-8) {
+        if (turn_at.w > 1.5 && dot(round_across, round_across) > 1e-8) {
+            // A sphere: rings of latitude about the axis, spaced by the arc from the pole, so the
+            // grooves run on without a jump where a cylinder's and a flat face's rules would meet.
+            across = normalize(round_across);
+            s = length(r) * acos(clamp(dot(r, a) / max(length(r), 1e-9), -1.0, 1.0));
+            along = Along(turn, 1.0, length(radial));
+        } else if (abs(dot(n, a)) > 0.7 && dot(flat_across, flat_across) > 1e-8) {
             // A face across the axis, faced on the lathe: circles about the centre.
             across = normalize(flat_across);
             s = length(radial);
@@ -1194,20 +1215,9 @@ fn brushing(p: vec3<f32>, n: vec3<f32>, metallic: f32, roughness: f32, turn_at: 
         }
     }
     let px = px_per_mm(p, across);
-    var grain = 0.0;
-    for (var k = 0; k < 3; k++) {
-        let period = BRUSH_PERIODS[k];
-        let fade = smoothstep(BRUSH_MIN_PX.x, BRUSH_MIN_PX.y, px * period);
-        if (fade <= 0.0) { continue; }
-        // Each line has its own scratch; a pixel between two blends them over a sharp step, so
-        // lines read as lines, not as soft bands.
-        let x = s / period;
-        let g = floor(x);
-        let w = smoothstep(0.3, 0.7, x - g);
-        let seed = 7919.0 * f32(k);
-        let line = mix(scratch(g, seed, period, BRUSH_LENGTHS[k], along), scratch(g + 1.0, seed, period, BRUSH_LENGTHS[k], along), w);
-        grain += fade * BRUSH_WEIGHTS[k] * line;
-    }
+    let grain = brush_octave(s, px, along, BRUSH_PERIODS.x, BRUSH_LENGTHS.x, BRUSH_WEIGHTS.x, 0.0)
+        + brush_octave(s, px, along, BRUSH_PERIODS.y, BRUSH_LENGTHS.y, BRUSH_WEIGHTS.y, 7919.0)
+        + brush_octave(s, px, along, BRUSH_PERIODS.z, BRUSH_LENGTHS.z, BRUSH_WEIGHTS.z, 15838.0);
     return Brush(across, grain * 2.0 * strength, strength);
 }
 

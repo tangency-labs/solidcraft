@@ -13,7 +13,8 @@ pub struct RemovedTree {
     pub components: Vec<u64>,
     /// The features that were inside them, in timeline order.
     pub features: Vec<u64>,
-    /// Every deleted feature: `features`, then features elsewhere built on their sketches.
+    /// Every deleted feature: `features` and the Patterns of components left with nothing to
+    /// place, then features elsewhere built on their sketches.
     pub deleted: Vec<u64>,
     /// The removed occurrences: placements of the components and placements inside them.
     pub occurrences: Vec<u64>,
@@ -24,22 +25,47 @@ pub struct RemovedTree {
 impl Document {
     /// The assembly built at the current history position. A copy when necessary leaves the
     /// original occurrence and assembly records intact for later reactivation.
+    /// A joint held from a marker that is rolled back (`Joint::starts_at`) waits for it: it is
+    /// left out, so the parts stand where they did before it (#26617).
     pub fn active_assembly(&self) -> Cow<'_, Document> {
         let inactive = self.inactive_pattern_occurrences();
-        if inactive.is_empty() {
+        let waiting = self.joints_waiting_for_marker();
+        if inactive.is_empty() && waiting.is_empty() {
             return Cow::Borrowed(self);
         }
         let mut active = self.clone();
-        active.remove_occurrences(&inactive);
+        if !inactive.is_empty() {
+            active.remove_occurrences(&inactive);
+        }
+        for j in active.assembly.joints.iter_mut().filter(|j| waiting.contains(&j.id)) {
+            j.suppressed = true;
+        }
         Cow::Owned(active)
     }
 
-    /// Did feature `f` make the component tree it sits at the top of: an inserted file
-    /// (`Feature::inserted`) or a linked design's bodies? Deleting it then removes that tree.
+    /// The joints held from a Capture Position marker at or after the history marker.
+    fn joints_waiting_for_marker(&self) -> Vec<u64> {
+        let Some(marker) = self.marker else { return Vec::new() };
+        self.assembly
+            .joints
+            .iter()
+            .filter(|j| !j.suppressed)
+            .filter(|j| {
+                j.starts_at.and_then(|m| self.feature_index(m)).is_some_and(|at| {
+                    at >= marker && self.features.get(at).is_some_and(|f| !f.suppressed && matches!(f.kind, FeatureKind::CapturePosition { .. }))
+                })
+            })
+            .map(|j| j.id)
+            .collect()
+    }
+
+    /// Did feature `f` make the component tree it sits at the top of: an inserted file that made
+    /// this very component (`Feature::made_component`), or a linked design's bodies? Deleting it
+    /// then removes that tree. An import moved into another component owns nothing there.
     pub fn feature_owns_component(&self, f: &crate::Feature) -> bool {
         f.component != 0
             && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. })
-            && (f.inserted || self.links.get(&f.component).is_some_and(|link| link.feature == f.id))
+            && (f.made_component == Some(f.component) || self.links.get(&f.component).is_some_and(|link| link.feature == f.id))
     }
 
     /// Remove component `root` with every component inside it, the features made in them, their
@@ -125,7 +151,13 @@ impl Document {
         let features: Vec<u64> = self.features.iter().filter(|f| inside.contains(&f.component)).map(|f| f.id).collect();
         let feature_bodies: Vec<(u64, Vec<String>)> =
             self.features.iter().filter(|f| !f.body_names.is_empty()).map(|f| (f.id, f.body_names.clone())).collect();
-        let deleted = if features.is_empty() { Vec::new() } else { self.delete_features(&features)? };
+        // A Pattern of components outside the tree that places only removed components has nothing
+        // left to place: it goes with them rather than stay in the timeline placing nothing.
+        let emptied_patterns = self.features.iter().filter(|f| !inside.contains(&f.component)).filter(|f| {
+            matches!(&f.kind, FeatureKind::Pattern { components, .. } if !components.is_empty() && components.iter().all(|c| removed_components.contains(c)))
+        });
+        let doomed: Vec<u64> = features.iter().copied().chain(emptied_patterns.map(|f| f.id)).collect();
+        let deleted = if doomed.is_empty() { Vec::new() } else { self.delete_features(&doomed)? };
 
         let occurrences: BTreeSet<u64> =
             self.occurrences.iter().filter(|o| removed_components.contains(&o.component) || inside.contains(&o.parent)).map(|o| o.id).collect();
@@ -141,6 +173,15 @@ impl Document {
             })
             .collect();
         let joints = self.remove_occurrences(&occurrences);
+        // One that places other components too keeps placing those.
+        for f in &mut self.features {
+            if let FeatureKind::Pattern { components, occurrences: copies, .. } = &mut f.kind
+                && components.iter().any(|c| removed_components.contains(c))
+            {
+                components.retain(|c| !removed_components.contains(c));
+                copies.retain(|o| !occurrences.contains(o));
+            }
+        }
 
         let mut bodies: BTreeSet<String> = self.body_components.iter().filter(|(_, c)| inside.contains(*c)).map(|(name, _)| name.clone()).collect();
         self.body_components.retain(|_, c| !inside.contains(c));

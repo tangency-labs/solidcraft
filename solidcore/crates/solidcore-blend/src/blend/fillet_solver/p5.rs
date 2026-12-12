@@ -41,6 +41,7 @@ mod recovery;
 
 #[path = "p5/end_sections_fit.rs"]
 mod end_sections_fit;
+pub use end_sections_fit::MixedEndRun;
 
 #[path = "p5/rails_fit.rs"]
 mod rails_fit;
@@ -86,6 +87,14 @@ pub trait RailClassificationContext {
         face: crate::topology::FaceId,
         class: &mut CurveClassification<FilletClassObject>,
     ) -> Result<()>;
+    /// Not the fork's (owner 2026-12-06: overflow builds): whether a concave blend whose rail
+    /// runs off its face across convex rims is trimmed by the planar walls beyond them
+    /// ([`RailsFit::concave_overflow_trim`]) instead of refused as a concave
+    /// overflow. The live session's says what its caller set
+    /// (`FilletSession::set_concave_overflow_trim`); on everywhere else.
+    fn trims_concave_overflow(&self) -> bool {
+        true
+    }
     /// The planar cliff closing this rim at the blend's joined endpoint.
     fn continued_cliff(
         &self,

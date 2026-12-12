@@ -3,24 +3,42 @@
 //! kernel that stops with it (a sketch solve), and the code of the kernel's last failed call.
 
 use solidcraft_kernel_api::OpKind;
+#[cfg(feature = "solidcore")]
 use solidcraft_kernel_api::runtime::Runtime;
 
 pub use solidcraft_kernel_api::runtime::{ErrorClass, FailureCode};
 
+#[cfg(not(feature = "solidcore"))]
+use crate::stub::Stub;
 use crate::{Which, which};
+#[cfg(feature = "solidcore")]
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// The kernel whose runtime this is.
+#[cfg(feature = "solidcore")]
 fn kernel() -> Solidcore {
     match which(OpKind::Runtime) {
         Which::Solidcore => Solidcore,
     }
 }
 
+/// The stub kernel, whose runtime this is in the stub build.
+#[cfg(not(feature = "solidcore"))]
+fn kernel() -> Stub {
+    match which(OpKind::Runtime) {
+        Which::Stub => Stub,
+    }
+}
+
 /// A shared, cooperative stop: clones share it, cancelling any clone stops every one, and work
 /// polls it at points fixed by the work itself, never by a clock.
 #[derive(Clone, Debug, Default)]
-pub struct CancelToken(<Solidcore as Runtime>::CancelToken);
+pub struct CancelToken(TokenForm);
+
+#[cfg(feature = "solidcore")]
+type TokenForm = <Solidcore as Runtime>::CancelToken;
+#[cfg(not(feature = "solidcore"))]
+type TokenForm = crate::stub::Token;
 
 impl CancelToken {
     /// A token that is not cancelled.
@@ -81,6 +99,72 @@ pub fn stop_token() -> Option<CancelToken> {
 #[must_use]
 pub fn take_failure_code() -> Option<FailureCode> {
     kernel().take_failure_code()
+}
+
+/// `f` over `items`, results in item order (`None` where an item panicked), on up to
+/// `max_threads` threads that run under this thread's rigor, watch and the kernel's other
+/// thread settings. The build without solidcore runs the items in turn on this thread.
+#[cfg_attr(not(feature = "solidcore"), allow(unused_variables))]
+pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<Option<R>> {
+    match which(OpKind::Runtime) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => solidcraft_kernel_solidcore::map_on_threads(items, max_threads, f),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => items.iter().map(|item| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(item))).ok()).collect(),
+    }
+}
+
+/// Stops the kernel calls of work nobody waits for any more (a design that closed, a dialog
+/// cancelled): work runs [`Stop::within`] its token, and once it is stopped, kernel operations
+/// under it refuse to start or stop at their next check. solidcore's, in the build with it.
+#[cfg(feature = "solidcore")]
+pub use solidcraft_kernel_solidcore::Stop;
+
+/// The stub build's stop: a shared flag. No kernel work runs here to stop, so the work within it
+/// runs as it is.
+#[cfg(not(feature = "solidcore"))]
+#[derive(Clone, Debug, Default)]
+pub struct Stop(CancelToken);
+
+#[cfg(not(feature = "solidcore"))]
+impl Stop {
+    /// A stop not stopped.
+    #[must_use]
+    pub fn new() -> Stop {
+        Stop::default()
+    }
+
+    /// Stops it, now and from now on, for every clone.
+    pub fn stop(&self) {
+        self.0.cancel();
+    }
+
+    /// Whether it was stopped.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.0.is_cancelled()
+    }
+
+    /// Runs `f` under this stop. The stub build runs no kernel work, so `f` runs as it is.
+    pub fn within<R>(&self, f: impl FnOnce() -> R) -> R {
+        f()
+    }
+}
+
+/// `f` on every item as [`map_on_threads`] runs it, the results dropped.
+pub fn for_each_on_threads<T: Sync>(items: &[T], max_threads: usize, f: impl Fn(&T) + Sync) {
+    let _ = map_on_threads(items, max_threads, f);
+}
+
+/// A thread named `name` for kernel work (an operation, an evaluation, a mesh), with the stack the
+/// kernel asks for. The build without solidcore asks for no stack of its own.
+pub fn kernel_thread(name: &str) -> std::thread::Builder {
+    match which(OpKind::Runtime) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => solidcraft_kernel_solidcore::kernel_thread(name),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => std::thread::Builder::new().name(name.to_owned()),
+    }
 }
 
 #[cfg(test)]

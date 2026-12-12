@@ -2,10 +2,14 @@
 //! face and edge origin checked against the geometry of the operands (in tests only: the history
 //! itself is recorded, never sampled), and the exact origins asserted where the outcome is known.
 
+use cad_geom::det::DetMath;
+
+// solidcore's own test support, read as it is: its expected volumes, not a design's geometry.
+#[allow(clippy::disallowed_methods)]
 #[path = "../../../solidcore/crates/solidcore/tests/support/annular_samples.rs"]
 mod annular_samples;
 
-use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
@@ -327,7 +331,7 @@ fn offset_moves_a_face() {
     // Into the body by its whole height: nothing is left behind the face.
     let e = crate::offset_faces(&b, &[top], -20.0).unwrap_err();
     assert!(e.to_string().contains("no room"), "{e}");
-    assert!(e.to_string().contains("the face moves in too far"), "{e}");
+    assert!(e.to_string().contains("the face may move in too far"), "{e}");
 }
 
 #[test]
@@ -404,11 +408,11 @@ fn offsetting_the_outer_wall_of_a_thin_ring_moves_the_wall_and_not_the_bottom() 
         let ring = thin_ring(h);
         let (outer, bore) = (Vec3::new(50.0, 0.0, h / 2.0), Vec3::new(-25.0, 0.0, h / 2.0));
         let r = crate::offset_faces(&ring, &[outer], d).unwrap();
-        let want = pi * ((50.0 + d).powi(2) - 25.0f64.powi(2)) * h;
+        let want = pi * ((50.0 + d).det_powi(2) - 25.0f64.det_powi(2)) * h;
         assert!((volume(&r) - want).abs() < want * 1e-6, "h {h}: {} vs {want}", volume(&r));
         assert!(r.face_at_point(Vec3::new(50.0 + d, 0.0, h / 2.0)).unwrap().is_some(), "h {h}: the outer wall did not move");
         let r = crate::offset_faces(&ring, &[outer, bore], d).unwrap();
-        let want = pi * ((50.0 + d).powi(2) - (25.0 - d).powi(2)) * h;
+        let want = pi * ((50.0 + d).det_powi(2) - (25.0 - d).det_powi(2)) * h;
         assert!((volume(&r) - want).abs() < want * 1e-6, "h {h}, both walls: {} vs {want}", volume(&r));
     }
 }
@@ -421,12 +425,12 @@ fn shell_and_draft_on_a_thin_ring_take_the_outer_wall_and_not_the_bottom() {
     // Open at the outer wall, the skins of the top, bottom and bore are left, joined at the bore.
     let t = 0.02;
     let r = crate::shell(&ring, &[outer], t).unwrap();
-    let want = pi * (50.0f64.powi(2) - 25.0f64.powi(2)) * h - pi * (50.0f64.powi(2) - (25.0 + t).powi(2)) * (h - 2.0 * t);
+    let want = pi * (50.0f64.det_powi(2) - 25.0f64.det_powi(2)) * h - pi * (50.0f64.det_powi(2) - (25.0 + t).det_powi(2)) * (h - 2.0 * t);
     assert!((volume(&r) - want).abs() < want * 1e-6, "shell: {} vs {want}", volume(&r));
     // The outer wall leans in to radius 50 - h tan 5 deg at the top: a frustum less the bore.
     let a = 5f64.to_radians();
     let r = crate::draft(&ring, &[outer], &Plane::XY, Vec3::Z, a).unwrap();
-    let top = 50.0 - h * a.tan();
+    let top = 50.0 - h * a.det_tan();
     let want = pi * h * (2500.0 + 50.0 * top + top * top) / 3.0 - pi * 625.0 * h;
     assert!((volume(&r) - want).abs() < want * 1e-6, "draft: {} vs {want}", volume(&r));
 }
@@ -643,6 +647,7 @@ fn chamfer_after_box_cuts() {
 mod smlib {
     use super::*;
     use crate::offset_backend;
+    use cad_geom::det::DetMath;
 
     /// tangency-labs/solidcore#380: a closed shell whose wall leaves no room inside the body is
     /// refused before SMLib's offset sees it, by the body's own inradius (the L's legs are 15
@@ -658,6 +663,7 @@ mod smlib {
         for t in [8.8, 9.5, 12.0] {
             let e = offset_backend::shell(&b, &[], t).unwrap_err().to_string();
             assert!(e.contains("no room"), "{t}: {e}");
+            assert!(e.contains("shell: the wall may be too thick: no room for a cavity could be shown inside the body: "), "{t}: {e}");
             let deepest =
                 e.split("the deepest point the search found is ").nth(1).and_then(|r| r.split(" mm").next()).and_then(|d| d.parse::<f64>().ok());
             assert!(deepest.is_some_and(|d| d > 8.78 && d <= inradius), "{t}: {e}");
@@ -668,6 +674,7 @@ mod smlib {
         assert!(!e.contains("no room") && e.contains("closes to nothing"), "{e}");
         let e = offset_backend::shell(&b, &[Vec3::new(5.0, 5.0, 20.0)], 8.8).unwrap_err();
         assert!(e.to_string().contains("no room"), "{e}");
+        assert!(e.to_string().contains("shell: the wall may be too thick: no room for a cavity could be shown inside the body"), "{e}");
     }
 
     /// A hole's wall is stored as two halves; a pick on the line between them opens the whole
@@ -752,6 +759,21 @@ mod smlib {
         );
     }
 
+    /// The bound a fold refusal names is the face's least radius rounded up to a hundredth of a
+    /// millimetre (two significant figures under 0.1 mm). Every wall at or past the radius folds,
+    /// and the bound is at or over the radius, so "the wall must be thinner than" it is true.
+    #[test]
+    fn a_fold_names_a_bound_at_or_over_the_radius() {
+        use solidcraft_kernel_api::error::fold_wall_bound;
+        for (radius, bound) in
+            [(0.668634, 0.67), (0.6747217659156589, 0.68), (0.25, 0.25), (1.457435, 1.46), (2.0, 2.0), (0.0834, 0.084), (0.005, 0.005)]
+        {
+            let named = fold_wall_bound(radius);
+            assert!((named - bound).abs() < 1e-12, "{radius}: {named}");
+            assert!(named >= radius * (1.0 - 1e-12), "{radius}: {named}");
+        }
+    }
+
     /// A wall refused for folding says where the fold is proved and the largest wall that works
     /// on that side; one that rounds to 0 mm says that no wall works on that side, because the
     /// face comes to a crease there, rather than naming a 0 mm wall.
@@ -760,7 +782,7 @@ mod smlib {
         let folds = |largest, at| crate::KernelError::WallFolds { op: "thicken".into(), largest, at }.to_string();
         assert_eq!(
             folds(Some(0.25), Some([1.0, -2.5, 3.0])),
-            "invalid input: thicken: the wall is thicker than the face curves at (1, -2.5, 3), so the face's offset would fold there; the largest wall that works on that side is 0.25 mm"
+            "invalid input: thicken: the wall is thicker than the face curves at (1, -2.5, 3), so the face's offset would fold there; on that side the wall must be thinner than 0.25 mm"
         );
         let crease = folds(Some(1e-9), Some([1.0, 2.0, 3.0]));
         assert!(crease.contains("comes to a sharp crease or point at (1, 2, 3)") && crease.contains("at any wall on that side"), "{crease}");
@@ -835,6 +857,25 @@ mod smlib {
         }
     }
 
+    /// #17272: where two opposite faces lie exactly twice the wall apart, the kernel names half
+    /// their gap, which is the refused wall itself: the walls meet there at that wall, so the hint
+    /// says a wall must be thinner than it, never that the refused wall is the largest that fits.
+    #[test]
+    fn a_shell_where_the_walls_meet_asks_for_a_thinner_wall_than_the_refused_one() {
+        use crate::offset_backend::thinner_shell_hint;
+        use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+        use solidcraft_smlib::Error as SmError;
+        let failure = SmError::RefusedWithDiagnostic {
+            refusal: Ops::OffsetRefused { face: None, why: Why::WallsMeetAcross { distance: -2.0, largest: 2.0 } },
+            diagnostic: "offset::…".into(),
+        };
+        let first = crate::KernelError::Failed(format!("SMLib shell: operation: {failure}"));
+        let e = thinner_shell_hint(2.0, &failure, first, |w| w <= 1.0).to_string();
+        assert!(e.contains("shell: a wall of 2 mm does not fit: the wall reaches half the width between two opposite faces"), "{e}");
+        assert!(e.contains("a wall there must be thinner than 2 mm") && e.contains("a wall of 1 mm builds"), "{e}");
+        assert!(!e.contains("largest wall that fits"), "{e}");
+    }
+
     /// The typed refusal SMLib gives a closed shell of `b` with a wall of `t`.
     fn closed_shell_refusal(b: &Body, t: f64) -> solidcraft_smlib::Error {
         let (sb, _) = crate::native::smlib_body_ordered(b).unwrap();
@@ -881,7 +922,7 @@ mod smlib {
     fn a_closed_shell_whose_crest_closes_says_an_edge_closes_to_nothing() {
         use solidcore_record::profile::Seg2;
         let top = 399f64.sqrt();
-        let start = top.atan2(1.0);
+        let start = top.det_atan2(1.0);
         let section = Loop2 {
             segs: vec![
                 Seg2::Line { a: Vec2::new(-10.0, 0.0), b: Vec2::new(10.0, 0.0) },
@@ -916,7 +957,7 @@ mod smlib {
         use crate::rigor::{CertifiedRetry, Rigor, with_rigor};
         use solidcore_record::profile::Seg2;
         let top = 399f64.sqrt();
-        let start = top.atan2(1.0);
+        let start = top.det_atan2(1.0);
         let section = Loop2 {
             segs: vec![
                 Seg2::Line { a: Vec2::new(-10.0, 0.0), b: Vec2::new(10.0, 0.0) },
@@ -977,7 +1018,7 @@ mod smlib {
         let rim: Vec<Vec2> = (0..96)
             .map(|i| {
                 let a = std::f64::consts::TAU * f64::from(i) / 96.0;
-                Vec2::new(8.0 * a.cos(), 8.0 * a.sin())
+                Vec2::new(8.0 * a.det_cos(), 8.0 * a.det_sin())
             })
             .collect();
         let plate = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&rim), holes: vec![] }], 0.0, 10.0).unwrap().pop().unwrap();
@@ -1022,7 +1063,7 @@ mod smlib {
         let deg = std::f64::consts::PI / 180.0;
         let r = offset_backend::draft(&b, &[side], &Plane::XY, Vec3::Z, 5.0 * deg).unwrap();
         // The side leans in 20 tan 5 deg at the top: a wedge of 20 x 20 tan 5 deg / 2 x 30 comes off.
-        let wedge = 0.5 * 20.0 * 20.0 * (5.0 * deg).tan() * 30.0;
+        let wedge = 0.5 * 20.0 * 20.0 * (5.0 * deg).det_tan() * 30.0;
         assert!((volume(&r) - (24000.0 - wedge)).abs() < 1e-3, "{}", volume(&r));
         let h = verified(&r, &b, Reach { made: 0.0, moved: 2.0 });
         assert_eq!(h.faces.len(), 6);
@@ -1033,11 +1074,57 @@ mod smlib {
         // 5 at the neutral plane and 5 - 10 tan 5 deg at the top. The top isn't parallel to the pull.
         let rod = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
         let frustum = offset_backend::draft(&rod, &[Vec3::new(5.0, 0.0, 5.0)], &Plane::XY, Vec3::Z, 5.0 * deg).unwrap();
-        let top = 5.0 - 10.0 * (5.0 * deg).tan();
+        let top = 5.0 - 10.0 * (5.0 * deg).det_tan();
         let exact = std::f64::consts::PI * 10.0 * (25.0 + 5.0 * top + top * top) / 3.0;
         assert!((volume(&frustum) - exact).abs() < 1e-3, "{} vs {exact}", volume(&frustum));
         let e = offset_backend::draft(&b, &[Vec3::new(20.0, 15.0, 20.0)], &Plane::XY, Vec3::Z, 5.0 * deg).unwrap_err();
         assert!(e.to_string().contains("not supported yet"), "{e}");
+    }
+
+    /// A 1 mm plate, 31.785 long and 3.05 wide, whose far end is an R4.65 arc tangent to its
+    /// long side at (31.785, 3.05): its top face ends in a tip that thins as d² / 2R. SMLib was
+    /// given a point inside the face and picked the face again; here that point fell 3 µm from
+    /// the tip, 4e-7 mm from the long side, and Draft and Offset Face were refused as "equally
+    /// near two faces". The face is now handed over by its index.
+    #[test]
+    fn a_top_face_ending_in_a_tangent_tip_drafts_and_offsets() {
+        let (l, w, r) = (31.785_f64, 3.05_f64, 4.65_f64);
+        // The arc's centre is (l, c), c = w - r; it meets y = 0 at x = l - h.
+        let c = w - r;
+        let h = (r * r - c * c).sqrt();
+        let (from, to) = (cad_geom::det::atan2(-c, -h), std::f64::consts::FRAC_PI_2);
+        let outer = Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::ZERO, b: Vec2::new(l - h, 0.0) },
+                Seg2::Arc { center: Vec2::new(l, c), radius: r, start: from, sweep: to - from },
+                Seg2::Line { a: Vec2::new(l, w), b: Vec2::new(0.0, w) },
+                Seg2::Line { a: Vec2::new(0.0, w), b: Vec2::ZERO },
+            ],
+        };
+        let plate = extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0.0, 1.0).unwrap().pop().unwrap();
+        // The outline is 0 <= x <= l - sqrt(r² - (y - c)²) over 0 <= y <= w: its area, and the
+        // moment of that area about the long side y = w, from the antiderivatives of
+        // sqrt(r² - t²) and t sqrt(r² - t²), t = y - c.
+        let s = |t: f64| 0.5 * (t * (r * r - t * t).sqrt() + r * r * cad_geom::det::asin(t / r));
+        let ts = |t: f64| -cad_geom::det::powf(r * r - t * t, 1.5) / 3.0;
+        let area = l * w - (s(w - c) - s(-c));
+        let moment = l * w * w / 2.0 - ((w - c) * (s(w - c) - s(-c)) - (ts(w - c) - ts(-c)));
+        assert!((volume(&plate) - area).abs() < 1e-6, "{} vs {area}", volume(&plate));
+        let top = Vec3::new(0.4 * l, w / 2.0, 1.0);
+
+        // Drafted 10° about its line on the plane y = w, pull +y: a positive angle leans a face
+        // in going along the pull, so the top, which lies against the pull from that line, rises
+        // (w - y) tan 10° above z = 1.
+        let deg = std::f64::consts::PI / 180.0;
+        let neutral = Plane { origin: Vec3::new(0.0, w, 0.0), x: Vec3::X, y: Vec3::Z };
+        let drafted = offset_backend::draft(&plate, &[top], &neutral, Vec3::Y, 10.0 * deg).unwrap_or_else(|e| panic!("{e}"));
+        let exact = area + cad_geom::det::tan(10.0 * deg) * moment;
+        assert!((volume(&drafted) - exact).abs() < 1e-6, "{} vs {exact}", volume(&drafted));
+
+        // Moved up 0.2: the plate is 1.2 thick.
+        let (moved, faces) = offset_backend::offset_faces(&plate, &[top], 0.2).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(faces, [face_at(&plate, top)]);
+        assert!((volume(&moved) - 1.2 * area).abs() < 1e-6, "{} vs {}", volume(&moved), 1.2 * area);
     }
 
     /// #22807: drafting an Ø20 x 100 mm cylinder by 6° about XY closes the cone to an apex at
@@ -1051,5 +1138,25 @@ mod smlib {
         let text = e.to_string();
         assert!(text.contains("a drafted cone would close within the face"), "{text}");
         assert!(!text.contains("not supported yet"), "{text}");
+    }
+
+    /// #29848: a 60 m × 40 m × 25 m tray whose four vertical edges are rounded to 3000.01 mm
+    /// and shelled inward by 3000 mm keeps 0.01 mm inner corner rounds that pass SMLib's
+    /// full decoded check (`EachStep`) and yield the exact volume after the floor hole cut.
+    #[test]
+    fn large_tray_with_small_inner_corner_round_shells_and_passes_check() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(60000.0, 40000.0, 25000.0)).unwrap();
+        let edges =
+            [Vec3::new(0.0, 0.0, 12500.0), Vec3::new(60000.0, 0.0, 12500.0), Vec3::new(0.0, 40000.0, 12500.0), Vec3::new(60000.0, 40000.0, 12500.0)];
+        let rounded = crate::fillet(&b, &edges, 3000.01).unwrap();
+        let (shelled, _) =
+            crate::validation::validating(crate::Validation::EachStep, || crate::shell(&rounded, &[Vec3::new(52500.0, 20000.0, 25000.0)], 3000.0));
+        let shelled = shelled.unwrap();
+        let hole = cylinder(Vec3::new(30000.0, 20000.0, 0.0), Vec3::Z, 5000.0, 25000.0).unwrap();
+        let (final_body, _) = crate::validation::validating(crate::Validation::EachStep, || crate::boolean(&shelled, &hole, crate::BoolOp::Cut));
+        let final_body = final_body.unwrap().unwrap();
+        let expected = 93_539_969_999_994.0 / 5.0 + 1_500_015_000_003.0 / 10.0 * std::f64::consts::PI;
+        let measured = volume(&final_body);
+        assert!((measured - expected).abs() / expected < 1e-10, "measured={measured} expected={expected}");
     }
 }

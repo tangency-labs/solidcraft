@@ -2153,6 +2153,9 @@ pub const ELEMENTS: &[Element] = &[
     element!("checkbox_row", "sketch_palette:toggle:gallery", Some("sketch_palette:toggle:gallery"), |ui, _| {
         checkbox_row(ui, "gallery", "Option", true);
     }),
+    element!("checkbox_row_with_help", "sketch_palette:toggle:gallery_help", Some("sketch_palette:toggle:gallery_help"), |ui, _| {
+        checkbox_row_with_help(ui, "gallery_help", "Option", false, "What the option does");
+    }),
     element!("checkbox_grid", "dialog:checkbox:First", Some("dialog:First"), |ui, s| {
         checkbox_grid(ui, &mut [("First", &mut s.checked), ("Second", &mut false)], 2);
     }),
@@ -2704,7 +2707,8 @@ fn gallery_covers_every_inline_element() {
                 // Inherited labels, state keys and accessors, parsers and size measurements do not render elements.
                 if !matches!(
                     name.as_str(),
-                    "dimension"
+                    "cell_font"
+                        | "dimension"
                         | "eye_drag_id"
                         | "expressions"
                         | "icon_label_width"
@@ -3281,4 +3285,31 @@ fn compact_table_comparison_board_in_both_themes() {
         }
     }
     solidcraft_theme::set_dark(previous);
+}
+
+/// A step label cut to fit its row (`...`) is read in full on hover and by assistive tools; a label
+/// that fits gets no tooltip.
+#[test]
+fn steps_cut_label_shows_in_full_on_hover() {
+    const LONG: &str = "Dutchman: Checking the history in SolidCraft (8)";
+    let tooltip_open = |ctx: &egui::Context| ctx.memory(|m| m.layer_ids().any(|l| l.order == egui::Order::Tooltip));
+    for (label, width, cut) in [(LONG, 160.0, true), ("Read", 160.0, false)] {
+        let ctx = super::test_support::context();
+        ctx.enable_accesskit();
+        ctx.all_styles_mut(|s| s.interaction.tooltip_delay = 0.0);
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(200.0, 120.0));
+        let mut labels = Vec::new();
+        for frame in 0..4 {
+            let events = if frame == 0 { vec![] } else { vec![egui::Event::PointerMoved(egui::pos2(60.0, 10.0))] };
+            let output = super::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
+                ui.set_width(width);
+                steps(ui, "cut", &[label], 0, None);
+            });
+            if let Some(update) = output.platform_output.accesskit_update {
+                labels.extend(update.nodes.iter().filter_map(|(_, n)| n.value().or_else(|| n.label()).map(str::to_owned)));
+            }
+        }
+        assert!(labels.iter().any(|l| l == label), "the row's accessibility label is the full text: {labels:?}");
+        assert_eq!(tooltip_open(&ctx), cut, "tooltip for {label:?}");
+    }
 }

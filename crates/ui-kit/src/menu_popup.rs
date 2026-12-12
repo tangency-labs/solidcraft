@@ -506,6 +506,11 @@ impl Menu {
             .data(|data| data.get_temp::<Vec<(Id, u64)>>(key))
             .is_some_and(|rows| rows.iter().any(|(id, seen)| *id == response.id && *seen == frame))
     }
+    /// Register a custom menu presentation with the shared menu input and hit-test state.
+    pub fn record_open(ctx: &Context, id: Id, rect: Rect, layer: egui::LayerId) {
+        record_presentation(ctx, id, true, Some(rect), Some(layer), None);
+    }
+
     pub fn any_open(ctx: &Context) -> bool {
         let frame = ctx.cumulative_frame_nr();
         let key = Id::unique(("shared_menus", ctx.viewport_id()));
@@ -764,12 +769,16 @@ impl Menu {
         Self::button_items_output(response, items).picked
     }
     pub fn context_items_output(response: &Response, items: &[Item]) -> MenuOutput {
-        Self::adapter(response, items, true)
+        Self::adapter(response, items, true, false)
     }
     pub fn button_items_output(response: &Response, items: &[Item]) -> MenuOutput {
-        Self::adapter(response, items, false)
+        Self::button_items_triggered(response, items, response.clicked())
     }
-    fn adapter(response: &Response, items: &[Item], context: bool) -> MenuOutput {
+    /// A module-owned button toggles its menu when its activation returns OpenMenu.
+    pub fn button_items_triggered(response: &Response, items: &[Item], toggle: bool) -> MenuOutput {
+        Self::adapter(response, items, false, toggle)
+    }
+    fn adapter(response: &Response, items: &[Item], context: bool, toggle: bool) -> MenuOutput {
         let ctx = &response.ctx;
         let id = response.id.with("shared_menu");
         if items.is_empty() || !response.enabled() {
@@ -790,7 +799,7 @@ impl Menu {
                 open: true,
                 fresh: true,
             });
-        } else if !context && response.clicked() && response.enabled() {
+        } else if toggle && response.enabled() {
             state =
                 Some(AdapterState { anchor: MenuAnchor::Rect(response.rect), open: !state.as_ref().is_some_and(|state| state.open), fresh: true });
         }

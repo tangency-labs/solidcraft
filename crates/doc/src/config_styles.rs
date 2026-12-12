@@ -224,6 +224,7 @@ impl Document {
                 format!("the {}{} side", if *high { "+" } else { "-" }, ["x", "y", "z"].get(usize::from(*axis)).copied().unwrap_or("?"))
             }
             Some(super::FaceCertificate::ExtrudeSide { curve, .. }) => format!("the side along `{curve}`"),
+            Some(super::FaceCertificate::Imported { .. }) => "the imported face".to_string(),
             _ => format!("face `{}`", target.name),
         };
         format!("{role} of {feature} on `{}`", target.body)
@@ -343,7 +344,14 @@ impl Document {
                     .collect();
             }
             if indices.is_empty() {
-                return Err(DocError::Unknown("constructed side certificate no longer exists".into()));
+                // No face carries the side's certificate now (an edit before it changed how the
+                // side was built, or what made it failed): the side's history name still finds
+                // it when it is there (T-5161). A side that is gone fails the feature plainly, as
+                // a lost cap does, never with the certificate's own wording.
+                return self
+                    .lineage_face_indices(body, &target.name)
+                    .map(|indices| self.without_copies(body, indices))
+                    .map_err(|_| DocError::Invalid(format!("{} no longer exists", self.describe_face_target(target))));
             }
             return Ok(self.without_copies(body, indices));
         }
@@ -377,7 +385,7 @@ impl Document {
                     Vec::new()
                 };
                 if named.is_empty() {
-                    return Err(DocError::Unknown("immutable import face certificate no longer exists".into()));
+                    return Err(DocError::Invalid(format!("{} no longer exists", self.describe_face_target(target))));
                 }
                 return Ok(self.without_copies(body, named));
             }
@@ -464,11 +472,15 @@ impl Document {
     /// Maintain columns and row cell alignment when component definitions are deleted.
     pub fn remove_configuration_components(&mut self, ids: &[u64]) {
         let keep: Vec<bool> = self.configs.columns.iter().map(|c| !matches!(c,Column::ComponentAppearance(id) if ids.contains(id))).collect();
-        let mut mask = keep.iter();
-        self.configs.columns.retain(|_| mask.next().copied().unwrap_or(false));
-        for row in &mut self.configs.rows {
+        // Rows another snapshot shares are copied only when a column actually goes.
+        if keep.contains(&false) {
             let mut mask = keep.iter();
-            row.cells.retain(|_| mask.next().copied().unwrap_or(false));
+            self.configs.columns.retain(|_| mask.next().copied().unwrap_or(false));
+            for row in &mut self.configs.rows {
+                let row = std::sync::Arc::make_mut(row);
+                let mut mask = keep.iter();
+                row.cells.retain(|_| mask.next().copied().unwrap_or(false));
+            }
         }
         self.appearances.components.retain(|id, _| !ids.contains(id));
     }

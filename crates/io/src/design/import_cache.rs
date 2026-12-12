@@ -97,12 +97,63 @@ impl ImportCache {
 
     /// Exact source bytes, file name (which affects component names and format detection),
     /// and import options, plus the saved-design cache's producer and kernel identity.
+    /// The bytes are hashed with the header's volatile timestamp pinned (see
+    /// [`solidcraft_geom::step_text`]), so re-exporting unchanged geometry with only the
+    /// FILE_NAME timestamp different hits the same entry.
     pub fn key(bytes: &[u8], file: &str, options: &Value) -> String {
         digest(
-            json!([digest(bytes), Path::new(file).file_name().map(|f| f.to_string_lossy()), options, native_cache::identity()])
-                .to_string()
-                .as_bytes(),
+            json!([
+                digest(solidcraft_geom::step_text::normalize_header_timestamps(bytes).as_ref()),
+                Path::new(file).file_name().map(|f| f.to_string_lossy()),
+                options,
+                native_cache::identity()
+            ])
+            .to_string()
+            .as_bytes(),
         )
+    }
+
+    /// A cache of its own in the folder `name` inside this one, with the same budget: entries
+    /// there never evict this cache's, nor these theirs.
+    pub fn within(&self, name: &str) -> Self {
+        Self { directory: self.directory.join(name), budget: self.budget }
+    }
+
+    /// The key of the model this build evaluated for the design read from `content`
+    /// ([`crate::DesignFile::content`]: what its file holds and the format this build read it as)
+    /// opened from `file`: what an open that had to rebuild the design keeps, so the next
+    /// open of the same design in this build takes it instead of rebuilding again. The file's path
+    /// is part of it (a design may read files beside it, a font), as are the cache's format and
+    /// the kernel by name ([`native_cache::kept_identity`]): never the build's version, commit or
+    /// source, so a later build takes it as it takes a design's own saved model.
+    pub fn design_key(content: &str, file: &str) -> String {
+        digest(json!(["opened-design", content, file, native_cache::kept_identity()]).to_string().as_bytes())
+    }
+
+    /// The model kept for a design as `key` ([`Self::design_key`], [`Self::write`]), and whether
+    /// this build computed it (else another build did: [`CacheStanding::Stale`]). Any absent,
+    /// incompatible or damaged entry is a miss; a write of it still pending is waited for first.
+    pub fn read_design(&self, key: &str) -> Option<(solidcraft_doc::SavedModel, bool)> {
+        let path = self.path(key)?;
+        self.join_pending(Some(&path));
+        if !std::fs::symlink_metadata(&path).ok()?.file_type().is_file() {
+            return None;
+        }
+        let file = std::fs::File::open(path).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || metadata.len() > self.budget.min(max_design() as u64) {
+            return None;
+        }
+        let mut reader = DesignContainerReader::new(file).ok()?;
+        let binding: Value = serde_json::from_slice(&reader.reader.limited_part(BINDING, MAX_BINDING).ok()?).ok()?;
+        if binding.get("key").and_then(Value::as_str) != Some(key) {
+            return None;
+        }
+        let (model, standing) = reader.geometry_any_build()?;
+        let doc = reader.read_document().ok()?;
+        // No partial acceptance: feature fingerprints and every saved state must match too.
+        solidcraft_doc::Model::adopt(&doc, &model).ok()?;
+        Some((model, standing == native_cache::CacheStanding::Current))
     }
 
     fn path(&self, key: &str) -> Option<PathBuf> {
@@ -308,6 +359,11 @@ impl ImportCache {
         }
     }
 
+    /// Wait for every write of this cache still pending ([`Self::write_after`]).
+    pub fn wait_for_writes(&self) {
+        self.join_pending(None);
+    }
+
     /// How many wait for the pending writes of the entry at `path`.
     #[cfg(test)]
     pub(super) fn waiting_for(path: &Path) -> usize {
@@ -380,5 +436,43 @@ impl solidcraft_kernel::ImportStore for StepStore {
         if let Err(e) = self.cache.write_stored(key, bytes) {
             log::info!("a STEP import was not kept: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PREFIX: &[u8] = b"ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('demo'),'2;1');\nFILE_NAME('part.step','";
+    const SUFFIX: &[u8] = b"',('author'),('org'),'pre','sys','none');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n#1=CARTESIAN_POINT('P',(0.,0.,0.));\nENDSEC;\nEND-ISO-10303-21;\n";
+
+    fn step_with_timestamp(ts: &str) -> Vec<u8> {
+        [PREFIX, ts.as_bytes(), SUFFIX].concat()
+    }
+
+    #[test]
+    fn key_ignores_the_file_name_timestamp() {
+        let a = ImportCache::key(&step_with_timestamp("2026-12-06T14:12:52"), "part.step", &json!({}));
+        let b = ImportCache::key(&step_with_timestamp("1999-01-02T03:04:05"), "part.step", &json!({}));
+        assert_eq!(a, b, "a rebuild with only the FILE_NAME timestamp changed must hit the same import cache entry");
+    }
+
+    #[test]
+    fn key_reacts_to_geometry_bytes() {
+        let mut other = step_with_timestamp("2026-12-06T14:12:52");
+        let i = other.iter().position(|b| *b == b'(').unwrap();
+        other[i + 1] = b'#';
+        let a = ImportCache::key(&step_with_timestamp("2026-12-06T14:12:52"), "part.step", &json!({}));
+        let b = ImportCache::key(&other, "part.step", &json!({}));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn key_still_reacts_to_file_name_and_options() {
+        let a = ImportCache::key(&step_with_timestamp("2026-12-06T14:12:52"), "part.step", &json!({}));
+        let renamed = ImportCache::key(&step_with_timestamp("2026-12-06T14:12:52"), "other.step", &json!({}));
+        assert_ne!(a, renamed);
+        let with_option = ImportCache::key(&step_with_timestamp("2026-12-06T14:12:52"), "part.step", &json!({"y_up": true}));
+        assert_ne!(a, with_option);
     }
 }

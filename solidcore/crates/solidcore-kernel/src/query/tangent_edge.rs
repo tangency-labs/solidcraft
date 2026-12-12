@@ -240,7 +240,9 @@
 //! between the pcurves' knots evaluates at most `MAX_POINTS` (one million) points of a cross product of degree at most `MAX_DEGREE` (4096).
 
 use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
-use crate::blend::fillet_section::definition_box::{definition_partials_over_box, gn_def_face_of};
+use crate::blend::fillet_section::definition_box::{
+    definition_enclosable, definition_partials_over_box, gn_def_face_of,
+};
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::station::{as_b_spline, span, Nurbs};
 use crate::error::{Result, SolidError};
@@ -455,9 +457,15 @@ impl Use {
         let plane = matches!(surface.kind(), SurfaceKind::Plane(_));
         let e = eu1::edge(b, eu)?.ok_or_else(|| invalid("an edge use without edge"))?;
         let tolerance = edge::tolerance(b, e)?;
-        let definition = matches!(surface.kind(), SurfaceKind::ProceduralBlend(_))
-            .then(|| surface.clone_for_evaluation())
-            .transpose()?;
+        // A blend whose definition the certificate encloses (the ball's circle of one radius
+        // between NURBS faces) is measured against it; any other blend (a curvature-continuous
+        // or chord section, ...) is read by its own net, the surface the face holds, as a face
+        // that is no blend is: its definition is never enclosed, so a margin against it would
+        // leave every edge it bounds undecided, even one whose faces stand square.
+        let definition = (matches!(surface.kind(), SurfaceKind::ProceduralBlend(_))
+            && definition_enclosable(surface))
+        .then(|| surface.clone_for_evaluation())
+        .transpose()?;
         let bs = as_b_spline(k, surface)?
             .ok_or_else(|| unsupported("a face whose surface has no NURBS form"))?;
         // a net in power-basis form holds its polynomial's coefficients, not control points
@@ -1367,6 +1375,21 @@ fn angle_between(d: I3, b: I3) -> Option<f64> {
     Some(by_sin.min(by_cos))
 }
 
+/// The lower end of the angle `atan2(|P|, Q)` at a point, from enclosures `p` of `P` and `q` of
+/// `Q`: `atan2(y, x)` grows with `y >= 0` and falls with `x`, so its lower end is at
+/// (`|P|`'s lower end, `Q`'s upper end). `|P|` is a length, never below 0, so its lower end is
+/// taken as `+0` where the enclosure's is not positive (a rounded `-0.0` or a hair under 0):
+/// `atan2(-0.0, x)` is `-pi` for a negative `x`, which put the angle of faces folded back on
+/// each other (a cusp, normals opposite, angle pi) at `-pi`, so no point was ever a witness that
+/// they part and the decision spent its whole budget (#851's knife edge).
+fn angle_lower_end(p: I3, q: Ivl) -> f64 {
+    let y = norm(p).lo;
+    let y = if y > 0.0 { y } else { 0.0 };
+    let a = det::atan2(y, q.hi);
+    // atan2 within 2 ulps (the platform's)
+    a - 8.0 * UNIT * a.abs()
+}
+
 /// The bound on the angle `atan2(|P|, Q)` where `Q` is not proved positive, from lower ends
 /// `p_lo` of `|P|` and `q_lo <= 0` of `Q` (module docs): `atan2(p_lo, q_lo)`, over `pi / 2`.
 /// `None` where `|P|` is not bounded away from 0 (a fold, or not known to be none).
@@ -1640,12 +1663,7 @@ impl Pair {
         let p = cross(fa, fc);
         let q = dot(fa, fc);
         let defined = norm(fa).is_positive() && norm(fc).is_positive();
-        let angle_lo = defined.then(|| {
-            // atan2(y, x) grows with y >= 0 and falls with x: its lower end at (|P|_lo, Q_hi)
-            let a = det::atan2(norm(p).lo, q.hi);
-            // atan2 within 2 ulps (the platform's)
-            a - 8.0 * UNIT * a.abs()
-        });
+        let angle_lo = defined.then(|| angle_lower_end(p, q));
         Ok(Node { p, q, angle_lo })
     }
 
@@ -1834,6 +1852,9 @@ pub fn decide(
                     .filter_map(|n| n.angle_lo)
                     .any(|angle| angle - margin > max_angle)
                 {
+                    // the witness piece's points count too, its nodes with them
+                    let points = pair.points.saturating_add(nodes.len());
+                    counts.points = counts.points.saturating_add(points);
                     return Ok(Some(Tangency::NotTangent));
                 }
                 let degree = (pair.nodes - 1) as f64;
@@ -1846,6 +1867,8 @@ pub fn decide(
                 poll(k, &mut since_poll)?;
                 let mid = pair.node(0.5 * (s0 + s1))?;
                 if mid.angle_lo.is_some_and(|angle| angle - margin > max_angle) {
+                    // the witness piece's points count too, its midpoint with them
+                    counts.points = counts.points.saturating_add(pair.points.saturating_add(1));
                     return Ok(Some(Tangency::NotTangent));
                 }
                 pair.points += 1;
@@ -4375,6 +4398,75 @@ mod tests {
         }
         // the cylinder's two circles and the frustum's base
         assert_eq!(seen, 3);
+    }
+
+    /// #851's knife edge, the geometry of the kernel cases `fillets/851-*knife-edge-tip*`: a slab
+    /// 62 1/6 by 21 by 10 less a cylinder of radius 21 whose side runs out tangent into the
+    /// slab's back face at its far end, so along the tip's vertical edge the two faces are folded
+    /// back on each other (normals opposite, an angle of pi). At the smooth-edge test's angle
+    /// (0.5 degrees) every edge is decided in a few points and none is left undecided. Before, the
+    /// cusp's angle read `-pi` at every point (`atan2(-0.0, -1)`, [`angle_lower_end`]), no point
+    /// was a witness that the faces part, and the decision spent 90 105 points (about 1.1 s in a
+    /// release build) to leave the edge undecided.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_knife_edge_is_decided_not_tangent_in_few_points() {
+        use crate::boolean::api_brep::boolean;
+        use crate::geom::a_object::BooleanOperation;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::{create_box, create_cylinder};
+        use crate::query::api_queries::get_edges;
+        let mut k = Kernel::default();
+        let tip = 62.0 + 1.0 / 6.0;
+        let slab = create_box(&mut k, Point3::new(0.0, -21.0, 0.0), tip, 21.0, 10.0).unwrap();
+        let disc = create_cylinder(&mut k, Point3::new(tip, -21.0, 0.0), 21.0, 10.0).unwrap();
+        let mut knife = boolean(&mut k, slab, disc, BooleanOperation::Difference)
+            .unwrap()
+            .result;
+        let (mut not_tangent, mut most) = (0, 0);
+        for e in get_edges(&knife).unwrap() {
+            let mut counts = Counts::default();
+            let got = decide(&k, &mut knife, e, 0.5_f64.to_radians(), &mut counts).unwrap();
+            assert!(
+                !matches!(got, Some(Tangency::Undecided { .. })),
+                "{e:?} left undecided after {} points",
+                counts.points
+            );
+            not_tangent += usize::from(got == Some(Tangency::NotTangent));
+            // a witness is a point evaluated: an edge decided not tangent counts at least it
+            if got == Some(Tangency::NotTangent) {
+                assert!(
+                    counts.points > 0,
+                    "{e:?}: not tangent, but no point counted"
+                );
+            }
+            most = most.max(counts.points);
+        }
+        // the slab's square edges, the cylinder's arcs against the top and bottom, and the cusp
+        assert!(not_tangent >= 9, "{not_tangent} edges not tangent");
+        assert!(most <= 1000, "an edge took {most} points");
+    }
+
+    /// [`angle_lower_end`] of normals exactly opposite is pi, whether `|P|`'s enclosure ends at
+    /// `+0`, `-0` or a hair under 0 (as rounding leaves it): never `-pi`, which no witness test
+    /// can read as the faces parting. Normals at a right angle keep their pi / 2.
+    #[test]
+    fn opposite_normals_are_pi_apart_whatever_the_sign_of_zero() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let q = Ivl::from(-1.0);
+        for lo in [0.0, -0.0, -1e-300] {
+            let p = [Ivl::new(lo, 0.0), Ivl::from(0.0), Ivl::from(0.0)];
+            let got = angle_lower_end(p, q);
+            assert!(got > PI - 1e-12 && got <= PI, "|P| from {lo:e}: {got}");
+        }
+        let square = angle_lower_end(
+            [Ivl::from(1.0), Ivl::from(0.0), Ivl::from(0.0)],
+            Ivl::from(0.0),
+        );
+        assert!(
+            square > FRAC_PI_2 - 1e-12 && square <= FRAC_PI_2,
+            "{square}"
+        );
     }
 
     /// `P` and `Q` constant and in proportion (`P = Q / 2`): `G` and `R` are 0, so the bound is

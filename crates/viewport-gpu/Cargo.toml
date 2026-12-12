@@ -13,7 +13,6 @@ log = { workspace = true }
 serde = { workspace = true }
 cad-values = { workspace = true }
 cad-mesh = { workspace = true }
-solidcore-tess = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-viewport = { workspace = true }
 thiserror = { workspace = true }

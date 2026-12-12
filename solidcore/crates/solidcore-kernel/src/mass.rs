@@ -8,3 +8,4 @@
 pub mod enclosure;
 pub mod integrator;
 pub mod loop_area;
+pub mod loop_moments;

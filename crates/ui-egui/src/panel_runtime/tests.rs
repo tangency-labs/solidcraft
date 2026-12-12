@@ -970,6 +970,7 @@ fn panel_layout_tile_selection_tracks_complete_arrangements_and_manual_reversion
 /// is converted again.
 #[test]
 fn a_save_with_the_same_panel_layout_reuses_the_portable_preferences() {
+    solidcraft_engine_app::install();
     use commands::LayoutCatalogue as _;
     let mut fixture = PanelMountHarness::new(true).unwrap();
     fixture.command("panel.open", &panel_command_editor()).unwrap();
@@ -1035,6 +1036,7 @@ fn a_save_with_the_same_panel_layout_reuses_the_portable_preferences() {
 
 #[test]
 fn panel_preference_disk_projection_removes_native_geometry_without_changing_the_live_or_recovery_state() {
+    solidcraft_engine_app::install();
     use commands::LayoutCatalogue as _;
     let mut fixture = PanelMountHarness::new(true).unwrap();
     fixture.command("panel.open", &panel_command_editor()).unwrap();
@@ -7176,6 +7178,7 @@ fn application_structural_commands_require_a_captured_host_environment() {
 
 #[test]
 fn panel_commands_use_runtime_guards_and_keep_every_authoritative_state_on_preflight_failure() {
+    solidcraft_engine_app::install();
     use commands::LayoutCatalogue;
     let mut h = PanelMountHarness::new(true).unwrap();
     h.command("panel.open", &panel_command_editor()).unwrap();
@@ -7226,6 +7229,7 @@ fn panel_commands_use_runtime_guards_and_keep_every_authoritative_state_on_prefl
 
 #[test]
 fn panel_commands_replace_layouts_and_workspaces_on_retained_runtime_with_live_hidden_services() {
+    solidcraft_engine_app::install();
     let mut h = PanelMountHarness::new(false).unwrap();
     h.command("panel.open", &panel_command_editor()).unwrap();
     h.tick().unwrap();
@@ -7258,6 +7262,7 @@ fn panel_commands_replace_layouts_and_workspaces_on_retained_runtime_with_live_h
 
 #[test]
 fn panel_workspace_commands_reuse_each_workspaces_controller_and_background_draft() {
+    solidcraft_engine_app::install();
     let mut h = PanelMountHarness::new(false).unwrap();
     let mut input = panel_command_editor();
     input["kind"] = serde_json::json!("fixture.log");
@@ -7288,6 +7293,7 @@ fn panel_workspace_commands_reuse_each_workspaces_controller_and_background_draf
 
 #[test]
 fn panel_native_close_command_redocks_without_cancelling_or_replacing_editor() {
+    solidcraft_engine_app::install();
     let mut h = PanelMountHarness::new(true).unwrap();
     h.command("panel.open", &panel_command_editor()).unwrap();
     h.tick().unwrap();
@@ -7466,7 +7472,7 @@ impl AppPanelServices for CurrentContextServices {
 }
 fn current_context_app() -> (crate::SolveApp, FixtureProbe) {
     let PanelMountHarness { runtime, probe, .. } = PanelMountHarness::new(false).unwrap();
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("file.new", &serde_json::json!({"name":"Same name"})).unwrap();
     session.document_id = "context-a".into();
     session.execute("parameters.change", &serde_json::json!({"name":"fixture_editable","expression":1,"unit":""})).unwrap();
@@ -7499,7 +7505,7 @@ fn application_command_query_and_failure_refresh_same_named_document_before_any_
     app.run("panel.open", panel_command_editor()).unwrap();
     let a = ControllerKey { instance: id("editor"), owner: ContentOwner::Document(DocumentId::new("context-a").unwrap()) };
     probe.edit(&a, |state| state.draft = "document A draft".into()).unwrap();
-    let mut b = solidcraft_engine::Session::default();
+    let mut b = solidcraft_engine_app::session();
     b.execute("file.new", &serde_json::json!({"name":"Same name"})).unwrap();
     b.document_id = "context-b".into();
     app.session.replace_design(b);
@@ -7555,7 +7561,7 @@ fn unsupported_atomic_intent_mixtures_refuse_before_context_or_controller_public
     let before = app.panel_runtime().unwrap().layout().inspect();
     let controllers = app.panel_runtime().unwrap().controller_count();
     let retained = probe.state(&key).unwrap();
-    let mut next = solidcraft_engine::Session::default();
+    let mut next = solidcraft_engine_app::session();
     next.document_id = "context-b".into();
     app.session.replace_design(next);
     for commands in [
@@ -7875,7 +7881,7 @@ fn same_frame_session_switch_after_logic_cancels_old_capture_menu_focus_and_rout
         let old_focus = h.ctx.memory(|memory| memory.focused());
         let saved = h.app.panel_runtime().unwrap().layout().layout().clone();
         let drop = egui::pos2(1500.0, 600.0);
-        let incoming_session = solidcraft_engine::Session::default();
+        let incoming_session = solidcraft_engine_app::session();
         let document = incoming_session.doc.clone();
         let model = incoming_session.model.state();
         let undo = incoming_session.undo.len();
@@ -7937,7 +7943,7 @@ fn same_frame_refresh_refusal_fails_closed_before_render_dispatch_or_content_act
         h.frame_with(vec![egui::Event::PointerMoved(at), button_event(at, true)]);
         let before = probe.state(&key).unwrap();
         let saved = h.app.panel_runtime().unwrap().layout().inspect();
-        let mut incoming = Some(solidcraft_engine::Session::default());
+        let mut incoming = Some(solidcraft_engine_app::session());
         boundary_frame(&mut h, vec![button_event(at + egui::vec2(500.0, 0.0), false)], |app| {
             crate::documents::open_tab(app, incoming.take().unwrap()).unwrap();
             app.home.open = false;
@@ -7974,7 +7980,7 @@ fn same_frame_programmatic_actions_and_mount_reconcile_a_switch_after_host_prepa
     let (mut h, probe, trace) = boundary_app();
     let old_key = app_editor_key(&h.app);
     let before = probe.state(&old_key).unwrap();
-    let mut incoming = Some(solidcraft_engine::Session::default());
+    let mut incoming = Some(solidcraft_engine_app::session());
     let time = h.ctx.input(|input| input.time) + 1.0 / 60.0;
     let mut output =
         h.ctx.run_ui(egui::RawInput { screen_rect: Some(egui_rect(capacity())), time: Some(time), focused: true, ..Default::default() }, |ui| {
@@ -10072,7 +10078,7 @@ fn tick_failed_document_refresh_preserves_old_owners_and_attempts_services_once(
             let layout = h.app.panel_runtime().unwrap().layout().layout().clone();
             let factory_keys = trace.borrow().factory_keys.clone();
             let controllers = h.app.panel_runtime().unwrap().controller_count();
-            let incoming = solidcraft_engine::Session::default();
+            let incoming = solidcraft_engine_app::session();
             crate::documents::open_tab(&mut h.app, incoming).unwrap();
             h.app.home.open = false;
             // Switching documents has its own revision invalidation. The
@@ -10181,7 +10187,7 @@ fn tick_failed_document_refresh_preserves_old_owners_and_attempts_services_once(
     let key = app_editor_key(&h.app);
     let environment = h.app.panel_runtime().unwrap().environment().clone();
     probe.edit(&key, |state| state.fail_update = true).unwrap();
-    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
     trace.borrow_mut().fail_refresh = true;
     assert_eq!(h.app.tick_panel_runtime().unwrap_err(), error(Rule::Availability, "boundary refresh refused"));
     assert_eq!(h.app.panel_runtime().unwrap().environment(), &environment);
@@ -10456,6 +10462,7 @@ fn explicit_late_foreign_raise_blocks_popup_actions_but_lower_and_background_lay
 
 #[test]
 fn native_reply_capabilities_match_live_sink_across_prepare_show_finish_stale_and_error_paths() {
+    solidcraft_engine_app::install();
     for layout_native in [false, true] {
         for adapter_native in [false, true] {
             let mut content = PanelMountHarness::new(layout_native).unwrap();
@@ -11634,6 +11641,7 @@ fn raw_full_envelope_reservations_skip_quarantine_and_native_return_ids_and_canc
 
 #[test]
 fn atomic_batch_growing_projections_reuse_one_private_cohort_and_measure_each_new_controller_once() {
+    solidcraft_engine_app::install();
     let (mut h, trace) = review_cohort_host(|_| {});
     let mut host = WorkspacePanelHost::new(HostOptions::default()).unwrap();
     host.capture_metrics(&h.runtime, &h.models).unwrap();
@@ -12539,6 +12547,7 @@ fn raw_bottom_thickness_release_without_move_cannot_commit_an_unseen_landing() {
 
 #[test]
 fn atomic_overlapping_explicit_pair_commands_keep_composed_tiers_and_one_cohort() {
+    solidcraft_engine_app::install();
     for direction in [Direction::Ltr, Direction::Rtl] {
         let (mut raw, trace) = priority_raw_stack(1.0, direction, Zone::Left, 1000.0);
         let factories = trace.borrow().factories.clone();
@@ -12698,7 +12707,7 @@ fn raw_bottom_tab_header_top_edge_resize_owns_label_grip_and_close_overlaps() {
             let key = editor_key(&content);
             content.probe.edit(&key, |state| state.draft = "resize retains this document draft".into()).unwrap();
             let PanelMountHarness { runtime, probe, catalogue, .. } = content;
-            let mut session = solidcraft_engine::Session::default();
+            let mut session = solidcraft_engine_app::session();
             session.document_id = "fixture.document".into();
             let mut app = crate::SolveApp::new(session, Default::default());
             app.enable_panel_runtime(runtime, Box::new(FakeAppPanelServices { models: FakeModels { editable: true }, ..Default::default() }))
@@ -12804,6 +12813,7 @@ fn raw_bottom_tab_header_top_edge_resize_owns_label_grip_and_close_overlaps() {
 
 #[test]
 fn raw_bottom_two_tab_expanded_120_drag_down_88_reaches_inline_32_without_changing_width_intent() {
+    solidcraft_engine_app::install();
     for scale in [1.0, 2.0] {
         for direction in [Direction::Ltr, Direction::Rtl] {
             let (mut h, trace) = review_cohort_host(|spec| {
@@ -13021,6 +13031,7 @@ fn assert_context_batch_identity(raw: &RawPanelHost, trace: &ReviewTrace, before
 
 #[test]
 fn raw_pair_batch_and_closed_outgoing_unavailable_floating_open_share_one_captured_cohort_in_either_order() {
+    solidcraft_engine_app::install();
     use commands::LayoutCatalogue;
     for scale in [1.0, 2.0] {
         for direction in [Direction::Ltr, Direction::Rtl] {
@@ -13080,6 +13091,7 @@ fn raw_pair_batch_and_closed_outgoing_unavailable_floating_open_share_one_captur
 
 #[test]
 fn raw_open_or_move_into_stack_before_pair_uses_captured_prefix_geometry_and_true_unavailable_refuses() {
+    solidcraft_engine_app::install();
     use commands::LayoutCatalogue;
     for scale in [1.0, 2.0] {
         for direction in [Direction::Ltr, Direction::Rtl] {
@@ -13368,6 +13380,7 @@ fn actual_catalogue_prepare_context_only_drift_refuses_command_widget_and_owned_
 
 #[test]
 fn runtime_sink_without_shared_host_forwards_full_recovery_context_and_retains_native_lifecycle() {
+    solidcraft_engine_app::install();
     let mut h = PanelMountHarness::new(true).unwrap();
     open_editor(&mut h);
     h.tick().unwrap();
@@ -13437,6 +13450,7 @@ fn bare_host_context_is_incomplete_and_only_full_envelope_capture_admits_authore
 
 #[test]
 fn app_atomic_workspace_replacements_accept_distinct_incoming_contexts_and_match_headless_commit() {
+    solidcraft_engine_app::install();
     use commands::LayoutCatalogue;
     let mut outcomes = Vec::new();
     for admitted in [false, true] {
@@ -13539,7 +13553,7 @@ fn app_atomic_workspace_replacements_accept_distinct_incoming_contexts_and_match
         let factories = trace.borrow().factories.len();
         let (reply, state, count, hosts, commits) = if admitted {
             let native = std::rc::Rc::new(std::cell::RefCell::new(FakeNativeAdapter::new(true)));
-            let mut session = solidcraft_engine::Session::default();
+            let mut session = solidcraft_engine_app::session();
             session.document_id = "fixture.document".into();
             let mut app = crate::SolveApp::new(session, Default::default());
             let doc = app.session.doc.clone();
@@ -14811,7 +14825,7 @@ fn plugin_panels_visibility_requests_are_scoped_to_the_document() {
         h.app.panel_runtime().unwrap().layout().layout().instance(&instance).unwrap().requested_open,
         "the second document's first request is independent"
     );
-    h.app.session.uid = solidcraft_engine::Session::default().uid;
+    h.app.session.uid = solidcraft_engine_app::session().uid;
     h.app.session.plugin_state.panels.get_mut("machining").unwrap().visible.insert("tools".into(), false);
     h.frames(2);
     assert!(
@@ -14923,6 +14937,127 @@ fn plugin_panels_open_in_the_bottom_dock_at_their_declared_height_until_the_user
         .unwrap();
     h.frames(3);
     assert!((outer(&h) - 260.0).abs() < 1.0, "the user's resizing wins over the declared height, got {}", outer(&h));
+}
+
+#[test]
+fn plugin_panels_docked_alone_follow_a_drag_of_their_edge() {
+    // #27762: a docked plugin panel showed the resize cursor on its edge, but a drag of the edge
+    // left its height as it was. A table before other controls has the panel ask for the frame
+    // again at each step of the drag, and the host dropped the drag in the frame it discarded.
+    use solidcraft_engine::plugin::ui::DockZone;
+    for zone in [DockZone::Right, DockZone::Bottom] {
+        let (mut h, card, base) = lone_docked_plugin_panel(zone);
+        let before = card(&h);
+        // Taller: down for a side panel's bottom edge, up for the bottom dock's top edge.
+        let by = if zone == DockZone::Bottom { -100.0 } else { 100.0 };
+        let result = h.call("ui.drag", serde_json::json!({"x0":base.x,"y0":base.y,"x1":base.x,"y1":base.y+by,"steps":8}));
+        assert_eq!(result["ok"], true);
+        h.frames(3);
+        let after = card(&h);
+        assert!(
+            (after.outer.size.height - before.outer.size.height - 100.0).abs() < 1.0,
+            "{zone:?}: a drag of 100 makes the panel 100 taller: {} -> {}",
+            before.outer.size.height,
+            after.outer.size.height
+        );
+    }
+}
+
+#[test]
+fn plugin_panels_keep_a_height_released_in_a_frame_drawn_again() {
+    // #27762 review: egui runs a discarded frame again without its input events. When the last
+    // move and the release of an edge drag arrive in one frame, the table's height changes, the
+    // panel asks for the frame again, and the release must still end the drag at its height.
+    use solidcraft_engine::plugin::ui::DockZone;
+    // Three and four moves: the frames a panel asks to draw again alternate with the moves.
+    for (zone, moves) in [(DockZone::Right, 3), (DockZone::Right, 4), (DockZone::Bottom, 3), (DockZone::Bottom, 4)] {
+        let (mut h, card, base) = lone_docked_plugin_panel(zone);
+        let before = card(&h);
+        let by = if zone == DockZone::Bottom { -100.0 } else { 100.0 };
+        let button = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.frame_with(vec![egui::Event::PointerMoved(base)]);
+        h.frame_with(vec![button(base, true)]);
+        for step in 1..=moves {
+            h.frame_with(vec![egui::Event::PointerMoved(base + egui::vec2(0.0, by * step as f32 / 8.0))]);
+        }
+        let end = base + egui::vec2(0.0, by);
+        h.frame_with(vec![egui::Event::PointerMoved(end), button(end, false)]);
+        h.frames(3);
+        let after = card(&h);
+        assert!(
+            (after.outer.size.height - before.outer.size.height - 100.0).abs() < 1.0,
+            "{zone:?}, {moves} moves: a release with the last move keeps the panel 100 taller: {} -> {}",
+            before.outer.size.height,
+            after.outer.size.height
+        );
+    }
+}
+
+/// The #27762 report's plugin panel (a toolbar, a table of 15 rows, a text and a form), docked
+/// alone in `zone`: the harness, the panel's card and the centre of its edge's resize handle.
+fn lone_docked_plugin_panel(
+    zone: solidcraft_engine::plugin::ui::DockZone,
+) -> (crate::scenario::Harness, impl Fn(&crate::scenario::Harness) -> HostSection, egui::Pos2) {
+    use solidcraft_engine::plugin::ui::*;
+    let mut h = plugin_panel_harness();
+    h.call("ui.resize", serde_json::json!({"width":1280,"height":720}));
+    h.frames(2);
+    let mut panel = plugin_table_snapshot();
+    panel.panel.zones = vec![zone];
+    panel.data = PanelData::default();
+    let updates: Vec<_> = (0..15)
+        .flat_map(|row| {
+            [
+                Datum { path: format!("/tools/{row}/id"), value: UiValue::Text(format!("tool-{row}")) },
+                Datum { path: format!("/tools/{row}/name"), value: UiValue::Text(format!("Cutter {row}")) },
+            ]
+        })
+        .collect();
+    panel.data.set_data(&updates).unwrap();
+    panel.data.merge_frame();
+    panel.panel.layout = Layout {
+        root: 0,
+        nodes: vec![
+            Node { widget: Widget::Group(vec![1, 2, 3, 4]) },
+            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Add".into(), icon: None, entry: "add".into() }]) },
+            Node {
+                widget: Widget::Table(TableSpec {
+                    bind: "/tools".into(),
+                    row_id: "id".into(),
+                    columns: vec![Column { key: "name".into(), label: "Tool".into(), unit: None }],
+                    select: SelectionMode::Single,
+                    on_select: None,
+                    on_edit: None,
+                }),
+            },
+            Node { widget: Widget::Text("15 tools".into()) },
+            Node {
+                widget: Widget::Form(FormSpec {
+                    bind: "/settings".into(),
+                    fields: vec![Field { key: "name".into(), label: "Name".into(), kind: FieldKind::Text, choices: Vec::new(), on_change: None }],
+                }),
+            },
+        ],
+    };
+    let instance = InstanceId(super::plugin::registration(&panel).unwrap().kind.0);
+    install_plugin_panel(&mut h.app, panel);
+    h.frames(4);
+    let card = move |h: &crate::scenario::Harness| {
+        let frame = h.app.universal_panel_frame().unwrap();
+        frame.layout.sections.iter().find(|card| card.instance == instance).expect("the plugin panel is presented").clone()
+    };
+    let section = card(&h).section;
+    let edge = if zone == DockZone::Bottom { HostResizeEdge::Top } else { HostResizeEdge::Bottom };
+    let target = HostControlTarget::Pointer(HostPointerTarget::Resize { section, edge });
+    let frame = h.app.universal_panel_frame().unwrap();
+    let handle = frame.controls.iter().find(|control| control.target == target).expect("the lone docked panel has a handle on its edge");
+    let base = egui_rect(handle.bounds).center();
+    (h, card, base)
 }
 
 #[test]
@@ -16900,6 +17035,271 @@ fn a_panel_let_go_on_the_toolbar_band_floats_just_below_it_drawn_every_frame() {
     }
 }
 
+/// A 1400 x 900 fixture whose axis navigator place is the top-right 120 x 120.
+fn keep_clear_fixture(direction: Direction, zone: Zone) -> (LayoutService, HostLayout, LogicalRect) {
+    let mut service = fixture_service(false).unwrap();
+    apply_fixture(
+        &mut service,
+        vec![
+            fixture_open("fixture.log", "other", "other", Zone::Left, 0).unwrap(),
+            fixture_open("fixture.log", "moving", "moving", zone, 1).unwrap(),
+        ],
+    );
+    let keep = LogicalRect { origin: Point { x: 1280.0, y: 30.0 }, size: Size { width: 120.0, height: 120.0 } };
+    let mut policy = fixture_metric_policy(&service);
+    policy.keep_clear = Some(keep);
+    policy.navigator = Some(keep);
+    let host = allocate_fixture(&service, Size { width: 1400.0, height: 900.0 }, direction, &policy);
+    (service, host, keep)
+}
+
+#[test]
+fn a_column_under_the_axis_navigator_starts_below_it_and_others_keep_the_top() {
+    for direction in [Direction::Ltr, Direction::Rtl] {
+        let (_, host, keep) = keep_clear_fixture(direction, Zone::Right);
+        let card = |instance: &str| host.sections.iter().find(|card| card.instance == id(instance)).unwrap().outer;
+        let (under, beside) = if direction == Direction::Ltr { ("moving", "other") } else { ("other", "moving") };
+        assert_eq!(card(under).origin.y, bottom(keep) + host.metrics.gap, "{direction:?}: the column on the navigator's side starts below it");
+        assert_eq!(card(beside).origin.y, host.capacity.origin.y, "{direction:?}: the far column keeps the top");
+        assert!(intersect_rect(card(under), keep).is_none());
+        assert!(host.painted.iter().all(|paint| intersect_rect(*paint, keep).is_none()), "{direction:?}: the navigator's place stays free");
+    }
+}
+
+#[test]
+fn in_a_short_window_a_column_keeps_its_height_and_covers_the_axis_navigator() {
+    let mut service = fixture_service(false).unwrap();
+    apply_fixture(&mut service, vec![fixture_open("fixture.log", "moving", "moving", Zone::Right, 0).unwrap()]);
+    let keep = LogicalRect { origin: Point { x: 1280.0, y: 30.0 }, size: Size { width: 120.0, height: 120.0 } };
+    let mut policy = fixture_metric_policy(&service);
+    policy.keep_clear = Some(keep);
+    let host = allocate_fixture(&service, Size { width: 1400.0, height: 300.0 }, Direction::Ltr, &policy);
+    let card = host.sections.iter().find(|card| card.instance == id("moving")).unwrap().outer;
+    assert_eq!(card.origin.y, host.capacity.origin.y, "below the navigator it would lose over a third of its height");
+}
+
+#[test]
+fn a_float_let_go_near_the_axis_navigator_lands_below_it_and_only_one_let_go_on_it_covers_it() {
+    let (service, host, keep) = keep_clear_fixture(Direction::Ltr, Zone::Left);
+    let scope = fixture_scope(&service);
+    let moving = HostPointerTarget::Header { instance: id("moving") };
+    let mut interaction = floating_interaction();
+
+    // Just left of the navigator: the card would overlap it, so it lands below it.
+    let near = Point { x: keep.origin.x - 20.0, y: keep.origin.y + 40.0 };
+    fixture_press(&service, &host, &mut interaction, moving.clone());
+    let preview = fixture_move(&service, &host, &mut interaction, near);
+    assert!(floats(&preview), "{preview:?}");
+    assert_eq!(float_origin(&preview).y, bottom(keep) + host.metrics.gap);
+    assert!(intersect_rect(preview.bounds, keep).is_none(), "{:?}", preview.bounds);
+    let landed = interaction.update(&service, &scope, &host, HostPointerEvent::Release { at: near }).candidate.unwrap();
+    let section = landed.prepared().layout().containing(&id("moving")).unwrap();
+    assert!(matches!(section.location, SectionLocation::Floating { origin } if origin.y == bottom(keep) + host.metrics.gap));
+
+    // Far from it nothing changes.
+    let far = Point { x: 700.0, y: 400.0 };
+    fixture_press(&service, &host, &mut interaction, moving.clone());
+    let preview = fixture_move(&service, &host, &mut interaction, far);
+    assert!(preview.bounds.contains(far), "{preview:?}");
+    interaction.cancel();
+
+    // Right on it: a deliberate drop covers it.
+    let on = middle(keep);
+    fixture_press(&service, &host, &mut interaction, moving);
+    let preview = fixture_move(&service, &host, &mut interaction, on);
+    assert!(floats(&preview) && preview.bounds.contains(on), "{preview:?}");
+    assert!(intersect_rect(preview.bounds, keep).is_some());
+    assert!(interaction.update(&service, &scope, &host, HostPointerEvent::Release { at: on }).candidate.is_some());
+}
+
+/// Where the navigator is drawn, including while it glides.
+fn app_axis(h: &crate::scenario::Harness) -> egui::Rect {
+    crate::viewport::axis_rect(&h.app, h.app.viewport.rect.unwrap())
+}
+
+#[test]
+fn docking_a_panel_right_leaves_the_axis_navigator_and_covering_it_glides_it_aside() {
+    for scale in [1.0, 1.5] {
+        let mut h = production_content_harness(false, false);
+        h.app.preferences.ui_scale = scale;
+        h.frames(4);
+        let home = app_axis(&h);
+        assert!(home.is_positive(), "{scale}: the navigator shows");
+
+        // Docked on the right, the Browser goes below the navigator, which stays put.
+        let frame = h.app.universal_panel_frame().unwrap();
+        let targets = host_drop_targets(h.app.panel_runtime().unwrap().layout(), &frame.layout, &id("browser")).unwrap();
+        let band =
+            middle(targets.iter().rev().find(|target| target.id == HostDropTargetId::Dock { zone: Zone::Right, before: None }).unwrap().bounds);
+        let from = app_header(&h, "browser");
+        app_drag(&mut h, from, egui::pos2(band.x, band.y + 200.0));
+        h.frames(30);
+        assert_eq!(app_zone(&h, "browser"), Zone::Right, "{scale}");
+        let browser = egui_rect(app_card(&h, "browser").outer);
+        assert_eq!(app_axis(&h), home, "{scale}: the navigator keeps its place");
+        assert!(browser.top() >= home.bottom(), "{scale}: {browser:?} is below {home:?}");
+
+        // Floated right on the navigator, the History covers it and the navigator glides aside.
+        let on = home.center();
+        let from = app_header(&h, "history");
+        app_drag(&mut h, from, on);
+        assert_eq!(app_zone(&h, "history"), Zone::Floating, "{scale}");
+        let history = egui_rect(app_card(&h, "history").outer);
+        assert!(history.intersects(home), "{scale}: a drop on the navigator covers its place");
+        let mut seen = vec![app_axis(&h)];
+        for _ in 0..30 {
+            h.frame();
+            seen.push(app_axis(&h));
+        }
+        let settled = *seen.last().unwrap();
+        assert_ne!(settled, home, "{scale}: the navigator moved");
+        assert!(!settled.intersects(history), "{scale}: clear of the panel");
+        assert!(seen.iter().any(|rect| *rect != home && *rect != settled), "{scale}: it passes through between places instead of jumping: {seen:?}");
+    }
+}
+
+#[test]
+fn a_dialog_opening_beside_a_right_docked_panel_neither_covers_the_navigator_nor_moves_the_column() {
+    for scale in [1.0, 1.5] {
+        let mut h = production_content_harness(false, false);
+        h.app.preferences.ui_scale = scale;
+        h.app.preferences.view_confirm_corner = true;
+        h.app.run("solid.box", serde_json::json!({"length":10,"width":10,"height":10})).unwrap();
+        h.frames(4);
+        let frame = h.app.universal_panel_frame().unwrap();
+        let targets = host_drop_targets(h.app.panel_runtime().unwrap().layout(), &frame.layout, &id("browser")).unwrap();
+        let band =
+            middle(targets.iter().rev().find(|target| target.id == HostDropTargetId::Dock { zone: Zone::Right, before: None }).unwrap().bounds);
+        let from = app_header(&h, "browser");
+        app_drag(&mut h, from, egui::pos2(band.x, band.y + 200.0));
+        h.frames(30);
+        assert_eq!(app_zone(&h, "browser"), Zone::Right, "{scale}");
+        let docked = app_card(&h, "browser").outer;
+
+        h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Body1".into() }];
+        h.app.start("appearance.assign");
+        h.frames(30);
+        assert!(crate::view_confirm::rect(&h.app).is_some(), "{scale}: the dialog shows its OK and Cancel pair");
+        let navigator = h.app.viewport.layout.as_ref().unwrap().axis_view;
+        assert!(navigator.is_positive(), "{scale}");
+        let browser = app_card(&h, "browser").outer;
+        assert_eq!(browser.origin, docked.origin, "{scale}: the column does not move when the dialog opens");
+        for card in &h.app.universal_panel_frame().unwrap().layout.sections {
+            assert!(!egui_rect(card.outer).intersects(navigator), "{scale}: {:?} covers the navigator {navigator:?}", card.instance);
+        }
+        crate::dialogs::cancel(&mut h.app);
+        h.frames(30);
+        assert_eq!(app_card(&h, "browser").outer.origin, docked.origin, "{scale}: nor when it closes");
+    }
+}
+
+#[test]
+fn a_held_panel_stays_drawn_across_the_toolbar_band_and_all_around_the_navigator() {
+    for scale in [1.0, 1.5] {
+        let mut h = production_content_harness(false, false);
+        h.app.preferences.ui_scale = scale;
+        h.app.run("view.parts_library", serde_json::json!({"visible": true})).unwrap();
+        h.frames(4);
+        let home = app_axis(&h);
+        let frame = h.app.universal_panel_frame().unwrap();
+        let (cap, domain) = (egui_rect(frame.layout.capacity), egui_rect(frame.layout.render_domain));
+        let from = app_header(&h, "parts-library");
+        h.frame_with(vec![egui::Event::PointerMoved(from)]);
+        h.frame_with(vec![button_event(from, true)]);
+        let band = (cap.top() - 18.0).max(domain.top() + 2.0);
+        let mut path = vec![("empty canvas", cap.center()), ("just inside the workspace", egui::pos2(cap.center().x, cap.top() + 3.0))];
+        for step in 0..=8 {
+            let x = cap.center().x + (home.left() - 12.0 - cap.center().x) * step as f32 / 8.0;
+            path.push(("the gap over the workspace", egui::pos2(x, cap.top() - 2.0)));
+            path.push(("the toolbar band", egui::pos2(x, band)));
+        }
+        path.extend([
+            ("left of the navigator", egui::pos2(home.left() - 12.0, home.center().y)),
+            ("the navigator's edge", egui::pos2(home.left() + 2.0, home.top() + 2.0)),
+            ("on the navigator", home.center()),
+            ("its top edge", egui::pos2(home.center().x, home.top() - 3.0)),
+            ("right of it", egui::pos2((home.right() + 2.0).min(domain.right() - 1.0), home.center().y)),
+            ("below it", egui::pos2(home.center().x, home.bottom() + 10.0)),
+            ("near its corner", egui::pos2(home.left() - 4.0, home.bottom() + 4.0)),
+        ]);
+        for (name, at) in path {
+            assert!(domain.contains(at), "{scale} {name}: {at:?} is in the window's canvas");
+            h.frame_with(vec![egui::Event::PointerMoved(at)]);
+            let shown = crate::scenario::rect_of("panel_drag:card");
+            let shown = shown.unwrap_or_else(|| panic!("{scale} {name}: the held panel is not drawn at {at:?}"));
+            assert!(shown.is_positive() && domain.intersects(shown), "{scale} {name}: {shown:?}");
+            h.frame();
+            assert!(crate::scenario::rect_of("panel_drag:card").is_some(), "{scale} {name}: drawn on the next frame too");
+        }
+        h.frame_with(vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        h.frame_with(vec![button_event(home.center(), false)]);
+        h.frames(2);
+        assert!(crate::scenario::rect_of("panel_drag:card").is_none(), "{scale}: nothing is held after Escape");
+    }
+}
+
+#[test]
+fn only_a_drop_on_the_navigators_own_place_covers_it_not_one_on_the_dialog_pairs_place() {
+    let mut service = fixture_service(false).unwrap();
+    apply_fixture(&mut service, vec![fixture_open("fixture.log", "moving", "moving", Zone::Left, 0).unwrap()]);
+    // keep_clear also holds the place the navigator takes below a dialog's OK and Cancel.
+    let navigator = LogicalRect { origin: Point { x: 1280.0, y: 30.0 }, size: Size { width: 120.0, height: 120.0 } };
+    let keep = LogicalRect { origin: navigator.origin, size: Size { width: 120.0, height: 180.0 } };
+    let mut policy = fixture_metric_policy(&service);
+    policy.keep_clear = Some(keep);
+    policy.navigator = Some(navigator);
+    let host = allocate_fixture(&service, Size { width: 1400.0, height: 900.0 }, Direction::Ltr, &policy);
+    let mut interaction = floating_interaction();
+    let moving = HostPointerTarget::Header { instance: id("moving") };
+    let below_navigator = Point { x: 1340.0, y: 180.0 };
+    assert!(keep.contains(below_navigator) && !navigator.contains(below_navigator));
+    fixture_press(&service, &host, &mut interaction, moving.clone());
+    let preview = fixture_move(&service, &host, &mut interaction, below_navigator);
+    assert!(floats(&preview) && intersect_rect(preview.bounds, keep).is_none(), "the pair's place is a near miss: {preview:?}");
+    interaction.cancel();
+    fixture_press(&service, &host, &mut interaction, moving);
+    let preview = fixture_move(&service, &host, &mut interaction, middle(navigator));
+    assert!(floats(&preview) && intersect_rect(preview.bounds, navigator).is_some(), "on the navigator it covers it: {preview:?}");
+}
+
+#[test]
+fn a_float_a_resize_leaves_over_the_navigators_place_moves_below_it_but_one_let_go_on_it_stays() {
+    let navigator = LogicalRect { origin: Point { x: 1340.0, y: 30.0 }, size: Size { width: 60.0, height: 60.0 } };
+    let keep = LogicalRect { origin: Point { x: 1280.0, y: 30.0 }, size: Size { width: 120.0, height: 170.0 } };
+    for (origin, stays) in [(Point { x: 1050.0, y: 120.0 }, false), (Point { x: 1110.0, y: 40.0 }, true)] {
+        let mut service = fixture_service(false).unwrap();
+        apply_fixture(
+            &mut service,
+            vec![Mutation::Open {
+                kind: PanelKind::new("fixture.log").unwrap(),
+                instance: id("floater"),
+                destination: Some(Destination::NewSection {
+                    section: section("floater"),
+                    index: 0,
+                    location: SectionLocation::Floating { origin },
+                    size: Size { width: 280.0, height: 240.0 },
+                }),
+            }],
+        );
+        let mut policy = fixture_metric_policy(&service);
+        policy.keep_clear = Some(keep);
+        policy.navigator = Some(navigator);
+        let host = allocate_fixture(&service, Size { width: 1400.0, height: 900.0 }, Direction::Ltr, &policy);
+        let card = host.sections.iter().find(|card| card.instance == id("floater")).unwrap().outer;
+        if stays {
+            assert_eq!(card.origin.y, origin.y, "it covers the navigator: let go on it deliberately");
+        } else {
+            assert!(intersect_rect(card, keep).is_none(), "{card:?} moved below {keep:?}");
+        }
+    }
+}
+
 /// A `controls` panel (docs/design/plugin-ui.md) draws a tree of the kit's own controls and sends
 /// presses and changes by node id to the entries the tree names, with the values from its data.
 #[test]
@@ -17079,6 +17479,7 @@ fn assistant_header_follow_opened_tabs_toggles_pref_and_pressed_state() {
     let pres = production::Product::Assistant.presentation(&h.app);
     let binding = pres.actions.iter().find(|a| a.id == action_id).expect("follow-opened-tabs in Assistant header");
     assert_eq!(binding.pressed, Some(true));
+    assert_eq!(binding.label, solidcraft_ui_text::tr_by_id("ui.agent_follow_opened_tabs_tip"));
 
     let control = h
         .app
@@ -17096,8 +17497,126 @@ fn assistant_header_follow_opened_tabs_toggles_pref_and_pressed_state() {
     let pres = production::Product::Assistant.presentation(&h.app);
     let binding = pres.actions.iter().find(|a| a.id == action_id).unwrap();
     assert_eq!(binding.pressed, Some(false));
+    assert_eq!(binding.label, solidcraft_ui_text::tr_by_id("ui.agent_follow_opened_tabs_off_tip"));
 
     h.step(&serde_json::json!({"click": [at.x, at.y]})).unwrap();
     h.frames(3);
     assert!(h.app.preferences.agent_follow_opened_tabs, "clicking header icon again toggles follow-opened-tabs back on");
+    let pres = production::Product::Assistant.presentation(&h.app);
+    let binding = pres.actions.iter().find(|a| a.id == action_id).unwrap();
+    assert_eq!(binding.label, solidcraft_ui_text::tr_by_id("ui.agent_follow_opened_tabs_tip"));
+}
+
+#[test]
+fn design_tab_switch_after_tick_keeps_docked_assistant_presented_on_same_frame() {
+    let mut h = production_content_harness(false, true);
+    crate::documents::new_tab(&mut h.app);
+    h.frames(2);
+    assert!(
+        h.app.universal_panel_frame().unwrap().layout.sections.iter().any(|card| card.instance == id("assistant")),
+        "Assistant starts presented on tab 1"
+    );
+
+    // Run `tick_app` on tab 1, then switch to tab 0 later in the same frame
+    // (mirroring an app-bar tab click inside `cad_ui` after `tick_app`).
+    let doc_before = h.app.session.document_id.clone();
+    super::app::tick_app(&mut h.app, &h.ctx);
+    crate::documents::switch(&mut h.app, 0);
+    assert_ne!(h.app.session.document_id, doc_before);
+
+    let domain = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+    let mut prepared = false;
+    h.ctx
+        .run_ui(egui::RawInput { screen_rect: Some(domain), ..Default::default() }, |ui| {
+            prepared = h.app.prepare_workspace_panels(ui, domain, true);
+        })
+        .drop_without_applying_deltas();
+    assert!(prepared);
+    let runtime = h.app.panel_runtime().unwrap();
+    assert_eq!(runtime.layout().availability(&id("assistant")), Availability::Available);
+    assert_eq!(runtime.layout().availability(&id("browser")), Availability::Available);
+    assert!(
+        h.app.universal_panel_frame().unwrap().layout.sections.iter().any(|card| card.instance == id("assistant")),
+        "Assistant must remain presented on the tab-switch frame instead of flickering out"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn design_tab_switch_after_tick_keeps_popped_out_assistant_window_without_suspending() {
+    let mut h = production_content_harness(false, true);
+    crate::documents::new_tab(&mut h.app);
+    h.frames(2);
+
+    // Enable the desktop native adapter via `tick_app` and pop Assistant out to its own window.
+    let ctx = egui::Context::default();
+    ctx.set_embed_viewports(false);
+    super::app::tick_app(&mut h.app, &ctx);
+    let desktop = h.app.panel_runtime.as_ref().unwrap().desktop_adapter().expect("desktop native adapter enabled");
+
+    let host = HostId::new("assistant-window").unwrap();
+    h.app
+        .dispatch_panel_layout(LayoutAction::Apply {
+            expected_revision: None,
+            mutations: vec![Mutation::Move {
+                instance: id("assistant"),
+                destination: Destination::NewSection {
+                    section: section("assistant-popout"),
+                    index: 0,
+                    location: SectionLocation::Window {
+                        host: host.clone(),
+                        origin: Point { x: 80.0, y: 80.0 },
+                        return_to: DockReturn {
+                            zone: Zone::Right,
+                            index: 0,
+                            size: Size { width: 360.0, height: 480.0 },
+                            collapsed: false,
+                            join: None,
+                            section: None,
+                            column: None,
+                            column_index: 0,
+                            column_width: None,
+                            weight: 1.0,
+                            preferred_extent: None,
+                            extent_priority: 0,
+                        },
+                    },
+                    size: Size { width: 380.0, height: 520.0 },
+                },
+            }],
+        })
+        .unwrap();
+
+    // Mark the popped-out desktop window as already started so `desktop.suspend`
+    // would rotate its ViewportId if Assistant reported Unavailable.
+    let before_viewport = desktop.viewport_id(&host).expect("popped-out window registered");
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        let builder = desktop
+            .builder(
+                ui.ctx(),
+                &host,
+                &id("assistant"),
+                "Assistant".into(),
+                Size { width: 380.0, height: 520.0 },
+                (Size { width: 240.0, height: 240.0 }, Size { width: 1200.0, height: 1000.0 }),
+            )
+            .expect("window builder");
+        let _ = desktop.ready(ui.ctx(), &host, &builder);
+    })
+    .drop_without_applying_deltas();
+
+    // Tick on tab 1, then switch to tab 0 mid-frame and render desktop windows.
+    super::app::tick_app(&mut h.app, &ctx);
+    crate::documents::switch(&mut h.app, 0);
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        super::app::show_desktop_windows(&mut h.app, ui.ctx());
+    })
+    .drop_without_applying_deltas();
+
+    assert_eq!(
+        desktop.viewport_id(&host),
+        Some(before_viewport),
+        "switching design tabs must not suspend or recreate the popped-out Assistant window"
+    );
+    assert_eq!(h.app.panel_runtime().unwrap().layout().availability(&id("assistant")), Availability::Available);
 }

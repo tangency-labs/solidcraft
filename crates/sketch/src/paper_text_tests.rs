@@ -3,6 +3,7 @@
 //! (Liberation Sans: 2048 units per em, a cap height of 1409) or from `TextMetrics`. Named families
 //! are looked up in the repository's own fonts, never the computer's.
 
+use cad_geom::det::DetMath;
 use std::path::PathBuf;
 
 use cad_values::Vec2;
@@ -1043,7 +1044,7 @@ fn bold_takes_a_bold_face_and_italic_leans_without_one() {
     assert!(e.contains("the font IBM Plex Mono has no bold face"), "{e}");
     let (runs, _) =
         paper_text("A", Some(" liberation sans "), "", AT, 5.0, 0.0, &TextStyle { italic: true, ..TextStyle::default() }).unwrap().unwrap();
-    assert_eq!(runs[0].slant, 12f64.to_radians().tan(), "a made-up italic leans as sketch text's");
+    assert_eq!(runs[0].slant, 12f64.to_radians().det_tan(), "a made-up italic leans as sketch text's");
     let e = err("A", None, &TextStyle { path: Some("c1".into()), ..TextStyle::default() });
     assert!(e.contains("follows no path"), "{e}");
 }

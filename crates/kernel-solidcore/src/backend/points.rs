@@ -80,3 +80,32 @@ impl Points for Solidcore {
         measure::unit_direction(direction)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The adapter's points are solidcore-ops' own, a refusal in its words.
+    #[test]
+    fn the_adapters_points_are_solidcore_ops() {
+        let s = Solidcore;
+        let d = s.point_distance([0.0; 3], [3.0, 4.0, 0.0]).unwrap();
+        let k = measure::point_distance([0.0; 3], [3.0, 4.0, 0.0]).unwrap();
+        assert_eq!((d.value, d.bound), (k.value, k.bound));
+        assert_eq!(
+            s.points_meet([0.0; 3], [0.0, 0.0, 1e-12], 1e-9),
+            measure::points_meet([0.0; 3], [0.0, 0.0, 1e-12], 1e-9).map_err(|e| PointsRefused(e.to_string()))
+        );
+        let pts = [[0.0, 0.0], [2.0, 0.0], [1.0, 3.0]];
+        let c = s.centroid_and_mean_radius(&pts).unwrap();
+        let k = measure::centroid_and_mean_radius(&pts).unwrap();
+        assert_eq!((c.centroid, c.mean_distance), (k.centroid, k.mean_distance));
+        assert_eq!(s.polyline_2d_closest_point([1.0, 1.0], &pts).unwrap(), measure::polyline_2d_closest_point([1.0, 1.0], &pts).unwrap());
+        for v in [[3.0, 4.0, 0.0], [1e-300, 0.0, 0.0], [0.0; 3], [f64::NAN, 1.0, 0.0]] {
+            assert_eq!(s.unit_direction(v), measure::unit_direction(v));
+        }
+        // a refusal carries solidcore's words whole
+        let words = measure::point_distance([f64::NAN, 0.0, 0.0], [0.0; 3]).unwrap_err().to_string();
+        assert_eq!(s.point_distance([f64::NAN, 0.0, 0.0], [0.0; 3]), Err(PointsRefused(words)));
+    }
+}

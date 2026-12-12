@@ -27,6 +27,7 @@
 //!
 //! Lengths are millimetres, the flank angle of a serration degrees, angles of an outline radians.
 //! No proportions here are taken from a standard.
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use crate::Refused;
@@ -105,7 +106,7 @@ fn turns_to(p: Vec2, sense: f64, towards: f64, ratio: f64) -> Vec<f64> {
     if !(ratio.abs() <= 1.0 + 1e-12) {
         return Vec::new();
     }
-    let half = ratio.clamp(-1.0, 1.0).acos();
+    let half = ratio.clamp(-1.0, 1.0).det_acos();
     let from = p.angle();
     [half, -half]
         .into_iter()
@@ -854,10 +855,10 @@ impl Serration {
         let half = in_range("flank angle", self.flank_angle, 0.0, 170.0)?.to_radians() / 2.0;
         // The flank turned by half the flank angle from the tooth's middle line, through the point
         // of the mean circle a quarter of a pitch from the middle of the tooth.
-        let normal = Vec2::new(half.sin(), half.cos());
+        let normal = Vec2::new(half.det_sin(), half.det_cos());
         let quarter = PI / (2.0 * f64::from(teeth));
         let mean = (outer + inner) / 2.0;
-        let offset = normal.dot(Vec2::new(mean * quarter.cos(), mean * quarter.sin()));
+        let offset = normal.dot(Vec2::new(mean * quarter.det_cos(), mean * quarter.det_sin()));
         let profile = Profile {
             teeth,
             normal,
