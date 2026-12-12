@@ -325,7 +325,8 @@ draws every surface and the app's state stays in one place.
 Feature `layer3d`, with `surfaces`. Wayland has no equivalent: a compositor never mixes depth.
 
 ```
-host   Camera { serial: u32, view: [f32; 16], projection: [f32; 16], reversed_z: bool }
+host   Camera { serial: u32, view: [f32; 16], projection: [f32; 16], reversed_z: bool,
+              clear: Option<Rect> }
 ```
 
 The guest's 3D scene drawn over the host's own 3D view, as if both apps drew one scene: a
@@ -347,6 +348,9 @@ simulation's mesh and results on the design they belong to.
   goes on top. A host that cannot read its depth composites without the test, the layer in front.
 - While the camera moves the host composites the newest layer even when its `camera` is older
   than the view on screen; it is at most a frame behind.
+- `clear` is the part of the layer the host's own controls (its floating ribbon, panels and
+  navigation) leave uncovered. The guest draws what it adds to its scene there, such as a results
+  legend; the whole layer when `None`.
 - The layer takes no pointer input: the host's navigation moves the camera. Probing a value under
   the pointer is not part of this version.
 
