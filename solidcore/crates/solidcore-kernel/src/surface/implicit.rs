@@ -428,64 +428,136 @@ pub fn distance_bound(form: &BSplineSurface, a: &Implicit, delta: [f64; 2]) -> R
     for row in decompose_to_bez(nurb)? {
         for patch in row {
             let (p, q) = patch.degrees();
-            let r = bezier_residual(p, q, patch.rows().flatten(), a);
-            let w0 = r.least_weight;
-            if !(r.within() && w0 > 0.0 && w0.is_finite()) {
+            let points: Vec<_> = patch.rows().flatten().collect();
+            let Some(patch_bound) = segment_distance_bound(p, q, &points, a, below, false) else {
                 return Ok(None);
-            }
-            if let Implicit::Cone {
-                origin,
-                axis,
-                radius,
-                tan_angle,
-            } = *a
-            {
-                if below > 0.0
-                    && !clear_of_apex(
-                        patch.rows().flatten(),
-                        origin,
-                        axis,
-                        radius,
-                        tan_angle,
-                        below,
-                    )
-                {
-                    return Ok(None);
-                }
-            }
-            // `τ`'s rounding model leaves out underflow: with `τ ≥ MIN_POSITIVE / ε` the
-            // coefficients' underflow (`n · 2⁻¹⁰⁷⁴`) is a relative `n · 2⁻¹⁰⁴` of `τ`, inside
-            // the final growth; a smaller residual scale, or a weight power that underflows
-            // (homogeneous points of tiny weight), has no bound
-            let power = match r.degree {
-                1 => w0,
-                _ => w0 * w0,
             };
-            if !(r.tol >= f64::MIN_POSITIVE / f64::EPSILON && power >= f64::MIN_POSITIVE) {
-                return Ok(None);
-            }
-            let exact = 2.0 * r.tol;
-            let residual = exact / power;
-            let off = match *a {
-                // the normal's length, a few roundings from 1
-                Implicit::Plane { normal, .. } => {
-                    residual / (normal.length() * (1.0 - 4.0 * f64::EPSILON))
-                }
-                _ => residual.sqrt(),
-            };
-            let g = gamma(4 * (p + q) + 4);
-            // (`absolute` is a largest coordinate: a Euclidean length is under twice it)
-            let slack = 2.0 * g * r.absolute * (1.0 + r.wmax / w0) / w0;
-            // (`max` would drop a value that is not a number)
-            let patch_bound = off + slack;
-            if !patch_bound.is_finite() {
-                return Ok(None);
-            }
             bound = bound.max(patch_bound);
         }
     }
     let bound = bound * (1.0 + 8.0 * f64::EPSILON);
     Ok(bound.is_finite().then_some(bound))
+}
+
+/// [`distance_bound`] of the rational curve `curve`: the same bound on every Bézier segment
+/// of it (a patch of degrees `(p, 0)`, as [`curve_lies_on`] checks it), the decomposition's
+/// rounding that of a chain of at most `p` convex combinations per point. On a cone the
+/// distance is the smaller of `√|F|` and `|F| / ρ_P` (`|ρ − ρ_P| = |F| / (ρ + ρ_P)`), `ρ_P`
+/// at least [`radius_floor`] over the segment's heights where it has one: away from the
+/// apex a residual `|F|` of a circle of radius `ρ` moves it by about `|F| / 2ρ`, not `√|F|`.
+/// `None` where [`curve_lies_on`] does not accept it, and as [`distance_bound`].
+///
+/// # Errors
+///
+/// `SM_ERR` without NURB data; those of the Bézier decomposition.
+pub fn curve_distance_bound(
+    curve: &BSplineCurve,
+    a: &Implicit,
+    delta: [f64; 2],
+) -> Result<Option<f64>> {
+    if matches!(a, Implicit::Torus { .. }) {
+        return Ok(None);
+    }
+    let below = match delta {
+        [lo, hi] if lo <= hi => (-lo).max(0.0),
+        _ => return Ok(None),
+    };
+    let nurb = curve
+        .nurb
+        .as_ref()
+        .ok_or_else(|| SolidError::surface(OP, SurfaceFailure::CurveWithoutNurb))?;
+    let mut bound = 0.0_f64;
+    for seg in nurb.decompose_bez()? {
+        let points: Vec<_> = seg.cpts().iter().collect();
+        let Some(seg_bound) = segment_distance_bound(seg.degree(), 0, &points, a, below, true)
+        else {
+            return Ok(None);
+        };
+        bound = bound.max(seg_bound);
+    }
+    let bound = bound * (1.0 + 8.0 * f64::EPSILON);
+    Ok(bound.is_finite().then_some(bound))
+}
+
+/// [`distance_bound`]'s bound over one Bézier patch of degrees `(p, q)` with homogeneous
+/// points `points` (row by row), `below` the most negative a cone's `δ` may be, on a cone
+/// with `radial` the smaller of `√|F|` and `|F|` over [`radius_floor`] ([`curve_distance_bound`]);
+/// `None` where it has none.
+fn segment_distance_bound(
+    p: usize,
+    q: usize,
+    points: &[&crate::nurbs::math::CPoint],
+    a: &Implicit,
+    below: f64,
+    radial: bool,
+) -> Option<f64> {
+    let r = bezier_residual(p, q, points.iter().copied(), a);
+    let w0 = r.least_weight;
+    if !(r.within() && w0 > 0.0 && w0.is_finite()) {
+        return None;
+    }
+    if let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    } = *a
+    {
+        if below > 0.0
+            && !clear_of_apex(
+                points.iter().copied(),
+                origin,
+                axis,
+                radius,
+                tan_angle,
+                below,
+            )
+        {
+            return None;
+        }
+    }
+    // `τ`'s rounding model leaves out underflow: with `τ ≥ MIN_POSITIVE / ε` the
+    // coefficients' underflow (`n · 2⁻¹⁰⁷⁴`) is a relative `n · 2⁻¹⁰⁴` of `τ`, inside
+    // the final growth; a smaller residual scale, or a weight power that underflows
+    // (homogeneous points of tiny weight), has no bound
+    let power = match r.degree {
+        1 => w0,
+        _ => w0 * w0,
+    };
+    if !(r.tol >= f64::MIN_POSITIVE / f64::EPSILON && power >= f64::MIN_POSITIVE) {
+        return None;
+    }
+    let exact = 2.0 * r.tol;
+    let residual = exact / power;
+    let off = match *a {
+        // the normal's length, a few roundings from 1
+        Implicit::Plane { normal, .. } => residual / (normal.length() * (1.0 - 4.0 * f64::EPSILON)),
+        Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        } if radial => {
+            let floor = radius_floor(
+                points.iter().copied(),
+                origin,
+                axis,
+                radius,
+                tan_angle,
+                below,
+            );
+            // (`|F| / ρ_P` rounded up; `min` keeps `√|F|` where there is no floor)
+            let over = floor.map_or(f64::INFINITY, |f| residual / f * (1.0 + 2.0 * f64::EPSILON));
+            residual.sqrt().min(over)
+        }
+        _ => residual.sqrt(),
+    };
+    let g = gamma(4 * (p + q) + 4);
+    // (`absolute` is a largest coordinate: a Euclidean length is under twice it)
+    let slack = 2.0 * g * r.absolute * (1.0 + r.wmax / w0) / w0;
+    // (`max` would drop a value that is not a number)
+    let patch_bound = off + slack;
+    patch_bound.is_finite().then_some(patch_bound)
 }
 
 /// Not upstream (tangency-labs/solidcraft#18166): a certified bound on how far every point
@@ -5197,5 +5269,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A quarter circle r 0.001 at height 1000 on the z axis, its middle control point moved
+    /// out radially by a few parts in 10⁴ of the radius: [`curve_lies_on`] still accepts it on
+    /// the cylinder r 0.001 (the move is inside the rounding of the equation's coefficients
+    /// at that size), though its middle point lies far further off than the rounding of a
+    /// point there. [`curve_distance_bound`] bounds how far every point of it lies off the
+    /// cylinder (radially) and the plane z 1000, and is near `|F| / 2ρ`, not `√|F|`.
+    #[test]
+    fn curve_distance_bound_encloses_a_circle_moved_within_the_rounding() {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+        let (rho, h) = (1e-3, 1000.0);
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let out = 1.0 + 5e-4;
+        let pw = vec![
+            CPoint::new(rho, 0.0, h, 1.0),
+            CPoint::new(rho * out * w, rho * out * w, h * w, w),
+            CPoint::new(0.0, rho, h, 1.0),
+        ];
+        let nurb = NurbCurve::new(pw, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+        let curve = BSplineCurve::from_nurb(nurb, 3, false);
+        let cylinder = Implicit::Cone {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            axis: Vec3::Z,
+            radius: rho,
+            tan_angle: 0.0,
+        };
+        let plane = Implicit::Plane {
+            origin: Vec3::new(0.0, 0.0, h),
+            normal: Vec3::Z,
+        };
+        assert!(curve_lies_on(&curve, &cylinder).unwrap());
+        let radial = curve_distance_bound(&curve, &cylinder, [0.0, 0.0])
+            .unwrap()
+            .unwrap();
+        let height = curve_distance_bound(&curve, &plane, [0.0, 0.0])
+            .unwrap()
+            .unwrap();
+        let mut off = 0.0_f64;
+        for i in 0..=256 {
+            let t = f64::from(i) / 256.0;
+            let b = [(1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t) * w, t * t];
+            let mid = rho * out * w;
+            let x = (b[0] * rho + b[1] * mid / w) / (b[0] + b[1] + b[2]);
+            let y = (b[1] * mid / w + b[2] * rho) / (b[0] + b[1] + b[2]);
+            off = off.max((x.hypot(y) - rho).abs());
+        }
+        // far off the cylinder for the rounding of a point at height 1000 (about 1e-12)
+        assert!(off > 1e-7, "{off}");
+        assert!(off <= radial && radial < 1e-4, "{off} {radial}");
+        // every point is at height 1000 (its weights cancel), the plane's bound small
+        assert!(height < 1e-9, "{height}");
+        // a move outside the coefficients' rounding is refused
+        let far = vec![
+            CPoint::new(rho, 0.0, h, 1.0),
+            CPoint::new(rho * 1.1 * w, rho * 1.1 * w, h * w, w),
+            CPoint::new(0.0, rho, h, 1.0),
+        ];
+        let far = BSplineCurve::from_nurb(
+            NurbCurve::new(far, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap(),
+            3,
+            false,
+        );
+        assert_eq!(
+            curve_distance_bound(&far, &cylinder, [0.0, 0.0]).unwrap(),
+            None
+        );
     }
 }

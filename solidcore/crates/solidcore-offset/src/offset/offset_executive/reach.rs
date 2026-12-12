@@ -2346,13 +2346,20 @@ fn widened(x: Ivl, slack: f64) -> Ivl {
 }
 
 /// The edge `e` as a circle about the axis of the cone (or cylinder) `quadric`
-/// ([`Coaxial`]): an elliptic edge whose curve is proved on the cylinder about the axis
-/// through its start and on the plane across the axis there ([`implicit::curve_lies_on`]),
-/// so that every point of it is as far from the axis and as high along it as the start.
-/// Each is widened by the rounding the proof allows, `gamma_40` (a conic's coefficients on
-/// a quadric, [`implicit::lies_on`]'s `K`) and that of a height over a unit normal
-/// ([`height_rounding`]), of the start's distance from the cone's origin. `None` for any
-/// other edge or quadric, or a start on the axis.
+/// ([`Coaxial`]): an elliptic edge whose curve is proved on the cylinder of radius `ρ₀`
+/// about the axis through its start and on the plane across the axis there, at height `h₀`
+/// ([`implicit::curve_distance_bound`], which accepts it where [`implicit::curve_lies_on`]
+/// does), so that every point of it is as far from the axis and as high along it as the
+/// start, to what that proof allows. The proof accepts each Bernstein coefficient of the
+/// equation within its rounding, not zero, so a point may lie off the plane by `dh` and off
+/// the cylinder by `dr`, radially at its height, both from [`implicit::curve_distance_bound`]
+/// (the coefficients' rounding over the least weight, and the Bézier decomposition's);
+/// with `|a|² = 1 + δ` for the stored axis `a` the cylinder's radius at height `s` is
+/// `√(ρ₀² + δ s²)` ([`implicit::distance_bound`]). So every point's height is in
+/// `h₀ ± dh` and its distance from the axis in `√(ρ₀² + δ s²) ± dr`, `s` over those heights,
+/// each widened by the rounding of a height over the axis as a unit normal
+/// ([`height_rounding`]) at the start's distance from the cone's origin. `None` for any
+/// other edge or quadric, a start on the axis, or a curve not proved on both.
 fn coaxial_circle(
     b: &Brep,
     e: crate::topology::EdgeId,
@@ -2379,24 +2386,42 @@ fn coaxial_circle(
     let h = v.dot(a);
     let pv = v.sub(a.scale(h));
     let size = round_up(sqrt(v.dot(v).v.hi.max(0.0)));
-    let slack = round_up((certified::gamma(40) + height_rounding()) * size) + f64::from_bits(1);
-    let (rho, h) = (widened(pv.dot(pv).sqrt().v, slack), widened(h.v, slack));
-    if !(rho.lo > 0.0 && rho.is_finite() && h.is_finite()) {
+    let (rho0, h0) = (pv.dot(pv).sqrt().v.mid(), h.v.mid());
+    if !(rho0 > 0.0 && rho0.is_finite() && h0.is_finite()) {
         return Ok(None);
     }
     let across = Implicit::Plane {
-        origin: origin + axis * h.mid(),
+        origin: origin + axis * h0,
         normal: axis,
     };
     let around = Implicit::Cone {
         origin,
         axis,
-        radius: rho.mid(),
+        radius: rho0,
         tan_angle: 0.0,
     };
+    // `norm_defect` is `−δ`
+    let Some(defect) = quadric::norm_defect(axis) else {
+        return Ok(None);
+    };
     let base = circle.base();
-    let on = |a: &Implicit| implicit::curve_lies_on(base, a).unwrap_or(false);
-    Ok((on(&across) && on(&around)).then_some(Coaxial { rho, h }))
+    let off = |a: &Implicit, delta: [f64; 2]| {
+        implicit::curve_distance_bound(base, a, delta)
+            .ok()
+            .flatten()
+    };
+    let (Some(dh), Some(dr)) = (
+        off(&across, [0.0, 0.0]),
+        off(&around, [-defect.hi, -defect.lo]),
+    ) else {
+        return Ok(None);
+    };
+    let slack = round_up(height_rounding() * size) + f64::from_bits(1);
+    let h = widened(Ivl::from(h0), round_up(dh + slack));
+    let delta = Ivl::new(-defect.hi, -defect.lo);
+    let radius = (Ivl::from(rho0).square() + delta * h.square()).sqrt();
+    let rho = widened(radius, round_up(dr + slack));
+    Ok((rho.lo > 0.0 && rho.is_finite() && h.is_finite()).then_some(Coaxial { rho, h }))
 }
 
 /// [`quadric_distance_piece`] of every piece of a circle about the cone's axis: its
@@ -5235,6 +5260,25 @@ mod tests {
                 assert!((z.abs() < 1e-12 || (z - 2.0).abs() < 1e-12) && circle.rho.mid() == 1.0);
                 let shift = |_: (Dv, Dv), _: (Dv, Dv), _: Ivl| Ok(coaxial_shift(circle, &q));
                 let (closed, _, _) = search(e, &shift).unwrap();
+                // every point of the edge, not only its start, has its distance from the
+                // axis and its height in the circle's, and its shift under the bound
+                let cn = edge_nurbs(&b, e).unwrap().unwrap();
+                let span = edge::interval(&b, e).unwrap();
+                for i in 0..=64 {
+                    let t = span.min() + (span.max() - span.min()) * f64::from(i) / 64.0;
+                    let (p, _) = point_and_tangent(&cn, Ivl::from(t)).unwrap().unwrap();
+                    let h = p.dot(Dv::constant(Vec3::Z));
+                    let rho = p.sub(Dv::constant(Vec3::Z).scale(h));
+                    let (rho, h) = (rho.dot(rho).sqrt().v, h.v);
+                    let inside = |x: Ivl, of: Ivl| of.lo <= x.lo && x.hi <= of.hi;
+                    assert!(
+                        inside(rho, circle.rho) && inside(h, circle.h),
+                        "{t}: {rho:?} {h:?} {circle:?}"
+                    );
+                    let g = rho - (Ivl::from(radius) + Ivl::from(tan_angle) * h);
+                    let at = g.mig() / (1.0 + tan_angle * tan_angle).sqrt();
+                    assert!(at <= closed, "{radius} {tan_angle} {t}: {at} {closed}");
+                }
                 let want =
                     (1.0 - (radius + tan_angle * z)).abs() / (1.0 + tan_angle * tan_angle).sqrt();
                 assert!(
