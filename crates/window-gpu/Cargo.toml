@@ -26,7 +26,7 @@ winit = { version = "0.30", default-features = false, features = ["rwh_06", "way
 egui-winit = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "links", "serde", "wayland", "x11"] }
 # iPadOS: no Wayland or X11 (their clipboard crates don't build there).
 [target.'cfg(target_os = "ios")'.dependencies]
-egui-winit = { version = "0.37", default-features = false, features = ["clipboard", "links", "serde"] }
+egui-winit = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "links", "serde"] }
 
 [dev-dependencies]
 # Native backends, so the example opens a window (the app picks its own).
