@@ -529,15 +529,26 @@ fn an_edge_pick_where_a_wall_runs_on_into_a_cylinder_is_one_surface() {
     );
 }
 
+/// Regression test for #31128: after two chained fillets on a revolved quarter ring,
+/// walking the tangent chain from a smooth fillet-boundary edge visits the adjacent
+/// procedural-blend boundary edge. `tangent_all_along` must stay within a few thousand
+/// points rather than burning the full million-point budget per span.
 #[test]
 fn issue_31128_smooth_edge_after_three_fillets_is_fast() {
     use solidcore_ops::blend::{blend, tangent_chain_with, Blend, Corners};
     use solidcore_ops::pick;
     use solidcore_ops::session;
     use solidcore_ops::sweep::revolve;
-    use solidcore_ops::ChainAngles;
+    use solidcore_ops::{ChainAngles, Error};
 
+    struct ResetFixes;
+    impl Drop for ResetFixes {
+        fn drop(&mut self) {
+            let _ = session::set_thread_fixes([]);
+        }
+    }
     session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let _reset = ResetFixes;
 
     let rect = [
         Curve::Line {
@@ -568,13 +579,15 @@ fn issue_31128_smooth_edge_after_three_fillets_is_fast() {
         .unwrap()
         .unwrap();
     let c1 = tangent_chain_with(&body, None, &e1, &[], angles).unwrap();
-    let b1 = blend(&body, Blend::Round, &c1.members, &[2.0], &[], Corners::Filled).unwrap();
-    eprintln!(
-        "fillet1 chain={:?} made={} dropped={:?}",
-        c1.members,
-        b1.made.len(),
-        b1.dropped
-    );
+    let _ = blend(
+        &body,
+        Blend::Round,
+        &c1.members,
+        &[2.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
 
     let e2 = pick::edges(
         &body,
@@ -587,33 +600,60 @@ fn issue_31128_smooth_edge_after_three_fillets_is_fast() {
     .unwrap()
     .unwrap();
     let c2 = tangent_chain_with(&body, None, &e2, &[], angles).unwrap();
-    let b2 = blend(&body, Blend::Round, &c2.members, &[1.0], &[], Corners::Filled).unwrap();
-    eprintln!(
-        "fillet2 chain={:?} made={} dropped={:?}",
-        c2.members,
-        b2.made.len(),
-        b2.dropped
-    );
+    let _ = blend(
+        &body,
+        Blend::Round,
+        &c2.members,
+        &[1.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
 
     let target = pick::edges(&body, &[[0.0, 28.98275349237887, -12.25]], 1e-2)
         .unwrap()
         .unwrap();
-    eprintln!("picked target edge={target:?}");
 
-    let t_chain = std::time::Instant::now();
+    // Walking the tangent chain from the smooth edge must not join any crease and must keep
+    // the proof on the adjacent procedural-blend edge well within a few thousand points
+    // (before this fix it evaluated > 1,000,000 points and took ~2 minutes in CI profile).
     let chain = tangent_chain_with(&body, None, &target, &[], angles).unwrap();
-    eprintln!(
-        "tangent_chain_with: {:.3}s chain={chain:?}",
-        t_chain.elapsed().as_secs_f64()
+    assert_eq!(chain.members, target, "{chain:?}");
+
+    let err = blend(
+        &body,
+        Blend::Round,
+        &chain.members,
+        &[1.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::EdgeNotBlendable {
+                reason: solidcore_ops::Unblendable::Smooth,
+                ..
+            }
+        ),
+        "expected smooth-edge refusal, got {err:?}"
     );
 
-    session::with_body("diag", &body, |k, b| {
+    let to_check: Vec<usize> = target
+        .iter()
+        .chain(chain.undecided.iter())
+        .copied()
+        .collect();
+    session::with_body("issue_31128_counts", &body, |k, b| {
         let edges = b.edge_list().to_vec();
-        for &idx in &[target[0], 6_usize] {
+        for idx in to_check {
             let e = edges[idx];
             for eu in solidcore::topology::edge::edgeuses(b, e, None, None)? {
                 if solidcore::topology::edgeuse::p1::face(b, eu)?.is_some()
-                    && solidcore::topology::edgeuse::p1::uv_trim_curve(b, eu)?.0.is_none()
+                    && solidcore::topology::edgeuse::p1::uv_trim_curve(b, eu)?
+                        .0
+                        .is_none()
                 {
                     solidcore::topology::edgeuse::p3::get_or_create_uv_trim_curve(
                         k, b, eu, false, false, true,
@@ -621,31 +661,15 @@ fn issue_31128_smooth_edge_after_three_fillets_is_fast() {
                     .status?;
                 }
             }
-            let pair = solidcore::query::tangent_edge::Pair::of(k, b, e)?.unwrap();
-            eprintln!(
-                "edge[{idx}]: a=(p={},q={},nu={},nv={},def={}) c=(p={},q={},nu={},nv={},def={}) breaks={}",
-                pair.a.net.p,
-                pair.a.net.q,
-                pair.a.net.nu,
-                pair.a.net.nv,
-                pair.a.definition.is_some(),
-                pair.c.net.p,
-                pair.c.net.q,
-                pair.c.net.nu,
-                pair.c.net.nv,
-                pair.c.definition.is_some(),
-                pair.breaks.len(),
-            );
-            let t_d = std::time::Instant::now();
             let mut counts = solidcore::query::tangent_edge::Counts::default();
-            let ans = solidcore::query::tangent_edge::decide(k, b, e, ANGLE, &mut counts)?;
-            eprintln!(
-                "edge[{idx}] decide: {:.3}s ans={ans:?} counts={counts:?}",
-                t_d.elapsed().as_secs_f64()
+            let _ = solidcore::query::tangent_edge::decide(k, b, e, ANGLE, &mut counts)?;
+            assert!(
+                counts.points() < 10_000,
+                "edge[{idx}] evaluated {} points (expected < 10_000)",
+                counts.points()
             );
         }
         Ok(())
     })
     .unwrap();
-    session::set_thread_fixes([]).unwrap();
 }
