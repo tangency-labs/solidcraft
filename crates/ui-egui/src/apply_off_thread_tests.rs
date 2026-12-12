@@ -879,3 +879,93 @@ fn ok_refuses_the_previews_round_with_the_words_building_it_gives() {
     assert!(built(&h) >= 1, "built without the preview");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Frames until the reply to a request computing off the window thread comes (its worker's
+/// answer is in: a few seconds at most).
+fn answered(h: &mut Harness, reply: &std::sync::mpsc::Receiver<serde_json::Value>) -> serde_json::Value {
+    for _ in 0..3000 {
+        h.app.poll_control_jobs(&h.ctx);
+        if let Ok(v) = reply.try_recv() {
+            return v;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    reply.try_recv().expect("answered")
+}
+
+/// A reply without its times (`ms`, `*_ms`), which differ from one run to the next.
+fn untimed(v: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match v {
+        Value::Object(o) => {
+            Value::Object(o.iter().filter(|(k, _)| *k != "ms" && !k.ends_with("_ms")).map(|(k, v)| (k.clone(), untimed(v))).collect())
+        }
+        Value::Array(a) => Value::Array(a.iter().map(untimed).collect()),
+        _ => v.clone(),
+    }
+}
+
+/// An agent checking an assembly sends its readings in one batch: the clearance at a gap, the
+/// free occurrences, the centre of mass. Sent alone, each was read on a copy; in a batch they all
+/// ran on the window thread, which froze for three to nine minutes on an assembly of about a
+/// thousand bodies. They are now answered ahead on a copy, and the window's run of the batch takes
+/// those answers: the clearance check says it reused no pair, though a check run here then finds
+/// every pair measured (by the copy, whose pair cache the session shares), so the window measured
+/// none. The reply, the design and its history are those of the batch run at once on the window
+/// thread. The mass properties and the centre of mass sent alone are read on a copy too, and
+/// answer as on the window.
+#[test]
+fn a_batch_that_only_reads_is_answered_beside_the_window() {
+    let step = |command: &str, params: serde_json::Value| json!({"command": command, "params": params});
+    let clearance = json!({"clearance": 50});
+    let request = json!({"commands": [
+        step("inspect.clearance", clearance.clone()),
+        step("inspect.free_occurrences", json!({})),
+        step("inspect.center_of_mass", json!({})),
+    ]});
+    let send = |h: &mut Harness, method: &str, params: &serde_json::Value| {
+        let (req, reply) = crate::control::ControlRequest::new(method, params.clone());
+        assert!(req.ticket.take());
+        (h.app.offload_control_into(&h.ctx, req, crate::control_job::JobTarget::App), reply)
+    };
+
+    let (mut h, ..) = crate::control::tests::joint_drive_design();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    let base = h.app.session.doc.clone();
+    let (left, reply) = send(&mut h, "engine.batch", &request);
+    assert!(left.is_none(), "the batch leaves the window thread");
+    assert!(std::sync::Arc::ptr_eq(&base, &h.app.session.doc), "nothing runs while it computes");
+    let beside = answered(&mut h, &reply);
+    assert_eq!(beside["result"]["completed"], 3, "{beside}");
+    let check = &beside["result"]["results"][0];
+    let tested = check["pairs_tested"].as_u64().unwrap_or_default();
+    assert!(tested > 0, "the clearance check tests pairs: {check}");
+    assert_eq!(check["pairs_reused"].as_u64(), Some(0), "measured once, on the copy: {check}");
+    let (doc, history) = (h.app.session.doc.clone(), h.app.session.undo.len());
+    let here = h.app.run("inspect.clearance", clearance).unwrap();
+    assert_eq!(here["pairs_reused"].as_u64(), Some(tested), "the window's own check finds every pair measured: {here}");
+
+    let (mut twin, ..) = crate::control::tests::joint_drive_design();
+    twin.app.home.open = false;
+    twin.app.apply_off_thread = None;
+    assert!(*base == *twin.app.session.doc, "the design the batch was sent for");
+    let (req, at_once) = send(&mut twin, "engine.batch", &request);
+    twin.app.run_control(&twin.ctx, req.expect("runs at once"));
+    let at_once = at_once.try_recv().expect("answered at once");
+    assert_eq!(untimed(&beside), untimed(&at_once));
+    assert!(*doc == *twin.app.session.doc, "the same design");
+    assert_eq!(history, twin.app.session.undo.len(), "the same history");
+
+    for command in ["assembly.mass_properties", "inspect.center_of_mass"] {
+        let request = json!({"command": command, "params": {}});
+        let (probe, _) = crate::control::ControlRequest::new("engine.execute", request.clone());
+        assert!(crate::control_job::copy_read_for(&h.app.session, &probe).is_some(), "{command} only reads the design");
+        let (left, reply) = send(&mut h, "engine.execute", &request);
+        assert!(left.is_none(), "{command} is read on a copy");
+        let beside = answered(&mut h, &reply);
+        let here = h.app.run(command, json!({})).unwrap();
+        assert_eq!(untimed(&beside["result"]), untimed(&here), "{command}");
+    }
+}
