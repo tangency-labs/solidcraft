@@ -6,11 +6,19 @@ use solidcraft_engine::PickMode;
 enum Choice {
     Heading,
     FilterSummary,
-    Mode { mode: PickMode, toggle: bool },
-    Filter { key: &'static str, standalone_label: Option<&'static str> },
+    Mode {
+        mode: PickMode,
+        toggle: bool,
+    },
+    Filter {
+        key: &'static str,
+        standalone_label: Option<&'static str>,
+    },
     Lasso,
     Shape(bool),
     Reset,
+    /// Add mode (#24826): a plain click in the view adds to the selection.
+    ClickAdds,
 }
 
 struct Entry {
@@ -53,6 +61,8 @@ impl SelectionFilter {
         add("shape:lasso", "navbar.shape_lasso", None, Choice::Shape(true))?;
         add("reset", "navbar.filters_reset", Some("reset"), Choice::Reset)?;
         add("pick_filters", "navbar.pick_filters", None, Choice::FilterSummary)?;
+        // Add mode (#24826) beside the modes it changes: two clicks here, not a Preferences visit.
+        add("click_adds", "prefs.selection_click_adds", None, Choice::ClickAdds)?;
         Ok(Self { id, entries })
     }
 }
@@ -94,6 +104,7 @@ impl Entry {
             Choice::Shape(lasso) => (Some(app.ui.lasso_select == lasso), ActionRef::Ui(UiAction::ApplyPreset), None),
             Choice::Lasso => (Some(app.ui.lasso_select), ActionRef::Ui(UiAction::Toggle), None),
             Choice::Reset => (None, ActionRef::Ui(UiAction::ApplyPreset), None),
+            Choice::ClickAdds => (Some(app.preferences.selection_click_adds), ActionRef::Ui(UiAction::Toggle), None),
         };
         NodeKind::Action(Action {
             label: message(self.label),
@@ -149,6 +160,7 @@ impl Module<SolveApp> for SelectionFilter {
             Choice::Lasso => app.ui.lasso_select = !app.ui.lasso_select,
             Choice::Shape(lasso) => app.ui.lasso_select = lasso,
             Choice::Reset => selection_mode::reset_filters(app),
+            Choice::ClickAdds => app.preferences.selection_click_adds = !app.preferences.selection_click_adds,
         }
         Outcome { undo: UndoClass::Ui, ..Outcome::default() }
     }

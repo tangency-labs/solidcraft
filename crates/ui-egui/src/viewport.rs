@@ -12171,7 +12171,18 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     // Selection chords via resolve (add-only Shift is a preference; default both toggle).
     let held_mods = crate::tool_modifiers::Held::from_modifiers(mods);
-    let (add, allow_toggle) = crate::tool_modifiers::selection_click(held_mods, app.preferences.selection_shift_add_only);
+    let keys = crate::tool_modifiers::selection_click(held_mods, app.preferences.selection_shift_add_only);
+    let (add, allow_toggle) = crate::tool_modifiers::in_add_mode(keys, &app.preferences);
+    // In Add mode the second click of a double-click keeps what its first click selected: the
+    // double-click's own action (editing a text, taking a chain or a loop) reads that selection.
+    let allow_toggle = allow_toggle && !(resp.double_clicked() && add && !keys.0);
+    // Add mode is for the model's selection: a dialog's input, a pattern's skip list and a canvas
+    // being traced or calibrated take the keys as they are, so a plain click there still picks.
+    let (key_add, key_toggle) = keys;
+    // A double-click opens the text it lands on, read from what is under the pointer rather than
+    // from the selection: in Add mode the selection keeps earlier picks (a line beside the text,
+    // or the text itself on empty space), and a double-click elsewhere opens nothing.
+    let clicked = cand.as_ref().and_then(|(_, sel)| sel.clone());
     // A plain pick edits the skip list in place. Selection chords share the ordinary toggle policy.
     crate::sketch_text::set_one_letter(mods.shift);
     // Resting on the Line tool's last point switches lines and tangent arcs (#9489): only a free
@@ -12357,6 +12368,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !joint_handle_pointer
             && !app.viewport.draw_drag_handled
             && crate::dim_view::accept_outside_click(app);
+        let mut canvas_took = false;
+        // A sketch constraint's or group's glyph, or a 3D sketch point's handle, the click picked:
+        // it is the target, not a text under it.
+        let mut annotation_took = false;
+        // A selected text's or plane's handle the click was on: the selection stays, and a
+        // double-click edits the selected text, not one under the handle.
+        let mut handle_took = false;
         if resp.clicked()
             && !menu_click
             && !left_chord
@@ -12368,7 +12386,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !joint_handle_pointer
             && !app.viewport.draw_drag_handled
         {
-            if crate::browser_canvas::click(app, &proj, p, add, allow_toggle) {
+            canvas_took = crate::browser_canvas::click(app, &proj, p, key_add, key_toggle);
+            if canvas_took {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
                 // region, Ctrl+click one more (#20798).
             } else if app.tool.is_none() && crate::model_gdt::click(app, &proj, p) {
@@ -12384,10 +12403,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     matches!(d.kind, crate::dialogs::Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { three_d: true, copy: false, .. }))
                 });
                 let drawn = (copy_free_3d_move && app.applying.is_none()).then(|| crate::sketch3d::drawn_at(app, &proj, p)).flatten();
-                if add && crate::dialogs_move::add_body_click(app, &hits, allow_toggle) {
+                if key_add && crate::dialogs_move::add_body_click(app, &hits, key_toggle) {
                     // Ctrl/Shift+click: one more body for Move, which stays on From, Point or Axis.
                 } else if let Some((Hit::PatternOpening { handle }, None)) = &cand {
-                    crate::pattern_skip::apply_picks(app, std::iter::once(*handle), !add || allow_toggle);
+                    crate::pattern_skip::apply_picks(app, std::iter::once(*handle), !key_add || key_toggle);
                 } else if let Some((hit, None)) = &cand
                     && crate::dialogs_frame::click_tube(app, hit)
                 {
@@ -12399,9 +12418,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 } else if let Some((hit, Some(sel))) = cand {
                     // Ctrl+click on a point of Frame Member's path takes out its last occurrence.
-                    if !(held_mods.primary && crate::dialogs_frame::take_out(app, &sel)) && !mark_picked_row(app, &sel, add && allow_toggle) {
+                    if !(held_mods.primary && crate::dialogs_frame::take_out(app, &sel)) && !mark_picked_row(app, &sel, key_add && key_toggle) {
                         // Ctrl/Shift+click: one more face for Thread, as a box with the add key.
-                        if add
+                        if key_add
                             && app.applying.is_none()
                             && let Some(d) = app.dialog.as_mut()
                         {
@@ -12409,7 +12428,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         }
                         dialog_pick(app, &hit, sel);
                     }
-                } else if body_row_click(app, add && allow_toggle) {
+                } else if body_row_click(app, key_add && key_toggle) {
                     // A member or plate with a row in the list: the row is marked, or taken out.
                 } else if let Some(mut dialog) = app.dialog.take() {
                     // A pick field clicked into says what it is for when the click is not one (#10428).
@@ -12440,9 +12459,16 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else {
                 let annotation = sketch_constraint_at(app, p, cand.as_ref().map(|c| &c.0));
                 let group_glyph = sketch_group_glyph_at(app, p, cand.as_ref().map(|c| &c.0));
-                if crate::sketch_text_handles::over(app, &proj, p) || crate::plane_resize::over(app, &proj, p) {
+                let over_handle = crate::sketch_text_handles::over(app, &proj, p) || crate::plane_resize::over(app, &proj, p);
+                // a 3D sketch point's handle the click took: no text under it opens either
+                let took_3d = !over_handle && crate::sketch3d::click(app, &proj, p);
+                // (only when the annotation owns the click: a selected text's handle over a glyph
+                // wins it, and a double-click there still opens that text, as before)
+                annotation_took = !over_handle && (annotation.is_some() || group_glyph.is_some() || took_3d);
+                handle_took = over_handle;
+                if over_handle {
                     // A text's resize or rotation handle, or a plane's: it stays selected.
-                } else if !crate::sketch3d::click(app, &proj, p) {
+                } else if !took_3d {
                     match annotation {
                         Some(sel) => select(app, Some(sel), add || pen_select, allow_toggle || pen_select),
                         // A group's glyph selects its members, as its Browser row does.
@@ -12459,8 +12485,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                             // Clicking empty space clears the selection, and the woken centre
                             // sleeps with it (#16346): the cross in the ring must not outlive
                             // the circle or arc it belongs to. A click on the centre itself
-                            // takes it, so it stays awake.
-                            if !add && !took_the_woken_centre(app, cand.as_ref()) {
+                            // takes it, so it stays awake. (The keys as held: in Add mode a
+                            // plain click on empty space still dismisses.)
+                            if !key_add && !took_the_woken_centre(app, cand.as_ref()) {
                                 app.viewport.woken_centre = None;
                             }
                             // A pen's tap picks where it lifted: Safari's touch end clears the
@@ -12474,8 +12501,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                             };
                             // A pen tap on geometry toggles it. A tap on empty space clears.
                             let (add, allow_toggle) = if pen_select { (picked.is_some(), true) } else { (add, allow_toggle) };
-                            // Not the first click of a double-click on a shown dimension's value.
-                            if picked.is_none() && !add && !crate::dim_view::model_text_at(p) {
+                            // Not the first click of a double-click on a shown dimension's value,
+                            // nor one with the add key held (Add mode alone still dismisses).
+                            let held_add = if pen_select { add } else { key_add };
+                            if picked.is_none() && !held_add && !crate::dim_view::model_text_at(p) {
                                 app.viewport.edit_dimensions = None;
                             }
                             let sel = picked.as_ref().map(|(_, sel)| sel.clone());
@@ -12522,13 +12551,28 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 || crate::sketch_group_canvas::double_click(app, p)
                 || crate::dim_view::model_double_click(app, p));
         // Double-click a text (an outline or inside a letter; the first click selected it): edit it.
+        // A mouse double-click takes the text it clicked, which in Add mode may join an earlier
+        // selection. A pen double-tap keeps its own dispatch: it has just selected the whole sketch
+        // under it, and opens a text only when that selection is the text alone, as before.
+        // A click a canvas pick took (Trace Region, Calibrate or Straighten Canvas) opens no text,
+        // nor one a constraint's or group's glyph over the text took.
         if resp.double_clicked()
             && hover_glyph.is_none()
             && !held
             && !dim_edit
+            && !canvas_took
+            && !annotation_took
+            // a dimension value the double-click picked (its editor opens), or a click that
+            // accepted or refused a dimension's typed value: no text under it
+            && !reference_pick
+            && !dim_accept
             && app.tool.is_none()
             && app.dialog.is_none()
-            && let Some(entity) = crate::sketch_text::selected_entity(app)
+            && let Some(entity) = if pen_select || handle_took {
+                crate::sketch_text::selected_entity(app)
+            } else {
+                clicked.as_ref().and_then(|sel| crate::sketch_text::text_entity(app, sel))
+            }
         {
             crate::sketch_text::open(app, &entity);
         }
@@ -13130,7 +13174,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         if resp.drag_stopped()
             && let Some(bx) = app.viewport.boxsel.take()
         {
-            box_select(app, &proj, bx, add, allow_toggle);
+            // A marquee takes the keys as they are, in Add mode too (#24826): the setting is
+            // about plain clicks, so a plain marquee still replaces and a Shift marquee adds.
+            box_select(app, &proj, bx, key_add, key_toggle);
         }
     } else {
         app.viewport.boxsel = None;
@@ -22030,6 +22076,55 @@ mod tests {
         }
     }
 
+    /// Add mode (#24826), through real clicks in the view: a plain click on a second face adds it,
+    /// a plain click on a selected face takes it off, and a click on nothing keeps the selection.
+    /// With the setting off the same clicks replace and clear, as before.
+    #[test]
+    fn add_mode_plain_clicks_add_take_off_and_keep_the_selection_on_nothing() {
+        let click = |app: &mut SolveApp, ctx: &egui::Context, at: egui::Pos2| {
+            let m = egui::Modifiers::NONE;
+            hover_frame(app, ctx, vec![egui::Event::PointerMoved(at)]);
+            hover_frame(app, ctx, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: m }]);
+            hover_frame(app, ctx, vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: m }]);
+        };
+        for adds in [false, true] {
+            let ctx = crate::fonts::test_context();
+            let mut s = solidcraft_engine_app::session();
+            s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+            let mut app = SolveApp::new(s, crate::Services::default());
+            app.set_origin_shown(false);
+            app.preferences.selection_click_adds = adds;
+            app.cam.target = Vec3::new(20.0, 15.0, 10.0);
+            hover_frame(&mut app, &ctx, vec![]);
+            let rect = app.viewport.rect.unwrap();
+            let proj = projection(&app, rect);
+            let face_at = |p: egui::Pos2| match candidate(&app, &pick(&app, &proj, p)) {
+                Some((_, sel @ Sel::Face { .. })) => Some(sel),
+                _ => None,
+            };
+            let top_at = proj.to_screen(Vec3::new(20.0, 15.0, 20.0)).unwrap();
+            let top = face_at(top_at).expect("the top face is under its middle");
+            let (side_at, side) = [Vec3::new(20.0, 0.0, 10.0), Vec3::new(40.0, 15.0, 10.0), Vec3::new(0.0, 15.0, 10.0), Vec3::new(20.0, 30.0, 10.0)]
+                .into_iter()
+                .filter_map(|w| proj.to_screen(w))
+                .find_map(|p| face_at(p).filter(|f| *f != top).map(|f| (p, f)))
+                .expect("a side face is in view");
+            let nothing = rect.left_top() + vec2(4.0, 4.0);
+            assert!(pick(&app, &proj, nothing).is_empty(), "the corner of the view is empty");
+            click(&mut app, &ctx, top_at);
+            assert_eq!(app.session.selection, vec![top.clone()], "adds={adds}: the first click selects the face");
+            click(&mut app, &ctx, side_at);
+            let both = if adds { vec![top.clone(), side.clone()] } else { vec![side.clone()] };
+            assert_eq!(app.session.selection, both, "adds={adds}: a plain click on a second face");
+            click(&mut app, &ctx, top_at);
+            let after = if adds { vec![side.clone()] } else { vec![top.clone()] };
+            assert_eq!(app.session.selection, after, "adds={adds}: a plain click on the first face again");
+            click(&mut app, &ctx, nothing);
+            let kept = if adds { after } else { Vec::new() };
+            assert_eq!(app.session.selection, kept, "adds={adds}: a click on nothing");
+        }
+    }
+
     /// Two-handed use: while a 3D mouse turns the view, the pointer still preselects what is
     /// under it in the view as it is now, and a click picks it (it neither does nothing nor
     /// clears the selection).
@@ -26713,6 +26808,39 @@ mod tests {
             vec![Sel::Profile { sketch, index: 0 }, Sel::Profile { sketch, index: 1 }],
             "the shift marquee adds the second region"
         );
+    }
+
+    /// #24826 (review): Add mode is about plain clicks. A marquee keeps its keys' meaning: a plain
+    /// marquee replaces the selection and a Shift marquee adds, as with the setting off.
+    #[test]
+    fn in_add_mode_a_plain_marquee_still_replaces_and_a_shift_marquee_adds() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.home_fit_size = 0.8;
+        h.app.preferences.selection_click_adds = true;
+        let svg = r#"<svg width="80mm" height="40mm" viewBox="0 0 80 40"><path d="M0 0 H30 V30 H0 Z"/><path d="M50 0 H80 V30 H50 Z"/></svg>"#;
+        let sketch = h.app.run("sketch.insert_svg", json!({"text": svg})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.call("ui.view", json!({"view": "top"}));
+        h.call("ui.view", json!({"view": "fit"}));
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let ss = st.sketch(sketch).unwrap();
+        let corners = |i: usize| {
+            let segs = &ss.profiles[i].region.outer.segs;
+            let xs = segs.iter().flat_map(|s| [s.start().x, s.end().x]);
+            let ys = segs.iter().flat_map(|s| [s.start().y, s.end().y]);
+            let (lx, hx) = xs.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(x), h.max(x)));
+            let (ly, hy) = ys.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), y| (l.min(y), h.max(y)));
+            // From the top-left corner to the bottom-right one, so the release lands on the model
+            // rather than on the navigator compass.
+            (ss.plane.to_world(Vec2::new(lx - 2.0, hy + 2.0)), ss.plane.to_world(Vec2::new(hx + 2.0, ly - 2.0)))
+        };
+        let ((a, b), (c, d)) = (corners(0), corners(1));
+        h.step(&json!({"drag": [{"world": [a.x, a.y, a.z]}, {"world": [b.x, b.y, b.z]}]})).unwrap();
+        assert_eq!(h.app.session.selection, vec![Sel::Profile { sketch, index: 0 }], "the first marquee takes the first region");
+        h.step(&json!({"drag": [{"world": [c.x, c.y, c.z]}, {"world": [d.x, d.y, d.z]}]})).unwrap();
+        assert_eq!(h.app.session.selection, vec![Sel::Profile { sketch, index: 1 }], "a plain marquee replaces, in Add mode too");
+        h.step(&json!({"drag": [{"world": [a.x, a.y, a.z]}, {"world": [b.x, b.y, b.z]}], "shift": true})).unwrap();
+        assert_eq!(h.app.session.selection, vec![Sel::Profile { sketch, index: 1 }, Sel::Profile { sketch, index: 0 }], "a Shift marquee adds");
     }
 
     /// #7058: the regions are what a body-less design has to select. A body elsewhere in the

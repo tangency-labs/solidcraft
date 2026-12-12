@@ -499,6 +499,26 @@ fn overlapping_midpoints_can_be_selected_individually_without_creating_points() 
     assert_eq!(h.app.session.undo.len(), undo);
 }
 
+/// #24826: in Add mode with Shift set to add only, a Shift pick from a list opened without keys
+/// keeps a line that is already selected. Shift adds and never takes off; the Add-mode fallback
+/// of the opening must not bring the toggle back (it is applied once, to both events' keys).
+#[test]
+fn add_mode_keeps_shift_add_only_for_a_pick_from_a_list_opened_without_keys() {
+    let (mut h, at_a, _) = two_lines_apart();
+    h.app.preferences.selection_click_adds = true;
+    h.app.preferences.selection_shift_add_only = true;
+    h.step(&json!({"click": at_a})).unwrap();
+    assert_eq!(curves(&h), ["l1"]);
+    h.frames(30);
+    h.step(&json!({"click": at_a, "button": "right"})).unwrap();
+    let r = h.call("ui.menuPick", json!({"item": "ui.selectOther"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(curves(&h), ["l1"], "opening the list put the selection back");
+    let i = row_of(&h, "l1");
+    h.step(&json!({"click": {"handle": format!("select_other:{i}")}, "shift": true})).unwrap();
+    assert_eq!(curves(&h), ["l1"], "a Shift pick adds only: the selected line stays");
+}
+
 #[test]
 fn select_other_opened_with_shift_adds_its_choice_to_the_selection() {
     // From the viewport menu, opened by a Shift right-click: the right-click's own pick doesn't

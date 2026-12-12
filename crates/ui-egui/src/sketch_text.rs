@@ -201,6 +201,16 @@ pub(crate) fn selected_link(app: &SolveApp) -> Option<String> {
     sk.curves.iter().find(|curve| curve.id == entity)?.link.clone()
 }
 
+/// The curve of a sketch text that `selection`, the item under the pointer, picks, if it picks
+/// one. A double-click edits the text it lands on, whatever else the selection holds: in Add
+/// mode (#24826) the selection keeps earlier picks, such as a line, beside the text.
+pub(crate) fn text_entity(app: &SolveApp, selection: &Sel) -> Option<String> {
+    let id = entity_for_selection(app, selection)?;
+    let sk = app.session.doc.sketch(app.session.active_sketch?).ok()?;
+    let curve = sk.curves.iter().find(|curve| curve.id == id)?;
+    (sk.link(curve.link.as_deref()?)?.kind == LinkKind::Text).then_some(id)
+}
+
 /// Show every outline affected by the open editor without changing feature selections.
 pub(crate) fn highlighted(app: &SolveApp) -> Vec<Sel> {
     let Some(Kind::Text(tx)) = app.dialog.as_ref().map(|dialog| &dialog.kind) else { return Vec::new() };

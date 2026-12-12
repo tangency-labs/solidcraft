@@ -981,13 +981,14 @@ pub fn is_open(app: &SolveApp) -> bool {
 
 /// Pick row `i` of the open list and close it.
 ///
-/// `add` / `toggle` match viewport selection (Shift pure-add, Primary toggle when
-/// `selection_shift_add_only` is on); the keys held when the list opened add too.
+/// `add` / `toggle` are the pick's own keys as viewport selection reads them (Shift pure-add,
+/// Primary toggle when `selection_shift_add_only` is on); the keys held when the list opened add
+/// too. Add mode ([`crate::tool_modifiers::in_add_mode`]) applies to the model's selection only:
+/// a dialog's input takes the keys as they are, as a click in the view does.
 pub fn choose(app: &mut SolveApp, i: usize, add: bool, toggle: bool) -> Result<Row, String> {
     let Some(p) = app.viewport.select_other.popup.as_ref() else { return Err("Select Other is not open".into()) };
     let at = p.at;
-    let (opened_add, opened_toggle) = crate::tool_modifiers::selection_click(p.held, app.preferences.selection_shift_add_only);
-    let (add, toggle) = (add || opened_add, toggle || opened_toggle);
+    let (add, toggle) = with_opening_keys(app, p.held, add, toggle);
     let row = p.rows.get(i).cloned().ok_or_else(|| format!("no row {i} (the list has {})", p.rows.len()))?;
     let shift = p.held.shift;
     close(app);
@@ -998,17 +999,23 @@ pub fn choose(app: &mut SolveApp, i: usize, add: bool, toggle: bool) -> Result<R
         app.viewport.select_other.forced = None;
         return Ok(row);
     }
-    apply(app, &row, add, toggle);
+    let add = apply(app, &row, add, toggle);
     remember(app, at, if add { None } else { Some(row.sel.clone()) });
     Ok(row)
+}
+
+/// A pick's `(add, toggle)` with the keys held when the list opened.
+fn with_opening_keys(app: &SolveApp, opened: Held, add: bool, toggle: bool) -> (bool, bool) {
+    let (opened_add, opened_toggle) = crate::tool_modifiers::selection_click(opened, app.preferences.selection_shift_add_only);
+    (add || opened_add, toggle || opened_toggle)
 }
 
 /// Select a component occurrence directly from its tree node and close the popup.
 fn choose_occurrence(app: &mut SolveApp, path: Vec<u64>, add: bool, toggle: bool) {
     let Some(p) = app.viewport.select_other.popup.as_ref() else { return };
     let at = p.at;
-    let (opened_add, opened_toggle) = crate::tool_modifiers::selection_click(p.held, app.preferences.selection_shift_add_only);
-    let (add, toggle) = (add || opened_add, toggle || opened_toggle);
+    let (add, toggle) = with_opening_keys(app, p.held, add, toggle);
+    let (add, toggle) = crate::tool_modifiers::in_add_mode((add, toggle), &app.preferences);
     let sel = Sel::Occurrence { path };
     close(app);
     crate::viewport::select(app, Some(sel.clone()), add, toggle);
@@ -1016,7 +1023,9 @@ fn choose_occurrence(app: &mut SolveApp, path: Vec<u64>, add: bool, toggle: bool
 }
 
 /// Select a row's entity: into the dialog's active input, or as a click does.
-fn apply(app: &mut SolveApp, row: &Row, add: bool, toggle: bool) {
+/// Takes `row` into the open dialog's input, or into the model's selection with Add mode on the
+/// keys; returns whether it was added.
+fn apply(app: &mut SolveApp, row: &Row, add: bool, toggle: bool) -> bool {
     if app.dialog.as_ref().is_some_and(|d| d.wants_picks()) {
         // Picked with the add key: one more face for Thread, as a click in the view (#29692).
         if add
@@ -1026,9 +1035,12 @@ fn apply(app: &mut SolveApp, row: &Row, add: bool, toggle: bool) {
             d.add_thread_face(&app.session, &row.sel);
         }
         crate::viewport::dialog_pick(app, &row.hit, row.sel.clone());
+        add
     } else {
+        let (add, toggle) = crate::tool_modifiers::in_add_mode((add, toggle), &app.preferences);
         crate::viewport::select(app, Some(row.sel.clone()), add, toggle);
         crate::brush_3d::remember_pick(app, &row.hit);
+        add
     }
 }
 

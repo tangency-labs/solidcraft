@@ -660,6 +660,23 @@ mod tests {
     use crate::navigation_slots::CATALOGUE;
     use serde_json::json;
 
+    /// #24826: Add mode is a row of the bar's selection menu, beside the modes it changes: two
+    /// clicks switch it, with no Preferences visit, and the row shows the setting.
+    #[test]
+    fn the_selection_menu_switches_add_mode() {
+        let mut h = crate::scenario::Harness::new();
+        h.frames(2);
+        let row = |app: &SolveApp| selection_menu(app).entries.into_iter().find(|item| item.id == "click_adds").and_then(|item| item.checked);
+        assert_eq!(row(&h.app), Some(false), "off by default, shown unchecked");
+        for on in [true, false] {
+            h.step(&json!({"click": {"handle": "nav:slot:selection_mode"}})).unwrap();
+            h.step(&json!({"click": {"handle": "nav:selection:click_adds"}})).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.preferences.selection_click_adds, on);
+            assert_eq!(row(&h.app), Some(on));
+        }
+    }
+
     #[test]
     fn default_slots_and_canvas_availability_preserve_navigation() {
         crate::navigation_slots::install();

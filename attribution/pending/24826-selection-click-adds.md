@@ -1,0 +1,1 @@
+| assets/locales/pending/24826-selection-click-adds.json | SolidCraft contributors | Original label and tooltip for the Selection preference Add mode (a plain click adds to the selection), and their translations | MIT OR Apache-2.0 |

@@ -102,6 +102,9 @@ fn navigation(module: &Described) -> Vec<Item> {
             filters.push(item);
         } else if key == "reset" {
             filters.extend([Item::sep(), row(module, node, action, "filters_reset").alias("nav:filter:reset")]);
+        } else if key == "click_adds" {
+            // Add mode (#24826), under the pick filters: a setting, not a mode.
+            rows.extend([Item::sep(), row(module, node, action, key).alias("nav:selection:click_adds")]);
         }
     }
     rows
