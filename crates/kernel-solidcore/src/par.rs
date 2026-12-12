@@ -79,26 +79,45 @@ pub fn map_with_local_pools<T: Sync, R: Send>(items: &[T], max_threads: usize, f
 pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<Option<R>> {
     // The threads run under the caller's validation mode (`crate::validation`), rigor
     // (`crate::rigor`), stop token, watch (`crate::watch`), test heal preference and
-    // traced run (`solidcraft_smlib::trace`).
+    // traced run (`solidcraft_smlib::trace`), and inside its certified-retry scope
+    // (`crate::rigor::within_retry`): a refusal an item words by its rigor is noted on the
+    // caller's thread once all items are done.
     let scope = crate::validation::current();
     let stop = solidcraft_smlib::stop::current();
     let traced = solidcraft_smlib::trace::current();
     let watch = crate::watch::current();
     let held_heal = crate::tolerance_heal::held_current();
     let rigor = crate::rigor::rigor();
+    let retried = crate::rigor::retry_follows();
+    let worded = std::sync::atomic::AtomicBool::new(false);
     let one = |item: &T| {
-        crate::rigor::with_rigor(rigor, || {
-            crate::tolerance_heal::within_held(held_heal, || {
-                crate::watch::scoped(watch.clone(), || {
-                    solidcraft_smlib::trace::scoped(traced.clone(), || {
-                        solidcraft_smlib::stop::scoped(stop.clone(), || {
-                            crate::validation::within(scope.clone(), || guard("parallel item", || Ok(f(item))).ok())
+        let (r, w) = crate::rigor::within_retry(retried, || {
+            crate::rigor::with_rigor(rigor, || {
+                crate::tolerance_heal::within_held(held_heal, || {
+                    crate::watch::scoped(watch.clone(), || {
+                        solidcraft_smlib::trace::scoped(traced.clone(), || {
+                            solidcraft_smlib::stop::scoped(stop.clone(), || {
+                                crate::validation::within(scope.clone(), || guard("parallel item", || Ok(f(item))).ok())
+                            })
                         })
                     })
                 })
             })
-        })
+        });
+        if w {
+            worded.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        r
     };
+    let out = map_each(items, max_threads, one);
+    if worded.load(std::sync::atomic::Ordering::Relaxed) {
+        crate::rigor::worded_by_rigor();
+    }
+    out
+}
+
+/// `one` over `items` on up to `max_threads` threads, this one among them, results in item order.
+fn map_each<T: Sync, R: Send>(items: &[T], max_threads: usize, one: impl Fn(&T) -> Option<R> + Sync) -> Vec<Option<R>> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -236,5 +255,32 @@ mod tests {
         assert!(active.iter().all(|r| *r == Some(false)));
         let cancelled = crate::watch::watching(std::sync::Arc::new(Flag(true)), || map_on_threads(&items, 4, |_| crate::watch::cancelled()));
         assert!(cancelled.iter().all(|r| *r == Some(true)));
+    }
+
+    /// A fast feature whose failure is run again certified hands that to its worker threads, and a
+    /// refusal a worker words by its rigor (left to the certified run) reaches the feature's
+    /// scope: a chamfer over two bodies blends each on its own thread (#25210).
+    #[test]
+    fn map_on_threads_carries_the_certified_retry_scope_and_its_wording() {
+        use crate::rigor::{CertifiedRetry, Rigor, with_rigor};
+        let caller = std::thread::current().id();
+        let items: Vec<u32> = (0..64).collect();
+        with_rigor(Rigor::Fast, || {
+            let retry = CertifiedRetry::follows(true);
+            let out = map_on_threads(&items, 4, |_| {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                let helper = std::thread::current().id() != caller;
+                if helper {
+                    crate::rigor::worded_by_rigor();
+                }
+                (crate::rigor::certified_retry_follows(), helper)
+            });
+            assert!(out.iter().all(|r| matches!(r, Some((true, _)))), "{out:?}");
+            let helped = out.iter().any(|r| matches!(r, Some((_, true))));
+            assert_eq!(retry.worded_by_rigor(), helped);
+            drop(retry);
+            // Outside the scope its items are not run again, and the caller's own setting is back.
+            assert!(map_on_threads(&items, 4, |_| crate::rigor::certified_retry_follows()).iter().all(|r| *r == Some(false)));
+        });
     }
 }

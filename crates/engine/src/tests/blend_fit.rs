@@ -126,6 +126,32 @@ fn a_chamfer_the_fast_run_fails_inside_the_blend_builds_in_its_certified_run() {
     });
 }
 
+/// The same plate beside a 10 x 10 x 1 block, one chamfer on an edge of each: the two bodies are
+/// blended on their own threads, and the plate's thread is inside the fast run's certified-retry
+/// scope as well, its failure left to the certified run (#25210).
+#[test]
+fn a_chamfer_over_two_bodies_leaves_the_fast_runs_blend_failure_to_its_certified_run() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = Session::default();
+        run(&mut s, "document.certify_geometry", json!({"on": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 1, "corner": [600, 0, 0]}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(
+            &mut s,
+            "sketch.spline.fit_point",
+            json!({"periodic": true, "points": [[500, 0], [379, 75.7], [0, 90], [-379, 75.7], [-500, 0], [-329, -65.7], [0, -110], [329, -65.7]]}),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 1, "operation": "new", "body_name": "Part"}));
+        run(&mut s, "solid.shell", json!({"faces": [], "thickness": 0.24, "body": "Part"}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[605, 0, 1], [0, -109.76, 0.76]], "distance": 0.2}));
+        assert_eq!(chamfer_error(&s), None);
+        // The plate's 77374.4834 and the block's 100 less its 0.2 mm chamfer along 10 mm.
+        let v = volume(&mut s);
+        assert!((v - 77474.2834).abs() < 1e-2, "{v}");
+    });
+}
+
 /// #199's bar, 14 x 6 x 10, its four upright edges rounded: past a full round of its 6 mm ends
 /// the two rounds on each end would cross. Refused, naming 3 mm: the kernel's refusal carries a
 /// size and the edge it was found for (`SolidError::FilletRefused`), and the message names the
