@@ -5223,6 +5223,41 @@ fn cylinder_cut_into_nearly_axial_extruded_wall_passes_decoded_check() {
     assert!((vol - expected_vol).abs() < 1e-3, "volume {vol} vs expected {expected_vol}");
 }
 
+/// #28764: a half turn of a Bézier from a blunt nose on the axis (leaving it square) to a sharp tip on
+/// it, stitched to its mirror image in the plane of the profile, closes into the whole body of
+/// revolution, as it does with its copy turned half round the axis and with the profile run the
+/// other way. The stitch measured the gap between the two halves' edges on the far side by
+/// dropping points of one onto the other face, each drop starting where the last landed: the
+/// first landed on the nose's pole, where the face's angle parameter can be anything, came
+/// back at the angle of the near edge, and the drops along the far edge stayed at the pole,
+/// a local minimum on a blunt nose, so a gap of 3.9 mm was measured between coincident edges
+/// and they were left open. The volume is pi times the integral of r^2 dx along the Bézier:
+/// 997.33100113962.
+#[test]
+fn stitch_a_half_turned_blunt_nose_to_its_mirror_image() {
+    for pts in [
+        [(-10.0, 0.0), (-10.0, 4.0), (-5.0, 6.0), (5.0, 6.0), (6.0, 4.0), (10.0, 0.0)],
+        [(10.0, 0.0), (6.0, 4.0), (5.0, 6.0), (-5.0, 6.0), (-10.0, 4.0), (-10.0, 0.0)],
+    ] {
+        let mut p = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+        for (i, (x, y)) in pts.iter().enumerate() {
+            p[i] = Vec2::new(*x, *y);
+        }
+        let chain = vec![vec![Seg2::Bezier { n: 5, p }]];
+        let half = revolve_sheet(&Plane::XY, &chain, Vec2::ZERO, Vec2::new(1.0, 0.0), 0.0, PI).unwrap();
+        let mirror = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let image = transform_matrix(&half, mirror).unwrap();
+        let turned = transform(&half, Vec3::ZERO, Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), PI).unwrap();
+        for (what, other) in [("mirror image", &image), ("turned copy", &turned)] {
+            let s = stitch(&[&half, other], 0.0).unwrap();
+            let m = measure(&s).unwrap();
+            assert!(!s.is_surface(), "{pts:?} with its {what}: left open");
+            assert_eq!((m.faces, m.edges, m.shells), (2, 2, 1), "{pts:?} with its {what}");
+            assert!((m.volume - 997.33100113962).abs() < 1e-6, "{pts:?} with its {what}: volume {}", m.volume);
+        }
+    }
+}
+
 /// #28696: a body revolved from one Bézier that leaves the axis square to it (a smooth nose)
 /// and comes back to it at a sharp tip, so its one face has a pole at each end, shelled closed.
 /// The inward offset of the profile meets the axis short of the tip (at y = 173.494068 for

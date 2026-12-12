@@ -4221,6 +4221,10 @@ impl SurfaceEvaluate for OffsetEval<'_> {
             base_evaluate_normal(k, self, uv, u_side, v_side)
         }
     }
+
+    fn pole_sides(&self, k: &Kernel) -> Result<u32> {
+        self.on_snapshot(|s| s.pole_sides(k))
+    }
 }
 
 #[cfg(test)]

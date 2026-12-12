@@ -1,0 +1,1 @@
+blend: a curve dropped onto a surface no longer keeps a guess on a pole, so the stitch finds the gap the curve really has there (#28764)
