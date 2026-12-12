@@ -488,10 +488,13 @@ fn rib_tool(
     let chord = (b - a).normalized().ok_or_else(|| DocError::Invalid("a closed or zero-length rib curve".into()))?;
     let tol = 1e-7 * (1.0 + reach);
     let normal = ss.plane.normal();
-    // Whether `q`, moved `off` along the sketch normal (across the wall's thickness), is in a body.
+    // Whether `q`, moved `off` along the sketch normal (across the wall's thickness), is in a body:
+    // the bodies' meshes' own answer, each ray testing only the triangles whose boxes it may meet,
+    // not every triangle of every body for every point (#28136).
+    let insides: Vec<_> = meshes.iter().map(|m| m.inside_index()).collect();
     let inside = |q: Vec2, off: f64| {
         let w = ss.plane.to_world(q) + normal * off;
-        meshes.iter().any(|m| m.contains(w))
+        insides.iter().any(|m| m.contains(w))
     };
     // Where the body begins and ends again from `q` along `d` (a unit direction in the plane),
     // up to `limit`: the ray's crossings of the bodies' surfaces, with the first beyond `limit`,

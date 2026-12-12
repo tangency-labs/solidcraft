@@ -1398,12 +1398,10 @@ crates/geom/src/inertia.rs:combine dot=1
 crates/geom/src/inertia.rs:nearest_in_plane dot=1,normalized=1
 crates/geom/src/inertia.rs:principal cross=3,normalized=2
 crates/geom/src/inertia.rs:shifted dot=1
-crates/geom/src/mesh.rs:InsideIndex::crossings dot=2,triangles=1
 crates/geom/src/mesh.rs:Mesh::append triangles=2
 crates/geom/src/mesh.rs:Mesh::circular_rim components=1,cross=3,dot=1,normalized=1,tangent_chain=1
 crates/geom/src/mesh.rs:Mesh::crease_corner_normals acos=1,cross=1,dot=3,normalized=5,triangles=10
 crates/geom/src/mesh.rs:Mesh::crosses_except triangles=1
-crates/geom/src/mesh.rs:Mesh::inside_index cross=1,dot=6,triangles=1
 crates/geom/src/mesh.rs:Mesh::measure cross=2,dot=1,triangles=1
 crates/geom/src/mesh.rs:Mesh::ray_crossings triangles=1
 crates/geom/src/mesh.rs:Mesh::tangent_chain dot=1,normalized=3
