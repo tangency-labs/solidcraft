@@ -843,9 +843,11 @@ fn issue_21672_a_revolve_by_almost_nothing_is_refused() {
 /// for x a little below 50 it leaves the axis almost square (49.9: the radius falls
 /// 1000 times faster than the height) and the cone is nearly flat. Before, the cone's
 /// radius at its apex came out about -7e-12, past the cone check's 1e-12
-/// (`Bad Cone Radius`), and the whole revolve was refused. The mirrored triangle
-/// (corners (50, 0, 0), (100, 0, 0), (100 - x, 0, 100)) has its apex at the cone's low
-/// end and built before; it is the control.
+/// (`Bad Cone Radius`), and the whole revolve was refused. In the mirrored triangle
+/// (corners (50, 0, 0), (100, 0, 0), (100 - x, 0, 100)) the nearly flat cone has its
+/// apex at its low end and built before. Every triangle also has a steep cone with its
+/// apex at the other end, and x 40 makes both cones ordinary. Each triangle is taken
+/// in both senses, so every side is swept both rising and falling along the axis.
 /// Every triangle has area 2500 and its centroid 100 / 3 from the axis, so by Pappus
 /// a turn of t radians sweeps t (100 / 3) 2500. A whole turn is two cones meeting at
 /// the circle of radius 100: two faces, the circle and each cone's seam (three edges),
@@ -869,19 +871,28 @@ fn issue_3689_a_side_leaving_the_axis_almost_square_sweeps_a_valid_cone() {
     let (o, x_axis) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
     for (angle, topology) in [(360.0, (2, 3, 3)), (90.0, (4, 6, 4))] {
         let want = f64::to_radians(angle) * (100.0 / 3.0) * 2500.0;
-        for x in [49.0, 49.5, 49.9, 49.99] {
-            for (name, corners) in [
+        for x in [40.0, 49.0, 49.5, 49.9, 49.99] {
+            for (shape, corners, sense) in [
                 (
-                    "apex high",
+                    "corners 0 and 50",
                     [[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [x, 0.0, 100.0]],
                 ),
                 (
-                    "apex low",
+                    "corners 50 and 100",
                     [[50.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0 - x, 0.0, 100.0]],
                 ),
-            ] {
+            ]
+            .into_iter()
+            .flat_map(|(shape, corners)| {
+                [(shape, corners, "forward"), (shape, corners, "backward")]
+            }) {
+                let name = format!("{shape} {sense}");
                 let [a, b, c] = corners;
-                let profile = [segment(a, b), segment(b, c), segment(c, a)];
+                let profile = if sense == "forward" {
+                    [segment(a, b), segment(b, c), segment(c, a)]
+                } else {
+                    [segment(a, c), segment(c, b), segment(b, a)]
+                };
                 let curves: Vec<Option<&Curve>> = profile.iter().map(Some).collect();
                 // with the fixes SolidCraft runs
                 let mut k = Kernel {
