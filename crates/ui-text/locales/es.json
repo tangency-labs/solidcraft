@@ -1,4 +1,5 @@
 {
+  "document.link_check_incomplete": "La comprobación de vínculos de {name} ha llegado a su límite. No se ha encontrado ningún ciclo en los vínculos comprobados. Puedes seguir usando el diseño.",
   "policy.set_by_organization": "Definido por tu organización",
   "prefs.anti_aliasing_amd_dx12": "El antialiasing usa 1× porque la comprobación de inicio no dibujó nada con multisampling y pasó en 1×. Puedes elegir otro ajuste arriba; reinicia para aplicarlo si la comprobación pasa.",
   "prefs.appearance.colour": "Color",
@@ -260,6 +261,7 @@
   "prefs.zoom_stop_at_model": "Detener zoom en el modelo",
   "prefs.zoom_stop_at_model_tip": "El ratón 3D y el zoom de la app del dispositivo van hacia la superficie central de la vista; el zoom por arrastre mantiene el punto donde empezó el arrastre. Desactivado: el zoom puede atravesar el modelo. Rueda y pellizco usan Zoom al cursor por separado",
   "prefs.zoom_toward_cursor": "Zoom hacia el cursor",
+  "sketch.tangent_handles_needed": "Para doblar la spline de dos puntos `{spline}`, selecciónala y arrastra un tirador de tangente o ejecuta `sketch.spline.handles`. Luego aplica Tangente otra vez.",
   "ui.axes": "Ejes",
   "ui.colour_vision": "Visión del color",
   "ui.colour_vision_bends": "Pliegues",
