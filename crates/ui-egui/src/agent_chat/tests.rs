@@ -10220,6 +10220,69 @@ fn shared_session_user_browse_while_busy_routes_to_target_tab_and_locks_composer
     assert!(script.calls().iter().any(|c| c == "cancel"));
 }
 
+/// A request that names its `document` runs on that design once allowed, as it does without a
+/// question, even while the turn works on another tab in the background.
+#[test]
+fn an_allowed_request_follows_its_document_not_the_turns_tab() {
+    fn until_reply(app: &mut SolveApp, ctx: &egui::Context, reply: &Receiver<Value>) -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.drain_control(ctx);
+            app.now += 1.0;
+            crate::agent_cursor::step(app, ctx);
+            crate::file_load::tick(app, ctx);
+            app.poll_control_jobs(ctx);
+            if let Ok(response) = reply.try_recv() {
+                return response;
+            }
+            assert!(std::time::Instant::now() < deadline, "the allowed request did not finish");
+            std::thread::yield_now();
+        }
+    }
+
+    let mut h = narrow_chat();
+    h.app.home.open = false;
+    h.app.preferences.ai_features = true;
+    h.app.preferences.agent_shared_session = true;
+    h.app.preferences.ai_permissions = agents::Mode::All;
+    h.app.agent_chat.backend = Some(Box::new(Script::default()));
+    h.app.agent_chat.state = Some(State::Ready);
+    let (tx, rx) = channel();
+    h.app.agent_chat.tools_rx = Some(rx);
+    h.app.session.doc_mut().name = "TabZero".into();
+    let mut tab_one = solidcraft_engine_app::session();
+    tab_one.doc_mut().name = "TabOne".into();
+    crate::documents::open_tab_behind(&mut h.app, tab_one).unwrap();
+
+    // The turn works on Tab 0; the user shows Tab 1.
+    let ctx = h.ctx.clone();
+    send(&mut h.app, &ctx, "build on tab zero".into());
+    crate::documents::switch(&mut h.app, 1);
+    assert_eq!(h.app.agent_chat.target_tab(), h.app.docs.slot(0).map(|s| s.tab));
+
+    // Without a question, a request naming Tab 1 runs on Tab 1.
+    let mut step = boxed(0.0);
+    step["document"] = json!("TabOne");
+    let direct = chat_tool(&mut h.app, &tx, &ctx, "engine.execute", step);
+    assert_eq!(direct["ok"], true, "{direct}");
+    assert_eq!(h.app.session.doc.features.len(), 1);
+    assert!(h.app.docs.slot(0).expect("Tab 0 in background").session.doc.features.is_empty());
+
+    // Asked and allowed, the same request goes to the same design.
+    h.app.preferences.ai_permissions = agents::Mode::Ask;
+    let mut step = boxed(20.0);
+    step["document"] = json!("TabOne");
+    let reply = ask(&tx, "engine.execute", step);
+    pump_tools(&mut h.app);
+    assert_eq!(h.app.agent_chat.waiting(), 1, "a modelling command asks");
+    let id = h.app.agent_chat.held[0].id;
+    approve(&mut h.app, id, true);
+    let allowed = until_reply(&mut h.app, &ctx, &reply);
+    assert_eq!(allowed["ok"], true, "{allowed}");
+    assert_eq!(h.app.session.doc.features.len(), 2, "the allowed request runs on the tab its `document` names");
+    assert!(h.app.docs.slot(0).expect("Tab 0 in background").session.doc.features.is_empty(), "the turn's own tab stays untouched");
+}
+
 /// In per-tab mode (`agent_shared_session == false`), `view.next_tab` and `view.previous_tab`
 /// are refused cleanly during an assistant turn instead of stranding the Assistant in a background tab.
 #[test]
