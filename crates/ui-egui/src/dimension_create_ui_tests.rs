@@ -676,10 +676,7 @@ fn a_press_batched_with_a_value_drag_release_does_not_carry_the_value_on() {
     h.frames(5);
     assert!(!crate::dim_view::dragging(), "no drag is under way");
     let to = h.at(&json!({"dimension": "d1"})).unwrap();
-    assert!(
-        (to[0] - from[0] - 40.0).abs() < 3.0 && (to[1] - from[1]).abs() < 3.0,
-        "the value stays at the first release: {from:?} -> {to:?}"
-    );
+    assert!((to[0] - from[0] - 40.0).abs() < 3.0 && (to[1] - from[1]).abs() < 3.0, "the value stays at the first release: {from:?} -> {to:?}");
 }
 
 /// #29994 review: with Automatic placement on, a diagonal line measured in Auto orientation

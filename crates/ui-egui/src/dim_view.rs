@@ -446,10 +446,16 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
         RADIAL_MODE.with(|mode| mode.set(None));
         let mut params = json!({"entities": entities_value(&draft.entities), "text_at": [at.x, at.y], "driven": true});
         // Added at once, so where Automatic placement showed it is where it goes (#29994), but
-        // only a spot chosen for this very dimension: a click in another sector of an angle,
-        // handled before the preview is laid out again, has the same key and another kind, and
-        // the previous sector's spot would make the command measure that sector (#29997 review).
-        if draft.kind(&param).is_some_and(|kind| auto_spot_is_for(&param, &kind)) {
+        // only a spot chosen for this very dimension, and for an angle in the sector clicked: a
+        // click in another sector, handled before the preview is laid out again, has the same
+        // key, and the opposite sector of two lines can have the same kind (two right angles),
+        // so the previous sector's spot would make the command measure that sector (#29997
+        // review).
+        let in_clicked_sector = |kind: &ConstraintKind, stored: Vec2| {
+            let clicked = unsolved_frame(app, kind).map(|frame| solidcraft_engine::sketch::encode_text(&frame, at));
+            clicked.is_some_and(|clicked| keeps_sector(kind, unsolved_sector(app, kind, clicked), stored))
+        };
+        if draft.kind(&param).is_some_and(|kind| auto_spot_is_for(&param, &kind, |stored| in_clicked_sector(&kind, stored))) {
             apply_auto_spot(&param, &mut params, |k| unsolved_frame(app, k));
         }
         if let Some(diameter) = draft.radial_diameter {
@@ -1762,9 +1768,10 @@ fn apply_auto_spot(key: &str, params: &mut serde_json::Value, frame_now: impl Fn
     });
 }
 
-/// Whether the spot Automatic placement keeps for `key` was chosen for a dimension of `kind`.
-fn auto_spot_is_for(key: &str, kind: &ConstraintKind) -> bool {
-    AUTO_SPOT.with(|s| s.borrow().as_ref().is_some_and(|(k, _, cached, ..)| k == key && cached == kind))
+/// Whether the spot Automatic placement keeps for `key` was chosen for a dimension of `kind`,
+/// and its stored form passes `fits`.
+fn auto_spot_is_for(key: &str, kind: &ConstraintKind, fits: impl Fn(Vec2) -> bool) -> bool {
+    AUTO_SPOT.with(|s| s.borrow().as_ref().is_some_and(|(k, stored, cached, ..)| k == key && cached == kind && fits(*stored)))
 }
 
 /// `major` or `minor` when `kind` is the distance from an ellipse's centre to the end of that
