@@ -5117,15 +5117,22 @@ impl Body {
 
     /// Whether this body and `other` share material or touch (within a fine mesh tolerance).
     pub fn meets(&self, other: &Body) -> Result<bool> {
+        self.meets_with(other, |of_other, t| if of_other { other.mesh(t) } else { self.mesh(t) })
+    }
+
+    /// [`Body::meets`], each body's contact mesh at `t` given by `mesh` (`false`: this body's,
+    /// `true`: `other`'s).
+    fn meets_with<M: std::borrow::Borrow<Mesh>>(&self, other: &Body, mesh: impl Fn(bool, &MeshTolerance) -> Result<M>) -> Result<bool> {
         self.require_brep("contact test")?;
         other.require_brep("contact test")?;
-        let tol = (self.size().max(other.size()) * 1e-4).max(1e-6);
+        let tol = contact_tolerance(self, other);
         let gap = 2.0 * tol;
         if exact_boxes_separate(self, other, gap, tol) {
             return Ok(false);
         }
-        let (a, b) = (self.mesh(&MeshTolerance::chord(tol))?, other.mesh(&MeshTolerance::chord(tol))?);
-        shell_groups::meshes_meet(&a, &b, gap)
+        let t = MeshTolerance::chord(tol);
+        let (a, b) = (mesh(false, &t)?, mesh(true, &t)?);
+        shell_groups::meshes_meet(a.borrow(), b.borrow(), gap)
     }
 
     /// The same contact test for several tools, reusing this unchanged body's
@@ -5159,6 +5166,115 @@ impl Body {
         }
         Ok(contacts)
     }
+}
+
+/// The chord of the meshes [`Body::meets`] tests `a` and `b` with: a ten-thousandth of the larger.
+fn contact_tolerance(a: &Body, b: &Body) -> f64 {
+    (a.size().max(b.size()) * 1e-4).max(1e-6)
+}
+
+/// Meshes kept at most at once by [`ContactMeshes`], in bytes.
+const CONTACT_MESH_BYTES: usize = 256 << 20;
+
+/// Contact tests ([`Body::meets`]) of many pairs among the same bodies, sharing their meshes:
+/// each body is meshed once at each chord its pairs need, rather than once for every pair it is
+/// in, and its mesh is let go after the last pair listed for it. The answers are
+/// [`Body::meets`]'s, to the bit: the meshes are the ones it makes. At most
+/// [`CONTACT_MESH_BYTES`] of meshes are kept at once; past that, a mesh serves only the pairs
+/// testing with it at that moment.
+pub struct ContactMeshes<'a> {
+    bodies: Vec<&'a Body>,
+    kept: std::sync::Mutex<ContactKept>,
+}
+
+/// The meshes a [`ContactMeshes`] keeps, by body position and chord bits.
+#[derive(Default)]
+struct ContactKept {
+    slots: std::collections::HashMap<(usize, u64), ContactSlot>,
+    bytes: usize,
+}
+
+/// One body's mesh at one chord: the listed pairs still to test with it, and the mesh once made.
+#[derive(Default)]
+struct ContactSlot {
+    left: usize,
+    mesh: std::sync::Arc<std::sync::OnceLock<Result<std::sync::Arc<Mesh>>>>,
+    bytes: usize,
+}
+
+impl<'a> ContactMeshes<'a> {
+    /// For the contact tests of `pairs`, positions in `bodies`.
+    pub fn new(bodies: Vec<&'a Body>, pairs: &[(usize, usize)]) -> Self {
+        let mut kept = ContactKept::default();
+        for key in pairs.iter().filter_map(|&(i, j)| contact_keys(&bodies, i, j)).flatten() {
+            kept.slots.entry(key).or_default().left += 1;
+        }
+        ContactMeshes { bodies, kept: std::sync::Mutex::new(kept) }
+    }
+
+    /// Whether bodies `i` and `j` meet, as [`Body::meets`] answers it. Each listed pair is
+    /// tested, or [`ContactMeshes::skip`]ped, once.
+    pub fn meets(&self, i: usize, j: usize) -> Result<bool> {
+        let (Some(&a), Some(&b)) = (self.bodies.get(i), self.bodies.get(j)) else {
+            return Err(KernelError::Invalid(format!("contact test: no bodies {i} and {j}")));
+        };
+        let r = a.meets_with(b, |of_other, t| if of_other { self.mesh(j, b, t) } else { self.mesh(i, a, t) });
+        self.skip(i, j);
+        r
+    }
+
+    /// A listed pair done with, or not tested after all: its meshes are no longer kept for it.
+    pub fn skip(&self, i: usize, j: usize) {
+        let Some(keys) = contact_keys(&self.bodies, i, j) else { return };
+        let mut kept = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for key in keys {
+            let Some(slot) = kept.slots.get_mut(&key) else { continue };
+            slot.left = slot.left.saturating_sub(1);
+            if slot.left == 0
+                && let Some(gone) = kept.slots.remove(&key)
+            {
+                kept.bytes = kept.bytes.saturating_sub(gone.bytes);
+            }
+        }
+    }
+
+    /// Body `k`'s mesh at `t`: the one kept, else made, and kept while within the budget.
+    fn mesh(&self, k: usize, body: &Body, t: &MeshTolerance) -> Result<std::sync::Arc<Mesh>> {
+        let key = (k, t.chord.to_bits());
+        let cell = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).slots.get(&key).map(|s| s.mesh.clone());
+        let Some(cell) = cell else {
+            return body.mesh(t).map(std::sync::Arc::new);
+        };
+        cell.get_or_init(|| {
+            let made = body.mesh(t).map(std::sync::Arc::new);
+            if let Ok(m) = &made {
+                let bytes = crate::mesh_cache::bytes(m);
+                let mut kept = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if kept.bytes.saturating_add(bytes) > CONTACT_MESH_BYTES {
+                    // Over the budget: the pairs testing with it now share it, later ones mesh afresh.
+                    kept.slots.remove(&key);
+                } else if let Some(slot) = kept.slots.get_mut(&key) {
+                    slot.bytes = bytes;
+                    kept.bytes = kept.bytes.saturating_add(bytes);
+                }
+            }
+            made
+        })
+        .clone()
+    }
+
+    /// The meshes kept now.
+    #[cfg(test)]
+    fn kept(&self) -> usize {
+        self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).slots.values().filter(|s| s.mesh.get().is_some()).count()
+    }
+}
+
+/// The keys ([`ContactMeshes`]) of the two meshes the pair `i`, `j` of `bodies` is tested with.
+fn contact_keys(bodies: &[&Body], i: usize, j: usize) -> Option<[(usize, u64); 2]> {
+    let (a, b) = (bodies.get(i)?, bodies.get(j)?);
+    let chord = contact_tolerance(a, b).to_bits();
+    Some([(i, chord), (j, chord)])
 }
 
 /// Whether `a` and `b`'s exact bounding boxes are separated by more than `gap` plus both contact
@@ -5500,6 +5616,10 @@ mod lump_tests;
 #[cfg(test)]
 #[path = "mesh_memo_tests.rs"]
 mod mesh_memo_tests;
+
+#[cfg(test)]
+#[path = "contact_meshes_tests.rs"]
+mod contact_meshes_tests;
 
 #[cfg(test)]
 #[path = "display_mesh_tests.rs"]
