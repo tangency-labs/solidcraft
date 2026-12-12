@@ -217,8 +217,9 @@ pub fn lies_on_conic(form: &BSplineSurface, c: &ConicSection) -> Result<bool> {
     // A control point or weight that is not a number lies on no section: checked on the whole
     // net first, since an axis the section does not read is set aside patch by patch below
     // (#30695 review).
-    if let Some(nurb) = form.gw_nurb()
-        && net_size(nurb, Vec3::ZERO).is_none()
+    if form
+        .gw_nurb()
+        .is_some_and(|nurb| net_size(nurb, Vec3::ZERO).is_none())
     {
         return Ok(false);
     }
@@ -334,7 +335,9 @@ impl ConicSection {
                 let v = x - origin;
                 let z = v.dot(axis);
                 // scaled, so a radius past sqrt(f64::MAX) does not overflow (#30695 review)
-                let rho = (v - axis * z).length_and_unit().map_or(0.0, |(length, _)| length);
+                let rho = (v - axis * z)
+                    .length_and_unit()
+                    .map_or(0.0, |(length, _)| length);
                 let at = |r: f64| {
                     first_order(
                         forms.map(|[a, b, c]| a * r + b * z + c),
