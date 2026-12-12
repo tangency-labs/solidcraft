@@ -25,7 +25,21 @@ impl StepCrossing for SolidcoreStepCrossing {
     fn read(&self, step: &str) -> Result<Brep, BackendError> {
         let read = crate::step_import(step).map_err(|e| crossing("solidcore's STEP reader", e))?;
         match read.bodies.as_slice() {
-            [one] => Ok(one.body.record().clone()),
+            [one] => {
+                // A face the reader could not build is left out of the body, which still comes in;
+                // such a body does not cross (an open sheet read whole, `refused` set, still does).
+                let left_out: Vec<&str> =
+                    read.report.issues.iter().filter(|i| i.kind == crate::step_in::IssueKind::FaceLeftOut).map(|i| i.detail.as_str()).collect();
+                if one.body.face_count() < one.file_faces || !left_out.is_empty() {
+                    let why = one
+                        .refused
+                        .clone()
+                        .or_else(|| left_out.first().map(|d| (*d).to_string()))
+                        .unwrap_or_else(|| format!("{} of the file's {} faces came in", one.body.face_count(), one.file_faces));
+                    return Err(BackendError::Exchange(format!("STEP crossing: the body came in with faces left out ({why})")));
+                }
+                Ok(one.body.record().clone())
+            }
             // Apart solids would be one record of several regions; STEP gives them as separate
             // parts, so a body crosses alone.
             many => Err(BackendError::Exchange(format!("STEP crossing: the file holds {} bodies, not one", many.len()))),
@@ -35,9 +49,7 @@ impl StepCrossing for SolidcoreStepCrossing {
     fn marks(&self, record: &Brep) -> Result<RecordMarks, BackendError> {
         let body = Body::from_record(record.clone()).map_err(|e| crossing("the record", e))?;
         let arr = |p: solidcore_record::Vec3| [p.x, p.y, p.z];
-        let faces = (0..body.face_count())
-            .map(|f| crate::surface_untrim::face_point(&body, f).map(arr).map_err(|e| crossing(&format!("a point inside face {f}"), e)))
-            .collect::<Result<_, _>>()?;
+        let faces = crate::surface_untrim::face_points(&body).map_err(|e| crossing("a point inside each face", e))?.into_iter().map(arr).collect();
         let edges = (0..body.edge_count())
             .map(|e| match crate::edge_middle(&body, e) {
                 Ok(Some(p)) => Ok(arr(p)),
@@ -52,7 +64,6 @@ impl StepCrossing for SolidcoreStepCrossing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_geom::prelude::*;
 
     fn block() -> Body {
         use solidcore_record::{Loop2, Plane, Region2, Vec2};
@@ -61,10 +72,6 @@ mod tests {
             holes: vec![],
         };
         crate::extrude(&Plane::XY, &[rect], 0.0, 30.0).unwrap().pop().unwrap()
-    }
-
-    fn near(a: [f64; 3], b: [f64; 3]) -> bool {
-        (0..3).all(|i| (a[i] - b[i]).abs() < 1e-6)
     }
 
     /// A record crosses to STEP and back as the same body: as many faces and edges, each mark of
@@ -77,25 +84,32 @@ mod tests {
         let (ours, theirs) = (SolidcoreStepCrossing.marks(&record).unwrap(), SolidcoreStepCrossing.marks(&back).unwrap());
         assert_eq!((ours.faces.len(), ours.edges.len()), (6, 12));
         assert_eq!((theirs.faces.len(), theirs.edges.len()), (6, 12));
-        // The body read back stands in for the kernel: a face mark lies on the face whose plane it
-        // is on (a point inside a box's face is on no other face's plane), an edge mark on the edge
-        // whose middle it is (a line's middle is the same whatever its parameter).
+        // The body read back stands in for the kernel: solidcore says which of its faces and
+        // edges each mark lies on.
         let back = Body::from_record(back).unwrap();
-        let on_face = |p: [f64; 3]| {
-            (0..back.face_count()).find(|&f| {
-                back.planar_face(f).is_some_and(|pl| {
-                    let n = pl.x.cross(pl.y);
-                    (solidcore_record::Vec3::new(p[0], p[1], p[2]) - pl.origin).dot(n).abs() < 1e-6
-                })
-            })
-        };
+        let at = |p: [f64; 3]| solidcore_record::Vec3::new(p[0], p[1], p[2]);
         let (faces, edges) = solidcraft_kernel_api::ids_from_marks(
             &ours,
-            |p| on_face(p).map(|i| i as u64),
-            |p| theirs.edges.iter().position(|&q| near(p, q)).map(|i| i as u64),
+            |p| back.face_at(at(p), 1e-6).map(|f| f as u64),
+            |p| back.nearest_edge(at(p), 1e-6).ok().flatten().map(|(e, _)| e as u64),
         )
         .unwrap();
         assert_eq!((faces.len(), edges.len()), (6, 12));
+    }
+
+    /// A body the reader leaves a face out of does not cross: the box with one face's plane
+    /// pointing at nothing comes in with five faces, and the crossing refuses it.
+    #[test]
+    fn a_body_with_a_face_left_out_is_refused() {
+        let step = SolidcoreStepCrossing.write(block().record()).unwrap();
+        let plane = step.find("PLANE('").expect("a box's STEP has planes");
+        let close = plane + step[plane..].find(')').unwrap();
+        let bad = format!("{}PLANE('',#999999{}", &step[..plane], &step[close..]);
+        let imp = crate::step_import(&bad).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        assert!(imp.bodies[0].body.face_count() < 6, "{:?}", imp.warnings);
+        let refused = SolidcoreStepCrossing.read(&bad);
+        assert!(matches!(&refused, Err(BackendError::Exchange(m)) if m.contains("faces left out")), "{refused:?}");
     }
 
     /// A file of no body does not cross.
