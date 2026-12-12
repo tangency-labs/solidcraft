@@ -54,6 +54,9 @@ const METHODS: &[&str] = &[
     "document.selection",
     // Read only: the design's id and revision, which the agent's tools poll to see changes.
     "document.revision",
+    // Read only: the same id and revision, then a line each time the design changes, so the
+    // agent's tools need not poll (#29607).
+    "control.subscribe",
     "engine.execute",
     "engine.batch",
     "ui.view",
@@ -410,7 +413,11 @@ pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> V
         return Verdict::Ask(tr!("ui.plugin_run_consent", entry = &entry, path = &path));
     }
     // Files, and commands that replace, reload, or close the active design.
-    let file_command = id.starts_with("file.") || id.starts_with("doc.") || matches!(id, "render.export" | "render.start" | "document.close");
+    // A library write changes files though it names none (only an id).
+    let file_command = id.starts_with("file.")
+        || id.starts_with("doc.")
+        || matches!(id, "render.export" | "render.start" | "document.close")
+        || crate::library_places::writes(id);
     // The question says which program a send to a slicer would start.
     // An app is named by its `target`: the user added it, and the question says which one starts.
     let with_slicer = |question: String| {
@@ -438,6 +445,10 @@ pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> V
     // The model leaves the machine: the user is asked, whatever the agent says about consent.
     if id == "file.open_in_easyprint" {
         return Verdict::Ask(format!("{id}, upload the model to Printables' servers (EasyPrint)"));
+    }
+    // A library write says which library and entry it changes, as a file command names its file.
+    if let Some(what) = crate::library_places::write_names(id, params) {
+        return Verdict::Ask(format!("{id}: {what}"));
     }
     // A real propagation saves every design above `path` under `root`: always a question, whatever
     // the paths look like (a relative `root` is still a folder on disk). A dry run writes nothing
@@ -981,6 +992,54 @@ mod tests {
         assert_eq!(own, Verdict::Run { change: false });
     }
 
+    /// A change to a library place names its folder, so it asks first; listing only reads, and
+    /// rescanning every place runs.
+    #[test]
+    fn library_place_changes_ask() {
+        for (id, p) in [
+            ("library.places.add", json!({"path": "/srv/lib", "kind": "library"})),
+            ("library.places.remove", json!({"path": "/srv/lib"})),
+            ("library.places.set", json!({"path": "/srv/lib", "read_only": true})),
+            ("library.places.refresh", json!({"path": "/srv/lib"})),
+        ] {
+            assert!(matches!(exec(id, p.clone()), Verdict::Ask(a) if a.contains("/srv/lib")), "{id} {p}");
+        }
+        assert_eq!(exec("library.places.list", json!({})), Verdict::Run { change: false });
+        assert_eq!(exec("library.places.refresh", json!({})), Verdict::Run { change: true });
+    }
+
+    /// A library write changes files though it names only ids, so each asks first, and its
+    /// question says what it changes; listing a library's entries only reads.
+    #[test]
+    fn library_writes_ask() {
+        let steel = json!({"kind": "material", "value": {"name": "Steel"}});
+        let long = format!("Steel\u{7}{}", "x".repeat(300));
+        for (id, p, question) in [
+            ("library.create", json!({"place": "/srv/lib", "name": "Shop"}), "library.create: /srv/lib, Shop"),
+            ("library.entry.add", json!({"library": "user.shop", "definition": steel}), "library.entry.add: user.shop, Steel"),
+            ("library.entry.add", json!({"library": "user.shop", "definition": {}}), "library.entry.add: user.shop"),
+            (
+                "library.entry.edit",
+                json!({"entry": "user.shop/material-steel", "revision": "0", "definition": steel}),
+                "library.entry.edit: user.shop/material-steel, Steel",
+            ),
+            ("library.entry.remove", json!({"entry": "user.shop/material-steel", "revision": "0"}), "library.entry.remove: user.shop/material-steel"),
+            (
+                "library.entry.copy",
+                json!({"entry": "solidcraft.builtin/material-steel", "to": "user.shop"}),
+                "library.entry.copy: solidcraft.builtin/material-steel, user.shop",
+            ),
+        ] {
+            assert_eq!(exec(id, p.clone()), Verdict::Ask(question.into()), "{id} {p}");
+        }
+        // A hostile name is shown without its control characters and cut at 200 characters.
+        let Verdict::Ask(question) = exec("library.create", json!({"place": "/srv/lib", "name": long})) else { panic!("a write asks") };
+        assert_eq!(question, format!("library.create: /srv/lib, Steel{}", "x".repeat(195)));
+        // Nothing named: the command alone, as before.
+        assert_eq!(exec("library.entry.remove", json!({})), Verdict::Ask("library.entry.remove".into()));
+        assert_eq!(exec("library.entry.list", json!({"library": "user.shop"})), Verdict::Run { change: false });
+    }
+
     /// Every registered `file.*` and `doc.*` command asks, so a new one cannot slip through by
     /// name (the read-only ones, `reads_only`, are the listed exceptions).
     #[test]
@@ -1022,6 +1081,18 @@ mod tests {
         // How a host page keeps the design (#8517) is not the agent's.
         for m in ["document.export", "document.import", "document.saved"] {
             assert!(matches!(request(m, &json!({}), 0), Verdict::Refuse(_)), "{m}");
+        }
+    }
+
+    /// #29607: the agent's tools watch the design over `control.subscribe`; it reads only, with
+    /// either reach, and its params are named fields like every other request's.
+    #[test]
+    fn the_agents_tools_may_subscribe_to_design_changes() {
+        for reach in [Reach::AppOnly, Reach::OwnFiles] {
+            for params in [json!({}), json!({"changes": true}), Value::Null] {
+                assert_eq!(request_as("control.subscribe", &params, 0, reach), Verdict::Run { change: false }, "{params}");
+            }
+            assert!(matches!(request_as("control.subscribe", &json!([true]), 0, reach), Verdict::Refuse(_)));
         }
     }
 

@@ -1115,126 +1115,36 @@ impl Surface {
         expected_param: Option<f64>,
         exact_tol: f64,
     ) -> Option<Vec3> {
-        let is_clamped_start = |knots: &[f64], order: usize| -> bool {
-            let Some(head) = knots.get(..order) else {
-                return false;
-            };
-            let Some(&k0) = head.first() else {
-                return false;
-            };
-            if expected_param.is_some_and(|t| (t - k0).abs() > crate::math::EFF_ZERO) {
-                return false;
-            }
-            head.iter().all(|&t| t == k0)
+        let (knots, degree, at_max, count) = match side {
+            NetSide::UMin => (self.u_knots(), self.p, false, self.m.checked_add(1)?),
+            NetSide::VMin => (self.v_knots(), self.q, false, self.n.checked_add(1)?),
+            NetSide::UMax => (self.u_knots(), self.p, true, self.m.checked_add(1)?),
+            NetSide::VMax => (self.v_knots(), self.q, true, self.n.checked_add(1)?),
         };
-        let is_clamped_end = |knots: &[f64], order: usize| -> bool {
-            let Some(start) = knots.len().checked_sub(order) else {
-                return false;
-            };
-            let Some(tail) = knots.get(start..) else {
-                return false;
-            };
-            let Some(&kn) = tail.last() else {
-                return false;
-            };
-            if expected_param.is_some_and(|t| (t - kn).abs() > crate::math::EFF_ZERO) {
-                return false;
-            }
-            tail.iter().all(|&t| t == kn)
-        };
-
-        let (clamped, count) = match side {
-            NetSide::UMin => (
-                is_clamped_start(self.u_knots(), self.p + 1),
-                self.m.checked_add(1)?,
-            ),
-            NetSide::VMin => (
-                is_clamped_start(self.v_knots(), self.q + 1),
-                self.n.checked_add(1)?,
-            ),
-            NetSide::UMax => (
-                is_clamped_end(self.u_knots(), self.p + 1),
-                self.m.checked_add(1)?,
-            ),
-            NetSide::VMax => (
-                is_clamped_end(self.v_knots(), self.q + 1),
-                self.n.checked_add(1)?,
-            ),
-        };
-        if !clamped || count < 2 {
-            return None;
-        }
-        let side_cpt = |idx: usize| -> Option<CPoint> {
-            match side {
+        let first = clamped_collapsed_side_cpoint(
+            knots,
+            degree,
+            at_max,
+            expected_param,
+            count,
+            |idx| match side {
                 NetSide::UMin => self.cpt(0, idx).ok(),
                 NetSide::VMin => self.cpt(idx, 0).ok(),
                 NetSide::UMax => self.cpt(self.n, idx).ok(),
                 NetSide::VMax => self.cpt(idx, self.m).ok(),
-            }
-        };
-
-        let first = side_cpt(0)?;
-        let mut rational = self.is_rational();
-        if !rational {
-            for idx in 0..count {
-                if side_cpt(idx)?.w != NOW {
-                    rational = true;
-                    break;
-                }
-            }
+            },
+            self.is_rational(),
+            CollapseBound::Tolerance(exact_tol),
+        )?;
+        if first.w == NOW {
+            Some(Vec3::new(first.x, first.y, first.z))
+        } else {
+            Some(Vec3::new(
+                first.x / first.w,
+                first.y / first.w,
+                first.z / first.w,
+            ))
         }
-        if !rational {
-            if first.z == NOZ
-                || !first.x.is_finite()
-                || !first.y.is_finite()
-                || !first.z.is_finite()
-            {
-                return None;
-            }
-            let p0 = Vec3::new(first.x, first.y, first.z);
-            for idx in 0..count {
-                let c = side_cpt(idx)?;
-                if c.z == NOZ
-                    || !c.x.is_finite()
-                    || !c.y.is_finite()
-                    || !c.z.is_finite()
-                    || (Vec3::new(c.x, c.y, c.z) - p0).length() > exact_tol
-                {
-                    return None;
-                }
-            }
-            return Some(p0);
-        }
-
-        let w0 = if first.w == NOW { 1.0 } else { first.w };
-        if first.z == NOZ || !w0.is_finite() || w0 <= 0.0 {
-            return None;
-        }
-        let p0 = Vec3::new(first.x / w0, first.y / w0, first.z / w0);
-        if !p0.x.is_finite() || !p0.y.is_finite() || !p0.z.is_finite() {
-            return None;
-        }
-        let rel_bound = 4.0 * f64::EPSILON;
-        let tol_x = exact_tol + rel_bound * p0.x.abs();
-        let tol_y = exact_tol + rel_bound * p0.y.abs();
-        let tol_z = exact_tol + rel_bound * p0.z.abs();
-        for idx in 0..count {
-            let c = side_cpt(idx)?;
-            let w = if c.w == NOW { 1.0 } else { c.w };
-            if c.z == NOZ
-                || !w.is_finite()
-                || w <= 0.0
-                || !c.x.is_finite()
-                || !c.y.is_finite()
-                || !c.z.is_finite()
-                || (c.x - w * p0.x).abs() > w * tol_x
-                || (c.y - w * p0.y).abs() > w * tol_y
-                || (c.z - w * p0.z).abs() > w * tol_z
-            {
-                return None;
-            }
-        }
-        Some(p0)
     }
 
     /// Collapsed point of each clamped natural boundary of this net, in
@@ -1248,6 +1158,200 @@ impl Surface {
             self.clamped_collapsed_side(NetSide::VMax, None, exact_tol),
         ]
     }
+}
+
+/// How strictly a clamped NURBS boundary's control points must coincide to be treated as
+/// collapsed to a single 3D point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum CollapseBound {
+    /// Exact mathematical coincidence in real arithmetic: coordinate equality on
+    /// non-rational nets, and exact projective proportionality (`x_i * w_0 == x_0 * w_i`
+    /// on every axis via [`cad_geom::exact::diff_products_sign`]) on rational nets.
+    /// Guarantees `S(s, t_e) == A` and `S_s(s, t_e) == 0` identically for interval proofs
+    /// such as `query::seam_bound::apex_cones`.
+    ExactReal,
+    /// Within `exact_tol` (Euclidean distance on non-rational nets; per-axis
+    /// `exact_tol + 4 * f64::EPSILON * |p0.a|` on rational nets, Higham 2002 §3.1
+    /// Theorem 3.1).
+    Tolerance(f64),
+}
+
+/// Shared clamped-boundary collapse check used by [`Surface::clamped_collapsed_side`] and
+/// callers holding a flat homogeneous control net (`query::curve_surface_gap::NetSurface`).
+///
+/// Returns the first boundary control point (`w == NOW` when non-rational, or positive
+/// finite `w` when rational) if the boundary end of `knots` is clamped to `degree + 1`
+/// equal knots, agrees with `expected_param` (when given) within [`EFF_ZERO`], has at
+/// least two finite 3D control points, and all control points satisfy `bound`.
+pub(crate) fn clamped_collapsed_side_cpoint(
+    knots: &[f64],
+    degree: usize,
+    at_max: bool,
+    expected_param: Option<f64>,
+    count: usize,
+    point_at: impl Fn(usize) -> Option<CPoint>,
+    is_rational_hint: bool,
+    bound: CollapseBound,
+) -> Option<CPoint> {
+    let order = degree.checked_add(1)?;
+    let clamped = if at_max {
+        let start = knots.len().checked_sub(order)?;
+        let tail = knots.get(start..)?;
+        let &kn = tail.last()?;
+        if expected_param.is_some_and(|t| (t - kn).abs() > crate::math::EFF_ZERO) {
+            return None;
+        }
+        tail.iter().all(|&t| t == kn)
+            && start
+                .checked_sub(1)
+                .and_then(|i| knots.get(i))
+                .is_some_and(|&prev| prev < kn)
+    } else {
+        let head = knots.get(..order)?;
+        let &k0 = head.first()?;
+        if expected_param.is_some_and(|t| (t - k0).abs() > crate::math::EFF_ZERO) {
+            return None;
+        }
+        head.iter().all(|&t| t == k0) && knots.get(order).is_some_and(|&next| next > k0)
+    };
+    if !clamped || count < 2 {
+        return None;
+    }
+
+    let first = point_at(0)?;
+    let mut rational = is_rational_hint;
+    if !rational {
+        for idx in 0..count {
+            if point_at(idx)?.w != NOW {
+                rational = true;
+                break;
+            }
+        }
+    }
+    if !rational {
+        if first.z == NOZ || !first.x.is_finite() || !first.y.is_finite() || !first.z.is_finite() {
+            return None;
+        }
+        let p0 = Vec3::new(first.x, first.y, first.z);
+        match bound {
+            CollapseBound::ExactReal => {
+                for idx in 1..count {
+                    let c = point_at(idx)?;
+                    if c.z == NOZ || c.x != first.x || c.y != first.y || c.z != first.z {
+                        return None;
+                    }
+                }
+            }
+            CollapseBound::Tolerance(exact_tol) => {
+                if !exact_tol.is_finite() || exact_tol < 0.0 {
+                    return None;
+                }
+                for idx in 0..count {
+                    let c = point_at(idx)?;
+                    if c.z == NOZ
+                        || !c.x.is_finite()
+                        || !c.y.is_finite()
+                        || !c.z.is_finite()
+                        || (Vec3::new(c.x, c.y, c.z) - p0).length() > exact_tol
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+        return Some(CPoint::new(first.x, first.y, first.z, NOW));
+    }
+
+    let w0 = if first.w == NOW { 1.0 } else { first.w };
+    if first.z == NOZ
+        || !w0.is_finite()
+        || w0 <= 0.0
+        || !first.x.is_finite()
+        || !first.y.is_finite()
+        || !first.z.is_finite()
+    {
+        return None;
+    }
+    let p0 = Vec3::new(first.x / w0, first.y / w0, first.z / w0);
+    if !p0.x.is_finite() || !p0.y.is_finite() || !p0.z.is_finite() {
+        return None;
+    }
+    match bound {
+        CollapseBound::ExactReal => {
+            for idx in 1..count {
+                let c = point_at(idx)?;
+                let w = if c.w == NOW { 1.0 } else { c.w };
+                if c.z == NOZ
+                    || !w.is_finite()
+                    || w <= 0.0
+                    || !c.x.is_finite()
+                    || !c.y.is_finite()
+                    || !c.z.is_finite()
+                {
+                    return None;
+                }
+                if w == w0 {
+                    if c.x != first.x || c.y != first.y || c.z != first.z {
+                        return None;
+                    }
+                } else if cad_geom::exact::diff_products_sign(c.x, w0, first.x, w) != Some(0)
+                    || cad_geom::exact::diff_products_sign(c.y, w0, first.y, w) != Some(0)
+                    || cad_geom::exact::diff_products_sign(c.z, w0, first.z, w) != Some(0)
+                {
+                    return None;
+                }
+            }
+        }
+        CollapseBound::Tolerance(exact_tol) => {
+            if !exact_tol.is_finite() || exact_tol < 0.0 {
+                return None;
+            }
+            let mut all_equal_w = true;
+            for idx in 1..count {
+                let c = point_at(idx)?;
+                let w = if c.w == NOW { 1.0 } else { c.w };
+                if w != w0 {
+                    all_equal_w = false;
+                    break;
+                }
+            }
+            if all_equal_w {
+                for idx in 1..count {
+                    let c = point_at(idx)?;
+                    if c.z == NOZ
+                        || !c.x.is_finite()
+                        || !c.y.is_finite()
+                        || !c.z.is_finite()
+                        || (Vec3::new(c.x / w0, c.y / w0, c.z / w0) - p0).length() > exact_tol
+                    {
+                        return None;
+                    }
+                }
+            } else {
+                let rel_bound = 4.0 * f64::EPSILON;
+                let tol_x = exact_tol + rel_bound * p0.x.abs();
+                let tol_y = exact_tol + rel_bound * p0.y.abs();
+                let tol_z = exact_tol + rel_bound * p0.z.abs();
+                for idx in 0..count {
+                    let c = point_at(idx)?;
+                    let w = if c.w == NOW { 1.0 } else { c.w };
+                    if c.z == NOZ
+                        || !w.is_finite()
+                        || w <= 0.0
+                        || !c.x.is_finite()
+                        || !c.y.is_finite()
+                        || !c.z.is_finite()
+                        || (c.x - w * p0.x).abs() > w * tol_x
+                        || (c.y - w * p0.y).abs() > w * tol_y
+                        || (c.z - w * p0.z).abs() > w * tol_z
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some(CPoint::new(first.x, first.y, first.z, w0))
 }
 
 /// One of the four natural boundaries of a NURBS surface net (`u = u_min`, `v = v_min`,
@@ -1806,6 +1910,150 @@ mod tests {
         .unwrap();
         assert_eq!(
             unclamped.clamped_collapsed_side(NetSide::VMin, None, 1e-10),
+            None
+        );
+    }
+
+    #[test]
+    fn clamped_collapsed_side_exact_real_projective_and_rounding_rejection() {
+        let knots = [0.0, 0.0, 1.0, 1.0];
+        let w_mid = std::f64::consts::FRAC_1_SQRT_2;
+
+        // Distinct weights representing the exact point (1, 0, 0): 1 * w_mid is exact,
+        // so projective equality holds in real arithmetic.
+        let exact_unit = [
+            CPoint::new(1.0, 0.0, 0.0, 1.0),
+            CPoint::new(w_mid, 0.0, 0.0, w_mid),
+            CPoint::new(1.0, 0.0, 0.0, 1.0),
+        ];
+        assert_eq!(
+            clamped_collapsed_side_cpoint(
+                &knots,
+                1,
+                false,
+                None,
+                exact_unit.len(),
+                |i| exact_unit.get(i).copied(),
+                true,
+                CollapseBound::ExactReal,
+            ),
+            Some(CPoint::new(1.0, 0.0, 0.0, 1.0))
+        );
+
+        // Non-binary ratio 1/3 represented with weights 3 and 6: 1*6 == 2*3 exactly.
+        let exact_third = [
+            CPoint::new(1.0, 0.0, 0.0, 3.0),
+            CPoint::new(2.0, 0.0, 0.0, 6.0),
+        ];
+        assert_eq!(
+            clamped_collapsed_side_cpoint(
+                &knots,
+                1,
+                false,
+                None,
+                exact_third.len(),
+                |i| exact_third.get(i).copied(),
+                true,
+                CollapseBound::ExactReal,
+            ),
+            Some(CPoint::new(1.0, 0.0, 0.0, 3.0))
+        );
+
+        // Far-from-origin point (100000.3, 0, 0) scaled by 1/sqrt(2): fl(x * w_mid) has a
+        // non-zero rounding tail, so S(s, t_e) is not identically constant in real
+        // arithmetic. Tolerance(0.0) accepts it via the Higham rational bound, while
+        // ExactReal refuses it so interval proofs relying on S_s(s, t_e) == 0 stay sound.
+        let x_inexact = 100_000.3_f64;
+        let rounded_far = [
+            CPoint::new(x_inexact, 0.0, 0.0, 1.0),
+            CPoint::new(x_inexact * w_mid, 0.0, 0.0, w_mid),
+        ];
+        assert!(clamped_collapsed_side_cpoint(
+            &knots,
+            1,
+            false,
+            None,
+            rounded_far.len(),
+            |i| rounded_far.get(i).copied(),
+            true,
+            CollapseBound::Tolerance(0.0),
+        )
+        .is_some());
+        assert_eq!(
+            clamped_collapsed_side_cpoint(
+                &knots,
+                1,
+                false,
+                None,
+                rounded_far.len(),
+                |i| rounded_far.get(i).copied(),
+                true,
+                CollapseBound::ExactReal,
+            ),
+            None
+        );
+
+        // Over-clamped knot vector [0, 0, 0, 1, 1] at degree 1: row 0 has zero basis support
+        // at u = 0, so the start end must not be treated as a clamped boundary under either
+        // bound (while the valid end [1, 1] preceded by 0 < 1 still passes).
+        let over_clamped = [0.0, 0.0, 0.0, 1.0, 1.0];
+        assert_eq!(
+            clamped_collapsed_side_cpoint(
+                &over_clamped,
+                1,
+                false,
+                None,
+                exact_third.len(),
+                |i| exact_third.get(i).copied(),
+                true,
+                CollapseBound::ExactReal,
+            ),
+            None
+        );
+        assert_eq!(
+            clamped_collapsed_side_cpoint(
+                &over_clamped,
+                1,
+                false,
+                None,
+                exact_third.len(),
+                |i| exact_third.get(i).copied(),
+                true,
+                CollapseBound::Tolerance(1e-9),
+            ),
+            None
+        );
+        assert_eq!(
+            clamped_collapsed_side_cpoint(
+                &over_clamped,
+                1,
+                true,
+                None,
+                exact_third.len(),
+                |i| exact_third.get(i).copied(),
+                true,
+                CollapseBound::ExactReal,
+            ),
+            Some(CPoint::new(1.0, 0.0, 0.0, 3.0))
+        );
+
+        // Equal-weight rational side uses the exact Euclidean L2 limit (no sqrt(3) box-corner
+        // loosening): (0.76e-9, 0.76e-9, 0.76e-9) has L2 norm ~1.316e-9 > 1e-9.
+        let equal_w_diag = [
+            CPoint::new(0.0, 0.0, 0.0, 1.0),
+            CPoint::new(0.76e-9, 0.76e-9, 0.76e-9, 1.0),
+        ];
+        assert_eq!(
+            clamped_collapsed_side_cpoint(
+                &knots,
+                1,
+                false,
+                None,
+                equal_w_diag.len(),
+                |i| equal_w_diag.get(i).copied(),
+                true,
+                CollapseBound::Tolerance(1e-9),
+            ),
             None
         );
     }

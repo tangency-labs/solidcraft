@@ -462,12 +462,14 @@ impl<'s> IntersectorVirtuals<'s> for SurfaceIntersector<'s> {
 
 /// The outputs of `ComputeNextPoint` that `TraceCurve` keeps between calls.
 #[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)] // step flags mirrored from NextPoint
 struct Step {
     found_good_point: bool,
     deviation: f64,
     angle_found: f64,
     clipped: bool,
     hit_boundary: bool,
+    terminal_contact: bool,
 }
 
 fn too_many(op: &'static str) -> SolidError {
@@ -1194,6 +1196,7 @@ fn trace_step<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             }
             step.clipped = n.clipped;
             step.hit_boundary = n.boundary_hit;
+            step.terminal_contact = n.terminal_contact;
             Ok(true)
         }
         Err(e) if e.is_unported_or_cancelled() => Err(e),
@@ -1302,6 +1305,7 @@ fn approach_certified<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             angle_found: 0.0,
             clipped: false,
             hit_boundary: false,
+            terminal_contact: false,
         };
         let mut fresh = TsectPnt::zeroed();
         fresh.point_type = IntersectionPointType::Unknown;
@@ -1317,7 +1321,7 @@ fn approach_certified<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 ));
             }
             let ok = trace_step(v, k, from, step_size, mid, &mut st)?;
-            if ok && st.hit_boundary {
+            if ok && (st.hit_boundary || st.terminal_contact) {
                 return Err(SolidError::intersect(
                     OP_APPROACH,
                     IntersectFailure::ApproachHitBoundary,
@@ -1496,6 +1500,7 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         angle_found: 0.0,
         clipped: false,
         hit_boundary: false,
+        terminal_contact: false,
     };
 
     // (not upstream, #26784) the stall window: where it began, its last point, its path and
@@ -1542,6 +1547,11 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         // 4d. the next point for the current step size
         if !trace_step(v, k, tsp, step_size, next, &mut st)? {
             // an error return indicates that it can never succeed
+            break;
+        }
+
+        // stop cleanly when the previous point already reached a terminal singular contact
+        if st.terminal_contact {
             break;
         }
 
@@ -2445,7 +2455,9 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                     }
                 }
             }
+            v.intersector_mut().extending_back = true;
             let backward = trace_curve_with(v, k, tsp_id, &out.curves_3d);
+            v.intersector_mut().extending_back = false;
             v.intersector_mut().extension_closes_at = None;
             v.intersector_mut().last_through_parameter = forward_last_through;
             backward?;
@@ -2836,6 +2848,7 @@ mod tests {
             angle_found: 0.0,
             clipped: false,
             hit_boundary: false,
+            terminal_contact: false,
         };
         assert_eq!(si.trace_steps_left, u64::MAX);
         si.check_trace_budget().unwrap();
@@ -3019,6 +3032,7 @@ mod tests {
                 angle_found_rad: None,
                 clipped: false,
                 boundary_hit: false,
+                terminal_contact: false,
             })
         }
 
@@ -3408,5 +3422,105 @@ mod tests {
                 },
             )),
         );
+    }
+
+    /// Regression for #30084: tracing a small torus (R = 0.2, r = 0.056) against a
+    /// bitangent Villarceau plane (normal (0.28, 0, 0.96)) crosses the interior saddle
+    /// point (-0.18432, 0, 0.05376) without reusing a stale `Singularity` flag in the
+    /// step-growth loop or reversing its tangent.
+    #[test]
+    fn trace_crosses_bitangent_torus_saddle_without_backtracking() {
+        use crate::intersect::adv_surface_intersector::AdvSurfaceIntersector;
+        use crate::surface::plane::Plane;
+        use crate::surface::surface::p2::TsectCurveType;
+        use crate::surface::surface::p4::NoObject;
+        use crate::surface::torus::{Torus, TorusOptions};
+
+        let k = &Kernel::default();
+        let torus = Surface::from(
+            Torus::new(
+                k,
+                Point3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Extent2d::from_bounds(0.0, 0.0, 360.0, 360.0),
+                0.2,
+                0.056,
+                TorusOptions::default(),
+            )
+            .unwrap(),
+        );
+        let plane = Surface::from(Plane::new(
+            Point3::ZERO,
+            Vec3::new(0.96, 0.0, -0.28),
+            Vec3::Y,
+            crate::geom::vector2d::Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-1.0, -1.0, 1.0, 1.0),
+        ));
+        let tdom = torus.natural_uv_domain_with_nurb(k).unwrap();
+        let pdom = plane.natural_uv_domain_with_nurb(k).unwrap();
+        let sols = torus
+            .global_surface_intersect(k, &tdom, &plane, &pdom, [true, true], Some(1e-5), None)
+            .unwrap();
+        let crossing_count = sols
+            .curve_types
+            .iter()
+            .filter(|&&t| t == TsectCurveType::Crossing)
+            .count();
+        let touching_count = sols
+            .curve_types
+            .iter()
+            .filter(|&&t| t == TsectCurveType::Touching)
+            .count();
+        assert_eq!(
+            (crossing_count, touching_count),
+            (6, 2),
+            "expected 6 crossing arcs and 2 touching nodes, got types {:?}",
+            sols.curve_types
+        );
+        // None of the crossing arcs may collapse to a spurious closed loop at the saddle.
+        for (idx, (c, &ty)) in sols.curves_3d.iter().zip(&sols.curve_types).enumerate() {
+            if ty == TsectCurveType::Crossing {
+                let ivl = c.natural_interval();
+                let p0 = c.evaluate_point(k, ivl.min()).unwrap();
+                let p1 = c.evaluate_point(k, ivl.max()).unwrap();
+                assert!(
+                    p0.distance(p1) > 0.1,
+                    "crossing curve {idx} must span between distinct vertices, not loop at the saddle: {p0:?} -> {p1:?}"
+                );
+            }
+        }
+
+        // Direct trace across the interior saddle: tangents stay continuously oriented
+        // (no 180-degree reversal) and the trace finishes cleanly in under 40 points.
+        let mut asi: AdvSurfaceIntersector<'_, '_, NoObject> =
+            AdvSurfaceIntersector::new(k, &torus, &tdom, &plane, &pdom, false).unwrap();
+        let uv0 = Point2::new(0.75, 0.0);
+        let p0 = torus.evaluate_point(k, uv0).unwrap();
+        let uv1 = Point2::new(p0.dot(Vec3::new(0.96, 0.0, -0.28)), p0.dot(Vec3::Y));
+        let mut sp = TsectPnt::zeroed();
+        asi.base
+            .compute_point_values(k, [uv0, uv1], &mut sp, None, None)
+            .unwrap();
+        let sid = asi.base.alloc_point(sp);
+        asi.base.trace_curve(k, sid, &[]).unwrap();
+        let pts = asi.base.curve_points();
+        assert!(
+            pts.len() >= 10 && pts.len() < 40,
+            "direct trace should cross the saddle cleanly without bouncing: {} points",
+            pts.len()
+        );
+        for pair in pts.windows(2) {
+            let a = asi.base.point(pair[0]).unwrap();
+            let b = asi.base.point(pair[1]).unwrap();
+            assert!(
+                a.crv_deriv().dot(b.crv_deriv()) > 0.0,
+                "tangent reversed between t={} and t={}: {:?} -> {:?}",
+                a.curve_parameter,
+                b.curve_parameter,
+                a.crv_deriv(),
+                b.crv_deriv()
+            );
+        }
     }
 }

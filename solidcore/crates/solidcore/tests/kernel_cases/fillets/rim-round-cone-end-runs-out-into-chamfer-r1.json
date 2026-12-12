@@ -1,0 +1,102 @@
+{
+ "case": "rim-round-cone-end-runs-out-into-chamfer-r1",
+ "area": "fillets",
+ "sources": [],
+ "what": "a plate 60 x 40 x 6 with a stadium pocket 4 deep (|x| <= 9, |y| <= 6 joined with discs r 6 about (+-9, 0)), its straight rim edges chamfered 1.5 and its round ends cut by cones r = 4.5 + z/2 about (+-9, 0), so the chamfer's top edge runs tangent into the cone's top circle at (+-9, +-7.5, 6), where the chamfer closes to a point. The +x cone's top circle (2 edges) rounded R 1, the chamfers' top edges not: at (9, +-7.5, 6) the round runs on past the vertex and out into the chamfer's plane, with no cap",
+ "calls": [
+  {
+   "inputs": [
+    "b1"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b2"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [
+        [
+         9.0,
+         7.499999999999989,
+         6.000000000000011
+        ],
+        [
+         16.5,
+         0.0,
+         6.0
+        ]
+       ],
+       "index": 13
+      },
+      {
+       "at": [
+        [
+         16.5,
+         0.0,
+         6.0
+        ],
+        [
+         9.0,
+         -7.499999999999993,
+         5.999999999999993
+        ]
+       ],
+       "index": 14
+      }
+     ],
+     "points": [
+      [
+       14.303300858899107,
+       5.3033008588991075,
+       6.000000000000001
+      ],
+      [
+       14.303300858899108,
+       -5.303300858899106,
+       6.000000000000001
+      ]
+     ],
+     "tolerance": 3.6190105030251085
+    },
+    "kind": "round",
+    "sizes": [
+     1.0,
+     1.0
+    ],
+    "turn": "auto"
+   }
+  }
+ ],
+ "bodies": {
+  "b1": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "result": [
+  {
+   "body": "Body1",
+   "made": "b2"
+  }
+ ],
+ "expected": {
+  "outcome": "solid",
+  "body_count": 1,
+  "volume_mm3": 12941.93004965,
+  "tolerance": {
+   "abs_mm": 1e-06
+  },
+  "source": "analytic",
+  "sources": [],
+  "what": "a plate 60 x 40 x 6 with a stadium pocket 4 deep (|x| <= 9, |y| <= 6 joined with discs r 6 about (+-9, 0)), its straight rim edges chamfered 1.5 and its round ends cut by cones r = 4.5 + z/2 about (+-9, 0), so the chamfer's top edge runs tangent into the cone's top circle at (+-9, +-7.5, 6), where the chamfer closes to a point. The +x cone's top circle (2 edges) rounded R 1, the chamfers' top edges not: at (9, +-7.5, 6) the round runs on past the vertex and out into the chamfer's plane, with no cap",
+  "method": "Before: V0 = 12943.675480953105, as rim-round-chamfer-edge-into-cone-edge-r1. The cone's top circle (r = 7.5 about (9, 0)) takes a torus, tube centre r = 7 + sqrt 1.25, z = 5, radius 1; its section is the corner between the top z = 6, the cone r = 4.5 + z/2 and the tube, from (7.5, 6) to the contacts (8.118034, 6) and (7.223607, 5.447214). Over the half turn x >= 9 it removes pi times the section's first moment about the axis, 1.533394189. Past each vertex (9, +-7.5, 6) the torus runs on and the part keeps what lies on the chamfer's side of its plane z = |y| - 1.5: at the angle phi past the half turn the section keeps rho >= (z + 1.5) / sin phi, up to phi = 180 deg - asin(7.5 / (7 + sqrt 1.25)) = 112.5 deg, where the top contact meets the chamfer's top edge at (5.893157, +-7.5, 6); each run-out removes 0.106018557. Integrals by adaptive Gauss-Kronrod in z = 5 + sin t and phi; the same quadrature gives 8.384950 for the plain pocket's half rim (its run-out into y = -6 and its square cap at x = -9) and 16.117150 for its whole rim. Removed 1.745431303; V = 12941.930049650. body_count 1"
+ },
+ "operation_expressible": true,
+ "expressible": true,
+ "records": "rim-round-cone-end-runs-out-into-chamfer-r1.bodies.json.gz",
+ "ungraded": [],
+ "why_not": []
+}

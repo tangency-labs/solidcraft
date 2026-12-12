@@ -1,0 +1,28 @@
+{
+  "es": {
+    "cmd.plugin.last_failure": "Último fallo del plugin",
+    "ui.midsurface.build": "Crear este par",
+    "ui.midsurface.carry_holes": "Conservar agujeros",
+    "ui.midsurface.find_pairs": "Buscar pares",
+    "ui.midsurface.find_pairs_again": "Ha cambiado el grosor máximo: pulsa Buscar pares de nuevo",
+    "ui.midsurface.found_up_to": "Pares encontrados hasta",
+    "ui.midsurface.keep_original": "Conservar el sólido",
+    "ui.midsurface.max_thickness": "Grosor máximo",
+    "ui.midsurface.no_pairs": "No se han encontrado pares de caras dentro de este grosor.",
+    "ui.midsurface.pair": "Caras {a}, {b}: {thickness}",
+    "ui.midsurface.pairs": "Pares de pared",
+    "ui.midsurface.pairs_hint": "Una tarjeta por cada par de caras a ambos lados de una pared. Un par se crea cuando su casilla está marcada. Los pares que requieren una decisión empiezan sin marcar: lee sus notas.",
+    "ui.midsurface.pick_solid": "Elige primero un sólido",
+    "ui.midsurface.stitch": "Coser las láminas",
+    "ui.midsurface.stored_pair": "Par guardado {number}",
+    "ui.midsurface.suggested": "Sugerido",
+    "ui.midsurface.suppress_holes_below": "Rellenar agujeros de hasta",
+    "ui.midsurface.tick_a_pair": "Marca al menos un par para crear",
+    "ui.midsurface.uncovered": "Al crear los pares seguros quedan {uncovered} de {faces} caras sin cubrir:",
+    "ui.midsurface.uncovered_faces": "Caras sin cubrir",
+    "ui.midsurface.wall": "Pared",
+    "ui.midsurface.wall_flat": "Plana",
+    "ui.midsurface.wall_round": "Redonda",
+    "ui.plugin_run_failed": "La última ejecución de {entry} ha fallado: {error}"
+  }
+}

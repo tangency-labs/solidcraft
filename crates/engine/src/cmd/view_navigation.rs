@@ -94,6 +94,10 @@ CommandSpec::new("view.home", "Home View", crate::checked!("view.home", home))
     .icon("home").key("Home").noundo().doc_only().any_part()
     .contract(&FIT_HOME_CONTRACT).output(output_schema_for::<FitHomeResult>)
     .params("no parameters → home orientation framing the active canvas (with a drawing open, its whole sheet); display only"),
+CommandSpec::new("view.level", "Level View", crate::checked!("view.level", level))
+    .icon("camera").noundo().doc_only().any_part()
+    .contract(&FIT_HOME_CONTRACT).output(output_schema_for::<FitHomeResult>)
+    .params("no parameters → turn a rolled view about its line of sight until up (the design's own top, when it has one) is up on the screen; keeps the direction, target, zoom and projection; display only"),
 CommandSpec::new("view.tool", "Navigation Tool", crate::checked!("view.tool", tool))
     .icon("orbit").noundo().doc_only().any_part()
     .contract(&TOOL_CONTRACT).output(output_schema_for::<ToolResult>)
@@ -210,7 +214,7 @@ CommandSpec::new("view.navigate", "Navigate View", crate::checked!("view.navigat
     .doc_only()
     .contract(&NAVIGATE_CONTRACT)
     .output(output_schema_for::<NavigateResult>)
-    .params("camera: Camera; direction?: [x,y,z] in the camera's up-axis frame; or action: left|right|up|down|clockwise|counterclockwise|turn_around|home|fit, degrees?: 0..180 (how far left|right|up|down|clockwise|counterclockwise turn; default 90), fit?: bool (frame the whole model from the new direction as well, as home does; default false); or motion: pan|orbit|zoom, delta?: [dx,dy] (pixels, each ±10000), free_orbit?: bool (orbit through poles, default false), viewport?: [width,height] (1..1000000, required for pan or pivot), pivot?: [x,y,z] (also keeps a pivot fixed across direction or turn actions), factor?: 0.05..20 (required for zoom), anchor?: [x,y,z] → camera, fit, continuous?"),
+    .params("camera: Camera; direction?: [x,y,z] in the camera's up-axis frame; or action: left|right|up|down|clockwise|counterclockwise|turn_around|level|home|fit, degrees?: 0..180 (how far left|right|up|down|clockwise|counterclockwise turn; default 90), fit?: bool (frame the whole model from the new direction as well, as home does; default false); or motion: pan|orbit|zoom, delta?: [dx,dy] (pixels, each ±10000), free_orbit?: bool (orbit through poles, default false), viewport?: [width,height] (1..1000000, required for pan or pivot), pivot?: [x,y,z] (also keeps a pivot fixed across direction or turn actions), factor?: 0.05..20 (required for zoom), anchor?: [x,y,z] → camera, fit, continuous?"),
 CommandSpec::new("view.normal_to", "Normal to Selection", crate::checked!("view.normal_to", normal_to))
         .icon("camera")
         .noundo()
@@ -384,6 +388,11 @@ fn fit(_s: &mut Session, p: &Value) -> Result<Value> {
 
 fn home(_s: &mut Session, p: &Value) -> Result<Value> {
     view_params(p, "view.home", &[])?;
+    Ok(json!({}))
+}
+
+fn level(_s: &mut Session, p: &Value) -> Result<Value> {
+    view_params(p, "view.level", &[])?;
     Ok(json!({}))
 }
 
@@ -749,6 +758,9 @@ fn navigate(_s: &mut Session, p: &Value) -> Result<Value> {
             Some("clockwise") => cam.roll = (cam.roll + step_rad).rem_euclid(std::f64::consts::TAU),
             Some("counterclockwise") => cam.roll = (cam.roll - step_rad).rem_euclid(std::f64::consts::TAU),
             Some("turn_around") => cam.rotate_in_view(cad_values::Vec3::new(0.0, std::f64::consts::PI, 0.0)),
+            // Up is up again: the roll goes, the direction stays (#29141). Roll 0 is upright in
+            // the design's own frame when it has one, as the angles are.
+            Some("level") => cam.roll = 0.0,
             Some("home") => {
                 cam.set_view(StandardView::Iso);
                 fit = true;
@@ -1375,6 +1387,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #29141: Level turns a rolled view about its line of sight until up is up. It looks the
+    /// same way at the same point from as far, and an upright view stays as it is.
+    #[test]
+    fn level_stands_a_rolled_view_upright_and_keeps_where_it_looks() {
+        let mut s = Session::default();
+        for (yaw, pitch, roll) in [(0.8, 0.6, 0.4), (-0.5, -0.3, 1.7), (2.0, 1.2, std::f64::consts::PI), (0.3, 0.2, 0.0)] {
+            let cam = Camera { yaw, pitch, roll, target: Vec3::new(5.0, -3.0, 2.0), distance: 120.0, ..Camera::default() };
+            let reply = s.execute("view.navigate", &json!({"camera": cam, "action": "level"})).unwrap();
+            let to: Camera = serde_json::from_value(reply["camera"].clone()).unwrap();
+            assert_eq!(to.roll, 0.0, "upright from {cam:?}");
+            assert!((to.back() - cam.back()).len() < 1e-12, "same direction from {cam:?}");
+            assert_eq!((to.target, to.distance, to.fov, to.yaw, to.pitch), (cam.target, cam.distance, cam.fov, cam.yaw, cam.pitch));
+        }
+        assert_eq!(s.execute("view.level", &json!({})).unwrap(), json!({}));
+        assert!(s.execute("view.level", &json!({"roll": 1})).is_err(), "no parameters");
+        assert!(s.undo.is_empty(), "display only");
     }
 
     #[test]

@@ -6255,3 +6255,67 @@ mod line_batch {
         }
     }
 }
+
+/// A line from the origin held perpendicular to an exact horizontal line is exactly vertical,
+/// however the profile tied to its far end was drawn. LM stops once every residual is below
+/// its tolerance, and a perpendicular's residual has no length in it: it left the line
+/// 1.6e-10 rad off vertical, so a revolve about it came out tilted (#30677). A Vertical line
+/// in its place, and the profile drawn at its solved size, are the controls.
+#[test]
+fn a_line_perpendicular_to_an_exact_horizontal_one_is_exactly_vertical() {
+    use ConstraintKind::*;
+    // The far end of the axis line, solved from a square ring section drawn `off` from its
+    // size, its axis held perpendicular to the horizontal line or vertical.
+    let axis_end = |off: f64, perpendicular: bool| {
+        let mut sk = Sketch::new();
+        let base = sk.add_line(v(0.0, 0.0), v(20.0, 0.0), None, None, None).unwrap();
+        let axis = sk.add_line(v(0.0, 0.0), v(0.0, -12.0), None, None, None).unwrap();
+        let [b0, b1] = [sk.curves[base].kind.point_ids()[0], sk.curves[base].kind.point_ids()[1]];
+        let [a0, a1] = [sk.curves[axis].kind.point_ids()[0], sk.curves[axis].kind.point_ids()[1]];
+        let corners = [v(5.0 + off, -2.0 - off), v(15.0 - off, -2.0 - off), v(15.0 - off, -12.0 + off), v(5.0 + off, -12.0 + off)];
+        let top = sk.add_line(corners[0], corners[1], None, None, None).unwrap();
+        let right = sk.add_line(corners[1], corners[2], sk.curves[top].kind.point_ids().get(1).copied(), None, None).unwrap();
+        let bottom = sk.add_line(corners[2], corners[3], sk.curves[right].kind.point_ids().get(1).copied(), None, None).unwrap();
+        let left = sk
+            .add_line(
+                corners[3],
+                corners[0],
+                sk.curves[bottom].kind.point_ids().get(1).copied(),
+                sk.curves[top].kind.point_ids().first().copied(),
+                None,
+            )
+            .unwrap();
+        let top_start = sk.curves[top].kind.point_ids()[0];
+        let [bottom_start, bottom_end] = [sk.curves[bottom].kind.point_ids()[0], sk.curves[bottom].kind.point_ids()[1]];
+        let held = if perpendicular { Perpendicular { a: axis, b: base } } else { Vertical { l: axis } };
+        for kind in [
+            Coincident { p: b0, q: 0 },
+            Coincident { p: a0, q: 0 },
+            Horizontal { l: base },
+            Distance { p: b0, q: b1, value: 20.0 },
+            held,
+            Horizontal { l: top },
+            Vertical { l: right },
+            Horizontal { l: bottom },
+            Vertical { l: left },
+            PointLineDistance { p: top_start, l: axis, value: 5.0 },
+            PointLineDistance { p: top_start, l: base, value: 2.0 },
+            HorizontalPoints { p: bottom_end, q: a1 },
+            Equal { a: top, b: right },
+            PointLineDistance { p: bottom_start, l: base, value: 12.0 },
+        ] {
+            sk.add_constraint(kind, None).unwrap();
+        }
+        let rep = solve(&mut sk);
+        assert!(rep.ok() && rep.dof == 0, "{rep:?}");
+        sk.points[a1].pos
+    };
+    for (off, perpendicular) in [(0.5, true), (0.5, false), (0.0, true)] {
+        let end = axis_end(off, perpendicular);
+        // Solved to rounding: every residual below 64 units in the last place of the largest
+        // coordinate (20), so the cosine is too and the 12 mm line's end is within 12 times that
+        // of x = 0 (3.4e-12; LM stopping at its tolerance of 1e-9 left it 8.9e-11 off).
+        let rounding = 12.0 * 20.0 * 64.0 * f64::EPSILON;
+        assert!(end.x.abs() < rounding && (end.y + 12.0).abs() < rounding, "off {off}, perpendicular {perpendicular}: {end:?}");
+    }
+}

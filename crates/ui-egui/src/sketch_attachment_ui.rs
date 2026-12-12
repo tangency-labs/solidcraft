@@ -63,6 +63,11 @@ pub struct Draft {
     /// The plane or face picked in the view that the Plane field last took (#12540): a new pick
     /// fills the field, one that was already selected when the panel opened does not.
     taken: Option<Sel>,
+    /// The face or plane the sketch is built on now, as the view lights it until a new plane is
+    /// chosen (#30297). Found again only when the design changes ([`Draft::current_at`]).
+    current: Vec<Sel>,
+    /// The session revision `current` was found at.
+    current_at: u64,
 }
 
 impl Draft {
@@ -83,6 +88,8 @@ impl Draft {
             flip: Flip::Auto,
             offset: String::new(),
             taken: picked_plane(app),
+            current: current_plane(app, sketch),
+            current_at: app.session.revision,
         }
     }
 
@@ -138,6 +145,93 @@ impl Draft {
 /// The Offset field's hint while it is empty: zero in the design's unit, "0 mm" or "0 in".
 pub(crate) fn offset_hint(doc: &Document) -> String {
     crate::length_input::default(doc, "0")
+}
+
+/// What the view lights while the panel is open (#30297): the face or plane the sketch is built
+/// on now, so the user sees where the sketch is before choosing where it goes. Nothing once a new
+/// plane is chosen: the selection and the preview show that one.
+pub(crate) fn highlighted(app: &SolveApp) -> Vec<Sel> {
+    match app.tree.redefine_draft.as_ref() {
+        Some(draft) if app.tree.redefine == Some(draft.sketch) && draft.candidate.is_none() => draft.current.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// The face or plane sketch `sketch` is built on, as the view lights it: through any offset,
+/// turn or flip to the plane they start from. An origin plane of the design, a construction
+/// plane, or the face a sketch is attached to as the shown model has it now. Empty for other
+/// planes, which have nothing of their own drawn in the view, and for a face that is gone.
+fn current_plane(app: &SolveApp, sketch: u64) -> Vec<Sel> {
+    let Some(feature) = app.session.doc.feature(sketch) else { return Vec::new() };
+    let FeatureKind::Sketch { plane, .. } = &feature.kind else { return Vec::new() };
+    let mut base = plane;
+    for _ in 0..8 {
+        match base {
+            PlaneRef::Offset { base: b, .. }
+            | PlaneRef::Flipped { base: b, .. }
+            | PlaneRef::AtAngle { base: b, .. }
+            | PlaneRef::ThroughPoint { base: b, .. } => base = b.as_ref(),
+            _ => break,
+        }
+    }
+    match base {
+        // A component's own origin planes are not the design's, which are the ones drawn. The
+        // view draws them as XY, XZ and YZ; a sketch may keep an alias (`TOP`).
+        PlaneRef::Origin { name } if feature.component == 0 => {
+            let drawn = match name.trim().to_ascii_uppercase().as_str() {
+                "XY" | "TOP" => "XY",
+                "XZ" | "FRONT" => "XZ",
+                "YZ" | "RIGHT" => "YZ",
+                _ => return Vec::new(),
+            };
+            vec![Sel::Plane { name: drawn.into(), feature: None }]
+        }
+        PlaneRef::Construction { feature: id, .. } => solidcraft_engine::view::construction_planes(&app.session)
+            .into_iter()
+            .find(|(plane, _, _)| *plane == id.0)
+            .map(|(plane, name, _)| Sel::Plane { name, feature: Some(plane) })
+            .into_iter()
+            .collect(),
+        PlaneRef::Face { anchor: Some(anchor), .. } => anchored_faces(app, anchor),
+        _ => Vec::new(),
+    }
+}
+
+/// The faces an exact attachment holds on the bodies of its own placement, found by the
+/// attachment's identity as the model is now, as the sketch finds them
+/// ([`solidcraft_engine::doc::Document::anchored_body`]): on the body it was attached on while
+/// that body has the face, else on the one piece a join split off that took it. The whole model,
+/// not the bodies meshed so far while a design opens. That lookup includes the cap an edit of
+/// its sketch replaced ([`solidcraft_engine::doc::Document::anchored_face_indices`]'s note),
+/// which the sketch is placed on too, so it is lit. Empty when the sketch keeps only its saved
+/// plane: no face holds it then, and nothing is lit rather than a guess.
+fn anchored_faces(app: &SolveApp, anchor: &solidcraft_engine::doc::FaceAnchor) -> Vec<Sel> {
+    let doc = app.session.placed_document();
+    let placement: std::collections::HashSet<String> = doc
+        .body_frames_with_source(&app.session.model.state())
+        .into_iter()
+        .filter(|(_, _, _, path, _)| *path == anchor.path)
+        .map(|(world, _, _, _, _)| world)
+        .collect();
+    let world = crate::open_meshing::session_world(&app.session);
+    let target = &anchor.target;
+    let faces = |body: &solidcraft_engine::doc::ModelBody| doc.anchored_face_indices(&world, body, target).ok().map(|(indices, _)| indices);
+    let ours: Vec<&solidcraft_engine::doc::ModelBody> = world.bodies.iter().filter(|body| placement.contains(&body.name)).collect();
+    let found = ours.iter().filter(|body| body.definition_name() == target.body).find_map(|body| Some((*body, faces(body)?))).or_else(|| {
+        let mut pieces = ours.iter().filter(|body| body.definition_name() != target.body).filter_map(|body| Some((*body, faces(body)?)));
+        match (pieces.next(), pieces.next()) {
+            (Some(piece), None) => Some(piece),
+            _ => None,
+        }
+    });
+    let Some((body, indices)) = found else { return Vec::new() };
+    indices
+        .into_iter()
+        .map(|index| {
+            let point = solidcraft_engine::doc::face_anchor::face_centroid(body, &[index]).unwrap_or(Vec3::ZERO);
+            Sel::Face { body: body.name.clone(), index, point }
+        })
+        .collect()
 }
 
 pub fn clear(app: &mut SolveApp) {
@@ -217,9 +311,18 @@ pub(crate) fn plane_description(doc: &solidcraft_engine::doc::Document, plane: &
             PlaneRef::Sketch { sketch } => {
                 doc.feature(sketch.0).map(|f| f.name.clone()).unwrap_or_else(|| tr!("sketch_panel.plane_fixed").to_owned())
             }
-            PlaneRef::Offset { base: b, distance } => tr!("sketch_panel.plane_offset", plane = &base(b), distance = distance),
+            // A bare number is millimetres, as the design keeps it: shown with its unit (#30297).
+            PlaneRef::Offset { base: b, distance } => {
+                tr!("sketch_panel.plane_offset", plane = &base(b), distance = &crate::length_input::stored(doc, distance.as_str()))
+            }
             PlaneRef::AtAngle { base: b, angle, .. } => tr!("sketch_panel.plane_angle", plane = &base(b), angle = angle),
             PlaneRef::Flipped { base: b, .. } => tr!("sketch_panel.plane_flipped", plane = &base(b)),
+            // A face a sketch is attached to: its body, and the placement holding it when the body
+            // is inside a component (#30297).
+            PlaneRef::Face { anchor: Some(anchor), .. } if anchor.path.is_empty() => tr!("sketch_panel.plane_face", body = &anchor.target.body),
+            PlaneRef::Face { anchor: Some(anchor), .. } => {
+                tr!("sketch_panel.plane_face_in", body = &anchor.target.body, path = &solidcraft_engine::doc::project::path_label(doc, &anchor.path))
+            }
             _ => tr!("sketch_panel.plane_fixed").to_owned(),
         }
     }
@@ -283,15 +386,25 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let side = crate::frame::Side::Right;
     let top = crate::shell::panel_top(app, viewport, viewport.bottom(), side);
-    let docked = egui::pos2(side.anchor_x(viewport), top);
+    let edge = egui::pos2(side.anchor_x(viewport), top);
     let moved = crate::frame::dock_offset(ctx, "sc_redefine");
     let drag_bounds = crate::shell::tool_drag_rect(app, viewport);
+    let by_bar = crate::dialogs::bar_docked(
+        app,
+        ctx,
+        "sketch.redefine",
+        egui::Id::unique("sc_redefine"),
+        drag_bounds,
+        egui::vec2(crate::frame::DIALOG_MIN_W, 200.0),
+    );
+    let docked = by_bar.map_or(edge, |b| b.at);
+    let card_room = by_bar.filter(|_| moved == egui::Vec2::ZERO).map_or(drag_bounds, |b| b.room);
     let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
     let frame = ui_kit::Panel::feature_frame(ctx, app.ui.layout, side);
     let spec = solidcraft_engine::find_command("sketch.redefine");
     let command = spec.as_ref().map_or("", |s| solidcraft_ui_text::tr_command(s.id, s.label));
     let title = tr!("sketch_panel.redefine_title", command = command, name = name);
-    let panel = ui_kit::Panel::new(&title, egui::Id::unique("sc_redefine"), anchor, drag_bounds, side, frame);
+    let panel = ui_kit::Panel::new(&title, egui::Id::unique("sc_redefine"), anchor, card_room, side, frame);
     use crate::tool_form::host::{ToolActions, ToolHeader, ToolHost};
     let header = ToolHeader { icon: spec.as_ref().map_or("", |s| s.icon), title: &title };
     let host =
@@ -307,6 +420,11 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         apply |= action == ui_kit::Action::Ok;
     });
     app.viewport.dialog_rect = response.filter(|_| painted).map(|r| r.response.rect);
+    crate::dialogs::settle_bar_docked(ctx, by_bar, moved, app.viewport.dialog_rect);
+    if let (Some(by), Some(rect)) = (crate::frame::dock_dropped(ctx, "sc_redefine"), app.viewport.dialog_rect) {
+        let offset = crate::frame::dock_offset(ctx, "sc_redefine");
+        crate::dialogs::bar_drop(app, ctx, ("sketch.redefine", "sc_redefine"), drag_bounds, rect.translate(by), offset, docked - edge);
+    }
     if let Some(rect) = app.viewport.dialog_rect {
         crate::scenario::publish_rect("dialog:outer", rect);
         crate::scenario::publish_rect("dialog:card", rect);
@@ -333,15 +451,24 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
 /// The same attachment choices and draft transitions for every tool host.
 pub(crate) fn fields(app: &SolveApp, draft: &mut Draft, host: &mut impl ToolBody) {
     let sketch = draft.sketch;
+    // An undo or a rebuild while the panel is open can move or renumber the lit face. Not while a
+    // new plane is chosen, when nothing is lit and the preview changes the design.
+    if draft.candidate.is_none() && draft.current_at != app.session.revision {
+        draft.current = current_plane(app, sketch);
+        draft.current_at = app.session.revision;
+    }
     let status = attachment(app, sketch);
     let name = app.session.doc.feature(sketch).map(|feature| feature.name.as_str()).unwrap_or("Sketch");
     let selected = app.session.selection.iter().find(|selection| matches!(selection, Sel::Face { .. })).cloned();
     const HELP: &str = "Choose a new plane. Sketch geometry and dimensions stay unchanged in its two-dimensional coordinates.";
     render(host, [Field::hint("tool", solidcraft_ui_text::tr_label(HELP))]);
     let saved_plane = match &status {
-        FaceAttachmentStatus::Healthy { plane, target, path } => {
-            let attached = tr!("sketch_panel.attached", body = &target.body, path = &path_label(app, path));
-            render(host, [Field::value("attachment", "Attachment", &attached)]);
+        // Where the sketch is, in the words the other planes get: "A face of Body1, offset by
+        // 10 mm" (#30297), instead of the body and its placement path.
+        FaceAttachmentStatus::Healthy { plane, .. } => {
+            if let Some(FeatureKind::Sketch { plane: on, .. }) = app.session.doc.feature(sketch).map(|f| &f.kind) {
+                render(host, [Field::value("current_plane", "Current plane", &plane_description(&app.session.doc, on))]);
+            }
             Some(*plane)
         }
         FaceAttachmentStatus::Lost { message, repair_plane } => {
@@ -435,6 +562,9 @@ pub(crate) fn fields(app: &SolveApp, draft: &mut Draft, host: &mut impl ToolBody
     // (#30098), without changing what the field holds.
     let no_offset = offset_hint(&app.session.doc);
     host.show([Field::expr("redefine_offset", tr!("constrain.offset"), &mut draft.offset, &no_offset)]);
+    // The field is the new offset, not the sketch's current one, which the Current plane row
+    // gives: its "0 mm" read as where the sketch is now (#30297).
+    render(host, [Field::hint("offset_from_new", tr!("sketch_panel.offset_from_new"))]);
     if draft.offset != before {
         draft.error = None;
     }

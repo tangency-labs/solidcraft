@@ -601,7 +601,8 @@ fn near_edges(
         let mut last_edge = None;
         for (ei, si) in near {
             let Some(e) = m.edges.get(ei) else { continue };
-            if !m.edge_pickable(ei) {
+            let pickable = m.edge_pickable(ei);
+            if !pickable && !crate::viewport::seam_ends_are_vertices(&m, ei) {
                 continue;
             }
             if last_edge != Some(ei) {
@@ -622,7 +623,7 @@ fn near_edges(
                     }
                 }
             }
-            if frame_ghosted {
+            if frame_ghosted || !pickable {
                 continue;
             }
             let (Some(p0), Some(p1)) = (e.get(si).map(|p| at(*p)), e.get(si + 1).map(|p| at(*p))) else { continue };

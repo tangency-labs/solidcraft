@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use solidcraft_doc::persistent_name::FaceName;
-use solidcraft_doc::{Document, FeatureKind, ModelBody};
+use solidcraft_doc::{Document, FeatureKind, ModelBody, ThreadInfo};
 use solidcraft_feature_holes::hole_stacks_data::Options;
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
@@ -187,6 +187,17 @@ fn holes(s: &mut Session, p: &Value) -> Result<Value> {
     if st.bodies.len() > MAX_BODIES && only.is_none() {
         return Err(bad(cmd, format!("at most {MAX_BODIES} bodies (pass `body`)")));
     }
+    let mut body_threads: HashMap<&str, Vec<(&ThreadInfo, bool)>> = HashMap::new();
+    for t in &st.threads {
+        if t.internal {
+            body_threads.entry(t.body.as_str()).or_default().push((t, false));
+        }
+    }
+    for t in st.modelled_threads.values().flatten() {
+        if t.internal {
+            body_threads.entry(t.body.as_str()).or_default().push((t, true));
+        }
+    }
     let mut found = Vec::new();
     let mut unchecked = Vec::new();
     for b in st.bodies.iter().filter(|b| only.is_none_or(|n| b.name == n)) {
@@ -194,7 +205,8 @@ fn holes(s: &mut Session, p: &Value) -> Result<Value> {
             unchecked.push(Unchecked { body: b.name.clone(), reason: "mesh body: not checked".into() });
             continue;
         }
-        match body_holes(&s.doc, b, tolerance) {
+        let threads = body_threads.get(b.name.as_str()).map_or(&[][..], Vec::as_slice);
+        match body_holes(&s.doc, b, threads, tolerance) {
             Ok(v) => found.extend(v),
             Err(reason) => unchecked.push(Unchecked { body: b.name.clone(), reason }),
         }
@@ -229,7 +241,7 @@ fn holes(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The holes of one body, in coordinate order; the reason when the kernel can't read it.
-fn body_holes(doc: &Document, b: &ModelBody, tolerance: f64) -> std::result::Result<Vec<Found>, String> {
+fn body_holes(doc: &Document, b: &ModelBody, threads: &[(&ThreadInfo, bool)], tolerance: f64) -> std::result::Result<Vec<Found>, String> {
     let options = Options { touching: 0.05, axis_tolerance: 0.1, slots: false, diameters: Vec::new() };
     let read = solidcraft_feature_holes::hole_stacks_route::hole_stacks(&[b.body.record()], &options).map_err(|e| e.to_string())?;
     // One body makes no stack: every bore is a lone one.
@@ -244,7 +256,7 @@ fn body_holes(doc: &Document, b: &ModelBody, tolerance: f64) -> std::result::Res
     let runs: Vec<Run> = coaxial_groups(&bores).iter().filter_map(|members| Run::of(&bores, members)).collect();
     let classes = EndClasses::of(&b.body, &faces, &runs);
     let mut sources = Sources::default();
-    let mut found: Vec<Found> = runs.iter().filter_map(|run| one_hole(doc, b, &faces, run, &classes, tolerance, &mut sources)).collect();
+    let mut found: Vec<Found> = runs.iter().filter_map(|run| one_hole(doc, b, &faces, run, &classes, threads, tolerance, &mut sources)).collect();
     found.sort_by(|a, c| {
         let (p, q) = (a.hole.center, c.hole.center);
         p[0].total_cmp(&q[0]).then(p[1].total_cmp(&q[1])).then(p[2].total_cmp(&q[2]))
@@ -387,6 +399,7 @@ fn one_hole(
     faces: &BodyFaces,
     laid: &Run,
     classes: &EndClasses,
+    threads: &[(&ThreadInfo, bool)],
     tolerance: f64,
     sources: &mut Sources,
 ) -> Option<Found> {
@@ -423,8 +436,8 @@ fn one_hole(
         .fold(0.0, f64::max);
     let deviation = host_deviation(b, faces, entry, into, widest);
     let (source_feature, thread) = match source_of(doc, b, narrowest, sources) {
-        Some((f, t)) => (Some(f), t),
-        None => (None, None),
+        Some((f, t)) => (Some(f), t.or_else(|| thread_from_state(threads, entry, into, hi - lo))),
+        None => (None, thread_from_state(threads, entry, into, hi - lo)),
     };
     let hole = Hole {
         body: b.name.clone(),
@@ -638,6 +651,28 @@ fn source_of(doc: &Document, b: &ModelBody, bore: &Bore, sources: &mut Sources) 
     Some((SourceFeature { id, name: feature.name.clone() }, thread))
 }
 
+/// Fallback thread lookup from the evaluated world state's internal thread records (linked bodies,
+/// mirrored/patterned bodies, or separate `solid.thread` features whose bore has no local
+/// `FeatureKind::Hole` in the active timeline).
+fn thread_from_state(threads: &[(&ThreadInfo, bool)], entry: Vec3, into: Vec3, depth: f64) -> Option<HoleThread> {
+    let hole_axis = (arr(entry), arr(into), (0.0, depth));
+    let (best, modeled) = threads
+        .iter()
+        .filter_map(|&(t, modeled)| {
+            let thread_axis = (t.axis_point.into(), t.axis.vec().into(), (t.start, t.end));
+            let overlap = solidcraft_kernel::coaxial_overlap(hole_axis, thread_axis, COAXIAL_MM, 1e-3);
+            (overlap > 1e-6).then_some((overlap, t, modeled))
+        })
+        .max_by(|(a, _, _), (b, _, _)| a.total_cmp(b))
+        .map(|(_, t, modeled)| (t, modeled))?;
+    let hand = match best.hand {
+        solidcraft_doc::thread_forms::ThreadHand::Right => "right",
+        solidcraft_doc::thread_forms::ThreadHand::Left => "left",
+        solidcraft_doc::thread_forms::ThreadHand::Both => "both",
+    };
+    Some(HoleThread { designation: best.designation.clone(), hand: hand.into(), class: best.class.clone(), modeled })
+}
+
 /// The ends of a body's holes classified in one batch answer as the calls a point made before
 /// (#28827). Here rather than in `tests/unit/cmd/holes_tests.rs`: they switch and count the
 /// private classification path.
@@ -814,7 +849,7 @@ mod backing_face_tests {
         let st = s.world_state().unwrap();
         let (mut old, mut new) = (0, 0);
         for b in &st.bodies {
-            let found = body_holes(&s.doc, b, DEFAULT_ANGLE_TOLERANCE_DEG).unwrap();
+            let found = body_holes(&s.doc, b, &[], DEFAULT_ANGLE_TOLERANCE_DEG).unwrap();
             let faces = BodyFaces::of(&b.body);
             for (entry, into, r) in probes(b, &found) {
                 calls();

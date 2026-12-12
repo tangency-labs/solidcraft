@@ -1,0 +1,1 @@
+offset: Delete Face also removes the faces a pick leaves standing with nothing to close against, so a pick it refused now builds (#16449)

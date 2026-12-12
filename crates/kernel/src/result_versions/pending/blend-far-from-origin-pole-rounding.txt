@@ -1,1 +1,0 @@
-blend: account for rational pole coordinate rounding in Surface::find_singularities so corner rounds far from the origin pass validation (#29999)

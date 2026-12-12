@@ -1,0 +1,594 @@
+{
+ "cases": [
+  {
+   "name": "sector300_r10_start_on",
+   "note": "SolidCraft issue 29256: a 300 degree face starting a sliver off the quarter line at 0",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 10.0,
+    "v": [
+     0.0,
+     2.0
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     0.0,
+     300.0
+    ],
+    "u_off": [
+     0.0,
+     0.0
+    ]
+   }
+  },
+  {
+   "name": "sector300_r10_start_after_1e-12",
+   "note": "SolidCraft issue 29256: a 300 degree face starting a sliver off the quarter line at 0",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 10.0,
+    "v": [
+     0.0,
+     2.0
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     0.0,
+     300.0
+    ],
+    "u_off": [
+     1e-12,
+     1e-12
+    ]
+   }
+  },
+  {
+   "name": "sector300_r10_start_before_1e-12",
+   "note": "SolidCraft issue 29256: a 300 degree face starting a sliver off the quarter line at 0",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 10.0,
+    "v": [
+     0.0,
+     2.0
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     0.0,
+     300.0
+    ],
+    "u_off": [
+     -1e-12,
+     -1e-12
+    ]
+   }
+  },
+  {
+   "name": "sector300_r10_start_after_1e-10",
+   "note": "SolidCraft issue 29256: a 300 degree face starting a sliver off the quarter line at 0",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 10.0,
+    "v": [
+     0.0,
+     2.0
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     0.0,
+     300.0
+    ],
+    "u_off": [
+     1e-10,
+     1e-10
+    ]
+   }
+  },
+  {
+   "name": "sector300_r10_start_before_1e-10",
+   "note": "SolidCraft issue 29256: a 300 degree face starting a sliver off the quarter line at 0",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 10.0,
+    "v": [
+     0.0,
+     2.0
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     0.0,
+     300.0
+    ],
+    "u_off": [
+     -1e-10,
+     -1e-10
+    ]
+   }
+  },
+  {
+   "name": "sector300_r10_start_after_1e-8",
+   "note": "SolidCraft issue 29256: a 300 degree face starting a sliver off the quarter line at 0",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 10.0,
+    "v": [
+     0.0,
+     2.0
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     0.0,
+     300.0
+    ],
+    "u_off": [
+     1e-08,
+     1e-08
+    ]
+   }
+  },
+  {
+   "name": "sector300_r10_start_before_1e-8",
+   "note": "SolidCraft issue 29256: a 300 degree face starting a sliver off the quarter line at 0",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 10.0,
+    "v": [
+     0.0,
+     2.0
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     0.0,
+     300.0
+    ],
+    "u_off": [
+     -1e-08,
+     -1e-08
+    ]
+   }
+  },
+  {
+   "name": "sector300_r10_start_after_5e-8",
+   "note": "SolidCraft issue 29256: a 300 degree face starting a sliver off the quarter line at 0",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 10.0,
+    "v": [
+     0.0,
+     2.0
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     0.0,
+     300.0
+    ],
+    "u_off": [
+     5e-08,
+     5e-08
+    ]
+   }
+  },
+  {
+   "name": "sector300_r10_start_before_5e-8",
+   "note": "SolidCraft issue 29256: a 300 degree face starting a sliver off the quarter line at 0",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 10.0,
+    "v": [
+     0.0,
+     2.0
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     0.0,
+     300.0
+    ],
+    "u_off": [
+     -5e-08,
+     -5e-08
+    ]
+   }
+  },
+  {
+   "name": "sector300_r10_end_past_1e-10",
+   "note": "SolidCraft issue 29256: a 300 degree face ending a sliver off the quarter line four quarters on",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 10.0,
+    "v": [
+     0.0,
+     2.0
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     60.0,
+     360.0
+    ],
+    "u_off": [
+     1e-10,
+     1e-10
+    ]
+   }
+  },
+  {
+   "name": "sector300_r10_end_past_1e-8",
+   "note": "SolidCraft issue 29256: a 300 degree face ending a sliver off the quarter line four quarters on",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 10.0,
+    "v": [
+     0.0,
+     2.0
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     60.0,
+     360.0
+    ],
+    "u_off": [
+     1e-08,
+     1e-08
+    ]
+   }
+  },
+  {
+   "name": "sector300_r10_end_before_1e-10",
+   "note": "SolidCraft issue 29256: a 300 degree face ending a sliver off the quarter line four quarters on",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 10.0,
+    "v": [
+     0.0,
+     2.0
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     60.0,
+     360.0
+    ],
+    "u_off": [
+     -1e-10,
+     -1e-10
+    ]
+   }
+  },
+  {
+   "name": "sector300_r10_end_before_1e-8",
+   "note": "SolidCraft issue 29256: a 300 degree face ending a sliver off the quarter line four quarters on",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 10.0,
+    "v": [
+     0.0,
+     2.0
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     60.0,
+     360.0
+    ],
+    "u_off": [
+     -1e-08,
+     -1e-08
+    ]
+   }
+  },
+  {
+   "name": "rim330_r30_end_past_0.02deg_tol0.02",
+   "note": "SolidCraft issue 29256: a wide sliver keeps the frame: topology_tests a_rim_arc_that_ends_within_the_tolerance_past_a_quarter_line_has_a_form_of_one_turn",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 30.0,
+    "v": [
+     0.0,
+     18.0
+    ],
+    "tolerance": 0.02,
+    "u_deg": [
+     30.02,
+     360.02
+    ],
+    "u_off": [
+     0.0,
+     0.0
+    ]
+   }
+  },
+  {
+   "name": "wedge300_r10_end_past_1e-4_tol0.02",
+   "note": "SolidCraft issue 29256: a wide sliver keeps the frame: topology_tests a_corner_off_a_face_where_it_ends_on_its_seam_is_on_the_face_and_its_trims_in_its_domain",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 10.0,
+    "v": [
+     0.0,
+     5.0
+    ],
+    "tolerance": 0.02,
+    "u_deg": [
+     -120.0,
+     180.0
+    ],
+    "u_off": [
+     0.0,
+     0.0001
+    ]
+   }
+  },
+  {
+   "name": "sector300_r0.3_start_on",
+   "note": "SolidCraft issue 29256: a small radius",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 0.3,
+    "v": [
+     0.0,
+     0.035
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     0.0,
+     300.0
+    ],
+    "u_off": [
+     0.0,
+     0.0
+    ]
+   }
+  },
+  {
+   "name": "sector300_r0.3_start_before_1e-10",
+   "note": "SolidCraft issue 29256: a small radius",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 0.3,
+    "v": [
+     0.0,
+     0.035
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     0.0,
+     300.0
+    ],
+    "u_off": [
+     -1e-10,
+     -1e-10
+    ]
+   }
+  },
+  {
+   "name": "sector300_r0.3_start_before_1e-8",
+   "note": "SolidCraft issue 29256: a small radius",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 0.3,
+    "v": [
+     0.0,
+     0.035
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     0.0,
+     300.0
+    ],
+    "u_off": [
+     -1e-08,
+     -1e-08
+    ]
+   }
+  },
+  {
+   "name": "sector300_r0.3_start_before_1e-7",
+   "note": "SolidCraft issue 29256: a small radius",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 0.3,
+    "v": [
+     0.0,
+     0.035
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     0.0,
+     300.0
+    ],
+    "u_off": [
+     -1e-07,
+     -1e-07
+    ]
+   }
+  },
+  {
+   "name": "sector300_r0.3_start_after_1e-7",
+   "note": "SolidCraft issue 29256: a small radius",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 0.3,
+    "v": [
+     0.0,
+     0.035
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     0.0,
+     300.0
+    ],
+    "u_off": [
+     1e-07,
+     1e-07
+    ]
+   }
+  },
+  {
+   "name": "sector250_r10_start_before_1e-10",
+   "note": "SolidCraft issue 29256: a face on three quarters",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 10.0,
+    "v": [
+     0.0,
+     2.0
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     0.0,
+     250.0
+    ],
+    "u_off": [
+     -1e-10,
+     -1e-10
+    ]
+   }
+  },
+  {
+   "name": "sector250_r10_start_before_1e-8",
+   "note": "SolidCraft issue 29256: a face on three quarters",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 10.0,
+    "v": [
+     0.0,
+     2.0
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     0.0,
+     250.0
+    ],
+    "u_off": [
+     -1e-08,
+     -1e-08
+    ]
+   }
+  },
+  {
+   "name": "sector250_r10_start_after_1e-8",
+   "note": "SolidCraft issue 29256: a face on three quarters",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 10.0,
+    "v": [
+     0.0,
+     2.0
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     0.0,
+     250.0
+    ],
+    "u_off": [
+     1e-08,
+     1e-08
+    ]
+   }
+  },
+  {
+   "name": "sector270_r10_start_before_1e-10",
+   "note": "SolidCraft issue 29256: a face of exactly three quarters",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 10.0,
+    "v": [
+     0.0,
+     2.0
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     0.0,
+     270.0
+    ],
+    "u_off": [
+     -1e-10,
+     -1e-10
+    ]
+   }
+  },
+  {
+   "name": "turn_r10_start_before_1e-10",
+   "note": "SolidCraft issue 29256: a whole turn (no tolerance reach",
+   "inputs": {
+    "surface": "cylinder",
+    "radius": 10.0,
+    "v": [
+     0.0,
+     2.0
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     0.0,
+     360.0
+    ],
+    "u_off": [
+     -1e-10,
+     -1e-10
+    ]
+   }
+  },
+  {
+   "name": "cone300_start_before_1e-10",
+   "note": "SolidCraft issue 29256: a cone face",
+   "inputs": {
+    "surface": "cone",
+    "radius": 10.0,
+    "v": [
+     0.0,
+     2.0
+    ],
+    "tolerance": 1e-07,
+    "half_angle": 0.3,
+    "u_deg": [
+     0.0,
+     300.0
+    ],
+    "u_off": [
+     -1e-10,
+     -1e-10
+    ]
+   }
+  },
+  {
+   "name": "sphere300_start_before_1e-10",
+   "note": "SolidCraft issue 29256: a sphere face",
+   "inputs": {
+    "surface": "sphere",
+    "radius": 10.0,
+    "v": [
+     -0.5,
+     0.5
+    ],
+    "tolerance": 1e-07,
+    "u_deg": [
+     0.0,
+     300.0
+    ],
+    "u_off": [
+     -1e-10,
+     -1e-10
+    ]
+   }
+  },
+  {
+   "name": "torus300_start_before_1e-10",
+   "note": "SolidCraft issue 29256: a torus face",
+   "inputs": {
+    "surface": "torus",
+    "radius": 10.0,
+    "v": [
+     0.0,
+     1.0
+    ],
+    "tolerance": 1e-07,
+    "minor_radius": 2.0,
+    "u_deg": [
+     0.0,
+     300.0
+    ],
+    "u_off": [
+     -1e-10,
+     -1e-10
+    ]
+   }
+  }
+ ]
+}
