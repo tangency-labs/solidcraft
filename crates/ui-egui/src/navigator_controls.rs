@@ -28,7 +28,7 @@ pub(super) fn custom_pivot(app: &SolveApp) -> Option<Vec3> {
 pub(super) fn navigate(app: &mut SolveApp, action: Option<&str>, dir: Option<Vec3>, degrees: Option<f64>, pivot: Option<Vec3>) {
     // Same as arrow-key steps (#8912): turn from where a glide in flight is going, so rapid
     // clicks add full turns instead of restarting from a mid-animation camera.
-    let from = app.cam_anim.map_or(app.cam, |a| a.to);
+    let from = app.cam_anim.map_or(app.cam, |a| a.end());
     let mut params = json!({"camera": from});
     if let Some(action) = action {
         params["action"] = json!(action);

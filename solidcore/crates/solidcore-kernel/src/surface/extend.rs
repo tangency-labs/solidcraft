@@ -24,7 +24,13 @@
 //!   point, `2 P_n - C(b - s)`, which is C1 on the homogeneous row too. An extension longer than
 //!   the surface's parameter range mirrors in steps, each step the last. The mirror is made in
 //!   each row's local frame (translated by its end point), so its rounding bound is that of the
-//!   rows' own extent, not of the part's distance from the origin.
+//!   rows' own extent, not of the part's distance from the origin. Straight rows (degree 1,
+//!   every leg on one line and pointing one way) would mirror onto their own lines, with
+//!   weights that can grow so that the length tends to a limit: they are extended as Ruled
+//!   instead, the same lines. This is decided from the rows, so a side extended before as
+//!   Ruled, with a leg more on the same line, is straight too. Where several sides are
+//!   extended in turn it is decided on the source, since a side extended past the rows'
+//!   reach is in Ruled's product form. Degree 1 rows that bend are mirrored.
 //! - **Curvature:** the Tangent construction with the extension's second row solved from the C2
 //!   condition on the homogeneous rows (linear, in closed form): the homogeneous surface is C2
 //!   across the side, so the surface is curvature continuous.
@@ -145,7 +151,8 @@ const LEAST_STEP_TRIES: usize = 8;
 /// span of the last span's length `h` a step).
 const MAX_STEPS: usize = 4096;
 /// A budget on the net points one Tangent or Curvature extension adds to its source (32 MB of
-/// them): each Tangent step doubles the net, so [`MAX_STEPS`] does not bound its size.
+/// them): each Tangent step doubles the net, so [`MAX_STEPS`] does not bound its size. It is
+/// checked before a step, so an extension adds at most this many and as many as its source has.
 const MAX_MIRROR_POINTS: usize = 1 << 20;
 
 /// How a surface continues past its side.
@@ -337,6 +344,12 @@ impl Surface {
         })?;
         let degree = if side.is_u() { net.p() } else { net.q() };
         let local = Local::of(net, side);
+        // straight rows: the mirror and Ruled are the same lines, and Ruled's form of them is
+        // not held back by growing weights
+        let how = match &local {
+            Ok(source) if how == Continuity::Tangent && source.is_straight() => Continuity::Ruled,
+            _ => how,
+        };
         let fixed = side.at(dom);
         let made = |source: &Local, product: bool, e: f64| -> Result<Option<Made>> {
             let grown = if product {
@@ -499,6 +512,30 @@ impl Surface {
             dom: *dom,
             sides: BoxSide::ALL,
         }))
+    }
+}
+
+impl Surface {
+    /// `how`, for side `side` of this surface: Ruled for Tangent where the form's rows are
+    /// straight (module docs), `how` itself anywhere else. Read on the source where several
+    /// sides are extended in turn: a side extended as Ruled past the rows' reach is in the
+    /// product form, whose rows across are not each straight, though its lines are.
+    pub(super) fn continuity_at(
+        &self,
+        k: &Kernel,
+        side: BoxSide,
+        how: Continuity,
+    ) -> Result<Continuity> {
+        if how != Continuity::Tangent {
+            return Ok(how);
+        }
+        let form = crate::blend::fillet_section::station::as_b_spline(k, self)?;
+        let straight = form
+            .as_ref()
+            .and_then(|f| f.gw_nurb())
+            .and_then(|net| Local::of(net, side).ok())
+            .is_some_and(|source| source.is_straight());
+        Ok(if straight { Continuity::Ruled } else { how })
     }
 }
 
@@ -1532,6 +1569,42 @@ impl Local {
                 .iter()
                 .flatten()
                 .all(|x| x[3] > 0.0 && x[3].is_finite())
+    }
+
+    /// Whether every row is straight: degree 1, and its points on one line, each leg pointing
+    /// the way of the whole row. A row of one leg always is, even one shrunk to a point; a row
+    /// that an extension already continued as Ruled is too, its new leg on the old one's line
+    /// up to rounding, which the tolerance (64 roundings of the row's largest coordinate)
+    /// takes. A row that bends, or turns back on its line, is not.
+    fn is_straight(&self) -> bool {
+        let at = |x: &H| {
+            let w = if self.rational { x[3] } else { 1.0 };
+            Vec3::new(x[0] / w, x[1] / w, x[2] / w)
+        };
+        self.p == 1
+            && self.rows.iter().all(|row| {
+                if row.len() == 2 {
+                    return true;
+                }
+                let points: Vec<Vec3> = row.iter().map(at).collect();
+                let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
+                    return false;
+                };
+                let whole = last - first;
+                let size = points.iter().fold(0.0_f64, |m, x| {
+                    m.max(x.x.abs()).max(x.y.abs()).max(x.z.abs())
+                });
+                let tol = 64.0 * f64::EPSILON * size;
+                whole.length() > tol
+                    && points
+                        .iter()
+                        .zip(points.iter().skip(1))
+                        .all(|(&from, &to)| {
+                            let run = to - from;
+                            run.dot(whole) > 0.0
+                                && run.cross(whole).length() <= tol * whole.length()
+                        })
+            })
     }
 
     /// Whether Ruled has a form past the rows' reach: their end weight ratios differ past

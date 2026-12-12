@@ -267,7 +267,7 @@ pub(super) fn export_with_budget(
                 let (mask, pixel_stride) = palette_sample_plan(n, frame_pixels, palette_budget_pixels);
                 let mut builder = crate::render::GifPaletteBuilder::new();
                 if let Some(last_sampled) = mask.iter().rposition(|&s| s) {
-                    let mut t1 = s.scratch();
+                    let mut t1 = frame_session(s);
                     t1.clear_pending_moves();
                     let mut ignored_stop = None;
                     for (k, &sample) in mask.iter().enumerate().take(last_sampled + 1) {
@@ -283,7 +283,7 @@ pub(super) fn export_with_budget(
                 let pal = builder.build();
                 let mut encoder =
                     crate::render::GifEncoder::new(width as usize, height as usize, pal).ok_or_else(|| bad(cmd, "GIF encoding failed"))?;
-                let mut t2 = s.scratch();
+                let mut t2 = frame_session(s);
                 t2.clear_pending_moves();
                 for (k, &delay) in delays.iter().enumerate().take(n) {
                     advance_frame(&mut t2, &mut motion, k, n, &mut stop)?;
@@ -295,7 +295,7 @@ pub(super) fn export_with_budget(
                 encoder.finish().ok_or_else(|| bad(cmd, "GIF encoding failed"))?
             } else {
                 let mut frames = Vec::with_capacity(n);
-                let mut t = s.scratch();
+                let mut t = frame_session(s);
                 t.clear_pending_moves();
                 for k in 0..n {
                     advance_frame(&mut t, &mut motion, k, n, &mut stop)?;
@@ -316,7 +316,7 @@ pub(super) fn export_with_budget(
             let delays = crate::render::gif_delays(n, fps);
             let frame_count = u32::try_from(n).map_err(|_| bad(cmd, "too many frames for APNG"))?;
             let mut encoder = crate::render::ApngEncoder::new(width, height, frame_count).ok_or_else(|| bad(cmd, "APNG encoding failed"))?;
-            let mut t = s.scratch();
+            let mut t = frame_session(s);
             t.clear_pending_moves();
             for (k, &delay) in delays.iter().enumerate().take(n) {
                 advance_frame(&mut t, &mut motion, k, n, &mut stop)?;
@@ -332,7 +332,7 @@ pub(super) fn export_with_budget(
             Some(if total == 0 { fps } else { n as f64 * 100.0 / f64::from(total) })
         }
         OutputFormat::PngDir => {
-            let mut t = s.scratch();
+            let mut t = frame_session(s);
             t.clear_pending_moves();
             for k in 0..n {
                 advance_frame(&mut t, &mut motion, k, n, &mut stop)?;
@@ -624,6 +624,14 @@ fn unpremultiply_rgba(rgba: &mut [u8]) {
             }
         }
     }
+}
+
+/// The session a frame is drawn from: a scratch copy of `s` that hatches the section's cuts (given
+/// to the scene from `s`) as `s` does, since a scratch copy leaves the section out.
+fn frame_session(s: &Session) -> Session {
+    let mut t = s.scratch();
+    t.section_hatch = s.section_hatch;
+    t
 }
 
 fn advance_frame(t: &mut Session, motion: &mut Motion, k: usize, n: usize, stop: &mut Option<MotionStop>) -> Result<()> {

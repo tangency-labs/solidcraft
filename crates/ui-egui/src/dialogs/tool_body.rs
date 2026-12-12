@@ -7,7 +7,7 @@ pub(crate) use desktop::{DesktopToolBody, desktop_fields};
 use super::{Dialog, Kind, Sel, SelInput, Session};
 use crate::SolveApp;
 use crate::dialogs_sheet::{self, Sm};
-use solidcraft_panel_layout::form::Field;
+use solidcraft_ui_intent::form::Field;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +27,7 @@ pub trait ToolBody {
     /// Present a disclosure before generating its potentially expensive contents.
     fn expanded(&mut self, id: &str, label: &str, default_open: bool) -> bool {
         let mut expanded = true;
-        self.show([Field::content(id, solidcraft_panel_layout::form::Content::Disclosure { label, default_open, expanded: &mut expanded })]);
+        self.show([Field::content(id, solidcraft_ui_intent::form::Content::Disclosure { label, default_open, expanded: &mut expanded })]);
         expanded
     }
 
@@ -105,7 +105,7 @@ pub trait ToolBody {
     fn end_plate_ends(&mut self, labels: [&str; 2], enabled: [bool; 2]) -> [bool; 2] {
         let (mut apply, mut remove) = (false, false);
         let buttons = vec![("end_plate_apply", labels[0], enabled[0], &mut apply), ("end_plate_remove", labels[1], enabled[1], &mut remove)];
-        self.show([Field::control("end_plate_ends", solidcraft_panel_layout::form::Control::Actions { buttons })]);
+        self.show([Field::control("end_plate_ends", solidcraft_ui_intent::form::Control::Actions { buttons })]);
         [apply, remove]
     }
 
@@ -133,7 +133,7 @@ pub trait ToolBody {
     }
 
     fn block(&mut self, key: &str, title: &str, _first: bool, body: impl FnOnce(&mut FieldsSink<'_>)) {
-        self.show([Field::content(key, solidcraft_panel_layout::form::Content::Caption(title))]);
+        self.show([Field::content(key, solidcraft_ui_intent::form::Content::Caption(title))]);
         body(&mut |fields| self.show(fields));
     }
 }
@@ -246,7 +246,7 @@ pub fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) ->
 /// Present a dialog's own rows with the host holding the pick boxes its controls show, each
 /// right under the field that reveals it, then finish them ([`super::PickSlots::finish`]).
 fn with_picks<H: ToolBody, R>(app: &mut SolveApp, d: &mut Dialog, host: &mut H, rows: impl FnOnce(&mut SolveApp, &mut Dialog, &mut H) -> R) -> R {
-    let picks = super::PickSlots::new(d, &app.session, app.preferences.origin_plane_names, host.keyboard_elsewhere());
+    let picks = super::PickSlots::new(d, &app.session, app.preferences.origin_plane_names.facing(&app.cam), host.keyboard_elsewhere());
     let mut picks = host.hold_picks(picks);
     let result = rows(app, d, host);
     if let Some(picks) = picks.take().or_else(|| host.release_picks()) {

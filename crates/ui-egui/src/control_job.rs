@@ -110,6 +110,7 @@ const AHEAD_AREAS: &[&str] = &[
     "model",
     "occurrence",
     "parameters",
+    "parts",
     "plastic",
     "sheet",
     "sketch",
@@ -471,11 +472,18 @@ enum Work {
 struct PluginRunError {
     text: String,
     refusal: Option<Value>,
+    /// The worker refused the run because the design moved on (`expected`, `actual`): the reply
+    /// says `stale_revision`, and the plugin's last failure stays as it was (#30451).
+    stale: Option<(solidcraft_engine::plugin::DesignToken, solidcraft_engine::plugin::DesignToken)>,
 }
 
 fn plugin_run_error(error: solidcraft_engine::EngineError) -> PluginRunError {
     let refusal = plugin_error_value(&error);
-    PluginRunError { text: error.to_string(), refusal }
+    let stale = match error.host_error() {
+        Some(solidcraft_engine::plugin::HostError::StaleRevision { expected, actual }) => Some((expected.clone(), actual.clone())),
+        _ => None,
+    };
+    PluginRunError { text: error.to_string(), refusal, stale }
 }
 
 fn plugin_error_value(error: &solidcraft_engine::EngineError) -> Option<Value> {
@@ -1598,6 +1606,7 @@ impl SolveApp {
                     .and_then(|r| {
                         r.map_err(|error| {
                             plugin_refusal = error.refusal;
+                            stale_revision = error.stale;
                             error.text
                         })
                     })
@@ -1674,6 +1683,7 @@ impl SolveApp {
             if let Some(level) = level {
                 reply["param_check"] = json!(level.name());
             }
+            crate::plugin_run_failures::note(&mut self.session, &job.req.params, &reply);
             let _ = job.req.reply.send(reply);
             ctx.request_repaint();
             return;
@@ -1884,6 +1894,7 @@ impl SolveApp {
                             .and_then(|r| {
                                 r.map_err(|error| {
                                     plugin_refusal = error.refusal;
+                                    stale_revision = error.stale;
                                     error.text
                                 })
                             })
@@ -1942,6 +1953,7 @@ impl SolveApp {
                     if let Some(level) = level {
                         reply["param_check"] = json!(level.name());
                     }
+                    crate::plugin_run_failures::note(&mut slot.session, &job.req.params, &reply);
                     let _ = job.req.reply.send(reply);
                     continue;
                 }
@@ -3341,5 +3353,16 @@ mod tests {
              cuts and measures ahead (#29189): arrival {:.1} ms, run {:.1} ms, reply {:.0} ms",
             cuts.0, cuts.1, cuts.2, all.0, all.1, all.2
         );
+    }
+
+    /// A stale-design refusal from the plugin worker keeps its class, so the foreground and the
+    /// background tab paths both answer `stale_revision` and keep the last failure (#30451).
+    #[test]
+    fn a_worker_stale_refusal_keeps_its_class() {
+        let token = solidcraft_engine::Session::default().design_token();
+        let stale = solidcraft_engine::plugin::HostError::StaleRevision { expected: token.clone(), actual: token.clone() };
+        let error = plugin_run_error(stale.into());
+        assert_eq!(error.stale, Some((token.clone(), token)));
+        assert!(plugin_run_error(solidcraft_engine::EngineError::Other("trap".into())).stale.is_none());
     }
 }

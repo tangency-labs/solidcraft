@@ -316,14 +316,16 @@ pub struct ExtrudeParams {
 pub struct RevolveParams {
     /// The axis to turn about.
     pub axis: RevolveAxis,
-    /// How far to turn: more than 0 and at most 360 degrees. With `angle2`, the angle on the
-    /// first side, the two adding up to the turn; with `direction: symmetric`, the whole turn,
-    /// split either side. Default: 360 deg. Not used when `to` is given, though it must still
-    /// evaluate.
+    /// How far to turn: its size is more than 0 and at most 360 degrees, and a negative angle
+    /// turns the other way. With `angle2`, the angle on the first side, the two adding up to the
+    /// turn; with `direction: symmetric`, the whole turn, split either side. Default: 360 deg.
+    /// Not used when `to` is given, though it must still evaluate.
     #[serde(default)]
     pub angle: Option<AngleExpr>,
-    /// Two Sides: the angle on the other side, turned back from the profile. Not used when `to`
-    /// is given; used instead of `direction: symmetric` when both are given.
+    /// Two Sides: the angle on the other side, turned back from the profile. With `angle`, it
+    /// adds up to the turn, whose size is more than 0 and at most 360 degrees; a negative turn
+    /// goes the other way. Not used when `to` is given; used instead of `direction: symmetric`
+    /// when both are given.
     #[serde(default)]
     pub angle2: Option<AngleExpr>,
     /// `symmetric` splits the angle evenly either side of the profile, whichever way the axis

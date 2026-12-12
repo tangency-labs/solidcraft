@@ -157,6 +157,9 @@ pub mod trim;
 pub mod untrim;
 pub mod vertex_chamfer;
 pub mod vertex_meet;
+pub mod wall_scan;
+#[cfg(test)]
+mod wall_scan_tests;
 
 pub use blend::band_room;
 pub use blend::blend;
@@ -278,6 +281,7 @@ pub use measure::PointNormalFace;
 pub use measure::PointSetSummary;
 pub use measure::RayEntity;
 pub use measure::RayHit;
+pub use measure::RimCircle;
 pub use measure::SquareFaceLevel;
 pub use measure::EDGE_POINTS_MAX;
 pub use offset::draft;

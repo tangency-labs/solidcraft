@@ -4038,9 +4038,10 @@ mod tests {
         assert!((angle("11\n3\n21\n-3\n") + 45.0).abs() < 1e-9, "the vector's length does not matter");
         assert_eq!(angle(""), 0.0);
         assert_eq!(angle("11\n1\n21\n0\n"), 0.0);
-        // With a group 50 as well, the later of the two is the one that counts.
-        assert!((angle("50\n30\n11\n0\n21\n1\n") - 90.0).abs() < 1e-9);
-        assert!((angle("11\n0\n21\n1\n50\n30\n") - 30.0).abs() < 1e-9);
+        // With a group 50 as well, the later of the two is the one that counts. Its angle is in
+        // radians (#30843): 0.5235987755982988 is 30 degrees.
+        assert!((angle("50\n0.5235987755982988\n11\n0\n21\n1\n") - 90.0).abs() < 1e-9);
+        assert!((angle("11\n0\n21\n1\n50\n0.5235987755982988\n") - 30.0).abs() < 1e-9);
         // TEXT's 11/21 is its second alignment point, never a direction.
         let text = "0\nSECTION\n2\nENTITIES\n0\nTEXT\n10\n1\n20\n2\n40\n3\n1\nflat\n72\n1\n11\n1\n21\n9\n0\nENDSEC\n0\nEOF\n";
         assert!(matches!(&read_dxf(text).unwrap()[..], [Geom2::Text { angle, .. }] if *angle == 0.0));

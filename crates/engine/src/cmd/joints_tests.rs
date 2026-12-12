@@ -977,6 +977,26 @@ fn a_shown_exploded_entry_follows_a_part_a_joint_solve_moves() {
     assert!(shown_entry_at(&m1, &design(&s), Vec3::new(0.0, 0.0, 20.0)), "shown apart after the solve: {m1:?}");
     assert_eq!(s.pending_moves.get(&b), s.exploded.get(&b), "the entry still reads as the view's");
     assert!(!s.moved_uncaptured(), "the view still reads as shown");
+    // Still only the view shown, so a save keeps the design's model (#30315).
+    crate::cmd::file::assert_a_shown_view_saves_the_assembled_cache(&mut s, "joint-drive");
+}
+
+/// #30315: after a joint solve with a view shown, the followed entry can differ in its last bit
+/// from the view's placement worked out again (as for these numbers), so the view no longer reads
+/// as shown; its placements are still display only, and a save keeps the cache.
+#[test]
+fn a_save_after_a_joint_solve_under_a_shown_view_keeps_the_model_cache() {
+    let mut s = two_cubes();
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rail"}));
+    run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": "B", "translate": [0.3, 0, 0.13]}]}));
+    run(&mut s, "explode.show", json!({"view": "Apart"}));
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 5.92}));
+    // The last bit depends on the platform's float results, so the mismatch is noted, not
+    // asserted: where the two agree, the save below must keep the cache all the same.
+    if crate::cmd::motion::shows_exploded_view(&s) {
+        eprintln!("note: on this platform the entry equals the view worked out again; the mismatch is not exercised");
+    }
+    crate::cmd::file::assert_a_shown_view_saves_the_assembled_cache(&mut s, "joint-drive-rounding");
 }
 
 #[test]
@@ -7907,6 +7927,68 @@ fn captured_drag_of_a_part_a_rigid_joint_holds_reopens_on_the_joint() {
     }
 }
 
+/// A solve of joints that all fail between grounded parts says which parts hold each, from lookups
+/// made once: a search of the design for each conflict took seconds.
+#[test]
+fn a_solve_of_the_most_conflicts_names_their_parts_from_one_look() {
+    use solidcraft_doc::joints::{Joint, JointKind, JointOrigin, Snap};
+    use solidcraft_doc::{Component, IDENTITY, Occurrence};
+    let n = 100_000u64;
+    // Every placement grounded, i mm along X; 10,000 hinges between the last pairs, none met.
+    let hinge = |k: u64| Joint {
+        id: n + 1 + k,
+        name: format!("J{k}"),
+        kind: JointKind::Revolute,
+        a: JointOrigin::new(n - 2 * k, Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) }),
+        b: JointOrigin::new(n - 2 * k - 1, Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) }),
+        values: vec![0.0],
+        limits: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        offset_xy: [0.0, 0.0],
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        starts_at: None,
+        constraint: None,
+        dynamics: Vec::new(),
+    };
+    let mut s = Session::default();
+    let doc = s.doc_mut();
+    doc.components = (1..=n).map(|c| Component { id: c, name: format!("C{c}"), parent: 0, ..Default::default() }).collect();
+    doc.occurrences = (1..=n)
+        .map(|id| {
+            let mut transform = IDENTITY;
+            transform[3][0] = id as f64;
+            let name = format!("O{id}");
+            Occurrence {
+                id,
+                component: id,
+                parent: 0,
+                name,
+                transform,
+                base_transform: None,
+                grounded: true,
+                bom_type: None,
+                expressed_moves: Vec::new(),
+            }
+        })
+        .collect();
+    doc.assembly.joints = (0..10_000).map(hinge).collect();
+    let r = run(&mut s, "joint.solve", json!({"quiet": true}));
+    let r2 = run(&mut s, "joint.solve", json!({}));
+    for r in [&r, &r2] {
+        let conflicts = r["conflicts"].as_array().expect("conflicts");
+        assert_eq!(conflicts.len(), 10_000);
+        assert_eq!(conflicts[0]["why"], json!("both its parts are grounded (O100000, O99999), so it can move neither"), "{}", conflicts[0]);
+    }
+    let first = &r2["conflicts"][9_999];
+    assert_eq!(first["occurrences"], json!([{"id": 80_002, "name": "O80002"}, {"id": 80_001, "name": "O80001"}]), "{first}");
+}
+
 /// `joint.list` resolves each row's frames and names each floating chain's parts from lookups made
 /// once: a search of the design for each took 4.8 s for 10,000 joints among 100,000 placements.
 #[test]
@@ -7968,4 +8050,19 @@ fn listing_the_most_joints_looks_their_parts_up_once() {
     // The solve keeps one pair of them where it is; the others float.
     assert_eq!(floating.len(), 9_999);
     assert_eq!(floating[0], json!({"occurrences": ["O80001", "O80002"], "joints": ["J9999"]}));
+}
+
+/// A plane object given by a name that the root and a part both hold, neither of them the active
+/// one, is refused as the bare name is. It must not settle on the root's plane.
+#[test]
+fn a_joint_origin_object_refuses_a_plane_name_the_root_and_a_part_share() {
+    let mut s = Session::default();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Mid"}));
+    run(&mut s, "component.create", json!({"name": "Post", "parent": "root", "activate": true}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Mid"}));
+    run(&mut s, "component.create", json!({"name": "Beam", "parent": "root", "activate": true}));
+    let why = s.execute("joint.origin", &json!({"name": "O", "plane": "Mid"})).unwrap_err().to_string();
+    assert!(why.contains("several planes or axes"), "{why}");
+    assert!(s.doc.assembly.origins.is_empty());
 }

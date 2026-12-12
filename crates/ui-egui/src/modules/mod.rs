@@ -1,6 +1,9 @@
 mod command_catalog;
 pub(crate) mod command_search;
+pub(crate) mod notices;
+mod selection_filter;
 mod status_line;
+pub(crate) mod viewport_overlay;
 
 use crate::SolveApp;
 use crate::ui_intent::Runtime;
@@ -19,11 +22,29 @@ pub(super) fn runtime() -> Runtime<SolveApp> {
         }
         Err(error) => log::error!("Invalid search module ID: {error}"),
     }
+    match selection_filter::SelectionFilter::new() {
+        Ok(filter) => {
+            runtime.register(Box::new(filter));
+        }
+        Err(error) => log::error!("Invalid selection filter module ID: {error}"),
+    }
     match status_line::StatusLine::new() {
         Ok(status) => {
             runtime.register(Box::new(status));
         }
         Err(error) => log::error!("Invalid status module ID: {error}"),
+    }
+    match notices::Notices::new() {
+        Ok(module) => {
+            runtime.register(Box::new(module));
+        }
+        Err(error) => log::error!("Invalid notices module ID: {error}"),
+    }
+    match viewport_overlay::ViewportOverlay::new() {
+        Ok(module) => {
+            runtime.register(Box::new(module));
+        }
+        Err(error) => log::error!("Invalid viewport overlay module ID: {error}"),
     }
     runtime
 }
