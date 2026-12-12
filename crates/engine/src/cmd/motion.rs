@@ -906,8 +906,22 @@ pub(crate) fn drive_with_contact(s: &mut Session, want: &[(u64, Vec<f64>)], give
 enum Drive {
     // A measurement (for example, finding limits) needs the trial values.
     Sample,
+    // A reach's step also needs the trial values, and stops at the last placement checked clear
+    // where a contact check runs out of samples or work.
+    SampleToBudget,
     // Drive Joints and motion study playback show the pose the design will keep.
     Apply { stop_at_budget: bool },
+}
+
+/// [`drive_with_contact`] stopping at the last placement checked clear where a contact check runs out
+/// of samples or work, as `joint.drive` with `stop_at_budget` does: a reach's step goes as far as the
+/// checks allow, and the next goes on from there.
+pub(crate) fn drive_with_contact_to_budget(
+    s: &mut Session,
+    want: &[(u64, Vec<f64>)],
+    given: &BTreeSet<(u64, usize)>,
+) -> Result<(Value, joints::Solution)> {
+    drive_with_contact_within(s, want, given, Drive::SampleToBudget)
 }
 
 /// [`drive_with_contact`], which with `stop_at_budget` stops at the last placement checked clear
@@ -920,7 +934,7 @@ fn drive_with_contact_within(
     drive: Drive,
 ) -> Result<(Value, joints::Solution)> {
     let apply = matches!(drive, Drive::Apply { .. });
-    let stop_at_budget = matches!(drive, Drive::Apply { stop_at_budget: true });
+    let stop_at_budget = matches!(drive, Drive::Apply { stop_at_budget: true } | Drive::SampleToBudget);
     let baseline = s.doc.clone();
     // #25873: a solve moves a shown view's shown placement along with the design. The trials below
     // reset the design to `baseline` over and over, so the moves the drive started with go back at

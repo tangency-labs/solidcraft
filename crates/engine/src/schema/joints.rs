@@ -3198,6 +3198,11 @@ pub struct ReachResult {
     /// With contact sets on: the pair of a set that stopped it where they touch, as `joint.drive`
     /// says (joints that leave both where they are went on from there); `null` when none.
     pub stopped_by_contact: Option<ContactStop>,
+    /// With contact sets on: the contact check's budget that stopped this step short (a far point
+    /// in one step needs more checks than one drive may make); it goes as far as the checks allow
+    /// and the next reach goes on from there. Left out when none did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_by_budget: Option<BudgetStop>,
     /// Why nothing can move. Left out when the reach worked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,

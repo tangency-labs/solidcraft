@@ -1075,3 +1075,65 @@ fn reach_works_when_design_has_more_than_max_loops_in_unrelated_groups() {
     assert_eq!(r["reached"], true, "{r}");
     assert!(place(&s, "Fore", tip).dist(to) < 1e-6, "{:?}", place(&s, "Fore", tip));
 }
+
+/// A two-link arm about +Z (Shoulder at the origin, Elbow at x 60) whose fore link is a plate 0.2
+/// thick (x 60..100, z 4..8), in a contact set with a grounded post out of its reach: the checks
+/// sample a quarter of the thinnest part, so a reach across half a turn needs some 12000 samples,
+/// more than one drive may take (4096). `contact` turns contact sets on or off.
+fn thin_arm(contact: bool) -> Session {
+    let mut s = Session::default();
+    part(&mut s, "Base", [-1.0, -1.0, -1.0]);
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    for (name, corner, size) in [
+        ("Upper", [2.0, -2.0, 0.0], [58.0, 4.0, 4.0]),
+        ("Fore", [60.0, -0.1, 4.0], [40.0, 0.2, 4.0]),
+        ("Post", [-5.0, -135.0, 0.0], [10.0, 10.0, 8.0]),
+    ] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner}));
+    }
+    let post = occ(&s, "Post");
+    run(&mut s, "occurrence.ground", json!({"occurrence": post, "grounded": true}));
+    pin(&mut s, "revolute", "Shoulder", "Base", "Upper", Vec3::ZERO, Vec3::Z);
+    pin(&mut s, "revolute", "Elbow", "Upper", "Fore", Vec3::new(60.0, 0.0, 0.0), Vec3::Z);
+    run(&mut s, "contact.create", json!({"occurrences": ["Fore", "Post"]}));
+    run(&mut s, "contact.enable_sets", json!({"enabled": contact}));
+    s
+}
+
+/// A reach whose drive needs more contact checks than one drive may make goes as far as they allow,
+/// says so, and the next reach goes on from there: the same reach a few times over gets there. It
+/// used to fail whole, leaving the arm where it was, at every step of a drag to a far point.
+#[test]
+fn a_reach_past_the_contact_check_budget_goes_as_far_as_it_allows_and_on_from_there() {
+    let tip = Vec3::new(100.0, 0.0, 6.0);
+    let to = Vec3::new(-80.0, 20.0, 6.0);
+    let mut s = thin_arm(true);
+    let mut miss = place(&s, "Fore", tip).dist(to);
+    let mut steps = 0;
+    loop {
+        let r = reach(&mut s, "Fore", tip, json!({"point": pt(to)}));
+        steps += 1;
+        let now = place(&s, "Fore", tip).dist(to);
+        let collisions = run(&mut s, "contact.check", json!({}));
+        assert!(collisions["collisions"].as_array().is_some_and(Vec::is_empty), "{collisions}");
+        assert!(r["stopped_by_contact"].is_null() && r["stopped_by_limit"].is_null() && r["stopped_by_loop"].is_null(), "{r}");
+        if r["reached"] == true {
+            assert!(r.get("stopped_by_budget").is_none(), "{r}");
+            break;
+        }
+        let b = &r["stopped_by_budget"];
+        assert!(b["budget"] == "samples" && b["fraction"].as_f64().is_some_and(|f| f > 0.0 && f < 1.0), "step {steps}: {r}");
+        assert!(r["moved"] == true && now < miss - 1.0, "step {steps}: {miss} to {now}: {r}");
+        assert!(steps < 8, "step {steps}: {r}");
+        miss = now;
+    }
+    assert!(steps >= 2, "one drive took it all the way");
+    assert!(place(&s, "Fore", tip).dist(to) < 1e-6);
+    // With contact sets off, nothing is checked: one step.
+    let mut s = thin_arm(false);
+    let r = reach(&mut s, "Fore", tip, json!({"point": pt(to)}));
+    assert!(r["reached"] == true && r.get("stopped_by_budget").is_none(), "{r}");
+}
