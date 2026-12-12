@@ -1732,22 +1732,26 @@ fn restore_views_from(app: &mut SolveApp, path: &str, saved: Option<Value>) -> O
 /// remembered views back, and the shown one takes the view the command line asked to start on
 /// (`--view`, once).
 pub(crate) fn design_opened(app: &mut SolveApp, path: &str) {
-    // Whether the open put the design shown on a view other than Model the person asked for.
-    let mut placed = false;
+    // The view the open put the design shown on because the person asked for it: the one it was
+    // closed with, then `--view`.
+    let mut asked = None;
     if app.preferences.design_reopen_views {
         let saved = app.docs.view_memory.recall(path);
-        placed = restore_views_from(app, path, saved).is_some_and(|kind| kind != ViewKind::Model);
+        asked = restore_views_from(app, path, saved);
     }
     if app.session.path.as_deref().is_some_and(|p| same_path(p, path))
         && let Some(kind) = crate::new_window::take_start_view().and_then(|key| ViewKind::from_key(&key))
     {
         view_open(app, kind, None, true);
-        placed = true;
+        asked = Some(kind);
     }
+    // Entering the kind's workspace moves the design off a view other than Model only when the
+    // workspace follows the view.
+    let placed = app.preferences.workspace_follows_view && asked.is_some_and(|kind| kind != ViewKind::Model);
     // A part, assembly or drawing file starts where its kind does, unless the open has already put
-    // the design shown on a view the person asked for (`--view`, or a restored active view other
-    // than Model): entering the kind's workspace would move it off that view. A restored Model
-    // view, and a design opened behind another tab (which gets its mode only), still start.
+    // the design shown on a view other than Model the person asked for (`--view`, or a restored
+    // active view) and the workspace would follow it off that view. A Model view asked for, and a
+    // design opened behind another tab (which gets its mode only), still start.
     if !placed {
         crate::file_kind_start::opened(app, path);
     }
@@ -8042,15 +8046,16 @@ mod tests {
 
     /// A part file starts on the MODEL tab in modelling (`file_kind_start`), but not over a view the
     /// person asked for: a `--view` start view, or a restored active view other than Model, stays
-    /// shown and keeps the tab it found, with the workspace following the view. Restored views
-    /// whose active one is Model still start the part (#30272 skipped every restore).
+    /// shown and keeps the tab it found, with the workspace following the view. A Model view asked
+    /// for (restored or `--view model`) still starts the part (#30272 skipped every restore), and
+    /// so does any view when the workspace does not follow the view.
     #[test]
     fn a_files_kind_start_never_overrides_a_start_view_or_restored_views() {
-        let open = |start_view: Option<&str>, remembered: Option<ViewKind>| {
+        let open_with = |follows: bool, start_view: Option<&str>, remembered: Option<ViewKind>| {
             let mut h = crate::scenario::Harness::new();
             h.app.home.open = false;
             h.app.preferences.design_reopen_views = true;
-            h.app.preferences.workspace_follows_view = true;
+            h.app.preferences.workspace_follows_view = follows;
             h.app.ui.tab = "INSPECT".into();
             let path = h.dir.join("plate.scprt").to_string_lossy().into_owned();
             h.app.session.path = Some(path.clone());
@@ -8070,6 +8075,7 @@ mod tests {
             let _ = crate::new_window::take_start_view();
             shown
         };
+        let open = |start_view: Option<&str>, remembered: Option<ViewKind>| open_with(true, start_view, remembered);
         assert_eq!(open(None, None), (ViewKind::Model, "MODEL".to_string()), "a part starts modelling");
         let (kind, tab) = open(Some("render"), None);
         assert_eq!(kind, ViewKind::Render, "--view render stays");
@@ -8078,6 +8084,14 @@ mod tests {
         assert_eq!(kind, ViewKind::Render, "the Render view it was closed with stays");
         assert_ne!(tab, "MODEL", "the part's start did not run over the restored Render view");
         assert_eq!(open(None, Some(ViewKind::Model)), (ViewKind::Model, "MODEL".to_string()), "a restored Model view still starts the part");
+        assert_eq!(open(Some("model"), None), (ViewKind::Model, "MODEL".to_string()), "--view model still starts the part");
+        // With the workspace not following the view, starting the part moves no view: it starts,
+        // and the restored Render view stays.
+        assert_eq!(
+            open_with(false, None, Some(ViewKind::Render)),
+            (ViewKind::Render, "MODEL".to_string()),
+            "follows-view off: the part starts and the Render view stays"
+        );
     }
 
     /// An assembly file opened behind another tab gets Assemble mode, so its tab shows it when
