@@ -1508,7 +1508,15 @@ pub(crate) fn local_operation_for_thread(
                 "unturned local_operation_on returned None without cone-seam clearing",
             ));
         }
-        Ok(Err(e)) if e.is_unported_or_cancelled() => {
+        // (not upstream) a face whose trims the build could not compute is this attempt's
+        // failure, not an unported dependency or a stop: a seam kept within the lift's
+        // rounding (`uv_rounding`) can leave a trim query without trims, and the
+        // seam-clearing retry below builds what it tripped over. So it is retried as any
+        // other refusal; a cancelled or unported first attempt still answers as it came.
+        Ok(Err(e))
+            if e.is_unported_or_cancelled()
+                && !matches!(e, SolidError::FaceTrimsUnavailable { .. }) =>
+        {
             *notifications.records = records;
             *notifications.attributes = attributes;
             return Err(e);
@@ -3221,8 +3229,14 @@ struct UvLine {
 /// surface's domain), each within a few roundings of the scale, and a rational line's
 /// coordinate is a quotient, one rounding more. A cylinder one rounding wider (`2π r` one
 /// ulp off `2π`) is within it; a line a period or a part of one away is not.
+///
+/// The floor covers the other way a seam use's trim curve is computed: a vertex of it is the
+/// lift onto the surface of a 3D point on the seam, so its parameter carries the model's
+/// tolerance divided by the surface's speed, not just rounding (a countersink's exact circle
+/// seam vertex lands `5.4e-12` of `u = 1` out). A seam turned by that much of a period would
+/// be a 3D gap far below anything the model resolves, so it stays a kept seam.
 fn uv_rounding(scale: f64) -> f64 {
-    crate::nurbs::math::gamma(4) * scale
+    (crate::nurbs::math::gamma(4) * scale).max(1.0e-9)
 }
 
 /// The coordinate of `p` in the seam's direction (`in_u`), or across it (`!in_u`).
