@@ -767,3 +767,22 @@ fn face_fillet_infers_body_in_multi_body_model() {
     let vol_b_after = solidcraft_kernel::measure(&s.model.state().body("B").unwrap().body).unwrap().volume;
     assert!((vol_b_after - vol_b).abs() < 1e-6, "B volume changed: {vol_b} -> {vol_b_after}");
 }
+
+/// Refs #2418: the three inward slabs already lie inside the 26 × 26 × 10 box.
+#[test]
+fn inward_face_joins_preserve_the_existing_box() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [16, 16]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Body1"}));
+    run(&mut s, "solid.extrude", json!({"distance": -1, "operation": "join", "faces": [[3, 3, 10], [3, -10, 5], [-10, 3, 5]], "face_body": "Body1"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.body("Body1").unwrap().body;
+    let measure = solidcraft_kernel::measure(body).unwrap();
+    assert!((measure.volume - 26.0 * 26.0 * 10.0).abs() < 1e-6, "{measure:?}");
+    assert!(measure.bbox.min.dist(Vec3::new(-10.0, -10.0, 0.0)) < 1e-6);
+    assert!(measure.bbox.max.dist(Vec3::new(16.0, 16.0, 10.0)) < 1e-6);
+}
