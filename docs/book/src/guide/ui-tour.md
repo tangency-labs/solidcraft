@@ -54,10 +54,14 @@ view.
   including Sheet Metal and Weldments, stays visible by default. Tabs you hide stay hidden in every
   design until you show them again. Hidden tabs keep
   their customised buttons, commands in search and shortcuts; with all tabs hidden, **+** remains.
+  A settings file or settings profile can also rename tabs and change their order: the toolbar
+  settings' `tab_names` (a tab's id, such as `MODEL`, to the name shown, up to 40 characters, in
+  every language) and `tab_order` (tab ids, listed tabs first; the rest follow in their usual
+  order, and Sketch stays right after Model). **Reset All** puts the names and the order back.
 - **Browser** (left). The design as a tree: document settings and units, named views, the
   origin, bodies, sketches, construction planes, canvases, joints and components. The eye at the
   row's right end shows or hides an item (**Preferences › Interface › Eye next to the fold arrow**
-  puts it back beside the fold arrow; press an eye and drag up or down over other eyes to show or hide them all at once, as one undo step). Alt-click a group's eye (Option-click on macOS) to show everything in the group, the groups inside it included. When all of it already shows, the same click hides it all. **Show Group Contents** and **Hide Group Contents** in the group's menu do the same. Alt-click the eye of a Sketches folder to show every sketch in it, or to hide them all when all of them show; **Show All Sketches** and **Hide All Sketches** in the folder's menu do the same. A component's radio button makes it the active component,
+  puts it back beside the fold arrow; press an eye and drag up or down over other eyes to show or hide them all at once, as one undo step). Alt-click a group's eye (Option-click on macOS) to show everything in the group, the groups inside it included. When all of it already shows, the same click hides it all. **Show Group Contents** and **Hide Group Contents** in the group's menu do the same. Alt-click the eye of a Bodies or Sketches folder to show every body or sketch in it, or to hide them all when all of them show; **Show All Bodies** / **Hide All Bodies** and **Show All Sketches** / **Hide All Sketches** in the folder's menu do the same. A component's radio button makes it the active component,
   and right-clicking any row gives that item's menu. Right-click the design or a component and choose
   **Organize → Collapse All** to close every component, folder and group in the whole tree, at
   every level (the design row stays open, so its first level stays listed). On the design,
