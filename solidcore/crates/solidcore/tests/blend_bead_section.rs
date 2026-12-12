@@ -1977,7 +1977,7 @@ fn a_bead_between_a_main_tube_and_a_branch_nearly_its_diameter_stops_where_the_a
 /// A branch of diameter 40 on a main of 40 as two bodies: as on one body, two half-ellipses each
 /// stopping at both ends ([`branch_apart_stops_at_135_degrees`]).
 #[test]
-#[ignore = "#24180 W20: FootBlend::of_faces reads the inside corner at stations that include the joint's ends, and refuses a joint whose ends are tangent (the tubes touch there at 180 degrees), so joints_between finds no joint between two tubes of one diameter; one body (of_edge) takes it"]
+#[ignore = "#24180 W80: FootBlend::of_faces reads the inside corner at stations that include the joint's ends, and refuses a joint whose ends are tangent (the tubes touch there at 180 degrees), so joints_between finds no joint between two tubes of one diameter; one body (of_edge) takes it"]
 fn a_bead_between_a_main_tube_and_a_branch_of_its_diameter_stops_where_the_angle_passes_135_degrees(
 ) {
     branch_apart_stops_at_135_degrees(20.0, 2, 4);
