@@ -15,7 +15,7 @@ use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, Planar
 
 pub use solidcraft_kernel_api::BoolOp;
 pub use solidcraft_kernel_api::body_values::{
-    BodyDistance, EdgeCurveKind, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PointClass, UsePcurve,
+    BodyDistance, EdgeCurveKind, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PointClass, RayPick, UsePcurve,
 };
 pub use solidcraft_kernel_api::face_debug::{BlendKind, CurveKind, FaceDebug, FaceKind, SplineNet};
 pub use solidcraft_kernel_api::face_surface::FaceSurface;
@@ -49,6 +49,8 @@ pub struct Body {
     /// Its opacity, face colours, colour names and layer for export, kept as the solidcore build
     /// keeps them ([`Paint::cleaned`]).
     paint: Option<Arc<Paint>>,
+    /// The lines its faces were split along on purpose (Split Face).
+    splits: Option<Arc<Vec<Vec<Vec3>>>>,
 }
 
 /// A kernel form a body let go of, under the solidcore build's name. The stub makes none.
@@ -129,7 +131,7 @@ impl Body {
     /// The body `held`, which its own kernel holds.
     #[must_use]
     pub fn held(held: Arc<dyn HeldBody>) -> Body {
-        Body { held, numbered: Arc::new(OnceLock::new()), color: None, paint: None }
+        Body { held, numbered: Arc::new(OnceLock::new()), color: None, paint: None, splits: None }
     }
 
     /// The body's topology in canonical order and the kernel's id of each index, walked once from
@@ -244,11 +246,10 @@ impl Body {
         self.topology().vertex_count()
     }
 
-    /// Lines faces were split along on purpose (Split Face). No operation runs in the stub build,
-    /// so no body has any.
+    /// Lines faces were split along on purpose (Split Face), as [`Body::with_split_lines`] set them.
     #[must_use]
     pub fn split_lines(&self) -> Option<&Arc<Vec<Vec<Vec3>>>> {
-        None
+        self.splits.as_ref()
     }
 
     /// Drops the kernel forms kept for the body. The stub keeps none.
@@ -482,6 +483,145 @@ impl Body {
     /// Always, in the stub build.
     pub fn rim_edges(&self, _faces: &[usize]) -> Result<Vec<usize>> {
         refused("rim edges")
+    }
+
+    /// Where the ray from `origin` along `dir` first meets the body.
+    ///
+    /// # Errors
+    /// Always, in the stub build, which numbers no faces.
+    pub fn fire_ray(&self, _origin: Vec3, _dir: Vec3) -> Result<Option<RayPick>> {
+        refused("a ray's first hit")
+    }
+
+    /// Edges `indices` read exactly in a plane parallel to `plane`: none, in the stub build,
+    /// which reads no edge's curve.
+    #[must_use]
+    pub fn planar_edges(&self, _plane: &Plane, indices: &[usize]) -> Vec<Option<Vec<crate::PlanarPiece>>> {
+        vec![None; indices.len()]
+    }
+
+    /// [`Body::planar_edges`] with a budget for big nets: none, in the stub build.
+    #[must_use]
+    pub fn planar_edges_within(&self, plane: &Plane, indices: &[usize], _nets: &mut usize) -> Vec<Option<Vec<crate::PlanarPiece>>> {
+        self.planar_edges(plane, indices)
+    }
+
+    /// A mesh body's shared-vertex triangles: none, in the stub build, which makes no mesh body.
+    #[must_use]
+    pub fn triangle_mesh(&self) -> Option<(&[Vec3], &[[u32; 3]])> {
+        None
+    }
+
+    /// The constant-radius rounds that made this body: none known, in the stub build.
+    #[must_use]
+    pub fn rounds(&self) -> Option<(&Body, &[(usize, f64)], crate::FilletTurn)> {
+        None
+    }
+
+    /// How the body's lumps meet.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn region_contacts(&self) -> Result<Vec<solidcraft_kernel_api::record::brep::part::RegionContact>> {
+        refused("how a body's lumps meet")
+    }
+
+    /// The body cut into parts, one per group of its lumps.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn parts(&self, _groups: &[Vec<usize>]) -> Result<Vec<Body>> {
+        refused("a body's parts")
+    }
+
+    /// The same body: the stub keeps no meshes to reuse.
+    #[must_use]
+    pub fn keeping_meshes(&self) -> Body {
+        self.clone()
+    }
+
+    /// The same body: the stub certifies no planar construction supports to keep.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_preserved_planar_sources(self, _input: &Body) -> Result<Self> {
+        Ok(self)
+    }
+
+    /// Keys any two bodies of the same shape ([`Body::same_shape`]) share: the held body's
+    /// identity.
+    #[must_use]
+    pub fn shape_keys(&self) -> (Option<usize>, Option<u64>) {
+        (Some(self.solid_id()), None)
+    }
+
+    /// Edge `edge` read in `plane` as a cylinder's rim seen along its axis: none, in the stub
+    /// build, which reads no edge's curve.
+    #[must_use]
+    pub fn cylinder_edge_projection(&self, _plane: &Plane, _edge: usize) -> Option<Vec<crate::PlanarPiece>> {
+        None
+    }
+
+    /// Edge `edge` read in `plane` as the circle its ends and end directions give: none, in the
+    /// stub build.
+    #[must_use]
+    pub fn end_tangent_circle_projection(&self, _plane: &Plane, _edge: usize) -> Option<Vec<crate::PlanarPiece>> {
+        None
+    }
+
+    /// Face `face_index`'s principal curvatures at `point`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_principal_curvatures_at(&self, _face_index: usize, _point: Vec3) -> Result<Option<[f64; 2]>> {
+        refused("face curvature")
+    }
+
+    /// How far face `face` strays along `direction`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_straying(&self, _face: usize, _direction: [f64; 3]) -> Result<Option<f64>> {
+        refused("face straying")
+    }
+
+    /// Whether every face keeps clear of the column above `plane_limit`: not shown, in the stub
+    /// build (`false` is the answer for any doubt).
+    #[must_use]
+    pub fn faces_clear_above_plane_in_box(
+        &self,
+        _origin: Vec3,
+        _normal: Vec3,
+        _radius: f64,
+        _top: f64,
+        _column_box: cad_geom::Aabb3,
+        _plane_limit: f64,
+        _margin: f64,
+    ) -> bool {
+        false
+    }
+
+    /// Where the outline `outline` over `interval` crosses faces `faces`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn outline_cuts(
+        &self,
+        _faces: &[usize],
+        _outline: &solidcraft_kernel_api::record::brep::Curve,
+        _interval: [f64; 2],
+        _point: Vec3,
+        _normal: Vec3,
+    ) -> Result<Vec<f64>> {
+        refused("outline cuts")
+    }
+
+    /// The same body: the stub keeps no extrude cap certificates.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_extrude_cap_certificates(self, _producer: u64, _sketch: u64, _signatures: &[Option<crate::CapSignature>]) -> Result<Self> {
+        Ok(self)
     }
 
     /// The faces the ray from `origin` along `direction` meets, nearest first.
@@ -1145,6 +1285,75 @@ pub fn face_debug(_b: &Body, _face: usize) -> Option<FaceDebug> {
 #[must_use]
 pub fn face_label(_b: &Body, _face: usize) -> FaceLabel {
     unanswered("face_label", FaceLabel::Other)
+}
+
+/// The stub build's body bookkeeping the solidcore build keeps on its bodies: none of it is
+/// read by a kernel, so the stub keeps what it can and answers the rest with nothing.
+impl Body {
+    /// A mesh body's corner normals: none, in the stub build, which makes no mesh body.
+    #[must_use]
+    pub fn triangle_corner_normals(&self) -> Option<&[[Vec3; 3]]> {
+        None
+    }
+
+    /// The same body: the stub checks no faces, so it keeps no list of faces to skip.
+    #[must_use]
+    pub fn with_unchecked_faces(self, _faces: Vec<usize>) -> Body {
+        self
+    }
+
+    /// The same body: the stub knows no rounds to blend again later.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_rounds_of(self, _before: &Body, _edges: Vec<(usize, f64)>, _turn: crate::FilletTurn) -> Result<Body> {
+        Ok(self)
+    }
+
+    /// The same body: the stub keeps no import certificate.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_import_certificate(self, _digest: &str, _producer: u64) -> Result<Self> {
+        Ok(self)
+    }
+
+    /// The same body: the stub keeps no extrude certificates.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_extrude_certificates(self, _producer: u64, _sketch: u64, _curves: &[Option<String>]) -> Result<Self> {
+        Ok(self)
+    }
+
+    /// The same body: the stub keeps no cylinder certificate.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_cylinder_certificate(self, _producer: u64) -> Result<Self> {
+        Ok(self)
+    }
+
+    /// The same body: the stub keeps no box certificate.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_box_certificate(self, _producer: u64) -> Result<Self> {
+        Ok(self)
+    }
+
+    /// The measurements kept with the body: none, in the stub build.
+    #[must_use]
+    pub fn cached_measure_bits(&self) -> (Option<[u64; 5]>, Option<[u64; 6]>) {
+        (None, None)
+    }
+
+    /// The same body with split lines `s` (none when empty).
+    #[must_use]
+    pub fn with_split_lines(mut self, s: Option<Arc<Vec<Vec<Vec3>>>>) -> Body {
+        self.splits = s.filter(|l| !l.is_empty());
+        self
+    }
 }
 
 #[cfg(test)]
