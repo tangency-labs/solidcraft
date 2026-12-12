@@ -99,6 +99,7 @@ fn body(app: &SolveApp) -> String {
 #[test]
 fn empty_space_offers_view_items_and_greys_out_undo() {
     let mut app = sample_app();
+    app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
     app.session.undo.clear();
     let items = context_menu::items(&app, &Target::Viewport);
     assert!(!find(&items, "Undo").enabled, "nothing to undo");
@@ -1076,6 +1077,7 @@ fn component_and_occurrence_menus_cycle_shared_identification_color() {
 #[test]
 fn pick_runs_an_item_of_the_open_menu() {
     let mut app = sample_app();
+    app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
     assert!(context_menu::pick(&mut app, "Fit").is_err(), "no menu open");
     context_menu::open_for(&mut app, pos2(500.0, 400.0), Target::Viewport);
     assert!(context_menu::pick(&mut app, "Nope").is_err());

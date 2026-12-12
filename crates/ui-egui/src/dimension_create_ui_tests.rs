@@ -3105,6 +3105,7 @@ fn a_circle_centre_is_dimensioned_from_a_sketch_axis() {
     for (picks, typed, centre) in [(vec![[30., 20.], [0., 3.]], "40 mm", [40., 20.]), (vec![[30., 20.], [3., 0.]], "12 mm", [30., 12.])] {
         crate::dim_view::cancel();
         let mut h = Harness::new();
+        h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.app.run("sketch.circle.center", json!({"center":[30,20],"radius":5})).unwrap();
         // Sized already, so the first dimension below measures instead of scaling the sketch (#1365).
@@ -3134,6 +3135,7 @@ fn a_line_is_dimensioned_against_the_sketch_x_axis() {
     for (picks, typed) in [(vec![[5., 5.], [3., 0.]], "30 deg"), (vec![[20., 20.], [3., 0.]], "12 mm")] {
         crate::dim_view::cancel();
         let mut h = Harness::new();
+        h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.app.run("sketch.line", json!({"points":[[0,0],[20,20]]})).unwrap();
         // Sized already, so the first dimension below measures instead of scaling the sketch (#1365).
