@@ -1810,6 +1810,37 @@ fn a_feature_on_a_failed_sketch_names_the_sketch() {
     assert!(rel(volume(&mut s), 40.0 * 20.0 * 5.0 + 500.0) < 1e-9);
 }
 
+/// A value a sketch cannot take is refused naming the dimensions it changes and the constraints
+/// they conflict with, not every constraint the solve gave up on. Line `c` makes 30° with `a`
+/// and with `b`, which are parallel: 40° to `a` alone was refused naming the join of `a` to the
+/// origin as well, which has nothing to do with it.
+#[test]
+fn a_value_that_over_constrains_a_sketch_names_what_it_conflicts_with() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Angles"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["a"], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [30, 11]], "ids": ["b"], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 0], [60, 15]], "ids": ["c"], "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c", "a"], "type": "angle", "value": "A = 30 deg"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c", "b"], "type": "angle", "value": "B = 30 deg"}));
+    run(&mut s, "sketch.constraint.parallel", json!({"a": "a", "b": "b"}));
+    let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    let ids = |f: &dyn Fn(&solidcraft_sketch::ConstraintKind) -> bool| -> Vec<String> {
+        sk.constraints.iter().filter(|c| f(&c.kind)).map(|c| c.id.clone()).collect()
+    };
+    let origin_join = ids(&|k| matches!(k, solidcraft_sketch::ConstraintKind::Coincident { .. }));
+    let mut want = ids(&|k| matches!(k, solidcraft_sketch::ConstraintKind::Angle { .. } | solidcraft_sketch::ConstraintKind::Parallel { .. }));
+    assert_eq!((origin_join.len(), want.len()), (1, 3));
+    run(&mut s, "sketch.finish", json!({}));
+    let e = err(&mut s, "parameters.change", json!({"name": "A", "expression": "40 deg"}));
+    assert!(e.contains("the values were not changed"), "{e}");
+    let mut named: Vec<String> =
+        e.split("would conflict (").nth(1).unwrap_or_default().split(')').next().unwrap_or_default().split(", ").map(str::to_string).collect();
+    named.sort();
+    want.sort();
+    assert_eq!(named, want, "{e}: the two angles and the Parallel, not the join to the origin");
+}
+
 /// A finished sketch with one line (0,0)-(30,0) whose length is dimensioned to parameter `L`.
 fn line_dimensioned_by_a_parameter() -> (Session, u64) {
     let mut s = Session::default();
