@@ -50,10 +50,11 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // step) are two more portable Pen & Touch preferences; 119 -> 121 because arcball_orbit and
     // arcball_sensitivity (the Rounded Arcball orbit and its speed) are two more portable
     // Navigation preferences; 121 -> 122 because sketch_state_marks ((-) and (+) before sketch
-    // names) is one more portable Sketch preference.
+    // names) is one more portable Sketch preference; 122 -> 123 because timeline_row_eyes
+    // (#25707) is a portable Layout preference.
     assert_eq!(
         keys.len(),
-        122,
+        123,
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
@@ -924,6 +925,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "theme_night",
         "theme_options",
         "timeline_origin_bodies",
+        "timeline_row_eyes",
         "toast_place",
         "touch_twist_snap",
         "touch_twist_turns",
@@ -959,7 +961,8 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Touchscreen twist and its snap step add two portable Pen & Touch preferences.
     // Test change: two more portable keys, arcball_orbit and arcball_sensitivity (Rounded Arcball orbit).
     // Test change: one more portable key, sketch_state_marks ((-) and (+) before sketch names).
-    assert_eq!(expected.len(), 122);
+    // Test change: one more portable key, timeline_row_eyes (the eyes on History rows, #25707).
+    assert_eq!(expected.len(), 123);
     assert_eq!(actual, expected);
 }
 
