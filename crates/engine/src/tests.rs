@@ -583,6 +583,29 @@ fn pieces_cut_off_a_body_keep_its_material_and_appearance() {
     assert!(pieces.iter().filter(|p| *p != "Bar").all(|p| !s.doc.materials.contains_key(p) && !s.doc.appearances.bodies.contains_key(p)));
 }
 
+/// #30359: Split Body's pieces are made of what the body was, as a cut's are: the second piece,
+/// `blk (1)`, takes the body's physical material and appearance too. Before, it came out in the
+/// default colour.
+#[test]
+fn pieces_of_a_split_body_keep_its_material_and_appearance() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"center": [0, 0, 0], "length": 40, "width": 20, "height": 10, "operation": "new", "body_name": "blk"}));
+    run(&mut s, "material.assign", json!({"bodies": ["blk"], "material": "Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["blk"], "color": "#ffffff", "name": "white"}));
+    let r = run(&mut s, "solid.split_body", json!({"body": "blk", "plane": "YZ"}));
+    let pieces: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(pieces, ["blk", "blk (1)"], "{r}");
+    let look = s.doc.appearances.bodies.get("blk").cloned();
+    assert_eq!(look.as_ref().map(|l| l.name.as_str()), Some("white"));
+    for piece in &pieces {
+        assert_eq!(s.doc.materials.get(piece).map(String::as_str), Some("Steel"), "{piece}");
+        assert_eq!(s.doc.appearances.bodies.get(piece), look.as_ref(), "{piece}");
+    }
+    // Undone, the split takes the new piece's material and look with it.
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!s.doc.materials.contains_key("blk (1)") && !s.doc.appearances.bodies.contains_key("blk (1)"));
+}
+
 /// #29302: a cut that splits a body says so in its result, naming each piece with its volume, the
 /// one that keeps the body's name first (the issue's bar and slot: a 600 mm³ offcut and the
 /// 19,000 mm³ part). A cut that splits nothing has no such note.
@@ -4336,6 +4359,23 @@ fn press_pull_pushes_in_by_a_formula() {
     assert!(rel(volume(&mut s), 40.0 * 30.0 * 18.0) < 1e-6);
 }
 
+/// A sketch pasted from another design into a component takes a number when that component has
+/// a sketch of the name in other letter case. Only the root component was looked at.
+#[test]
+fn a_sketch_pasted_into_a_component_skips_a_name_it_has_in_other_case() {
+    let mut source = Session::default();
+    run(&mut source, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut source, "sketch.rectangle.two_point", json!({"p0": [0.0, 0.0], "p1": [10.0, 5.0]}));
+    run(&mut source, "sketch.finish", json!({}));
+    run(&mut source, "timeline.copy", json!({"features": ["Outline"]}));
+    let mut s = Session { foreign_copy: source.foreign_copy.clone(), ..Default::default() };
+    run(&mut s, "component.create", json!({"name": "A"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "outline"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let out = run(&mut s, "timeline.paste", json!({"from_design": true, "component": "A"}));
+    assert_eq!(out["pasted"][0]["name"], "Outline (2)", "{out}");
+}
+
 /// Press Pull picks cut or join from the distance as the extrude reads it. In an inch design
 /// `=1-w` with `w` = 10 mm is 15.4 mm out; it was read as 9 mm in and cut.
 #[test]
@@ -5285,7 +5325,7 @@ fn bent_strip_with_micrometre_cuts_passes_the_check_after_a_step_round_trip() {
     let st = s.world_state().unwrap();
     assert_eq!(st.bodies.len(), 1);
     let source = &st.bodies[0].body;
-    assert_eq!(solidcraft_kernel::failing_check(source).unwrap(), None, "the body as built");
+    assert_eq!(solidcraft_kernel::failing_check(source).unwrap(), solidcraft_kernel::Checked::Passed, "the body as built");
     let p = std::env::temp_dir().join(format!("solidcraft-22579-{}.step", std::process::id()));
     run(&mut s, "file.export", json!({"path": p.to_string_lossy()}));
     let text = std::fs::read_to_string(&p).unwrap();
@@ -5293,7 +5333,7 @@ fn bent_strip_with_micrometre_cuts_passes_the_check_after_a_step_round_trip() {
     let imp = solidcraft_kernel::step_import(&text).unwrap();
     assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
     let back = &imp.bodies[0].body;
-    assert_eq!(solidcraft_kernel::failing_check(back).unwrap(), None, "read back: {:?}", imp.warnings);
+    assert_eq!(solidcraft_kernel::failing_check(back).unwrap(), solidcraft_kernel::Checked::Passed, "read back: {:?}", imp.warnings);
     let (ma, mb) = (solidcraft_kernel::measure(source).unwrap(), solidcraft_kernel::measure(back).unwrap());
     assert!(rel(mb.volume, ma.volume) < 1e-6, "{} vs {}", mb.volume, ma.volume);
     assert_eq!(back.face_count(), source.face_count());

@@ -2059,6 +2059,11 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     refuse_hole_clearance_edit(&set, &f.kind, cmd)?;
     let set = hole_position_expressions(set, &f.kind);
     let mut set = numbers_as_expressions(command_profiles(s, &set, &before, cmd)?, &before);
+    // An Align's `from`, `to` and faces are picks; they, its planes and frames and `flip` decide the stored ways again.
+    let align = matches!(f.kind, FeatureKind::Align { .. });
+    let align_picks = if align { super::features_more::take_align_picks(&mut set)? } else { [None, None] };
+    let repick_align =
+        align && (align_picks.iter().any(Option::is_some) || super::features_more::ALIGN_WAY_KEYS.iter().any(|k| set.get(k).is_some()));
     // A Frame Member's corner entry may give a Flip, input only: saved as an order below, as `frame.member` saves it.
     let mut flips = Vec::new();
     if matches!(f.kind, FeatureKind::FrameMember { .. }) {
@@ -2119,6 +2124,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "the feature type cannot change"));
     }
     keeps_source(&f.kind, &nf.kind, cmd)?;
+    if repick_align {
+        super::features_more::repick_align(s, id, nf.component, &f.kind, &mut nf.kind, align_picks)?;
+    }
     // An Endplate Connector's mark, variant and ends are checked against the other types and the
     // model by its command, so only a redefine changes them.
     if let (

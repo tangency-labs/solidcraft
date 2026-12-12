@@ -1381,7 +1381,7 @@ fn a_chamfer_on_a_threaded_holes_rim_is_the_countersink_of_the_bore_before_the_t
         let (st, ost) = (s.model.state(), oracle.model.state());
         let (body, cut) = (&st.body("Block").unwrap().body, &ost.body("Block").unwrap().body);
         same_faces(body, cut, &format!("d {d}"));
-        assert!(solidcraft_kernel::failing_check(body).unwrap().is_none(), "d {d}: the chamfered block fails the check");
+        assert!(solidcraft_kernel::failing_check(body).unwrap().passed(), "d {d}: the chamfered block fails the check");
         assert_eq!(faces_inside_the_countersink(&s, "Block", r + d, 1e-3), Vec::<u32>::new(), "d {d}");
     }
 }
@@ -1416,7 +1416,7 @@ fn a_chamfer_on_a_threaded_bosss_rim_is_the_shafts_chamfer_before_the_thread() {
         let (st, ost) = (s.model.state(), oracle.model.state());
         let (body, cut) = (&st.body("Boss").unwrap().body, &ost.body("Boss").unwrap().body);
         same_faces(body, cut, &format!("boss d {d}"));
-        assert!(solidcraft_kernel::failing_check(body).unwrap().is_none(), "d {d}: the chamfered boss fails the check");
+        assert!(solidcraft_kernel::failing_check(body).unwrap().passed(), "d {d}: the chamfered boss fails the check");
     }
 }
 
@@ -1460,7 +1460,7 @@ fn a_chamfer_on_a_threaded_holes_rim_off_the_origin_is_its_own_countersink() {
     let (st, ost) = (s.model.state(), oracle.model.state());
     let (body, cut) = (&st.body("Block").unwrap().body, &ost.body("Block").unwrap().body);
     same_faces(body, cut, "rim off the origin");
-    assert!(solidcraft_kernel::failing_check(body).unwrap().is_none(), "the chamfered block fails the check");
+    assert!(solidcraft_kernel::failing_check(body).unwrap().passed(), "the chamfered block fails the check");
 }
 
 /// An M10 bolt 30 long threaded over its whole length, `extra` its Thread's own options: the
@@ -1515,7 +1515,7 @@ fn an_m10_bolts_end_chamfer_trims_its_thread_by_one_construction() {
         let (st, ost) = (s.model.state(), oracle.model.state());
         let (body, cut) = (&st.body("Bolt").unwrap().body, &ost.body("Bolt").unwrap().body);
         same_faces(body, cut, what);
-        assert!(solidcraft_kernel::failing_check(body).unwrap().is_none(), "{what}: the bolt fails the check");
+        assert!(solidcraft_kernel::failing_check(body).unwrap().passed(), "{what}: the bolt fails the check");
     }
 }
 
@@ -1545,7 +1545,7 @@ fn an_m10_tapped_holes_entry_chamfer_trims_its_thread_by_one_construction() {
         let (st, ost) = (s.model.state(), oracle.model.state());
         let (body, cut) = (&st.body("Block").unwrap().body, &ost.body("Block").unwrap().body);
         same_faces(body, cut, what);
-        assert!(solidcraft_kernel::failing_check(body).unwrap().is_none(), "{what}: the block fails the check");
+        assert!(solidcraft_kernel::failing_check(body).unwrap().passed(), "{what}: the block fails the check");
         assert_eq!(faces_inside_the_countersink(s, "Block", r + d, 1e-3), Vec::<u32>::new(), "{what}");
     }
 }
@@ -1586,7 +1586,7 @@ fn a_chamfer_after_a_thread_past_its_grooves_square_end_is_the_countersink() {
     assert!(((plain - got) - (plain - want)).abs() < 1e-5 * (plain - want), "the chamfer leaves {got}, the countersink {want}");
     let ring = PI * d * d * (r + d / 3.0);
     assert!(plain - got > 0.0 && plain - got <= ring * (1.0 + 1e-6), "took off {}, the ring {ring}", plain - got);
-    assert!(solidcraft_kernel::failing_check(&s.model.state().body("Lid").unwrap().body).unwrap().is_none());
+    assert!(solidcraft_kernel::failing_check(&s.model.state().body("Lid").unwrap().body).unwrap().passed());
 }
 
 /// A chamfer on #12993's tapped hole too large for the top face, 10 mm (its foot r + 10 = 15.05
@@ -1625,7 +1625,7 @@ fn a_threaded_rims_chamfer_below_a_counterbore_does_not_notch_its_wall() {
     let oracle = countersunk_at(block(), [0.0, 0.0, 25.0], 1.0, r + d, 0.1);
     let (got, want) = (exact_volume(&s, "Block"), exact_volume(&oracle, "Block"));
     assert!(((plain - got) - (plain - want)).abs() < 1e-5 * (plain - want), "the chamfer leaves {got}, the countersink {want}");
-    assert!(solidcraft_kernel::failing_check(&s.model.state().body("Block").unwrap().body).unwrap().is_none());
+    assert!(solidcraft_kernel::failing_check(&s.model.state().body("Block").unwrap().body).unwrap().passed());
     // the largest that fits is where the margin's reach r + 1.125 d meets the wall at 6.2:
     // (6.2 - 5.0528) / 1.125 = 1.0197
     let e = chamfer_refused(&mut block(), [0.0, 5.1, 25.0], 1.1, "d 1.1 below the counterbore");
@@ -5977,6 +5977,33 @@ fn the_end_face_of_a_tube_with_a_modeled_internal_thread_extrudes_both_ways() {
         let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
         assert!(errors.is_empty(), "{operation} at ({x}, {y}, {z}): {errors:?}");
     }
+}
+
+/// #29912: an M6 modelled thread in a sleeve 5.8 mm across with a 4.92 mm bore (M6's minor) was
+/// built with no warning, its groove (out to the 6 mm major) cutting through the wall on every turn
+/// and leaving a 38 mm³ coil of the 74.09 mm³ sleeve. The Thread command now refuses it, naming the
+/// wall and the M5 its bore takes, and leaves the sleeve as it was.
+#[test]
+fn a_modelled_thread_through_a_sleeves_wall_is_refused_and_leaves_the_sleeve() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 2.9, "height": 10, "body_name": "Nut"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2.46, "height": 10, "body_name": "Core"}));
+    run(&mut s, "solid.combine", json!({"target": "Nut", "tools": ["Core"], "operation": "cut"}));
+    let sleeve = PI * (2.9_f64 * 2.9 - 2.46 * 2.46) * 10.0;
+    assert!((exact_volume(&s, "Nut") - sleeve).abs() < 1e-6 * sleeve);
+    let e = s.execute("solid.thread", &json!({"face": [2.46, 0, 5], "designation": "M6", "modeled": true})).err().map(|e| e.to_string());
+    let e = e.unwrap_or_default();
+    assert!(e.contains("past this body's outer surface at 5.8 mm") && e.contains("or thread the hole M5"), "{e}");
+    assert!((exact_volume(&s, "Nut") - sleeve).abs() < 1e-6 * sleeve, "the refused thread left the sleeve as it was");
+    // The same hole in a sleeve 8 mm across takes the thread: its groove cuts into the wall (the
+    // hole set to M6's 4.917 mm minor first adds under 0.2 mm³, the groove takes far more).
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 10, "body_name": "Nut"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2.46, "height": 10, "operation": "cut", "targets": ["Nut"]}));
+    let before = exact_volume(&s, "Nut");
+    let made = run(&mut s, "solid.thread", json!({"face": [2.46, 0, 5], "designation": "M6", "modeled": true}));
+    assert!(made["warning"].is_null(), "{made}");
+    assert!(exact_volume(&s, "Nut") < before - 1.0, "the groove is cut into the 8 mm sleeve");
 }
 
 /// #8448: a bushing (Ø20, 15 mm long, Ø8.5 bore) with a modeled M10 internal thread, and a sketch

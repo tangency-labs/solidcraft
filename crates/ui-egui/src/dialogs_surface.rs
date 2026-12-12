@@ -43,18 +43,23 @@ crate::dialog_descriptor::dialog_descriptors! {
         } => json!({"thickness": thickness, "symmetric": symmetric, "operation": OPS.get(*operation).copied().unwrap_or("new")});
         // `to_object`: the edges go up to the plane, face or body in the To Object input, not a
         // distance. An extension back to the surface's own bounds shows as Distance.
-        // `mode`: how the surface goes on past its edges, as the Continuity row shows it: 0
-        // natural (the default, not sent), 1 tangent (G1), 2 curvature (G2); a law extension (3)
-        // is kept as stored, with its angle.
+        // `mode`: how the surface goes on past its edges: 0 natural (the default, not sent), 1
+        // tangent (G1), 2 curvature (G2), as the Continuity row shows them, or 3 a law extension
+        // (Type: Law), which leaves the edges at `angle` to the surface (#22415). The angle is
+        // sent with a law extension only: the command refuses it with any other mode.
         Extend("surface.extend", "EXTEND", [("Edges", EDGES, true)],
-            FeatureKind::SurfaceExtend { distance, up_to, mode, .. }) {
+            FeatureKind::SurfaceExtend { distance, up_to, mode, angle, .. }) {
             distance: String = "10 mm".into() => distance.to_string(),
             to_object: bool = false => matches!(up_to, Some(ExtendTo::Plane(_) | ExtendTo::Face(_) | ExtendTo::Body(_))),
             mode: usize = 0 => extend_mode_index(*mode),
+            angle: String = EXTEND_ANGLE.into() => angle.as_ref().map_or_else(|| EXTEND_ANGLE.to_string(), ToString::to_string),
         } => {
             let mut p = if *to_object { json!({}) } else { json!({"distance": distance}) };
-            if let Some(word) = EXTEND_MODES.get(*mode).filter(|_| (1..EXTEND_LAW).contains(mode)) {
+            if let Some(word) = EXTEND_MODES.get(*mode).filter(|_| *mode > 0) {
                 p["mode"] = json!(word);
+            }
+            if *mode == EXTEND_LAW {
+                p["angle"] = json!(angle);
             }
             p
         };
@@ -448,9 +453,16 @@ const UNTRIM_HOLES: [&str; 3] = ["All", "Picked", "None"];
 const EXTENTS: [&str; 2] = ["Distance", "To Object"];
 
 /// Extend's `mode` words by the dialog's index: natural, then tangent (G1) and curvature (G2), the
-/// Continuity row's levels, then law, which the dialog keeps but does not offer.
+/// Continuity row's levels, then law, which the Type row's Law chooses.
 const EXTEND_MODES: [&str; 4] = ["natural", "tangent", "curvature", "law"];
-const EXTEND_LAW: usize = 3;
+pub(crate) const EXTEND_LAW: usize = 3;
+
+/// Extend's Type row: the surface goes on (as the Continuity row says), or a strip leaves the
+/// edges at an angle (law, #22415).
+const EXTEND_TYPES: [&str; 2] = ["ui.extend_continue", "ui.extend_law"];
+
+/// A law extension's angle when none is given: tangent to the surface, the command's default.
+const EXTEND_ANGLE: &str = "0 deg";
 
 /// The levels an extension offers beside Natural, as the active kernel builds them
 /// (`Construction::Extend`): Tangent (G1) and Curvature (G2) in solidcore. `saved` stays shown.
@@ -659,7 +671,7 @@ pub(crate) fn rows(
                 [Field::choice("th_op", "Operation", operation, &crate::dialogs_new_component::LABELS).reveals(&[crate::dialogs::targets::TARGETS])],
             );
         }
-        Surf::Extend { distance, to_object, mode } => {
+        Surf::Extend { distance, to_object, mode, angle } => {
             let mut extent = usize::from(*to_object);
             render(host, [Field::choice("sx_ext", "Extent Type", &mut extent, &EXTENTS).reveals(&[EXTEND_TO])]);
             *to_object = extent == 1;
@@ -667,9 +679,18 @@ pub(crate) fn rows(
             if !*to_object {
                 enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
             }
-            // The shared continuity picker, with Natural (the surface itself) first. A law
-            // extension has no row and stays as it was.
-            if *mode != EXTEND_LAW {
+            // Type: the surface goes on, as the Continuity row says, or a law strip leaves the edges
+            // at the Angle. Each shows its own row.
+            let mut kind = usize::from(*mode == EXTEND_LAW);
+            render(host, [Field::choice("sx_type", "Type", &mut kind, &EXTEND_TYPES).with_help(tr!("ui.extend_type_tip"))]);
+            if kind == 1 {
+                *mode = EXTEND_LAW;
+                enter |= render(host, [Field::expr("angle", "Angle", angle, "")]);
+            } else {
+                if *mode == EXTEND_LAW {
+                    *mode = 0;
+                }
+                // The shared continuity picker, with Natural (the surface itself) first.
                 let mut level = (*mode > 0).then_some(*mode);
                 // Natural's own hover line first, then a line per level.
                 let levels = extend_levels(level);
@@ -1912,17 +1933,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::SurfaceExtend { edges, mode, angle, up_to, neighbours, .. } => {
-            // The dialog edits the edges, the distance or the plane, face or body they go up to, and
-            // the continuity; the rest (a law extension with its angle too) is kept as it was.
-            // Natural, tangent and curvature are the Continuity row's; a law extension is kept.
+        FeatureKind::SurfaceExtend { edges, up_to, neighbours, .. } => {
+            // The dialog edits the edges, the distance or the plane, face or body they go up to, the
+            // continuity, and a law extension with its angle; the rest is kept as it was.
             let mut extra = Map::new();
-            if *mode == solidcraft_engine::doc::ExtendMode::Law {
-                extra.insert("mode".into(), json!(mode));
-            }
-            if let Some(a) = angle {
-                extra.insert("angle".into(), json!(a));
-            }
             if !*neighbours {
                 extra.insert("neighbours".into(), json!(false));
             }
