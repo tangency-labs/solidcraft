@@ -194,6 +194,11 @@ pub enum EdgeCorner {
     /// The section turned about the corner on its outer side: the cap wraps round it, leaving the
     /// plates' square corner bare.
     Wrap,
+    /// The whole section turned about the point where the pieces' inner toes meet, as a flat bar
+    /// bent round its inner edge: the cap's outside rounds the corner in an arc as wide as the cap,
+    /// rounder than the wrap's (an arc about the path's corner). Over a fold of the parts
+    /// ([`edge_welds_joined`]) it turns as [`EdgeCorner::Wrap`] does.
+    Round,
 }
 
 /// What the user asked of an edge weld along a found joint ([`edge_weld_found_as`]).
@@ -206,7 +211,16 @@ pub struct EdgeAsked {
     pub side: EdgeSide,
     /// The cap's width across the joint; `None` spans the whole stack.
     pub width: Option<f64>,
+    /// With no width set: each plate melted at most [`EDGE_MELT`] in from the joint, not across
+    /// its whole width (the weld tool's default, pg2 12 Dec). Where that would refuse, the stack.
+    pub melt: bool,
 }
+
+/// How far an edge weld's cap reaches into each plate from the joint when no width is set (mm,
+/// [`EdgeAsked::melt`]): ISO 9692-1:2004 Table 1 ref. 1.1 gives edge (raised-edge) preparations for
+/// sheets up to 2 mm, melted whole (ISO 2553:2019 5.4.3). Thinner sheets are spanned whole as
+/// before, so two 1.5 mm sheets take a 3 mm cap; a thicker plate takes 2 mm of its edge.
+pub const EDGE_MELT: f64 = 2.0;
 
 /// The cap height a new convex edge weld opens with: a quarter of the stack's width (Q169).
 pub fn proposed_height(width: f64) -> f64 {
@@ -374,7 +388,20 @@ pub fn edge_weld_cornered(weld: &EdgeWeld, ends: [EdgeEnd; 2], corner: EdgeCorne
         }
         // turning left (about n) the outer side is the right one, at negative offsets
         let (part, axis) = if angle > 0.0 { (Part::Right, n) } else { (Part::Left, scale(n, -1.0)) };
-        if let Some(profile) = section(joint - 1).part_at(b, affine::apply_point(&quarter, t1), part)? {
+        let left = affine::apply_point(&quarter, t1);
+        if corner == EdgeCorner::Round {
+            // the whole section turned about the point where the two pieces' inner toes meet
+            // (offset h, left of the path turning left), h tan(angle / 2) back from the corner,
+            // on to the next piece's section there
+            let sec = section(joint - 1);
+            let h = if angle > 0.0 { sec.hi } else { sec.lo };
+            let from = sub(b, scale(t1, h * (angle / 2.0).tan()));
+            if let Some(profile) = sec.part_at(from, left, Part::Whole)? {
+                bodies.push(profiles::revolve_curves(&profile, add(from, scale(left, h)), axis, angle.abs(), true, None)?);
+            }
+            continue;
+        }
+        if let Some(profile) = section(joint - 1).part_at(b, left, part)? {
             bodies.push(profiles::revolve_curves(&profile, b, axis, angle.abs(), true, None)?);
         }
     }
@@ -796,7 +823,9 @@ pub fn edge_weld_on_shaped(
 /// Those of [`edge_weld_on_shaped`]; [`EdgeRefusal::NarrowerThanGap`] for a width that does not
 /// reach across the gap at the joint; [`EdgeRefusal::JointMoves`] where a narrowed cap would leave
 /// a joint that moves across the plates along a piece of the path; [`EdgeRefusal::Invalid`] for a
-/// width that is not a size.
+/// width that is not a size. With [`EdgeAsked::melt`] and no width set, each plate is melted at
+/// most [`EDGE_MELT`] in from the joint; where that cap cannot follow the joint (those two
+/// refusals) it spans the stack.
 pub fn edge_weld_on_as(
     plates: &[EdgePlate],
     start: [f64; 3],
@@ -804,6 +833,25 @@ pub fn edge_weld_on_as(
     asked: &EdgeAsked,
     settings: &WeldSettings,
     level: Level,
+) -> Result<Edge> {
+    let melt = asked.melt && asked.width.is_none() && !settings.size.get("w").is_some_and(|w| *w > 0.0);
+    match edge_weld_laid(plates, start, path, asked, settings, level, melt) {
+        Err(EdgeRefusal::NarrowerThanGap { .. } | EdgeRefusal::JointMoves { .. }) if melt => {
+            edge_weld_laid(plates, start, path, asked, settings, level, false)
+        }
+        built => built,
+    }
+}
+
+/// [`edge_weld_on_as`], each plate melted at most [`EDGE_MELT`] in from the joint when `melt`.
+fn edge_weld_laid(
+    plates: &[EdgePlate],
+    start: [f64; 3],
+    path: &[SeamPiece],
+    asked: &EdgeAsked,
+    settings: &WeldSettings,
+    level: Level,
+    melt: bool,
 ) -> Result<Edge> {
     let EdgeAsked { face, ends, width, .. } = *asked;
     // the width typed in the weld's sizes (w) when none is asked here
@@ -864,6 +912,13 @@ pub fn edge_weld_on_as(
     let first_look = stack_at(plates, start, s0, n, far, tol, 10.0 * tol)?;
     let (top0, _) = levels(start, s0, &first_look)?;
     let rough = across_of(&first_look);
+    // melted: the stack less what each plate has past EDGE_MELT; a stack no wider is spanned whole
+    let width = if melt {
+        let past: f64 = first_look.iter().map(|&(lo, hi)| (hi - lo - EDGE_MELT).max(0.0)).sum();
+        (past > tol).then_some(rough[1] - rough[0] - past)
+    } else {
+        width
+    };
     let reads = match face {
         Some(EdgeFace::Convex { height } | EdgeFace::Crowned { height, .. }) => height,
         Some(EdgeFace::Flush | EdgeFace::Concave { .. }) => 10.0 * tol,
@@ -929,7 +984,8 @@ pub fn edge_weld_on_as(
         if let Some(&(_, g)) = narrowed.iter().find(|&&(_, g)| g >= w - tol) {
             return Err(EdgeRefusal::NarrowerThanGap { width: w, gap: g });
         }
-        if wider > 0.0 {
+        // (a melted cap was not asked: no notice where the stack narrows under it)
+        if wider > 0.0 && !melt {
             notices_early.push(EdgeNotice::Wider { asked: w, spans: wider });
         }
     }

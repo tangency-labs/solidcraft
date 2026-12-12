@@ -541,6 +541,26 @@ fn a_y_groove_is_filled_flat_along_the_whole_joint() {
     assert_eq!(after, before);
 }
 
+/// "Weld Bead Geometry" p35 (not a standard): a V groove 6 deep, a 2 root opening, each wall 30°
+/// from the depth: A = g h + h² tan β = 32.785 mm², filled flat over 120, the root opening kept at
+/// its real width (p15).
+#[test]
+fn a_v_groove_s_fill_is_g_h_plus_h_squared_tan_beta() {
+    let t = 30.0_f64.to_radians().tan();
+    let top = 1.0 + 6.0 * t;
+    let left = plate(&[(-40.0, 0.0), (-40.0, -6.0), (-1.0, -6.0), (-top, 0.0)]);
+    let right = plate(&[(top, 0.0), (1.0, -6.0), (40.0, -6.0), (40.0, 0.0)]);
+    let (lf, rf) = (facing(&left, unit(1.0, t)), facing(&right, unit(-1.0, t)));
+    assert_eq!((lf.len(), rf.len()), (1, 1), "{lf:?} {rf:?}");
+    let got = weld(&[left, right], &[lf, rf], &flat()).unwrap();
+    let area = 2.0 * 6.0 + 36.0 * t;
+    assert!((area - 32.785).abs() < 1e-3, "{area}");
+    let volume = got.body.volume_at(1e-9).unwrap();
+    assert!((volume - 120.0 * area).abs() <= 1e-6 * volume, "{volume} != {}", 120.0 * area);
+    let (lo, hi) = bounds(&got.body);
+    assert!((lo[0] + top).abs() < 1e-6 && (hi[0] - top).abs() < 1e-6, "the mouth 8.928 wide: {lo:?} {hi:?}");
+}
+
 #[test]
 fn a_fill_the_groove_cannot_take_is_refused_with_the_size_that_builds() {
     let (parts, faces) = y_groove();
