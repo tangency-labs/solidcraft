@@ -713,6 +713,44 @@ fn a_relief_takes_another_relief_on_its_own_mesh() {
     }
 }
 
+/// A relief on a mesh body leaves the body's surface as it was away from its image: there it may
+/// only have cut the body's triangles finer, so each of its triangles there lies in one of them.
+/// The disc relief's mesh body, then a white square 4 mm wide projected over the disc's wall at
+/// (30, 15). Its triangles are cut finer all over the patch (each cut halves the neighbour's
+/// longest side too, which runs on across the plate's large triangles). The points those cuts left
+/// far from the square used to go again, joining the first relief's points into triangles that
+/// leaned out from its wall's foot across the plate; and sides on the disc's wall, which nothing
+/// moved, were turned, changing the wall.
+#[test]
+fn a_relief_on_a_mesh_body_leaves_its_surface_away_from_the_image() {
+    let (solid, image, first) = disc_relief();
+    let once = as_body(&relief(&solid, &image, &first).unwrap()).unwrap();
+    let Some((positions, triangles)) = once.triangle_mesh() else { panic!("no mesh") };
+    let (positions, triangles) = (positions.to_vec(), triangles.to_vec());
+    let second = Relief { anchor: v(30.0, 15.0, 5.5), width: 4.0, height: 1.0, resolution: 0.25, mapping: Mapping::Project, ..first };
+    let m = relief(&once, &flat(8, 8, 1.0), &second).unwrap();
+    assert!(closed(&m));
+    // Within `t` (to rounding): on its plane, and inside its three sides.
+    let within = |p: Vec3, t: &[u32; 3]| {
+        let [a, b, c] = t.map(|i| positions[i as usize]);
+        let n = (b - a).cross(c - a);
+        let area = n.dot(n).sqrt();
+        let off = |q: Vec3, r: Vec3| (r - q).cross(p - q).dot(n) / area;
+        (p - a).dot(n).abs() / area <= 1e-9 && off(a, b) >= -1e-9 && off(b, c) >= -1e-9 && off(c, a) >= -1e-9
+    };
+    let away = |p: &Vec3| (p.x - 30.0).abs().max((p.y - 15.0).abs()) > 3.0;
+    let mut checked = 0;
+    for t in &m.triangles {
+        let corners = t.map(|i| m.positions[i as usize]);
+        if !corners.iter().all(away) {
+            continue;
+        }
+        checked += 1;
+        assert!(triangles.iter().any(|old| corners.iter().all(|&p| within(p, old))), "{corners:?} is in no triangle of the body as it was");
+    }
+    assert!(checked > 100, "{checked}");
+}
+
 /// The points a relief's shape does not need are taken out, and the surface stays where it was. A
 /// disc (level top, steep wall) beside an even ramp, on a plate: each point of the mesh as it was
 /// raised lies within a twentieth of the resolution of the mesh left, whose points are all its

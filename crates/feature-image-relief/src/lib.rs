@@ -408,8 +408,14 @@ pub(crate) fn raise_with(laid: &Laid, r: &Relief, align: bool, thin: bool) -> Re
     if thin {
         let flags: Vec<bool> = part.iter().map(|&f| f == 0).collect();
         // A mesh body's own points stay where the image does not raise them: it is not the
-        // relief's to change there.
-        let may_go = |i: usize| i >= *bodys_own || positions.get(i) != from.get(i);
+        // relief's to change there. Nor do the points its cuts left past the image's edge (each
+        // cut halves the neighbour's side too, so they run on far over the body's triangles):
+        // taken out again, they would join the body's points into triangles it never had.
+        let may_go = |i: usize| {
+            let raised = positions.get(i) != from.get(i);
+            let covered = || under.get(i).copied().flatten().is_some_and(|u| u.level.covered() > 0.0);
+            raised || (i >= *bodys_own && (*bodys_own == 0 || covered()))
+        };
         let unfolded = |flat: [Vec3; 3], up: [Vec3; 3]| match along {
             Some(n) => fold::faces_along(flat, *n) && fold::faces_along(up, *n),
             None => fold::folds_at(flat, up) > 1.0,

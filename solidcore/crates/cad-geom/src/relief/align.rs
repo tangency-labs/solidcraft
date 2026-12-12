@@ -17,7 +17,8 @@ const GAIN: f64 = 1e-6;
 
 /// Turns sides between triangles that `on` takes (by their place in `triangles`) whose pair meets
 /// flatter across the other diagonal at the moved points `to`, keeping every triangle facing as it
-/// did at the points before the move, `from`, and after it. Stops between passes once `stop` says
+/// did at the points before the move, `from`, and after it. A pair none of whose points moved is
+/// left as it is. Stops between passes once `stop` says
 /// so. Returns how many sides were turned.
 pub fn align_edges(
     from: &[Vec3],
@@ -64,6 +65,12 @@ pub fn align_edges(
                     continue;
                 };
                 if d == c || sides.contains_key(&(c, d)) || sides.contains_key(&(d, c)) {
+                    continue;
+                }
+                // A pair the relief left where it was stays as it is: on a mesh body it is
+                // the body's own shape (an earlier relief's wall), which a turn would change.
+                let still = |v: u32| at(from, v).is_some_and(|p| at(to, v) == Some(p));
+                if [a, b, c, d].into_iter().all(still) {
                     continue;
                 }
                 let flip = (|| -> Option<bool> {
@@ -128,4 +135,40 @@ pub fn align_edges(
         }
     }
     turned
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A unit square folded up along its diagonal a–c (c 1 mm up), as an earlier relief left it:
+    /// its pair meets at 60° there and at about 55° across b–d. Unmoved, it is the body's own shape
+    /// and stays; raised from flat by the relief, it is turned to the flatter diagonal.
+    #[test]
+    fn a_pair_turns_only_where_the_relief_moved_it() {
+        let flat = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ];
+        let mut folded = flat;
+        folded[2] = Vec3::new(1.0, 1.0, 1.0);
+        let pair = [[0, 1, 2], [0, 2, 3]];
+
+        let mut left = pair;
+        assert_eq!(
+            align_edges(&folded, &folded, &mut left, |_| true, || false),
+            0
+        );
+        assert_eq!(left, pair);
+
+        let mut raised = pair;
+        assert_eq!(
+            align_edges(&flat, &folded, &mut raised, |_| true, || false),
+            1
+        );
+        let has = |p: u32, q: u32| raised.iter().all(|t| t.contains(&p) && t.contains(&q));
+        assert!(has(1, 3) && !has(0, 2), "{raised:?}");
+    }
 }
