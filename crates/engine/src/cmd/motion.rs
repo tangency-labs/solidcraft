@@ -2235,7 +2235,19 @@ fn explode_show(s: &mut Session, p: &Value) -> Result<Value> {
 /// Whether the pending moves are an exploded view shown (`explode.show`), which places the
 /// occurrences only while it is shown: not a move to capture or save (#9736).
 pub(crate) fn shows_exploded_view(s: &Session) -> bool {
-    s.doc.assembly.exploded.iter().any(|v| exploded_at(&explode_moves(s, v), 1.0) == s.pending_moves)
+    shown_exploded_view(s).is_some()
+}
+
+/// The exploded view the pending moves show ([`shows_exploded_view`]).
+fn shown_exploded_view(s: &Session) -> Option<&solidcraft_doc::motion::ExplodedView> {
+    s.doc.assembly.exploded.iter().find(|v| exploded_at(&explode_moves(s, v), 1.0) == s.pending_moves)
+}
+
+/// The exploded view that places occurrence `id` where it is shown, to name it: the one shown
+/// whole, else one whose placement of `id` is the pending one (another occurrence moved since).
+pub(crate) fn exploded_view_placing(s: &Session, id: u64) -> Option<&solidcraft_doc::motion::ExplodedView> {
+    let pending = s.pending_moves.get(&id)?;
+    shown_exploded_view(s).or_else(|| s.doc.assembly.exploded.iter().find(|v| exploded_at(&explode_moves(s, v), 1.0).get(&id) == Some(pending)))
 }
 
 /// What exploded view `v` moves: (occurrence, its placement, the translation the view adds). Moves
