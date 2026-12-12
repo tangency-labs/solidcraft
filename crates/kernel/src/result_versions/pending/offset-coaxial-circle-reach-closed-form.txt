@@ -1,0 +1,1 @@
+offset: a circle edge about the axis of a cylinder or cone beside a moved face has its reach bounded in closed form instead of by halving, so its edges' tolerances change in their last digits, the shape not at all (#27232)
