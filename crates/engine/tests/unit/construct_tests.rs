@@ -920,6 +920,19 @@ fn plane_tangent_to_a_cylinder() {
     assert!(parallel(u.normal(), Vec3::Z) && on_plane(&u, Vec3::new(3.0, 3.0, 65.0)), "{u:?}");
 }
 
+/// Both halves of a split keep the cut face under one name, so a pick on it is on two bodies'
+/// faces, on one plane: the tangent plane is that plane, x = 10 (#31138). It was refused, saying
+/// the face "no longer exists as it was picked", though it was picked a moment before.
+#[test]
+fn plane_tangent_to_the_cut_face_of_a_split() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 27, "width": 35, "height": 11, "operation": "new"}));
+    run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [10, 17.5, 5.5]}, "name": "T"}));
+    let t = plane(&s, "T");
+    assert!(parallel(t.normal(), Vec3::X) && on_plane(&t, Vec3::new(10.0, 3.0, 2.0)) && on_plane(&t, Vec3::new(10.0, 30.0, 9.0)), "{t:?}");
+}
+
 /// #26900: an `at` the command cannot read is refused, not dropped. `at` takes a point in
 /// space today, and reading it with `and_then(vec3)` made anything else — a `{"construct_point":
 /// "P"}` reference, a name, two numbers — mean "no `at`", so the plane was built at the face's

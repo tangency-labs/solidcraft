@@ -553,6 +553,18 @@ impl Document {
         next.configs.active = Some(row.to_string());
         let trace = next.evaluate_configuration_rules()?;
         next.restore_active_configuration_body_names(None);
+        // A pattern's, mirror's or moved copy's body follows its seed's new appearance, as when
+        // the seed is given one by hand; a copy with an appearance of its own keeps it.
+        let seeds: Vec<(&str, Option<crate::appearance::Look>)> = self
+            .configs
+            .columns
+            .iter()
+            .filter_map(|column| match column {
+                Column::Appearance(body) => Some((body.as_str(), self.appearances.bodies.get(body).cloned())),
+                _ => None,
+            })
+            .collect();
+        next.propagate_copy_appearances(&seeds);
         *self = next;
         Ok(trace)
     }

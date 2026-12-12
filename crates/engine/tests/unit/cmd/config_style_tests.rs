@@ -386,3 +386,27 @@ fn a_rule_names_a_feature_and_a_limit_needs_no_column() {
         .is_err()
     );
 }
+
+/// The bodies a pattern copies from a seed follow the seed's appearance from row to row, as they
+/// follow its material and an appearance given to it by hand. A copy given a look of its own keeps it.
+#[test]
+fn a_patterns_copies_follow_the_seeds_appearance_from_row_to_row() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Seed"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Seed"], "appearance": "ABS - Red"}));
+    run(&mut s, "config.configure", json!({"appearances": ["Seed"]}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Seed"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 25}));
+    run(&mut s, "config.row", json!({"name": "Blue", "values": {"appearance:Seed": "ABS - Blue"}}));
+    let looks = |s: &Session| -> Vec<String> {
+        ["Seed", "Seed (2)", "Seed (3)"].iter().map(|b| s.doc.appearances.bodies.get(*b).map_or_else(String::new, |l| l.name.clone())).collect()
+    };
+    for _ in 0..2 {
+        run(&mut s, "config.activate", json!({"row": "Blue"}));
+        assert_eq!(looks(&s), ["ABS - Blue"; 3]);
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!(looks(&s), ["ABS - Red"; 3]);
+    }
+    run(&mut s, "appearance.assign", json!({"bodies": ["Seed (3)"], "appearance": "ABS - Yellow"}));
+    run(&mut s, "config.activate", json!({"row": "Blue"}));
+    assert_eq!(looks(&s), ["ABS - Blue", "ABS - Blue", "ABS - Yellow"]);
+}

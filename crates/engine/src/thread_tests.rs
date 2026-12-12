@@ -862,7 +862,7 @@ fn tapped_thread_depth_rejects_invalid_or_excessive_values_atomically() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10}));
     let before = s.doc.to_json();
-    for depth in [json!(0), json!(-1), json!(20), json!(true), json!(""), json!("NaN mm"), json!("1e999 mm"), json!("3 deg")] {
+    for depth in [json!(0), json!(-1), json!(true), json!(""), json!("NaN mm"), json!("1e999 mm"), json!("3 deg")] {
         let result = s.execute("solid.hole", &json!({"position":[10,10,10],"thread":"M6","depth":8,"thread_depth":depth}));
         assert!(result.is_err(), "invalid thread depth {depth}: {result:?}");
         assert_eq!(s.doc.to_json(), before);
@@ -870,6 +870,58 @@ fn tapped_thread_depth_rejects_invalid_or_excessive_values_atomically() {
     }
     assert!(s.execute("solid.hole", &json!({"position":[10,10,10],"diameter":5,"thread_depth":3})).is_err());
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// A thread deeper than its wall still builds, cosmetic or modelled: it threads the whole wall, as
+/// a thread of the wall's own length does, and the hole warns of it (#30844). A hole across a slot
+/// has its wall at 0..10 and 15..25 mm from the entry, so a depth that ends in the slot runs past
+/// the wall it reaches.
+#[test]
+fn a_thread_deeper_than_its_wall_threads_the_whole_wall_with_a_warning() {
+    let plate = |depth: f64, modeled: bool| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":40,"width":40,"height":5,"body_name":"Part"}));
+        let made = run(&mut s, "solid.hole", json!({"position":[20,20,5],"thread":"M8","thread_depth":depth,"modeled":modeled}));
+        (s, made)
+    };
+    let slotted = |depth: f64, modeled: bool| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":30,"width":30,"height":40,"body_name":"Part"}));
+        run(&mut s, "solid.box", json!({"corner":[-1,-1,25],"length":32,"width":21,"height":5,"operation":"cut","targets":["Part"]}));
+        let made = run(
+            &mut s,
+            "solid.hole",
+            json!({"position":[15,10,40],"direction":[0,0,-1],"thread":"M4","depth":25,"thread_depth":depth,"modeled":modeled}),
+        );
+        (s, made)
+    };
+    for modeled in [false, true] {
+        for (build, past, wall, warning) in [
+            (
+                &plate as &dyn Fn(f64, bool) -> (Session, Value),
+                20.0,
+                5.0,
+                "thread depth 20 mm is longer than the 5 mm wall; threaded along the whole wall",
+            ),
+            (&slotted, 12.0, 10.0, "thread depth 12 mm is longer than the 10 mm wall; threaded along the whole wall"),
+        ] {
+            let (mut deep, made) = build(past, modeled);
+            assert_eq!(made["warning"].as_str(), Some(warning), "modeled {modeled}: {made}");
+            let (mut fits, made) = build(wall, modeled);
+            assert!(made["warning"].is_null(), "modeled {modeled}: {made}");
+            if modeled {
+                assert_eq!(deep.model.state().modelled_threads.values().flatten().count(), 1, "{warning}");
+                let (a, b) = (volume(&mut deep, "Part"), volume(&mut fits, "Part"));
+                assert!(a > 0.0 && (a - b).abs() < a * 1e-9, "{warning}: {a} vs {b}");
+            } else {
+                let spans = |s: &Session| s.model.state().threads.iter().map(|t| (t.start, t.end)).collect::<Vec<_>>();
+                let (a, b) = (spans(&deep), spans(&fits));
+                assert_eq!(a.len(), 1, "{warning}: {a:?}");
+                assert!(a.iter().zip(&b).all(|(x, y)| (x.0 - y.0).abs() < 1e-9 && (x.1 - y.1).abs() < 1e-9), "{warning}: {a:?} vs {b:?}");
+                assert_eq!(a.len(), b.len(), "{warning}");
+            }
+        }
+    }
 }
 
 /// Keep the original 48-station reproduction of the shell error even though new fine
