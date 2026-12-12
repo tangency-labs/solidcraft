@@ -588,6 +588,19 @@ impl Document {
         }
     }
 
+    /// A sheet metal or plastic rule's expression `e` read as a feature reads its own (#9015): a
+    /// bare number beside a parameter or the rule's `Thickness` is in the design's units, so
+    /// `w - 0.15` in an inch design is 0.15 in less than `w`. A bare number on its own keeps its
+    /// saved reading.
+    pub(crate) fn rule_expr(&self, e: &str, lookup: &dyn Fn(&str) -> Result<Value>, kind: Kind) -> Result<f64> {
+        let scale = doc_len(self.units.trim());
+        if kind == Kind::Length && scale != 1.0 && !expr::is_literal(e) {
+            let defaults = expr::Defaults { len: scale, ..expr::Defaults::default() };
+            return expr::eval_with_defaults(e, lookup, defaults)?.to_kind_in(kind, defaults);
+        }
+        expr::eval_with(e, lookup)?.to_kind(kind)
+    }
+
     /// A measured length (mm) written as a value in the design's units, with its unit: `1 in`
     /// for 25.4 mm in an inch design. Kept to the micrometre, as a millimetre value would be, so
     /// a dimension that restates the geometry moves nothing. Returns (unit, expression).

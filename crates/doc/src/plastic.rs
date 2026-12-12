@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::expr::{self, Kind, Value};
+use crate::expr::{Kind, Value};
 use crate::{DocError, Document, Result};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -164,13 +164,13 @@ impl Document {
 
     pub fn plastic_values(&self, vals: &BTreeMap<String, Value>, r: &PlasticRule) -> Result<PlasticValues> {
         let look = |n: &str| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")));
-        let t = expr::eval_with(&r.thickness, &look)?.to_kind(Kind::Length)?;
+        let t = self.rule_expr(&r.thickness, &look, Kind::Length)?;
         if !(t > 0.0 && t < 1e4) {
             return Err(DocError::Invalid("the plastic thickness must be positive".into()));
         }
         let with_t = |e: &str, k: Kind| -> Result<f64> {
             let f = |n: &str| if n == "Thickness" { Ok(Value::length(t)) } else { look(n) };
-            let v = expr::eval_with(e, &f)?.to_kind(k)?;
+            let v = self.rule_expr(e, &f, k)?;
             if !v.is_finite() || v < 0.0 {
                 return Err(DocError::Invalid(format!("plastic rule `{}`: `{e}` must not be negative", r.name)));
             }
