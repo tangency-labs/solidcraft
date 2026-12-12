@@ -91,6 +91,16 @@ impl Brep {
         r
     }
 
+    /// How far each edge of `self` nearest one of `points` (within `tolerance`) moves across its
+    /// face when they are extended `distance` together as `how` says, in the order of the points:
+    /// the distance, or farther for a face whose trimmed edge moves on to meet its neighbour's at
+    /// a side they share, so both end on one point of it (solidcore's `trim_extend::corner`).
+    /// Each face is then extended alone by its distance ([`Brep::extend_sheet`]). A corner that
+    /// cannot be solved is [`crate::Error::Unported`] with the reason.
+    pub fn extend_distances_at_corners(&self, points: &[[f64; 3]], tolerance: f64, distance: f64, how: Continuation) -> Result<Vec<f64>> {
+        core::trim::extend_distances_at_corners(self.core(), points, tolerance, distance, how)
+    }
+
     /// A point inside each face, in SMLib's face order: on the face's surface, inside its trims
     /// (`SmFace::CalculateAnInternalPoint`).
     pub fn face_points(&self) -> Result<Vec<[f64; 3]>> {
