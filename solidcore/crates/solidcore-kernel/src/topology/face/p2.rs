@@ -4849,8 +4849,8 @@ mod tests {
     /// The sampling that picks which proof [`keep_trim_covered`] runs first polls the kernel's
     /// cancel token before each sample, and a cancellation there is the kernel's cancelled
     /// status, not a trim seen within its tolerance: on a box's trim lying on its edge, sampled
-    /// end to end, a token cancelled from any of the polls cancels it. A trim bowed off its
-    /// edge is seen past its tolerance at a sample before the last.
+    /// end to end at its 33 even samples, a token cancelled from any of the polls cancels it. A
+    /// trim bowed off its edge is seen past its tolerance at a sample before the last.
     #[test]
     fn a_cancel_during_the_trim_sampling_cancels_it() {
         use crate::kernel::CancelToken;
@@ -4868,7 +4868,7 @@ mod tests {
         let counting = CancelToken::after_polls(u64::MAX);
         assert!(!seen(&mut k, counting.clone(), &on).unwrap());
         let polls = counting.polls().unwrap();
-        assert!(polls >= 33, "{polls} polls");
+        assert_eq!(polls, 33);
         for n in 1..=polls {
             let r = seen(&mut k, CancelToken::after_polls(n), &on);
             assert!(
@@ -4880,6 +4880,46 @@ mod tests {
         assert!(seen(&mut k, counting.clone(), &bowed).unwrap());
         let bowed_polls = counting.polls().unwrap();
         assert!(bowed_polls < polls, "{bowed_polls} of {polls} polls");
+    }
+
+    /// The sampling that picks which proof [`keep_trim_covered`] runs first takes only the even
+    /// samples, not the per-span ones the sampled trim gap adds: a box's trim lying on its edge
+    /// as 13 linear spans is still looked at in 33 polls, where the sampled gap polls more.
+    #[test]
+    fn the_trim_sampling_skips_the_per_span_samples() {
+        use crate::kernel::CancelToken;
+        use crate::nurbs::math::CPoint;
+        let mut k = Kernel::default();
+        let (b, eu, _) = box_trims(&mut k);
+        let e = eu1::edge(&b, eu).unwrap().unwrap();
+        let tol = b.edge(e).unwrap().tolerance;
+        let held = held_curve(&b, eu).unwrap();
+        let ivl = held.natural_interval();
+        let (t0, t1) = (ivl.min(), ivl.max());
+        let start = held.evaluate_point(&k, t0).unwrap();
+        let end = held.evaluate_point(&k, t1).unwrap();
+        let spans = 13_u32;
+        let at = |i: u32| f64::from(i) / f64::from(spans);
+        let pw: Vec<CPoint> = (0..=spans)
+            .map(|i| start + (end - start) * at(i))
+            .map(|p| CPoint::new(p.x, p.y, 0.0, 1.0))
+            .collect();
+        let mut u = vec![t0];
+        u.extend((0..=spans).map(|i| t0 + (t1 - t0) * at(i)));
+        u.push(t1);
+        let n = pw.len() - 1;
+        let trim = Curve::from(BSplineCurve::from_data(2, n, n + 2, 1, &pw, &u).unwrap());
+        let counting = CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(counting.clone());
+        let seen = crate::topology::edgeuse::p3::trim_seen_past(&k, &b, eu, &trim, tol).unwrap();
+        assert!(!seen);
+        assert_eq!(counting.polls(), Some(33));
+        let counting = CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(counting.clone());
+        let gap = crate::topology::edgeuse::p3::sampled_trim_gap(&k, &b, eu, &trim).unwrap();
+        assert!(gap.is_some_and(|g| g <= tol), "{gap:?} {tol:e}");
+        let polls = counting.polls().unwrap();
+        assert!(polls > 33, "{polls} polls");
     }
 
     /// With "Certify geometry" off, a trim's sampled distance from its edge is what the trim

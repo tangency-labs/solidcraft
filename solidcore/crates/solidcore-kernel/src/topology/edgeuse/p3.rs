@@ -2948,11 +2948,12 @@ fn same_parameter_gap_at(
 }
 
 /// Not upstream: whether `trim`, a UV trim of `eu`, is seen farther than `tol` from its edge: at
-/// the edge's two ends ([`same_parameter_gap_at`]) or at one of the parameters
-/// [`sampled_trim_gap`] samples ([`sampled_gap_at`]), stopping at the first. A sample, no proof:
-/// it only says which of two proofs to try first (`keep_trim_covered` in `topology::face::p2`).
-/// False where the trim is not sampled. The kernel's cancel token is polled before each sample,
-/// as [`sampled_trim_gap`] polls it.
+/// the edge's two ends ([`same_parameter_gap_at`]) or at the ends of [`TRIM_GAP_SAMPLES`] equal
+/// pieces of its interval ([`sampled_gap_at`]), stopping at the first. A sample, no proof: it
+/// only says which of two proofs to try first (`keep_trim_covered` in `topology::face::p2`), so
+/// the per-span samples of [`sampled_trim_gap`] are left out: on a dense net they are most of
+/// its cost, paid on every covered trim. False where the trim is not sampled. The kernel's
+/// cancel token is polled before each sample, as [`sampled_trim_gap`] polls it.
 ///
 /// # Errors
 ///
@@ -2988,10 +2989,8 @@ pub(crate) fn trim_seen_past(
             return Ok(true);
         }
     }
-    let Some(ts) = seen(trim_gap_parameters(k, curve, trim, ivl))? else {
-        return Ok(false);
-    };
-    for t in ts {
+    for i in 0..=TRIM_GAP_SAMPLES {
+        let t = ivl.evaluate(f64::from(i) / f64::from(TRIM_GAP_SAMPLES));
         k.check_cancelled(OP)?;
         if past(seen(sampled_gap_at(k, &surface, curve, trim, ivl, t))?) {
             return Ok(true);
