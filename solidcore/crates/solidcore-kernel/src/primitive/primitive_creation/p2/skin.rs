@@ -684,7 +684,7 @@ fn net_on_a_line(surface: &Surface, d: f64) -> bool {
     let Ok((_, _, net)) = spline.control_points() else {
         return false;
     };
-    let mut points = Vec::with_capacity(net.len());
+    let mut points = Vec::new();
     for p in net {
         let w = if p.w == NOW { 1.0 } else { p.w };
         if p.z == NOZ || w.is_nan() || w <= 0.0 {

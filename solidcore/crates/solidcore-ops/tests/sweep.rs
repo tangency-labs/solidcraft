@@ -2712,7 +2712,7 @@ fn a_loft_to_a_point_with_a_tangent_tip_is_a_dome() {
 /// (tangency-labs/solidcore#3676). The wall paired between the two segments on that line runs
 /// from one segment to the other along the line itself: it has no area. The skin built it as a
 /// face whose normal is zero everywhere, which the check refused ("the binormal stays zero after
-/// every step-off") and a boolean with the loft failed on ("Vec3::angle_between: invalid input:
+/// every step-off") and a boolean with the loft failed on ("`Vec3::angle_between`: invalid input:
 /// zero-length vector").
 ///
 /// The loft is the solid the other walls and the two sections bound, which meet along the line.
