@@ -278,6 +278,58 @@ fn a_row_can_pick_between_alternative_features_and_a_later_feature_still_finds_t
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "no feature fails in either row");
 }
 
+/// A standard part's new size (`parts.resize`) and a gear's new values (`gear.edit`) build their
+/// features again under new ids. A configuration that suppressed them, one by one or by their
+/// timeline folder, still does, and a rule naming one names the feature made in its place,
+/// instead of the columns and rules being dropped from the table and the folder left empty.
+#[test]
+fn a_resized_part_or_an_edited_gear_stays_suppressed_where_a_configuration_suppressed_it() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+    let bolt = run(&mut s, "parts.insert", json!({"family": "hex_bolt", "size": "M6", "length": 20}))["component"].as_u64().unwrap();
+    let gear = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10}))["component"].as_u64().unwrap();
+    let own = |s: &Session, c: u64| -> Vec<u64> { s.doc.features.iter().filter(|f| f.component == c).map(|f| f.id).collect() };
+    let (bolt_features, gear_features) = (own(&s, bolt), own(&s, gear));
+    let folder = run(&mut s, "timeline.group", json!({"name": "Gear", "features": gear_features}))["group"].as_u64().unwrap();
+    let table = run(&mut s, "config.configure", json!({"features": bolt_features, "folders": [folder]}));
+    let bare: serde_json::Map<String, Value> =
+        table["columns"].as_array().unwrap().iter().map(|key| (key.as_str().unwrap().to_string(), json!(true))).collect();
+    run(&mut s, "config.row", json!({"name": "Bare", "values": bare}));
+    let (first, last) = (own(&s, bolt)[0], *own(&s, bolt).last().unwrap());
+    run(
+        &mut s,
+        "config.rule",
+        json!({"rule": {"id": "tip", "name": "Tip follows head", "condition": {"type": "suppression", "feature": first, "value": true},
+            "effect": {"type": "drive_suppression", "feature": last, "value": true}}}),
+    );
+    // A rule that reads a feature left alone (the plate) and drives one built again keeps both.
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "4 mm"}));
+    let (plate, gear_first) = (s.doc.features[0].id, own(&s, gear)[0]);
+    run(
+        &mut s,
+        "config.rule",
+        json!({"rules": [{"id": "range", "name": "Width range", "condition": {"type": "always"},
+            "effect": {"type": "parameter_range", "parameter": "w", "minimum": "2 mm", "maximum": "9 mm"}},
+            {"id": "plate", "name": "Gear goes with the plate", "condition": {"type": "suppression", "feature": plate, "value": true},
+            "effect": {"type": "drive_suppression", "feature": gear_first, "value": true}}]}),
+    );
+    run(&mut s, "parts.resize", json!({"component": bolt, "size": "M8"}));
+    run(&mut s, "gear.edit", json!({"component": gear, "teeth": 24}));
+    let columns: Vec<u64> = s.doc.configs.columns.iter().filter_map(|c| if let Column::Suppress(id) = c { Some(*id) } else { None }).collect();
+    assert_eq!(columns, own(&s, bolt), "every feature of the new bolt keeps its column");
+    assert_eq!(s.doc.timeline_group_contents(folder).0, own(&s, gear), "the new gear is in the gear's folder");
+    let rules: Vec<(&str, Vec<u64>)> = s.doc.configs.rules.iter().map(|r| (r.id.as_str(), r.feature_references())).collect();
+    let (bolt_now, gear_now) = (own(&s, bolt), own(&s, gear));
+    assert_eq!(rules, [("tip", vec![bolt_now[0], bolt_now[bolt_now.len() - 1]]), ("range", vec![]), ("plate", vec![plate, gear_now[0]])]);
+    let bodies = |s: &Session| s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    for _ in 0..2 {
+        run(&mut s, "config.activate", json!({"row": "Bare"}));
+        assert_eq!(bodies(&s), ["Plate"], "Bare still leaves out the bolt and the gear");
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!(bodies(&s).len(), 3, "{:?}", bodies(&s));
+    }
+}
+
 /// Tables of a few hundred rows (a linear-bushing catalogue has 480) work through save, open and
 /// insertion; the table holds at most `MAX_ROWS` (2000) rows and says so when a row would pass it.
 #[test]

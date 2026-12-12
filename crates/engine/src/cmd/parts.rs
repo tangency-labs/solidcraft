@@ -3018,6 +3018,26 @@ fn free_placement_names(d: &mut solidcraft_doc::Document, comp: u64, name: &str)
     }
 }
 
+/// Each of features `ids` with its kind, in timeline order.
+pub(super) fn feature_kinds(s: &Session, ids: &[u64]) -> Vec<(u64, &'static str)> {
+    s.doc.features.iter().filter(|f| ids.contains(&f.id)).map(|f| (f.id, f.kind.type_name())).collect()
+}
+
+/// Which of `new` stands in for each of `old`, features a command deleted and built again: the
+/// n-th feature of a kind for the n-th of that kind. One with no counterpart is left out.
+pub(super) fn same_kinds_map(old: &[(u64, &'static str)], new: &[(u64, &'static str)]) -> std::collections::BTreeMap<u64, u64> {
+    let mut map = std::collections::BTreeMap::new();
+    let mut taken: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for (id, kind) in old {
+        let nth = taken.entry(kind).or_insert(0);
+        if let Some((made, _)) = new.iter().filter(|(_, k)| k == kind).nth(*nth) {
+            map.insert(*id, *made);
+        }
+        *nth += 1;
+    }
+    map
+}
+
 fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parts.resize";
     let key = match p.get("component") {
@@ -3053,6 +3073,9 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let count = features.len();
     let before_marker = s.doc.marker.map_or(0, |marker| features.partition_point(|(index, _)| *index < marker));
     let ids: Vec<_> = features.into_iter().map(|(_, f)| f.id).collect();
+    // What the configurations say of the part's features goes to the features of the new size.
+    let held = s.doc.hold_feature_configuration(&ids);
+    let old_kinds = feature_kinds(s, &ids);
     for id in ids.into_iter().rev() {
         let _ = s.doc_mut().delete_feature(id);
     }
@@ -3062,6 +3085,9 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let active = s.active_component;
     run(s, "component.activate", json!({"component": comp}))?;
     build(s, &part.family, &sh, mode, body_name.as_deref())?;
+    let made: Vec<u64> = s.doc.features.iter().filter(|f| f.component == comp).map(|f| f.id).collect();
+    let rebuilt = same_kinds_map(&old_kinds, &feature_kinds(s, &made));
+    s.doc_mut().restore_feature_configuration(held, &rebuilt);
     let bodies: Vec<String> = s.model.state().bodies.iter().filter(|b| s.doc.model_body_component(b) == comp).map(|b| b.name.clone()).collect();
     for name in bodies {
         s.doc_mut().materials.entry(name).or_insert_with(|| "Steel".to_string());
