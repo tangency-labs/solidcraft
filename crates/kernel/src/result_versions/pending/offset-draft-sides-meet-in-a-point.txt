@@ -1,1 +1,0 @@
-offset: a draft whose sides all meet in one point at the top closes the top face and builds the pyramid, instead of refusing every top edge as one that vanishes (#30176)

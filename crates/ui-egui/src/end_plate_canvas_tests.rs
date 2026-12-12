@@ -476,7 +476,7 @@ fn end_plate_sketch_draws_the_other_plates_holes_over_this_plates() {
     for (face, r, slot) in [(false, 9.0, 0.0), (true, 9.0, 20.0)] {
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let drawn = Drawn { params: &p, face, vals: &none(), vertical: false, marks: false };
+            let drawn = Drawn { params: &p, face, vals: &none(), vertical: false, marks: false, mating: None, member: [None, None] };
             paint(&ui.ctx().layer_painter(egui::LayerId::background()), rect, &view, &drawn, &[], &[], None, None);
         });
         // This shape-only test has no renderer to consume the frame's font texture delta.
@@ -1420,4 +1420,579 @@ fn end_plate_shift_click_on_a_plate_takes_its_end_out() {
     h.step(&json!({"click": {"world": [c.x, c.y, c.z]}, "shift": true})).unwrap();
     h.frames(3);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, items[..1]);
+}
+
+/// The open editor's state.
+fn editing(h: &crate::scenario::Harness) -> EndPlate {
+    match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::EndPlate(k)) => k.clone(),
+        k => panic!("{k:?} {:?}", h.app.status),
+    }
+}
+
+/// Click the dialog's widget `label` of `role` (a tick box and the segment beside it can show the
+/// same words).
+/// A widget scrolled out of the dialog's body (typing in a field lower down scrolls it there) is
+/// scrolled back into view first, as a person would.
+fn click(h: &mut crate::scenario::Harness, role: egui::accesskit::Role, label: &str) {
+    let bounds = |h: &crate::scenario::Harness| {
+        let tree = h.output.accesskit_update.as_ref().unwrap();
+        let b = tree
+            .nodes
+            .iter()
+            .find_map(|(_, n)| (n.role() == role && n.label() == Some(label)).then(|| n.bounds()).flatten())
+            .unwrap_or_else(|| panic!("no {role:?} {label}"));
+        egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+    };
+    let mut at = bounds(h);
+    for _ in 0..8 {
+        let Some(body) = crate::scenario::rect_of("dialog:body:viewport").filter(|body| !body.contains(at)) else { break };
+        let delta = if at.y < body.top() { body.top() - at.y + 40.0 } else { body.bottom() - at.y - 40.0 };
+        h.call("ui.scroll", json!({"x": body.center().x, "y": body.center().y, "delta": delta}));
+        h.frames(30);
+        at = bounds(h);
+    }
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames_after_preview(5);
+}
+
+/// Click the dialog's tick box `label`.
+fn tick(h: &mut crate::scenario::Harness, label: &str) {
+    click(h, egui::accesskit::Role::CheckBox, label);
+}
+
+/// The End Plate | `other` switch shows its two segments side by side, never a dropdown.
+fn side_by_side(h: &crate::scenario::Harness, other: &str) {
+    use egui::accesskit::Role;
+    let tree = h.output.accesskit_update.as_ref().unwrap();
+    let has = |role: Role, label: &str| tree.nodes.iter().any(|(_, n)| n.role() == role && n.label() == Some(label));
+    for label in ["End Plate", other] {
+        assert!(has(Role::Button, label), "{label} is a segment");
+        assert!(!has(Role::ComboBox, label), "{label} is not a dropdown");
+    }
+}
+
+/// What OK sends.
+fn sent(h: &crate::scenario::Harness) -> Value {
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::EndPlate(k) = &d.kind else { panic!("not the Endplate Connector") };
+    crate::dialogs_end_plate::commands(&h.app, k, &d.inputs, &d.extra).unwrap()[0].1.clone()
+}
+
+/// Face Plate and Mating Surface: ticking one unticks the other and switches the segment to it;
+/// both may be off. OK sends the one ticked, and `mating: null` once it is unticked (an edited
+/// type's would stay otherwise).
+#[test]
+fn end_plate_face_plate_and_mating_surface_untick_each_other() {
+    let mut h = editor();
+    tick(&mut h, "Mating Surface");
+    let k = editing(&h);
+    assert!(k.mating && !k.face, "the segment shows the Mating Surface");
+    side_by_side(&h, "Mating Surface");
+    // Its holes start as the end plate's: M16's clearance, its slot, no chamfers.
+    assert_eq!(k.params["mating"], json!({"hole": "18 mm", "slot": "0 mm", "hole_top": "0 mm", "hole_bottom": "0 mm"}));
+    assert!(k.params.get("face_plate").is_none());
+    assert_eq!(sent(&h)["mating"], k.params["mating"]);
+    tick(&mut h, "Face Plate");
+    let k = editing(&h);
+    assert!(k.face && !k.mating, "the segment shows the Face Plate");
+    side_by_side(&h, "Face Plate");
+    assert!(k.params["face_plate"].is_object() && !crate::dialogs_end_plate::mating_on(&k.params), "{}", k.params);
+    tick(&mut h, "Mating Surface");
+    let k = editing(&h);
+    assert!(k.mating && !k.face && k.params.get("face_plate").is_none(), "{}", k.params);
+    let p = sent(&h);
+    assert!(p["mating"].is_object() && p.get("face_plate").is_none(), "{p}");
+    // Unticked: neither, and OK takes the Mating Surface off.
+    tick(&mut h, "Mating Surface");
+    let k = editing(&h);
+    assert!(!k.mating && !k.face && k.params.get("face_plate").is_none(), "{}", k.params);
+    assert_eq!(sent(&h).get("mating"), Some(&Value::Null));
+}
+
+/// With the Mating Surface shown, the dialog has its hole fields (Hole Ø, Slot c-c, Slot
+/// Direction, the hole chamfers) and not the plate's; a value typed there is the Mating
+/// Surface's, not the end plate's. End Plate in the segment goes back to the plate's fields.
+#[test]
+fn end_plate_mating_segment_shows_mating_fields() {
+    let mut h = editor();
+    let plate = ["Thickness", "Corner Chamfer", "Top Chamfer", "Bottom Chamfer", "Bolts", "Hole Edge Limit"];
+    let holes = ["Hole Ø", "Slot c-c", "Slot Direction", "Hole Top Chamfer", "Hole Bottom Chamfer"];
+    assert!(h.widget("Hole Ø").is_none() && h.widget("Bolts").is_some());
+    tick(&mut h, "Mating Surface");
+    for label in holes {
+        assert!(h.widget(label).is_some(), "{label} is shown");
+    }
+    for label in plate {
+        assert!(h.widget(label).is_none(), "{label} is the plate's");
+    }
+    h.step(&json!({"widget": "18 mm", "near": "Hole Ø"})).unwrap();
+    h.step(&json!({"key": "A", "ctrl": true})).unwrap();
+    h.step(&json!({"text": "22 mm"})).unwrap();
+    h.step(&json!({"key": "Tab"})).unwrap();
+    h.frames_after_preview(3);
+    let k = editing(&h);
+    assert_eq!(k.params["mating"]["hole"], "22 mm", "{}", k.params);
+    assert!(k.params["plate"].get("hole").is_none(), "the end plate keeps its bolt's clearance: {}", k.params);
+    // The segment's End Plate side: the plate's fields, the Mating Surface still ticked.
+    click(&mut h, egui::accesskit::Role::Button, "End Plate");
+    let k = editing(&h);
+    assert!(!k.mating && crate::dialogs_end_plate::mating_on(&k.params));
+    assert!(h.widget("Bolts").is_some() && h.widget("Hole Ø").is_none());
+}
+
+/// The Mating Faces line counts the inspect reply's kinds, their ends and the kinds in conflict;
+/// Showing names the kind shown and its ends, and Thickness is its wall (both walls of a tube).
+#[test]
+fn end_plate_mating_faces_line_counts_conflicts() {
+    let mut h = editor();
+    tick(&mut h, "Mating Surface");
+    let kind = |label: &str, ends: Value, thickness: f64, tube: bool, conflicts: u64| {
+        json!({"label": label, "ends": ends, "thickness": thickness, "tube": tube, "taper": false, "gap": 0.0, "outline": [], "lines": [],
+               "holes": [], "plate": [], "conflicts": conflicts})
+    };
+    let mut report = h.app.preview.report.clone().expect("the preview's reply");
+    report["mating"] = json!([
+        kind("UC 203×203×46 flange", json!([1, 3]), 11.0, false, 0),
+        kind("SHS 250×250×10 face", json!([2]), 10.0, true, 2),
+        kind("UB 457×191×67 web", json!([4]), 8.5, false, 1),
+    ]);
+    h.app.preview.report = Some(report);
+    h.frames(2);
+    // Kinds in conflict: the line is a warning.
+    let line = "Mating Faces: 3 kinds · 4 ends · 2 in conflict";
+    assert!(h.widget(line).is_some(), "the Mating Faces line");
+    assert!(h.widget("EP-1.1, EP-1.3 · UC 203×203×46 flange").is_some(), "Showing the first kind");
+    assert!(h.widget("11 mm (from the member)").is_some(), "its wall");
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        k.mating_kind = 1;
+    }
+    h.frames(2);
+    assert!(h.widget("EP-1.2 · SHS 250×250×10 face").is_some(), "Showing the tube");
+    assert!(h.widget("2 walls × 10 mm (from the member)").is_some(), "both its walls");
+    // A kind the reply no longer has (after a split): the first is shown.
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        k.mating_kind = 5;
+    }
+    h.frames(2);
+    assert!(h.widget("EP-1.1, EP-1.3 · UC 203×203×46 flange").is_some(), "back to the first kind");
+    // None of it on the End Plate side.
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        k.mating = false;
+    }
+    h.frames(2);
+    assert!(h.widget(line).is_none());
+    // One kind on one end, clear: no conflict count, and no plural.
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        (k.mating, k.mating_kind) = (true, 0);
+    }
+    let mut report = h.app.preview.report.clone().expect("the preview's reply");
+    report["mating"] = json!([kind("UC 203×203×46 flange", json!([1]), 11.0, false, 0)]);
+    h.app.preview.report = Some(report);
+    h.frames(2);
+    assert!(h.widget("1 kind · 1 end").is_some(), "the Mating Faces line, clear");
+    assert!(h.widget("Mating Faces: 1 kind · 1 end").is_none() && h.widget("1 kind · 1 end · 0 in conflict").is_none());
+}
+
+/// An edited type saved with a Mating Surface opens with it ticked; Face Plate ticked and unticked
+/// again leaves neither, and OK takes the type's Mating Surface off (left out, a redefine would
+/// keep it).
+#[test]
+fn end_plate_edited_mating_surface_stays_off_after_face_plate_on_and_off() {
+    let mut h = editor();
+    tick(&mut h, "Mating Surface");
+    h.step(&json!({"widget": "OK"})).unwrap();
+    h.frames_after_preview(5);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    let mating = |h: &crate::scenario::Harness| match &h.app.session.doc.features.last().unwrap().kind {
+        solidcraft_engine::doc::FeatureKind::FrameEndPlate { mating, face, .. } => (mating.is_some(), face.is_some()),
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(mating(&h), (true, false), "saved with its Mating Surface");
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_feature(id);
+    h.frames_after_preview(5);
+    assert!(crate::dialogs_end_plate::mating_on(&editing(&h).params), "it opens ticked");
+    tick(&mut h, "Face Plate");
+    tick(&mut h, "Face Plate");
+    let k = editing(&h);
+    assert!(!crate::dialogs_end_plate::mating_on(&k.params) && k.params.get("face_plate").is_none(), "{}", k.params);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    h.frames_after_preview(5);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    assert_eq!(mating(&h), (false, false), "neither after OK");
+}
+
+// ---- Mating Surface: the Edit Plate window's Mating Faces strip and the member face ----
+
+/// Two kinds of mating face, as inspect gives them: a column flange two ends bolt to, its web
+/// behind (hole 1 on it), and a beam web one end bolts to, clear.
+fn mating_answer() -> Value {
+    json!([
+        {"label": "Column flange", "ends": [1, 2], "thickness": 11.0, "tube": false, "taper": false, "gap": 0.0,
+         "outline": [[[-100.0, -500.0], [100.0, -500.0], [100.0, 500.0], [-100.0, 500.0]]],
+         "lines": [{"from": [-120.0, 72.0], "to": [120.0, 72.0], "runs": [
+             {"at": 0.0, "verdict": "off"}, {"at": 0.0833, "verdict": "flat"}, {"at": 0.45, "verdict": "behind"},
+             {"at": 0.55, "verdict": "flat"}, {"at": 0.9167, "verdict": "off"}]}],
+         "holes": [{"state": "behind", "clearance": null}], "plate": ["flat"], "conflicts": 1},
+        {"label": "Beam web", "ends": [3], "thickness": 8.5, "tube": false, "taper": false, "gap": 0.0,
+         "outline": [], "lines": [], "holes": [{"state": "clear", "clearance": 26.5}], "plate": ["flat"], "conflicts": 0},
+    ])
+}
+
+/// An inspect reply of EP-1 on three ends with [`mating_answer`].
+fn mating_inspect() -> Value {
+    json!({"mark": "EP-1", "variant": "", "ends": [{"number": 1}, {"number": 2}, {"number": 3}], "mating": mating_answer()})
+}
+
+#[test]
+fn end_plate_mating_strip_has_one_chip_per_kind_with_counts() {
+    let inspect = mating_inspect();
+    let faces = mating_faces(Some(&inspect));
+    let chips: Vec<String> = faces.iter().map(chip_text).collect();
+    // The ends (×n), then the conflicts, or ✓ for none.
+    assert_eq!(chips, ["Column flange ×2  1", "Beam web ×1  ✓"]);
+    assert_eq!(faces[0].ends, [1, 2]);
+    // No Mating Surface: no strip.
+    assert!(mating_faces(Some(&json!({"mark": "EP-1", "mating": []}))).is_empty());
+    assert!(mating_faces(None).is_empty());
+}
+
+#[test]
+fn end_plate_split_button_shows_only_on_a_face_in_conflict() {
+    crate::i18n::install();
+    let inspect = mating_inspect();
+    // The flange is in conflict: its two ends can go to a new type.
+    let (ends, label) = split_offer(&inspect, 0, "EP-2").expect("the flange's button");
+    assert_eq!((ends, label.as_str()), (vec![1, 2], "Make EP-2 for these 2 ends…"));
+    // The web is clear: no button.
+    assert!(split_offer(&inspect, 1, "EP-2").is_none());
+    // One end in conflict says so.
+    let mut one = inspect.clone();
+    one["mating"][1]["conflicts"] = json!(2);
+    assert_eq!(split_offer(&one, 1, "EP-3").map(|o| o.1).as_deref(), Some("Make EP-3 for this end…"));
+    // Every end of the type on the face in conflict: nothing would stay, so no button.
+    let mut all = inspect.clone();
+    all["mating"] = json!([all["mating"][0].clone()]);
+    all["ends"] = json!([{"number": 1}, {"number": 2}]);
+    assert!(split_offer(&all, 0, "EP-2").is_none());
+    // A kind that isn't there: none.
+    assert!(split_offer(&inspect, 7, "EP-2").is_none());
+}
+
+#[test]
+fn end_plate_mating_holes_in_conflict_paint_red() {
+    let t = Tokens::get();
+    let view = View { scale: 1.0, pan: egui::vec2(200.0, 200.0) };
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 400.0));
+    let mut p = params();
+    p["mating"] = json!({"hole": "22 mm", "slot": "0 mm", "hole_top": "0 mm", "hole_bottom": "0 mm"});
+    let reds = |state: &str| {
+        let kind = json!({"label": "Column flange", "ends": [1], "thickness": 11.0, "outline": [], "lines": [],
+                          "holes": [{"state": state, "clearance": null}], "plate": ["flat"], "conflicts": 0});
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let drawn = Drawn { params: &p, face: false, vals: &none(), vertical: false, marks: true, mating: Some(&kind), member: [None, None] };
+            paint(&ui.ctx().layer_painter(egui::LayerId::background()), rect, &view, &drawn, &[], &[], None, None);
+        });
+        // The hole's outline at the Mating Surface's Ø22, in the error red.
+        let h = Hole { x: 0.0, y: 72.0, vertical: false };
+        let centre = view.screen([h.x, h.y]);
+        out.shapes
+            .iter()
+            .filter(|c| match &c.shape {
+                Shape::Path(q) => {
+                    q.stroke.color == egui::epaint::ColorMode::Solid(t.error) && q.points.iter().all(|pt| ((pt.distance(centre)) - 11.0).abs() < 0.5)
+                }
+                _ => false,
+            })
+            .count()
+    };
+    assert_eq!(reds("on_root"), 1, "a hole on the root radius is red");
+    assert_eq!(reds("behind"), 1, "a hole on structure behind is red");
+    assert_eq!(reds("clear"), 0, "a clear hole is not");
+    assert_eq!(reds("shared"), 0, "a shared bolt is not");
+}
+
+/// The strip shows the preview's last answer: inspect is asked for the scan lines of the kind shown
+/// only, stepping to another kind asks again, and while the next answer is out (none yet, or a
+/// failed preview) the last one stays.
+#[test]
+fn end_plate_mating_window_keeps_the_last_answer_while_waiting() {
+    let mut h = editor();
+    open_window(&mut h);
+    mating_side(&mut h);
+    // Two kinds of mating face, given as the last answer, and the preview off from here: its next
+    // real answer (one post, no mating face) would otherwise replace them as soon as its worker
+    // is done, and send the face shown back to the first.
+    let mut answer = h.app.preview.report.clone().unwrap_or_default();
+    answer["mating"] = mating_answer();
+    if let Some(d) = h.app.dialog.as_mut() {
+        d.preview_enabled = false;
+        if let Kind::EndPlate(k) = &mut d.kind {
+            k.inspect = Some(answer);
+        }
+    }
+    h.frames(3);
+    assert!(h.widget("Column flange ×2  1").is_some(), "the flange's chip");
+    assert!(h.widget("Beam web ×1  ✓").is_some(), "the web's chip");
+    let cmds = |h: &crate::scenario::Harness| h.app.dialog.as_ref().and_then(|d| crate::dialogs::preview_commands(&h.app, d).ok());
+    let kind_asked = |h: &crate::scenario::Harness| {
+        let cmds = cmds(h).unwrap_or_default();
+        cmds.iter().find(|(c, _)| c == "frame.end_plate.inspect").map(|(_, p)| p.get("mating_kind").cloned())
+    };
+    assert_eq!(kind_asked(&h), Some(Some(json!(0))), "the kind shown's lines");
+    let asked = cmds(&h);
+    // › shows the next kind, and asks inspect for its lines.
+    let next = h.widget("Next face").expect("the next face arrow");
+    h.step(&json!({"click": next})).unwrap();
+    h.frames(2);
+    let shown = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::EndPlate(k)) => shown_kind(k),
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(shown(&h), 1, "› shows the web");
+    assert_eq!(kind_asked(&h), Some(Some(json!(1))), "the web's lines");
+    assert_ne!(cmds(&h), asked, "stepping faces asks inspect again");
+    let asked = cmds(&h);
+    // No answer (the preview off, as while it computes or after it failed): the last one stays.
+    assert!(h.app.preview.report.is_none());
+    h.frames(2);
+    assert!(h.widget("Beam web ×1  ✓").is_some(), "the last answer stays");
+    assert_eq!(shown(&h), 1);
+    // A hole moved: inspect is asked again (its commands change).
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        k.params["holes"] = json!([{"x": "5 mm", "y": "5 mm"}]);
+    }
+    assert_ne!(cmds(&h), asked, "a hole moved asks again");
+    // No lines asked for on the End Plate side, nor with the window closed.
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        k.mating = false;
+    }
+    assert_eq!(kind_asked(&h), Some(None), "the End Plate side");
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        (k.mating, k.canvas.window) = (true, false);
+    }
+    assert_eq!(kind_asked(&h), Some(None), "the window closed");
+}
+
+#[test]
+fn end_plate_mating_other_faces_in_conflict_line() {
+    crate::i18n::install();
+    let mut inspect = mating_inspect();
+    // The flange shown is the only face in conflict: nothing else to say.
+    assert_eq!(others_in_conflict(Some(&inspect), 0), None);
+    // The web shown: the flange is the other one.
+    assert_eq!(others_in_conflict(Some(&inspect), 1).as_deref(), Some("1 other mating face in conflict"));
+    // A third kind in conflict: two others.
+    let mut third = inspect["mating"][0].clone();
+    third["label"] = json!("Rafter web");
+    inspect["mating"].as_array_mut().unwrap().push(third);
+    assert_eq!(others_in_conflict(Some(&inspect), 1).as_deref(), Some("2 other mating faces in conflict"));
+    assert_eq!(others_in_conflict(None, 0), None);
+}
+
+/// [`editor_on`] two posts, both tops picked (ends 1 and 2), with the window open on the
+/// Mating Surface of a preview's answer where end 2's face is in conflict and shown.
+fn two_ends_on_the_mating_surface() -> crate::scenario::Harness {
+    let mut h = editor_on(2, [18.5, 0.0, 300.0]);
+    h.app.fit_view();
+    h.frames(2);
+    h.step(&json!({"click": {"world": [118.5, 0.0, 300.0]}})).unwrap();
+    h.frames_after_preview(30);
+    assert_eq!(h.app.dialog.as_ref().map(|d| d.inputs[0].items.len()), Some(2), "both tops picked");
+    open_window(&mut h);
+    mating_side(&mut h);
+    let mut kinds = mating_answer();
+    kinds[0]["ends"] = json!([2]);
+    kinds[1]["ends"] = json!([1]);
+    match h.app.preview.report.as_mut() {
+        Some(r) => r["mating"] = kinds,
+        None => panic!("no preview reply"),
+    }
+    h.frames(3);
+    h
+}
+
+/// Tick Mating Surface and show its side, then let the preview answer.
+fn mating_side(h: &mut crate::scenario::Harness) {
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        crate::dialogs_end_plate::set_mating(&mut k.params, true);
+        k.mating = true;
+    }
+    h.frames_after_preview(10);
+    assert!(h.app.preview.report.is_some(), "the preview answers: {:?}", h.app.preview.error);
+}
+
+/// The design's Endplate Connectors: (id, mark, number of ends).
+fn types(h: &crate::scenario::Harness) -> Vec<(u64, String, usize)> {
+    let features = &h.app.session.doc.features;
+    features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            solidcraft_engine::doc::FeatureKind::FrameEndPlate { mark, ends, .. } => Some((f.id, mark.clone(), ends.len())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Frames, each once the preview's worker has answered, until `done`, for at most about 5 s: OK
+/// computing off the window thread is not waited for by a frame, so a count of frames alone
+/// can run out before it ends.
+fn frames_until(h: &mut crate::scenario::Harness, done: impl Fn(&crate::scenario::Harness) -> bool) {
+    for _ in 0..500 {
+        if done(h) {
+            return;
+        }
+        h.frames_after_preview(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Make EP-2 applies the type as edited (OK), then moves the face's end to EP-2 and opens EP-2's
+/// editor.
+#[test]
+fn end_plate_make_type_applies_then_splits_then_opens_the_new_type() {
+    let mut h = two_ends_on_the_mating_surface();
+    let at = h.widget("Make EP-2 for this end…").expect("the Make button on the face in conflict");
+    assert!(types(&h).is_empty(), "nothing applied yet");
+    h.step(&json!({"click": at})).unwrap();
+    for _ in 0..120 {
+        h.frames_after_preview(1);
+        if types(&h).len() == 2 && h.app.dialog.as_ref().is_some_and(|d| d.editing.is_some()) {
+            break;
+        }
+    }
+    let made = types(&h);
+    assert_eq!(made.iter().map(|(_, m, n)| (m.as_str(), *n)).collect::<Vec<_>>(), [("EP-1", 1), ("EP-2", 1)], "{made:?} {:?}", h.app.status);
+    let editing = h.app.dialog.as_ref().and_then(|d| d.editing).map(|e| e.0);
+    assert_eq!(editing, made.iter().find(|t| t.1 == "EP-2").map(|t| t.0), "EP-2's editor is open");
+}
+
+/// Make EP-2 on an OK that is refused applies nothing and moves no ends: the split is
+/// forgotten, so the OK that later applies the type keeps both ends in it. OK is held computing
+/// while the inputs stop making a type (a saved end not found, not yet left out): it is refused.
+#[test]
+fn end_plate_make_type_on_a_refused_ok_moves_no_ends() {
+    let mut h = two_ends_on_the_mating_surface();
+    let at = h.widget("Make EP-2 for this end…").expect("the Make button");
+    h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+    let (finish, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    h.step(&json!({"click": at})).unwrap();
+    assert!(h.app.applying.is_some(), "the click runs OK");
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        k.unresolved = vec![9];
+    }
+    finish.send(()).unwrap();
+    frames_until(&mut h, |h| h.app.applying.is_none());
+    h.app.apply_gate = None;
+    assert!(types(&h).is_empty(), "nothing applied: {:?}", types(&h));
+    match h.app.dialog.as_mut().map(|d| (&mut d.kind, d.editing, d.error.clone())) {
+        Some((Kind::EndPlate(k), editing, error)) => {
+            assert!(error.is_some(), "OK was refused");
+            assert!(editing.is_none(), "still the new type's editor");
+            assert!(k.canvas.split.is_none(), "the split is forgotten");
+            k.unresolved.clear();
+        }
+        k => panic!("{k:?}"),
+    }
+    // Put right and applied with OK: one type, both ends.
+    h.frames_after_preview(30);
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    frames_until(&mut h, |h| !types(h).is_empty() && h.app.dialog.is_none());
+    assert_eq!(types(&h).into_iter().map(|t| (t.1, t.2)).collect::<Vec<_>>(), [("EP-1".to_string(), 2)], "{:?}", h.app.status);
+}
+
+/// On the Mating Surface side the end plate is dashed over the member's face, its solid outline
+/// gone, even before the preview has found any face.
+#[test]
+fn end_plate_mating_side_draws_the_end_plate_dashed() {
+    let t = Tokens::get();
+    let view = View { scale: 1.0, pan: egui::vec2(200.0, 200.0) };
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 400.0));
+    let p = params();
+    let solid = |mating: Option<&Value>| {
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let drawn = Drawn { params: &p, face: false, vals: &none(), vertical: false, marks: false, mating, member: [None, None] };
+            paint(&ui.ctx().layer_painter(egui::LayerId::background()), rect, &view, &drawn, &[], &[], None, None);
+        });
+        out.shapes
+            .iter()
+            .any(|c| matches!(&c.shape, Shape::Path(q) if q.stroke.color == egui::epaint::ColorMode::Solid(t.accent) && q.stroke.width == 1.5))
+    };
+    assert!(solid(None), "the end plate's own side: solid");
+    assert!(!solid(Some(&NO_FACES)), "the Mating Surface side: dashed");
+}
+
+/// With the Mating Surface ticked, the End Plate side draws the member's face as well: its outline
+/// only, in the mating face's ink; the hatching and scan lines stay on the Mating Surface side.
+#[test]
+fn end_plate_side_draws_the_mating_members_outline() {
+    let t = Tokens::get();
+    let mut h = crate::scenario::Harness::new();
+    let mut p = params();
+    crate::dialogs_end_plate::set_mating(&mut p, true);
+    let mut k = EndPlate { params: p, inspect: Some(mating_inspect()), ..EndPlate::default() };
+    // (the member's outline, the hatching) the Edit Plate window's sketch paints.
+    let mut painted = |k: &mut EndPlate| {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| sketch(&mut h.app, ui, k, egui::vec2(400.0, 400.0)));
+        out.textures_delta.clear();
+        let outline = out.shapes.iter().any(|c| {
+            matches!(&c.shape, Shape::Path(q) if q.closed && q.stroke.width == 2.0 && q.stroke.color == egui::epaint::ColorMode::Solid(t.end_plate_mating))
+        });
+        let hatch = out.shapes.iter().any(|c| {
+            matches!(&c.shape, Shape::LineSegment { stroke, .. }
+                if stroke.width == 1.0 && [t.error, t.text_dim].iter().any(|i| stroke.color == i.gamma_multiply(0.7)))
+        });
+        (outline, hatch)
+    };
+    assert_eq!(painted(&mut k), (true, false), "the End Plate side: the outline only");
+    k.mating = true;
+    assert_eq!(painted(&mut k), (true, true), "the Mating Surface side: the outline and the hatching");
+    // No Mating Surface: no member face.
+    k.mating = false;
+    crate::dialogs_end_plate::set_mating(&mut k.params, false);
+    assert_eq!(painted(&mut k), (false, false), "no Mating Surface");
+}
+
+/// The member outlines the Edit Plate window's sketch of `k` paints: closed 2-wide paths in the
+/// mating face's ink.
+fn member_outlines(k: &mut EndPlate) -> usize {
+    let t = Tokens::get();
+    let mut h = crate::scenario::Harness::new();
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| sketch(&mut h.app, ui, k, egui::vec2(400.0, 400.0)));
+    out.textures_delta.clear();
+    out.shapes
+        .iter()
+        .filter(|c| matches!(&c.shape, Shape::Path(q) if q.closed && q.stroke.width == 2.0 && q.stroke.color == egui::epaint::ColorMode::Solid(t.end_plate_mating)))
+        .count()
+}
+
+/// A face plate with no Mating Surface: both sides draw what the plate faces (inspect's `beside`,
+/// here a web 96 behind and the two flange tips beside the plate); with nothing beside, nothing.
+/// With the Mating Surface ticked its face is drawn over them.
+#[test]
+fn end_plate_and_face_plate_sides_draw_the_faces_beside_the_plate() {
+    let mut p = params();
+    crate::dialogs_end_plate::set_face_plate(&mut p, true);
+    let strip = |x0: f64, x1: f64| json!([[x0, -300.0], [x1, -300.0], [x1, 300.0], [x0, 300.0]]);
+    let beside = json!([strip(-80.0, 80.0), strip(88.0, 100.0), strip(-100.0, -88.0)]);
+    let mut k = EndPlate { params: p, inspect: Some(json!({"mark": "EP-1", "variant": "", "beside": beside, "mating": []})), ..EndPlate::default() };
+    for face in [false, true] {
+        k.face = face;
+        assert_eq!(member_outlines(&mut k), 3, "face {face}");
+    }
+    k.inspect = Some(json!({"mark": "EP-1", "variant": "", "beside": [], "mating": []}));
+    assert_eq!(member_outlines(&mut k), 0, "nothing beside");
+    // The three beside, and the Mating Surface's face (one loop) over them.
+    let mut inspect = mating_inspect();
+    inspect["beside"] = beside;
+    k = EndPlate { params: params(), inspect: Some(inspect), ..EndPlate::default() };
+    crate::dialogs_end_plate::set_mating(&mut k.params, true);
+    let mating = k.inspect.as_ref().unwrap()["mating"][0]["outline"].as_array().unwrap().len();
+    assert_eq!(member_outlines(&mut k), 3 + mating, "beside, then the mating face's loops");
 }

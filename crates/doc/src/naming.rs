@@ -1035,6 +1035,29 @@ pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec
             }
         }
     }
+    // A rounded clearance creates new surfaces very close to the target's walls.
+    // Proximity of display triangles is not evidence that a spherical cap came
+    // from a plane. Require the proposed analytic source to have the same exact
+    // support before it can lend its name; otherwise this is a new Combine face.
+    if matches!(o.feature.kind, FeatureKind::Combine { offset_edges: crate::OffsetEdges::Round, .. }) {
+        let bounds = b.body.exact_bounds().ok();
+        for (fi, name) in names.iter_mut().enumerate() {
+            let (Some(proposed), Some(surface)) = (name.as_ref(), solidcraft_kernel::face_surface(&b.body, fi)) else { continue };
+            let inherited = inputs.iter().any(|(input, _, source_names)| {
+                source_names.iter().enumerate().any(|(source, source_name)| {
+                    source_name == proposed
+                        && solidcraft_kernel::face_surface(&input.body, source).is_some_and(|support| {
+                            bounds.as_ref().is_some_and(|bounds| {
+                                solidcraft_kernel::same_surface(&surface, &support, b.body.tolerance().max(input.body.tolerance()), bounds)
+                            })
+                        })
+                })
+            });
+            if !inherited {
+                *name = None;
+            }
+        }
+    }
     let empty = Vec::new();
     let curves = std::cell::OnceCell::new();
     let names: Vec<String> = names
@@ -1627,6 +1650,18 @@ pub fn face_name_at_body(body: &ModelBody, point: Vec3) -> Option<String> {
     let tolerance = (body.body.size() * 1e-3).max(1e-3);
     let index = body.body.face_at(point, tolerance)?;
     face_names(body).get(index).filter(|name| !name.is_empty()).cloned()
+}
+
+/// [`face_name_at_body`], only when that name follows exact history ([`face_name_exact`]): a name
+/// worked out from geometry, or numbered by where faces lie, can move to another face when an
+/// upstream edit changes the model, so a link matching by it would swap its curves.
+pub fn exact_face_name_at_body(body: &ModelBody, point: Vec3) -> Option<String> {
+    if body.body.is_mesh() || !point.is_finite() || body.body.face_count() > 50_000 {
+        return None;
+    }
+    let tolerance = (body.body.size() * 1e-3).max(1e-3);
+    let index = body.body.face_at(point, tolerance)?;
+    face_name_exact(body, index).then(|| face_names(body).get(index).filter(|name| !name.is_empty()).cloned()).flatten()
 }
 
 /// Whether `name` is a linked face of Import feature `feature` disambiguated by a positional tie

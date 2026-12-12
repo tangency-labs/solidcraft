@@ -1,1 +1,0 @@
-make: a profile swept round a closed loop of lines and arcs, turning with it, is built exactly piece by piece (planes and cylinders) instead of by the curve sweep's B-spline walls (#11224)

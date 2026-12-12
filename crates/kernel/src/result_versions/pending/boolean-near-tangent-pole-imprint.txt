@@ -1,1 +1,0 @@
-boolean: smooth 3D pole-end imprints, straighten pole UV dog-legs, and preserve closed-surface pole vertices during imprinting and corner placement, so near-tangent sphere-cylinder cuts and intersections build (#29959)

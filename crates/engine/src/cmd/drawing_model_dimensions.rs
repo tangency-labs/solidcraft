@@ -174,6 +174,7 @@ fn place_one(s: &mut Session, staged: &mut Drawing, view: u64, measure: Measure)
         decimals: None,
         override_text: None,
         text_height: None,
+        length_format: None,
         tolerance: None,
         choose_diameter: false,
         fit_sheet,
@@ -364,7 +365,12 @@ fn sketch_measure(s: &Session, ss: &SolvedSketch, c: &Constraint, basis: &Plane)
             let to = corner(ends[0]).or_else(|first| corner(ends[1]).map_err(|_| first))?;
             length(DimensionKind::Linear { a: from, b: to, direction: along(square, basis), reading: Reading::Projected }, *value)
         }
-        ConstraintKind::CircleCircleDistance { a, b, value, circles } => {
+        ConstraintKind::CircleCircleDistance { a, b, value, circles, axis } => {
+            if !axis.is_aligned() {
+                let why = "not supported yet: a dimension between two circles along x or y has no drawing dimension between their walls; \
+                           one along the line through their centres does";
+                return Err((SkipReason::NotSupported, why.into()));
+            }
             if face_on {
                 let why = "not supported yet on a view that sees the circles face on: a drawing has no dimension between two circles' \
                            edges there; a view that sees their walls side on takes it";

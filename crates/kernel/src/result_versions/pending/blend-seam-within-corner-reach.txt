@@ -1,0 +1,1 @@
+blend: a round of a chain whose corner reaches past a cylinder's or cone's seam takes the seam off the chain, so a pocket-floor round beside a boss whose seam lies just short of the pocket's side wall builds like its mirror image where it was refused (#30374)

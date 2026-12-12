@@ -1440,6 +1440,8 @@ pub struct Tokens {
     pub sketch_centerline: Color32,
     /// The curves of a sketch group and its axis while the group is not fully constrained.
     pub sketch_group: Color32,
+    /// The member face an Endplate Connector's Mating Surface bolts to, in the Edit Plate window.
+    pub end_plate_mating: Color32,
     /// Sheet metal flat pattern: bend up, bend down.
     pub bend_up: Color32,
     pub bend_down: Color32,

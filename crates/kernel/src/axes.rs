@@ -53,6 +53,19 @@ pub fn revolved_face_section(body: &Body, face: usize, plane: &Plane) -> Result<
     }
 }
 
+/// Gives the ends of `pieces`, the [`revolved_face_section`]s of `body`'s faces by one plane,
+/// that lie within a few model tolerances of each other one shared point, in place, so two faces
+/// that find their shared vertex each from its own edge give one point. A mesh body, and the build
+/// without solidcore, move nothing.
+pub fn weld_section_ends(body: &Body, pieces: &mut [AxialPiece]) {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.weld_section_ends(body, pieces),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("weld_section_ends", ()),
+    }
+}
+
 /// The axis faces `faces` (each a body and a face of it; several bodies may take part) are all
 /// revolved about, within the zone tolerance over each body's exact box.
 ///
