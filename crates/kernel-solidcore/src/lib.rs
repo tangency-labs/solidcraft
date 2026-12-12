@@ -97,6 +97,8 @@ pub mod failure;
 mod fair;
 mod fill;
 #[cfg(test)]
+mod fillet_hole_corner_tests;
+#[cfg(test)]
 mod fillet_setback_tests;
 mod form_cell;
 pub mod rigor;
