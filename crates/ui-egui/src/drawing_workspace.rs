@@ -4090,9 +4090,10 @@ mod tests {
         assert_eq!(size(&h), SheetSize::Standard(PaperSize::A3));
     }
 
-    /// Everything on a sheet stays selected, also after going to Design and back. The Sheet kept only
-    /// some kinds when it put its picks away and back, so a centre mark, a centre line, a GD&T frame or
-    /// a datum was lost, and Delete left them on the sheet (#23234).
+    /// Everything on a sheet stays selected: after going to Design and back, and when more is added to
+    /// the selection (Shift+click). The Sheet kept only some kinds when it put its picks away and back,
+    /// and before each command, so a centre mark, a centre line, a GD&T frame or a datum was lost, and
+    /// Delete left them on the sheet (#23234).
     #[test]
     fn every_kind_of_sheet_object_stays_selected() {
         use serde_json::json;
@@ -4125,8 +4126,16 @@ mod tests {
         let on = drawing.on_sheet(drawing.sheets[0].id);
         let objects = [on.views[0], on.centre_marks[0], on.centre_lines[0], on.feature_frames[0], on.datum_features[0]];
         let items: Vec<_> = objects.iter().map(|&object| solidcraft_engine::Sel::Drawing { drawing: drawing.id, object }).collect();
-        h.app.run("select.set", json!({"items": items})).unwrap();
+        // Shift+click: the four picked first are still there once the view is added to them.
+        h.app.run("select.set", json!({"items": &items[1..]})).unwrap();
+        h.frames(2);
+        h.app.run("select.set", json!({"items": &items[..1], "add": true})).unwrap();
         h.frames(3);
+        let kept = &h.app.session.selection;
+        let lost: Vec<_> = items.iter().filter(|item| !kept.contains(item)).collect();
+        assert!(lost.is_empty() && kept.len() == items.len(), "adding to the selection keeps what was picked before; lost {lost:?}");
+
+        // Design and back: all five are still selected.
         enter(&mut h.app, false).unwrap();
         h.frames(2);
         enter(&mut h.app, true).unwrap();
