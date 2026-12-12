@@ -34,8 +34,10 @@ pub const FIT_TOLERANCE: f64 = 1e-4;
 pub const MAX_EDGE_PICKS: usize = 10_000;
 /// Most sketch curves one curve of a boundary surface chains.
 pub const MAX_CHAIN_CURVES: usize = 1000;
-/// Most curves in one direction of a network.
-pub const MAX_NETWORK_CURVES: usize = ops_net::MAX_BOUNDARY_CURVES;
+/// Most curves in one direction of a network: kernel-api's, so every build names it.
+pub use solidcraft_kernel_api::op_values::MAX_NETWORK_CURVES;
+// kernel-api repeats solidcore's number; the two must agree.
+const _: () = assert!(MAX_NETWORK_CURVES == ops_net::MAX_BOUNDARY_CURVES);
 /// The smallest tangent strength of a G1 or G2 curve (the kernel's,
 /// `solidcore::nurbs::network::MIN_STRENGTH`).
 pub const MIN_TANGENT_STRENGTH: f64 = ops_net::MIN_STRENGTH;

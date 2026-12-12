@@ -1970,3 +1970,12 @@ pub fn with_same_surface(_b: &Body, chosen: &[usize]) -> Vec<usize> {
 pub fn same_face_record_surface(_a: &solidcraft_kernel_api::record::brep::Face, _b: &solidcraft_kernel_api::record::brep::Face, _tol: f64) -> bool {
     unanswered("same_face_record_surface", false)
 }
+
+/// The direction faces `faces` (each a body and a record face index of it) all run straight
+/// along within the zone tolerance, proved.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn straight_direction(_faces: &[(&Body, usize)]) -> Result<solidcraft_kernel_api::op_values::Straight> {
+    refused("straight direction")
+}

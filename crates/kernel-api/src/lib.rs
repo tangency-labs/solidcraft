@@ -29,12 +29,12 @@ pub use cad_mesh::DisplayPlan;
 /// A body's display plan as plain data: what a kernel's display plan hands the application, which
 /// it reads through [`DisplayPlan`] and gives back to the kernel to evaluate or move.
 pub use cad_mesh::TessPlan;
+/// The display mesh, the tolerance a mesher is asked for and the display mesh's facet angle
+/// (`cad-mesh`), named here so a build with no kernel crate has them.
+pub use cad_mesh::{DISPLAY_ANGLE, Mesh, MeshTolerance};
 /// Display paths on a body's faces and the mesh with them (`cad-mesh`), named here so a build
 /// without solidcore has them.
 pub use cad_mesh::{DisplayGuide, DisplayGuidePoint, GuidedMesh};
-/// The display mesh and the tolerance a mesher is asked for (`cad-mesh`), named here so a build
-/// with no kernel crate has them.
-pub use cad_mesh::{Mesh, MeshTolerance};
 /// The kernel-neutral values (points, planes, profiles): `cad-values`, which belongs to no kernel
 /// (`docs/design/kernel-layer.md` §3, "The neutral crate").
 pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
