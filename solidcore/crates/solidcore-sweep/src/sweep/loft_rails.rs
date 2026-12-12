@@ -1844,6 +1844,7 @@ impl Birail<'_> {
             self.along,
             self.across,
             along,
+            across,
             chord.length() / self.length,
             self.fit,
         );
