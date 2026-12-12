@@ -38,6 +38,7 @@ use crate::blend::fillet_geom::p1::{
 use crate::blend::fillet_solver::p1::FilletSolver;
 use crate::blend::fillet_standard_solver::p1::VariableRadiusFs;
 use crate::blend::fillet_tangent_rollover::planar_section;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::CornerShape;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::intersect::point_class::PointClassType;
@@ -45,7 +46,10 @@ use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::{BrepFaceServices, FaceCaches};
-use crate::surface::surface::Surface;
+use crate::surface::implicit::{lies_on, Implicit};
+use crate::surface::procedural_blend::exact::revolved_circle_torus;
+use crate::surface::side::BoxSide;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::edge;
 use crate::topology::edgeuse::{p1 as eu1, p3 as eu3};
@@ -59,6 +63,126 @@ fn invalid(reason: &'static str) -> SolidError {
 
 fn need<T>(value: Option<T>, reason: &'static str) -> Result<T> {
     value.ok_or_else(|| invalid(reason))
+}
+
+/// A tangent end's rail can cross a natural boundary beyond the seam's trim.
+/// Continue parallel to that boundary, on which the rib starts.
+fn tangent_end_extension_sides(
+    k: &Kernel,
+    target: &Brep,
+    surface: &Surface,
+    face: FaceId,
+    seam: EdgeId,
+) -> Result<&'static [BoxSide]> {
+    let Some(use_) = edge::edgeuse_of_face(target, seam, Some(face))? else {
+        return Ok(&BoxSide::ALL);
+    };
+    let Some(trim) = eu1::uv_trim_curve_pointer(target, use_)? else {
+        return Ok(&BoxSide::ALL);
+    };
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let along: &[BoxSide] = match constant_trim_coordinates(trim)? {
+        (None, Some(v)) if v == domain.min().y || v == domain.max().y => {
+            &[BoxSide::UMin, BoxSide::UMax]
+        }
+        (Some(u), None) if u == domain.min().x || u == domain.max().x => {
+            &[BoxSide::VMin, BoxSide::VMax]
+        }
+        _ => return Ok(&BoxSide::ALL),
+    };
+    let Some((centre, axis, major, minor)) = revolved_circle_torus(surface)? else {
+        return Ok(&BoxSide::ALL);
+    };
+    let Some(net) = crate::blend::fillet_section::station::as_b_spline(k, surface)? else {
+        return Ok(&BoxSide::ALL);
+    };
+    if lies_on(
+        &net,
+        &Implicit::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        },
+    )? {
+        Ok(along)
+    } else {
+        Ok(&BoxSide::ALL)
+    }
+}
+
+fn constant_trim_coordinates(trim: &Curve) -> Result<(Option<f64>, Option<f64>)> {
+    // A coordinate is constant only when its affine coefficient vanishes or
+    // both poles of a polynomial segment store that same coordinate.
+    Ok(match trim.kind() {
+        CurveKind::Line(line) => {
+            let p = line.line_point();
+            let d = line.line_vector();
+            let scale = line.line_scale();
+            if ![p.x, p.y, d.x, d.y, scale].into_iter().all(f64::is_finite) || scale == 0.0 {
+                return Ok((None, None));
+            }
+            ((d.x == 0.0).then_some(p.x), (d.y == 0.0).then_some(p.y))
+        }
+        CurveKind::BSpline(curve) if curve.degree()? == 1 => {
+            let [a, b] = curve.control_points()? else {
+                return Ok((None, None));
+            };
+            if a.w != crate::nurbs::math::NOW
+                || b.w != crate::nurbs::math::NOW
+                || ![a.x, a.y, b.x, b.y].into_iter().all(f64::is_finite)
+            {
+                return Ok((None, None));
+            }
+            ((a.x == b.x).then_some(a.x), (a.y == b.y).then_some(a.y))
+        }
+        _ => (None, None),
+    })
+}
+
+/// A sharp planar cap at the band's other end provides its own end surface.
+/// Both side edges must lead directly to that plane at a three-face vertex.
+fn opposite_end_has_own_plane(
+    k: &Kernel,
+    target: &mut Brep,
+    filleted: EdgeuseId,
+    vertex: VertexId,
+    angle: f64,
+) -> Result<bool> {
+    let Some(edge) = eu1::edge(target, filleted)? else {
+        return Ok(false);
+    };
+    let far = match edge::start_end_vertices(target, edge)? {
+        (Some(a), Some(b)) if a == vertex && b != vertex => b,
+        (Some(a), Some(b)) if b == vertex && a != vertex => a,
+        _ => return Ok(false),
+    };
+    let Some(across) = eu1::radial(target, filleted)? else {
+        return Ok(false);
+    };
+    let (Some(a), Some(b)) = (
+        eu1::corner_mate_edgeuse(target, filleted, Some(far))?,
+        eu1::corner_mate_edgeuse(target, across, Some(far))?,
+    ) else {
+        return Ok(false);
+    };
+    let Some(cap) = face_by_two_edgeuses(target, Some(a), Some(b), None)? else {
+        return Ok(false);
+    };
+    if eu1::face(target, filleted)? == Some(cap)
+        || eu1::face(target, across)? == Some(cap)
+        || !target
+            .face(cap)?
+            .surface
+            .as_ref()
+            .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)))
+    {
+        return Ok(false);
+    }
+    Ok(
+        !super::check_tangential_edgeuse_at_vertex(k, target, a, far, angle)?
+            && !super::check_tangential_edgeuse_at_vertex(k, target, b, far, angle)?,
+    )
 }
 
 /// Whether the surface of `side`'s face holds the whole edge of `other` within `tol_3d`
@@ -675,7 +799,6 @@ fn edge_clear_of_segment(
     far: VertexId,
     frame: &SegmentFrame,
 ) -> Result<bool> {
-    use crate::curve::curve::CurveKind;
     use crate::nurbs::math::{gamma, NOW, NOZ};
     let Some(curve) = edge::curve(target, edge_id)?.cloned() else {
         return Ok(false);
@@ -877,7 +1000,7 @@ impl Cylinder {
 /// its axis; `None` for any other surface, or an axis or radius that is not a finite, nonzero
 /// one.
 fn cylinder_of(surface: &Surface) -> Option<Cylinder> {
-    let crate::surface::surface::SurfaceKind::Cone(cone) = surface.kind() else {
+    let SurfaceKind::Cone(cone) = surface.kind() else {
         return None;
     };
     if !cone.is_cylinder() {
@@ -1617,21 +1740,52 @@ impl FilletCorner {
         let mut new_extend_face = None;
         if do_extend {
             let face = need(end_face, "extended end face is null")?;
-            let surface = need(
-                target.face(face)?.surface.as_ref(),
-                "end face without surface",
-            )?;
             // create an extended surface large enough to fill in the endCap requirements
             // At a tangent end the end face is continued as itself: the end rib's shape
             // there depends on how its curvature differs from the rail's face across the
             // seam, which a linear (G1) extension would not keep (tangency-labs/smlib@856b54e).
-            let extension = if mixed && (tangent_side[0] || tangent_side[1]) {
+            let tangent_end = mixed && (tangent_side[0] || tangent_side[1]);
+            let extension = if tangent_end {
                 crate::surface::extend::Continuity::Natural
             } else {
                 crate::surface::extend::Continuity::Tangent
             };
+            let tangent_seam = match extend_edge {
+                Some(edge)
+                    if tangent_end
+                        && tangent_side[0] != tangent_side[1]
+                        && !has_turned_back
+                        && !self.roll_over
+                        && seam.is_none()
+                        && total == 3
+                        && pseudo.geoms().len() == 1
+                        && matches!(solver, SolverObject::ConstantRadius(_)) =>
+                {
+                    // The other rail ends on a trim of the circular round, inside
+                    // its original section. Carry that section along the spine to
+                    // reach the tangent rail beyond the seam.
+                    let other = if tangent_side[0] { sides[1] } else { sides[0] };
+                    let other_on_end = match eu1::edge(target, other)? {
+                        Some(other) => edge::edgeuse_of_face(target, other, Some(face))?.is_some(),
+                        None => false,
+                    };
+                    let angle = crate::math::rad_to_deg(self.tangency_tol_radians);
+                    (other_on_end
+                        && opposite_end_has_own_plane(k, target, filleted, vertex, angle)?)
+                    .then_some(edge)
+                }
+                _ => None,
+            };
+            let surface = need(
+                target.face(face)?.surface.as_ref(),
+                "end face without surface",
+            )?;
+            let extension_sides = match tangent_seam {
+                Some(edge) => tangent_end_extension_sides(k, target, surface, face, edge)?,
+                _ => &BoxSide::ALL,
+            };
             let new_surface = surface
-                .extended_sides(k, &crate::surface::side::BoxSide::ALL, extension, ext_dist)?
+                .extended_sides(k, extension_sides, extension, ext_dist)?
                 .surface;
             // Copy pNewSurface, when possible as an analytic surface
             let new_extend_surface = new_surface.copy_and_add_analytics(k)?;
@@ -1658,7 +1812,7 @@ impl FilletCorner {
             let new_surface = surface
                 .extended_sides(
                     k,
-                    &crate::surface::side::BoxSide::ALL,
+                    &BoxSide::ALL,
                     crate::surface::extend::Continuity::Natural,
                     ext_dist,
                 )?
@@ -1870,17 +2024,35 @@ impl FilletCorner {
 #[cfg(test)]
 mod tests {
     use super::{
-        leaves_off_e, rolled_rail_turns_back, tangent_leaving, turns_back, Cylinder, TurnedBack,
+        constant_trim_coordinates, leaves_off_e, rolled_rail_turns_back, tangent_leaving,
+        turns_back, Cylinder, TurnedBack,
     };
     use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
     use crate::boolean::api_brep::boolean_union;
     use crate::curve::curve::Curve;
+    use crate::curve::line::Line;
     use crate::kernel::Kernel;
     use crate::math::det;
     use crate::math::{Point3, Vec3};
     use crate::primitive::api_curves::create_line_segment;
     use crate::sweep::api_brep::create_linear_sweep;
     use crate::topology::{edge, Brep, EdgeId, VertexId};
+
+    #[test]
+    fn a_sloped_trim_does_not_become_constant_when_its_endpoints_round() {
+        let origin = Point3::new(0.0, 1.0, 0.0);
+        let horizontal = Line::infinite(origin, Vec3::X, 2, false);
+        let sloped = Line::infinite(origin, Vec3::new(1.0, -f64::EPSILON / 8.0, 0.0), 2, false);
+        assert_eq!(sloped.evaluate_point(0.0).y, sloped.evaluate_point(1.0).y);
+        assert_eq!(
+            constant_trim_coordinates(&Curve::from(sloped)).unwrap(),
+            (None, None)
+        );
+        assert_eq!(
+            constant_trim_coordinates(&Curve::from(horizontal)).unwrap(),
+            (None, Some(1.0))
+        );
+    }
 
     /// The prism `height` tall along z on the closed polygon `pts` (in z = 0).
     fn prism(k: &mut Kernel, pts: &[(f64, f64)], height: f64) -> Brep {

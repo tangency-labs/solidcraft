@@ -194,6 +194,7 @@ job (§5.1).
 | `OffsetFailure::WallsMeetAcross` | an inset's two opposite planar walls meet: their faces are exactly twice the distance apart across material, capped by a protrusion (a square boss inset by half its width), while the body keeps a cavity; or, in an unmerged inset (the merge alone changes topology, keeping the cavity's regions), a point of an offset face is closer than the distance to an opposite planar face, so the two insets crossed (a floor under a blind hole thinner than two walls); the points tested, both ways round, are each face's interior point, its vertices and the middles of its edges cut where, seen along the normal, they meet the other face's boundary, classified on the exact trims, within a budget past which nothing is refused | the face, the distance and `largest`, half the narrowest such gap | in the extended inset but the local operation: the meeting before the faces are offset, the crossing on the built faces before the stitch | `offset_executive/p2.rs`, `refuse_meeting_planar_insets`, `refuse_crossing_planar_insets` |
 | `OffsetFailure::WallsTouch`, `LoopsCross` | an offset face's loops touch or cross | the face | per their flags | `error/offset.rs` |
 | `OffsetFailure::EdgeVanishes` | a vertex moves to or past its edge's end and the edge cannot be squeezed out | the original edge, or the face when available | during loop-gap closure | `offset_executive/step_gaps.rs` |
+| `OffsetFailure::FacesApart` | a sharp outward offset loses its closed boundary, and a plane and shrinking cylinder beside an unmated edge are proved disjoint around the whole edge, including the offset distance and extension margin | the original planar face | after the manifold check refuses the result | `offset_executive/p2.rs`, `separated_mitre_face` |
 | `OffsetFailure::FaceCloses` | in a local operation, a band bounded by two faces (a ring, or a cone between a ring and a hole) whose surface and its two neighbours' are planes, cylinders and cones about one axis would close: its two sides, where the meridians of the new surfaces cross, pass over each other; a band that does not move is left out instead (§5.1), so this is a moved face that closes itself, a band whose sides do not split into matching arcs, or a second event once a band is gone | the face, its two neighbours and the largest move, the fraction of the move at which the edges meet times the move | before the executive, decided in closed form | `topology/brep/local_operation.rs`, `closing_band` |
 | `OffsetFailure::LoopGapUncertified` | the loop-gap solve could not establish a boundary within tolerance: neither the straight segment across the gap nor the face's section by a plane offset face holding both ends was proved to lie on the face (the section is not sought where the gap's input vertex is not known; a failed intersection is kept as the cause) | the original input face, when available | always | `offset_executive/step_gaps.rs` |
 
@@ -293,6 +294,13 @@ the deepest point the search reached and whether a point that deep went unproved
 closed sheet thickened inward; a body with room that no sample finds is refused. The search is
 no proof that there is none. Whether a feature is one the wall fills (`thin_features`, taken off
 before the shell) keeps the old margin, `feature_wall_room`.
+
+For one planar face moved inward, if the grid finds no interior sample, the kernel classifies
+isoparameter lines across the certified trim box on a copy. A split can leave a small cap on
+a plane with a much larger UV domain. Line intervals can also reach the narrow arms of a cap.
+The first ball of the climb can also be halved down to the room test's resolution. A plate
+can be too thin for the usual ball across its thickness and still have room along its length.
+Every witness still has to pass the same clearance certificate.
 
 ## 5. The construction
 
@@ -414,6 +422,25 @@ then meet directly, as if the band had never been there
 itself, sides that do not come out in matching arcs, and a second event once a band is gone are
 still refused as `FaceCloses`.
 
+An inset closes the same band where all three faces move in by the wall (a cylinder's rim
+chamfer: a cone between the top and the side; the side left between two rim chamfers; the flat
+ring left between a tube's outer and inner chamfers). The three meridian lines are the section
+of the second shape at every angle round the axis, each inset moving its line by d as long as
+the line stays off the axis, so the event is decided as the strip's is, on those lines
+(`eliminated_strip::band`): the band's two circles convex, n = a n1 + b n2 with a and b
+positive, and the ridge circle N1' ∩ N2' at most the tolerance outside the band's inset, with
+the band's circles and the ridge (before the inset and after it) more than the tolerance off the
+axis. For a cone through (r, z) = (17, 30) and (20, 26) between the top z = 30 and the side
+r = 20 that is from d = 6, where the circles at r = 17 − d / 2 and r = 20 − d are one. Such a
+band is found before any face is offset (`eliminate_closed_bands`, `offset_executive/p2.rs`),
+its sides are paired by `band_pairs` and it is handed to `set_eliminated_bands`, so the top's
+and the side's insets meet in one circle and the cavity is the unchamfered body's
+(`a_shell_thicker_than_a_rim_chamfer_drops_the_cone_from_its_cavity`). No neighbour needs a
+longer reach for it: the ridge lies on each neighbour's own side of the circle its inset cut on
+the band. A band whose sides do not come out in matching arcs, or beside another band that
+closes at the same wall, is offset as any other face, and refused as before where its inset
+turns inside out.
+
 ### 5.2 Mitres and the reach, as they run today
 
 ![A convex edge between faces F and G with sector angle α. Each face's offset by d is drawn; F's offset is extended past F's edge until it meets G's offset at M. The reach r from the edge to M's foot is marked, and one more d past it.](offset-and-shell/mitre-reach.svg)
@@ -515,7 +542,9 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   where the border's curve is proved within tolerance of it) bound a polygon (`cap_vertex_gaps`),
   filled by its own plane face, or taken into the plane face along whose straight edge it closes
   when that face's plane holds it and the closing stretch runs from an end vertex of that edge to
-  a point inside it (with both ends inside the edge, the polygon gets its own face). A face's segments are oriented by the input's face use, so
+  a point inside it (with both ends inside the edge, the polygon gets its own face). At a corner of a
+  thickened sheet's rim the segments are closed through the corner, where the two side walls end on
+  the straight lines to their offset edges' ends. A face's segments are oriented by the input's face use, so
   faces whose surfaces face opposite ways chain into one polygon.
 
 Without `extend_convex_edges` the rounded offset closes convex edges with cylinders and vertices
