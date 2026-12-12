@@ -450,6 +450,20 @@ pub enum Error {
         /// How many nearest points the wider solve found.
         found: usize,
     },
+    /// A revolution whose axis is square to the profile's plane (the kernel's
+    /// `PrimitiveFailure::AxisNormalToProfile`): the turn keeps the profile in its plane and
+    /// encloses no volume, so no solid can be made of it, whatever the angle. Change the axis or
+    /// the profile (#31048). Status `SM_ERR`.
+    AxisNormalToProfile,
+    /// A loft between sections that have different numbers of loops (the kernel's
+    /// `PrimitiveFailure::SectionLayersDiffer`): a section with a hole cannot be skinned to one
+    /// without (#31048). Status `SM_ERR`.
+    SectionLayersDiffer {
+        /// The first section's loops.
+        first: usize,
+        /// The section whose count differs.
+        this: usize,
+    },
     /// A Boolean whose intersection loop is left open across the cut: the curves where the
     /// operands' boundaries meet do not close, and the faces flooded across the gap cannot take
     /// one class (`docs/booleans.md` §8). The operation refuses rather than return a body
@@ -713,6 +727,8 @@ impl Error {
             Error::Reentered => "Reentered",
             Error::ChangedMeanwhile => "ChangedMeanwhile",
             Error::NotOneFoot { .. } => "NotOneFoot",
+            Error::AxisNormalToProfile => "AxisNormalToProfile",
+            Error::SectionLayersDiffer { .. } => "SectionLayersDiffer",
             Error::LoopLeftOpen(..) => "LoopLeftOpen",
             Error::Record(..) => "Record",
             Error::Internal(..) => "Internal",
@@ -925,6 +941,8 @@ impl Error {
             | Error::Reentered
             | Error::ChangedMeanwhile
             | Error::NotOneFoot { .. }
+            | Error::AxisNormalToProfile
+            | Error::SectionLayersDiffer { .. }
             | Error::LoopLeftOpen(..)
             | Error::LawCornerWhereItCloses { .. }
             | Error::Record(..)
@@ -1824,6 +1842,14 @@ impl std::fmt::Display for Error {
                 f,
                 "a classification found {found} nearest points on the face's surface, where one is needed"
             ),
+            Error::AxisNormalToProfile => f.write_str(
+                "the revolution axis is square to the profile's plane, so the turn keeps \
+                 the profile in that plane and encloses no volume",
+            ),
+            Error::SectionLayersDiffer { first, this } => write!(
+                f,
+                "the sections have different numbers of loops: {first} in the first, {this} in this one"
+            ),
             Error::Record(w) => write!(f, "record: {w}"),
             Error::Internal(e) => write!(f, "solidcore failed internally in {e}"),
             Error::Unsupported(what) | Error::Unported(what) => {
@@ -1933,6 +1959,7 @@ fn typed(e: SolidError) -> Error {
     use solidcore::error::boolean::BooleanFailure;
     use solidcore::error::intersect::IntersectFailure;
     use solidcore::error::mass::MassFailure;
+    use solidcore::error::primitive::PrimitiveFailure;
     use solidcore::error::{SM_ERR, SM_ERR_NOT_CONVERGING};
     if let Some(d) = e.datum_failure() {
         use crate::datum::DatumRefusalExt as _;
@@ -2017,6 +2044,23 @@ fn typed(e: SolidError) -> Error {
                 unreachable!("matched above")
             };
             Error::NotOneFoot { found: *found }
+        }
+        // a turn about an axis square to the profile, and a loft between sections with different
+        // numbers of loops: the kernel names them, so they are not a bare status (#31048)
+        e if matches!(
+            e.primitive_failure(),
+            Some(
+                PrimitiveFailure::AxisNormalToProfile
+                    | PrimitiveFailure::SectionLayersDiffer { .. }
+            )
+        ) =>
+        {
+            match e.primitive_failure() {
+                Some(&PrimitiveFailure::SectionLayersDiffer { first, this }) => {
+                    Error::SectionLayersDiffer { first, this }
+                }
+                _ => Error::AxisNormalToProfile,
+            }
         }
         // the kernel's statuses (Upstream, Failed, the refusals the families map further), and any
         // kind the kernel adds by the status it stands for
@@ -2125,6 +2169,51 @@ pub fn is_axis_inside_face(e: &SolidError) -> bool {
             ..
         }
     )
+}
+
+/// The kernel-to-ops typing of the two primitive refusals ops names (#31048).
+#[cfg(test)]
+mod named_primitive_refusal_tests {
+    use super::{status, Error};
+    use solidcore::error::{primitive::PrimitiveFailure, Failure, Reason};
+
+    fn typed(failure: PrimitiveFailure) -> Error {
+        status(
+            Failure::new(
+                "primitive::primitive_creation::p3",
+                Reason::Primitive(failure),
+            )
+            .into_error(),
+        )
+    }
+
+    #[test]
+    fn a_turn_square_to_its_profile_is_refused_by_name_not_as_a_bare_status() {
+        let e = typed(PrimitiveFailure::AxisNormalToProfile);
+        assert_eq!(e, Error::AxisNormalToProfile);
+        assert!(!e.is_generic_kernel_failure());
+        assert!(
+            e.to_string().contains("square to the profile's plane"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_loft_between_sections_with_different_loop_counts_says_how_many() {
+        let e = typed(PrimitiveFailure::SectionLayersDiffer { first: 2, this: 1 });
+        assert_eq!(e, Error::SectionLayersDiffer { first: 2, this: 1 });
+        assert!(!e.is_generic_kernel_failure());
+        assert!(
+            e.to_string().contains("2 in the first, 1 in this one"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn the_other_primitive_refusals_keep_their_status() {
+        assert!(typed(PrimitiveFailure::AxisInsideFace).is_axis_inside_face());
+        assert!(typed(PrimitiveFailure::SectionLoopNoInterval).is_generic_kernel_failure());
+    }
 }
 
 /// The kernel-to-ops typing of `compute_point_parameters`' ambiguous point solve: the typed
@@ -3053,6 +3142,8 @@ mod remedy_tests {
             (Error::Reentered, None),
             (Error::ChangedMeanwhile, None),
             (Error::NotOneFoot { found: 2 }, None),
+            (Error::AxisNormalToProfile, None),
+            (Error::SectionLayersDiffer { first: 2, this: 1 }, None),
             (
                 Error::LoopLeftOpen(OpenLoop::EdgeOverreaches {
                     needed: 0.1,
@@ -3294,7 +3385,7 @@ mod remedy_tests {
         }
     }
 
-    /// Each variant's remedy, as its doc comment says; the rows name all 72 variants.
+    /// Each variant's remedy, as its doc comment says; the rows name all 74 variants.
     #[test]
     fn every_variant_says_what_to_do_about_it() {
         let rows = rows();
@@ -3305,7 +3396,7 @@ mod remedy_tests {
             .iter()
             .map(|(e, _)| std::mem::discriminant(e))
             .collect();
-        assert_eq!(variants.len(), 72);
+        assert_eq!(variants.len(), 74);
     }
 
     /// A variant that carries the kernel's kind has that kind's remedy, whatever the kind.
