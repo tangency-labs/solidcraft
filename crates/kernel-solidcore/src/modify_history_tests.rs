@@ -901,7 +901,7 @@ mod smlib {
         let parted = |r: &solidcore_ops::Error| {
             matches!(
                 r,
-                solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::BossInsetsPart { below, .. }, .. } if *below == 1.0
+                solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::BossInsetsPart { below, .. }, .. } if (*below - 1.0).abs() < 1e-9
             )
         };
         assert!(

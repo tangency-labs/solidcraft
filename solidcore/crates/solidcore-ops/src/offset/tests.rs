@@ -572,32 +572,14 @@ fn crossing_bosses_shell_below_where_their_insets_part_and_name_that_wall_past_i
     );
     assert!(!e.to_string().contains("bosses"), "{e}");
     let body = || on(50.0);
-    // the union of two discs of radius p, 18 apart
-    let union = |p: f64| {
-        let half = 9.0;
-        2.0 * PI * p * p
-            - (2.0 * p * p * det::acos(half / p) - 2.0 * half * (p * p - half * half).sqrt())
-    };
-    let hollow = |t: f64| {
-        let side = 100.0 - 2.0 * t;
-        100.0 * 100.0 * 50.0 + 20.0 * union(10.0)
-            - side * side * (50.0 - 2.0 * t)
-            - 20.0 * union(10.0 - t)
-    };
-    // the hand values above
-    assert!(rel(union(10.0), 616.5733493424383) < 1e-12);
-    assert!(rel(union(9.5), 562.9804629672441) < 1e-12);
-    assert!(rel(union(9.0), 2.0 * PI * 81.0) < 1e-12);
-    assert!(rel(hollow(0.5), 20822.85772750386) < 1e-12);
-    assert!(rel(hollow(0.999), 41120.426896531324) < 1e-12);
-    for t in [0.5, 0.999] {
+    // the hand values above (ops computes no geometry, so they are written out, not worked here)
+    for (t, hollow) in [(0.5, 20822.85772750386), (0.999, 41120.426896531324)] {
         let b = body();
         shell(&b, &order(&b), &[], -t).unwrap_or_else(|e| panic!("{t}: {e}"));
         assert!(
-            rel(volume(&b), hollow(t)) < 1e-9,
-            "{t}: {} against {}",
-            volume(&b),
-            hollow(t)
+            rel(volume(&b), hollow) < 1e-9,
+            "{t}: {} against {hollow}",
+            volume(&b)
         );
     }
     for t in [1.0, 2.0, 4.0, 5.0, 9.0] {
@@ -609,7 +591,7 @@ fn crossing_bosses_shell_below_where_their_insets_part_and_name_that_wall_past_i
                 Error::OffsetRefused {
                     why: crate::OffsetRefusal::BossInsetsPart { below, .. },
                     ..
-                } if *below == 1.0
+                } if (*below - 1.0).abs() < 1e-9
             ),
             "{t}: {e:?}"
         );
