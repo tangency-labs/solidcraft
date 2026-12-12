@@ -2201,7 +2201,11 @@ fn a_placement_that_scales_a_part_is_checked_as_placed() {
         assert_eq!((b.face_count(), b.edge_count(), b.vertex_count()), (6, 13, 9), "the block's topology");
     }
     assert!((z_extent(part) - 10.0).abs() < 1e-9 && (z_extent(stretched) - 1000.0).abs() < 1e-6, "the second instance is the stretched one");
-    assert_eq!(crate::validation::failing_check(part).unwrap(), crate::validation::Checked::Passed, "the part as the file defines it passes the check");
+    assert_eq!(
+        crate::validation::failing_check(part).unwrap(),
+        crate::validation::Checked::Passed,
+        "the part as the file defines it passes the check"
+    );
     let failure = crate::validation::failing_check(stretched).unwrap().into_failure().expect("stretched, it fails the check");
     let checked = |w: &[String]| -> Vec<String> {
         let mut c: Vec<String> = w.iter().filter(|w| w.contains("SMLib's check")).cloned().collect();
