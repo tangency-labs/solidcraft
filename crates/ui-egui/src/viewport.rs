@@ -15993,7 +15993,7 @@ mod tests {
             assert!(h.app.docs.views.unshow(owner));
             let events = vec![egui::Event::WindowFocused(false), egui::Event::PointerGone];
             if native {
-                h.app.raw_input_hook_with_pointers(&h.ctx, &mut egui::RawInput::default(), PointerFrame { lost: true, ..Default::default() });
+                h.app.raw_input_hook_with_input(&h.ctx, &mut egui::RawInput::default(), PointerFrame { lost: true, ..Default::default() });
                 h.frame_with(events);
             } else {
                 h.frame_with_input(events, PointerFrame { lost: true, ..Default::default() });

@@ -38,7 +38,7 @@ The desktop app gets every main-window event from eframe (`App::repaint_on_windo
 2. Set `source` from the platform's own device type. Never infer it from position or timing. Use `Unknown` when the platform doesn't say.
 3. Leave readings the platform doesn't have as `None`. Don't pass a platform's default value off as a reading.
 4. Push each event into a `PointerFrame` (it sanitizes and caps). If the platform also turns contacts into egui touches, name their sources with `note_touch_source`. Set `lost` when contacts end without being heard.
-5. Hand the frame over before each frame: `SolveApp::raw_input_hook_with_input` (with Pencil mode's filtering) or `raw_input_hook_with_pointers` (without it).
+5. Hand the frame over before each frame: `SolveApp::raw_input_hook_with_input`. The web and desktop apps both use it, so Pencil mode, pen button jobs and the pen tip's click distance behave the same everywhere.
 6. Add conversion tests with synthetic platform events next to the platform's reader, as `pointer_stream.rs` and `winit_pointers.rs` do.
 
 ## Discovering pen buttons
