@@ -25,6 +25,7 @@ use quick_xml::Reader;
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
 
+use crate::gltf_in::{MeshPlan, PlanPlace};
 use crate::{IoError, Result};
 
 /// Largest 3MF file we read by default. The limit in force is the one for STEP and import files,
@@ -39,6 +40,9 @@ const MAX_ELEMENTS: usize = 20_000_000;
 /// build item. Bound the model records across all parts before flattening.
 const MAX_MODEL_RECORDS: usize = 3 * solidcraft_doc::MAX_PLACEMENTS;
 const MAX_COMPONENT_DEPTH: usize = 16;
+/// Most components and placements [`read_3mf_placed`] plans (as a glTF file's node tree).
+const MAX_PLAN_COMPONENTS: usize = 5_000;
+const MAX_PLAN_PLACEMENTS: usize = 100_000;
 const MAX_XML_DEPTH: usize = 256;
 
 const CORE_NS: &str = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02";
@@ -776,7 +780,11 @@ fn read_entry(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, idx: usize, name: &str, 
     if f.size() > limit {
         return Ok(None);
     }
-    let mut out = Vec::with_capacity(f.size().min(16 << 20) as usize);
+    // The stated size at once (it is within `limit`): growing by doubling from a small buffer
+    // left a 370 MB model part holding 1 GB of a browser tab's memory (#15423). If the part is
+    // larger than it states, the buffer grows as before.
+    let mut out = Vec::new();
+    out.try_reserve_exact(f.size() as usize).map_err(|_| IoError::Invalid(format!("3MF {name}: not enough memory for its {} MB", f.size() >> 20)))?;
     (&mut f).take(limit.saturating_add(1)).read_to_end(&mut out).map_err(|e| IoError::Invalid(format!("3MF {name}: {e}")))?;
     Ok((out.len() as u64 <= limit).then_some(out))
 }
@@ -932,6 +940,16 @@ fn compose(a: &Xf, b: &Xf) -> Xf {
     let lin = |v: Vec3| Vec3::new(v.x * b[0] + v.y * b[3] + v.z * b[6], v.x * b[1] + v.y * b[4] + v.z * b[7], v.x * b[2] + v.y * b[5] + v.z * b[8]);
     let (x, y, z, t) = (lin(r(0)), lin(r(1)), lin(r(2)), apply(b, r(3)));
     [x.x, x.y, x.z, y.x, y.y, y.z, z.x, z.y, z.z, t.x, t.y, t.z]
+}
+
+/// `m` as a placement matrix (columns are the axes' images, then the translation).
+fn placement(m: &Xf) -> solidcraft_doc::Mat {
+    [[m[0], m[1], m[2], 0.0], [m[3], m[4], m[5], 0.0], [m[6], m[7], m[8], 0.0], [m[9], m[10], m[11], 1.0]]
+}
+
+/// Can an occurrence hold `m`: rigid and not mirrored?
+fn rigid(m: &Xf) -> bool {
+    det(m) > 0.0 && solidcraft_doc::is_placement(&placement(m))
 }
 
 fn det(m: &Xf) -> f64 {
@@ -1323,6 +1341,20 @@ fn flatten<'a>(
 
 /// Meshes of a 3MF package (one per build item, in millimetres) and warnings.
 pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
+    read(bytes, false).map(|(objects, _, warnings)| (objects, warnings))
+}
+
+/// [`read_3mf`], with an object that several build items place rigidly read once: its mesh in
+/// the object's own frame, as the body of a component of the plan, and each of those build
+/// items a placement of that component (as the nodes of a glTF file). Every other build item
+/// is a mesh of its own, as [`read_3mf`] reads it. An assembly whose parts repeat (a brick
+/// model placing 934 objects 2153 times) then costs its own triangles, not every placement's:
+/// flattened, 5.5 million triangles became 15 million, more than a browser tab holds.
+pub fn read_3mf_placed(bytes: &[u8]) -> Result<(Vec<MeshObject>, MeshPlan, Vec<String>)> {
+    read(bytes, true)
+}
+
+fn read(bytes: &[u8], placed: bool) -> Result<(Vec<MeshObject>, MeshPlan, Vec<String>)> {
     // A 3MF package is read up to the limit for STEP and import files, which Preferences raise
     // (#14548). Its parts are capped apart: a part at most 1 GB, the model parts together at most
     // 1 GB, so a package that expands far does not.
@@ -1410,20 +1442,65 @@ pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
     let mut total = 0usize;
     // Bodies of root model objects without a name of their own: (index in `out`, object id).
     let mut unnamed = Vec::new();
+    fn part_of<'a>(pkg: &'a Package, item: &'a Ref) -> &'a str {
+        item.part.as_ref().map_or(pkg.root.as_str(), |p| p.key.as_str())
+    }
+    // The objects several build items place rigidly: read once, placed as components.
+    let mut uses: HashMap<(&str, u32), usize> = HashMap::new();
+    if placed {
+        for item in model.build.iter().filter(|item| rigid(&item.xf)) {
+            *uses.entry((part_of(&pkg, item), item.id)).or_default() += 1;
+        }
+    }
+    let mut plan = MeshPlan::default();
+    // The component of an object placed so, or `None` when the object could not be read.
+    let mut slots: HashMap<(&str, u32), Option<usize>> = HashMap::new();
     for (k, item) in model.build.iter().enumerate() {
-        let part = item.part.as_ref().map_or(pkg.root.as_str(), |p| p.key.as_str());
+        let part = part_of(&pkg, item);
+        let key = (part, item.id);
+        let known = slots.get(&key).copied();
+        let shared = uses.get(&key).is_some_and(|n| *n > 1)
+            && rigid(&item.xf)
+            && plan.places.len() < MAX_PLAN_PLACEMENTS
+            && (known.is_some() || plan.slots.len() < MAX_PLAN_COMPONENTS);
+        if shared && let Some(Some(slot)) = known {
+            // Another placement of a component already read: one unit of the budget, as every
+            // placement costs.
+            total = total.saturating_add(1);
+            if total > MAX_ELEMENTS {
+                warnings.push(format!("build item {}: 3MF: too many triangles or placements after placing components", k + 1));
+                continue;
+            }
+            plan.places.push(PlanPlace { slot, parent: None, transform: placement(&item.xf), name: None });
+            continue;
+        }
         let mut mo = MeshObject::default();
-        match flatten(&pkg, part, item.id, &item.xf, &mut mo, &mut Vec::new(), &mut total) {
+        match flatten(&pkg, part, item.id, if shared { &IDENTITY } else { &item.xf }, &mut mo, &mut Vec::new(), &mut total) {
             Ok(()) if !mo.triangles.is_empty() => {
                 let name = pkg.parts.get(part).and_then(|m| m.objects.get(&item.id)).map(|o| o.name.trim().to_string()).filter(|n| !n.is_empty());
                 if name.is_none() && part == pkg.root {
                     unnamed.push((out.len(), item.id));
                 }
                 mo.name = name.unwrap_or_else(|| format!("Mesh{}", k + 1));
+                if shared {
+                    let slot = plan.slots.len();
+                    plan.slots.push(mo.name.clone());
+                    plan.places.push(PlanPlace { slot, parent: None, transform: placement(&item.xf), name: None });
+                    slots.insert(key, Some(slot));
+                    plan.bodies.push(Some(slot));
+                } else {
+                    plan.bodies.push(None);
+                }
                 out.push(mo);
             }
-            Ok(()) => warnings.push(format!("build item {} has no triangles", k + 1)),
-            Err(e) => warnings.push(format!("build item {}: {e}", k + 1)),
+            Ok(()) => {
+                slots.insert(key, None);
+                warnings.push(format!("build item {} has no triangles", k + 1));
+            }
+            Err(e) => {
+                slots.insert(key, None);
+                warnings.push(format!("build item {}: {e}", k + 1));
+            }
         }
     }
     // A slicer project names its objects in its settings (#3858). Those are read only when a body
@@ -1451,7 +1528,13 @@ pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
     if out.is_empty() {
         return bad(warnings.first().cloned().unwrap_or_else(|| "no meshes to build".into()));
     }
-    Ok((out, warnings))
+    // A component is named as its body is (the slicer's name, when that is where it came from).
+    for (o, slot) in out.iter().zip(&plan.bodies) {
+        if let Some(name) = slot.and_then(|slot| plan.slots.get_mut(slot)) {
+            name.clone_from(&o.name);
+        }
+    }
+    Ok((out, plan, warnings))
 }
 
 #[cfg(test)]
@@ -2227,6 +2310,53 @@ pub(crate) mod tests {
         let (objs, warnings) = read_3mf(&package(&model, None)).unwrap();
         assert!(objs.len() < 4_000, "the shared budget must stop the later items: {} built", objs.len());
         assert!(warnings.iter().any(|w| w.contains("too many triangles")), "{warnings:?}");
+    }
+
+    /// #15423: an object that several build items place rigidly is read once, in its own frame, as
+    /// the body of a component, and each of those items is a placement of the component. An
+    /// object placed once, or mirrored, is a mesh in place as before. Placing the components
+    /// gives the bodies [`read_3mf`] reads.
+    #[test]
+    fn objects_placed_several_times_are_read_once() {
+        let objects = format!("{}{}{}", tet_object(1, "brick", 2.0), tet_object(2, "single", 1.0), tet_object(3, "mirrored", 1.0));
+        let items = r#"<item objectid="1"/><item objectid="1" transform="1 0 0 0 1 0 0 0 1 10 0 0"/><item objectid="2"/><item objectid="1" transform="0 1 0 -1 0 0 0 0 1 0 20 0"/><item objectid="3" transform="-1 0 0 0 1 0 0 0 1 0 0 0"/><item objectid="3" transform="-1 0 0 0 1 0 0 0 1 5 0 0"/>"#;
+        let bytes = package(&root_model(&objects, items), None);
+        let (objs, plan, warnings) = read_3mf_placed(&bytes).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(objs.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["brick", "single", "mirrored", "mirrored"]);
+        assert_eq!(plan.slots, ["brick"]);
+        assert_eq!(plan.bodies, [Some(0), None, None, None]);
+        assert_eq!(
+            plan.places.iter().map(|p| (p.slot, p.parent, p.transform[3])).collect::<Vec<_>>(),
+            [(0, None, [0.0, 0.0, 0.0, 1.0]), (0, None, [10.0, 0.0, 0.0, 1.0]), (0, None, [0.0, 20.0, 0.0, 1.0]),]
+        );
+        assert!((volume(&objs[0]).abs() - 8.0 / 6.0).abs() < 1e-12, "the brick is in its own frame");
+
+        // Every body where the plan puts it: its centre, as text, sorted.
+        let centre = |points: Vec<Vec3>| {
+            let n = points.len() as f64;
+            let sum = points.iter().fold(Vec3::ZERO, |a, p| a + *p);
+            format!("{:.9} {:.9} {:.9}", sum.x / n + 0.0, sum.y / n + 0.0, sum.z / n + 0.0)
+        };
+        let mut placed = Vec::new();
+        for (o, slot) in objs.iter().zip(&plan.bodies) {
+            match slot {
+                None => placed.push(centre(o.positions.clone())),
+                Some(slot) => {
+                    for place in plan.places.iter().filter(|p| p.slot == *slot) {
+                        let m = place.transform;
+                        let axis = |i: usize| Vec3::new(m[i][0], m[i][1], m[i][2]);
+                        placed.push(centre(o.positions.iter().map(|p| axis(0) * p.x + axis(1) * p.y + axis(2) * p.z + axis(3)).collect()));
+                    }
+                }
+            }
+        }
+        let (flat, _) = read_3mf(&bytes).unwrap();
+        let mut flat: Vec<String> = flat.iter().map(|o| centre(o.positions.clone())).collect();
+        assert_eq!(flat.len(), 6);
+        placed.sort();
+        flat.sort();
+        assert_eq!(placed, flat);
     }
 
     /// [`weld_tagged`] as it was before the open-side vertices were binned on a grid: every open

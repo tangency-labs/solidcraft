@@ -1723,3 +1723,51 @@ fn a_needle_flat_with_its_neighbour_converts_to_a_solid_that_takes_a_hole() {
         assert!((removed - drilled).abs() < 1e-6, "{name}: removed {removed}, a 1 x 2 mm hole is {drilled}");
     }
 }
+
+/// #15423: a 3MF object that several build items place comes in as one component with one mesh
+/// body, placed once per build item, and every body is where the file puts it. Each placement
+/// was a mesh of its own before, which a large assembly ran the browser out of memory with.
+#[test]
+fn a_3mf_object_placed_several_times_is_one_component_with_occurrences() {
+    use std::io::Write as _;
+    let tet = |id: u32, name: &str, s: f64| {
+        format!(
+            r#"<object id="{id}" type="model" name="{name}"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="{s}" y="0" z="0"/><vertex x="0" y="{s}" z="0"/><vertex x="0" y="0" z="{s}"/></vertices><triangles><triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="1" v3="3"/><triangle v1="1" v2="2" v3="3"/><triangle v1="0" v2="3" v3="2"/></triangles></mesh></object>"#
+        )
+    };
+    let model = format!(
+        r#"<?xml version="1.0"?><model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>{}{}</resources><build><item objectid="1"/><item objectid="1" transform="1 0 0 0 1 0 0 0 1 10 0 0"/><item objectid="2" transform="1 0 0 0 1 0 0 0 1 0 0 30"/><item objectid="1" transform="1 0 0 0 1 0 0 0 1 0 20 0"/></build></model>"#,
+        tet(1, "Brick", 2.0),
+        tet(2, "Single", 1.0)
+    );
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file("3D/3dmodel.model", zip::write::SimpleFileOptions::default()).unwrap();
+    zip.write_all(model.as_bytes()).unwrap();
+    let dir = std::env::temp_dir().join(format!("solidcraft-3mf-placed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bricks.3mf");
+    std::fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
+
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_mesh", json!({"path": path.to_string_lossy()}));
+    assert_eq!(r["warnings"], json!([]), "{r}");
+    assert_eq!(r["subcomponents"], 1, "{r}");
+    let list = run(&mut s, "component.list", json!({}))["components"].as_array().unwrap().clone();
+    let brick = list.iter().find(|c| c["name"] == "Brick").unwrap_or_else(|| panic!("no Brick in {list:?}"))["id"].as_u64().unwrap();
+    assert_eq!(s.doc.occurrences.iter().filter(|o| o.component == brick).count(), 3);
+    assert_eq!(s.model.state().bodies.len(), 2, "Brick and Single, once each");
+    let mut boxes: Vec<[i64; 6]> = s
+        .world_state()
+        .unwrap()
+        .bodies
+        .iter()
+        .map(|b| {
+            let bb = solidcraft_kernel::measure(&b.body).unwrap().bbox;
+            [bb.min.x, bb.min.y, bb.min.z, bb.max.x, bb.max.y, bb.max.z].map(|v| v.round() as i64)
+        })
+        .collect();
+    boxes.sort();
+    assert_eq!(boxes, [[0, 0, 0, 2, 2, 2], [0, 0, 30, 1, 1, 31], [0, 20, 0, 2, 22, 2], [10, 0, 0, 12, 2, 2]]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
