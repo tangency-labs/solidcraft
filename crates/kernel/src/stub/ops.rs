@@ -11,7 +11,7 @@ use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCor
 
 use super::body::{Body, SplitTool, refused};
 use super::unanswered;
-use crate::{PathPiece, PathSeg, PointPath, RegionWithHistory, Result, SweepControl};
+use crate::{PathSeg, PointPath, PointPiece, RegionWithHistory, Result, SweepOptions};
 
 /// `body` with the corner at each vertex of `vertices` cut off by the plane through the points
 /// `distances` along its three straight edges.
@@ -1555,7 +1555,7 @@ pub fn sweep_whole_sides(
     _plane: &Plane,
     _region: &Region2,
     _path: &[PathSeg],
-    _ctl: &SweepControl,
+    _ctl: &SweepOptions,
     _one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
     refused("sweep whole sides")
@@ -1566,7 +1566,7 @@ pub fn sweep_whole_sides(
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn sweep_with(_plane: &Plane, _region: &Region2, _path: &[PathSeg], _ctl: &SweepControl) -> Result<Body> {
+pub fn sweep_with(_plane: &Plane, _region: &Region2, _path: &[PathSeg], _ctl: &SweepOptions) -> Result<Body> {
     refused("sweep with")
 }
 
@@ -1574,7 +1574,7 @@ pub fn sweep_with(_plane: &Plane, _region: &Region2, _path: &[PathSeg], _ctl: &S
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn sweep_sheet_points_with(_plane: &Plane, _chains: &[Vec<Seg2>], _path: &[Vec3], _ctl: &SweepControl) -> Result<Body> {
+pub fn sweep_sheet_points_with(_plane: &Plane, _chains: &[Vec<Seg2>], _path: &[Vec3], _ctl: &SweepOptions) -> Result<Body> {
     refused("sweep sheet points with")
 }
 
@@ -1587,7 +1587,7 @@ pub fn sweep_sheet_whole_curves(
     _plane: &Plane,
     _chains: &[Vec<Seg2>],
     _path: &[PathSeg],
-    _ctl: &SweepControl,
+    _ctl: &SweepOptions,
     _one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
     refused("sweep sheet whole curves")
@@ -1597,7 +1597,7 @@ pub fn sweep_sheet_whole_curves(
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn sweep_sheet_with(_plane: &Plane, _chains: &[Vec<Seg2>], _path: &[PathSeg], _ctl: &SweepControl) -> Result<Body> {
+pub fn sweep_sheet_with(_plane: &Plane, _chains: &[Vec<Seg2>], _path: &[PathSeg], _ctl: &SweepOptions) -> Result<Body> {
     refused("sweep sheet with")
 }
 
@@ -1606,7 +1606,7 @@ pub fn sweep_sheet_with(_plane: &Plane, _chains: &[Vec<Seg2>], _path: &[PathSeg]
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn sweep_point_path_with(_plane: &Plane, _region: &Region2, _path: &PointPath, _ctl: &SweepControl) -> Result<Body> {
+pub fn sweep_point_path_with(_plane: &Plane, _region: &Region2, _path: &PointPath, _ctl: &SweepOptions) -> Result<Body> {
     refused("sweep point path with")
 }
 
@@ -1618,7 +1618,7 @@ pub fn sweep_sheet_point_path_whole_curves(
     _plane: &Plane,
     _chains: &[Vec<Seg2>],
     _path: &PointPath,
-    _ctl: &SweepControl,
+    _ctl: &SweepOptions,
     _one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
     refused("sweep sheet point path whole curves")
@@ -1629,7 +1629,7 @@ pub fn sweep_sheet_point_path_whole_curves(
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn sweep_sheet_point_path_with(_plane: &Plane, _chains: &[Vec<Seg2>], _path: &PointPath, _ctl: &SweepControl) -> Result<Body> {
+pub fn sweep_sheet_point_path_with(_plane: &Plane, _chains: &[Vec<Seg2>], _path: &PointPath, _ctl: &SweepOptions) -> Result<Body> {
     refused("sweep sheet point path with")
 }
 
@@ -1637,7 +1637,7 @@ pub fn sweep_sheet_point_path_with(_plane: &Plane, _chains: &[Vec<Seg2>], _path:
 ///
 /// Unanswered in the stub build ([`super::unanswered`]).
 #[must_use]
-pub fn piece_points(_piece: &PathPiece) -> Vec<Vec3> {
+pub fn piece_points(_piece: &PointPiece) -> Vec<Vec3> {
     unanswered("piece_points", Vec::new())
 }
 
@@ -1645,7 +1645,7 @@ pub fn piece_points(_piece: &PathPiece) -> Vec<Vec3> {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn piece_spans(_piece: &PathPiece) -> Result<Option<Vec<PathSeg>>> {
+pub fn piece_spans(_piece: &PointPiece) -> Result<Option<Vec<PathSeg>>> {
     refused("piece spans")
 }
 
@@ -1821,4 +1821,133 @@ pub fn boundary_surface(_u: &[BoundaryCurve], _v: &[BoundaryCurve]) -> Result<Bo
 #[must_use]
 pub fn running_on(_b: &Body) -> solidcraft_kernel_api::op_values::RunningOn {
     unanswered("running_on", solidcraft_kernel_api::op_values::RunningOn::default())
+}
+
+/// `body` repaired as `opts` asks, with what was done.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn repair(
+    _body: &Body,
+    _opts: &solidcraft_kernel_api::op_values::RepairOptions,
+) -> Result<(Body, solidcraft_kernel_api::op_values::RepairReport)> {
+    refused("repair")
+}
+
+/// The faces `faces` sewn into a closed solid.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sew(_faces: &[solidcraft_kernel_api::op_values::FaceSpec]) -> Result<Body> {
+    refused("sew")
+}
+
+/// The faces `faces` sewn into a closed solid that may touch itself.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sew_touching(_faces: &[solidcraft_kernel_api::op_values::FaceSpec]) -> Result<Body> {
+    refused("sew touching")
+}
+
+/// [`sew_touching`], with the face of `faces` each face of the body was sewn from.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sew_touching_traced(_faces: &[solidcraft_kernel_api::op_values::FaceSpec]) -> Result<(Body, Option<Vec<usize>>)> {
+    refused("sew touching")
+}
+
+/// A Delete Face that may delete more than the pick, over the stub build's body.
+pub type Grown = solidcraft_kernel_api::op_values::Grown<Body>;
+
+/// [`delete_faces`], and where it refuses, the pick grown by the first rule whose larger
+/// selection heals.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn delete_faces_grown(_body: &Body, _faces: &[usize]) -> Result<Grown> {
+    refused("delete faces grown")
+}
+
+/// The uniform prism `body` is along `plane`'s normal, when its record proves it one.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn certified_prism_section(_body: &Body, _plane: &Plane) -> Result<Option<solidcraft_kernel_api::op_values::PrismSection>> {
+    refused("certified prism section")
+}
+
+/// The edges of `body` picked by the points `at` on them, chained, each with whether the chain
+/// runs along it.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn chain(_body: &Body, _at: &[Vec3]) -> Result<Vec<(usize, bool)>> {
+    refused("chain")
+}
+
+/// Whether `chain` of `body`'s edges closes on itself.
+///
+/// Unanswered in the stub build ([`super::unanswered`]).
+#[must_use]
+pub fn chain_closes(_body: &Body, _chain: &[(usize, bool)]) -> bool {
+    unanswered("chain_closes", false)
+}
+
+/// The body of `solid`, a closed solid given as its faces.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn solid_from_faces(_solid: &solidcraft_kernel_api::faces::Solid) -> Result<Body> {
+    refused("solid from faces")
+}
+
+/// `bodies` sewn into one within `tolerance`, their edges first split at the operands' vertices.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stitch_split(_bodies: &[&Body], _tolerance: f64) -> Result<Body> {
+    refused("split and stitch")
+}
+
+/// For each of the guide `points`, whether it comes within `tolerance` of the trimmed material of
+/// `body`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn trimmed_guides(_body: &Body, _points: &[Vec3], _tolerance: f64) -> Result<Vec<bool>> {
+    refused("trimmed guides")
+}
+
+/// Whether face `face` of `body` is a spline face trimmed to the rectangle `span` of its
+/// parameters.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn has_rectangular_trim(_body: &Body, _face: usize, _span: [[f64; 2]; 2]) -> Result<bool> {
+    refused("rectangular trim")
+}
+
+/// The plane the edges `edges` of `body` lie in, when they lie in one.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn edge_wire_plane(_body: &Body, _edges: &[usize]) -> Result<Option<Plane>> {
+    refused("edge wire plane")
+}
+
+/// `target` morphed by mapping `base`'s face `base_face` onto `control`'s face `control_face`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn morph_surface(
+    _target: &Body,
+    _base: &Body,
+    _base_face: usize,
+    _control: &Body,
+    _control_face: usize,
+    _options: &solidcraft_kernel_api::op_values::MorphOptions,
+) -> Result<Body> {
+    refused("morph")
 }

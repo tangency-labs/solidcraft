@@ -848,10 +848,10 @@ fn a_spline_profile_follows_a_straight_rail_to_the_apex() {
 /// and 3 guide rails (#15367): both Scale and Stretch follow every section and guide rail.
 #[test]
 fn loft_sheet_space_follows_one_two_and_three_rails() {
-    use crate::{PathPiece, PointPath, SpaceLoftSection, loft_sheet_space_with_rails};
+    use crate::{PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
 
     let s1 = SpaceLoftSection::Space(PointPath {
-        pieces: vec![PathPiece::Spline {
+        pieces: vec![PointPiece::Spline {
             fit: vec![
                 Vec3::new(-40.0, 0.0, -4.0),
                 Vec3::new(-20.0, 0.0, -1.0),
@@ -863,7 +863,7 @@ fn loft_sheet_space_follows_one_two_and_three_rails() {
         }],
     });
     let s2 = SpaceLoftSection::Space(PointPath {
-        pieces: vec![PathPiece::Spline {
+        pieces: vec![PointPiece::Spline {
             fit: vec![
                 Vec3::new(-40.0, 40.0, -4.0),
                 Vec3::new(-20.0, 40.0, -1.0),
