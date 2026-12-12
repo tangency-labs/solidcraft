@@ -602,6 +602,26 @@ fn crossing_bosses_shell_below_where_their_insets_part_and_name_that_wall_past_i
         );
         assert!(!words.contains("largest wall that fits"), "{t}: {words}");
     }
+    // The touch is read within the body's tolerance, 1e-5 (`ZONE_TOL_3D`): the insets, 20 - 2t
+    // across their axes 18 apart, cross by no more than it from t = 1 - 1e-5 / 2 = 0.999995.
+    // At 0.999996 they cross by 8e-6, so that wall is refused as parting them; at 0.999994 by
+    // 1.2e-5, so whatever the shell gives there, it is not that refusal.
+    let parted = |e: &Error| {
+        matches!(
+            e,
+            Error::OffsetRefused {
+                why: crate::OffsetRefusal::BossInsetsPart { .. },
+                ..
+            }
+        )
+    };
+    let b = body();
+    let e = shell(&b, &order(&b), &[], -0.999996).unwrap_err();
+    assert!(parted(&e), "{e:?}");
+    let b = body();
+    if let Err(e) = shell(&b, &order(&b), &[], -0.999994) {
+        assert!(!parted(&e), "{e:?}");
+    }
 }
 
 /// A shell keeps its rounds by their definitions. The shell's working copy is the body
