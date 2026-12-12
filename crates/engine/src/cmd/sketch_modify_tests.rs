@@ -10043,5 +10043,9 @@ fn sketch_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
     let id = s.doc.features.last().map(|f| f.id).expect("the sketch");
     let state = s.model.state();
     let points = &state.sketch(id).expect("evaluated").sketch.points;
-    assert!(points.iter().any(|p| (p.pos.x - 20.32).abs() < 1e-6 && (p.pos.y - 20.32).abs() < 1e-6), "{:?}", points.iter().map(|p| p.pos).collect::<Vec<_>>());
+    assert!(
+        points.iter().any(|p| (p.pos.x - 20.32).abs() < 1e-6 && (p.pos.y - 20.32).abs() < 1e-6),
+        "{:?}",
+        points.iter().map(|p| p.pos).collect::<Vec<_>>()
+    );
 }

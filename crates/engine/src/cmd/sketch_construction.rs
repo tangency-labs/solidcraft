@@ -410,7 +410,8 @@ fn run(s: &mut Session, p: &Value, default_mode: &str) -> Result<Value> {
             Some(_) => {
                 let e = expr(&p, "length").ok_or_else(|| bad(CMD, "`length` must be a length or expression"))?;
                 let e = doc.with_design_unit(e.as_str(), solidcraft_doc::expr::Kind::Length);
-                let value = super::sketch::drawn_value(doc, &e, solidcraft_doc::expr::Kind::Length, paper).map_err(|e| bad(CMD, format!("length: {e}")))?;
+                let value =
+                    super::sketch::drawn_value(doc, &e, solidcraft_doc::expr::Kind::Length, paper).map_err(|e| bad(CMD, format!("length: {e}")))?;
                 if !(value > 1e-9 && value < 1e8) {
                     return Err(bad(CMD, "length must be positive"));
                 }
