@@ -16,6 +16,7 @@ use egui::{Color32, CornerRadius, PointerButton, Pos2, Rect, Sense, Shape, Strok
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
+use solidcraft_kernel::services::forms_view_queries::{pixel_distance, pixel_segment_distance};
 use solidcraft_theme::Tokens;
 use solidcraft_viewport::Camera;
 use web_time::Instant;
@@ -519,18 +520,13 @@ fn kind_text(kind: &str) -> String {
 
 /// Points along an edge from `a` (a parent's right side) to `b` (a child's left side).
 fn curve(a: Pos2, b: Pos2) -> [Pos2; 4] {
-    let bend = ((b.x - a.x).abs() * 0.5).max(24.0);
+    let bend = (pixel_distance([a.x, 0.0], [b.x, 0.0]) * 0.5).max(24.0);
     [a, a + vec2(bend, 0.0), b - vec2(bend, 0.0), b]
 }
 
 fn near_curve(c: &[Pos2; 4], p: Pos2, within: f32) -> bool {
     let shape = egui::epaint::CubicBezierShape::from_points_stroke(*c, false, Color32::TRANSPARENT, Stroke::NONE);
-    shape.flatten(Some(0.5)).windows(2).any(|w| {
-        let (a, b) = (w[0], w[1]);
-        let ab = b - a;
-        let t = if ab.length_sq() > 0.0 { ((p - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
-        (a + ab * t).distance(p) <= within
-    })
+    shape.flatten(Some(0.5)).windows(2).any(|w| pixel_segment_distance(p.into(), w[0].into(), w[1].into()) <= within)
 }
 
 fn dashed_rect(p: &egui::Painter, r: Rect, stroke: Stroke) {
@@ -571,12 +567,12 @@ fn canvas(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut RelationsView, heigh
     {
         let v = View::of(&cam, was);
         if v.scale.is_finite() && v.scale > 0.0 {
-            let centre = if view.resizing {
-                [(rect.center().x - v.pan.x) / v.scale, (v.pan.y - rect.center().y) / v.scale]
-            } else {
-                [cam.target.x as f32, cam.target.y as f32]
-            };
-            cam = camera(rect, centre, v.scale);
+            cam = camera(rect, [cam.target.x as f32, cam.target.y as f32], v.scale);
+            if view.resizing {
+                // The graph stays where it was on screen while the canvas moves under it.
+                let moved = rect.center() - was.center();
+                cam.pan(-f64::from(moved.x), -f64::from(moved.y), f64::from(rect.height().max(1.0)));
+            }
             // Made smaller by the app's window, not the user: a graph that no longer fits is
             // fitted again rather than cut off at the sides.
             if !view.resizing {
@@ -729,7 +725,7 @@ fn canvas(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut RelationsView, heigh
         if font.size >= 6.0 {
             let text = p.clip_rect().intersect(Rect::from_min_max(pos2(icon.right() + 4.0 * v.scale, r.top()), r.max));
             let galley = p.layout_no_wrap(n.name.clone(), font.clone(), ink);
-            let at = pos2(text.left(), r.center().y - galley.size().y / 2.0);
+            let at = egui::Align2::LEFT_CENTER.anchor_size(pos2(text.left(), r.center().y), galley.size()).min;
             ui.painter_at(text).galley(at, galley, ink);
         }
     }
