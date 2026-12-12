@@ -204,9 +204,10 @@ fn default_name(locale: Locale, text: &str) -> Option<String> {
         }
         if let Some(number) = split_numbered_prefix(text, kind.prefix()) {
             // Prefer the `#23850` `feature_name.<Prefix>` `{number}` message when present in the
-            // active catalog, falling back to the feature's existing UI label key otherwise.
+            // active catalog, falling back to the feature's existing UI label key otherwise. The
+            // message comes in display order already, so it is not reordered again.
             if locale.reading(kind.message_id()).is_some() {
-                return Some(solidcraft_ui_text::bidi::visual(&locale.format(kind.message_id(), &[("number", number)])).into_owned());
+                return Some(locale.format(kind.message_id(), &[("number", number)]));
             }
             if let Some(fallback_id) = kind.fallback_ui_id()
                 && let Some(translated) = locale.reading(fallback_id)
@@ -240,6 +241,15 @@ fn revolve_axis_hint(locale: Locale, text: &str) -> Option<String> {
     }
     None
 }
+
+/// The catalog ids of a Delete Face's note of the faces it deleted beyond its pick, the one-face
+/// form of each before the other.
+const DELETE_FACE_GREW: &[&str] = &[
+    "diagnostic.delete_face_grew_enclosed_one",
+    "diagnostic.delete_face_grew_enclosed",
+    "diagnostic.delete_face_grew_emptied_one",
+    "diagnostic.delete_face_grew_emptied",
+];
 
 /// The `no longer on it` / `new` clauses of a profile fallback note, in the interface language.
 fn profile_fallback_changes(locale: Locale, changes: &str) -> String {
@@ -292,7 +302,7 @@ fn delete_face_grew(locale: Locale, text: &str) -> Option<String> {
         let after_start = from.strip_prefix(START).unwrap_or_default();
         let count = after_start.split(' ').next().filter(|n| n.parse::<usize>().is_ok()).unwrap_or_default();
         let args = [("count", count)];
-        let note = ["diagnostic.delete_face_grew_enclosed_one", "diagnostic.delete_face_grew_enclosed"].into_iter().find_map(|id| {
+        let note = DELETE_FACE_GREW.iter().find_map(|id| {
             let english = Locale::new(&ENGLISH).format(id, &args);
             Some((from.strip_prefix(english.as_str())?, locale.format(id, &args)))
         });
@@ -418,6 +428,7 @@ impl LocaleNames for Locale {
                     solidcraft_engine::doc::ProfileFallbackKind::SidedShared => {
                         tr!(self, "diagnostic.profile_sided_shared", sketch = &sketch, sides = &sides, shared = &shared, total = &total)
                     }
+                    solidcraft_engine::doc::ProfileFallbackKind::Gone => tr!(self, "diagnostic.profile_gone", sketch = &sketch, curves = curves),
                 };
                 out.push_str(note.before);
                 out.push_str(&message);
@@ -1092,22 +1103,24 @@ mod tests {
     #[test]
     fn delete_face_grown_note_is_translated_with_its_count() {
         install();
-        let note = |faces: Vec<usize>| {
-            solidcraft_engine::doc::GrownFaces { body: "Plate".into(), faces, growth: solidcraft_engine::kernel::Growth::Enclosed }.notice()
-        };
-        let (one, three) = (note(vec![6]), note(vec![6, 7, 8]));
-        let message = format!("deleted; a plane; {one} {three}");
-        assert_eq!(Locale::for_language("en").diagnostic(&message), message);
-        for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
-            let translated = Locale::for_language(language).diagnostic(&message);
-            let locale = Locale::for_language(language);
-            let expected = format!(
-                "deleted; a plane; {} {}",
-                locale.format("diagnostic.delete_face_grew_enclosed_one", &[("count", "1")]),
-                locale.format("diagnostic.delete_face_grew_enclosed", &[("count", "3")])
-            );
-            assert_eq!(translated, expected, "{language}");
-            assert!(!translated.contains("also removed") && translated.contains('3'), "{language}: {translated}");
+        use solidcraft_engine::kernel::Growth;
+        let growths = [(Growth::Enclosed, "enclosed"), (Growth::Emptied, "emptied")];
+        for (growth, key) in growths {
+            let note = |faces: Vec<usize>| solidcraft_engine::doc::GrownFaces { body: "Plate".into(), faces, growth }.notice();
+            let (one, three) = (note(vec![6]), note(vec![6, 7, 8]));
+            let message = format!("deleted; a plane; {one} {three}");
+            assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+            for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                let translated = Locale::for_language(language).diagnostic(&message);
+                let locale = Locale::for_language(language);
+                let expected = format!(
+                    "deleted; a plane; {} {}",
+                    locale.format(&format!("diagnostic.delete_face_grew_{key}_one"), &[("count", "1")]),
+                    locale.format(&format!("diagnostic.delete_face_grew_{key}"), &[("count", "3")])
+                );
+                assert_eq!(translated, expected, "{language} {key}");
+                assert!(!translated.contains("also removed") && translated.contains('3'), "{language}: {translated}");
+            }
         }
     }
 
@@ -1246,6 +1259,31 @@ mod tests {
             "using the profile with the rest of its curves",
         );
         assert_eq!(Locale::for_language("en").diagnostic(single), single);
+    }
+
+    #[test]
+    fn a_left_out_loop_note_translates_keeping_its_curves_and_sketch() {
+        install();
+        let gone = concat!(
+            "no profile of Holes is bounded by exactly `c1`, `c2` any more ",
+            "(each of those curves deleted or made construction); leaving it out of the feature",
+        );
+        assert_eq!(Locale::for_language("en").diagnostic(gone), gone);
+        for language in ["ar", "ca", "de", "es", "eu", "he", "it", "ja", "ko", "lv", "pl", "tr", "vi", "zh"] {
+            let translated = Locale::for_language(language).diagnostic(gone);
+            assert_ne!(translated, gone, "{language}");
+            for part in ["`c1`", "`c2`", "Holes"] {
+                assert!(translated.contains(part), "{language} misses {part}: {translated}");
+            }
+        }
+        // Joined after another note, both are translated.
+        let joined = format!(
+            "{}; {gone}",
+            "no profile of First is bounded by exactly `l1` any more (`l1` no longer on it); using the profile that shares 1 of its 2 curves"
+        );
+        let translated = Locale::for_language("zh").diagnostic(&joined);
+        assert!(translated.contains("已不在其上") && translated.contains("`c2`"), "{translated}");
+        assert!(!translated.contains("no profile of"), "an English note is left: {translated}");
     }
 
     #[test]
@@ -2234,11 +2272,18 @@ mod tests {
         // German separates default numbers with a space, matching `browser.sketch_name`.
         let de = Locale::for_language("de");
         assert_eq!(de.given_name("Extrude1"), "Extrudieren 1");
-        assert_eq!(de.given_name("Chamfer2"), "Abschrägen 2");
+        assert_eq!(de.given_name("Chamfer2"), "Fase 2");
         // Japanese and RTL locales format default feature names cleanly.
         assert_eq!(Locale::for_language("ja").given_name("Extrude1"), "押し出し1");
         assert_eq!(Locale::for_language("ar").given_name("Extrude1"), "1 بثق");
         assert_eq!(Locale::for_language("he").given_name("Extrude1"), "1שליפה");
+        // A Cable body's default name (`feature_name.Cable`) keeps its number, so Cable1 and Cable2
+        // read apart, and a right-to-left one is put in display order once, as Extrude1 is.
+        assert_eq!(fr.given_name("Cable2"), "Câble2");
+        assert_eq!(de.given_name("Cable2"), "Kabel 2");
+        assert_eq!(Locale::for_language("ja").given_name("Cable2"), "ケーブル2");
+        assert_eq!(Locale::for_language("ar").given_name("Cable2"), "2 كابل");
+        assert_eq!(Locale::for_language("he").given_name("Cable2"), "2כבל");
         // English preserves raw default names verbatim.
         for en_id in ["en", "en-GB"] {
             let en = Locale::for_language(en_id);
@@ -2276,6 +2321,14 @@ mod tests {
         let locale = Locale::new(&WITH_FEATURE_NAMES);
         assert_eq!(locale.given_name("Groove2"), "Rainure2");
         assert_eq!(locale.given_name("Draft1"), "Dépouille 1");
+        // Every `feature_name.<Prefix>` message, in every language, places the number.
+        for catalog in solidcraft_ui_text::locales() {
+            for id in english.keys().filter(|id| id.starts_with("feature_name.")) {
+                if let Some(text) = Locale::new(catalog).reading(id) {
+                    assert!(text.contains("{number}"), "{}: `{id}` names no {{number}}: {text:?}", catalog.id);
+                }
+            }
+        }
     }
 
     #[test]

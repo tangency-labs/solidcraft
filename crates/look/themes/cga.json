@@ -85,6 +85,7 @@
     "dialog_rule": "#00aaaa",
     "dimension": "#ffff55",
     "dimension_driven": "#aa5500",
+    "end_plate_mating": "#aa00aa",
     "error": "#ff5555",
     "field": "#000000",
     "file_background": "#000000",

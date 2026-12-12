@@ -93,9 +93,9 @@ pub static COMMANDS: &[CommandSpec] = &[
             "to2?: [x,y,z] (Two Sides: the second side ends at that vertex, point or face parallel to the sketch, instead of distance2; a curved or slanted face is not supported yet and is refused), or a plane parallel to the sketch or a construction point the second side follows when it moves, as for `to` (a plane at a slant is refused), with to_offset2?: expr (past it); ",
             "start_offset?: expr (along the sketch normal, also with direction: negative); ",
             "symmetric_offset?: bool (with direction: symmetric and start_offset: offset both sides symmetrically away from the sketch plane, leaving a clearance gap); ",
-            "to?: [x,y,z] (To Object: a face, vertex or point; to_offset?: expr past it; extend_to_face?: bool, default false: carry the To face's surface on past its edges (a plane without end; a cylinder, cone, sphere or torus along its surface) so a profile wider than the face, or over a bore in it, ends on it instead of being refused; refused where that surface never crosses the extrusion's path over part of the profile, and not with a taper), or a plane or construction point the extrude follows when it moves: {plane: XY|name} or a plane's name (parallel to the sketch: ends on it; at a slant: the end is cut along it; along the extrusion: refused), {construct_point: name} (ends on the plane through it, parallel to the sketch); ",
+            "to?: [x,y,z] (To Object: a face, vertex or point; to_offset?: expr past it; extend_to_face?: bool, default false: carry the To face's surface on past its edges (a plane without end; a cylinder, cone, sphere or torus along its surface) so a profile wider than the face, or over a bore in it, ends on it instead of being refused; refused where that surface never crosses the extrusion's path over part of the profile, and not with a taper), or a plane or point the extrude follows when it moves: {plane: XY|name} or a plane's name (parallel to the sketch: ends on it; at a slant: the end is cut along it; along the extrusion: refused), {construct_point: name} or a point of another sketch {sketch, point} (ends on the plane through it, parallel to the sketch); ",
             "to_body_apart?: bool (kept for older designs: a Join To Object joins the bodies `to` and the second side's `to2` lie on only when they are among the targets; false, which designs saved before that keep, joins them whatever the targets say; an edit that leaves it out keeps the extrude's own); ",
-            "from?: [x,y,z] (From Object: start at that face or point; on a flat face at a slant the start follows the face, and a distance moves it along the extrusion), or a plane or construction point, as for `to`; ",
+            "from?: [x,y,z] (From Object: start at that face or point; on a flat face at a slant the start follows the face, and a distance moves it along the extrusion), or a plane or point it follows, as for `to`; ",
             "operation?: new|join|cut|intersect|auto|new_component (auto: cut into a body, otherwise join existing solids; new in an empty component. new_component: new bodies in a new component under the active one, which stays active; the feature belongs to that component); ",
             "component_name?: string (with new_component: the component's name; default Component1, Component2…); ",
             "new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); ",
@@ -223,7 +223,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "radius: expr (required except with type: two_distance); ",
             "tangent_chain?: bool (default true: each picked edge's tangent chain is rounded with it; false: exactly the picked edges); ",
             "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them); ",
-            "type?: constant|curvature (alias g2: curvature-continuous quintic between planar faces along straight edges, one planar end face at each end (including sloped ends); radius sets the equivalent circular setback, not constant curvature; exact fit only)|chord (radius is the width across)|two_distance (a tangent conic between two face setbacks)|variable (radius at the end nearest start, radius2 at the other; one end may be 0, where the round closes to the corner)|spline (the radius along the edge is a clamped B-spline from the end nearest start: radius is its first control radius, radii the rest, knots its knot vector from 0 to 1; one end may be 0); a variable or spline radius runs along each picked edge's whole tangent chain when tangent_chain is on and the chain has two ends (a chain that closes on itself takes the picked edge alone); ",
+            "type?: constant|curvature (alias g2: curvature-continuous section between planar faces, with the same area as the circular one, along straight edges, one planar end face at each end (including sloped ends); radius sets the equivalent circular setback, not constant curvature; exact fit only)|chord (radius is the width across)|two_distance (a tangent conic between two face setbacks)|variable (radius at the end nearest start, radius2 at the other; one end may be 0, where the round closes to the corner)|spline (the radius along the edge is a clamped B-spline from the end nearest start: radius is its first control radius, radii the rest, knots its knot vector from 0 to 1; one end may be 0); a variable or spline radius runs along each picked edge's whole tangent chain when tangent_chain is on and the chain has two ends (a chain that closes on itself takes the picked edge alone); ",
             "distance?, distance2?: two positive setback expressions with type: two_distance; flip?: bool swaps their faces; ",
             "radius2?; ",
             "start?: [x,y,z]; ",
@@ -363,7 +363,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "diameter | thread (a tapped hole: any thread the thread service reads that has an internal side, drilled with the service's drill: the standard's table drill (ISO 2306 for ISO metric, UNC, UNF, G and Rp; the federal handbook H28's for classes 1B and 2B nearest 75% of thread for the Unified series; the Pg rule), else the thread's internal minor diameter to 0.001 mm, a taper thread's at its small end; a `diameter` given with it chooses another drill, one the thread takes as its standards give it: the drilled hole is the internal thread's minor diameter, so within the minor diameter limits of `thread_class` where the class gives them (M8 in 6H: 6.647 to 6.912 mm, ISO 965-1), else from the thread's basic minor diameter to the service's drill (M8: 6.647 to 6.8 mm), a taper thread's from its drill to its minor diameter at the gauge plane) | clearance: \"M6\" with fit?: close|normal|loose (ISO 273); ",
             "head?: \"ISO 4762\" (socket head) | \"ISO 7380-1\" (button head) | \"ISO 10642\" (countersunk head) (with clearance: the recess the screw's head sits in. A cap screw's: a counterbore, so type defaults to counterbore; its diameter is the head's dk plus head_gap each side, its depth the head's k plus head_gap; a cb_diameter or cb_depth given keeps its value. A countersunk head's: a countersink, so type defaults to countersink; 90° unless cs_angle is given, its diameter the head's dk plus head_gap each side, so the head sits head_gap below the face; a cs_diameter given keeps its value); ",
             "head_gap?: length (default 0.5 mm; an expression with parameters is kept, so the recess follows them); ",
-            "depth? (default through all; measured from the snapped entry face by default, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane; with measure_from: \"position\", from `position` itself along the hole's axis) | to?: [x,y,z] (To Object: drill to that face or point), or a plane or construction point the hole follows when it moves: {plane: XY|name} or a plane's name (drills to where the hole's axis meets it; a plane the hole runs along is refused), {construct_point: name} (drills level with it, along the axis); ",
+            "depth? (default through all; measured from the snapped entry face by default, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane; with measure_from: \"position\", from `position` itself along the hole's axis) | to?: [x,y,z] (To Object: drill to that face or point), or a plane or point the hole follows when it moves: {plane: XY|name} or a plane's name (drills to where the hole's axis meets it; a plane the hole runs along is refused), {construct_point: name} or a sketch point {sketch, point} (drills level with it, along the axis); ",
             "measure_from?: \"entry_face\" (default) | \"position\" (where `depth`, `cb_depth` start: the face the hole enters, or the explicit `position` along the axis, which may then lie above the face (the depths reach that much less far into the material) or inside the body (that much further), with `direction` given for a position off every face; a depth that would end at or above the entry face is refused; `thread_depth` still counts from the wall's entry; with `to` the hole ends at the To Object and cb_depth is still measured from position; among several bodies the entry is the nearest face the axis meets from the position; not with `references`); ",
             "references?: [{edge: [x,y,z] on a straight edge of the face, distance: expr}] (at most two; the centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric position only), or [{circle: [x,y,z] on a circle or arc edge, offset?: [x,y] lengths}] (the only reference: the centre goes on the circle's centre, put on the hole's face (the circle may lie at another height), moved X and Y square to its axis (X along world X projected, else world Y), and follows the edge); ",
             "type?: simple|drilled|counterbore|countersink; ",
@@ -453,6 +453,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "from?: [x,y,z] near the end of the face the thread starts at (default: the face's only free end, the one with no material past it; else the end the `face` point lies within a third of the face of; a pick in the middle of a face whose ends are alike is refused); ",
             "modeled?: bool (default false; the face is first set to the thread's own size, a shaft's to its major diameter and a hole's to its minor, the middle of the class's limits with a class, else the basic size (a taper thread's shaft thinner than its pipe, its major diameter, is set to the pipe and its hole wider than its tap drill to the drill, so its crests follow its taper; a thicker pipe or a narrower hole stays as it is), and the thread service's groove of the series, at the middle of the class with one, is cut there; a knuckle thread is refused: its round form is no polygon); ",
             "to_bottom?: bool (modelled internal threads, default false: at a blind hole's bottom the groove runs down to the bottom, its last turn trimmed at the bottom's plane, rather than stopping clear of it, as a printed part wants; a square end only, not with `ease_out`; a bottom that rises back along the hole, or one the kernel can't check, keeps the stop clear of it and the reply's warning says so); ",
+            "clearance?: length expr (modelled threads, default 0: the whole thread profile moves this far away from the material, radially, so a printed bolt and nut fit: a hole's thread grows by it, a shaft's shrinks by it, pitch and flanks unchanged; 0.1 to 0.2 mm suits most FDM printers; less than the thread's depth; not on a taper pipe thread); ",
             "continuous_flanks?: bool (default true; false keeps the historical half-turn faces and groove-before-chamfer construction); ",
             "cone_tip?: bool (default true: chamfered ends are cut as a Chamfer of the threaded rim cuts them; false keeps the ring older designs cut them with, and their faces). Cosmetic: the model is unchanged, model.threads lists it. Modeled: cuts the thread profile into the body: past a free end the groove runs out a pitch into the air (or through a chamfer); ",
             "at a shoulder, a head or a blind hole's bottom it stops with its section clear of it, never cutting into it; ",
@@ -517,7 +518,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SPLIT_BODY_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "body: name; ",
+            "body: name; keep_name_at?: [x,y,z] world point on or inside the piece that should keep the original body's name; ",
             "plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended), tool_plane?: bool (default false; true uses only that face's infinite plane and follows the face) — or sketch: id, line?: curve id, curves?: [curve ids] (sketch curves joined end to end into one chain, swept along the sketch's normal through the body, open ends continued along their tangents past it; one straight line splits as its plane), extend?: bool (default true; false cuts with the curves as drawn, refused where they do not cut through), whole_curves?: bool (default true: each run of spans of one spline or ellipse cuts as one face; false: a face per span, as splits saved before it keep)",
         )),
     CommandSpec::new("solid.press_pull", "Press Pull", crate::checked!("solid.press_pull", press_pull)).begins_edit()
@@ -697,7 +698,12 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
     // The participants only pick the scope here; the feature itself refuses a list of the
     // wrong type (`add_feature`), so a wrong type cannot make this cut anything. This preview
     // cannot fail, so it reads the list leniently.
-    let parts = string_list_or_default(p, "participants");
+    let mut parts = string_list_or_default(p, "participants");
+    // "*" is what a cut that takes every body saves, which Edit Feature gives back (#1234): it is
+    // no body's name, and `auto` reads it as the command did when it made the cut.
+    if parts == ["*"] {
+        parts.clear();
+    }
     let implicit_all = grouped.is_some() && !st.bodies.iter().any(|body| !body.envelope && s.doc.model_body_component(body) == s.active_component);
     let mut bodies: Vec<_> = if !parts.is_empty() {
         // The Extrude window names every shown body: thousands on a large design.
@@ -1285,6 +1291,16 @@ pub(super) fn add_feature_local(s: &mut Session, p: &Value, kind: FeatureKind) -
 /// `add_feature`; `world` is false when `kind` is already in the active component's frame.
 pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, world: bool) -> Result<Value> {
     let name = str_(p, "name");
+    // Body names as `body.rename` gives them: a longer one cannot hold a sketch on its faces, and
+    // one with a control character leaves a design that does not save once an Emboss keeps it.
+    let mut given_names =
+        str_(p, "body_name").into_iter().chain(p.get("body_names").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str));
+    if let Some(n) = given_names.find(|n| n.chars().count() > super::browser::MAX_BODY_NAME || super::browser::body_name_has_control(n)) {
+        return Err(EngineError::Other(format!(
+            "body name {n:?} must be at most {} characters, without control characters (a line break, a tab)",
+            super::browser::MAX_BODY_NAME
+        )));
+    }
     // What a join makes of pieces that share no face (`Touching`): separate unless asked.
     let touching = match p.get("touching") {
         None | Some(Value::Null) => Touching::Separate,
@@ -1472,6 +1488,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             // A cut that keeps what it removes names the bodies of that material (#29393), in a
             // list of their own: the pieces it splits a body into keep theirs.
             f.kept_names = names.clone();
+            f.requested_kept_names = solidcraft_doc::Feature::requests(&names);
         } else {
             f.body_names = names.clone();
             f.requested_body_names = names.clone();
@@ -2553,8 +2570,8 @@ fn object_target(s: &Session, v: &Value, base: Vec3, n: Vec3, component: u64) ->
 
 /// A To / From Object parameter: a point `[x, y, z]` (`what` says on what), or a construction
 /// plane or point the extent follows (#8527): `{plane: XY|name}` or a plane's name,
-/// `{construct_point: name}`. A reference also gives the pick a point on it, so the extent
-/// still reads as To / From Object.
+/// `{construct_point: name}`, or a point of a sketch, `{sketch, point}` (#29553). A reference
+/// also gives the pick a point on it, so the extent still reads as To / From Object.
 fn object_param(s: &Session, v: Option<&Value>, cmd: &str, key: &str, what: &str) -> Result<(Option<FacePick>, Option<ObjectRef>)> {
     let Some(v) = v else { return Ok((None, None)) };
     if let Some(p) = vec3(v) {
@@ -2563,14 +2580,16 @@ fn object_param(s: &Session, v: Option<&Value>, cmd: &str, key: &str, what: &str
     let wrong = || {
         bad(
             cmd,
-            format!("`{key}` must be a point [x, y, z] {what}, a plane ({{plane: XY|name}}) or a construction point ({{construct_point: name}})"),
+            format!(
+                "`{key}` must be a point [x, y, z] {what}, a plane ({{plane: XY|name}}), a construction point ({{construct_point: name}}) or a sketch point ({{sketch, point}})"
+            ),
         )
     };
     if !v.is_object() && !v.is_string() {
         return Err(wrong());
     }
     let r = ObjectRef(super::construct::geo(s, Some(v), cmd, key)?);
-    if !matches!(r.0, GeoRef::Plane { .. } | GeoRef::ConstructPoint { .. } | GeoRef::Origin) {
+    if !matches!(r.0, GeoRef::Plane { .. } | GeoRef::ConstructPoint { .. } | GeoRef::SketchPoint { .. } | GeoRef::Origin) {
         return Err(wrong());
     }
     let (vals, _) = s.doc.param_values();
@@ -3578,7 +3597,10 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
         return fillet(s, &q);
     }
     let face = p.get("face").ok_or_else(|| bad(cmd, "needs `face` or `edges`"))?;
-    let d = s.doc.eval(&distance, Kind::Length).map_err(|e| bad(cmd, format!("distance: {e}")))?;
+    // Read as the extrude below reads it: a unit-less number in a formula is in the design's
+    // units, so `=1-w` pulls out in an inch design with `w` = 10 mm.
+    let d = solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), &distance, Kind::Length)
+        .map_err(|e| bad(cmd, format!("distance: {e}")))?;
     if d.abs() < 1e-9 {
         return Err(bad(cmd, "the distance must not be zero"));
     }
@@ -3604,6 +3626,13 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => return Err(bad(cmd, "that face is not a fillet's or a chamfer's")),
             };
             // A bare number stored in the feature is millimetres; the distance's, the design's units.
+            // The stored one says so here: beside a unit-less formula `length_operands` writes no
+            // unit, and an inch design would read a stored 4 as 4 in.
+            let old = if solidcraft_doc::expr::is_bare_number(&old) && typed_length_unit(s) != "mm" {
+                Expr::new(format!("{} mm", solidcraft_doc::expr::without_formula_marker(&old).trim()))
+            } else {
+                old
+            };
             let [old, more] = length_operands(s, [(&old, "mm"), (&distance, &typed_length_unit(s))]);
             let new = format!("({old}) + ({more})");
             let r = super::find_command("timeline.edit").ok_or_else(|| bad(cmd, "timeline.edit"))?;
@@ -3780,6 +3809,14 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         Some("swept") => solidcraft_doc::FilletTurn::Swept,
         Some(o) => return Err(bad(cmd, format!("unknown turn `{o}` (auto, mitre or swept)"))),
     };
+    // What a round bigger than a face beside its edge does at that face's far edge: a new
+    // fillet keeps it (#30466); `roll_past` rolls past it and swallows it, as before.
+    let overflow = match str_(p, "overflow").map(str::to_ascii_lowercase).as_deref() {
+        None => solidcraft_doc::FilletOverflow::NEW,
+        Some("keep_edges") => solidcraft_doc::FilletOverflow::KeepEdges,
+        Some("roll_past") => solidcraft_doc::FilletOverflow::RollPast,
+        Some(o) => return Err(bad(cmd, format!("unknown overflow `{o}` (keep_edges or roll_past)"))),
+    };
     let tangent_chain = bool_(p, "tangent_chain").unwrap_or(true);
     if !edge_radii.is_empty()
         && (!style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || !turn.takes_edge_radii() || tangent_chain)
@@ -3798,6 +3835,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         turn,
         tangent_chain,
         edge_radii,
+        overflow,
     };
     let mut out = match &face_picked {
         Some(picked) => add_face_feature(picked, s, p, kind)?,
@@ -4192,7 +4230,9 @@ fn move_bodies(s: &mut Session, p: &Value) -> Result<Value> {
 fn move_split(s: &mut Session, moves: &[Value]) -> Result<Value> {
     let mut features = Vec::new();
     let mut lists: [(&str, Vec<Value>); 3] = [("created_bodies", Vec::new()), ("changed_bodies", Vec::new()), ("removed_bodies", Vec::new())];
-    let mut last = Value::Null;
+    // The first feature's reply, which `feature` names: its name and warning go with it.
+    let mut first = Value::Null;
+    let (mut bodies, mut warnings) = (None, Vec::new());
     for p in &about_once(moves) {
         let reply = move_body_feature(s, p)?;
         features.push(reply.get("feature").cloned().unwrap_or(Value::Null));
@@ -4203,18 +4243,27 @@ fn move_split(s: &mut Session, moves: &[Value]) -> Result<Value> {
                 }
             }
         }
-        last = reply;
-    }
-    if let Some(out) = last.as_object_mut() {
-        if let Some(first) = features.first() {
-            out.insert("feature".into(), first.clone());
+        // Every body after the last move.
+        bodies = reply.get("bodies").cloned();
+        warnings.extend(reply.get("warning").and_then(Value::as_str).map(str::to_string));
+        if first.is_null() {
+            first = reply;
         }
+    }
+    if let Some(out) = first.as_object_mut() {
         out.insert("features".into(), Value::Array(features));
         for (key, list) in lists {
             out.insert(key.into(), Value::Array(list));
         }
+        if let Some(bodies) = bodies {
+            out.insert("bodies".into(), bodies);
+        }
+        // Each feature's warning: none is dropped for being another frame's.
+        if !warnings.is_empty() {
+            out.insert("warning".into(), Value::String(warnings.join(" ")));
+        }
     }
-    Ok(last)
+    Ok(first)
 }
 
 /// The occurrence paths a copying move copies (`occurrences`, root first), `None` when it names
@@ -4493,7 +4542,7 @@ pub(crate) fn copy_sources_of(kind: &FeatureKind) -> Option<Vec<String>> {
         {
             Some(solidcraft_doc::plain(bodies))
         }
-        FeatureKind::Mirror { bodies, combine: false, .. } if !bodies.is_empty() => Some(solidcraft_doc::plain(bodies)),
+        FeatureKind::Mirror { bodies, combine, .. } if !bodies.is_empty() && (!*combine || bodies.len() == 1) => Some(solidcraft_doc::plain(bodies)),
         FeatureKind::Move { bodies, copy: true, .. } if !bodies.is_empty() => Some(solidcraft_doc::plain(bodies)),
         _ => None,
     }
@@ -4535,13 +4584,20 @@ pub(super) fn copy_keeps_appearance_for(
     let Some(pairs) = copy_pairs_for(s, id, sources) else {
         return Err(bad(cmd, "the copy did not make the same number of bodies for each body it copied"));
     };
+    let mut appearance_changes: Vec<(String, Option<solidcraft_doc::appearance::Look>)> = Vec::new();
     for (copy, source) in pairs {
         let same_source = previous_sources.and_then(|prev| prev.get(&copy)).is_some_and(|old| old == &source);
-        if !(same_source && s.doc.appearances.bodies.contains_key(&copy)) {
-            if let Some(look) = s.doc.appearances.bodies.get(&source).cloned() {
-                s.doc_mut().appearances.bodies.insert(copy.clone(), look);
-            } else if !same_source {
+        if !same_source {
+            let previous_look = s.doc.appearances.bodies.get(&copy).cloned();
+            let next_look = s.doc.appearances.bodies.get(&source).cloned();
+            if let Some(look) = &next_look {
+                if previous_look.as_ref() != Some(look) {
+                    s.doc_mut().appearances.bodies.insert(copy.clone(), look.clone());
+                    appearance_changes.push((copy.clone(), previous_look));
+                }
+            } else if previous_look.is_some() {
                 s.doc_mut().appearances.bodies.remove(&copy);
+                appearance_changes.push((copy.clone(), previous_look));
             }
         }
         // A new copy, or one whose source changed, takes the source's edge lines and triangle
@@ -4564,6 +4620,11 @@ pub(super) fn copy_keeps_appearance_for(
         if !same_source && let Some(shape) = s.doc.collision_shapes.get(&source).copied() {
             s.doc_mut().collision_shapes.insert(copy, shape);
         }
+    }
+    if !appearance_changes.is_empty() {
+        let refs: Vec<(&str, Option<solidcraft_doc::appearance::Look>)> =
+            appearance_changes.iter().map(|(name, old)| (name.as_str(), old.clone())).collect();
+        s.doc_mut().propagate_copy_appearances(&refs);
     }
     Ok(())
 }
@@ -4750,8 +4811,9 @@ fn pattern_occurrences_of(s: &Session, reply: &Value) -> Vec<u64> {
 }
 
 /// A pattern feature, or for `components`, a Pattern that places them again as occurrences.
-/// Named components keep a managed Pattern so count changes rebuild placements (#12116). Path
-/// occurrences stay one-shot beside the picked placement (main).
+/// Named components keep a managed Pattern so count changes rebuild placements (#12116), and so
+/// do picked placements that are each their component's first, root-level one (#29369). Other
+/// picked placements are placed once beside themselves, and the reply says so.
 fn finish_pattern(
     s: &mut Session,
     p: &Value,
@@ -4787,6 +4849,9 @@ fn finish_pattern(
     if let Some(previous) = previous {
         keep_path_pattern_placement(previous, &mut pattern);
     }
+    // A new pattern blends its copies of a fillet or chamfer together (#27889); an edited one keeps
+    // what it saved, so an older design's copies stay blended one by one and keep their face names.
+    let blend_copies_together = previous.is_none_or(|k| matches!(k, FeatureKind::Pattern { blend_copies_together: true, .. }));
     if comps.is_empty() && paths.is_empty() {
         let is_comp_pattern = bodies.is_empty()
             && !features.is_empty()
@@ -4824,6 +4889,7 @@ fn finish_pattern(
             components: Vec::new(),
             occurrences: Vec::new(),
             join,
+            blend_copies_together,
         };
         let command = match &kind {
             FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Rectangular { .. }, .. } => RECTANGULAR_PATTERN,
@@ -4853,8 +4919,25 @@ fn finish_pattern(
         return Ok(reply);
     }
     let cmd = "pattern (components)";
-    if !comps.is_empty() {
-        let mut components = Vec::new();
+    // Placements picked for a new pattern that are each the first, root-level placement of their
+    // component are a pattern of those components, as the Pattern dialog sends them (#22942): a
+    // timeline feature that keeps its name and places its copies from their seed, so they follow
+    // it when a joint moves it (#29369). A body or feature pattern redefined into one does too
+    // (#22942); an edited pattern of components keeps what it is given. So does a
+    // pattern made with a component placed moved or turned active: its feature goes into that
+    // component's frame, while the placements it copies are at the root.
+    let at_root = || s.active_component == 0 || solidcraft_doc::is_identity(&s.active_component_frame());
+    let edits_components = s.pattern_edit.and_then(|id| s.doc.feature(id)).is_some_and(|f| s.doc.is_component_pattern(f.id));
+    let firsts = if comps.is_empty() && !edits_components && at_root() { first_root_placements(&s.doc, &paths) } else { None };
+    if comps.is_empty() {
+        // A placement a linked subassembly keeps is that design's to place, picked by its path too.
+        if let Some(why) = paths.iter().filter_map(|path| path.last()).find_map(|last| super::component_link::kept_occurrence_refusal(s, *last)) {
+            return Err(bad(cmd, why));
+        }
+        shown_as_placed(s, paths.iter().map(|path| (format!("{path:?}"), path.as_slice())), cmd)?;
+    }
+    if !comps.is_empty() || firsts.is_some() {
+        let mut components = firsts.unwrap_or_default();
         for c in &comps {
             // resolve_component (main): ambiguous names error; keep managed Pattern path (#12116).
             let id = s
@@ -4886,21 +4969,24 @@ fn finish_pattern(
                 components,
                 occurrences: Vec::new(),
                 join: false,
+                blend_copies_together,
             },
         )?;
         reply["occurrences"] = json!(pattern_occurrences_of(s, &reply));
         return Ok(reply);
     }
-    // A placement picked by its path is placed again beside itself, in the component holding it,
-    // moved as the pattern moves it in the world: so a part placed several times, or inside a
-    // subassembly, is patterned from the placement picked, not from its first one.
+    // Any other placement picked by its path is placed again beside itself, in the component
+    // holding it, moved as the pattern moves it in the world: so a part placed several times, or
+    // inside a subassembly, is patterned from the placement picked, not from its first one.
     let mats = solidcraft_doc::pattern_matrices(&s.doc, &s.model.state(), &pattern)?;
     let mut made = Vec::new();
-    // A placement a linked subassembly keeps is that design's to place, picked by its path too.
-    if let Some(why) = paths.iter().filter_map(|path| path.last()).find_map(|last| super::component_link::kept_occurrence_refusal(s, *last)) {
-        return Err(bad(cmd, why));
+    // Every copy is a new placement: past the most a design holds, the last one is refused for
+    // certain, so the pattern is refused before any is placed (as a pattern of components is).
+    if s.doc.occurrences.len().saturating_add(paths.len().saturating_mul(mats.len())) > solidcraft_doc::MAX_OCCURRENCES {
+        return Err(solidcraft_doc::DocError::Invalid("too many occurrences".into()).into());
     }
-    shown_as_placed(s, paths.iter().map(|path| (format!("{path:?}"), path.as_slice())), cmd)?;
+    // What each placement looks up in the whole design is gathered once, not for every copy.
+    let mut batch = solidcraft_doc::OccurrenceBatch::new(&s.doc);
     for path in &paths {
         let lost = || bad(cmd, format!("no placement {path:?}"));
         let (last, parent_path) = path.split_last().ok_or_else(lost)?;
@@ -4909,10 +4995,32 @@ fn finish_pattern(
         let inverse = solidcraft_doc::mat_inverse(&frame).ok_or_else(|| bad(cmd, format!("the placement {path:?} is held in a singular frame")))?;
         for m in &mats {
             let moved = solidcraft_doc::mat_mul(&inverse, &solidcraft_doc::mat_mul(m, &frame));
-            made.push(s.doc_mut().add_occurrence(o.component, parent, solidcraft_doc::mat_mul(&moved, &o.transform))?);
+            made.push(batch.add(s.doc_mut(), o.component, parent, solidcraft_doc::mat_mul(&moved, &o.transform))?);
         }
     }
-    Ok(json!({"occurrences": made}))
+    Ok(json!({"occurrences": made, "warning": PLACED_ONCE}))
+}
+
+/// Why a pattern of picked placements made free copies instead of a pattern feature.
+const PLACED_ONCE: &str = "the copies are placed once, as free placements: only a pattern of each component's first, root-level \
+     placement, made with no component placed moved or turned active, is kept as a timeline feature, so no feature is made, \
+     `name` is not used, and the copies do not follow the placements they copy when those move";
+
+/// The components of `paths` when each is the first, root-level placement of its component and no
+/// component is picked twice: a pattern of those components places the same copies, from the
+/// same seeds (`reconcile_component_patterns` places a component's copies from its first
+/// placement). `None` otherwise, or when there are none.
+fn first_root_placements(doc: &solidcraft_doc::Document, paths: &[Vec<u64>]) -> Option<Vec<u64>> {
+    let mut components = Vec::new();
+    for path in paths {
+        let [id] = path.as_slice() else { return None };
+        let o = doc.occurrences.iter().find(|o| o.id == *id)?;
+        if o.parent != 0 || doc.occurrence_of(o.component).map(|first| first.id) != Some(*id) || components.contains(&o.component) {
+            return None;
+        }
+        components.push(o.component);
+    }
+    (!components.is_empty()).then_some(components)
 }
 
 /// The placements a pattern places again (`occurrences`: occurrence paths from the root, each a
@@ -5225,6 +5333,7 @@ impl Session {
             components: Vec::new(),
             occurrences: Vec::new(),
             join: false,
+            blend_copies_together: false,
             body_name_template: None,
             body_name_start: None,
         };
@@ -5591,6 +5700,8 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     let mut reply = add_copy_of_features(s, p, kind, &sources, cmd, picked_face.is_some())?;
     if !combine {
         super::print_face::copies_keep_print_faces(s, &reply, &bodies);
+    }
+    if !combine || bodies.len() == 1 {
         copies_keep_looks(s, &reply, &bodies)?;
     }
     if let Some(note) = warning {
@@ -6399,12 +6510,33 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
     add_face_feature(&picked, s, p, kind)
 }
 
+/// Split Body: the pieces past the first, new bodies of their own, take the body's physical
+/// material and appearance, as the pieces a cut leaves do (#30359).
 fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
+    let reply = split_body_feature(s, p)?;
+    if let Some(body) = str_(p, "body") {
+        let pieces: Vec<(String, String)> = reply
+            .get("created_bodies")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|piece| *piece != body)
+            .map(|piece| (piece.to_string(), body.to_string()))
+            .collect();
+        carry_looks(s, &pieces);
+    }
+    Ok(reply)
+}
+
+/// The Split Body feature `p` asks for, added to the timeline.
+fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.split_body";
     let body = str_(p, "body").ok_or_else(|| bad(cmd, "`body` is required"))?.to_string();
     if s.model.state().body(&body).is_none() {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
+    let keep_name_at = opt_vec3(cmd, p, "keep_name_at")?.map(Position);
     // More surface bodies cut only with a face tool's whole surface body (#13303): a plane or a
     // sketch line would drop them.
     let face_tool = p.get("tool").is_some_and(|t| !t.is_null());
@@ -6465,6 +6597,7 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
             FeatureKind::Split {
                 body: BodyName(body),
                 plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
+                keep_name_at,
                 tool: None,
                 tool_plane: false,
                 tool_sheet: SplitSheet::Extended,
@@ -6566,6 +6699,7 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
             FeatureKind::Split {
                 body: BodyName(body),
                 plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
+                keep_name_at,
                 tool: Some(solidcraft_doc::FaceAt { body: BodyName(tb), point: Position(point) }),
                 tool_plane,
                 tool_sheet,
@@ -6586,6 +6720,7 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
         FeatureKind::Split {
             body: BodyName(body),
             plane,
+            keep_name_at,
             tool: None,
             tool_plane: false,
             tool_sheet: SplitSheet::Extended,
@@ -8189,7 +8324,7 @@ pub(crate) fn loft_handles_of(s: &Session, feature: &str, at: Option<&solidcraft
 /// Where the viewport shows the frame of `component`: the placement the active component is
 /// worked on at, else the component's own placement in the document as shown (uncaptured moves
 /// and previewed poses included), as a mirror reads a named plane's frame.
-fn shown_frame(s: &Session, component: u64) -> solidcraft_doc::Mat {
+pub(super) fn shown_frame(s: &Session, component: u64) -> solidcraft_doc::Mat {
     if component == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(component) }
 }
 
@@ -8555,6 +8690,21 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
     if to_bottom && ease_out.is_some() {
         return Err(bad(cmd, "`to_bottom` runs the groove square down to the bottom: give it or `ease_out`, not both"));
     }
+    // A value that is no length is refused, as the strict schema check refuses it; left out or
+    // null, there is no clearance.
+    let clearance = p.get("clearance").filter(|v| !v.is_null()).map(|_| req_expr(cmd, p, "clearance")).transpose()?;
+    if let Some(c) = &clearance {
+        check_expr(s, c, Kind::Length, cmd, "clearance")?;
+        // as the thread evaluates it: a bare number beside a parameter in the design's unit
+        let value = solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), c, Kind::Length)
+            .map_err(|err| bad(cmd, format!("clearance: {err}")))?;
+        if !(value >= 0.0 && value.is_finite()) {
+            return Err(bad(cmd, solidcraft_doc::THREAD_CLEARANCE_NEGATIVE));
+        }
+        if value > 0.0 && !modeled {
+            return Err(bad(cmd, solidcraft_doc::THREAD_CLEARANCE_COSMETIC));
+        }
+    }
     let designation_is_none = designation.is_none();
     let continuous_flanks = match p.get("continuous_flanks") {
         None => true,
@@ -8582,6 +8732,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         starts,
         ease_out,
         to_bottom,
+        clearance,
         tip,
         chamfer_angle,
         chamfer_depth,
@@ -8967,6 +9118,115 @@ mod corner_tests {
         let err = s.execute("solid.fillet", &mixed).unwrap_err().to_string();
         eprintln!("mixed corner g2: {err}");
         assert!(err.contains("not supported yet") && err.contains("(40.000, 20.000, 20.000)") && err.contains("all convex or all concave"), "{err}");
+    }
+
+    /// `solid.fillet overflow?: keep_edges|roll_past` (#30466): the top front edge of a 40 x 30 x 10
+    /// box (y = 0, z = 10) rounded r 15, bigger than the 10 mm front face. In the section (y, z):
+    /// - keep_edges, a new fillet's default: the ball is tangent to the top and passes through
+    ///   the bottom edge (0, 0), its centre (xc, -5), xc = sqrt(r² - (r - 10)²); the section loses
+    ///   `r xc - ∫₀^xc sqrt(r² - u²) du`, and the bottom edge stays at y = 0;
+    /// - roll_past, as fillets were built before the option: the ball is tangent to the top and
+    ///   to the front continued below the box, its centre (r, -5), and crosses the bottom at
+    ///   xm = r - sqrt(r² - (r - 10)²); the section loses `10 xm + r (r - xm) - ∫₀^(r-xm) sqrt(r² - u²) du`.
+    ///
+    /// Each over the edge's 40. Every save writes the field, a new fillet's `keep_edges` too, and
+    /// a design saved without it (as every design before the option) rebuilds rolling past, the
+    /// same body bit for bit as `roll_past` asked; an unknown overflow is refused as a parameter.
+    #[test]
+    fn a_new_fillet_keeps_the_edge_past_a_short_face_and_an_old_one_rolls_past() {
+        let r: f64 = 15.0;
+        let q = |u: f64| (u * (r * r - u * u).sqrt() + r * r * (u / r).det_asin()) / 2.0;
+        let xc = (r * r - (r - 10.0) * (r - 10.0)).sqrt();
+        let keep = 12000.0 - 40.0 * (r * xc - q(xc));
+        let xm = r - xc;
+        let roll = 12000.0 - 40.0 * (10.0 * xm + r * (r - xm) - q(r - xm));
+        let filleted = |overflow: Option<&str>| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "B"}));
+            let mut p = json!({"edges": [[20, 0, 10]], "radius": r});
+            if let Some(o) = overflow {
+                p["overflow"] = json!(o);
+            }
+            run(&mut s, "solid.fillet", &p);
+            s
+        };
+        let measured = |s: &Session| {
+            let body = s.world_state().unwrap().body("B").unwrap().body.clone();
+            assert!(body.validity().is_empty(), "{:?}", body.validity());
+            (solidcraft_kernel::measure(&body).unwrap(), body)
+        };
+        let near = |v: f64, want: f64| (v - want).abs() < 1e-9 * want;
+        let new = filleted(None);
+        let (kept, _) = measured(&new);
+        assert!(near(kept.volume, keep), "{} vs keep_edges {keep}", kept.volume);
+        assert!(kept.bbox.min.y.abs() < 1e-9, "the bottom edge stays at y = 0");
+        let rolled = filleted(Some("roll_past"));
+        let (past, past_body) = measured(&rolled);
+        assert!(near(past.volume, roll), "{} vs roll_past {roll}", past.volume);
+        assert!((past.bbox.min.y - xm).abs() < 1e-9, "the bottom edge moves in to {xm}");
+        assert_eq!(kept.faces, 6);
+        assert_eq!(past.faces, 6);
+        // Every save writes the field, whatever its value.
+        let saved = new.doc.to_json();
+        assert!(saved.contains("\"overflow\": \"keep_edges\""), "{saved}");
+        assert!(rolled.doc.to_json().contains("\"overflow\": \"roll_past\""));
+        // A design saved before the option, without the field: it rolls past, bit for bit.
+        fn without_overflow(v: &mut Value) {
+            match v {
+                Value::Object(m) => {
+                    m.remove("overflow");
+                    m.values_mut().for_each(without_overflow);
+                }
+                Value::Array(a) => a.iter_mut().for_each(without_overflow),
+                _ => {}
+            }
+        }
+        let mut old: Value = serde_json::from_str(&saved).unwrap();
+        without_overflow(&mut old);
+        let old = old.to_string();
+        assert!(!old.contains("\"overflow\""), "{old}");
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&old).unwrap());
+        let (legacy, legacy_body) = measured(&reopened);
+        assert_eq!(legacy.volume.to_bits(), past.volume.to_bits());
+        assert_eq!(legacy_body.record(), past_body.record());
+        assert!(reopened.doc.to_json().contains("\"overflow\": \"roll_past\""), "saved again, it states its choice");
+        let e = filleted(None).execute("solid.fillet", &json!({"edges": [[0, 15, 10]], "radius": 2, "overflow": "keep"})).unwrap_err().to_string();
+        assert!(e.contains("unknown overflow `keep` (keep_edges or roll_past)"), "{e}");
+    }
+
+    /// A design saved before `overflow` (no field) whose fillet is moved by an Offset Face: the
+    /// 40 x 30 x 10 box's top front edge rounded r 8 (it fits the 10 mm front), then the top
+    /// offset by -4. The offset rolls the round again, now bigger than the 6 mm front, and it
+    /// rolls past, as before #30466: the 40 x 30 x 6 box less
+    /// `6 xm + r (r - xm) - ∫₀^(r-xm) sqrt(r² - u²) du`, xm = r - sqrt(r² - (r - 6)²), over 40.
+    #[test]
+    fn an_old_design_s_fillet_moved_by_an_offset_face_rolls_past() {
+        let r: f64 = 8.0;
+        let q = |u: f64| (u * (r * r - u * u).sqrt() + r * r * (u / r).det_asin()) / 2.0;
+        let xm = r - (r * r - (r - 6.0) * (r - 6.0)).sqrt();
+        let want = 7200.0 - 40.0 * (6.0 * xm + r * (r - xm) - q(r - xm));
+        let mut s = Session::default();
+        run(&mut s, "solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "B"}));
+        run(&mut s, "solid.fillet", &json!({"edges": [[20, 0, 10]], "radius": r}));
+        run(&mut s, "solid.offset_face", &json!({"faces": [[30, 25, 10]], "distance": -4}));
+        fn without_overflow(v: &mut Value) {
+            match v {
+                Value::Object(m) => {
+                    m.remove("overflow");
+                    m.values_mut().for_each(without_overflow);
+                }
+                Value::Array(a) => a.iter_mut().for_each(without_overflow),
+                _ => {}
+            }
+        }
+        let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        without_overflow(&mut old);
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+        let body = reopened.world_state().unwrap().body("B").unwrap().body.clone();
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        let m = solidcraft_kernel::measure(&body).unwrap();
+        assert!((m.volume - want).abs() < 1e-9 * want, "{} vs roll_past {want}", m.volume);
+        assert!((m.bbox.min.y - xm).abs() < 1e-9, "the bottom edge moves in to {xm}");
     }
 
     /// `solid.fillet turn?: auto|mitre|swept` on the four base edges of a 10 x 10 x 5 boss on a

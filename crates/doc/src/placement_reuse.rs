@@ -600,6 +600,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             turn: _,
             tangent_chain: _,
             edge_radii: _,
+            overflow: _,
         }
         | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _ } => {
             no_face_attachments(f)
@@ -681,6 +682,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             starts: _,
             ease_out: _,
             to_bottom: _,
+            clearance: _,
             tip: _,
             chamfer_angle: _,
             chamfer_depth: _,
@@ -712,6 +714,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             components: pat_components,
             occurrences: _,
             join: _,
+            blend_copies_together: _,
         } => {
             if !no_attachments(f) || !pat_components.is_empty() || doc.is_component_pattern(f.id) || !placements.is_empty() {
                 return false;
@@ -752,6 +755,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         FeatureKind::Split {
             body,
             plane,
+            keep_name_at: _,
             tool,
             tool_plane: _,
             tool_sheet: _,
@@ -1237,6 +1241,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         touching,
         keep_removed,
         kept_names,
+        requested_kept_names: _, // Naming provenance never changes evaluated geometry.
         shell_piece_order,
         kernel_piece_order,
         least_face_piece_order,

@@ -451,11 +451,24 @@ fn hostile_profiles_are_refused_by_kind() {
         },
         holes: vec![],
     };
-    assert_eq!(
-        check_regions([&open].into_iter(), 1e-7, ZONE),
-        Err(ProfileRefusal::Budget)
-    );
+    let Err(ProfileRefusal::OpenLoop(gap)) = check_regions([&open].into_iter(), 1e-7, ZONE) else {
+        panic!("the profile is open at the closing join");
+    };
+    assert_eq!(gap.number(), 1);
+    assert_eq!(gap.after_segment(), 3);
     assert_eq!(check_regions([&plate].into_iter(), 1e-7, ZONE), Ok(()));
+}
+
+#[test]
+fn profile_checks_refuse_an_invalid_closure_tolerance() {
+    let plate = rectangle(p(0.0, 0.0), p(10.0, 10.0));
+    for tol in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, f64::MAX] {
+        assert_eq!(
+            check_regions([&plate].into_iter(), tol, ZONE),
+            Err(ProfileRefusal::ClosureTolerance),
+        );
+    }
+    assert_eq!(check_regions([&plate].into_iter(), 0.0, ZONE), Ok(()));
 }
 
 fn run<'a>(k: &Kernel, c: &'a Curve, interval: Extent1d, forward: bool) -> Run<'a> {

@@ -733,6 +733,46 @@ fn a_reach_from_the_last_frames_start_ends_where_the_frames_showed() {
     }
 }
 
+/// A part kept at the mirror image of a dragged part follows it in the drag's shown frames, as it
+/// does when the drag is let go: the hinge's part turns a quarter turn, and its image across YZ
+/// turns with it in the frame a joint drag shows (`reach_preview`) and in the one a joint handle
+/// drag shows (`drive_preview`). The frames used to leave the image where it was, and the release
+/// then jumped it to the other side.
+#[test]
+fn a_mirror_image_follows_its_part_in_a_joint_drags_frames() {
+    let mut s = hinge();
+    let r = run(&mut s, "component.mirror", json!({"components": ["Upper"], "plane": "YZ"}));
+    let image = r["mirrored"][0]["occurrence"].as_u64().unwrap();
+    let st = s.model.state();
+    let (upper, shoulder) = (occ(&s, "Upper"), s.doc.assembly.joints[0].id);
+    // The image's corner, (-31, 1, 1) before the turn: the part's (31, 1, 1) reflected.
+    let corner = |doc: &solidcraft_doc::Document| place_in(doc, image, Vec3::new(31.0, 1.0, 1.0));
+    let start = corner(&s.doc);
+    let to = Vec3::new(0.0, 20.0, 0.0);
+    let mut pose = (*s.doc).clone();
+    let mut carry = solidcraft_doc::joints::FrameCarry::default();
+    let r = solidcraft_doc::joints::Reach { occurrence: upper, point: Vec3::new(20.0, 0.0, 0.0), to, axis: None, joints: None, path: Vec::new() };
+    for _ in 0..60 {
+        super::reach_preview(&mut pose, &st, &r, &mut carry).unwrap();
+    }
+    let mut driven = (*s.doc).clone();
+    super::drive_preview(&mut driven, &st, shoulder, 0, std::f64::consts::FRAC_PI_2);
+    // Let go: the design turns as each drag's frames showed it.
+    let mut handle = s.scratch();
+    run(&mut handle, "joint.drive", json!({"joint": shoulder, "value": 90}));
+    reach(&mut s, "Upper", Vec3::new(20.0, 0.0, 0.0), json!({"point": pt(to)}));
+    for (what, shown, design) in [("joint drag", corner(&pose), &s.doc), ("joint handle drag", corner(&driven), &handle.doc)] {
+        let applied = corner(design);
+        assert!(applied.dist(start) > 10.0, "{what}: the image moved on the design, {start:?} to {applied:?}");
+        assert!(shown.dist(applied) < 1e-3, "{what}: the frame shows the image at {shown:?}, the design has it at {applied:?}");
+    }
+}
+
+/// Where the occurrence `id` of `doc` puts its own point `local`.
+fn place_in(doc: &solidcraft_doc::Document, id: u64, local: Vec3) -> Vec3 {
+    solidcraft_doc::apply_point(&solidcraft_doc::joints::occurrence_world(doc, id), local)
+}
+
 /// Successive large pointer goals must use the new joint values at every perturbation and
 /// solve, keep all loop pins together and preserve mobility reports through undo/redo.
 #[test]
