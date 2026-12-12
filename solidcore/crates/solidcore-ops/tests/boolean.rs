@@ -12322,7 +12322,24 @@ fn a_groove_whose_tube_seam_lies_along_a_flat_ring_is_cut() {
         near(v + v_common, v_hub),
         "the cut {v} and the common part {v_common}: the hub {v_hub}"
     );
-    assert!(v_common > 0.0);
+    // The hub by Pappus: 2π times the integral of x over its section. Below z = 0 a 60 × 10
+    // block, 10 · 60² / 2; above it x runs to X(z) = 50 - s, with u = z - 50 from -50 to -30
+    // and s = sqrt(2500 - u²), so X² = 5000 - u² - 100 s, whose integral over u is
+    // 5000 · 20 - (50³ - 30³) / 3 - 100 · [u s / 2 + 1250 asin(u / 50)] from -50 to -30.
+    let s_int = (-30.0 * 40.0 / 2.0 + 1250.0 * det::asin(-0.6)) - 1250.0 * det::asin(-1.0);
+    let x2_int = 5000.0 * 20.0 - (125_000.0 - 27_000.0) / 3.0 - 100.0 * s_int;
+    let want_hub = TAU * (10.0 * 60.0 * 60.0 / 2.0 + x2_int / 2.0);
+    assert!(
+        (v_hub - want_hub).abs() <= 1e-6 * want_hub,
+        "the hub {v_hub}, by Pappus {want_hub}"
+    );
+    // The common part lies inside the tube, of volume 4π times its path's length: the lead-in
+    // of 5, the arc of 50 from `top` to -π/2 and the ring's line of 16.
+    let tube_volume = PI * 4.0 * (5.0 + 50.0 * (-PI / 2.0 - top) + 16.0);
+    assert!(
+        v_common > 0.0 && v_common < tube_volume,
+        "the common part {v_common}, the tube {tube_volume}"
+    );
 }
 
 /// #30924: Cylinder A (r = 5, h = 20, Z, base (0, 0, -10)) cut by Torus B (centre (5, 0, 0),
