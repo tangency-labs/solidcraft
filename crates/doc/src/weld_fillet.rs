@@ -325,6 +325,10 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
                 let Some(&edge) = edges.first() else {
                     return Err(FilletRefusal::NoCorner { joint });
                 };
+                // an edge an earlier face pick already welds (past a notch) is welded once
+                if runs.iter().any(|r: &Run| r.edge == edge) {
+                    continue;
+                }
                 let faces = corner(weld.part, edge, weld.other_side, joint, &mut notices)?;
                 runs.push(Run { edge, faces: Some(faces), size });
                 joints.push(joint);
@@ -336,7 +340,7 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
                 if f == g {
                     return Err(FilletRefusal::FacesApart { joint });
                 }
-                let mut shared = joint_edges(weld.part, f, g)?;
+                let mut shared = picked_joint(weld, weld.part, f, g)?;
                 if shared.is_empty() {
                     return Err(FilletRefusal::FacesApart { joint });
                 }
@@ -500,12 +504,23 @@ fn gap_notices(weld: &FilletWeld, pieces: &[(usize, Vec<JointRead>)], notices: &
     Ok(())
 }
 
+/// The joint a face pick of faces `f` and `g` of one body `part` welds: for a whole weld the
+/// joint run on past a notch ([`joint_edges`]); with intermittent lengths or spans, the edges the
+/// two faces share, as before the joint ran on (#28970 review: those are laid along the stretch
+/// picked, and a weld saved that way builds the same).
+fn picked_joint(weld: &FilletWeld, part: &Body, f: usize, g: usize) -> Result<Vec<(usize, [usize; 2])>> {
+    if weld.row.is_some() || !weld.spans.is_empty() {
+        return Ok(shared_edges(part, f, g).into_iter().map(|e| (e, [f, g])).collect());
+    }
+    joint_edges(part, f, g)
+}
+
 /// The joint between faces `f` and `g` of one body `part`: the edges `f` shares with `g`, with
-/// each other face beside `f` flush with `g`, and with each other face beside `g` flush with `f`
-/// (one plane, facing the same way: [`Body::faces_flush_with`], #24180 W19). A notch or slot that
-/// splits either picked face in two leaves the joint's stretch past it on another face, as two
-/// parts' joint runs on past it, whichever face was picked first. Each edge with its two faces,
-/// `f`'s side first.
+/// each other face beside `f` flush with `g` past a notch, and with each other face beside `g`
+/// flush with `f` past a notch (one plane, facing the same way: [`Body::faces_flush_with`],
+/// #24180 W19; past a notch: [`run_on`]). A notch or slot that splits either picked face in two
+/// leaves the joint's stretch past it on another face, as two parts' joint runs on past it,
+/// whichever face was picked first. Each edge with its two faces, `f`'s side first.
 fn joint_edges(part: &Body, f: usize, g: usize) -> Result<Vec<(usize, [usize; 2])>> {
     let edges = part.edge_faces_and_points();
     let beside = |a: usize| -> Vec<usize> {
@@ -520,12 +535,44 @@ fn joint_edges(part: &Body, f: usize, g: usize) -> Result<Vec<(usize, [usize; 2]
     };
     let mut found: Vec<(usize, [usize; 2])> = shared_edges(part, f, g).into_iter().map(|e| (e, [f, g])).collect();
     for h in part.faces_flush_with(g, &beside(f))? {
-        found.extend(shared_edges(part, f, h).into_iter().map(|e| (e, [f, h])));
+        found.extend(run_on(part, &edges, f, g, h)?.into_iter().map(|e| (e, [f, h])));
     }
     for h in part.faces_flush_with(f, &beside(g))? {
-        found.extend(shared_edges(part, h, g).into_iter().map(|e| (e, [h, g])));
+        found.extend(run_on(part, &edges, g, f, h)?.into_iter().map(|e| (e, [h, g])));
     }
     Ok(found)
+}
+
+/// The edges between face `c` of `part` and face `h`, flush with face `o`, that the joint between
+/// `c` and `o` runs on to past a notch (#28970 review): where, in the gap between the joint and
+/// `h`'s edges, `c` stops at the joint line, as a wall's side stops at its foot over a notch cut
+/// in the plate under it, so the stretch past the gap is the same joint, as on two parts the
+/// wall's one edge runs on past the notch. Where `c` runs on across the line in the gap, as a
+/// plate's top does between two ribs in line, `h` is another wall: welded only when picked, as on
+/// two parts. Read at the middle of the gap, a quarter of its length past the line on `o`'s
+/// inner side. `edges` are `part`'s ([`Body::edge_faces_and_points`]).
+fn run_on(part: &Body, edges: &[(Vec<u32>, Vec<Vec3>)], c: usize, o: usize, h: usize) -> Result<Vec<usize>> {
+    let reach = profiles::zone_tolerance()?;
+    let ends = |list: &[usize]| -> Vec<Vec3> {
+        list.iter().filter_map(|&e| edges.get(e)).flat_map(|(_, p)| p.first().into_iter().chain(p.last()).copied()).collect()
+    };
+    let past = shared_edges(part, c, h);
+    let (Some(normal), joint, there) = (part.face_plane_normal(o)?, ends(&shared_edges(part, c, o)), ends(&past)) else {
+        return Ok(Vec::new());
+    };
+    // the gap: the joint's end and the run-on's nearest each other
+    let apart = |a: Vec3, b: Vec3| (a.x - b.x).abs().max((a.y - b.y).abs()).max((a.z - b.z).abs());
+    let Some((a, b)) = joint.iter().flat_map(|&a| there.iter().map(move |&b| (a, b))).min_by(|x, y| apart(x.0, x.1).total_cmp(&apart(y.0, y.1)))
+    else {
+        return Ok(Vec::new());
+    };
+    let [nx, ny, nz] = normal.value;
+    let inward = apart(a, b) / 4.0;
+    let probe = Vec3::new((a.x + b.x) / 2.0 - nx * inward, (a.y + b.y) / 2.0 - ny * inward, (a.z + b.z) / 2.0 - nz * inward);
+    if part.point_lies_on_face(c, probe, reach)?.is_some() {
+        return Ok(Vec::new());
+    }
+    Ok(past)
 }
 
 /// The record edges of `part` between its faces `f` and `g`.
@@ -809,6 +856,10 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
                 let Some((at, edge)) = found else {
                     return Err(FilletRefusal::NoCorner { joint });
                 };
+                // an edge of this part an earlier face pick already welds is welded once
+                if placed.iter().any(|(p, ..)| matches!(p, Placed::Run { part, run } if *part == at && run.edge == edge)) {
+                    continue;
+                }
                 let faces = corner(parts[at], edge, weld.other_side, joint, &mut notices)?;
                 placed.push((Placed::Run { part: at, run: Run { edge, faces: Some(faces), size } }, joint, None));
             }
@@ -826,7 +877,7 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
                     if f == g {
                         return Err(FilletRefusal::FacesApart { joint });
                     }
-                    let mut shared = joint_edges(parts[a], f, g)?;
+                    let mut shared = picked_joint(weld, parts[a], f, g)?;
                     if shared.is_empty() {
                         return Err(FilletRefusal::FacesApart { joint });
                     }
@@ -1357,6 +1408,103 @@ mod tests {
                 "among {among}: {:?}",
                 got.notices
             );
+        }
+    }
+
+    /// The notched one-body tee of [`a_fillet_weld_on_one_body_runs_on_past_a_notch`].
+    fn notched_tee() -> Body {
+        let web = box_solid(Vec3::new(45.0, 0.0, 10.0), Vec3::new(55.0, 100.0, 60.0)).unwrap();
+        let base = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 100.0, 10.0)).unwrap();
+        let one = solidcraft_kernel::boolean(&web, &base, BoolOp::Union).unwrap().unwrap();
+        let notch = box_solid(Vec3::new(-1.0, 45.0, -1.0), Vec3::new(47.0, 55.0, 11.0)).unwrap();
+        solidcraft_kernel::boolean(&one, &notch, BoolOp::Cut).unwrap().unwrap()
+    }
+
+    /// Intermittent lengths or spans on the notched tee keep to the stretch picked (#28970 review):
+    /// the joint runs on past the notch only for a whole weld, so a weld that built before (one
+    /// edge, its lengths laid along it) builds the same. Two lengths of 10 at a pitch of 25 from
+    /// y = 0, and the span 0.2 to 0.8, each along the picked stretch (y 0 to 45) only, in either
+    /// pick order; the same among parts (a block well away).
+    #[test]
+    fn intermittent_lengths_and_spans_past_a_notch_keep_to_the_stretch_picked() {
+        let one = notched_tee();
+        let away = box_solid(Vec3::new(300.0, 0.0, 0.0), Vec3::new(310.0, 10.0, 10.0)).unwrap();
+        for faces in [[[45.0, 20.0, 30.0], [30.0, 20.0, 10.0]], [[30.0, 20.0, 10.0], [45.0, 20.0, 30.0]]] {
+            for among in [false, true] {
+                let mut w = weld(&one, vec![FilletPick::Faces(faces)], FilletSize::Legs([6.0, 6.0]), FilletFace::Flat);
+                if among {
+                    w.others = vec![&away];
+                }
+                w.row = Some(Row { count: 2, length: 10.0, pitch: 25.0 });
+                let got = fillet_weld(&w).unwrap_or_else(|e| panic!("{faces:?} among {among}: {e}"));
+                close(got.body.volume_at(1e-9).unwrap(), 18.0 * 20.0, &format!("row {faces:?} among {among}"));
+                let b = got.body.exact_bounds().unwrap();
+                assert!(b.max.y <= 45.0 + 1e-6, "row {faces:?} among {among}: {b:?}");
+                w.row = None;
+                w.spans = vec![[0.2, 0.8]];
+                let got = fillet_weld(&w).unwrap_or_else(|e| panic!("{faces:?} among {among}: {e}"));
+                close(got.body.volume_at(1e-9).unwrap(), 18.0 * 45.0 * 0.6, &format!("spans {faces:?} among {among}"));
+                let b = got.body.exact_bounds().unwrap();
+                assert!(b.min.y >= 9.0 - 1e-6 && b.max.y <= 36.0 + 1e-6, "spans {faces:?} among {among}: {b:?}");
+            }
+        }
+    }
+
+    /// A face pick and an edge pick of the same joint on the notched tee (#28970 review): the face
+    /// pick takes the edge past the notch too, so the edge pick of that edge adds nothing, in
+    /// either order and among parts: the triangle along 45 and 45, once.
+    #[test]
+    fn an_edge_pick_an_earlier_face_pick_welds_is_welded_once() {
+        let one = notched_tee();
+        let away = box_solid(Vec3::new(300.0, 0.0, 0.0), Vec3::new(310.0, 10.0, 10.0)).unwrap();
+        let faces = FilletPick::Faces([[45.0, 20.0, 30.0], [30.0, 20.0, 10.0]]);
+        let edge = FilletPick::Edge([45.0, 80.0, 10.0]);
+        for picks in [vec![faces, edge], vec![edge, faces]] {
+            for among in [false, true] {
+                let mut w = weld(&one, picks.clone(), FilletSize::Legs([6.0, 6.0]), FilletFace::Flat);
+                if among {
+                    w.others = vec![&away];
+                }
+                let got = fillet_weld(&w).unwrap_or_else(|e| panic!("{picks:?} among {among}: {e}"));
+                close(got.body.volume_at(1e-9).unwrap(), 18.0 * 90.0, &format!("{picks:?} among {among}"));
+            }
+        }
+    }
+
+    /// Two ribs in line on one base, one body (#28970 review): picking one rib's side and the base
+    /// welds that rib only, as two parts do. The other rib's side is flush with the picked one, but
+    /// nothing of the picked faces runs on over the space between them, so it is no notch: legs 6
+    /// along the picked rib's 30, and no gap told.
+    #[test]
+    fn a_rib_in_line_with_another_is_welded_alone() {
+        let base = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 100.0, 10.0)).unwrap();
+        let first = box_solid(Vec3::new(45.0, 10.0, 10.0), Vec3::new(55.0, 40.0, 60.0)).unwrap();
+        let second = box_solid(Vec3::new(45.0, 60.0, 10.0), Vec3::new(55.0, 90.0, 60.0)).unwrap();
+        let one = solidcraft_kernel::boolean(&base, &first, BoolOp::Union).unwrap().unwrap();
+        let one = solidcraft_kernel::boolean(&one, &second, BoolOp::Union).unwrap().unwrap();
+        for faces in [[[45.0, 25.0, 30.0], [30.0, 25.0, 10.0]], [[30.0, 25.0, 10.0], [45.0, 25.0, 30.0]]] {
+            let got = fillet_weld(&weld(&one, vec![FilletPick::Faces(faces)], FilletSize::Legs([6.0, 6.0]), FilletFace::Flat)).unwrap();
+            close(got.body.volume_at(1e-9).unwrap(), 18.0 * 30.0, &format!("{faces:?}"));
+            assert!(!got.notices.iter().any(|n| matches!(n, FilletNotice::StopsAtGap { .. })), "{faces:?}: {:?}", got.notices);
+        }
+    }
+
+    /// Unequal legs past the notch (#28970 review): legs 6 and 4, the first on the face picked
+    /// first, stay each on its own part along both stretches, in either pick order: web first, the
+    /// web's leg 6 up to z = 16 and the base's 4 out to x = 41; base first, the base's 6 out to
+    /// x = 39 and the web's 4 up to z = 14. The bead's bounds over both stretches show a leg
+    /// swapped on either.
+    #[test]
+    fn unequal_legs_past_a_notch_stay_each_on_its_own_face() {
+        let one = notched_tee();
+        let web_first = [[45.0, 20.0, 30.0], [30.0, 20.0, 10.0]];
+        let base_first = [[30.0, 20.0, 10.0], [45.0, 20.0, 30.0]];
+        for (faces, [x_min, z_max]) in [(web_first, [41.0, 16.0]), (base_first, [39.0, 14.0])] {
+            let got = fillet_weld(&weld(&one, vec![FilletPick::Faces(faces)], FilletSize::Legs([6.0, 4.0]), FilletFace::Flat)).unwrap();
+            close(got.body.volume_at(1e-9).unwrap(), 12.0 * 90.0, &format!("{faces:?}"));
+            let b = got.body.exact_bounds().unwrap();
+            assert!((b.min.x - x_min).abs() <= 1e-6 && (b.max.z - z_max).abs() <= 1e-6, "{faces:?}: {b:?}");
+            assert!(b.min.y <= 1e-6 && b.max.y >= 100.0 - 1e-6, "{faces:?}: {b:?}");
         }
     }
 
