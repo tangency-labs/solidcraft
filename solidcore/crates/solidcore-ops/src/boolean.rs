@@ -28,10 +28,15 @@ use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
 use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::topology::api_files::rebuild_native;
-use solidcore::topology::brep::p3::{brep_copy, collapse_proved_coincident_two_edge_faces};
+use solidcore::topology::brep::p2::is_manifold_solid;
+use solidcore::topology::brep::p3::{
+    brep_copy, collapse_proved_coincident_two_edge_faces, orient_trimmed_surfaces,
+    with_kernel_callbacks,
+};
 use solidcore::topology::brep::p4::shrink_folded_faces;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
 use solidcore::topology::brep::validity_failure;
+use solidcore::topology::topology_traverser::Marks;
 use solidcore::Result as KernelResult;
 use solidcore::{Brep, SolidError};
 
@@ -95,6 +100,23 @@ fn after_boolean(k: &mut Kernel, r: &mut Brep) -> KernelResult<()> {
     shrink_folded_faces(k, r)?;
     update_tolerances_after_boolean(k, r)?;
     collapse_proved_coincident_two_edge_faces(k, r)?;
+    Ok(())
+}
+
+/// [`after_boolean`] for a union, plus filling any newly closed all-void shell when uniting
+/// non-solid operands (`!expect.solid()`, `fill_closed`) so enclosed regions become material
+/// and faces orient outward, matching [`crate::stitch::fill_closed_shell`].
+fn after_union(k: &mut Kernel, r: &mut Brep, fill_closed: bool) -> KernelResult<()> {
+    after_boolean(k, r)?;
+    if fill_closed && crate::stitch::fill_closed_shell(k, r)? {
+        if is_manifold_solid(r)? {
+            with_kernel_callbacks(k, r, |k, b, env| {
+                let mut marks = Marks::default();
+                orient_trimmed_surfaces(k, b, env, &mut marks, true, false, None)
+            })?;
+        }
+        r.refresh_cached_topology();
+    }
     Ok(())
 }
 
@@ -203,7 +225,14 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
         } else {
             sm::boolean(k, ca, cb, operation(op)).map(|out| out.result)
         };
-        finish_or_refute_empty(k, res, witnesses, expect, contract)
+        finish_or_refute_empty(
+            k,
+            res,
+            witnesses,
+            expect,
+            contract,
+            op == BooleanOp::Union && !expect.solid(),
+        )
     })?;
     result(d, Ok(None))
 }
@@ -313,7 +342,7 @@ fn union_pair(
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let mut r = sm::boolean_union(k, a, b)?;
-    after_boolean(k, &mut r)?;
+    after_union(k, &mut r, !expect.solid())?;
     finished(k, r, expect, contract)
 }
 
@@ -327,7 +356,7 @@ fn union_pair_constrained(
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let mut r = sm::boolean_union_constrained(k, a, b)?;
-    after_boolean(k, &mut r)?;
+    after_union(k, &mut r, !expect.solid())?;
     finished(k, r, expect, contract)
 }
 
@@ -403,7 +432,7 @@ fn intersect_pair(
     matched_tolerances(k, &mut a, &mut b)?;
     let witnesses = Witnesses::of(k, &a, &b, BooleanOp::Intersect, expect)?;
     let res = sm::boolean_intersection(k, a, b);
-    finish_or_refute_empty(k, res, witnesses, expect, contract)
+    finish_or_refute_empty(k, res, witnesses, expect, contract, false)
 }
 
 /// Finishes a Boolean result, letting operand-vertex refutation (`EmptyRefuted`) keep priority
@@ -414,6 +443,7 @@ fn finish_or_refute_empty(
     witnesses: Witnesses,
     expect: Expect,
     contract: Contract,
+    fill_closed: bool,
 ) -> KernelResult<Done> {
     let mut r = match res {
         Ok(r) => r,
@@ -433,7 +463,7 @@ fn finish_or_refute_empty(
         }
         Err(e) => return Err(e),
     };
-    after_boolean(k, &mut r)?;
+    after_union(k, &mut r, fill_closed)?;
     Ok(match finished(k, r, expect, contract)? {
         Done::Empty => witnesses.refute(k),
         d => d,
@@ -546,9 +576,10 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         let expect = expect_of(k, &mut held, contract)?;
         let breps: Vec<Brep> = held.into_iter().map(|(b, _)| b).collect();
         let booleans = AtomicBool::new(false);
+        let fill_closed = !expect.solid();
         match sm::union_all_breps_with(k, breps, |kernel, pairs| {
             crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
-                union_step(wk, a, b, &booleans)
+                union_step(wk, a, b, &booleans, fill_closed)
             })
         })? {
             Some(mut r) => {
@@ -580,6 +611,7 @@ fn union_step(
     mut a: Brep,
     mut b: Brep,
     booleans: &AtomicBool,
+    fill_closed: bool,
 ) -> KernelResult<Brep> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
@@ -590,7 +622,7 @@ fn union_step(
             sm::boolean_union_constrained(k, *a, *b)?
         }
     };
-    after_boolean(k, &mut r)?;
+    after_union(k, &mut r, fill_closed)?;
     Ok(r)
 }
 

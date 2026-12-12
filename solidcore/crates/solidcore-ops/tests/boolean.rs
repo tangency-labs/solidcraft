@@ -12720,3 +12720,208 @@ fn cylinder_and_quarter_turn_revolve_with_tangent_rim_arch_agree_in_both_orders(
         }
     }
 }
+
+/// Builds a 5-face open half-box `[x0, x1] x [y0, y1] x [z0, z1]` with the face at `x_open`
+/// (`x0` or `x1`) omitted.
+fn open_half_box(x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64, open_min_x: bool) -> Body {
+    let quad = |pts: [[f64; 3]; 4]| -> Body {
+        let curves: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: pts[i],
+                end: pts[(i + 1) % 4],
+            })
+            .collect();
+        solidcore_ops::sweep::planar_faces(&curves).unwrap()
+    };
+    let mut faces = vec![
+        quad([[x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0]]),
+        quad([[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]]),
+        quad([[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]]),
+        quad([[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]]),
+    ];
+    if open_min_x {
+        faces.push(quad([
+            [x1, y0, z0],
+            [x1, y1, z0],
+            [x1, y1, z1],
+            [x1, y0, z1],
+        ]));
+    } else {
+        faces.push(quad([
+            [x0, y0, z0],
+            [x0, y0, z1],
+            [x0, y1, z1],
+            [x0, y1, z0],
+        ]));
+    }
+    let refs: Vec<&Body> = faces.iter().collect();
+    let sewn = solidcore_ops::stitch::sew(&refs, 1e-6).unwrap();
+    assert!(!sewn.closed);
+    sewn.body
+}
+
+/// Reverses every face of an open sheet via `surface::reverse_sheet`.
+fn reverse_open_sheet(body: &Body) -> Body {
+    let (rec, _) = body.to_record().unwrap();
+    let (rev, _) = solidcore_ops::surface::reverse_sheet(&rec).unwrap();
+    Body::from_record(&rev, false).unwrap().0
+}
+
+#[test]
+fn union_of_open_half_boxes_closes_into_a_solid() {
+    all_fixes();
+    let right = open_half_box(0.0, 5.0, -5.0, 5.0, -5.0, 5.0, true);
+    let left = open_half_box(-5.0, 0.0, -5.0, 5.0, -5.0, 5.0, false);
+
+    let via_copies = union_copies(&right, &left).unwrap().unwrap();
+    one_valid_solid_of_volume(&via_copies, [6, 12, 8], 1000.0, 1e-4);
+    assert_eq!(
+        via_copies.classify_point([0.0, 0.0, 0.0]).unwrap(),
+        PointClass::Inside
+    );
+    assert_eq!(
+        via_copies.classify_point([10.0, 0.0, 0.0]).unwrap(),
+        PointClass::Outside
+    );
+
+    let via_boolean = boolean(right, left, BooleanOp::Union).unwrap().unwrap();
+    one_valid_solid_of_volume(&via_boolean, [6, 12, 8], 1000.0, 1e-4);
+}
+
+#[test]
+fn union_of_overlapping_open_half_boxes_closes_into_a_solid() {
+    all_fixes();
+    let right = open_half_box(-1.0, 5.0, -5.0, 5.0, -5.0, 5.0, true);
+    let left = open_half_box(-5.0, 1.0, -5.0, 5.0, -5.0, 5.0, false);
+    let joined = boolean(right, left, BooleanOp::Union).unwrap().unwrap();
+    one_valid_solid_of_volume(&joined, [6, 12, 8], 1000.0, 1e-4);
+}
+
+#[test]
+fn union_of_reversed_open_half_boxes_orients_outward() {
+    all_fixes();
+    let right = reverse_open_sheet(&open_half_box(0.0, 5.0, -5.0, 5.0, -5.0, 5.0, true));
+    let left = reverse_open_sheet(&open_half_box(-5.0, 0.0, -5.0, 5.0, -5.0, 5.0, false));
+    let joined = boolean(right, left, BooleanOp::Union).unwrap().unwrap();
+    one_valid_solid_of_volume(&joined, [6, 12, 8], 1000.0, 1e-4);
+}
+
+#[test]
+fn union_all_of_tube_and_caps_closes_into_a_solid() {
+    all_fixes();
+    let at = |z: f64| -> Vec<Curve> {
+        let p = [[0.0, 0.0, z], [1.0, 0.0, z], [1.0, 1.0, z], [0.0, 1.0, z]];
+        (0..4)
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect()
+    };
+    let tube = extrude(
+        &at(0.0),
+        [0.0, 0.0, 1.0],
+        1.0,
+        0.0,
+        DraftCorner::Curvature,
+        false,
+    )
+    .unwrap();
+    let bottom = solidcore_ops::sweep::planar_faces(&at(0.0)).unwrap();
+    let top = solidcore_ops::sweep::planar_faces(&at(1.0)).unwrap();
+    let joined = union_all(vec![tube, bottom, top]).unwrap();
+    one_valid_solid_of_volume(&joined, [6, 12, 8], 1.0, 1e-6);
+}
+
+#[test]
+fn union_of_open_half_tubes_stays_open() {
+    all_fixes();
+    let half_tube = |x0: f64, x1: f64| -> Body {
+        let quad = |pts: [[f64; 3]; 4]| -> Body {
+            let curves: Vec<Curve> = (0..4)
+                .map(|i| Curve::Line {
+                    start: pts[i],
+                    end: pts[(i + 1) % 4],
+                })
+                .collect();
+            solidcore_ops::sweep::planar_faces(&curves).unwrap()
+        };
+        let faces = [
+            quad([
+                [x0, -5.0, -5.0],
+                [x0, 5.0, -5.0],
+                [x1, 5.0, -5.0],
+                [x1, -5.0, -5.0],
+            ]),
+            quad([
+                [x0, -5.0, 5.0],
+                [x1, -5.0, 5.0],
+                [x1, 5.0, 5.0],
+                [x0, 5.0, 5.0],
+            ]),
+            quad([
+                [x0, -5.0, -5.0],
+                [x1, -5.0, -5.0],
+                [x1, -5.0, 5.0],
+                [x0, -5.0, 5.0],
+            ]),
+            quad([
+                [x0, 5.0, -5.0],
+                [x0, 5.0, 5.0],
+                [x1, 5.0, 5.0],
+                [x1, 5.0, -5.0],
+            ]),
+        ];
+        let refs: Vec<&Body> = faces.iter().collect();
+        solidcore_ops::stitch::sew(&refs, 1e-6).unwrap().body
+    };
+    let joined = boolean(half_tube(0.0, 5.0), half_tube(-5.0, 0.0), BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    assert_eq!(joined.solid_count().unwrap(), 0);
+    assert_eq!(joined.counts().unwrap()[0], 4);
+}
+
+#[test]
+fn union_of_concentric_open_half_boxes_forms_hollow_solid() {
+    all_fixes();
+    let outer_r = open_half_box(0.0, 5.0, -5.0, 5.0, -5.0, 5.0, true);
+    let inner_r = open_half_box(0.0, 3.0, -3.0, 3.0, -3.0, 3.0, true);
+    let outer_l = open_half_box(-5.0, 0.0, -5.0, 5.0, -5.0, 5.0, false);
+    let inner_l = open_half_box(-3.0, 0.0, -3.0, 3.0, -3.0, 3.0, false);
+
+    let right = solidcore_ops::stitch::gather(&[&outer_r, &inner_r]).unwrap();
+    let left = solidcore_ops::stitch::gather(&[&outer_l, &inner_l]).unwrap();
+    let joined = boolean(right, left, BooleanOp::Union).unwrap().unwrap();
+    let chk = joined.check(CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "CheckLevel::All failed:\n{}", chk.text);
+    assert_eq!(joined.solid_count().unwrap(), 1);
+    let vol = joined.volume(1e-7).unwrap();
+    assert!((vol - (1000.0 - 216.0)).abs() <= 1e-4, "vol={vol}");
+    assert_eq!(
+        joined.classify_point([0.0, 0.0, 0.0]).unwrap(),
+        PointClass::Outside
+    );
+    assert_eq!(
+        joined.classify_point([4.0, 0.0, 0.0]).unwrap(),
+        PointClass::Inside
+    );
+}
+
+#[test]
+fn union_of_edge_touching_open_half_boxes_closes_both_solids() {
+    all_fixes();
+    let top_r = open_half_box(0.0, 5.0, 0.0, 5.0, 0.0, 5.0, true);
+    let bot_r = open_half_box(0.0, 5.0, -5.0, 0.0, -5.0, 0.0, true);
+    let top_l = open_half_box(-5.0, 0.0, 0.0, 5.0, 0.0, 5.0, false);
+    let bot_l = open_half_box(-5.0, 0.0, -5.0, 0.0, -5.0, 0.0, false);
+
+    let right = boolean(top_r, bot_r, BooleanOp::Union).unwrap().unwrap();
+    let left = boolean(top_l, bot_l, BooleanOp::Union).unwrap().unwrap();
+    let joined = boolean(right, left, BooleanOp::Union).unwrap().unwrap();
+    let chk = joined.check(CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "CheckLevel::All failed:\n{}", chk.text);
+    assert_eq!(joined.solid_count().unwrap(), 2);
+    let vol = joined.volume(1e-7).unwrap();
+    assert!((vol - 500.0).abs() <= 1e-4, "vol={vol}");
+}
