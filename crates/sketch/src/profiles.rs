@@ -615,28 +615,39 @@ fn close_graph_joints(mut segs: Vec<Seg2>, edge_nodes: &[(usize, usize)], edge_a
         }
         let (Some(a), Some(b)) = (segs.get(i).copied(), segs.get(j).copied()) else { continue };
         if let Some(point) = joints.get(*end_node).copied().flatten() {
-            // An arc's end within round-off of the node's point stays as it is, and a line
-            // meeting it ends there, so a corner already closed keeps its bits.
+            // An arc's end within round-off of the node's point stays as it is, so a corner
+            // already closed keeps its bits.
             let at = |s: Seg2, p: Vec2| -> Vec2 { if matches!(s, Seg2::Arc { .. }) && p.dist(point) <= 1e-12 { p } else { point } };
             let (end, start) = (at(a, a.end()), at(b, b.start()));
-            let (end, start) = match (a, b) {
-                (Seg2::Line { .. }, Seg2::Arc { .. }) => (start, start),
-                (Seg2::Arc { .. }, Seg2::Line { .. }) => (end, end),
-                _ => (end, start),
-            };
             let (moved_end, moved_start) = (a.end().dist(end), b.start().dist(start));
-            if moved_end > tol || moved_start > tol || (moved_end <= 1e-12 && moved_start <= 1e-12) {
+            if moved_end <= 1e-12 && moved_start <= 1e-12 {
                 continue;
             }
-            let a = if a.end() == end { a } else { with_end(a, end) };
-            let b = if b.start() == start { b } else { set_start(b, start) };
-            if let Some(slot) = segs.get_mut(i) {
-                *slot = a;
+            // A pair the node's point is not within `tol` of both ends of is closed on its own,
+            // below, as before.
+            if moved_end <= tol && moved_start <= tol {
+                let moved = |s: Seg2, p: Vec2, end: Vec2| if p == end { s } else { with_end(s, end) };
+                let started = |s: Seg2, p: Vec2, start: Vec2| if p == start { s } else { set_start(s, start) };
+                // A line meeting an arc ends where the arc's moved end lands on its circle.
+                let (a, b) = match (a, b) {
+                    (Seg2::Line { .. }, Seg2::Arc { .. }) => {
+                        let b = started(b, b.start(), start);
+                        (moved(a, a.end(), b.start()), b)
+                    }
+                    (Seg2::Arc { .. }, Seg2::Line { .. }) => {
+                        let a = moved(a, a.end(), end);
+                        (a, started(b, b.start(), a.end()))
+                    }
+                    _ => (moved(a, a.end(), end), started(b, b.start(), start)),
+                };
+                if let Some(slot) = segs.get_mut(i) {
+                    *slot = a;
+                }
+                if let Some(slot) = segs.get_mut(j) {
+                    *slot = b;
+                }
+                continue;
             }
-            if let Some(slot) = segs.get_mut(j) {
-                *slot = b;
-            }
-            continue;
         }
         if a.end().dist(b.start()) <= 1e-12 || a.end().dist(b.start()) > tol {
             continue;
