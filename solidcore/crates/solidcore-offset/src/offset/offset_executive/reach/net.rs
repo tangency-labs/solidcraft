@@ -1293,7 +1293,7 @@ impl Net {
     /// the net meet at that vertex, the corner's curve there. On the plane: every control
     /// point of the row within `tolerance` of it ([`super::plane_distance`], a certified
     /// bound), so the row, in their convex hull (weights positive), is too. Past the vertex:
-    /// a point of the row, enclosed, within `tolerance` of `p` ([`Net::row_foot`]).
+    /// a point of the row, enclosed, within `tolerance` of `p` ([`Net::row_near`]).
     ///
     /// # Errors
     ///
@@ -1306,7 +1306,7 @@ impl Net {
     ) -> Result<Vec<usize>> {
         let mut out = Vec::new();
         for side in self.rows_on(plane, tolerance) {
-            if self.row_foot(side, p)?.is_some_and(|(_, d)| d <= tolerance) {
+            if self.row_near(side, p)?.is_some_and(|d| d <= tolerance) {
                 out.push(side);
             }
         }
@@ -1353,13 +1353,14 @@ impl Net {
         }))
     }
 
-    /// A parameter of the row of `side` near `p` and an upper bound on its distance from
-    /// `p`. Gauss–Newton chooses the parameter; the enclosure proves the distance.
+    /// An upper bound on the distance from `p` of the row of `side` over its range: the
+    /// enclosed distance of one point of it, found by Gauss–Newton from the grid point
+    /// nearest `p` (a choice only: any point of the row bounds the distance from above).
     ///
     /// # Errors
     ///
     /// A cancel.
-    fn row_foot(&self, side: usize, p: Vec3) -> Result<Option<(f64, f64)>> {
+    fn row_near(&self, side: usize, p: Vec3) -> Result<Option<f64>> {
         let Some((fixed, along_u, (r0, r1))) = self.row(side) else {
             return Ok(None);
         };
@@ -1399,7 +1400,7 @@ impl Net {
         } else {
             self.jet(Ivl::from(fixed), Ivl::from(t))?
         };
-        Ok(jet.map(|g| (t, length_bound(sub(g.p, point(p))))))
+        Ok(jet.map(|g| length_bound(sub(g.p, point(p)))))
     }
 
     /// The sides (`BoxSide::ALL` order) whose boundary row lies on `plane` within
@@ -1451,61 +1452,6 @@ impl Net {
         normal: Vec3,
         p: Vec3,
     ) -> Result<Option<f64>> {
-        self.row_meets_from(side, (origin, normal), p, None)
-    }
-
-    /// A kept net's boundary on a kept quadric at `p`, cut by the moved plane. All
-    /// boundary points must lie on the quadric's own nappe within the body tolerance.
-    /// This reduces a tangent meeting (such as a fillet rail) to a transverse
-    /// curve/plane solve. The boundary proof only covers its original parameter range.
-    ///
-    /// # Errors
-    ///
-    /// Those of the boundary proof and of the row evaluation.
-    pub(super) fn kept_quadric_row_corner(
-        &self,
-        q: &Implicit,
-        plane: super::Tangent,
-        p: Vec3,
-    ) -> Result<Option<f64>> {
-        if self.offset.is_some() {
-            return Ok(None);
-        }
-        for (index, side) in BoxSide::ALL.into_iter().enumerate() {
-            let Some((start, _)) = self
-                .row_foot(index, p)?
-                .filter(|&(_, distance)| distance <= self.tolerance)
-            else {
-                continue;
-            };
-            if !crate::offset::construction::sheets::boundary_lies_on_quadric(
-                &self.nurb,
-                side,
-                0.0,
-                q,
-                self.tolerance,
-            )? {
-                continue;
-            }
-            if let Some(reach) = self
-                .row_meets_from(index, (plane.point, plane.raw), p, Some(start))?
-                .filter(|reach| reach.is_finite())
-            {
-                return Ok(Some(reach));
-            }
-        }
-        Ok(None)
-    }
-
-    /// A seed from the old vertex restricts the certificate to the original row.
-    /// Otherwise the plane supplies the seed and the built extension is part of the row.
-    fn row_meets_from(
-        &self,
-        side: usize,
-        (origin, normal): (Vec3, Vec3),
-        p: Vec3,
-        start: Option<f64>,
-    ) -> Result<Option<f64>> {
         let Some((fixed, along_u, (r0, r1))) = self.row(side) else {
             return Ok(None);
         };
@@ -1534,23 +1480,18 @@ impl Net {
         // Newton's start: the row's point nearest the plane, on a grid along it (the point
         // nearest the vertex can be where the row is tangent to the plane, a tangent edge's,
         // where Newton's step is not defined)
-        let t = if let Some(start) = start {
-            start
-        } else {
-            let mut nearest: Option<(f64, f64)> = None;
-            for i in 0..=GUESS_GRID {
-                let t = r0 + (r1 - r0) * f64::from(i) / f64::from(GUESS_GRID);
-                if let Some((x, _, _)) = numbers(t)? {
-                    let d = (x - origin).dot(normal).abs();
-                    if d.is_finite() && nearest.is_none_or(|(b, _)| d < b) {
-                        nearest = Some((d, t));
-                    }
+        let mut start: Option<(f64, f64)> = None;
+        for i in 0..=GUESS_GRID {
+            let t = r0 + (r1 - r0) * f64::from(i) / f64::from(GUESS_GRID);
+            if let Some((x, _, _)) = numbers(t)? {
+                let d = (x - origin).dot(normal).abs();
+                if d.is_finite() && start.is_none_or(|(b, _)| d < b) {
+                    start = Some((d, t));
                 }
             }
-            let Some((_, t)) = nearest else {
-                return Ok(None);
-            };
-            t
+        }
+        let Some((_, t)) = start else {
+            return Ok(None);
         };
         let inverse = |j: &[[f64; 1]; 1]| {
             let [[a]] = *j;
@@ -1576,14 +1517,6 @@ impl Net {
         let Some([t]) = krawczyk(root, c, &value, &jacobian)? else {
             return Ok(None);
         };
-        let closed = if along_u {
-            self.closed[0]
-        } else {
-            self.closed[1]
-        };
-        if start.is_some() && !closed && !(t.lo >= r0 && t.hi <= r1) {
-            return Ok(None);
-        }
         let built = if along_u {
             self.jet_as_built(t, Ivl::from(fixed), p)?
         } else {

@@ -2998,33 +2998,8 @@ fn straight_edges_between(
     g: FaceId,
     tolerance: f64,
 ) -> Result<Vec<StraightEdge>> {
-    use crate::topology::{vertex as vx, vertexuse as vu};
-    let mut seen: Vec<crate::topology::EdgeId> = Vec::new();
     let mut found = Vec::new();
-    for use_ in vx::vertexuses(b, vertex)? {
-        if !vu::is_edge_vertexuse(b, use_)? {
-            continue;
-        }
-        let Some(edgeuse) = vu::edgeuse(b, use_)? else {
-            continue;
-        };
-        let Some(e) = eu::edge(b, edgeuse)? else {
-            continue;
-        };
-        if seen.contains(&e) {
-            continue;
-        }
-        seen.push(e);
-        let this = eu::face(b, edgeuse)?;
-        let across = match eu::radial(b, edgeuse)? {
-            Some(r) if r != edgeuse => eu::face(b, r)?,
-            _ => None,
-        };
-        let between = matches!((this, across), (Some(x), Some(y))
-            if (x == f && y == g) || (x == g && y == f));
-        if !between {
-            continue;
-        }
+    for e in vertex_edges_between(b, vertex, f, g)? {
         let Some(pieces) = edge_pieces(b, e)? else {
             continue;
         };
@@ -3054,6 +3029,158 @@ fn straight_edges_between(
         }
     }
     Ok(found)
+}
+
+/// Edges shared by the two faces at this vertex, each once in vertex-use order.
+fn vertex_edges_between(
+    b: &Brep,
+    vertex: crate::topology::VertexId,
+    f: FaceId,
+    g: FaceId,
+) -> Result<Vec<crate::topology::EdgeId>> {
+    use crate::topology::{vertex as vx, vertexuse as vu};
+    let mut seen: Vec<crate::topology::EdgeId> = Vec::new();
+    let mut found = Vec::new();
+    for use_ in vx::vertexuses(b, vertex)? {
+        if !vu::is_edge_vertexuse(b, use_)? {
+            continue;
+        }
+        let Some(edgeuse) = vu::edgeuse(b, use_)? else {
+            continue;
+        };
+        let Some(e) = eu::edge(b, edgeuse)? else {
+            continue;
+        };
+        if seen.contains(&e) {
+            continue;
+        }
+        seen.push(e);
+        let this = eu::face(b, edgeuse)?;
+        let across = match eu::radial(b, edgeuse)? {
+            Some(r) if r != edgeuse => eu::face(b, r)?,
+            _ => None,
+        };
+        let between = matches!((this, across), (Some(x), Some(y))
+            if (x == f && y == g) || (x == g && y == f));
+        if between {
+            found.push(e);
+        }
+    }
+    Ok(found)
+}
+
+/// A kept spline and quadric with a common rail. Their input edge is the curve the
+/// topology keeps. Prove its rational form lies on the quadric to rounding, then bound a
+/// crossing of the moved plane on the edge's own parameter interval. In particular a
+/// nearby row of the net cannot supply the crossing.
+fn kept_rail_corner(
+    k: &Kernel,
+    b: &Brep,
+    at: &Corner,
+    p: Vec3,
+    [quadric, net]: [FaceId; 2],
+    plane: Tangent,
+    support: &Implicit,
+) -> Result<Option<f64>> {
+    let mut nearest = None;
+    for e in vertex_edges_between(b, at.vertex, quadric, net)? {
+        k.check_cancelled(LOCAL_OP)?;
+        let Some(curve) = edge::curve(b, e)? else {
+            continue;
+        };
+        let form = match curve.kind() {
+            CurveKind::BSpline(form) => form,
+            CurveKind::Ellipse(ellipse) => ellipse.base(),
+            _ => continue,
+        };
+        if form.gw_nurb().is_none() || !implicit::curve_lies_on(form, support)? {
+            continue;
+        }
+        let Some(pieces) = edge_pieces(b, e)? else {
+            continue;
+        };
+        for piece in pieces {
+            k.check_cancelled(LOCAL_OP)?;
+            if let Some(reach) = rail_piece_crossing(piece, plane, p, support) {
+                nearest = Some(nearest.map_or(reach, |old: f64| old.min(reach)));
+            }
+        }
+    }
+    Ok(nearest)
+}
+
+/// Opposite endpoint signs prove a point of the trimmed Bézier piece lies on the
+/// moved plane. Keep a bracket by halving, and bound its distance by the convex hull.
+fn rail_piece_crossing(
+    mut piece: Piece,
+    plane: Tangent,
+    p: Vec3,
+    support: &Implicit,
+) -> Option<f64> {
+    let normal = Dv::constant(plane.raw);
+    let normal_length = normal.dot(normal).v.sqrt();
+    let origin = Dv::constant(plane.point);
+    let side = |&(point, error): &(Vec3, f64)| {
+        let h = Dv::constant(point).sub(origin).dot(normal).v;
+        let slack = (Ivl::from(error) * normal_length).hi;
+        if h.lo > slack {
+            Some(true)
+        } else if h.hi < -slack {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let points = euclidean(&piece)?;
+    let first = side(points.first()?)?;
+    if side(points.last()?)? == first {
+        return None;
+    }
+    let size = piece
+        .cp
+        .iter()
+        .flatten()
+        .map(|x| x.abs())
+        .fold(0.0, f64::max);
+    let split_rounding = certified::gamma(piece.cp.len().saturating_mul(3)) * size;
+    for _ in 0..MAX_HALVINGS {
+        let (left, right) = split_at(&piece.cp, 0.5);
+        let err = round_up(piece.err + split_rounding);
+        let left = Piece {
+            cp: left,
+            err,
+            depth: piece.depth + 1,
+        };
+        let Some(middle) = euclidean(&left).and_then(|points| side(points.last()?)) else {
+            break;
+        };
+        piece = if middle == first {
+            Piece { cp: right, ..left }
+        } else {
+            left
+        };
+    }
+    let points = euclidean(&piece)?;
+    let bounds = points
+        .iter()
+        .map(|&(v, error)| {
+            let slack = Ivl::checked(-error, error);
+            [v.x, v.y, v.z].map(|x| Ivl::from(x) + slack)
+        })
+        .reduce(|[a, b, c], [d, e, f]| [a.hull(d), b.hull(e), c.hull(f)])?;
+    // The implicit cone equation also contains the opposite nappe.
+    if !quadric::on_nappe(support, bounds) {
+        return None;
+    }
+    let origin = Dv::constant(p);
+    let reach = points
+        .into_iter()
+        .map(|(point, error)| {
+            let d = Dv::constant(point).sub(origin);
+            round_up(net::length_bound([d.x.v, d.y.v, d.z.v]) + error)
+        })
+        .reduce(f64::max)?;
+    reach.is_finite().then_some(reach)
 }
 
 /// Where the line of a kept straight edge ([`StraightEdge`]) meets the plane `(o, ν)`,
@@ -3291,11 +3418,10 @@ fn kept_straight_edge_corner(
 /// line meets a net ([`corner_with_net`]), a plane meets a quadric and a net, or two
 /// nets, and two quadrics meet a net ([`net::plane_quadric_and_net_meet`],
 /// [`net::plane_and_nets_meet`], [`net::quadrics_and_net_meet`]), each at a point proved
-/// the same way. When only the plane moves and the kept quadric contains a boundary row
-/// of the kept net through a three-face vertex, the plane crosses that row at the corner
-/// ([`net::Net::kept_quadric_row_corner`]). Two quadrics that are one surface or parallel
-/// (a thread's root cylinder in half-turn pieces) meet a net in no one point, and the
-/// edges' meetings stand.
+/// the same way. When only the plane moves across the kept edge shared by the quadric
+/// and the net, their corner lies on that edge ([`kept_rail_corner`]). Two quadrics that
+/// are one surface or parallel (a thread's root cylinder in half-turn pieces) meet a net
+/// in no one point, and the edges' meetings stand.
 ///
 /// A quadric and a net: the edge's normal section, the plane through `p` across the edge's
 /// tangent, meets both at a point proved by Krawczyk's operator for every section of a piece
@@ -4305,17 +4431,21 @@ fn corner(
                     }
                 }
                 (&[x], [q], [n]) => {
-                    let plane_only_moves = [at.own, Some(*fc), Some(*fd)]
-                        .into_iter()
-                        .zip(three)
-                        .all(|(f, surface)| is_moved(f) == matches!(surface, Exact::Plane(_)));
-                    // With three faces at the vertex the kept pair shares a rail there.
-                    let row = if others.len() == 2 && plane_only_moves {
-                        n.kept_quadric_row_corner(q, x, p)?
-                    } else {
-                        None
+                    let mut quadric = None;
+                    let mut net = None;
+                    for (face, surface) in [at.own, Some(*fc), Some(*fd)].into_iter().zip(three) {
+                        match surface {
+                            Exact::Quadric(_) if !is_moved(face) => quadric = face,
+                            Exact::Net(_) if !is_moved(face) => net = face,
+                            _ => {}
+                        }
+                    }
+                    // Opposite signs on the shared trim identify a corner on the kept edge.
+                    let rail = match (quadric, net, others.len()) {
+                        (Some(qf), Some(nf), 2) => kept_rail_corner(k, b, at, p, [qf, nf], x, q)?,
+                        _ => None,
                     };
-                    Some(match row {
+                    Some(match rail {
                         Some(reach) => reach,
                         None => net::plane_quadric_and_net_meet(n, q, x.point, x.raw, p)?
                             .ok_or_else(refuse)?,
