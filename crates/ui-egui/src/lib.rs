@@ -449,6 +449,7 @@ mod sketch_group_tree;
 #[cfg(test)]
 mod sketch_guidance_ui_tests;
 pub(crate) mod sketch_line_arc;
+mod sketch_link_edit;
 mod sketch_link_tree;
 pub mod sketch_modify_ui;
 #[cfg(test)]

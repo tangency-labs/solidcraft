@@ -193,9 +193,10 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::timeline_folders::group(app, &ids, p.get("parent").and_then(Value::as_u64), at);
             }
         }
-        "ui.repairLink" => {
+        // Edit Link (#29459): its dialog or pick again, for a new source; its sketch opens first.
+        "ui.editSketchLink" => {
             if let Some(link) = p.get("link").and_then(Value::as_str) {
-                crate::sketch_tools::start_repair(app, link);
+                crate::sketch_link_edit::open(app, id_of(p, "sketch"), link);
             }
         }
         "ui.editSketch" => {
