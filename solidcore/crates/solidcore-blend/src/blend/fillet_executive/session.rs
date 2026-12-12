@@ -4466,6 +4466,7 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 executive.options.global_merge = true;
             }
         }
+        corner.place_run_into_end_face(target, pseudo)?;
         let mut context = SessionCornerEdgeContext {
             k: &mut *k,
             target,
