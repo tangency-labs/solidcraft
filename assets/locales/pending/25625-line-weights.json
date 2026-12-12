@@ -1,0 +1,32 @@
+{
+  "en": {
+    "cmd.drawing_sketch_line_weight": "Sketch Line Weight",
+    "ui.drawing_settings.layer_centre": "Centre lines",
+    "ui.drawing_settings.layer_dimension": "Dimensions and notes",
+    "ui.drawing_settings.layer_hatching": "Hatching",
+    "ui.drawing_settings.layer_hidden": "Hidden edges",
+    "ui.drawing_settings.layer_section_line": "Section lines",
+    "ui.drawing_settings.layer_section_outline": "Cut outlines",
+    "ui.drawing_settings.layer_sketch": "Sketch lines",
+    "ui.drawing_settings.layer_tangent": "Tangent edges",
+    "ui.drawing_settings.layer_visible": "Visible edges",
+    "ui.drawing_settings.line_weight_hint": "{width} (line group)",
+    "ui.drawing_settings.line_weights": "Line weights",
+    "ui.drawing_settings.line_weights_help": "A width for each kind of line, in mm or inches (0.014 in), drawn on the sheet and in every export. Leave one empty to use the line group's. Cut outlines draw only with a width of their own. A template keeps them."
+  },
+  "de": {
+    "cmd.drawing_sketch_line_weight": "Linienstärke der Skizze",
+    "ui.drawing_settings.layer_centre": "Mittellinien",
+    "ui.drawing_settings.layer_dimension": "Maße und Notizen",
+    "ui.drawing_settings.layer_hatching": "Schraffur",
+    "ui.drawing_settings.layer_hidden": "Verdeckte Kanten",
+    "ui.drawing_settings.layer_section_line": "Schnittlinien",
+    "ui.drawing_settings.layer_section_outline": "Schnittkonturen",
+    "ui.drawing_settings.layer_sketch": "Skizzenlinien",
+    "ui.drawing_settings.layer_tangent": "Tangentiale Kanten",
+    "ui.drawing_settings.layer_visible": "Sichtbare Kanten",
+    "ui.drawing_settings.line_weight_hint": "{width} (Liniengruppe)",
+    "ui.drawing_settings.line_weights": "Linienstärken",
+    "ui.drawing_settings.line_weights_help": "Eine Breite für jede Linienart, in mm oder Zoll (0.014 in), auf dem Blatt und in jedem Export. Leer lassen, um die der Liniengruppe zu verwenden. Schnittkonturen werden nur mit eigener Breite gezeichnet. Eine Vorlage behält sie."
+  }
+}

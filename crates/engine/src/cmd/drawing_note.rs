@@ -15,7 +15,6 @@ use solidcraft_doc::drawing::{ByNumber, Drawing, OnSheet, kept_by_number};
 use solidcraft_doc::{DocError, ids};
 use solidcraft_geom::cell::{Content, HAlign, Part};
 use solidcraft_geom::paper::Scene;
-use solidcraft_geom::paper::line::LineKind;
 use solidcraft_kernel::api::Vec2;
 use solidcraft_sketch::PaperFonts;
 
@@ -393,8 +392,14 @@ pub(crate) fn alone_on_view(
     let on = view_on_sheet(s, d, view, note.paths().next().is_some(), INSPECT).map_err(|why| why.to_string())?;
     let tips = note_tips(s, d, note, r, &on.frame, INSPECT);
     // Asks for a font to fall back to and doesn't wait: add and its dry run run on the window thread.
-    let paper =
-        note_group(note, text, &tips, LineKind::Thin.width_mm(on.line_group), d.view_terminator(view), &PaperFonts::new(&d.font, &d.language, false));
+    let paper = note_group(
+        note,
+        text,
+        &tips,
+        on.line_group.width_mm(solidcraft_geom::paper::line::Pen::Dimension),
+        d.view_terminator(view),
+        &PaperFonts::new(&d.font, &d.language, false),
+    );
     let alone = alone_scene(&paper, on.centre, on.size)?;
     Ok((paper, on.centre, alone))
 }

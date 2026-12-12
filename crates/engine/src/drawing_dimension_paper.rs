@@ -28,7 +28,7 @@ use solidcraft_geom::drawing_break::BreakMap;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::gdt::Standard;
 use solidcraft_geom::paper::annotate::{ArrowShape, DOT_PER_LINE_WIDTH, EndStyle, Terminator};
-use solidcraft_geom::paper::line::{LineGroup, LineKind};
+use solidcraft_geom::paper::line::{Pen, Pens};
 use solidcraft_geom::paper::text::{Font, TextRun};
 use solidcraft_geom::paper::{Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
@@ -422,7 +422,7 @@ pub fn paper_group(
     frame: &ViewFrame,
     rotation: f64,
     breaks: Option<&BreakMap>,
-    group: LineGroup,
+    pens: impl Into<Pens>,
     ends: [EndStyle; 2],
     text_direction: TextDirection,
     lettering: &PaperFonts,
@@ -431,7 +431,7 @@ pub fn paper_group(
 ) -> Option<OnPaper> {
     let set = |text: Option<&str>| Text::set(text, text_height_mm, lettering, &TextStyle::default());
     let text = || set_dimension_text(resolved, dimension.role, lettering, text_height_mm);
-    laid_out(dimension, resolved, frame, rotation, breaks, group, ends, text_direction, shape, text_height_mm, &set, &text)
+    laid_out(dimension, resolved, frame, rotation, breaks, pens, ends, text_direction, shape, text_height_mm, &set, &text)
 }
 
 /// [`paper_group`] with its texts from `set` (a chain's or a set's members', an ordinate set's numbers)
@@ -443,7 +443,7 @@ pub(crate) fn laid_out(
     frame: &ViewFrame,
     rotation: f64,
     breaks: Option<&BreakMap>,
-    group: LineGroup,
+    pens: impl Into<Pens>,
     ends: [EndStyle; 2],
     text_direction: TextDirection,
     shape: ViewShape<'_>,
@@ -451,7 +451,8 @@ pub(crate) fn laid_out(
     set: &dyn Fn(Option<&str>) -> Text,
     text: &dyn Fn() -> Text,
 ) -> Option<OnPaper> {
-    let line_mm = LineKind::Thin.width_mm(group);
+    let pens = pens.into();
+    let line_mm = pens.width_mm(Pen::Dimension);
     let turn = Turn::of(rotation);
     let on = anchor_points(resolved, frame, turn, breaks)?;
     // A break that turns one of an angle's lines, crossing it at a slant, leaves no place to show
@@ -484,7 +485,7 @@ pub(crate) fn laid_out(
     } else {
         // A dimension from an older drawing starts its extension lines from its points, as it did.
         let lines = if dimension.extension_from_point { None } else { shape.lines };
-        let edges = Edges { lines, turn, width_mm: LineKind::Visible.width_mm(group) };
+        let edges = Edges { lines, turn, width_mm: pens.width_mm(Pen::Visible) };
         let centre_strokes: Vec<(Vec2, Vec2)> = if matches!(dimension.kind, DimensionKind::Linear { .. }) && !shape.centre_strokes.is_empty() {
             shape.centre_strokes.iter().map(|&(a, b)| (turn.back(a), turn.back(b))).collect()
         } else {

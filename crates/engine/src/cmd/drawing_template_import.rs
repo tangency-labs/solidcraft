@@ -144,7 +144,14 @@ fn made(file: &str, paper: Sheet, sketch: Sketch, texts: Vec<Words>) -> Result<(
         Ok(id)
     };
     if !sketch.curves.is_empty() {
-        made.sketches.push(Arc::new(SheetSketch { id: fresh()?, owner: Owner::Sheet(sheet), name: "Sheet format".into(), sketch, format: true }));
+        made.sketches.push(Arc::new(SheetSketch {
+            id: fresh()?,
+            owner: Owner::Sheet(sheet),
+            name: "Sheet format".into(),
+            sketch,
+            format: true,
+            weights: Default::default(),
+        }));
     }
     let (mut notes, mut fields) = (Vec::with_capacity(texts.len()), Vec::new());
     for Words { at, cap_mm, text, field } in texts {

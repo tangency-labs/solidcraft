@@ -14,7 +14,7 @@ use solidcraft_doc::drawing::DEFAULT_DPI;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::ids;
 use solidcraft_geom::Aabb2;
-use solidcraft_geom::paper::line::LineKind;
+use solidcraft_geom::paper::line::{LineKind, Pen};
 use solidcraft_geom::paper::{GridReport, Group, MAX_RECORDS, ObjectKind, Pictures, Prepared, Scene};
 use solidcraft_io::MAX_DRAWING_BYTES;
 use solidcraft_io::paper::{DPI, Lines, MAX_PICTURE_DPI, PaperColour, PdfMetadata, PdfOptions, PdfPictures, PngColour, PngOptions};
@@ -316,12 +316,13 @@ fn export_reply(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, act
     let (document, grid, pixels) = match (request.format, png) {
         (ExportFormat::Dxf, _) => {
             // Each stroke is read against its own view's line group, or its sheet's.
-            let sheet_group = d.sheets.iter().find(|s| s.id == sheet).and_then(|s| s.line_group).unwrap_or(d.line_group);
+            let sheet_pens = d.sheet_pens(sheet);
             let wide = |object: u64| {
                 // A placed symbol's lines are in the line group of the view it is anchored to, else the sheet's.
                 let view = d.placed_symbols.by_id(object).and_then(|placed| placed.anchor.view()).unwrap_or(object);
-                let group = d.resolve_view(view).map_or(sheet_group, |view| view.line_group.value);
-                LineKind::Visible.width_mm(group)
+                let pens = d.resolve_view(view).map_or(sheet_pens, |view| view.pens());
+                // A symbol's wide lines stay its line group's; a view's are its visible layer's.
+                if view == object { pens.width_mm(Pen::Visible) } else { LineKind::Visible.width_mm(pens.group) }
             };
             let (dxf, report) = solidcraft_io::paper::paper_dxf(prepared, &wide).map_err(|e| bad(CMD, e.to_string()))?;
             pictures_left_out = Some(report.pictures_left_out);

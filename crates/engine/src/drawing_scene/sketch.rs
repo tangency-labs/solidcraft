@@ -11,7 +11,7 @@ use cad_values::{Seg2, Vec2};
 use solidcraft_doc::drawing::SolvedSheetSketch;
 use solidcraft_doc::ids;
 use solidcraft_geom::drawing_view::ViewFrame;
-use solidcraft_geom::paper::line::LineGroup;
+use solidcraft_geom::paper::line::{LineGroup, Pens};
 use solidcraft_geom::paper::{Group, Item, MAX_LINE_MM, MAX_RECORDS, ObjectKind, Scene};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{EPS, Similarity2};
@@ -22,17 +22,33 @@ use crate::params::bad;
 
 /// Printable curves in authored order, in physical paper millimetres. Construction geometry
 /// (including infinite construction lines) is excluded independently of editor visibility.
-/// The caller supplies the ordinary stroke width. Without a sheet, centerlines use the default
+/// The caller supplies the ordinary stroke width ([`paper_group_by_curve`]: each curve's by its id). Without a sheet, centerlines use the default
 /// ISO line group. A view's sketch comes out in its plane's coordinates, and [`through`] puts it on paper.
 pub fn paper_group(solved: &SolvedSheetSketch, width_mm: f64) -> Result<Group> {
     styled_group(solved, width_mm, LineGroup::DEFAULT, true)
 }
 
 /// The sheet or view supplies the same centerline style as its manual center marks.
-pub(super) fn styled_group(solved: &SolvedSheetSketch, width_mm: f64, group_style: LineGroup, iso: bool) -> Result<Group> {
+pub(super) fn styled_group(solved: &SolvedSheetSketch, width_mm: f64, group_style: impl Into<Pens>, iso: bool) -> Result<Group> {
     if !width_mm.is_finite() || width_mm <= 0.0 || width_mm > MAX_LINE_MM {
         return Err(error(solved, None, "paper line width must be finite, above zero and at most 10 mm"));
     }
+    styled_group_by_curve(solved, |_| width_mm, group_style, iso)
+}
+
+/// [`paper_group`] with each curve's width from `width_of`, given the curve's id.
+pub fn paper_group_by_curve(solved: &SolvedSheetSketch, width_of: impl Fn(&str) -> f64) -> Result<Group> {
+    styled_group_by_curve(solved, width_of, LineGroup::DEFAULT, true)
+}
+
+/// [`styled_group`] with each curve's width from `width_of`, given the curve's id.
+pub(super) fn styled_group_by_curve(
+    solved: &SolvedSheetSketch,
+    width_of: impl Fn(&str) -> f64,
+    group_style: impl Into<Pens>,
+    iso: bool,
+) -> Result<Group> {
+    let group_style = group_style.into();
     let printable = check(solved)?;
     let mut group = Group { object: solved.id, kind: ObjectKind::Sketch, items: Vec::with_capacity(printable.len()) };
     for (index, count) in printable {
@@ -66,6 +82,10 @@ pub(super) fn styled_group(solved: &SolvedSheetSketch, width_mm: f64, group_styl
             CurveKind::Spline { periodic, .. } => periodic || same_ends(),
             CurveKind::Arc { .. } | CurveKind::Conic { .. } => same_ends(),
         };
+        let width_mm = width_of(&curve.id);
+        if !width_mm.is_finite() || width_mm <= 0.0 || width_mm > MAX_LINE_MM {
+            return Err(error(solved, Some(&curve.id), "paper line width must be finite, above zero and at most 10 mm"));
+        }
         let item = if curve.centerline {
             let [line @ Seg2::Line { .. }] = path.as_slice() else {
                 return Err(error(solved, Some(&curve.id), "a centerline must have one straight segment"));
