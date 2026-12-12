@@ -14,8 +14,8 @@
 //!
 //! A face on a curved surface grows its trim the same way in the surface's parameter plane, the
 //! surface continued past its box where the new trim needs it ([`curved`]). Faces of one sheet
-//! whose picked edges meet at a corner grow together, the side they share carried on to one
-//! point ([`corner`]).
+//! whose picked edges meet at a corner each move as far as it takes for both to end on one point
+//! of the side they share ([`corner`]).
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
@@ -389,6 +389,52 @@ fn outward(v0: Point3, v1: Point3, normal: Vec3) -> Result<(Vec3, Vec3)> {
     Ok((u, out))
 }
 
+/// How far the straight use `picked` of a face on the plane of normal `normal` moves outward,
+/// parallel, to pass through `p` ([`Move::Through`]): `p`'s distance from its line along the
+/// in-plane normal to its right.
+fn distance_through(k: &Kernel, picked: &Use, normal: Vec3, p: Point3, tol: f64) -> Result<f64> {
+    let v0 = picked.start(k)?;
+    let (_, out) = outward(v0, picked.end(k)?, normal)?;
+    let d = (p - v0).dot(out);
+    if !(d.is_finite() && d > tol) {
+        return Err(unsupported("a point not outside the edge"));
+    }
+    Ok(d)
+}
+
+/// The distance [`extend_trim`] moves the straight edge `e` (on its outer loop) of face `f` of
+/// `b`, on a plane, so that the moved edge passes through `p`: the face [`extend_trim`] then
+/// makes is the one [`extend_trim_through`] makes through `p`. Exact: `p`'s distance from the
+/// edge's line within the plane.
+///
+/// # Errors
+///
+/// `InvalidInput` for a face without a surface or an edge not on its outer loop; `Unsupported`
+/// for a face not on a plane, a curved edge, or a point not outside the edge.
+pub fn through_distance(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, p: Point3) -> Result<f64> {
+    let surface = b
+        .face(f)?
+        .surface
+        .as_ref()
+        .ok_or_else(|| SolidError::invalid_input(OP, "a face without a surface"))?;
+    let SurfaceKind::Plane(plane) = surface.kind() else {
+        return Err(unsupported(
+            "a face that is not on a plane, moved through a point",
+        ));
+    };
+    let (_, x, y) = plane.position().canonical();
+    let tol = b.tolerance();
+    let loops = loops_of(k, b, f)?;
+    let picked = loops
+        .first()
+        .and_then(|outer| outer.iter().find(|u| u.edge == e))
+        .ok_or_else(|| SolidError::invalid_input(OP, "an edge not on the face's outer loop"))?;
+    if !is_straight(&picked.curve, tol)? {
+        return Err(unsupported("a curved edge moved through a point"));
+    }
+    distance_through(k, picked, x.cross(y), p, tol)
+}
+
 /// Face `f` of `b` with its edge `e` moved as `how` says and its neighbours carried (module
 /// docs): the grown trim's curves and the plane that holds them. `b` is only read.
 pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Result<Grown> {
@@ -434,13 +480,7 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
                     "a curved edge, or one without two neighbours, moved through a point",
                 ));
             }
-            let v0 = picked.start(k)?;
-            let (_, out) = outward(v0, picked.end(k)?, normal)?;
-            let d = (p - v0).dot(out);
-            if !(d.is_finite() && d > tol) {
-                return Err(unsupported("a point not outside the edge"));
-            }
-            d
+            distance_through(k, &picked, normal, p, tol)?
         }
     };
 
