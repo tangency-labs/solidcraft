@@ -6496,7 +6496,8 @@ impl SolveApp {
         // visible paint. Place independent controls and finish result navigation
         // against those footprints; the render domain stays unchanged.
         self.viewport.host_windows = ui_kit::Container::host_window_regions(ui.ctx());
-        if let Some(rect) = self.viewport.rect.filter(|rect| rect.is_positive() && rect.is_finite()) {
+        // The FieldCraft workspace draws FieldCraft's own view controls, not these.
+        if let Some(rect) = self.viewport.rect.filter(|rect| rect.is_positive() && rect.is_finite() && !embed_workspace::active(self)) {
             if view_tiles::shown(self) {
                 view_tiles::card_controls(self, ui);
             }
