@@ -11731,6 +11731,50 @@ fn what_is_not_a_plate_s_full_round_stays_refused() {
     }
 }
 
+/// #30470: an L of a 136.2 x 180.2 x 4 plate and a 4 x 180.2 x 40 tab along its x = 0 side,
+/// the plate's outer top and bottom edges, its two upright corner edges and the tab's outer
+/// bottom edge rounded at half the plate's thickness, builds. The tab's bottom round meets the
+/// plate's two bottom rounds at corners whose third edge stays sharp, which kept the plate's full
+/// round (#23551) from being read. Each convex 90 degree edge of length l takes
+/// (1 - pi/4) r^2 l, l 1101.4 in all; a corner of three rounds gives back (2 - 7 pi/12) r^3 (the
+/// box's 16 - 14 pi/3 over its 8 corners), a corner of two rounds and a sharp edge gives back
+/// what both rounds take there, r^3 times the integral of (1 - sqrt(1 - w^2))^2 over [0, 1],
+/// (5/3 - pi/2) r^3. The plate's top rounds end flat on the tab. So the volume is
+/// V0 - (1 - pi/4) 1101.4 r^2 + (4 (2 - 7 pi/12) + 2 (5/3 - pi/2)) r^3, while the upright
+/// edges are at least 2 r long: 126066.401 at r 2. Just under, r 1.99 builds as before.
+#[test]
+fn an_l_plate_s_outer_edges_at_half_its_thickness_beside_a_sharp_corner_are_a_full_round() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let picks = [
+        [-4.0, 90.1, 0.0],
+        [66.1, 0.0, 0.0],
+        [68.1, 0.0, 4.0],
+        [136.2, 90.1, 0.0],
+        [136.2, 90.1, 4.0],
+        [136.2, 0.0, 2.0],
+        [66.1, 180.2, 0.0],
+        [68.1, 180.2, 4.0],
+        [136.2, 180.2, 2.0],
+    ];
+    let v0 = 136.2 * 180.2 * 4.0 + 4.0 * 180.2 * 40.0;
+    let length = 2.0 * (140.2 + 136.2 + 4.0) + 3.0 * 180.2;
+    let corners = 4.0 * (2.0 - 7.0 * PI / 12.0) + 2.0 * (5.0 / 3.0 - PI / 2.0);
+    for r in [2.0, 1.99] {
+        let plate = make_box([0.0; 3], [136.2, 180.2, 4.0]).unwrap();
+        let tab = make_box([-4.0, 0.0, 0.0], [4.0, 180.2, 40.0]).unwrap();
+        let b = boolean(plate, tab, BooleanOp::Union).unwrap().unwrap();
+        let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+        blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r {r}: {report}");
+        let want = v0 - (1.0 - PI / 4.0) * length * r * r + corners * r * r * r;
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "r {r}: volume {got} vs {want}");
+    }
+}
+
 /// The half capsule's outline from pole to pole (the line x = 5 and its two quarter arcs) is
 /// one chain that ends at the spheres' poles, where it runs on into the arcs left sharp. A
 /// chamfer or a round of it failed ("Fillet Surface Computation Failure", status 1001): the
