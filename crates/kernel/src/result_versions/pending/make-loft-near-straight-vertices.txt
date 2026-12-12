@@ -1,0 +1,1 @@
+make: a loft splits its walls at every vertex where the section lines turn, not only past half a degree (#29313)

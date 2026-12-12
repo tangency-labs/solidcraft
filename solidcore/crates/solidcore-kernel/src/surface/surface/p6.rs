@@ -403,6 +403,25 @@ impl Surface {
         surf_param: SurfParamType,
         reached: &mut Option<ContinuityType>,
     ) -> Result<(ContinuityType, Vec<ContinuityType>)> {
+        self.calculate_continuities_within(k, surf_param, CONTINUITY_ANGLE, reached)
+    }
+
+    /// Not upstream: [`Surface::calculate_continuities`] with the iso curves' tangent
+    /// directions taken as one where they differ by no more than `angle_deg` degrees (upstream:
+    /// [`CONTINUITY_ANGLE`], half a degree, which reads a polyline's corner turning by less
+    /// as carried straight on). A knot where an iso curve turns by more than `angle_deg` is a
+    /// corner (at best G1 by the normals' own one degree), whatever the curves' curvature there.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::calculate_continuities`].
+    pub(crate) fn calculate_continuities_within(
+        &self,
+        k: &Kernel,
+        surf_param: SurfParamType,
+        angle_deg: f64,
+        reached: &mut Option<ContinuityType>,
+    ) -> Result<(ContinuityType, Vec<ContinuityType>)> {
         // Get unique knot values for eSurfParam direction
         let (other_knots, _) = self.knots_with_nurb(k, surf_param, None)?;
 
@@ -483,7 +502,7 @@ impl Surface {
             }
 
             // calculate the iso-curve continuities
-            let (_, mut tmp_conts) = iso.calculate_continuities(k, CONTINUITY_ANGLE)?;
+            let (_, mut tmp_conts) = iso.calculate_continuities(k, angle_deg)?;
 
             // Check the herringbone case: an iso-curve can change direction within the
             // surface, without causing a crease in the surface. The true check is the
