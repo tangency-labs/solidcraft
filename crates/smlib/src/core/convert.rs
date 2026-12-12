@@ -2787,7 +2787,7 @@ fn brep_from_flat(k: &mut Kernel, f: &In<'_>, s: &Shape, shell_order_proven: boo
     make_topology_from_data(k, &mut b, &mut data, &mut env, options).map_err(sc("SmBrep::MakeTopologyFromData"))?;
     // Trusted data keeps its region shell lists verbatim (build_regions appends them in
     // order). Other data can go through the healer before the order is checked.
-    let proven = (trusted && shell_order_proven) || put_enclosing_shells_first(k, &mut b)?;
+    let proven = (trusted && shell_order_proven) || put_enclosing_shells_first(k, &mut b, trusted)?;
     Ok((b, proven))
 }
 
@@ -2812,7 +2812,13 @@ thread_local! {
 /// `== TRUE`, and a region where no candidate is shown to enclose the others keeps its order.
 /// solidcore errors the C++ has no counterpart for (a call without a port, a dangling id) refuse
 /// the conversion, as does a body needing more than [`MAX_CONTAINMENT_TESTS`] containment tests.
-fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
+///
+/// Each test casts a ray through every face of the body, which takes seconds on a part of a few
+/// thousand. In data SMLib wrote (`trusted`), where the first shell's box holds every other
+/// shell's strictly inside it ([`first_box_holds_the_others`]), no other shell can enclose the
+/// first, so no test could change the order: none is made, the order stays as it is, and the
+/// region is not proven (the boxes do not show that the first shell encloses the others).
+fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep, trusted: bool) -> Result<bool> {
     use solidcore::query::face::p1::calculate_shell_bounding_box;
     let infinite = b.infinite_region();
     let mut tests = 0usize;
@@ -2826,6 +2832,7 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
             continue;
         }
         let mut candidates: Vec<(f64, ShellId)> = Vec::new();
+        let mut boxes: Vec<(Point3, Point3)> = Vec::new();
         for &s in &shells {
             let rec = b.shell(s).map_err(sc("GetShells"))?;
             if !rec.is_faceuse_shell() || !rec.is_closed(b, s).map_err(sc("SmShell::IsClosed"))? {
@@ -2835,11 +2842,17 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
                 Ok(bx) => {
                     let size = bx.size();
                     candidates.push((size.x * size.y * size.z, s));
+                    boxes.push((bx.min(), bx.max()));
                 }
                 Err(e) if e.is_unported() => return Err(sc("SmShell::CalculateBoundingBox")(e)),
                 // != SM_SUCCESS: not a candidate
                 Err(_) => {}
             }
+        }
+        // Every shell a candidate, so `boxes` in the region's own order.
+        if trusted && boxes.len() == shells.len() && first_box_holds_the_others(&boxes) {
+            proven = false;
+            continue;
         }
         // stable: equal boxes keep the arrays' order
         candidates.sort_by(|a, c| c.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -2874,6 +2887,14 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
         proven &= established;
     }
     Ok(proven)
+}
+
+/// Whether the first of these shells' boxes holds every other strictly inside it: no other shell
+/// can then enclose the first, so the first stays first whatever a test would say.
+fn first_box_holds_the_others(boxes: &[(Point3, Point3)]) -> bool {
+    let Some(((lo, hi), others)) = boxes.split_first() else { return false };
+    let inside = |lo: f64, hi: f64, a: f64, b: f64| lo < a && b < hi;
+    others.iter().all(|(a, b)| inside(lo.x, hi.x, a.x, b.x) && inside(lo.y, hi.y, a.y, b.y) && inside(lo.z, hi.z, a.z, b.z))
 }
 
 #[cfg(test)]
