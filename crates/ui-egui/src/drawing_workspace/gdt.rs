@@ -259,6 +259,11 @@ fn standard_of(app: &SolveApp) -> Standard {
     app.session.drawing("drawing.inspect").map(|d| d.gdt_standard_in_use()).unwrap_or(Standard::AsmeY14_5_2018)
 }
 
+/// The open drawing's length unit, which a frame on its sheet writes its numbers in.
+fn units_of(app: &SolveApp) -> String {
+    app.session.drawing("drawing.inspect").map(|d| app.session.doc.drawing_units(d).to_owned()).unwrap_or_else(|_| "mm".to_owned())
+}
+
 /// Paints `layout` in `rect`, fitted and centred, in `ink`: #7362's strokes for a picker's symbol.
 pub(crate) fn paint_layout(painter: &egui::Painter, rect: egui::Rect, layout: &gdt::Layout, ink: egui::Color32) {
     let size = layout.size_mm;
@@ -414,6 +419,7 @@ pub(crate) fn on_sheet(
         return;
     }
     let standard = standard_of(app);
+    let units = units_of(app);
     let centre = |app: &SolveApp, view: u64| app.session.drawing("drawing.inspect").ok().and_then(|d| d.view_centre(view).ok());
     let Some(view) = draft.view else { return };
     let Some(view_centre) = centre(app, view) else { return };
@@ -426,7 +432,7 @@ pub(crate) fn on_sheet(
     let Some(local) = place else { return };
     // A frame's place is its lower-left corner and the pointer holds its left middle.
     let local = if placing && draft.kind == Kind::Frame { local - Vec2::new(0.0, drawing_scene::gdt::TEXT_HEIGHT_MM) } else { local };
-    if let Some(group) = preview(draft, standard, view_centre + local) {
+    if let Some(group) = preview(draft, standard, &units, view_centre + local) {
         let scene = Scene { size_mm: Vec2::new(5000.0, 5000.0), groups: vec![group], fonts: Vec::new(), clips: Vec::new() };
         at.paint_preview(painter, &Marks::of(&scene, 0, PREVIEW_TOLERANCE_MM), Vec2::ZERO, Tokens::get().accent);
     }
@@ -440,11 +446,11 @@ pub(crate) fn on_sheet(
 }
 
 /// The draft as the sheet will draw it, with its corner at `corner` on paper: the frame or datum
-/// box, and the leader to the pick while it is a new pick.
-fn preview(draft: &Draft, standard: Standard, corner: Vec2) -> Option<Group> {
+/// box, its numbers in `units`, and the leader to the pick while it is a new pick.
+fn preview(draft: &Draft, standard: Standard, units: &str, corner: Vec2) -> Option<Group> {
     let style = Style { text_height_mm: drawing_scene::gdt::TEXT_HEIGHT_MM };
     let layout = match draft.kind {
-        Kind::Frame => drawing_scene::gdt::frame_items(&draft.frame(standard).ok()?).ok()?,
+        Kind::Frame => drawing_scene::gdt::frame_items_in(&draft.frame(standard).ok()?, units).ok()?,
         Kind::Datum => gdt::DatumIdentifier { standard, letters: draft.letters.clone() }.layout(style).ok()?,
     };
     let corner = match draft.kind {

@@ -52,8 +52,9 @@ pub fn frame_items(frame: &gdt::Frame) -> gdt::Result<gdt::Layout> {
 }
 
 /// [`frame_items`] with its numbers in `units`, a drawing's length unit: a tolerance and a projected
-/// height are kept in millimetres, and a sheet writes them in the units its dimensions read in.
-fn frame_items_in(frame: &gdt::Frame, units: &str) -> gdt::Result<gdt::Layout> {
+/// height are kept in millimetres, and a sheet writes them in the units its dimensions read in. The
+/// sheet and the tool's preview of a frame on it both draw it so.
+pub fn frame_items_in(frame: &gdt::Frame, units: &str) -> gdt::Result<gdt::Layout> {
     let (per_mm, _) = unit_scale(units);
     frame.layout(Style { text_height_mm: TEXT_HEIGHT_MM }, |value| tolerance_text(value * per_mm))
 }
