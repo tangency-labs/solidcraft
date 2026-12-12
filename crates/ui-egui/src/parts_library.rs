@@ -1167,7 +1167,7 @@ fn list_items(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts, entries: &
                     && g.single_row
                     && dragging.as_ref() != Some(&e.path)
                 {
-                    let left = b.x + g.at(first + k).x;
+                    let left = (b + g.at(first + k)).x;
                     let view = ui.clip_rect();
                     if left > view.right() || left + g.width < view.left() {
                         continue;
