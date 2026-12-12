@@ -151,6 +151,31 @@ fn a_node_menu_recentres_and_shows_or_hides() {
     assert!(!fillet.enabled, "a fillet made no body of its own");
 }
 
+/// With a shown and a hidden node selected, the node right-clicked decides for both: on the
+/// hidden one Show/Hide shows them, on the shown one it hides them.
+#[test]
+fn the_node_right_clicked_decides_show_or_hide_for_the_selection() {
+    let (mut h, plate, _, _) = plate();
+    h.app.run("construct.plane.offset", json!({"base": {"face": [20, 15, 10]}, "offset": 0, "name": "Shelf"})).unwrap();
+    let shelf = h.app.session.doc.features.iter().find(|f| f.name == "Shelf").map(|f| f.id).unwrap();
+    h.frames(2);
+    pick(&mut h, &Target::Timeline { feature: plate }, "ui.relations");
+    let hidden = |h: &Harness| {
+        let v = &h.app.session.visibility;
+        (v.hidden_bodies.contains(&"Plate".to_string()), v.hidden_origin.contains(&"Shelf".to_string()))
+    };
+    h.app.run("select.set", json!({"items": [{"type": "feature", "id": plate}, {"type": "feature", "id": shelf}]})).unwrap();
+    h.app.run("browser.visibility", json!({"items": [shelf], "visible": false})).unwrap();
+    h.frames(2);
+    assert_eq!(hidden(&h), (false, true));
+    pick(&mut h, &Target::RelationsNode { id: shelf }, "browser.visibility");
+    assert_eq!(hidden(&h), (false, false), "the hidden plane was clicked: both shown");
+    h.app.run("browser.visibility", json!({"items": [shelf], "visible": false})).unwrap();
+    h.frames(2);
+    pick(&mut h, &Target::RelationsNode { id: plate }, "browser.visibility");
+    assert_eq!(hidden(&h), (true, true), "the shown plate was clicked: both hidden");
+}
+
 /// V, the key the node menu shows for Show/Hide, does the same over the graph: the plate's body
 /// (a feature V leaves alone elsewhere) hides and shows again.
 #[test]
@@ -398,4 +423,24 @@ fn the_window_closes_when_another_design_takes_its_place() {
     h.app.session.uid = h.app.session.uid.wrapping_add(1);
     h.frames(2);
     assert!(h.app.relations_view.is_none(), "closed on another design");
+}
+
+/// In the Clean layout the window is not drawn, yet a node menu left open must not act on the
+/// design now in front, even where its feature ids are the same (#26058 review).
+#[test]
+fn a_node_menu_left_from_another_design_closes_in_the_clean_layout() {
+    let (mut h, plate, _, _) = plate();
+    pick(&mut h, &Target::Timeline { feature: plate }, "ui.relations");
+    let node = Target::RelationsNode { id: plate };
+    crate::context_menu::open_for(&mut h.app, pos2(400.0, 300.0), node.clone());
+    h.frames(2);
+    assert!(h.app.viewport.context_menu.is_some(), "the node menu is open");
+    h.app.run("tab.window.clean", json!({"window": 0, "on": true})).unwrap();
+    h.app.session.uid = h.app.session.uid.wrapping_add(1);
+    h.frames(2);
+    assert!(crate::view_windows::is_clean(&h.app));
+    assert!(h.app.relations_view.is_none(), "closed on another design");
+    assert!(h.app.viewport.context_menu.is_none(), "its node menu closed too");
+    assert!(crate::context_menu::check_target(&h.app, &node).is_err(), "ui.menu refuses the old node");
+    assert!(items(&h.app, &node).is_empty(), "the old node offers nothing");
 }

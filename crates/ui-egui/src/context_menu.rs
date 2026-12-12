@@ -3610,6 +3610,16 @@ pub fn open_from(app: &SolveApp, opener: Rect, target: &Target) -> bool {
     app.viewport.context_menu.is_some() && app.menu.target == *target && app.menu.opener == Some(opener)
 }
 
+/// Close the menu, open or about to open, when its target is one of these: their window went away.
+pub(crate) fn close_on(app: &mut SolveApp, on: impl Fn(&Target) -> bool) {
+    if app.menu.pending.as_ref().is_some_and(|(_, target, _)| on(target)) {
+        app.menu.pending = None;
+    }
+    if app.viewport.context_menu.is_some() && on(&app.menu.target) {
+        close(app);
+    }
+}
+
 pub fn close(app: &mut SolveApp) {
     app.viewport.context_menu = None;
     app.menu.wheel = None;

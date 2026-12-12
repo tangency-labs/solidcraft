@@ -425,7 +425,8 @@ fn visibility(app: &SolveApp, key: &NodeKey) -> Option<(Vec<Value>, bool)> {
 }
 
 /// Show/Hide in the model view for the node right-clicked, or for every selected node in the
-/// graph when it is one of them: it shows them all when the node is hidden, else hides them.
+/// graph when it is one of them. The node clicked decides: they are all shown when it is hidden,
+/// else all hidden (the user's choice in review; V, with no node clicked, goes by `toggle`).
 fn visibility_item(app: &SolveApp, key: &NodeKey) -> Item {
     let item = act("browser.visibility", "Show/Hide", "eye").key("V");
     let Some((_, shown)) = visibility(app, key) else {
@@ -433,7 +434,7 @@ fn visibility_item(app: &SolveApp, key: &NodeKey) -> Item {
     };
     let mut keys = vec![key.clone()];
     if let NodeKey::Feature(id) = key
-        && let Some(view) = &app.relations_view
+        && let Some(view) = current(app)
         && let Ok(g) = &view.graph
     {
         let selected = selected_features(app);
@@ -441,14 +442,12 @@ fn visibility_item(app: &SolveApp, key: &NodeKey) -> Item {
             keys = g.nodes.iter().filter(|n| matches!(n.key, NodeKey::Feature(f) if selected.contains(&f))).map(|n| n.key.clone()).collect();
         }
     }
-    match toggle(app, &keys) {
-        Some(params) => item.with(params),
-        None => item.with(json!({ "items": [], "visible": !shown })),
-    }
+    let items: Vec<Value> = keys.iter().filter_map(|k| visibility(app, k)).flat_map(|(items, _)| items).collect();
+    item.with(json!({ "items": items, "visible": !shown }))
 }
 
-/// The `browser.visibility` parameters that toggle these nodes, the same for their menu and the
-/// V key: when some are shown, all are hidden; else all are shown. `None` when none of them has
+/// The `browser.visibility` parameters the V key sends for these nodes, as V does elsewhere: when
+/// some are shown, all are hidden; else all are shown. `None` when none of them has
 /// anything to show or hide.
 fn toggle(app: &SolveApp, keys: &[NodeKey]) -> Option<Value> {
     let found: Vec<(Vec<Value>, bool)> = keys.iter().filter_map(|k| visibility(app, k)).collect();
@@ -464,7 +463,7 @@ fn toggle(app: &SolveApp, keys: &[NodeKey]) -> Option<Value> {
 /// Show/Hide does. When some are shown, all are hidden. `false` when the graph is not under the
 /// pointer or none of its nodes is selected: the key then acts as it does elsewhere.
 pub(crate) fn toggle_visibility(app: &mut SolveApp) -> bool {
-    let Some(view) = app.relations_view.as_ref().filter(|v| v.hovered && v.design == app.session.uid) else { return false };
+    let Some(view) = current(app).filter(|v| v.hovered) else { return false };
     let Ok(g) = &view.graph else { return false };
     let selected = selected_features(app);
     let keys: Vec<NodeKey> =
@@ -482,9 +481,9 @@ pub(crate) fn toggle_visibility(app: &mut SolveApp) -> bool {
 
 /// A feature node's menu.
 pub(crate) fn node_items(app: &SolveApp, id: u64) -> Vec<Item> {
-    let centre = app.relations_view.as_ref().map(|v| v.centre);
+    let Some(centre) = current(app).map(|v| v.centre) else { return Vec::new() };
     vec![
-        act("ui.relationsCentre", "Show Parents and Children", "graph").with(json!({ "feature": id })).on(centre != Some(id)),
+        act("ui.relationsCentre", "Show Parents and Children", "graph").with(json!({ "feature": id })).on(centre != id),
         visibility_item(app, &NodeKey::Feature(id)),
         Item::sep(),
         act("ui.findTimeline", "Find in Timeline", "rollback").with(json!({ "feature": id })),
@@ -493,12 +492,15 @@ pub(crate) fn node_items(app: &SolveApp, id: u64) -> Vec<Item> {
 
 /// An origin node's menu: it can be shown and hidden.
 pub(crate) fn origin_items(app: &SolveApp, name: &str) -> Vec<Item> {
+    if current(app).is_none() {
+        return Vec::new();
+    }
     vec![visibility_item(app, &NodeKey::Origin(name.to_string()))]
 }
 
 /// Whether the window is open on a graph that has this node, for `ui.menu`'s target.
 pub(crate) fn has_node(app: &SolveApp, key: &NodeKey) -> bool {
-    app.relations_view.as_ref().and_then(|v| v.graph.as_ref().ok()).is_some_and(|g| g.nodes.iter().any(|n| n.key == *key))
+    current(app).and_then(|v| v.graph.as_ref().ok()).is_some_and(|g| g.nodes.iter().any(|n| n.key == *key))
 }
 
 fn kind_text(kind: &str) -> String {
@@ -768,7 +770,25 @@ const SIZE: crate::card_resize::CardSize =
 /// graph. `None` while the window draws itself (its view is taken out of the app then), so the
 /// graph's own navigation is not shut out.
 pub(crate) fn window_rect(app: &SolveApp) -> Option<Rect> {
-    app.relations_view.as_ref().and_then(|v| v.window)
+    current(app).and_then(|v| v.window)
+}
+
+/// The open window's view, when it was opened on the design in front: one left from another
+/// design (#26058 review) answers nothing, so no menu or key acts on that design's ids here.
+fn current(app: &SolveApp) -> Option<&RelationsView> {
+    app.relations_view.as_ref().filter(|v| v.design == app.session.uid)
+}
+
+/// Close the window, and a menu open or about to open on one of its nodes, once another design
+/// is in front. Called every frame, drawn or not (the Clean layout does not draw it).
+fn close_if_other_design(app: &mut SolveApp) {
+    if app.relations_view.is_none() || current(app).is_some() {
+        return;
+    }
+    app.relations_view = None;
+    crate::context_menu::close_on(app, |t| {
+        matches!(t, crate::context_menu::Target::RelationsNode { .. } | crate::context_menu::Target::RelationsOrigin { .. })
+    });
 }
 
 /// The part of the model view that no ribbon, Browser, History or status bar covers: the window
@@ -792,6 +812,7 @@ fn free_area(app: &SolveApp, ctx: &egui::Context) -> Rect {
 /// The window is not drawn on this frame (the Clean layout): the model view behind it takes the
 /// pointer again where it was.
 pub(crate) fn not_drawn(app: &mut SolveApp) {
+    close_if_other_design(app);
     if let Some(view) = app.relations_view.as_mut() {
         view.window = None;
     }
@@ -799,10 +820,8 @@ pub(crate) fn not_drawn(app: &mut SolveApp) {
 
 /// Draw the window when it is open. Called once per frame.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    close_if_other_design(app);
     let Some(mut view) = app.relations_view.take() else { return };
-    if view.design != app.session.uid {
-        return;
-    }
     if view.read.0 != app.session.revision {
         let since = view.read.1.elapsed();
         if since >= REFRESH {
