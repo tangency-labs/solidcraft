@@ -973,6 +973,37 @@ fn measure_takes_a_preselected_component_as_one_item_whatever_its_body_count() {
     assert!((r["items"][0]["volume_mm3"].as_f64().unwrap() - 1000.0).abs() < 1e-6, "{r}");
 }
 
+#[test]
+fn measure_takes_the_design_row_clicked_in_the_browser_as_one_item() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.set_origin_shown(false);
+    // Three bodies in the design: 1000 + 2000 + 3000 mm³.
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "R1"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 20, "height": 10, "corner": [20, 0, 0], "body_name": "R2", "operation": "new"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 30, "corner": [40, 0, 0], "body_name": "R3", "operation": "new"})).unwrap();
+    assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 3);
+    h.frames(2);
+
+    // Measure opens empty; then the design's row is clicked in the Browser.
+    h.call("ui.key", json!({"key": "I"}));
+    h.frames(2);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Measure { .. }) && d.inputs[0].items.is_empty()));
+    let design = crate::documents::tab_name(&h.app, &h.app.session);
+    h.step(&json!({"click": {"browser": design}})).unwrap();
+    h.frames(2);
+
+    // One item, the design with all three bodies, not its bodies one at a time (which left the last).
+    let d = h.app.dialog.as_ref().expect("Measure stays open");
+    assert_eq!(d.inputs[0].items, vec![Sel::Occurrence { path: Vec::new() }]);
+    let r = result(&h);
+    assert_eq!(r["items"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(r["items"][0]["type"], "occurrence", "{r}");
+    assert_eq!(r["items"][0]["body_count"], 3, "{r}");
+    assert!((r["items"][0]["volume_mm3"].as_f64().unwrap() - 6000.0).abs() < 1e-6, "{r}");
+}
+
 /// Optional full-size evidence of the spacing measurement's panel and view labels.
 fn spacing_evidence(h: &mut Harness, name: &str) {
     let Ok(dir) = std::env::var("SOLIDCRAFT_MEASURE_SPACING_EVIDENCE") else { return };

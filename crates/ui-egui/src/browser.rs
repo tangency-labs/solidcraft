@@ -2422,9 +2422,26 @@ fn component_rows_inner(
         // The dialog's pick is offered only when it can take bodies: building the component's body
         // list is every body of the design for the design row, which stalled the click on a large
         // assembly (56,100 names, and a world lookup each, for nothing).
-        let took = dialog_takes_bodies(app) && {
-            let names = bodies_of_component(app, id);
-            offer_bodies(app, &names, Take::Toggle)
+        // Measure takes the component as one item, as when it is picked before Measure opens:
+        // offered body by body, a third body would start the measurement over (#26379). Dialogs
+        // that take components (Align, component patterns) keep reading the Browser's picks.
+        let measures = app.dialog.as_ref().is_some_and(|d| d.takes_occurrences() && !d.takes_components());
+        let took = if measures {
+            match crate::dialogs::measured_component(app, id) {
+                Some(sel) => {
+                    if let Some(mut d) = app.dialog.take() {
+                        d.pick(&app.session, sel);
+                        app.dialog = Some(d);
+                    }
+                    true
+                }
+                None => false,
+            }
+        } else {
+            dialog_takes_bodies(app) && {
+                let names = bodies_of_component(app, id);
+                offer_bodies(app, &names, Take::Toggle)
+            }
         };
         if !took {
             let ctrl = rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl);

@@ -1330,6 +1330,15 @@ impl Refused {
     }
 }
 
+/// The one item Measure takes for a component picked in the Browser, however many bodies it
+/// holds, whether picked before Measure opens or clicked while it is open. The design (the root
+/// component, which no placement holds) is the empty path, measured as all its bodies; any other
+/// component is its first placement, and None when it has no placement.
+pub(crate) fn measured_component(app: &SolveApp, id: u64) -> Option<Sel> {
+    let path = app.session.doc.first_path(id);
+    (id == 0 || !path.is_empty()).then_some(Sel::Occurrence { path })
+}
+
 /// Can a selection go into an input that accepts `a`? (Planar-ness is checked when picking.)
 pub(crate) fn fits(a: Accept, s: &Sel) -> bool {
     match s {
@@ -1475,14 +1484,7 @@ impl Dialog {
         if matches!(d.kind, Kind::Measure { .. }) {
             let Some(inp) = d.inputs.first_mut() else { return };
             for &id in &app.tree.picked_components {
-                // One item each, however many bodies it holds: the design (the root component,
-                // which no placement holds) is the empty path, measured as all its bodies; any
-                // other component is measured at its first placement.
-                let path = app.session.doc.first_path(id);
-                if id != 0 && path.is_empty() {
-                    continue;
-                }
-                let sel = Sel::Occurrence { path };
+                let Some(sel) = measured_component(app, id) else { continue };
                 if !inp.items.contains(&sel) {
                     inp.items.push(sel);
                 }
