@@ -788,7 +788,9 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
         let end = (t.doc.clone(), reached(&t));
         let (placements, gap) = reached_steps(&early, &late, let_go, end);
         let candidates: Vec<usize> = (0..rest_depth.len())
-            .filter(|&i| depths.get(i).copied().flatten().is_some_and(|d| d > rest_depth.get(i).copied().unwrap_or(0.0) + touch) && resting.pair_chord(i) > 0.0)
+            .filter(|&i| {
+                depths.get(i).copied().flatten().is_some_and(|d| d > rest_depth.get(i).copied().unwrap_or(0.0) + touch) && resting.pair_chord(i) > 0.0
+            })
             .collect();
         // Of those, the one whose exact onset comes first in the sweep's direction stops it.
         let mut onset: Option<(usize, Onset)> = None;
