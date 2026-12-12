@@ -2547,6 +2547,54 @@ mod tests {
         }
     }
 
+    /// Two 10 × 10 sheets side by side, A in the root (x 0…10) and B in a part moved 7 mm along
+    /// x: B is drawn at x 3…13 so that it is shown at x 10…20, beside A. They are sewn where they
+    /// are shown, along their shared side: one sheet of two faces and 7 edges, 200 in area, as
+    /// two sheets of one component are. Read where B is drawn, the two would overlap and not be
+    /// sewn (8 edges). Picked the other way round, the result is kept in B's part, shown at the
+    /// same place.
+    #[test]
+    fn stitch_sews_a_sheet_in_a_placed_component_where_it_is_shown() {
+        for (bodies, kept) in [(["A", "B"], "A"), (["B", "A"], "B")] {
+            let mut s = Session::default();
+            sheet(&mut s, "XY", "A", [0.0, 0.0], [10.0, 10.0]);
+            run(&mut s, "component.create", json!({"name": "SidePart", "grounded": false}));
+            sheet(&mut s, "XY", "B", [3.0, 0.0], [13.0, 10.0]);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "SidePart:1", "space": "world", "translate": [7, 0, 0]}));
+            run(&mut s, "surface.stitch", json!({"bodies": bodies}));
+            let check = |s: &Session| {
+                let st = s.world_state().unwrap();
+                assert_eq!(st.bodies.len(), 1, "{bodies:?}");
+                let body = &st.body(kept).unwrap().body;
+                assert_eq!((body.face_count(), body.edge_count()), (2, 7), "{bodies:?}: sewn along the shared side");
+                assert!((area(s, kept) - 200.0).abs() < 1e-9, "{bodies:?}: {}", area(s, kept));
+                let bb = bbox(s, kept);
+                assert!(bb.min.x.abs() < 1e-9 && (bb.max.x - 20.0).abs() < 1e-9, "{bodies:?}: {bb:?}");
+            };
+            check(&s);
+            check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+        }
+    }
+
+    /// `stitch-moved-part-0.62.0.sc`: the design of
+    /// `stitch_sews_a_sheet_in_a_placed_component_where_it_is_shown` (A first), saved by
+    /// SolidCraft 0.62.0, which sewed B where it is modelled: 2 faces and 10 edges, not sewn.
+    /// It opens showing what it saved, and the rebuild beside the window, which sews B where it
+    /// is shown, says that A came out differently; Undo shows the rebuilt sheet (7 edges).
+    #[test]
+    fn a_stitch_saved_by_0_62_with_a_sheet_in_a_placed_component_rebuilds_once() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/stitch-moved-part-0.62.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert_eq!(edge_count(&s, "A"), 10, "shown as saved");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("A came out differently") && said.contains("10 edges saved, 7 rebuilt"), "{said}");
+        assert_eq!(edge_count(&s, "A"), 10, "kept as saved");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(edge_count(&s, "A"), 7, "the rebuilt sheet, sewn where B is shown");
+    }
+
     /// A cylindrical wall's seam is used twice by its face; only the two circular rims are open.
     #[test]
     fn stitch_does_not_count_a_periodic_seam_as_open() {

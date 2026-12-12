@@ -170,9 +170,15 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 .map(|n| st.bodies.iter().position(|b| &b.name == n).ok_or_else(|| DocError::Unknown(format!("body `{n}`"))))
                 .collect::<Result<_>>()?;
             let Some(&first) = idx.first() else { return Err(DocError::Invalid("pick the surfaces to stitch".into())) };
-            let refs: Vec<&kernel::Body> = idx.iter().filter_map(|i| st.bodies.get(*i).map(|b| &b.body)).collect();
-            let sewn = kernel::stitch(&refs, tol)?;
             let Some(mb) = st.bodies.get(first).cloned() else { return Err(DocError::Invalid("body".into())) };
+            // The result is kept in the first body's frame, so each other body is sewn where it is
+            // shown from there, as Trim's cutting body is (a body is kept in its own frame).
+            let sewn = {
+                let tst = crate::eval::state_in_frame(doc, st, doc.model_body_component(&mb))?;
+                let refs: Vec<&kernel::Body> =
+                    idx.iter().filter_map(|&i| if i == first { Some(&mb.body) } else { tst.bodies.get(i).map(|b| &b.body) }).collect();
+                kernel::stitch(&refs, tol)?
+            };
             let mut consumed = vec![false; st.bodies.len()];
             for &i in &idx {
                 if let Some(flag) = consumed.get_mut(i) {
