@@ -1,0 +1,95 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b7": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b7"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b9"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b9"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b10"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b10"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b13"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [],
+              "index": 7
+            },
+            {
+              "at": [],
+              "index": 3
+            },
+            {
+              "at": [],
+              "index": 5
+            }
+          ]
+        },
+        "kind": "round",
+        "sizes": [
+          0.1,
+          0.1,
+          0.1
+        ],
+        "turn": "mitre_first"
+      }
+    }
+  ],
+  "case": "31466-fillet-small-round-traced-from-where-a-torus-and-a-cone-touch",
+  "expected": {
+    "body_count": 1,
+    "method": "The seam is concave, so the round adds material. The torus, the cone and the plane are analytic, but the round runs through a pinch, so its volume has no closed form derived here, and the case asks no volume (as 31367-fillet-closed-tangent-chain-pinching-at-a-three-edge-vertex). blend_dropping rounds every picked edge or refuses, so one closed valid solid, written and read back valid, is the chain rounded through the pinch. body_count 1",
+    "outcome": "solid",
+    "source": "invariants",
+    "sources": [
+      "tangency-labs/solidcraft#31466"
+    ],
+    "valid_after_reimport": true,
+    "what": "#31466: an R0.1 round with tangent chain on along the seam of the design bugs_1, two 360 degree revolves of one sketch about two parallel axes, the second joined onto the first. The chain is closed and runs through three edges. At (12.929, 0, 27.071) a torus meets a cone tangentially at a vertex of four edges (the two rounded edges and the two faces' seams), so the round closes to a point there (a pinch, as #31367). Both rounded edges are traced from that point. There the two offset surfaces' normals are parallel to within about 4e-10 rad, so their cross product gives no tangent: one edge's trace took the other branch of the offsets' crossing, its rail on the torus ran off its face past the smooth torus | plane edge at x = 15.858, and the round failed in the surface computation (Fillet Surface Computation Failure)."
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "31466-fillet-small-round-traced-from-where-a-torus-and-a-cone-touch.bodies.json.gz",
+  "result": [
+    {
+      "body": "part",
+      "made": "b13"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#31466"
+  ],
+  "ungraded": [],
+  "what": "#31466: an R0.1 round with tangent chain on along the seam of the design bugs_1, two 360 degree revolves of one sketch about two parallel axes, the second joined onto the first. The chain is closed and runs through three edges. At (12.929, 0, 27.071) a torus meets a cone tangentially at a vertex of four edges (the two rounded edges and the two faces' seams), so the round closes to a point there (a pinch, as #31367). Both rounded edges are traced from that point. There the two offset surfaces' normals are parallel to within about 4e-10 rad, so their cross product gives no tangent: one edge's trace took the other branch of the offsets' crossing, its rail on the torus ran off its face past the smooth torus | plane edge at x = 15.858, and the round failed in the surface computation (Fillet Surface Computation Failure).",
+  "why_not": []
+}

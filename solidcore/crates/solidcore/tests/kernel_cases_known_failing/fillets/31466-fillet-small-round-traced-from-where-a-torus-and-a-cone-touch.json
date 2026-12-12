@@ -1,0 +1,5 @@
+{
+  "issue": "tangency-labs/solidcraft#31466",
+  "reason": "as 31466-fillet-round-traced-from-where-a-torus-and-a-cone-touch, one edge's trace starts along the other branch of the offsets' crossing where the torus and the cone touch; at R0.1 it fails in the surface computation",
+  "fails": "call 2 (blend_dropping) refused: the blend failed (status 1001): failed: a step of the fillet executive failed (the error info says which): Fillet Surface Computation Failure"
+}
