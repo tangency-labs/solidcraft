@@ -943,6 +943,148 @@ fn a_watertight_mesh_keeps_its_volume_and_an_open_mesh_has_none() {
     assert!(close(&r["total"]["volume_mm3"], 1000.0 / 6.0, 1e-6), "{r}");
 }
 
+/// The perimeter of an ellipse of semi-axes `a` and `b` by the arithmetic-geometric mean, an exact
+/// method independent of the one measured.
+fn ellipse_perimeter(a: f64, b: f64) -> f64 {
+    let (mut x, mut y) = (a, b);
+    let (mut sum, mut power) = ((a * a - b * b) / 2.0, 0.5);
+    for _ in 0..8 {
+        let c = (x - y) / 2.0;
+        (x, y) = ((x + y) / 2.0, (x * y).sqrt());
+        power *= 2.0;
+        sum += power * c * c;
+    }
+    2.0 * PI * (a * a - sum) / x
+}
+
+/// A sketch ellipse measures its true length, alone and against a circle (#21129): 20 by 10 about
+/// the origin, 35 from the edge of a Ø10 circle at (60, 0); and 7 by 3 on the XZ plane, tilted.
+#[test]
+fn a_sketch_ellipse_measures_its_true_length() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let e = run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [20, 0], "minor_radius": 10}))["curves"][0].as_str().unwrap().to_string();
+    let c = run(&mut s, "sketch.circle.center", json!({"center": [60, 0], "radius": 5}))["curves"][0].as_str().unwrap().to_string();
+    let r = measure(&mut s, vec![json!({"type": "sketch_curve", "id": e})]);
+    assert!(close(&r["items"][0]["length_mm"], ellipse_perimeter(20.0, 10.0), 1e-6), "{r}");
+    let r = measure(&mut s, vec![json!({"type": "sketch_curve", "id": e}), json!({"type": "sketch_curve", "id": c})]);
+    assert!(close(&r["distance_mm"], 35.0, 1e-6), "{r}");
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    let tilted = run(&mut s, "sketch.ellipse", json!({"center": [1, 2], "major": [4.0, 2.0 + 40f64.sqrt()], "minor_radius": 3}));
+    let tilted = tilted["curves"][0].as_str().unwrap().to_string();
+    let r = measure(&mut s, vec![json!({"type": "sketch_curve", "id": tilted})]);
+    assert!(close(&r["items"][0]["length_mm"], ellipse_perimeter(7.0, 3.0), 1e-6), "{r}");
+}
+
+/// A sketch ellipse's distance to a line is the ellipse's own, not its drawn polyline's (#22981).
+/// The ellipse has semi-axes 500 and 100; the line has unit normal (cos 30°, sin 30°) at offset
+/// 500, so it lies 500 − √(500²·cos²30° + 100²·sin²30°) = 500 − √190000 from it (the ellipse's
+/// support function). The polyline's corners miss the touching point and read up to 0.26 mm far.
+/// Against a face, whose exact distance the ellipse can't give yet, the reply says it is
+/// approximate.
+#[test]
+fn a_sketch_ellipse_measures_its_exact_distance_to_a_line() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let e =
+        run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [500, 0], "minor_radius": 100}))["curves"][0].as_str().unwrap().to_string();
+    let (nx, ny) = (3f64.sqrt() / 2.0, 0.5);
+    let (foot, along) = ([500.0 * nx, 500.0 * ny], [-ny * 300.0, nx * 300.0]);
+    let line = run(&mut s, "sketch.line", json!({"points": [[foot[0] - along[0], foot[1] - along[1]], [foot[0] + along[0], foot[1] + along[1]]]}));
+    let line = line["curves"][0].as_str().unwrap_or_else(|| panic!("{line}")).to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let r = measure(&mut s, vec![json!({"type": "sketch_curve", "id": e}), json!({"type": "sketch_curve", "id": line})]);
+    let want = 500.0 - 190_000f64.sqrt();
+    assert!(close(&r["distance_mm"], want, 1e-9), "{r}: want {want}");
+    assert!(r.get("closest_exact").is_none(), "{r}");
+    let from = &r["from"];
+    let (x, y) = (from[0].as_f64().unwrap(), from[1].as_f64().unwrap());
+    assert!((x * x / 250_000.0 + y * y / 10_000.0 - 1.0).abs() < 1e-12, "{r}: the near point lies on the ellipse");
+    // The other way round reads the same.
+    let r = measure(&mut s, vec![json!({"type": "sketch_curve", "id": line}), json!({"type": "sketch_curve", "id": e})]);
+    assert!(close(&r["distance_mm"], want, 1e-9), "{r}: want {want}");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [600, -5, -5], "body_name": "Block"}));
+    let r = measure(&mut s, vec![json!({"type": "sketch_curve", "id": e}), json!({"type": "face", "body": "Block", "point": [600, 0, 0]})]);
+    assert!(close(&r["distance_mm"], 100.0, 0.5), "{r}");
+    assert_eq!(r["closest_exact"], false, "{r}");
+    assert!(r["closest_note"].as_str().is_some_and(|n| n.starts_with("approximate")), "{r}");
+}
+
+/// A sketch ellipse whose distance is the same all the way round can't have its search's bound
+/// closed within the split cap: a round ellipse of radius 10 against a circle of radius 20 about
+/// the same centre is 10 from it everywhere. The distance is still right, and the reply says it
+/// isn't proved, with how much lower it could be.
+#[test]
+fn a_sketch_ellipse_search_that_cannot_close_says_it_is_approximate() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let e = run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [10, 0], "minor_radius": 10}))["curves"][0].as_str().unwrap().to_string();
+    let c = run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+    let c = c["curves"][0].as_str().unwrap_or_else(|| panic!("{c}")).to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let r = measure(&mut s, vec![json!({"type": "sketch_curve", "id": e}), json!({"type": "sketch_curve", "id": c})]);
+    assert!(close(&r["distance_mm"], 10.0, 1e-9), "{r}");
+    assert_eq!(r["closest_exact"], false, "{r}");
+    assert!(r["closest_note"].as_str().is_some_and(|n| n.starts_with("approximate") && n.contains("mm less")), "{r}");
+}
+
+/// An arc 0.5e-3 rad short of a full turn is measured as an arc, not as the whole circle. The
+/// ellipse (semi-axes 10 and 4, centred at (5, 0)) comes nearest a whole circle of radius 20
+/// about the origin at (20, 0), 5 away; the arc's missing piece is centred there, so the arc
+/// comes nearest at an end, (20·cos 0.25e-3, ±20·sin 0.25e-3), and the distance is that end's
+/// to the ellipse (Eberly's), a little over 5. Exact.
+#[test]
+fn a_sketch_ellipse_against_an_arc_just_short_of_a_full_turn_measures_the_arc() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let e = run(&mut s, "sketch.ellipse", json!({"center": [5, 0], "major": [15, 0], "minor_radius": 4}))["curves"][0].as_str().unwrap().to_string();
+    let half: f64 = 0.25e-3;
+    let (c, sn) = (cad_geom::det::cos(half), cad_geom::det::sin(half));
+    let (start, end) = ([20.0 * c, 20.0 * sn], [20.0 * c, -20.0 * sn]);
+    let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": start, "end": end}));
+    let arc = arc["curves"][0].as_str().unwrap_or_else(|| panic!("{arc}")).to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let r = measure(&mut s, vec![json!({"type": "sketch_curve", "id": e}), json!({"type": "sketch_curve", "id": arc})]);
+    let ellipse = cad_geom::ellipse_distance::Ellipse {
+        center: cad_values::Vec3::new(5.0, 0.0, 0.0),
+        u: cad_values::Vec3::new(10.0, 0.0, 0.0),
+        v: cad_values::Vec3::new(0.0, 4.0, 0.0),
+    };
+    let tip = cad_values::Vec3::new(start[0], start[1], 0.0);
+    let want = cad_geom::vec_geom::Vec3Geom::dist(ellipse.nearest(tip), tip);
+    assert!(want > 5.0 + 1e-9, "{want}: the end is further than the whole circle's 5");
+    assert!(close(&r["distance_mm"], want, 1e-9), "{r}: want {want}");
+    assert!(r.get("closest_exact").is_none(), "{r}");
+}
+
+/// A measure whose ellipse search is cancelled stops promptly and says so. A round sketch
+/// ellipse against a concentric circle is the same distance all round, the search's slowest case
+/// (it runs to its split limit); with the watch over the work saying stop, the measure is
+/// refused as cancelled, well before the search could finish.
+#[test]
+fn a_cancelled_ellipse_measure_returns_promptly() {
+    struct Stop;
+    impl solidcraft_kernel::watch::Watch for Stop {
+        fn cancelled(&self) -> bool {
+            true
+        }
+        fn progress(&self, _stage: &'static str, _done: usize, _total: usize) {}
+    }
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let e = run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [10, 0], "minor_radius": 10}))["curves"][0].as_str().unwrap().to_string();
+    let c = run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+    let c = c["curves"][0].as_str().unwrap_or_else(|| panic!("{c}")).to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let items = json!({"items": [{"type": "sketch_curve", "id": e}, {"type": "sketch_curve", "id": c}]});
+    let started = std::time::Instant::now();
+    let r = solidcraft_kernel::watch::watching(std::sync::Arc::new(Stop), || s.execute("inspect.measure", &items));
+    let took = started.elapsed();
+    assert!(matches!(r, Err(crate::EngineError::Cancelled(_))), "{r:?}");
+    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+}
+
 /// #2668: a translated plate with an off-centre bore has a mass centre that moves away
 /// from the removed cylinder. Its volume, surface area and first moments are analytic.
 #[test]
@@ -965,4 +1107,17 @@ fn mass_properties_of_a_translated_plate_with_an_off_centre_bore() {
         assert!(close(&b["bbox"]["min"][i], lo, 1e-6), "{r}");
         assert!(close(&b["bbox"]["max"][i], hi, 1e-6), "{r}");
     }
+}
+
+/// #30971: a sketch spline isn't measured, and the refusal names it rather than listing "sketch
+/// curves" among what can be measured.
+#[test]
+fn a_sketch_spline_is_refused_by_name() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let spline = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, 0]]}));
+    let id = spline["created"]["curves"][0].as_str().unwrap_or_default().to_string();
+    assert!(!id.is_empty(), "{spline}");
+    let err = s.execute("inspect.measure", &json!({"items": [{"type": "sketch_curve", "id": id}]})).unwrap_err().to_string();
+    assert!(err.contains("a sketch spline can't be measured yet"), "{err}");
 }

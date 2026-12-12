@@ -1096,13 +1096,7 @@ fn line_symmetry_repro() -> Session {
 
 #[test]
 fn line_symmetry_preserves_independently_dimensioned_lengths() {
-    let mut s = new_sketch();
-    run(&mut s, "sketch.line", json!({"points": [[-3, 0], [-6, 4]], "ids": ["l"]}));
-    // The reverse direction and different length leave r on l's mirror in x = 0.
-    run(&mut s, "sketch.line", json!({"points": [[9, 8], [3, 0]], "ids": ["r"]}));
-    for (id, length) in [("l", 5.0), ("r", 10.0)] {
-        run(&mut s, "sketch.dimension", json!({"entities": [id], "type": "length", "value": length}));
-    }
+    let mut s = unequal_dimensioned_lines();
     let reply = run(&mut s, "sketch.constraint.symmetry", json!({"a": "l", "b": "r", "line": "y", "mode": "lines"}));
     // Two segments have eight freedoms. Two lengths and reflection remove four in total.
     assert_eq!(reply["sketch"]["solved"], true);
@@ -1115,6 +1109,108 @@ fn line_symmetry_preserves_independently_dimensioned_lengths() {
             assert!(p.dist(Vec2::new(x, y)) < 1e-6, "{id} moved to {p:?}");
         }
     }
+}
+
+/// Two lines on each other's mirror in x = 0, with lengths 5 and 10 dimensioned: their supporting
+/// lines can mirror, their ends cannot.
+fn unequal_dimensioned_lines() -> Session {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[-3, 0], [-6, 4]], "ids": ["l"]}));
+    // The reverse direction and different length leave r on l's mirror in x = 0.
+    run(&mut s, "sketch.line", json!({"points": [[9, 8], [3, 0]], "ids": ["r"]}));
+    for (id, length) in [("l", 5.0), ("r", 10.0)] {
+        run(&mut s, "sketch.dimension", json!({"entities": [id], "type": "length", "value": length}));
+    }
+    s
+}
+
+/// Why the symmetry was refused, having checked that the refusal left the design and its
+/// history as they were.
+fn symmetry_refusal(s: &mut Session, p: Value) -> String {
+    let before = (s.doc.to_json(), s.undo.len(), s.redo.len());
+    let refusal = refused(s, "sketch.constraint.symmetry", p.clone());
+    assert_eq!((s.doc.to_json(), s.undo.len(), s.redo.len()), before, "{p}: the refused call changed the design");
+    refusal
+}
+
+#[test]
+fn symmetry_of_two_lines_whose_ends_cannot_mirror_mirrors_the_lines() {
+    // #30210: without a mode the call mirrored the ends, which the two lengths rule out, and was
+    // refused, so the layout could not be made from the UI (it never sends a mode).
+    let mut s = unequal_dimensioned_lines();
+    let undo = s.undo.len();
+    let reply = run(&mut s, "sketch.constraint.symmetry", json!({"a": "l", "b": "r", "line": "y"}));
+    assert_eq!(reply["sketch"]["solved"], true);
+    assert!(reply["note"].as_str().is_some_and(|note| note.contains("ends")), "the reply says the lines were mirrored instead: {reply}");
+    assert_eq!(s.undo.len(), undo + 1);
+    let made: Vec<_> = sketch(&s).constraints.iter().filter(|c| ids(&reply["constraints"]).contains(&c.id)).map(|c| c.kind.clone()).collect();
+    assert!(matches!(made.as_slice(), [ConstraintKind::SymmetricLines { .. }]), "{made:?}");
+    // Nothing of the refused attempt stays: the design is the one asking for lines mode gives.
+    let mut asked = unequal_dimensioned_lines();
+    let asked_reply = run(&mut asked, "sketch.constraint.symmetry", json!({"a": "l", "b": "r", "line": "y", "mode": "lines"}));
+    assert_eq!(s.doc.to_json(), asked.doc.to_json());
+    assert!(asked_reply.get("note").is_none(), "a call that asked for lines mode has nothing to explain: {asked_reply}");
+}
+
+#[test]
+fn symmetry_of_two_lines_that_end_on_a_circle_mirrors_the_lines() {
+    // The layout of #30210: the lines end on a curve that is not itself symmetric about the
+    // axis, so they have different lengths and their ends cannot mirror.
+    let on_a_circle = || {
+        let mut s = new_sketch();
+        let c = ids(&run(&mut s, "sketch.circle.center", json!({"center": [2, 0], "radius": 10}))["curves"])[0].clone();
+        run(&mut s, "sketch.line", json!({"points": [[-4, 0], [-4, 8]], "ids": ["l"]}));
+        run(&mut s, "sketch.line", json!({"points": [[4, 0], [4, 9.8]], "ids": ["r"]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entities": [c, "l"]}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "r.end", "b": c}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "r.start", "b": "x"}));
+        s
+    };
+    symmetry_refusal(&mut on_a_circle(), json!({"a": "l", "b": "r", "line": "y", "mode": "endpoints"}));
+    let mut s = on_a_circle();
+    let reply = run(&mut s, "sketch.constraint.symmetry", json!({"a": "l", "b": "r", "line": "y"}));
+    assert_eq!(reply["sketch"]["solved"], true);
+    assert!(reply["note"].is_string(), "{reply}");
+    let sk = sketch(&s);
+    let (start, end) = line_ends(&sk, "r");
+    for p in [start, end] {
+        assert!((p.x - 4.0).abs() < 1e-6, "r left the mirror of l: {p:?}");
+    }
+    assert!(start.y.abs() < 1e-6 && (end.y - 96.0f64.sqrt()).abs() < 1e-6, "r still runs from the X axis to the circle: {start:?} {end:?}");
+}
+
+#[test]
+fn symmetry_of_points_or_circles_that_cannot_mirror_is_still_refused() {
+    let mut s = unequal_dimensioned_lines();
+    let [ca, cb] = [([-8, 8], 2), ([9, 3], 3)]
+        .map(|(center, radius)| ids(&run(&mut s, "sketch.circle.center", json!({"center": center, "radius": radius}))["curves"])[0].clone());
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l", "r", ca, cb]}));
+    for (a, b) in [("l.start", "r.start"), (ca.as_str(), cb.as_str())] {
+        symmetry_refusal(&mut s, json!({"a": a, "b": b, "line": "y"}));
+    }
+}
+
+#[test]
+fn symmetry_asked_to_mirror_ends_that_cannot_mirror_is_still_refused() {
+    let mut s = unequal_dimensioned_lines();
+    let refusal = symmetry_refusal(&mut s, json!({"a": "l", "b": "r", "line": "y", "mode": "endpoints"}));
+    assert!(refusal.contains("conflicts with the sketch"), "{refusal}");
+}
+
+#[test]
+fn symmetry_that_neither_mode_can_place_keeps_the_refusal_of_mirroring_the_ends() {
+    // The first line is fixed and the second is held level: neither its ends nor its supporting
+    // line can reach the mirror image.
+    let fixed = || {
+        let mut s = unequal_dimensioned_lines();
+        run(&mut s, "sketch.constraint.fix", json!({"entity": "l"}));
+        run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "r", "mode": "horizontal"}));
+        s
+    };
+    let ends = symmetry_refusal(&mut fixed(), json!({"a": "l", "b": "r", "line": "y", "mode": "endpoints"}));
+    let lines = symmetry_refusal(&mut fixed(), json!({"a": "l", "b": "r", "line": "y", "mode": "lines"}));
+    assert_ne!(ends, lines, "the two modes word their refusals alike, so this cannot tell which one is kept");
+    assert_eq!(symmetry_refusal(&mut fixed(), json!({"a": "l", "b": "r", "line": "y"})), ends);
 }
 
 #[test]

@@ -658,6 +658,26 @@ impl ModelState {
                 out.push(b.name.as_str());
             }
         }
+        if let Snap::Axis { axis, .. } = &o.snap
+            && let AxisRef::Target(AxisTarget::Geo { geo }) = axis.as_ref()
+        {
+            let body_name: Option<&str> = match geo {
+                crate::construct::GeoRef::Edge { at, name } => name
+                    .as_deref()
+                    .and_then(|n| crate::construct::named_edge_pick(self, *at, n).map(|(b, ..)| b))
+                    .or_else(|| crate::construct::saved_edge(self, *at, name).map(|(b, _)| b))
+                    .and_then(|b| self.body(&b))
+                    .map(|b| b.name.as_str()),
+                crate::construct::GeoRef::Face { .. } => crate::construct::face_pick(self, geo).ok().map(|(b, _)| b.name.as_str()),
+                crate::construct::GeoRef::PlacedEdge { body, .. } => self.body(body).map(|b| b.name.as_str()),
+                _ => None,
+            };
+            if let Some(name) = body_name
+                && !out.contains(&name)
+            {
+                out.push(name);
+            }
+        }
         out
     }
 }
@@ -901,6 +921,27 @@ impl RefShape {
             Snap::Edge { .. } => RefShape::Edge,
             Snap::Point { .. } | Snap::SketchPoint { .. } => RefShape::Point,
         }
+    }
+
+    /// The shape of a joint origin's snap against the current model state: a circular or arc edge
+    /// axis carrying a rim centre (`pick: Some(_)`) counts as [`RefShape::Round`] so `Insert`
+    /// accepts it while continuing to reject datum axes and straight edges.
+    pub fn of_in(st: &ModelState, snap: &Snap) -> RefShape {
+        if let Snap::Axis { axis, pick: Some(_), .. } = snap
+            && let AxisRef::Target(AxisTarget::Geo { geo: crate::construct::GeoRef::Edge { at, name } }) = axis.as_ref()
+        {
+            let found = name
+                .as_deref()
+                .and_then(|n| crate::construct::named_edge_pick(st, *at, n).map(|(b, e, _)| (b, e)))
+                .or_else(|| crate::construct::saved_edge(st, *at, name));
+            if let Some((body, edge)) = found
+                && let Some(b) = st.body(&body)
+                && solidcraft_kernel::edge_circle(&b.body, edge).is_some()
+            {
+                return RefShape::Round;
+            }
+        }
+        RefShape::of(snap)
     }
 }
 
@@ -1808,7 +1849,21 @@ fn axis_ref(doc: &Document, st: &ModelState, occurrence: u64, side: (u64, &[u64]
         }
         AxisRef::Target(AxisTarget::Geo { geo }) => {
             let ctx = crate::construct::Ctx { doc, vals: params.values(), st, depth: 0, component: comp };
-            crate::construct::line(&ctx, geo)
+            let (origin, dir) = crate::construct::line(&ctx, geo)?;
+            let offset = match geo {
+                crate::construct::GeoRef::Edge { at, name } => name
+                    .as_deref()
+                    .and_then(|n| crate::construct::named_edge_pick(st, *at, n).map(|(b, ..)| b))
+                    .or_else(|| crate::construct::saved_edge(st, *at, name).map(|(b, _)| b))
+                    .and_then(|b| st.body(&b))
+                    .and_then(|b| doc.model_body_offset(b)),
+                crate::construct::GeoRef::Face { .. } => crate::construct::face_pick(st, geo).ok().and_then(|(b, _)| doc.model_body_offset(b)),
+                _ => None,
+            };
+            Ok(match offset {
+                Some(m) => (apply_point(m, origin), apply_vector(m, dir)),
+                None => (origin, dir),
+            })
         }
     }
 }
@@ -4857,7 +4912,10 @@ pub use reach::ball_values_from_rotation_vector;
 
 #[path = "joints_face.rs"]
 mod face;
-pub use face::{between_face_pick, between_round_axis, end_faces, face_is_round, face_name_at, named_face_spot, pin_end, round_end_at};
+pub use face::{
+    between_face_pick, between_round_axis, end_faces, face_is_round, face_name_at, named_face_spot, pin_end, round_edge_axis_at, round_end_at,
+    round_ends_at, round_face_end_near,
+};
 #[path = "joints_relations.rs"]
 mod relations;
 
