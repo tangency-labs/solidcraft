@@ -1613,8 +1613,12 @@ fn curved_faces_to_the_chord_alone_take_far_fewer_triangles_no_farther_off() {
     let count = |w: &WeldedMesh, curved: bool| w.tri_face.iter().filter(|f| walls.contains(f) == curved).count();
     // the farthest any point of a wall facet stands off its own cylinder (#30363 review: the
     // centroid does not bound it). The radius from the axis is convex over the facet, so its
-    // largest is at a corner, and its least is the facet's projection onto the xy plane at
-    // its point nearest the axis; the facet's cylinder is the one its corners lie on.
+    // largest is at a corner. Its least is at the projected facet's point nearest the axis,
+    // which lies on one of its three projected sides, since the axis is outside the facet's
+    // projection: so the sides are measured, which also holds where the projection is a
+    // segment (two corners one above the other, as on a wall's vertical side), where a
+    // triangle's closest point would divide by zero. The facet's cylinder is the one its
+    // corners lie on.
     let off = |w: &WeldedMesh| {
         w.triangles
             .iter()
@@ -1626,7 +1630,8 @@ fn curved_faces_to_the_chord_alone_take_far_fewer_triangles_no_farther_off() {
                     [v.x, v.y, 0.0]
                 });
                 let radius = if (norm(a) - 600.0).abs() < (norm(a) - 600.75).abs() { 600.0 } else { 600.75 };
-                let nearest = norm(closest_on_triangle([0.0; 3], a, b, c));
+                let nearest = segment_distance(a, b).min(segment_distance(b, c)).min(segment_distance(c, a));
+                assert!(nearest.is_finite(), "facet {a:?} {b:?} {c:?}");
                 let farthest = norm(a).max(norm(b)).max(norm(c));
                 (radius - nearest).max(farthest - radius)
             })
@@ -1688,6 +1693,16 @@ fn dot3([px, py, pz]: [f64; 3], [qx, qy, qz]: [f64; 3]) -> f64 {
 
 fn norm(p: [f64; 3]) -> f64 {
     dot3(p, p).sqrt()
+}
+
+/// How far the origin is from the segment `p`..`q` (a point where they coincide).
+fn segment_distance(p: [f64; 3], q: [f64; 3]) -> f64 {
+    let d = sub3(q, p);
+    let len2 = dot3(d, d);
+    let along = if len2 > 0.0 { (-dot3(p, d) / len2).max(0.0).min(1.0) } else { 0.0 };
+    let [px, py, pz] = p;
+    let [dx, dy, dz] = d;
+    norm([px + along * dx, py + along * dy, pz + along * dz])
 }
 
 /// The point of triangle `abc` nearest `p`, by the Voronoi regions of its corners, edges and
