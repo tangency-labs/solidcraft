@@ -108,8 +108,8 @@
 use crate::blend::edge_support::FanParameter;
 use crate::blend::fillet_custom_solver::{
     face_owner, offset_compute_inward_vector, offset_evaluate_1st, offset_evaluate_point,
-    offset_local_point_solve, surface_global_point_solve, ConstantRadiusAssistedFs, InitialValues,
-    JacobianLoad, OffsetSurface, SurfaceId,
+    offset_local_point_solve, surface_global_point_solve, unique_surface_foot,
+    ConstantRadiusAssistedFs, InitialValues, JacobianLoad, OffsetSurface, SurfaceId,
 };
 use crate::blend::fillet_geom::p1::{
     FilStatus, FilletBrep, FilletGeomId, FilletSolverId, FilletVertexType,
@@ -119,7 +119,7 @@ use crate::blend::fillet_solver::p1::{
     seam_periods, wrap_closed_directions, FilletSolver, FilletSolverOps, FilletSphereSolveEnfo,
     OffsetSurfaceSlot, SeamDomain,
 };
-use crate::blend::fillet_solver::p3::StepSolveOutcome;
+use crate::blend::fillet_solver::p3::{law_station, StepSolveOutcome};
 use crate::blend::fillet_solver::p4::IntersectorSolver;
 use crate::blend::fillet_standard_solver::p1::SolverRails;
 use crate::blend::fillet_standard_solver::p1::{
@@ -136,7 +136,6 @@ use crate::error::blend::{BlendFailure, FilletSetUp, SolverFailure, TraceFailure
 use crate::error::{ignored, Failure, Result, SolidError};
 use crate::geom::extent1d::{Extent1d, ExtentNd};
 use crate::geom::extent2d::Extent2d;
-use crate::geom::geom_utility::p1::line_closest_point;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::local_solve_nd::{BoundaryHandler, EvalNFunctions, LocalSolveNd, NdSolution};
 use crate::geom::matrix::Matrix;
@@ -823,15 +822,23 @@ fn cr_initial_body<S: ConstantRadiusOps + ?Sized>(
                 srf2_guess_uv.x = g.x;
                 srf2_guess_uv.y = g.y;
             } else {
+                let base2_domain = base2.natural_uv_domain_with_nurb(k)?;
                 let sols = surface_global_point_solve(
                     k,
                     base2,
                     face_owner(brep.as_deref_mut(), base2_id),
-                    &base2.natural_uv_domain_with_nurb(k)?,
+                    &base2_domain,
                     pnt,
                     EFF_ZERO_SQ,
                 )?;
-                let [s] = *sols.as_slice() else {
+                let Some(s) = unique_surface_foot(
+                    k,
+                    base2,
+                    surface2.surface.is_periodic(),
+                    &base2_domain,
+                    &sols,
+                )?
+                else {
                     return Err(SolidError::blend_trace(
                         OP,
                         TraceFailure::NoSingleSurfaceFoot { count: sols.len() },
@@ -858,15 +865,22 @@ fn cr_initial_body<S: ConstantRadiusOps + ?Sized>(
             }
         } else {
             // use global solve
+            let base2_domain = base2.natural_uv_domain_with_nurb(k)?;
             let sols = surface_global_point_solve(
                 k,
                 base2,
                 face_owner(brep, base2_id),
-                &base2.natural_uv_domain_with_nurb(k)?,
+                &base2_domain,
                 pnt,
                 EFF_ZERO_SQ,
             )?;
-            if let [s] = *sols.as_slice() {
+            if let Some(s) = unique_surface_foot(
+                k,
+                base2,
+                surface2.surface.is_periodic(),
+                &base2_domain,
+                &sols,
+            )? {
                 srf2_guess_uv.x = s.x;
                 srf2_guess_uv.y = s.y;
             }
@@ -2279,15 +2293,10 @@ impl VariableRadiusFs {
                 SolverFailure::NoSingleCurveFoot { count: sols.len() },
             ));
         };
+        // A foot on or past the curve's end moves along the tangent there (upstream's
+        // `!ivl.contains_value(fillet_edge_t, -EFF_ZERO)` block, shared with `StepSolve`).
         let drop_t = sol.start.param(0)?;
-        let mut fillet_edge_t = drop_t;
-
-        if !ivl.contains_value(fillet_edge_t, -EFF_ZERO) {
-            // Neg tol: return False for on boundary
-            let pv = curve.evaluate(k, fillet_edge_t, 1, true, true)?;
-            let param_extension = line_closest_point(at3(&pv, 0, OP)?, at3(&pv, 1, OP)?, pnt);
-            fillet_edge_t += param_extension;
-        }
+        let fillet_edge_t = law_station(k, &curve, drop_t, pnt)?;
 
         let mut tsect = TsectPnt::new();
         if let Some(slot) = tsect.user_doubles.first_mut() {
@@ -2459,6 +2468,28 @@ impl FilletSolverOps for VariableRadiusFs {
             f,
             jacobian,
         )
+    }
+
+    /// The law's slope times the first rail's orientation at the law parameter
+    /// [`VariableRadiusFs::load_jacobian`] reads, the unknown it adds last: the first
+    /// offset's rate along it (that offset is `r(t)` times the orientation).
+    fn first_offset_rate(
+        &mut self,
+        _k: &Kernel,
+        x: &[f64],
+        num_parameters: usize,
+    ) -> Result<Option<(usize, f64)>> {
+        let Some(column) = num_parameters.checked_sub(1) else {
+            return Ok(None);
+        };
+        let Some(&t) = x.get(column) else {
+            return Ok(None);
+        };
+        let [_, slope, _] = self
+            .law
+            .evaluate(t, &self.law_interval, self.law_orientation)?;
+        let [o0, _] = self.curve_based.solver.orientations;
+        Ok(Some((column, slope * o0)))
     }
 
     /// `SmVariableRadiusFS::LoadInitialValues` ([`VariableRadiusFs::load_initial_values`]).
@@ -2717,6 +2748,91 @@ impl CircularCrossSectionFsg {
         };
         *center_line = b;
         r
+    }
+    /// Refines a circular skin at a collapsed end until its full fitting domain
+    /// meets the radius tolerance about the traced centre line. Knot insertion
+    /// leaves the input rails' geometry unchanged. A trial is installed only
+    /// after it passes the bound. If no refinement passes, keep the original fit.
+    pub(crate) fn create_radius_checked_skin(
+        &self,
+        k: &Kernel,
+        tolerance: f64,
+        radius: f64,
+        centre: &mut BSplineCurve,
+        rails: [&mut BSplineCurve; 2],
+    ) -> Result<BSplineSurface> {
+        use crate::blend::fillet_intersector::round_within_radius;
+        const FIT: &str = "blend::fillet_standard_solver::p2::create_radius_checked_skin";
+        let [left, right] = rails;
+        let trial = |cl: &mut BSplineCurve, a: &mut BSplineCurve, b: &mut BSplineCurve| {
+            self.create_surface(k, tolerance, FilletSolverType::ConstRadius, cl, a, b)
+        };
+        let span = left.natural_interval();
+        let collapsed = !self.approximate_arcs
+            && !self.mirror
+            && !self.complement
+            && [span.min(), span.max()].into_iter().any(|t| {
+                left.evaluate_point(t)
+                    .ok()
+                    .zip(right.evaluate_point(t).ok())
+                    .is_some_and(|(a, b)| a.distance(b) < tolerance)
+            });
+        if !collapsed {
+            return trial(centre, left, right);
+        }
+        // Start each fit from the same curves, before the skin synchronizes
+        // knots or moves a shared endpoint.
+        let [source, a, b] = [centre.copy(), left.copy(), right.copy()];
+        let original = trial(centre, left, right)?;
+        let radius_check = |skin: &BSplineSurface, cl: &BSplineCurve| match round_within_radius(
+            k, skin, cl, radius, tolerance,
+        ) {
+            Ok(within) => Ok(Some(within)),
+            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
+            Err(_) => Ok(None),
+        };
+        if radius_check(&original, centre)? == Some(true) {
+            return Ok(original);
+        }
+        for parts in [2_u32, 4] {
+            k.check_cancelled(FIT)?;
+            let refit = || -> Result<_> {
+                let mut cl = source.copy();
+                let [mut a, mut b] = [a.copy(), b.copy()];
+                for rail in [&mut a, &mut b] {
+                    let (knots, _) = rail.knots(None)?;
+                    for pair in knots.windows(2) {
+                        let [first, last] = *pair else {
+                            continue;
+                        };
+                        for i in 1..parts {
+                            let t = first + (last - first) * f64::from(i) / f64::from(parts);
+                            if t > first && t < last {
+                                rail.insert_one_knot(t, 1)?;
+                            }
+                        }
+                    }
+                }
+                let skin = trial(&mut cl, &mut a, &mut b)?;
+                Ok((skin, cl, a, b))
+            };
+            match refit() {
+                Ok((skin, cl, a, b)) => {
+                    if radius_check(&skin, &cl)? == Some(true) {
+                        *centre = cl;
+                        *left = a;
+                        *right = b;
+                        return Ok(skin);
+                    }
+                }
+                Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                    return Err(e)
+                }
+                _ => {}
+            }
+        }
+        k.check_cancelled(FIT)?;
+        Ok(original)
     }
 }
 
@@ -3531,6 +3647,27 @@ impl CircularCrossSectionFsg {
         if sweep || revolve {
             return Ok(None);
         }
+        // a ball of one radius between a plane and a wall pushed straight out of it: the
+        // round on the profile's own parameter, its rows in closed form and its edges one
+        // compact spline each (`fillet_section::wall_plane`); anything else as before
+        let [uv_a, uv_b] = uv;
+        if law_curves.is_none() && solver_type == FilletSolverType::ConstRadius {
+            use crate::blend::fillet_section::wall_plane::wall_and_plane_round;
+            match wall_and_plane_round(
+                k,
+                approx_tol_3d,
+                center_line,
+                [&mut *rail1, &mut *rail2],
+                bases,
+                [&mut *uv_a, &mut *uv_b],
+                radius,
+            ) {
+                Ok(Some(s)) => return Ok(Some(s)),
+                Err(e) if e.is_cancelled() => return Err(e),
+                Ok(None) | Err(_) => {}
+            }
+        }
+        let uv = [uv_a, uv_b];
         let mut gn = GnSectionFsg::circle(arcs);
         let law_round = law_curves
             .as_ref()
@@ -3591,9 +3728,9 @@ impl super::p1::LinearCrossSectionFsg {
         use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
         use crate::surface::surface::SurfaceKind;
         let [rail1, rail2] = rails;
-        // a centre line or a rail of no length: the stations along it are one (a
-        // cylinder's rim chamfered by its radius, a cone to its apex: built as before, a
-        // traced net the blend definition ledger lists, #17875)
+        // a centre line or a rail of no length: the stations along it are one, built as
+        // before (a cylinder's rim chamfered by its radius is the circle class's cone and
+        // keeps its definition there, #17875)
         if center_line.is_degenerate(k, approx_tol_3d, None)?
             || rail1.is_degenerate(k, approx_tol_3d, None)?
             || rail2.is_degenerate(k, approx_tol_3d, None)?
@@ -4357,6 +4494,44 @@ mod tests {
             3,
             false,
         )
+    }
+
+    #[test]
+    fn a_collapsed_round_keeps_the_original_fit_when_no_radius_bound_passes() {
+        let k = Kernel::default();
+        let fsg = CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        };
+        let tolerance = 4e-5;
+        let radius = 2.0;
+        let mut centre = line(p(0.0, 0.0, 0.0), p(0.0, 0.0, 1.0));
+        let mut left = line(p(1.0, 0.0, 0.0), p(1.0, 0.0, 1.0));
+        let mut right = line(p(1.0, 0.0, 0.0), p(0.0, 1.0, 1.0));
+        let mut original_centre = centre.copy();
+        let original = fsg
+            .create_surface(
+                &k,
+                tolerance,
+                FilletSolverType::ConstRadius,
+                &mut original_centre,
+                &mut left.copy(),
+                &mut right.copy(),
+            )
+            .unwrap();
+        assert!(!crate::blend::fillet_intersector::round_within_radius(
+            &k,
+            &original,
+            &original_centre,
+            radius,
+            tolerance
+        )
+        .unwrap());
+
+        let result = fsg
+            .create_radius_checked_skin(&k, tolerance, radius, &mut centre, [&mut left, &mut right])
+            .unwrap();
+        assert_eq!(result.gw_nurb().unwrap(), original.gw_nurb().unwrap());
     }
 
     /// A rolling-ball corner: z = 0 (normal +z, offset up) and y = 0 (normal -y,

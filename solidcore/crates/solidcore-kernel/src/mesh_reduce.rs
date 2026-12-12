@@ -1,7 +1,8 @@
 //! Persistent indexed-mesh reduction, independent of display tessellation.
 //!
 //! Interior edge collapses preserve manifold connectivity, open boundaries,
-//! sharp creases and per-corner normal seams. A spatial guard rejects new
+//! sharp creases and per-corner normal seams. A vertex inside a sharp crease
+//! moves only onto its neighbour along that crease; crease ends and corners stay. A spatial guard rejects new
 //! intersections and refuses to change an already intersecting local patch.
 //! Ill-conditioned candidates are rejected. The result may exceed the target.
 //! No sampled or certified geometric error bound is claimed.
@@ -577,6 +578,47 @@ fn score(
     Some((cost.to_bits(), dot(delta, delta).to_bits(), to))
 }
 
+// A crease vertex slides onto `to` only where the crease runs on nearly
+// straight through it, so a crease that turns (a rounded corner, the start of
+// a fillet) keeps its shape. The limit matches the replacement-face turn limit.
+fn straight_crease(from: usize, to: usize, ends: [usize; 2], positions: &[[f64; 3]]) -> bool {
+    let other = if ends[0] == to { ends[1] } else { ends[0] };
+    let direction = |a: usize, b: usize| {
+        let (a, b) = (positions.get(a)?, positions.get(b)?);
+        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let length = dot(d, d).sqrt();
+        (length.is_finite() && length > 0.0).then(|| d.map(|x| x / length))
+    };
+    direction(other, from)
+        .zip(direction(from, to))
+        .is_some_and(|(a, b)| dot(a, b) > MIN_REPLACEMENT_NORMAL_DOT)
+}
+
+// Replace `old` by `new` among a crease vertex's crease neighbours. A crease
+// that has closed onto itself fixes the vertex.
+fn relink_crease(
+    crease: &mut [Option<[usize; 2]>],
+    protected: &mut [bool],
+    vertex: usize,
+    old: usize,
+    new: usize,
+) -> Option<()> {
+    let slot = crease.get_mut(vertex)?;
+    let Some(ends) = slot else {
+        return Some(());
+    };
+    for end in ends.iter_mut() {
+        if *end == old {
+            *end = new;
+        }
+    }
+    if ends[0] == ends[1] || ends.contains(&vertex) {
+        *slot = None;
+        *protected.get_mut(vertex)? = true;
+    }
+    Some(())
+}
+
 fn queue_vertex(
     work: &mut Work,
     queued: &mut [QueueState],
@@ -596,8 +638,9 @@ fn queue_vertex(
 /// Reduce a persistent mesh with topology, crease, seam and crossing guards.
 ///
 /// `corner_normals`, when supplied, has exactly one finite vector per index.
-/// After exact repeated facets are removed, the target is a lower limit for edge
-/// collapses: a collapse that would pass it is not performed.
+/// After exact repeated facets are removed, edge collapses stop at or below the
+/// target. Each interior edge collapse removes two triangles, so the final
+/// collapse can leave one fewer triangle than requested.
 /// The result can contain more triangles than requested, including the unchanged
 /// input, when the conservative restrictions prevent further collapses.
 ///
@@ -648,7 +691,8 @@ pub fn reduce_mesh_with_cancel(
     let original_triangles = indices.len() / 3;
     check_cancel(&mut cancel)?;
     let topology::PreparedTopology {
-        protected,
+        mut protected,
+        mut crease,
         retained,
         triangles,
         closed,
@@ -757,8 +801,10 @@ pub fn reduce_mesh_with_cancel(
         let links = link
             .links()
             .ok_or_else(|| invariant("invalid vertex star size"))?;
+        let along = crease.get(vertex).copied().flatten();
         let Some(cost) = links
             .iter()
+            .filter(|&&(to, _)| along.is_none_or(|ends| ends.contains(&to)))
             .filter_map(|&(to, _)| score(vertex, to, positions, &quadrics, origin))
             .min()
         else {
@@ -771,7 +817,9 @@ pub fn reduce_mesh_with_cancel(
     let mut neighbours = buffer(MAX_STAR)?;
     check_cancel(&mut cancel)?;
     let mut attempts = 0usize;
-    while remaining >= target_triangles.saturating_add(2) {
+    // The target is a triangle budget. An interior collapse removes two faces,
+    // so permit the last legal collapse when only one triangle over budget.
+    while remaining > target_triangles && remaining >= 2 {
         if attempts % 256 == 0 {
             check_cancel(&mut cancel)?;
         }
@@ -798,10 +846,12 @@ pub fn reduce_mesh_with_cancel(
         let links = from_star
             .links()
             .ok_or_else(|| invariant("invalid vertex star size"))?;
+        let along = crease.get(from).copied().flatten();
         neighbours.clear();
         neighbours.extend(
             links
                 .iter()
+                .filter(|&&(to, _)| along.is_none_or(|ends| ends.contains(&to)))
                 .filter_map(|&(to, _)| score(from, to, positions, &quadrics, origin)),
         );
         neighbours.sort_unstable();
@@ -811,6 +861,9 @@ pub fn reduce_mesh_with_cancel(
                 queue_vertex(&mut pending, &mut queued, &mut ticket, from, next)
                     .ok_or_else(|| invalid("mesh reduction work queue overflow"))?;
                 break;
+            }
+            if along.is_some_and(|ends| !straight_crease(from, to, ends, positions)) {
+                continue;
             }
             let Some(merged) = quadrics.get(from).and_then(|a| a.merge(quadrics.get(to)?)) else {
                 continue;
@@ -824,6 +877,14 @@ pub fn reduce_mesh_with_cancel(
             *quadrics
                 .get_mut(to)
                 .ok_or_else(|| invalid("invalid retained vertex"))? = merged;
+            if let Some(ends) = along {
+                // The crease edge `from`-`other` becomes `to`-`other`.
+                let other = if ends[0] == to { ends[1] } else { ends[0] };
+                for (vertex, old, new) in [(to, from, other), (other, from, to)] {
+                    relink_crease(&mut crease, &mut protected, vertex, old, new)
+                        .ok_or_else(|| invalid("invalid crease vertex"))?;
+                }
+            }
             let affected = std::mem::take(
                 mesh.incident
                     .get_mut(from)
@@ -1174,6 +1235,31 @@ mod tests {
     }
 
     #[test]
+    fn reduction_reaches_the_budget_when_triangle_parity_differs() {
+        let mut positions = vec![
+            [0., 0., 0.],
+            [2., 0., 0.],
+            [2., 2., 0.],
+            [0., 2., 0.],
+            [1., 1., 0.],
+        ];
+        let mut faces = vec![0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4];
+        let even = reduce_mesh(&positions, &faces, None, 3).unwrap();
+        assert_eq!(even.reduced_triangles, 2);
+        assert_eq!(area(&even.positions, &even.indices), 4.0);
+        assert!(!even.closed);
+
+        // A disconnected, protected triangle changes the parity but adds no
+        // eligible collapse. The square fan must still lose two faces.
+        positions.extend([[4., 0., 0.], [6., 0., 0.], [4., 1., 0.]]);
+        faces.extend([5, 6, 7]);
+        let odd = reduce_mesh(&positions, &faces, None, 4).unwrap();
+        assert_eq!(odd.reduced_triangles, 3);
+        assert_eq!(area(&odd.positions, &odd.indices), 5.0);
+        assert!(!odd.closed);
+    }
+
+    #[test]
     fn tilted_planar_grid_reduces_and_keeps_its_plane() {
         let (mut positions, indices) = grid(8);
         for p in &mut positions {
@@ -1248,6 +1334,125 @@ mod tests {
         let mut bad = positions;
         bad[0][0] = f64::NAN;
         assert!(reduce_mesh(&bad, &indices, None, 0).is_err());
+    }
+
+    fn volume(positions: &[[f64; 3]], indices: &[u32]) -> f64 {
+        indices
+            .chunks_exact(3)
+            .map(|t| {
+                let [a, b, c] = [0, 1, 2].map(|k| positions[t[k] as usize]);
+                (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+                    + a[2] * (b[0] * c[1] - b[1] * c[0]))
+                    / 6.0
+            })
+            .sum()
+    }
+
+    // A closed n-by-n-by-n cube whose six faces are welded square grids.
+    fn grid_cube(n: u32) -> (Vec<[f64; 3]>, Vec<u32>) {
+        let mut positions = Vec::new();
+        let mut index = std::collections::HashMap::new();
+        let mut indices = Vec::new();
+        let mut vertex = |p: [u32; 3]| {
+            *index.entry(p).or_insert_with(|| {
+                positions.push(p.map(f64::from));
+                positions.len() as u32 - 1
+            })
+        };
+        for axis in 0..3 {
+            for side in [0, n] {
+                let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                for i in 0..n {
+                    for j in 0..n {
+                        let at = |di: u32, dj: u32| {
+                            let mut p = [0; 3];
+                            p[axis] = side;
+                            p[u] = i + di;
+                            p[v] = j + dj;
+                            p
+                        };
+                        let quad = [at(0, 0), at(1, 0), at(1, 1), at(0, 1)].map(&mut vertex);
+                        let [a, b, c, d] = if side == n {
+                            quad
+                        } else {
+                            [quad[0], quad[3], quad[2], quad[1]]
+                        };
+                        indices.extend([a, b, c, a, c, d]);
+                    }
+                }
+            }
+        }
+        (positions, indices)
+    }
+
+    #[test]
+    fn vertices_inside_a_straight_crease_slide_along_it() {
+        // Every edge vertex of the cube lies inside a crease. Kept fixed, they left
+        // 12 * (n - 1) + 8 vertices and at least twice that many triangles.
+        let n = 8;
+        let (positions, indices) = grid_cube(n);
+        let fixed_floor = 2 * (12 * (n as usize - 1) + 8) - 4;
+        let reduced = reduce_mesh(&positions, &indices, None, 12).unwrap();
+        assert!(reduced.closed);
+        assert!(
+            reduced.reduced_triangles < fixed_floor / 2,
+            "{} triangles",
+            reduced.reduced_triangles
+        );
+        let expected = f64::from(n * n * n);
+        assert!((volume(&reduced.positions, &reduced.indices) - expected).abs() < 1e-9);
+        // The eight corners stay and nothing leaves the cube's surface.
+        for corner in 0..8u32 {
+            let p = [corner & 1, (corner >> 1) & 1, corner >> 2].map(|b| f64::from(b * n));
+            assert!(reduced.positions.contains(&p));
+        }
+        let on_surface = |p: &[f64; 3]| p.iter().any(|&x| x == 0.0 || x == f64::from(n));
+        assert!(reduced.positions.iter().all(on_surface));
+    }
+
+    #[test]
+    fn a_crease_that_turns_at_a_vertex_keeps_that_vertex() {
+        // A 16-sided prism with subdivided sides: the side faces meet below the
+        // sharp-edge angle, so each rim vertex lies inside the rim crease, which
+        // turns 22.5 degrees there.
+        let (sides, rings) = (16u32, 6u32);
+        let mut positions = Vec::new();
+        for k in 0..=rings {
+            for i in 0..sides {
+                let a = std::f64::consts::TAU * f64::from(i) / f64::from(sides);
+                positions.push([10.0 * det::cos(a), 10.0 * det::sin(a), f64::from(k)]);
+            }
+        }
+        let ring = |k: u32, i: u32| k * sides + i % sides;
+        let mut indices = Vec::new();
+        for k in 0..rings {
+            for i in 0..sides {
+                let [a, b, c, d] = [
+                    ring(k, i),
+                    ring(k, i + 1),
+                    ring(k + 1, i + 1),
+                    ring(k + 1, i),
+                ];
+                indices.extend([a, b, c, a, c, d]);
+            }
+        }
+        let bottom = positions.len() as u32;
+        positions.push([0.0, 0.0, 0.0]);
+        let top = bottom + 1;
+        positions.push([0.0, 0.0, f64::from(rings)]);
+        for i in 0..sides {
+            indices.extend([bottom, ring(0, i + 1), ring(0, i)]);
+            indices.extend([top, ring(rings, i), ring(rings, i + 1)]);
+        }
+        let before = volume(&positions, &indices);
+        let reduced = reduce_mesh(&positions, &indices, None, 4).unwrap();
+        assert!(reduced.reduced_triangles < indices.len() / 3);
+        for i in 0..sides {
+            for k in [0, rings] {
+                assert!(reduced.positions.contains(&positions[ring(k, i) as usize]));
+            }
+        }
+        assert!((volume(&reduced.positions, &reduced.indices) - before).abs() < 1e-9);
     }
 
     #[test]
@@ -1613,5 +1818,65 @@ mod tests {
         let old_volume: f64 = old_six / 6.;
         assert_eq!(plain.value().to_bits(), old_volume.to_bits());
         assert_eq!(certified.value().to_bits(), old_volume.to_bits());
+    }
+
+    #[test]
+    fn triangle_solid_angle_is_an_octant_from_the_corner_and_none_on_the_triangle() {
+        use crate::math::Vec3;
+        use volume::triangle_solid_angle as angle;
+        let pi = std::f64::consts::PI;
+        // The octant's face seen from the origin, behind its normal: an eighth of the sphere.
+        let octant = [
+            Vec3::new(1., 0., 0.),
+            Vec3::new(0., 1., 0.),
+            Vec3::new(0., 0., 1.),
+        ];
+        let behind = angle(octant, Vec3::new(0., 0., 0.)).unwrap_or(f64::NAN);
+        assert!((behind - pi / 2.).abs() < 1e-12, "{behind}");
+        let front = angle(octant, Vec3::new(1., 1., 1.)).unwrap_or(f64::NAN);
+        assert!(front < 0. && front > -2. * pi, "{front}");
+        // A triangle in z = 0: contact inside, on the rim and at a corner has no angle; a point
+        // beside it in its plane sees it edge-on.
+        let flat = [
+            Vec3::new(0., 0., 0.),
+            Vec3::new(2., 0., 0.),
+            Vec3::new(0., 2., 0.),
+        ];
+        assert_eq!(angle(flat, Vec3::new(0.5, 0.5, 0.)), None);
+        assert_eq!(angle(flat, Vec3::new(1., 0., 0.)), None);
+        assert_eq!(angle(flat, Vec3::new(0., 0., 0.)), None);
+        assert_eq!(angle(flat, Vec3::new(3., 3., 0.)), Some(0.));
+        // A slanted triangle's edge midpoint is on it, though the rounded angle formula's
+        // denominator comes out 1.1e-13 there, not 0 (#27143 review).
+        let slanted = [
+            Vec3::new(5., 7., -2.),
+            Vec3::new(4., -8., 4.),
+            Vec3::new(1., -6., 5.),
+        ];
+        assert_eq!(angle(slanted, Vec3::new(4.5, -0.5, 1.)), None);
+        assert_eq!(angle(slanted, Vec3::new(6., 22., -8.)), Some(0.));
+        // A triangle with no area is a segment: on it, beside it on its line, beside it in a plane.
+        let needle = [
+            Vec3::new(0., 0., 0.),
+            Vec3::new(2., 2., 2.),
+            Vec3::new(1., 1., 1.),
+        ];
+        assert_eq!(angle(needle, Vec3::new(0.5, 0.5, 0.5)), None);
+        assert_eq!(angle(needle, Vec3::new(3., 3., 3.)), Some(0.));
+        assert_eq!(angle(needle, Vec3::new(0., 1., 0.)), Some(0.));
+        // Just off the triangle's middle, nearly a half sphere, by side.
+        let above = angle(flat, Vec3::new(0.5, 0.5, 1e-9)).unwrap_or(f64::NAN);
+        let below = angle(flat, Vec3::new(0.5, 0.5, -1e-9)).unwrap_or(f64::NAN);
+        assert!(
+            above < -2. * pi + 1e-6 && below > 2. * pi - 1e-6,
+            "{above} {below}"
+        );
+        // Each face of a tetrahedron turned out sums to a full turn from a point inside it.
+        let [o, x, y, z] = [Vec3::new(0., 0., 0.), octant[0], octant[1], octant[2]];
+        let faces = [[o, y, x], [o, x, z], [o, z, y], [x, y, z]];
+        let inside = Vec3::new(0.2, 0.2, 0.2);
+        let turns = volume::winding_number(faces, inside);
+        assert!((turns - 1.).abs() < 1e-12, "{turns}");
+        assert!(volume::winding_number(faces, Vec3::new(2., 2., 2.)).abs() < 1e-12);
     }
 }

@@ -49,15 +49,15 @@
 //! [`Drawing::from_json`] reads a drawing in this order: at most [`MAX_DRAWING_BYTES`] of text,
 //! the family's format check, every number in range, the upgrade, the typed record with its views,
 //! dimensions, balloons, images and notes by id, then [`Drawing::validate`] and each image's file
-//! ([`Drawing::check_image_files`]); [`Drawing::from_value`] the same from the format check on.
+//! ([`Drawing::read_image_files`]); [`Drawing::from_value`] the same from the format check on.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile};
@@ -80,9 +80,12 @@ pub mod dimension;
 pub mod fields;
 mod fill;
 pub mod fold;
+pub mod gdt;
+pub mod hardware_callout;
 pub mod hatch;
 pub mod hole_callout;
 pub mod image;
+pub mod length_format;
 pub mod line_maths;
 pub mod measure;
 mod newer;
@@ -109,6 +112,7 @@ use centre_line::CentreLine;
 use centre_mark::CentreMark;
 use dimension::Dimension;
 use image::{ImageFile, SheetImage};
+use length_format::LengthFormat;
 use note::{Anchor, Note};
 use symbol::{PlacedSymbol, Symbol};
 use table::SheetTable;
@@ -133,6 +137,11 @@ pub const DEFAULT_DPI: f64 = 300.0;
 pub const MIN_DPI: f64 = 25.0;
 /// The highest resolution a sheet may ask for.
 pub const MAX_DPI: f64 = 2400.0;
+/// The height a dimension's capitals are set at on paper, in millimetres, unless the drawing sets
+/// another ([`Drawing::text_height`]) or the dimension does ([`dimension::Dimension::text_height`]).
+pub const DEFAULT_TEXT_MM: f64 = 3.5;
+/// The heights a drawing's text may be set at, in millimetres on paper.
+pub const TEXT_HEIGHT_MM: std::ops::RangeInclusive<f64> = 1.0..=50.0;
 
 /// When a drawing's views follow what they draw.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +177,10 @@ pub struct Drawing {
     pub properties: Arc<Metadata>,
     #[serde(default)]
     pub units: Units,
+    /// How a dimension writes its length: a decimal, or fractional inches where the unit is the
+    /// inch. Saved only when it isn't the decimal.
+    #[serde(default, skip_serializing_if = "LengthFormat::is_default")]
+    pub length_format: LengthFormat,
     /// First or third angle: what every projected view shows, and the title block's symbol.
     #[serde(default)]
     pub projection: Projection,
@@ -183,6 +196,16 @@ pub struct Drawing {
     /// ([`Drawing::resolve_view`]). Always written, so a later default can't change an old drawing.
     #[serde(default)]
     pub line_group: LineGroup,
+    /// The height of a dimension's capitals on paper, in millimetres, unless the dimension sets its
+    /// own ([`dimension::Dimension::text_height`]); a note's height is its own ([`note::Note::cap_mm`]).
+    /// Always written, so a later default can't change an old drawing.
+    #[serde(default = "default_text_mm")]
+    pub text_height: f64,
+    /// Whether its views draw tangent edges unless a view chooses ([`Drawing::resolve_view`]). None:
+    /// the built-in default, hide. Saved only when chosen, so a template can carry the choice into
+    /// every drawing made from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tangent_edges: Option<crate::drawing_view::TangentEdges>,
     /// How its views' letters are given ([`Drawing::give_letter`]). Saved only when it isn't the default.
     #[serde(default, skip_serializing_if = "ViewLetters::is_default")]
     pub view_letters: ViewLetters,
@@ -220,6 +243,15 @@ pub struct Drawing {
     /// Where its symbols sit: each on a sheet, a view or a view's model, as a note is.
     #[serde(default, skip_serializing_if = "ById::is_empty")]
     pub placed_symbols: ById<PlacedSymbol>,
+    /// ISO or ASME for its GD&T, once chosen ([`Drawing::gdt_standard_in_use`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gdt_standard: Option<solidcraft_geom::gdt::Standard>,
+    /// Its feature control frames, by id ([`gdt`]).
+    #[serde(default, skip_serializing_if = "ById::is_empty")]
+    pub feature_frames: ById<gdt::FeatureFrame>,
+    /// Its datum features, by id ([`gdt`]).
+    #[serde(default, skip_serializing_if = "ById::is_empty")]
+    pub datum_features: ById<gdt::DatumFeature>,
     /// Behind an `Arc` as the sheets are, so an undo step shares it while it doesn't change.
     #[serde(default, skip_serializing_if = "no_revisions")]
     pub revisions: Arc<RevisionRecord>,
@@ -249,11 +281,14 @@ const RECORD_FIELDS: &[&str] = &[
     "sources",
     "properties",
     "units",
+    "length_format",
     "projection",
     "updates",
     "language",
     "font",
     "line_group",
+    "text_height",
+    "tangent_edges",
     "view_letters",
     "sheets",
     "views",
@@ -270,6 +305,9 @@ const RECORD_FIELDS: &[&str] = &[
     "centre_lines",
     "symbols",
     "placed_symbols",
+    "gdt_standard",
+    "feature_frames",
+    "datum_features",
     "revisions",
     // Where image files, placements and logos are set aside (`image::set_aside`).
     "image_files",
@@ -430,6 +468,10 @@ pub struct OnSheet {
     pub fills: Vec<u64>,
     /// The symbols placed on it and in its views.
     pub placed_symbols: Vec<u64>,
+    /// The feature control frames in its views.
+    pub feature_frames: Vec<u64>,
+    /// The datum features in its views.
+    pub datum_features: Vec<u64>,
 }
 
 impl OnSheet {
@@ -447,11 +489,17 @@ impl OnSheet {
             && self.sketches.is_empty()
             && self.fills.is_empty()
             && self.placed_symbols.is_empty()
+            && self.feature_frames.is_empty()
+            && self.datum_features.is_empty()
     }
 }
 
 fn default_dpi() -> f64 {
     DEFAULT_DPI
+}
+
+fn default_text_mm() -> f64 {
+    DEFAULT_TEXT_MM
 }
 
 impl Drawing {
@@ -489,11 +537,14 @@ impl Drawing {
             sources: Vec::new(),
             properties: Arc::default(),
             units: Units::default(),
+            length_format: LengthFormat::default(),
             projection: Projection::default(),
             updates: Updates::default(),
             language: language.into(),
             font: String::new(),
             line_group: LineGroup::DEFAULT,
+            text_height: DEFAULT_TEXT_MM,
+            tangent_edges: None,
             view_letters: ViewLetters::default(),
             sheets: vec![Arc::new(first)],
             views: Vec::new(),
@@ -507,6 +558,9 @@ impl Drawing {
             centre_lines: ById::default(),
             symbols: ById::default(),
             placed_symbols: ById::default(),
+            gdt_standard: None,
+            feature_frames: ById::default(),
+            datum_features: ById::default(),
             revisions: Arc::default(),
             newer_file: None,
             load_warnings: Vec::new(),
@@ -679,6 +733,8 @@ impl Drawing {
         d.patterns.sort_by_key(|record| record.id);
         d.symbols.put_in_order();
         d.placed_symbols.put_in_order();
+        d.feature_frames.put_in_order();
+        d.datum_features.put_in_order();
         d.validate().map_err(damaged)?;
         for index in 0..d.sketches.len() {
             let sheet = d.sketch_sheet(&d.sketches[index]).and_then(|id| d.sheets.iter().find(|sheet| sheet.id == id));
@@ -690,7 +746,7 @@ impl Drawing {
             record.sketch.validate_spline_handles().map_err(damaged)?;
         }
         d.validate().map_err(damaged)?;
-        d.check_image_files().map_err(damaged)?;
+        d.read_image_files().map_err(damaged)?;
         Ok(d)
     }
 
@@ -766,6 +822,8 @@ impl Drawing {
             || self.notes.by_id(id).is_some()
             || self.placed_symbols.by_id(id).is_some()
             || self.sheet_images.by_id(id).is_some()
+            || self.feature_frames.by_id(id).is_some()
+            || self.datum_features.by_id(id).is_some()
     }
 
     /// What is on sheet `id`: its views and their annotations, and its images, sketches and fills.
@@ -801,6 +859,8 @@ impl Drawing {
         sketches.sort_unstable();
         let mut fills: Vec<u64> = self.fills.iter().filter(|fill| sketches.binary_search(&fill.sketch).is_ok()).map(|fill| fill.id).collect();
         fills.sort_unstable();
+        let feature_frames = self.feature_frames.iter().filter(|f| views.binary_search(&f.view).is_ok()).map(|f| f.id).collect();
+        let datum_features = self.datum_features.iter().filter(|d| views.binary_search(&d.view).is_ok()).map(|d| d.id).collect();
         OnSheet {
             views,
             dimensions,
@@ -814,6 +874,8 @@ impl Drawing {
             sketches,
             fills,
             placed_symbols,
+            feature_frames,
+            datum_features,
         }
     }
 
@@ -841,6 +903,10 @@ impl Drawing {
         self.tables.retain(|t| objects.tables.binary_search(&t.id).is_err());
         self.notes.retain(|n| objects.notes.binary_search(&n.id).is_err());
         self.placed_symbols.retain(|p| objects.placed_symbols.binary_search(&p.id).is_err());
+        // A frame or a datum on a dimension goes with it, as an annotation in a view goes with the view.
+        let on_gone = |c: &gdt::Controls| c.dimension().is_some_and(|d| objects.dimensions.binary_search(&d).is_ok());
+        self.feature_frames.retain(|f| objects.feature_frames.binary_search(&f.id).is_err() && !on_gone(&f.controls));
+        self.datum_features.retain(|d| objects.datum_features.binary_search(&d.id).is_err() && !on_gone(&d.controls));
         // A balloon outlives the list it named, and goes back to the lists it could read.
         for balloon in self.balloons.iter_mut() {
             if balloon.parts_list.is_some_and(|list| objects.tables.binary_search(&list).is_ok()) {
@@ -888,6 +954,8 @@ impl Drawing {
             .chain(self.centre_lines.iter().map(|line| line.id))
             .chain(self.symbols.iter().map(|s| s.id))
             .chain(self.placed_symbols.iter().map(|p| p.id))
+            .chain(self.feature_frames.iter().map(|f| f.id))
+            .chain(self.datum_features.iter().map(|d| d.id))
             .chain(self.revisions.ids())
             .chain(self.sketches.iter().map(|s| s.id))
             .chain(self.fills.iter().map(|fill| fill.id))
@@ -912,9 +980,13 @@ impl Drawing {
             format!("the language is not a BCP 47 tag of 2 to {MAX_LANGUAGE_CHARS} characters (such as `en` or `en-GB`)")
         })?;
         solidcraft_sketch::check_family(&self.font).map_err(|e| DocError::Invalid(format!("the drawing's font: {e}")))?;
+        require(TEXT_HEIGHT_MM.contains(&self.text_height), || {
+            format!("the drawing's text height is {} to {} mm", TEXT_HEIGHT_MM.start(), TEXT_HEIGHT_MM.end())
+        })?;
         if let Units::Fixed { unit } = &self.units {
             require(is_length_unit(unit), || "the drawing's unit is not a length unit (such as `mm` or `in`)".into())?;
         }
+        require(self.length_format.validate().is_ok(), || "the drawing's length format rounds to 1/2, 1/4, 1/8, 1/16, 1/32 or 1/64".into())?;
         for record in &self.sketches {
             require(self.sketch_sheet(record).is_some(), || "drawing sketch owner is not one of this drawing's sheets or views".into())?;
         }
@@ -945,6 +1017,7 @@ impl Drawing {
         self.check_notes()?;
         self.check_symbols()?;
         self.check_placed_symbols()?;
+        self.check_gdt()?;
         fill::check_drawing(self)
     }
 
@@ -1213,6 +1286,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     units: Units,
     #[serde(default)]
+    length_format: LengthFormat,
+    #[serde(default)]
     projection: Projection,
     #[serde(default)]
     updates: Updates,
@@ -1221,6 +1296,10 @@ struct DrawingWire<'a> {
     font: String,
     #[serde(default)]
     line_group: LineGroup,
+    #[serde(default = "default_text_mm")]
+    text_height: f64,
+    #[serde(default)]
+    tangent_edges: Option<crate::drawing_view::TangentEdges>,
     #[serde(default)]
     view_letters: ViewLetters,
     sheets: Vec<Arc<Sheet>>,
@@ -1247,6 +1326,12 @@ struct DrawingWire<'a> {
     #[serde(default)]
     placed_symbols: ById<PlacedSymbol>,
     #[serde(default)]
+    gdt_standard: Option<solidcraft_geom::gdt::Standard>,
+    #[serde(default)]
+    feature_frames: ById<gdt::FeatureFrame>,
+    #[serde(default)]
+    datum_features: ById<gdt::DatumFeature>,
+    #[serde(default)]
     revisions: Arc<RevisionRecord>,
     #[serde(default)]
     sketches: Vec<Arc<SheetSketch>>,
@@ -1272,11 +1357,14 @@ impl DrawingWire<'_> {
             sources: self.sources,
             properties: self.properties,
             units: self.units,
+            length_format: self.length_format,
             projection: self.projection,
             updates: self.updates,
             language: self.language,
             font: self.font,
             line_group: self.line_group,
+            text_height: self.text_height,
+            tangent_edges: self.tangent_edges,
             view_letters: self.view_letters,
             sheets: self.sheets,
             views: self.views,
@@ -1290,6 +1378,9 @@ impl DrawingWire<'_> {
             centre_lines: self.centre_lines,
             symbols: self.symbols,
             placed_symbols: self.placed_symbols,
+            gdt_standard: self.gdt_standard,
+            feature_frames: self.feature_frames,
+            datum_features: self.datum_features,
             revisions: self.revisions,
             sketches: self.sketches,
             fills: self.fills,
@@ -1330,6 +1421,133 @@ impl crate::Document {
     pub fn has_something_to_draw(&self) -> bool {
         !self.features.is_empty()
     }
+}
+
+impl Drawing {
+    /// Follow a body rename in every saved model reference, including closed drawings.
+    /// A view's hidden bodies (#22107) and a flat view's body stay as saved: neither follows a
+    /// rename.
+    pub(crate) fn rename_body(&mut self, old: &str, new: &str) {
+        use dimension::{DimensionKind as K, ModelLine, ModelPoint};
+        use note::{Anchor, Branch};
+        fn name(body: &mut String, old: &str, new: &str) {
+            if body == old {
+                *body = new.to_string();
+            }
+        }
+        fn point(p: &mut ModelPoint, old: &str, new: &str) {
+            match p {
+                ModelPoint::Body(p) => name(&mut p.body, old, new),
+                ModelPoint::Intersection(p) => {
+                    for line in [&mut p.intersection.a, &mut p.intersection.b] {
+                        match line {
+                            ModelLine::Edge(e) => name(&mut e.body, old, new),
+                            ModelLine::Axis(f) => name(&mut f.body, old, new),
+                        }
+                    }
+                }
+            }
+        }
+        fn anchor(a: &mut Anchor, old: &str, new: &str) {
+            match a {
+                Anchor::Edge { edge, .. } => name(&mut edge.body, old, new),
+                Anchor::Corner { point: p, .. } => point(p, old, new),
+                Anchor::Sheet(_) | Anchor::View(_) => {}
+            }
+        }
+        fn controls(c: &mut gdt::Controls, old: &str, new: &str) {
+            match c {
+                gdt::Controls::Edge { edge, .. } => name(&mut edge.body, old, new),
+                gdt::Controls::Face { face, .. } => name(&mut face.body, old, new),
+                gdt::Controls::Dimension(_) => {}
+            }
+        }
+        for view in &mut self.views {
+            let v = Arc::make_mut(view);
+            if let Some(marks) = &mut v.centre_marks {
+                for e in &mut marks.exclude {
+                    name(&mut e.body, old, new);
+                }
+            }
+        }
+        for d in &mut self.dimensions {
+            match &mut Arc::make_mut(d).kind {
+                K::Linear { a, b, .. } => {
+                    point(a, old, new);
+                    point(b, old, new);
+                }
+                K::Length { edge, .. } | K::Radial { edge, .. } => name(&mut edge.body, old, new),
+                K::Angle { a, b, .. } => {
+                    name(&mut a.body, old, new);
+                    name(&mut b.body, old, new);
+                }
+                K::Chain { points, .. } => {
+                    for p in points {
+                        point(p, old, new);
+                    }
+                }
+                K::Baseline { origin, targets, .. } | K::Ordinate { origin, targets, .. } => {
+                    point(origin, old, new);
+                    for p in targets {
+                        point(p, old, new);
+                    }
+                }
+                K::Cylinder { face } | K::Sphere { face } | K::Cone { face } => name(&mut face.body, old, new),
+                K::Faces { a, b, .. } => {
+                    name(&mut a.body, old, new);
+                    name(&mut b.body, old, new);
+                }
+                K::Silhouettes { a, b, .. } => {
+                    name(&mut a.face.body, old, new);
+                    name(&mut b.face.body, old, new);
+                }
+            }
+        }
+        for b in self.balloons.iter_mut() {
+            name(&mut Arc::make_mut(b).edge.body, old, new);
+        }
+        for m in self.centre_marks.iter_mut() {
+            name(&mut Arc::make_mut(m).edge.body, old, new);
+        }
+        for l in self.centre_lines.iter_mut() {
+            let l = Arc::make_mut(l);
+            point(&mut l.a, old, new);
+            point(&mut l.b, old, new);
+        }
+        for n in self.notes.iter_mut() {
+            let n = Arc::make_mut(n);
+            anchor(&mut n.anchor, old, new);
+            for b in &mut n.branches {
+                match b {
+                    Branch::Edge(e) => name(&mut e.body, old, new),
+                    Branch::Corner(p) => point(p, old, new),
+                }
+            }
+        }
+        for s in self.placed_symbols.iter_mut() {
+            anchor(&mut Arc::make_mut(s).anchor, old, new);
+        }
+        for f in self.feature_frames.iter_mut() {
+            controls(&mut Arc::make_mut(f).controls, old, new);
+        }
+        for d in self.datum_features.iter_mut() {
+            controls(&mut Arc::make_mut(d).controls, old, new);
+        }
+    }
+}
+
+/// `drawing` with the bodies of `renames` (name to new name) renamed in its model references, all
+/// at once, so names may chain or swap. `None` when it refers to none of them.
+pub(crate) fn with_bodies_renamed(drawing: &Drawing, renames: &[(&str, &str)]) -> Option<Drawing> {
+    let mut out = drawing.clone();
+    // A name no body can have holds each body while the others move.
+    for (i, (old, _)) in renames.iter().enumerate() {
+        out.rename_body(old, &format!("\0{i}"));
+    }
+    for (i, (_, new)) in renames.iter().enumerate() {
+        out.rename_body(&format!("\0{i}"), new);
+    }
+    (out != *drawing).then_some(out)
 }
 
 #[cfg(test)]

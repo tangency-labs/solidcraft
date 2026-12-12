@@ -1374,3 +1374,336 @@ fn tight_corner_near_misses_and_axis_crossing_keep_today_refusal() {
         );
     }
 }
+
+/// #17379: a 40 mm sphere cut flat at z = 10 and x = -17.08, with an R1 fillet on the side flat's
+/// circular rim (creating an R1 torus whose end curves run tangentially into the z = 10 rim and
+/// the short straight edge between the flats), followed by an R1 fillet on the z = 10 closed
+/// tangent chain.
+///
+/// The torus's offset by R1 collapses onto its centre circle (`QuadricKind::Circle`); both ends
+/// of each torus end curve continue into blended edges, so `ball_zone_state` classifies them as
+/// `ClosedPointBall` and `#2403` builds the two exact R1 corner balls about
+/// `C = (-16.08, ±sqrt(19^2 - 16.08^2 - 9^2), 9)`, matching all three edges rounded R1 together.
+#[test]
+fn sphere_cut_flats_chain_over_torus_end_curves_builds_corner_balls() {
+    use solidcore::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
+    use solidcore::primitive::api_primitives::create_sphere_no_pole;
+
+    let make_part = |k: &mut Kernel| -> Brep {
+        let sphere = create_sphere_no_pole(k, Point3::ZERO, 20.0).unwrap();
+        let top_cut = create_box(k, Point3::new(-30.0, -30.0, 10.0), 60.0, 60.0, 20.0).unwrap();
+        let b = boolean_difference(k, sphere, top_cut).unwrap();
+        let side_cut = create_box(k, Point3::new(-37.08, -30.0, -30.0), 20.0, 60.0, 60.0).unwrap();
+        boolean_difference(k, b, side_cut).unwrap()
+    };
+
+    let side_arc_edges = |k: &Kernel, b: &mut Brep| -> Vec<EdgeId> {
+        let mut out = Vec::new();
+        for e in get_edges(b).unwrap() {
+            let Some(c) = edge::curve(b, e).unwrap() else {
+                continue;
+            };
+            let ivl = edge::interval(b, e).unwrap();
+            let on_x = [0.0, 0.5, 1.0]
+                .iter()
+                .all(|&t| (c.evaluate_point(k, ivl.evaluate(t)).unwrap().x + 17.08).abs() < 1e-4);
+            let below_top = c.evaluate_point(k, ivl.evaluate(0.5)).unwrap().z < 9.9;
+            if on_x
+                && below_top
+                && edge_bounds_material(b, e).unwrap()
+                && !is_concave_edge(k, b, e).unwrap()
+            {
+                out.push(e);
+            }
+        }
+        out
+    };
+
+    // Baseline: all edges on the two cuts rounded R1 in one fillet.
+    let mut k_all = kernel();
+    let mut b_all = make_part(&mut k_all);
+    let mut all_edges = convex_edges_on_z_plane(&k_all, &mut b_all, 10.0);
+    all_edges.extend(side_arc_edges(&k_all, &mut b_all));
+    round_radius(&mut k_all, &mut b_all, &all_edges, 1.0).unwrap();
+    let v_all = volume(&k_all, &mut b_all);
+
+    // Sequential (#17379): side flat's circular rim R1, then z = 10 closed tangent chain R1.
+    let mut k = kernel();
+    let mut b = make_part(&mut k);
+    let side_rim = side_arc_edges(&k, &mut b);
+    assert!(!side_rim.is_empty(), "side flat circular rim edges");
+    round_radius(&mut k, &mut b, &side_rim, 1.0).unwrap();
+    let top_chain = convex_edges_on_z_plane(&k, &mut b, 10.0);
+    assert!(
+        top_chain.len() >= 4,
+        "short edge + 2 torus end curves + z=10 sphere rim (got {})",
+        top_chain.len()
+    );
+    round_radius(&mut k, &mut b, &top_chain, 1.0)
+        .unwrap_or_else(|e| panic!("z=10 R1 chain over torus end curves failed: {e:?}"));
+
+    assert!(
+        is_manifold_solid(&b).unwrap(),
+        "result is not a manifold solid"
+    );
+    let lines = check_brep(&mut k, &mut b, CheckLevel::Level2)
+        .unwrap()
+        .lines();
+    assert!(lines.is_empty(), "check_brep(Level2): {lines:?}");
+
+    let v_seq = volume(&k, &mut b);
+    let rel = (v_seq - v_all).abs() / v_all;
+    assert!(
+        rel <= 1e-8,
+        "sequential volume {v_seq:.9} vs all-at-once {v_all:.9} (rel {rel:.3e})"
+    );
+
+    // Verify both exact R1 corner ball sphere triangles at C = (-16.08, ±y_c, 9.0):
+    // exactly one face per corner lies on the unit sphere about C within 1e-9 and meets
+    // its neighbouring faces with G1 normal agreement within 1e-4 rad.
+    let y_c = (19.0f64 * 19.0 - 16.08 * 16.08 - 9.0 * 9.0).sqrt();
+    for sign in [-1.0f64, 1.0] {
+        let c = Point3::new(-16.08, sign * y_c, 9.0);
+        let contacts = [
+            Point3::new(-16.08, sign * y_c, 10.0),
+            Point3::new(-17.08, sign * y_c, 9.0),
+            Point3::new(
+                c.x * (20.0 / 19.0),
+                c.y * (20.0 / 19.0),
+                c.z * (20.0 / 19.0),
+            ),
+        ];
+        let mut matched = Vec::new();
+        for f in get_faces(&b).unwrap() {
+            let s = face2::surface(&b, f).unwrap().unwrap();
+            let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+            let mut surf_off = 0.0f64;
+            for i in 0..=8 {
+                for j in 0..=8 {
+                    let uv = dom.evaluate(f64::from(i) / 8.0, f64::from(j) / 8.0);
+                    let p = s.evaluate_point(&k, uv).unwrap();
+                    surf_off = surf_off.max(((p - c).length() - 1.0).abs());
+                }
+            }
+            if surf_off <= 1e-9 {
+                matched.push((f, surf_off));
+            }
+        }
+        assert_eq!(matched.len(), 1, "one corner ball face at {c:?}");
+        let (f, surf_off) = matched[0];
+        // `curve_crosses_quadric` stops Newton at `EFF_ZERO * (1 + |s|)` rad on major radius ~10.12,
+        // placing the sphere centre within ~2e-11 mm of the analytical centre.
+        assert!(
+            surf_off <= 1e-9,
+            "corner ball at {c:?} surf_off={surf_off:.3e}"
+        );
+        let mut pts = Vec::new();
+        let mut g1_off = 0.0f64;
+        for e in face_edges(&b, f).unwrap() {
+            let v0 = edge::vertex(&b, e).unwrap();
+            let v1 = edge::other_vertex(&b, e, v0).unwrap();
+            for vv in [v0, v1].into_iter().flatten() {
+                pts.push(b.vertex(vv).unwrap().point);
+            }
+            for eu in edge::edgeuses(&b, e, None, None).unwrap() {
+                let Some(other) = eu1::face(&b, eu).unwrap() else {
+                    continue;
+                };
+                if other == f {
+                    continue;
+                }
+                let os = face2::surface(&b, other).unwrap().unwrap();
+                let uv = eu1::uv_trim_curve(&b, eu).unwrap().0.unwrap().clone();
+                let ui = uv.natural_interval();
+                for t in 1..16 {
+                    let w = uv
+                        .evaluate_point(&k, ui.evaluate(f64::from(t) / 16.0))
+                        .unwrap();
+                    let at = Point2::new(w.x, w.y);
+                    let q = os.evaluate_point(&k, at).unwrap();
+                    let n = os
+                        .evaluate_normal(&k, at, Side::Right, Side::Right)
+                        .unwrap()
+                        .unitize()
+                        .unwrap();
+                    let radial = (q - c).unitize().unwrap();
+                    g1_off = g1_off.max(n.cross(radial).length());
+                }
+            }
+        }
+        // Each contact vertex lies within twice the 40 mm body's fillet curve tolerance (~1e-5)
+        // of the analytical triple-tangency point, while the sphere patch itself is exact (<= 1e-9).
+        for w in &contacts {
+            assert!(
+                pts.iter().any(|p| p.distance(*w) <= 2e-5),
+                "corner ball at {c:?} missing contact {w:?}; verts={pts:?}"
+            );
+        }
+        // On a radius-1 sphere, a ~1e-5 curve intersection offset shifts normals by Δs / r ~ 2.4e-5 rad.
+        assert!(g1_off <= 1e-4, "corner ball at {c:?} g1_off={g1_off:.3e}");
+    }
+}
+
+/// The faces of `b` that lie on the sphere of radius `r` about `c` (sampled 9 x 9 over their
+/// natural domain, within `tol`), and the worst sine of the angle between that sphere's normal
+/// and the normal of the face across each of their edges (sampled along that face's UV trim
+/// curve): G1 where it is at rounding.
+fn faces_on_ball(k: &Kernel, b: &Brep, c: Point3, r: f64, tol: f64) -> (Vec<FaceId>, f64) {
+    let mut on = Vec::new();
+    for f in get_faces(b).unwrap() {
+        let s = face2::surface(b, f).unwrap().unwrap();
+        let dom = s.natural_uv_domain_with_nurb(k).unwrap();
+        let mut off = 0.0f64;
+        for i in 0..=8 {
+            for j in 0..=8 {
+                let uv = dom.evaluate(f64::from(i) / 8.0, f64::from(j) / 8.0);
+                let p = s.evaluate_point(k, uv).unwrap();
+                off = off.max(((p - c).length() - r).abs());
+            }
+        }
+        if off <= tol {
+            on.push(f);
+        }
+    }
+    let mut g1 = 0.0f64;
+    for &f in &on {
+        for e in face_edges(b, f).unwrap() {
+            for eu in edge::edgeuses(b, e, None, None).unwrap() {
+                let Some(other) = eu1::face(b, eu).unwrap() else {
+                    continue;
+                };
+                if other == f {
+                    continue;
+                }
+                let os = face2::surface(b, other).unwrap().unwrap();
+                let uv = eu1::uv_trim_curve(b, eu).unwrap().0.unwrap().clone();
+                let ui = uv.natural_interval();
+                for t in 1..16 {
+                    let w = uv
+                        .evaluate_point(k, ui.evaluate(f64::from(t) / 16.0))
+                        .unwrap();
+                    let at = Point2::new(w.x, w.y);
+                    let q = os.evaluate_point(k, at).unwrap();
+                    let n = os
+                        .evaluate_normal(k, at, Side::Right, Side::Right)
+                        .unwrap()
+                        .unitize()
+                        .unwrap();
+                    g1 = g1.max(n.cross((q - c).unitize().unwrap()).length());
+                }
+            }
+        }
+    }
+    (on, g1)
+}
+
+/// solidcore #3650 (a practice part's rib running into a round boss, from a SolidCraft ticket;
+/// this is its geometry rebuilt): a plate, a boss of radius 10 standing on it and a rib 6
+/// wide and 8 high running from the boss to the plate's edge. The feet of the rib and of the
+/// boss are rounded R2 first; then the upright edge where the rib's side meets the boss, with
+/// its tangent chain: on past the feet the chain runs on along the crease between the two
+/// foot rounds.
+///
+/// Along that crease both supports are rounds of the ball's radius on the ball's side, the
+/// rib foot's cylinder (its offset collapsed onto its axis x = -5, z = 2) and the boss foot's
+/// torus (onto its centre circle rho = 12, z = 2). Every ball touching both is the one about
+/// where that axis crosses that circle, `C = (-5, sqrt(119), 2)`: the ball the plate, the
+/// rib's side and the boss touch. So the round along the crease is a piece of that ball, and
+/// the part ends on the shape the five edges rounded together give: one face on the ball, G1
+/// to its neighbours, and the same volume. The rib's other side (x = 3, the ticket's edge 3)
+/// is the mirror image and ends the same way.
+#[test]
+fn a_rib_side_rounded_after_both_feet_ends_on_the_ball_of_the_foot_rounds() {
+    use solidcore::blend::definition_check::{bare_blend_faces, BlendFaceLog};
+
+    let part = |k: &mut Kernel| -> Brep {
+        let plate = create_box(k, Point3::new(-40.0, -40.0, -10.0), 80.0, 80.0, 10.0).unwrap();
+        let boss = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), 10.0, 20.0).unwrap();
+        let rib = create_box(k, Point3::new(-3.0, 0.0, 0.0), 6.0, 40.0, 8.0).unwrap();
+        let b = boolean_union(k, plate, boss).unwrap();
+        boolean_union(k, b, rib).unwrap()
+    };
+    // both sides of the rib: x = -3 (the side as the ticket's edge 0 is) and its mirror x = 3
+    for side in [-1.0f64, 1.0] {
+        let rib_side = [3.0 * side, 91.0f64.sqrt(), 5.0];
+        // a point of the crease between the rib foot's cylinder (about x = 5 side, z = 2) and
+        // the boss foot's torus (rho = 12, z = 2), 45 degrees round the cylinder
+        let h = 2.0f64.sqrt();
+        let (x, rho) = (side * (5.0 - h), 12.0 - h);
+        let crease = [x, (rho * rho - x * x).sqrt(), 2.0 - h];
+
+        let mut k_all = kernel();
+        let mut b_all = part(&mut k_all);
+        let mut all = concave_edges_on_z_plane(&k_all, &mut b_all, 0.0);
+        all.push(pick(&k_all, &b_all, rib_side));
+        round_radius(&mut k_all, &mut b_all, &all, RAD).unwrap();
+        let v_all = volume(&k_all, &mut b_all);
+
+        let mut k = kernel();
+        let mut b = part(&mut k);
+        let feet = concave_edges_on_z_plane(&k, &mut b, 0.0);
+        round_radius(&mut k, &mut b, &feet, RAD).unwrap();
+        let chain = [pick(&k, &b, rib_side), pick(&k, &b, crease)];
+        k.blend_face_log = Some(BlendFaceLog::default());
+        round_radius(&mut k, &mut b, &chain, RAD).unwrap_or_else(|e| {
+            panic!("side {side}: the rib side's chain over the feet failed: {e:?}")
+        });
+        // every face the chain made carries its definition
+        let made = k.blend_face_log.as_ref().unwrap().last();
+        assert!(
+            !made.is_empty(),
+            "side {side}: the chain made no blend faces"
+        );
+        let bare = bare_blend_faces(&b, made).unwrap();
+        assert!(bare.is_empty(), "side {side}: bare blend faces {bare:?}");
+
+        assert!(
+            is_manifold_solid(&b).unwrap(),
+            "side {side}: not a manifold solid"
+        );
+        let lines = check_brep(&mut k, &mut b, CheckLevel::Level2)
+            .unwrap()
+            .lines();
+        assert!(lines.is_empty(), "side {side}: {lines:?}");
+        let v = volume(&k, &mut b);
+        let c = Point3::new(5.0 * side, 119.0f64.sqrt(), 2.0);
+        let (on, g1) = faces_on_ball(&k, &b, c, RAD, 1e-9);
+        let (on_all, _) = faces_on_ball(&k_all, &b_all, c, RAD, 1e-9);
+        // faces, edges, vertices, loops and shells: as the five edges rounded together; the
+        // manifold solid has no hole through it (Euler-Poincare: V - E + 2F - L = 2)
+        let counts = |b: &Brep| {
+            [
+                get_faces(b).unwrap().len(),
+                get_edges(b).unwrap().len(),
+                b.vertices().len(),
+                b.loops().len(),
+                b.shells().len(),
+            ]
+        };
+        let ([faces, edges, verts, loops, shells], all) = (counts(&b), counts(&b_all));
+        eprintln!(
+            "side {side}: volume {v:.9}, together {v_all:.9}; faces, edges, vertices, loops, \
+             shells {:?}, together {all:?}; {} faces on the ball (together {}), G1 {g1:.3e}",
+            [faces, edges, verts, loops, shells],
+            on.len(),
+            on_all.len()
+        );
+        assert_eq!([faces, edges, verts, loops, shells], all, "side {side}");
+        assert_eq!(
+            verts + 2 * faces,
+            edges + loops + 2,
+            "side {side}: V - E + 2F - L"
+        );
+        assert_eq!(on.len(), 1, "side {side}: one face on the ball about {c:?}");
+        assert_eq!(
+            on_all.len(),
+            1,
+            "side {side}: together, one face on the ball"
+        );
+        assert!(g1 <= 1e-9, "side {side}: {g1}");
+        assert!(
+            (v - v_all).abs() <= 1e-9 * v_all,
+            "side {side}: {v} {v_all}"
+        );
+    }
+}

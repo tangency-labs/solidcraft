@@ -24,7 +24,9 @@
 //! A span is cut into 1, 2, 4, ... up to `2^LEVELS` pieces until every piece is bounded
 //! within the tolerance (as `fillet_section::certificate::gn_certify_span` cuts its spans);
 //! a piece end already farther than the tolerance from the rib ends the search, since no
-//! finer cut can bound the span within it.
+//! finer cut can bound the span within it. A piece whose box the rib's Jacobian contracts
+//! weakly over (near a tangent end, where it is nearly singular) is cut up to
+//! `CONTRACTION_LEVELS` times more (#25641).
 //!
 //! Each face is enclosed as the surface the kernel evaluates ([`Face`]): NURBS data over
 //! every polynomial piece the box covers, hulled: across a knot line inside the box only
@@ -64,7 +66,8 @@ use crate::error::Result;
 use crate::geom::certified::{next_down, next_up};
 use crate::geom::expansion::two_sum;
 use crate::geom::krawczyk::{
-    contraction, inverse_of_columns3, krawczyk, krawczyk_region, newton, plus_c_times, Linearised,
+    contraction, contraction_in, inverse_of_columns3, krawczyk, krawczyk_region, newton,
+    plus_c_times, radii_in, Linearised,
 };
 use crate::geom::vector3d::sqrt;
 use crate::kernel::Kernel;
@@ -77,8 +80,36 @@ use crate::surface::surface::{Surface, SurfaceKind};
 /// (Krawczyk's mean-value form and the centred form need them continuous only).
 const CONTINUITY: usize = 1;
 
-/// The most times a piece of a span is halved.
+/// The most times a piece of a span is halved (past it, see [`CONTRACTION_LEVELS`]).
 const LEVELS: u32 = 6;
+
+/// The most halvings past [`LEVELS`] a piece gets where it is not bounded within the
+/// tolerance while the rib's Jacobian contracts weakly over its box, `q >= CONTRACTED`
+/// ([`Rib::contraction_over`], #25641). Near a tangent end the Jacobian is nearly singular,
+/// and how many halvings a piece takes before it contracts depends on the faces, not on how
+/// close to the tangent end it lies (the graded pieces `[t/2, t]` are alike at every depth).
+/// `q` falls about as the piece's width (on #25641's round, 49.8, 21.0, 9.70, 4.68, 2.30 and
+/// 1.14 at depths 1 to 6, 2.07 to 2.16 a halving), so these take a `q` up to
+/// `CONTRACTED * 2^4 = 8` at [`LEVELS`] below [`CONTRACTED`].
+const CONTRACTION_LEVELS: u32 = 4;
+
+/// The contraction at and past which a piece's box contracts weakly ([`CONTRACTION_LEVELS`]):
+/// the solves over the box ([`solve_over`]) enclose their solutions in `1 / (1 - q)` times
+/// their centre's step, more than twice it from here, and from 1 hold only where the scaled
+/// norm contracts ([`contraction_of`]). `q` here is the plain maximum norm. On #25641's
+/// round a piece at `q = 0.991` was bounded at 0.26 against a tolerance of 4e-5; halved, its
+/// `q` is about half and the factor about 2.
+const CONTRACTED: f64 = 0.5;
+
+/// Whether a piece at `depth` whose box contracts weakly (`q >= CONTRACTED`) is halved again
+/// past [`LEVELS`]: while the halvings left, at most [`CONTRACTION_LEVELS`] past it, can bring
+/// `q` below [`CONTRACTED`] at the rate it falls, about half a halving.
+fn contracts_in(q: f64, depth: u32) -> bool {
+    let Some(left) = (LEVELS + CONTRACTION_LEVELS).checked_sub(depth) else {
+        return false;
+    };
+    left > 0 && q < CONTRACTED * det::powi(2.0, i32::try_from(left).unwrap_or(0))
+}
 
 /// The most pieces the first span is graded into toward the tangent end.
 const GRADES: usize = 64;
@@ -112,7 +143,8 @@ pub(super) enum Bound {
     Over,
     /// A piece not bounded at all: the rib's root, its path or a derivative not enclosed
     /// (Krawczyk's test does not contract), or an error not enclosed over the box the
-    /// curves' errors widen.
+    /// curves' errors widen; also a piece over the tolerance after the last halving whose
+    /// plain `q` is 1 or more, bounded only in the scaled norm ([`contraction_of`]).
     Unenclosed,
     /// The first span only: at least one graded piece is certified, the pieces stop at
     /// `t*` (a piece not bounded at all, no Newton root, or the last of [`GRADES`]), and
@@ -350,24 +382,51 @@ fn norm(a: V3<Ivl>) -> f64 {
     (sq(a.x) + sq(a.y) + sq(a.z)).sqrt().hi
 }
 
-/// The solutions `x` of `J x = b` for every matrix of the columns `cols` and every `b`,
-/// enclosed: with `C` the inverse of `J`'s middle and `q = ||I − C J|| < 1`,
-/// `|x| <= |C b| / (1 − q)` and `x ∈ C b + (I − C J) x`. `None` where `q >= 1`.
-fn solve_over(cols: [V3<Ivl>; 3], b: V3<Ivl>) -> Option<[Ivl; 3]> {
-    let mid = cols.map(|c| [c.x.mid(), c.y.mid(), c.z.mid()]);
-    let c = inverse_of_columns3(&mid)?;
+/// `I − C J` over the matrices of the columns `cols` and its norm `q`, for `C` the inverse
+/// of their middle `mid`: [`contraction_in`], the maximum norm where that is below 1, else
+/// the maximum norm scaled by the unknowns' own scales where that is smaller (#13692), with
+/// those scales. The rib's unknowns are the fillet surface's `alpha` and the end surface's
+/// `u` and `v`: on a large round a unit of `alpha` moves the fillet by hundreds of
+/// millimetres and a unit of `u` the end by one, and the plain row sums add the two
+/// (#28037).
+fn contraction_of(
+    c: &[[f64; 3]; 3],
+    cols: [V3<Ivl>; 3],
+    mid: &[[f64; 3]; 3],
+) -> ([[Ivl; 3]; 3], f64, Option<[f64; 3]>) {
     let cols = cols.map(arr);
     let rows: [[Ivl; 3]; 3] =
         core::array::from_fn(|r| cols.map(|col| col.get(r).copied().unwrap_or(ZERO)));
-    let (cm, q) = contraction(&c, &rows);
+    let jm: [[f64; 3]; 3] =
+        core::array::from_fn(|r| mid.map(|col| col.get(r).copied().unwrap_or(f64::NAN)));
+    contraction_in(c, &rows, &jm)
+}
+
+/// The solutions `x` of `J x = b` for every matrix of the columns `cols` and every `b`,
+/// enclosed: with `C` the inverse of `J`'s middle and `q = ||I − C J|| < 1` in the norm
+/// [`contraction_of`] takes, `|x| <= |C b| / (1 − q)` in that norm ([`radii_in`]) and
+/// `x ∈ C b + (I − C J) x`. `None` where `q >= 1`.
+fn solve_over(cols: [V3<Ivl>; 3], b: V3<Ivl>) -> Option<[Ivl; 3]> {
+    let mid = cols.map(|c| [c.x.mid(), c.y.mid(), c.z.mid()]);
+    let c = inverse_of_columns3(&mid)?;
+    let (cm, q, scales) = contraction_of(&c, cols, &mid);
     (q < 1.0).then_some(())?;
     let cb = times(&c, arr(b));
-    let size = cb.iter().fold(0.0_f64, |m, x| cmax(m, x.mag()));
-    let r = (Ivl::from(size) / (Ivl::from(1.0) - Ivl::from(q))).hi;
-    if !r.is_finite() {
+    let r = match scales {
+        None => {
+            let size = cb.iter().fold(0.0_f64, |m, x| cmax(m, x.mag()));
+            [(Ivl::from(size) / (Ivl::from(1.0) - Ivl::from(q))).hi; 3]
+        }
+        Some(d) => radii_in(
+            &cb.map(Ivl::mag),
+            (Ivl::from(1.0) - Ivl::from(q)).lo,
+            Some(&d),
+        ),
+    };
+    if !r.iter().all(|x| x.is_finite()) {
         return None;
     }
-    Some(plus_c_times(cb, &cm, &[Ivl::new(-r, r); 3]))
+    Some(plus_c_times(cb, &cm, &r.map(|ri| Ivl::new(-ri, ri))))
 }
 
 /// The rib's definition and its three curves, for the certificate of its spans.
@@ -398,6 +457,13 @@ pub(super) struct Rib<'a, 'f> {
     /// `F(t, y) = S(sigma(t), alpha) + lambda(t) n − E(u, v)`, the rib's point the fillet
     /// surface's and its foot on the end surface `lambda(t) n` from it. `None`: `F = S − E`.
     pub standoff: Option<super::Standoff>,
+    /// The depth the next span's pieces start at (#25641): one coarser than the coarsest
+    /// depth at which the span bounded before it was proved, as `gn_certify_span`'s spans
+    /// start one level coarser than the span before. Spans next to each other need about
+    /// as many halvings (on #25641's rib 5 far from the tangent end, 6 to 8 near it), and a
+    /// tree from depth 0 bounds every coarser piece first, about one for each piece that is
+    /// proved. Its pieces are cut at the same points with the same roots as the tree's.
+    pub start: core::cell::Cell<u32>,
 }
 
 /// A piece end: its parameter, the Newton root there, the box Krawczyk's test proves to
@@ -833,11 +899,63 @@ impl Rib<'_, '_> {
     /// error is bounded by the remainder about the piece's ends where `e''` encloses,
     /// else (or where that bound is over `tol`) by the centred form `|e(t_m)| + w/2 |e'|`
     /// about its middle, whichever is less.
-    fn piece(&self, a: &End, b: &End, mid: [f64; 3], tol: f64) -> Result<Option<f64>> {
-        let t = Ivl::new(a.t, b.t);
+    ///
+    /// Also, where the piece is not bounded within `tol`, the contraction `q` of the rib's
+    /// Jacobian over its box ([`Self::contraction_over`]) when it is [`CONTRACTED`] or more:
+    /// the solves its errors' derivatives take over the box enclose more than twice their
+    /// step there, or from 1 hold only in the scaled norm ([`contraction_of`]) or are
+    /// refused, and a narrower piece contracts better
+    /// ([`CONTRACTION_LEVELS`], #25641).
+    fn piece(
+        &self,
+        a: &End,
+        b: &End,
+        mid: [f64; 3],
+        tol: f64,
+    ) -> Result<(Option<f64>, Option<f64>)> {
         let Some(path) = self.path_over(a, b, mid)? else {
-            return Ok(None);
+            return Ok((None, None));
         };
+        let bound = self.piece_on(a, b, mid, tol, &path)?;
+        if bound.is_some_and(|d| d <= tol) {
+            return Ok((bound, None));
+        }
+        let q = self
+            .contraction_over(Ivl::new(a.t, b.t), path.hull)
+            .filter(|&q| q >= CONTRACTED);
+        Ok((bound, q))
+    }
+
+    /// `q = ||I − C J||` of the rib's Jacobian `J = [S_alpha, −E_u, −E_v]` over the piece `t`
+    /// (its root in the box `y`), `C` the inverse of `J` at the box's middle, in the plain
+    /// maximum norm: the halvings past [`LEVELS`] ([`CONTRACTION_LEVELS`], [`CONTRACTED`])
+    /// are measured in it. [`solve_over`] takes it where it is below 1, else the scaled norm
+    /// where that is smaller ([`contraction_of`]), so a piece's solves may hold here at
+    /// `q >= 1`; its halvings stay those of the plain norm. `None` where `J` is not enclosed
+    /// or its middle is singular.
+    fn contraction_over(&self, t: Ivl, y: [Ivl; 3]) -> Option<f64> {
+        let [a, u, v] = y;
+        let s = self.fillet_over(self.sigma(t).0, a, 1)?;
+        let e = partials_over(self.end, u, v, 1)?;
+        let cols = [s(0, 1), neg(e.at(1, 0)), neg(e.at(0, 1))];
+        let c = inverse_of_columns3(&cols.map(|c| [c.x.mid(), c.y.mid(), c.z.mid()]))?;
+        let cols = cols.map(arr);
+        let rows: [[Ivl; 3]; 3] =
+            core::array::from_fn(|r| cols.map(|col| col.get(r).copied().unwrap_or(ZERO)));
+        let (_, q) = contraction(&c, &rows);
+        q.is_finite().then_some(q)
+    }
+
+    /// [`Self::piece`]'s bound on the root's `path` over the piece.
+    fn piece_on(
+        &self,
+        a: &End,
+        b: &End,
+        mid: [f64; 3],
+        tol: f64,
+        path: &Path,
+    ) -> Result<Option<f64>> {
+        let t = Ivl::new(a.t, b.t);
         let y = path.hull;
         let w = Ivl::from(b.t) - Ivl::from(a.t);
         let mut c = [f64::INFINITY; 7];
@@ -913,7 +1031,8 @@ impl Rib<'_, '_> {
 
     /// The certified bound of the span `[t0, t1]` (the roots `y0`, `y1` at its stations)
     /// within `tol` (module docs): a piece not bounded within `tol` is halved, at most
-    /// `LEVELS` times; [`Bound::Over`] or [`Bound::Unenclosed`] where one is not bounded
+    /// `LEVELS` times (and a piece whose box contracts weakly up to [`CONTRACTION_LEVELS`]
+    /// more, #25641); [`Bound::Over`] or [`Bound::Unenclosed`] where one is not bounded
     /// within it after that. `solve` finds the roots inside it.
     pub(super) fn span_bound(
         &self,
@@ -936,7 +1055,9 @@ impl Rib<'_, '_> {
             }) > tol
         };
         let mut worst = 0.0_f64;
-        let mut pieces = vec![(a, b, 0)];
+        let mut pieces = self.first_pieces(solve, a, b)?;
+        // the coarsest depth a piece was proved at
+        let mut coarsest = u32::MAX;
         while let Some((a, b, depth)) = pieces.pop() {
             self.kernel.check_cancelled(OP)?;
             if off(&a) || off(&b) {
@@ -948,20 +1069,70 @@ impl Rib<'_, '_> {
             }
             let t = 0.5 * (a.t + b.t);
             let mid = solve(t, guess)?.unwrap_or(guess);
-            match self.piece(&a, &b, mid, tol)? {
-                Some(d) if d <= tol => worst = worst.max(d),
-                _ if depth < LEVELS => {
+            let (bound, q) = self.piece(&a, &b, mid, tol)?;
+            match bound {
+                Some(d) if d <= tol => {
+                    worst = worst.max(d);
+                    coarsest = coarsest.min(depth);
+                }
+                // (past LEVELS only a piece whose box contracts weakly, #25641)
+                _ if depth < LEVELS || q.is_some_and(|q| contracts_in(q, depth)) => {
                     let Some(m) = self.end_at(t, mid)? else {
                         return Ok(Bound::Unenclosed);
                     };
                     pieces.push((m, b, depth + 1));
                     pieces.push((a, m, depth + 1));
                 }
+                // bounded only in the scaled norm (the plain `q` 1 or more over the box, where
+                // the plain norm refuses every solve): unenclosed, as in the plain norm, so a
+                // regular start's first span still goes on to its graded pieces (#28037)
+                Some(_) if q.is_some_and(|q| q >= 1.0) => return Ok(Bound::Unenclosed),
                 Some(_) => return Ok(Bound::Over),
                 None => return Ok(Bound::Unenclosed),
             }
         }
+        if coarsest != u32::MAX {
+            self.start.set(coarsest.saturating_sub(1));
+        }
         Ok(Bound::Within(worst))
+    }
+
+    /// The span's pieces at the depth it starts at ([`Rib::start`], at most [`LEVELS`]), as
+    /// a stack whose top is the first piece: each level cut at the middles with the roots
+    /// the halving takes there (Newton's from the ends' mean, or the mean), so they are the
+    /// tree's pieces at that depth. Where a middle's root is not proved, the span starts
+    /// whole, as the tree does.
+    fn first_pieces(&self, solve: &Solve<'_>, a: End, b: End) -> Result<Vec<(End, End, u32)>> {
+        let start = self.start.get().min(LEVELS);
+        let mut ends = vec![a, b];
+        for _ in 0..start {
+            let mut next = Vec::new();
+            for pair in ends.windows(2) {
+                self.kernel.check_cancelled(OP)?;
+                let [l, r] = pair else { continue };
+                next.push(*l);
+                let mut guess = l.y;
+                for (g, &ri) in guess.iter_mut().zip(&r.y) {
+                    *g = 0.5 * (*g + ri);
+                }
+                let t = 0.5 * (l.t + r.t);
+                let mid = solve(t, guess)?.unwrap_or(guess);
+                let Some(m) = self.end_at(t, mid)? else {
+                    return Ok(vec![(a, b, 0)]);
+                };
+                next.push(m);
+            }
+            next.push(b);
+            ends = next;
+        }
+        Ok(ends
+            .windows(2)
+            .rev()
+            .filter_map(|pair| match pair {
+                [l, r] => Some((*l, *r, start)),
+                _ => None,
+            })
+            .collect())
     }
 
     /// The certificate of the first span `[0, t1]` (the root `y1` at `t1`, `p` at the
@@ -1571,5 +1742,38 @@ mod tests {
         assert!(path.holds(0.25, around(0.5, 1e-12)));
         assert!(!path.holds(0.25, around(0.5 + 2e-9, 1e-12)));
         assert!(!path.holds(0.25, around(0.5, 2e-9)));
+    }
+
+    /// A system whose unknowns differ in scale by 275 (#28037: a unit of the fillet's
+    /// `alpha` against one of a plane's `u`) is solved where the plain maximum norm's `q`
+    /// is 2, and its enclosure holds every solution. `J` has columns `(275, s, 0)`,
+    /// `(0, 1, 0)`, `(0, 0, 1)` with `s` in `[−2, 2]` and `b = (275, 1, 1)`, so `x = (1, 1 −
+    /// s, 1)`: `I − C J` has the entry `s` (plain `q` 2), scaled by the columns `s / 275`.
+    #[test]
+    fn a_system_on_unlike_scales_is_solved_and_enclosed() {
+        let at = Ivl::from;
+        let col = |x: Ivl, y: Ivl, z: Ivl| V3 { x, y, z };
+        let cols = [
+            col(at(275.0), Ivl::new(-2.0, 2.0), at(0.0)),
+            col(at(0.0), at(1.0), at(0.0)),
+            col(at(0.0), at(0.0), at(1.0)),
+        ];
+        let mid = cols.map(|c| [c.x.mid(), c.y.mid(), c.z.mid()]);
+        let c = inverse_of_columns3(&mid).unwrap();
+        let rows: [[Ivl; 3]; 3] = core::array::from_fn(|r| cols.map(|k| arr(k)[r]));
+        assert!(contraction(&c, &rows).1 >= 1.0);
+        let x = solve_over(cols, col(at(275.0), at(1.0), at(1.0))).unwrap();
+        for s in [-2.0, -1.0, 0.0, 1.5, 2.0] {
+            let exact = [1.0, 1.0 - s, 1.0];
+            for (xi, e) in x.iter().zip(exact) {
+                assert!(xi.lo <= e && e <= xi.hi, "{x:?} misses {exact:?}");
+            }
+        }
+        // `alpha` and `v` stay tight; `u` spans the solutions, within twice their width
+        assert!(
+            x[0].hi - x[0].lo < 1e-9 && x[2].hi - x[2].lo < 1e-9,
+            "{x:?}"
+        );
+        assert!(x[1].hi - x[1].lo < 8.0, "{x:?}");
     }
 }

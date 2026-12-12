@@ -39,13 +39,14 @@ fn ballooned() -> (Drawing, [u64; 2]) {
         settings: ViewOverrides { scale: Some("1:2".parse().unwrap()), ..ViewOverrides::default() },
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     })]);
     let mut added = [0; 2];
     for ((path, at), id) in [(vec![3], [40.0, 25.0]), (vec![3, 7], [-35.5, 60.0])].into_iter().zip(&mut added) {
         *id = d.allocate_id(&mut id_source).unwrap();
-        d.balloons.add([Arc::new(Balloon { id: *id, view, edge: edge("F1:side|F2:head", path), at, parts_list: None, along: None })]);
+        d.balloons.add([Arc::new(Balloon { id: *id, view, edge: edge("F1:side|F2:head", path), at, parts_list: None, along: None, tip: None })]);
     }
     d.validate().unwrap();
     (d, added)
@@ -209,8 +210,15 @@ fn add_list(d: &mut Drawing, sheet: u64, id: u64) {
     use crate::drawing::SheetComponent;
     use crate::drawing::table::{MassFormat, PartsList};
     let of = SheetComponent { source: d.sources[0].id, component: 0 };
-    let list =
-        PartsList { of, view: Default::default(), group: Default::default(), fold: false, purchased_contents: false, mass: MassFormat::default() };
+    let list = PartsList {
+        of,
+        view: Default::default(),
+        group: Default::default(),
+        fold: false,
+        purchased_contents: false,
+        mass: MassFormat::default(),
+        hardware: false,
+    };
     let kind = Kind::PartsList(list);
     d.tables.add([Arc::new(SheetTable { id, sheet, table: kind.default_table(), place: kind.default_place(), kind })]);
 }

@@ -646,6 +646,13 @@ impl qf2::CurveOnClassifyBrep<IntersectObject> for SelfMergeObjects<'_, '_> {
 }
 
 impl MergeIntervalBrep<IntersectObject> for SelfMergeObjects<'_, '_> {
+    fn growth_is_bounded(&self) -> bool {
+        // The merge glues the two edges one self-intersection curve's two UV preimages
+        // make on the face; their distance is the construction's (the offset surface's)
+        // or the data's own approximation of that curve, which neither edge's tolerance
+        // carries. The bound has no δ to compare it with, as for the blend insertion (§8).
+        false
+    }
     fn merge_context(
         &mut self,
         o: IntersectObject,
@@ -1017,7 +1024,7 @@ fn make_face_transfer_attempt_with_state(
     out.face = attempt.face;
     let result = (|| {
         if let Err(error) = attempt.status {
-            if error.upstream_status().is_some() {
+            if error.is_failed_routine() {
                 out.status = Err(error);
                 return Ok(());
             }

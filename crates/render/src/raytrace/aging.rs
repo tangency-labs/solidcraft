@@ -7,8 +7,8 @@ use crate::{
     },
     surface_patterns::ShadingSurface,
 };
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_api::record::Vec3;
 use solidcraft_viewport::surface::{OpaqueSurface, srgb8_to_linear};
 
 fn invalid(message: &'static str) -> job::JobError {

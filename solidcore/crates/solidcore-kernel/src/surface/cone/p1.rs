@@ -1105,6 +1105,31 @@ impl Cone {
         cylinder.finish_canonical(k, OP_CYL_CANONICAL)
     }
 
+    /// Construct a cylinder from a written analytic placement. For a signed
+    /// coordinate axis, the quarter-turn of the reference direction is exact.
+    /// Form both radial axes from that direction so the stored frame has one scale.
+    ///
+    /// # Errors
+    /// Those of [`Self::create_canonical_cylinder`].
+    pub fn create_canonical_cylinder_from_written_frame(
+        k: &Kernel,
+        placement: &Axis2Placement,
+        radius: f64,
+    ) -> Result<Self> {
+        let axis = placement.z_axis();
+        let x = placement.x_axis();
+        let y = placement.y_axis();
+        let placement = if [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z].contains(&axis)
+            && axis.dot(x) == 0.0
+            && axis.dot(y) == 0.0
+        {
+            Axis2Placement::from_stored(placement.origin(), x, axis.cross(x))
+        } else {
+            *placement
+        };
+        Self::create_canonical_cylinder(k, &placement, radius)
+    }
+
     /// The cylinder of `radius` about the placement's Z axis over the angles
     /// `start_angle..end_angle` (degrees) and the height `[0, height]` along it, with its NURB.
     ///
@@ -1222,6 +1247,101 @@ impl Cone {
     #[must_use]
     pub fn is_cylinder(&self) -> bool {
         self.cylinder || self.semi_angle_deg.abs() < EFF_ZERO
+    }
+
+    /// Not upstream: a lower bound on the distance from `point` to every point of the cone
+    /// carried on past its domain both ways along the axis and through the apex (the whole
+    /// double cone its STEP evaluation `O + R(v) (cos u X + sin u Y) + v Z` traces for every
+    /// `u` and `v`, with `R(v)` the radius [`Self::radius`]), so to every point of any face on
+    /// it; `None` where it is not known in closed form (a generator that is not planar, or a
+    /// frame that is not orthonormal to `1e-12`).
+    ///
+    /// For `point` at height `h` along the axis and distance `ρ` from it, and a point of the
+    /// cone at height `v` on the meridian at angle `θ` from `point`'s, the squared distance is
+    /// `(h - v)² + ρ² + R(v)² - 2 ρ |R(v)| cos θ ≥ (h - v)² + (ρ - |R(v)|)²`: at least the
+    /// distance in the meridian half-plane from `(h, ρ)` to the pair of lines `±R(v)`, which
+    /// is `|ρ - |R(h)|| cos α` (`α` the semi-angle, `tan α` the radius's slope). Rounding
+    /// moves it by a few units in the last place of the coordinates; [`Self::misses_by`]
+    /// allows for it.
+    #[must_use]
+    pub fn distance_lower_bound(&self, point: Point3) -> Option<f64> {
+        let (x, y, z) = self.orthonormal_axes()?;
+        let d = point - self.rev.position.origin();
+        let h = d.dot(z);
+        let rho = det::hypot(d.dot(x), d.dot(y));
+        let slope = self.tan_semi_angle();
+        let bound = (rho - self.radius(h).abs()).abs() / det::sqrt(1.0 + slope * slope);
+        bound.is_finite().then_some(bound)
+    }
+
+    /// Not upstream: whether `point` lies farther than `tolerance` from every point of the
+    /// cone carried on past its domain ([`Self::distance_lower_bound`]), past a margin of
+    /// `1e-9` of the coordinates' size for the bound's rounding (far above it, far below any
+    /// modelling tolerance). `false` where the bound is not known.
+    #[must_use]
+    pub fn misses_by(&self, point: Point3, tolerance: f64) -> bool {
+        let size = 1.0 + (point - self.rev.position.origin()).length() + self.base_radius.abs();
+        self.distance_lower_bound(point)
+            .is_some_and(|bound| bound > tolerance + 1.0e-9 * size)
+    }
+
+    /// Not upstream: whether every point of the segment from `a` to `b` lies farther than
+    /// `tolerance` from the cylinder carried on past its domain both ways along the axis, past
+    /// the margin [`Self::misses_by`] allows for rounding. `false` for a cone that is not a
+    /// cylinder ([`Self::is_cylinder`]) and where the frame is not known in closed form
+    /// ([`Self::distance_lower_bound`]). Across the axis the segment is a 2D segment and the
+    /// cylinder a circle between the radii at the segment's ends' heights: the distance from
+    /// the axis is convex along a segment, so the segment lies inside by more than `tolerance`
+    /// when both its ends do, and outside when its point nearest the axis does. A ray along a
+    /// bore's axis (a hole's, square to the face it is drilled in) is answered here without a
+    /// solve.
+    #[must_use]
+    pub fn segment_misses_by(&self, a: Point3, b: Point3, tolerance: f64) -> bool {
+        if !self.is_cylinder() {
+            return false;
+        }
+        let Some((x, y, z)) = self.orthonormal_axes() else {
+            return false;
+        };
+        let origin = self.rev.position.origin();
+        let (da, db) = (a - origin, b - origin);
+        let (ra, rb) = (self.radius(da.dot(z)), self.radius(db.dot(z)));
+        // (the radius is linear along the axis: between the ends' radii when both have one sign)
+        if (ra * rb).partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+            return false;
+        }
+        let (ra, rb) = (ra.abs(), rb.abs());
+        let size = 1.0 + da.length().max(db.length()) + self.base_radius.abs();
+        let margin = tolerance + 1.0e-9 * size;
+        let (pa, pb) = (
+            Point2::new(da.dot(x), da.dot(y)),
+            Point2::new(db.dot(x), db.dot(y)),
+        );
+        let inside = det::hypot(pa.x, pa.y).max(det::hypot(pb.x, pb.y)) < ra.min(rb) - margin;
+        let (ex, ey) = (pb.x - pa.x, pb.y - pa.y);
+        let span = ex * ex + ey * ey;
+        let t = if span > 0.0 {
+            (-(pa.x * ex + pa.y * ey) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let nearest = det::hypot(pa.x + t * ex, pa.y + t * ey);
+        let outside = nearest > ra.max(rb) + margin;
+        (inside || outside) && margin.is_finite()
+    }
+
+    /// The axes of the cone's frame, when its generator is planar and the frame orthonormal to
+    /// `1e-12` ([`Self::distance_lower_bound`]).
+    fn orthonormal_axes(&self) -> Option<(Vec3, Vec3, Vec3)> {
+        if !self.rev.planar_generator {
+            return None;
+        }
+        let frame = &self.rev.position;
+        let (x, y, z) = (frame.x_axis(), frame.y_axis(), frame.z_axis());
+        let unit = |v: Vec3| (v.length() - 1.0).abs() <= 1.0e-12;
+        let square =
+            x.dot(y).abs() <= 1.0e-12 && x.dot(z).abs() <= 1.0e-12 && y.dot(z).abs() <= 1.0e-12;
+        (unit(x) && unit(y) && unit(z) && square).then_some((x, y, z))
     }
 
     /// The canonical data (`GetCanonical`).
@@ -1917,6 +2037,36 @@ impl Cone {
         Ok(inv)
     }
 
+    /// Not upstream (#27195): [`Self::step_inversion`]'s parameters and location for a
+    /// point the caller built on this surface, without the test that it lies on it
+    /// ([`SurfOfRevolution::step_parameters_built_on`], the point mirrored through the
+    /// apex and back as there); `None` unless the generator is a planar line, and the
+    /// caller then uses the tested inversion ([`Self::step_inversion`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of the apex and of [`SurfOfRevolution::step_parameters_built_on`].
+    pub fn step_parameters_built_on(
+        &self,
+        k: &Kernel,
+        point_on_surf: Point3,
+        tol_3d: f64,
+    ) -> Result<Option<ConeStepInversion>> {
+        let pos = self.positive_point(k, point_on_surf)?;
+        let Some(r) = self.rev.step_parameters_built_on(k, pos.point, tol_3d)? else {
+            return Ok(None);
+        };
+        let mut inv = ConeStepInversion {
+            uv: r.uv,
+            location: r.location,
+            inside: r.inside,
+        };
+        if pos.negated {
+            inv.uv.y = 2.0 * pos.apex_param - inv.uv.y;
+        }
+        Ok(Some(inv))
+    }
+
     /// Not upstream (#2578): [`Self::step_inversion`] without the cone's domain
     /// ([`SurfOfRevolution::step_inversion_unbounded`] on the base parts, the point
     /// mirrored through the apex and back as there); a non-planar generator inverts
@@ -2380,6 +2530,60 @@ mod tests {
         assert!((apex.param + 3.0).abs() < 1e-12);
     }
 
+    /// The distance lower bound is at most the distance to every point of the cone carried on
+    /// past its domain (sampled densely, both nappes), zero up to rounding on the cone, and the
+    /// closed form on the axis: for cones, a cylinder and a tilted, moved frame.
+    #[test]
+    fn the_distance_lower_bound_is_below_every_point_of_the_unbounded_cone() {
+        let tilted = Axis2Placement::new(
+            Vec3::new(10.0, -4.0, 7.5),
+            Vec3::new(0.6, 0.8, 0.0),
+            Vec3::new(-0.8, 0.6, 0.0),
+        );
+        let cones = [
+            cone123(),
+            Cone::create_canonical(&k(), &tilted, 2.0, 0.5, 4.0, false, true).unwrap(),
+            Cone::create_canonical_cylinder(&k(), &tilted, 3.0).unwrap(),
+        ];
+        for mut c in cones {
+            c.set_out_of_bounds_enabled(true);
+            let on = |u: f64, v: f64| c.evaluate_step_point(Point2::new(u, v)).unwrap();
+            for (i, p) in [
+                Vec3::new(0.3, 0.2, 0.1),
+                Vec3::new(5.0, -3.0, 2.0),
+                Vec3::new(-1.0, 4.0, -6.0),
+                Vec3::new(12.0, -2.0, 9.0),
+                Vec3::new(10.0, -4.0, 7.5),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let bound = c.distance_lower_bound(p).unwrap();
+                let mut least = f64::INFINITY;
+                for a in 0..720 {
+                    for b in 0..=800 {
+                        let q = on(f64::from(a) * 0.5, -20.0 + f64::from(b) * 0.05);
+                        least = least.min(p.distance(q));
+                    }
+                }
+                assert!(bound <= least + 1e-12, "{i}: bound {bound} past {least}");
+                assert!(bound >= 0.0);
+            }
+            for (u, v) in [(0.0, 0.0), (33.0, 1.7), (271.0, -8.0)] {
+                let q = on(u, v);
+                assert!(c.distance_lower_bound(q).unwrap() < 1e-12);
+                assert!(!c.misses_by(q, 1e-7));
+            }
+        }
+        // on the axis at the frame's origin: |R(0)| cos α from the cone through (1, 0, 0)
+        // and (2, 0, 3)
+        let c = cone123();
+        let cos = 3.0 / 10.0_f64.sqrt();
+        assert!((c.distance_lower_bound(Point3::ZERO).unwrap() - cos).abs() < 1e-12);
+        assert!(c.misses_by(Point3::ZERO, 0.9 * cos));
+        assert!(!c.misses_by(Point3::ZERO, cos));
+    }
+
     #[test]
     fn step_nurbs_round_trip_and_points() {
         for (swap, inside) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -2507,6 +2711,30 @@ mod tests {
             .step_inversion(&k(), Vec3::new(1.0, 0.0, -1.0), 1e-9, None)
             .unwrap();
         assert!((inv.uv.y + 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_written_cylinder_uses_one_scale_for_both_radial_axes() {
+        let center = Vec3::new(0.0, 0.0, 40.0);
+        let x = Vec3::new(0.8178681931579773, 0.5754056122601737, 0.0);
+        let y = Vec3::new(-0.5754056122601736, 0.8178681931579772, 0.0);
+        let placement = Axis2Placement::from_stored(center, x, y);
+        let ordinary = Cone::create_canonical_cylinder(&k(), &placement, 5.0).unwrap();
+        assert_ne!(ordinary.canonical().origin.y_axis(), Vec3::Z.cross(x));
+
+        let cylinder =
+            Cone::create_canonical_cylinder_from_written_frame(&k(), &placement, 5.0).unwrap();
+        let frame = cylinder.canonical().origin;
+        assert_eq!(frame.origin(), center);
+        assert_eq!(frame.x_axis(), x);
+        assert_eq!(frame.y_axis(), Vec3::Z.cross(x));
+        assert_eq!(cylinder.canonical().radius, 5.0);
+
+        let tilted = Axis2Placement::new(center, Vec3::Y, Vec3::new(1.0, 0.0, 1.0));
+        let ordinary = Cone::create_canonical_cylinder(&k(), &tilted, 5.0).unwrap();
+        let written =
+            Cone::create_canonical_cylinder_from_written_frame(&k(), &tilted, 5.0).unwrap();
+        assert_eq!(written.canonical(), ordinary.canonical());
     }
 
     #[test]

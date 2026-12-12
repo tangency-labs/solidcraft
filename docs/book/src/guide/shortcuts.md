@@ -77,6 +77,7 @@ Keys handled by the window itself:
 | F6 | fit the view to the selection, or to everything shown when nothing is selected; with a drawing open, fit the sheet (as End does) |
 | ← → ↑ ↓ | turn the view 15° (with Shift, a quarter turn); while the Browser has the keyboard (after a click on one of its rows, until a click elsewhere), ↑ ↓ move the selection through its rows and ← → fold or unfold a row, and the view stays still (Preferences › Navigation › *Arrow keys move through the Browser while it has focus*) |
 | Ctrl+← → ↑ ↓ | pan the view |
+| Alt+← → | roll the view 15° about the line of sight (with Shift, a quarter turn) |
 | PageUp / PageDown | zoom in / out |
 | + / − | zoom in / out |
 | Ctrl+8 | look straight at the selected face, plane or sketch |
@@ -132,6 +133,11 @@ T, O, I, P, X and D). Each profile adds:
 
 | Profile | Key | SolidCraft command | Differences |
 |---|---|---|---|
+| Blender | 1, 3, 7 | Front, Right and Top View | Blender's number keys; the number pad types the same keys |
+| Blender | Ctrl+1, Ctrl+3, Ctrl+7 | Back, Left and Bottom View | Front loses Ctrl+1 and Isometric View loses Ctrl+7 |
+| Blender | 5 | Perspective view | switches between perspective and orthographic |
+| Blender | 0, . | Home, Fit | Blender's . frames the selection; SolidCraft fits as End does |
+| Blender | Shift+7 | Normal to Selection | |
 | Fusion | Shift+N | Component Colors | |
 | Fusion | Ctrl+Alt+B | Browser Tree (show or hide) | |
 | Fusion | Ctrl+Alt+N | Navigation Bar (show or hide) | |
@@ -167,7 +173,7 @@ T, O, I, P, X and D). Each profile adds:
 | SolidWorks | F | Fit | Fillet loses F |
 
 Ctrl+1 to Ctrl+7 and Ctrl+8 already match SolidWorks' standard views and Normal To in every
-profile. Inventor's command aliases of two or more letters (such as CH for Chamfer) aren't
+profile but Blender. A number typed into a size box while drawing stays a number. Inventor's command aliases of two or more letters (such as CH for Chamfer) aren't
 supported, because a SolidCraft shortcut is a single key. Each profile is one file in
 `crates/ui-egui/keyboard-profiles/`, so a profile can be added or corrected without changing any
 code.

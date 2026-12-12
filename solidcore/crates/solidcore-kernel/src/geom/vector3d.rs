@@ -100,11 +100,7 @@ use crate::nurbs::math::{NOW, NOZ};
 /// (upstream also flags an error below `-SM_EFF_ZERO_SQ`).
 #[must_use]
 pub fn sqrt(x: f64) -> f64 {
-    if x <= 0.0 {
-        0.0
-    } else {
-        x.sqrt()
-    }
+    cad_geom::vector::non_negative_sqrt(x)
 }
 
 /// `sm_cbrt` (`smos_CubeRoot`): cube root.
@@ -117,26 +113,14 @@ pub fn cbrt(x: f64) -> f64 {
 /// outside `(-1, 1)` (upstream also flags an error beyond `1 + SM_EFF_ZERO`).
 #[must_use]
 pub fn acos(x: f64) -> f64 {
-    if x >= 1.0 {
-        return 0.0;
-    }
-    if x <= -1.0 {
-        return PI;
-    }
-    det::acos(x)
+    cad_geom::vector::clamped_acos(x)
 }
 
 /// `sm_asin` (`smos_ArcSine`): arc sine clamped to `±PI/2` for arguments outside
 /// `(-1, 1)` (upstream also flags an error beyond `1 + SM_EFF_ZERO`).
 #[must_use]
 pub fn asin(x: f64) -> f64 {
-    if x >= 1.0 {
-        return PI / 2.0;
-    }
-    if x <= -1.0 {
-        return -PI / 2.0;
-    }
-    det::asin(x)
+    cad_geom::vector::clamped_asin(x)
 }
 
 /// `SM_DEG2RAD(a)` = `a * (SM_PI / 180.0)`.
@@ -187,17 +171,7 @@ impl Vec3 {
     /// order, at any scale, so a zero component never decides; the zero vector stays as it is.
     #[must_use]
     pub fn canonical_axis_direction(self) -> Self {
-        let coordinates = self.to_array();
-        let largest = coordinates
-            .iter()
-            .fold(0.0_f64, |size, coordinate| size.max(coordinate.abs()));
-        match coordinates
-            .iter()
-            .find(|coordinate| coordinate.abs() >= largest * (1.0 - 1e-9))
-        {
-            Some(coordinate) if *coordinate < 0.0 => -self,
-            _ => self,
-        }
+        Self::from_array(cad_geom::affine::canonical_axis_direction(self.to_array()))
     }
 
     /// The unit direction of an undirected axis, oriented as [`Vec3::canonical_axis_direction`]
@@ -205,9 +179,7 @@ impl Vec3 {
     /// `min_length` or one whose length is not finite.
     #[must_use]
     pub fn unit_axis_direction(self, min_length: f64) -> Option<Self> {
-        let length = self.length();
-        (length > min_length && length.is_finite())
-            .then(|| (self / length).canonical_axis_direction())
+        cad_geom::affine::unit_axis_direction(self.to_array(), min_length).map(Self::from_array)
     }
 
     /// Creates a vector from its components (`SmVector3d(dX, dY, dZ)`, `Set`).
@@ -288,7 +260,7 @@ impl Vec3 {
     /// Squared Euclidean length, `(x*x) + (y*y) + (z*z)` (`LengthSquared`).
     #[must_use]
     pub fn length_squared(self) -> f64 {
-        (self.x * self.x) + (self.y * self.y) + (self.z * self.z)
+        cad_geom::vector::length_squared(self.to_array())
     }
 
     /// Euclidean length (`Length`).
@@ -308,17 +280,14 @@ impl Vec3 {
     /// Negative behind `origin`.
     #[must_use]
     pub fn distance_along(self, origin: Self, direction: Self) -> f64 {
-        (self - origin).dot(direction)
+        cad_geom::vector::distance_along(self.to_array(), origin.to_array(), direction.to_array())
     }
 
     /// Cross product `self × o` (upstream `operator*` on two vectors).
     #[must_use]
     pub fn cross(self, o: Self) -> Self {
-        Self::new(
-            (self.y * o.z) - (self.z * o.y),
-            (self.z * o.x) - (self.x * o.z),
-            (self.x * o.y) - (self.y * o.x),
-        )
+        let [x, y, z] = cad_geom::vector::cross(self.to_array(), o.to_array());
+        Self::new(x, y, z)
     }
 
     /// Unit vector in the same direction (`Unitize`).
@@ -327,26 +296,19 @@ impl Vec3 {
     /// unchanged; one with squared length below [`EFF_ZERO_SQ`] is an error
     /// (upstream then stores `(0, 0, 1)`, see [`Vec3::unitize_or_z`]).
     pub fn unitize(self) -> Result<Self> {
-        let len_sq = self.length_squared();
-        if len_sq < EFF_ZERO_SQ {
-            return Err(SolidError::InvalidInput {
+        cad_geom::vector::unit(self.to_array())
+            .map(Self::from_array)
+            .ok_or(SolidError::InvalidInput {
                 operation: "geom::vector3d::Vec3::unitize",
                 reason: "zero-length vector",
-            });
-        }
-        Ok(self.unitize_nonzero(len_sq))
+            })
     }
 
     /// Upstream's in-place `Unitize` result with the status ignored: the unit vector,
     /// or `(0, 0, 1)` for a zero-length vector.
     #[must_use]
     pub fn unitize_or_z(self) -> Self {
-        let len_sq = self.length_squared();
-        if len_sq < EFF_ZERO_SQ {
-            Self::Z
-        } else {
-            self.unitize_nonzero(len_sq)
-        }
+        cad_geom::vector::unit(self.to_array()).map_or(Self::Z, Self::from_array)
     }
 
     /// The length and the unit direction of a vector of any finite length (not upstream). The
@@ -358,14 +320,8 @@ impl Vec3 {
     /// `None` for a coordinate that is not finite, or the zero vector.
     #[must_use]
     pub fn length_and_unit(self) -> Option<(f64, Self)> {
-        let finite = self.x.is_finite() && self.y.is_finite() && self.z.is_finite();
-        let scale = self.max_dimension();
-        if !(finite && scale > 0.0) {
-            return None;
-        }
-        let scaled = self / scale;
-        let len_sq = scaled.length_squared();
-        Some((scale * sqrt(len_sq), scaled.unitize_nonzero(len_sq)))
+        cad_geom::vector::length_and_unit(self.to_array())
+            .map(|(length, [x, y, z])| (length, Self::new(x, y, z)))
     }
 
     /// Cosine between two directions, with a caller-supplied minimum length.
@@ -385,21 +341,10 @@ impl Vec3 {
         cosine.is_finite().then_some(cosine)
     }
 
-    fn unitize_nonzero(self, len_sq: f64) -> Self {
-        if (len_sq - 1.0).abs() > EFF_ZERO_SQ {
-            let len = sqrt(len_sq);
-            Self::new(self.x / len, self.y / len, self.z / len)
-        } else {
-            self
-        }
-    }
-
     /// Triple product `self · (b × c)` (`TripleProduct`).
     #[must_use]
     pub fn triple_product(self, b: Self, c: Self) -> f64 {
-        self.x * ((b.y * c.z) - (b.z * c.y))
-            + self.y * ((b.z * c.x) - (b.x * c.z))
-            + self.z * ((b.x * c.y) - (b.y * c.x))
+        cad_geom::vector::triple_product(self.to_array(), b.to_array(), c.to_array())
     }
 
     /// `(self × v) × self`: a vector normal to `self` in the plane of `self` and `v`
@@ -417,15 +362,7 @@ impl Vec3 {
     /// Largest absolute coordinate (`GetMaxDimension`).
     #[must_use]
     pub fn max_dimension(self) -> f64 {
-        let mut d = if self.x.abs() > self.y.abs() {
-            self.x.abs()
-        } else {
-            self.y.abs()
-        };
-        if self.z.abs() > d {
-            d = self.z.abs();
-        }
-        d
+        cad_geom::vector::max_dimension(self.to_array())
     }
 
     /// Smallest absolute coordinate (`GetMinDimension`).
@@ -455,22 +392,12 @@ impl Vec3 {
     /// upstream) when either vector has zero length.
     #[must_use]
     pub fn parallel_sense(self, o: Self, ang_tol_deg: f64) -> (bool, Option<bool>) {
-        let mut parallel = false;
-        let mut anti = None;
-        if self.length_squared() > EFF_ZERO_SQ && o.length_squared() > EFF_ZERO_SQ {
-            // SE(): a failed AngleBetween leaves 0.0.
-            let mut ang = self.angle_between(o).unwrap_or(0.0);
-            if ang > PI / 2.0 {
-                ang = PI - ang;
-                anti = Some(true);
-            } else {
-                anti = Some(false);
-            }
-            if ang < deg_to_rad(ang_tol_deg) {
-                parallel = true;
-            }
-        }
-        (parallel, anti)
+        cad_geom::vector::parallel_sense(
+            self.to_array(),
+            o.to_array(),
+            ang_tol_deg,
+            tol::scaled_zero_sq(),
+        )
     }
 
     /// Not upstream: this direction, reversed when it points more than a right angle away from
@@ -481,16 +408,36 @@ impl Vec3 {
     /// still has its sense.
     #[must_use]
     pub fn with_sense_of(self, like: Self) -> Option<Self> {
+        cad_geom::vector::with_sense_of(self.to_array(), like.to_array(), tol::scaled_zero_sq())
+            .map(Self::from_array)
+    }
+
+    /// Not upstream: the least turn taking this direction onto `to`: the unit axis it turns
+    /// about, along `self` × `to`, and its angle, 0 to pi. Where they are parallel or opposite
+    /// (the cross product no longer than 1e-9) the axis is one square to `self`, so a half turn
+    /// about it reverses `self`. `None` when either has zero length or a coordinate that is not
+    /// finite.
+    #[must_use]
+    pub fn least_turn_to(self, to: Self) -> Option<(Self, f64)> {
         let finite = |v: Self| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
-        if !finite(self) || !finite(like) {
+        if !finite(self) || !finite(to) || self.length() == 0.0 || to.length() == 0.0 {
             return None;
         }
-        if self.length_squared() <= EFF_ZERO_SQ || like.length_squared() <= EFF_ZERO_SQ {
-            return None;
-        }
-        let scaled = |v: Self| v * (1.0 / v.x.abs().max(v.y.abs()).max(v.z.abs()));
-        let anti = scaled(self).parallel_sense(scaled(like), 0.0).1?;
-        Some(if anti { -self } else { self })
+        let unit = |v: Self| {
+            let l = v.length();
+            (l > 1e-9 && l.is_finite()).then(|| v / l)
+        };
+        let cross = self.cross(to);
+        let angle = det::atan2(cross.length(), self.dot(to));
+        let square = || {
+            let k = if self.x.abs() < 0.9 {
+                Self::new(1.0, 0.0, 0.0)
+            } else {
+                Self::new(0.0, 1.0, 0.0)
+            };
+            unit(self.cross(k)).unwrap_or(Self::new(0.0, 0.0, 1.0))
+        };
+        Some((unit(cross).unwrap_or_else(square), angle))
     }
 
     /// True when `self` and `o` are perpendicular within `ang_tol_deg` degrees
@@ -734,34 +681,19 @@ impl Vec3 {
     /// [`SolidError::InvalidInput`] when `self` has zero length; `SM_ERR`
     /// ([`GeomFailure`](crate::error::geom::GeomFailure)) if no perpendicular can be found.
     pub fn make_unit_ortho_vectors(self, y_reference: Option<Self>) -> Result<[Self; 3]> {
-        let x_axis = self.unitize()?;
-
-        if let Some(y_ref) = y_reference {
-            let z_axis = x_axis.cross(y_ref);
-            let len_sq = z_axis.length_squared();
-            if len_sq > EFF_ZERO_SQ {
-                let z_axis = z_axis.unitize_or_z();
-                let y_axis = z_axis.cross(x_axis).unitize_or_z();
-                return Ok([x_axis, y_axis, z_axis]);
-            }
+        use cad_geom::vector::OrthoRefused;
+        match cad_geom::vector::unit_ortho_vectors(self.to_array(), y_reference.map(Self::to_array))
+        {
+            Ok(frame) => Ok(frame.map(Self::from_array)),
+            Err(OrthoRefused::NoLength) => Err(SolidError::InvalidInput {
+                operation: "geom::vector3d::Vec3::unitize",
+                reason: "zero-length vector",
+            }),
+            Err(OrthoRefused::NoPerpendicular) => Err(SolidError::geom(
+                "geom::vector3d::Vec3::make_unit_ortho_vectors",
+                GeomFailure::NoPerpendicular,
+            )),
         }
-        // If made it to here choose arbitrary axis
-        let mut z_axis = x_axis.cross(Self::new(0.0, 1.0, 0.0));
-        let len_sq = z_axis.length_squared();
-        if len_sq < EFF_ZERO_SQ {
-            z_axis = x_axis.cross(Self::new(0.0, 0.0, 1.0));
-            if z_axis.length_squared() < EFF_ZERO_SQ {
-                // reached when `self` overflows: unitizing a vector whose squared
-                // length is infinite gives a zero vector
-                return Err(SolidError::geom(
-                    "geom::vector3d::Vec3::make_unit_ortho_vectors",
-                    GeomFailure::NoPerpendicular,
-                ));
-            }
-        }
-        let z_axis = z_axis.unitize_or_z();
-        let y_axis = z_axis.cross(x_axis).unitize_or_z();
-        Ok([x_axis, y_axis, z_axis])
     }
 
     /// The out-params upstream's `MakeUnitOrthoVectors` has written when it fails
@@ -900,28 +832,12 @@ impl Vec3 {
     /// [`SolidError::InvalidInput`] when either squared length is within the scaled
     /// zero (`SM_IS_ZERO_SQUARED`); upstream then also reports an angle of `0`.
     pub fn angle_between(self, o: Self) -> Result<f64> {
-        let v1_len_sq = self.length_squared();
-        let v2_len_sq = o.length_squared();
-
-        if tol::is_zero_squared(v1_len_sq) || tol::is_zero_squared(v2_len_sq) {
-            return Err(SolidError::InvalidInput {
+        cad_geom::vector::angle_between(self.to_array(), o.to_array(), tol::scaled_zero_sq()).ok_or(
+            SolidError::InvalidInput {
                 operation: "geom::vector3d::Vec3::angle_between",
                 reason: "zero-length vector",
-            });
-        }
-        let dot_prep = self.dot(o);
-        let dot_sign = if dot_prep < 0.0 { -1.0 } else { 1.0 };
-        let dot_squared = (dot_prep * dot_prep) / v1_len_sq / v2_len_sq;
-        let dot = dot_sign * sqrt(dot_squared);
-
-        if dot_squared < 0.81 {
-            Ok(acos(dot))
-        } else {
-            let crs = self.cross(o);
-            let crs_norm = crs.length_squared();
-            let mag = sqrt(crs_norm / v1_len_sq / v2_len_sq);
-            Ok(if dot < 0.0 { PI - asin(mag) } else { asin(mag) })
-        }
+            },
+        )
     }
 
     /// Signed angle in radians about the unit normal `self`, from unit `start` to unit `end`.
@@ -932,24 +848,11 @@ impl Vec3 {
     /// # Errors
     /// [`SolidError::InvalidInput`] for non-finite, non-unit or non-perpendicular directions.
     pub fn signed_unit_angle(self, start: Self, end: Self) -> Result<f64> {
-        if ![self, start, end]
-            .iter()
-            .all(|v| (v.length_squared() - 1.0).abs() <= 1e-9)
-            || self.dot(start).abs() > 1e-9
-            || self.dot(end).abs() > 1e-9
-        {
-            return Err(SolidError::InvalidInput {
+        cad_geom::vector::signed_unit_angle(self.to_array(), start.to_array(), end.to_array())
+            .ok_or(SolidError::InvalidInput {
                 operation: "geom::vector3d::Vec3::signed_unit_angle",
                 reason: "expected unit directions perpendicular to a unit normal",
-            });
-        }
-        let sin = self.dot(start.cross(end));
-        let cos = start.dot(end).clamp(-1.0, 1.0);
-        Ok(if cos < 0.0 && sin.abs() < 1e-12 {
-            PI
-        } else {
-            det::atan2(sin, cos)
-        })
+            })
     }
 
     /// Counter-clockwise angle in radians, in `[-PI, PI]`, from `start` to `end`

@@ -127,7 +127,8 @@ impl AppearanceHost for SolveApp {
 }
 
 /// The 3D view's rows of the Appearance page, above the accent: the view in the theme's colours,
-/// or the Light or Dark theme's (#4146), its background, a picture behind the model and the logo.
+/// or the Light or Dark theme's (#4146), its background, a picture behind the model, the logo and
+/// the width of the edge under the pointer.
 fn viewport_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     // The view's background: the theme's gradient, one colour of the user's (#7688), or a
@@ -253,6 +254,8 @@ fn viewport_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
             app.preferences.logo_accent = selected == 1;
         }
     });
+    // The width of the edge under the pointer (#22042): 2 pt as before, up to 6 for a thicker hover.
+    setting::hover_edge_width(app, ui);
 }
 
 /// Renders the Layout & Panels preferences page, configuring interface density, window layout, dock placement, and timeline display style.
@@ -312,6 +315,18 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 ui_kit::Segments { intrinsic: true, ..Default::default() },
                             ) {
                                 app.preferences.ribbon_small_icons = selected == 1;
+                            }
+                        });
+                        // The ribbon's drop-downs as rows or as large icons (#4739, #25167).
+                        ui_kit::row(ui, tr!(app, "prefs.menus"), |ui| {
+                            let mut selected = usize::from(app.preferences.ribbon_icon_grid);
+                            if ui_kit::segmented(
+                                ui,
+                                &mut selected,
+                                &[tr!(app, "prefs.menu_list"), tr!(app, "prefs.menu_grid")],
+                                ui_kit::Segments { intrinsic: true, ..Default::default() },
+                            ) {
+                                app.preferences.ribbon_icon_grid = selected == 1;
                             }
                         });
                         ui_kit::row(ui, tr!(app, "prefs.tooltips"), |ui| {
@@ -730,7 +745,7 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui_kit::settings_section(ui, "toolbar_tabs", tr!(app, "prefs.toolbar_tabs"), |ui| {
             ui.horizontal_wrapped(|ui| {
                 for tab in crate::workspace::choosable_tabs() {
-                    let label = crate::toolbar::ribbon_label(app, tab);
+                    let label = crate::toolbar::tab_title(app, tab);
                     let on = crate::workspace::tab_turned_on(app, tab);
                     if ui_kit::settings_tab_chip(ui, tab, &label, crate::workspace::tab_icon(tab), on) {
                         crate::workspace::set_tab_shown(app, tab, !on);

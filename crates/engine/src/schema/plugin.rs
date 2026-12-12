@@ -110,6 +110,9 @@ pub struct RunResult {
     pub param_warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub messages: Vec<PluginMessage>,
+    /// The fuel and host calls the entry used, each beside its limit. Omitted when no entry ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<craft_plugin::RunUsage>,
 }
 
 /// A view command a plugin called, for the window to apply after the run lands.
@@ -183,6 +186,18 @@ pub struct PreviewResult {
     /// True while a plugin dialog's live preview runs the entry on a scratch design that is
     /// thrown away; false in a run whose result is kept.
     pub preview: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+/// Ask for the last failed run of the plugin whose run is under way (`plugin.last_failure`).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LastFailureParams {}
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LastFailureResult {
+    /// The calling plugin's last failed run, until a run of it succeeds; null when there is none
+    /// or when no plugin run is under way.
+    pub failure: Option<crate::plugin::run_failures::RunFailure>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

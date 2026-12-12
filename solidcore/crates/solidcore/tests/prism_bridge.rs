@@ -10,7 +10,7 @@
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-use solidcore::error::Reason;
+use solidcore::error::{Bound, Reason};
 use solidcore::math::det;
 use solidcore::math::{Point2, Vec2};
 use solidcore::prism::bridge::{bridge, Bridge};
@@ -227,10 +227,36 @@ fn a_bridge_the_walls_cannot_take_is_refused() {
     let reason = |e: SolidError| e.failure().map(|f| f.reason.clone());
     let deep = bridge(&k, &round(-5.0, 0.0, 5.0), &round(5.0, 0.0, 5.0), UP, 5.0).unwrap_err();
     let fit = deep.fit().map(|f| f.size).unwrap();
+    // at most, and met at the fit itself: a face lowered by the fit builds
+    let bound = deep.fit().map(|f| (f.bound, f.inclusive));
+    assert_eq!(bound, Some((Bound::AtMost, true)));
+    assert!(bridge(&k, &round(-5.0, 0.0, 5.0), &round(5.0, 0.0, 5.0), UP, fit).is_ok());
     assert!(
         matches!(reason(deep), Some(Reason::Fill(FillFailure::FaceBelowRoot { below })) if below == 5.0)
     );
     assert!(fit < 5.0 && fit > 5.0 - 1e-4, "{fit}");
+    // circles of radius 2^40 touching at the origin, the line touching both at x = 2^40: there a
+    // step of the root's depth (2^-12) outweighs the tolerance, and the fit still meets the check
+    let big = det::powi(2.0, 40);
+    let walls = [round(0.0, -big, big), round(0.0, big, big)];
+    let side = Vec2::new(1.0, 0.0);
+    let far = bridge(&k, &walls[0], &walls[1], side, big).unwrap_err();
+    assert!(matches!(
+        reason(far.clone()),
+        Some(Reason::Fill(FillFailure::FaceBelowRoot { .. }))
+    ));
+    let fit = far.fit().unwrap();
+    assert_eq!((fit.bound, fit.inclusive), (Bound::AtMost, true));
+    assert!(fit.size < big && fit.size > big - 1e-3, "{}", fit.size);
+    let retry = bridge(&k, &walls[0], &walls[1], side, fit.size).err();
+    assert!(
+        !matches!(
+            retry.and_then(reason),
+            Some(Reason::Fill(FillFailure::FaceBelowRoot { .. }))
+        ),
+        "a face lowered by the fit {} is refused as below the root",
+        fit.size
+    );
     // the left wall the quarter of its circle facing away from the right one
     let away = Seg2::Arc {
         center: p(-5.0, 0.0),

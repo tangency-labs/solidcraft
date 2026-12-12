@@ -966,6 +966,18 @@ fn a_closed_patch_started_elsewhere_is_the_same_surface_a_period_on() {
     assert!(reseam::reseamed(&half_cylinder(), 0, 1.0).is_none());
 }
 
+/// A start a rounding off an interior knot is that knot: no second knot is raised beside it.
+#[test]
+fn a_patch_started_a_rounding_off_a_knot_starts_on_it() {
+    let s = whole_cylinder();
+    let on = reseam::reseamed(&s, 0, 2.0).expect("started on the knot");
+    for at in [2.0 - 4e-16, 2.0 + 4e-16] {
+        let near = reseam::reseamed(&s, 0, at).expect("started by the knot");
+        assert_eq!(knot_range(&near), knot_range(&on), "{at}");
+        assert_eq!(format!("{near:?}"), format!("{on:?}"), "{at}");
+    }
+}
+
 /// The seam goes in the middle of the widest gap a face's boundary leaves round the closed
 /// direction, the gap across the old seam counted; none where that gap already holds the seam.
 #[test]
@@ -1608,6 +1620,45 @@ fn rational_circle(r: f64, k: f64) -> Vec<Curve2> {
         .collect()
 }
 
+/// A closed cubic pcurve with `n` control points on a circle of radius `r` about `centre` (the
+/// first repeated last): `n - 2` polynomial spans, as a fitted trim of a modelled thread has.
+fn dense_cubic_loop(n: usize, centre: [f64; 2], r: f64) -> (Vec<f64>, Vec<[f64; 2]>) {
+    let mut points: Vec<[f64; 2]> = (0..n)
+        .map(|i| {
+            let a = std::f64::consts::TAU * i as f64 / n as f64;
+            [centre[0] + r * det::cos(a), centre[1] + r * det::sin(a)]
+        })
+        .collect();
+    points.push(points[0]);
+    let spans = points.len() - 3;
+    let mut knots = vec![0.0; 4];
+    knots.extend((1..spans).map(|i| i as f64 / spans as f64));
+    knots.extend([1.0; 4]);
+    (knots, points)
+}
+
+/// A loop of a dense polynomial pcurve far from the parameter origin (a trim of a modelled thread
+/// on a periodic face: 256 cubic spans of a circle of radius 0.01 at (1000, 1000)). The
+/// eight-point rule is exact on each span (the Green integrand has degree 5), so the loop takes
+/// one piece per span and one halving: three pieces each. Its evaluations round at 1e-13 of 1000,
+/// a millionth of the loop's own size, so halves that differ by rounding alone must not be
+/// halved again. The same curve with unit weights (a rational spline) is refined adaptively and
+/// encloses the same area.
+#[test]
+fn a_dense_polynomial_loop_takes_three_pieces_per_span() {
+    let (knots, points) = dense_cubic_loop(258, [1000.0, 1000.0], 0.01);
+    let spans = points.len() - 3;
+    let scale = std::f64::consts::PI * 1e-4;
+    let uses = [(0_u32, true)];
+    let polynomial = [Curve2::Spline { knots: knots.clone(), points: points.clone() }];
+    let rational = [Curve2::RationalSpline { knots, homogeneous: points.iter().map(|&[x, y]| [x, y, 1.0]).collect() }];
+    let ((area, error), pieces) = loop_area_pieces(&uses, &polynomial, scale).unwrap();
+    let ((area_r, error_r), pieces_r) = loop_area_pieces(&uses, &rational, scale).unwrap();
+    assert!(area > 0.99 * scale && area < scale, "area {area}");
+    assert!((area - area_r).abs() <= error + error_r + 1e-9 * scale, "{area} against {area_r}");
+    assert_eq!(pieces, 3 * spans, "pieces of the polynomial loop (the rational one took {pieces_r})");
+}
+
 /// #20514: of two nested loops of nearly one size, the larger is told whatever the loops'
 /// parameterisation: a ring 3.1 m across and 0.05 mm wide, its inner circle's arcs parameterised
 /// fifty times more unevenly than its outer circle's. Each area is the circle's to well within the
@@ -1712,4 +1763,595 @@ fn a_ball_cut_flat_whose_flat_has_no_pcurves_is_left_as_read() {
     let before = (asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone());
     assert_eq!(asm.complete_outsides(&shells), Ok(0), "no pcurves on the flat: nothing completed, nothing refused");
     assert_eq!((asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone()), before, "the sphere face is kept as read");
+}
+
+/// A ball of radius 10.5 about the origin (axis +z, seam towards +x) as OpenCASCADE writes its
+/// sphere when holes miss the seam (#7075): one face bounded by `pole` as a vertex loop and by
+/// one circle of radius 3 for each of `rims`, about the unit direction it is given (`true`:
+/// run clockwise about the sphere's outward normal there, as a hole's rim runs). Returns the
+/// assembly and the bounds as added.
+fn ball_with_pole_loop(pole: [f64; 3], rims: &[([f64; 3], bool)]) -> (Assembly<'static>, Vec<Bound>) {
+    let (radius, r) = (10.5_f64, 3.0_f64);
+    let h = (radius * radius - r * r).sqrt();
+    let mut asm = Assembly::new(1e-6, None);
+    let mut bounds = vec![Bound::Vertex(asm.add_vertex(pole).unwrap())];
+    for (k, &(d, hole)) in rims.iter().enumerate() {
+        let d = Vec3::from(d);
+        // A direction square to the rim's axis, in the equator's plane or along +z.
+        let x = if d.z.abs() < 0.5 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+        let y = d.cross(x);
+        let at = d * h + x * r;
+        let v = asm.add_vertex([at.x, at.y, at.z]).unwrap();
+        let centre = d * h;
+        let circle =
+            BCurve::Circle { frame: Frame { origin: [centre.x, centre.y, centre.z], x_axis: [x.x, x.y, x.z], y_axis: [y.x, y.y, y.z] }, radius: r };
+        let (e, along) = asm.add_edge(1 + k as u64, circle, [0.0, std::f64::consts::TAU], [v, v]).unwrap();
+        // The circle runs counter-clockwise about its axis, which is the outward normal there.
+        bounds.push(Bound::Edges(vec![(e, along != hole)]));
+    }
+    let sphere = BSurface::Sphere { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius };
+    asm.add_face(1, sphere, bounds.clone(), None, true).unwrap();
+    (asm, bounds)
+}
+
+/// #7075: a sphere face bounded by a vertex loop at its pole and by holes' rims that go round
+/// neither the axis nor a pole is the sphere less the holes, and gets the sphere's seam for its
+/// outer bound: the meridian from the south pole up to the pole's vertex and back, the rims
+/// kept as its holes and the vertex loop gone. The seam stays on the frame's own meridian (+x)
+/// where the rims miss it, and where one lies across it the frame is turned about its axis to
+/// angles no rim reaches (a rim of radius 3 on the ball of 10.5 reaches asin(3 / 10.5) either
+/// side of its centre). Every other mix is left as read, nothing refused: a rim running
+/// counter-clockwise (the face would be its patch), a rim round the axis (it gets a seam to
+/// the pole instead), and a vertex loop off the poles.
+#[test]
+fn a_sphere_face_bounded_by_its_pole_and_holes_gets_the_spheres_seam() {
+    let shells = vec![vec![(0, true)]];
+    let north = [0.0, 0.0, 10.5];
+    let (y, x, down) = ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0]);
+    let reach = det::asin(3.0 / 10.5);
+    for (case, rims, kept) in
+        [("rims clear of the seam", [(y, true), (down, true)], true), ("a rim across the seam", [(x, true), (down, true)], false)]
+    {
+        let (mut asm, bounds) = ball_with_pole_loop(north, &rims);
+        assert_eq!(asm.complete_outsides(&shells), Ok(1), "{case}");
+        let face = &asm.faces[0];
+        assert_eq!(face.outer, Some(0), "{case}");
+        assert_eq!(face.loops[1..], bounds[1..], "{case}: the rims are the face's holes, as written");
+        let [Bound::Edges(seam), _, _] = face.loops.as_slice() else { panic!("{case}: {:?}", face.loops) };
+        let &[(e, true), (back, false)] = seam.as_slice() else { panic!("{case}: {seam:?}") };
+        assert_eq!(e, back, "{case}: the seam out and back");
+        let ends = asm.edges[e as usize].vertices;
+        assert_eq!(Bound::Vertex(ends[1]), bounds[0], "{case}: the seam ends on the file's pole vertex");
+        assert_eq!(asm.vertices[ends[0] as usize].point, [0.0, 0.0, -10.5], "{case}: and starts on the south pole");
+        let BSurface::Sphere { frame, radius } = &face.surface else { panic!("{case}: {:?}", face.surface) };
+        assert_eq!((*radius, frame.origin), (10.5, [0.0; 3]), "{case}");
+        let towards = Vec3::from(frame.x_axis);
+        let axis = Vec3::from(frame.x_axis).cross(Vec3::from(frame.y_axis));
+        assert!(axis.dot(Vec3::new(0.0, 0.0, 1.0)) > 1.0 - 1e-12, "{case}: the axis stays");
+        assert_eq!(frame.x_axis == x, kept, "{case}: {:?}", frame.x_axis);
+        for (d, _) in rims {
+            let angle = det::acos(towards.dot(Vec3::from(d)));
+            assert!(angle > reach + 1e-3, "{case}: the seam is {angle} from the rim about {d:?}, which reaches {reach}");
+        }
+    }
+    for (case, pole, rims) in [
+        ("a rim running counter-clockwise", north, [(y, true), (down, false)]),
+        ("a rim round the axis", north, [(y, true), ([0.0, 0.0, -1.0], true)]),
+        ("a vertex loop off the poles", [0.0, 6.3, 8.4], [(x, true), (down, true)]),
+    ] {
+        let (mut asm, bounds) = ball_with_pole_loop(pole, &rims);
+        let before = asm.faces[0].surface.clone();
+        assert_eq!(asm.complete_outsides(&shells), Ok(0), "{case}: nothing completed, nothing refused");
+        assert_eq!((&asm.faces[0].surface, &asm.faces[0].loops, asm.faces[0].outer), (&before, &bounds, None), "{case}: the face is kept as read");
+    }
+}
+
+/// Add a full-turn horizontal circle edge of `radius` at height `z` about the z axis, with its
+/// start/end vertex at angle `phase`.
+fn add_circle_edge(asm: &mut Assembly<'_>, id: u64, radius: f64, z: f64, phase: f64) -> (u32, bool) {
+    let (s, c) = det::sin_cos(phase);
+    let v = asm.add_vertex([radius * c, radius * s, z]).unwrap();
+    let circle = BCurve::Circle { frame: Frame { origin: [0.0, 0.0, z], x_axis: [c, s, 0.0], y_axis: [-s, c, 0.0] }, radius };
+    asm.add_edge(id, circle, [0.0, std::f64::consts::TAU], [v, v]).unwrap()
+}
+
+/// #25900: a grooved shaft (r = 10, h = 20, groove rg = 6, g = 4 at z = 8..12) whose two outer
+/// cylindrical lands are written as ONE face with four full-turn circle loops (in scrambled order,
+/// and with shifted start angles on the upper land so `band_seam` splits a rim) splits into one
+/// face per band and closes with the exact analytic volume π·r²·(h − g) + π·rg²·g = 1744π.
+#[test]
+fn a_grooved_shaft_with_two_lands_in_one_cylinder_face_splits_and_closes() {
+    let mut asm = Assembly::new(1e-6, None);
+    let (r, rg) = (10.0, 6.0);
+    let (e0, a0) = add_circle_edge(&mut asm, 1, r, 0.0, 0.0);
+    let (e1, a1) = add_circle_edge(&mut asm, 2, r, 8.0, 0.0);
+    // Shifted vertex angle on the upper band exercises rim splitting on a split band face.
+    let (e2, a2) = add_circle_edge(&mut asm, 3, r, 12.0, 0.0);
+    let (e3, a3) = add_circle_edge(&mut asm, 4, r, 20.0, std::f64::consts::PI);
+    let (eg0, ag0) = add_circle_edge(&mut asm, 5, rg, 8.0, 0.0);
+    let (eg1, ag1) = add_circle_edge(&mut asm, 6, rg, 12.0, 0.0);
+
+    let plane = |z: f64| BSurface::Plane { origin: [0.0, 0.0, z], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+    let cyl = |rad: f64| BSurface::Cylinder { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: rad };
+
+    // Loops on the single outer cylinder face given out of z order.
+    let outer_loops = vec![Bound::Edges(vec![(e2, a2)]), Bound::Edges(vec![(e0, a0)]), Bound::Edges(vec![(e3, !a3)]), Bound::Edges(vec![(e1, !a1)])];
+    let f_bot = asm.add_face(10, plane(0.0), vec![Bound::Edges(vec![(e0, a0)])], Some(0), false).unwrap();
+    let f_top = asm.add_face(11, plane(20.0), vec![Bound::Edges(vec![(e3, a3)])], Some(0), true).unwrap();
+    let f_g_lo = asm.add_face(12, plane(8.0), vec![Bound::Edges(vec![(e1, a1)]), Bound::Edges(vec![(eg0, !ag0)])], Some(0), true).unwrap();
+    let f_g_hi = asm.add_face(13, plane(12.0), vec![Bound::Edges(vec![(e2, a2)]), Bound::Edges(vec![(eg1, !ag1)])], Some(0), false).unwrap();
+    let f_g_fl = asm.add_face(14, cyl(rg), vec![Bound::Edges(vec![(eg0, ag0)]), Bound::Edges(vec![(eg1, !ag1)])], Some(0), true).unwrap();
+    let f_outer = asm.add_face(15, cyl(r), outer_loops, Some(0), true).unwrap();
+
+    let shell = vec![(f_bot, true), (f_top, true), (f_g_lo, true), (f_g_hi, true), (f_g_fl, true), (f_outer, true)];
+    let solid = asm.finish(0, "grooved_shaft".into(), vec![shell], Kind::Solid).unwrap();
+    assert!(!solid.sheet, "must close as a solid");
+    assert_eq!(solid.brep.faces.len(), 7, "6 input faces become 7 after splitting the 2-band cylinder");
+    assert_eq!(solid.face_origin.iter().filter(|&&o| o == 15).count(), 2, "both split bands keep face #15 origin");
+    assert!(solid.notes.iter().any(|n| n.contains("1 faces on a periodic surface with several bands split")), "{:?}", solid.notes);
+    let expected = std::f64::consts::PI * (r * r * 16.0 + rg * rg * 4.0);
+    let vol = volume(&solid);
+    assert!((vol - expected).abs() <= 1e-6 * expected, "volume {vol} vs expected {expected}");
+}
+
+/// #25900: a three-band cylinder face with a rectangular window cutout inside the middle band
+/// splits into three faces, assigns the window loop to the middle band alone, and adds a seam
+/// clear of the window.
+#[test]
+fn a_three_band_cylinder_with_inner_window_assigns_window_to_its_band() {
+    let mut asm = Assembly::new(1e-6, None);
+    let r = 10.0;
+    let (e0, a0) = add_circle_edge(&mut asm, 1, r, 0.0, 0.0);
+    let (e1, a1) = add_circle_edge(&mut asm, 2, r, 4.0, 0.0);
+    let (e2, a2) = add_circle_edge(&mut asm, 3, r, 6.0, 0.0);
+    let (e3, a3) = add_circle_edge(&mut asm, 4, r, 10.0, 0.0);
+    let (e4, a4) = add_circle_edge(&mut asm, 5, r, 12.0, 0.0);
+    let (e5, a5) = add_circle_edge(&mut asm, 6, r, 16.0, 0.0);
+
+    // A window on the middle band (z = 7..9, angle 0.5..1.0 rad), clockwise about the outward normal.
+    let (t0, t1, z0, z1) = (0.5_f64, 1.0_f64, 7.0, 9.0);
+    let pt = |t: f64, z: f64| {
+        let (s, c) = det::sin_cos(t);
+        [r * c, r * s, z]
+    };
+    let v00 = asm.add_vertex(pt(t0, z0)).unwrap();
+    let v10 = asm.add_vertex(pt(t1, z0)).unwrap();
+    let v11 = asm.add_vertex(pt(t1, z1)).unwrap();
+    let v01 = asm.add_vertex(pt(t0, z1)).unwrap();
+    let arc = |z: f64| BCurve::Circle { frame: Frame { origin: [0.0, 0.0, z], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: r };
+    let (w_bot, ab) = asm.add_edge(20, arc(z0), [t0, t1], [v00, v10]).unwrap();
+    let (w_top, at) = asm.add_edge(21, arc(z1), [t0, t1], [v01, v11]).unwrap();
+    let (w_lo, al) = asm.add_edge(22, BCurve::Line { start: pt(t0, z0), end: pt(t0, z1) }, [0.0, 1.0], [v00, v01]).unwrap();
+    let (w_hi, ah) = asm.add_edge(23, BCurve::Line { start: pt(t1, z0), end: pt(t1, z1) }, [0.0, 1.0], [v10, v11]).unwrap();
+    // Clockwise in (u, v): (t0,z0) -> (t0,z1) -> (t1,z1) -> (t1,z0) -> (t0,z0).
+    let window = Bound::Edges(vec![(w_lo, al), (w_top, at), (w_hi, !ah), (w_bot, !ab)]);
+
+    let cyl = BSurface::Cylinder { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: r };
+    let loops = vec![
+        Bound::Edges(vec![(e0, a0)]),
+        Bound::Edges(vec![(e1, !a1)]),
+        Bound::Edges(vec![(e2, a2)]),
+        Bound::Edges(vec![(e3, !a3)]),
+        Bound::Edges(vec![(e4, a4)]),
+        Bound::Edges(vec![(e5, !a5)]),
+        window,
+    ];
+    let f = asm.add_face(1, cyl, loops, Some(0), true).unwrap();
+    let solid = asm.finish(0, "three_bands".into(), vec![vec![(f, true)]], Kind::Open { voids: false, outer: true }).unwrap();
+    assert_eq!(solid.brep.faces.len(), 3, "three bands split into three faces");
+    let loop_counts: Vec<usize> = solid.brep.faces.iter().map(|face| face.loops.len()).collect();
+    assert_eq!(loop_counts, vec![1, 2, 1], "middle band carries the window hole, outer bands have 1 loop each");
+}
+
+/// The rim's winding and height range also come from its whole spline, even though it has no
+/// analytic circle record. Construct it as the exact rational form of the upper circle.
+#[test]
+fn a_cone_band_with_a_rational_spline_rim_repairs_winding() {
+    let mut asm = Assembly::new(1e-6, None);
+    let (lower, lower_forward) = add_circle_edge(&mut asm, 1, 3.0, 0.0, 0.0);
+    let (upper, upper_forward) = add_circle_edge(&mut asm, 2, 5.0, 2.0, 0.0);
+    let edge = &mut asm.edges[upper as usize];
+    let (curve, interval) = crate::kernel::form::curve(&edge.curve, edge.interval).unwrap();
+    assert!(matches!(curve, BCurve::RationalSpline { .. }));
+    edge.curve = curve;
+    edge.interval = interval;
+
+    let cone = BSurface::Cone {
+        frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] },
+        radius_at_origin: 3.0,
+        half_angle: std::f64::consts::FRAC_PI_4,
+    };
+    let bounds = vec![Bound::Edges(vec![(lower, lower_forward)]), Bound::Edges(vec![(upper, upper_forward)])];
+    let face = asm.add_face(3, cone, bounds, None, true).unwrap();
+    assert_eq!(asm.add_seams(&mut [vec![(face, true)]]).unwrap(), (1, 0));
+    assert_eq!(asm.inner_loops_turned, 1);
+    assert_eq!(asm.faces[face as usize].loops.len(), 1);
+}
+
+/// #25900: a cone with an apex vertex loop and a mid-height groove (apex cap + upper band in one
+/// conical face) splits into a pole cap and a band and closes with the exact analytic volume.
+#[test]
+fn a_grooved_cone_with_apex_cap_and_band_in_one_face_splits_and_closes() {
+    let mut asm = Assembly::new(1e-6, None);
+    // 45° cone opening along +z with apex at z = 0: radius(z) = z.
+    // Apex cap z = 0..4, cylindrical groove z = 4..6 at r = 2, upper band z = 6..10.
+    let rg = 2.0;
+    let apex = asm.add_vertex([0.0, 0.0, 0.0]).unwrap();
+    let (e4, a4) = add_circle_edge(&mut asm, 1, 4.0, 4.0, 0.0);
+    let (e6, a6) = add_circle_edge(&mut asm, 2, 6.0, 6.0, 0.0);
+    let (e10, a10) = add_circle_edge(&mut asm, 3, 10.0, 10.0, 0.0);
+    let (eg4, ag4) = add_circle_edge(&mut asm, 4, rg, 4.0, 0.0);
+    let (eg6, ag6) = add_circle_edge(&mut asm, 5, rg, 6.0, 0.0);
+
+    let plane = |z: f64| BSurface::Plane { origin: [0.0, 0.0, z], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+    let cyl = BSurface::Cylinder { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: rg };
+    let cone = BSurface::Cone {
+        frame: Frame { origin: [0.0, 0.0, 4.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] },
+        radius_at_origin: 4.0,
+        half_angle: std::f64::consts::FRAC_PI_4,
+    };
+
+    let cone_loops = vec![Bound::Vertex(apex), Bound::Edges(vec![(e4, !a4)]), Bound::Edges(vec![(e6, a6)]), Bound::Edges(vec![(e10, !a10)])];
+    let f_cone = asm.add_face(10, cone, cone_loops, Some(0), true).unwrap();
+    let f_g_lo = asm.add_face(11, plane(4.0), vec![Bound::Edges(vec![(e4, a4)]), Bound::Edges(vec![(eg4, !ag4)])], Some(0), true).unwrap();
+    let f_g_hi = asm.add_face(12, plane(6.0), vec![Bound::Edges(vec![(e6, a6)]), Bound::Edges(vec![(eg6, !ag6)])], Some(0), false).unwrap();
+    let f_g_fl = asm.add_face(13, cyl, vec![Bound::Edges(vec![(eg4, ag4)]), Bound::Edges(vec![(eg6, !ag6)])], Some(0), true).unwrap();
+    let f_top = asm.add_face(14, plane(10.0), vec![Bound::Edges(vec![(e10, a10)])], Some(0), true).unwrap();
+
+    let shell = vec![(f_cone, true), (f_g_lo, true), (f_g_hi, true), (f_g_fl, true), (f_top, true)];
+    let solid = asm.finish(0, "grooved_cone".into(), vec![shell], Kind::Solid).unwrap();
+    assert!(!solid.sheet, "must close as a solid");
+    assert_eq!(solid.brep.faces.len(), 6, "5 input faces become 6 after splitting the cone into cap + band");
+    // Volume = cone(0..4) + cylinder(r=2, h=2) + frustum(r=6..10, h=4).
+    let pi = std::f64::consts::PI;
+    let expected = (pi / 3.0) * (64.0 + 4.0 * (36.0 + 60.0 + 100.0)) + pi * rg * rg * 2.0;
+    let vol = volume(&solid);
+    assert!((vol - expected).abs() <= 1e-6 * expected, "volume {vol} vs expected {expected}");
+}
+
+/// #25900: a torus face made of two bands around its axis — one of which wraps across v = 0 —
+/// splits cleanly around its periodic tube parameter into two faces.
+#[test]
+fn a_torus_with_two_bands_in_one_face_splits_across_periodic_v() {
+    let mut asm = Assembly::new(1e-6, None);
+    let (major, minor) = (10.0, 3.0);
+    let torus = BSurface::Torus {
+        frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] },
+        major_radius: major,
+        minor_radius: minor,
+        tube_start: 0.0,
+    };
+    let ring = |asm: &mut Assembly<'_>, id: u64, v: f64| {
+        let (sv, cv) = det::sin_cos(v);
+        add_circle_edge(asm, id, major + minor * cv, minor * sv, 0.0)
+    };
+    let q = std::f64::consts::FRAC_PI_4;
+    // Band 0 wraps across v = 0: [-pi/4, +pi/4]. Band 1 is [3pi/4, 5pi/4].
+    let (e0, a0) = ring(&mut asm, 1, -q);
+    let (e1, a1) = ring(&mut asm, 2, q);
+    let (e2, a2) = ring(&mut asm, 3, 3.0 * q);
+    let (e3, a3) = ring(&mut asm, 4, 5.0 * q);
+    let loops = vec![Bound::Edges(vec![(e0, a0)]), Bound::Edges(vec![(e1, !a1)]), Bound::Edges(vec![(e2, a2)]), Bound::Edges(vec![(e3, !a3)])];
+    let f = asm.add_face(1, torus, loops, Some(0), true).unwrap();
+    let solid = asm.finish(0, "torus_two_bands".into(), vec![vec![(f, true)]], Kind::Open { voids: false, outer: true }).unwrap();
+    assert_eq!(solid.brep.faces.len(), 2, "two torus bands split into two faces");
+    assert!(solid.notes.iter().any(|n| n.contains("1 faces on a periodic surface with several bands split")), "{:?}", solid.notes);
+}
+
+/// #25900: overlapping, unpaired, mis-ordered, or ambiguous multi-band loop layouts keep their
+/// typed `not supported yet: a face with several loops around its axis` refusal.
+#[test]
+fn invalid_multi_band_loop_layouts_are_refused() {
+    let cyl = BSurface::Cylinder { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 10.0 };
+    let run_circles = |spec: &[(f64, bool)]| -> R<Solid> {
+        let mut asm = Assembly::new(1e-6, None);
+        let mut loops = Vec::new();
+        for (i, &(z, up)) in spec.iter().enumerate() {
+            let (e, along) = add_circle_edge(&mut asm, i as u64 + 1, 10.0, z, 0.0);
+            loops.push(Bound::Edges(vec![(e, if up { along } else { !along })]));
+        }
+        let f = asm.add_face(1, cyl.clone(), loops, Some(0), true)?;
+        asm.finish(0, "bad".into(), vec![vec![(f, true)]], Kind::Open { voids: false, outer: true })
+    };
+    let check_refused = |label: &str, res: R<Solid>| {
+        let err = res.expect_err(label);
+        assert!(err.contains("not supported yet: a face with several loops around its axis"), "{label}: unexpected error: {err}");
+    };
+
+    // Unpaired (+, -, +) on an open cylinder with no upper pole.
+    check_refused("unpaired +-+", run_circles(&[(0.0, true), (4.0, false), (6.0, true)]));
+    // Mis-ordered (+, +, -, -).
+    check_refused("mis-ordered ++--", run_circles(&[(0.0, true), (4.0, true), (6.0, false), (10.0, false)]));
+    // Leading - on open cylinder (-, +, -, +).
+    check_refused("leading - on cylinder", run_circles(&[(0.0, false), (4.0, true), (6.0, false), (10.0, true)]));
+    // Two same-sign loops (+, +).
+    check_refused("two +u loops", run_circles(&[(0.0, true), (10.0, true)]));
+    // Coincident rims at the same z = 4.
+    check_refused("coincident rims", run_circles(&[(0.0, true), (4.0, false), (4.0, true), (10.0, false)]));
+
+    // Overlapping v intervals: slanted ellipse rim z in [3, 7] overlapping next circle at z = 6.
+    {
+        let mut asm = Assembly::new(1e-6, None);
+        let (e0, a0) = add_circle_edge(&mut asm, 1, 10.0, 0.0, 0.0);
+        // Plane z = 5 + 0.2 * x cuts cylinder r = 10 in an ellipse with z in [3, 7].
+        let s = det::sqrt(1.04_f64);
+        let ex = [1.0 / s, 0.0, 0.2 / s];
+        let ey = [0.0, 1.0, 0.0];
+        let v_ell = asm.add_vertex([10.0, 0.0, 7.0]).unwrap();
+        let ell = BCurve::Ellipse { frame: Frame { origin: [0.0, 0.0, 5.0], x_axis: ex, y_axis: ey }, radii: [10.0 * s, 10.0] };
+        let (e1, a1) = asm.add_edge(2, ell, [0.0, std::f64::consts::TAU], [v_ell, v_ell]).unwrap();
+        let (e2, a2) = add_circle_edge(&mut asm, 3, 10.0, 6.0, 0.0);
+        let (e3, a3) = add_circle_edge(&mut asm, 4, 10.0, 10.0, 0.0);
+        let loops = vec![Bound::Edges(vec![(e0, a0)]), Bound::Edges(vec![(e1, !a1)]), Bound::Edges(vec![(e2, a2)]), Bound::Edges(vec![(e3, !a3)])];
+        let f = asm.add_face(1, cyl.clone(), loops, Some(0), true).unwrap();
+        check_refused("overlapping slanted rim", asm.finish(0, "overlap".into(), vec![vec![(f, true)]], Kind::Open { voids: false, outer: true }));
+    }
+
+    // Non-winding hole lying in the groove [4.5, 5.5] or straddling a rim [3.5, 4.5].
+    for (label, z0, z1) in [("hole in groove", 4.5, 5.5), ("hole straddling rim", 3.5, 4.5)] {
+        let mut asm = Assembly::new(1e-6, None);
+        let (e0, a0) = add_circle_edge(&mut asm, 1, 10.0, 0.0, 0.0);
+        let (e1, a1) = add_circle_edge(&mut asm, 2, 10.0, 4.0, 0.0);
+        let (e2, a2) = add_circle_edge(&mut asm, 3, 10.0, 6.0, 0.0);
+        let (e3, a3) = add_circle_edge(&mut asm, 4, 10.0, 10.0, 0.0);
+        let (t0, t1) = (0.5_f64, 1.0_f64);
+        let pt = |t: f64, z: f64| {
+            let (s, c) = det::sin_cos(t);
+            [10.0 * c, 10.0 * s, z]
+        };
+        let v00 = asm.add_vertex(pt(t0, z0)).unwrap();
+        let v10 = asm.add_vertex(pt(t1, z0)).unwrap();
+        let v11 = asm.add_vertex(pt(t1, z1)).unwrap();
+        let v01 = asm.add_vertex(pt(t0, z1)).unwrap();
+        let arc = |z: f64| BCurve::Circle { frame: Frame { origin: [0.0, 0.0, z], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 10.0 };
+        let (wb, ab) = asm.add_edge(10, arc(z0), [t0, t1], [v00, v10]).unwrap();
+        let (wt, at) = asm.add_edge(11, arc(z1), [t0, t1], [v01, v11]).unwrap();
+        let (wl, al) = asm.add_edge(12, BCurve::Line { start: pt(t0, z0), end: pt(t0, z1) }, [0.0, 1.0], [v00, v01]).unwrap();
+        let (wh, ah) = asm.add_edge(13, BCurve::Line { start: pt(t1, z0), end: pt(t1, z1) }, [0.0, 1.0], [v10, v11]).unwrap();
+        let hole = Bound::Edges(vec![(wl, al), (wt, at), (wh, !ah), (wb, !ab)]);
+        let loops =
+            vec![Bound::Edges(vec![(e0, a0)]), Bound::Edges(vec![(e1, !a1)]), Bound::Edges(vec![(e2, a2)]), Bound::Edges(vec![(e3, !a3)]), hole];
+        let f = asm.add_face(1, cyl.clone(), loops, Some(0), true).unwrap();
+        check_refused(label, asm.finish(0, "hole".into(), vec![vec![(f, true)]], Kind::Open { voids: false, outer: true }));
+    }
+}
+
+/// How far back along its line each edge of [`far_held_box`] is held: 1 km, as a producer that
+/// measures a line's parameter from any point on it (OCCT, so FreeCAD) can hold a short edge.
+const FAR: f64 = 1.0e6;
+
+/// The 10 x 20 x 30 mm box, every edge on a line held from a point [`FAR`] back along it, at
+/// parameters `[FAR, FAR + length]` with a unit direction: the line's `start` 1 km off the box
+/// and its `end` 1 mm on from there. Assembled with [`Assembly::anchoring_lines`] (as the file
+/// readers assemble) when `anchoring`, else as given.
+fn far_held_box(anchoring: bool) -> R<Solid> {
+    let tol = 1e-6;
+    let mut asm = if anchoring { Assembly::new(tol, None).anchoring_lines() } else { Assembly::new(tol, None) };
+    let mut vertices = Vec::new();
+    for c in 0..8 {
+        vertices.push(asm.add_vertex(corner(c))?);
+    }
+    let mut edges: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut faces = Vec::new();
+    for (f, (corners, u_axis, v_axis)) in FACES.into_iter().enumerate() {
+        let mut uses = Vec::new();
+        for k in 0..4 {
+            let (i, j) = (corners[k], corners[(k + 1) % 4]);
+            let key = (i.min(j), i.max(j));
+            let e = match edges.get(&key) {
+                Some(e) => *e,
+                None => {
+                    let (p, q) = (corner(key.0), corner(key.1));
+                    let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+                    let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                    let unit = d.map(|x| x / length);
+                    let start = [p[0] - FAR * unit[0], p[1] - FAR * unit[1], p[2] - FAR * unit[2]];
+                    let end = [start[0] + unit[0], start[1] + unit[1], start[2] + unit[2]];
+                    let (e, along) = asm.add_edge(
+                        key.0 as u64 * 8 + key.1 as u64,
+                        BCurve::Line { start, end },
+                        [FAR, FAR + length],
+                        [vertices[key.0], vertices[key.1]],
+                    )?;
+                    assert!(along, "the far-held line runs from the edge's first vertex");
+                    edges.insert(key, e);
+                    e
+                }
+            };
+            uses.push((e, i == key.0));
+        }
+        let plane = BSurface::Plane { origin: corner(corners[0]), u_axis, v_axis };
+        faces.push((asm.add_face(f as u64, plane, vec![Bound::Edges(uses)], Some(0), true)?, true));
+    }
+    asm.finish(0, "far".into(), vec![faces], Kind::Solid)
+}
+
+/// The rigid motion `p ↦ R p + t` of a turn by `angle` about the unit `axis` (Rodrigues).
+fn turn(axis: [f64; 3], angle: f64, t: [f64; 3]) -> impl Fn([f64; 3]) -> [f64; 3] + Copy {
+    let n = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+    let [x, y, z] = axis.map(|a| a / n);
+    let (s, c) = det::sin_cos(angle);
+    let k = 1.0 - c;
+    let r = [
+        [c + x * x * k, x * y * k - z * s, x * z * k + y * s],
+        [y * x * k + z * s, c + y * y * k, y * z * k - x * s],
+        [z * x * k - y * s, z * y * k + x * s, c + z * z * k],
+    ];
+    move |p: [f64; 3]| {
+        let q = r.map(|row| row[0] * p[0] + row[1] * p[1] + row[2] * p[2]);
+        [q[0] + t[0], q[1] + t[1], q[2] + t[2]]
+    }
+}
+
+/// `brep` moved by `point` (a rigid motion) as a placement moves a record: every point and
+/// control point moved, every axis turned, every parameter, pcurve and tolerance kept. Only the
+/// geometry a box of planes and lines has is moved; anything else fails the test.
+fn moved(brep: &solidcore_record::brep::Brep, point: impl Fn([f64; 3]) -> [f64; 3] + Copy) -> solidcore_record::brep::Brep {
+    let origin = point([0.0; 3]);
+    let axis = |a: [f64; 3]| {
+        let p = point(a);
+        [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]]
+    };
+    let curve = |c: &BCurve| match c {
+        BCurve::Line { start, end } => BCurve::Line { start: point(*start), end: point(*end) },
+        BCurve::Spline { knots, points } => BCurve::Spline { knots: knots.clone(), points: points.iter().map(|p| point(*p)).collect() },
+        other => panic!("a box edge on {other:?}"),
+    };
+    let surface = |s: &BSurface| match s {
+        BSurface::Plane { origin, u_axis, v_axis } => BSurface::Plane { origin: point(*origin), u_axis: axis(*u_axis), v_axis: axis(*v_axis) },
+        BSurface::Spline { u_knots, v_knots, points } => BSurface::Spline {
+            u_knots: u_knots.clone(),
+            v_knots: v_knots.clone(),
+            points: points.iter().map(|row| row.iter().map(|p| point(*p)).collect()).collect(),
+        },
+        other => panic!("a box face on {other:?}"),
+    };
+    let mut out = brep.clone();
+    for v in &mut out.vertices {
+        v.point = point(v.point);
+    }
+    for e in &mut out.edges {
+        e.curve = curve(&e.curve);
+        e.nurbs = e.nurbs.as_ref().map(curve);
+    }
+    for f in &mut out.faces {
+        f.surface = surface(&f.surface);
+        f.nurbs = f.nurbs.as_ref().map(surface);
+    }
+    out
+}
+
+/// A small turn and a move, as a part of an assembly is placed: half a degree about (1, 2, 3),
+/// which mixes every coordinate, and a move of the size a placement in a printer has.
+fn placed(brep: &solidcore_record::brep::Brep) -> solidcore_record::brep::Brep {
+    moved(brep, turn([1.0, 2.0, 3.0], 0.5f64.to_radians(), [148.881340961796, -122.572491537812, 169.47097972195]))
+}
+
+/// Regression (a FreeCAD motor of a Voron V0 dropped from its assembly on reopen): a box whose
+/// edges lie on lines held from 1 km away, imported and then placed by a small turn, is still a
+/// record its own check takes. Held from that far, each of the line's two points rounds by up to
+/// ε · 1 km whenever the record is moved, and the parameter (10⁶) carries that rounding into the
+/// edge: placed as assembled before the fix, the record's edges miss their vertices by about
+/// 10⁻⁴ mm, a hundred times the 10⁻⁶ mm the record holds them to, and the reader refuses it.
+/// Re-held from each edge's own start as it is added, the same placement keeps them within it.
+#[test]
+fn a_box_on_lines_held_from_1_km_still_agrees_with_itself_once_placed() {
+    // As given (no anchoring), the defect: the record agrees with itself where it was made...
+    let given = far_held_box(false).unwrap();
+    solidcore_ops::record_check::validate(&given.brep).unwrap();
+    solidcore_ops::record_check::agreement(&given.brep).unwrap();
+    // ...and a small turn throws its edges off their vertices.
+    solidcore_ops::record_check::agreement(&placed(&given.brep)).expect_err("placed, the far-held box's record disagrees");
+
+    // As the readers assemble it, every edge is held from its own start...
+    let read = far_held_box(true).unwrap();
+    assert_eq!((read.brep.faces.len(), read.brep.edges.len(), read.brep.vertices.len()), (6, 12, 8));
+    for e in &read.brep.edges {
+        let BCurve::Line { start, .. } = e.curve else { panic!("{:?}", e.curve) };
+        let at = read.brep.vertices[e.vertices[0] as usize].point;
+        assert!(
+            (0..3).map(|i| (start[i] - at[i]) * (start[i] - at[i])).sum::<f64>().sqrt() < 1e-9,
+            "the line starts at the edge's first vertex: {start:?} {at:?}"
+        );
+        assert_eq!(e.interval[0], 0.0, "{:?}", e.interval);
+        assert!([10.0, 20.0, 30.0].iter().any(|l| (e.interval[1] - l).abs() < 1e-9), "the edge's length is its interval: {:?}", e.interval);
+    }
+    solidcore_ops::record_check::validate(&read.brep).unwrap();
+    solidcore_ops::record_check::agreement(&read.brep).unwrap();
+    // ...the box is the one given, corner for corner...
+    for (a, b) in read.brep.vertices.iter().zip(&given.brep.vertices) {
+        assert_eq!(a.point, b.point);
+    }
+    // ...and placed by the same turn its record still agrees with itself.
+    let placed_read = placed(&read.brep);
+    solidcore_ops::record_check::validate(&placed_read).unwrap();
+    if let Err(e) = solidcore_ops::record_check::agreement(&placed_read) {
+        panic!("placed, the re-held box's record disagrees: {e}");
+    }
+}
+
+/// [`anchored_line`] re-holds only a line held so far off that a move would round it into the
+/// edge: one held from its own start, one a few metres off, and any other curve stay as given.
+#[test]
+fn only_a_line_held_from_far_off_is_held_again() {
+    let tol = 1e-6;
+    let line = |s: [f64; 3], e: [f64; 3]| BCurve::Line { start: s, end: e };
+    // Held from its start, and from 1 m back: as given.
+    assert!(anchored_line(&line([0.0; 3], [1.0, 0.0, 0.0]), [0.0, 10.0], tol).is_none());
+    assert!(anchored_line(&line([-1000.0, 0.0, 0.0], [-999.0, 0.0, 0.0]), [1000.0, 1010.0], tol).is_none());
+    // Not a line, or not a finite forward interval: as given.
+    let circle = BCurve::Circle { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 5.0 };
+    assert!(anchored_line(&circle, [FAR, FAR + 1.0], tol).is_none());
+    assert!(anchored_line(&line([-FAR, 0.0, 0.0], [-FAR + 1.0, 0.0, 0.0]), [FAR, f64::INFINITY], tol).is_none());
+    assert!(anchored_line(&line([-FAR, 0.0, 0.0], [-FAR + 1.0, 0.0, 0.0]), [FAR + 1.0, FAR], tol).is_none());
+    // Held from 1 km back with a 2 mm direction (so t runs over half the length): held from the
+    // point at t0, the same direction, over [0, t1 - t0].
+    let (curve, interval) = anchored_line(&line([-2.0 * FAR, 5.0, 0.0], [-2.0 * FAR + 2.0, 5.0, 0.0]), [FAR, FAR + 5.0], tol).expect("held again");
+    assert_eq!(interval, [0.0, 5.0]);
+    assert_eq!(curve, line([0.0, 5.0, 0.0], [2.0, 5.0, 0.0]));
+}
+
+/// Held again, a line is the edge it was: on an oblique line at a negative parameter (as the
+/// motor's edge was held, 705 m off) every point of the edge stays where the given line put it
+/// and the direction is the given one. Where holding it again would itself round the edge past
+/// the share it is for, it is kept as given: a parameter so large its direction rounds away, and
+/// a direction so small against its points that its rounding grows across a long interval.
+#[test]
+fn a_line_held_again_keeps_its_points_or_is_kept_as_given() {
+    let tol = 1e-6;
+    let line = |s: [f64; 3], e: [f64; 3]| BCurve::Line { start: s, end: e };
+    let at = |s: [f64; 3], d: [f64; 3], t: f64| -> [f64; 3] { [s[0] + d[0] * t, s[1] + d[1] * t, s[2] + d[2] * t] };
+    let gap = |p: [f64; 3], q: [f64; 3]| ((p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1]) + (p[2] - q[2]) * (p[2] - q[2])).sqrt();
+    let (s, d) = ([148.881340961796, -122.572491537812, 169.47097972195], [0.36, -0.48, 0.8]);
+    let e = at(s, d, 1.0);
+    let (t0, t1) = (-705703.881332668, -705703.881332668 + 0.14);
+    let (curve, interval) = anchored_line(&line(s, e), [t0, t1], tol).expect("held again");
+    let BCurve::Line { start: from, end: to } = curve else { panic!("{curve:?}") };
+    let held = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    // The direction is the given one up to the rounding of `from + direction` at `from`'s size.
+    let reach = gap(from, [0.0; 3]);
+    assert!(gap(held, [e[0] - s[0], e[1] - s[1], e[2] - s[2]]) <= 4.0 * f64::EPSILON * reach, "its direction: {held:?}");
+    assert!((interval[1] - (t1 - t0)).abs() < 1e-12 && interval[0] == 0.0, "{interval:?}");
+    for k in 0..=4 {
+        let u = interval[1] * f64::from(k) / 4.0;
+        assert!(gap(at(from, held, u), at(s, [e[0] - s[0], e[1] - s[1], e[2] - s[2]], t0 + u)) <= 0.01 * tol, "at {u}");
+    }
+    // A 2 mm edge at t = 1e16 with a unit direction: from + direction rounds back onto from.
+    assert!(anchored_line(&line([0.0; 3], [1.0, 0.0, 0.0]), [1e16, 1e16 + 2.0], tol).is_none());
+    // A 1e-12 mm direction on points 1 km out over t up to 1.1e14: held again, its end would move
+    // 0.05 mm.
+    assert!(anchored_line(&line([0.0, 1e6, 0.0], [1e-12, 1e6, 0.0]), [1e14, 1.1e14], tol).is_none());
+    // Held at t ≈ −1e9, the rounded ends agree exactly with the given line's, yet the lines'
+    // stored ends differ by 1.2e-8 and 1.4e-8 mm in exact arithmetic, past the 1e-8 share: the
+    // bound, which counts every rounding of holding it anew, keeps it as given.
+    let (s, e) = ([148.881340961796, 0.0, 0.0], [149.24134096179603, 0.0, 0.0]);
+    assert!(anchored_line(&line(s, e), [-1e9, -999999999.86], tol).is_none());
+    // The same line over the motor's interval is still held anew.
+    assert!(anchored_line(&line(s, e), [t0, t1], tol).is_some());
+}
+
+/// A caller that gives pcurves on an edge's own parameters cannot give them on an edge whose
+/// line was held again: those parameters are gone. The readers that hold lines again make every
+/// pcurve after the edges are added; a caller giving pcurves is refused rather than misread.
+#[test]
+fn pcurves_are_not_taken_on_an_edge_whose_line_was_held_again() {
+    let mut asm = Assembly::new(1e-6, None).anchoring_lines();
+    let v: Vec<u32> =
+        [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]].into_iter().map(|p| asm.add_vertex(p).unwrap()).collect();
+    let mut uses = Vec::new();
+    let mut pcurves = Vec::new();
+    for k in 0..4 {
+        let (a, b) = (k, (k + 1) % 4);
+        let (p, q) = ([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]][a], [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]][b]);
+        let d = [(q[0] - p[0]) / 10.0, (q[1] - p[1]) / 10.0];
+        let start = [p[0] - FAR * d[0], p[1] - FAR * d[1], 0.0];
+        let curve = BCurve::Line { start, end: [start[0] + d[0], start[1] + d[1], 0.0] };
+        let (e, along) = asm.add_edge(k as u64, curve, [FAR, FAR + 10.0], [v[a], v[b]]).unwrap();
+        uses.push((e, along));
+        pcurves.push(Some(Curve2::Spline { knots: vec![FAR, FAR, FAR + 10.0, FAR + 10.0], points: vec![p, q] }));
+    }
+    let plane = BSurface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+    let refused =
+        asm.add_face_with_pcurves(0, plane, vec![Bound::Edges(uses)], Some(0), true, vec![pcurves]).expect_err("pcurves on the old parameters");
+    assert!(refused.contains("held from its own start"), "{refused}");
 }

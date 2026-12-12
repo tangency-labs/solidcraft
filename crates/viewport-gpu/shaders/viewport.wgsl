@@ -5,8 +5,8 @@ struct U {
     screen: vec4<f32>, // viewport width, height (px), one past the last motion slot that moves (0: none), silhouettes on (1)
     clip: array<vec4<f32>, 6>, // section planes: normal, d each, the first ones (zero normal: unused)
     cap: vec4<f32>,    // colour of the inside of cut bodies
-    ana: vec4<f32>,    // surface analysis: mode (1 zebra, 2 draft, 3 curvature, 6 values), parameter
-    pull: vec4<f32>,   // draft pull direction
+    ana: vec4<f32>,    // surface analysis: mode and parameters
+    pull: vec4<f32>,   // analysis direction
     acc_u: vec4<f32>,  // accessibility map axes (xyz, offset)
     acc_v: vec4<f32>,
     eye: vec4<f32>,    // eye position, w = 1 for perspective (0: orthographic, looking along -back)
@@ -167,7 +167,7 @@ fn finish_h(i: u32, hatch: u32) -> u32 {
 }
 
 /// Palette entry `i`'s turn axis in the scene's frame: a point on it (w 1 when the entry has one,
-/// 0 for none) and its direction.
+/// 2 for a sphere about it, 0 for none) and its direction.
 struct Turn {
     at: vec4<f32>,
     along: vec3<f32>,
@@ -210,8 +210,8 @@ struct TOut {
     // every vertex shader that gives none: a struct's fields start at zero).
     @location(4) v: f32,
     @location(5) @interpolate(flat) hv: u32,
-    // The face's turn axis in the world (`turn_of`): a point on it, w 1 when it has one (0 for
-    // every vertex shader that gives none), and its direction.
+    // The face's turn axis in the world (`turn_of`): a point on it, w 1 when it has one (2 for a
+    // sphere about it; 0 for every vertex shader that gives none), and its direction.
     @location(6) @interpolate(flat) turn_at: vec4<f32>,
     @location(7) @interpolate(flat) turn_along: vec3<f32>,
 };
@@ -605,7 +605,9 @@ fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
     // Under surface analysis a selected face shows the selection tint (the one-body highlight's
     // own pass draws it over the analysis); with every shown body selected, every face does.
     if (u.ana.x > 0.5 && length(i.n) > 0.5 && u.sel.w < 0.5) {
-        return analysis(i, k);
+        if (u.ana.x < 6.5 || overhanging(i)) {
+            return analysis(i, k);
+        }
     }
     // Every shown body is selected: an exact copy of what the highlight pipeline's one-body tint
     // computes (`fs_hl_selected`: `lit_color(i, 1.0, vec4(u.sel.rgb, i.c.a), false)`), so the two
@@ -807,8 +809,22 @@ fn curvature(i: TOut) -> f32 {
     return max(kx, ky);
 }
 
-/// Surface analysis colours: zebra stripes, draft angle bands, curvature map (`k`: the
-/// surface's curvature here, worked out by the caller).
+/// Whether the outward surface slopes past the overhang limit and lies above the plate.
+fn overhanging(i: TOut) -> bool {
+    let direction = u.pull.xyz;
+    let outward = normalize(i.n);
+    let down = -dot(outward, direction);
+    let along_plate = length(cross(outward, direction));
+    // sin(actual angle - limit), with a few f32 ULPs for a normal exactly at the limit.
+    let excess = down * u.ana.z - along_plate * u.ana.y;
+    // Compare the projected point and the plate after rounding to f32 in world coordinates.
+    // Only coordinates contributing to the projection matter, even for a far-off model.
+    let plate = u.ana.w;
+    let slack = max(1e-4, 4.7683716e-7 * (dot(abs(i.wp), abs(direction)) + abs(plate)));
+    return excess > 4.7683716e-7 && dot(i.wp, direction) - plate > slack;
+}
+
+/// Surface analysis colours, with `k` the surface's curvature worked out by the caller.
 fn analysis(i: TOut, k: f32) -> vec4<f32> {
     let v = normalize(u.back.xyz);
     var n = normalize(i.n);
@@ -829,6 +845,18 @@ fn analysis(i: TOut, k: f32) -> vec4<f32> {
         // frame to frame while the view turned (#2153). Straight ahead is white.
         let c = select(0.08, 0.95, s < u.ana.z || abs(x) < 1e-4);
         return out_color(vec4<f32>(vec3<f32>(c), 1.0));
+    }
+    if (u.ana.x < 2.5 || u.ana.x > 6.5) {
+        var c = u.ana_c[1].rgb;
+        // Only over-limit pixels enter this branch for the overhang mode.
+        var bad = true;
+        if (u.ana.x < 2.5) {
+            let a = degrees(asin(clamp(dot(normalize(i.n), normalize(u.pull.xyz)), -1.0, 1.0)));
+            if (a >= u.ana.y) { c = u.ana_c[0].rgb; }
+            bad = a <= -u.ana.y;
+        }
+        if (bad) { c = stripe(i, u.ana_c[2].rgb); }
+        return out_color(vec4<f32>(c * lit, 1.0));
     }
     if (u.ana.x > 5.5) {
         // By the vertices' values, `ana.y` (flat) to `ana.z` (tight); a face without values by
@@ -870,13 +898,6 @@ fn analysis(i: TOut, k: f32) -> vec4<f32> {
         }
         return out_color(vec4<f32>(min(c, vec3<f32>(1.0)), 1.0));
     }
-    if (u.ana.x < 2.5) {
-        let a = degrees(asin(clamp(dot(normalize(i.n), normalize(u.pull.xyz)), -1.0, 1.0)));
-        var c = u.ana_c[1].rgb;
-        if (a >= u.ana.y) { c = u.ana_c[0].rgb; }
-        if (a <= -u.ana.y) { c = stripe(i, u.ana_c[2].rgb); }
-        return out_color(vec4<f32>(c * lit, 1.0));
-    }
     // Curvature from how fast the normal turns across the pixel.
     let t = clamp(k * u.ana.y, 0.0, 1.0);
     return out_color(vec4<f32>(ramp(t) * lit, 1.0));
@@ -887,7 +908,7 @@ fn ramp(t: f32) -> vec3<f32> {
     return select(mix(u.ana_c[6].rgb, u.ana_c[7].rgb, t * 2.0 - 1.0), mix(u.ana_c[5].rgb, u.ana_c[6].rgb, t * 2.0), t < 0.5);
 }
 
-/// A "bad" analysis face (negative draft, blocked): with the stripes on (colour vision modes), the
+/// A "bad" analysis face (negative draft, overhang, blocked): with the stripes on (colour vision modes), the
 /// section cap's 45 degree hatch over it, so colour is not the only cue.
 fn stripe(i: TOut, c: vec3<f32>) -> vec3<f32> {
     if (u.ana_f.x < 0.5) { return c; }
@@ -1139,6 +1160,21 @@ fn px_per_mm(p: vec3<f32>, d: vec3<f32>) -> f32 {
     return length((b.xy / b.w - a.xy / a.w) * 0.5 * u.screen.xy);
 }
 
+/// One octave of brushed-metal grain. Taken as fixed components rather than indexing `const vec3`
+/// with a loop counter: Intel's Ivy Bridge OpenGL 4.0 driver (`ig7icd64.dll`) dereferences null in
+/// `glLinkProgram` when a `const vec3` is indexed dynamically.
+fn brush_octave(s: f32, px: f32, along: Along, period: f32, length: f32, weight: f32, seed: f32) -> f32 {
+    let fade = smoothstep(BRUSH_MIN_PX.x, BRUSH_MIN_PX.y, px * period);
+    if (fade <= 0.0) { return 0.0; }
+    // Each line has its own scratch; a pixel between two blends them over a sharp step, so
+    // lines read as lines, not as soft bands.
+    let x = s / period;
+    let g = floor(x);
+    let w = smoothstep(0.3, 0.7, x - g);
+    let line = mix(scratch(g, seed, period, length, along), scratch(g + 1.0, seed, period, length, along), w);
+    return fade * weight * line;
+}
+
 fn brushing(p: vec3<f32>, n: vec3<f32>, metallic: f32, roughness: f32, turn_at: vec4<f32>, turn_along: vec3<f32>) -> Brush {
     // shortcut: no appearance says "brushed", so every metal between polished and blasted is; a
     // brushed flag in the look is the upgrade if polished-but-rough metals need to stay plain.
@@ -1160,7 +1196,13 @@ fn brushing(p: vec3<f32>, n: vec3<f32>, metallic: f32, roughness: f32, turn_at: 
         // The turn about the axis, 0..1, from a frame square to it.
         let e1 = normalize(cross(a, select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(a.x) > 0.9)));
         let turn = atan2(dot(radial, cross(a, e1)), dot(radial, e1)) / 6.2831853 + 0.5;
-        if (abs(dot(n, a)) > 0.7 && dot(flat_across, flat_across) > 1e-8) {
+        if (turn_at.w > 1.5 && dot(round_across, round_across) > 1e-8) {
+            // A sphere: rings of latitude about the axis, spaced by the arc from the pole, so the
+            // grooves run on without a jump where a cylinder's and a flat face's rules would meet.
+            across = normalize(round_across);
+            s = length(r) * acos(clamp(dot(r, a) / max(length(r), 1e-9), -1.0, 1.0));
+            along = Along(turn, 1.0, length(radial));
+        } else if (abs(dot(n, a)) > 0.7 && dot(flat_across, flat_across) > 1e-8) {
             // A face across the axis, faced on the lathe: circles about the centre.
             across = normalize(flat_across);
             s = length(radial);
@@ -1173,20 +1215,9 @@ fn brushing(p: vec3<f32>, n: vec3<f32>, metallic: f32, roughness: f32, turn_at: 
         }
     }
     let px = px_per_mm(p, across);
-    var grain = 0.0;
-    for (var k = 0; k < 3; k++) {
-        let period = BRUSH_PERIODS[k];
-        let fade = smoothstep(BRUSH_MIN_PX.x, BRUSH_MIN_PX.y, px * period);
-        if (fade <= 0.0) { continue; }
-        // Each line has its own scratch; a pixel between two blends them over a sharp step, so
-        // lines read as lines, not as soft bands.
-        let x = s / period;
-        let g = floor(x);
-        let w = smoothstep(0.3, 0.7, x - g);
-        let seed = 7919.0 * f32(k);
-        let line = mix(scratch(g, seed, period, BRUSH_LENGTHS[k], along), scratch(g + 1.0, seed, period, BRUSH_LENGTHS[k], along), w);
-        grain += fade * BRUSH_WEIGHTS[k] * line;
-    }
+    let grain = brush_octave(s, px, along, BRUSH_PERIODS.x, BRUSH_LENGTHS.x, BRUSH_WEIGHTS.x, 0.0)
+        + brush_octave(s, px, along, BRUSH_PERIODS.y, BRUSH_LENGTHS.y, BRUSH_WEIGHTS.y, 7919.0)
+        + brush_octave(s, px, along, BRUSH_PERIODS.z, BRUSH_LENGTHS.z, BRUSH_WEIGHTS.z, 15838.0);
     return Brush(across, grain * 2.0 * strength, strength);
 }
 

@@ -167,6 +167,7 @@ impl Patch {
     /// finite; a NURBS net whose degrees, point, weight and knot counts do not agree);
     /// [`Error::Status`] [`INVALID_INPUT`] for a surface whose natural domain is not finite or is
     /// empty; the kernel's error making the surface.
+    #[allow(deprecated)] // a domain that is not finite is the kernel's `INVALID_INPUT`
     pub fn new(spec: &PatchSpec) -> Result<Patch> {
         if !checked(spec) {
             return Err(Error::Argument);
@@ -305,6 +306,7 @@ fn curve2(c: kpatch::CartesianNurbs) -> Curve2 {
 /// intersector's status where its failure stands for one; [`Error::Unsupported`] with
 /// [`CURVE_NOT_BSPLINE`] for a 3D curve the kernel does not hold as a B-spline; the kernel's
 /// error otherwise.
+#[allow(deprecated)] // the intersector's status is its answer
 pub fn intersect(
     a: &Patch,
     b: &Patch,

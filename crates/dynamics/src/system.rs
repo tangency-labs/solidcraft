@@ -26,6 +26,7 @@
 //! (`endstops.rs`): generalized forces like the joint springs', with their own energy kept in the
 //! state after the work.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 
@@ -440,7 +441,7 @@ impl System {
         match c.kind {
             CoordKind::Angle => {
                 let bx = b.axes[0];
-                let theta = unwrap_angle(bx.dot(ay).atan2(bx.dot(ax)), tracked);
+                let theta = unwrap_angle(bx.dot(ay).det_atan2(bx.dot(ax)), tracked);
                 // θ̇ = (ω_B − ω_A)·z_A; at zero accelerations its rate is (ω_B − ω_A)·(ω_A × z_A).
                 Row::new(a.body.map(|k| (k, Vec3::ZERO, -az)), b.body.map(|k| (k, Vec3::ZERO, az)), theta, (b.w - a.w).dot(a.w.cross(az)))
             }
@@ -1025,7 +1026,7 @@ fn joint_values(kind: JointKind, a: &MarkerWorld, b: &MarkerWorld) -> (Vec<f64>,
     let bx = b.axes[0];
     let d = b.p - a.p;
     let dd = b.pdot - a.pdot;
-    let angle = || bx.dot(ay).atan2(bx.dot(ax));
+    let angle = || bx.dot(ay).det_atan2(bx.dot(ax));
     let spin = || (b.w - a.w).dot(az);
     let along = |u: Vec3| (d.dot(u), dd.dot(u) + d.dot(a.w.cross(u)));
     match kind {

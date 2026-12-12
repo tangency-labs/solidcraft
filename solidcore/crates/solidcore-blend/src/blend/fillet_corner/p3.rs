@@ -109,9 +109,11 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::{BlendNeighbour, OrientType};
 use crate::surface::surface::p4::NoObject;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::{p1 as eu1, p2 as eu2};
-use crate::topology::{edge, Brep, EdgeId, EdgeuseId, FaceId, VertexId, VertexuseId};
+use crate::topology::{
+    edge, vertex as vertex_of, Brep, EdgeId, EdgeuseId, FaceId, VertexId, VertexuseId,
+};
 
 const OP_CREATE: &str = "blend::fillet_corner::p3::create";
 const OP_PATCH: &str = "blend::fillet_corner::p3::create_corner_patch";
@@ -330,6 +332,11 @@ pub struct FilletCorner {
     /// (`finish_nx1_end`). The executive's extended surfaces are shared by all its corners, so
     /// a face having one does not make it this corner's end face.
     pub(crate) end_face: Option<FaceId>,
+    /// Not upstream: the ring of the Mitre turn that ends on the end face between its side
+    /// edges ([`crate::blend::blend_corner::end_face_mitre`]), set by its topology on the
+    /// blend corner that is one (two blended edges next to each other round a vertex of
+    /// four). The later steps know the corner by it.
+    pub(crate) end_face_mitre: Option<crate::blend::blend_corner::end_face_mitre::EndFaceMitre>,
 }
 
 /// Not upstream (#10876): an Nx1 End whose rib and cap span the end face and the wall across
@@ -704,6 +711,7 @@ impl FilletCorner {
             seam_short_of_rails: None,
             seam_cap: None,
             end_face: None,
+            end_face_mitre: None,
         }
     }
 
@@ -1135,11 +1143,38 @@ impl FilletCorner {
                             BlendEnd::AtSmooth,
                         ))
                     } else {
-                        Some(blend_corner(
-                            FilletCornerKind::NByOne,
-                            BlendCornerEvent::End,
-                            BlendEnd::OnEndFace,
-                        ))
+                        // Not the fork's (#29842): a blended edge continuing tangentially into
+                        // an edge of the opposite convexity where its other side meets a knife
+                        // edge folded away from the blend (e.g. a tab overhanging a rounded
+                        // edge) has no transverse end face; cap it on the plane through the
+                        // vertex (`MakeEndAtSmoothVertex`). If the curvature probe is
+                        // `Unmeasurable`, keep the existing `NByOne` path rather than turning
+                        // an existing corner into a failure.
+                        match crate::blend::blend_corner::end::end_at_knife_overhang(
+                            k,
+                            b,
+                            vertex,
+                            eu0,
+                            &all_eus,
+                            tan_tol_deg,
+                            earlier_pass_faces,
+                        )? {
+                            crate::blend::blend_corner::end::KnifeOverhang::Capped => {
+                                Some(blend_corner(
+                                    FilletCornerKind::NByTwo,
+                                    BlendCornerEvent::End,
+                                    BlendEnd::Capped,
+                                ))
+                            }
+                            crate::blend::blend_corner::end::KnifeOverhang::NotApplicable
+                            | crate::blend::blend_corner::end::KnifeOverhang::Unmeasurable => {
+                                Some(blend_corner(
+                                    FilletCornerKind::NByOne,
+                                    BlendCornerEvent::End,
+                                    BlendEnd::OnEndFace,
+                                ))
+                            }
+                        }
                     }
                 }
             }
@@ -1304,7 +1339,12 @@ impl FilletCorner {
                                         reason: MIXED_CORNER_RAILS_CROSS,
                                     });
                                 }
-                                Some(make(FilletCornerKind::ThreeByTwoMixed))
+                                // Not upstream (SolidCraft #23136): between planes, two
+                                // chamfers' corner is closed by the plane through its
+                                // three vertices
+                                let mut c = make(FilletCornerKind::ThreeByTwoMixed);
+                                c.chamfer = is_chamfer_corner && faces_are_planes(b, vertex)?;
+                                Some(c)
                             } else {
                                 // The fork's (WR-697, smlib#79 step 4b, 74e9beb): two blends of
                                 // one convexity among three or four edges are the blend
@@ -1451,7 +1491,12 @@ impl FilletCorner {
         // no work - Bevel corner or degenerate corner
         // (the fork's, WR-644: a bevel with a gap to fill on a side face's continuation,
         // `m_bBevelGapPatch`, builds the gap's patch)
-        if (self.bevel && fillet_edges > 1 && !self.bevel_gap_patch) || total_edges < 3 {
+        // Not upstream (SolidCraft #23136): two chamfers of opposite convexity meet in one
+        // point only, their rails' crossing, so a bevel has no mitre there: their corner has
+        // a face
+        let mixed_chamfers = self.kind == FilletCornerKind::ThreeByTwoMixed && self.chamfer;
+        let mitred = self.bevel && fillet_edges > 1 && !self.bevel_gap_patch && !mixed_chamfers;
+        if mitred || total_edges < 3 {
             return Ok(());
         }
 
@@ -2338,6 +2383,12 @@ impl FilletCorner {
         if self.is_closed_turn() {
             return Ok(());
         }
+        // Not the fork's: the Mitre turn that ends on its end face has each rail end at its
+        // own side edge and its crease's end on the end face from its topology on, so no
+        // rail end is split or moved
+        if self.end_face_mitre.is_some() {
+            return Ok(());
+        }
         match self.kind {
             FilletCornerKind::NByTwo => nx2(self, context),
             FilletCornerKind::ConvexNByN | FilletCornerKind::ConcaveNByN => nxn(self, context),
@@ -2712,46 +2763,18 @@ pub const MIXED_CORNER_OF_FOUR_EDGES: &str = "a convex and a concave round meeti
 pub const MIXED_CORNER_RAILS_CROSS: &str =
     "a corner whose edges differ in convexity, where the rails cross, is not supported (#2256)";
 
-/// Refusal comment when two adjacent rounds of one convexity meet at a four-edge vertex
-/// whose side faces meet a step face rather than joining tangentially (no corner patch is
-/// built for adjacent `NByTwo` edges).
-pub(crate) const ADJACENT_FOUR_EDGES_STEP_CORNER: &str = "two rounds side by side round a vertex \
-    of four edges would meet in a step there, a corner that is not built yet; round only one of \
-    the two edges";
-
-impl FilletCorner {
-    /// Whether this corner is a four-edge `NByTwo` `Turn` (not a `Join`, `Mixed`, or `End`)
-    /// whose two blended edge uses are adjacent in the vertex ring (`(found1 + found2) % 2 != 0`),
-    /// which `make_nx2_corner_topology` cannot build (`CornerShape::AdjacentBlendedEdges`).
-    pub(crate) fn is_adjacent_four_edge_step_corner(&self) -> bool {
-        if self.kind != FilletCornerKind::NByTwo {
-            return false;
+/// Not upstream (SolidCraft #23136): whether every face at `vertex` is a plane.
+///
+/// # Errors
+/// Those of the topology reads.
+fn faces_are_planes(b: &Brep, vertex: VertexId) -> Result<bool> {
+    for face in vertex_of::faces(b, vertex)? {
+        let surface = b.face(face)?.surface.as_ref();
+        if !surface.is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))) {
+            return Ok(false);
         }
-        if !self.blend.is_some_and(|b| {
-            b.event == BlendCornerEvent::Turn
-                && b.turn == crate::blend::blend_corner::BlendTurn::Mitre
-        }) {
-            return false;
-        }
-        let (Some(solver_eus), Some(all_eus)) =
-            (self.solver_eus.as_deref(), self.all_eus.as_deref())
-        else {
-            return false;
-        };
-        if all_eus.len() != 4 {
-            return false;
-        }
-        let (Some(&eu1), Some(&eu2)) = (solver_eus.first(), solver_eus.get(1)) else {
-            return false;
-        };
-        let (Some(found1), Some(found2)) = (
-            all_eus.iter().position(|&eu| eu == eu1),
-            all_eus.iter().position(|&eu| eu == eu2),
-        ) else {
-            return false;
-        };
-        (found1 + found2) % 2 != 0
     }
+    Ok(true)
 }
 
 /// Not upstream (WR-710): whether the filleted edges `edge1` and `edge2` of a 3x2

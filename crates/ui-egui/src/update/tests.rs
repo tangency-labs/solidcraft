@@ -67,7 +67,17 @@ fn install_kinds_are_told_apart() {
     );
     // An empty variable doesn't count.
     assert_eq!(probe("linux", true, &[("APPIMAGE", "")], "/opt/sc/bin/solidcraft", &[]), InstallKind::LinuxTarball);
-    assert_eq!(probe("linux", true, &[], "/usr/bin/solidcraft", &["/var/lib/dpkg/info/solidcraft.list", "/var/lib/rpm"]), InstallKind::Deb);
+    assert_eq!(
+        probe("linux", true, &[], "/usr/bin/solidcraft", &["/var/lib/dpkg/info/solidcraft.list", "/var/lib/rpm"]),
+        InstallKind::Deb { repo: false }
+    );
+    // The apt repository's source, in either format: apt updates it.
+    for source in ["/etc/apt/sources.list.d/solidcraft.list", "/etc/apt/sources.list.d/solidcraft.sources"] {
+        assert_eq!(
+            probe("linux", true, &[], "/usr/bin/solidcraft", &["/var/lib/dpkg/info/solidcraft.list", source]),
+            InstallKind::Deb { repo: true }
+        );
+    }
     assert_eq!(probe("linux", true, &[], "/usr/bin/solidcraft", &["/var/lib/rpm"]), InstallKind::Rpm);
     assert_eq!(probe("linux", true, &[], "/usr/bin/solidcraft", &["/usr/lib/sysimage/rpm"]), InstallKind::Rpm);
     assert_eq!(probe("linux", true, &[], "/usr/bin/solidcraft", &[]), InstallKind::Other);
@@ -190,7 +200,9 @@ fn release() -> Release {
         "solidcraft-linux-x86_64.flatpak",
         "solidcraft-linux-x86_64.rpm",
         "solidcraft-linux-x86_64.snap",
+        "solidcraft-macos-aarch64.dmg",
         "solidcraft-macos-universal.dmg",
+        "solidcraft-macos-x86_64.dmg",
         "solidcraft-windows-arm64-portable.zip",
         "solidcraft-windows-arm64.msi",
         "solidcraft-windows-x64-portable.zip",
@@ -225,7 +237,7 @@ fn each_installation_gets_its_own_file() {
     let name = |k: InstallKind, arch: &str| r.asset_for(&k, arch).map(|a| a.name.clone());
     assert_eq!(name(InstallKind::AppImage("/a".into()), "x86_64").as_deref(), Some("solidcraft-linux-x86_64.AppImage"));
     assert_eq!(name(InstallKind::AppImage("/a".into()), "aarch64").as_deref(), Some("solidcraft-linux-aarch64.AppImage"));
-    assert_eq!(name(InstallKind::Deb, "x86_64").as_deref(), Some("solidcraft-linux-x86_64.deb"));
+    assert_eq!(name(InstallKind::Deb { repo: false }, "x86_64").as_deref(), Some("solidcraft-linux-x86_64.deb"));
     assert_eq!(name(InstallKind::Rpm, "x86_64").as_deref(), Some("solidcraft-linux-x86_64.rpm"));
     assert_eq!(name(InstallKind::LinuxTarball, "aarch64").as_deref(), Some("solidcraft-0.10.0-linux-aarch64.tar.gz"));
     assert_eq!(name(InstallKind::WindowsMsi, "x86_64").as_deref(), Some("solidcraft-windows-x64.msi"));
@@ -235,9 +247,10 @@ fn each_installation_gets_its_own_file() {
     // The lone .exe updates from the portable zip (the same app, compressed).
     assert_eq!(name(InstallKind::WindowsExe, "x86_64").as_deref(), Some("solidcraft-windows-x64-portable.zip"));
     assert_eq!(name(InstallKind::WindowsExe, "aarch64").as_deref(), Some("solidcraft-windows-arm64-portable.zip"));
-    assert_eq!(name(InstallKind::MacApp("/A.app".into()), "aarch64").as_deref(), Some("solidcraft-macos-universal.dmg"));
+    assert_eq!(name(InstallKind::MacApp("/A.app".into()), "aarch64").as_deref(), Some("solidcraft-macos-aarch64.dmg"));
+    assert_eq!(name(InstallKind::MacApp("/A.app".into()), "x86_64").as_deref(), Some("solidcraft-macos-x86_64.dmg"));
     assert_eq!(name(InstallKind::Other, "x86_64"), None);
-    assert_eq!(name(InstallKind::Deb, "riscv64"), None);
+    assert_eq!(name(InstallKind::Deb { repo: false }, "riscv64"), None);
     // Download: the file, or the page when there is none or a package manager updates it.
     assert_eq!(
         r.download_url(&InstallKind::WindowsMsi, "x86_64"),
@@ -256,16 +269,20 @@ fn each_installation_gets_its_own_file() {
     );
     assert_eq!(InstallKind::Flatpak(APP_ID.into()).update_command(None).as_deref(), Some("flatpak update io.tangencylabs.solidcraft"));
     assert_eq!(
-        InstallKind::Deb.update_command(Some("solidcraft-linux-x86_64.deb")).as_deref(),
+        InstallKind::Deb { repo: false }.update_command(Some("solidcraft-linux-x86_64.deb")).as_deref(),
         Some("sudo apt install ./solidcraft-linux-x86_64.deb")
     );
+    // From the apt repository: apt updates it, and Download opens the release page.
+    let repo = InstallKind::Deb { repo: true };
+    assert_eq!(repo.update_command(Some("solidcraft-linux-x86_64.deb")).as_deref(), Some("sudo apt update && sudo apt upgrade"));
+    assert_eq!(r.download_url(&repo, "x86_64"), r.page);
     assert_eq!(InstallKind::WindowsMsi.update_command(None), None);
 }
 
 #[test]
 fn release_answers_are_checked() {
     let r = release();
-    assert_eq!((r.tag.as_str(), r.version(), r.assets.len()), ("v0.10.0", "0.10.0", 20));
+    assert_eq!((r.tag.as_str(), r.version(), r.assets.len()), ("v0.10.0", "0.10.0", 22));
     let bad = |v: Value| Release::parse(v.to_string().as_bytes()).is_err();
     assert!(bad(json!({"tag_name": "v0.11.0-rc.1", "prerelease": true})));
     assert!(bad(json!({"tag_name": "v0.11.0", "draft": true})));
@@ -614,7 +631,7 @@ fn help_menu_checks_with_automatic_checks_off_and_offers_installation() {
     assert!(h.app.preferences.update.skipped.is_empty());
     assert_eq!(h.app.preferences.update.remind_after, 0.0);
     assert!(h.widget(&format!("SolidCraft {version} is available")).is_some());
-    assert!(h.widget("Download and open").is_some(), "the macOS installation is offered immediately");
+    assert!(h.widget("Download and verify").is_some(), "the macOS download is offered immediately");
     assert!(h.app.updater.job.is_none());
 }
 
@@ -718,6 +735,70 @@ fn closing_a_manual_check_does_not_reopen_it_when_an_update_arrives() {
     h.frames(2);
     assert!(!h.app.updater.open);
     assert!(offered(&h.app).is_some(), "the update remains available from the title bar");
+}
+
+/// #30323: the window rests in every state of the updater. A download's progress draws it once a
+/// second, not ten times: one frame of the software renderer can take every core of an old
+/// processor for most of a second.
+#[test]
+fn the_updater_lets_the_window_rest() {
+    let dir = scratch();
+    let dmg = dir.0.join("SolidCraft.dmg");
+    std::fs::write(&dmg, b"dmg").unwrap();
+    let mut h = windows_update_offer("- Faster rebuilds.\n");
+    let progress = Arc::new(install::Progress::default());
+    progress.total.store(141_000_704, std::sync::atomic::Ordering::Relaxed);
+    let (_job, rx) = std::sync::mpsc::channel();
+    let (_check, checked) = std::sync::mpsc::channel();
+    let mut report = Vec::new();
+    for page in ["home", "design"] {
+        h.app.home.open = page == "home";
+        if page == "design" {
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        }
+        let restart = install::Outcome::Restart("solidcraft".into());
+        let installer = install::Outcome::Installer("msiexec".into(), Vec::new());
+        for (state, open, installed, status) in [
+            ("offered", false, None, Status::Idle),
+            ("offer", true, None, Status::Idle),
+            ("failed", true, Some(Err("offline".to_string())), Status::Idle),
+            ("restart", true, Some(Ok(restart)), Status::Idle),
+            ("installer", true, Some(Ok(installer)), Status::Idle),
+            ("disk image", true, Some(Ok(install::Outcome::DmgReady(dmg.clone()))), Status::Idle),
+            ("checking", true, None, Status::Checking),
+            ("check failed", true, None, Status::Failed("offline".into())),
+        ] {
+            h.app.updater.open = open;
+            h.app.updater.installed = installed;
+            h.app.updater.status = status;
+            h.frames_at_rest(30.0, 0.0);
+            report.push((page, state, h.frames_at_rest(10.0, 0.0)));
+        }
+        h.app.updater.status = Status::Idle;
+    }
+    h.app.updater.installed = None;
+    h.app.updater.rx = Some((checked, false));
+    h.app.updater.status = Status::Checking;
+    h.frames_at_rest(30.0, 0.0);
+    report.push(("design", "check running", h.frames_at_rest(10.0, 0.0)));
+    h.app.updater.rx = None;
+    h.app.updater.status = Status::Idle;
+    h.app.updater.job = Some((rx, progress.clone()));
+    h.app.updater.open = false;
+    h.frames_at_rest(30.0, 0.0);
+    report.push(("design", "downloading, window closed", h.frames_at_rest(10.0, 0.0)));
+    h.app.updater.open = true;
+    h.frames_at_rest(30.0, 0.0);
+    let downloading = h.frames_at_rest(10.0, 0.0);
+    println!("frames in 10 s at rest: {report:?}, downloading {downloading}");
+    for (page, state, drawn) in report {
+        assert!(drawn <= 4, "{page}, {state}: {drawn} frames in 10 s at rest");
+    }
+    assert!((8..=12).contains(&downloading), "downloading: {downloading} frames in 10 s");
+    // The progress still comes in by itself.
+    progress.done.store(74 << 20, std::sync::atomic::Ordering::Relaxed);
+    h.frames_at_rest(1.5, 0.0);
+    assert!(h.widget("Downloading and verifying… 74.0 of 134.5 MB").is_some());
 }
 
 #[test]
@@ -1491,6 +1572,111 @@ fn graphics_restart_uses_normal_quit_and_keeps_the_saved_tab_paths() {
     assert!(!take_graphics_restart(&mut h.app));
 }
 
+/// A verified macOS disk image never opens while the old app is still running. Quit and
+/// update goes through the normal Save / Discard / Cancel flow; after cancelling, the same
+/// verified image can be used again without downloading it (#18844).
+#[test]
+fn verified_macos_update_waits_for_quit_and_retries_after_cancel() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.check_updates = false;
+    h.app.preferences.save_prompt_one_at_a_time = true;
+    h.app.updater.started = true;
+    h.app.updater.kind = Some(InstallKind::MacApp("/Applications/SolidCraft.app".into()));
+    h.app.updater.managed = Some(None);
+    h.app.updater.release = Some(release());
+    h.app.updater.open = true;
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    assert!(h.app.session.is_dirty());
+
+    let staging = scratch();
+    let dmg = staging.0.join("SolidCraft update '0.45'.dmg");
+    std::fs::write(&dmg, b"test image already verified by the download job").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.updater.job = Some((rx, Arc::new(install::Progress::default())));
+    tx.send(Ok(install::Outcome::DmgReady(dmg.clone()))).unwrap();
+    poll_install(&mut h.app);
+    assert_eq!(h.app.updater.installed, Some(Ok(install::Outcome::DmgReady(dmg.clone()))));
+    assert!(h.app.updater.launch.is_none() && !h.app.quit_requested, "downloading and verifying must not open Finder or quit");
+    h.frames(3);
+    assert!(h.widget("Quit and update").is_some(), "a separate, deliberate quit action is offered");
+    assert!(h.widget("1. Choose Quit and update, then save any unsaved designs when prompted.").is_some());
+    assert!(h.widget("2. In Finder, drag SolidCraft to Applications, replacing the previous version.").is_some());
+
+    let button = h.widget("Quit and update").unwrap();
+    h.call("ui.click", json!({"x":button[0],"y":button[1]}));
+    assert!(!h.app.quit_requested);
+    assert!(h.app.docs.quitting.is_some(), "dirty designs must get a save prompt");
+    let helper = install::open_dmg_after_exit(&dmg, std::process::id());
+    assert_eq!(h.app.updater.launch, Some(helper.clone()));
+    assert!(!take_graphics_restart(&mut h.app), "opening the DMG must not restart the app");
+
+    crate::documents::control(&mut h.app, &json!({"answer":"cancel"}));
+    tick(&mut h.app, &h.ctx);
+    assert!(h.app.docs.quitting.is_none() && !h.app.quit_requested);
+    assert!(take_launch(&mut h.app).is_none(), "Cancel must suppress Finder launch");
+    assert!(h.app.session.is_dirty(), "Cancel must preserve edits");
+    assert_eq!(h.app.updater.installed, Some(Ok(install::Outcome::DmgReady(dmg.clone()))), "the verified image remains ready");
+    h.frames(2);
+    assert!(h.widget("Quit and update").is_some(), "the user can retry without a download");
+
+    h.app.session.mark_saved();
+    quit_and_open_dmg(&mut h.app);
+    assert!(h.app.quit_requested, "a clean design can quit normally");
+    assert_eq!(take_launch(&mut h.app), Some(helper));
+    assert!(take_launch(&mut h.app).is_none(), "the DMG is only opened once");
+}
+
+/// A later release check must not replace the version/notes shown beside a prepared
+/// DMG, even when a newer release is found (#18844).
+#[test]
+fn prepared_dmg_keeps_release_details_during_subsequent_checks() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.check_updates = false;
+    let mut prepared = release();
+    prepared.notes = "The prepared disk image".into();
+    let tag = prepared.tag.clone();
+    let notes = prepared.notes.clone();
+    h.app.updater.release = Some(prepared);
+    h.app.updater.installed = Some(Ok(install::Outcome::DmgReady(PathBuf::from("/tmp/prepared-image.dmg"))));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.updater.rx = Some((rx, false));
+    let mut newer = release();
+    newer.tag = "v999.0.0".into();
+    newer.notes = "A different disk image".into();
+    tx.send(Ok(newer)).unwrap();
+    poll(&mut h.app);
+
+    assert_eq!(h.app.updater.release.as_ref().map(|r| r.tag.as_str()), Some(tag.as_str()));
+    assert_eq!(h.app.updater.release.as_ref().map(|r| r.notes.as_str()), Some(notes.as_str()));
+    assert!(matches!(h.app.updater.installed, Some(Ok(install::Outcome::DmgReady(_)))));
+}
+
+/// When another app instance removes a staged DMG, neither the window nor the
+/// direct Quit and update action may promise an unusable installer.
+#[test]
+fn missing_prepared_dmg_returns_to_offer_without_quitting() {
+    let staging = scratch();
+    let missing = staging.0.join("already-removed.dmg");
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.check_updates = false;
+    h.app.updater.started = true;
+    h.app.updater.open = true;
+    h.app.updater.release = Some(release());
+    h.app.updater.installed = Some(Ok(install::Outcome::DmgReady(missing.clone())));
+    quit_and_open_dmg(&mut h.app);
+    assert!(h.app.updater.installed.is_none());
+    assert!(h.app.updater.launch.is_none() && !h.app.quit_requested);
+
+    // A separate check before drawing the Update window catches a removal
+    // between a completed download and the next frame.
+    h.app.updater.installed = Some(Ok(install::Outcome::DmgReady(missing)));
+    h.frames(2);
+    assert!(h.app.updater.installed.is_none());
+    assert!(h.widget("Quit and update").is_none());
+    assert!(h.app.updater.launch.is_none() && !h.app.quit_requested);
+}
+
 #[test]
 fn an_installer_completing_during_graphics_restart_owns_the_pending_launch() {
     let mut h = crate::scenario::Harness::new();
@@ -1642,4 +1828,22 @@ fn a_check_started_by_the_app_reads_the_policy_feed() {
     wait_for_check(&mut h);
     assert_eq!(*asked.lock().unwrap(), [FEED]);
     assert_eq!(h.app.updater.release.as_ref().map(|r| r.tag.as_str()), Some("v1.2.3"));
+}
+
+/// Every build but the Mac App Store one keeps the updater (`STORE_BUILD`, issue #26091).
+#[test]
+fn every_other_build_keeps_the_updater() {
+    assert!(crate::help::listed("updates"));
+    let dir = scratch();
+    let (feed, version) = next_release_feed(&dir.0);
+    let mut h = crate::scenario::Harness::new();
+    h.app.updater.feed = Some(feed);
+    assert!(available(&mut h.app));
+    assert!(crate::help::available(&h.app, "updates"));
+    h.frame();
+    wait_for_check(&mut h);
+    assert_eq!(h.app.updater.release.as_ref().map(|r| r.version().to_string()), Some(version));
+    let ctx = h.ctx.clone();
+    check_now(&mut h.app, &ctx);
+    assert!(h.app.updater.open, "Check now shows the update window");
 }

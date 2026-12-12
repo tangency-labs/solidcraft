@@ -136,18 +136,23 @@ construction point is drawn as an open square and a Hole from the whole sketch l
 A Hole already made keeps its sites. Preferences › Sketch › *X switches selected points to construction* (on by default) controls this: off, points are left out and X with only points selected switches the drawing mode, as it always has. Modify tools include trim (T), extend, break,
 fillet, chamfer, offset (O), mirror, patterns, move/copy and scale. With trim on, click a
 piece to remove it, or press and drag a path across several pieces: the ones it crosses light up
-and all go when you let go, in one undo step (`sketch.trim.path`). Fillet also rounds a corner
+and all go when you let go, in one undo step (`sketch.trim.path`). Removing a whole curve
+that an offset of lines and arcs was made from releases that offset: the copy stays where it is, and
+keeps a distance dimension only to the source curves that remain. Fillet also rounds a corner
 where a conic or a non-periodic control-point spline meets a line, an arc, a conic or another
 such spline: the curve is cut back exactly to the
 tangent point and keeps its id. A spline keeps its degree and its knots past the cut. Such a
 corner cannot stay as a virtual sharp corner, so a corner that a dimension measures to is refused
 there, and so is a constraint that holds something on the cut curve. Fit-point splines are not
-supported yet. Chamfer stays on lines. Fillet and chamfer take
+supported yet. Chamfer cuts a corner with an arc, a conic or a spline side the same way: each
+side is cut back exactly, on its own curve, to its point at the chamfer distance from the corner,
+and a line joins the two cut ends. Fillet and chamfer take
 several corners at once: pick the corners, set the size once, and every corner is rounded or
 cut alike in one undo step.
 
 Line draws a chain: each click adds a segment from the last point, and a right-click or Esc
-ends the chain. To draw one separate line with a press, a drag and the release instead, turn on
+ends the chain. A click on the chain's first point closes the outline and ends the chain; the
+Line tool stays on, and the next click starts a new chain. To draw one separate line with a press, a drag and the release instead, turn on
 **Preferences › Sketch › Press and drag draws one line**: the line runs from where you press to
 where you let go, snapping and lining up as clicks do, and ends there; clicks still draw a
 chain, and a drag shorter than about 24 points is still a click.
@@ -164,6 +169,8 @@ rectangle; the circle, arc, slot, polygon and spline variants) share one toolbar
 drop-down. The button and the family's shortcut start the variant you picked last, so a
 shortcut such as L can start a Midpoint Line; pick the variant you want from the drop-down to
 change it ([Keyboard shortcuts](shortcuts.md)).
+
+While you draw a spline in a flat sketch, a second click on the point just placed is ignored.
 
 Once a shape's first point is down, value boxes (a line's length and angle, a rectangle's width
 and height, a circle's diameter, an ellipse's major and minor radius…) follow the cursor. Typing goes into the first box, Tab moves to
@@ -316,13 +323,10 @@ they bound no profile but stay linked and keep following their source.
 
 **Constraining to the model.** Projected geometry is fixed where its source puts it, so
 constrain and dimension the sketch's own geometry to it. The constraint tools and Dimension
-take a model edge or vertex directly. Turn on **Projection display and picking** in
-the Project tool's options panel to also pick another sketch's curve directly: the click projects it into
-the sketch first (the status line says so) and uses the projection. This option also gives
-projected points their projection or lost colors, groups Break Link with the projection's
-actions, and lists projections under their sketch in the browser and history.
-It is off by default and lasts for the current app session only. It is not a Preferences setting.
-With it off, the previous menu, picking and row layout remain. Opening a saved design does not enable it.
+take a model edge or vertex directly, and another sketch's curve too: the click projects it
+into the sketch first (the status line says so) and uses the projection. Projected points
+carry their projection or lost colours, Break Link sits with the projection's actions, and
+projections are listed under their sketch in the browser and history.
 A consistent constraint only between projections is kept and reported as redundant, as on
 other fixed geometry. Commands can request `if_redundant: "refuse"` to refuse it instead.
 A conflicting constraint is always refused. A dimension on projected geometry alone can
@@ -346,8 +350,8 @@ component or a part inside that copy. A sketch of a part placed more than once t
 an explicit `path`. The input defaults to false on `sketch.project`, `sketch.intersect` and
 `sketch.include_3d`: ambiguous sketches and other placements of the receiving component
 keep main's ordinary links. Own-sketch and later-timeline references remain refused.
-**Projection display and picking** sends the strict input and the displayed copy's path;
-command callers can choose it explicitly. Whatever the sketch is constrained to and the features
+Picking in the app sends the strict input and the displayed copy's path; command
+callers can choose it explicitly. Whatever the sketch is constrained to and the features
 built on it are rebuilt with it.
 
 A curve or point of another component's sketch is the exception when that component is placed
@@ -358,7 +362,7 @@ once is read from the placement its `path` names, as body geometry is.
 Body geometry from a part placed only once keeps following uncaptured moves while its
 projection is refreshed, as before. Projections from repeated placements follow captured
 positions: a move kept pending (`occurrence.move` with `capture: false`) is not followed until
-it is captured. With **Projection display and picking** enabled, each projection is listed
+it is captured. Each projection is listed
 under its sketch in the browser and history, with the placement it reads and its state (lost,
 frozen, pending). Its eye hides it without changing the sketch (it still bounds profiles), and
 its menu offers:
@@ -376,7 +380,7 @@ its menu offers:
   some of a projected face's curves breaks the remaining link by default. With
   `preserve_projection_link: true`, Delete keeps identifiable remaining edges linked.
   Both `sketch.delete` and `selection.delete` take this input, including dry runs.
-  **Projection display and picking** sends true; it is off by default. The projection remembers the
+  Deleting in the app sends true. The projection remembers the
   source edges they came from by name, so exactly those stay deleted when it is updated, the
   part moves or the face is resized. Where the deleted curves can't be told apart that way (part
   of a source edge, one of edges told apart only by number such as half a hole, or a projection
@@ -414,6 +418,15 @@ Extend finds intersections with exact ellipses, rational conics and spline spans
 original line or circular support and extends only beyond the selected endpoint; conflicting
 constraints or an ambiguous overlap leave the sketch unchanged.
 A line end that is only held on a curve (coincident to it) lets go of it, so the line itself is lengthened. An end that is fixed, or coincident with a point that no curve uses, also lets the line run on: the point stays where it was. If the end cannot be moved there (a dimension holds the line's length, say), it stays on the curve and a second line is added from it.
+An end that is the same point as another curve, or coincident with another curve's end,
+moves to the boundary when that point can move with it. When the point has to stay, the
+line takes a new end and the old point stays. When a dimension or another constraint on
+that line stops it from lengthening, Extend names that constraint and leaves the sketch
+unchanged.
+A conic grows along the conic itself, out to the first curve in its way: its end and apex
+move onto the longer piece of the same conic, and it keeps its id. When something else holds
+that end or the apex, or the longer piece would curve past half an ellipse, a new conic of the
+same curve is added from the end instead.
 To extend two lines or arcs until they meet, hold Shift and click the first curve, then Shift-click the second: both grow to where they cross and are joined there, in one undo step.
 
 Closed convex chains of tangent lines and circular arcs support inward offsets that consume
@@ -430,6 +443,13 @@ offset cannot retire. Creating another offset from an already sharp retired boun
 requires breaking its association first. Open, nonconvex and mixed free-form chains keep
 their existing behavior. Break Offset Association freezes the current boundary, including
 private arc centres and construction flags, for independent editing.
+
+An offset's distance dimension can be made driven, as any other dimension
+(`sketch.toggle_driven`). The offset curves then stay one offset of their sources, at one
+distance for the whole offset, and other constraints set that distance: a dimension to
+another line, or a tangency. The dimension shows the distance they set. This works for
+offsets of lines, arcs and circles. A rounded convex outline whose corners can retire, and an
+offset of a spline, ellipse or conic, keep a driving distance.
 
 Offsets of smooth ellipses, conics and splines follow their source after dimension changes,
 dragging and reopening a design. Their stored cubic spline has a whole-span normal-distance
@@ -505,6 +525,7 @@ point it lined up with, in the shape's undo step, unless the sketch already sets
 preference off, drawing lines up only with the previous point, one axis at a time.
 
 Enable **3D Sketch** in the Sketch Palette to draw lines, arcs, splines and points off the plane.
+An [equation curve](equation-curves.md) takes a third rule, **z(t)**, there too.
 
 A 3D sketch has two kinds of spline. **3D Spline** passes through every point you click.
 **3D Control Point Spline** starts on the first point you click and ends on the last; the points
@@ -550,7 +571,8 @@ plane, even when that plane differs from the active sketch. These snaps capture 
 they do not create associative links to the source points.
 New 3D geometry follows its sketch's component placement, including the selected occurrence
 and pending position changes. Click a drawn fit point to show its move triad; its arrows move
-along world X, Y and Z. Scripts also supply world coordinates to `sketch.line3d`,
+along world X, Y and Z. With a drawn 3D curve picked, **Move/Copy Sketch Entities** shows its
+triad at the centre of the curve's bounding box (the middle of a line). Scripts also supply world coordinates to `sketch.line3d`,
 `sketch.arc3d`, `sketch.spline3d`, `sketch.spline3d.control_point`, `sketch.point3d` and
 `sketch.move3d`. Activate the desired occurrence before
 editing an explicit sketch belonging to a component with multiple placements.
@@ -635,11 +657,13 @@ To type values in a small window instead, set **Preferences › Sketch › Dimen
 **In a window**. The Dimension tool then places the text first: click what you want to
 measure, then where the text goes, and the window opens there (double-clicking a dimension
 opens it too). Its field takes the same numbers, units, expressions and parameter names as the
-box, and the sketch shows the value as you type. The arrows beside the field, Up and Down, and
-the mouse wheel over the field step a number by **Window steps** (1 mm and 1° unless you change
-them; Shift steps ten times as far, Alt a tenth), keeping the unit it is written in. The check
-(or Enter) applies the value as one undo step and the tool stays on for the next dimension; the
-cross (or Esc) drops this dimension only, and Esc with no window open puts the tool down.
+box, and the sketch shows the value as you type. Its field opens with the value selected, so the
+first key you type replaces it; click in the field to put the caret where you want it. The arrows
+beside the field, Up and Down, and the mouse wheel over the field step a number by **Window
+steps** (1 mm and 1° unless you change them; Shift steps ten times as far, Alt a tenth), keeping
+the unit it is written in. The check (or Enter) applies the value as one undo step and the tool
+stays on for the next dimension; the cross (or Esc) drops this dimension only, and Esc with no
+window open puts the tool down.
 
 To have shapes dimensioned as you draw them, turn on **Dimension new shapes** in Preferences ›
 Sketch (it is off by default). Each line, rectangle, circle, arc, slot, polygon or ellipse you draw

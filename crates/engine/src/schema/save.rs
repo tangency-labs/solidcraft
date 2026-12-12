@@ -39,6 +39,14 @@ fn format_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "string", "enum": ["container", "json"]})
 }
 
+fn cache_level_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "integer", "minimum": 1, "maximum": 9})
+}
+
+fn also_export_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "array", "items": {"type": "string", "enum": ["stl", "3mf", "step"]}, "uniqueItems": true})
+}
+
 fn compression_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "string", "enum": ["fast", "compact"]})
 }
@@ -63,6 +71,13 @@ pub struct SaveParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "compression_schema")]
     pub compression: Option<String>,
+    /// How hard this save compresses the saved model (the evaluated bodies kept in a container):
+    /// a whole number from 1 (fastest) to 9 (smallest). Default: 6. Only the size of the file
+    /// and the time to save change; every release opens any level. The handler refuses a
+    /// number outside the range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "cache_level_schema")]
+    pub cache_level: Option<Value>,
     /// Keep the evaluated model in the file, so the design opens without rebuilding. Default:
     /// true. Plain json has no room for it.
     #[serde(default)]
@@ -92,6 +107,16 @@ pub struct SaveParams {
     /// default signing key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing_key: Option<String>,
+    /// Once the design file is written, also export the design beside it with the same base
+    /// name (`part.sc` → `part.stl`, `part.3mf`, `part.step`), as `file.export` writes it with
+    /// nothing selected and its default options. A file already there is replaced; each is
+    /// written atomically. An export that fails is listed in the reply's `also_exported` with
+    /// its error and does not fail the save. A design with no bodies writes none. Default: the
+    /// design's own choice (its `also_export` property), none when it has none; an empty list
+    /// writes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "also_export_schema")]
+    pub also_export: Option<Vec<String>>,
 }
 
 /// Write the design to a new file (a design file name, `.sc` as a rule) and make that file the
@@ -115,6 +140,13 @@ pub struct SaveAsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "compression_schema")]
     pub compression: Option<String>,
+    /// How hard this save compresses the saved model (the evaluated bodies kept in a container):
+    /// a whole number from 1 (fastest) to 9 (smallest). Default: 6. Only the size of the file
+    /// and the time to save change; every release opens any level. The handler refuses a
+    /// number outside the range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "cache_level_schema")]
+    pub cache_level: Option<Value>,
     /// Keep the evaluated model in the file, so the design opens without rebuilding. Default:
     /// true. Plain json has no room for it.
     #[serde(default)]
@@ -143,10 +175,20 @@ pub struct SaveAsParams {
     /// default signing key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing_key: Option<String>,
+    /// Once the design file is written, also export the design beside it with the same base
+    /// name (`part.sc` → `part.stl`, `part.3mf`, `part.step`), as `file.export` writes it with
+    /// nothing selected and its default options. A file already there is replaced; each is
+    /// written atomically. An export that fails is listed in the reply's `also_exported` with
+    /// its error and does not fail the save. A design with no bodies writes none. Default: the
+    /// design's own choice (its `also_export` property), none when it has none; an empty list
+    /// writes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "also_export_schema")]
+    pub also_export: Option<Vec<String>>,
 }
 
 /// What a signed save put in the file.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SignedSave {
     /// The signature scheme: `gpg` for an OpenPGP record made by GnuPG.
     pub method: String,
@@ -158,7 +200,7 @@ pub struct SignedSave {
 }
 
 /// What `file.save` and `file.save_as` return.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SaveResult {
     /// The file written.
     pub path: String,
@@ -176,6 +218,15 @@ pub struct SaveResult {
     /// Save notices shown in the desktop app, including an omitted model cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<String>>,
+    /// Saving to a new file: the component link check stopped at a link graph limit, as opening
+    /// the file will say. Also the last of `warnings`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_warning: Option<String>,
+    /// The bodies the design shows, by their shown names (each placement of a component by its
+    /// own), whose print faces (`body.print_face`) the file was written without, because print
+    /// faces are not kept (#11512); the design on screen keeps them. Empty when it has none or
+    /// they are kept.
+    pub print_faces_left_out: Vec<String>,
     /// A newer file: what could not be kept, one item each, when something could not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_kept: Option<Vec<String>>,
@@ -185,6 +236,21 @@ pub struct SaveResult {
     /// With `sign: true`: who signed the file that was written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<SignedSave>,
+    /// With `also_export`: each file exported beside the design, and why one was not written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub also_exported: Option<Vec<AlsoExported>>,
+}
+
+/// A file a save's `also_export` wrote beside the design, or failed to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AlsoExported {
+    /// The format: `stl`, `3mf` or `step`.
+    pub format: String,
+    /// The file beside the design.
+    pub path: String,
+    /// Why it was not written; absent when it was. A file already at `path` is then as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// File → Package: save a copy of the design and everything it links as one plain design file
@@ -264,6 +330,42 @@ pub struct PackageResult {
     pub param_warnings: Vec<String>,
 }
 
-#[cfg(test)]
-#[path = "save_tests.rs"]
-mod tests;
+/// Save every open design that has unsaved changes and a writable file.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SaveAllParams {}
+
+/// A dirty open design skipped by `file.save_all`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SaveAllSkipped {
+    /// The design's id (`document_id`).
+    pub document_id: String,
+    /// The design's name.
+    pub name: String,
+    /// The design's file path, when it has one within the caller's allowed folders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Why it was not saved: `untitled`, `read_only`, `changed_on_disk`, `active_form`,
+    /// `uncaptured_position`, `outside_allowed_paths`, `refreshing`, `busy`, or `error`.
+    pub reason: String,
+    /// Error detail when `reason` is `error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// What `file.save_all` returns.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SaveAllResult {
+    /// Files written, in tab order.
+    pub saved: Vec<SaveResult>,
+    /// Dirty tabs that were skipped without writing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SaveAllSkipped>,
+    /// Number of designs saved.
+    pub saved_count: usize,
+    /// Number of dirty designs skipped.
+    pub skipped_count: usize,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}

@@ -1,6 +1,7 @@
 //! Lengths at the UI boundary. Bare values use the current design unit; explicit units and
 //! parameter expressions keep their meaning. The engine and saved geometry remain in mm.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::doc::{
     Document,
     expr::{Kind, unit_info},
@@ -10,9 +11,40 @@ pub(crate) fn unit(doc: &Document) -> &str {
     solidcraft_engine::doc::expr::length_unit_or_mm(&doc.units)
 }
 
-/// A new field follows the same numeric-default policy as the primitive and sketch dialogs.
+/// The starting distance a new Extrude dialog opens with, whose number is millimetres: a bare
+/// `10` used to become `10 in` in an imperial design, an extrude 10 in deep instead of 10 mm
+/// (#7407). Converting gives `0.394 in`, which is right but reads like a measured size, so the
+/// value snaps to a round number of the design's unit instead: `0.5 in`. A millimetre design
+/// keeps the number. Other dialogs' starting numbers are in the design's unit by design
+/// (#12418) and go through [`in_design_unit`] instead.
 pub(crate) fn default(doc: &Document, number: &str) -> String {
+    match number.trim().parse::<f64>() {
+        Ok(mm) if mm.is_finite() => {
+            let name = unit(doc);
+            let scale = unit_info(name).map(|(_, scale)| scale).unwrap_or(1.0);
+            let mm = if name == "mm" { mm } else { round_default(mm / scale) * scale };
+            shown(doc, mm)
+        }
+        _ => format!("{} {}", number.trim(), unit(doc)),
+    }
+}
+
+/// A number already meant in the design's unit, with the unit written out, its size unchanged:
+/// a stored bare diameter (kept as the design read it before #779) and the legacy Fillet radius
+/// preference, which deliberately keeps the old design-unit default. New-field defaults go
+/// through [`default`] instead.
+pub(crate) fn in_design_unit(doc: &Document, number: &str) -> String {
     format!("{} {}", number.trim(), unit(doc))
+}
+
+/// The nearest round number in a design unit: `1`, `2` or `5` times a power of ten, so `0.394`
+/// lands on `0.5` and `0.787` on `1`. Values that are not usable numbers come back unchanged.
+fn round_default(value: f64) -> f64 {
+    if !(value > 0.0) || !value.is_finite() {
+        return value;
+    }
+    let decade = 10f64.det_powf(value.det_log10().floor());
+    [1.0, 2.0, 5.0, 10.0].iter().map(|multiple| multiple * decade).min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs())).unwrap_or(value)
 }
 
 /// Apply the design unit to numeric defaults from declarative dialog descriptors.
@@ -22,7 +54,7 @@ pub(crate) fn defaults(doc: &Document, mut kind: crate::dialogs::Kind) -> crate:
         if let Some(number) = value.strip_suffix(" mm")
             && solidcraft_engine::doc::expr::is_literal(number)
         {
-            *value = default(doc, number);
+            *value = in_design_unit(doc, number);
         }
     }
     kind
@@ -59,6 +91,33 @@ pub(crate) fn eval(doc: &Document, text: &str, kind: Kind) -> solidcraft_engine:
     doc.eval(&expression(doc, text, kind), kind)
 }
 
+/// Evaluate a value field where blank text means "not typed" (`None`), never handing `""` to
+/// the expression parser (#28157).
+pub(crate) fn eval_optional(doc: &Document, text: &str, kind: Kind) -> Option<solidcraft_engine::doc::Result<f64>> {
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| eval(doc, trimmed, kind))
+}
+
+/// Evaluate a zero-defaulted value field: blank text evaluates to `0.0` instead of an empty
+/// expression error (#28157).
+pub(crate) fn eval_or_zero(doc: &Document, text: &str, kind: Kind) -> solidcraft_engine::doc::Result<f64> {
+    eval_optional(doc, text, kind).unwrap_or(Ok(0.0))
+}
+
+/// Text to send to a command for a zero-defaulted value field: blank text becomes `0` in the
+/// field's unit so an emptied field never sends `""` to the expression parser (#28157).
+pub(crate) fn or_zero(doc: &Document, text: &str, kind: Kind) -> String {
+    if text.trim().is_empty() {
+        match kind {
+            Kind::Length => default(doc, "0"),
+            Kind::Angle => "0 deg".to_string(),
+            _ => "0".to_string(),
+        }
+    } else {
+        text.to_string()
+    }
+}
+
 /// Legacy bare literals are millimetres, including decimal-comma literals. An unchanged
 /// edit must identify that unit before the UI applies its current design-unit default.
 pub(crate) fn stored(doc: &Document, text: &str) -> String {
@@ -80,7 +139,7 @@ pub(crate) fn model(doc: &Document, mm: f64) -> String {
     if !v.is_finite() || v == 0.0 {
         return format!("{} {unit}", if v == 0.0 { 0.0 } else { v });
     }
-    let places = (11 - v.abs().log10().floor() as i32).clamp(0, 17) as usize;
+    let places = (11 - v.abs().det_log10().floor() as i32).clamp(0, 17) as usize;
     let text = format!("{v:.places$}");
     let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
     format!("{} {unit}", if text == "-0" { "0" } else { text })
@@ -96,7 +155,7 @@ pub(crate) fn model_drag(doc: &Document, mm: f64, step_mm: f64, decimals: u8) ->
         return format!("{mm} {u}");
     }
     let step_u = if step_mm.is_finite() && step_mm > 0.0 { step_mm / scale } else { 0.0 };
-    let step_places = if step_u > 0.0 { (-step_u.log10()).ceil().max(0.0) as u8 } else { 0 };
+    let step_places = if step_u > 0.0 { (-step_u.det_log10()).ceil().max(0.0) as u8 } else { 0 };
     let places = decimals.max(step_places).min(8);
     solidcraft_engine::doc::display_units::format_length(mm, u, places)
 }
@@ -213,14 +272,21 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         D::PatternRect { spacing, spacing2, extent, extent2, .. } => vec![spacing, spacing2, extent, extent2],
         D::OffsetPlane { offset } | D::Section { offset, .. } => vec![offset],
         D::OffsetFaces { distance } => vec![distance],
+        // An empty Distance 2 or 3 stands for Distance and stays so.
+        D::VertexChamfer { distance, distance2, distance3 } => {
+            [distance, distance2, distance3].into_iter().filter(|text| !text.trim().is_empty()).collect()
+        }
         D::TransformFace { translate, origin, .. } => translate.iter_mut().chain(origin).collect(),
-        D::MeshConvert { tolerance } => vec![tolerance],
+        D::MeshConvert { tolerance, .. } => vec![tolerance],
         D::MeshSectionStack { from, to, spacing, .. } => vec![spacing, from, to],
         D::Thread { length, options, .. } => {
-            // An offset not typed (or emptied) stays so: the command leaves it out.
+            // An offset or a clearance not typed (or emptied) stays so: the command leaves it out.
             let mut lengths = vec![length];
             if !options.offset.trim().is_empty() {
                 lengths.push(&mut options.offset);
+            }
+            if !options.clearance.trim().is_empty() {
+                lengths.push(&mut options.clearance);
             }
             lengths
         }
@@ -273,6 +339,9 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             Surf::Offset { distance, .. } | Surf::Ruled { distance, .. } | Surf::Extend { distance, .. } => vec![distance],
             Surf::Thicken { thickness, .. } => vec![thickness],
             Surf::Stitch { tolerance } | Surf::Fair { tolerance, .. } => vec![tolerance],
+            Surf::Fillet { radius, .. } => vec![radius],
+            // The chamfer's angle is not a length.
+            Surf::Chamfer { distance, distance2, .. } => vec![distance, distance2],
             _ => vec![],
         },
         D::Sheet(k) => match k {
@@ -285,6 +354,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             }
             Sm::Hem { length, gap, .. } => vec![length, gap],
             Sm::Fold { radius, .. } => vec![radius],
+            Sm::Jog { offset, radius, .. } => vec![offset, radius],
             Sm::Hardware { length, .. } => vec![length],
             // K factor is the only dimensionless sheet rule value.
             Sm::Rules { values, .. } => values.iter_mut().enumerate().filter(|(i, _)| *i != 1).map(|(_, value)| value).collect(),
@@ -298,7 +368,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             Pl::SnapFit { length, thickness, width, catch_depth, catch_length, base_height, .. } => {
                 vec![length, thickness, width, catch_depth, catch_length, base_height]
             }
-            Pl::Rest { width, length, height, thickness, .. } => vec![width, length, height, thickness],
+            Pl::Rest { diameter, width, length, height, thickness, .. } => vec![diameter, width, length, height, thickness],
             Pl::Rules { values, .. } => {
                 let kinds = solidcraft_engine::doc::plastic::PlasticRule::library()
                     .first()
@@ -309,44 +379,38 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             _ => vec![],
         },
         D::Assembly(k) => match k {
-            Asm::Joint(f) => {
-                let kind = f.joint_kind();
-                let mut values: Vec<_> = f.offset.iter_mut().collect();
-                for (i, (_, lo, hi)) in f.limits.iter_mut().enumerate() {
-                    if !kind.is_angle(i) {
-                        values.extend([lo, hi]);
+            Asm::Joint(f) => f.length_fields(),
+            Asm::Drive { joint, values, drafts, .. } => {
+                let mut fields = Vec::new();
+                for (joint, values) in std::iter::once((doc.assembly.joints.get(*joint), values))
+                    .chain(drafts.iter_mut().map(|(id, values)| (doc.assembly.joints.iter().find(|j| j.id == *id), values)))
+                {
+                    if let Some(joint) = joint {
+                        fields.extend(values.iter_mut().enumerate().filter_map(|(i, v)| (!joint.kind.is_angle(i)).then_some(v)));
                     }
                 }
-                values
+                fields
             }
-            Asm::Drive { joint, values, .. } => values
-                .iter_mut()
-                .enumerate()
-                .filter(|(i, _)| doc.assembly.joints.get(*joint).is_some_and(|j| !j.kind.is_angle(*i)))
-                .map(|(_, v)| v)
-                .collect(),
-            Asm::MotionLink { b, ib, offset, .. }
-                if doc
-                    .assembly
-                    .joints
-                    .iter()
-                    .filter(|j| j.kind != solidcraft_engine::doc::joints::JointKind::Rigid)
-                    .nth(*b)
-                    .is_some_and(|j| !j.kind.is_angle(*ib)) =>
-            {
-                vec![offset]
+            Asm::MotionLink { b, ib, offset, drafts, .. } => {
+                let mut fields = Vec::new();
+                if doc.assembly.joints.get(*b).is_some_and(|j| !j.kind.is_angle(*ib)) {
+                    fields.push(offset);
+                }
+                for ([_, (id, index)], (_, value)) in drafts {
+                    if doc.assembly.joints.iter().find(|j| j.id == *id).is_some_and(|j| !j.kind.is_angle(*index)) {
+                        fields.push(value);
+                    }
+                }
+                fields
             }
             Asm::Coupling(f) => f.sizes.iter_mut().collect(),
             Asm::Cam(f) => vec![&mut f.radius],
             Asm::Interference { clearance, .. } => vec![clearance],
-            Asm::Trace(f) if doc.assembly.joints.get(f.joint).is_some_and(|j| !j.kind.is_angle(f.index)) => vec![&mut f.from, &mut f.to],
+            Asm::SocketReach { diameter, length, .. } => vec![diameter, length],
+            Asm::Trace(f) => f.length_fields(doc),
             _ => vec![],
         },
-        D::Motion(crate::dialogs_motion::Mo::MotionStudy { tracks, .. }) => tracks
-            .iter_mut()
-            .filter(|t| doc.assembly.joints.get(t.joint).is_some_and(|j| !j.kind.is_angle(t.index)))
-            .flat_map(|t| t.points.iter_mut().map(|(_, v)| v))
-            .collect(),
+        D::Motion(crate::dialogs_motion::Mo::MotionStudy { tracks, .. }) => tracks.iter_mut().flat_map(|t| t.length_fields(doc)).collect(),
         D::SketchModify(k) => {
             use crate::sketch_modify_ui::Mod;
             match k {
@@ -365,12 +429,20 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
 /// direction vectors are already in model coordinates and must not be converted.
 pub(crate) fn extra(extra: &mut serde_json::Map<String, serde_json::Value>, mut convert: impl FnMut(&str) -> String) {
     use serde_json::{Value, json};
-    for key in ["radius2", "start_offset", "to_offset", "to_offset2", "distance2", "thickness", "thickness2", "coil_height"] {
+    for key in ["radius2", "start_offset", "to_offset", "to_offset2", "distance2", "thickness", "thickness2", "coil_height", "offset1", "offset2"] {
         if let Some(value) = extra.get_mut(key) {
             let text = value.as_str().map(str::to_string).or_else(|| value.as_number().map(ToString::to_string));
             if let Some(text) = text {
                 *value = json!(convert(&text));
             }
+        }
+    }
+    // The field's text an edited feature's kept values go with, reworded as the field is.
+    for (key, field) in [("kept_edge_radii", "radius"), ("kept_margins", "margin")] {
+        if let Some(value) = extra.get_mut(key).and_then(|kept| kept.get_mut(field))
+            && let Some(text) = value.as_str()
+        {
+            *value = json!(convert(text));
         }
     }
     if let Some(Value::Array(radii)) = extra.get_mut("radii") {
@@ -396,6 +468,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_imperial_default_is_a_round_inch_number() {
+        let inches = Document { units: "in".into(), ..Document::default() };
+        for (mm, expected) in [("10", "0.5 in"), ("20", "1 in"), ("2", "0.1 in"), ("1", "0.05 in")] {
+            assert_eq!(default(&inches, mm), expected, "{mm} mm");
+        }
+        // A number meant in the design's unit keeps its size, label only.
+        assert_eq!(in_design_unit(&inches, "2"), "2 in");
+        // Millimetre designs keep the descriptor's own number.
+        let mm = Document::default();
+        assert_eq!(unit(&mm), "mm");
+        assert_eq!(default(&mm, "10"), "10 mm");
+        assert_eq!(default(&mm, "0"), "0 mm");
+    }
+
+    #[test]
     fn a_decimal_comma_survives_the_design_unit() {
         // The unit wraps the text in parentheses, where a comma stays decimal (#9408).
         let doc = Document { units: "in".into(), ..Document::default() };
@@ -403,5 +490,20 @@ mod tests {
             let mm = eval(&doc, text, Kind::Length).unwrap();
             assert!((mm - inches * 25.4).abs() < 1e-9, "{text}: {mm}");
         }
+    }
+
+    #[test]
+    fn empty_value_helpers_never_send_blank_text_to_parser() {
+        let mm = Document::default();
+        let inches = Document { units: "in".into(), ..Document::default() };
+        assert!(eval_optional(&mm, "", Kind::Length).is_none());
+        assert!(eval_optional(&mm, "   ", Kind::Angle).is_none());
+        assert_eq!(eval_optional(&mm, "12", Kind::Length).unwrap().unwrap(), 12.0);
+        assert_eq!(eval_or_zero(&mm, "", Kind::Length).unwrap(), 0.0);
+        assert_eq!(eval_or_zero(&mm, "  ", Kind::Angle).unwrap(), 0.0);
+        assert_eq!(or_zero(&mm, "", Kind::Length), "0 mm");
+        assert_eq!(or_zero(&inches, "  ", Kind::Length), "0 in");
+        assert_eq!(or_zero(&mm, "", Kind::Angle), "0 deg");
+        assert_eq!(or_zero(&mm, "15 mm", Kind::Length), "15 mm");
     }
 }
