@@ -639,6 +639,32 @@ fn a_modelled_tapped_hole_sets_its_wall_to_the_threads_minor_diameter() {
     }
 }
 
+/// #27457: a countersunk hole with a modelled thread is made at the thread's own drill size, its
+/// wall set to the minor diameter beside the countersink's cone: it was refused from M3 to M8
+/// ("its surface opens across its seam"). It is the solid made by the same hole drilled at the
+/// basic minor diameter, d - 1.082532 P (ISO 724), whose wall needs no move.
+#[test]
+fn a_countersunk_hole_with_a_modelled_thread_is_made_at_its_drill_size() {
+    for (size, minor, head) in [("M3", 3.0 - 0.541266, 6.5), ("M5", 5.0 - 0.8660254, 10.0), ("M8", 8.0 - 1.353165, 15.0)] {
+        let made = |diameter: Option<f64>| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 34, "width": 20, "height": 12, "body_name": "Plate"}));
+            let mut hole = json!({"position": [17, 10, 12], "direction": [0, 0, -1], "type": "countersink", "cs_angle": "90 deg",
+                "cs_diameter": head, "depth": 10, "thread": size, "modeled": true});
+            if let Some(d) = diameter {
+                hole["diameter"] = json!(d);
+            }
+            run(&mut s, "solid.hole", hole);
+            assert!(s.model.state().body("Plate").unwrap().body.validity().is_empty(), "{size} {diameter:?}");
+            let across = across_crests(&s, "Plate");
+            assert!((across - minor).abs() < 1e-6, "{size} {diameter:?}: {across} mm across the crests, not {minor}");
+            exact_volume(&s, "Plate")
+        };
+        let (drilled, sized) = (made(None), made(Some(minor)));
+        assert!((drilled - sized).abs() < 1e-6 * sized, "{size}: {drilled} vs {sized} mm3");
+    }
+}
+
 /// A modelled tapped hole's groove is cut with continuous flanks, as a Thread feature cuts one:
 /// the flank is one face along the whole thread, not one per half turn. An M8 tapped through a
 /// 20 mm plate has the faces, and the volume, of the same thread cut by the Thread command in a
