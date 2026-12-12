@@ -186,7 +186,7 @@ use crate::surface::surface::Surface;
 use crate::surface::surface_point_solve::p2::with_out_of_bounds_enabled;
 use crate::topology::ObjectHandle;
 
-use super::boundary_moves::MoveBound;
+use super::boundary_moves::{uneven_widening, MoveBound};
 use super::clamped_sliver::{
     gap_bound, is_clamped_sliver, is_knot_line_pole_sliver, restored_pole, Span,
 };
@@ -249,6 +249,11 @@ pub struct DropCurveOut {
 /// position step with the Illinois rule at least halves the bracket every second step, so
 /// this is past what a bracket of doubles holds.
 const MAX_CROSSING_DROPS: usize = 128;
+
+/// Not upstream: the share of the drop's UV tolerances within which the drop point of a
+/// curve knot counts as beside a `C0` knot line of the surface ([`knot_beside_line`]): half,
+/// as far as the walk lets a span end sit off the line it folds onto.
+const KNOT_FOLD_SHARE: f64 = 0.5;
 
 /// Most seam crossings [`Surface::drop_curve_base`] follows inside one curve cache span.
 const MAX_SEAM_CROSSINGS: usize = 128;
@@ -1222,6 +1227,37 @@ fn knot_line_crossing(
         moved_before = Some(on_starts_side);
     }
     Ok(None)
+}
+
+/// Not upstream: whether `end`, the drop point of a curve knot reached from `start`, lies
+/// beside a `C0` knot line of the surface, within `reach` of it (in u for a `u = knot` line,
+/// in v for a `v = knot` line) but not on it (farther than the parameter zero): past the
+/// line the span from `start` crosses first, or before the line its UV tangent heads for
+/// ([`KnotLines::ahead_within`]). The span walk ends a span on every line it crosses
+/// ([`knot_line_crossing`]) and every curve knot, so such a knot leaves a sliver span between
+/// it and the line, its control points closer together than a coincident-point test allows
+/// and its tangents those of a corner a fraction of the tolerance away (T-5017).
+///
+/// Not where `start` is within `reach` of that line too: the span then crosses it right
+/// where it starts (a trace starting beside the line), and the sliver between the start and
+/// the line is not the knot's to fold.
+fn knot_beside_line(lines: &KnotLines, start: &DropPt, end: &DropPt, reach: [f64; 2]) -> bool {
+    let uv = end.uv_pd[0];
+    let within = |line: KnotLine, at: Point2| {
+        let reach = if line.direction == SurfParamType::U {
+            reach[0]
+        } else {
+            reach[1]
+        };
+        line.offset(at).abs() <= reach
+    };
+    let beside = |line: KnotLine| {
+        within(line, uv) && !lines.is_within_zero(line, uv) && !within(line, start.uv_pd[0])
+    };
+    lines.crossed(start.uv_pd[0], uv).is_some_and(beside)
+        || lines
+            .ahead_within(uv, end.uv_pd[1], reach)
+            .is_some_and(beside)
 }
 
 /// The outcome upstream stores for a failed `GetNextPoint` (see the module notes).
@@ -2625,6 +2661,9 @@ impl Surface {
             // stretches; see `clamped_sliver`)
             let mut lead: Option<(DropPt, DropPt)> = None;
             let mut last_span: Option<Span> = None;
+            // not upstream: the last curve cache span the walk ran through to fold a curve
+            // knot beside a knot line of the surface (`knot_beside_line`)
+            let mut folded_through: Option<usize> = None;
             let mut have_start_uv_tan = false;
             let mut fix_bc_change = false;
             let seam_t_zero =
@@ -2649,6 +2688,11 @@ impl Surface {
 
             // drop every curve cache span
             for jj in 0..span_count {
+                // (not upstream: a span the walk already ran through, folding the knot
+                // before it)
+                if folded_through.is_some_and(|f| jj <= f) {
+                    continue;
+                }
                 let mut ivl = *cache.span(jj)?.interval();
 
                 // skip spans before the start
@@ -2682,7 +2726,8 @@ impl Surface {
 
                 // span ends
                 start.t = ivl.min();
-                let span_max_t = ivl.max();
+                let mut span_max_t = ivl.max();
+                let mut last_jj = jj;
                 let mut abort_trace = false;
                 let mut seam_crossings = 0usize;
 
@@ -2765,6 +2810,72 @@ impl Surface {
                         Err(e) if e.is_unported_or_cancelled() => return Err(e),
                         Err(e) => status_of(&e),
                     };
+
+                    // not upstream: a curve knot whose drop point lies beside a C0 knot line
+                    // of the surface (`knot_beside_line`; T-5017's edge curve has knots 1e-8..2e-6
+                    // in v off the lines of the face it was made on) would leave a sliver span
+                    // between the knot and the line. Where the curve is smooth at the knot the
+                    // walk runs on to the next knot: the span then ends where the curve crosses
+                    // the line (`knot_line_crossing`, with the arriving side's UV tangent) and
+                    // the next span leaves it with the other side's, so the sliver folds into it.
+                    // Only on a strongly uneven surface (`uneven_widening`, as the boundary
+                    // fix-ups' cusp guard; T-5017's faces are 24 times faster in u than in v),
+                    // not across a seam, at a boundary or at the end of the trace; a knot whose
+                    // next one does not drop stays.
+                    let mut raw_status = raw_status;
+                    let uneven = uneven_widening(uv_tol_x, uv_tol_y)
+                        .or_else(|| uneven_widening(uv_tol_y, uv_tol_x))
+                        .is_some();
+                    if uneven && !seam_wrap.any() {
+                        let reach = [KNOT_FOLD_SHARE * uv_tol_x, KNOT_FOLD_SHARE * uv_tol_y];
+                        while raw_status == PointOutcome::Success
+                            && last_jj + 1 < span_count
+                            && span_max_t < s_interval.max()
+                            && end.on_boundary != Some(true)
+                            && knot_beside_line(offset.knot_lines(), &start, &end, reach)
+                        {
+                            let behind = curve.evaluate(k, span_max_t, 1, false, true)?;
+                            let ahead = curve.evaluate(k, span_max_t, 1, true, true)?;
+                            match (behind.get(1), ahead.get(1)) {
+                                (Some(&b), Some(&a)) if !derivative_jumps(b, a) => {}
+                                _ => break,
+                            }
+                            let next_max = cache
+                                .span(last_jj + 1)?
+                                .interval()
+                                .max()
+                                .min(s_interval.max());
+                            if next_max <= span_max_t {
+                                break;
+                            }
+                            let mut far = end;
+                            let status = match start.get_next_point(
+                                k,
+                                this,
+                                &mut offset,
+                                singularities,
+                                Some(&pole_points),
+                                &s_uv_domain,
+                                srf_closure,
+                                curve,
+                                approx_tol_3d,
+                                next_max,
+                                &mut far,
+                            ) {
+                                Ok(c) => c,
+                                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                                Err(_) => break,
+                            };
+                            if status != PointOutcome::Success {
+                                break;
+                            }
+                            end = far;
+                            raw_status = status;
+                            span_max_t = next_max;
+                            last_jj += 1;
+                            folded_through = Some(last_jj);
+                        }
+                    }
                     let mut ret_status = raw_status;
                     if ret_status == PointOutcome::Success {
                         if end.drop_to_surf.abs() > max_drop_to_surf {
@@ -4498,16 +4609,17 @@ mod tests {
     }
 
     /// A plane patch over `[0, 2]^2` that is only `C0` in u across `u = 1`: the point
-    /// `(x(u) + v / 2, v, 0)` with `x = u` up to `u = 1` and `x = 1 + 3 (u - 1)` past it
-    /// (cubic in u, the knot 1 three times; linear in v). `Su` is `(1, 0, 0)` before the
-    /// line and `(3, 0, 0)` past it, and `Sv = (1/2, 1, 0)` is not perpendicular to it.
-    fn sheared_plane_with_a_c0_knot_line() -> Surface {
+    /// `(x(u) + v / 2, stretch v, 0)` with `x = u` up to `u = 1` and `x = 1 + 3 (u - 1)`
+    /// past it (cubic in u, the knot 1 three times; linear in v). `Su` is `(1, 0, 0)` before
+    /// the line and `(3, 0, 0)` past it, and `Sv = (1/2, stretch, 0)` is not perpendicular
+    /// to it.
+    fn sheared_plane_with_a_c0_knot_line(stretch: f64) -> Surface {
         let net: Vec<Vec<CPoint>> = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0, 2.0, 3.0, 4.0]
             .iter()
             .map(|&x| {
                 vec![
                     CPoint::new(x, 0.0, 0.0, NOW),
-                    CPoint::new(x + 1.0, 2.0, 0.0, NOW),
+                    CPoint::new(x + 1.0, 2.0 * stretch, 0.0, NOW),
                 ]
             })
             .collect();
@@ -4522,11 +4634,13 @@ mod tests {
     /// line is past `u = 1`, `u = 1 + (0.5 - 0.2 t) / 3`; after it `u = 1.5 - 0.2 t`.
     /// So the UV curve is two straight pieces that meet on the knot line at a corner:
     /// its tangent is `(-0.2 / 3, 0.5)` before `t = 2.5` and `(-0.2, 0.5)` after.
-    fn line_across_the_knot_line(t: f64) -> (Point3, Point2) {
+    /// On the surface stretched in v (`stretch`) the line is stretched with it, and its UV
+    /// curve is the same.
+    fn line_across_the_knot_line(t: f64, stretch: f64) -> (Point3, Point2) {
         let w = 1.5 - 0.2 * t;
         let u = if w > 1.0 { 1.0 + (w - 1.0) / 3.0 } else { w };
         (
-            Point3::new(1.6 + 0.05 * t, 0.2 + 0.5 * t, 1e-7),
+            Point3::new(1.6 + 0.05 * t, stretch * (0.2 + 0.5 * t), 1e-7),
             Point2::new(u, 0.2 + 0.5 * t),
         )
     }
@@ -4547,17 +4661,23 @@ mod tests {
     /// line was halved towards the crossing and left a piece 1.8e-4 long across it;
     /// dropped as two, the second span started with the first one's tangent, and was
     /// halved the same way.
+    ///
+    /// On the surface stretched 20 times in v (strongly uneven: its UV tolerance in u is
+    /// about 7 times the one in v), a curve knot whose drop point lies beside the line,
+    /// within half the UV tolerance but past the parameter zero (1e-7 in u, 1.5e-6 in t
+    /// before the crossing or 5e-7 after it; T-5017's edge curve has such knots), is folded:
+    /// the walk runs on past it, so the UV curve is the same two pieces. Ending a span at
+    /// that knot left a sliver piece between it and the line.
     #[test]
     fn a_dropped_curve_turns_its_corner_on_the_surfaces_c0_knot_line() {
         use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
         let k = Kernel::default();
-        let surface = sheared_plane_with_a_c0_knot_line();
         let domain = Extent2d::from_bounds(0.0, 0.0, 2.0, 2.0);
         let interval = Extent1d::from_min_max(0.0, 3.0);
-        let polyline = |knots: &[f64]| {
+        let polyline = |knots: &[f64], stretch: f64| {
             let points: Vec<Point3> = knots
                 .iter()
-                .map(|&t| line_across_the_knot_line(t).0)
+                .map(|&t| line_across_the_knot_line(t, stretch).0)
                 .collect();
             let mut multiplicities = vec![1; knots.len()];
             multiplicities[0] = 2;
@@ -4577,10 +4697,23 @@ mod tests {
                 .unwrap(),
             )
         };
-        for (what, curve) in [
-            ("one span", polyline(&[0.0, 3.0])),
-            ("two spans", polyline(&[0.0, 2.5, 3.0])),
+        for (what, stretch, knots) in [
+            ("one span", 1.0, &[0.0, 3.0][..]),
+            ("two spans", 1.0, &[0.0, 2.5, 3.0][..]),
+            ("one span, stretched", 20.0, &[0.0, 3.0][..]),
+            (
+                "a knot just before the line",
+                20.0,
+                &[0.0, 2.5 - 1.5e-6, 3.0][..],
+            ),
+            (
+                "a knot just past the line",
+                20.0,
+                &[0.0, 2.5 + 5e-7, 3.0][..],
+            ),
         ] {
+            let surface = sheared_plane_with_a_c0_knot_line(stretch);
+            let curve = polyline(knots, stretch);
             let dropped = surface
                 .drop_curve::<NoObject>(&k, &domain, &curve, &interval, 1e-6, true, None, true)
                 .unwrap();
@@ -4612,7 +4745,7 @@ mod tests {
             for i in 0..=3000 {
                 let t = f64::from(i) * 1e-3;
                 let got = uv.evaluate_point(&k, t).unwrap();
-                let want = line_across_the_knot_line(t).1;
+                let want = line_across_the_knot_line(t, stretch).1;
                 assert!(
                     (got.x - want.x).abs() < 1e-7 && (got.y - want.y).abs() < 1e-7,
                     "{what} at {t}: {got:?}, exact {want:?}"
