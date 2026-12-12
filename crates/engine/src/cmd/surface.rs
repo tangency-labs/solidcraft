@@ -165,7 +165,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_fillet")
         .contract(&SURFACE_FILLET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("a, b: {body, point} (two bodies, a point [x,y,z] mm on each face: each a surface body of one face, or one of them a solid body, whose face at the point the ball rolls on; not both solids; the points pick the side of the other surface or face that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body; with a solid, both and first alike cut back only the surface and sew it to the round under the surface's name); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own round under the same trim (none: one new body per seam, in seam order; rounds that run into each other, as a closed seam's halves, are one body); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each kept piece must be one face (a surface cut into several pieces is refused with first or none, and with a solid under any trim). Each is cut where the other meets it, the kept pieces are sewn and the seam is rounded with an exact fillet. A solid is never changed: the round is not joined to it. One undo step; nothing is made if they don't meet, or the ball does not fit"),
+        .params("a, b: {body, point} (two bodies, a point [x,y,z] mm on each face: each a surface body of one face, or one of them a solid body, whose face at the point the ball rolls on; not both solids; the points pick the side of the other surface or face that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body; with a solid, both and first alike cut back only the surface and sew it to the round under the surface's name); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own round under the same trim (none: one new body per seam, named in the order of the rounds' face names (each round's first by name), which follow the design's history, not the seams' order: tell the bodies apart by where they lie, not by their names' order; rounds that run into each other, as a closed seam's halves, are one body); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each kept piece must be one face (a surface cut into several pieces is refused with first or none, and with a solid under any trim). Each is cut where the other meets it, the kept pieces are sewn and the seam is rounded with an exact fillet. A solid is never changed: the round is not joined to it. One undo step; nothing is made if they don't meet, or the ball does not fit"),
     CommandSpec::new("surface.chamfer", "Surface Chamfer", crate::checked!("surface.chamfer", surface_chamfer)).begins_edit()
         .at("SURFACE", "MODIFY")
         .icon("surface_fillet")
@@ -1708,8 +1708,12 @@ mod tests {
             let mut s = lens();
             let before = s.doc.features.len();
             let p = json!({"a": {"body": "A", "point": [0, 5, 0]}, "b": {"body": "B", "point": [0, 1, 0]}, "radius": 3, "trim": trim});
-            let err = s.execute("surface.fillet", &p).expect_err(trim).to_string();
+            let refused = s.execute("surface.fillet", &p).expect_err(trim);
+            let err = refused.to_string();
             assert!(err.contains("the seam through [4, 3, 0] mm") || err.contains("the seam through [-4, 3, 0] mm"), "{trim}: {err}");
+            // The refusal keeps the failure code of the blend of both seams, which the feature's
+            // result stores, though each seam's blend tried alone failed after it.
+            assert!(refused.error_code().is_some(), "{trim}: {refused:?}");
             assert_eq!(s.doc.features.len(), before, "{trim}");
             let st = s.world_state().unwrap();
             assert!(st.body("A").is_some() && st.body("B").is_some() && made_beside_a_and_b(&s).is_empty(), "{trim}");
@@ -4614,6 +4618,30 @@ mod tests {
         let e = s.execute("surface.extend", &p).unwrap_err().to_string();
         assert!(e.contains("never meets the body"), "{e}");
         assert_eq!(s.doc.features.len(), before);
+    }
+
+    /// Law extension up to a face, as the Extend window sends it (#22415): the square sheet's edge
+    /// at x = 10 at 30° up to a box's bottom face at z = 2 (its plane extended) stops the strip 4
+    /// long: 100 + 10 × 4 = 140, its far edge at z = 2, x = 10 + 4 cos 30° = 13.464102. A refused
+    /// angle (90°) leaves the sheet's 100.
+    #[test]
+    fn extend_by_law_up_to_a_face() {
+        let mut s = Session::default();
+        square_sheet(&mut s);
+        run(&mut s, "solid.box", json!({"corner": [30, -5, 2], "length": 5, "width": 20, "height": 10, "body_name": "Block"}));
+        let before = s.doc.features.len();
+        let p = json!({"body": "Sheet", "edges": [[10, 5, 0]], "distance": 5, "mode": "law", "angle": "90 deg"});
+        assert!(s.execute("surface.extend", &p).is_err(), "{p}");
+        assert_eq!(s.doc.features.len(), before);
+        assert!((area(&s, "Sheet") - 100.0).abs() < 1e-9);
+        run(
+            &mut s,
+            "surface.extend",
+            json!({"body": "Sheet", "edges": [[10, 5, 0]], "mode": "law", "angle": "30 deg", "up_to": {"body": "Block", "point": [32.5, 5, 2]}}),
+        );
+        assert!((area(&s, "Sheet") - 140.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
+        let bb = bbox(&s, "Sheet");
+        assert!((bb.max.z - 2.0).abs() < 1e-9 && (bb.max.x - (10.0 + 4.0 * 30f64.to_radians().det_cos())).abs() < 1e-9, "{bb:?}");
     }
 
     /// The planned surface commands are registered but refuse to run: disabled with the

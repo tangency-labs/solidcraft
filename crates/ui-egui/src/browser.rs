@@ -644,11 +644,15 @@ pub(crate) fn bodies_of_component(app: &SolveApp, id: u64) -> Vec<String> {
         world.bodies.iter().map(|b| b.name.clone()).collect()
     } else {
         let mut names = Vec::new();
-        let path = app.session.doc.first_path(id);
-        if !path.is_empty()
-            && let Ok(more) = app.session.occurrence_bodies(&path, true)
-        {
-            names.extend(more);
+        // Every placement of the component (#30679): a component shown in several places hides
+        // and shows through all of them, the way its Delete reaches all, not just the first.
+        let paths = app.session.doc.component_placement_paths(id).unwrap_or_else(|| vec![app.session.doc.first_path(id)]);
+        for path in &paths {
+            if !path.is_empty()
+                && let Ok(more) = app.session.occurrence_bodies(path, true)
+            {
+                names.extend(more);
+            }
         }
         names.extend(crate::context_menu::component_bodies(app, id));
         names
@@ -792,6 +796,42 @@ pub fn toggle_group_contents(app: &mut SolveApp, id: u64, scope: &str) {
     let _ = app.run("browser.visibility", json!({ "tree_folders": [format!("{scope}/g{id}")], "contents": true, "visible": show }));
 }
 
+/// Whether a component's Bodies folder, its groups and every body it lists all show. If they do,
+/// Alt-click on the folder's eye and the folder's menu hide them all. If not, they show them all
+/// (#29120).
+pub(crate) fn bodies_folder_shown(app: &SolveApp, component: u64, scope: &str) -> bool {
+    let doc = &app.session.doc;
+    if app.session.folder_hidden(&format!("{scope}/bodies"))
+        || doc
+            .browser_groups
+            .iter()
+            .filter(|g| g.component == component && g.folder == "bodies")
+            .any(|g| app.session.folder_hidden(&format!("{scope}/g{}", g.id)))
+    {
+        return false;
+    }
+    if app.session.visibility.hidden_bodies.is_empty() {
+        return true;
+    }
+    let path = scope_path(scope);
+    let state = app.session.model.state();
+    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(doc, &state));
+    let hidden: std::collections::HashSet<&str> = app.session.visibility.hidden_bodies.iter().map(String::as_str).collect();
+    model_body_indices(app, component).into_iter().filter_map(|i| state.bodies.get(i)).filter(|b| !app.session.body_removed_later(&b.name)).all(|b| {
+        match &names {
+            Some(names) => !hidden.contains(names.name(&b.name, component, &path).as_str()),
+            None => !hidden.contains(b.name.as_str()),
+        }
+    })
+}
+
+/// Show every body in a Bodies folder, or hide them all when all of them show, as one undo step
+/// (#29120).
+pub fn toggle_bodies_folder(app: &mut SolveApp, component: u64, scope: &str) {
+    let show = !bodies_folder_shown(app, component, scope);
+    let _ = app.run("browser.visibility", json!({ "tree_folders": [format!("{scope}/bodies")], "contents": true, "visible": show }));
+}
+
 /// Whether a component's Sketches folder, its groups and every sketch it lists all show. If they
 /// do, Alt-click on the folder's eye and the folder's menu hide them all. If not, they show them
 /// all (#29117).
@@ -922,6 +962,13 @@ pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -
     }
     v.push(Item::sep());
     v.push(Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/{folder}") })));
+    if folder == "bodies" {
+        // Every body in the folder at once; Alt-click on the folder's eye does the same (#29120).
+        let label = if bodies_folder_shown(app, component, scope) { tr!("browser.bodies_hide_all") } else { tr!("browser.bodies_show_all") };
+        let mut contents = Item::action("ui.bodiesFolderVisible", label, "eye").with(json!({ "component": component, "scope": scope }));
+        contents.tip = Some(tr!("browser.bodies_all_tip").into());
+        v.push(contents);
+    }
     if folder == "sketches" {
         // Every sketch in the folder at once; Alt-click on the folder's eye does the same (#29117).
         let label = if sketches_folder_shown(app, component, scope) { tr!("browser.sketches_hide_all") } else { tr!("browser.sketches_show_all") };
@@ -2965,7 +3012,7 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
     }
     for (k, name, icon, thing) in items {
         // An origin plane by the name the preferences give it; its key stays the id.
-        let label = app.preferences.origin_plane_names.label(k);
+        let label = app.preferences.origin_plane_names.facing(&app.cam).label(k);
         let visible = !app.session.visibility.hidden_origin.contains(&name);
         let sel = match icon {
             "plane" => Some(Sel::Plane { name: name.clone(), feature: None }),
@@ -4094,8 +4141,12 @@ fn folder_rows_at(
             }
         }
         if r.eye {
-            // Alt-click (Option on macOS) shows or hides every sketch in the folder (#29117).
-            if fstatic == "sketches" && rows.ui().input(|i| i.modifiers.alt) {
+            // Alt-click (Option on macOS) shows or hides every item in a Bodies (#29120) or
+            // Sketches (#29117) folder, its groups included.
+            let alt = rows.ui().input(|i| i.modifiers.alt);
+            if alt && fstatic == "bodies" {
+                toggle_bodies_folder(app, comp, prefix);
+            } else if alt && fstatic == "sketches" {
                 toggle_sketches_folder(app, comp, prefix);
             } else {
                 toggle_folder(app, key);

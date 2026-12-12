@@ -1866,8 +1866,9 @@ fn cut_to_breaks(
     use solidcraft_feature_drawing::view_break;
     let mut items = Vec::new();
     let mut owners = Vec::new();
-    let mut retained = Vec::new();
-    // Bounds the work, and what is kept, before anything is kept past a paper scene's records.
+    let (mut retained, mut cut_points) = (Vec::new(), Vec::new());
+    // Bounds the work, and what is kept to a paper scene's records, so the simplification after
+    // the cut never starts on more than a view can hold.
     let mut left = view_break::MAX_CUT_WORK;
     let mut kept_segments = 0usize;
     for (at, item) in group.items.iter().enumerate() {
@@ -1879,6 +1880,7 @@ fn cut_to_breaks(
         // where the break lines cross it.
         if pattern.is_none() {
             retained.extend(cut.outline);
+            cut_points.extend(cut.cut_points);
         }
         let closed = *closed && cut.ends_at_start;
         for run in cut.runs {
@@ -1893,7 +1895,7 @@ fn cut_to_breaks(
     if retained.is_empty() {
         return Err("the breaks remove the whole view".into());
     }
-    for marker in view_break::end_markers(frame, map, &retained).map_err(|e| e.to_string())? {
+    for marker in view_break::cut_end_markers(frame, map, &retained, &cut_points).map_err(|e| e.to_string())? {
         items.push(Item::Stroke { path: view_break::zigzag(marker), closed: false, width_mm: LineKind::Visible.width_mm(line_group), pattern: None });
         owners.push(None);
     }
