@@ -313,6 +313,32 @@ fn a_parameter_read_by_a_sketch_point_lists_the_sketch_as_its_user() {
     assert_eq!(row(&list, "a")["used_by"], json!(["Feature:S"]), "{list}");
 }
 
+/// A parameter that only a feature's placement reads (a hole's position, a box's corner) lists
+/// that feature in the parameter list's `used_by` and in `parameters.graph`, as
+/// `parameters.users` already names it: such a parameter looked unused.
+#[test]
+fn a_parameter_read_by_a_feature_placement_lists_the_feature_as_its_user() {
+    let mut s = Session::default();
+    for (name, expression) in [("x_pivot", "12 mm"), ("z_top", "8 mm"), ("x0", "5 mm")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": expression}));
+    }
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 8, "corner": ["x0", 0, 0], "name": "Lever"}));
+    run(&mut s, "solid.hole", json!({"position": ["x_pivot", 10, 8], "diameter": 4, "name": "Pivot"}));
+    run(&mut s, "solid.hole", json!({"position": [35, 10, "z_top"], "diameter": 3, "name": "Cable"}));
+    let list = run(&mut s, "parameters.list", json!({"filter": "user"}));
+    assert_eq!(row(&list, "x_pivot")["used_by"], json!(["Feature:Pivot"]), "{list}");
+    assert_eq!(row(&list, "z_top")["used_by"], json!(["Feature:Cable"]), "{list}");
+    assert_eq!(row(&list, "x0")["used_by"], json!(["Feature:Lever"]), "{list}");
+    let g = run(&mut s, "parameters.graph", json!({}));
+    let edges = g["edges"].as_array().unwrap();
+    for (feature, name) in [("Feature:Pivot", "x_pivot"), ("Feature:Cable", "z_top"), ("Feature:Lever", "x0")] {
+        assert!(edges.iter().any(|e| e[0] == feature && e[1] == name), "{feature} reads {name}: {g}");
+    }
+    // `parameters.users` named the hole already; the list now agrees with it.
+    let users = run(&mut s, "parameters.users", json!({"name": "x_pivot"}));
+    assert!(users["users"].as_array().is_some_and(|u| u.iter().any(|x| x["name"] == "Pivot")), "{users}");
+}
+
 /// #4420: sheet metal and plastic rules and the plane of a canvas hold expressions too. Renaming a
 /// parameter they use renames it there, and they count as its users (so it can't be deleted).
 #[test]
@@ -422,6 +448,30 @@ fn favorites_comments_and_completion() {
     assert_eq!(c["suggestions"][0]["text"], "len", "{c}");
     let c = run(&mut s, "parameters.complete", json!({"prefix": "at"}));
     assert!(c["suggestions"].as_array().unwrap().iter().any(|x| x["text"] == "atan2("), "{c}");
+}
+
+/// #29737: a text parameter's suggestion shows its words, quoted, beside the expression it was
+/// typed as (`x038-007 = 'x038-007'`, `'SN-' + number(k, 0) = 'SN-3'`), not "error" for a number it
+/// has none of; a number parameter still shows its value and unit.
+#[test]
+fn a_text_parameter_completes_with_its_words() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "k", "expression": "3 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "p_SerialNo", "unit": "text", "expression": "x038-007"}));
+    run(&mut s, "parameters.add", json!({"name": "p_Label", "unit": "text", "expression": "'SN-' + number(k, 0)"}));
+    let c = run(&mut s, "parameters.complete", json!({"prefix": "p_"}));
+    let detail = |name: &str| c["suggestions"].as_array().unwrap().iter().find(|x| x["text"] == name).map(|x| x["detail"].clone());
+    assert_eq!(detail("p_SerialNo"), Some(json!("x038-007 = 'x038-007'")), "{c}");
+    assert_eq!(detail("p_Label"), Some(json!("'SN-' + number(k, 0) = 'SN-3'")), "{c}");
+    let c = run(&mut s, "parameters.complete", json!({"prefix": "k"}));
+    assert!(c["suggestions"].as_array().unwrap().iter().any(|x| x["text"] == "k" && x["detail"] == "3 mm = 3.0000 mm"), "{c}");
+    // One that can't be worked out says so, not its expression in quotes as if those were its
+    // words (#29737 review).
+    let rows = s.doc.param_completion_rows_with(None);
+    let mut broken = rows.iter().find(|r| r.name == "p_Label").cloned().unwrap();
+    broken.error = Some("too long".into());
+    let c = super::completions(&[broken], "p_L");
+    assert_eq!(c.suggestions[0].detail, "'SN-' + number(k, 0) = error");
 }
 
 /// #2757: a parameter is suggested for a word anywhere in its name, not only at its start;
@@ -1760,6 +1810,37 @@ fn a_feature_on_a_failed_sketch_names_the_sketch() {
     assert!(rel(volume(&mut s), 40.0 * 20.0 * 5.0 + 500.0) < 1e-9);
 }
 
+/// A value a sketch cannot take is refused naming the dimensions it changes and the constraints
+/// they conflict with, not every constraint the solve gave up on. Line `c` makes 30° with `a`
+/// and with `b`, which are parallel: 40° to `a` alone was refused naming the join of `a` to the
+/// origin as well, which has nothing to do with it.
+#[test]
+fn a_value_that_over_constrains_a_sketch_names_what_it_conflicts_with() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Angles"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["a"], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [30, 11]], "ids": ["b"], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 0], [60, 15]], "ids": ["c"], "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c", "a"], "type": "angle", "value": "A = 30 deg"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c", "b"], "type": "angle", "value": "B = 30 deg"}));
+    run(&mut s, "sketch.constraint.parallel", json!({"a": "a", "b": "b"}));
+    let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    let ids = |f: &dyn Fn(&solidcraft_sketch::ConstraintKind) -> bool| -> Vec<String> {
+        sk.constraints.iter().filter(|c| f(&c.kind)).map(|c| c.id.clone()).collect()
+    };
+    let origin_join = ids(&|k| matches!(k, solidcraft_sketch::ConstraintKind::Coincident { .. }));
+    let mut want = ids(&|k| matches!(k, solidcraft_sketch::ConstraintKind::Angle { .. } | solidcraft_sketch::ConstraintKind::Parallel { .. }));
+    assert_eq!((origin_join.len(), want.len()), (1, 3));
+    run(&mut s, "sketch.finish", json!({}));
+    let e = err(&mut s, "parameters.change", json!({"name": "A", "expression": "40 deg"}));
+    assert!(e.contains("the values were not changed"), "{e}");
+    let mut named: Vec<String> =
+        e.split("would conflict (").nth(1).unwrap_or_default().split(')').next().unwrap_or_default().split(", ").map(str::to_string).collect();
+    named.sort();
+    want.sort();
+    assert_eq!(named, want, "{e}: the two angles and the Parallel, not the join to the origin");
+}
+
 /// A finished sketch with one line (0,0)-(30,0) whose length is dimensioned to parameter `L`.
 fn line_dimensioned_by_a_parameter() -> (Session, u64) {
     let mut s = Session::default();
@@ -1796,18 +1877,47 @@ fn far_x(s: &Session, feature: u64) -> f64 {
     stored_points(s, feature).iter().map(|p| p.x).fold(f64::MIN, f64::max)
 }
 
-/// The same through a configuration row: activating a row whose value collapses the line is
-/// refused, and the Default row can still be activated afterwards.
+/// The same through a configuration row: the strict switch (`refuse_failures`) refuses a row
+/// whose value collapses the line; the plain switch opens it, keeps the line's stored shape and
+/// lists the sketch; the Default row can still be activated afterwards.
 #[test]
 fn a_configuration_row_that_shrinks_a_dimensioned_line_to_a_point_is_refused() {
     let (mut s, feature) = line_dimensioned_by_a_parameter();
     run(&mut s, "config.configure", json!({"params": ["L"]}));
     run(&mut s, "config.row", json!({"name": "Zero", "values": {"param:L": "0"}}));
-    let e = err(&mut s, "config.activate", json!({"row": "Zero"}));
+    let e = err(&mut s, "config.activate", json!({"row": "Zero", "refuse_failures": true}));
     assert!(e.contains("shrink l1 to a point"), "{e}");
+    let opened = run(&mut s, "config.activate", json!({"row": "Zero"}));
+    assert_eq!(opened["active"], "Zero", "{opened}");
+    assert!(opened.to_string().contains("shrink l1 to a point"), "{opened}");
+    assert!((far_x(&s, feature) - 30.0).abs() < 1e-6, "the line keeps its stored shape");
     // The Default row still activates and the line is untouched.
     run(&mut s, "config.activate", json!({"row": "Default"}));
     assert!((far_x(&s, feature) - 30.0).abs() < 1e-6);
+}
+
+/// #29573: two fillets side by side whose radius is a parameter. At half the width they would
+/// make a full round, which the Fillet tool makes by removing the line between them; a value
+/// change cannot remove a curve, so it squeezes that line to a point and is refused. The
+/// refusal says so and names the full round's radius, so the user knows what to do instead.
+#[test]
+fn a_parameter_fillet_radius_at_a_full_round_is_refused_with_its_radius() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "20"}));
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "4"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 30]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "w"}));
+    run(&mut s, "sketch.fillet", json!({"points": ["l3.start", "l3.end"], "radius": "r"}));
+    run(&mut s, "sketch.finish", json!({}));
+    // Just under half the width the line between the arcs is short but still there.
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "w/2 - 0.01"}));
+    let e = err(&mut s, "parameters.change", json!({"name": "r", "expression": "w/2"}));
+    assert!(e.contains("shrink l3 to a point") && e.contains("the values were not changed"), "{e}");
+    assert!(e.contains("full round") && e.contains("10 mm") && e.contains("Fillet"), "{e}");
+    // The refused value was not stored, and the sketch still follows other values.
+    let r = run(&mut s, "parameters.change", json!({"name": "r", "expression": "5"}));
+    assert_eq!(r["value"].as_f64(), Some(5.0), "{r}");
 }
 
 /// #10747: `value` means millimetres (and degrees) in every reply — add, change and list —

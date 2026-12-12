@@ -4,6 +4,7 @@
 
 mod acme;
 mod buttress;
+mod camera_filter;
 mod catalogue;
 mod common;
 mod custom;

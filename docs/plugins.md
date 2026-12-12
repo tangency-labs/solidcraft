@@ -453,6 +453,52 @@ pinned to the ribbon keeps its button.
 Pair a label with an [icon](#icons-and-pictures), and put several entries behind one button with
 [`ribbon_groups`](#grouping-ribbon-buttons).
 
+### Entries for agents and scripts
+
+Some commands are made for MCP agents and scripts, not for clicking: a scripting entry that takes a
+`code` string, or one that returns a text summary. Set `"host_ui": false` on the entry to keep it
+out of the Model tab's **Plugins** group and the **Plugins** menu:
+
+```json
+{"name": "run", "effect": "edit", "host_ui": false,
+ "input_schema": {"type": "object", "properties": {"code": {"type": "string"}}}}
+```
+
+The entry stays an ordinary `<plugin>.<entry>` command: MCP lists it as a tool, and scripts,
+`find_commands`, `call_command` and the plugin's own panels run it. **Preferences › Plugins** still
+lists it on the plugin's card, and `plugin.check` reports the entry with `host_ui` as declared.
+Because the entry has no host item, it declares no `slots` and is not in a
+[`ribbon_groups`](#grouping-ribbon-buttons); the manifest is invalid otherwise. A saved ribbon pin
+for it brings no button. A [workspace](#plugin-workspaces)'s own ribbon group still places an entry it
+names. Leaving `host_ui` out, or `true`, changes nothing, and `"slots": []` still means "no slots",
+not "hidden".
+
+Releases before this field existed refuse a manifest that sets it, like any unknown entry field,
+so the plugin does not load there; set `min_host_version` to match. The field is meant for
+command entries: an importer or exporter keeps its File › Open or Export row.
+
+### Buttons that run without a dialog
+
+Pressing an entry's button or menu item opens its dialog, and Run runs it. A command entry with no
+settings, such as one that only fills a [docked panel](#docked-panels), can skip that dialog: set
+`"x-solidcraft-dialog": false` on its root `input_schema`, beside `x-solidcraft-field-order`.
+
+```json
+"entries": [{"name": "toolpaths", "effect": "read",
+  "input_schema": {"type": "object", "properties": {}, "x-solidcraft-dialog": false}}]
+```
+
+- Its button then runs it straight away, as a panel's button runs its entry: through the same
+  queue and permission checks as Run, and an edit that changes the design is one undo step. A
+  successful edit says so in the status bar; a read's result shows where the entry puts it, such
+  as its panel. A refusal or failure is said in the status bar.
+- It applies only to a command entry whose `input_schema` has no properties (and nothing the
+  dialog cannot draw) and no dialog hook.
+  On an entry with fields, an importer or an exporter, the key changes nothing and the dialog
+  opens as usual. Only `false` skips the dialog.
+- A form the plugin asks for with `forms.open`, and a script's `ui.start`, still open the dialog.
+  Scripts and agents that run the entry directly are unaffected.
+
 ### Grouping ribbon buttons
 
 By default, every entry has its own button in the Model tab's **Plugins** group, including a
@@ -506,12 +552,16 @@ entry names within a group and entries included in more than one group are refus
 `invalid_manifest` error naming the field and the problem. Unknown fields in a group are also
 refused. Group icons are optional and do not need a new capability.
 
-Clicking a File, Help or ribbon item opens the same input-schema dialog as the Plugins menu.
+Clicking a File, Help or ribbon item opens the same input-schema dialog as the Plugins menu (or,
+for an entry that [skips its dialog](#buttons-that-run-without-a-dialog), runs it as the menu does).
 The host finds the entry by its namespaced `<plugin-id>.<entry>` command. The dialog uses the same
 enabled state and grant checks from every placement. Missing command-group grants leave Run off
 with an explanation. Opening a command dialog executes no plugin code; Run submits the
 existing `plugin.run` transaction. By default, importer menu entries show options before choosing
-a file, and File › Open and drag-and-drop import their paths directly.
+a file, and File › Open and drag-and-drop import their paths directly. So does a file named on the
+command line (`solidcraft part.smp`, also with `--read-only`), handed to a running SolidCraft by a
+second launch, or opened by the system: it goes to the importer that claims its extension, or, when
+none does, says that an importer plugin could open it.
 An importer entry may set `"file_first": true` in its manifest to choose the file before its
 options appear, so they can match the file. Its menu entry asks for the file first, and File › Open
 and drag-and-drop already have a path and go straight to the same form. Open file opens it as a
@@ -707,7 +757,8 @@ then call `plugin_menu::open_entry(app, p, e)`, as the Plugins menu does. Unknow
 fallback rows because the Plugins menu already lists every entry.
 
 The shared dialog draws the entry's input schema and supplies the package's content approval hash when invoking
-`plugin.run`. An entry without fields receives `{}`. Slot clicks alone do not execute a plugin.
+`plugin.run`. An entry without fields receives `{}`. Slot clicks alone do not execute a plugin,
+except an entry that [skips its dialog](#buttons-that-run-without-a-dialog), which runs on the click.
 Installing, enabling or discovering a plugin never runs an entry. Installation grants do not replace
 execution consent or the manifest-and-component identity checked by `plugin.run`.
 
@@ -773,6 +824,13 @@ The manifest is refused when a heading is not text or is longer than 80 characte
 `x-solidcraft-sections` is anything but `"collapsible"`, when `x-solidcraft-unit-from` is not on a
 number field naming another field that is a string choice, or when a help link is not an https URL with a domain name.
 
+### Command button label
+
+A command entry can set `"x-solidcraft-submit-label": "Create Sign"` on the root
+`input_schema` object to label its dialog's Run button. Use a single line of
+1 to 60 characters. Omit the annotation to use the translated **Run** label.
+Specialised file and Apply buttons keep their own labels.
+
 ### Font fields
 
 Mark a string property with `"x-solidcraft-font": true` to offer installed font families in the
@@ -792,6 +850,11 @@ The annotation must be `true` on a string property. It is a dialog hint: over MC
 value is still an ordinary string, and input checking accepts unknown names. The operation that
 uses the font reports an unknown font as usual. Other declared string constraints still apply.
 Use an ordinary `enum` or `oneOf` dropdown for a fixed list of names.
+
+With **Preview** on, the viewport uses the font highlighted with Up/Down
+while the picker stays open. Enter or a click accepts the font into the
+form. Escape dismisses the picker and restores the previous preview.
+The final button runs the command with the accepted font.
 
 ### Edit a stored operation through its normal form
 
@@ -1078,7 +1141,7 @@ A reply maps existing property names to patches, for example:
 
 Only `visible`, `enabled`, `choices`, `default`, `value` and `hint` are accepted. Choices must be
 an ordered subset of that property's own `oneOf` constants, satisfying declarative option
-conditions. The hook cannot add properties, change types, enable or reveal a declaratively
+conditions, except on a listed string (below). The hook cannot add properties, change types, enable or reveal a declaratively
 unavailable field, or bypass the input schema. A malformed reply is ignored **whole** with a
 warning. Defaults and values must satisfy the field schema and the narrowed choices. Hints are
 at most 1024 bytes of printable text; input and reply are at most 1 MiB each. A hint is drawn as
@@ -1103,6 +1166,39 @@ the entry. Tool schemas accept omitted keys for hook defaults; the original requ
 checked after the hook. Defaults fill omitted keys; supplied values are preserved. A value outside narrowed
 choices fails with `invalid_input` naming `params.<field>`. An exhausted time/fuel budget returns
 a typed `exhausted` error, and the entry does not run. Programmatic calls never open a dialog.
+
+#### Choices the hook lists
+
+Some choices come from the user's own data: the tools of a tool library, saved presets, the parts
+of a catalogue. Mark a string property with `"x-solidcraft-choices": "hook"` and the entry's hook
+lists them, each with the title the dropdown shows:
+
+```json
+"tool": {"type": "string", "title": "Tool", "x-solidcraft-choices": "hook"}
+```
+
+```json
+{"tool": {"choices": [{"const": "T2", "title": "T2 1/4 in end mill"},
+                      {"const": "T8", "title": "T8 60° V-bit"}], "default": "T2"}}
+```
+
+- **What it is.** The annotation is `"hook"` on a plain `string` property: one that declares no
+  `enum`, `oneOf` or `format`, no `x-solidcraft-font` and no `x-solidcraft-grant`, since a dropdown
+  of titles must not hide a folder the user grants or replace the font picker. Anything else is
+  refused at install. The value stays a plain string, so scripts, MCP
+  tools and `plugin.run` send it as before, and the tool schema doesn't change.
+- **What the hook lists.** Up to 256 choices, each `{"const": value, "title": shown}` or a bare
+  string (shown as it is). Each value must fit the property (`minLength`, `maxLength`) and appear
+  once; a title is printable text of at most 256 characters. A list that breaks these is ignored
+  whole, as any malformed reply is.
+- **What the dialog shows.** While the hook's reply lists choices, the field is a dropdown of their
+  titles, and choosing one sets the value to its `const`. A value the list doesn't offer (typed
+  before the reply, or remembered) stays shown first until another is chosen, and Run checks it
+  as below. A listed empty value (`{"const": "", "title": "None"}`) is sent as `""` when chosen.
+  Until the hook replies, or when it lists none, the field is a text box, and the hook's `default`
+  or `value` for it may be any string.
+- **What Run checks.** As with narrowed choices: a value outside the list fails with
+  `invalid_input` naming `params.<field>`. With no list, the field takes any string.
 
 ### Selection fields
 
@@ -1532,6 +1628,14 @@ Lists and tables scroll virtually. A list or table leaves room for the controls 
 in its group or vertical split and scrolls in the height that is left, so a button below a long
 table stays in the panel. It keeps at least four rows, so a panel too short for four rows and the
 controls after it can still hide them.
+
+When a run of the plugin fails, or the host stops it (a fuel, memory or time limit, a refused
+permission, a trap), each of the plugin's panels shows the reason in a banner at the top, with
+**Copy** and a close (×). The banner goes when the user closes it or when a run of the plugin
+succeeds. On its next run the plugin can read that failure itself: the command
+`plugin.last_failure` answers `{"failure": {"entry", "at_ms", "message"}}`, or
+`{"failure": null}` when there is none. List it in `runtime.commands`; it needs no command group.
+The host keeps one failure per plugin, in memory only, and forgets it when the app closes.
 
 ### Panels from the UI kit's own controls (preview)
 
