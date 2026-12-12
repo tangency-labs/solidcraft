@@ -1825,6 +1825,890 @@
         "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
         "Original generic surface in vacuum; no location dataset, measured lunar scattering, boulders, displaced terrain or airborne dust."
       ]
+    },
+    {
+      "id": "SURF-049",
+      "name": "Smooth-formwork concrete",
+      "catalog_ids": [
+        "MAT-091"
+      ],
+      "domains": [
+        "architecture",
+        "construction"
+      ],
+      "pattern": "concrete",
+      "seed": 49170311,
+      "tile_mm": [
+        200,
+        200
+      ],
+      "base_linear_low": [
+        0.1,
+        0.1,
+        0.095
+      ],
+      "base_linear_high": [
+        0.24,
+        0.235,
+        0.22
+      ],
+      "roughness": 0.86,
+      "roughness_variation": 0.08,
+      "metallic": 0,
+      "height_span_mm": 2.0,
+      "cycles_u": 20,
+      "cycles_v": 25,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Scale basis: surface voids 2 to 6.4 mm across, inside the 15 mm upper size ACI 347 gives for bug holes; faint aggregate cells 10 mm.",
+        "No cracks, form-tie holes, board marks, efflorescence or wet darkening."
+      ]
+    },
+    {
+      "id": "SURF-050",
+      "name": "Diamond knurl, 1.0 mm pitch, steel",
+      "catalog_ids": [
+        "MAT-268"
+      ],
+      "domains": [
+        "industrial",
+        "tooling",
+        "consumer"
+      ],
+      "pattern": "knurl",
+      "seed": 50283117,
+      "tile_mm": [
+        36.95041722813605,
+        32
+      ],
+      "base_linear_low": [
+        0.36,
+        0.36,
+        0.37
+      ],
+      "base_linear_high": [
+        0.58,
+        0.58,
+        0.6
+      ],
+      "roughness": 0.3,
+      "roughness_variation": 0.1,
+      "metallic": 1,
+      "height_span_mm": 0.5,
+      "cycles_u": 32,
+      "cycles_v": 16,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Scale basis: DIN 82 RGE form (points raised, 30 degree helix each way), pitch 1.0 mm from the DIN 403 series 0.5/0.6/0.8/1.0/1.2/1.6 mm; sharp 90 degree teeth, so depth is half the pitch.",
+        "Flat projection of a knurl that is normally rolled on a cylinder; no tracking error, double tracking or truncated crests."
+      ]
+    },
+    {
+      "id": "SURF-051",
+      "name": "Steel chequer plate, mill scale",
+      "catalog_ids": [
+        "MAT-005",
+        "MAT-017"
+      ],
+      "domains": [
+        "industrial",
+        "construction",
+        "automotive"
+      ],
+      "pattern": "chequer",
+      "seed": 51399017,
+      "tile_mm": [
+        216,
+        216
+      ],
+      "base_linear_low": [
+        0.055,
+        0.06,
+        0.068
+      ],
+      "base_linear_high": [
+        0.13,
+        0.135,
+        0.145
+      ],
+      "roughness": 0.55,
+      "roughness_variation": 0.1,
+      "metallic": 1,
+      "height_span_mm": 1.7857,
+      "cycles_u": 8,
+      "cycles_v": 8,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Scale basis: lozenges 27 mm long and 9 mm wide on 27 mm centres, alternately at +45 and -45 degrees (a UK supplier's chequer plate data); raised 1.5 mm, inside the 1 to 2 mm SSAB and Ruukki give for patterned plate.",
+        "Hot-rolled oxide is a flat tint; no rust, wear polish on the lozenge tops, or paint."
+      ]
+    },
+    {
+      "id": "SURF-052",
+      "name": "Aluminium chequer plate",
+      "catalog_ids": [
+        "MAT-017"
+      ],
+      "domains": [
+        "industrial",
+        "automotive",
+        "transport"
+      ],
+      "pattern": "chequer",
+      "seed": 52413907,
+      "tile_mm": [
+        216,
+        216
+      ],
+      "base_linear_low": [
+        0.5,
+        0.51,
+        0.53
+      ],
+      "base_linear_high": [
+        0.7,
+        0.71,
+        0.73
+      ],
+      "roughness": 0.38,
+      "roughness_variation": 0.12,
+      "metallic": 1,
+      "height_span_mm": 1.4286,
+      "cycles_u": 8,
+      "cycles_v": 8,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Scale basis: the same 27 x 9 mm lozenge on 27 mm centres as the steel plate, raised 1.2 mm; aluminium tread plate is also sold in a five-bar pattern, which this is not.",
+        "No rolling streaks or scuffs on the raised lozenges."
+      ]
+    },
+    {
+      "id": "SURF-053",
+      "name": "Pebble-grain leather, dark brown",
+      "catalog_ids": [
+        "MAT-138",
+        "MAT-140"
+      ],
+      "domains": [
+        "consumer",
+        "automotive",
+        "furniture"
+      ],
+      "pattern": "leather",
+      "seed": 53557301,
+      "tile_mm": [
+        60,
+        60
+      ],
+      "base_linear_low": [
+        0.025,
+        0.012,
+        0.007
+      ],
+      "base_linear_high": [
+        0.075,
+        0.04,
+        0.022
+      ],
+      "roughness": 0.62,
+      "roughness_variation": 0.12,
+      "metallic": 0,
+      "height_span_mm": 0.25,
+      "cycles_u": 32,
+      "cycles_v": 32,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Scale basis: grain cells about 1.9 mm across (plain measurement of pebble-grain hide, 1 to 3 mm).",
+        "No hair pores at hide scale, stitching, edge paint or sheen from wear; no subsurface scattering."
+      ]
+    },
+    {
+      "id": "SURF-054",
+      "name": "Natural cotton canvas",
+      "catalog_ids": [
+        "MAT-133",
+        "MAT-131"
+      ],
+      "domains": [
+        "consumer",
+        "industrial",
+        "furniture"
+      ],
+      "pattern": "canvas",
+      "seed": 54611903,
+      "tile_mm": [
+        40,
+        40
+      ],
+      "base_linear_low": [
+        0.33,
+        0.29,
+        0.21
+      ],
+      "base_linear_high": [
+        0.62,
+        0.56,
+        0.43
+      ],
+      "roughness": 0.82,
+      "roughness_variation": 0.06,
+      "metallic": 0,
+      "height_span_mm": 0.35,
+      "cycles_u": 60,
+      "cycles_v": 60,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Scale basis: 15 yarns per centimetre each way, an assumed medium-weight plain-weave duck; not taken from a standard.",
+        "Closed relief only: no openings between yarns, loose fibres or fold creases."
+      ]
+    },
+    {
+      "id": "SURF-055",
+      "name": "Oriented strand board face",
+      "catalog_ids": [
+        "MAT-122"
+      ],
+      "domains": [
+        "construction",
+        "furniture"
+      ],
+      "pattern": "osb",
+      "seed": 55728113,
+      "tile_mm": [
+        300,
+        300
+      ],
+      "base_linear_low": [
+        0.2,
+        0.12,
+        0.05
+      ],
+      "base_linear_high": [
+        0.62,
+        0.45,
+        0.24
+      ],
+      "roughness": 0.74,
+      "roughness_variation": 0.08,
+      "metallic": 0,
+      "height_span_mm": 0.4,
+      "cycles_u": 15,
+      "cycles_v": 3,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Scale basis: strands 100 mm long and 20 mm wide, within the 75 to 150 mm by 15 to 25 mm reported for OSB (Natural Resources Canada; Mirski, BioResources), face strands within 20 degrees of the panel's long axis.",
+        "Rectangular strands with no torn ends or wax spots; no edge or cut-face appearance."
+      ]
+    },
+    {
+      "id": "SURF-056",
+      "name": "Particleboard (chipboard) face, raw",
+      "catalog_ids": [
+        "MAT-124"
+      ],
+      "domains": [
+        "construction",
+        "furniture"
+      ],
+      "pattern": "particles",
+      "seed": 56810227,
+      "tile_mm": [
+        80,
+        80
+      ],
+      "base_linear_low": [
+        0.25,
+        0.17,
+        0.09
+      ],
+      "base_linear_high": [
+        0.6,
+        0.47,
+        0.3
+      ],
+      "roughness": 0.8,
+      "roughness_variation": 0.06,
+      "metallic": 0,
+      "height_span_mm": 0.25,
+      "cycles_u": 32,
+      "cycles_v": 8,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Scale basis: surface particles 10 x 2.5 mm, an assumed fine face-layer size; not taken from a standard.",
+        "Rectangular particles only; no fines, sanding marks or edge structure."
+      ]
+    },
+    {
+      "id": "SURF-057",
+      "name": "White melamine-faced board",
+      "catalog_ids": [
+        "MAT-125"
+      ],
+      "domains": [
+        "furniture",
+        "consumer"
+      ],
+      "pattern": "polymer",
+      "seed": 57923351,
+      "tile_mm": [
+        100,
+        100
+      ],
+      "base_linear_low": [
+        0.7,
+        0.71,
+        0.7
+      ],
+      "base_linear_high": [
+        0.8,
+        0.81,
+        0.8
+      ],
+      "roughness": 0.34,
+      "roughness_variation": 0.06,
+      "metallic": 0,
+      "height_span_mm": 0.02,
+      "cycles_u": 12,
+      "cycles_v": 12,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Smooth decor-paper finish; no woodgrain decor, edge banding or chipped edge."
+      ]
+    },
+    {
+      "id": "SURF-058",
+      "name": "Glass-fibre chopped strand mat laminate",
+      "catalog_ids": [
+        "MAT-156"
+      ],
+      "domains": [
+        "marine",
+        "automotive",
+        "industrial"
+      ],
+      "pattern": "particles",
+      "seed": 58104721,
+      "tile_mm": [
+        200,
+        200
+      ],
+      "base_linear_low": [
+        0.3,
+        0.36,
+        0.3
+      ],
+      "base_linear_high": [
+        0.72,
+        0.76,
+        0.7
+      ],
+      "roughness": 0.42,
+      "roughness_variation": 0.08,
+      "metallic": 0,
+      "height_span_mm": 0.2,
+      "cycles_u": 64,
+      "cycles_v": 4,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Scale basis: strands chopped to 50 mm, the length commercial chopped strand mats state; bundles 3.1 mm wide.",
+        "Opaque surrogate: no translucency, light transport through the resin or air bubbles."
+      ]
+    },
+    {
+      "id": "SURF-059",
+      "name": "Red anodised aluminium, brushed",
+      "catalog_ids": [
+        "MAT-015"
+      ],
+      "domains": [
+        "consumer",
+        "electronics",
+        "automotive"
+      ],
+      "pattern": "brushed",
+      "seed": 59200303,
+      "tile_mm": [
+        100,
+        100
+      ],
+      "base_linear_low": [
+        0.3,
+        0.02,
+        0.022
+      ],
+      "base_linear_high": [
+        0.45,
+        0.04,
+        0.04
+      ],
+      "roughness": 0.34,
+      "roughness_variation": 0.08,
+      "metallic": 1,
+      "height_span_mm": 0.02,
+      "cycles_u": 12,
+      "cycles_v": 64,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Dyed anodising is drawn as a tinted metal; no separate oxide layer, dye fade or thin-film colour.",
+        "Surface direction is encoded in height/normal data; true anisotropic BRDF parameters remain an explicit renderer integration task."
+      ]
+    },
+    {
+      "id": "SURF-060",
+      "name": "Blue anodised aluminium, bead-blasted",
+      "catalog_ids": [
+        "MAT-015"
+      ],
+      "domains": [
+        "consumer",
+        "electronics",
+        "aerospace"
+      ],
+      "pattern": "grain",
+      "seed": 60311401,
+      "tile_mm": [
+        80,
+        80
+      ],
+      "base_linear_low": [
+        0.02,
+        0.075,
+        0.28
+      ],
+      "base_linear_high": [
+        0.035,
+        0.12,
+        0.42
+      ],
+      "roughness": 0.48,
+      "roughness_variation": 0.1,
+      "metallic": 1,
+      "height_span_mm": 0.08,
+      "cycles_u": 12,
+      "cycles_v": 12,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Dyed anodising is drawn as a tinted metal; no separate oxide layer, dye fade or thin-film colour."
+      ]
+    },
+    {
+      "id": "SURF-061",
+      "name": "Gold anodised aluminium, brushed",
+      "catalog_ids": [
+        "MAT-015"
+      ],
+      "domains": [
+        "consumer",
+        "electronics"
+      ],
+      "pattern": "brushed",
+      "seed": 61422509,
+      "tile_mm": [
+        100,
+        100
+      ],
+      "base_linear_low": [
+        0.48,
+        0.33,
+        0.1
+      ],
+      "base_linear_high": [
+        0.66,
+        0.47,
+        0.16
+      ],
+      "roughness": 0.32,
+      "roughness_variation": 0.08,
+      "metallic": 1,
+      "height_span_mm": 0.02,
+      "cycles_u": 12,
+      "cycles_v": 64,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Dyed anodising is drawn as a tinted metal; no separate oxide layer, dye fade or thin-film colour.",
+        "Surface direction is encoded in height/normal data; true anisotropic BRDF parameters remain an explicit renderer integration task."
+      ]
+    },
+    {
+      "id": "SURF-062",
+      "name": "Sand-cast grey iron, as cast",
+      "catalog_ids": [
+        "MAT-009",
+        "MAT-018"
+      ],
+      "domains": [
+        "industrial",
+        "automotive"
+      ],
+      "pattern": "sand_cast",
+      "seed": 62533617,
+      "tile_mm": [
+        25.6,
+        25.6
+      ],
+      "base_linear_low": [
+        0.09,
+        0.09,
+        0.09
+      ],
+      "base_linear_high": [
+        0.2,
+        0.19,
+        0.18
+      ],
+      "roughness": 0.82,
+      "roughness_variation": 0.08,
+      "metallic": 1,
+      "height_span_mm": 0.5,
+      "cycles_u": 64,
+      "cycles_v": 64,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Scale basis: dimples left by sand grains about 0.4 mm across (a coarse foundry sand, AFS grain fineness near 40); relief depth 0.15 mm.",
+        "No parting line, gate stubs, fins, rust or machined lands."
+      ]
+    },
+    {
+      "id": "SURF-063",
+      "name": "Honey oak grain",
+      "catalog_ids": [
+        "MAT-111"
+      ],
+      "domains": [
+        "furniture",
+        "architecture",
+        "consumer"
+      ],
+      "pattern": "flat_sawn_ring_porous",
+      "seed": 63000101,
+      "tile_mm": [
+        120,
+        240
+      ],
+      "base_linear_low": [
+        0.1822,
+        0.1002,
+        0.0345
+      ],
+      "base_linear_high": [
+        0.6456,
+        0.355,
+        0.1224
+      ],
+      "roughness": 0.64,
+      "roughness_variation": 0.08,
+      "metallic": 0,
+      "height_span_mm": 0.25,
+      "cycles_u": 24,
+      "cycles_v": 8,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Maps for the starter appearance starter.wood.oak-honey: its repeat 120 x 240 mm and grain along V; colour range chosen so that the tile's mean linear colour is the appearance's colour.",
+        "Growth rings about 5 mm apart; a generic flat-sawn grain field, not a species identification.",
+        "Side grain only; no end grain, knots, medullary rays or figure."
+      ]
+    },
+    {
+      "id": "SURF-064",
+      "name": "Smoked oak grain",
+      "catalog_ids": [
+        "MAT-111"
+      ],
+      "domains": [
+        "furniture",
+        "architecture",
+        "consumer"
+      ],
+      "pattern": "flat_sawn_ring_porous",
+      "seed": 63001114,
+      "tile_mm": [
+        120,
+        240
+      ],
+      "base_linear_low": [
+        0.0363,
+        0.0225,
+        0.0133
+      ],
+      "base_linear_high": [
+        0.1305,
+        0.0808,
+        0.0476
+      ],
+      "roughness": 0.68,
+      "roughness_variation": 0.08,
+      "metallic": 0,
+      "height_span_mm": 0.25,
+      "cycles_u": 24,
+      "cycles_v": 8,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Maps for the starter appearance starter.wood.oak-smoked: its repeat 120 x 240 mm and grain along V; colour range chosen so that the tile's mean linear colour is the appearance's colour.",
+        "Growth rings about 5 mm apart; a generic flat-sawn grain field, not a species identification.",
+        "Side grain only; no end grain, knots, medullary rays or figure."
+      ]
+    },
+    {
+      "id": "SURF-065",
+      "name": "Dark walnut grain",
+      "catalog_ids": [
+        "MAT-113"
+      ],
+      "domains": [
+        "furniture",
+        "architecture",
+        "consumer"
+      ],
+      "pattern": "flat_sawn",
+      "seed": 63002127,
+      "tile_mm": [
+        100,
+        220
+      ],
+      "base_linear_low": [
+        0.0437,
+        0.0191,
+        0.0085
+      ],
+      "base_linear_high": [
+        0.1559,
+        0.0681,
+        0.0302
+      ],
+      "roughness": 0.6,
+      "roughness_variation": 0.08,
+      "metallic": 0,
+      "height_span_mm": 0.25,
+      "cycles_u": 20,
+      "cycles_v": 8,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Maps for the starter appearance starter.wood.walnut-dark: its repeat 100 x 220 mm and grain along V; colour range chosen so that the tile's mean linear colour is the appearance's colour.",
+        "Growth rings about 5 mm apart; a generic flat-sawn grain field, not a species identification.",
+        "Side grain only; no end grain, knots, medullary rays or figure."
+      ]
+    },
+    {
+      "id": "SURF-066",
+      "name": "Light maple grain",
+      "catalog_ids": [
+        "MAT-115"
+      ],
+      "domains": [
+        "furniture",
+        "architecture",
+        "consumer"
+      ],
+      "pattern": "flat_sawn",
+      "seed": 63003140,
+      "tile_mm": [
+        100,
+        200
+      ],
+      "base_linear_low": [
+        0.2554,
+        0.1862,
+        0.0941
+      ],
+      "base_linear_high": [
+        0.9061,
+        0.6606,
+        0.3338
+      ],
+      "roughness": 0.57,
+      "roughness_variation": 0.08,
+      "metallic": 0,
+      "height_span_mm": 0.25,
+      "cycles_u": 40,
+      "cycles_v": 8,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Maps for the starter appearance starter.wood.maple-light: its repeat 100 x 200 mm and grain along V; colour range chosen so that the tile's mean linear colour is the appearance's colour.",
+        "Growth rings about 2.5 mm apart; a generic flat-sawn grain field, not a species identification.",
+        "Side grain only; no end grain, knots, medullary rays or figure."
+      ]
+    },
+    {
+      "id": "SURF-067",
+      "name": "Warm cherry grain",
+      "catalog_ids": [
+        "MAT-403"
+      ],
+      "domains": [
+        "furniture",
+        "architecture",
+        "consumer"
+      ],
+      "pattern": "flat_sawn",
+      "seed": 63004153,
+      "tile_mm": [
+        110,
+        220
+      ],
+      "base_linear_low": [
+        0.1294,
+        0.0435,
+        0.0184
+      ],
+      "base_linear_high": [
+        0.4635,
+        0.1558,
+        0.066
+      ],
+      "roughness": 0.58,
+      "roughness_variation": 0.08,
+      "metallic": 0,
+      "height_span_mm": 0.25,
+      "cycles_u": 28,
+      "cycles_v": 8,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Maps for the starter appearance starter.wood.cherry-warm: its repeat 110 x 220 mm and grain along V; colour range chosen so that the tile's mean linear colour is the appearance's colour.",
+        "Growth rings about 3.9 mm apart; a generic flat-sawn grain field, not a species identification.",
+        "Side grain only; no end grain, knots, medullary rays or figure."
+      ]
+    },
+    {
+      "id": "SURF-068",
+      "name": "Pale ash grain",
+      "catalog_ids": [
+        "MAT-401"
+      ],
+      "domains": [
+        "furniture",
+        "architecture",
+        "consumer"
+      ],
+      "pattern": "flat_sawn_ring_porous",
+      "seed": 63005166,
+      "tile_mm": [
+        120,
+        260
+      ],
+      "base_linear_low": [
+        0.2244,
+        0.1728,
+        0.1012
+      ],
+      "base_linear_high": [
+        0.7983,
+        0.6148,
+        0.3599
+      ],
+      "roughness": 0.7,
+      "roughness_variation": 0.08,
+      "metallic": 0,
+      "height_span_mm": 0.25,
+      "cycles_u": 20,
+      "cycles_v": 8,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Maps for the starter appearance starter.wood.ash-pale: its repeat 120 x 260 mm and grain along V; colour range chosen so that the tile's mean linear colour is the appearance's colour.",
+        "Growth rings about 6 mm apart; a generic flat-sawn grain field, not a species identification.",
+        "Side grain only; no end grain, knots, medullary rays or figure."
+      ]
+    },
+    {
+      "id": "SURF-069",
+      "name": "Cream birch grain",
+      "catalog_ids": [
+        "MAT-117"
+      ],
+      "domains": [
+        "furniture",
+        "architecture",
+        "consumer"
+      ],
+      "pattern": "flat_sawn",
+      "seed": 63006179,
+      "tile_mm": [
+        100,
+        200
+      ],
+      "base_linear_low": [
+        0.2729,
+        0.2171,
+        0.1288
+      ],
+      "base_linear_high": [
+        0.9712,
+        0.7726,
+        0.4585
+      ],
+      "roughness": 0.63,
+      "roughness_variation": 0.08,
+      "metallic": 0,
+      "height_span_mm": 0.25,
+      "cycles_u": 32,
+      "cycles_v": 8,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Maps for the starter appearance starter.wood.birch-cream: its repeat 100 x 200 mm and grain along V; colour range chosen so that the tile's mean linear colour is the appearance's colour.",
+        "Growth rings about 3.1 mm apart; a generic flat-sawn grain field, not a species identification.",
+        "Side grain only; no end grain, knots, medullary rays or figure."
+      ]
+    },
+    {
+      "id": "SURF-070",
+      "name": "Golden teak grain",
+      "catalog_ids": [
+        "MAT-118"
+      ],
+      "domains": [
+        "furniture",
+        "architecture",
+        "consumer"
+      ],
+      "pattern": "flat_sawn",
+      "seed": 63007192,
+      "tile_mm": [
+        110,
+        250
+      ],
+      "base_linear_low": [
+        0.1337,
+        0.0674,
+        0.0189
+      ],
+      "base_linear_high": [
+        0.4815,
+        0.2425,
+        0.0679
+      ],
+      "roughness": 0.61,
+      "roughness_variation": 0.08,
+      "metallic": 0,
+      "height_span_mm": 0.25,
+      "cycles_u": 22,
+      "cycles_v": 8,
+      "limitations": [
+        "Illustrative authored RGB appearance, not a measured optical or engineering material.",
+        "A periodic local surface patch does not model object silhouette, voids, edges, damage depth, or full manufacturing geometry.",
+        "Maps for the starter appearance starter.wood.teak-golden: its repeat 110 x 250 mm and grain along V; colour range chosen so that the tile's mean linear colour is the appearance's colour.",
+        "Growth rings about 5 mm apart; a generic flat-sawn grain field, not a species identification.",
+        "Side grain only; no end grain, knots, medullary rays or figure."
+      ]
     }
   ]
 }

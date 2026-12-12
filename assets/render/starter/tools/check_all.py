@@ -15,6 +15,8 @@ import time
 ROOT = Path(__file__).resolve().parents[4]
 PACK = Path(__file__).resolve().parents[1]
 ROLES = ("base_color", "normal_open_gl", "roughness", "metallic")
+# Surface sets in the pack (SURF-001 to SURF-070); each has the four runtime roles above.
+SURFACES = 70
 
 
 def fingerprint(root: Path, paths: list[Path]) -> dict[str, str]:
@@ -53,16 +55,17 @@ def input_snapshot() -> dict[str, str]:
 def check_native_report(report: dict) -> None:
     if report.get("schema") != "solidcraft-native-starter-check/1" or report.get("runtime_ready") is not False:
         raise ValueError("Native report has an invalid schema or runtime claim")
-    expected = {"surfaces": 48, "texture_inputs": 192,
-                "height_sources_verified_not_bound": 48, "hdr_inputs": 24,
-                "mip_levels": 1920}
+    textures_expected = SURFACES * len(ROLES)
+    expected = {"surfaces": SURFACES, "texture_inputs": textures_expected,
+                "height_sources_verified_not_bound": SURFACES, "hdr_inputs": 24,
+                "mip_levels": 10 * textures_expected}
     for key, count in expected.items():
         if type(report.get(key)) is not int or report[key] != count:
             raise ValueError(f"Native report count mismatch: {key}")
     textures, hdrs = report.get("textures"), report.get("environments")
-    if not isinstance(textures, list) or len(textures) != 192 or not isinstance(hdrs, list) or len(hdrs) != 24:
+    if not isinstance(textures, list) or len(textures) != textures_expected or not isinstance(hdrs, list) or len(hdrs) != 24:
         raise ValueError("Native receipt lists are incomplete")
-    expected_textures = {(f"SURF-{i:03}", role) for i in range(1, 49) for role in ROLES}
+    expected_textures = {(f"SURF-{i:03}", role) for i in range(1, SURFACES + 1) for role in ROLES}
     if any(not isinstance(item, dict) for item in textures + hdrs):
         raise ValueError("Native receipts must be objects")
     if {(item.get("surface"), item.get("role")) for item in textures} != expected_textures:

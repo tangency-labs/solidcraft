@@ -1,10 +1,10 @@
 # Original surface-map starter pack
 
-This pack contains **48 original surface recipes and 240 PNG maps**, generated at
+This pack contains **70 original surface recipes and 350 PNG maps**, generated at
 **512 × 512 pixels** per map. Each recipe supplies base color, tangent-space normal,
 roughness, metallic and 16-bit height data. The resources cover metals, coatings,
-polymers, electronics, additive manufacturing, wood, composites and space-inspired
-surfaces.
+polymers, electronics, additive manufacturing, wood, composites, building boards,
+concrete, textiles, leather, castings and space-inspired surfaces.
 
 The maps have been authored as reproducible inputs. Their manifest status is
 `authoring_status: authored`, `runtime_status: unbound` and
@@ -18,7 +18,7 @@ concepts without changing their stable `MAT-*` identities.
 
 | File or directory | Purpose |
 |---|---|
-| [source/recipes.json](source/recipes.json) | Editable authority for the 48 numerical recipes, physical tile dimensions, seeds, concept links and limitations. |
+| [source/recipes.json](source/recipes.json) | Editable authority for the 70 numerical recipes, physical tile dimensions, seeds, concept links and limitations. |
 | [manifest.json](manifest.json) | Generated resource contract, source/generator receipts and encoded/decoded map hashes. |
 | `exports/SURF-*/` | Five required PNG authoring exports per resource. |
 | [../tools/materials.py](../tools/materials.py) | Version 1.0.0 offline generator, validator and review-sheet command. |
@@ -120,7 +120,7 @@ Names, domains and fidelity limitations must contain nonempty strings.
 | Input | Admitted range or rule |
 |---|---|
 | Source JSON size | At most 4,000,000 bytes. |
-| Resource count | 1–64; this source contains 48. |
+| Resource count | 1–128; this source contains 70. |
 | Resource ID | Unique `SURF-` followed by exactly three digits; no paths. |
 | Square map resolution | 256, 512, 1024 or 2048; this source uses 512. |
 | Seed | Integer from 0 through `2^32 − 1`. |
@@ -128,7 +128,7 @@ Names, domains and fidelity limitations must contain nonempty strings.
 | Height span | 0 through one eighth of the smaller tile dimension. |
 | Each authored linear color channel | 0–1. |
 | Roughness, roughness variation, metallic | 0–1; the resulting roughness field is clamped to 0.02–1 before 8-bit quantization. |
-| Each repeat-cycle count | Integer from 1 through `resolution / 8`. Plain-weave counts must be even; 2/2-twill counts must be multiples of four. |
+| Each repeat-cycle count | Integer from 1 through `resolution / 8`. Plain-weave, canvas and chequer counts must be even; 2/2-twill counts must be multiples of four. Leather, sand-cast and concrete cells need at least 5 per axis. Strand patterns need `2 <= cycles_v <= cycles_u` and `cycles_u × cycles_v <= 512`; chequer cells must be square in millimetres. |
 | Encoded PNG size during admission | At most 16 MiB per map, with exact resolution, channel type and receipt checks. |
 
 The manifest validator checks exact map paths, dimensions, channel counts,
@@ -166,6 +166,27 @@ scars, wall outline or printing defects. The aluminium-blanket resource is a loc
 wrinkle field, not a multilayer blanket assembly. None of the maps creates real
 openings, object silhouettes, deep damage or complete manufacturing geometry.
 Every resource retains its specific limitations in both the source and manifest.
+
+## Patterns added with SURF-049 to SURF-070
+
+These recipes take their dimensions from public sources or stated assumptions,
+recorded in each recipe's limitations:
+
+| Pattern | Construction | Scale basis |
+|---|---|---|
+| `knurl` | Two crossed sets of sharp 90° V grooves; the raised points are where both are high. The tile and cycle counts set the normal pitch and the 30° helix exactly. | DIN 82 RGE form, pitch 1.0 mm from the DIN 403 series 0.5–1.6 mm; depth half the pitch. |
+| `chequer` | One rounded lozenge per square cell, alternately at +45° and −45°. | 27 × 9 mm lozenges on 27 mm centres (a supplier's chequer plate data); 1.2–1.5 mm high, inside the 1–2 mm SSAB and Ruukki give. |
+| `leather` | Warped jittered-grid cells: domed pebbles parted by narrow creases. | Cells about 1.9 mm across. |
+| `sand_cast` | Each sand grain leaves a shallow spherical dimple. | Grains about 0.4 mm (coarse foundry sand). |
+| `concrete` | Paste undulation, faint aggregate cells and air voids. | Voids 2–6.4 mm across, inside the 15 mm ACI 347 gives for bug holes. |
+| `canvas` | Plain weave with per-yarn shade and slub. | 15 yarns per cm each way (assumed). |
+| `osb`, `particles` | Torn strands (wavering width, ragged ends) painted on the torus with half-pixel soft edges, three layers, with fibre along each strand and a darker glue line at its edge; OSB within ±20° of V, particles in every direction. | OSB 100 × 20 mm (75–150 × 15–25 mm reported); particleboard 10 × 2.5 mm (assumed); chopped strand mat 50 mm. |
+| `flat_sawn`, `flat_sawn_ring_porous` | Growth rings along V whose count turns back once per tile, forming the nested arches of a flat-sawn face; the rings climb `cycles_v` times along the length and never turn back along it, so the arches never close into loops; the latewood darkens over the outer part of each ring and ends sharply; ring-porous woods open earlywood pores. | Ring spacing 2.5–6 mm, per recipe. |
+
+SURF-063 to SURF-070 are the maps of the eight starter wood appearances: each
+has the repeat its `future_texture_recipe` states and a colour range whose mean
+over the tile is the appearance's colour. The engine's link from each starter appearance to its
+surface is `crates/engine/src/cmd/render/starter_surfaces.rs`.
 
 ## Resource index
 
@@ -219,6 +240,28 @@ Every resource retains its specific limitations in both the source and manifest.
 | SURF-046 | Wrinkled aluminium blanket face | MAT-501 |
 | SURF-047 | Mare-style regolith surface | MAT-531 |
 | SURF-048 | Highland-style regolith surface | MAT-546 |
+| SURF-049 | Smooth-formwork concrete | MAT-091 |
+| SURF-050 | Diamond knurl, 1.0 mm pitch, steel | MAT-268 |
+| SURF-051 | Steel chequer plate, mill scale | MAT-005, MAT-017 |
+| SURF-052 | Aluminium chequer plate | MAT-017 |
+| SURF-053 | Pebble-grain leather, dark brown | MAT-138, MAT-140 |
+| SURF-054 | Natural cotton canvas | MAT-133, MAT-131 |
+| SURF-055 | Oriented strand board face | MAT-122 |
+| SURF-056 | Particleboard (chipboard) face, raw | MAT-124 |
+| SURF-057 | White melamine-faced board | MAT-125 |
+| SURF-058 | Glass-fibre chopped strand mat laminate | MAT-156 |
+| SURF-059 | Red anodised aluminium, brushed | MAT-015 |
+| SURF-060 | Blue anodised aluminium, bead-blasted | MAT-015 |
+| SURF-061 | Gold anodised aluminium, brushed | MAT-015 |
+| SURF-062 | Sand-cast grey iron, as cast | MAT-009, MAT-018 |
+| SURF-063 | Honey oak grain | MAT-111 |
+| SURF-064 | Smoked oak grain | MAT-111 |
+| SURF-065 | Dark walnut grain | MAT-113 |
+| SURF-066 | Light maple grain | MAT-115 |
+| SURF-067 | Warm cherry grain | MAT-403 |
+| SURF-068 | Pale ash grain | MAT-401 |
+| SURF-069 | Cream birch grain | MAT-117 |
+| SURF-070 | Golden teak grain | MAT-118 |
 
 ## Rebuild, validate and inspect
 
@@ -231,7 +274,7 @@ python3 -B -m unittest discover -s assets/render/starter/tools -p test_materials
 python3 -B assets/render/starter/tools/materials.py preview
 ```
 
-`build` regenerates all 240 maps and the manifest from the source authority.
+`build` regenerates all 350 maps and the manifest from the source authority.
 `validate --reproduce` admits the stored exports, recomputes every map and compares
 decoded pixels exactly. Its success result retains `runtime_ready: false`.
 
@@ -242,10 +285,12 @@ an encoded receipt identifies the stored file, while the independent decoded
 receipt identifies its pixel content. If regeneration differs, inspect the source
 and toolchain change rather than replacing receipts to conceal a discrepancy.
 
-The focused suite completed **21 passing tests** during this authoring iteration.
+The focused suite completed **27 passing tests** during this authoring iteration.
 It checks analytic sinusoidal normal direction and magnitude, physical scale over
 three resolutions, sRGB reference values, periodicity of all pattern kinds,
-2/2-twill versus plain-weave crossings, 16-bit round-trip, analytic height/normal
+2/2-twill versus plain-weave crossings, knurl crest counts and flank slope,
+chequer lozenge alternation, exact jittered-cell distances, strand layout,
+16-bit round-trip, analytic height/normal
 coherence and hostile source/manifest/file admission. These are numerical and
 resource checks, not application renders. They do not establish material-library
 integration, CAD mapping quality, CPU/GPU agreement or runtime availability.

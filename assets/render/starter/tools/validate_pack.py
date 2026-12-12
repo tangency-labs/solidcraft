@@ -22,7 +22,7 @@ def main():
             raise ValueError("unsupported runtime/library availability claim")
         if data.get("license") != "MIT OR Apache-2.0" or data.get("version") != materials.VERSION:
             raise ValueError("invalid pack identity")
-        expected = {"materials": ("materials/manifest.json", 48),
+        expected = {"materials": ("materials/manifest.json", 70),
                     "environments": ("environments/manifest.json", 24),
                     "lighting": ("lighting/exports/rigs.json", 24)}
         if not isinstance(data.get("collections"), dict) or set(data["collections"]) != set(expected):
@@ -51,11 +51,13 @@ def main():
             raise ValueError("unsupported lighting runtime availability")
         if data["collections"]["environments"].get("scope") != "illumination_only":
             raise ValueError("unsupported environment geometry availability")
-        if (actual_surfaces, actual_pngs, actual_hdrs) != (48, 240, 24):
+        if (actual_surfaces, actual_pngs, actual_hdrs) != (70, 350, 24):
             raise ValueError("export collection count mismatch")
         if data["collections"]["materials"].get("export_count") != actual_pngs or data["collections"]["environments"].get("export_count") != actual_hdrs:
             raise ValueError("export manifest count mismatch")
-        attribution = (root / "ATTRIBUTION.md").read_text(encoding="utf-8")
+        # Rows still pending in attribution/pending/*.md count, as in `cargo xtask assets`.
+        attribution = "\n".join([(root / "ATTRIBUTION.md").read_text(encoding="utf-8")] +
+                                 [p.read_text(encoding="utf-8") for p in sorted((root / "attribution/pending").glob("*.md"))])
         for path in sorted(pack.rglob("*")):
             if path.is_file() and path.suffix != ".md":
                 relative = path.relative_to(root).as_posix()
