@@ -1622,13 +1622,32 @@ impl Reader {
     }
 
     /// The name (else the id) the file gives the product of definition `pd`; `None` when it
-    /// gives neither.
+    /// gives neither. A placeholder (an empty name, or a bare number such as the `'0'` Onshape
+    /// gives every product) gives way to the name of the product's shape representation, where
+    /// the file names it: Onshape writes each part's and sub-assembly's own name there.
     fn given_product_name(&self, pd: u64) -> Option<String> {
         let pdf = self.ex.get(self.ex.get(pd)?.params().get(2)?.as_ref_id()?)?;
         let prod = self.ex.get(pdf.params().get(2)?.as_ref_id()?)?;
         let p = prod.params();
-        let n = p.get(1).and_then(Param::as_str).filter(|s| !s.trim().is_empty()).or_else(|| p.first().and_then(Param::as_str))?;
-        Some(n.trim().to_string()).filter(|n| !n.is_empty())
+        let given = p
+            .get(1)
+            .and_then(Param::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| p.first().and_then(Param::as_str))
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+        match given {
+            Some(n) if !placeholder_name(n) => Some(n.to_string()),
+            given => self.shape_name(pd).or_else(|| given.map(str::to_string)),
+        }
+    }
+
+    /// The name of the first of `pd`'s shape representations that has a usable one.
+    fn shape_name(&self, pd: u64) -> Option<String> {
+        self.pd_reps.get(&pd)?.iter().find_map(|rep| {
+            let name = self.ex.get(*rep)?.params().first()?.as_str()?.trim();
+            usable_identifier(name).then(|| name.to_string())
+        })
     }
 
     /// The text of the first descriptive item in representation `rep` (`None`: no text item).
@@ -1875,11 +1894,13 @@ impl Reader {
                 // item_1 normally goes with rep_1 and item_2 with rep_2, but some writers
                 // cross them (rep_1 the component, item_1 the assembly's placement). Where an
                 // item is listed says whose it is: swap only when the lists say so plainly
-                // (both items listed in the assembly is the usual order).
+                // (both items listed in the assembly is the usual order). An item listed on
+                // both sides says nothing: HOOPS Exchange (Onshape's exports) lists one
+                // identity placement in every representation, the component's origin and the
+                // assembly's own, so only the other item tells the order.
                 let (side1, side2) = (self.rep_closure(&[r1]), self.rep_closure(&[r2]));
                 let lists = |side: &[u64], item: u64| side.iter().any(|r| self.reps.get(r).is_some_and(|rep| rep.0.contains(&item)));
-                let (i1_in_1, i1_in_2, i2_in_1, i2_in_2) = (lists(&side1, i1), lists(&side2, i1), lists(&side1, i2), lists(&side2, i2));
-                if (i1_in_2 && !i1_in_1 && !i2_in_2) || (i2_in_1 && !i2_in_2 && !i1_in_1) {
+                if items_crossed([lists(&side1, i1), lists(&side2, i1)], [lists(&side1, i2), lists(&side2, i2)]) {
                     std::mem::swap(&mut i1, &mut i2);
                 }
                 let m1 = self.placement_matrix(i1, u1)?;
@@ -1985,6 +2006,21 @@ fn normalize_property_name(name: &str) -> String {
         "drawing_number" | "drawing no" | "drawing number" | "numer rysunku" => "drawing_number".into(),
         _ => n.to_string(),
     }
+}
+
+/// Whether an `ITEM_DEFINED_TRANSFORMATION` lists its items the other way round from its
+/// relationship's representations. Each item says whether `rep_1`'s side and `rep_2`'s side list
+/// it. Only an item listed on one side alone says whose it is: it is crossed when `item_1` is
+/// listed in `rep_2` alone, or `item_2` in `rep_1` alone, and the other item does not say the
+/// opposite.
+fn items_crossed(item_1: [bool; 2], item_2: [bool; 2]) -> bool {
+    let only = |[in_1, in_2]: [bool; 2]| match (in_1, in_2) {
+        (true, false) => Some(1),
+        (false, true) => Some(2),
+        _ => None,
+    };
+    let (side_1, side_2) = (only(item_1), only(item_2));
+    (side_1 == Some(2) && side_2 != Some(2)) || (side_2 == Some(1) && side_1 != Some(1))
 }
 
 /// A name that says nothing about its product: empty, a placeholder an exporter gives, or a bare

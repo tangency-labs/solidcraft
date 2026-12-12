@@ -2902,14 +2902,21 @@ fn hand_written_assembly() {
 
 /// Writers disagree on the order of a placement's two items: the part's own origin first (the
 /// fixture), the assembly's placement first though the part's representation comes first
-/// (HOOPS Exchange), or both items listed in the assembly. Each places the part the same way,
-/// with each item read in the units of the representation that lists it.
+/// (HOOPS Exchange), or both items listed in the assembly. HOOPS Exchange as Onshape runs it
+/// also lists one identity placement in every representation, so the part's origin is listed
+/// in the assembly too. Each places the part the same way, with each item read in the units of
+/// the representation that lists it.
 #[test]
 fn assembly_placement_items_in_any_order() {
     let usual = two_instance_assembly();
     let expected = step_import(&usual).unwrap().tree[0].children[1].transform;
-    for items in ["#84,#65", "#81,#84"] {
-        let t = usual.replace("ITEM_DEFINED_TRANSFORMATION('','',#65,#84)", &format!("ITEM_DEFINED_TRANSFORMATION('','',{items})"));
+    for (items, shared_origin) in [("#84,#65", false), ("#81,#84", false), ("#84,#65", true), ("#65,#84", true)] {
+        let mut t = usual.replace("ITEM_DEFINED_TRANSFORMATION('','',#65,#84)", &format!("ITEM_DEFINED_TRANSFORMATION('','',{items})"));
+        if shared_origin {
+            t = t.replace("#80=SHAPE_REPRESENTATION('',(#81,#84),#30)", "#80=SHAPE_REPRESENTATION('',(#81,#84,#65),#30)");
+            assert!(t.contains("(#81,#84,#65)"));
+        }
+        let items = if shared_origin { format!("{items}, #65 listed by both") } else { items.to_string() };
         assert_ne!(t, usual);
         let imp = step_import(&t).unwrap();
         assert!(imp.warnings.is_empty(), "{items}: {:?}", imp.warnings);
@@ -3288,6 +3295,42 @@ fn occurrences_keep_their_usage_names_and_skip_placeholders() {
     }
     assert!(writer_label("=>[0:1:1:9]") && writer_label(" =>[12] "));
     assert!(!writer_label("=>[]") && !writer_label("=>[0::1]") && !writer_label("=>[R1]") && !writer_label("R1"));
+}
+
+/// A product named by a placeholder (Onshape names every product `'0'` and writes the part's
+/// own name on its shape representation) takes its shape representation's name. A product's
+/// own name stays, and so does a placeholder when the representation has no name.
+#[test]
+fn a_placeholder_product_takes_its_shape_representations_name() {
+    let usual = two_instance_assembly();
+    let product_named = |name: &str| {
+        let t = usual.replace("PRODUCT('Block','Block'", &format!("PRODUCT('{name}','{name}'"));
+        assert_ne!(t, usual);
+        t
+    };
+    let named_shape = |t: String| {
+        let named = t.replace("#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',", "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('Hinge leaf',");
+        assert_ne!(named, t);
+        named
+    };
+    for (text, expected) in [
+        (named_shape(product_named("0")), "Hinge leaf"),
+        (named_shape(product_named("")), "Hinge leaf"),
+        (named_shape(usual.clone()), "Block"),
+        (product_named("0"), "0"),
+        (product_named("31082"), "31082"),
+    ] {
+        let imp = step_import(&text).unwrap();
+        assert!(imp.warnings.is_empty(), "{expected}: {:?}", imp.warnings);
+        let root = &imp.tree[0];
+        assert_eq!(root.name, "Assembly");
+        assert_eq!(root.children.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), [expected, expected]);
+        assert!(
+            imp.bodies.iter().all(|b| b.path == ["Assembly", expected]),
+            "{expected}: {:?}",
+            imp.bodies.iter().map(|b| &b.path).collect::<Vec<_>>()
+        );
+    }
 }
 
 /// The import keeps a conversion only where the file can ask for the item again. A flat file of

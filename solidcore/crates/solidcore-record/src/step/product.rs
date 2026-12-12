@@ -256,8 +256,10 @@ pub enum Transformation {
     /// `rep_2`'s units).
     ///
     /// `item_1` is always the item of `rep_1` and `item_2` that of `rep_2`. A file that lists
-    /// `transform_item_1` in `rep_2`'s items and `transform_item_2` in `rep_1`'s (a
-    /// non-conformant writing some exporters use) has its two items swapped on reading.
+    /// `transform_item_1` in `rep_2`'s items alone, or `transform_item_2` in `rep_1`'s alone (a
+    /// non-conformant writing some exporters use), has its two items swapped on reading, unless
+    /// the other item is listed alone on the same side. An item both representations list
+    /// (one identity placement shared by every representation) says nothing either way.
     Items {
         /// The entity id.
         entity: u64,
@@ -969,14 +971,23 @@ pub fn read(ex: &Exchange) -> R<ProductStructure> {
             let written_1 = reference(p.get(2), "transform item 1")?;
             let written_2 = reference(p.get(3), "transform item 2")?;
             // Some exporters write the items the other way round from the representations
-            // (`transform_item_1` listed in `rep_2`); where the items live decides.
+            // (`transform_item_1` listed in `rep_2`); where the items live decides. Only an
+            // item one representation lists alone says whose it is: HOOPS Exchange (Onshape's
+            // exports) lists one identity placement in every representation, and a file may
+            // list both items in the assembly, which is the usual order.
             let holds = |r: usize, item: u64| {
                 out.representations
                     .get(r)
                     .is_some_and(|r| r.items.iter().any(|i| i.entity == item))
             };
-            let swapped = (holds(rep_2, written_1) && !holds(rep_1, written_1))
-                || (holds(rep_1, written_2) && !holds(rep_2, written_2));
+            let only = |item: u64| match (holds(rep_1, item), holds(rep_2, item)) {
+                (true, false) => Some(1),
+                (false, true) => Some(2),
+                _ => None,
+            };
+            let (side_1, side_2) = (only(written_1), only(written_2));
+            let swapped = (side_1 == Some(2) && side_2 != Some(2))
+                || (side_2 == Some(1) && side_1 != Some(1));
             let (item_1, item_2) = if swapped {
                 (written_2, written_1)
             } else {
