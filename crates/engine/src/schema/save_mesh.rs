@@ -72,7 +72,7 @@ pub struct SaveMeshKeys {
     pub flat_faces: Option<super::file::FlatFacesParam>,
     /// How the curved faces are meshed: shaped (refined to the chord, then shaped to a smallest
     /// angle of 25 degrees) or chord (refined to the chord alone; far fewer triangles on narrow
-    /// or long faces, no farther off the surface). Default: shaped.
+    /// or long faces, within the chord asked). Default: shaped.
     #[serde(default)]
     pub curved_faces: Option<super::file::CurvedFacesParam>,
     /// 3MF only: `body` is one object per body; `component` is one object for each placed

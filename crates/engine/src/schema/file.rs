@@ -47,8 +47,8 @@ pub enum CurvedFacesParam {
     /// Points a set side apart, refined to the chord, then shaped to a smallest angle of 25
     /// degrees.
     Shaped,
-    /// Refined to the chord and the side alone, with no shaping to an angle: no farther off the
-    /// surface, in far fewer triangles on a narrow or long face (a 0.75 mm sheet 900 mm long,
+    /// Refined to the chord and the side alone, with no shaping to an angle: within the chord
+    /// asked of the surface, in far fewer triangles on a narrow or long face (a 0.75 mm sheet 900 mm long,
     /// bent 60 degrees: 934 instead of 4,714). For 3D printing, where the count matters more
     /// than the triangles' shape.
     Chord,
@@ -182,7 +182,7 @@ pub struct ExportMeshParams {
     pub flat_faces: Option<FlatFacesParam>,
     /// How the curved faces are meshed: shaped (refined to the chord, then shaped to a smallest
     /// angle of 25 degrees) or chord (refined to the chord alone; far fewer triangles on narrow
-    /// or long faces, no farther off the surface). Default: shaped.
+    /// or long faces, within the chord asked). Default: shaped.
     #[serde(default)]
     pub curved_faces: Option<CurvedFacesParam>,
 }
@@ -211,7 +211,7 @@ pub struct ExportStlParams {
     pub flat_faces: Option<FlatFacesParam>,
     /// How the curved faces are meshed: shaped (refined to the chord, then shaped to a smallest
     /// angle of 25 degrees) or chord (refined to the chord alone; far fewer triangles on narrow
-    /// or long faces, no farther off the surface). Default: shaped.
+    /// or long faces, within the chord asked). Default: shaped.
     #[serde(default)]
     pub curved_faces: Option<CurvedFacesParam>,
     /// True writes each body with a print face (`body.print_face`) laid on it, as a slicer export
@@ -264,7 +264,7 @@ pub struct Export3mfParams {
     pub flat_faces: Option<FlatFacesParam>,
     /// How the curved faces are meshed: shaped (refined to the chord, then shaped to a smallest
     /// angle of 25 degrees) or chord (refined to the chord alone; far fewer triangles on narrow
-    /// or long faces, no farther off the surface). Default: shaped.
+    /// or long faces, within the chord asked). Default: shaped.
     #[serde(default)]
     pub curved_faces: Option<CurvedFacesParam>,
     /// What each object in the file holds. Default: body.

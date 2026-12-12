@@ -113,7 +113,7 @@ pub enum CurvedFaces {
     Shaped,
     /// Refined to the chord and the size asked alone, with no shaping to an angle: no point is
     /// added for a triangle only because it is sharp, nor a side split because a point would
-    /// stand too near it. The facets stand off the surface no more than with `Shaped`, in far
+    /// stand too near it. Every facet stays within the chord asked of the surface, in far
     /// fewer triangles on a narrow or long face (a 0.75 mm sheet 900 mm long, bent 60 degrees:
     /// 934 instead of 4,714). For print exports, where the count matters more than the
     /// triangles' shape.
