@@ -250,7 +250,8 @@ pub(crate) fn without_double<T: Copy>(cps: &[T], width: usize, double: &[bool]) 
 /// 8 epsilon of `|v| + |P-| + |P+|`, coordinate by coordinate. A station where the two
 /// derivatives differ (a face's knot line under a foot, a corner of the leader) is off by
 /// `h1 h2 / (3 (h1 + h2))` times the difference, past that unless the difference is itself
-/// rounding. Whatever is dropped, the net's bound measures it ([`super::recertify::stored_net_distance`]).
+/// rounding. Whatever a rail drops, its gap measures: the net's bound plus the edge's proved
+/// distance from the net's row ([`crate::surface::procedural_blend::ProceduralBlend::rail_distance`]).
 #[must_use]
 pub(crate) fn c1_at(s: &[f64], j: usize, row: &dyn Fn(usize) -> Option<[f64; 4]>) -> bool {
     let (Some(&s0), Some(&s1), Some(&s2)) = (

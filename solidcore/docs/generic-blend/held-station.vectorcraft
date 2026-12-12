@@ -1399,7 +1399,7 @@
                 ],
                 "runs": [
                   {
-                    "text": "Where the rows either side of a station lie on one line in the ratio h1 : h2, the curve is C1 there.",
+                    "text": "Where the points either side of a station lie on one line in the ratio h1 : h2, the curve is C1 there.",
                     "style": {
                       "font_family": "Helvetica",
                       "font_style": "Regular",
@@ -1582,7 +1582,7 @@
                 ],
                 "runs": [
                   {
-                    "text": "station row, left out and put back:",
+                    "text": "station point, left out and put back:",
                     "style": {
                       "font_family": "Helvetica",
                       "font_style": "Regular",

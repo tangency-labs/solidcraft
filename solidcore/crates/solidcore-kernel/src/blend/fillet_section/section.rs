@@ -17,9 +17,9 @@
 //! the solver's stations by t is the stable `sort_by` with `<`'s order (they differ only
 //! for equal t). A certificate halves at most [`GN_HALVINGS_PER_SPAN`] spans per first
 //! span plus [`GN_HALVING_BUDGET`] and is refused past it (the fork stops only past 4096
-//! stations). A traced round's net, rails, uv curves and seeds hold a station's knot twice
-//! where they are C1 there ([`c1_spans`], #30754); the fork's `sm_HermiteKnots` holds every
-//! inner one three times (the same surfaces to rounding).
+//! stations). A traced round's rails, uv curves and seeds hold a station's knot twice where
+//! they are C1 there ([`c1_at`], #30754), the net's rows the same curves to rounding; the
+//! fork's `sm_HermiteKnots` holds every inner one three times, as the net still does.
 
 use super::certificate::{
     arc_rows, gn_certify_span_reusing, law_series, CertifiedLevel, GnLaw, GnVarying, NurbsCurve,
@@ -953,9 +953,7 @@ pub(crate) const fn section_width(n: usize) -> usize {
 /// The net of a blend's Hermite spans (`Build`'s): the spans' homogeneous rows joined
 /// along s (a span's first row is the one before's last) on the stations `ss`, cubic along
 /// s, of `ld` control points across, its control points the rows divided by their weights
-/// and its weights scaled by `1 / sqrt(w_min w_max)`. At each inner station `double` marks
-/// (where the rows are C1, [`c1_spans`]) the net holds the knot twice and leaves out the
-/// station's row (#30754).
+/// and its weights scaled by `1 / sqrt(w_min w_max)`.
 ///
 /// # Errors
 ///
@@ -965,9 +963,8 @@ pub(crate) fn net_of_spans(
     ss: &[f64],
     spans: &[(Vec<Vec3>, Vec<f64>)],
     ld: usize,
-    double: &[bool],
 ) -> Result<BSplineSurface> {
-    let (u_knots, u_mult) = hermite_knots_held(ss, double);
+    let (u_knots, u_mult) = hermite_knots(ss);
     let lnu = 3 * spans.len() + 1;
     if spans.len() + 1 != ss.len() {
         return Err(SolidError::blend(
@@ -1011,8 +1008,6 @@ pub(crate) fn net_of_spans(
     let w_scale = 1.0 / crate::geom::vector3d::sqrt(w_min * w_max);
     let mut cps: Vec<Point3> = Vec::new();
     let mut wts: Vec<f64> = Vec::new();
-    let homog = without_double(&homog, ld, double);
-    let wv = without_double(&wv, ld, double);
     for (&h, &w) in homog.iter().zip(&wv) {
         cps.push(h * (1.0 / w));
         wts.push(w * w_scale);
@@ -1030,29 +1025,6 @@ pub(crate) fn net_of_spans(
         weights: Some(&wts),
         uv_domain: None,
     })
-}
-
-/// The stations at which the spans' homogeneous rows (`W P` and `W`, each of the `ld` across)
-/// are all C1 to their rounding ([`c1_at`]), where [`net_of_spans`] holds the knot twice
-/// (#30754). A traced round's feet follow the centre line's position, which is C1, so a
-/// station fails it only on a face's knot line, at the leader's corners, or where its two
-/// sides' rows differ by more than that rounding.
-pub(crate) fn c1_spans(ss: &[f64], spans: &[(Vec<Vec3>, Vec<f64>)], ld: usize) -> Vec<bool> {
-    // the joined rows' point `i` along s, `c` across: span `i / 3`'s row `i % 3`, the last
-    // station's from the span ending there
-    let at = |i: usize, c: usize| -> Option<[f64; 4]> {
-        let (k, r) = if i > 0 && i % 3 == 0 {
-            (i / 3 - 1, 3)
-        } else {
-            (i / 3, i % 3)
-        };
-        let (h, w) = spans.get(k)?;
-        let (p, w) = (h.get(r * ld + c)?, w.get(r * ld + c)?);
-        Some([p.x, p.y, p.z, *w])
-    };
-    (0..ss.len())
-        .map(|j| (0..ld).all(|c| c1_at(ss, j, &|i| at(i, c))))
-        .collect()
 }
 
 /// How a blend's net follows its stations: the section's order, its thumbweight (the
@@ -2088,9 +2060,10 @@ impl GnSectionFsg {
                 hermite_points_sided(&ss, &at(0, &param), &at(1, &param), &at(1, &param_in))
             })
             .collect();
-        // the stations where the net, its rails and the uv curves are all C1: there each
-        // holds the knot twice, a row fewer for the same curves (#30754)
-        let mut double = c1_spans(&ss, &spans, ld);
+        // the stations where the rails and the uv curves are all C1: there each holds the
+        // knot twice, a row fewer for the same curve, the net's row to rounding (#30754); the
+        // net and its certificate keep the stations' rows
+        let mut double = vec![true; ss.len()];
         for cps in jets.iter().filter_map(|j| j.first()).chain(&uv_rows) {
             let row = |i: usize| cps.get(i).map(|p| [p.x, p.y, p.z, 1.0]);
             for (j, dj) in double.iter_mut().enumerate() {
@@ -2098,7 +2071,7 @@ impl GnSectionFsg {
             }
         }
         let (held_knots, held_mult) = hermite_knots_held(&ss, &double);
-        let surface = net_of_spans(&ss, &spans, ld, &double)?;
+        let surface = net_of_spans(&ss, &spans, ld)?;
         // each span's own Hermite rows, which its certificate bounds against the
         // definition: at the station ending it, the values of the pieces before the
         // station, where the net's row there holds the values of the pieces after it. The
@@ -3209,7 +3182,7 @@ mod tests {
 
     #[test]
     fn spans_that_are_not_the_stations_are_a_typed_failure() {
-        let error = net_of_spans(&[0.0], &[(Vec::new(), Vec::new())], 3, &[]).unwrap_err();
+        let error = net_of_spans(&[0.0], &[(Vec::new(), Vec::new())], 3).unwrap_err();
         assert!(
             matches!(error.blend_failure(), Some(BlendFailure::Defect { .. })),
             "{error:?}"

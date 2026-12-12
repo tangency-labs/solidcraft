@@ -264,25 +264,24 @@ bound and adds the motion's rounding where the round now lies (six operations pe
 coordinate, on its coordinates there). Where plain
 intervals over-estimate, the remedy is a tighter enclosure [3, 4, 31], never a sampled check.
 
-The net, its rails and the seeds hold each inner station's knot three times, except at a station where
-the span ending there and the span starting there take one s-derivative to their rounding (the rows
-either side and the station's lie on one line in the ratio of the spans, within 16 u of the sum of their
-sizes, `blend::fillet_section::section::c1_spans`): there the net is C1, the station's row is the one a
-third knot would insert, and they hold the knot twice without that row. The feet follow the leader's
-position, which is C1, so a station keeps three only where a foot crosses a support's knot line, at the
-leader's corners, or where the two sides' rows differ by more than that rounding (2 of 235 inner
-stations on the rim of a cap on two lofted fit-point splines, rounded with radius 2). The rails
-stay the net's boundary rows, as both leave out the same rows. The stored net's distance from the
-Hermite rows is taken with each such row put back by that knot insertion and compared with the span's
-own (`recertify::stored_net_distance`); the insertion's rounding is added, there and where a recertified
-net is cut into pieces at its knots (`recertify::insertion_rounding`): γ₈ of twice the net's largest
-homogeneous coordinate and weight, moving the net by at most (√3 |dx| + |X| |dw|) / (w_min − |dw|). That
-term is on the stored coordinates, so it grows with them, like the motion's rounding above.
+The net holds each inner station's knot three times. Its rails, their uv curves and the seeds hold it
+twice where they take one s-derivative either side of the station to their rounding (the points either
+side and the station's lie on one line in the ratio of the spans, within 16 u of the sum of their sizes,
+`blend::fillet_section::form::c1_at`): there the station's point is the one a third knot would insert,
+and they leave it out. The feet follow the leader's position, which is C1, so a station keeps three
+only where a foot crosses a support's knot line, at the leader's corners, or where the two sides differ
+by more than that rounding (2 of 235 inner stations on the rim of a cap on two lofted fit-point splines,
+rounded with radius 2: 709 control points on each rail, 476 now). A rail is then the net's boundary row
+to rounding, not bit for bit, and its gap is the net's bound plus its proved distance from that row
+(`ProceduralBlend::rail_distance`), so what it leaves out is measured, not assumed. The net and its
+certificate keep every station's row: a net holding them twice left a corner of three rounds on a cone
+and a swept handle with a body that fails the pointer check
+(`symmetric_3x2_mixed_corners_on_cone_handle_pick_nearest_extended_end`), the rails alone do not.
 
-![A cubic net's rows A, the station's and B on one line, in the ratio of the spans h1 and h2: the station's knot is held twice and its row left out, put back by inserting the knot.](generic-blend/held-station.svg)
+![A rail's control points A, the station's and B on one line, in the ratio of the spans h1 and h2: the station's knot is held twice and its point left out, put back by inserting the knot.](generic-blend/held-station.svg)
 
-*Figure 4. A station held twice: the station's row (the open point) lies on the line from A to B
-in the ratio h1 : h2, so the net is C1 there and the row is left out.*
+*Figure 4. A station held twice: the station's point (the open point) lies on the line from A to B
+in the ratio h1 : h2, so the rail is C1 there and the point is left out.*
 
 **Certified again.** A round rebuilt from its record proves its net within ε anew
 (`blend::fillet_section::recertify`), as the Ball's sphere patch is checked to lie on its sphere.

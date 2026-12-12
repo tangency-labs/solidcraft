@@ -19248,12 +19248,12 @@ fn a_rounds_rails_take_their_gap_from_the_nets_certificate() {
                 rails += 1;
                 // the bound, and the Hausdorff distance of the rail from its row at rounding
                 // (the part is 40 mm across: a few hundred ulps of 40 are under 1e-11). The
-                // rail and its row hold the net's C1 stations twice (#30754); the certified
-                // Hausdorff cuts both into Bezier pieces, a knot inserted at each, and counts
-                // gamma_(12 (h + 1)) 2 S on each curve's coordinates for h insertions, S the
-                // largest coordinate in their own frame (moved by the rail's first control
-                // point, so up to the rim's width), twice each in its bound:
-                // 8 gamma_(12 (h + 1)) S more
+                // rail holds its C1 stations twice, its row (the net's) three times (#30754);
+                // the certified Hausdorff cuts the rail into Bezier pieces, a knot inserted at
+                // each, and counts gamma_(12 (h + 1)) 2 S on its coordinates for h insertions,
+                // S the largest coordinate in their own frame (moved by the rail's first
+                // control point, so up to the rim's width), twice in its bound:
+                // 4 gamma_(12 (h + 1)) S more
                 let e = eu1::edge(b, eu)?.unwrap();
                 let Some(solidcore::curve::curve::CurveKind::BSpline(curve)) = b
                     .edge(e)?
@@ -19272,7 +19272,7 @@ fn a_rounds_rails_take_their_gap_from_the_nets_certificate() {
                         .max((p.y - first.y).abs())
                         .max((p.z - first.z).abs())
                 });
-                let inserted = 8.0 * solidcore::nurbs::math::gamma(12 * (held + 1)) * size;
+                let inserted = 4.0 * solidcore::nurbs::math::gamma(12 * (held + 1)) * size;
                 assert!(
                     rail.gap_3d >= bound,
                     "{eu:?}: {} under {bound}",
@@ -19303,13 +19303,13 @@ fn a_rounds_rails_take_their_gap_from_the_nets_certificate() {
     assert!(body.check(CheckLevel::All).unwrap().is_valid());
 }
 
-/// A traced round's net is C1 along its rails wherever the stations' solves take the same
-/// support pieces on both sides (#30754): the feet follow the centre line's position, and the
-/// centre line is a C1 Hermite trace, so the span ending at such a station and the one starting
-/// there take the same s-derivative. The net and its rails, its rows, then hold that station's
-/// knot twice, not three times: one control point fewer per station, the curve the same. The
-/// spline prism's side is two Bezier patches meeting at y = 0, so off y = 0 no station sits on a
-/// knot line of either support, and every inner knot of a rail there is at most double.
+/// A traced round's rails are C1 wherever the stations' solves take the same support pieces on
+/// both sides (#30754): the feet follow the centre line's position, and the centre line is a C1
+/// Hermite trace, so the span ending at such a station and the one starting there take the same
+/// s-derivative. A rail then holds that station's knot twice, not three times: one control point
+/// fewer per station, the curve its net's row to rounding. The net keeps every station's knot
+/// three times. The spline prism's side is two Bezier patches meeting at y = 0, so off y = 0 no
+/// station sits on a knot line of either support, and every inner knot of a rail there is double.
 #[test]
 fn a_traced_rounds_rails_hold_a_double_knot_where_their_net_is_c1() {
     use solidcore::nurbs::b_spline_surface::SurfParamType;
@@ -19327,13 +19327,18 @@ fn a_traced_rounds_rails_hold_a_double_knot_where_their_net_is_c1() {
             else {
                 continue;
             };
-            // the net's multiplicities along the round, which the rails hold as its rows
+            // the net's knots along the round, every station's held three times
             let along = if pb.definition_map().2 {
                 SurfParamType::V
             } else {
                 SurfParamType::U
             };
-            let net_mults = pb.net().knots(along, None)?.1;
+            let (net_knots, net_mults) = pb.net().knots(along, None)?;
+            let inner_net = net_mults.len().saturating_sub(2);
+            assert!(
+                net_mults.iter().skip(1).take(inner_net).all(|&m| m == 3),
+                "{f:?}: the net keeps its stations' rows: {net_mults:?}"
+            );
             let Some(fu) = solidcore::topology::face::p2::upward_faceuse(b, f)? else {
                 continue;
             };
@@ -19351,10 +19356,10 @@ fn a_traced_rounds_rails_hold_a_double_knot_where_their_net_is_c1() {
                     panic!("a rail is a B-spline");
                 };
                 let (breaks, mults) = curve.knots(None)?;
-                let reversed: Vec<usize> = mults.iter().rev().copied().collect();
-                assert!(
-                    mults == net_mults || reversed == net_mults,
-                    "{eu:?}: the rail's knots are held as its net's: {mults:?}, {net_mults:?}"
+                assert_eq!(
+                    breaks.len(),
+                    net_knots.len(),
+                    "{eu:?}: the rail's stations are its net's"
                 );
                 let inner = breaks.len().saturating_sub(2);
                 assert!(inner > 8, "a spline rim's rail has many stations: {inner}");
