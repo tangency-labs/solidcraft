@@ -20,6 +20,7 @@ use crate::pbr;
 
 mod ao;
 pub use ao::GroundAo;
+mod cell_occlusion;
 mod clouds;
 mod edges;
 mod gl_shader;
@@ -1733,6 +1734,8 @@ pub struct Frame {
     /// How far (pixels) an instanced part's edges may stray where drawn: [`EDGE_PX`] for a still
     /// picture, [`EDGE_PX_MOVING`] while the view moves.
     pub edge_px: f32,
+    /// Optional triangle error in physical pixels for the Coarse display quality.
+    pub coarse_lod_px: Option<f32>,
     /// The view is moving: the GPU cull leaves out the placements the last frame's depth hides
     /// ([`hiz`]). A part that comes into view may be missing for a frame; a still view (false)
     /// draws every placement in view.
@@ -1975,7 +1978,11 @@ pub fn placement_stretch(rows: &[[f32; 4]; 3], bounds: &[[f32; 3]; 2], vp: &[[f3
 /// The coarsest level whose error (mm; level 0, the full triangles, has none) stays under
 /// [`LOD_PX`] at `scale` pixels per millimetre.
 pub fn level_for(errors: &[f32], scale: f32) -> usize {
-    errors.iter().rposition(|e| *e * scale <= LOD_PX).unwrap_or(0)
+    level_for_error(errors, scale, LOD_PX)
+}
+
+fn level_for_error(errors: &[f32], scale: f32, tolerance: f32) -> usize {
+    errors.iter().rposition(|e| *e * scale <= tolerance).unwrap_or(0)
 }
 
 /// Whether a box (`bounds`, min and max) moved by a placement (`rows`, see [`INSTANCE_SIZE`])
@@ -2036,6 +2043,23 @@ impl<'a> PlacedBox<'a> {
             }
         }
         !out.iter().any(|o| *o)
+    }
+
+    fn subpixel(&self, size: [f32; 2]) -> bool {
+        let Some(corners) = self.corners.as_ref() else { return false };
+        let mut lo = [f32::INFINITY; 2];
+        let mut hi = [f32::NEG_INFINITY; 2];
+        for p in corners {
+            if !p.iter().all(|v| v.is_finite()) || p[3] <= 1e-6 || p[2] < 0.0 {
+                return false;
+            }
+            for axis in 0..2 {
+                let x = p[axis] / p[3] * size[axis] * 0.5;
+                lo[axis] = lo[axis].min(x);
+                hi[axis] = hi[axis].max(x);
+            }
+        }
+        (0..2).all(|i| hi[i] - lo[i] < 1.0)
     }
 
     /// Pixels a millimetre along each axis of the box covers where it is nearest the eye, in a
@@ -2220,10 +2244,59 @@ enum ClassGpu {
     Unindexed(Batch),
 }
 
+/// A leaf of the display-only spatial partition. Members share a motion transform.
+#[derive(Clone)]
+struct SpatialCell {
+    bounds: [[f32; 3]; 2],
+    motion: u32,
+    members: Vec<usize>,
+}
+
+fn spatial_cells(bodies: &[BodySpan]) -> Vec<SpatialCell> {
+    let mut groups = std::collections::BTreeMap::<u32, Vec<usize>>::new();
+    for (i, body) in bodies.iter().enumerate() {
+        groups.entry(body.motion).or_default().push(i);
+    }
+    let mut cells = Vec::new();
+    for (motion, members) in groups {
+        let mut pending = vec![members];
+        while let Some(mut members) = pending.pop() {
+            let mut bounds = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
+            for b in members.iter().filter_map(|&i| bodies.get(i)) {
+                // An unknown bound must stay visible, just as in the per-body frustum test.
+                if (0..3).any(|i| !b.bounds[0][i].is_finite() || !b.bounds[1][i].is_finite() || b.bounds[0][i] > b.bounds[1][i]) {
+                    bounds = [[f32::NAN; 3]; 2];
+                    break;
+                }
+                let [lower, upper] = &mut bounds;
+                for (edge, value) in lower.iter_mut().zip(b.bounds[0]) {
+                    *edge = edge.min(value);
+                }
+                for (edge, value) in upper.iter_mut().zip(b.bounds[1]) {
+                    *edge = edge.max(value);
+                }
+            }
+            if members.len() <= 16 {
+                cells.push(SpatialCell { bounds, motion, members });
+            } else {
+                let extent = |i: usize| bounds[1][i] - bounds[0][i];
+                let axis = (0..3).max_by(|&a, &b| extent(a).total_cmp(&extent(b))).unwrap_or(0);
+                let center = |i: usize| bodies.get(i).map_or(0.0, |b| b.bounds[0][axis] + b.bounds[1][axis]);
+                let mid = members.len() / 2;
+                members.select_nth_unstable_by(mid, |a, b| center(*a).total_cmp(&center(*b)));
+                pending.push(members.split_off(mid));
+                pending.push(members);
+            }
+        }
+    }
+    cells
+}
+
 /// A scene block on the GPU, with the bytes it was uploaded from. Each artifact is kept while
 /// its `Arc` comes back, so an opacity class change uploads nothing for a class drawn by runs.
 #[derive(Clone)]
 struct BlockGpu {
+    cells: std::sync::OnceLock<Vec<SpatialCell>>,
     bytes: Arc<BlockBytes>,
     vertices: Option<wgpu::Buffer>,
     opaque: Option<ClassGpu>,
@@ -2238,6 +2311,8 @@ struct BlockGpu {
     /// The runs of each class (opaque, glass, faded, PBR) without the bodies out of the view, while
     /// some are ([`Batches::cull`]); `None`: every body is drawn.
     culled: Option<[Vec<std::ops::Range<u32>>; 4]>,
+    /// One indexed draw for the currently visible opaque runs, shared while their ranges match.
+    visible_opaque: Option<ClassGpu>,
 }
 
 fn class_gpu(
@@ -2273,6 +2348,23 @@ fn class_gpu(
     let count = u32::try_from(bytes.len() / 4).unwrap_or(u32::MAX);
     let indices = buffer_init(device, "sc_block_indices", &bytes, wgpu::BufferUsages::INDEX)?;
     Some(ClassGpu::Indexed { indices, count })
+}
+
+/// Pack visible vertex indices in their original draw order. Limit the upload on a moving
+/// camera to 64 KiB per draw eliminated, and at most 1 MiB for a block.
+fn visible_indices(runs: &[std::ops::Range<u32>]) -> Option<Vec<u8>> {
+    let saved_draws = runs.len().checked_sub(1)?;
+    let budget = saved_draws.min(16) * (64 << 10);
+    let count = runs.iter().try_fold(0usize, |n, run| n.checked_add(run.len()))?;
+    let bytes = count.checked_mul(4)?;
+    if bytes == 0 || bytes > budget {
+        return None;
+    }
+    let mut indices = Vec::with_capacity(bytes);
+    for i in runs.iter().cloned().flatten() {
+        indices.extend_from_slice(&i.to_le_bytes());
+    }
+    Some(indices)
 }
 
 impl BlockGpu {
@@ -2311,7 +2403,7 @@ impl BlockGpu {
         };
         let lines = keep(old.as_ref(), |b| &b.lines, |b| b.lines.as_ref()).or_else(|| fresh(&bytes.lines, "sc_block_lines"));
         let hidden = keep(old.as_ref(), |b| &b.hidden, |b| b.hidden.as_ref()).or_else(|| fresh(&bytes.hidden, "sc_block_hidden"));
-        BlockGpu { bytes, vertices, opaque, closed, glass, faded, pbr, lines, hidden, culled: None }
+        BlockGpu { cells: Default::default(), bytes, vertices, opaque, closed, glass, faded, pbr, lines, hidden, culled: None, visible_opaque: None }
     }
 
     fn class(&self, class: TriClass) -> Option<&ClassGpu> {
@@ -2325,7 +2417,8 @@ impl BlockGpu {
 
     /// Draw `class`'s triangles with the pipeline already set (`tally`: what is counted).
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, class: TriClass, tally: &Tally) {
-        self.draw_runs(pass, self.class(class), self.culled.as_ref().and_then(|c| c.get(class as usize)), tally);
+        let draw = if class == TriClass::Opaque { self.visible_opaque.as_ref().or(self.opaque.as_ref()) } else { self.class(class) };
+        self.draw_runs(pass, draw, self.culled.as_ref().and_then(|c| c.get(class as usize)), tally);
     }
 
     /// Draw the closed bodies' opaque and see-through triangles ([`BlockBytes::closed`]), as
@@ -2335,6 +2428,10 @@ impl BlockGpu {
     }
 
     fn draw_runs(&self, pass: &mut wgpu::RenderPass<'_>, runs: Option<&ClassGpu>, culled: Option<&Vec<std::ops::Range<u32>>>, tally: &Tally) {
+        // Even an indexed or split buffer needs no draw when its entire class was culled.
+        if culled.is_some_and(Vec::is_empty) {
+            return;
+        }
         match runs {
             Some(ClassGpu::Runs(runs)) => {
                 let Some(vertices) = &self.vertices else { return };
@@ -2665,7 +2762,7 @@ struct Batches {
     glass_cpu: Vec<u8>,
     glass_sorted_for: Option<[f32; 3]>,
     /// The view the blocks' bodies were last culled for ([`Batches::cull`]).
-    blocks_culled_for: Option<([[f32; 4]; 4], u64)>,
+    blocks_culled_for: Option<([[f32; 4]; 4], u64, Option<[f32; 2]>, Option<cell_occlusion::View>)>,
     lines: Option<Batch>,
     hidden: Option<Batch>,
     overlays: Option<Batch>,
@@ -3131,19 +3228,65 @@ impl Batches {
     /// Leave the blocks' bodies that are out of the view `vp` out of their draws: each class's
     /// runs without those bodies' vertices. Worked out again only when the view changes; a block
     /// with every body in view draws its runs as they are.
-    fn cull_blocks(&mut self, vp: &[[f32; 4]; 4], motions: &Motions) {
-        let culled_for = (*vp, motions.key());
+    fn cull_blocks(
+        &mut self,
+        device: &wgpu::Device,
+        vp: &[[f32; 4]; 4],
+        motions: &Motions,
+        coarse_size: Option<[f32; 2]>,
+        occlusion: Option<cell_occlusion::View>,
+    ) {
+        let culled_for = (*vp, motions.key(), coarse_size, occlusion);
         if self.blocks_culled_for == Some(culled_for) {
             return;
         }
         self.blocks_culled_for = Some(culled_for);
+        let faces = occlusion.zip(coarse_size).map(|(v, s)| cell_occlusion::faces(self, v, s)).unwrap_or_default();
         for block in self.blocks.values_mut() {
             // Each body where its motion draws it.
-            let hidden: Vec<std::ops::Range<u32>> =
-                block.bytes.bodies.iter().filter(|b| !placed_box_in_view(&motions.of(b.motion), &b.bounds, vp)).map(|b| b.vertices.clone()).collect();
-            block.culled = (!hidden.is_empty()).then(|| {
+            let hidden = if let Some(size) = coarse_size {
+                let cells = block.cells.get_or_init(|| spatial_cells(&block.bytes.bodies));
+                let mut hidden = Vec::new();
+                for cell in cells {
+                    let rows = motions.of(cell.motion);
+                    let bounds = PlacedBox::new(rows, &cell.bounds, vp);
+                    let skip = !bounds.in_view()
+                        || bounds.subpixel(size)
+                        || occlusion.is_some_and(|v| {
+                            !faces.is_empty() && cell_occlusion::hidden(&faces, v, &PlacedBox::new(rows, &cell.bounds, &v.vp), size)
+                        });
+                    for &index in &cell.members {
+                        if let Some(body) = block.bytes.bodies.get(index)
+                            && (skip || !placed_box_in_view(&rows, &body.bounds, vp))
+                        {
+                            hidden.push(body.vertices.clone());
+                        }
+                    }
+                }
+                hidden.sort_unstable_by_key(|r| r.start);
+                hidden
+            } else {
+                block.bytes.bodies.iter().filter(|b| !placed_box_in_view(&motions.of(b.motion), &b.bounds, vp)).map(|b| b.vertices.clone()).collect()
+            };
+            let culled = (!hidden.is_empty()).then(|| {
                 [TriClass::Opaque, TriClass::Glass, TriClass::Faded, TriClass::Pbr].map(|class| runs_without(block.bytes.runs(class), &hidden))
             });
+            let opaque = culled.as_ref().map(|classes| &classes[TriClass::Opaque as usize]);
+            if coarse_size.is_none() || opaque.is_none() {
+                block.visible_opaque = None;
+            } else if opaque != block.culled.as_ref().map(|classes| &classes[TriClass::Opaque as usize]) || block.visible_opaque.is_none() {
+                block.visible_opaque = opaque.and_then(|runs| {
+                    let ClassGpu::Runs(original) = block.opaque.as_ref()? else { return None };
+                    if runs.len() <= original.len() {
+                        return None;
+                    }
+                    let bytes = visible_indices(runs)?;
+                    let count = u32::try_from(bytes.len() / 4).ok()?;
+                    let indices = buffer_init(device, "sc_visible_opaque", &bytes, wgpu::BufferUsages::INDEX)?;
+                    Some(ClassGpu::Indexed { indices, count })
+                });
+            }
+            block.culled = culled;
         }
     }
 
@@ -3168,6 +3311,7 @@ impl Batches {
         size: [f32; 2],
         table: &MotionTable,
         edge_px: f32,
+        coarse_lod_px: Option<f32>,
         hidden: Option<(&hiz::Hiz, bool)>,
         hover: Option<&str>,
     ) {
@@ -3179,7 +3323,7 @@ impl Batches {
         if let Some((d, row)) = flagged {
             set_hover_flag(&mut self.instanced, d, row, false);
         }
-        self.cull_blocks(vp, motions);
+        let lod_px = coarse_lod_px.unwrap_or(LOD_PX).clamp(LOD_PX, 8.0);
         if std::mem::take(&mut self.gpu_cull_stale) {
             self.gpu_cull = None;
             if self.cull_kernel.is_none() && !self.cull_kernel_failed && !self.instanced.is_empty() {
@@ -3213,7 +3357,7 @@ impl Batches {
             }
         }
         self.hover_cpu = on_cpu;
-        let (changed, edges_changed) = self.cull_placements(queue, vp, size, motions, edge_px);
+        let (changed, edges_changed) = self.cull_placements(queue, vp, size, motions, edge_px, lod_px);
         // The GPU cull's scene holds every draw's placements in order: the hovered one is the
         // count before its draw plus its row.
         let hover = on_gpu.and_then(|(d, row)| {
@@ -3222,7 +3366,23 @@ impl Batches {
         });
         if let (Some(g), Some(indirect)) = (self.gpu_cull.as_mut(), self.indirect.as_mut()) {
             let palette = self.palette.as_ref().map(|p| &p.texture);
-            g.run(device, queue, encoder, vp, size, hidden, changed, &self.instanced, indirect, self.edges.as_mut(), hover, table, palette, edge_px);
+            g.run(
+                device,
+                queue,
+                encoder,
+                vp,
+                size,
+                hidden,
+                changed,
+                &self.instanced,
+                indirect,
+                self.edges.as_mut(),
+                hover,
+                table,
+                palette,
+                edge_px,
+                lod_px,
+            );
             return;
         }
         if let Some(indirect) = self.indirect.as_mut()
@@ -3251,7 +3411,15 @@ impl Batches {
     /// levels (`shown`, `edges_shown`), those not drawn indirectly written to their levels'
     /// buffers. With a GPU cull, only the draws it leaves (see-through), and no edges. Whether
     /// the placements and the edges' placements changed.
-    fn cull_placements(&mut self, queue: &wgpu::Queue, vp: &[[f32; 4]; 4], size: [f32; 2], motions: &Motions, edge_px: f32) -> (bool, bool) {
+    fn cull_placements(
+        &mut self,
+        queue: &wgpu::Queue,
+        vp: &[[f32; 4]; 4],
+        size: [f32; 2],
+        motions: &Motions,
+        edge_px: f32,
+        lod_px: f32,
+    ) -> (bool, bool) {
         let gpu = self.gpu_cull.as_ref();
         let mut changed = false;
         let f = |b: &[u8], i: usize| b.get(i..i + 4).and_then(|x| x.try_into().ok()).map_or(0.0, f32::from_le_bytes);
@@ -3292,7 +3460,7 @@ impl Batches {
                 if let (Some(list), Some(e)) = (edges_shown.as_mut(), edge_levels.as_ref()) {
                     list.push((i as u32, edges::level_for(e, PlacedBox::stretch_of(axes), edge_px)));
                 }
-                let level = if errors.len() > 1 { level_for(&errors, PlacedBox::scale_of(axes)) } else { 0 };
+                let level = if errors.len() > 1 { level_for_error(&errors, PlacedBox::scale_of(axes), lod_px) } else { 0 };
                 shown.push((i as u32, u8::try_from(level).unwrap_or(0)));
             }
             if let Some(list) = edges_shown
@@ -5342,6 +5510,7 @@ pub fn frame_key(cb: &Frame) -> u64 {
     if let Some(ground) = &cb.ground {
         format!("{ground:?}").hash(&mut h);
     }
+    cb.coarse_lod_px.map(f32::to_bits).hash(&mut h);
     cb.edge_px.to_bits().hash(&mut h);
     cb.occlusion.hash(&mut h);
     // A drag's layer: the scene it holds and where it is drawn.
@@ -5617,7 +5786,29 @@ impl Renderer {
             .as_ref()
             .filter(|h| cb.occlusion && own.is_some() && h.vp.is_some() && h.built_in == res.frames && res.hiz_slot == res.pic_slot)
             .map(|h| (h, reversed));
-        res.pic.model.cull(device, queue, encoder, &cb.view_proj, cb.size_px, &res.motions, cb.edge_px, hidden, cb.hover_body.as_deref());
+        let coarse_size = cb.coarse_lod_px.map(|_| cb.size_px);
+        let occlusion = (coarse_size.is_some()
+            && !cb.product
+            && own.is_none_or(|[w, h]| w as f32 >= cb.size_px[0] && h as f32 >= cb.size_px[1])
+            && res.target.depth.is_some()
+            && cb.clip.iter().all(|p| p[..3] == [0.0; 3])
+            && res.motions.held().is_empty()
+            && !res.pic.moving_on
+            && cb.size_px.iter().all(|s| s.is_finite() && *s >= 1.0))
+        .then(|| cell_occlusion::View { vp: gpu_view_proj_turned(cb.view_proj, cb.turned_depth, reversed), reversed });
+        res.pic.model.cull_blocks(device, &cb.view_proj, res.motions.held(), coarse_size, occlusion);
+        res.pic.model.cull(
+            device,
+            queue,
+            encoder,
+            &cb.view_proj,
+            cb.size_px,
+            &res.motions,
+            cb.edge_px,
+            cb.coarse_lod_px,
+            hidden,
+            cb.hover_body.as_deref(),
+        );
         // The frame's own ground (under bodies drawn moved) before the model scene's.
         let ground = cb.ground.or(res.pic.model.ground_input);
         let ground_visible = ground.is_some_and(|ground| ground.visible_from(cb.back));
@@ -7239,6 +7430,63 @@ mod tests {
         assert!(placed_box_in_view(&at(30.0, 0.0, -10.0), &[[f32::NAN; 3], [1.0; 3]], &persp));
     }
 
+    #[test]
+    fn spatial_cell_occlusion_requires_full_coverage_current_camera_and_separated_depth() {
+        use super::{cell_occlusion::*, *};
+        let screen = [800.0, 600.0];
+        let triangle = [[-0.9, -0.9, 0.2], [0.9, -0.9, 0.2], [0.0, 0.9, 0.2]];
+        for reversed in [false, true] {
+            let occluded = |matrix, bounds| {
+                let view = View { vp: gpu_view_proj(matrix, reversed), reversed };
+                let face = Face::new(view, triangle, screen).unwrap();
+                hidden(&[face], view, &PlacedBox::new(motions::UNMOVED, &bounds, &view.vp), screen)
+            };
+            let behind = [[-0.1, -0.1, 0.7], [0.1, 0.1, 0.8]];
+            assert!(occluded(IDENTITY, behind));
+            assert!(!occluded(IDENTITY, [[0.0, 0.0, 0.7], [0.6, 0.6, 0.8]]));
+            assert!(!occluded(IDENTITY, [[-0.1, -0.1, 0.1], [0.1, 0.1, 0.8]]));
+            assert!(!occluded(IDENTITY, [[-0.1, -0.1, -0.2], [0.1, 0.1, 0.8]]));
+            assert!(!occluded(IDENTITY, [[f32::NAN; 3]; 2]));
+            let mut side_view = IDENTITY;
+            side_view[2][0] = 2.0;
+            assert!(!occluded(side_view, behind));
+        }
+    }
+
+    #[test]
+    fn spatial_cells_cover_every_body_and_share_its_motion() {
+        let bodies: Vec<_> = (0..128)
+            .map(|i| super::BodySpan { vertices: i * 3..i * 3 + 3, bounds: [[i as f32, 1.0, 2.0], [i as f32 + 0.5, 2.0, 3.0]], motion: i % 2 })
+            .collect();
+        let cells = super::spatial_cells(&bodies);
+        let mut seen = Vec::new();
+        for cell in cells {
+            assert!(cell.members.len() <= 16);
+            for i in cell.members {
+                let body = &bodies[i];
+                assert_eq!(body.motion, cell.motion);
+                for axis in 0..3 {
+                    assert!(cell.bounds[0][axis] <= body.bounds[0][axis] && cell.bounds[1][axis] >= body.bounds[1][axis]);
+                }
+                seen.push(i);
+            }
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, (0..bodies.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn coarse_view_culls_subpixel_cells_only_wholly_in_front_of_the_near_plane() {
+        let camera = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let pose = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let small = [[0.0, 0.0, 0.4], [0.002, 0.002, 0.5]];
+        let cell = super::PlacedBox::new(pose, &small, &camera);
+        assert!(cell.in_view() && cell.subpixel([640.0, 480.0]));
+        assert!(!cell.subpixel([1600.0, 1200.0]));
+        let near = [[0.0, 0.0, -0.1], small[1]];
+        assert!(!super::PlacedBox::new(pose, &near, &camera).subpixel([640.0, 480.0]));
+    }
+
     /// A placement's pixels per millimetre: in an orthographic view the same anywhere, along the
     /// axis that shows largest (a turned box too); in perspective, larger nearer the eye, and
     /// infinite (drawn in full) with a corner behind it. The level chosen is the coarsest whose
@@ -7760,6 +8008,7 @@ mod tests {
             eye: [0.0; 4],
             ao_radius: 0.0,
             ao_samples: crate::view::AO_SAMPLES,
+            coarse_lod_px: None,
             edge_px: crate::view::EDGE_PX,
             occlusion: false,
             sky: [0.0; 4],
@@ -8233,6 +8482,14 @@ mod glass_tests {
     /// Bodies out of the view are cut out of a class's runs, wherever they fall in them: inside
     /// a run, over its ends, across two runs, or not at all.
     #[test]
+    fn batching_preserves_visible_triangle_order_and_bounds_uploads() {
+        let expected: Vec<_> = [3u32, 4, 5, 12, 13, 14, 15, 16, 17].into_iter().flat_map(u32::to_le_bytes).collect();
+        assert_eq!(super::visible_indices(&[3..6, 12..18]).unwrap(), expected);
+        assert!(super::visible_indices(&[]).is_none());
+        assert!(super::visible_indices(&[0..60000, 90000..90003]).is_none());
+    }
+
+    #[test]
     fn runs_without_hidden_bodies() {
         let r = |v: &[(u32, u32)]| v.iter().map(|&(a, b)| a..b).collect::<Vec<_>>();
         let cut = |runs: &[(u32, u32)], hidden: &[(u32, u32)]| runs_without(&r(runs), &r(hidden));
@@ -8669,6 +8926,7 @@ mod glass_tests {
             eye: [0.0, 0.0, 100.0, 0.0],
             ao_radius: 0.0,
             ao_samples: crate::view::AO_SAMPLES,
+            coarse_lod_px: None,
             edge_px: crate::view::EDGE_PX,
             occlusion: false,
             sky: [0.0; 4],
@@ -8883,6 +9141,7 @@ mod glass_tests {
             eye: [0.0, 0.0, 100.0, 0.0],
             ao_radius: 0.0,
             ao_samples: crate::view::AO_SAMPLES,
+            coarse_lod_px: None,
             edge_px: crate::view::EDGE_PX,
             occlusion: false,
             sky: [0.0; 4],
@@ -9588,6 +9847,48 @@ mod glass_tests {
         assert!(split.pic.ss_ready, "the split frame is drawn offscreen");
         let max = drawn.iter().zip(&shown).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
         assert!(max <= 1, "the blitted picture matches the direct one (max difference {max})");
+    }
+
+    #[test]
+    fn occluded_cell_saves_a_draw_with_identical_pixels_and_reappears_on_camera_move() {
+        let Ok((_, device, queue)) = crate::open_headless(crate::test_env::policy()) else { return };
+        let target = GpuTarget {
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(crate::depth_format(&device, true)),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        };
+        let block = |key, radius: f32, z, color| {
+            let mut b = BlockBuilder::default();
+            b.begin_body();
+            b.triangle([[-radius, -radius, z], [radius, -radius, z], [0.0, radius, z]], [[0.0, 0.0, 1.0]; 3], PaletteIndex(color), TriClass::Opaque);
+            b.end_body();
+            SceneBlock { key, bytes: b.freeze() }
+        };
+        let mut frame = test_frame(
+            GpuScene {
+                blocks: vec![block(1, 0.9, 0.2, 0), block(2, 0.1, 0.8, 1)],
+                palette: Arc::new(Palette::with_stable(vec![[255, 0, 0, 255], [0, 0, 255, 255]])),
+                ..Default::default()
+            },
+            1.0,
+        );
+        frame.view_proj = IDENTITY;
+        let mut r = Renderer::new(&device, target, None);
+        let reference = render_frame(&mut r, &device, &queue, &frame, true);
+        let before = *r.stats().lock().unwrap();
+        frame.coarse_lod_px = Some(2.0);
+        assert_eq!(render_frame(&mut r, &device, &queue, &frame, true), reference);
+        let after = *r.stats().lock().unwrap();
+        assert_eq!(after.triangles + 1, before.triangles);
+        assert_eq!(after.draw_calls + 1, before.draw_calls);
+        frame.view_proj[2][0] = 1.0;
+        let revealed = render_frame(&mut r, &device, &queue, &frame, true);
+        assert_eq!(r.stats().lock().unwrap().triangles, before.triangles);
+        frame.coarse_lod_px = None;
+        assert_eq!(render_frame(&mut r, &device, &queue, &frame, true), revealed);
     }
 
     /// A GT 740 had no video memory left for the viewport's frame, and the app closed with "wgpu
