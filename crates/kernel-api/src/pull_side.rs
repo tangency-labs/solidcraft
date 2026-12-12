@@ -92,7 +92,8 @@ pub struct FaceFacts {
     /// cylinder or the plane it rounds into.
     pub tangent: Vec<Tangent>,
     /// For a plane, the index of the first face on the same plane (its own when none comes
-    /// before it), so faces on one plane share it.
+    /// before it), so faces on one plane share it; `None` for any other surface, and when the
+    /// kernel gives no box for the body.
     pub plane: Option<usize>,
     /// A cylinder tangent to two parallel planes on opposite sides of it: a full-round end, not
     /// a corner round.
