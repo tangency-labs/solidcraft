@@ -11,8 +11,8 @@
 //! straight and which way it runs, and whether two directions run parallel
 //! ([`cad_geom::affine::directions_parallel`]).
 
-use cad_geom::det::DetMath;
 use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel};
+use cad_geom::det::DetMath;
 use solidcore_record::brep;
 use solidcore_record::{MAX_BEZIER_DEGREE, Plane, Region2, Vec3};
 use solidcraft_geom::bspline::{HPoint, segment};
