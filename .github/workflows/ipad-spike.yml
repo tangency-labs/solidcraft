@@ -1,0 +1,63 @@
+# Throwaway iPadOS spike (branch spike/ipad-native only, never on PRs or main): how far does the
+# desktop app get when compiled for iOS? Collects every compile error with --keep-going.
+name: iPad spike
+
+on:
+  push:
+    branches: [spike/ipad-native]
+
+permissions:
+  contents: read
+
+jobs:
+  ios-check:
+    name: iOS check ${{ matrix.target }}
+    runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-ios, aarch64-apple-ios-sim]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: ${{ matrix.target }}
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphonesimulator --show-sdk-version
+          rustc -vV
+      - name: Check core crates one by one
+        continue-on-error: true
+        run: |
+          mkdir -p logs
+          for p in solidcraft-engine solidcraft-engine-app solidcraft-viewport-gpu solidcraft-ui-egui craft-plugin-wasm solidcraft-cli; do
+            echo "== $p"
+            if cargo check --target ${{ matrix.target }} -p "$p" --message-format short >"logs/$p.log" 2>&1; then
+              echo "OK $p" | tee -a logs/summary.txt
+            else
+              echo "FAIL $p" | tee -a logs/summary.txt
+              grep -E '^(error|warning: build failed)|error\[' "logs/$p.log" | head -40
+            fi
+          done
+      - name: Check the app (mas features), every error
+        continue-on-error: true
+        run: |
+          cargo check --keep-going --target ${{ matrix.target }} -p solidcraft --no-default-features \
+            --features solidcore,profile,mesh-convert,cadir,mas --message-format short >logs/app.log 2>&1 \
+            && echo "OK app" | tee -a logs/summary.txt || echo "FAIL app" | tee -a logs/summary.txt
+          grep -E '^[^ ]+:[0-9]+:[0-9]+: error|^error' logs/app.log | sort | uniq | head -300
+      - name: Build the app binary (link test)
+        continue-on-error: true
+        run: |
+          cargo build --target ${{ matrix.target }} -p solidcraft --no-default-features \
+            --features solidcore,profile,mesh-convert,cadir,mas --message-format short >logs/app-build.log 2>&1 \
+            && echo "OK app-build" | tee -a logs/summary.txt || echo "FAIL app-build" | tee -a logs/summary.txt
+          tail -60 logs/app-build.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ios-logs-${{ matrix.target }}
+          path: logs/
