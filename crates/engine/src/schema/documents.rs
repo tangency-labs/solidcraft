@@ -67,7 +67,7 @@ pub struct DocumentActivateResult {
     pub param_warnings: Vec<String>,
 }
 
-/// Close the active design tab (refusing unsaved changes unless `discard: true`).
+/// Close the active design tab. Unsaved changes are refused unless `discard` is `true`.
 #[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentCloseParams {
@@ -80,8 +80,9 @@ pub struct DocumentCloseParams {
     /// a neighbour).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub then_activate: Option<String>,
-    /// Close even when the design has unsaved changes (for example an edited read-only design or
-    /// a trial import never saved to a file). Default `false`, which refuses unsaved changes.
+    /// `true` closes the design even with unsaved changes and throws them away: they cannot be
+    /// recovered (for example an edited read-only design, or an import never saved). The window's
+    /// Assistant asks the user first. Default `false`: a design with unsaved changes is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discard: Option<bool>,
 }

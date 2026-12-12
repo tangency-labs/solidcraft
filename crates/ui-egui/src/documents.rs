@@ -3324,7 +3324,7 @@ pub(crate) fn close_clean_tab(
         let landing = activate_after.unwrap_or_else(|| app.docs.active_tab());
         crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, landing);
     }
-    close(app, at, discard);
+    close_with_next(app, at, false, discard, None);
     if app.docs.tab_open(tab_id) {
         return Err("the targeted design could not be closed".into());
     }
@@ -3397,7 +3397,7 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
         app.docs.busy_close_confirmed = Some(tab);
     }
     let closed = app.session.document_id.clone();
-    close_with_next(app, app.docs.active, discard, next_override);
+    close_with_next(app, app.docs.active, false, discard, next_override);
     if app.session.document_id == closed {
         return Err("the active design could not be closed".into());
     }
@@ -3413,10 +3413,9 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
 
 fn dirty_close_error(read_only: bool) -> String {
     if read_only {
-        "the design was opened read-only and has unsaved changes; save it to another file with file.save_as, or pass discard: true to document.close"
-            .into()
+        "the design was opened read-only and has unsaved changes; keep them with file.save_as, or pass discard: true to drop them".into()
     } else {
-        "the design has unsaved changes; save it or pass discard: true to document.close".into()
+        "the design has unsaved changes; save it before document.close, or pass discard: true to drop them".into()
     }
 }
 
@@ -3443,10 +3442,12 @@ pub(crate) fn tab_assistant_busy(app: &SolveApp, i: usize) -> bool {
 /// Close tab `i`: asks first when an assistant is busy on it or when it has unsaved changes
 /// (`force`: close anyway).
 pub fn close(app: &mut SolveApp, i: usize, force: bool) {
-    close_with_next(app, i, force, None);
+    close_with_next(app, i, force, force, None);
 }
 
-fn close_with_next(app: &mut SolveApp, i: usize, force: bool, next_override: Option<usize>) {
+/// [`close`], showing tab `next_override` next when given. `discard` drops unsaved changes
+/// without asking; only `force` also passes a busy assistant or another close's question.
+fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, next_override: Option<usize>) {
     if app.docs.group.is_some() || app.file_picker_busy() || (!force && (app.docs.closing.is_some() || app.docs.closing_busy.is_some())) {
         return;
     }
@@ -3460,7 +3461,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, next_override: Opt
         return;
     }
     app.docs.closing_busy = None;
-    if !force && dirty(app, i) {
+    if !discard && dirty(app, i) {
         app.docs.closing = Some(i);
         return;
     }
@@ -9700,6 +9701,56 @@ mod tests {
         assert_eq!(a.docs.closing_busy, None, "no confirmation is asked");
         assert!(turn.load(std::sync::atomic::Ordering::Relaxed), "the turn goes on");
         assert_eq!(a.agent_chat.target_tab(), Some(main_tab), "in the tab shown");
+    }
+
+    /// `document.close` with `discard: true` closes a design with unsaved changes, behind the shown
+    /// one or shown, without a save prompt. It lifts that refusal only: a mismatched
+    /// `document_id`, an open save prompt and an Assistant call waiting on the tab still keep it
+    /// open with its changes, and the default still refuses.
+    #[test]
+    fn document_close_discard_drops_unsaved_changes_and_keeps_the_other_guards() {
+        let mut a = app();
+        a.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let id_a = a.session.document_id.clone();
+        let mut b = solidcraft_engine_app::session();
+        b.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        let id_b = b.document_id.clone();
+        open_tab_behind(&mut a, b).unwrap();
+        let tab_b = a.docs.slot(1).expect("background slot").tab;
+        assert!(dirty(&a, 0) && dirty(&a, 1));
+
+        for p in [json!({"document_id": id_b}), json!({"document_id": id_b, "discard": false})] {
+            let err = close_clean_tab(&mut a, tab_b, &p, None).unwrap_err();
+            assert!(err.contains("unsaved") && err.contains("discard: true"), "{p}: {err}");
+        }
+        let err = close_clean_tab(&mut a, tab_b, &json!({"document_id": id_a, "discard": true}), None).unwrap_err();
+        assert!(err.contains("nothing was closed"), "{err}");
+        a.docs.closing = Some(0);
+        assert!(close_clean_tab(&mut a, tab_b, &json!({"discard": true}), None).is_err(), "a save prompt is open");
+        assert!(close_clean(&mut a, &json!({"discard": true})).is_err(), "a save prompt is open");
+        a.docs.closing = None;
+        let (mut waiting, _reply) = crate::control::ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {}}));
+        waiting.chat_turn = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        a.docs.slot_for_tab_mut(tab_b).unwrap().jobs.chat_jobs.held.push_back(waiting);
+        let err = close_clean_tab(&mut a, tab_b, &json!({"discard": true}), None).unwrap_err();
+        assert!(err.contains("`solid.box`"), "{err}");
+        a.docs.slot_for_tab_mut(tab_b).unwrap().jobs.chat_jobs.held.clear();
+        assert_eq!(a.docs.count(), 2);
+        assert!(dirty(&a, 0) && dirty(&a, 1), "nothing was thrown away");
+
+        let closed = close_clean_tab(&mut a, tab_b, &json!({"document_id": id_b, "discard": true}), None).unwrap();
+        assert_eq!(closed["closed_document_id"], id_b, "{closed}");
+        assert_eq!(closed["document_id"], id_a, "{closed}");
+        assert_eq!(a.docs.count(), 1);
+        assert!(a.docs.closing.is_none() && a.docs.closing_busy.is_none(), "no question was asked");
+        assert!(dirty(&a, 0), "the shown design keeps its changes");
+
+        // The shown design, the last one: a blank design takes its place.
+        let err = close_clean(&mut a, &json!({"document_id": id_a})).unwrap_err();
+        assert!(err.contains("unsaved"), "{err}");
+        let closed = close_clean(&mut a, &json!({"document_id": id_a, "discard": true})).unwrap();
+        assert_eq!(closed["closed_document_id"], id_a, "{closed}");
+        assert!(active_is_blank(&a) && a.docs.closing.is_none());
     }
 
     #[test]

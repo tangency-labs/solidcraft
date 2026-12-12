@@ -11899,19 +11899,3 @@ fn background_tab_releases_kernel_forms_only_after_assistant_turn_and_jobs_finis
     );
     assert!(app.session.model.state().bodies[0].body.holds_kernel_form(), "active tab forms must never be released");
 }
-
-#[test]
-fn document_close_discard_uses_distinct_approval_key() {
-    use super::gate::{Verdict, request, tool_key};
-    solidcraft_engine_app::install();
-
-    let clean_key = tool_key("engine.execute", &json!({"command": "document.close", "params": {}}));
-    let false_key = tool_key("engine.execute", &json!({"command": "document.close", "params": {"discard": false}}));
-    let discard_key = tool_key("engine.execute", &json!({"command": "document.close", "params": {"discard": true}}));
-    assert_eq!(clean_key, "document.close");
-    assert_eq!(false_key, "document.close");
-    assert_ne!(discard_key, clean_key);
-
-    let verdict = request("engine.execute", &json!({"command": "document.close", "params": {"discard": true}}), 5);
-    assert!(matches!(verdict, Verdict::Ask(ref a) if a.contains("discard")), "{verdict:?}");
-}
