@@ -5,6 +5,7 @@ use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{BodyName, Expr, FeatureKind, Position};
 
 use super::CommandSpec;
+use super::features::built_length;
 use crate::params::{bad, req_expr, vec3};
 use crate::schema::features::FeatureResult;
 use crate::schema::vertex_chamfer::{VERTICES_MESSAGE, VertexChamferParams};
@@ -35,7 +36,7 @@ fn length(s: &Session, p: &Value, cmd: &str, key: &str) -> Result<Option<Expr>> 
     }
     let e = req_expr(cmd, p, key)?;
     super::features::check_expr(s, &e, Kind::Length, cmd, key)?;
-    let v = s.doc.eval(&e, Kind::Length).map_err(|why| bad(cmd, format!("{key}: {why}")))?;
+    let v = built_length(s, &e).map_err(|why| bad(cmd, format!("{key}: {why}")))?;
     if !(v.is_finite() && v > 0.0 && v <= MAX_LENGTH) {
         return Err(bad(cmd, format!("`{key}` must be more than 0 and at most {MAX_LENGTH} mm")));
     }
