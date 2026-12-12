@@ -5316,6 +5316,20 @@ fn chord_wall(occurrence: &str) -> Value {
 /// bends the cable onto it and the keep-out then reads the leaned shape: one cable, two
 /// honest answers.
 #[test]
+fn probe_wall_samples_now() {
+    let mut s = r20_wall_demo();
+    let leaned = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hinge cable", "od": 2, "wall": chord_wall("A:1"), "solved_against": ["Block:1"], "joint": "Turn", "from": 0, "to": -10, "samples": 11}),
+    );
+    let wall = leaned["shape"]["wall"].as_array().unwrap();
+    for (i, w) in wall.iter().enumerate() {
+        eprintln!("r20 wall[{i}] = {}", w["result"]);
+    }
+}
+
+#[test]
 fn a_wall_bends_the_cable_a_keep_out_only_flags() {
     let mut s = r20_wall_demo();
     // The keep-out alone: the free cable dips into the block at the start of the motion, and
@@ -5350,20 +5364,15 @@ fn a_wall_bends_the_cable_a_keep_out_only_flags() {
     let parts = leaned["solved_interference"]["samples"][0]["parts"].as_array().unwrap();
     assert_eq!(parts[0]["result"], "no_overlap", "{leaned}");
     // Deeper into the swing the cable takes the wall along a stretch: the interval named,
-    // its two ends apart (a touch's meet) — or, where the pose's own dip outgrows what the
-    // hold can carry, said so with the reason. Never a silent clear.
-    match wall[2]["result"].as_str() {
-        Some("contact") => {
-            let from = wall[2]["from"].as_array().unwrap();
-            let to = wall[2]["to"].as_array().unwrap();
-            let dx = from[0].as_f64().unwrap() - to[0].as_f64().unwrap();
-            let dy = from[1].as_f64().unwrap() - to[1].as_f64().unwrap();
-            let apart = (dx * dx + dy * dy).sqrt();
-            assert!(apart > 0.5, "a stretch taken, not a touch: {apart}, {leaned}");
-        }
-        Some("unsupported") | Some("not_solved") => {}
-        other => panic!("an answer not honestly given: {other:?}, {leaned}"),
-    }
+    // its two ends apart (a touch's meet). This pose's answer is held — the assertion says
+    // so, not the any-of arm that would pass it refused.
+    assert_eq!(wall[2]["result"], "contact", "{leaned}");
+    let from = wall[2]["from"].as_array().unwrap();
+    let to = wall[2]["to"].as_array().unwrap();
+    let dx = from[0].as_f64().unwrap() - to[0].as_f64().unwrap();
+    let dy = from[1].as_f64().unwrap() - to[1].as_f64().unwrap();
+    let apart = (dx * dx + dy * dy).sqrt();
+    assert!(apart > 0.5, "a stretch taken, not a touch: {apart}, {leaned}");
 }
 
 /// The wall anchored to the moving arm: the cable leans on it at rest, the arm swings it away,
@@ -5503,6 +5512,7 @@ fn a_small_rounding_touches_the_fold_a_big_one_cannot_hold() {
         json!({"route": "Hairpin", "od": 4, "wall": wall(0.5), "solved_against": ["A:1"], "joint": "Turn", "from": -15, "to": -15, "samples": 2}),
     );
     let samples = touched["shape"]["wall"].as_array().unwrap();
+    assert_eq!(samples[0]["result"], "contact", "{touched}");
     assert_eq!(samples[1]["result"], "contact", "{touched}");
     let bend = samples[1]["bend_mm"].as_f64().unwrap();
     assert!((2.5 * 0.95..10.0).contains(&bend), "the fold's own bend at the touch: {bend}, {touched}");
@@ -5513,30 +5523,18 @@ fn a_small_rounding_touches_the_fold_a_big_one_cannot_hold() {
         json!({"route": "Hairpin", "od": 4, "wall": wall(7.0), "solved_against": ["A:1"], "joint": "Turn", "from": -15, "to": -15, "samples": 2}),
     );
     let samples = wrapped["shape"]["wall"].as_array().unwrap();
-    // The fold would wrap the big rounding - and the wrap is held: the stretch it takes,
-    // its two ends apart (a touch's meet), the cable lying along the wall's own arc. At
-    // least one pose of the sweep must actually hold the wrap - every sample refusing
-    // would pass the honest-outcome arms below without the cylindrical interval ever
-    // running. Where a pose cannot be held it is said so, each honest way, never a silent
-    // clear.
-    let mut wraps = 0;
-    for w in samples {
-        match w["result"].as_str() {
-            Some("contact") => {
-                let from = w["from"].as_array().unwrap();
-                let to = w["to"].as_array().unwrap();
-                let dx = from[0].as_f64().unwrap() - to[0].as_f64().unwrap();
-                let dy = from[1].as_f64().unwrap() - to[1].as_f64().unwrap();
-                let apart = (dx * dx + dy * dy).sqrt();
-                assert!(apart > 0.5, "a wrap taken, not a touch: {apart}, {wrapped}");
-                wraps += 1;
-            }
-            Some("unsupported") => assert!(w["reason"].as_str().is_some_and(|r| r.contains("along a stretch")), "{wrapped}"),
-            Some("not_solved") => {}
-            other => panic!("an answer not honestly given: {other:?}, {wrapped}"),
-        }
+    // The fold wraps the big rounding, both poses of the sweep: the stretch it takes, its
+    // two ends apart (a touch's meet), the cable lying along the wall's own arc. The
+    // assertion says the wrap is held - not the any-of arm that would pass it refused.
+    for (i, w) in samples.iter().enumerate() {
+        assert_eq!(w["result"], "contact", "pose {i} holds the wrap: {wrapped}");
+        let from = w["from"].as_array().unwrap();
+        let to = w["to"].as_array().unwrap();
+        let dx = from[0].as_f64().unwrap() - to[0].as_f64().unwrap();
+        let dy = from[1].as_f64().unwrap() - to[1].as_f64().unwrap();
+        let apart = (dx * dx + dy * dy).sqrt();
+        assert!(apart > 0.5, "pose {i} takes a wrap, not a touch: {apart}, {wrapped}");
     }
-    assert!(wraps > 0, "the wrap is held somewhere in the sweep: {wrapped}");
 }
 
 /// A motion the mechanism stops short of is checked where it actually stopped: the stopped
