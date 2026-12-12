@@ -801,21 +801,19 @@ pub(super) fn closed_form_distance(
     }) else {
         return Ok(None);
     };
-    let (Some(l_first), Some(l_last), Some(p_first), Some(p_last)) = (
-        leader.first(),
-        leader.last(),
-        cf.profile.first(),
-        cf.profile.last(),
-    ) else {
+    let (Some(l_first), Some(l_last)) = (leader.first(), leader.last()) else {
         return Ok(None);
     };
-    let _ = (p_first, p_last);
     let (Some(&l_start), Some(&l_end)) = (l_first.cps.first(), l_last.cps.last()) else {
         return Ok(None);
     };
-    // the run the leader covers, found as the build found it (to rounding: the leader's ends
-    // are the profile's points)
-    let Some((_, ta, tb)) = cf.run(l_start, l_end, LEADER_REL * size) else {
+    // how far the leader may be from the profile: its blossoms' rounding in the profile's
+    // frame, and that of moving it to where it is (each control point rounded on its own)
+    let leader_tol = LEADER_REL * size + LEADER_WORLD_REL * reach;
+    // the run the leader covers, found as the build found it (its ends are the profile's
+    // points to that rounding: a round moved far from the origin rounds them past
+    // `LEADER_REL * size` alone)
+    let Some((_, ta, tb)) = cf.run(l_start, l_end, leader_tol) else {
         return Ok(None);
     };
     let (la, lb) = (l_first.a, l_last.b);
@@ -850,7 +848,6 @@ pub(super) fn closed_form_distance(
             apart = apart.max(crate::math::det::hypot(p.x - q.x, p.y - q.y));
         }
     }
-    let leader_tol = LEADER_REL * size + LEADER_WORLD_REL * reach;
     if !matches!(
         apart.partial_cmp(&leader_tol),
         Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
