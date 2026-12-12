@@ -18,6 +18,9 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::{edge, Brep, EdgeuseId};
 
+/// The pieces the tangent-angle enclosure may split the continuation into.
+const ANGLE_PIECES: usize = 4096;
+
 /// Extracts the end surface's untrimmed iso-curve, parameterized as the seam edge.
 /// A cylindrical rail face can carry it when its whole gap stays within the seam's zone.
 pub(super) fn continuation(
@@ -154,7 +157,6 @@ pub(super) fn continuation(
     )?;
     // The local seam model also requires the normal lines to stay tangent.
     // Use the same enclosure as for an existing seam, with its finite work budget.
-    const ANGLE_PIECES: usize = 4096;
     if !bound.is_some_and(|gap| gap <= tol)
         || !seam_angle_within(k, net, range, [end, rail], tangent_tol, ANGLE_PIECES)?
     {

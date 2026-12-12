@@ -2865,7 +2865,14 @@ impl FilletSolver {
                 continue_bspline_trim_past_its_ends(&mut uv_trim);
             } else {
                 seam_uv = curved_seam_uv(
-                    k, b, side_eu, side_edge, &uv_trim, &base, ops.solver(), &mut intervals,
+                    k,
+                    b,
+                    side_eu,
+                    side_edge,
+                    &uv_trim,
+                    &base,
+                    ops.solver(),
+                    &mut intervals,
                 )?;
             }
         }
