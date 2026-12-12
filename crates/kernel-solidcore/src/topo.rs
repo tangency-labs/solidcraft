@@ -70,6 +70,15 @@ impl Held<'_> {
         got
     }
 
+    /// Which way face `f` faces; no answer marks the table incomplete too, as a missing surface
+    /// does: a seam or continuation worked out without it may differ once its kernel gives it
+    /// (#30729 review).
+    fn sense(&self, f: usize) -> Option<bool> {
+        let got = self.body.face_sense(f);
+        self.missing.set(self.missing.get() || got.is_none());
+        got
+    }
+
     fn point(&self, v: usize) -> Option<Vec3> {
         let got = *self.points.get(v)?.get_or_init(|| self.body.vertex_point(v));
         self.missing.set(self.missing.get() || got.is_none());
@@ -243,7 +252,7 @@ impl<'a> Faces<'a> {
                     // A free-form face is none, whichever way it faces: its side is not asked.
                     let surface = &h.exact(f)?.surface;
                     surf_from(surface, true)?;
-                    surf_from(surface, h.body.face_sense(f)?)
+                    surf_from(surface, h.sense(f)?)
                 }
             })
             .as_ref()
@@ -286,7 +295,7 @@ impl<'a> Faces<'a> {
                                     solidcore_record::brep::Surface::PlacedRevolution { .. } | solidcore_record::brep::Surface::RationalSpline { .. },
                                     solidcore_record::brep::Surface::PlacedRevolution { .. } | solidcore_record::brep::Surface::RationalSpline { .. },
                                 )
-                            ) && match (h.body.face_sense(a), h.body.face_sense(b)) {
+                            ) && match (h.sense(a), h.sense(b)) {
                                 (Some(sa), Some(sb)) => {
                                     solidcore_ops::face_surface::same_revolution(&x.surface, sa, &y.surface, sb, self.tol).unwrap_or(false)
                                 }
