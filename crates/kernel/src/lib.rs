@@ -127,6 +127,10 @@ pub use modelling::{
     wedge,
 };
 
+/// The cosine between two directions and whether two agree within a cosine (cad-geom's), in every
+/// build.
+pub use cad_geom::affine::direction_cosine;
+pub use cad_geom::vector::directions_aligned;
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
 /// inputs and errors. The router's own, so the stub build has it too.
 pub use solidcraft_kernel_api as api;
