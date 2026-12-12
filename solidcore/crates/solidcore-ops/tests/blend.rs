@@ -12051,6 +12051,95 @@ fn a_round_ends_on_a_side_in_its_cylinders_tangent_plane_at_any_size() {
     }
 }
 
+/// #28743: the tangent-end rib of the #28037 rounds is certified down to its tangent end. The
+/// kernel cases `28037-fillet-ledge-tangent-ends` (R3) and `...-r2-5` (R2.5): a cylinder R62.5
+/// stands on a 5 mm base whose straight sides are tangent to it in plan, and the round on the
+/// concave arc where the wall meets the ledge ends on each side plane, where its section is
+/// tangent to it. At each end, `x = ∓sqrt(62.5² − 25²)`, the side touches the wall along the
+/// line through `(x, −25)`, so the rib runs from the wall's rail there, `z = 5 + r`, to the
+/// ledge's rail on the side line, `sqrt((62.5 + r)² − 62.5²)` along it at `z = 5`. The rib of
+/// the built round against each side, four ribs in all, with the round's tolerance 4e-5 and
+/// contact order 2 (a circle's section tangent to a plane): every span, the first one too,
+/// is bounded within the tolerance (`TangentEndRib::bound`), and it is the rib of the
+/// surfaces as they are, not of a standoff. Before, the graded pieces stopped at `t*` and
+/// `[0, t*]` carried no claim (`bound` `None`).
+#[test]
+fn the_tangent_end_rib_of_a_round_on_a_ledge_is_certified_to_its_tangent_end() {
+    use solidcore::blend::fillet_geom::tangent_end_rib::tangent_end_rib;
+    use solidcore::topology::face::p2 as face;
+    const TOL: f64 = 4e-5;
+    rig_fixes();
+    for (case, r) in [
+        ("28037-fillet-ledge-tangent-ends", 3.0),
+        ("28037-fillet-ledge-tangent-ends-r2-5", 2.5),
+    ] {
+        let path = format!(
+            "{}/../solidcore/tests/kernel_cases/fillets/{case}.bodies.json.gz",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(std::fs::File::open(path).unwrap())
+            .read_to_string(&mut text)
+            .unwrap();
+        let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let record: Record = serde_json::from_value(records["b7"].clone()).unwrap();
+        let (b, _) = Body::from_record(&record, true).unwrap();
+        let e = nearest_edge(&b, [0.0, -62.5, 5.0]);
+        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("R {r}: {e:?}"));
+        let (k, made) = kernel_copy(&b);
+        // the round: the one face neither a plane nor a cylinder
+        let rounds: Vec<_> = made
+            .face_list()
+            .iter()
+            .filter_map(|&f| face::surface(&made, f).unwrap())
+            .filter(|s| !matches!(s.kind(), SurfaceKind::Plane(_) | SurfaceKind::Cone(_)))
+            .collect();
+        assert_eq!(rounds.len(), 1, "R {r}");
+        let round = rounds[0];
+        for sign in [-1.0_f64, 1.0] {
+            // the side at this end: the plane standing between |x| = 39.0 and 57.3
+            let side = made
+                .face_list()
+                .iter()
+                .find(|&&f| {
+                    let bx = face_bounding_box(&k, &made, f, true).unwrap();
+                    let plane = face::surface(&made, f)
+                        .unwrap()
+                        .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
+                    let beyond = sign * bx.min().x > 30.0 && sign * bx.max().x > 30.0;
+                    plane && bx.max().z - bx.min().z > 1.0 && beyond
+                })
+                .and_then(|&f| face::surface(&made, f).unwrap())
+                .unwrap();
+            let x = sign * (62.5_f64 * 62.5 - 25.0 * 25.0).sqrt();
+            let (ux, uy) = (x / 62.5, -25.0 / 62.5);
+            let along = ((62.5 + r) * (62.5 + r) - 62.5 * 62.5).sqrt();
+            let tangent_end = Vec3::new(x, -25.0, 5.0 + r);
+            let other_end = Vec3::new(x + sign * uy * along, -25.0 - sign * ux * along, 5.0);
+            let rib = tangent_end_rib(
+                &k,
+                round,
+                side,
+                2,
+                tangent_end,
+                other_end,
+                None,
+                false,
+                TOL,
+                0.5 * TOL,
+            )
+            .unwrap_or_else(|e| panic!("R {r} at x = {x}: {e:?}"));
+            let bound = rib.bound;
+            assert!(
+                bound.is_some_and(|d| d <= TOL),
+                "R {r} at x = {x}: {bound:?}"
+            );
+            assert_eq!(rib.standoff, None, "R {r} at x = {x}");
+        }
+    }
+}
+
 /// SolidCraft #19967, case 1: the 13 x 24 x 9 block from x = -1 inside the cylinder of radius
 /// R = 81.25 about the line x = R, y = 4, which alone bounds it towards x = 0 (no face of the
 /// block touches it); the cylinder's edge on the floor (z = 0) chamfered 2, which
