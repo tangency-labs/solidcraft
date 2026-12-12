@@ -1699,7 +1699,15 @@ fn norm(p: [f64; 3]) -> f64 {
 fn segment_distance(p: [f64; 3], q: [f64; 3]) -> f64 {
     let d = sub3(q, p);
     let len2 = dot3(d, d);
-    let along = if len2 > 0.0 { (-dot3(p, d) / len2).max(0.0).min(1.0) } else { 0.0 };
+    // the foot's place along the side, kept on it (written out: solidcore keeps off `clamp`)
+    let t = if len2 > 0.0 { -dot3(p, d) / len2 } else { 0.0 };
+    let along = if t <= 0.0 {
+        0.0
+    } else if t >= 1.0 {
+        1.0
+    } else {
+        t
+    };
     let [px, py, pz] = p;
     let [dx, dy, dz] = d;
     norm([px + along * dx, py + along * dy, pz + along * dz])
