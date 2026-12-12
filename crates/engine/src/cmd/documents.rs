@@ -86,7 +86,14 @@ fn activate(s: &mut Session, p: &Value) -> Result<Value> {
     }
     reply(
         cmd,
-        DocumentActivateResult { document_id: s.document_id.clone(), name: s.doc.name.clone(), path: s.path.clone(), param_warnings: Vec::new() },
+        DocumentActivateResult {
+            document_id: s.document_id.clone(),
+            name: s.doc.name.clone(),
+            path: s.path.clone(),
+            background: false,
+            note: None,
+            param_warnings: Vec::new(),
+        },
     )
 }
 
