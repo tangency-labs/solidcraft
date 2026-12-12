@@ -183,6 +183,7 @@ pub use features::sweep_orientation;
 pub(crate) use features::transform_face_motion;
 pub(crate) use features::{rail_curves_form, rail_fit_form};
 pub(crate) use features_more::MAX_SKETCH_ID;
+pub(crate) use features_more::SNAP_KINDS;
 pub(crate) use features_more::SidePoint;
 pub(crate) use features_more::SketchFrameId;
 pub(crate) use features_more::axes_mask;
