@@ -1158,7 +1158,10 @@ pub struct TabStyle {
 pub fn tab_style(t: &Tokens, accent: TabAccent, contextual: bool, active: bool, hovered: bool) -> TabStyle {
     let idle = if hovered { t.hover } else { Color32::TRANSPARENT };
     let (fill, ink, outline) = match (contextual, active) {
-        (true, true) => (accent.color, accent.on_fill(t), Color32::TRANSPARENT),
+        (true, true) => {
+            let (fill, ink) = accent.pill(t);
+            (fill, ink, Color32::TRANSPARENT)
+        }
         (true, false) => (idle, t.text, accent.color),
         (false, true) => (accent.soft, accent.ink, Color32::TRANSPARENT),
         (false, false) => (idle, t.text, Color32::TRANSPARENT),

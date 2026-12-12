@@ -252,7 +252,17 @@ fn positioned_shared_buttons_center_text_and_respect_disabled_clicks_in_both_the
                     .expect("native button label is painted");
                 if enabled && index == 0 {
                     let ink = text.galley.job.sections.first().expect("primary text format").format.color;
-                    assert!(solidcraft_theme::contrast_ratio(ink, Tokens::get().form_primary) >= 4.5, "primary label remains legible in both themes");
+                    let fill = output
+                        .shapes
+                        .iter()
+                        .find_map(|shape| match &shape.shape {
+                            Shape::Rect(rect) if rect.rect.intersects(rects[0]) && rect.fill.a() == 255 => Some(rect.fill),
+                            _ => None,
+                        })
+                        .expect("primary button fill is painted");
+                    assert!(solidcraft_theme::contrast_ratio(ink, fill) >= 4.5, "primary label remains legible in both themes");
+                    // The built-in themes keep their white ink on the accent; Dark's blue deepens for it.
+                    assert_eq!(ink, Tokens::get().on_accent, "dark={dark}: primary label keeps the theme's on-accent ink");
                 }
                 let center = text.pos + text.galley.size() / 2.0;
                 assert!((center.x - rects[index].center().x).abs() <= 1.0, "{label} horizontal center: {center:?}");
