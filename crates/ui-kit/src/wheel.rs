@@ -19,6 +19,20 @@ pub fn take_horizontal_wheel(ui: &Ui, offset: f32, max_offset: f32) -> f32 {
     })
 }
 
+/// Over `ui`'s clip rect, on top of any popup, a plain vertical wheel moves a sideways strip
+/// sideways. Shift and a horizontal wheel pass unchanged, as does a wheel anywhere else.
+pub fn plain_wheel_sideways(ui: &Ui) {
+    let over =
+        ui.input(|i| i.pointer.hover_pos()).is_some_and(|pos| ui.clip_rect().contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id()));
+    if over {
+        ui.input_mut(|i| {
+            if !i.modifiers.shift && i.smooth_scroll_delta.x == 0.0 {
+                i.smooth_scroll_delta = egui::vec2(i.smooth_scroll_delta.y, 0.0);
+            }
+        });
+    }
+}
+
 /// Give a panel the wheel delta left by its children, one movable axis at a time.
 /// Boundary deltas remain available to the panel host's input fallback.
 pub fn panel_scroll_offset(ctx: &egui::Context, previous: egui::Vec2, maximum: egui::Vec2) -> egui::Vec2 {
