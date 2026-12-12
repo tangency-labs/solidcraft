@@ -6468,6 +6468,35 @@ mod tests {
     /// z their radii are 5 + t*z and 5 - t*z, so they remain externally
     /// tangent at (5 + t*z, 0, z). The singular quadric system must instead
     /// use its radical plane, for both the edge and its cap corners.
+    // A deliberately non-unit dyadic axis distinguishes v.v - z² from |Pv|².
+    // With w=(10,0,4), z=2, R=21/4, half the polynomial difference
+    // is 10x + (151/64)z - 1751/32. All coefficients are exact dyadics.
+    #[test]
+    fn opposite_slope_radical_uses_the_cone_polynomial() {
+        let a = Implicit::Cone {
+            origin: Vec3::ZERO,
+            axis: Vec3::new(0.0, 0.0, 0.5),
+            radius: 5.0,
+            tan_angle: 0.125,
+        };
+        let b = Implicit::Cone {
+            origin: Vec3::new(10.0, 0.0, 4.0),
+            axis: Vec3::new(0.0, 0.0, 0.5),
+            radius: 5.0,
+            tan_angle: -0.125,
+        };
+        let radical = quadric::Radical::of(&a, &b).unwrap();
+        let (normal, height) = radical.over(Dv::constant(Vec3::ZERO));
+        for (interval, expected) in [
+            (normal.x.v, 10.0),
+            (normal.z.v, 151.0 / 64.0),
+            (height.v, 1751.0 / 32.0),
+        ] {
+            assert!(interval.lo <= expected && expected <= interval.hi);
+            assert!(interval.hi - interval.lo < 1e-10);
+        }
+    }
+
     #[test]
     fn opposite_slope_tangent_rounds_have_certified_draft_reach() {
         for t in [0.125, det::tan(crate::math::PI / 180.0)] {
