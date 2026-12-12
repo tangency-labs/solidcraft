@@ -3817,8 +3817,8 @@ fn a_midplane_parallel_to_a_world_plane_takes_that_world_planes_frame() {
         .add_feature(
             FeatureKind::ConstructionPlane {
                 plane: PlaneRef::Midplane {
-                    a: Box::new(crate::construct::GeoRef::Face { at: face_at(20.), name: None }),
-                    b: Box::new(crate::construct::GeoRef::Face { at: face_at(0.), name: None }),
+                    a: Box::new(crate::construct::GeoRef::Face { at: face_at(20.), name: None, body: None }),
+                    b: Box::new(crate::construct::GeoRef::Face { at: face_at(0.), name: None, body: None }),
                     old_frame: false,
                 },
             },
@@ -6639,7 +6639,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
         .add_feature(
             FeatureKind::ConstructionAxis {
                 def: crate::construct::AxisDef::ThroughFace {
-                    face: crate::construct::GeoRef::Face { at: Vec3::new(15.0, 0.0, 5.0), name: Some(cyl_face_name.clone()) },
+                    face: crate::construct::GeoRef::Face { at: Vec3::new(15.0, 0.0, 5.0), name: Some(cyl_face_name.clone()), body: None },
                 },
             },
             Some("AxNamed"),
@@ -6666,7 +6666,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
             FeatureKind::ConstructionPoint {
                 def: crate::construct::PointDef::At {
                     point: crate::construct::GeoRef::Snap {
-                        of: Box::new(crate::construct::GeoRef::Face { at: Vec3::new(15.0, 0.0, 5.0), name: Some(cyl_face_name.clone()) }),
+                        of: Box::new(crate::construct::GeoRef::Face { at: Vec3::new(15.0, 0.0, 5.0), name: Some(cyl_face_name.clone()), body: None }),
                         kind: crate::construct::SnapAt::Centre,
                         at: Vec3::new(10.0, 0.0, 10.0),
                         end: Some(1),
@@ -6696,7 +6696,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
                 bodies: vec!["BodyB".into()],
                 translate: ["0".into(), "0".into(), "0".into()],
                 rotate_axis: Some(Dir(Vec3::Z)),
-                rotate_about: Some(crate::construct::GeoRef::Face { at: Vec3::new(15.0, 0.0, 5.0), name: Some(cyl_face_name) }),
+                rotate_about: Some(crate::construct::GeoRef::Face { at: Vec3::new(15.0, 0.0, 5.0), name: Some(cyl_face_name), body: None }),
                 origin: Some(crate::point_expr(Vec3::new(10.0, 0.0, 0.0))),
                 angle: Some("90 deg".into()),
                 copy: false,
