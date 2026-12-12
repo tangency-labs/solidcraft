@@ -4184,6 +4184,17 @@ fn fillet_a_corner_a_construction_diagonal_ends_in() {
     assert!(e.contains("exactly two lines") && e.contains("`a` and `b`"), "{e}");
 }
 
+/// A refusal names the curves it left out of the corner (#31467).
+#[test]
+fn a_fillet_refusal_names_the_construction_lines_it_left_out() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [50, 0]], "ids": ["a"]}));
+    run(&mut s, "sketch.line", json!({"points": ["a.end", [50, 30]], "construction": true, "ids": ["c1"]}));
+    run(&mut s, "sketch.line", json!({"points": ["a.end", [80, 30]], "construction": true, "ids": ["c2"]}));
+    let e = s.execute("sketch.fillet", &json!({"point": "a.end", "radius": 3})).unwrap_err().to_string();
+    assert!(e.contains("exactly two lines") && e.contains("`c1`") && e.contains("`c2`") && e.contains("construction"), "{e}");
+}
+
 #[test]
 fn fillet_a_line_and_an_arc() {
     let mut s = new_sketch();
