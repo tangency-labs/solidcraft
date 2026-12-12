@@ -8837,6 +8837,8 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
         return;
     }
     let sel = crate::dialogs_move::from_shown(app, sel);
+    // To / From Object on the end of another sketch's curve: that sketch's point (#29553).
+    let sel = crate::dialogs::followed_pick(app, sel);
     // A plane picked into a feature's empty profiles starts a sketch on it (New Sketch).
     if matches!(sel, Sel::Plane { .. })
         && app.dialog.as_ref().is_some_and(crate::command_sketch::plane_starts_sketch)
