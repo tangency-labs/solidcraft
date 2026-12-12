@@ -1,0 +1,1 @@
+blend: a round whose rail leaves its face only just past the vertex its edge starts at, onto a face beyond a smooth edge, is ended there by its corner as when that vertex is where the edge ends, where it was refused as too large (#30375)

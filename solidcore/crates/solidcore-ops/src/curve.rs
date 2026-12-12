@@ -926,6 +926,33 @@ pub fn arc_length(curve: &Curve, interval: Option<[f64; 2]>) -> Result<f64> {
     })?
 }
 
+/// Exact length of the whole ellipse about `center` that lies in the plane of unit `normal`, its
+/// major axis running to `major_end` and its minor radius `minor_radius`: the frame is
+/// [`cad_geom::frame::ellipse_axes`]'s and the radii its major radius and `minor_radius`,
+/// measured as [`arc_length`] measures an ellipse record over a full turn.
+///
+/// # Errors
+/// [`Error::Argument`] for a `major_end` on `center` (no major direction), a `normal` with no
+/// length, or an ellipse [`arc_length`] refuses.
+pub fn ellipse_length_in_plane(
+    center: [f64; 3],
+    major_end: [f64; 3],
+    normal: [f64; 3],
+    minor_radius: f64,
+) -> Result<f64> {
+    let (x_axis, y_axis, major) =
+        cad_geom::frame::ellipse_axes(center, major_end, normal).ok_or(Error::Argument)?;
+    let ellipse = Curve::Ellipse {
+        frame: solidcore_record::brep::Frame {
+            origin: center,
+            x_axis,
+            y_axis,
+        },
+        radii: [major, minor_radius],
+    };
+    arc_length(&ellipse, Some([0.0, std::f64::consts::TAU]))
+}
+
 /// Sample `curve` over `interval` (or its natural range when `None`) at `distance` arc length from
 /// its start (or from its end when `from_end` is `true`), via
 /// [`solidcore::query::api_queries::curve_point_at_arc_length`].
@@ -1349,6 +1376,38 @@ pub fn stretch_cvs(
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    /// An ellipse in the XY plane, found from its centre, the end of its major axis and the
+    /// plane's normal, is as long as the record ellipse with that frame; equal radii make a
+    /// circle, and a major end on the centre or a normal of no length are refused.
+    #[test]
+    fn an_ellipse_in_a_plane_is_as_long_as_its_record_ellipse() {
+        let (center, normal) = ([1.0, 2.0, 3.0], [0.0, 0.0, 1.0]);
+        let len = ellipse_length_in_plane(center, [1.0, 9.0, 3.0], normal, 3.0).unwrap();
+        let record = Curve::Ellipse {
+            frame: solidcore_record::brep::Frame {
+                origin: center,
+                x_axis: [0.0, 1.0, 0.0],
+                y_axis: [-1.0, 0.0, 0.0],
+            },
+            radii: [7.0, 3.0],
+        };
+        let want = arc_length(&record, Some([0.0, std::f64::consts::TAU])).unwrap();
+        assert_eq!(len, want);
+        let circle = ellipse_length_in_plane(center, [6.0, 2.0, 3.0], normal, 5.0).unwrap();
+        assert!(
+            (circle - 10.0 * std::f64::consts::PI).abs() < 1e-9,
+            "{circle}"
+        );
+        assert_eq!(
+            ellipse_length_in_plane(center, center, normal, 3.0),
+            Err(Error::Argument)
+        );
+        assert_eq!(
+            ellipse_length_in_plane(center, [6.0, 2.0, 3.0], [0.0; 3], 3.0),
+            Err(Error::Argument)
+        );
+    }
 
     /// A line and an arc lying in Z = 0 lie in it over their whole record intervals (the
     /// arc's in radians). The same line tilted out of the plane crosses it once, at its

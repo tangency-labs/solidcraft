@@ -625,7 +625,16 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let opts = kernel::services::morph::MorphOptions {
                 projection: match *projection {
                     crate::MorphProjection::Normal => kernel::services::morph::MorphProjection::Normal,
-                    crate::MorphProjection::Direction { dir } => kernel::services::morph::MorphProjection::Direction([dir.x, dir.y, dir.z]),
+                    crate::MorphProjection::Direction { dir } => {
+                        // Stored in the feature's frame; the bodies are in the destination's.
+                        let from = doc.component_transform(f.component);
+                        let dir = if from == dest_world {
+                            cad_values::Vec3::new(dir.x, dir.y, dir.z)
+                        } else {
+                            crate::apply_vector(&crate::mat_mul(&inv_dest, &from), cad_values::Vec3::new(dir.x, dir.y, dir.z))
+                        };
+                        kernel::services::morph::MorphProjection::Direction([dir.x, dir.y, dir.z])
+                    }
                 },
                 map_mode: match *map_mode {
                     crate::MorphMapMode::NormalToNormal => kernel::services::morph::MorphMapMode::NormalToNormal,
@@ -1073,6 +1082,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let points: Vec<[[f64; 3]; 2]> = pairs.iter().map(|[a, b]| [[a.x, a.y, a.z], [b.x, b.y, b.z]]).collect();
             let i = body_at(st, body, &picks)?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
+            // The sheets are built in the solid's frame and placed with this feature's component,
+            // so the solid must be in it, as a reduced mesh's source must.
+            if doc.model_body_component(&mb) != f.component {
+                return Err(DocError::Invalid("Midsurface: activate the solid's component before building its midsurface".into()));
+            }
             let defaults = mid::Options::default();
             let opts = mid::Options { min_thickness: min, max_thickness: max, min_aspect: min_aspect.unwrap_or(defaults.min_aspect), ..defaults };
             let analysis = mid::analyze(&mb.body, &opts)?;
@@ -1710,17 +1724,26 @@ fn reworded(e: DocError, say: impl FnOnce(&str) -> String) -> DocError {
 /// together (`together`, which [`does_not_fit`]): the first seam whose blend does not build
 /// alone, named by its middle, with `together`'s reason after it (its largest fit, if it names
 /// one, is for all the seams; the seam's own is left out); or else that each builds alone but
-/// not all together. A blend tried alone that fails for another reason (a cancel) is returned as
-/// it is.
+/// not all together. Either keeps `together`'s failure code, read before the seams are tried
+/// alone (their failures replace the kernel's last one), so the feature's failure keeps the code
+/// of the blend it made; where `together` had none, it has none (not a seam's tried alone). A
+/// blend tried alone that fails for another reason (a cancel) is returned as it is, with its own
+/// code.
 fn seam_that_does_not_fit(
     sewn: &kernel::Body,
     round: &dyn Fn(&kernel::Body, &[Vec3]) -> Result<kernel::Body>,
     picks: &[Vec3],
     together: DocError,
 ) -> DocError {
+    // The code of the blend of all the seams, before a blend tried alone fails and leaves its own.
+    let code = match &together {
+        DocError::Kernel(e) => kernel::failure::code_for(e),
+        _ => None,
+    };
     // Shown to a thousandth of a mm, without a minus sign on a coordinate that rounds to zero.
     let mm = |v: f64| super::show_mm((v * 1000.0).round() / 1000.0 + 0.0);
     let n = picks.len();
+    let mut misfit = None;
     for p in picks {
         match round(sewn, &[*p]) {
             Ok(_) => {}
@@ -1732,15 +1755,30 @@ fn seam_that_does_not_fit(
                     }
                     other => other.to_string(),
                 };
-                let at = format!("[{}, {}, {}]", mm(p.x), mm(p.y), mm(p.z));
-                return reworded(together, |why| {
-                    format!("Surface Fillet and Chamfer: the blend of the seam through {at} mm does not fit ({alone}); all {n} seams together: {why}")
-                });
+                misfit = Some((format!("[{}, {}, {}]", mm(p.x), mm(p.y), mm(p.z)), alone));
+                break;
             }
             Err(other) => return other,
         }
     }
-    reworded(together, |why| format!("Surface Fillet and Chamfer: the blends of the {n} seams don't build together, though each builds alone: {why}"))
+    let said = match misfit {
+        Some((at, alone)) => reworded(together, |why| {
+            format!("Surface Fillet and Chamfer: the blend of the seam through {at} mm does not fit ({alone}); all {n} seams together: {why}")
+        }),
+        None => reworded(together, |why| {
+            format!("Surface Fillet and Chamfer: the blends of the {n} seams don't build together, though each builds alone: {why}")
+        }),
+    };
+    match said {
+        DocError::Kernel(e) => {
+            if code.is_none() {
+                // No later lookup is to find a seam's own failure in the reworded words.
+                kernel::failure::clear();
+            }
+            DocError::Kernel(kernel::failure::with_code(e, code))
+        }
+        other => other,
+    }
 }
 
 /// Surface Fillet and Chamfer between a surface body (`sheet`) and a face of a solid body
@@ -2141,5 +2179,114 @@ mod tests {
         assert!(err.contains("the seam through [4, 3, 0] mm does not fit (SMLib fillet: operation: the blend failed (status 1001))"), "{err}");
         assert!(!does_not_fit(&DocError::Invalid("chamfer sizes must be positive".into())));
         assert!(!does_not_fit(&DocError::Expr("no parameter `d2`".into())));
+    }
+
+    /// The refusal for several seams keeps the failure code of the blend of them all, though the
+    /// blends tried alone fail after it with codes of their own: the feature's failure keeps the
+    /// code of the call it made (#24567's review). A blend tried alone that fails for another
+    /// reason is returned with its own code.
+    #[test]
+    fn a_refusal_across_seams_keeps_the_code_of_the_blend_of_them_all() {
+        kernel::failure::clear();
+        let code =
+            |kind: u16, operation: &str| kernel::ErrorCode { call: "blend".into(), kind, operation: operation.into(), class: "refusal".into() };
+        let coded = |e: kernel::KernelError, c: kernel::ErrorCode| DocError::Kernel(kernel::failure::with_code(e, Some(c)));
+        let code_of = |e: &DocError| match e {
+            DocError::Kernel(e) => kernel::failure::code_for(e),
+            _ => None,
+        };
+        let (all, alone, other) = (code(6, "blend::all_seams"), code(7, "blend::one_seam"), code(8, "blend::bad_input"));
+        // Refused as too large, or failed in the kernel's wrapper (reworded as a failure).
+        let refused = || coded(kernel::KernelError::TooLarge("the radius is too large; the largest radius that fits is 1.2 mm".into()), all.clone());
+        let wrapper = || {
+            let error = kernel::api::CallError { words: "the blend failed (status 1001)".into(), status: Some(1001) };
+            coded(kernel::KernelError::Wrapper { call: "SMLib fillet: operation".into(), error, note: String::new() }, all.clone())
+        };
+        let body = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let picks = [Vec3::new(-4.0, 3.0, 0.0), Vec3::new(4.0, 3.0, 0.0)];
+        // The seam on the side `x > 0` says (the second, or the first) does not fit alone either,
+        // with its own code; or every seam fits alone.
+        let failing_where = |right: bool| {
+            let alone = alone.clone();
+            move |b: &kernel::Body, p: &[Vec3]| {
+                if p.iter().any(|q| (q.x > 0.0) == right) {
+                    Err(coded(kernel::KernelError::TooLarge("the radius is too large; the largest radius that fits is 9 mm".into()), alone.clone()))
+                } else {
+                    Ok(b.clone())
+                }
+            }
+        };
+        let (second, first) = (failing_where(true), failing_where(false));
+        let each_alone = |b: &kernel::Body, _: &[Vec3]| Ok(b.clone());
+        for together in [&refused as &dyn Fn() -> DocError, &wrapper] {
+            for (round, says) in [
+                (&second as &dyn Fn(&kernel::Body, &[Vec3]) -> Result<kernel::Body>, "the seam through [4, 3, 0] mm"),
+                (&first, "the seam through [-4, 3, 0] mm"),
+                (&each_alone, "each builds alone"),
+            ] {
+                let err = seam_that_does_not_fit(&body, round, &picks, together());
+                assert!(err.to_string().contains(says), "{err}");
+                assert!(matches!(&err, DocError::Kernel(kernel::KernelError::TooLarge(_) | kernel::KernelError::Failed(_))), "{err:?}");
+                assert_eq!(code_of(&err), Some(all.clone()), "{err}");
+            }
+        }
+        // A blend of them all with no code of its own takes none, not a seam's tried alone.
+        let uncoded = || too_large("the radius is too large; the largest radius that fits is 1.2 mm");
+        let err = seam_that_does_not_fit(&body, &second, &picks, uncoded());
+        assert_eq!(code_of(&err), None, "{err}");
+        // A blend tried alone that is refused for its input, not its size: returned with its code.
+        let bad = |b: &kernel::Body, p: &[Vec3]| {
+            if p.len() == 1 { Err(coded(kernel::KernelError::Invalid("bad input".into()), other.clone())) } else { Ok(b.clone()) }
+        };
+        let err = seam_that_does_not_fit(&body, &bad, &picks, refused());
+        assert!(matches!(&err, DocError::Kernel(kernel::KernelError::Invalid(why)) if why == "bad input"), "{err:?}");
+        assert_eq!(code_of(&err), Some(other.clone()));
+        kernel::failure::clear();
+    }
+
+    /// A wall 2 thick (a 30 x 2 x 10 box) and the middles of its two top edges, whose fillet of
+    /// radius 1.5 fails in the kernel (the two rounds overlap on the top, 2 wide), which records
+    /// its code.
+    fn thin_wall() -> (kernel::Body, [Vec3; 2]) {
+        let body = kernel::box_solid(Vec3::ZERO, Vec3::new(30.0, 2.0, 10.0)).unwrap();
+        (body, [Vec3::new(15.0, 0.0, 10.0), Vec3::new(15.0, 2.0, 10.0)])
+    }
+
+    /// A seam's blend tried alone that fails in the kernel after the blend of all the seams, as
+    /// that one did (the same fillet again): its failure, an error of its own, replaces the
+    /// kernel's record of the first.
+    fn fails_again(b: &kernel::Body, _: &[Vec3]) -> Result<kernel::Body> {
+        Ok(kernel::fillet(b, &thin_wall().1, 1.5)?)
+    }
+
+    /// As above, with the code the kernel itself records for its last failed call (none kept by
+    /// hand): the fillet of both top edges of the thin wall fails, then a seam's blend tried
+    /// alone fails after it. The feature's failure code is the one the kernel recorded for the
+    /// fillet of both (without the code read first: none, as the reworded refusal is no error
+    /// the kernel's last failure was kept with).
+    #[test]
+    fn a_refusal_across_seams_keeps_the_kernels_code_of_the_blend_of_them_all() {
+        kernel::failure::clear();
+        let (body, picks) = thin_wall();
+        let together = kernel::fillet(&body, &picks, 1.5).unwrap_err();
+        let all = kernel::failure::last().expect("the fillet of both edges records its code");
+        assert_eq!(kernel::failure::code_for(&together), Some(all.clone()), "{together:?}");
+        let err = seam_that_does_not_fit(&body, &fails_again, &picks, DocError::Kernel(together));
+        assert!(err.to_string().contains("the seam through [15, 0, 10] mm does not fit"), "{err}");
+        assert_eq!(super::super::feature_failure_code(&err), Some(all), "{err}");
+        kernel::failure::clear();
+    }
+
+    /// A refusal of all the seams that carried no code takes none, though its words hold those
+    /// of the seam's blend tried alone, whose code the kernel recorded last.
+    #[test]
+    fn a_refusal_across_seams_without_a_code_takes_none_of_a_seam_tried_alone() {
+        kernel::failure::clear();
+        let (body, picks) = thin_wall();
+        let uncoded = DocError::Kernel(kernel::KernelError::TooLarge("the rounds don't fit together".into()));
+        let err = seam_that_does_not_fit(&body, &fails_again, &picks, uncoded);
+        assert!(err.to_string().contains("the seam through [15, 0, 10] mm does not fit"), "{err}");
+        assert_eq!(super::super::feature_failure_code(&err), None, "{err}");
+        kernel::failure::clear();
     }
 }

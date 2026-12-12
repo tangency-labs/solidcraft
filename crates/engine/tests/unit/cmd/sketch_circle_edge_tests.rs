@@ -354,3 +354,145 @@ fn far_is_refused_where_it_means_nothing() {
         assert!(err.contains("do not lie one inside the other"), "{err}");
     }
 }
+
+/// A circle of radius 5 with its centre fixed at (10, 10) (`c1`) and a circle of radius 3 at
+/// (30, 22) (`c2`), its centre held 12 above the first one's.
+fn two_circles_off_level() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    add_circle(&mut s, [10.0, 10.0], 5.0, true);
+    add_circle(&mut s, [30.0, 22.0], 3.0, false);
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1.center", "c2.center"], "type": "vertical", "value": 12}));
+    s
+}
+
+/// The kind of the sketch's last constraint.
+fn last(s: &Session) -> solidcraft_sketch::ConstraintKind {
+    sketch(s).constraints.last().unwrap().kind.clone()
+}
+
+/// As for two points, where the text of a dimension between two circles is chooses how it
+/// measures: across from the circles the gap along the line through their centres; pulled past
+/// one, up or down from it the gap along x, sideways the gap along y. Centres 20 apart along x
+/// and 12 along y, radii 5 and 3: the gap is 12 along x and 4 along y.
+#[test]
+fn the_text_of_a_dimension_between_circles_chooses_aligned_horizontal_or_vertical() {
+    use solidcraft_sketch::{ConstraintKind as K, LinearAxis as A};
+    let aligned = cad_geom::det::hypot(20.0, 12.0) - 8.0;
+    for (at, axis, want) in [
+        ([14.0, 26.0], A::Aligned, aligned),
+        ([40.0, 40.0], A::Horizontal, 12.0),
+        ([50.0, 20.0], A::Vertical, 4.0),
+        ([0.0, -2.0], A::Horizontal, 12.0),
+    ] {
+        let mut s = two_circles_off_level();
+        let r = run(&mut s, "sketch.dimension", json!({"entities": ["c1", "c2"], "text_at": at, "driven": true}));
+        assert!((r["measured"].as_f64().unwrap() - want).abs() < 1e-5, "{at:?}: {r}");
+        assert!(matches!(last(&s), K::CircleCircleDistance { axis: a, .. } if a == axis), "{at:?}: {:?}", last(&s));
+    }
+    // Driving along x, a gap of 10 moves the second circle along x only.
+    let mut s = two_circles_off_level();
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["c1", "c2"], "text_at": [40, 40]}));
+    run(&mut s, "parameters.change", json!({"name": r["param"].as_str().unwrap(), "expression": "10 mm"}));
+    near(&s, "c2.center", [28.0, 22.0]);
+}
+
+/// `type` (or `orientation`) horizontal or vertical measures along x or y wherever the text is,
+/// to the near or far edges `far` names: both far edges are 28 apart along x.
+#[test]
+fn a_dimension_between_circles_takes_horizontal_or_vertical_by_type() {
+    use solidcraft_sketch::{ConstraintKind as K, LinearAxis as A, TwoCircles};
+    let mut s = two_circles_off_level();
+    for (p, axis, want) in [
+        (json!({"type": "horizontal"}), A::Horizontal, 12.0),
+        (json!({"type": "distance_y", "text_at": [40, 40]}), A::Vertical, 4.0),
+        (json!({"orientation": "horizontal", "text_at": [50, 20]}), A::Horizontal, 12.0),
+        (json!({"orientation": "aligned", "text_at": [40, 40]}), A::Aligned, cad_geom::det::hypot(20.0, 12.0) - 8.0),
+    ] {
+        let mut p = p;
+        p["entities"] = json!(["c1", "c2"]);
+        p["driven"] = json!(true);
+        let r = run(&mut s, "sketch.dimension", p.clone());
+        assert!((r["measured"].as_f64().unwrap() - want).abs() < 1e-5, "{p}: {r}");
+        assert!(matches!(last(&s), K::CircleCircleDistance { axis: a, .. } if a == axis), "{p}: {:?}", last(&s));
+    }
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["c1", "c2"], "far": ["c1", "c2"], "text_at": [40, 40], "driven": true}));
+    assert!((r["measured"].as_f64().unwrap() - 28.0).abs() < 1e-7, "{r}");
+    assert!(matches!(last(&s), K::CircleCircleDistance { circles: TwoCircles::Overall, axis: A::Horizontal, .. }), "{:?}", last(&s));
+}
+
+/// A horizontal dimension between circles saves its axis, reopens with it and undoes in one step.
+#[test]
+fn a_horizontal_dimension_between_circles_saves_reopens_and_undoes() {
+    let mut s = two_circles_off_level();
+    let before = sketch(&s).constraints.len();
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1", "c2"], "type": "horizontal", "value": 10}));
+    near(&s, "c2.center", [28.0, 22.0]);
+    let saved = s.doc.to_json();
+    assert!(saved.contains("\"axis\":\"horizontal\"") || saved.contains("\"axis\": \"horizontal\""), "not saved");
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    run(&mut reopened, "sketch.edit", json!({"sketch": "Sketch1"}));
+    near(&reopened, "c2.center", [28.0, 22.0]);
+    let kinds = |s: &Session| sketch(s).constraints.iter().map(|c| c.kind.clone()).collect::<Vec<_>>();
+    assert_eq!(kinds(&reopened), kinds(&s));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(sketch(&s).constraints.len(), before);
+    near(&s, "c2.center", [30.0, 22.0]);
+}
+
+/// A slot's two caps measure their centre-to-centre distance, and both far edges its overall
+/// length, along x or y too. Caps of radius 5 centred at (−16, −12) and (16, 12): 32 apart
+/// along x, and 24 + 10 = 34 overall along y.
+#[test]
+fn a_slots_caps_dimension_along_x_or_y() {
+    use solidcraft_sketch::{ConstraintKind as K, LinearAxis as A, TwoCircles};
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let sl = run(&mut s, "sketch.slot.center_point", json!({"center": [0, 0], "end": [16, 12], "width": 10}));
+    let cap = |i: usize| sl["curves"][i].as_str().unwrap().to_string();
+    let (right, left) = (cap(1), cap(3));
+    let r = run(&mut s, "sketch.dimension", json!({"entities": [right, left], "type": "horizontal", "driven": true}));
+    assert!((r["measured"].as_f64().unwrap() - 32.0).abs() < 1e-7, "{r}");
+    assert!(matches!(last(&s), K::DistanceX { .. }), "{:?}", last(&s));
+    let r = run(&mut s, "sketch.dimension", json!({"entities": [right, left], "far": [right, left], "type": "vertical", "driven": true}));
+    assert!((r["measured"].as_f64().unwrap() - 34.0).abs() < 1e-7, "{r}");
+    assert!(matches!(last(&s), K::CircleCircleDistance { circles: TwoCircles::Overall, axis: A::Vertical, .. }), "{:?}", last(&s));
+}
+
+/// A circle of radius 1 at (12, 40) lies apart from one of radius 10 at (10, 10), but inside its
+/// reach along x. Its far edge measured from the other along x means nothing: the type is
+/// refused, and text pulled up past it keeps the aligned distance, 30.07 − 10 + 1.
+#[test]
+fn a_far_edge_inside_the_other_circles_reach_along_an_axis_stays_aligned() {
+    use solidcraft_sketch::{ConstraintKind as K, LinearAxis as A};
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    add_circle(&mut s, [10.0, 10.0], 10.0, true);
+    add_circle(&mut s, [12.0, 40.0], 1.0, false);
+    let err = s
+        .execute("sketch.dimension", &json!({"entities": ["c1", "c2"], "far": ["c2"], "type": "horizontal", "driven": true}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("along the dimension"), "{err}");
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["c1", "c2"], "far": ["c2"], "text_at": [13, 60], "driven": true}));
+    assert!((r["measured"].as_f64().unwrap() - (cad_geom::det::hypot(2.0, 30.0) - 10.0 + 1.0)).abs() < 1e-5, "{r}");
+    assert!(matches!(last(&s), K::CircleCircleDistance { axis: A::Aligned, .. }), "{:?}", last(&s));
+}
+
+/// Near edges that overlap along the axis: circles of radii 5 and 3 at (0, 0) and (4, 20) lie
+/// apart, but along x they cross. Text pulled up past them keeps the gap between them, aligned
+/// (20.396 − 8); an explicit horizontal measures how far they overlap along x, 5 + 3 − 4 = 4.
+#[test]
+fn near_edges_that_overlap_along_an_axis_stay_aligned_unless_asked() {
+    use solidcraft_sketch::{ConstraintKind as K, LinearAxis as A, TwoCircles};
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    add_circle(&mut s, [0.0, 0.0], 5.0, true);
+    add_circle(&mut s, [4.0, 20.0], 3.0, false);
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["c1", "c2"], "text_at": [6, 32], "driven": true}));
+    assert!((r["measured"].as_f64().unwrap() - (cad_geom::det::hypot(4.0, 20.0) - 8.0)).abs() < 1e-5, "{r}");
+    assert!(matches!(last(&s), K::CircleCircleDistance { circles: TwoCircles::Apart, axis: A::Aligned, .. }), "{:?}", last(&s));
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["c1", "c2"], "type": "horizontal", "driven": true}));
+    assert!((r["measured"].as_f64().unwrap() - 4.0).abs() < 1e-5, "{r}");
+    assert!(matches!(last(&s), K::CircleCircleDistance { circles: TwoCircles::Crossing, axis: A::Horizontal, .. }), "{:?}", last(&s));
+}

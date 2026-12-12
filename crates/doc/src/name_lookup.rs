@@ -34,7 +34,7 @@ use solidcraft_geom::prelude::*;
 use crate::history_names::{Match, Names};
 use crate::naming::{self, closest, face_names, strip_piece};
 use crate::piece_names::strip_edge_number;
-use crate::{FeatureKind, ModelBody, ModelState, Operation};
+use crate::{FeatureKind, ModelBody, ModelState};
 
 /// The mark on a name saved before format 14 (`?F2:top#2`). Those names were worked out from
 /// geometry, and some of them name a face that exact history names differently (a tube's outer
@@ -1086,7 +1086,7 @@ fn exactly(level: Match) -> bool {
 }
 
 /// How far from an edge a picked point may lie and still be on it.
-pub(crate) fn pick_reach(b: &ModelBody) -> f64 {
+pub fn pick_reach(b: &ModelBody) -> f64 {
     (b.body.size() * 2e-3).max(1e-3)
 }
 
@@ -2558,8 +2558,12 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
     let mut best: Option<(Match, Vec<(usize, &ModelBody, usize)>)> = None;
     let mut stem: Vec<(usize, &ModelBody, usize)> = Vec::new();
     let wanted = crate::persistent_name::FaceName::parse(name).ok();
+    let maker = crate::persistent_name::made_by(name);
     for (bi, b) in bodies.clone() {
         let names = naming::names(b);
+        if maker.is_some_and(|maker| !names.answers_to(maker)) {
+            continue;
+        }
         for face in 0..names.faces.len() {
             match crate::history_names::matches_read(&names, face, name, wanted.as_ref()) {
                 Some(level) if exactly(level) => keep_best(&mut best, level, (bi, b, face)),
@@ -2972,7 +2976,7 @@ pub(crate) fn locate_on(body: &ModelBody, name: &str, p: Vec3) -> Option<FaceHit
 
 /// Find a saved manual Project face in its body. Older designs can name a numbered piece of
 /// a face that now evaluates whole. Recover it only when the original feature directly made
-/// the exact whole face and the face contains the
+/// the whole face and the face contains the
 /// old pick. [`locate_face`] does the same for the other stored face references (#13252).
 pub(crate) fn locate_projected_face(body: &ModelBody, name: &str, p: Vec3) -> Option<(usize, Vec3)> {
     if body.body.is_mesh() {
@@ -2995,11 +2999,13 @@ fn recover_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Option<(usize
 /// Bound the quadratic scan in remove_faces, which takes the list of faces to remove.
 const MAX_PROJECTION_RECOVERY_FACES: usize = 1024;
 
+/// A numbered piece of a face its feature now builds whole: that face, when the feature's new body
+/// is as it made it ([`built_whole_by_its_maker`]), or only moved rigidly since (#30454), and the
+/// old pick lies on the face. The face's name need not follow exact history: a loft reports none,
+/// so its walls are named from their geometry, and the pick on the one face of the stem is what
+/// finds it.
 fn recover_numbered_projected_face(body: &ModelBody, name: &str, pick: Vec3) -> Option<(usize, Vec3)> {
     let (face, stem) = numbered_whole_face(body, name, pick)?;
-    // A changed body may keep the same face name while the face absorbs a smaller piece.
-    // Projecting that larger face could silently grow a downstream feature's material.
-    let producer = stem.strip_prefix('F')?.split_once(':')?.0.parse::<u64>().ok()?;
     let mut source = body;
     // A non-copy rigid move preserves the constructed face. Follow only certified
     // one-to-one history, never a boolean, shell, copy, or an unproven cached body.
@@ -3008,19 +3014,44 @@ fn recover_numbered_projected_face(body: &ModelBody, name: &str, pick: Vec3) -> 
         let Some(before) = naming::rigid_predecessor(source) else { break };
         source = before;
     }
-    let live_construction = source.names.cached_construction == Some(producer)
-        || source.names.origin.as_ref().is_some_and(|origin| {
-            producer == origin.feature.id
-                && matches!(
-                    &origin.feature.kind,
-                    FeatureKind::Box { operation: Operation::NewBody, .. } | FeatureKind::Extrude { operation: Operation::NewBody, .. }
-                )
-                && origin.before.body(&source.name).is_none()
-        });
-    if producer != source.feature || !live_construction {
+    if !built_whole_by_its_maker(source, stem) {
         return None;
     }
     on_face(body, face, pick)
+}
+
+/// Whether `body` is, as it stands, the new body of the feature that made the face named `stem`
+/// (`F8:side:s1`): a box, an extrusion or a solid loft (#25084: along three or more rails a
+/// loft made one wall per span of a drawn curve, and makes one per curve now), with nothing
+/// built on it since. Then a piece that feature numbered once is part of that face. A changed
+/// body may keep the same face name while the face absorbs a smaller piece: projecting that
+/// larger face could silently grow a downstream feature's material.
+fn built_whole_by_its_maker(body: &ModelBody, stem: &str) -> bool {
+    let Some(producer) = stem.strip_prefix('F').and_then(|s| s.split_once(':')).and_then(|(n, _)| n.parse::<u64>().ok()) else {
+        return false;
+    };
+    let live_construction = body.names.cached_construction == Some(producer)
+        || body.names.origin.as_ref().is_some_and(|origin| {
+            producer == origin.feature.id && naming::makes_body_alone(&origin.feature.kind) && origin.before.body(&body.name).is_none()
+        });
+    producer == body.feature && live_construction
+}
+
+/// For a saved edge between two numbered pieces of one face (`F8:side:s1#1|F8:side:s1#2`) that
+/// the feature which made them now builds whole ([`built_whole_by_its_maker`]; #25084): the name
+/// of that face, when it is the one face of the stem and the saved point `at` lies on it. The edge is gone, not moved: it lies inside that face now, so no edge is found for it,
+/// and a caller keeps what it had of the edge instead of taking another one.
+pub(crate) fn edge_inside_whole_face(body: &ModelBody, name: &str, at: Vec3) -> Option<String> {
+    if body.body.is_mesh() || !at.is_finite() || !name.contains('#') {
+        return None;
+    }
+    let [a, b] = numbered_edge_whole_faces(name)?[..] else { return None };
+    if a != b || name.split('|').any(|part| !part.contains('#')) {
+        return None;
+    }
+    let &[face] = faces_with_stem(body, a).as_slice() else { return None };
+    let whole = naming::names(body).faces.get(face).is_some_and(|n| n.as_str() == a);
+    (whole && built_whole_by_its_maker(body, a) && on_face(body, face, at).is_some()).then(|| a.to_string())
 }
 
 /// A thread's numbered piece of a round side (`F1:side#2`) found as the whole side: it is the one
@@ -3028,6 +3059,9 @@ fn recover_numbered_projected_face(body: &ModelBody, name: &str, pick: Vec3) -> 
 /// the whole face whatever piece it was saved on; no other feature may use this.
 fn recover_numbered_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Option<(usize, Vec3)> {
     let (face, _) = numbered_whole_face(body, name, pick)?;
+    if !naming::names(body).verified(face) {
+        return None;
+    }
     let exact = body.body.face_exact(face)?;
     let round = matches!(
         exact.surface,
@@ -3039,7 +3073,7 @@ fn recover_numbered_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Opti
     on_face(body, face, pick)
 }
 
-/// The one verified face a numbered name's stem finds on `body`, and that stem.
+/// The one face a numbered name's stem finds on `body`, and that stem.
 fn numbered_whole_face<'n>(body: &ModelBody, name: &'n str, pick: Vec3) -> Option<(usize, &'n str)> {
     let (stem, number) = name.rsplit_once('#')?;
     let count = body.body.face_count();
@@ -3057,7 +3091,7 @@ fn numbered_whole_face<'n>(body: &ModelBody, name: &'n str, pick: Vec3) -> Optio
     let &[face] = candidates.as_slice() else { return None };
     let names = naming::names(body);
     let info = names.info.get(face)?;
-    if names.faces.get(face)?.as_str() != stem || !info.verified || info.aliases.iter().any(|alias| strip_piece(alias) != stem) {
+    if names.faces.get(face)?.as_str() != stem || info.aliases.iter().any(|alias| strip_piece(alias) != stem) {
         return None;
     }
     Some((face, stem))
@@ -3212,6 +3246,7 @@ mod parse_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Operation;
     use crate::naming::{NameCell, edge_name_index, vertex_name_index};
     use cad_geom::det::DetMath;
 
