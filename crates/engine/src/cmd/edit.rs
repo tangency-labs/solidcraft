@@ -749,6 +749,9 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     // Features that work now; any of them failing after the delete is reported (a later
     // feature that names a deleted body, #267).
     let worked = super::working_features(s);
+    // With the history rolled back, the features after the marker are not built, so they are
+    // checked on the whole history (#3471, as `selection.delete` checks them).
+    let rolled_back = s.doc.marker.is_some().then(|| (s.doc.clone(), s.model.clone()));
     // Pin surviving features' evaluated body names before deleting, so disambiguated names
     // (e.g. `VIS (3)`) do not slide down into freed suffixes.
     s.pin_body_names();
@@ -799,7 +802,10 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.clear_selection();
     s.refresh();
-    let failing = super::newly_failing_features(s, &worked);
+    let failing = match &rolled_back {
+        Some((before_doc, before)) => super::newly_failing_in_history(s, before_doc, before),
+        None => super::newly_failing_features(s, &worked),
+    };
     let out = TimelineDeleteResult {
         deleted: gone,
         joints: (!joints.is_empty()).then_some(joints),
@@ -3011,6 +3017,7 @@ fn select_all(s: &mut Session, p: &Value) -> Result<Value> {
                 .chain(&on.dimensions)
                 .chain(&on.balloons)
                 .chain(&on.notes)
+                .chain(&on.tables)
                 .filter(|object| d.has_object(**object))
                 .take(MAX_SELECTION + 1)
                 .map(|object| Sel::Drawing { drawing: open, object: *object })

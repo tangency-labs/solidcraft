@@ -270,14 +270,17 @@ fn a_root_pattern_recuts_the_source_component_after_its_plate_grows() {
             vec!["Pocket"]
         };
         let pattern = run(&mut s, "solid.pattern.rectangular", json!({"features": features, "dir1": [1, 0, 0], "count1": 2, "spacing1": 50}));
-        assert_eq!(pattern["warning"], format!("1 of {} cut copies remove no material", features.len()));
+        // The first copy takes `Small` away, before the plate grows and after: the pattern says so.
+        let removed = if consume_root_body { Some("the copies remove all of `Small`") } else { None };
+        let missed = format!("1 of {} cut copies remove no material", features.len());
+        assert_eq!(pattern["warning"], removed.map_or(missed.clone(), |r| format!("{missed}; {r}")));
 
         run(&mut s, "parameters.change", json!({"name": "L", "expression": "70 mm"}));
         let expected = 70.0 * 20.0 * 10.0 - 6.0 * 6.0 * 10.0 - 2.0 * 4.0 * 4.0 * 10.0;
         let measured = volume(&mut s);
         assert!((measured - expected).abs() < 1e-6, "{features:?}: resized plate measures {measured}, expected {expected}");
         let result = s.model.result(pattern["feature"].as_u64().unwrap()).unwrap();
-        assert!(result.error.is_none() && result.warning.is_none(), "{result:?}");
+        assert!(result.error.is_none() && result.warning.as_deref() == removed, "{result:?}");
     }
 }
 
@@ -1278,6 +1281,149 @@ fn component_pattern_follows_its_count_parameter() {
     assert_eq!(names(&reopened), names(&s));
     run(&mut reopened, "parameters.change", json!({"name": "n", "expression": "3"}));
     assert_eq!(names(&reopened), ["Unit:1", "Unit:2", "Unit:3"], "{:?}", names(&reopened));
+}
+
+/// A component made of one box, placed once at the root.
+fn placed_box_component(s: &mut Session, name: &str) {
+    run(s, "component.create", json!({"name": name}));
+    run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"}));
+    run(s, "component.activate", json!({"component": "root"}));
+}
+
+fn placements_of(s: &Session, name: &str) -> usize {
+    let Some(id) = s.doc.components.iter().find(|c| c.name == name).map(|c| c.id) else { return 0 };
+    s.doc.occurrences.iter().filter(|o| o.component == id).count()
+}
+
+/// Deleting the component a Pattern of components copies takes the pattern with it, and a
+/// pattern made afterwards places its copies. Before, the pattern stayed in the timeline
+/// placing nothing, and every later pattern of components placed no copy, with no error.
+#[test]
+fn deleting_a_patterned_component_takes_its_pattern_and_later_patterns_still_place() {
+    let mut s = Session::default();
+    placed_box_component(&mut s, "Screw");
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Screw"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30}));
+    let pattern = r["feature"].as_u64().expect("pattern feature");
+    assert_eq!(placements_of(&s, "Screw"), 3);
+
+    run(&mut s, "component.delete", json!({"component": "Screw"}));
+    assert!(s.doc.feature(pattern).is_none(), "the pattern of the deleted component stays in the timeline");
+
+    placed_box_component(&mut s, "Nut");
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Nut"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30}));
+    assert_eq!(r["occurrences"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(placements_of(&s, "Nut"), 2);
+}
+
+/// A design saved with a Pattern of components whose component is gone (as deleting it left
+/// one before) still places the copies of a pattern made after it.
+#[test]
+fn a_saved_pattern_of_a_gone_component_does_not_stop_later_patterns() {
+    let mut s = Session::default();
+    placed_box_component(&mut s, "Screw");
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Screw"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30}));
+    let pattern = r["feature"].as_u64().expect("pattern feature");
+    // The component and its placements go, the pattern stays, as a deletion left them before.
+    let mut doc = (*s.doc).clone();
+    let screw = doc.components.iter().find(|c| c.name == "Screw").map(|c| c.id).expect("component");
+    let placed: std::collections::BTreeSet<u64> = doc.occurrences.iter().filter(|o| o.component == screw).map(|o| o.id).collect();
+    doc.remove_occurrences(&placed);
+    doc.features.retain(|f| f.component != screw);
+    doc.components.retain(|c| c.id != screw);
+    assert!(doc.feature(pattern).is_some());
+
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).expect("saved design"));
+    placed_box_component(&mut s, "Nut");
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Nut"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30}));
+    assert_eq!(r["occurrences"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(placements_of(&s, "Nut"), 2);
+}
+
+fn pattern_copies(doc: &solidcraft_doc::Document, pattern: u64) -> Vec<u64> {
+    match doc.feature(pattern).map(|f| &f.kind) {
+        Some(solidcraft_doc::FeatureKind::Pattern { occurrences, .. }) => occurrences.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// Opens a design saved with a Pattern of components [Screw, Washer] of `count` whose Screw was
+/// deleted, as deleting it left the pattern before (still naming Screw and its copies), then
+/// refreshes three times. The Washer keeps the copies it had, with their ids, the pattern names
+/// only the Washer, and no copy is added or left outside the pattern.
+fn an_old_pattern_of_a_gone_and_a_kept_component_stays_put(count: usize) {
+    let mut s = Session::default();
+    placed_box_component(&mut s, "Screw");
+    placed_box_component(&mut s, "Washer");
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Screw", "Washer"], "dir1": [1, 0, 0], "count1": count, "spacing1": 30}));
+    let pattern = r["feature"].as_u64().expect("pattern feature");
+    let mut doc = (*s.doc).clone();
+    let id_of = |name: &str| doc.components.iter().find(|c| c.name == name).map(|c| c.id).expect("component");
+    let (screw, washer) = (id_of("Screw"), id_of("Washer"));
+    let component_of = |id: u64| doc.occurrences.iter().find(|o| o.id == id).map(|o| o.component);
+    let washer_copies: Vec<u64> = pattern_copies(&doc, pattern).into_iter().filter(|id| component_of(*id) == Some(washer)).collect();
+    let copies = count - 1;
+    assert_eq!(washer_copies.len(), copies);
+    assert_eq!(pattern_copies(&doc, pattern).len(), 2 * copies);
+    let placed: std::collections::BTreeSet<u64> = doc.occurrences.iter().filter(|o| o.component == screw).map(|o| o.id).collect();
+    doc.remove_occurrences(&placed);
+    doc.features.retain(|f| f.component != screw);
+    doc.components.retain(|c| c.id != screw);
+
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).expect("saved design"));
+    for refresh in 1..=3 {
+        s.refresh();
+        assert_eq!(pattern_copies(&s.doc, pattern), washer_copies, "refresh {refresh}");
+        assert_eq!(s.doc.occurrences.len(), copies + 1, "refresh {refresh}");
+    }
+    match s.doc.feature(pattern).map(|f| &f.kind) {
+        Some(solidcraft_doc::FeatureKind::Pattern { components, .. }) => assert_eq!(components, &[washer]),
+        other => panic!("the pattern must stay: {other:?}"),
+    }
+}
+
+/// Two copies per component: before, the Washer's copies got new ids on every refresh.
+#[test]
+fn an_old_pattern_of_three_with_a_gone_component_keeps_the_other_copies() {
+    an_old_pattern_of_a_gone_and_a_kept_component_stays_put(3);
+}
+
+/// One copy per component: before, the Washer's copy was left outside the pattern and another
+/// was added on every refresh.
+#[test]
+fn an_old_pattern_of_two_with_a_gone_component_keeps_the_other_copy() {
+    an_old_pattern_of_a_gone_and_a_kept_component_stays_put(2);
+}
+
+/// Three copies per component: before, both happened.
+#[test]
+fn an_old_pattern_of_four_with_a_gone_component_keeps_the_other_copies() {
+    an_old_pattern_of_a_gone_and_a_kept_component_stays_put(4);
+}
+
+/// A Pattern of two components keeps patterning the one left when the other is deleted, and
+/// still follows its count.
+#[test]
+fn deleting_one_of_two_patterned_components_keeps_the_pattern_of_the_other() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "2", "unit": ""}));
+    placed_box_component(&mut s, "Screw");
+    placed_box_component(&mut s, "Washer");
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Screw", "Washer"], "dir1": [1, 0, 0], "count1": "n", "spacing1": 30}));
+    let pattern = r["feature"].as_u64().expect("pattern feature");
+    assert_eq!((placements_of(&s, "Screw"), placements_of(&s, "Washer")), (2, 2));
+
+    run(&mut s, "component.delete", json!({"component": "Screw"}));
+    let washer = s.doc.components.iter().find(|c| c.name == "Washer").map(|c| c.id).expect("washer");
+    match s.doc.feature(pattern).map(|f| &f.kind) {
+        Some(solidcraft_doc::FeatureKind::Pattern { components, occurrences, .. }) => {
+            assert_eq!(components, &[washer]);
+            assert_eq!(occurrences.len(), 1);
+        }
+        other => panic!("the pattern must stay: {other:?}"),
+    }
+    assert_eq!(placements_of(&s, "Washer"), 2);
+    run(&mut s, "parameters.change", json!({"name": "n", "expression": "3"}));
+    assert_eq!(placements_of(&s, "Washer"), 3);
 }
 
 #[test]
@@ -5280,6 +5426,266 @@ fn pattern_of_a_draft_follows_its_face_after_an_edit() {
     assert!(rel(volume(&mut s), want) < 1e-6, "30 long: {} vs {want}", volume(&mut s));
 }
 
+/// #31010: a pattern or mirror of a Delete Face deletes the copied faces and heals the gap, as
+/// the Delete Face does, instead of failing with "DeleteFace1 cannot be patterned or mirrored
+/// yet". Holes of radius 3 go through a 100 x 40 x 10 plate at x = 20 and x = 80; deleting the
+/// first one's wall fills it (90π). The copy across x = 50, or 60 along x, fills the second.
+#[test]
+fn pattern_and_mirror_of_a_delete_face_delete_and_heal_the_copied_faces() {
+    let hole = PI * 9.0 * 10.0;
+    for (copy, params) in [
+        ("solid.mirror", json!({"features": ["DeleteFace1"], "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}})),
+        ("solid.pattern.rectangular", json!({"features": ["DeleteFace1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 60})),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Plate"}));
+        for x in [20, 80] {
+            run(&mut s, "solid.cylinder", json!({"base": [x, 20, -1], "radius": 3, "height": 12, "operation": "cut"}));
+        }
+        run(&mut s, "face.delete", json!({"faces": [[23, 20, 5]], "name": "DeleteFace1"}));
+        assert!(rel(volume(&mut s), 40000.0 - hole) < 1e-6, "{copy}: the source fills one hole: {}", volume(&mut s));
+        let r = run(&mut s, copy, params);
+        assert!(r["error"].is_null(), "{copy}: {r}");
+        assert!(rel(volume(&mut s), 40000.0) < 1e-6, "{copy}: {} vs 40000", volume(&mut s));
+    }
+}
+
+/// #31010: the copies of a Delete Face delete the faces where it found them when it ran. Widening
+/// both holes from radius 3 to 4 moves the first one's wall off its pick at x = 23; the copy 60
+/// along x deletes the second one's wall where it is now, not at x = 83, inside the bore.
+#[test]
+fn pattern_of_a_delete_face_follows_its_faces_after_an_edit() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"base": [20, 20, -1], "radius": 3, "height": 12, "operation": "cut", "name": "Hole1"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 60}));
+    run(&mut s, "face.delete", json!({"faces": [[23, 20, 5]], "name": "DeleteFace1"}));
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"features": ["DeleteFace1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 60}));
+    assert!(r["error"].is_null(), "{r}");
+    assert!(rel(volume(&mut s), 40000.0) < 1e-6, "radius 3: {}", volume(&mut s));
+    let r = run(&mut s, "timeline.edit", json!({"feature": "Hole1", "set": {"radius": "4 mm"}}));
+    assert!(r["error"].is_null(), "{r}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+    assert!(rel(volume(&mut s), 40000.0) < 1e-6, "radius 4: {}", volume(&mut s));
+}
+
+/// A 40 x 40 x 10 box centred on the Z axis, `Block` (made by `BlockBox`), whose +X face is
+/// deleted without healing (`DeleteFace1`) and replaced by a cap standing 2 out of it: the 40 x 10
+/// opening extruded 2 along x with a 45 deg taper inwards, to a 36 x 6 end, its own base deleted
+/// without healing, stitched into the box (`Stitch1`). No face of the cap lies in the plane of a
+/// face of the box. Block is a closed solid of 16000 + [`CAP`].
+fn block_with_a_cap_stitched_on() -> Session {
+    block_with_a_cap(2.0, None)
+}
+
+/// [`block_with_a_cap_stitched_on`] with a cap `depth` out of the box, and the Stitch's result
+/// named `result` when given.
+fn block_with_a_cap(depth: f64, result: Option<&str>) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Block", "name": "BlockBox"}));
+    run(&mut s, "face.delete", json!({"faces": [[20, 0, 5]], "heal": false, "name": "DeleteFace1"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": 20, "name": "Opening"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Opening", "distance": depth, "taper": -45, "operation": "new", "body_name": "Cap"}));
+    run(&mut s, "face.delete", json!({"faces": [[20, 0, 5]], "body": "Cap", "heal": false}));
+    let mut stitch = json!({"bodies": ["Block", "Cap"], "name": "Stitch1"});
+    if let Some(name) = result {
+        stitch["body_name"] = json!(name);
+    }
+    run(&mut s, "surface.stitch", stitch);
+    s
+}
+
+/// The volume of a cap `d` deep, by the prismatoid rule: its ends are 40 x 10 and
+/// (40 - 2d) x (10 - 2d), its middle (40 - d) x (10 - d).
+fn cap(d: f64) -> f64 {
+    d / 6.0 * (400.0 + (40.0 - 2.0 * d) * (10.0 - 2.0 * d) + 4.0 * (40.0 - d) * (10.0 - d))
+}
+
+/// The volume of the cap [`block_with_a_cap_stitched_on`] stitches on: 2 / 6 * (400 + 216 +
+/// 4 * 38 * 8) = 1832 / 3.
+const CAP: f64 = 1832.0 / 3.0;
+
+/// The volume of `Block`, and whether it is a closed solid, the only body.
+fn closed_block(s: &mut Session) -> (f64, bool) {
+    let m = run(s, "inspect.measure", json!({}));
+    let v = m["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+    let closed = m["body_count"] == 1 && s.world_state().unwrap().body("Block").is_some_and(|b| !b.body.is_surface());
+    (v, closed)
+}
+
+/// #31010: a mirror or circular pattern of a Delete Face and the Stitch that closes the gap again
+/// deletes the copied face and sews a copy of the stitched surfaces, as the Stitch found them,
+/// into the body: a cap on the +X face of a box, mirrored across YZ or turned about Z twice, stands
+/// on the -X face too; turned four times, on every side. Each cap adds 1832 / 3, and the box stays
+/// one closed solid. Before, these failed with "DeleteFace1 cannot be patterned or
+/// mirrored yet". Undo and redo, and a reopened design, give the same.
+#[test]
+fn mirror_and_circular_pattern_of_a_delete_face_and_a_stitch_sew_the_copied_surfaces_in() {
+    let features = json!(["DeleteFace1", "Stitch1"]);
+    let about_z = |count: u32| json!({"features": features, "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": count});
+    for (copy, params, caps) in [
+        ("solid.mirror", json!({"features": features, "plane": "YZ"}), 2.0),
+        ("solid.pattern.circular", about_z(2), 2.0),
+        ("solid.pattern.circular", about_z(4), 4.0),
+    ] {
+        let mut s = block_with_a_cap_stitched_on();
+        let (v, closed) = closed_block(&mut s);
+        assert!(closed && rel(v, 16000.0 + CAP) < 1e-6, "{copy}: the source makes {v} (closed: {closed})");
+        let r = run(&mut s, copy, params.clone());
+        assert!(r["error"].is_null() && r["warning"].is_null(), "{copy} {params}: {r}");
+        let want = 16000.0 + caps * CAP;
+        let (v, closed) = closed_block(&mut s);
+        assert!(closed && rel(v, want) < 1e-6, "{copy} {params}: {v} vs {want} (closed: {closed})");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(rel(volume(&mut s), 16000.0 + CAP) < 1e-6, "{copy} {params}: undone: {}", volume(&mut s));
+        run(&mut s, "edit.redo", json!({}));
+        let (v, closed) = closed_block(&mut s);
+        assert!(closed && rel(v, want) < 1e-6, "{copy} {params}: redone: {v} (closed: {closed})");
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let (v, closed) = closed_block(&mut reopened);
+        assert!(closed && rel(v, want) < 1e-6, "{copy} {params}: reopened: {v} (closed: {closed})");
+    }
+}
+
+/// #31010: a pattern of the box, its Delete Face and the Stitch builds the box again 60 along x and
+/// sews the copied cap into that copy, the body the copied Delete Face opened, not into Block.
+#[test]
+fn pattern_of_a_box_with_a_stitched_cap_sews_the_copy_into_the_copied_box() {
+    let mut s = block_with_a_cap_stitched_on();
+    let r = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["BlockBox", "DeleteFace1", "Stitch1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 60}),
+    );
+    assert!(r["error"].is_null() && r["warning"].is_null(), "{r}");
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 2, "{m}");
+    assert!(s.world_state().unwrap().bodies.iter().all(|b| !b.body.is_surface()), "both are closed solids");
+    let want = 2.0 * (16000.0 + CAP);
+    let v = m["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+    assert!(rel(v, want) < 1e-6, "{v} vs {want}");
+}
+
+/// The volume of body `name`, and whether it is a closed solid.
+fn closed_body(s: &Session, name: &str) -> (f64, bool) {
+    let st = s.model.state();
+    let Some(b) = st.body(name) else { return (f64::NAN, false) };
+    (b.measure().map_or(f64::NAN, |m| m.volume), !b.body.is_surface())
+}
+
+/// #31010: the copies of a Stitch that named its result (`Joined`) are sewn into that result, not
+/// into a body made later under the name of a body it sewed in. A 5 x 5 x 5 box named `Block`,
+/// made after `Block` was sewn into `Joined`, is left as it is (125), and Joined with a cap 4 deep
+/// on either side is one closed solid of 16000 + 2 * 2656 / 3, by a mirror across YZ or a circular
+/// pattern of 2 about Z. Before, the copies were sewn into the small Block, which they left open.
+/// The result is found the same way once it is renamed, whether the Stitch named it or not.
+#[test]
+fn copies_of_a_stitch_sew_into_its_result_not_a_later_body_of_a_sewn_name() {
+    let features = json!(["DeleteFace1", "Stitch1"]);
+    let mirror = json!({"features": features, "plane": "YZ"});
+    let circular = json!({"features": features, "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": 2});
+    let want = 16000.0 + 2.0 * cap(4.0);
+    assert!(rel(want, 17770.0 + 2.0 / 3.0) < 1e-12);
+    // (the Stitch's result name, a rename of the result after it, the copy)
+    let cases = [
+        (Some("Joined"), None, ("solid.mirror", mirror.clone())),
+        (Some("Joined"), None, ("solid.pattern.circular", circular.clone())),
+        (Some("Joined"), Some("Shell"), ("solid.mirror", mirror.clone())),
+        (None, Some("Shell"), ("solid.mirror", mirror.clone())),
+        (None, Some("Shell"), ("solid.pattern.circular", circular)),
+    ];
+    for (named, renamed, (copy, params)) in cases {
+        let case = format!("{named:?} renamed {renamed:?}, {copy}");
+        let mut s = block_with_a_cap(4.0, named);
+        let mut result = named.unwrap_or("Block").to_string();
+        if let Some(new) = renamed {
+            run(&mut s, "body.rename", json!({"body": result, "name": new}));
+            result = new.to_string();
+        }
+        let later = named.is_some();
+        if later {
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "body_name": "Block"}));
+        }
+        let (v, closed) = closed_body(&s, &result);
+        assert!(closed && rel(v, 16000.0 + cap(4.0)) < 1e-6, "{case}: the source makes {v} (closed: {closed})");
+        let r = run(&mut s, copy, params);
+        assert!(r["error"].is_null() && r["warning"].is_null(), "{case}: {r}");
+        let (v, closed) = closed_body(&s, &result);
+        assert!(closed && rel(v, want) < 1e-6, "{case}: {result} is {v} vs {want} (closed: {closed})");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], if later { 2 } else { 1 }, "{case}: {m}");
+        if later {
+            let (v, closed) = closed_body(&s, "Block");
+            assert!(closed && rel(v, 125.0) < 1e-9, "{case}: the later Block is {v} (closed: {closed})");
+        }
+    }
+}
+
+/// #31010: the pattern window marks each copy of a Stitch at the middle of the Stitch's result,
+/// found as the copies find it: a Stitch that named its result `Joined` is marked there, not at a
+/// box made later under the name of the body it sewed in (`Block`, at x = 100..105). Joined, with
+/// its cap 4 deep, spans x = -20..24: its middle is at x = 2, so the copies 60 and 120 along x are
+/// marked at x = 62 and 122; the Delete Face's at its face, x = 80 and 140.
+#[test]
+fn pattern_markers_of_a_stitch_that_named_its_result_mark_that_result() {
+    let mut s = block_with_a_cap(4.0, Some("Joined"));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "body_name": "Block"}));
+    let params = json!({"features": ["DeleteFace1", "Stitch1"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 60});
+    let markers = s.pattern_markers("solid.pattern.rectangular", &params).unwrap();
+    let mut at: Vec<[i64; 3]> = markers.iter().map(|m| m.positions[0]).map(|p| [p.x, p.y, p.z].map(|c| (c * 1000.0).round() as i64)).collect();
+    at.sort_unstable();
+    assert_eq!(at, [[62000, 0, 5000], [80000, 0, 5000], [122000, 0, 5000], [140000, 0, 5000]], "{markers:?}");
+}
+
+/// #31010: the other surface features of the issue are still refused by a mirror and a pattern,
+/// each saying which feature cannot be copied yet: Surface Loft, Split Face, Remove and Boundary
+/// Surface. The features are the issue's flat corner on a 40 x 40 x 10 block.
+#[test]
+fn mirror_and_pattern_still_refuse_the_other_surface_features() {
+    let mut s = Session::default();
+    let script = [
+        ("solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Block"})),
+        ("sketch.create3d", json!({"name": "FenceLines"})),
+        ("sketch.line3d", json!({"points": [[21, -21, 6], [21, 21, 6]]})),
+        ("sketch.line3d", json!({"points": [[16, -21, 11], [16, 21, 11]]})),
+        ("sketch.finish", json!({})),
+        (
+            "surface.loft",
+            json!({"sections": [{"sketch": "FenceLines", "curves": ["w1"]}, {"sketch": "FenceLines", "curves": ["w2"]}], "body_name": "Fence"}),
+        ),
+        (
+            "solid.split_face",
+            json!({"body": "Block", "faces": [[20, 0, 5], [0, 0, 10], [0, 20, 5], [0, -20, 5]], "tool": {"body": "Fence", "point": [18.5, 0, 8.5]}}),
+        ),
+        ("solid.remove", json!({"bodies": ["Fence"]})),
+        ("face.delete", json!({"body": "Block", "faces": [[20, 0, 8.5], [18.5, 0, 10], [19.5, 20, 9.5], [19.5, -20, 9.5]], "heal": false})),
+        ("sketch.create3d", json!({"name": "PatchEdges"})),
+        ("sketch.line3d", json!({"points": [[20, -20, 7], [20, 20, 7]]})),
+        ("sketch.line3d", json!({"points": [[17, -20, 10], [17, 20, 10]]})),
+        ("sketch.finish", json!({})),
+        ("surface.boundary", json!({"sketch": "PatchEdges", "u": ["w1", "w2"], "body_name": "Patch"})),
+        ("surface.stitch", json!({"bodies": ["Block", "Patch"]})),
+    ];
+    for (command, params) in script {
+        run(&mut s, command, params);
+    }
+    let (v, closed) = closed_block(&mut s);
+    assert!(closed && rel(v, 15820.0) < 1e-6, "the flat corner: {v} (closed: {closed})");
+    let features = s.doc.features.len();
+    for name in ["SurfaceLoft1", "SplitFace1", "Remove1", "Boundary1"] {
+        for (copy, params) in [
+            ("solid.mirror", json!({"features": [name], "plane": "YZ"})),
+            ("solid.pattern.circular", json!({"features": [name], "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": 2})),
+        ] {
+            let error = s.execute(copy, &params).map(|_| ()).unwrap_err().to_string();
+            assert!(error.contains(&format!("{name} cannot be patterned or mirrored yet")), "{copy} of {name}: {error}");
+            assert_eq!(s.doc.features.len(), features, "{copy} of {name}: the refused copy is not left in the timeline");
+        }
+    }
+}
+
 /// #13278: a mirror of a Thread repeats it on the mirrored hole, whether the hole was mirrored
 /// earlier or is mirrored together with the thread.
 #[test]
@@ -5349,8 +5755,8 @@ fn copies_of_a_tapped_hole_are_threaded() {
             assert_eq!(s.world_state().unwrap().threads.len(), 2, "the hole's thread and its one cutting copy's");
         }
     }
-    // A copy over a 3 mm thick step has a wall shorter than the thread depth: it is drilled, left
-    // unthreaded with a warning, and the pattern still evaluates.
+    // A copy over a 3 mm thick step has a wall shorter than the thread depth: it is drilled,
+    // threaded along its whole wall with a warning (#30844), and the pattern still evaluates.
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 12, "body_name": "Block"}));
     run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 9, "corner": [20, 0, 3], "operation": "cut"}));
@@ -5358,22 +5764,22 @@ fn copies_of_a_tapped_hole_are_threaded() {
     run(&mut s, "solid.hole", hole);
     let r = run(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20}));
     assert!(r["error"].is_null(), "{r}");
-    assert!(r.to_string().contains("1 hole copies are not threaded"), "{r}");
-    assert_eq!(s.world_state().unwrap().threads.len(), 1, "only the original hole's thread");
+    assert!(r.to_string().contains("thread depth 6 mm is longer than the 3 mm wall; threaded along the whole wall"), "{r}");
+    assert!(!r.to_string().contains("not threaded"), "{r}");
+    assert_eq!(s.world_state().unwrap().threads.len(), 2, "the original hole's thread and its copy's");
 }
 
-/// #27215: a tapped hole drilled over a bore that is already there removes nothing. When that
-/// bore's wall cannot take the thread the hole is left unthreaded, and it says so, as the copies
-/// of a tapped hole do.
+/// #27215: a tapped hole drilled over a bore that is already there removes nothing, and says so.
+/// A thread depth longer than that bore's wall threads the whole wall and says so too (#30844).
 #[test]
-fn a_tapped_hole_that_removes_nothing_says_when_its_thread_is_skipped() {
+fn a_tapped_hole_that_removes_nothing_says_so_and_threads_the_bore_there_is() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 12, "body_name": "Block"}));
     // The bore: 10 mm deep, threaded 6 mm down its wall.
     run(&mut s, "solid.hole", json!({"position": [10, 15, 12], "thread": "M4", "depth": 10, "thread_depth": 6, "modeled": false, "name": "Bore"}));
     assert_eq!(s.world_state().unwrap().threads.len(), 1, "the bore's thread");
     // A tapped hole over the same bore: it removes nothing, and asks for 20 mm of thread on a
-    // wall 10 mm long, so its thread is skipped and the hole is left as the bore was.
+    // wall 10 mm long, so it threads the whole wall.
     let r = run(
         &mut s,
         "solid.hole",
@@ -5381,14 +5787,16 @@ fn a_tapped_hole_that_removes_nothing_says_when_its_thread_is_skipped() {
     );
     assert!(r["error"].is_null(), "{r}");
     assert!(r.to_string().contains("the hole removes no material"), "{r}");
-    assert!(r.to_string().contains("the hole is not threaded: its wall cannot take the thread"), "{r}");
-    assert_eq!(s.world_state().unwrap().threads.len(), 1, "the second hole adds no thread");
+    assert!(r.to_string().contains("thread depth 20 mm is longer than the 10 mm wall; threaded along the whole wall"), "{r}");
+    assert!(!r.to_string().contains("not threaded"), "{r}");
+    assert_eq!(s.world_state().unwrap().threads.len(), 2, "the second hole threads the whole bore");
 }
 
-/// #27509: a Hole feature with several spots, one over a bore whose wall cannot take the thread,
-/// says how many of its holes are left unthreaded, not that the whole feature is.
+/// #27509: a Hole feature with several spots over bores that are already there says how many of
+/// its holes remove no material. A spot whose wall is shorter than the thread depth is threaded
+/// along that whole wall, with a warning (#30844).
 #[test]
-fn a_multi_spot_tapped_hole_counts_the_spots_whose_thread_is_skipped() {
+fn a_multi_spot_tapped_hole_threads_a_short_wall_with_a_warning() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 12, "body_name": "Block"}));
     // The right half is a step only 3 mm thick.
@@ -5400,15 +5808,17 @@ fn a_multi_spot_tapped_hole_counts_the_spots_whose_thread_is_skipped() {
     run(&mut s, "sketch.finish", json!({}));
     // A bore through the 12 mm part and one through the 3 mm step.
     run(&mut s, "solid.hole", json!({"sketch": "Pts", "points": ["a", "b"], "direction": [0, 0, -1], "diameter": 3.3, "depth": 40, "name": "Bores"}));
-    // Drilled 10 mm it removes nothing. 6 mm of thread: the thick wall takes it, the step's does not.
+    // Drilled 10 mm it removes nothing. 6 mm of thread: the thick wall takes it, the step's 3 mm
+    // wall is threaded whole.
     let r = run(
         &mut s,
         "solid.hole",
         json!({"sketch": "Pts", "points": ["a", "b"], "direction": [0, 0, -1], "diameter": 3.3, "thread": "M4", "depth": 10, "thread_depth": 6, "modeled": false, "name": "Tapped"}),
     );
     assert!(r["error"].is_null(), "{r}");
-    assert!(r.to_string().contains("1 of 2 holes are not threaded: their walls cannot take the thread"), "{r}");
-    assert!(!r.to_string().contains("the hole is not threaded"), "{r}");
+    assert!(r.to_string().contains("2 of 2 holes remove no material"), "{r}");
+    assert!(r.to_string().contains("thread depth 6 mm is longer than the 3 mm wall; threaded along the whole wall"), "{r}");
+    assert!(!r.to_string().contains("not threaded"), "{r}");
 }
 
 /// #23252: a pattern of a body carries the cosmetic threads already present on that body.

@@ -33,7 +33,9 @@
 //! a first derivative jumps, the curve turns a corner on it ([`KnotLines::of_trace`],
 //! `intersect::surface_intersector`, `corner_at_stall`; #18488). There a surface of
 //! extrusion has the lines of its B-spline base, whose knots in the profile's direction
-//! are the profile's. The marcher takes only the lines where a derivative jumps
+//! are the profile's, and a surface of revolution the base's lines in the profile's
+//! direction only: the base's knots in the sweep direction are those of its circle's
+//! arcs, not the surface's. The marcher takes only the lines where a derivative jumps
 //! ([`KnotLines::jumps_at`]); "Smooth lines only" below is the drop's rule.
 //!
 //! **On a line.** A parameter within the kernel's parameter zero ([`EFF_ZERO_PARAM`]) of
@@ -187,15 +189,28 @@ impl KnotLines {
     }
 
     /// The lines of `surface` inside `uv_domain` where a surface/surface trace may turn a
-    /// corner (module docs): those of [`KnotLines::of`], and for a surface of extrusion
-    /// those of its B-spline base, from which it is evaluated (#18488).
+    /// corner (module docs): those of [`KnotLines::of`]; for a surface of extrusion those
+    /// of its B-spline base, from which it is evaluated; for a surface of revolution those
+    /// of its base in the profile's direction (#18488).
     ///
     /// # Errors
     ///
-    /// As [`KnotLines::of`].
-    pub fn of_trace(surface: &Surface, uv_domain: &Extent2d) -> Result<Self> {
+    /// As [`KnotLines::of`], and those of making a revolution's base NURB.
+    pub fn of_trace(k: &Kernel, surface: &Surface, uv_domain: &Extent2d) -> Result<Self> {
         match surface.kind() {
             SurfaceKind::SurfOfExtrusion(e) => Self::of_net(e.base(), uv_domain),
+            SurfaceKind::SurfOfRevolution(r) => {
+                let mut lines = Self::of_net(surface.analytic_base_with_nurb(k)?, uv_domain)?;
+                // the sweep circle's arc ends are no lines of the surface: a line there,
+                // the nearest ahead, would hide the profile's (`ahead_within_zero`); the
+                // profile runs in v, or in u with `swap_uv` (`gen_dir_param_extent`)
+                if r.swap_uv() {
+                    lines.v.clear();
+                } else {
+                    lines.u.clear();
+                }
+                Ok(lines)
+            }
             _ => Self::of(surface, uv_domain),
         }
     }
@@ -589,7 +604,7 @@ mod tests {
         let whole = Extent2d::from_bounds(0.0, 0.0, 4.0, 2.0);
         let flat = patch(0.0, true);
         let lines = KnotLines::of(&flat, &whole).unwrap();
-        assert_eq!(KnotLines::of_trace(&flat, &whole).unwrap(), lines);
+        assert_eq!(KnotLines::of_trace(&k, &flat, &whole).unwrap(), lines);
         let p = |x: f64, y: f64| Point2::new(x, y);
         let ahead = |from: Point2, x: f64, y: f64| lines.ahead_within_zero(from, Vec2::new(x, y));
         assert_eq!(ahead(p(1.0 - 1e-9, 0.4), 1.0, 0.2), Some(U_LINE));

@@ -4986,7 +4986,24 @@ impl Session {
                 if keep {
                     continue;
                 }
-                let why = k.report.failure(|f| format!("its constraints would conflict ({f})"));
+                // The solve names the constraints it gave up on, which may take in ones the
+                // conflict does not need: the dimensions the value changed, with the constraints
+                // they conflict with (as a refused edit names them), when that set can be found.
+                let mut report = k.report.clone();
+                let now = own_values(&k.sketch);
+                let changed: Vec<String> = k
+                    .sketch
+                    .constraints
+                    .iter()
+                    .filter(|c| now.get(&c.id).is_some_and(|v| before.get(&c.id) != Some(v)))
+                    .map(|c| c.id.clone())
+                    .collect();
+                let probed = if changed.is_empty() { Vec::new() } else { cmd::conflict_probe(&k.sketch, &changed) };
+                if !probed.is_empty() && report.folded.is_empty() {
+                    report.failing =
+                        k.sketch.constraints.iter().filter(|c| changed.contains(&c.id) || probed.contains(&c.id)).map(|c| c.id.clone()).collect();
+                }
+                let why = report.failure(|f| format!("its constraints would conflict ({f})"));
                 return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", r.name)));
             }
             if let Some(w) = k.report.wires.as_ref().filter(|w| !w.ok && wires_held.contains(&r.id)) {
@@ -5237,6 +5254,9 @@ impl Session {
             }
             _ => None,
         };
+        // With the history rolled back the features after the marker are not built: a suppress
+        // checks them on the whole history, as a delete does (#3471).
+        let rolled_back_before = (spec.id == "timeline.suppress" && self.doc.marker.is_some()).then(|| (self.doc.clone(), self.model.clone()));
         // Before anything changes: a refusal leaves the session exactly as it was.
         let form_before = (spec.id.starts_with("form.")
             && !matches!(spec.id, "form.prototype.inspect" | "form.prototype.validate" | "form.blend.export"))
@@ -5567,7 +5587,12 @@ impl Session {
                     self.trim_undo_history();
                     self.redo.retain(|step| step.part != part);
                 }
-                if let Some(worked) = working_before.filter(|worked| !worked.is_empty()) {
+                if let Some((before_doc, before)) = &rolled_back_before {
+                    let failing = cmd::newly_failing_in_history(self, before_doc, before);
+                    if !failing.is_empty() {
+                        v["failing"] = serde_json::json!(failing);
+                    }
+                } else if let Some(worked) = working_before.filter(|worked| !worked.is_empty()) {
                     let failing = cmd::newly_failing_features(self, &worked);
                     if !failing.is_empty() {
                         v["failing"] = serde_json::json!(failing);

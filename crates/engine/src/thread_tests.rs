@@ -639,6 +639,32 @@ fn a_modelled_tapped_hole_sets_its_wall_to_the_threads_minor_diameter() {
     }
 }
 
+/// #27457: a countersunk hole with a modelled thread is made at the thread's own drill size, its
+/// wall set to the minor diameter beside the countersink's cone: it was refused from M3 to M8
+/// ("its surface opens across its seam"). It is the solid made by the same hole drilled at the
+/// basic minor diameter, d - 1.082532 P (ISO 724), whose wall needs no move.
+#[test]
+fn a_countersunk_hole_with_a_modelled_thread_is_made_at_its_drill_size() {
+    for (size, minor, head) in [("M3", 3.0 - 0.541266, 6.5), ("M5", 5.0 - 0.8660254, 10.0), ("M8", 8.0 - 1.353165, 15.0)] {
+        let made = |diameter: Option<f64>| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 34, "width": 20, "height": 12, "body_name": "Plate"}));
+            let mut hole = json!({"position": [17, 10, 12], "direction": [0, 0, -1], "type": "countersink", "cs_angle": "90 deg",
+                "cs_diameter": head, "depth": 10, "thread": size, "modeled": true});
+            if let Some(d) = diameter {
+                hole["diameter"] = json!(d);
+            }
+            run(&mut s, "solid.hole", hole);
+            assert!(s.model.state().body("Plate").unwrap().body.validity().is_empty(), "{size} {diameter:?}");
+            let across = across_crests(&s, "Plate");
+            assert!((across - minor).abs() < 1e-6, "{size} {diameter:?}: {across} mm across the crests, not {minor}");
+            exact_volume(&s, "Plate")
+        };
+        let (drilled, sized) = (made(None), made(Some(minor)));
+        assert!((drilled - sized).abs() < 1e-6 * sized, "{size}: {drilled} vs {sized} mm3");
+    }
+}
+
 /// A modelled tapped hole's groove is cut with continuous flanks, as a Thread feature cuts one:
 /// the flank is one face along the whole thread, not one per half turn. An M8 tapped through a
 /// 20 mm plate has the faces, and the volume, of the same thread cut by the Thread command in a
@@ -836,7 +862,7 @@ fn tapped_thread_depth_rejects_invalid_or_excessive_values_atomically() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10}));
     let before = s.doc.to_json();
-    for depth in [json!(0), json!(-1), json!(20), json!(true), json!(""), json!("NaN mm"), json!("1e999 mm"), json!("3 deg")] {
+    for depth in [json!(0), json!(-1), json!(true), json!(""), json!("NaN mm"), json!("1e999 mm"), json!("3 deg")] {
         let result = s.execute("solid.hole", &json!({"position":[10,10,10],"thread":"M6","depth":8,"thread_depth":depth}));
         assert!(result.is_err(), "invalid thread depth {depth}: {result:?}");
         assert_eq!(s.doc.to_json(), before);
@@ -844,6 +870,58 @@ fn tapped_thread_depth_rejects_invalid_or_excessive_values_atomically() {
     }
     assert!(s.execute("solid.hole", &json!({"position":[10,10,10],"diameter":5,"thread_depth":3})).is_err());
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// A thread deeper than its wall still builds, cosmetic or modelled: it threads the whole wall, as
+/// a thread of the wall's own length does, and the hole warns of it (#30844). A hole across a slot
+/// has its wall at 0..10 and 15..25 mm from the entry, so a depth that ends in the slot runs past
+/// the wall it reaches.
+#[test]
+fn a_thread_deeper_than_its_wall_threads_the_whole_wall_with_a_warning() {
+    let plate = |depth: f64, modeled: bool| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":40,"width":40,"height":5,"body_name":"Part"}));
+        let made = run(&mut s, "solid.hole", json!({"position":[20,20,5],"thread":"M8","thread_depth":depth,"modeled":modeled}));
+        (s, made)
+    };
+    let slotted = |depth: f64, modeled: bool| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":30,"width":30,"height":40,"body_name":"Part"}));
+        run(&mut s, "solid.box", json!({"corner":[-1,-1,25],"length":32,"width":21,"height":5,"operation":"cut","targets":["Part"]}));
+        let made = run(
+            &mut s,
+            "solid.hole",
+            json!({"position":[15,10,40],"direction":[0,0,-1],"thread":"M4","depth":25,"thread_depth":depth,"modeled":modeled}),
+        );
+        (s, made)
+    };
+    for modeled in [false, true] {
+        for (build, past, wall, warning) in [
+            (
+                &plate as &dyn Fn(f64, bool) -> (Session, Value),
+                20.0,
+                5.0,
+                "thread depth 20 mm is longer than the 5 mm wall; threaded along the whole wall",
+            ),
+            (&slotted, 12.0, 10.0, "thread depth 12 mm is longer than the 10 mm wall; threaded along the whole wall"),
+        ] {
+            let (mut deep, made) = build(past, modeled);
+            assert_eq!(made["warning"].as_str(), Some(warning), "modeled {modeled}: {made}");
+            let (mut fits, made) = build(wall, modeled);
+            assert!(made["warning"].is_null(), "modeled {modeled}: {made}");
+            if modeled {
+                assert_eq!(deep.model.state().modelled_threads.values().flatten().count(), 1, "{warning}");
+                let (a, b) = (volume(&mut deep, "Part"), volume(&mut fits, "Part"));
+                assert!(a > 0.0 && (a - b).abs() < a * 1e-9, "{warning}: {a} vs {b}");
+            } else {
+                let spans = |s: &Session| s.model.state().threads.iter().map(|t| (t.start, t.end)).collect::<Vec<_>>();
+                let (a, b) = (spans(&deep), spans(&fits));
+                assert_eq!(a.len(), 1, "{warning}: {a:?}");
+                assert!(a.iter().zip(&b).all(|(x, y)| (x.0 - y.0).abs() < 1e-9 && (x.1 - y.1).abs() < 1e-9), "{warning}: {a:?} vs {b:?}");
+                assert_eq!(a.len(), b.len(), "{warning}");
+            }
+        }
+    }
 }
 
 /// Keep the original 48-station reproduction of the shell error even though new fine
@@ -1381,7 +1459,7 @@ fn a_chamfer_on_a_threaded_holes_rim_is_the_countersink_of_the_bore_before_the_t
         let (st, ost) = (s.model.state(), oracle.model.state());
         let (body, cut) = (&st.body("Block").unwrap().body, &ost.body("Block").unwrap().body);
         same_faces(body, cut, &format!("d {d}"));
-        assert!(solidcraft_kernel::failing_check(body).unwrap().is_none(), "d {d}: the chamfered block fails the check");
+        assert!(solidcraft_kernel::failing_check(body).unwrap().passed(), "d {d}: the chamfered block fails the check");
         assert_eq!(faces_inside_the_countersink(&s, "Block", r + d, 1e-3), Vec::<u32>::new(), "d {d}");
     }
 }
@@ -1416,7 +1494,7 @@ fn a_chamfer_on_a_threaded_bosss_rim_is_the_shafts_chamfer_before_the_thread() {
         let (st, ost) = (s.model.state(), oracle.model.state());
         let (body, cut) = (&st.body("Boss").unwrap().body, &ost.body("Boss").unwrap().body);
         same_faces(body, cut, &format!("boss d {d}"));
-        assert!(solidcraft_kernel::failing_check(body).unwrap().is_none(), "d {d}: the chamfered boss fails the check");
+        assert!(solidcraft_kernel::failing_check(body).unwrap().passed(), "d {d}: the chamfered boss fails the check");
     }
 }
 
@@ -1460,7 +1538,7 @@ fn a_chamfer_on_a_threaded_holes_rim_off_the_origin_is_its_own_countersink() {
     let (st, ost) = (s.model.state(), oracle.model.state());
     let (body, cut) = (&st.body("Block").unwrap().body, &ost.body("Block").unwrap().body);
     same_faces(body, cut, "rim off the origin");
-    assert!(solidcraft_kernel::failing_check(body).unwrap().is_none(), "the chamfered block fails the check");
+    assert!(solidcraft_kernel::failing_check(body).unwrap().passed(), "the chamfered block fails the check");
 }
 
 /// An M10 bolt 30 long threaded over its whole length, `extra` its Thread's own options: the
@@ -1515,7 +1593,7 @@ fn an_m10_bolts_end_chamfer_trims_its_thread_by_one_construction() {
         let (st, ost) = (s.model.state(), oracle.model.state());
         let (body, cut) = (&st.body("Bolt").unwrap().body, &ost.body("Bolt").unwrap().body);
         same_faces(body, cut, what);
-        assert!(solidcraft_kernel::failing_check(body).unwrap().is_none(), "{what}: the bolt fails the check");
+        assert!(solidcraft_kernel::failing_check(body).unwrap().passed(), "{what}: the bolt fails the check");
     }
 }
 
@@ -1545,7 +1623,7 @@ fn an_m10_tapped_holes_entry_chamfer_trims_its_thread_by_one_construction() {
         let (st, ost) = (s.model.state(), oracle.model.state());
         let (body, cut) = (&st.body("Block").unwrap().body, &ost.body("Block").unwrap().body);
         same_faces(body, cut, what);
-        assert!(solidcraft_kernel::failing_check(body).unwrap().is_none(), "{what}: the block fails the check");
+        assert!(solidcraft_kernel::failing_check(body).unwrap().passed(), "{what}: the block fails the check");
         assert_eq!(faces_inside_the_countersink(s, "Block", r + d, 1e-3), Vec::<u32>::new(), "{what}");
     }
 }
@@ -1586,7 +1664,7 @@ fn a_chamfer_after_a_thread_past_its_grooves_square_end_is_the_countersink() {
     assert!(((plain - got) - (plain - want)).abs() < 1e-5 * (plain - want), "the chamfer leaves {got}, the countersink {want}");
     let ring = PI * d * d * (r + d / 3.0);
     assert!(plain - got > 0.0 && plain - got <= ring * (1.0 + 1e-6), "took off {}, the ring {ring}", plain - got);
-    assert!(solidcraft_kernel::failing_check(&s.model.state().body("Lid").unwrap().body).unwrap().is_none());
+    assert!(solidcraft_kernel::failing_check(&s.model.state().body("Lid").unwrap().body).unwrap().passed());
 }
 
 /// A chamfer on #12993's tapped hole too large for the top face, 10 mm (its foot r + 10 = 15.05
@@ -1625,7 +1703,7 @@ fn a_threaded_rims_chamfer_below_a_counterbore_does_not_notch_its_wall() {
     let oracle = countersunk_at(block(), [0.0, 0.0, 25.0], 1.0, r + d, 0.1);
     let (got, want) = (exact_volume(&s, "Block"), exact_volume(&oracle, "Block"));
     assert!(((plain - got) - (plain - want)).abs() < 1e-5 * (plain - want), "the chamfer leaves {got}, the countersink {want}");
-    assert!(solidcraft_kernel::failing_check(&s.model.state().body("Block").unwrap().body).unwrap().is_none());
+    assert!(solidcraft_kernel::failing_check(&s.model.state().body("Block").unwrap().body).unwrap().passed());
     // the largest that fits is where the margin's reach r + 1.125 d meets the wall at 6.2:
     // (6.2 - 5.0528) / 1.125 = 1.0197
     let e = chamfer_refused(&mut block(), [0.0, 5.1, 25.0], 1.1, "d 1.1 below the counterbore");
