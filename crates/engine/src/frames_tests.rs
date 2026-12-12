@@ -1274,6 +1274,25 @@ fn a_hole_picked_on_a_turned_part_drills_it_past_other_parts_frames() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A hole picked on a part moved and turned in the assembly, drilled To Object to a point given in
+/// the world as the pick is, with the part, the root or another component active (the moves
+/// captured or not): it stops at that point, 7 mm into the 10 mm block, as on the part left where
+/// it was. The point was read in the part's own frame, missed the part, and the hole went through.
+#[test]
+fn a_hole_to_a_point_on_a_moved_and_turned_part_stops_there() {
+    let block = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Block"}));
+    };
+    let want = std::f64::consts::PI * 4.0 * 7.0;
+    for placing in PLACINGS {
+        let (mut s, frame) = turned_part(block, true, placing);
+        let v0 = body_volume(&s, "Block");
+        run(&mut s, "solid.hole", json!({"position": shown(&frame, 15.0, 10.0, 10.0), "diameter": 4, "to": shown(&frame, 15.0, 10.0, 3.0)}));
+        let cut = v0 - body_volume(&s, "Block");
+        assert!((cut - want).abs() < 1e-3, "{placing:?}: cut {cut}, want {want}");
+    }
+}
+
 /// Cap is turned 180° about Z and moved 10 mm along -X: its (x, y, z) is shown at (-x - 10, -y, z).
 #[test]
 fn a_hole_by_reference_edges_on_a_turned_part_finds_its_edges() {
