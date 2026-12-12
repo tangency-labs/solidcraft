@@ -1,0 +1,1 @@
+offset: rounds put back beside a moved face build equal-radius corners with a constant law instead of flipping on rounding at opposite_rad == r (#30530)

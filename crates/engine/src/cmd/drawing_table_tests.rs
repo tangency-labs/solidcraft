@@ -762,6 +762,25 @@ fn hardware_rows_multiply_by_the_quantity_of_the_part() {
     assert_eq!((rows[1].0.as_str(), rows[1].4.as_str()), ("hardware:flush-nut.m5", "2"), "{rows:?}");
 }
 
+/// A part typed as 4 pieces a placement (`bom_quantity`) is four plates, each with its nuts: the
+/// hardware rows count 4 per placement, not 1. A length or a part fraction of a piece counts one.
+#[test]
+fn hardware_rows_multiply_by_the_typed_pieces_of_the_part() {
+    let mut s = sheet_part();
+    fit(&mut s, json!({"kind": "flush_nut", "thread": "M5", "position": [20, 30, 2]}));
+    fit(&mut s, json!({"kind": "flush_nut", "thread": "M5", "position": [80, 30, 2]}));
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    let nuts = |s: &mut Session, quantity: &str| {
+        s.execute("component.metadata.set", &json!({"component": "Plate", "bom_quantity": quantity})).unwrap();
+        listed_rows(s, true).into_iter().find(|r| r.0 == "hardware:flush-nut.m5").map(|r| r.4)
+    };
+    assert_eq!(nuts(&mut s, "4").as_deref(), Some("8"), "4 plates of 2 nuts");
+    s.execute("occurrence.copy", &json!({"component": "Plate", "translate": [0, 100, 0]})).unwrap();
+    assert_eq!(nuts(&mut s, "4").as_deref(), Some("16"), "2 placements of 4 plates of 2 nuts");
+    assert_eq!(nuts(&mut s, "2.5").as_deref(), Some("4"), "a part fraction: each placement one plate");
+    assert_eq!(nuts(&mut s, "1500 mm").as_deref(), Some("4"), "a length: each placement one plate");
+}
+
 /// A new parts list shows its hardware rows; a saved list without the flag does not, and saves no flag.
 #[test]
 fn a_new_parts_list_shows_hardware_and_an_old_one_does_not() {

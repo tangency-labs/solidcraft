@@ -72,6 +72,10 @@ enum K {
     /// A plane object for a new sketch or canvas (or a mirror's copies): into the active
     /// component's frame.
     HerePlane,
+    /// A direction `[x, y, z]` for the sketch being made or edited (an isoparametric curve's):
+    /// turned into that sketch's component frame, as its `Here` points go. A direction by name
+    /// (`u`, `v`, `sketch`, `curve`) stays as it is.
+    HereDir,
 }
 
 use K::*;
@@ -176,6 +180,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // frame itself: a pick mapped into the frame of the body under it would put the two ends
         // in different frames when they lie on separately placed components.
         "solid.align" => &[("bodies", Body)],
+        // Midsurface finds its own pairs of faces in the solid's frame: picked pairs go there,
+        // and the command is not taken whole into the active component's frame on top.
+        "surface.midsurface" => &[("pairs", Picks), ("exclude", Picks), ("body", Body)],
         // A mirror keeps the placement its bodies were picked at (`cmd::features::placed_bodies`);
         // its plane is in the active component, where the copies go.
         "solid.mirror" => &[("plane", HerePlane)],
@@ -209,7 +216,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "canvas.decal" => &[("at", Make)],
         "canvas.insert" => &[("plane", HerePlane), ("at", Make)],
         "sketch.project" | "sketch.intersect" | "sketch.include_3d" | "sketch.repair_link" => &[("refs", Here), ("ref", Here)],
-        "sketch.project_to_surface" | "sketch.isoparametric_curve" => &[("face", Here)],
+        "sketch.project_to_surface" | "sketch.isoparametric_curve" => &[("face", Here), ("direction", HereDir)],
         "sketch.intersection_curve" => &[("a", Here), ("b", Here)],
         // A fastener's `at` picks locate host occurrences and feed joint.create in world
         // coordinates. Only free placement belongs in the active component's frame.
@@ -1896,6 +1903,10 @@ fn map_local_with_input(
                 Make => m.make(v),
                 SheetPoints => m.sheet_points(v, body.as_deref()),
                 ActiveDir => m.active_dir(v),
+                HereDir => {
+                    let frame = m.f.sketch;
+                    m.local_dir(&frame, v)
+                }
                 Dir => m.dir(v),
                 // An axis holding expressions (#18822), as `[x, y, z]` or `{x, y, z}`, turns with
                 // the frame and stays expressions; an axis named X, Y or Z turns like the unit

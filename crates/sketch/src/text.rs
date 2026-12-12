@@ -1094,7 +1094,7 @@ mod tests {
         let region =
             solidcraft_kernel::api::record::Region2 { outer: solidcraft_kernel::api::record::Loop2 { segs: ob.loops.remove(0) }, holes: vec![] };
         let body = solidcraft_kernel::extrude_planar_regions(&solidcraft_kernel::api::record::Plane::XY, &[region], 0.0, 3.0).unwrap();
-        assert!(solidcraft_kernel::failing_check(&body).unwrap().is_none());
+        assert!(solidcraft_kernel::failing_check(&body).unwrap().passed());
         // A larger excursion must remain a cubic, even with a reversed handle.
         ob.cur = Vec2::ZERO;
         ob.cubic(v(-4.0, -1.0), v(12.0, 0.0), v(12.0, 0.0));
@@ -1136,7 +1136,7 @@ mod tests {
             solidcraft_kernel::api::record::Region2 { outer: solidcraft_kernel::api::record::Loop2 { segs: ob.loops.remove(0) }, holes: vec![] };
         let body = solidcraft_kernel::extrude_planar_regions(&solidcraft_kernel::api::record::Plane::XY, &[region], 0.0, 3.0).unwrap();
         let check = solidcraft_kernel::failing_check(&body).unwrap();
-        assert!(check.is_none(), "{check:?}");
+        assert!(check.passed(), "{check:?}");
     }
     /// #26442: a cubic whose handle on an end lies on that end (as some fonts draw the point
     /// where two curves of a letter meet) stays the cubic it is, its handles as given: no
