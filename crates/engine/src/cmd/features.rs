@@ -1933,8 +1933,11 @@ pub fn sketch_join_target(s: &Session, sketch: u64) -> Option<String> {
 
 /// The bodies a cut or intersect from a profile on a body's face takes part in when it names
 /// none and that body is in a component inside the active one (#5679): the active component's
-/// own bodies, as by default, and that body. `None` when the default already reaches it: it is
-/// one of the active component's, or a component with no body of its own cuts every body.
+/// own bodies, as by default, and that body. When the active component has no body of its own
+/// (an assembly's root), the bodies of the component that body is in: All stays inside the part
+/// the sketch is on and never reaches into the other parts (T-6296). `None` when the default
+/// already reaches it: it is one of the active component's, or a sketch on no body's face in a
+/// component with no body of its own cuts every body (#1234).
 fn cut_scope(s: &Session, p: &Value, operation: Operation, sketch: u64, face_body: Option<String>, cmd: &str) -> Result<Option<Vec<String>>> {
     if !matches!(operation, Operation::Cut | Operation::Intersect)
         || !string_list(cmd, p, "targets")?.is_empty()
@@ -1945,7 +1948,10 @@ fn cut_scope(s: &Session, p: &Value, operation: Operation, sketch: u64, face_bod
     let Some(body) = face_body_reached(s, sketch)?.or(face_body) else { return Ok(None) };
     let st = s.model.state();
     if s.cut_takes_every_body(&st) {
-        return Ok(None);
+        let Some(component) = st.body(&body).map(|b| s.doc.model_body_component(b)) else { return Ok(None) };
+        let part: Vec<String> =
+            st.bodies.iter().filter(|b| !b.envelope && s.doc.model_body_component(b) == component).map(|b| b.name.clone()).collect();
+        return Ok((!part.is_empty()).then_some(part));
     }
     let mut parts: Vec<String> = active_scope(s, &st).into_iter().map(|b| b.name.clone()).collect();
     let within = st.body(&body).is_some_and(|b| s.doc.component_within(s.doc.model_body_component(b), s.active_component));
