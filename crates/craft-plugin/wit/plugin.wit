@@ -104,6 +104,10 @@ interface files {
     use types.{plugin-error};
     read-file: func(grant: string, path: string) -> result<list<u8>, plugin-error>;
     write-file: func(grant: string, path: string, data: list<u8>) -> result<_, plugin-error>;
+    // Up to `len` bytes (1 byte to 1 MiB) of a granted file from `offset`; empty past its end.
+    read-file-range: func(grant: string, path: string, offset: u64, len: u32) -> result<list<u8>, plugin-error>;
+    // The size in bytes of a granted regular file, or none when there is no such file.
+    file-size: func(grant: string, path: string) -> result<option<u64>, plugin-error>;
 }
 interface clock {
     now: func() -> u64;

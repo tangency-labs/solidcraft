@@ -136,6 +136,7 @@ fn the_top_level_usage_still_lists_every_command() {
     for cmd in LISTED {
         assert!(stdout.contains(&format!("solidcraft-cli {cmd}")), "{cmd}: {stdout}");
     }
+    assert!(stdout.contains("--plugin-limits") && stdout.contains("1 MiB (1048576 bytes)"), "{stdout}");
 }
 
 /// `skill` (#26027): an agent that reads the usage from the top meets the guides first, and can

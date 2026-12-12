@@ -1697,6 +1697,26 @@ pub struct SketchInspectParams {
     /// The sketch. Default (also `null`): the one being edited.
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
+    /// Include `curves` in the reply. Default (also `null`): true; false leaves `curves` out.
+    #[serde(default)]
+    pub curves: Option<bool>,
+    /// Include `points` in the reply. Default (also `null`): true; false leaves `points` out.
+    #[serde(default)]
+    pub points: Option<bool>,
+    /// Include `constraints` and `wire_constraints` in the reply. Default (also `null`): true;
+    /// false leaves them out.
+    #[serde(default)]
+    pub constraints: Option<bool>,
+    /// Include `profiles` and `profiles_3d` in the reply. Default (also `null`): true; false
+    /// leaves them out.
+    #[serde(default)]
+    pub profiles: Option<bool>,
+    /// Include `wires` in the reply. Default (also `null`): true; false leaves `wires` out.
+    #[serde(default)]
+    pub wires: Option<bool>,
+    /// Include `links` in the reply. Default (also `null`): true; false leaves `links` out.
+    #[serde(default)]
+    pub links: Option<bool>,
 }
 
 /// A sketch plane: its origin and orthonormal axes. Its normal is `x_dir` crossed with `y_dir`.
@@ -1741,22 +1761,36 @@ pub struct SketchInspected {
     /// no drawn 3D curves. Its freedoms are counted in `dof`.
     #[schemars(with = "Option<Map<String, Value>>")]
     pub wires_solve: Value,
-    /// The 3D constraints and dimensions, as saved.
-    #[schemars(with = "Vec<Map<String, Value>>")]
-    pub wire_constraints: Value,
-    pub curves: Vec<SketchCurve>,
-    pub points: Vec<SketchPoint>,
-    pub constraints: Vec<SketchConstraint>,
-    pub profiles: Vec<SketchProfile>,
+    /// The 3D constraints and dimensions, as saved; left out with `constraints: false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Vec<Map<String, Value>>>")]
+    pub wire_constraints: Option<Value>,
+    /// Planar curves; left out with `curves: false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub curves: Option<Vec<SketchCurve>>,
+    /// Sketch points; left out with `points: false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub points: Option<Vec<SketchPoint>>,
+    /// Planar constraints and dimensions; left out with `constraints: false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub constraints: Option<Vec<SketchConstraint>>,
+    /// Closed planar profiles; left out with `profiles: false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profiles: Option<Vec<SketchProfile>>,
     /// Planar closed loops the 3D sketch curves take part in, in planes of their own (#741):
     /// each has `index`, `area_mm2`, `plane` (origin and unit normal), `centroid`, `curves`, `holes`.
-    #[schemars(with = "Vec<Map<String, Value>>")]
-    pub profiles_3d: Vec<Value>,
-    /// Links to geometry outside the sketch (projections, intersections, includes), as saved.
-    #[schemars(with = "Vec<Map<String, Value>>")]
-    pub links: Value,
-    /// Its 3D curves.
-    pub wires: Vec<SketchWire>,
+    /// Left out with `profiles: false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Vec<Map<String, Value>>>")]
+    pub profiles_3d: Option<Vec<Value>>,
+    /// Links to geometry outside the sketch (projections, intersections, includes), as saved;
+    /// left out with `links: false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Vec<Map<String, Value>>>")]
+    pub links: Option<Value>,
+    /// Its 3D curves; left out with `wires: false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wires: Option<Vec<SketchWire>>,
     /// Whether it is shown.
     pub visible: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.

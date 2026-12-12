@@ -402,7 +402,7 @@ fn inspect_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<CommandsParams>(), &[]);
     assert_keys(input_schema_for::<MaterialListParams>(), &[]);
     assert_keys(input_schema_for::<MaterialAssignParams>(), &["bodies", "material"]);
-    assert_keys(input_schema_for::<SketchInspectParams>(), &["sketch"]);
+    assert_keys(input_schema_for::<SketchInspectParams>(), &["constraints", "curves", "links", "points", "profiles", "sketch", "wires"]);
     assert_keys(input_schema_for::<DocumentRevisionParams>(), &[]);
 }
 
@@ -440,6 +440,8 @@ fn strict_keeps_todays_errors_of_the_inspect_commands() {
         ("sketch.inspect", json!({"sketch": {}})),
         ("sketch.inspect", json!({"sketch": "Nope"})),
         ("sketch.inspect", json!({"sketch": 99999})),
+        ("sketch.inspect", json!({"points": "yes"})),
+        ("sketch.inspect", json!({"curves": 1})),
     ]);
 }
 
@@ -501,11 +503,21 @@ fn the_types_read_each_key_as_the_handler_does() {
     assert_eq!(issues("material.assign", json!({"bodies": ["A"], "material": 4})), ["`material` must be a material name"]);
     assert_eq!(issues("material.assign", json!({"bodies": ["A"], "material": null})), ["`material` must be a material name"]);
     // sketch.inspect.
-    for ok in [json!({}), json!({"sketch": null}), json!({"sketch": 3}), json!({"sketch": "Base"}), json!({"sketch": "7"})] {
+    for ok in [
+        json!({}),
+        json!({"sketch": null}),
+        json!({"sketch": 3}),
+        json!({"sketch": "Base"}),
+        json!({"sketch": "7"}),
+        json!({"points": false, "curves": null, "constraints": true, "profiles": true, "wires": false, "links": false}),
+    ] {
         assert_eq!(issues("sketch.inspect", ok.clone()), none, "{ok}");
     }
     for bad in [json!(true), json!(-1), json!(1.5), json!([1]), json!({"id": 1})] {
         assert_eq!(issues("sketch.inspect", json!({ "sketch": bad.clone() })), ["`sketch` must be an id or a name"], "{bad}");
+    }
+    for key in ["curves", "points", "constraints", "profiles", "wires", "links"] {
+        assert_eq!(issues("sketch.inspect", json!({ key: "yes" })), [format!("`{key}` must be true or false")], "{key}");
     }
     // document.inspect's flags are plain booleans, `null` is left out.
     assert_eq!(issues("document.inspect", json!({"measure": true, "sketch_counts": null})), none);
@@ -576,6 +588,8 @@ fn the_schemas_take_what_the_handlers_read() {
             (json!({"sketch": 3}), true),
             (json!({"sketch": "Base"}), true),
             (json!({"sketch": null}), true),
+            (json!({"points": false, "curves": true, "constraints": null}), true),
+            (json!({"points": "yes"}), false),
             (json!({"sketch": -1}), false),
             (json!({"sketch": true}), false),
         ],
@@ -964,6 +978,27 @@ fn sketch_inspect_replies_match_its_schema() {
         matches::<SketchInspected>(id, &r, false);
         assert_eq!(r["name"], "Shapes", "{r}");
     }
+    // #25866: filtering keeps only requested sections, omitting the others and shrinking the reply.
+    let full = run(&mut s, id, json!({"sketch": "Shapes"}));
+    let no_points = run(&mut s, id, json!({"sketch": "Shapes", "points": false}));
+    matches::<SketchInspected>(id, &no_points, false);
+    assert!(no_points.get("points").is_none(), "{no_points}");
+    assert_eq!(no_points["curves"], full["curves"]);
+    assert_eq!(no_points["profiles"], full["profiles"]);
+
+    let profiles_only =
+        run(&mut s, id, json!({"sketch": "Shapes", "curves": false, "points": false, "constraints": false, "wires": false, "links": false}));
+    matches::<SketchInspected>(id, &profiles_only, false);
+    for omitted in ["curves", "points", "constraints", "wire_constraints", "wires", "links"] {
+        assert!(profiles_only.get(omitted).is_none(), "{omitted} should be omitted: {profiles_only}");
+    }
+    assert_eq!(profiles_only["profiles"], full["profiles"]);
+    assert_eq!(profiles_only["profiles_3d"], full["profiles_3d"]);
+    assert!(profiles_only.to_string().len() < full.to_string().len());
+
+    let mut off = Session::default();
+    let e = off.execute("sketch.inspect", &json!({"points": "yes"})).unwrap_err().to_string();
+    assert!(e.contains("`points` must be true or false"), "{e}");
 }
 
 #[test]
