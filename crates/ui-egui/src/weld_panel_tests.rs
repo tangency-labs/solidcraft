@@ -716,7 +716,12 @@ fn weld_symbol_full_penetration_keeps_contour_side_and_tail() {
     // A tack weld is the ISO 2553 basic symbol: no elementary symbol on either side, "tack" in the tail.
     let tack = symbol::record(&state).unwrap();
     assert!(tack.arrow_side.is_none() && tack.other_side.is_none());
-    assert!(tack.tail.as_deref().is_some_and(|tail| tail == "tack" || tail.ends_with("/tack")), "{:?}", tack.tail);
+    assert!(tack.tail.as_deref().is_some_and(|tail| tail == "tack" || tail.contains("/tack")), "{:?}", tack.tail);
+    // its lengths as the panel holds them follow "tack": l (e) by pitch, n × l by count
+    (state.tack_mode, state.size.l, state.size.e, state.size.n) = (0, "10".into(), "40".into(), String::new());
+    assert!(symbol::record(&state).unwrap().tail.is_some_and(|tail| tail.ends_with("tack 10 (30)")));
+    (state.tack_mode, state.size.n) = (1, "5".into());
+    assert!(symbol::record(&state).unwrap().tail.is_some_and(|tail| tail.ends_with("tack 5\u{d7}10")));
 }
 
 #[test]
@@ -734,6 +739,9 @@ fn weld_symbol_spans_use_length_count_and_centre_pitch_only_when_supported() {
         state.span_pitch = pitch.into();
         assert!(symbol::record(&state).unwrap().arrow_side.unwrap().intermittent.is_none());
     }
+    // every weld laid in lengths writes them n × l (e), not only a fillet (ISO 2553:2019 5.3.2)
+    (state.span_count, state.span_length, state.span_pitch, state.weld_type) = ("3".into(), "10".into(), "40".into(), WeldType::Butt);
+    assert_eq!(symbol::record(&state).unwrap().arrow_side.unwrap().intermittent.and_then(|i| i.count), Some(3));
 }
 
 /// 6b: with no count typed, intermittent lengths are as many whole ones as fit along the path told

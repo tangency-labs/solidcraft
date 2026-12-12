@@ -565,6 +565,7 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         "last_end":last_end,
         "process":p.process,
         "spot_look":spot_look,
+        "spots_grouped":p.spots_grouped && p.weld_type == WeldType::Spot,
         "reference_plane":"sketch",
         "density":(!p.density.trim().is_empty()).then_some(&p.density),
         "overlap":(overlapped && !p.overlap.trim().is_empty() && !no_overlap).then_some(&p.overlap),
@@ -781,11 +782,23 @@ fn chips(d: &mut Dialog, removed: bool) {
         input.items.retain(|sel| chip(sel).is_some_and(|c| kept.contains(&c)));
     }
     let groups = groups(state, &input.items);
+    // where the spots are, for the panel's symbol of a row of them (d ○ n (e))
+    let spot_points: Vec<[f64; 3]> = input
+        .items
+        .iter()
+        .zip(&groups)
+        .filter(|(_, group)| **group == Some("point"))
+        .filter_map(|(sel, _)| match sel {
+            Sel::Edge { point, .. } | Sel::Face { point, .. } | Sel::Vertex { point, .. } => Some([point.x, point.y, point.z]),
+            _ => None,
+        })
+        .collect();
     let (shown, roles): (Vec<String>, Vec<usize>) =
         input.items.iter().zip(groups).filter_map(|(sel, group)| Some((chip(sel)?, role_of(state, group)))).unzip();
     state.panel.picks = Picks::default();
     *state.panel.pick_list() = shown;
     state.panel.pick_roles = roles;
+    state.panel.spot_points = spot_points;
 }
 
 /// Edit Weld: the Weld panel opened on weld `id` with its type, sizes, face, groove, side and
@@ -824,6 +837,7 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     // a weld on both sides is the arrow side with the flag: the panel's third side choice
     p.both_sides = s.both_sides;
     p.side = if s.both_sides { 0 } else { usize::from(s.side == "other") };
+    p.spots_grouped = s.spots_grouped;
     // the other side's own weld, in a panel of its own
     p.other = s.sides_apart().map(|(_, other)| {
         let mut panel = (*p).clone();

@@ -274,6 +274,14 @@ fn a_tack_s_symbol_is_the_basic_symbol_with_tack_after_the_process() {
     assert_eq!((symbol.arrow_side, symbol.other_side, symbol.tail.as_deref()), (None, None, Some("135/tack")));
     settings.process = None;
     assert_eq!(settings.symbol().unwrap().tail.as_deref(), Some("tack"));
+    // its lengths follow "tack" as an intermittent weld writes them, n × l (e), e the gap
+    // (ISO 2553:2019 4.8 e, 5.3.2.1): a pitch of 40 between tacks 10 long leaves 30
+    settings.process = Some("135".into());
+    settings.size = [("l".to_owned(), 10.0), ("e".to_owned(), 40.0)].into();
+    assert_eq!(settings.symbol().unwrap().tail.as_deref(), Some("135/tack 10 (30)"));
+    settings.tack_mode = "count".into();
+    settings.size = [("l".to_owned(), 10.0), ("n".to_owned(), 5.0)].into();
+    assert_eq!(settings.symbol().unwrap().tail.as_deref(), Some("135/tack 5\u{d7}10"));
 }
 
 /// The joint `find_joints` finds between the two parts along `side` (its run's middle).

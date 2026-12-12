@@ -18,7 +18,7 @@ use std::sync::Arc;
 use cad_values::Vec3;
 use egui::{FontId, Stroke, vec2};
 use solidcraft_engine::doc::weld::WeldRecord;
-use solidcraft_engine::doc::weld_symbol_place::{Resolved, weld_tie};
+use solidcraft_engine::doc::weld_symbol_place::{Resolved, spot_ties, weld_tie};
 use solidcraft_feature_weld::symbol_drawing as weld;
 use solidcraft_theme::Tokens;
 
@@ -46,6 +46,8 @@ pub(crate) struct Shown {
     convention: weld::Convention,
     /// Where it stands now; None: its joint is no longer found between its parts.
     place: Option<Resolved>,
+    /// A spot weld's spots, each where its own symbol stands (empty for another type).
+    spots: Vec<Resolved>,
 }
 
 thread_local! {
@@ -55,15 +57,14 @@ thread_local! {
     static DRAWN: RefCell<Vec<(u64, egui::Rect)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The convention a weld's settings name, with ISO 2553 A's identification line below for a weld on
-/// the other side, as the weld panel draws it.
-fn convention(record: &WeldRecord) -> weld::Convention {
+/// The convention a weld's settings name, as the weld panel draws it: ISO 2553:2019 4.7.1 A's
+/// dashed identification line below the continuous line whichever side is welded, the side
+/// shown by the line the symbol sits on (Table 5, note 1).
+pub(crate) fn convention(record: &WeldRecord) -> weld::Convention {
     match record.settings.symbol_standard.as_str() {
         "iso2553_2019_b" => weld::Convention::Iso2553_2019B,
         "aws_a2_4_2020" => weld::Convention::AwsA2_4_2020,
-        _ => weld::Convention::Iso2553_2019A {
-            identification: if record.settings.side == "other" { weld::IdentificationLine::Below } else { weld::IdentificationLine::Above },
-        },
+        _ => weld::Convention::Iso2553_2019A { identification: weld::IdentificationLine::Below },
     }
 }
 
@@ -89,9 +90,11 @@ pub(crate) fn worked(app: &SolveApp) -> Arc<Vec<Shown>> {
                 .filter_map(|pick| pick.body.as_deref())
                 .filter_map(|name| state.body(name).map(|b| (name, &b.body)))
                 .collect();
-            let place = weld_tie(&record.settings, &parts).ok().flatten().map(|tie| tie.resolve(&record.symbol_place.unwrap_or_default()));
+            let placement = record.symbol_place.unwrap_or_default();
+            let place = weld_tie(&record.settings, &parts).ok().flatten().map(|tie| tie.resolve(&placement));
+            let spots = spot_ties(&record.settings).iter().map(|tie| tie.resolve(&placement)).collect();
             let name = record.label.clone().unwrap_or_else(|| format!("W{}", record.number));
-            Some(Shown { id: record.id, name, symbol, convention: convention(record), place })
+            Some(Shown { id: record.id, name, symbol, convention: convention(record), place, spots })
         })
         .collect();
     let shown = Arc::new(shown);
@@ -124,25 +127,58 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let height = f64::from(t.font_body).clamp(1.0, 20.0);
     let style = weld::Style { height_mm: height, width_mm: (height / 10.0).clamp(0.01, height / 4.0) };
     let ink = t.text;
+    // the weld the open panel edits shows the panel's symbol as it stands, not the saved one
+    // (W3: Both redrew the panel's symbol, and this one only after Done)
+    let live = match app.dialog.as_ref().map(|d| &d.kind) {
+        Some(crate::dialogs::Kind::Weld(state)) => state
+            .editing
+            .zip(crate::weld_panel::symbol::record(&state.panel).ok())
+            .map(|(id, symbol)| (id, symbol, crate::weld_panel::symbol::convention(&state.panel))),
+        _ => None,
+    };
     for w in worked(app).iter() {
-        let Some(place) = w.place else { continue };
-        let Some(arrow) = proj.to_screen(Vec3::from(place.arrow)) else { continue };
-        // The elbow where its saved place puts it, else up and to the right of the arrow.
-        let elbow = match place.elbow {
-            Some(e) => proj.to_screen(Vec3::from(e)),
-            None => Some(arrow + vec2(ELBOW_OUT, -ELBOW_UP)),
+        let (symbol, convention) = match &live {
+            Some((id, symbol, convention)) if *id == w.id => (symbol, *convention),
+            _ => (&w.symbol, w.convention),
         };
-        let Some(elbow) = elbow else { continue };
+        // each spot its own symbol, unless the weld labels its row once (its spot sides counted)
+        let grouped = [&symbol.arrow_side, &symbol.other_side].into_iter().flatten().any(|s| s.kind.is_spot() && s.intermittent.is_some());
+        let places: Vec<Resolved> = if w.spots.len() > 1 && !grouped { w.spots.clone() } else { w.place.into_iter().collect() };
         let measure = |text: &str, height: f64| f64::from(painter.layout_no_wrap(text.into(), FontId::proportional(height as f32), ink).size().x);
-        let Ok(drawing) = w.symbol.draw(w.convention, style, format_number, measure) else { continue };
-        // The leader, with its arrowhead on the joint.
-        painter.arrow(elbow, arrow - elbow, Stroke::new(1.2, ink));
-        let ink_box =
-            crate::weld_symbol_paint::paint(&drawing, |p| elbow + vec2(p[0] as f32, -p[1] as f32) * pixels_per_mm, pixels_per_mm, ink, 1.0, painter);
-        let rect = ink_box.union(egui::Rect::from_two_pos(elbow, arrow));
-        DRAWN.with(|d| d.borrow_mut().push((w.id, rect)));
-        crate::scenario::publish_target(&format!("weld_symbol:{}", w.id), rect);
+        let Ok(drawing) = symbol.draw(convention, style, format_number, measure) else { continue };
+        let mut all = egui::Rect::NOTHING;
+        for place in places {
+            let Some(arrow) = proj.to_screen(Vec3::from(place.arrow)) else { continue };
+            // The elbow where its saved place puts it, else up and to the right of the arrow.
+            let elbow = match place.elbow {
+                Some(e) => proj.to_screen(Vec3::from(e)),
+                None => Some(arrow + vec2(ELBOW_OUT, -ELBOW_UP)),
+            };
+            let Some(elbow) = elbow else { continue };
+            // The leader, with its arrowhead on the joint.
+            painter.arrow(elbow, arrow - elbow, Stroke::new(1.2, ink));
+            let ink_box = crate::weld_symbol_paint::paint(
+                &drawing,
+                |p| elbow + vec2(p[0] as f32, -p[1] as f32) * pixels_per_mm,
+                pixels_per_mm,
+                ink,
+                1.0,
+                painter,
+            );
+            let rect = ink_box.union(egui::Rect::from_two_pos(elbow, arrow));
+            DRAWN.with(|d| d.borrow_mut().push((w.id, rect)));
+            all = all.union(rect);
+        }
+        if all.is_positive() {
+            crate::scenario::publish_target(&format!("weld_symbol:{}", w.id), all);
+        }
     }
+}
+
+/// How many symbols weld `id` drew last (one per spot, or one).
+#[cfg(test)]
+pub(crate) fn drawn_count(id: u64) -> usize {
+    DRAWN.with(|d| d.borrow().iter().filter(|(drawn, _)| *drawn == id).count())
 }
 
 /// A dimension's text as the weld panel writes it: trailing zeros left out.

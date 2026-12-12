@@ -418,9 +418,9 @@ fn weld_params_save_type_sizes_names_optional_values_and_symbols() {
         let supported = true;
         assert_eq!(!p["symbol"].is_null(), supported, "{typ}");
         if tack {
-            // ISO 2553 basic symbol: "tack" follows the process in the tail.
+            // ISO 2553 basic symbol: "tack" and its lengths follow the process in the tail.
             let tail = p["process"].as_str().map_or_else(|| "tack".to_owned(), |process| format!("{process}/tack"));
-            assert_eq!(p["symbol"]["tail"], tail.as_str());
+            assert!(p["symbol"]["tail"].as_str().is_some_and(|got| got.starts_with(&tail)), "{}", p["symbol"]["tail"]);
         } else if supported {
             assert_eq!(p["symbol"]["tail"], p["process"]);
         }

@@ -1377,6 +1377,43 @@ fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
     assert_eq!(h.app.session.undo.len(), steps + 1);
 }
 
+/// pg2 group 6: the symbols on the model are drawn as the weld panel draws them, ISO 2553 A's
+/// dashed line below on either side (pg2-2); the weld open in its panel draws the panel's symbol
+/// as it stands, before Done (W3); three spots in one weld draw a symbol each, and grouped, the
+/// even row draws one, d ○ n (e) (6.3).
+#[test]
+fn weld_symbols_on_the_model_follow_the_panel_and_draw_each_spot() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let points = json!({"point": [{"point": [10, 10, 30]}, {"point": [30, 10, 30]}, {"point": [50, 10, 30]}]});
+    let each = h.app.run("weld.create", json!({"weld_type": "spot", "size": {"d": "6"}, "picks": points.clone()})).unwrap()["id"].as_u64().unwrap();
+    let once = h.app.run("weld.create", json!({"weld_type": "spot", "size": {"d": "6"}, "picks": points, "spots_grouped": true})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    h.frames(3);
+    assert_eq!(crate::model_weld_symbols::drawn_count(each), 3);
+    assert_eq!(crate::model_weld_symbols::drawn_count(once), 1);
+    let mut record = h.app.session.doc.welds[0].clone();
+    for side in ["arrow", "other"] {
+        record.settings.side = side.into();
+        let below = solidcraft_feature_weld::symbol_drawing::Convention::Iso2553_2019A {
+            identification: solidcraft_feature_weld::symbol_drawing::IdentificationLine::Below,
+        };
+        assert_eq!(crate::model_weld_symbols::convention(&record), below, "{side}");
+    }
+    crate::dialogs_weld::edit(&mut h.app, once);
+    h.frames(2);
+    let saved = crate::model_weld_symbols::drawn_rect(once).expect("drawn while it is edited");
+    if let Some(crate::dialogs::Kind::Weld(state)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        state.panel.process = "135 tail shown at once".into();
+    }
+    h.frames(2);
+    let live = crate::model_weld_symbols::drawn_rect(once).expect("drawn while it is edited");
+    assert!(live.width() > saved.width() + 20.0, "the tail typed in the panel is drawn: {saved:?} -> {live:?}");
+    assert_eq!(crate::model_weld_symbols::drawn_count(once), 1, "the panel keeps the row grouped");
+}
+
 /// RFC 0025: what is lost reads lost, never vanishes. A plane whose construction plane is deleted
 /// keeps its annotations where they were, marked lost, and a hidden plane's lost annotation is
 /// still marked in the Browser.

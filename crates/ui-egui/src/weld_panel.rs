@@ -287,6 +287,10 @@ pub struct WeldPanelState {
     pub process: String,
     pub process_search: String,
     pub spot_look: usize,
+    /// The spots labelled once, d ○ n (e), where they lie evenly in a row; else one symbol each.
+    pub spots_grouped: bool,
+    /// Where the picked spots are, in pick order (set with the picks), for the symbol of a row.
+    pub spot_points: Vec<[f64; 3]>,
     pub passes_shown: bool,
     /// Passes per layer, root first, as typed ("1, 2, 3"); empty: one pass.
     pub passes_layout: String,
@@ -380,6 +384,8 @@ impl Default for WeldPanelState {
             process: "135".into(),
             process_search: String::new(),
             spot_look: 0,
+            spots_grouped: false,
+            spot_points: Vec::new(),
             passes_shown: false,
             passes_layout: String::new(),
             penetration_shown: false,

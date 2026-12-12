@@ -116,6 +116,11 @@ impl Kind {
         matches!(self, Self::Edge | Self::Plug | Self::Spot | Self::ResistanceSpot | Self::Seam | Self::ResistanceSeam | Self::Stud | Self::Surfacing)
     }
 
+    /// A spot weld, made by resistance or by fusion.
+    pub fn is_spot(self) -> bool {
+        matches!(self, Self::Spot | Self::ResistanceSpot)
+    }
+
     /// Drawn on the middle of the reference line, whichever side it is given on.
     fn is_centred(self) -> bool {
         matches!(self, Self::ResistanceSpot | Self::ResistanceSeam)
@@ -220,11 +225,22 @@ impl WeldSide {
             dimension(length)?;
         }
         if let Some(i) = self.intermittent {
-            require(self.kind == Kind::Fillet, "only intermittent fillets are supported")?;
+            // n × l (e) for a weld laid in lengths: fillets and butt welds (ISO 2553:2019 5.3.2,
+            // Table 6 No. 1.3), plug welds in elongated holes (5.7), seams (5.9) and edge welds.
+            // Spots in series are n (e), counted, with no length and e centre to centre (5.8,
+            // Table 6 No. 5.1).
+            require(
+                !matches!(self.kind, Kind::Stud | Kind::Surfacing | Kind::BackingRun | Kind::BackingStrip),
+                "intermittent lengths are for welds laid along a joint",
+            )?;
             require(i.count.is_none_or(|n| n >= 2), "intermittent count must be at least two")?;
             dimension(i.pitch_mm)?;
-            let length = self.length_mm.ok_or(Invalid("pitch needs an element length"))?;
-            require(i.pitch_mm >= length + MIN_DIMENSION_MM, "pitch must exceed element length by at least 1e-6 mm")?;
+            if self.kind.is_spot() {
+                require(i.count.is_some() && self.length_mm.is_none(), "spots in series are a count and a spacing, with no length")?;
+            } else {
+                let length = self.length_mm.ok_or(Invalid("pitch needs an element length"))?;
+                require(i.pitch_mm >= length + MIN_DIMENSION_MM, "pitch must exceed element length by at least 1e-6 mm")?;
+            }
         }
         Ok(())
     }
@@ -573,6 +589,13 @@ fn callout(side: &WeldSide, convention: Convention, format_number: &impl Fn(f64)
         Some(_) => return Err(Invalid("this size meaning has no supported AWS callout; no automatic conversion")),
     };
     let length = match (side.length_mm, side.intermittent) {
+        // spots in series: n (e), e centre to centre (ISO 2553:2019 5.8, Table 6 No. 5.1)
+        (None, Some(Intermittent { count: Some(n), pitch_mm })) if side.kind.is_spot() => {
+            if aws {
+                return Err(Invalid("spots in series have no supported AWS callout; use one symbol per spot"));
+            }
+            format!("{n} ({})", number(pitch_mm)?.0)
+        }
         (None, _) => String::new(),
         (Some(l), None) => number(l)?.0,
         (Some(l), Some(i)) if aws && i.count.is_none() => {

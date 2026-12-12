@@ -155,3 +155,26 @@ fn a_spot_s_symbol_sits_at_its_saved_point_not_at_its_sheet_pick() {
     assert_eq!(weld_tie(&spot(vec![("area", sheet)]), &[]).unwrap().unwrap().run, [[0.0; 3]; 2]);
     assert_eq!(weld_tie(&WeldSettings::default(), &[]).unwrap(), None);
 }
+
+/// pg2 6.3: many spots in one weld each get a symbol of their own by default; grouped, an even row
+/// of them is labelled once, d ○ n (e) with e centre to centre (ISO 2553:2019 5.8, Table 6 No.
+/// 5.1), and a row that is not even keeps one symbol per spot.
+#[test]
+fn spots_have_a_symbol_each_unless_an_even_row_is_grouped() {
+    let row = |xs: &[f64], grouped: bool| WeldSettings {
+        weld_type: "spot".into(),
+        size: [("d".to_owned(), 6.0)].into(),
+        spots_grouped: grouped,
+        picks: [("point".to_owned(), xs.iter().map(|&x| pick(Some([x, 0.0, 1.5]), None, None, None)).collect())].into(),
+        ..Default::default()
+    };
+    let even = [20.0, 45.0, 70.0, 95.0, 120.0];
+    assert_eq!(spot_ties(&row(&even, false)).len(), 5);
+    assert!(spot_ties(&WeldSettings { weld_type: "fillet".into(), ..row(&even, false) }).is_empty());
+    let counted = |s: &WeldSettings| s.symbol().unwrap().arrow_side.and_then(|side| side.intermittent);
+    assert_eq!(counted(&row(&even, false)), None, "one symbol per spot by default");
+    let grouped = counted(&row(&even, true)).expect("an even row is labelled once");
+    assert_eq!((grouped.count, grouped.pitch_mm), (Some(5), 25.0));
+    assert_eq!(counted(&row(&[20.0, 45.0, 75.0], true)), None, "an uneven row keeps a symbol per spot");
+    assert_eq!(row(&even, true).spot_row(), Some((5, 25.0)));
+}

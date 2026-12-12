@@ -4500,8 +4500,11 @@ pub fn groove_shape_for(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f
             .min_by(|x, y| x.0.total_cmp(&y.0))
             .map(|(_, o)| o)
     })?;
-    let (ra, rb) = (read_plate(parts[a].1, parts[b].1)?, read_plate(parts[b].1, parts[a].1)?);
-    let up = arrow_up(&ra, &rb, Some(first.3))?;
+    // a T joint's through part shows no groove face (read_plate): the stem is read alone and the
+    // through part counts as square, so a stem bevelled on one side is a bevel, not a V
+    let reads: Vec<(PlateRead, &Body)> =
+        [(a, b), (b, a)].into_iter().filter_map(|(x, y)| Some((read_plate(parts[x].1, parts[y].1)?, parts[x].1))).collect();
+    let up = arrow_up(&reads.first()?.0, &reads.last()?.0, Some(first.3))?;
     // one plate: whether it opens up, down, has a curved groove face, and how high its root is
     // against its whole groove
     let shown = |read: &PlateRead, body: &Body| {
@@ -4519,7 +4522,9 @@ pub fn groove_shape_for(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f
         let high_root = cut && !root.is_empty() && level_span(read, &root, up) > level_span(read, &all, up) / 3.0;
         (!top.is_empty(), !bottom.is_empty(), curved, high_root)
     };
-    let (pa, pb) = (shown(&ra, parts[a].1), shown(&rb, parts[b].1));
+    let mut shapes = reads.iter().map(|(read, body)| shown(read, *body));
+    let pa = shapes.next()?;
+    let pb = shapes.next().unwrap_or((false, false, false, false));
     let prepared = |p: (bool, bool, bool, bool)| p.0 || p.1;
     let double = |p: (bool, bool, bool, bool)| p.0 && p.1;
     let both = prepared(pa) && prepared(pb);

@@ -1466,6 +1466,9 @@ fn butt_edge_and_seam_welds_lay_intermittent_lengths() {
     let mut s = saved("butt", &[("h", 1.0)], vec![("groove", groove), ("area", area)], |s| s.face = "flat".into());
     let whole = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
     s.spans = spans(3, 20.0, 50.0);
+    // the symbol writes them n × l (e) as a fillet's (ISO 2553:2019 5.3.2, pg2 6.2)
+    let side = s.symbol().unwrap().arrow_side.unwrap();
+    assert_eq!((side.length_mm, side.intermittent.and_then(|i| i.count)), (Some(20.0), Some(3)), "butt symbol");
     let built = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
     assert!(not_whole(&built.notices), "butt: {:?}", built.notices);
     assert_eq!(built.bodies.len(), 3 * whole.bodies.len(), "butt pieces");
@@ -1483,6 +1486,8 @@ fn butt_edge_and_seam_welds_lay_intermittent_lengths() {
     let mut s = saved("edge", &[("w", 6.0)], vec![("area", area)], |_| {});
     let whole = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
     s.spans = spans(2, 10.0, 20.0);
+    let side = s.symbol().unwrap().arrow_side.unwrap();
+    assert_eq!((side.length_mm, side.intermittent.and_then(|i| i.count)), (Some(10.0), Some(2)), "edge symbol");
     let built = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
     assert!(not_whole(&built.notices), "edge: {:?}", built.notices);
     assert_eq!(built.bodies.len(), 2, "edge pieces");
@@ -1911,6 +1916,8 @@ fn a_bevelled_web_on_a_plate_takes_a_groove_bead_in_its_bevel_only() {
     let slope = [-std::f64::consts::FRAC_1_SQRT_2, -std::f64::consts::FRAC_1_SQRT_2, 0.0];
     let groove = vec![face("web", face_at(&web, slope, b), b), face("plate", face_at(&plate, [0.0, 1.0, 0.0], t), t)];
     let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| s.face = "flat".into());
+    // the plate is a T joint's through part, square: the groove is a single bevel, not a V
+    assert_eq!(super::groove_shape_of(&s, &parts), Some("bevel"));
     let weld = build_weld(&s, &parts).unwrap();
     assert_eq!(weld.bodies.len(), 1);
     let bead = weld.bodies[0].exact_bounds().unwrap();

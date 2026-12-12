@@ -141,6 +141,7 @@ mod tests {
                 "size_by_leg",
                 "spans",
                 "spot_look",
+                "spots_grouped",
                 "staggered",
                 "symbol",
                 "symbol_standard",
@@ -513,6 +514,10 @@ pub struct WeldCreateParams {
     /// Spot appearance: marks, ball, marks_ball, marks_pin, pin or dent.
     #[serde(default)]
     pub spot_look: Option<String>,
+    /// Spots evenly spaced in a row drawn as one symbol, d ○ n (e) (ISO 2553:2019 5.8). Default:
+    /// false, one symbol per spot.
+    #[serde(default)]
+    pub spots_grouped: Option<bool>,
     /// A seam weld's nugget depth: the fraction, over 0 and under 1, of each sheet it reaches
     /// into. Omitted: half. Drawn when spot_look is ball (the nugget alone) or marks_ball.
     #[serde(default)]

@@ -150,6 +150,15 @@ pub fn weld_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Opti
     Ok(Tie::new(joint.path, side))
 }
 
+/// Where each spot of a spot weld is, in pick order: a tie at each saved point, leader from
+/// above, for a symbol per spot. Empty for another weld type.
+pub fn spot_ties(settings: &WeldSettings) -> Vec<Tie> {
+    if settings.weld_type != "spot" {
+        return Vec::new();
+    }
+    settings.picks.get(POINT_GROUP).into_iter().flatten().filter_map(saved_point).filter_map(|p| Tie::new([p, p], UP)).collect()
+}
+
 /// The point a pick saved: a fixed point, or where an edge or face was picked.
 fn saved_point(pick: &WeldPick) -> Option<[f64; 3]> {
     pick.point.or(pick.edge).or(pick.face).filter(|p| p.iter().all(|v| v.is_finite()))

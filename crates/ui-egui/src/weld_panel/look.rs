@@ -170,5 +170,10 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             let notes = [Report::Note("ui.weld.spot.two_sheets".to_owned(), tr!("ui.weld.spot.two_sheets").to_owned())];
             render(sink, [Field::content("spot_notes", Content::Report(&notes))]);
         }
+        // one symbol per spot, or one for an even row of them, d ○ n (e) (ISO 2553:2019 5.8;
+        // English for now, as the rest of the panel's new rows)
+        if state.weld_type == WeldType::Spot && state.spot_points.len() > 1 {
+            render(sink, [Field::toggle("spots_grouped", "One symbol for the row of spots", &mut state.spots_grouped)]);
+        }
     });
 }
