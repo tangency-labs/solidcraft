@@ -1,0 +1,1 @@
+make: sewn bodies (a dome's cap, a fold's pieces) take the tightest tolerance of their bodies, whichever comes first (#31023)
