@@ -1,0 +1,1 @@
+exchange: a STEP spline face whose edges run past its patch is read on the continued patch, not left out

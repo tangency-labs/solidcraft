@@ -300,7 +300,7 @@ enum Tool {
     Plane(Plane),
     Point(Vec3),
     Line(Vec3, Vec3),
-    Cope(Cope),
+    Cope(Box<Cope>),
 }
 
 /// A body an end is coped to: cut by the surface of its face `face` (extended), or, with no
@@ -368,14 +368,19 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     let ctx = ctx.as_ref().ok_or_else(|| DocError::Invalid("trim reference state".into()))?;
                     let (b, face) = crate::construct::face_pick(ctx.st, &surface.0)
                         .map_err(|e| DocError::Invalid(format!("the face to trim to is gone ({e})")))?;
-                    Ok(Tool::Cope(Cope { body: b.body.clone(), face: Some(face), source: b.name.clone(), name: format!("the face of `{}`", b.name) }))
+                    Ok(Tool::Cope(Box::new(Cope {
+                        body: b.body.clone(),
+                        face: Some(face),
+                        source: b.name.clone(),
+                        name: format!("the face of `{}`", b.name),
+                    })))
                 }
                 TrimTarget::Body { body } => {
                     let b = st.body(&body.0).ok_or_else(|| DocError::Unknown(format!("body `{}`", body.0)))?;
                     if b.body.is_mesh() {
                         return Err(DocError::Invalid(format!("not supported yet: trimming to the mesh body `{}`", b.name)));
                     }
-                    Ok(Tool::Cope(Cope { body: b.body.clone(), face: None, source: b.name.clone(), name: format!("`{}`", b.name) }))
+                    Ok(Tool::Cope(Box::new(Cope { body: b.body.clone(), face: None, source: b.name.clone(), name: format!("`{}`", b.name) })))
                 }
             })
             .collect::<Result<Vec<_>>>()?
@@ -466,7 +471,7 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 *e = Some(Plane::from_normal(cut.origin, cut.normal).ok_or_else(|| DocError::Invalid("the cut plane is degenerate".into()))?);
             }
         }
-        let copes: Vec<&Cope> = tools.iter().filter_map(|t| if let Tool::Cope(c) = t { Some(c) } else { None }).collect();
+        let copes: Vec<&Cope> = tools.iter().filter_map(|t| if let Tool::Cope(c) = t { Some(c.as_ref()) } else { None }).collect();
         // Each coped end is run on past its target, then cut there ([`cope`]). The record keeps the
         // ends as they were before: a coped end is no plane.
         let before = ends;

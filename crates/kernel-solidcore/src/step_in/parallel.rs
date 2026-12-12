@@ -55,6 +55,26 @@ pub(super) enum Note {
     LeftOut(String),
 }
 
+/// What `part`'s body says of itself in its notes when it is not the whole solid, so it is never
+/// open without saying why: the import's warning is cut short in the timeline.
+fn missing_note(part: &Part, read: &[Note]) -> Option<String> {
+    if let Some(why) = &part.refused {
+        return Some(format!("imported as surfaces: {why}"));
+    }
+    if part.closed {
+        return None;
+    }
+    let mut left = read.iter().filter_map(|n| match n {
+        Note::LeftOut(why) => Some(why),
+        Note::Repaired(_) => None,
+    });
+    let first = left.next()?;
+    Some(match left.count() {
+        0 => format!("faces left out: {first}"),
+        more => format!("faces left out, the first of {} reasons: {first}", more + 1),
+    })
+}
+
 /// Why a job made no body: the item could not be read (`read`), or its body not made.
 pub(super) struct Failure {
     pub read: bool,
@@ -314,10 +334,13 @@ pub(super) fn prepare(ex: &Exchange, job: &Job) -> Prepared {
                         surface_part(ex, *item, *units, refused)
                     })
                 };
-                let (part, read) = match solidcraft_smlib::stop::token() {
+                let (mut part, read) = match solidcraft_smlib::stop::token() {
                     Some(token) => solidcore_ops::cancel::within(&token, read),
                     None => read(),
                 }?;
+                if let Some(note) = missing_note(&part, &read) {
+                    part.body = part.body.with_import_note(note);
+                }
                 (Arc::new(part), Some(read))
             }
         }
