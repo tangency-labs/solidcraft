@@ -436,7 +436,8 @@ fn the_weld_just_applied_tells_all_its_notices() {
 }
 
 /// #24180 W21: the panel words a concave face that takes the throat below the size as a warning:
-/// legs 4.5, concave 0.5, the throat 2.7 under 3.2, with the band's source.
+/// legs 4.5, concave 0.5, the throat 2.7 under 3.2, with the band's source; after the real apply
+/// it shows in the panel kept open and on the status line.
 #[test]
 fn a_concave_face_short_of_the_throat_is_worded_for_the_panel() {
     let mut app = app();
@@ -457,4 +458,13 @@ fn a_concave_face_short_of_the_throat_is_worded_for_the_panel() {
     assert_eq!((notice.kind, notice.message), (NoticeKind::Warn, "ui.weld.notice.concavity_past_standard"));
     let text = notice.text.as_deref().unwrap_or_default();
     assert!(text.contains("2.7") && text.contains("3.2") && text.contains("ISO 5817"), "{text}");
+    // after the real apply (the host's `applied`): in the panel kept open, on the status line
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    applied(&mut app, &mut d, true);
+    let Kind::Weld(state) = &d.kind else { panic!("not the weld dialog") };
+    let shown: Vec<&str> = state.panel.notices.iter().map(|n| n.message).collect();
+    assert_eq!(shown, ["ui.weld.notice.concavity_past_standard"]);
+    applied(&mut app, &mut d, false);
+    let status = app.status.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default();
+    assert!(status.contains("ISO 5817"), "{status}");
 }
