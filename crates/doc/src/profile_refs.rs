@@ -243,7 +243,8 @@ fn quoted(ids: &[String]) -> String {
 /// Loops with free-form offset outputs, loops with a free curve (a spline, an ellipse, a conic)
 /// and an analytic offset output, and graph-span multisets of free curves keep their exact
 /// meaning and never fall back (a multiset that lost only hairline spans resolves in
-/// [`without_hairline_spans`]); a loop with no offset output that names its free curves once each
+/// [`without_hairline_spans`], one whose curves only have more or fewer pieces each in
+/// [`same_curve_runs`]); a loop with no offset output that names its free curves once each
 /// (a pick whose curves alone named its profile, or a curve list given by command) falls back as
 /// an analytic one does.
 fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, String)> {
@@ -324,6 +325,50 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, St
     Some((vec![index], note))
 }
 
+/// The curves of a loop as runs: consecutive pieces of one curve counted once, read round the
+/// loop (a run that ends the list and one that starts it are one run when they are one curve).
+fn curve_runs(ids: &[String]) -> Vec<&str> {
+    let mut runs: Vec<&str> = Vec::new();
+    for id in ids {
+        if runs.last() != Some(&id.as_str()) {
+            runs.push(id.as_str());
+        }
+    }
+    while runs.len() > 1 && runs.first() == runs.last() {
+        runs.pop();
+    }
+    runs
+}
+
+/// The profile a saved loop of free curves names when the only change is how many pieces a curve
+/// has along it: a spline is kept as several pieces, and a loop lists it once per piece on its
+/// edge, so a change that moves the region along the spline changes the count while no other
+/// curve cuts it. The runs of the saved loop, in their order round it, must be the runs of exactly
+/// one profile's outer loop (both anticlockwise, as profiles are found), so the region across a
+/// curve, bounded by the same curves the other way round, never stands for it. Only loops whose
+/// repeats are all consecutive, with three runs or more: two runs read the same both ways round.
+fn same_curve_runs(ss: &SolvedSketch, curves: &[String]) -> Option<usize> {
+    if curves.len() > 512 || ss.profiles.len() > 10_000 {
+        return None;
+    }
+    let saved = curve_runs(curves);
+    let distinct = curves.iter().collect::<BTreeSet<_>>().len();
+    if saved.len() < 3 || saved.len() != distinct || saved.len() == curves.len() {
+        return None;
+    }
+    // Each saved curve is one run, so the profile's runs line up with them from where the first is.
+    let same_cycle = |runs: &[&str]| {
+        runs.len() == saved.len()
+            && runs
+                .iter()
+                .position(|run| Some(run) == saved.first())
+                .is_some_and(|k| saved.iter().zip(runs.iter().cycle().skip(k)).all(|(a, b)| a == b))
+    };
+    let mut hits = ss.profiles.iter().enumerate().filter(|(_, profile)| same_cycle(&curve_runs(&profile.outer_curves))).map(|(index, _)| index);
+    let first = hits.next()?;
+    hits.next().is_none().then_some(first)
+}
+
 /// The profile a span-by-span loop of free curves `curves` stands for when the only change is
 /// that some of its free curves, each one span of it, left the loop while still drawn in the
 /// sketch with an end on the loop: a hairline piece of a spline the profile search no longer
@@ -376,7 +421,29 @@ fn without_hairline_spans(ss: &SolvedSketch, curves: &[String]) -> Option<(usize
     Some((index, note))
 }
 
-fn selection_indices(ss: &SolvedSketch, selection: &ProfileSel, mut notes: Option<&mut Vec<String>>) -> Result<Vec<usize>> {
+/// Whether no curve of loop `curves` is drawn in the sketch any more (each one deleted, or made
+/// construction): the region it bounded is gone, and nothing can stand for it.
+fn loop_is_gone(sketch: &solidcraft_sketch::Sketch, curves: &[String]) -> bool {
+    !curves.is_empty() && curves.iter().all(|id| !sketch.curves.iter().any(|curve| curve.id == *id && !curve.construction && !curve.centerline))
+}
+
+fn selection_indices(ss: &SolvedSketch, selection: &ProfileSel, notes: Option<&mut Vec<String>>) -> Result<Vec<usize>> {
+    // When evaluating, a curve loop whose curves are all gone is left out with a note; if every
+    // loop of the selection is gone, the error for the first one stands.
+    let mut gone = None;
+    let indices = selection_indices_in(ss, selection, notes, &mut gone)?;
+    if let (true, Some(error)) = (indices.is_empty(), gone) {
+        return Err(error);
+    }
+    Ok(indices)
+}
+
+fn selection_indices_in(
+    ss: &SolvedSketch,
+    selection: &ProfileSel,
+    mut notes: Option<&mut Vec<String>>,
+    gone: &mut Option<DocError>,
+) -> Result<Vec<usize>> {
     let indices = match selection {
         ProfileSel::All => (0..ss.profiles.len()).collect(),
         ProfileSel::Indices { indices } => indices.clone(),
@@ -396,6 +463,22 @@ fn selection_indices(ss: &SolvedSketch, selection: &ProfileSel, mut notes: Optio
                     }
                     indices.push(unique_profile(ss, &ss.sketch.offset_boundary(id)?)?);
                 } else {
+                    // Every curve of the loop deleted (a hole taken out of the sketch): leave the
+                    // loop out and say so; the other loops still build.
+                    if let Some(notes) = notes.as_deref_mut()
+                        && loop_is_gone(&ss.sketch, curves)
+                        && solidcraft_sketch::profile_by_curves(&ss.profiles, curves).is_err()
+                    {
+                        let distinct = solidcraft_sketch::distinct_curves(curves);
+                        // The interface reads this wording back to translate it (`profile_fallback_parts`).
+                        notes.push(format!(
+                            "no profile of {} is bounded by exactly {} any more (each of those curves deleted or made construction); leaving it out of the feature",
+                            ss.name,
+                            quoted(&distinct)
+                        ));
+                        gone.get_or_insert_with(|| crate::curve_pick_error(solidcraft_sketch::CurvePick::Missing, curves, &ss.name));
+                        continue;
+                    }
                     // Repeated saved IDs of free curves identify exact graph spans. Their
                     // multiplicity must not silently turn into a whole-source certificate on
                     // resize. Lines, arcs and circles are exempt: how many pieces such a curve is
@@ -404,6 +487,13 @@ fn selection_indices(ss: &SolvedSketch, selection: &ProfileSel, mut notes: Optio
                         && !is_analytic_loop(&ss.sketch, curves)
                         && !ss.profiles.iter().any(|profile| same_ids(curves, &profile.outer_curves))
                     {
+                        // A spline cut into more or fewer pieces along the region: the same region.
+                        if let Some(index) = same_curve_runs(ss, curves) {
+                            if !indices.contains(&index) {
+                                indices.push(index);
+                            }
+                            continue;
+                        }
                         if let Some(notes) = notes.as_deref_mut()
                             && let Some((index, note)) = without_hairline_spans(ss, curves)
                         {
@@ -479,7 +569,7 @@ fn selection_indices(ss: &SolvedSketch, selection: &ProfileSel, mut notes: Optio
                 if matches!(pick, ProfileSel::Mixed { .. }) {
                     return Err(DocError::Invalid("a mixed profile selection cannot hold another".into()));
                 }
-                for index in selection_indices(ss, pick, notes.as_deref_mut())? {
+                for index in selection_indices_in(ss, pick, notes.as_deref_mut(), gone)? {
                     // Picks a change of the regions brought into one region name it once.
                     if !indices.contains(&index) {
                         indices.push(index);
@@ -1531,6 +1621,36 @@ mod tests {
         assert!(profile_fallback_notes(&whole, &loops).is_empty());
         let few = ProfileSel::Curves { loops: vec![vec!["a".into(), "x".into(), "y".into(), "z".into(), "w".into()]], sides: Vec::new() };
         assert!(crate::select_profiles(&whole, &few).is_err());
+    }
+
+    #[test]
+    fn a_loop_whose_curves_are_all_deleted_is_left_out_only_when_evaluating() {
+        let square = || vec!["a".to_string(), "b".into(), "c".into(), "d".into()];
+        let ss = solved_square(&[]);
+        // A circle saved as its two pieces, then deleted.
+        let gone = vec!["e".to_string(), "e".into()];
+        let both = ProfileSel::Curves { loops: vec![gone.clone(), square()], sides: Vec::new() };
+        assert!(profile_selection_indices(&ss, &both).is_err(), "a command's pick stays exact");
+        let (indices, notes) = profile_selection_indices_lenient(&ss, &both).unwrap();
+        assert_eq!(indices, vec![0]);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(
+            notes[0],
+            "no profile of S is bounded by exactly `e` any more (each of those curves deleted or made construction); leaving it out of the feature"
+        );
+        assert_eq!(crate::profile_fallback_parts(&notes[0]).map(|note| note.kind), Some(crate::ProfileFallbackKind::Gone));
+        assert_eq!(profile_fallback_notes(&ss, &both), notes);
+        let mixed = ProfileSel::Mixed {
+            picks: vec![
+                ProfileSel::Curves { loops: vec![gone.clone()], sides: Vec::new() },
+                ProfileSel::Curves { loops: vec![square()], sides: Vec::new() },
+            ],
+        };
+        assert_eq!(profile_selection_indices_lenient(&ss, &mixed).unwrap().0, vec![0]);
+        // Nothing left: the error for the deleted loop stands.
+        let alone = ProfileSel::Curves { loops: vec![gone], sides: Vec::new() };
+        let error = crate::select_profiles(&ss, &alone).unwrap_err().to_string();
+        assert!(error.contains("no profile of S is bounded by exactly the curves"), "{error}");
     }
 
     #[test]

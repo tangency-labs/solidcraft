@@ -327,7 +327,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<OccurrenceAlignResult>)
         .params(
             "occurrence?, occurrences?, path?, paths?: placements to move together; from | from_face | from_plane; to | to_face | to_plane; \
-             flip?: bool; capture?: bool (default true); move_grounded?: bool (default false). Moves only the chosen occurrence placements in \
+             flip?: bool; coaxial?: bool (two circle_center sides: onto the target's axis, keeping the place along it); capture?: bool (default true); move_grounded?: bool (default false). Moves only the chosen occurrence placements in \
              world coordinates without changing shared component geometry; a placement inside a component placed more than once moves in \
              every placement of it, and the reply's `shared` lists those paths",
         ),
@@ -481,10 +481,19 @@ pub(crate) fn follow_expressed_moves(s: &mut Session) -> bool {
     let mut moved_any = false;
     let shifts = s.doc.expressed_move_shifts();
     if !shifts.is_empty() {
-        let before: Vec<(u64, Mat)> = shifts
+        // Each moved placement by its id, from one look through the design (the first with an id,
+        // as a search finds it): a parameter can move every placement.
+        let mut at: HashMap<u64, usize> = HashMap::with_capacity(s.doc.occurrences.len());
+        for (i, o) in s.doc.occurrences.iter().enumerate() {
+            at.entry(o.id).or_insert(i);
+        }
+        let before: Vec<(usize, Mat)> = shifts
             .iter()
             .filter(|x| x.shift != Vec3::ZERO)
-            .filter_map(|x| s.doc.occurrences.iter().find(|o| o.id == x.occurrence).map(|o| (o.id, o.transform)))
+            .filter_map(|x| {
+                let i = *at.get(&x.occurrence)?;
+                s.doc.occurrences.get(i).map(|o| (i, o.transform))
+            })
             .collect();
         for shift in shifts.iter().filter(|x| x.shift != Vec3::ZERO) {
             if let Some(m) = s.pending_moves.get_mut(&shift.occurrence) {
@@ -495,9 +504,10 @@ pub(crate) fn follow_expressed_moves(s: &mut Session) -> bool {
                 *m = solidcraft_doc::mat_mul(&translation(shift.shift), m);
             }
         }
-        s.doc_mut().apply_expressed_shifts(&shifts);
-        for (id, prev) in before {
-            if let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| o.id == id) {
+        let doc = s.doc_mut();
+        doc.apply_expressed_shifts(&shifts);
+        for (i, prev) in before {
+            if let Some(o) = doc.occurrences.get_mut(i) {
                 let next = o.transform;
                 o.adjust_base_for_direct_move(&prev, &next);
             }
@@ -2202,6 +2212,12 @@ pub fn to_active_frame(s: &Session, kind: &mut FeatureKind) {
         return;
     }
     to_active_frame_geometry(s, kind);
+}
+
+/// Whether [`to_active_frame`] moves a new feature: the active component is placed somewhere
+/// other than where it is modelled, and the command's picks are still in the world.
+pub fn moves_into_active_frame(s: &Session) -> bool {
+    s.active_component != 0 && !crate::frames::mapped() && !solidcraft_doc::is_identity(&s.active_component_frame())
 }
 
 /// The active component's frame from world coordinates, for a command whose picks `frames` maps

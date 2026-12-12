@@ -124,11 +124,17 @@ fn strict_face_missing_lineage_never_retargets_and_rolls_back() {
     let before = s.doc.clone();
     let revision = s.revision;
     let history = s.undo.len();
-    assert!(s.execute("config.activate", &json!({"row":"Paint"})).is_err());
-    assert!(s.execute("config.preview", &json!({"row":"Paint"})).is_err());
+    assert!(s.execute("config.activate", &json!({"row":"Paint", "refuse_failures": true})).is_err());
+    assert!(s.execute("config.preview", &json!({"row":"Paint", "refuse_failures": true})).is_err());
     assert_eq!(s.doc, before);
     assert_eq!(s.revision, revision);
     assert_eq!(s.undo.len(), history);
+    // Not asked to refuse, a preview goes ahead and names the face colour it can't place
+    // (#28994); the design is unchanged.
+    let preview = run(&mut s, "config.preview", json!({"row":"Paint"}));
+    let row = preview["rows"].as_array().unwrap().iter().find(|r| r["name"] == "Paint").cloned().unwrap();
+    assert!(row["failures"].as_array().is_some_and(|f| f.iter().any(|m| m.as_str().is_some_and(|m| m.starts_with("Face colours: ")))), "{row}");
+    assert_eq!(s.doc, before);
     let look = solidcraft_doc::appearance::library("ABS - Red").unwrap();
     s.doc_mut().appearances.faces.push(solidcraft_doc::appearance::FaceLook {
         body: body.clone(),
@@ -205,7 +211,7 @@ fn ordinary_extent_edits_never_transfer_strict_cap_paint_to_ambiguous_caps() {
     run(&mut s, "timeline.redefine", json!({"feature":"PadFeature","command":"solid.extrude","params":{"distance":10,"start_offset":5}}));
     assert!(s.doc.face_colors(s.model.state().body("Pad").unwrap()).is_empty(), "ordinary offset edit must not paint both new top-named caps");
     let before = s.doc.clone();
-    assert!(s.execute("config.activate", &json!({"row":"Paint"})).is_err());
+    assert!(s.execute("config.activate", &json!({"row":"Paint", "refuse_failures": true})).is_err());
     assert_eq!(s.doc, before);
 }
 

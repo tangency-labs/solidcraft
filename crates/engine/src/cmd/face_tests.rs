@@ -1084,6 +1084,41 @@ fn offset_face_half_torus_flat_face_outward_inward_and_past_minor_radius() {
     assert!(!err.to_string().is_empty(), "expected refusal for distance past minor radius");
 }
 
+/// #29694: the flat face of a half torus (R 30, r 8) with a Ø1.9 notch 4 deep across its outer rim
+/// (centre (0, 38), the rim at r 38): where the flat face, the torus and the notch's wall meet, a
+/// torus at a corner had no bound, so every move was refused. From 1.9 on, the torus and the notch's
+/// wall, extended to meet the moved face, meet in a closed loop whose seam lies on the notch's edge:
+/// the edge was not trimmed across it and was refused as a gap. Moved by `d` the face is at z = -d
+/// and the notch reaches it: the torus above z = -d, 4 pi R int sqrt(r² - z²) dz, less the notch
+/// from z = -d to 4 within the tube, integrated in the radius about the axis (by hand, tanh-sinh).
+#[test]
+fn offset_face_moves_a_half_torus_flat_face_with_a_notch_across_its_rim() {
+    for (d, want) in [
+        (1.0, 21953.028073539),
+        (0.5, 20452.624125403),
+        (-0.5, 17440.060047098),
+        (-2.0, 12980.421143167),
+        (1.9, 24619.864627715),
+        (3.2, 28330.161219330),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.torus", json!({"center": [0, 0, 0], "major": 30, "minor": 8, "operation": "new", "body_name": "Part"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 80, "width": 80, "height": 10, "corner": [-40, -40, -10], "operation": "cut", "targets": ["Part"]}),
+        );
+        run(&mut s, "solid.cylinder", json!({"radius": 0.95, "height": 4, "base": [0, 38, 0], "axis": "Z", "operation": "cut", "targets": ["Part"]}));
+        run(&mut s, "solid.offset_face", json!({"faces": [[30, 0, 0]], "distance": d}));
+        s.refresh();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{d}: {:?}", s.model.results);
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{d}");
+        let v = solidcraft_kernel::measure(&state.body("Part").unwrap().body).unwrap().volume;
+        assert!((v - want).abs() < 1e-6, "{d}: {v} vs {want}");
+    }
+}
+
 /// Offset Face on a face that lies in one plane with another face of the body and touches it at one
 /// corner only. A 10 x 5 x 2 plate on z 2..4 with a 9 x 5 x 2 plate behind it (y 5..10) and a
 /// 4 x 5 x 2 boss under it (x 5..9): the boss's back face (y = 5, x 5..9, z 0..2) and the strip of
@@ -1735,4 +1770,115 @@ fn a_face_extrude_sketch_whose_curve_a_later_sketch_projects_keeps_its_outline_w
     let result = s.model.result(cut).unwrap();
     assert!(result.error.is_none(), "{:?}", result.error);
     assert!(result.warning.as_deref().is_some_and(|w| w.contains("last outline")), "{:?}", result.warning);
+}
+
+use cad_values::Vec3 as Pt;
+
+thread_local! {
+    /// The bodies `face_at_state` read the triangles of on this thread.
+    static BODY_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one body whose triangles `face_at_state` reads.
+pub(super) fn count_body_scan() {
+    BODY_SCANS.with(|c| c.set(c.get() + 1));
+}
+
+type PickKey = Result<Option<(u32, u64, String)>, Vec<String>>;
+
+/// `face_at_state` before the box test, as it was: every kept body's triangles are read.
+fn face_at_before(st: &solidcraft_doc::ModelState, p: Pt, only: Option<&str>) -> PickKey {
+    let mut best: Option<(u32, f64, String)> = None;
+    let mut tied: Vec<String> = Vec::new();
+    for b in st.bodies.iter().filter(|b| only.is_none_or(|n| b.name == n)) {
+        let m = b.mesh();
+        let mut near: Option<(u32, f64)> = None;
+        for (t, f) in m.triangles.iter().zip(&m.tri_face) {
+            let Some([a, bb, c]) = m.tri(t) else { continue };
+            let d = super::point_triangle_dist(p, a, bb, c);
+            if near.is_none_or(|(_, nd)| d < nd) {
+                near = Some((*f, d));
+            }
+        }
+        if let Some((f, d)) = near {
+            if best.as_ref().is_none_or(|x| d < x.1 - 1e-8) {
+                best = Some((f, d, b.name.clone()));
+                tied.clear();
+            } else if best.as_ref().is_some_and(|x| (d - x.1).abs() <= 1e-8) {
+                tied.push(b.name.clone());
+            }
+        }
+    }
+    match best {
+        Some(b) if !tied.is_empty() => Err(std::iter::once(b.2).chain(tied).collect()),
+        b => Ok(b.map(|(f, d, n)| (f, d.to_bits(), n))),
+    }
+}
+
+/// Asserts `face_at_state` answers as `face_at_before` does (the same face, distance bits, body
+/// names and order, or the same error); returns the bodies it read and the bodies kept.
+fn same_pick(st: &solidcraft_doc::ModelState, p: Pt, only: Option<&str>) -> (usize, usize) {
+    BODY_SCANS.with(|c| c.set(0));
+    let now: PickKey = super::face_at_state(st, p, only).map(|o| o.map(|(_, f, d, n)| (f, d.to_bits(), n)));
+    let read = BODY_SCANS.with(std::cell::Cell::get);
+    assert_eq!(now, face_at_before(st, p, only), "{p:?} only {only:?}");
+    (read, st.bodies.iter().filter(|b| only.is_none_or(|n| b.name == n)).count())
+}
+
+/// A body far from the pick is not read: a block and 30 spheres, one pick on the block, in the
+/// air, on a sphere, at 1e7 (every box nearer than the last) and NaN, all answered as before.
+#[test]
+fn a_face_pick_reads_only_the_bodies_its_box_can_reach() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "operation": "new", "body_name": "Block"}));
+    for i in 0..30 {
+        let (centre, name) = ([100.0 + 10.0 * f64::from(i), 15.0, 10.0], format!("S{i}"));
+        run(&mut s, "solid.sphere", json!({"radius": 2, "center": centre, "operation": "new", "body_name": name}));
+    }
+    let st = s.model.state();
+    assert_eq!(same_pick(&st, Pt::new(20.0, 15.0, 20.0), None), (1, 31), "on the block");
+    assert_eq!(same_pick(&st, Pt::new(20.0, 15.0, 60.0), None), (1, 31), "in the air");
+    let (read, _) = same_pick(&st, Pt::new(100.0, 15.0, 12.0), None);
+    assert!(read <= 3, "on a sphere: {read} bodies read");
+    assert_eq!(same_pick(&st, Pt::new(20.0, 15.0, 20.0), Some("S7")).0, 1, "`only` keeps one body");
+    for p in [Pt::new(1e7, 0.0, 0.0), Pt::new(f64::NAN, 0.0, 0.0), Pt::new(f64::INFINITY, 0.0, 0.0)] {
+        same_pick(&st, p, None);
+    }
+}
+
+/// Bodies touching flush stay ambiguous with the same names in the same order (document order
+/// decides), and a moved component is boxed where it is placed.
+#[test]
+fn a_face_pick_on_flush_or_moved_bodies_answers_as_before() {
+    let mut s = Session::default();
+    flush_boxes(&mut s);
+    let st = s.model.state();
+    assert_eq!(same_pick(&st, Pt::new(15.0, 0.0, 7.5), None), (2, 2));
+    assert_eq!(super::face_at_state(&st, Pt::new(15.0, 0.0, 7.5), None).err(), Some(vec!["Big".to_string(), "Small".to_string()]));
+    same_pick(&st, Pt::new(15.0, 0.0, 7.5), Some("Small"));
+    // Small first: the error names them the other way round.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [10, -10, 5], "operation": "new", "body_name": "Small"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "operation": "new", "body_name": "Big"}));
+    let st = s.model.state();
+    same_pick(&st, Pt::new(15.0, 0.0, 7.5), None);
+    assert_eq!(super::face_at_state(&st, Pt::new(15.0, 0.0, 7.5), None).err(), Some(vec!["Small".to_string(), "Big".to_string()]));
+    // A component moved 40 mm along X: its body is read where it is shown.
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Reference", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "name": "Base", "body_name": "Stock"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let part = run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 30], "name": "Cube", "body_name": "Moved"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [40, 0, 0], "capture": true}));
+    let world = s.world_state().unwrap();
+    assert_eq!(world.bodies.len(), 2);
+    for p in [Pt::new(10.0, 10.0, 20.0), Pt::new(45.0, 5.0, 40.0), Pt::new(5.0, 5.0, 40.0)] {
+        same_pick(&world, p, None);
+    }
+    // On the body first in the model, the other, 40 mm off, is not read.
+    let on_first = if world.bodies[0].name == "Stock" { Pt::new(10.0, 10.0, 20.0) } else { Pt::new(45.0, 5.0, 40.0) };
+    assert_eq!(same_pick(&world, on_first, None), (1, 2), "the placed box is far");
+    same_pick(&world, Pt::new(45.0, 5.0, 40.0), Some(world.bodies[1].name.as_str()));
 }

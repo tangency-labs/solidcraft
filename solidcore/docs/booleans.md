@@ -115,7 +115,12 @@ notch beside the line lost a solid to the outside (refused by the leak check of 
 it already shares with A borders. In a difference, where the region found for an unmated face of B
 is none of those (`region_cannot_take_face`, `merge/p1.rs`), it was read wrong at a single edge,
 and the face's region is looked for again among the shared ones
-(`find_brep_region_of_other_face_with_void`). A union and an intersection leave that failure to
+(`find_brep_region_of_other_face_with_void`, checking clear-angle mated edges at the edge before
+stepping off near-tangent ones). When the region found is shared by every mated edge but lies on
+the wrong void/solid side of the operation, `recheck_wrong_void_region` (`merge/p1.rs`) checks
+clear-angle mated edges and, if all mated edges are near-tangent, an unmated edge midpoint or an
+internal point of the face before switching to a shared region on the kept side — leaving genuine
+void-space partition faces in void. A union and an intersection leave that failure to
 the radial-sector recovery in `solidcore-ops`; there, `boolean` and each pair of `union_all` not
 proved apart unite with that lookup from the start (`boolean_union_constrained`). The lookup only
 prefers such a region: with none, the face keeps the region read at one edge. The one-by-one
@@ -237,7 +242,11 @@ interval in turn for A's faces, 0.456789 for B's) and classifies it against the 
   against the body's cache trees (`SolverOperation::Rayfire`), takes the closest hit and, among hits
   at the same distance, the one of lowest dimension (a vertex before an edge before a face), and
   classifies the start point by stepping back from the hit along the ray (`local_curve_sector`). A hit
-  closer than `EFF_ZERO (1 + max |start|)` fails that ray, and the next direction is tried.
+  closer than `EFF_ZERO (1 + max |start|)` fails that ray, and the next direction is tried. So does a
+  ray that grazes the curved edge it hits (`ray_grazes_edge`), and one that reaches the edge it hits
+  in the surface of one of the edge's faces (`QueryFailure::RayAlongFace`): stepping back from the
+  hit then runs on the boundary between two of the edge's sectors, and the edge's sectoring without
+  the force finds that face coincident instead of taking a side by rounding.
 
 **What reads S.** The hits are roots on the surfaces themselves: a procedural blend is evaluated as
 its net only for the solve's rough guess, and the local solve meets its tolerance on S
@@ -449,6 +458,8 @@ there; where that edge's 3D curve lies farther from the surface than its toleran
 inside the face, became a vertex short of the edge with the loop open beside it.
 
 **A curve that runs along an edge without crossing it.** An interval between two points on a face's boundary edge that runs within the band of that edge is on the edge, not inside the face (WR-305). A curved interval runs along the edge when its ends are farther apart than the band and the whole curve over it and the edge piece between its ends' drops are proved within the band of each other on enclosures, the pair halved where the bound is too coarse (`curve_runs_along`); on a closed edge the pair may run through the edge's seam, and a piece whose ends are one point runs along it only all the way round. A curved interval with an end in the ball of one of the edge's vertices, past the band but certified within that vertex's tolerance as a whole (typically a round's arc leaving a straight edge tangentially at its end), raises the edge's tolerance to its certified distance (cascading to the edge's vertices) and is then on the edge (`EdgeToleranceRaise`). The fork read the interval's midpoint alone, which also took a curve bowing far out of the band between its ends, and a piece about as short as the band that crosses the edge (a sphere clipping a box corner by about the tolerance, whose arc on a side face cuts across the corner: taken as on the edge, the union failed to relate the operands' entities). An end the edge intersections find no crossing for (an arc 1.4e-11 from another arc, ending 2.8e-5 short of that arc's corner) used to stay unclassified, so the interval was imprinted as a second edge beside the first; now such an end counts as on the edge when it lies within the band of it and clear of its vertices, the curve is tangent to the edge (within the angle tolerance) at both ends of the interval, and the whole curve over the interval is proved within the band of the edge on control points: the curve piece's control points against the chord of its ends, those ends against the edge piece's ends, and the edge piece's control points against its own chord, rounding counted (`piece_within_band`); the end is then classified to the edge with its parameter on it (`CurveClassification::classify_edge_interval`, `intersect/curve_class/p3.rs`). Without the tangency (a curve that crosses the edge at the interval's classified end and stops a hair past it, whose short piece lies within the band whatever its angle) or the proof (another curve kind, or a curve that bows out of the band between its ends) the end stays unclassified. An interval whose ends both classify onto the edge is decided by the run test alone (a straight piece along a straight edge by its ends, a curved one by `curve_runs_along`).
+
+**An edge that weaves about a face of the other operand.** A spline edge that should lie on a face of the other operand, and strays from it by the error of its own construction (a bead swept along a fitted helix on a cylinder: 8e-3 either way, against a body tolerance of 2e-5), crosses that face several times, and the face cuts a sliver off the edge's own faces between each two crossings. Those curves leave the edge and come back to it tangentially, farther from it than the band, so the run test above leaves them inside the face; imprinted, the slivers' sides run within tolerance of the edge and the result is refused ("Face has Coincident Edges") or the merge fails. After every pair is classified, `merge_runs_beside_edges` (`boolean/topology_intersector/edge_along_face.rs`) decides once per open B-spline edge, over the curves of all the other operand's faces in the edge's faces: when every piece that grazes the edge comes from a face on an analytic surface, is proved within one distance of the edge under 500 body tolerances (on enclosures) and runs parallel to it at both its ends, and at least one of those pieces has both its ends on the edge (it leaves the edge and returns: a weave, not a curve arriving at the edge), the edge's tolerance is raised to that distance and the pieces are classified as on the edge. When one grazing piece is not (it is farther off, turns into the face, or is cut by a fitted face, against which neither is the exact one), nothing changes for that edge. An edge on a line or a conic is never raised this way. The module's docs give the argument and what it does not cover; `a_bead_whose_edges_weave_about_a_cylinder_joins_to_it` (`solidcore-ops/tests/boolean.rs`) is the case.
 
 **A tangent touch that reaches the curve's end.** Where a curve touches a boundary edge tangentially, the distance between the two grows with the square of the distance from the touch, so the curve lies within the band of the edge over a stretch much longer than the band, and the point the intersector reports is some point of that stretch (an intersection curve arriving at a face's spline outline tangent to it: reported 2.4e-9 from the edge, 2.6e-4 before the curve's end on it). When the curve also ends on the edge within that stretch, the classification had two points on the edge for one touch, and the piece between them, within the band whatever it is, was taken for a run along the edge: the edge was split at both, and the imprint left a face with no area between them (the cut for a round on a cone's flat: an invalid body at one radius, refused at another, right at a third where the intersector happened to report the end). Now a point solution at which the two curves are tangent (upstream's tangency angle, five times the angle tolerance) is moved to an end of the classified interval when the piece of the curve from it to that end is proved within the band of the edge (`piece_within_band`) and so is the piece of the same parameter length on its other side. A run along the edge starts where the curve comes into the band, so the piece before a point of it is outside the band once it is as long as the run; a touch has the band on both sides. Two curves of nearly one curvature (two arcs whose axes lie 8.4e-5 apart) stay within the band of each other over a long stretch, any piece of which is a run: the stretch is a touch only when the curve is out of the band a twentieth of the classified interval before the solution, the size below which upstream takes a run for a tangent touch. Two curves that cross at a small angle meet at the solution itself: it is on the edge, where a point of a touch is off it by half its angle to the edge times its way to the touch, so a solution nearer the edge than an eighth of that product stays. An end at a vertex of the edge is that vertex's: only an end inside the edge, clear of both its vertices by the tolerance and the vertex's own tolerance together, takes the solution. A solution within the band's length of the end is that end already and stays (`snap_tangent_touch_to_end`, `intersect/curve_class/p3.rs`).
 
@@ -1102,7 +1113,7 @@ What the port does today:
   them 3e-5 to 2.5e-4 from the cusp, within the tolerance of both of the tool's edges, and
   a vertex there split one edge while the intersection ran along the other (the imprint
   failed with no vertex at an edge definition's end, or the merge with a vertex that is no
-  end of its edge; #15049). Five sites now read each such contact as one touch:
+  end of its edge; #15049). Six sites now read each such contact as one touch:
   - Two surfaces of revolution about one axis meet in one circle per meeting of their
     generators in a plane through the axis (`intersect_revolved_into`,
     `surface/surf_of_revolution/p3.rs`). Where both are faces' surfaces the generators are
@@ -1144,6 +1155,16 @@ What the port does today:
     whole stretch between them, by enclosure and not by sampling: the line's distance is
     convex, so its two ends bound it, and the circle's out-of-plane and radial deviations
     along the stretch are bounded in outward-rounded intervals (`stretch_within_circle`).
+  - In a coincident face pair a face's own edge is classified on its own face against the
+    neighbour edge it shares the cusp's vertex with, and the curve/curve solve reports the
+    stretch where the two lie within the tolerance of each other as a range that ends at
+    the vertex and as single points farther out (0.085 mm before the vertex, the edges
+    1.3e-5 apart, on the outline of the material a G2 round of 5.5 adds beside its contact
+    arc; #15417). Such a point split both edges, and the tip of the cusp became a face
+    between two coincident edges. A solution whose stretches of the two edges, from it to
+    the vertex, are proved within the tolerance of each other (`coincidence_bound`, at the
+    tolerance the solution was found at) is the contact the edges have at the vertex
+    (`contact_at_shared_vertex`, `intersect/curve_class/shared_vertex_run.rs`).
 
   Bare surfaces and curves keep upstream's zero contact.
 

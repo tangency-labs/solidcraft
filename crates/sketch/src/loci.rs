@@ -946,9 +946,15 @@ pub(crate) fn read_leaving_out(
                 }
             }
             // The centre lies radius ± the gap from the line, on its side in the reference.
-            LineCircleDistance { l, c, value, inside } if line(l).is_some() => {
+            LineCircleDistance { l, c, value, inside, far } if line(l).is_some() => {
                 if let (Some(rd), Some(r)) = (round(c), r_of(c))
-                    && let Some(d) = dim(if inside { r - value } else { r + value })
+                    && let Some(d) = dim(if far {
+                        value - r
+                    } else if inside {
+                        r - value
+                    } else {
+                        r + value
+                    })
                 {
                     ties.push(Tie::Offset { p: rd.c, l, len: Len::Value(d) });
                 }
@@ -962,12 +968,18 @@ pub(crate) fn read_leaving_out(
                 }
             }
             // The centres lie the radii and the gap apart, as the circles lie.
-            CircleCircleDistance { a, b, value, circles } => {
+            // Along x or y, the centres are that far apart along it.
+            CircleCircleDistance { a, b, value, circles, axis } => {
                 if let (Some(ra), Some(rb)) = (round(a), round(b))
                     && let (Some(r_a), Some(r_b)) = (r_of(a), r_of(b))
                     && let Some(d) = dim(circles.centres_apart(value, r_a, r_b))
                 {
-                    rel(ra.c, rb.c, Rel::Dist(d));
+                    let r = match axis {
+                        crate::dims::LinearAxis::Aligned => Rel::Dist(d),
+                        crate::dims::LinearAxis::Horizontal => Rel::OffsetX(d),
+                        crate::dims::LinearAxis::Vertical => Rel::OffsetY(d),
+                    };
+                    rel(ra.c, rb.c, r);
                 }
             }
             Tangent { a, b } => {
