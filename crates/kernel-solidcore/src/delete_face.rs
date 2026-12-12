@@ -3117,6 +3117,80 @@ mod tests {
         }
     }
 
+    /// The cone heal's result is checked like any other: where the loop check of the plug's
+    /// result cannot run, the plain refusal stands, and where it is stopped the stop is the answer.
+    #[test]
+    fn a_cone_heal_whose_loop_check_cannot_run_is_refused_and_a_stop_is_passed_on() {
+        let chamfered = chamfered_hole(10.0);
+        let wall = cylinder_faces(&chamfered);
+        let plain = super::heal_selection(&chamfered, &wall).unwrap_err().to_string();
+        assert!(plain.contains(NO_ROUND), "{plain}");
+        let err = with_loop_check_error(loop_check_cannot_run, || delete_faces(&chamfered, &wall)).unwrap_err();
+        assert_eq!(err.to_string(), plain);
+        let stop = solidcraft_smlib::stop::Stop::new();
+        let stopping = || {
+            if let Some(s) = solidcraft_smlib::stop::current() {
+                s.stop();
+            }
+            Some(crate::KernelError::Failed("cancelled".into()))
+        };
+        let err = stop.within(|| with_loop_check_error(stopping, || delete_faces(&chamfered, &wall))).unwrap_err();
+        assert!(stop.is_stopped());
+        assert_eq!(err, crate::KernelError::Failed("cancelled".into()), "{err}");
+    }
+
+    /// Stopped after `polls` checks for a stop, a Delete Face either finishes or gives the stop
+    /// as an error, never the refusal the pick would get without a heal that was cut short. Runs
+    /// the stop at one point after another until the work finishes.
+    fn a_stop_is_never_a_refusal(body: &crate::Body, faces: &[usize], plain: &str) {
+        let mut polls = 1_u64;
+        let mut stopped_in_a_heal = 0;
+        loop {
+            let (answer, spent) = solidcraft_smlib::stop::within_polls(polls, || delete_faces(body, faces));
+            match (answer, spent) {
+                (Ok(_), false) => break,
+                (Ok(_), true) => {}
+                (Err(e), true) => {
+                    assert_ne!(e.to_string(), plain, "stopped at check {polls}: the stop came back as the refusal");
+                    stopped_in_a_heal += 1;
+                }
+                (Err(e), false) => panic!("refused without a stop: {e}"),
+            }
+            polls = polls + 1 + polls / 8;
+        }
+        assert!(stopped_in_a_heal > 0);
+    }
+
+    /// A stop at any check of the cone heal (its revolve, its boolean, its checks) stops the
+    /// Delete Face: it is not read as the plug failing, which would leave the plain refusal.
+    #[test]
+    fn a_stop_during_the_cone_heal_is_not_a_refusal() {
+        let chamfered = chamfered_hole(10.0);
+        let wall = cylinder_faces(&chamfered);
+        let plain = super::heal_selection(&chamfered, &wall).unwrap_err().to_string();
+        a_stop_is_never_a_refusal(&chamfered, &wall, &plain);
+    }
+
+    /// A hole in a 10 mm plate whose chamfered wall is deleted, with a block floating in the hole
+    /// where the plug would go (its points the heal tests are clear of it): the union would not
+    /// add the plug's whole volume, so the plug is not all air and the plain refusal stands.
+    #[test]
+    fn a_plug_that_reaches_other_material_keeps_the_plain_refusal() {
+        let chamfered = chamfered_hole(10.0);
+        let block = box_solid(Vec3::new(19.0, 7.0, 2.0), Vec3::new(21.0, 9.0, 4.0)).unwrap();
+        let blocked = boolean(&chamfered, &block, BoolOp::Union).unwrap().unwrap();
+        let wall = cylinder_faces(&blocked);
+        assert_eq!(wall.len(), 1, "{wall:?}");
+        let (volume, faces) = (blocked.volume_at(1e-3).unwrap(), blocked.face_count());
+        let plain = super::heal_selection(&blocked, &wall).unwrap_err().to_string();
+        assert!(plain.contains(NO_ROUND), "{plain}");
+        let err = delete_faces(&blocked, &wall).unwrap_err().to_string();
+        assert_eq!(err, plain);
+        assert_eq!((blocked.volume_at(1e-3).unwrap(), blocked.face_count()), (volume, faces));
+        // without the block the same pick runs the cone on
+        assert!(delete_faces(&chamfered, &cylinder_faces(&chamfered)).is_ok());
+    }
+
     /// The control: a rectangular pocket with its rim chamfered. Its walls are planes, so no cone
     /// runs on: deleting a wall gives exactly what the plain heal gives.
     #[test]
