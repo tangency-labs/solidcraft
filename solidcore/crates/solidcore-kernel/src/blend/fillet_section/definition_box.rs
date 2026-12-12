@@ -613,12 +613,18 @@ fn partials_on(
                 on_piece = Some(p);
                 e
             }
-            None => {
-                return Err(SolidError::blend(
-                    OP,
-                    BlendFailure::SectionNotProved(SectionProof::Enclosure),
-                ))
-            }
+            None => match reseeded(k, d, net, kk, &piece, &at, lk, use_lk)? {
+                Some((e, p)) => {
+                    on_piece = p;
+                    e
+                }
+                None => {
+                    return Err(SolidError::blend(
+                        OP,
+                        BlendFailure::SectionNotProved(SectionProof::Enclosure),
+                    ))
+                }
+            },
         },
         // any other failure of the enclosure, kept as the cause
         Err(e) => {
@@ -760,6 +766,61 @@ fn holding_piece(d: &GnDefFace<'_>, net: &Nurbs, kk: usize, s: Ivl) -> usize {
                 && m >= cmin(e0, e1) && m <= cmax(e0, e1))
         })
         .unwrap_or(kk)
+}
+
+/// [`partials_on`]'s enclosure of the part `at` tried again where neither its guesses nor the
+/// held pieces prove it, with the feet at the part's ends solved there ([`solve_piece`]) as
+/// the guesses instead of the piece's middle station's second-order series: over the feet's
+/// box (the held flags `None`), then on the held pieces (their flags). `None` where a solve
+/// fails, the guesses do not change, or neither proves it. The guesses only centre the box
+/// Krawczyk's operator is tried on, so a better guess changes what is proved, never what a
+/// proof means. The middle's series is good on a traced net's short pieces; a closed-form
+/// net's pieces are the offset fit's long spans (#27669), where a part 1.2 to 1.7 from its
+/// piece's middle is guessed 2e-4 to 1.2e-3 off while its box is about 3e-7 wide, and
+/// halving the part does not shrink that miss.
+#[allow(clippy::too_many_arguments)]
+fn reseeded(
+    k: &Kernel,
+    d: &GnDefFace<'_>,
+    net: &Nurbs,
+    kk: usize,
+    piece: &DefPiece,
+    at: &SpanAt,
+    lk: usize,
+    use_lk: usize,
+) -> Result<Option<(Enclosure, Option<[bool; 2]>)>> {
+    let (Ok([xa, _, _]), Ok([xb, _, _])) = (solve_piece(k, d, at.s.lo), solve_piece(k, d, at.s.hi))
+    else {
+        return Ok(None);
+    };
+    if xa == at.xa && xb == at.xb {
+        return Ok(None);
+    }
+    let mut at = *at;
+    at.xa = xa;
+    at.xb = xb;
+    let [n0, n1] = &d.sup_n;
+    match gn_enclose_over_using(
+        k,
+        [n0, n1],
+        &d.leader,
+        &at,
+        d.r,
+        d.side,
+        0,
+        lk,
+        None,
+        None,
+        d.ends,
+        use_lk,
+    ) {
+        Ok(Some(e)) => Ok(Some((e, None))),
+        Err(e) if is_foot_past_domain_end(&e) => Err(e),
+        Err(e @ SolidError::Unsupported { .. }) => Err(e),
+        Ok(None) | Err(_) => {
+            Ok(on_the_held_pieces(k, d, net, kk, piece, &at, lk)?.map(|(e, p)| (e, Some(p))))
+        }
+    }
 }
 
 /// The feet of the definition's part `at` where [`partials_on`]'s enclosure is not proved
