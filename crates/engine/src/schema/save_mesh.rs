@@ -70,6 +70,11 @@ pub struct SaveMeshKeys {
     /// face's boundary alone; a box is 12 triangles). Default: shaped.
     #[serde(default)]
     pub flat_faces: Option<super::file::FlatFacesParam>,
+    /// How the curved faces are meshed: shaped (refined to the chord, then shaped to a smallest
+    /// angle of 25 degrees) or chord (refined to the chord alone; far fewer triangles on narrow
+    /// or long faces, no farther off the surface). Default: shaped.
+    #[serde(default)]
+    pub curved_faces: Option<super::file::CurvedFacesParam>,
     /// 3MF only: `body` is one object per body; `component` is one object for each placed
     /// component with two or more bodies, with those bodies as its parts, so a slicer loads them as
     /// one object with parts (other bodies stay objects of their own). `component` is refused for
