@@ -5401,8 +5401,8 @@ fn a_flat_pattern_view_dimensions_its_flat() {
 
 /// A flat pattern dimension follows the flat: a taller flange moves the free edge, a smaller
 /// K-factor moves the bend line, and each reads what `sheet.flat_pattern` reports then; saved and
-/// opened again it reads the same. Suppressing the flange loses the dimension to its bend line,
-/// while the cut-out's, which names no bend, still reads.
+/// opened again it reads the same. A second flange elsewhere leaves it on its own bend line;
+/// suppressing its flange then loses it, while the cut-out's, which names no bend, still reads.
 #[test]
 fn a_flat_pattern_dimension_follows_its_flat() {
     let (mut s, view, flange) = flat_plate("1:1", 0);
@@ -5429,6 +5429,14 @@ fn a_flat_pattern_dimension_follows_its_flat() {
     for d in [&to_bend, &blank, &hole] {
         assert_eq!(read(&mut s, d)["value"], read(&mut opened, d)["value"], "{d}");
     }
+    // A second flange, on the far edge, is another bend line and moves the blank's far edge: the
+    // dimension to the first bend line still reads it, the blank reads its new length.
+    in_the_model(&mut s, "sheet.flange", json!({"edges": [[50, 60, 2]], "height": 15}));
+    let o = flat_oracle(&mut s);
+    assert!((value_of(&read(&mut s, &to_bend)) - k).abs() < 1e-9, "{}", read(&mut s, &to_bend));
+    assert!((value_of(&read(&mut s, &blank)) - (o.high - o.low)).abs() < 1e-9, "{}", read(&mut s, &blank));
+    // Its own flange suppressed, the dimension to its bend line is lost: the other bend line is far
+    // from where it was, and is never taken for it.
     in_the_model(&mut s, "timeline.suppress", json!({"feature": flange, "suppressed": true}));
     assert_eq!(read(&mut s, &to_bend)["status"], "lost", "{}", read(&mut s, &to_bend));
     assert_eq!(read(&mut s, &hole)["status"], "ok", "{}", read(&mut s, &hole));
