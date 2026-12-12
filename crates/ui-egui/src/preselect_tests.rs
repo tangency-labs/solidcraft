@@ -297,6 +297,25 @@ fn offset_plane_takes_a_sketch_as_its_plane() {
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Feature { id: sketch }]);
 }
 
+/// #31406: a line of a finished sketch selected in the view before Rib or Web opens is the
+/// window's curve.
+#[test]
+fn rib_and_web_start_with_the_selected_sketch_line() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Ribs"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[30,0]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let sketch = h.app.session.doc.find_feature("Ribs").unwrap().id;
+        // A click on the line in the view selects it as a curve of that sketch.
+        h.app.session.selection = vec![Sel::ExternalSketchCurve { sketch, id: "l1".into() }];
+        h.app.start(command);
+        h.frames(1);
+        let line = Sel::SketchCurve { id: "l1".into(), sketch: Some(sketch) };
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![line], "{command}");
+    }
+}
+
 /// An Offset Plane on a face from a design saved before planes took the face's middle: editing it
 /// with its face still picked keeps its origin where it was (`centred: false`), so what is
 /// sketched on it stays put; a new face pick takes the face's middle.
