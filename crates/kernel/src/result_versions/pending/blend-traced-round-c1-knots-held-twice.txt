@@ -1,0 +1,1 @@
+blend: a traced round's net and edges hold a station's knot twice where they are C1, with fewer control points (#30754)
