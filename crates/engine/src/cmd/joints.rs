@@ -61,7 +61,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ORIGIN_CONTRACT)
         .output(output_schema_for::<MakeJointOriginResult>)
         .params(
-        "name?, export_frame?: bool (robot exports write it as a frame of its own), occurrence?: id|name (default: from the pick, or the named face's or sketch's component), path?: [occurrence ids from the root] (the placement picked on, ending at the occurrence: a part in a sub-assembly placed more than once is then on that copy; default: the occurrence's first placement, or with no occurrence the placement nearest the pick), face: [x,y,z] | \"<name>\" (centre of a planar face, or a round end of a round face) | circle: [x,y,z] | \"<name>\" (centre of a round end: a point on its wall or rim, the end's centre, or the round face's name as model.faces lists it) | edge: [x,y,z] (a point on an edge of a planar face: the edge's middle, z out of the face, y into it; on?: [x,y,z] a point on the face (default: the larger planar face beside the edge); corner?: [x,y,z] near one end: the corner there, x and y along its two edges into the face; found again by name, so it follows the face as it changes size; z?: [x,y,z] the frame's z instead of the face's normal, along the edge when it runs that way, x chosen from z: an edge or corner picked as it is, kept as a point where it can't be found by name) | faces: [[x,y,z],[x,y,z]] (two parallel planar faces of this part, one point on each: the plane midway between them, kept by the faces' names; optional snap?: a joint origin reference on the same occurrence whose resolved point is projected onto that midplane, e.g. a hole circle, face, edge, sketch point or named origin) | point: [x,y,z], z?: [x,y,z] | sketch: id|name, point: \"<point id or curve.center>\" | curve: \"<circle/arc/ellipse id>\" (a solved sketch point, z along the sketch's normal, re-resolved on every solve so it follows parameter changes) | plane: \"XY\"|\"XZ\"|\"YZ\"|\"o:<ids>/origin/<item>\"|\"<name>\" | axis: \"X\"|\"Y\"|\"Z\"|\"o:<ids>/origin/<item>\"|\"<name>\"; a circle's z?: [x,y,z] (the way out of the round edge, picked at its centre or on its rim or wall: its end by name when that is the frame it shows, else a point at its centre); body?: the named face's body; end?: \"<name>\" (a circle's end: the face across its rim there; default the end nearer the pick); x?: [x,y,z] (a direction, world) | \"<face name>\" | {face: [x,y,z]} (the frame's x: a direction, a plane's normal, or the way to another hole's axis; keeps a round origin's turn; a point's x is a direction, laid square to its z, default: chosen from z alone). Faces and sketch points are kept by identity: the origin follows its face, circle or sketch point when the design changes",
+        "name?, export_frame?: bool (robot exports write it as a frame of its own), occurrence?: id|name (default: from `body`, from the pick, or the named face's or sketch's component), path?: [occurrence ids from the root] (the placement picked on, ending at the occurrence: a part in a sub-assembly placed more than once is then on that copy; default: the occurrence's first placement, or with no occurrence the placement of `body` or nearest the pick), face: [x,y,z] | \"<name>\" (centre of a planar face, or a round end of a round face) | circle: [x,y,z] | \"<name>\" (centre of a round end: a point on its wall or rim, the end's centre, or the round face's name as model.faces lists it) | edge: [x,y,z] (a point on an edge of a planar face: the edge's middle, z out of the face, y into it; on?: [x,y,z] a point on the face (default: the larger planar face beside the edge); corner?: [x,y,z] near one end: the corner there, x and y along its two edges into the face; found again by name, so it follows the face as it changes size; z?: [x,y,z] the frame's z instead of the face's normal, along the edge when it runs that way, x chosen from z: an edge or corner picked as it is, kept as a point where it can't be found by name) | faces: [[x,y,z],[x,y,z]] (two parallel planar faces of this part, one point on each: the plane midway between them, kept by the faces' names; optional snap?: a joint origin reference on the same occurrence whose resolved point is projected onto that midplane, e.g. a hole circle, face, edge, sketch point or named origin) | point: [x,y,z], z?: [x,y,z] | sketch: id|name, point: \"<point id or curve.center>\" | curve: \"<circle/arc/ellipse id>\" (a solved sketch point, z along the sketch's normal, re-resolved on every solve so it follows parameter changes) | plane: \"XY\"|\"XZ\"|\"YZ\"|\"o:<ids>/origin/<item>\"|\"<name>\" | axis: \"X\"|\"Y\"|\"Z\"|\"o:<ids>/origin/<item>\"|\"<name>\"; a circle's z?: [x,y,z] (the way out of the round edge, picked at its centre or on its rim or wall: its end by name when that is the frame it shows, else a point at its centre); body?: body name (world name from model.bodies, or a body on the given occurrence: selects that body's placement and disambiguates a named face); end?: \"<name>\" (a circle's end: the face across its rim there; default the end nearer the pick); x?: [x,y,z] (a direction, world) | \"<face name>\" | {face: [x,y,z]} (the frame's x: a direction, a plane's normal, or the way to another hole's axis; keeps a round origin's turn; a point's x is a direction, laid square to its z, default: chosen from z alone). Faces and sketch points are kept by identity: the origin follows its face, circle or sketch point when the design changes",
     ),
     CommandSpec::new("joint.origin_frame", "Export Origin as Frame", crate::checked!("joint.origin_frame", origin_frame))
         .icon("joint_origin")
@@ -878,18 +878,91 @@ pub(crate) fn placement_at(s: &Session, p: Vec3) -> Option<Vec<u64>> {
     best.map(|(_, path)| path.clone())
 }
 
+/// The source body name and placement path resolved from an origin's `body` parameter.
+struct BodyPlacement {
+    source_name: String,
+    path: Vec<u64>,
+}
+
+/// Resolve an origin's `body` parameter (a placed world name as `model.bodies` lists it, or a
+/// source body name on an already-chosen occurrence) to its source body name and placement path.
+fn body_placement(s: &Session, name: &str, explicit: Option<&[u64]>, cmd: &str) -> Result<BodyPlacement> {
+    let st = s.model.state();
+    let names = solidcraft_doc::WorldNames::new(&s.doc, &st);
+    let owners = s.doc.model_body_components(&st);
+    let mut by_component: BTreeMap<u64, Vec<&solidcraft_doc::ModelBody>> = BTreeMap::new();
+    for (b, owner) in st.bodies.iter().zip(&owners) {
+        by_component.entry(*owner).or_default().push(b);
+    }
+    let placements = s.doc.placements_moved(&s.pending_moves);
+    let mut seen_elsewhere = false;
+    for (comp, path, _) in &placements {
+        for b in by_component.get(comp).into_iter().flatten() {
+            let shown = names.name(&b.name, *comp, path);
+            if let Some(target_path) = explicit {
+                if path.as_slice() == target_path && (shown == name || b.name == name) {
+                    return Ok(BodyPlacement { source_name: b.name.clone(), path: path.clone() });
+                }
+                if shown == name || b.name == name {
+                    seen_elsewhere = true;
+                }
+            } else if shown == name {
+                return Ok(BodyPlacement { source_name: b.name.clone(), path: path.clone() });
+            }
+        }
+    }
+    if let Some(target_path) = explicit {
+        let occ = target_path.last().copied().unwrap_or(0);
+        let comp = component_of(s, occ);
+        if let Some(b) = by_component.get(&comp).into_iter().flatten().find(|b| b.name == name) {
+            return Ok(BodyPlacement { source_name: b.name.clone(), path: target_path.to_vec() });
+        }
+        if seen_elsewhere || st.body(name).is_some() {
+            return Err(bad(cmd, format!("body `{name}` is not on that occurrence")));
+        }
+        return Err(bad(cmd, format!("no body `{name}`")));
+    }
+    if st.body(name).is_some() {
+        return Err(bad(cmd, format!("body `{name}` is on a component with no occurrence")));
+    }
+    Err(bad(cmd, format!("no body `{name}`")))
+}
+
+/// The placement resolved for an origin pick, along with the normalized source body name when
+/// `body` was given (so named-face lookup finds the body even when `body` used a placed world name).
+struct PickedPlacement {
+    path: Vec<u64>,
+    source_body: Option<String>,
+}
+
 /// The placement a world pick was made on, for an origin: its `path` (checked, ending at its
-/// `occurrence`), or with no occurrence given, the placement nearest the pick. `None` when the
-/// origin names its occurrence alone.
-fn picked_placement(s: &Session, v: &Value, world: Option<Vec3>, cmd: &str) -> Result<Option<Vec<u64>>> {
+/// `occurrence`), its named `body` (whose placement is selected even when another body overlaps
+/// the pick), or with neither given, the placement nearest the pick. `None` when the origin names
+/// its occurrence alone (without `body`) or names a face without `body`.
+fn picked_placement(s: &Session, v: &Value, world: Option<Vec3>, cmd: &str) -> Result<Option<PickedPlacement>> {
+    let body = v.get("body").filter(|b| !b.is_null()).and_then(Value::as_str);
     // `null` is left out, as for the other optional keys.
-    match (v.get("path").filter(|p| !p.is_null()), v.get("occurrence"), world) {
-        (Some(path), occurrence, _) => {
+    match (v.get("path").filter(|p| !p.is_null()), v.get("occurrence").filter(|o| !o.is_null()), body, world) {
+        (Some(path), occurrence, body, _) => {
             let last = path.as_array().and_then(|ids| ids.last()).cloned();
             let id = occurrence_id(s, occurrence.or(last.as_ref()), cmd)?;
-            super::component::occurrence_path(s, v, id, cmd).map(Some)
+            let path = super::component::occurrence_path(s, v, id, cmd)?;
+            let source_body = body.map(|name| body_placement(s, name, Some(&path), cmd).map(|bp| bp.source_name)).transpose()?;
+            Ok(Some(PickedPlacement { path, source_body }))
         }
-        (None, None, Some(world)) => placement_at(s, world).map(Some).ok_or_else(|| bad(cmd, "no body there")),
+        (None, Some(occurrence), Some(name), _) => {
+            let id = occurrence_id(s, Some(occurrence), cmd)?;
+            let path = occurrence_path(s, id);
+            let bp = body_placement(s, name, Some(&path), cmd)?;
+            Ok(Some(PickedPlacement { path: bp.path, source_body: Some(bp.source_name) }))
+        }
+        (None, None, Some(name), _) => {
+            let bp = body_placement(s, name, None, cmd)?;
+            Ok(Some(PickedPlacement { path: bp.path, source_body: Some(bp.source_name) }))
+        }
+        (None, None, None, Some(world)) => {
+            placement_at(s, world).map(|path| Some(PickedPlacement { path, source_body: None })).ok_or_else(|| bad(cmd, "no body there"))
+        }
         (None, ..) => Ok(None),
     }
 }
@@ -1362,7 +1435,9 @@ fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str, allow_opposite_c
     let world = world.or_else(|| v.get("frame").and_then(|f| f.get("origin")).and_then(vec3));
     // A between-faces origin is placed by its first face's point.
     let world = world.or_else(|| faces.map(|[at, _]| at));
-    let Some(path) = picked_placement(s, v, world, cmd)? else { return origin_on_part(s, v, cmd, allow_opposite_circle_axis) };
+    let Some(PickedPlacement { path, source_body }) = picked_placement(s, v, world, cmd)? else {
+        return origin_on_part(s, v, cmd, allow_opposite_circle_axis);
+    };
     let (occurrence, inside) = joints::origin_anchor(&s.doc, &path);
     // Validate and resolve any `snap` on a between-faces origin whose placement is a repeated
     // sub-assembly copy before projecting points into the part's first placement.
@@ -1398,6 +1473,9 @@ fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str, allow_opposite_c
     if let Some(m) = on_part.as_object_mut() {
         m.remove("path");
         m.insert("occurrence".into(), json!(path.last().copied().unwrap_or(0)));
+        if let Some(src) = source_body {
+            m.insert("body".into(), json!(src));
+        }
         if named_inner_snap.is_some() {
             m.remove("snap");
         } else if let Some(sm) = m.get_mut("snap").and_then(Value::as_object_mut) {

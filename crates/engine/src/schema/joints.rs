@@ -659,7 +659,7 @@ impl JsonSchema for JointOriginArg {
                         "end": {"description": "A circle's end: the name of the face across its rim there.", "type": "string"},
                         "on": at("An edge origin: a point on the face to use."),
                         "corner": at("An edge origin: a point near one end of the edge, for the corner there."),
-                        "body": {"description": "The body a face name is on.", "type": "string"}
+                        "body": {"description": "The body the origin is on (world name from model.bodies, or a body on the given occurrence): selects that body's placement and disambiguates a named face.", "type": "string"}
                     }
                 }
             ]
@@ -2638,7 +2638,8 @@ impl JsonSchema for BetweenFacesSnap {
 /// outright, that joints can then take for a side by its name. Give one of `face`, `circle`,
 /// `edge`, `point` or `frame`; a face or circle given by its name is found again by name, so the
 /// origin follows its face as the design changes. Keys that apply only to some of these (`on` and
-/// `corner` to an edge; `end` to a circle; `body` to a name) are read only then.
+/// `corner` to an edge; `end` to a circle) are read only then. `body` selects that body's
+/// placement (and disambiguates a named face).
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = origin_required)]
 pub struct MakeJointOriginParams {
@@ -2744,7 +2745,8 @@ pub struct MakeJointOriginParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub end: Option<Value>,
-    /// With a face or circle given by its name: the body the face is on.
+    /// The body the origin is on (world name from `model.bodies`, or a body on the given
+    /// occurrence): selects that body's placement and disambiguates a named face.
     #[serde(default)]
     pub body: Option<String>,
 }
