@@ -13446,10 +13446,21 @@ fn crossed_cylinders_cavity(t: f64) -> Body {
 /// of its offset closes to nothing", from 0.63 "a gap in its offset's loops cannot be
 /// bridged"). Up to 1/8 it builds. Each wall shells to a valid solid whose volume is the body's
 /// less the mitred cavity's.
+///
+/// Up to 1/8 the shell has the body's 17 faces, the insets of the 16 that move, and the piece
+/// of the open plane that floors the cavity over the join cylinder's wall: 34. Past it the
+/// inset of the face y = 0 is in two (the box's front and the join cylinder's end), and the
+/// join cylinder's inset is made on each side of the open plane, so it has one face more:
+/// 36.
 #[test]
 fn crossed_cylinders_shell_past_the_wall_where_their_edge_dips_below_the_open_face() {
     all_fixes();
-    for t in [0.124, 0.126] {
+    for (t, counts) in [
+        (0.124, [34, 88, 58]),
+        (0.126, [36, 93, 61]),
+        (0.2, [36, 93, 61]),
+        (0.3, [36, 93, 61]),
+    ] {
         let (body, o, bottom) = crossed_cut_and_join_cylinders();
         let expected = volume(&body) - volume(&crossed_cylinders_cavity(t));
         shell(&body, &o, &[bottom], -t).unwrap_or_else(|e| panic!("wall {t}: {e}"));
@@ -13457,5 +13468,10 @@ fn crossed_cylinders_shell_past_the_wall_where_their_edge_dips_below_the_open_fa
         assert!(report.is_valid(), "wall {t}: {}", report.text);
         let v = volume(&body);
         assert!(rel(v, expected) < 1e-9, "wall {t}: {v} against {expected}");
+        assert_eq!(
+            body.counts().unwrap(),
+            counts,
+            "wall {t}: faces, edges, vertices"
+        );
     }
 }
