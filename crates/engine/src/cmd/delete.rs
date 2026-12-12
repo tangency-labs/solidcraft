@@ -575,8 +575,43 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
+/// A block of the design's own and a cube in a part, in a drawing: the block's front view at 1:2,
+/// its right view lined up with it, and the right view's top view placed apart, with a dimension
+/// on the block's top front edge and a balloon on the cube, both in the front view. The session,
+/// the three views, the dimension, the balloon and the drawing.
+/// Outside the test module, so drawing_image_tests.rs can build it while the module stays private.
 #[cfg(test)]
-pub(super) mod tests {
+pub(super) fn sheet_objects() -> (crate::Session, [u64; 3], u64, u64, u64) {
+    use serde_json::{Value, json};
+    use solidcraft_doc::ids;
+
+    use crate::Session;
+
+    fn run(s: &mut Session, id: &str, p: Value) -> Value {
+        match s.execute(id, &p) {
+            Ok(v) => v,
+            Err(e) => panic!("{id} {p}: {e}"),
+        }
+    }
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    let made = run(&mut s, "component.create", json!({"name": "Part"}));
+    let occurrence = made["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "operation": "new", "body_name": "Cube"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (mut s, views) = crate::cmd::drawing_view::tests::three_views_of(s);
+    let front = ids::encode(views[0]);
+    let id = |reply: Value| ids::decode(reply["record"]["id"].as_str().unwrap()).unwrap();
+    let dimension = id(run(&mut s, "drawing.dimension.add", json!({"view": front, "kind": {"length": {"edge": [50, 0, 20]}}})));
+    let balloon =
+        id(run(&mut s, "drawing.balloon.add", json!({"view": front, "edge": {"point": [205, 0, 0], "path": [occurrence]}, "at": [60, 40]})));
+    let drawing = s.open_drawing.unwrap();
+    (s, views, dimension, balloon, drawing)
+}
+
+#[cfg(test)]
+mod tests {
     use std::sync::Arc;
 
     use cad_values::Vec2;
@@ -587,6 +622,7 @@ pub(super) mod tests {
     use solidcraft_doc::ids;
     use solidcraft_geom::drawing_view::NamedView;
 
+    use super::sheet_objects;
     use crate::{Sel, Session};
 
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
@@ -889,27 +925,6 @@ pub(super) mod tests {
         ] {
             assert!(s.execute("selection.delete", &p).is_err(), "{p}");
         }
-    }
-
-    /// A block of the design's own and a cube in a part, in a drawing: the block's front view at 1:2,
-    /// its right view lined up with it, and the right view's top view placed apart, with a dimension
-    /// on the block's top front edge and a balloon on the cube, both in the front view. The session,
-    /// the three views, the dimension, the balloon and the drawing.
-    pub(in crate::cmd) fn sheet_objects() -> (Session, [u64; 3], u64, u64, u64) {
-        let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
-        let made = run(&mut s, "component.create", json!({"name": "Part"}));
-        let occurrence = made["occurrence"].as_u64().unwrap();
-        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "operation": "new", "body_name": "Cube"}));
-        run(&mut s, "component.activate", json!({"component": "root"}));
-        let (mut s, views) = crate::cmd::drawing_view::tests::three_views_of(s);
-        let front = ids::encode(views[0]);
-        let id = |reply: Value| ids::decode(reply["record"]["id"].as_str().unwrap()).unwrap();
-        let dimension = id(run(&mut s, "drawing.dimension.add", json!({"view": front, "kind": {"length": {"edge": [50, 0, 20]}}})));
-        let balloon =
-            id(run(&mut s, "drawing.balloon.add", json!({"view": front, "edge": {"point": [205, 0, 0], "path": [occurrence]}, "at": [60, 40]})));
-        let drawing = s.open_drawing.unwrap();
-        (s, views, dimension, balloon, drawing)
     }
 
     fn item(drawing: u64, object: u64) -> Value {

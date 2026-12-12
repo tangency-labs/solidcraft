@@ -401,7 +401,7 @@ fn placed_images_can_be_selected_and_deleted_with_shared_commands() {
 fn a_table_and_an_image_delete_together_with_one_undo_step() {
     let bytes = png(32, 32);
     let (dir, file) = on_disk("table-and-image-shared-delete", &bytes);
-    let (mut s, _, _, balloon, drawing) = crate::cmd::delete::tests::sheet_objects();
+    let (mut s, _, _, balloon, drawing) = crate::cmd::delete::sheet_objects();
     let first = ids::encode(s.drawing("test").unwrap().sheets[0].id);
     let table = s.execute("drawing.table.add", &json!({"sheet": first, "kind": "parts_list"})).unwrap()["table"].clone();
     let table_id = ids::decode(table.as_str().unwrap()).unwrap();
