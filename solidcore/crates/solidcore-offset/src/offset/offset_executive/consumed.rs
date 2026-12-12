@@ -263,8 +263,8 @@ fn one_way(steps: impl Iterator<Item = [CPoint; 2]>, p: Plane) -> bool {
         let magnitude = p.normal.x.abs() * (q.x.abs() + r.x.abs())
             + p.normal.y.abs() * (q.y.abs() + r.y.abs())
             + p.normal.z.abs() * (q.z.abs() + r.z.abs());
-        // negated so that a step that is not a number shows no sense
-        if !(step.abs() > gamma(32) * magnitude) {
+        // a step that is not a number shows no sense
+        if step.abs().partial_cmp(&(gamma(32) * magnitude)) != Some(std::cmp::Ordering::Greater) {
             return false;
         }
         rises |= step > 0.0;
