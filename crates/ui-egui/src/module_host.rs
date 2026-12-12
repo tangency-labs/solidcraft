@@ -3,25 +3,49 @@ mod agent;
 
 use crate::SolveApp;
 use crate::ui_intent::{
-    ActKind, Dimensions, Effect, Frame, Host, HostCaps, InputSource, InstanceEpoch, IntentSink, ModuleId, PointerPrecision, Role, Screen, TextEntry,
+    ActKind, Described, Dimensions, Effect, Frame, Host, HostCaps, InputSource, InstanceEpoch, IntentSink, ModuleId, PointerPrecision, Role, Screen,
+    TextEntry,
 };
-use crate::ui_kit::{PresentationState, present::status_line};
+use crate::ui_kit::{
+    PresentationState,
+    present::{selection_filter, status_line},
+};
 pub(crate) use agent::Describe;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 #[derive(Default)]
 pub(super) struct DesktopState {
     presentation: PresentationState,
+    selection_filter: std::cell::RefCell<Option<crate::ui_intent::Described>>,
     unplaced: BTreeSet<Role>,
     agent: agent::AgentView,
     frame: u64,
     /// Frame number and document session that produced the snapshot.
     painted: Option<(u64, u64)>,
+    notices_painted: Option<(u64, u64)>,
+    notices_home: bool,
+    overlay_painted: Option<(u64, u64)>,
+    search_painted: Option<(u64, u64)>,
+    search: Option<Described>,
+    closed_search_revision: Option<u64>,
     waiting: Option<(egui::Context, bool)>,
     /// The instance each module last described, which a focus request belongs to.
     instances: BTreeMap<ModuleId, InstanceEpoch>,
+    catalog: Option<CatalogPaint>,
+    catalog_menu: Option<(crate::ui_intent::NodeId, Vec<crate::ui_intent::Node>)>,
+    catalog_opener: Option<(crate::ui_intent::NodeId, egui::Rect)>,
+}
+
+struct CatalogPaint {
+    viewport: egui::ViewportId,
+    frame: u64,
+    document: u64,
+    tab: String,
+    render: bool,
+    description: Arc<Described>,
 }
 
 struct DesktopHost<'a> {
@@ -73,6 +97,16 @@ impl Host for DesktopHost<'_> {
     }
 
     fn apply_effects(&mut self, effects: &[(ModuleId, Effect)]) {
+        for (module, effect) in effects {
+            if module.as_str() == "catalog"
+                && let Effect::OpenMenu { target, context } = effect
+                && let Some(children) = context.get("children")
+                && let Ok(choices) = serde::Deserialize::deserialize(children)
+            {
+                self.state.catalog_menu = Some((target.clone(), choices));
+                self.ctx.request_repaint();
+            }
+        }
         let effects: Vec<_> =
             effects.iter().filter_map(|(module, effect)| Some((self.state.instances.get(module)?.clone(), effect.clone()))).collect();
         self.state.presentation.apply_effects(self.ctx, &effects);
@@ -80,25 +114,145 @@ impl Host for DesktopHost<'_> {
 }
 
 impl SolveApp {
+    /// These two Classic menus are placed by their surrounding ribbon or navigation bar.
+    pub(crate) fn selection_filter_rows(&self, placement: selection_filter::Placement) -> Vec<crate::ui_kit::Item> {
+        let frame = self.ui_runtime.describe_matching(self, |id| id.as_str() == "selection_filter");
+        let Some(module) = frame.modules.into_iter().next() else { return Vec::new() };
+        let rows = selection_filter::items(&module, placement);
+        self.module_presentation.selection_filter.replace(Some(module));
+        rows
+    }
+
+    #[cfg(test)]
+    pub(crate) fn painted_ribbon(&self) -> Option<&Arc<Described>> {
+        self.module_presentation.catalog.as_ref().map(|p| &p.description)
+    }
+
+    /// The ribbon lives in several hosts (including an animated overlay). All
+    /// presentations in this frame borrow the same validated module description.
+    pub(crate) fn ribbon_catalog(&mut self, ctx: &egui::Context) -> Option<Arc<Described>> {
+        let previous = self.module_presentation.catalog.as_ref();
+        let render = crate::render_workspace::active(self);
+        if let Some(p) = previous
+            && p.viewport == ctx.viewport_id()
+            && p.frame == ctx.cumulative_frame_nr()
+            && p.document == self.session.uid
+            && p.tab == self.ui.tab
+            && p.render == render
+        {
+            return Some(p.description.clone());
+        }
+        let catalog = self.ui_runtime.placement(self, "catalog", previous.map(|p| &p.description))?;
+        self.module_presentation.catalog = Some(CatalogPaint {
+            viewport: ctx.viewport_id(),
+            frame: ctx.cumulative_frame_nr(),
+            document: self.session.uid,
+            tab: self.ui.tab.clone(),
+            render,
+            description: catalog.clone(),
+        });
+        Some(catalog)
+    }
+
+    pub(crate) fn activate_ribbon_node(&mut self, ctx: &egui::Context, node: &crate::ui_intent::NodeId, rect: Option<egui::Rect>) {
+        use crate::ui_intent::{Act, Intent, Phase};
+        let Some(module) = self.ribbon_catalog(ctx) else { return };
+        let intent = Intent { node: node.clone(), instance: module.instance.clone(), act: Act::Activate, phase: Phase::Commit };
+        if let Err(error) = self.ui_runtime.post().post(intent) {
+            log::warn!("Ribbon input for {node}: {error}");
+            return;
+        }
+        let mut rt = std::mem::take(&mut self.ui_runtime);
+        let mut host = DesktopHost { ui: None, ctx, state: std::mem::take(&mut self.module_presentation), presented: false, status_rect: None };
+        self.module_presentation.catalog_opener = rect.map(|r| (node.clone(), r));
+        self.notice_frame.ctx = Some(ctx.clone());
+        let mut report = rt.dispatch_placement(self, &module, &mut host);
+        self.notice_frame.ctx = None;
+        self.ui_runtime = rt;
+        self.module_presentation = host.state;
+        self.module_presentation.agent.applied(self.module_presentation.frame, &mut report);
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn take_ribbon_menu(&mut self, target: &crate::ui_intent::NodeId) -> Option<Vec<crate::ui_intent::Node>> {
+        self.module_presentation.catalog_menu.take_if(|(id, _)| id == target).map(|(_, choices)| choices)
+    }
+
+    pub(crate) fn ribbon_opener(&self, node: &crate::ui_intent::NodeId) -> Option<egui::Rect> {
+        self.module_presentation.catalog_opener.as_ref().filter(|(id, _)| id == node).map(|(_, rect)| *rect)
+    }
+
+    pub(crate) fn record_viewport_module(&mut self, ctx: &egui::Context, id: &str) {
+        let stamp = Some((ctx.cumulative_frame_nr(), self.session.uid));
+        match id {
+            "notices" => {
+                self.module_presentation.notices_painted = stamp;
+                self.module_presentation.notices_home = self.home.open;
+            }
+            "viewport_overlay" => self.module_presentation.overlay_painted = stamp,
+            _ => {}
+        }
+    }
+
     pub(crate) fn describe_modules(&self, ctx: &egui::Context, query: Describe) -> Result<Value, String> {
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         let state = &self.module_presentation;
         // A page can bypass the module host altogether (e.g. Home). Discard its
         // previous page's visibility once a frame has passed without presentation.
-        let painted = state.painted.is_some_and(|(frame, uid)| uid == self.session.uid && ctx.cumulative_frame_nr().saturating_sub(frame) <= 1)
-            && ctx.input(|i| i.viewport().visible() != Some(false));
-        let selected = |id: &ModuleId| query.module.as_ref().is_none_or(|filter| filter == id);
-        // A preference can hide a module before the next paint: the cached tree is
-        // only reported as visible while the app still wants it shown.
-        let shown = |id: &ModuleId| painted && self.ui_runtime.visible.contains(id) && self.module_wanted(std::borrow::Borrow::<str>::borrow(id));
-        let hidden = if query.all || query.module.is_some() {
-            self.ui_runtime.describe_matching(self, |id| selected(id) && !shown(id))
-        } else {
-            Frame::default()
+        let window_visible = ctx.input(|i| i.viewport().visible() != Some(false));
+        let painted = |stamp: Option<(u64, u64)>| {
+            window_visible && stamp.is_some_and(|(frame, uid)| uid == self.session.uid && ctx.cumulative_frame_nr().saturating_sub(frame) <= 1)
         };
-        let visible = self.ui_runtime.last_frame().modules.iter().filter(|m| shown(&m.module) && selected(&m.module)).map(|m| (m, true));
-        let modules = visible.chain(hidden.modules.iter().map(|m| (m, false)));
+        let selected = |id: &ModuleId| query.module.as_ref().is_none_or(|filter| filter == id);
+        let cached = |id: &ModuleId| painted(state.painted) && self.ui_runtime.visible.contains(id) && self.module_wanted(id.as_str());
+        // The search editor paints at its ribbon anchor, after the module host lays out the status bar.
+        let search_shown = |id: &ModuleId| id.as_str() == "search" && !self.home.open && painted(state.search_painted);
+        let viewport_shown = |id: &ModuleId| match id.as_str() {
+            "viewport_overlay" => !self.home.open && painted(state.overlay_painted),
+            "notices" => self.home.open == state.notices_home && painted(state.notices_painted),
+            _ => false,
+        };
+        let search = state.search.iter().filter(|m| selected(&m.module) && search_shown(&m.module));
+        // The selection filter is shown while one of its menus (ribbon or navigation bar) is on screen.
+        let filter_shown = painted(state.painted) && !self.home.open && !solidcraft_ui_registry::handles("intent:selection_filter/").is_empty();
+        let filter = state.selection_filter.borrow();
+        let visible_filter = filter.iter().filter(|m| filter_shown && selected(&m.module));
+        let other = self.ui_runtime.describe_matching(self, |id| {
+            selected(id)
+                && !cached(id)
+                && !(search_shown(id) && state.search.is_some())
+                && !(id.as_str() == "selection_filter" && filter_shown)
+                && (query.all || query.module.is_some() || search_shown(id) || viewport_shown(id))
+        });
+        let visible = self.ui_runtime.last_frame().modules.iter().filter(|m| cached(&m.module) && selected(&m.module));
+        let modules = visible
+            .chain(search)
+            .chain(visible_filter)
+            .map(|m| (m, true))
+            .chain(other.modules.iter().map(|m| (m, search_shown(&m.module) || viewport_shown(&m.module))));
         agent::AgentView::describe(state.frame, modules)
+    }
+
+    pub(crate) fn record_search(
+        &mut self,
+        ctx: &egui::Context,
+        search: &crate::modules::command_search::CommandSearch,
+        results: crate::modules::command_search::SearchResults,
+        input: bool,
+    ) {
+        use crate::ui_intent::Module;
+        self.module_presentation.search_painted = Some((ctx.cumulative_frame_nr(), self.session.uid));
+        let closed = (!self.ui.palette_open).then_some(self.sbox.query_revision);
+        if closed.is_some() && self.module_presentation.closed_search_revision == closed && self.module_presentation.search.is_some() {
+            return;
+        }
+        self.module_presentation.closed_search_revision = closed;
+        let root = if input {
+            search.describe(self)
+        } else {
+            search.tree(search.query_value(self), if self.ui.palette_open { results.into_rows() } else { Vec::new() })
+        };
+        self.module_presentation.search = Some(Described { module: search.id().clone(), role: search.role(), instance: search.instance(), root });
     }
 
     /// Whether the app wants a module on screen now (Classic placement, D4).
@@ -137,7 +291,22 @@ impl SolveApp {
             None => p.get("node").and_then(Value::as_str).into_iter().collect(),
         };
         let Ok(frame) = serde_json::to_value(self.ui_runtime.describe_all(self)) else { return Vec::new() };
-        let mut found = Vec::new();
+        let queries = std::iter::once(self.sbox.text.as_str()).chain(
+            p.get("intents")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|i| i["node"] == "search/query")
+                .filter_map(|i| i.pointer("/act/set/search").and_then(Value::as_str)),
+        );
+        let mut found: Vec<_> = nodes
+            .iter()
+            .filter_map(|path| {
+                crate::modules::command_search::result_command(path)
+                    .map(|c| serde_json::json!({"command": c.id, "params": null}))
+                    .or_else(|| crate::modules::command_search::typed_step(path, queries.clone()))
+            })
+            .collect();
         let mut pending = vec![&frame];
         while let Some(value) = pending.pop() {
             match value {
@@ -160,6 +329,7 @@ impl SolveApp {
     /// Apply queued intents now, without painting (see `ui.intent` in control.rs).
     pub(crate) fn apply_module_intents(&mut self, ctx: &egui::Context) {
         self.run_module_frame(ctx, None);
+        ctx.request_repaint();
     }
 
     pub(crate) fn present_modules(&mut self, ui: &mut egui::Ui) {
@@ -183,11 +353,18 @@ impl SolveApp {
             state.painted = Some((ctx.cumulative_frame_nr(), self.session.uid));
         }
         let mut host = DesktopHost { ui, ctx, state, presented: false, status_rect: None };
+        self.notice_frame.ctx = Some(ctx.clone());
         let mut report = rt.frame(self, &mut host);
+        self.notice_frame.ctx = None;
         self.ui_runtime = rt;
-        self.shell.status_bar = host.status_rect;
+        if painting {
+            self.shell.status_bar = host.status_rect;
+        }
         self.module_presentation = host.state;
         let state = &mut self.module_presentation;
+        if report.handled > 0 {
+            state.search = None;
+        }
         state.frame = state.frame.saturating_add(1);
         state.waiting = None;
         state.agent.applied(state.frame, &mut report);

@@ -24,7 +24,7 @@ use crate::blend::fillet_solver::p1::{FilletSurfaceGeneratorType, SeamDomain};
 use crate::blend::fillet_standard_solver::p1::FilletLaw;
 use crate::error::blend::{BlendFailure, SolverFailure};
 use crate::error::{
-    Failure, Fit, FitMeasure, SolidError, TargetEdge, SM_ERR, SM_ERR_INVALID_INPUT,
+    Bound, Failure, Fit, FitMeasure, SolidError, TargetEdge, SM_ERR, SM_ERR_INVALID_INPUT,
 };
 use crate::math::Point3;
 use crate::topology::edgeuse::p1 as eu;
@@ -417,9 +417,10 @@ pub(super) fn untraced_round_leaves_its_face(
         .at(EntityRef::Edge(blended));
     if let Some((size, _, _)) = fit {
         executive.note_fit_radius(size, Some(edge_object), FitKind::Radius);
-        failure = failure.with_fit(Fit::new(
+        failure = failure.with_fit(Fit::closed(
             size,
             FitMeasure::Radius,
+            Bound::AtMost,
             Some(TargetEdge::of_target(blended)),
         ));
     }

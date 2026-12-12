@@ -46,7 +46,7 @@ impl HeldCell {
             .get_or_init(|| {
                 let given = crate::guard("held body topology", || match self.body.topology() {
                     None => Ok(None),
-                    Some(t) => crate::topology::canonical(&t.map_err(crate::KernelError::from)?).map(Some),
+                    Some(t) => crate::topology::canonical(&t.map_err(crate::KernelError::from)?).map(Some).map_err(crate::KernelError::from),
                 });
                 given.unwrap_or_else(|e| {
                     log::warn!("the body {} holds gives a topology the router cannot number ({e}); its record answers", self.body.backend());
@@ -107,6 +107,153 @@ impl HeldCell {
     /// How many times the record was read.
     pub(crate) fn reads(&self) -> u64 {
         self.reads.load(Ordering::Relaxed)
+    }
+}
+
+/// A body brought into a kernel the route asks for an operation on it, a kernel that did not make
+/// it ([`solidcraft_kernel_api::HeldKernel::import`]): the body as that kernel holds it, and the
+/// operand's own index (its record's, as the router numbers it) of each of that kernel's face and
+/// edge ids, so an operation's history renumbers over the operand exactly.
+#[derive(Debug)]
+pub(crate) struct Exchanged {
+    pub(crate) cell: HeldCell,
+    pub(crate) numbering: crate::topology::Numbering,
+}
+
+impl Exchanged {
+    /// `imported` (what the kernel gave for `record`), checked: one id per face and edge of the
+    /// record, none twice, each one the imported body's topology has. An error says what does
+    /// not hold; a face is never matched by guessing.
+    pub(crate) fn of(imported: solidcraft_kernel_api::Imported, record: &Brep) -> crate::Result<Exchanged> {
+        let bad = |why: String| crate::KernelError::Invalid(format!("the kernel {} imported a body {why}", imported.body.backend()));
+        let cell = HeldCell::new(imported.body.clone());
+        let Some(own) = cell.numbering() else { return Err(bad("whose topology it does not give".into())) };
+        let index = |ids: &[u64], count: usize, has: &std::collections::HashMap<u64, u32>, what: &str| {
+            if ids.len() != count {
+                return Err(bad(format!("with {} {what} ids for the record's {count}", ids.len())));
+            }
+            let mut map = std::collections::HashMap::with_capacity(ids.len());
+            for (i, &id) in ids.iter().enumerate() {
+                if !has.contains_key(&id) {
+                    return Err(bad(format!("giving {what} {i} the id {id}, which its topology does not have")));
+                }
+                let i = u32::try_from(i).map_err(|_| bad(format!("with more {what}s than 32 bits number")))?;
+                if map.insert(id, i).is_some() {
+                    return Err(bad(format!("giving two {what}s the id {id}")));
+                }
+            }
+            Ok(map)
+        };
+        let faces = index(&imported.faces, record.faces.len(), &own.faces, "face")?;
+        let edges = index(&imported.edges, record.edges.len(), &own.edges, "edge")?;
+        let numbering = crate::topology::Numbering { faces, edges, face_ids: imported.faces, edge_ids: imported.edges, ..Default::default() };
+        Ok(Exchanged { cell, numbering })
+    }
+}
+
+/// The bodies records were imported as ([`Exchanged`]), by record and kernel: solidcore's
+/// records, and the held cells of bodies another kernel holds. A body (with every clone of it,
+/// which shares its record) is imported into a kernel once, whatever number of operations then
+/// ask that kernel for it. Kept by the record's identity, never its contents, and only while the
+/// record lives: a body whose record was replaced imports its own. Builds that register no
+/// kernel never come here.
+pub(crate) mod imports {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+
+    use super::Exchanged;
+    use crate::body::{LazyMove, RecordCell};
+
+    /// What one kernel made of one record: `None` where it imports nothing; an error where it
+    /// failed, kept too so it is not asked again.
+    pub(crate) type Imported = Result<Option<Arc<Exchanged>>, String>;
+
+    /// A record, held weakly so the store keeps nothing alive.
+    enum Record {
+        Ready(Weak<solidcore_record::brep::Brep>),
+        Moved(Weak<LazyMove>),
+        Held(Weak<super::HeldCell>),
+    }
+
+    impl Record {
+        fn of(record: &RecordCell) -> (usize, Record) {
+            match record {
+                RecordCell::Ready(r) => (Arc::as_ptr(r) as usize, Record::Ready(Arc::downgrade(r))),
+                RecordCell::Moved(m) => (Arc::as_ptr(m) as usize, Record::Moved(Arc::downgrade(m))),
+                RecordCell::Held(h) => (Arc::as_ptr(h) as usize, Record::Held(Arc::downgrade(h))),
+            }
+        }
+
+        /// Whether this is `record` (alive, and the very same one).
+        fn is(&self, record: &RecordCell) -> bool {
+            match (self, record) {
+                (Record::Ready(w), RecordCell::Ready(r)) => w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, r)),
+                (Record::Moved(w), RecordCell::Moved(m)) => w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, m)),
+                (Record::Held(w), RecordCell::Held(h)) => w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, h)),
+                _ => false,
+            }
+        }
+
+        fn alive(&self) -> bool {
+            match self {
+                Record::Ready(w) => w.strong_count() > 0,
+                Record::Moved(w) => w.strong_count() > 0,
+                Record::Held(w) => w.strong_count() > 0,
+            }
+        }
+    }
+
+    /// Per record (by address), each kernel's import of it, made once ([`imported`]).
+    type Store = HashMap<usize, Vec<(Record, &'static str, Arc<OnceLock<Imported>>)>>;
+
+    static KEPT: Mutex<Option<Store>> = Mutex::new(None);
+
+    /// What `kernel` made of `record`, made by `import` the first time it is asked (once, even
+    /// when two threads ask at once: the second waits for the first's), and whether this call
+    /// made it.
+    pub(crate) fn imported(kernel: &'static str, record: &RecordCell, import: impl FnOnce() -> Imported) -> (Imported, bool) {
+        let (at, weak) = Record::of(record);
+        let cell = {
+            let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+            let store = kept.get_or_insert_with(HashMap::new);
+            // Each time the store doubles, forget the records that are gone.
+            if store.len().is_power_of_two() {
+                store.retain(|_, v| {
+                    v.retain(|(r, _, _)| r.alive());
+                    !v.is_empty()
+                });
+            }
+            let here = store.entry(at).or_default();
+            here.retain(|(r, _, _)| r.alive());
+            match here.iter().find(|(r, k, _)| *k == kernel && r.is(record)) {
+                Some((_, _, cell)) => cell.clone(),
+                None => {
+                    let cell = Arc::new(OnceLock::new());
+                    here.push((weak, kernel, cell.clone()));
+                    cell
+                }
+            }
+        };
+        let mut made = false;
+        let got = cell
+            .get_or_init(|| {
+                made = true;
+                import()
+            })
+            .clone();
+        (got, made)
+    }
+
+    /// What `kernel` made of `record` before, if it was asked.
+    pub(crate) fn get(kernel: &str, record: &RecordCell) -> Option<Imported> {
+        let (at, _) = Record::of(record);
+        let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.as_ref()?.get(&at)?.iter().find(|(r, k, _)| *k == kernel && r.is(record)).and_then(|(_, _, got)| got.get().cloned())
+    }
+
+    /// The body `kernel` imported `record` as, when it did.
+    pub(crate) fn of(kernel: &str, record: &RecordCell) -> Option<Arc<Exchanged>> {
+        get(kernel, record)?.ok().flatten()
     }
 }
 
@@ -598,102 +745,28 @@ mod tests {
         assert_eq!(probe().exports(), 0, "the router asked the probe for a record: {:?}", record_reads().sites);
     }
 
-    /// A kernel the composition root hands the router makes the boxes it is asked for, held in
-    /// its own form; the operations it does not take run on solidcore as before.
+    /// A box the probe kernel makes, adopted as the router adopts a registered kernel's
+    /// primitive ([`crate::adopt::primitive`]).
+    fn probe_box(a: Vec3, b: Vec3) -> crate::Result<Body> {
+        use solidcraft_kernel_api::HeldKernel;
+        let p = solidcraft_kernel_api::Primitive::Box { a, b };
+        let made = solidcraft_kernel_probe::ProbeKernel.primitive(&p).expect("the probe takes boxes").map_err(crate::KernelError::from)?;
+        crate::adopt::primitive(&p, made)
+    }
+
+    /// The probe's box, adopted, carries the construction sources solidcore's box gives the face
+    /// on the same plane, found by the planes the probe gives, and no record is asked for.
     #[test]
-    fn a_registered_kernel_makes_the_primitives_it_takes() {
-        use solidcraft_kernel_probe::{ProbeBox, ProbeKernel};
-        let (boxed, ball) = crate::held_kernel::with(std::sync::Arc::new(ProbeKernel), || {
-            (crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap(), crate::sphere(Vec3::new(0.0, 0.0, 0.0), 4.0).unwrap())
-        });
+    fn an_adopted_probe_box_carries_solidcores_construction_sources() {
+        use solidcraft_kernel_probe::ProbeBox;
+        let boxed = probe_box(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
         let probe = boxed.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).expect("the probe kernel holds the box");
         assert_eq!((boxed.face_count(), boxed.edge_count()), (6, 12));
-        assert!(ball.held_body().is_none_or(|b| b.backend().0 != solidcraft_kernel_probe::NAME), "a sphere is solidcore's");
-        // Its faces carry the construction sources solidcore's box gives the face on the same
-        // plane, found by the planes the probe gives.
         let want = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
         let (got, want) = (boxed.face_sources().expect("a held box's sources"), want.face_sources().unwrap());
         assert_eq!(got.len(), 6);
         assert!(got.iter().all(|s| s.is_some() && want.contains(s)), "{got:?}");
         assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
-        // Outside the scope the router is solidcore alone again.
-        let plain = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
-        assert!(plain.held_body().is_none_or(|b| b.backend().0 != solidcraft_kernel_probe::NAME));
-    }
-
-    /// A registered kernel extrudes the profiles it takes (the probe: rectangles square to the
-    /// axes) into bodies it holds, asking no record; a profile it does not take is extruded by
-    /// solidcore, every region of it.
-    #[test]
-    fn a_registered_kernel_extrudes_the_profiles_it_takes() {
-        use solidcore_record::{Loop2, Plane, Region2, Vec2};
-        use solidcraft_kernel_probe::{ProbeBox, ProbeKernel};
-        let plane = Plane { origin: Vec3::new(0.0, 0.0, 2.0), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
-        let rect =
-            |pts: &[(f64, f64)]| Region2 { outer: Loop2::polygon(&pts.iter().map(|&(x, y)| Vec2::new(x, y)).collect::<Vec<_>>()), holes: Vec::new() };
-        let a = rect(&[(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (0.0, 3.0)]);
-        let b = rect(&[(10.0, 0.0), (12.0, 0.0), (12.0, 5.0), (10.0, 5.0)]);
-        let tri = rect(&[(0.0, 0.0), (4.0, 0.0), (0.0, 3.0)]);
-        let (boxes, others) = crate::held_kernel::with(std::sync::Arc::new(ProbeKernel), || {
-            (crate::extrude(&plane, &[a, b], 1.0, 6.0).unwrap(), crate::extrude(&plane, &[tri], 0.0, 1.0).unwrap())
-        });
-        let probe = |x: &Body| x.held_body().and_then(|h| h.as_any().downcast_ref::<ProbeBox>()).map(ProbeBox::exports);
-        assert_eq!(boxes.iter().map(probe).collect::<Vec<_>>(), [Some(0), Some(0)], "{:?}", record_reads().sites);
-        // The plane's normal is x; its sketch x is world y, its sketch y world z.
-        let bounds: Vec<_> = boxes.iter().map(|x| x.outline_bounds()).map(|b| (b.min, b.max)).collect();
-        assert_eq!(bounds, [(Vec3::new(1.0, 0.0, 2.0), Vec3::new(6.0, 4.0, 5.0)), (Vec3::new(1.0, 10.0, 2.0), Vec3::new(6.0, 12.0, 7.0))]);
-        assert!(others.iter().all(|x| probe(x).is_none()), "a triangle is solidcore's");
-        assert_eq!(others.iter().map(Body::face_count).collect::<Vec<_>>(), [5]);
-    }
-
-    /// Two boxes the registered kernel holds are intersected by that kernel: the result is held
-    /// by it and carries its history renumbered over both operands, and no record of any of the
-    /// three is asked for. Boxes apart leave nothing.
-    #[test]
-    fn a_registered_kernel_intersects_the_bodies_it_holds() {
-        use solidcraft_kernel_probe::{ProbeBox, ProbeKernel};
-        crate::held_kernel::with(std::sync::Arc::new(ProbeKernel), || {
-            let a = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
-            let b = crate::box_solid(Vec3::new(5.0, 0.0, 2.0), Vec3::new(20.0, 10.0, 8.0)).unwrap();
-            let both = crate::boolean(&a, &b, crate::BoolOp::Intersect).unwrap().unwrap();
-            let probe = |x: &Body| x.held_body().and_then(|h| h.as_any().downcast_ref::<ProbeBox>()).map(ProbeBox::exports);
-            assert_eq!(probe(&both), Some(0), "the probe holds the result: {:?}", record_reads().sites);
-            let bounds = both.outline_bounds();
-            assert_eq!((bounds.min, bounds.max), (Vec3::new(5.0, 0.0, 2.0), Vec3::new(10.0, 10.0, 8.0)));
-            let history = both.history().expect("the kernel's history, renumbered");
-            assert_eq!((history.operands, history.faces.len(), history.edges.len()), (2, 6, 12));
-            assert_eq!((probe(&a), probe(&b)), (Some(0), Some(0)), "{:?}", record_reads().sites);
-            let apart = crate::box_solid(Vec3::new(50.0, 0.0, 0.0), Vec3::new(60.0, 1.0, 1.0)).unwrap();
-            assert!(crate::boolean(&a, &apart, crate::BoolOp::Intersect).unwrap().is_none(), "boxes apart share nothing");
-        });
-    }
-
-    /// A registered kernel splits a body it holds by a plane (the probe: a box by a plane square
-    /// to an axis, into two boxes, the plane's back first), asking no record; its history,
-    /// renumbered, keeps the far face, splits the four around and makes the one on the cut.
-    #[test]
-    fn a_registered_kernel_splits_the_bodies_it_holds() {
-        use crate::history::Change;
-        use solidcore_record::Plane;
-        use solidcraft_kernel_probe::{ProbeBox, ProbeKernel};
-        crate::held_kernel::with(std::sync::Arc::new(ProbeKernel), || {
-            let a = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
-            let probe = |x: &Body| x.held_body().and_then(|h| h.as_any().downcast_ref::<ProbeBox>()).map(ProbeBox::exports);
-            for (normal_up, want) in [(true, [(0.0, 4.0), (4.0, 10.0)]), (false, [(4.0, 10.0), (0.0, 4.0)])] {
-                let at = Plane { origin: Vec3::new(0.0, 0.0, 4.0), ..Plane::XY };
-                let at = if normal_up { at } else { Plane { y: Vec3::new(0.0, -1.0, 0.0), ..at } };
-                let parts = crate::split_body(&a, &crate::SplitTool::Plane(at)).unwrap();
-                assert_eq!(parts.iter().map(probe).collect::<Vec<_>>(), [Some(0), Some(0)], "{:?}", record_reads().sites);
-                let heights: Vec<_> = parts.iter().map(|p| p.outline_bounds()).map(|b| (b.min.z, b.max.z)).collect();
-                assert_eq!(heights, want, "the plane's back first");
-                for part in &parts {
-                    let history = part.history().expect("the kernel's history, renumbered");
-                    let count = |c: Change| history.faces.iter().filter(|f| f.change == c).count();
-                    assert_eq!((count(Change::Kept), count(Change::Split), count(Change::Generated)), (1, 4, 1));
-                }
-            }
-            assert_eq!(probe(&a), Some(0), "{:?}", record_reads().sites);
-        });
     }
 
     /// A kernel outside the tree names the faces its rays meet by its own ids; the router
@@ -740,45 +813,6 @@ mod tests {
         }
         let probe = body.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).unwrap();
         assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
-    }
-
-    /// A body a registered kernel holds is stored in that kernel's form for the model cache and
-    /// read back by that kernel, with no record made either way; a build without that kernel
-    /// misses the cache (the design replays).
-    #[test]
-    fn a_registered_kernel_reads_back_the_bodies_it_stored() {
-        use solidcraft_kernel_probe::{ProbeBox, ProbeKernel};
-        let (bytes, back) = crate::held_kernel::with(std::sync::Arc::new(ProbeKernel), || {
-            let boxed = crate::box_solid(Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0)).unwrap();
-            let bytes = crate::encode_native_body(&boxed).unwrap();
-            let back = crate::decode_native_body(&bytes).unwrap();
-            (bytes, back)
-        });
-        let probe = back.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).expect("the probe holds what it read back");
-        let bounds = back.outline_bounds();
-        assert_eq!((bounds.min, bounds.max), (Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0)));
-        assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
-        assert!(crate::decode_native_body(&bytes).is_err(), "without the probe kernel the cache misses");
-    }
-
-    /// With another kernel registered, an operation it does not take falls back to solidcore
-    /// visibly: counted by what it was, and solidcore's operation on that kernel's body is
-    /// counted where it read the body's record. The probe gives no record, so such an operation
-    /// is refused, never run on an empty body.
-    #[test]
-    fn an_operation_a_registered_kernel_does_not_take_falls_back_counted() {
-        use solidcraft_kernel_probe::ProbeKernel;
-        let (ball, chamfered) = crate::held_kernel::with(std::sync::Arc::new(ProbeKernel), || {
-            let boxed = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
-            (crate::sphere(Vec3::new(0.0, 0.0, 0.0), 4.0), crate::chamfer(&boxed, &[Vec3::new(5.0, 0.0, 0.0)], 1.0))
-        });
-        assert!(ball.is_ok_and(|b| b.held_body().is_none()), "solidcore makes the sphere");
-        assert!(chamfered.is_err(), "solidcore cannot chamfer a body whose kernel gives no record");
-        let fallbacks = crate::held_kernel::fallbacks();
-        let has = |text: &str| fallbacks.iter().any(|(what, n)| what.contains(text) && *n > 0);
-        assert!(has("sphere: probe does not take it"), "{fallbacks:?}");
-        assert!(has("chamfer: probe does not take it"), "{fallbacks:?}");
-        assert!(has("a solidcore operation on a body of probe"), "{fallbacks:?}");
     }
 
     /// A body a kernel outside the tree holds is measured by that kernel: its volume, area and

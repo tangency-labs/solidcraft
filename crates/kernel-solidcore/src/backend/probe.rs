@@ -2,8 +2,9 @@
 //! `solidcore_ops::Body::probe` session per call, its answers the kernel's own.
 
 use solidcore_ops::probe::{Classifier, Probe, SurfaceEvaluator, zone_tolerance_for_size};
+use solidcore_ops::wall_scan as ops_wall;
 use solidcore_record::brep::Surface;
-use solidcraft_kernel_api::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet};
+use solidcraft_kernel_api::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet, WallQuery, WallRun, WallScan, WallVerdict};
 
 use super::Solidcore;
 use crate::body::Body;
@@ -33,6 +34,46 @@ impl BodyProbe for Session<'_, '_> {
     fn classifier(&mut self) -> Box<dyn PointMaterial + '_> {
         Box::new(Material(self.0.classifier()))
     }
+
+    fn wall_scan(&mut self, q: &WallQuery) -> Option<WallScan> {
+        let q = ops_wall::WallQuery {
+            faces: q.faces.clone(),
+            origin: q.origin,
+            x: q.x,
+            y: q.y,
+            section_axis: q.section_axis,
+            reach: q.reach,
+            front: q.front,
+            points: q.points.clone(),
+            lines: q.lines.clone(),
+        };
+        let s = ops_wall::wall_scan(self.0, &q)?;
+        Some(WallScan {
+            thickness: s.thickness,
+            tube: s.tube,
+            taper: s.taper,
+            points: s.points.into_iter().map(verdict).collect(),
+            exits: s.exits,
+            lines: s
+                .lines
+                .into_iter()
+                .map(|runs| runs.into_iter().map(|r| WallRun { from: r.from, verdict: verdict(r.verdict) }).collect())
+                .collect(),
+        })
+    }
+}
+
+/// A solidcore wall verdict seen through the interface.
+fn verdict(v: ops_wall::WallVerdict) -> WallVerdict {
+    match v {
+        ops_wall::WallVerdict::Flat => WallVerdict::Flat,
+        ops_wall::WallVerdict::RootRadius => WallVerdict::RootRadius,
+        ops_wall::WallVerdict::CornerRadius => WallVerdict::CornerRadius,
+        ops_wall::WallVerdict::Behind => WallVerdict::Behind,
+        ops_wall::WallVerdict::Off => WallVerdict::Off,
+        ops_wall::WallVerdict::Open => WallVerdict::Open,
+        ops_wall::WallVerdict::Proud => WallVerdict::Proud,
+    }
 }
 
 /// A solidcore classifier seen through the interface.
@@ -54,7 +95,7 @@ impl Probes for Solidcore {
     fn probe<T>(&self, body: &Body, call: &'static str, f: impl FnOnce(&mut dyn BodyProbe) -> T) -> Result<T> {
         let form = body.ops_body().ok_or_else(|| KernelError::Invalid(format!("{call}: the body has no exact form to probe")))?;
         let (ops, order) = &*form;
-        ops.probe(order, call, |p| f(&mut Session(p))).map_err(|e| KernelError::Failed(format!("{call}: {e}")))
+        ops.probe(order, call, |p| f(&mut Session(p))).map_err(|e| crate::body::ops_failure(call, e))
     }
 
     fn surface_eval(&self, surface: &Surface) -> Option<SurfaceEvaluator> {
@@ -115,6 +156,17 @@ mod tests {
         assert!(k.probe(&b, "probe test", |p| p.ray_hits([0.0; 3], [0.0; 3])).unwrap().is_none(), "a ray of no direction is refused");
     }
 
+    /// A probe that panics inside the kernel's session comes back as the kernel's internal
+    /// failure, not as a plain one, and the body stays usable for the next probe.
+    #[test]
+    fn a_panicking_probe_is_an_internal_failure() {
+        let b = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 2.0, 2.0)).unwrap();
+        let k = Solidcore;
+        let made = k.probe::<u8>(&b, "probe test", |_| panic!("probe test panic"));
+        assert!(matches!(&made, Err(crate::KernelError::Internal(m)) if m.contains("probe test")), "{made:?}");
+        assert!(k.probe(&b, "probe test", |p| p.zone_tolerance()).unwrap() > 0.0);
+    }
+
     /// The zone tolerance of a 100 mm model is 1e-5 mm, a plane evaluates to its point and axes
     /// and projects a point onto its parameters, and a line's points are where its parameter says.
     #[test]
@@ -130,5 +182,33 @@ mod tests {
         assert!(k.surface_net(&e).is_none(), "a plane has no B-spline net");
         let line = Curve::Line { start: [0.0, 0.0, 0.0], end: [2.0, 0.0, 0.0] };
         assert_eq!(k.curve_points(&line, &[0.0, 0.5, f64::NAN]).unwrap(), vec![Some([0.0, 0.0, 0.0]), Some([1.0, 0.0, 0.0]), None]);
+    }
+
+    /// Through the probe, a wall scan of a 100x100x10 box's top face reads its centre as flat,
+    /// one 10 mm wall.
+    #[test]
+    fn wall_scan_reaches_solidcore_through_the_probe() {
+        use solidcraft_kernel_api::{WallQuery, WallVerdict};
+        let b = crate::box_solid(Vec3::new(-50.0, -50.0, 0.0), Vec3::new(50.0, 50.0, 10.0)).unwrap();
+        let scan = Solidcore
+            .probe(&b, "wall scan", |p| {
+                let top = p.ray_hits([0.0, 0.0, 20.0], [0.0, 0.0, -1.0])?.iter().min_by(|a, b| a.distance.total_cmp(&b.distance))?.face?;
+                let q = WallQuery {
+                    faces: vec![top],
+                    origin: [0.0, 0.0, 10.0],
+                    x: [1.0, 0.0, 0.0],
+                    y: [0.0, -1.0, 0.0],
+                    section_axis: [1.0, 0.0, 0.0],
+                    reach: 50.0,
+                    front: 5.0,
+                    points: vec![[0.0, 0.0]],
+                    lines: vec![],
+                };
+                p.wall_scan(&q)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(scan.points, vec![WallVerdict::Flat]);
+        assert!((scan.thickness - 10.0).abs() < 1e-9, "{scan:?}");
     }
 }

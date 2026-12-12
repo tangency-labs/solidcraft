@@ -321,7 +321,7 @@ fn a_local_check_tests_the_gaps_of_the_edges_it_is_given() {
     assert!(!local.is_valid(), "{local}");
     let pass = |test: u32| {
         local.text.lines().any(|l| {
-            l.starts_with(&format!("SmBrep::Test #{test} ")) && l.ends_with("[owner SmEdgeuse]")
+            l.starts_with(&format!("SmBrep::Test #{test} ")) && l.contains("[owner SmEdgeuse]")
         })
     };
     assert!(pass(4), "the edge/face gap: {local}");
@@ -330,6 +330,43 @@ fn a_local_check_tests_the_gaps_of_the_edges_it_is_given() {
         .check_local(&order, &[], &[apart], CheckLevel::Basic)
         .unwrap();
     assert!(r.is_valid(), "edge {apart}: {r}");
+}
+
+/// The lines of a local check of a moved edge whose owner is an edge use end with the edge's
+/// `[edge N]`, N the index the body gives that edge.
+#[test]
+fn a_local_check_names_the_edge_of_an_edge_use_owner() {
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::geom::vector3d::{Point3, Vec3};
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let order = b.to_record().unwrap().1;
+    let moved = crate::order::edge(&order, 0).unwrap();
+    with_body("move an edge", &b, |k, br| {
+        let shift = Axis2Placement::from_stored(
+            Point3::new(0.01, 0.01, 0.01),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        br.edge_mut(moved)?
+            .curve
+            .as_mut()
+            .expect("a box edge has its curve")
+            .transform(k, &shift, None)?;
+        Ok(())
+    })
+    .unwrap();
+    let local = b.check_local(&order, &[], &[0], CheckLevel::Basic).unwrap();
+    let tag = format!("[edge {}]", moved.index());
+    let lines: Vec<&str> = local
+        .text
+        .lines()
+        .filter(|l| l.starts_with("SmBrep::Test #4 ") && l.contains("[owner SmEdgeuse]"))
+        .collect();
+    assert!(!lines.is_empty(), "{local}");
+    for l in lines {
+        assert!(l.ends_with(&tag), "{l}");
+    }
 }
 
 /// A vertex whose tolerance is below the body's fails the check with its numbered line; a
@@ -2096,4 +2133,93 @@ fn mesh_reduction_preserves_the_uncertified_orientation_reason() {
         crate::error::status(other),
         Error::Status(solidcore::error::SM_ERR)
     );
+}
+
+/// Periodic seam completion on a solid with an internal void (3 regions, 2 shells): shifting a
+/// periodic cylindrical wall's trims by one full period triggers a real seam completion through
+/// `to_kernel_enclosing_first` + `to_record`, and the completed record keeps its void region
+/// and outer-first shell order intact.
+#[test]
+fn periodic_seams_complete_on_a_voided_solid() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+    use solidcore::topology::brep::enclosing::containment_tests;
+    use solidcore_convert::brep::{to_kernel, to_record};
+    use solidcore_record::brep::{Curve2, Loop, Surface};
+
+    let mut k = solidcore::Kernel::default();
+    let outer = create_cylinder(&mut k, Point3::ZERO, 10.0, 20.0).unwrap();
+    let inner = create_box(&mut k, Point3::new(-2.0, -2.0, 6.0), 4.0, 4.0, 8.0).unwrap();
+    let mut b = boolean_difference(&mut k, outer, inner).unwrap();
+    let (mut record, _) = to_record(&mut k, &mut b).unwrap();
+    assert_eq!(record.regions.len(), 3);
+    assert_eq!(record.shells.len(), 2);
+
+    // Shift every UV trim of the cylindrical wall by one period (+period in u) without moving
+    // `face.domain` past its natural domain, so `complete_periodic_seams_noted` must translate
+    // them back into the base period.
+    let mut shifted = false;
+    for face in &mut record.faces {
+        if !matches!(face.surface, Surface::Cylinder { .. }) {
+            continue;
+        }
+        let surface = solidcore_convert::surface(face.parameters()).unwrap();
+        let period = solidcore::eval::SurfaceEval::new(&surface)
+            .unwrap()
+            .domain()
+            .period[0]
+            .expect("cylinder u-period");
+        for l in &mut face.loops {
+            let Loop::Edges { edges } = l else { continue };
+            for u in edges {
+                match &mut u.pcurve {
+                    Curve2::Spline { points, .. } => {
+                        for p in points {
+                            p[0] += period;
+                        }
+                    }
+                    Curve2::RationalSpline { homogeneous, .. } => {
+                        for p in homogeneous {
+                            p[0] += period * p[2];
+                        }
+                    }
+                }
+            }
+        }
+        shifted = true;
+    }
+    assert!(shifted, "expected at least one cylindrical face");
+
+    let before_ctrl = containment_tests();
+    let _ = to_kernel(&mut k, &record, true).unwrap();
+    assert!(
+        containment_tests() > before_ctrl,
+        "ordinary to_kernel should run containment tests on a voided solid"
+    );
+
+    let before_seam = containment_tests();
+    let (completed, skipped) = crate::pcurve::complete_periodic_seams_noted(&record).unwrap();
+    assert_eq!(
+        containment_tests() - before_seam,
+        0,
+        "complete_periodic_seams_noted must skip containment tests"
+    );
+    assert!(skipped.is_none(), "unexpected skip: {skipped:?}");
+    let (completed, _origins) = completed.expect("shifted periodic trims should complete");
+    assert_eq!(completed.regions.len(), 3);
+    assert_eq!(completed.shells.len(), 2);
+    let material = completed
+        .regions
+        .iter()
+        .find(|r| r.shells.len() == 2 && !r.void)
+        .expect("material region with 2 shells");
+    let void = completed
+        .regions
+        .iter()
+        .find(|r| r.void)
+        .expect("void region");
+    assert_eq!(void.shells, vec![material.shells[1]]);
+    crate::record_check::validate(&completed).unwrap();
+    crate::record_check::agreement(&completed).unwrap();
 }

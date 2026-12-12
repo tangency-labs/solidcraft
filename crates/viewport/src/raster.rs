@@ -167,7 +167,9 @@ fn render_over(scene: &Scene, cam: &Camera, w: usize, h: usize, (top, bot): (Rgb
     // comes into what the section keeps is inside (back faces past it count up, front faces
     // down), and the nearest hidden back face past it, which shows the cap where no kept one
     // does (its body reaches past another plane first): its depth, colour, plane and the cap's
-    // depth.
+    // depth. A see-through body's kept back faces are kept there too: its cap shows only where
+    // the count says the cut lies inside a body, as the viewport's `Cut::fill` reads its
+    // stencil, since no front face of its own is drawn over a back face it sees through.
     let mut count = if scene.clip.is_empty() { Vec::new() } else { vec![0i32; sw * sh] };
     let mut hole: Vec<Option<(f32, [f64; 3], usize, f32, ([f64; 3], bool))>> = if scene.clip.is_empty() { Vec::new() } else { vec![None; sw * sh] };
     // The screen depth slope (per canvas pixel) of the surface each pixel shows, for the lines'
@@ -247,15 +249,16 @@ fn render_over(scene: &Scene, cam: &Camera, w: usize, h: usize, (top, bot): (Rgb
                 let gx = ((b[2] - a[2]) * (cc[1] - a[1]) - (cc[2] - a[2]) * (b[1] - a[1])) / area;
                 let gy = ((cc[2] - a[2]) * (b[0] - a[0]) - (b[2] - a[2]) * (cc[0] - a[0])) / area;
                 let tri_slope = gx.hypot(gy) as f32;
+                let edges = [(b, cc, a), (cc, a, b), (a, b, cc)].map(|(u, v, o)| Edge::new([u[0], u[1]], [v[0], v[1]], [o[0], o[1]]));
                 for y in y0 as usize..=y1 as usize {
                     for x in x0 as usize..=x1 as usize {
                         let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+                        if !edges.iter().all(|e| e.covers([px, py])) {
+                            continue;
+                        }
                         let w0 = ((b[0] - px) * (cc[1] - py) - (b[1] - py) * (cc[0] - px)) / area;
                         let w1 = ((cc[0] - px) * (a[1] - py) - (cc[1] - py) * (a[0] - px)) / area;
                         let w2 = 1.0 - w0 - w1;
-                        if w0 < -1e-9 || w1 < -1e-9 || w2 < -1e-9 {
-                            continue;
-                        }
                         let (q0, q1, q2) = (w0 * iw[0], w1 * iw[1], w2 * iw[2]);
                         let qs = q0 + q1 + q2;
                         let (p0, p1, p2) = if qs > 1e-12 { (q0 / qs, q1 / qs, q2 / qs) } else { (w0, w1, w2) };
@@ -277,7 +280,7 @@ fn render_over(scene: &Scene, cam: &Camera, w: usize, h: usize, (top, bot): (Rgb
                             if let Some(n) = count.get_mut(i) {
                                 *n += if inside { 1 } else { -1 };
                             }
-                            if let Some(h) = hole.get_mut(i).filter(|h| hid && inside && h.is_none_or(|(d, ..)| z < d)) {
+                            if let Some(h) = hole.get_mut(i).filter(|h| (hid || sm.glass()) && inside && h.is_none_or(|(d, ..)| z < d)) {
                                 let cz = cut_at(at).and_then(|(cz, _)| cz).map_or(z, |cz| cz.min(z));
                                 *h = Some((z, base, span.by.unwrap_or(0), cz, (tint, turned)));
                             }
@@ -285,9 +288,9 @@ fn render_over(scene: &Scene, cam: &Camera, w: usize, h: usize, (top, bot): (Rgb
                         if hid {
                             continue;
                         }
-                        // A see-through body in the solid pass draws only its cut face, which is
-                        // where the view ray sees it from inside.
-                        if !pass.glass() && sm.glass() && !inside {
+                        // A see-through body in the solid pass only counts and offers its cut
+                        // face (above); the cap is drawn after the pass, where the count says so.
+                        if !pass.glass() && sm.glass() {
                             continue;
                         }
                         // Where the cut lies inside a body, the cap hides all the section keeps
@@ -337,8 +340,8 @@ fn render_over(scene: &Scene, cam: &Camera, w: usize, h: usize, (top, bot): (Rgb
             }
         }
         if pass == Pass::Solid {
-            // The caps no kept back face shows, where the cut lies inside a body and nothing
-            // kept is nearer.
+            // The caps no kept back face shows, and see-through bodies' caps, where the cut lies
+            // inside a body and nothing kept is nearer.
             for (i, h) in hole.iter().enumerate() {
                 let (Some((z, base, k, cz, part)), Some(n)) = (h, count.get(i)) else { continue };
                 if *n == 0 || c.depth.get(i).is_none_or(|d| *d <= *z) {
@@ -434,6 +437,48 @@ fn render_over(scene: &Scene, cam: &Camera, w: usize, h: usize, (top, bot): (Rgb
         }
     }
     out
+}
+
+/// One edge of a screen triangle, for the coverage test: a sample lies inside the triangle when
+/// it lies on the inner side of all three. A sample exactly on an edge two triangles share
+/// counts for one of them alone (half-open, as a GPU's fill rule does): the side is worked out
+/// from the edge's endpoints taken in a fixed order, so both triangles get the same value, and
+/// the edge belongs to the triangle on a fixed side of it. Counted for both, the faces in front
+/// of and behind a point of a closed body would not cancel in the section's count where they
+/// are split along different diagonals, and the count would say the cut lies inside the body
+/// (raised in review by CodeRabbit on #27708).
+#[derive(Clone, Copy)]
+struct Edge {
+    p: [f64; 2],
+    d: [f64; 2],
+    /// +1 or -1: the sign of the inner side.
+    inward: f64,
+    /// A sample on the edge counts for this triangle.
+    owns: bool,
+}
+
+impl Edge {
+    /// The edge `u`–`v` of the triangle whose third corner is `o`.
+    fn new(u: [f64; 2], v: [f64; 2], o: [f64; 2]) -> Edge {
+        let (p, q) = if (u[0], u[1]) < (v[0], v[1]) { (u, v) } else { (v, u) };
+        let d = [q[0] - p[0], q[1] - p[1]];
+        let mut e = Edge { p, d, inward: 1.0, owns: false };
+        e.inward = if e.side(o) < 0.0 { -1.0 } else { 1.0 };
+        // The inner normal: the triangle on the other side of the edge has the opposite one,
+        // so exactly one of the two owns it.
+        let n = [-d[1] * e.inward, d[0] * e.inward];
+        e.owns = n[0] > 0.0 || (n[0] == 0.0 && n[1] > 0.0);
+        e
+    }
+
+    fn side(&self, s: [f64; 2]) -> f64 {
+        self.d[0] * (s[1] - self.p[1]) - self.d[1] * (s[0] - self.p[0])
+    }
+
+    fn covers(&self, s: [f64; 2]) -> bool {
+        let e = self.side(s) * self.inward;
+        e > 0.0 || (e == 0.0 && self.owns)
+    }
 }
 
 /// How far past a plane (relative to the scene's radius) a point may lie and still be kept, so
@@ -1052,16 +1097,87 @@ mod tests {
                     }
                 }
                 // The kept top face, past the cut: blended over the background, so unlike the
-                // same pixel of the solid body.
+                // same pixel of the solid body, and no cap shows through it (the view ray comes
+                // into the body through the top, so the cut does not lie inside it there): it is
+                // the uncut body's pixel.
                 let solid = render(&body(1.0, vec![(Vec3::X, 0.0)]), &cam, 240, 240);
+                let uncut = render(&body(opacity, Vec::new()), &cam, 240, 240);
                 let top = Vec3::new(-10.0, 0.0, 20.0);
                 assert_ne!(pixel_at(&c, &cam, top), pixel_at(&solid, &cam, top), "opacity {opacity}, fov {fov}: the kept top is see-through");
+                assert_eq!(pixel_at(&c, &cam, top), pixel_at(&uncut, &cam, top), "opacity {opacity}, fov {fov}: a cap shows through the kept top");
             }
             let mut cam = Camera { distance: 50.0, ..Default::default() };
             cam.set_view(StandardView::Top);
             let c = render(&body(opacity, vec![(Vec3::Z, 10.0)]), &cam, 160, 160);
             let got = hatch_angle(&c.rgba, c.w, (80, 80), 24);
             assert!(same_way(got, 45.0, 2.0), "opacity {opacity}: hatched at {got} degrees, not 45");
+        }
+    }
+
+    /// A see-through body a section does not cut (its planes all miss it) draws exactly as with
+    /// no section: no cap behind its walls, orthographic and in perspective, with one plane and
+    /// with two.
+    #[test]
+    fn a_see_through_body_the_section_misses_shows_no_cap() {
+        let body = |clip: Vec<(Vec3, f64)>| Scene {
+            meshes: vec![SceneMesh {
+                opacity: 0.66,
+                ..SceneMesh::solid(Arc::new(block(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 20.0))), Rgb(150, 160, 175))
+            }],
+            radius: 40.0,
+            clip,
+            ..Default::default()
+        };
+        for fov in [0.0f64, 0.5] {
+            let mut cam = Camera { distance: if fov > 0.0 { 60.0 / (fov * 0.5).tan() } else { 120.0 }, fov, ..Default::default() };
+            cam = cam.looking_from(Vec3::new(1.0, 0.5, 0.7));
+            let want = render(&body(Vec::new()), &cam, 240, 240);
+            for clip in [vec![(Vec3::X, 1000.0)], vec![(Vec3::X, 1000.0), (Vec3::X, 10000.0)]] {
+                let c = render(&body(clip.clone()), &cam, 240, 240);
+                let differ = c.rgba.chunks(4).zip(want.rgba.chunks(4)).filter(|(a, b)| a != b).count();
+                assert_eq!(differ, 0, "fov {fov}, {clip:?}: {differ} pixels differ from the body without a section");
+            }
+        }
+    }
+
+    /// A section that keeps a whole body changes nothing even where the faces in front of and
+    /// behind a pixel are split along different diagonals (raised in review by CodeRabbit on
+    /// #27708). Seen from the front, the box's front face is split along one diagonal and its
+    /// back face along the other, both through sample centres: a sample on a diagonal lies on
+    /// the edge two triangles share, and must count once in the section's count, or the count
+    /// says the cut lies inside the body there. That painted a false cap along the diagonal of a
+    /// see-through body, and on a solid one let it show through an open sheet in front of it,
+    /// which the count takes to be inside the cap.
+    #[test]
+    fn a_body_the_section_keeps_whole_shows_no_cap_along_its_diagonals() {
+        let mut m = block(Vec3::new(-10.0, -10.0, -10.0), Vec3::new(10.0, 10.0, 10.0));
+        // The back face (the fourth, corners 12..16) split along its other diagonal.
+        let k = 12;
+        m.triangles[6] = [k + 1, k + 2, k + 3];
+        m.triangles[7] = [k + 1, k + 3, k];
+        let body = Arc::new(m);
+        let mut sheet = Mesh::default();
+        sheet.positions.extend([(-15.0, -15.0), (15.0, -15.0), (15.0, 15.0), (-15.0, 15.0)].map(|(x, z)| Vec3::new(x, -15.0, z)));
+        sheet.normals.extend([-Vec3::Y; 4]);
+        sheet.triangles.extend([[0, 1, 2], [0, 2, 3]]);
+        sheet.tri_face.extend([0u32; 2]);
+        let sheet = Arc::new(sheet);
+        // Orthographic, 20 mm across half the view: the box spans sample columns and rows 32 to
+        // 96 of 128, so its diagonals pass through sample centres.
+        let mut cam = Camera { distance: 50.0, ..Default::default() };
+        cam.set_view(StandardView::Front);
+        for opacity in [1.0f32, 0.66] {
+            for with_sheet in [false, true] {
+                let scene = |clip: Vec<(Vec3, f64)>| {
+                    let mut meshes = vec![SceneMesh { opacity, ..SceneMesh::solid(body.clone(), Rgb(150, 160, 175)) }];
+                    meshes.extend(with_sheet.then(|| SceneMesh::sheet(sheet.clone(), Rgb(40, 200, 60))));
+                    Scene { meshes, radius: 20.0, clip, ..Default::default() }
+                };
+                let want = render(&scene(Vec::new()), &cam, 64, 64);
+                let c = render(&scene(vec![(-Vec3::Y, 20.0)]), &cam, 64, 64);
+                let differ = c.rgba.chunks(4).zip(want.rgba.chunks(4)).filter(|(a, b)| a != b).count();
+                assert_eq!(differ, 0, "opacity {opacity}, sheet {with_sheet}: {differ} pixels differ from the body without a section");
+            }
         }
     }
 

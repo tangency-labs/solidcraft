@@ -43,6 +43,7 @@
 //!
 //! The same files drive the live app over the control channel for screenshots.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -83,6 +84,35 @@ fn scratch_dir() -> PathBuf {
     let d = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-scenario-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     let _ = std::fs::create_dir_all(&d);
     d
+}
+
+/// Buttons pinned around a scrolling page (Preferences, a dialog, the sketch palette): a step
+/// clicks them where they are, without scrolling the page under them.
+const PAGE_CHROME: &[&str] = &[
+    "prefs:ok",
+    "prefs:apply",
+    "prefs:cancel",
+    "prefs:search",
+    "dialog:ok",
+    "dialog:apply",
+    "dialog:cancel",
+    "sketch_palette:finish",
+    "sketch_palette:cancel",
+    "sketch_palette:look_at",
+    "sketch_palette:slice",
+];
+
+/// The sketch palette's options area, when `at` lies in the options content scrolled out of it
+/// (under its pinned footer, or above the area). A point within the scrolled-out content's height
+/// above or below the visible area is taken for an option; accessibility bounds and handles are
+/// not clipped, so such an option may lie outside the palette's card.
+fn palette_options_hiding(at: egui::Pos2) -> Option<egui::Rect> {
+    rect_of("sketch_palette:options").filter(|body| {
+        let scroll = count_of("sketch_palette:options:scroll_y").unwrap_or(0.0);
+        let below = count_of("sketch_palette:options:content_height").unwrap_or(0.0) - scroll - f64::from(body.height());
+        let (y, top, bottom) = (f64::from(at.y), f64::from(body.top()), f64::from(body.bottom()));
+        (y < top && scroll > 0.5 && y >= top - scroll) || (y > bottom && below > 0.5 && y <= bottom + below)
+    })
 }
 
 fn widget_centre(n: &egui::accesskit::Node) -> Option<[f64; 2]> {
@@ -140,6 +170,9 @@ pub struct Harness {
     pub output: egui::PlatformOutput,
     /// Every URL a frame asked the platform to open, until [`Harness::take_opened`].
     pub opened: Vec<String>,
+    /// How long the last frame lets the window rest before the next one.
+    #[cfg(test)]
+    repaint_delay: std::time::Duration,
     /// The last frame's painted shapes.
     pub shapes: Vec<egui::epaint::ClippedShape>,
     /// The last frame's `raw.events` as seen inside the pass before `end_pass` clears them.
@@ -182,13 +215,21 @@ impl Drop for Harness {
     }
 }
 
+/// A new app as the harness runs one, at its start and after a restart: test-owned like the import
+/// cache, so no frame reads the developer's own My Library folder. Boxed, as the harness holds it.
+fn new_app() -> Box<SolveApp> {
+    let mut app = Box::new(SolveApp::new(Session::default(), Services::default()));
+    app.preferences.my_library_folder.clear();
+    app
+}
+
 impl Harness {
     pub fn new() -> Harness {
         // Test-owned reuse store: never the developer's per-user data folder.
         solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-scenario-imports-{}", std::process::id())));
         solidcraft_ui_text::pin_system_language();
         let mut h = Harness {
-            app: Box::new(SolveApp::new(Session::default(), Services::default())),
+            app: new_app(),
             ctx: {
                 let ctx = egui::Context::default();
                 crate::fonts::setup_bundled_fonts(&ctx);
@@ -196,6 +237,8 @@ impl Harness {
             },
             output: Default::default(),
             opened: Vec::new(),
+            #[cfg(test)]
+            repaint_delay: std::time::Duration::MAX,
             shapes: Vec::new(),
             last_raw_events: Vec::new(),
             dir: scratch_dir(),
@@ -318,6 +361,10 @@ impl Harness {
             _ => None,
         }));
         self.output = out.platform_output;
+        #[cfg(test)]
+        {
+            self.repaint_delay = out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay);
+        }
         self.shapes = out.shapes;
     }
 
@@ -362,12 +409,28 @@ impl Harness {
             || crate::pattern_skip::busy(&self.app)
             || !crate::drawing_jobs::idle(&self.app)
             || crate::drawing_workspace::drawing_settings::looking(&self.app)
+            // A step solving, unless the study plays on (a looping study never ends).
+            || (crate::motion_study_job::solving(&self.app).is_some() && !crate::dialogs_motion::playing(&self.app))
     }
 
     pub fn frames(&mut self, n: usize) {
         for _ in 0..n {
             self.frame();
         }
+    }
+
+    /// Leaves the window alone for `seconds` after a frame: draws the frames it asks for when they
+    /// are due, as the event loop does, each taking `draw` seconds. Returns how many it drew.
+    #[cfg(test)]
+    pub fn frames_at_rest(&mut self, seconds: f64, draw: f64) -> usize {
+        let until = self.time + seconds;
+        let mut drawn = 0;
+        while self.time < until {
+            self.frame();
+            drawn += 1;
+            self.time = (self.time + draw + self.repaint_delay.as_secs_f64()).min(until);
+        }
+        drawn
     }
 
     /// `n` frames, each drawn once the dialog's preview worker has answered: what they show does
@@ -498,7 +561,8 @@ impl Harness {
     /// Accessibility bounds include scrolled-out page content. Reveal that content with
     /// wheel input before using its coordinates; window actions and navigation stay put.
     /// A feature card's scrolling body is revealed the same way, as a user scrolls to a row
-    /// below what the card shows, while the body still has content that way.
+    /// below what the card shows, while the body still has content that way, and so is a
+    /// sketch palette option scrolled out of the palette's options area.
     fn reveal_widget(&mut self, text: &str, near: Option<&str>) -> Result<[f64; 2], String> {
         let find = |h: &Self| match near {
             Some(label) => h.widget_near(text, label),
@@ -520,19 +584,23 @@ impl Harness {
             if menu_action && crate::ui_kit::Menu::contains_point(&self.ctx, at) {
                 return Ok(point);
             }
+            // The sketch palette's options scroll the same way (see `palette_options_hiding`). Any
+            // other widget in that band (the card's own header, or another card) only scrolls the
+            // options to their end before it is clicked.
+            let palette = || palette_options_hiding(at);
             let page = if self.app.prefs_window.shell.open {
                 rect_of("prefs:page_body")
             } else {
-                self.app.dialog.is_some().then(|| rect_of("dialog:body:viewport")).flatten().filter(|body| {
+                let dialog = self.app.dialog.is_some().then(|| rect_of("dialog:body:viewport")).flatten().filter(|body| {
                     let (scroll, content) = (count_of("dialog:body:scroll_y").unwrap_or(0.0), count_of("dialog:body:content_height").unwrap_or(0.0));
                     let more_above = scroll > 0.5;
                     let more_below = scroll + f64::from(body.height()) < content - 0.5;
                     (at.y < body.top() && more_above) || (at.y > body.bottom() && more_below) || body.contains(at)
-                })
+                });
+                // Only a widget in the dialog's columns is its; one beside it may be a palette option.
+                dialog.filter(|body| body.x_range().contains(at.x)).or_else(palette)
             };
-            let chrome = ["prefs:ok", "prefs:apply", "prefs:cancel", "prefs:search", "dialog:ok", "dialog:apply", "dialog:cancel"]
-                .iter()
-                .any(|key| handle_at(key) == Some(at));
+            let chrome = PAGE_CHROME.iter().any(|key| handle_at(key) == Some(at));
             let Some(page) = page.filter(|page| !chrome && page.x_range().contains(at.x)) else { return Ok(point) };
             if page.contains(at) {
                 return Ok(point);
@@ -551,6 +619,31 @@ impl Harness {
             }
         }
         Err(format!("widget `{text}` could not be revealed in its page"))
+    }
+
+    /// A step's point; a sketch palette handle scrolled out of the palette's options
+    /// area (below the navigator the column is shorter, so its last options sit under the pinned
+    /// footer) is first scrolled into view with wheel input, as a person scrolls to an option
+    /// before clicking it, like a `widget` step does.
+    fn reveal_palette_handle(&mut self, v: &Value) -> Result<[f64; 2], String> {
+        let Some(name) = v.get("handle").and_then(Value::as_str).filter(|name| name.starts_with("sketch_palette:")) else { return self.at(v) };
+        if PAGE_CHROME.contains(&name) {
+            return self.at(v);
+        }
+        for _ in 0..32 {
+            let point = self.at(v)?;
+            let at = egui::pos2(point[0] as f32, point[1] as f32);
+            let Some(body) = palette_options_hiding(at).filter(|body| body.x_range().contains(at.x)) else { return Ok(point) };
+            self.call("ui.scroll", json!({"x":body.center().x,"y":body.center().y,"delta":if at.y < body.top() {100} else {-100}}));
+            // Follow the wheel's actual smoothing, rather than clicking its moving content.
+            for _ in 0..120 {
+                if self.ctx.input(|input| !input.is_scrolling()) {
+                    break;
+                }
+                self.frame();
+            }
+        }
+        Err(format!("handle `{name}` could not be scrolled into the sketch palette's options"))
     }
 
     /// Centres of the visible widgets whose label or value is `text`, with click targets first.
@@ -588,7 +681,7 @@ impl Harness {
         for i in 0..240 {
             self.frame();
             let now = basis(&self.app.cam);
-            let ang = |a: cad_values::Vec3, b: cad_values::Vec3| a.dot(b).clamp(-1.0, 1.0).acos().to_degrees();
+            let ang = |a: cad_values::Vec3, b: cad_values::Vec3| a.dot(b).clamp(-1.0, 1.0).det_acos().to_degrees();
             let d = ang(prev.0, now.0).max(ang(prev.2, now.2));
             if d > worst.0 {
                 worst = (d, i);
@@ -648,7 +741,7 @@ impl Harness {
             } else if let Some(t) = s.get("text").and_then(Value::as_str) {
                 self.call("ui.text", json!({ "text": t }))
             } else if let Some(at) = s.get("click") {
-                let [x, y] = self.at(at)?;
+                let [x, y] = self.reveal_palette_handle(at)?;
                 // Hover first, as a hand does.
                 self.call("ui.move", json!({"x": x, "y": y}));
                 let mut p = json!({"x": x, "y": y, "double": flag("double"), "shift": flag("shift"), "ctrl": flag("ctrl"), "alt": flag("alt")});
@@ -771,7 +864,7 @@ impl Harness {
                         self.frames(1);
                     }
                 }
-                let mut old = std::mem::replace(&mut *self.app, SolveApp::new(Session::default(), Services::default()));
+                let mut old = std::mem::replace(&mut self.app, new_app());
                 if how == "close" {
                     crate::recovery_ui::close(&mut old);
                     // The desktop saves its settings on close and loads them on the next start.
@@ -1374,14 +1467,45 @@ pub fn check(h: &mut Harness, e: &Value) -> Result<(), String> {
 #[path = "scenario_publication_tests.rs"]
 mod publication_tests;
 
-/// Writes `bytes` to an image file of its own for a test and returns its path: an image is given
-/// to `canvas.insert` and `canvas.decal` as a file, never as text.
+/// Writes `bytes` to an image file for a test and returns its path: an image is given to
+/// `canvas.insert` and `canvas.decal` as a file, never as text. The file is named for its bytes, in
+/// one folder every test process shares: the same picture is one file however many tests use it,
+/// and a test run no longer leaves a folder of its own per test process in the temporary folder.
 #[cfg(test)]
 pub(crate) fn image_file(bytes: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!("solidcraft-ui-test-images-{}", std::process::id()));
+    let mut hasher = std::hash::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let name = format!("{:016x}-{}", hasher.finish(), bytes.len());
+    // Long names (`vfs::temp_dir`), which a path scope takes where a short (8.3) one is refused.
+    let dir = solidcraft_engine::io::vfs::temp_dir().join("solidcraft-ui-test-images");
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(format!("{}.img", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    std::fs::write(&path, bytes).unwrap();
+    let path = dir.join(format!("{name}.img"));
+    let in_place = || std::fs::read(&path).is_ok_and(|kept| kept == bytes);
+    if !in_place() {
+        // Written beside it and moved into place, so a test in another process reading the same
+        // picture never sees half a file; one put in place by another process meanwhile stays. A
+        // virus scanner can hold the new file for a moment: a few tries before giving up.
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let part = dir.join(format!("{name}.{}-{n}.part", std::process::id()));
+        std::fs::write(&part, bytes).unwrap();
+        let mut failed = None;
+        for _ in 0..20 {
+            failed = match std::fs::rename(&part, &path) {
+                Ok(()) => None,
+                Err(_) if in_place() => None,
+                Err(e) => Some(e),
+            };
+            if failed.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_file(&part);
+        if let Some(e) = failed {
+            panic!("test image {}: {e}", path.display());
+        }
+    }
     path.to_string_lossy().into_owned()
 }

@@ -143,7 +143,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
         let summary = if count == 0 { tr(pick_label).to_owned() } else { tr!("dialog.selected_count", count = &count.to_string()).to_string() };
         let help = tr(if can_pick { hint } else { "ui.weld.create.local_picks" });
         let item_label = |index| selected.get(index).cloned().unwrap_or_default();
-        let pick = solidcraft_panel_layout::form::GeometryPick {
+        let pick = solidcraft_ui_intent::form::GeometryPick {
             label: solidcraft_ui_text::tr_label("Geometry"),
             prompt: &summary,
             help,
@@ -153,9 +153,15 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             clearable: count > 0,
             expanded: Some(expanded),
             chain: None,
-            listed: (count > 0 && expanded).then_some(solidcraft_panel_layout::form::PickList { count, label: &item_label, missing: 0 }),
+            listed: (count > 0 && expanded).then_some(solidcraft_ui_intent::form::PickList {
+                count,
+                label: &item_label,
+                missing: 0,
+                lit: None,
+                turn: None,
+            }),
         };
-        let mut outcome = solidcraft_panel_layout::form::PickOutcome::default();
+        let mut outcome = solidcraft_ui_intent::form::PickOutcome::default();
         render(
             sink,
             [Field::accessory("pick_geometry", crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome)).target("dialog:action:pick_geometry")],
@@ -286,6 +292,10 @@ fn extent(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             dimension_row(sink, "e", &mut state.span_pitch, &mut state.focus_dimension);
         }
         render(sink, [Field::toggle("both_sides", tr!("ui.weld.both_sides"), &mut state.both_sides)]);
+        if state.weld_type == WeldType::Edge {
+            // the cap follows the material (a mitre at a square corner) unless wrapped round
+            render(sink, [Field::toggle("wrap_corners", tr!("ui.weld.wrap_corners"), &mut state.wrap_corners)]);
+        }
         render(
             sink,
             [Field::hint("extent_corners_hint", tr!("ui.weld.extent.corners_hint")), Field::hint("corner_hint", tr!("ui.weld.corner_hint"))],
@@ -308,7 +318,7 @@ fn notices(host: &mut impl ToolBody, state: &WeldPanelState, event: &mut WeldPan
             NoticeKind::Info => 3,
         });
         for (index, notice) in order {
-            use solidcraft_panel_layout::form::ResultSeverity;
+            use solidcraft_ui_intent::form::ResultSeverity;
             let severity = match notice.kind {
                 NoticeKind::Warn | NoticeKind::Clash => ResultSeverity::Warning,
                 NoticeKind::Refusal | NoticeKind::Lost => ResultSeverity::Error,

@@ -1,5 +1,6 @@
 //! Dimension creation is an editable draft, accepted by the real focused value field.
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
 
@@ -12,7 +13,7 @@ fn line(end: [f64; 2]) -> Harness {
     // Leave room around the measured shape while testing the draft itself. Separate Fit
     // tests exercise measured dock occlusion without changing the picking projection.
     h.app.cam.distance = 80.0;
-    h.app.cam.target = solidcore_record::Vec3::new(end[0] * 0.5, end[1] * 0.5, 0.0);
+    h.app.cam.target = cad_values::Vec3::new(end[0] * 0.5, end[1] * 0.5, 0.0);
     h.settle();
     h
 }
@@ -70,51 +71,44 @@ fn dimension_editor_names_and_reference_picks_drive_new_and_existing_dimensions(
 }
 
 #[test]
-fn dimensioning_another_sketchs_curve_requires_the_projection_ui_option() {
+fn dimensioning_another_sketchs_curve_projects_it() {
     use solidcraft_engine::sketch::ConstraintKind;
-    for enhanced in [false, true] {
-        crate::dim_view::cancel();
-        let mut h = Harness::new();
-        h.app.ui.project_link_tools = enhanced;
-        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
-        h.app.run("sketch.line", json!({"points":[[-10,-10],[-10,10]],"infer":false})).unwrap();
-        h.app.finish_sketch();
-        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
-        // Both sketches contain l1, at different places.
-        h.app.run("sketch.line", json!({"points":[[20,20],[60,40]],"infer":false})).unwrap();
-        h.call("ui.view", json!({"view":"top"}));
-        h.app.cam.distance = 120.0;
-        h.app.cam.target = solidcore_record::Vec3::new(15.0, 10.0, 0.0);
-        h.settle();
-        h.step(&json!({"start":"sketch.dimension"})).unwrap();
-        // An off-midpoint line pick measures its angle to the next line. A midpoint pick
-        // intentionally measures a point-to-line distance instead.
-        h.step(&json!({"click":{"world":[30,25,0]}})).unwrap();
-        let tool = h.app.tool.as_ref().unwrap();
-        assert_eq!(tool.picks, vec!["l1"]);
-        assert!(tool.point_picks.is_empty(), "the first pick is the line, not its midpoint");
-        let before = h.app.session.doc.to_json();
-        h.step(&json!({"click":{"world":[-10,0,0]}})).unwrap();
-        let sid = h.app.session.active_sketch.unwrap();
-        if enhanced {
-            assert_eq!(h.app.session.doc.sketch(sid).unwrap().links.len(), 1, "the foreign line is projected");
-            assert!(crate::dim_view::editing(), "the two lines give a dimension draft: {:?}", h.app.status);
-            type_value(&mut h, "70 deg");
-            h.step(&json!({"key":"Enter"})).unwrap();
-            let sk = h.app.session.doc.sketch(sid).unwrap();
-            let local = sk.curve_index("l1").unwrap();
-            let projected = sk.link_curves(&sk.links[0].id)[0];
-            assert_ne!(local, projected, "the foreign l1 has its own projected identity");
-            let angle = sk.constraints.iter().find_map(|c| {
-                let ConstraintKind::Angle { a, b, value, .. } = c.kind else { return None };
-                ((a == local && b == projected) || (a == projected && b == local)).then_some(value)
-            });
-            assert!(angle.is_some_and(|value| (value.to_degrees() - 70.0).abs() < 1e-6), "the angle uses both lines: {:?}", h.app.status);
-        } else {
-            assert_eq!(h.app.session.doc.to_json(), before, "the foreign l1 is not projected or mistaken for the local l1");
-        }
-        crate::dim_view::cancel();
-    }
+    crate::dim_view::cancel();
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-10,-10],[-10,10]],"infer":false})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    // Both sketches contain l1, at different places: the dimension measures the local
+    // line against the projection of the foreign one, never the local l1 for both.
+    h.app.run("sketch.line", json!({"points":[[20,20],[60,40]],"infer":false})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.app.cam.distance = 120.0;
+    h.app.cam.target = cad_values::Vec3::new(15.0, 10.0, 0.0);
+    h.settle();
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    // An off-midpoint line pick measures its angle to the next line. A midpoint pick
+    // intentionally measures a point-to-line distance instead.
+    h.step(&json!({"click":{"world":[30,25,0]}})).unwrap();
+    let tool = h.app.tool.as_ref().unwrap();
+    assert_eq!(tool.picks, vec!["l1"]);
+    assert!(tool.point_picks.is_empty(), "the first pick is the line, not its midpoint");
+    h.step(&json!({"click":{"world":[-10,0,0]}})).unwrap();
+    let sid = h.app.session.active_sketch.unwrap();
+    assert_eq!(h.app.session.doc.sketch(sid).unwrap().links.len(), 1, "the foreign line is projected");
+    assert!(crate::dim_view::editing(), "the two lines give a dimension draft: {:?}", h.app.status);
+    type_value(&mut h, "70 deg");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    let sk = h.app.session.doc.sketch(sid).unwrap();
+    let local = sk.curve_index("l1").unwrap();
+    let projected = sk.link_curves(&sk.links[0].id)[0];
+    assert_ne!(local, projected, "the foreign l1 has its own projected identity");
+    let angle = sk.constraints.iter().find_map(|c| {
+        let ConstraintKind::Angle { a, b, value, .. } = c.kind else { return None };
+        ((a == local && b == projected) || (a == projected && b == local)).then_some(value)
+    });
+    assert!(angle.is_some_and(|value| (value.to_degrees() - 70.0).abs() < 1e-6), "the angle uses both lines: {:?}", h.app.status);
+    crate::dim_view::cancel();
 }
 
 /// Two dimensioned lines, editing `d2` with `typed` in its value field.
@@ -168,6 +162,182 @@ fn clicking_a_named_driven_dimension_inserts_its_name() {
     assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
     assert_eq!(h.app.session.doc.param("d2").unwrap().expr, "( span) / 4");
     assert!((h.app.session.doc.eval("d2", solidcraft_engine::doc::expr::Kind::Length).unwrap() - 5.).abs() < 1e-6);
+    crate::dim_view::cancel();
+}
+
+/// While a value is typed, a click on an unnamed driven dimension of the sketch asks for its name,
+/// suggesting one from the sketch and what it measures; Enter gives it that name and the name goes
+/// in. Before, the click did nothing and only the `sketch.toggle_driven` command could name it.
+#[test]
+fn clicking_an_unnamed_driven_dimension_asks_for_its_name_and_inserts_it() {
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["l2"],"value":12,"text_at":[6,-16]})).unwrap();
+    let r = h.app.run("sketch.dimension", json!({"entities":["l1.start","l1.end"],"driven":true,"text_at":[10,20]})).unwrap();
+    let driven = r["created"]["dimensions"][0].as_str().expect("the driven dimension's id").to_owned();
+    let sketch = h.app.session.active_sketch.expect("the sketch being edited");
+    let suggested = format!("{}_distance", h.app.session.doc.feature(sketch).unwrap().name.to_lowercase());
+    let name_of =
+        |h: &Harness| h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.id == driven).and_then(|c| c.driven_param.clone());
+    assert_eq!(name_of(&h), None, "made without a name");
+    h.settle();
+    crate::dim_view::edit_param(&h.app, "d2");
+    h.frames(5);
+    type_value(&mut h, "( ) / 4");
+    h.step(&json!({"key":"Home"})).unwrap();
+    h.step(&json!({"key":"ArrowRight"})).unwrap();
+    h.step(&json!({"key":"ArrowRight"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click":{"dimension":driven}})).unwrap();
+    assert!(crate::dim_view::editing(), "a reference click keeps the editor open");
+    h.frames(40);
+    assert!(h.widget("Name the driven dimension").is_some(), "the click asks for a name");
+    assert_eq!(name_of(&h), None, "nothing is named before the name is given");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert_eq!(name_of(&h).as_deref(), Some(suggested.as_str()), "{:?}", h.app.status);
+    assert!(crate::dim_view::editing(), "the value stays open for more typing");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.doc.param("d2").unwrap().expr, format!("( {suggested}) / 4"));
+    assert!((h.app.session.doc.eval("d2", solidcraft_engine::doc::expr::Kind::Length).unwrap() - 5.).abs() < 1e-6);
+    crate::dim_view::cancel();
+}
+
+/// #28554: a driven dimension without a name offers Name Dimension in its right-click menu. It
+/// opens the naming prompt with the suggested name, without a value being typed, and Enter gives
+/// the dimension that name as one undo step. A named or a driving dimension has no such item.
+#[test]
+fn a_driven_dimension_is_named_from_its_right_click_menu() {
+    use crate::context_menu::{Target, items, run_item};
+    let mut h = line([20., 0.]);
+    let r = h.app.run("sketch.dimension", json!({"entities":["l1.start","l1.end"],"driven":true,"text_at":[10,20]})).unwrap();
+    let driven = r["created"]["dimensions"][0].as_str().expect("the driven dimension's id").to_owned();
+    let sketch = h.app.session.active_sketch.expect("the sketch being edited");
+    let suggested = format!("{}_distance", h.app.session.doc.feature(sketch).unwrap().name.to_lowercase());
+    let name_of =
+        |h: &Harness| h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.id == driven).and_then(|c| c.driven_param.clone());
+    h.settle();
+    h.app.session.selection = vec![solidcraft_engine::Sel::SketchConstraint { id: driven.clone() }];
+    let menu = items(&h.app, &Target::Viewport);
+    let item = menu.iter().find(|i| i.id == "ui.nameDimension").expect("an unnamed driven dimension offers Name Dimension");
+    assert_eq!(item.params, Some(json!({"constraint": driven})));
+    run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
+    h.frames(5);
+    assert!(h.widget("Name the driven dimension").is_some(), "the item asks for a name");
+    assert!(!crate::dim_view::editing(), "no value is opened for typing");
+    assert_eq!(name_of(&h), None, "nothing is named before the name is given");
+    // Esc closes the prompt and names nothing.
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    assert!(h.widget("Name the driven dimension").is_none());
+    assert_eq!(name_of(&h), None);
+    assert!(h.app.session.active_sketch.is_some(), "Esc closes the prompt, not the sketch");
+    // Hiding the dimensions closes the prompt: it would wait unseen and keep clicks from the view.
+    run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
+    h.frames(5);
+    assert!(h.widget("Name the driven dimension").is_some());
+    h.app.run("sketch.options", json!({"show_dimensions": false})).unwrap();
+    h.frames(3);
+    assert!(h.widget("Name the driven dimension").is_none(), "hidden with the dimensions");
+    h.app.run("sketch.options", json!({"show_dimensions": true})).unwrap();
+    h.frames(3);
+    assert!(h.widget("Name the driven dimension").is_none(), "and not back when they show again");
+    // Enter takes the suggested name.
+    run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
+    h.frames(5);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert_eq!(name_of(&h).as_deref(), Some(suggested.as_str()), "{:?}", h.app.status);
+    assert!(h.widget("Name the driven dimension").is_none(), "the prompt closes");
+    assert!(h.app.session.doc.is_driven_param(&suggested), "the name is a read-only parameter other sketches can use");
+    // Named now: the item is gone; a driving dimension never has it.
+    h.app.session.selection = vec![solidcraft_engine::Sel::SketchConstraint { id: driven.clone() }];
+    assert!(!items(&h.app, &Target::Viewport).iter().any(|i| i.id == "ui.nameDimension"), "a named dimension has its name");
+    // One undo step takes the name away again.
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(name_of(&h), None, "naming is one undo step");
+    crate::dim_view::cancel();
+}
+
+/// A new dimension's value keeps what was typed when a driven dimension is named from it: the
+/// naming changes the design the draft was made on, and the draft was dropped with its value.
+/// Esc in the prompt goes back to the value and names nothing.
+#[test]
+fn naming_a_driven_dimension_keeps_the_new_dimension_being_typed() {
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+    let r = h.app.run("sketch.dimension", json!({"entities":["l1.start","l1.end"],"driven":true,"text_at":[10,20]})).unwrap();
+    let driven = r["created"]["dimensions"][0].as_str().expect("the driven dimension's id").to_owned();
+    let sketch = h.app.session.active_sketch.expect("the sketch being edited");
+    let name_of =
+        |h: &Harness| h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.id == driven).and_then(|c| c.driven_param.clone());
+    h.app.run("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})).unwrap();
+    h.settle();
+    place(&mut h, &[[6., -10.]], [6., -16.]);
+    let target = h.app.session.doc.next_d_name();
+    type_value(&mut h, "2 * ");
+    h.frames(40);
+    h.step(&json!({"click":{"dimension":driven}})).unwrap();
+    h.frames(40);
+    assert!(h.widget("Name the driven dimension").is_some(), "the click asks for a name");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    assert!(crate::dim_view::editing(), "Esc in the prompt keeps the value: {:?}", h.app.status);
+    assert!(h.widget("Name the driven dimension").is_none(), "Esc closes the prompt");
+    assert_eq!(name_of(&h), None, "Esc names nothing");
+    h.frames(40);
+    h.step(&json!({"click":{"dimension":driven}})).unwrap();
+    h.frames(40);
+    type_value(&mut h, "span");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert_eq!(name_of(&h).as_deref(), Some("span"), "{:?}", h.app.status);
+    assert!(crate::dim_view::editing(), "the new dimension's value is still open: {:?}", h.app.status);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.doc.param(&target).unwrap().expr, "2 * span");
+    assert!((h.app.session.doc.eval(&target, solidcraft_engine::doc::expr::Kind::Length).unwrap() - 40.).abs() < 1e-6);
+    crate::dim_view::cancel();
+}
+
+/// Straight after the pick, while the new dimension's text still follows the pointer, a click on
+/// an unnamed driven dimension opens the prompt beside it. The text stays put while it is open,
+/// so the pointer can reach OK, and the click on OK names the dimension instead of placing the
+/// text.
+#[test]
+fn the_name_prompt_stays_put_while_the_new_dimension_follows_the_pointer() {
+    let mut h = sketch_with(
+        &[
+            ("sketch.line", json!({"points":[[0,0],[20,0]],"infer":false})),
+            ("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})),
+            ("sketch.dimension", json!({"entities":["l1.start","l1.end"],"driven":true,"text_at":[10,20]})),
+            ("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})),
+        ],
+        [6., 2.],
+    );
+    let sketch = h.app.session.active_sketch.expect("the sketch being edited");
+    let driven = h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.driven).map(|c| c.id.clone()).unwrap();
+    let suggested = format!("{}_distance", h.app.session.doc.feature(sketch).unwrap().name.to_lowercase());
+    let target = h.app.session.doc.next_d_name();
+    h.step(&json!({"click":{"world":[6,-10,0]}})).unwrap();
+    assert_live(&h);
+    h.step(&json!({"click":{"dimension":driven}})).unwrap();
+    h.frames(40);
+    assert!(h.widget("Name the driven dimension").is_some(), "the click asks for a name");
+    let prompt = h.widget("Name the driven dimension").unwrap();
+    h.step(&json!({"move":{"world":[30,-30,0]}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.widget("Name the driven dimension"), Some(prompt), "the prompt stays where it opened");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(3);
+    let named = h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.id == driven).and_then(|c| c.driven_param.clone());
+    assert_eq!(named.as_deref(), Some(suggested.as_str()), "OK names it: {:?}", h.app.status);
+    assert!(crate::dim_view::editing(), "the new dimension's value is still open");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.doc.param(&target).unwrap().expr, suggested);
     crate::dim_view::cancel();
 }
 
@@ -844,7 +1014,7 @@ fn rectangle_side_and_fixed_origin_line_dimensions_preserve_other_constraints() 
         h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,10]})).unwrap();
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 80.;
-        h.app.cam.target = solidcore_record::Vec3::new(10., 5., 0.);
+        h.app.cam.target = cad_values::Vec3::new(10., 5., 0.);
         h.settle();
         let baseline = h.app.session.doc.to_json();
         let undo = h.app.session.undo.len();
@@ -873,7 +1043,7 @@ fn the_first_dimension_scales_the_drawing_unless_the_preference_is_off() {
         h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,10]})).unwrap();
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 80.;
-        h.app.cam.target = solidcore_record::Vec3::new(10., 5., 0.);
+        h.app.cam.target = cad_values::Vec3::new(10., 5., 0.);
         h.settle();
         place(&mut h, &[[10., 0.]], [10., -5.]);
         type_value(&mut h, &format!("{side} mm"));
@@ -899,7 +1069,7 @@ fn the_first_dimension_scales_a_free_drawing_about_its_middle_unless_the_prefere
         h.app.run("sketch.rectangle.two_point", json!({"p0":[20,10],"p1":[40,20]})).unwrap();
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 80.;
-        h.app.cam.target = solidcore_record::Vec3::new(30., 15., 0.);
+        h.app.cam.target = cad_values::Vec3::new(30., 15., 0.);
         h.settle();
         place(&mut h, &[[30., 10.]], [30., 5.]);
         type_value(&mut h, "40 mm");
@@ -908,16 +1078,16 @@ fn the_first_dimension_scales_a_free_drawing_about_its_middle_unless_the_prefere
         let sketch = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
         let corners: Vec<_> = sketch.points.iter().filter(|p| !p.fixed).map(|p| p.pos).collect();
         assert_eq!(corners.len(), 4);
-        let middle = corners.iter().fold(solidcore_record::Vec2::ZERO, |m, &p| m + p * 0.25);
+        let middle = corners.iter().fold(cad_values::Vec2::ZERO, |m, &p| m + p * 0.25);
         // Scaled 2×: about (30, 15) the middle stays; about the origin it doubles.
-        let want = if about_origin { solidcore_record::Vec2::new(60., 30.) } else { solidcore_record::Vec2::new(30., 15.) };
+        let want = if about_origin { cad_values::Vec2::new(60., 30.) } else { cad_values::Vec2::new(30., 15.) };
         assert!(middle.dist(want) < 1e-6, "about origin {about_origin}: middle {middle:?}");
     }
 }
 
 #[test]
 fn pending_second_nested_plane_uses_world_picks_but_one_local_dimension() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     crate::dim_view::cancel();
     let mut h = Harness::new();
     let parent = h.app.run("component.create", json!({"name":"Assembly"})).unwrap();
@@ -1032,7 +1202,7 @@ fn dimension_to_fillet_virtual_sharp_keeps_the_arc_and_fixed_origin() {
     let corner = fillet["virtual_corners"][0].as_str().unwrap().to_string();
     h.call("ui.view", json!({"view":"top"}));
     h.app.cam.distance = 90.;
-    h.app.cam.target = solidcore_record::Vec3::new(5., 10., 0.);
+    h.app.cam.target = cad_values::Vec3::new(5., 10., 0.);
     h.settle();
     let baseline = h.app.session.doc.to_json();
     let undo = h.app.session.undo.len();
@@ -1063,7 +1233,7 @@ fn a_committed_dimension_moves_with_the_typed_preview_and_is_picked_where_drawn(
     let width = h.app.run("sketch.dimension", json!({"entities":["l3"],"value":20})).unwrap()["param"].as_str().unwrap().to_string();
     h.call("ui.view", json!({"view":"top"}));
     h.app.cam.distance = 80.;
-    h.app.cam.target = solidcore_record::Vec3::new(10., 5., 0.);
+    h.app.cam.target = cad_values::Vec3::new(10., 5., 0.);
     h.settle();
     let at = crate::dim_view::text_at(&width).unwrap();
     let drawn = crate::dim_view::drawn();
@@ -1123,7 +1293,7 @@ fn inch_dimension_entry_survives_unit_changes_undo_and_reopen() {
 #[test]
 fn placing_a_two_point_dimension_picks_horizontal_vertical_or_aligned() {
     // What each placement fixes at 10 mm: the X span, the Y span, or the length.
-    let spans = |a: solidcore_record::Vec2, b: solidcore_record::Vec2| [(b.x - a.x).abs(), (b.y - a.y).abs(), a.dist(b)];
+    let spans = |a: cad_values::Vec2, b: cad_values::Vec2| [(b.x - a.x).abs(), (b.y - a.y).abs(), a.dist(b)];
     for (at, measured) in
         [([6., 25.], 0), ([8., 26.], 0), ([-10., 1.], 1), ([22., 14.], 1), ([10., 4.], 2), ([-6., 22.], 2), ([2., 20.], 2), ([15., 4.], 2)]
     {
@@ -1265,7 +1435,7 @@ fn sketch_with(setup: &[(&str, serde_json::Value)], centre: [f64; 2]) -> Harness
     }
     h.call("ui.view", json!({"view":"top"}));
     h.app.cam.distance = 80.0;
-    h.app.cam.target = solidcore_record::Vec3::new(centre[0], centre[1], 0.0);
+    h.app.cam.target = cad_values::Vec3::new(centre[0], centre[1], 0.0);
     h.settle();
     h.step(&json!({"start":"sketch.dimension"})).unwrap();
     h
@@ -1308,6 +1478,151 @@ fn assert_live(h: &Harness) {
     assert!(crate::dim_view::editing(), "the pick opens the value at once");
     assert_eq!(crate::dim_view::live(), Some(false));
     assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_dim_edit")));
+}
+
+/// #26202: the side of a circle the Dimension tool's click is on picks the edge the dimension
+/// goes to: the half that faces the other pick is its near edge, the half that faces away its far
+/// edge. Two circles clicked on their far sides give the overall extent; a line and the far side
+/// of a circle the distance to its far edge; near sides the gap, as before.
+#[test]
+fn clicks_on_the_far_side_of_circles_dimension_to_their_far_edges() {
+    use solidcraft_engine::sketch::{ConstraintKind as K, TwoCircles};
+    let circles = [("sketch.circle.center", json!({"center":[0,0],"radius":5})), ("sketch.circle.center", json!({"center":[20,0],"radius":3}))];
+    let line_circle =
+        [("sketch.line", json!({"points":[[-10,-10],[30,-10]],"infer":false})), ("sketch.circle.center", json!({"center":[10,5],"radius":5}))];
+    type Check = fn(&K) -> bool;
+    let cases: [(&[(&str, serde_json::Value)], [f64; 2], [[f64; 2]; 2], Check); 4] = [
+        // Centres 20 apart, radii 5 and 3: far edges 28 apart, near edges 12.
+        (
+            &circles,
+            [10., 0.],
+            [[-5., 0.], [23., 0.]],
+            |k| matches!(k, K::CircleCircleDistance { value, circles: TwoCircles::Overall, .. } if (value - 28.).abs() < 1e-6),
+        ),
+        (
+            &circles,
+            [10., 0.],
+            [[5., 0.], [17., 0.]],
+            |k| matches!(k, K::CircleCircleDistance { value, circles: TwoCircles::Apart, .. } if (value - 12.).abs() < 1e-6),
+        ),
+        (
+            &circles,
+            [10., 0.],
+            [[-5., 0.], [17., 0.]],
+            |k| matches!(k, K::CircleCircleDistance { value, circles: TwoCircles::FarA, .. } if (value - 22.).abs() < 1e-6),
+        ),
+        // The centre 15 above the line, radius 5: its top is 20 from the line.
+        (
+            &line_circle,
+            [10., 0.],
+            [[0., -10.], [10., 10.]],
+            |k| matches!(k, K::LineCircleDistance { value, far: true, .. } if (value - 20.).abs() < 1e-6),
+        ),
+    ];
+    for (setup, centre, picks, check) in cases {
+        let mut h = sketch_with(setup, centre);
+        let dims = dimension_count(&h);
+        for p in &picks {
+            h.step(&json!({"click":{"world":[p[0],p[1],0]}})).unwrap();
+        }
+        assert_live(&h);
+        h.step(&json!({"move":{"world":[centre[0],centre[1] + 12.0,0]}})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        let new = added(&h, dims);
+        assert_eq!(new.len(), 1, "{picks:?}: {new:?}");
+        assert!(check(&new[0].kind), "{picks:?}: {:?}", new[0].kind);
+    }
+}
+
+/// As for two points, moving the pointer while placing a dimension between two circles chooses
+/// how it measures: across from the circles the gap along the line through their centres,
+/// pulled past one up or down from it the gap along x, sideways the gap along y. Centres (0, 0)
+/// and (20, 12), radii 5 and 3: the near edges are 12 apart along x and 4 along y; clicked on
+/// their far sides, 28 apart along x.
+#[test]
+fn moving_the_text_of_a_dimension_between_circles_picks_horizontal_vertical_or_aligned() {
+    use solidcraft_engine::sketch::{ConstraintKind as K, LinearAxis as A, TwoCircles};
+    let circles = [("sketch.circle.center", json!({"center":[0,0],"radius":5})), ("sketch.circle.center", json!({"center":[20,12],"radius":3}))];
+    let u = cad_values::Vec2::new(20.0, 12.0) / cad_geom::det::hypot(20.0, 12.0);
+    let (near, far) = ([u * 5.0, cad_values::Vec2::new(20.0, 12.0) - u * 3.0], [-u * 5.0, cad_values::Vec2::new(20.0, 12.0) + u * 3.0]);
+    let aligned = cad_geom::det::hypot(20.0, 12.0) - 8.0;
+    for (picks, at, axis, circles_are, want) in [
+        (near, [4., 16.], A::Aligned, TwoCircles::Apart, aligned),
+        (near, [22., 20.], A::Horizontal, TwoCircles::Apart, 12.0),
+        (near, [30., 14.], A::Vertical, TwoCircles::Apart, 4.0),
+        (far, [26., 22.], A::Horizontal, TwoCircles::Overall, 28.0),
+    ] {
+        let mut h = sketch_with(&circles, [10., 6.]);
+        let dims = dimension_count(&h);
+        for p in picks {
+            h.step(&json!({"click":{"world":[p.x,p.y,0]}})).unwrap();
+        }
+        assert_live(&h);
+        h.step(&json!({"move":{"world":[at[0],at[1],0]}})).unwrap();
+        h.settle();
+        let preview = crate::dim_view::draft_preview().map(|(expr, c, _)| (expr, c.kind));
+        h.step(&json!({"key":"Enter"})).unwrap();
+        let new = added(&h, dims);
+        assert_eq!(new.len(), 1, "{at:?}: {new:?} (preview {preview:?})");
+        assert!(
+            matches!(new[0].kind, K::CircleCircleDistance { value, circles, axis: a, .. }
+                if a == axis && circles == circles_are && (value - want).abs() < 1e-5),
+            "{at:?}: {:?} (preview {preview:?})",
+            new[0].kind
+        );
+    }
+}
+
+/// Along x or y, a click picks a circle's edge by which side of its centre it is on: right of
+/// it the rightmost point, left of it the leftmost. Circles of radii 5 and 3 at (0, 0) and
+/// (4, 20), both clicked on their right side, the text pulled up past the second: the
+/// horizontal distance between their right edges, 7 − 5 = 2 (the second's far edge along x).
+/// Judged by the half that faces the other circle, both clicks would be near edges, which along
+/// x overlap; the dimension would then stay aligned.
+#[test]
+fn along_x_a_click_right_of_a_circles_centre_picks_its_rightmost_point() {
+    use solidcraft_engine::sketch::{ConstraintKind as K, LinearAxis as A, TwoCircles};
+    let circles = [("sketch.circle.center", json!({"center":[0,0],"radius":5})), ("sketch.circle.center", json!({"center":[4,20],"radius":3}))];
+    let mut h = sketch_with(&circles, [4., 14.]);
+    h.app.cam.distance = 120.0;
+    h.settle();
+    let dims = dimension_count(&h);
+    for p in [[5., 0.], [7., 20.]] {
+        h.step(&json!({"click":{"world":[p[0],p[1],0]}})).unwrap();
+    }
+    assert_live(&h);
+    h.step(&json!({"move":{"world":[6,32,0]}})).unwrap();
+    h.settle();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    let new = added(&h, dims);
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        matches!(new[0].kind, K::CircleCircleDistance { value, circles: TwoCircles::FarB, axis: A::Horizontal, .. } if (value - 2.0).abs() < 1e-5),
+        "{:?}",
+        new[0].kind
+    );
+}
+
+#[test]
+fn a_click_that_only_places_the_text_keeps_the_far_edges() {
+    use solidcraft_engine::sketch::{ConstraintKind as K, TwoCircles};
+    let circles = [("sketch.circle.center", json!({"center":[0,0],"radius":5})), ("sketch.circle.center", json!({"center":[20,0],"radius":3}))];
+    let mut h = sketch_with(&circles, [10., 0.]);
+    let dims = dimension_count(&h);
+    for p in [[-5., 0.], [23., 0.]] {
+        h.step(&json!({"click":{"world":[p[0],p[1],0]}})).unwrap();
+    }
+    assert_live(&h);
+    // On the near side of the first circle: it places the text and picks no edge.
+    h.step(&json!({"click":{"world":[5,0,0]}})).unwrap();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    let new = added(&h, dims);
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        matches!(new[0].kind, K::CircleCircleDistance { value, circles: TwoCircles::Overall, .. } if (value - 28.).abs() < 1e-6),
+        "{:?}",
+        new[0].kind
+    );
 }
 
 #[test]
@@ -1850,7 +2165,7 @@ fn type_first_switching_between_aligned_horizontal_and_vertical_keeps_the_picked
                 let a = sk.point(sk.resolve_point("l1.start").unwrap()).unwrap();
                 let b = sk.point(sk.resolve_point("l1.end").unwrap()).unwrap();
                 assert!(
-                    a.dist(solidcore_record::Vec2::new(0., 0.)) < 1e-6 && b.dist(solidcore_record::Vec2::new(end[0], end[1])) < 1e-6,
+                    a.dist(cad_values::Vec2::new(0., 0.)) < 1e-6 && b.dist(cad_values::Vec2::new(end[0], end[1])) < 1e-6,
                     "{ctx}: the preview moved the points to {a:?} {b:?}"
                 );
             }
@@ -1861,7 +2176,7 @@ fn type_first_switching_between_aligned_horizontal_and_vertical_keeps_the_picked
             let a = sk.point(sk.resolve_point("l1.start").unwrap()).unwrap();
             let b = sk.point(sk.resolve_point("l1.end").unwrap()).unwrap();
             assert!(
-                a.dist(solidcore_record::Vec2::new(0., 0.)) < 1e-6 && b.dist(solidcore_record::Vec2::new(end[0], end[1])) < 1e-6,
+                a.dist(cad_values::Vec2::new(0., 0.)) < 1e-6 && b.dist(cad_values::Vec2::new(end[0], end[1])) < 1e-6,
                 "{picks:?} at {commit_at:?}: {a:?} {b:?}"
             );
             let new = added(&h, 0);
@@ -1922,7 +2237,7 @@ fn midpoint_then_edge_creates_a_distance_in_one_undo_step() {
 
 /// The short sketch edge overlaps a face's automatically projected boundary.
 fn midpoint_face_sketch() -> Harness {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     crate::dim_view::cancel();
     let mut h = Harness::new();
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
@@ -2023,7 +2338,7 @@ fn midpoint_pairs_dimension_sketch_and_projected_model_edges() {
                 .expect("each pick remains a midpoint");
             assert_eq!(sk.curves[l].link.is_some(), expected);
         }
-        let measured = ((first[0] - second[0]).powi(2) + (first[1] - second[1]).powi(2)).sqrt();
+        let measured = ((first[0] - second[0]).det_powi(2) + (first[1] - second[1]).det_powi(2)).sqrt();
         assert!((solidcraft_engine::sketch::measure_dimension(sk, &c.kind).unwrap() - measured).abs() < 1e-6);
         assert_eq!(h.app.session.undo.len(), undo + 1);
         h.app.run("edit.undo", json!({})).unwrap();
@@ -2173,7 +2488,7 @@ fn shown_dimensions() -> (Harness, u64) {
     h.app.session.visibility.shown_dimensions.push(sketch);
     h.call("ui.view", json!({"view":"top"}));
     h.app.cam.distance = 80.0;
-    h.app.cam.target = solidcore_record::Vec3::new(10.0, 5.0, 0.0);
+    h.app.cam.target = cad_values::Vec3::new(10.0, 5.0, 0.0);
     h.settle();
     (h, sketch)
 }
@@ -2411,7 +2726,7 @@ fn a_sketch_seen_edge_on_keeps_its_dimension_lines_near_it() {
 #[test]
 fn a_dimension_is_sized_from_whichever_direction_reaches_the_screen() {
     use crate::dim_view::mm_per_pixel;
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let at = Vec2::new(3.0, 4.0);
     // 1 mm along x is 4 px, 1 mm along y is 2 px.
     let screen = |p: Vec2| egui::Pos2::new(4.0 * p.x as f32, 2.0 * p.y as f32);
@@ -2710,7 +3025,7 @@ fn a_dimension_on_a_text_says_the_text_is_placed_in_edit_text() {
         .iter()
         .filter(|c| c["type"] == "line" && c["link"].is_string())
         .map(|c| (xy(&c["start_at"]), xy(&c["end_at"])))
-        .max_by(|(a, b), (c, d)| (b[0] - a[0]).hypot(b[1] - a[1]).total_cmp(&(d[0] - c[0]).hypot(d[1] - c[1])))
+        .max_by(|(a, b), (c, d)| (b[0] - a[0]).det_hypot(b[1] - a[1]).total_cmp(&(d[0] - c[0]).det_hypot(d[1] - c[1])))
         .expect("the letter I has straight edges");
     let mid = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
     h.step(&json!({"click":{"world":[mid[0],mid[1],0]}})).unwrap();
@@ -2790,13 +3105,14 @@ fn a_circle_centre_is_dimensioned_from_a_sketch_axis() {
     for (picks, typed, centre) in [(vec![[30., 20.], [0., 3.]], "40 mm", [40., 20.]), (vec![[30., 20.], [3., 0.]], "12 mm", [30., 12.])] {
         crate::dim_view::cancel();
         let mut h = Harness::new();
+        h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.app.run("sketch.circle.center", json!({"center":[30,20],"radius":5})).unwrap();
         // Sized already, so the first dimension below measures instead of scaling the sketch (#1365).
         h.app.run("sketch.dimension", json!({"entities":["c1"],"type":"radius","value":"5 mm"})).unwrap();
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 80.0;
-        h.app.cam.target = solidcore_record::Vec3::new(15., 10., 0.);
+        h.app.cam.target = cad_values::Vec3::new(15., 10., 0.);
         h.settle();
         h.step(&json!({"start":"sketch.dimension"})).unwrap();
         for p in &picks {
@@ -2819,13 +3135,14 @@ fn a_line_is_dimensioned_against_the_sketch_x_axis() {
     for (picks, typed) in [(vec![[5., 5.], [3., 0.]], "30 deg"), (vec![[20., 20.], [3., 0.]], "12 mm")] {
         crate::dim_view::cancel();
         let mut h = Harness::new();
+        h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.app.run("sketch.line", json!({"points":[[0,0],[20,20]]})).unwrap();
         // Sized already, so the first dimension below measures instead of scaling the sketch (#1365).
         h.app.run("sketch.dimension", json!({"entities":["l1"],"type":"length","value":"28.284271247461902 mm"})).unwrap();
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 80.0;
-        h.app.cam.target = solidcore_record::Vec3::new(10., 10., 0.);
+        h.app.cam.target = cad_values::Vec3::new(10., 10., 0.);
         h.settle();
         h.step(&json!({"start":"sketch.dimension"})).unwrap();
         for p in &picks {
@@ -2909,7 +3226,7 @@ fn shown_dimensions_in_a_conflict_take_the_conflict_colour() {
     }
     h.call("ui.view", json!({"view": "top"}));
     h.app.cam.distance = 80.0;
-    h.app.cam.target = solidcore_record::Vec3::new(10.0, 0.0, 0.0);
+    h.app.cam.target = cad_values::Vec3::new(10.0, 0.0, 0.0);
     h.settle();
 
     let failing = {
@@ -2967,7 +3284,7 @@ fn reference_pick_and_slight_drag_outside_work_on_dimension_editor() {
     type_value(&mut h, "25");
     let view = h.app.viewport.rect.unwrap();
     let proj = crate::viewport::projection(&h.app, view);
-    let end = proj.to_screen(solidcore_record::Vec3::new(30.0, 0.0, 0.0)).unwrap();
+    let end = proj.to_screen(cad_values::Vec3::new(30.0, 0.0, 0.0)).unwrap();
     let start = [end.x + 12.0, end.y - 10.0];
     h.step(&json!({"drag":[start, [end.x, end.y]], "steps": 4})).unwrap();
     h.frames(2);
@@ -3284,8 +3601,105 @@ fn hovering_a_dimension_names_its_parameter() {
     assert_eq!(crate::dim_view::hover_tip(), None, "off the dimension the tip is gone");
 }
 
-/// #26227: while placing a radial dimension on a circle or arc, the right-click context menu
-/// and `sketch.toggle_diameter` switch between radius and diameter without altering defaults for the next shape.
+/// #29314: a named driven dimension shows its name on hover as a driving one does, with what it
+/// measures; an unnamed one shows no tip.
+#[test]
+fn hovering_a_named_driven_dimension_names_it() {
+    let mut h = line([20., 0.]);
+    let r = h.app.run("sketch.dimension", json!({"entities":["l1"],"driven":true,"text_at":[10,8]})).unwrap();
+    let id = r["created"]["dimensions"][0].as_str().expect("the dimension's id").to_owned();
+    h.settle();
+    h.step(&json!({"move":{"dimension":id}})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::hover_tip(), None, "an unnamed driven dimension has no name to show");
+    h.app.run("sketch.toggle_driven", json!({"constraint": id, "driven": true, "name": "span"})).unwrap();
+    h.settle();
+    h.step(&json!({"move":{"world":[0,-30,0]}})).unwrap();
+    h.step(&json!({"move":{"dimension":id}})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::hover_tip().as_deref(), Some("Parameter span = 20 mm"));
+    assert!(crate::scenario::rect_of("sketch:dimension_tip").is_some(), "the tip is drawn");
+}
+
+/// A real right-click on the view at `at` (sketch coordinates), through the same input path a
+/// mouse takes, and the rows of the menu it opened as `ui.menu` reports them: (id, label).
+fn right_click_menu(h: &mut Harness, at: [f64; 2]) -> Vec<(String, String)> {
+    h.step(&json!({"click": {"sketch": at}, "button": "right"})).unwrap();
+    h.frames(2);
+    let menu = h.call("ui.menu", json!({}));
+    assert_eq!(menu["result"]["open"], json!(true), "a right-click on the view opens its menu: {menu}");
+    menu["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["id"].as_str().unwrap_or_default().to_owned(), i["label"].as_str().unwrap_or_default().to_owned()))
+        .collect()
+}
+
+/// Click a row of the open menu where it is drawn, as a person does.
+fn click_menu_row(h: &mut Harness, id: &str) {
+    let r = crate::scenario::rect_of(&format!("menu:{id}")).unwrap_or_else(|| panic!("the menu row {id} is not drawn"));
+    h.step(&json!({"click": [r.center().x, r.center().y]})).unwrap();
+    h.frames(2);
+}
+
+fn menu_open(h: &mut Harness) -> bool {
+    h.call("ui.menu", json!({}))["result"]["open"] == json!(true)
+}
+
+/// #29334: placing a dimension from a line to a parallel construction line, the half of a
+/// revolve profile, the menu offers Switch to Diameter as it does for a circle; the row places a
+/// diameter about that line. It starts as a distance, as it did ("Changes a default: no"), and a
+/// line across the reference gets no row.
+#[test]
+fn a_line_to_construction_line_dimension_switches_to_a_diameter_while_placed() {
+    use solidcraft_engine::sketch::ConstraintKind;
+    crate::dim_view::cancel();
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[15, 0], [15, 30]], "ids": ["side"]})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[-10, -5], [-10, 35]], "ids": ["axis"]})).unwrap();
+    h.app.run("sketch.construction", json!({"curves": ["axis"]})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[25, 0], [45, 20]], "ids": ["slant"]})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 120.0;
+    h.app.cam.target = cad_values::Vec3::new(15.0, 15.0, 0.0);
+    h.settle();
+
+    // A line across the reference: an angle, no switch.
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    h.step(&json!({"click": {"sketch": [30, 5]}})).unwrap();
+    h.step(&json!({"click": {"sketch": [-10, 25]}})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::placing_radial(&h.app), None, "a slanted line has no diameter about the axis");
+    crate::dim_view::cancel();
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+
+    // The parallel side: a distance first, then the menu's row makes it a diameter.
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    h.step(&json!({"click": {"sketch": [15, 22]}})).unwrap();
+    h.step(&json!({"click": {"sketch": [-10, 8]}})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(false), "it starts as a distance: {:?}", h.app.tool.as_ref().map(|t| &t.picks));
+    let menu = right_click_menu(&mut h, [8.0, 40.0]);
+    assert_eq!(menu[0], ("ui.togglePlacementDiameter".to_owned(), "Switch to Diameter".to_owned()), "{menu:?}");
+    click_menu_row(&mut h, "ui.togglePlacementDiameter");
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(true));
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(
+        matches!(sketch_dimensions(&h).last(), Some(ConstraintKind::LinearDiameter { value, .. }) if (*value - 50.0).abs() < 1e-6),
+        "{:?}",
+        sketch_dimensions(&h)
+    );
+    crate::dim_view::cancel();
+}
+
+/// #26227, #26649: while placing a dimension on a circle or arc, a right-click on the view opens
+/// the sketch's usual menu with Switch to Radius / Diameter as one row at its top (it never
+/// replaces the menu), clicking that row switches the dimension being placed, and Esc closes only
+/// the menu. The next circle or arc still starts from its default.
 #[test]
 fn radial_dimension_placement_switches_between_radius_and_diameter_and_preserves_defaults() {
     use solidcraft_engine::sketch::ConstraintKind;
@@ -3298,10 +3712,10 @@ fn radial_dimension_placement_switches_between_radius_and_diameter_and_preserves
     h.app.run("sketch.arc.center_point", json!({"center": [35, -30], "start": [43, -30], "end": [35, -22]})).unwrap();
     h.call("ui.view", json!({"view": "top"}));
     h.app.cam.distance = 120.0;
-    h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(15.0, -15.0, 0.0);
+    h.app.cam.target = cad_values::Vec3::new(15.0, -15.0, 0.0);
     h.settle();
 
-    // First circle: defaults to Diameter ("Ø"), right-click menu switches live preview & value to Radius ("R").
+    // First circle: defaults to Diameter ("Ø").
     h.step(&json!({"start": "sketch.dimension"})).unwrap();
     h.step(&json!({"click": {"sketch": [10, 0]}})).unwrap();
     h.frames(2);
@@ -3309,29 +3723,35 @@ fn radial_dimension_placement_switches_between_radius_and_diameter_and_preserves
     assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("Ø"));
     assert!(crate::scenario::rect_of("dim:radial_prefix").is_some());
 
-    crate::context_menu::open_for(&mut h.app, egui::pos2(300.0, 200.0), crate::context_menu::Target::DimensionPlacement);
-    h.frames(1);
-    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::DimensionPlacement);
-    assert_eq!(menu.len(), 1);
-    assert_eq!(menu[0].label, "Switch to Radius");
-    crate::context_menu::run_item(&mut h.app, &menu[0], egui::pos2(300.0, 200.0));
-    crate::context_menu::close(&mut h.app);
-    h.frames(2);
+    // A right-click on empty space: the sketch's whole menu, the switch its first row.
+    let menu = right_click_menu(&mut h, [17.0, 15.0]);
+    assert_eq!(menu[0], ("ui.togglePlacementDiameter".to_owned(), "Switch to Radius".to_owned()), "{menu:?}");
+    for id in ["sketch.trim", "ui.finishSketch", "ui.cancelSketch", "edit.undo"] {
+        assert!(menu.iter().any(|(i, _)| i == id), "the sketch's menu keeps {id}: {menu:?}");
+    }
+    assert_eq!(menu.iter().filter(|(i, _)| i == "ui.togglePlacementDiameter").count(), 1, "{menu:?}");
+    // Clicking the row switches the dimension being placed, which stays placed.
+    click_menu_row(&mut h, "ui.togglePlacementDiameter");
+    assert!(!menu_open(&mut h));
     assert_eq!(crate::dim_view::placing_radial(&h.app), Some(false));
     assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("R"));
 
-    // Right-click menu toggles back to Diameter ("Ø"), and `sketch.toggle_diameter` switches to Radius ("R") then commits.
-    crate::context_menu::open_for(&mut h.app, egui::pos2(300.0, 200.0), crate::context_menu::Target::DimensionPlacement);
-    h.frames(1);
-    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::DimensionPlacement);
-    assert_eq!(menu.len(), 1);
-    assert_eq!(menu[0].label, "Switch to Diameter");
-    crate::context_menu::run_item(&mut h.app, &menu[0], egui::pos2(300.0, 200.0));
-    crate::context_menu::close(&mut h.app);
+    // Esc with the menu open closes the menu, not the dimension being placed.
+    let menu = right_click_menu(&mut h, [17.0, 15.0]);
+    assert_eq!(menu[0].1, "Switch to Diameter");
+    h.step(&json!({"key": "Escape"})).unwrap();
     h.frames(2);
+    assert!(!menu_open(&mut h));
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(false), "Esc on the menu keeps the placement");
+    assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("R"));
+
+    // And back to Diameter ("Ø") from the menu.
+    right_click_menu(&mut h, [17.0, 15.0]);
+    click_menu_row(&mut h, "ui.togglePlacementDiameter");
     assert_eq!(crate::dim_view::placing_radial(&h.app), Some(true));
     assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("Ø"));
 
+    // `sketch.toggle_diameter` switches to Radius ("R") then Enter commits it.
     h.app.start("sketch.toggle_diameter");
     h.frames(2);
     assert_eq!(crate::dim_view::placing_radial(&h.app), Some(false));
@@ -3344,9 +3764,19 @@ fn radial_dimension_placement_switches_between_radius_and_diameter_and_preserves
     h.frames(2);
     assert_eq!(crate::dim_view::placing_radial(&h.app), Some(true));
     assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("Ø"));
+    // Its menu closed with Esc, the value box takes the keyboard back: a typed value goes in.
+    right_click_menu(&mut h, [17.0, 15.0]);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(!menu_open(&mut h));
+    h.step(&json!({"text": "18"})).unwrap();
     h.step(&json!({"key": "Enter"})).unwrap();
     h.settle();
-    assert!(matches!(sketch_dimensions(&h).last(), Some(ConstraintKind::Diameter { value, .. }) if (*value - 16.0).abs() < 1e-6));
+    assert!(
+        matches!(sketch_dimensions(&h).last(), Some(ConstraintKind::Diameter { value, .. }) if (*value - 18.0).abs() < 1e-6),
+        "{:?}",
+        sketch_dimensions(&h)
+    );
 
     // First arc: defaults to Radius ("R"), `sketch.toggle_diameter` switches to Diameter ("Ø") and places Diameter.
     h.step(&json!({"click": {"sketch": [7.071, -22.929]}})).unwrap();
@@ -3366,7 +3796,31 @@ fn radial_dimension_placement_switches_between_radius_and_diameter_and_preserves
     h.frames(2);
     assert_eq!(crate::dim_view::placing_radial(&h.app), Some(false));
     assert_eq!(crate::dim_view::current_radial_prefix(&h.app), Some("R"));
+    // Tab keeps its job (the value box hands the keyboard back to placing) and switches nothing.
+    h.step(&json!({"key": "Tab"})).unwrap();
+    h.frames(2);
+    assert_eq!(crate::dim_view::placing_radial(&h.app), Some(false));
     crate::dim_view::cancel();
+
+    // Out of the tool, a right-click on a circle with one radial dimension: the sketch's menu
+    // offers Toggle Radius / Diameter for it, and its row switches the dimension.
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(h.app.tool.is_none());
+    let first = sketch_dimensions(&h).len();
+    assert!(sketch_dimensions(&h).iter().any(|k| matches!(k, ConstraintKind::Radius { value, .. } if (*value - 10.0).abs() < 1e-6)));
+    let menu = right_click_menu(&mut h, [-7.071, -7.071]);
+    assert!(menu.iter().any(|(i, _)| i == "sketch.toggle_diameter"), "{menu:?}");
+    assert!(menu.iter().any(|(i, _)| i == "ui.finishSketch"), "the whole menu: {menu:?}");
+    assert!(!menu.iter().any(|(i, _)| i == "ui.togglePlacementDiameter"), "nothing is being placed: {menu:?}");
+    click_menu_row(&mut h, "sketch.toggle_diameter");
+    h.settle();
+    assert_eq!(sketch_dimensions(&h).len(), first);
+    let diameters_20 = |h: &Harness| {
+        sketch_dimensions(h).iter().filter(|k| matches!(k, ConstraintKind::Diameter { value, .. } if (*value - 20.0).abs() < 1e-6)).count()
+    };
+    assert!(!sketch_dimensions(&h).iter().any(|k| matches!(k, ConstraintKind::Radius { .. })), "{:?}", sketch_dimensions(&h));
+    assert_eq!(diameters_20(&h), 2, "the first circle's Radius 10 became Diameter 20 beside the arc's: {:?}", sketch_dimensions(&h));
 }
 
 /// #26227: editing an existing Radius or Diameter dimension displays an unmistakable `R` or `Ø`
@@ -3384,7 +3838,7 @@ fn editing_radial_dimension_shows_r_or_diameter_prefix_in_inline_and_window_edit
         h.app.run("sketch.dimension", json!({"entities": [l], "text_at": [35, 6]})).unwrap()["created"]["dimensions"][0].as_str().unwrap().to_owned();
     h.call("ui.view", json!({"view": "top"}));
     h.app.cam.distance = 90.0;
-    h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(15.0, 5.0, 0.0);
+    h.app.cam.target = cad_values::Vec3::new(15.0, 5.0, 0.0);
     h.settle();
 
     // Inline editor: Diameter -> "Ø", toggled to Radius -> "R", Length -> None.
@@ -3422,10 +3876,20 @@ fn editing_radial_dimension_shows_r_or_diameter_prefix_in_inline_and_window_edit
     crate::dim_view::cancel();
 }
 
-/// #26398: the orientation chip appears below the sketch ribbon when Sketch Dimension is active
-/// on a compatible linear target, and hides for non-linear targets (circles, angles).
+/// Chooses a Dimension orientation in the Sketch Palette's Dimension row: opens its dropdown and
+/// picks the choice (`auto`, `aligned`, `horizontal` or `vertical`).
+fn choose_orientation(h: &mut Harness, choice: &str) {
+    h.step(&json!({"click": {"handle": "sketch_palette:dim_orientation"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": format!("sketch_palette:dim_orientation:{choice}")}})).unwrap();
+    h.frames(2);
+}
+
+/// #26398: the Dimension tool's orientation is one Sketch Palette row, a kit dropdown labelled
+/// Dimension after the Line Type and display rows (never first), shown while it places a linear
+/// dimension and hidden for angles and circles; no chip for it is drawn in the viewport.
 #[test]
-fn orientation_chip_shows_below_ribbon_for_linear_targets_and_hides_for_circles_and_angles() {
+fn orientation_is_a_palette_dropdown_for_linear_targets_and_never_a_viewport_chip() {
     crate::dim_view::cancel();
     let mut h = Harness::new();
     h.app.home.open = false;
@@ -3435,43 +3899,59 @@ fn orientation_chip_shows_below_ribbon_for_linear_targets_and_hides_for_circles_
     h.app.run("sketch.circle.center", json!({"center": [60, 0], "radius": 8})).unwrap();
     h.call("ui.view", json!({"view": "top"}));
     h.app.cam.distance = 120.0;
-    h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(30.0, 10.0, 0.0);
+    h.app.cam.target = cad_values::Vec3::new(30.0, 10.0, 0.0);
     h.settle();
+    let no_viewport_chip = |h: &Harness| {
+        h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_dim_orientation_chip"))).is_none()
+            && crate::scenario::rect_of("dim_orientation:chip").is_none()
+            && crate::scenario::handle_at("dim_orientation:auto").is_none()
+    };
 
-    // Outside the Dimension tool: no chip.
-    assert!(crate::scenario::rect_of("dim_orientation:chip").is_none());
+    // Outside the Dimension tool: no orientation row.
+    assert!(crate::scenario::handle_at("sketch_palette:dim_orientation").is_none());
 
-    // Starting Sketch Dimension shows the chip below the sketch ribbon and in Sketch Palette.
+    // Starting Sketch Dimension shows the Dimension row in the Sketch Palette, and nothing in the
+    // viewport.
     h.step(&json!({"start": "sketch.dimension"})).unwrap();
     h.frames(2);
-    let chip = crate::scenario::rect_of("dim_orientation:chip").expect("orientation chip is drawn below the sketch ribbon");
-    if let Some(ribbon) = crate::scenario::rect_of("ribbon:card") {
-        assert!(chip.top() >= ribbon.bottom() && chip.top() <= ribbon.bottom() + 24.0, "chip {chip:?} must sit right below ribbon {ribbon:?}");
+    assert!(crate::scenario::handle_at("sketch_palette:dim_orientation").is_some(), "orientation row is in the Sketch Palette");
+    assert!(crate::scenario::rect_of("dialog:widget:Dimension").is_some(), "the row is labelled Dimension");
+    // It comes after the palette's Line Type and display rows, not first.
+    let row = crate::scenario::rect_of("sketch_palette:dim_orientation").expect("orientation row");
+    let line_type = crate::scenario::rect_of("dialog:caption:Line Type").expect("palette's Line Type caption");
+    let snap = crate::scenario::rect_of("sketch_palette:toggle:snap").expect("palette's Snap row");
+    assert!(row.top() > line_type.bottom() && row.top() >= snap.bottom(), "row {row:?} must come after Line Type {line_type:?} and Snap {snap:?}");
+    assert!(no_viewport_chip(&h), "no orientation chip in the viewport");
+    // Its dropdown lists every choice by its whole name.
+    h.step(&json!({"click": {"handle": "sketch_palette:dim_orientation"}})).unwrap();
+    h.frames(2);
+    for choice in ["auto", "aligned", "horizontal", "vertical"] {
+        assert!(crate::scenario::handle_at(&format!("sketch_palette:dim_orientation:{choice}")).is_some(), "{choice} in the list");
     }
-    assert!(crate::scenario::handle_at("dim_orientation:auto").is_some());
-    assert!(crate::scenario::handle_at("dim_orientation:aligned").is_some());
-    assert!(crate::scenario::handle_at("dim_orientation:horizontal").is_some());
-    assert!(crate::scenario::handle_at("dim_orientation:vertical").is_some());
-    assert!(crate::scenario::handle_at("sketch_palette:dim_orientation:horizontal").is_some());
+    h.step(&json!({"click": {"handle": "sketch_palette:dim_orientation"}})).unwrap();
+    h.frames(2);
+    assert!(crate::scenario::handle_at("sketch_palette:dim_orientation:vertical").is_none(), "a second click closes the list");
 
     // Picking one line (off its midpoint so a second line forms an angle, not a midpoint pair)
-    // keeps the chip visible.
+    // keeps the row.
     h.step(&json!({"click": {"sketch": [9.0, 6.0]}})).unwrap();
     h.frames(2);
-    assert!(crate::scenario::rect_of("dim_orientation:chip").is_some(), "chip stays visible on a line");
+    assert!(crate::scenario::handle_at("sketch_palette:dim_orientation").is_some(), "row stays on a line");
+    assert!(no_viewport_chip(&h), "no orientation chip in the viewport on a line");
 
-    // Picking a second line (angle) hides the chip.
+    // Picking a second line (angle) hides the row.
     h.step(&json!({"click": {"sketch": [14.0, 0.0]}})).unwrap();
     h.frames(2);
-    assert!(crate::scenario::rect_of("dim_orientation:chip").is_none(), "chip hides on an angular dimension");
+    assert!(crate::scenario::handle_at("sketch_palette:dim_orientation").is_none(), "row hides on an angular dimension");
     h.step(&json!({"key": "Escape"})).unwrap();
     h.step(&json!({"key": "Escape"})).unwrap();
 
-    // Picking a circle hides the chip.
+    // Picking a circle hides the row.
     h.step(&json!({"start": "sketch.dimension"})).unwrap();
     h.step(&json!({"click": {"sketch": [68.0, 0.0]}})).unwrap();
     h.frames(2);
-    assert!(crate::scenario::rect_of("dim_orientation:chip").is_none(), "chip hides on a circle");
+    assert!(crate::scenario::handle_at("sketch_palette:dim_orientation").is_none(), "row hides on a circle");
+    assert!(no_viewport_chip(&h));
     h.step(&json!({"key": "Escape"})).unwrap();
     h.step(&json!({"key": "Escape"})).unwrap();
     crate::dim_view::cancel();
@@ -3488,7 +3968,7 @@ fn dimension_orientation_starts_auto_persists_in_tool_run_and_resets_on_restart(
     let mut h = line([30.0, 40.0]);
     h.app.home.open = false;
     h.app.cam.distance = 240.0;
-    h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(35.0, 25.0, 0.0);
+    h.app.cam.target = cad_values::Vec3::new(35.0, 25.0, 0.0);
     h.settle();
 
     // Starting Sketch Dimension begins in Auto; placing text above the line infers Horizontal.
@@ -3506,14 +3986,14 @@ fn dimension_orientation_starts_auto_persists_in_tool_run_and_resets_on_restart(
         sketch_dimensions(&h)
     );
 
-    // Choose Horizontal explicitly on the chip, place a dimension on a second line, and verify the
+    // Choose Horizontal explicitly in the Sketch Palette, place a dimension on a second line, and verify the
     // tool keeps Horizontal for the next dimension in the same run (even when moving the pointer
     // to the side where Auto would infer Vertical).
     h.app.run("sketch.line", json!({"points": [[25, 0], [55, 40]], "infer": false, "connect": false})).unwrap();
     h.app.run("sketch.line", json!({"points": [[55, 0], [85, 40]], "infer": false, "connect": false})).unwrap();
     h.settle();
     h.frames(2);
-    h.step(&json!({"click": {"handle": "dim_orientation:horizontal"}})).unwrap();
+    choose_orientation(&mut h, "horizontal");
     assert_eq!(h.app.tool.as_ref().unwrap().dimension_orientation, DimensionOrientation::Horizontal);
     h.step(&json!({"click": {"sketch": [40.0, 20.0]}})).unwrap();
     h.step(&json!({"move": {"sketch": [40.0, 65.0]}})).unwrap();
@@ -3547,7 +4027,7 @@ fn dimension_orientation_starts_auto_persists_in_tool_run_and_resets_on_restart(
     crate::dim_view::cancel();
 }
 
-/// #26398: choosing Aligned, Horizontal, or Vertical via the chip or Sketch Palette overrides
+/// #26398: choosing Aligned, Horizontal, or Vertical in the Sketch Palette overrides
 /// cursor placement for both lines and two points, including while the live editor is open.
 #[test]
 fn choosing_aligned_horizontal_or_vertical_before_placing_overrides_cursor_inference() {
@@ -3561,7 +4041,7 @@ fn choosing_aligned_horizontal_or_vertical_before_placing_overrides_cursor_infer
     h.app.run("sketch.line", json!({"points": [[50, 0], [70, 1]], "ids": ["l2"], "infer": false, "connect": false})).unwrap();
     h.call("ui.view", json!({"view": "top"}));
     h.app.cam.distance = 240.0;
-    h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(35.0, 25.0, 0.0);
+    h.app.cam.target = cad_values::Vec3::new(35.0, 25.0, 0.0);
     h.settle();
 
     let line_ends = |h: &Harness, id: &str| {
@@ -3572,15 +4052,14 @@ fn choosing_aligned_horizontal_or_vertical_before_placing_overrides_cursor_infer
         (a, b)
     };
 
-    // 1. Pick l1, then switch to Horizontal on the chip while live editor is open: box stays open
+    // 1. Pick l1, then switch to Horizontal in the Sketch Palette while live editor is open: box stays open
     //    and focused, measured value switches to 30, and Enter commits DistanceX regardless of cursor.
     h.step(&json!({"start": "sketch.dimension"})).unwrap();
     h.step(&json!({"click": {"sketch": [15.0, 20.0]}})).unwrap();
     assert!(crate::dim_view::editing());
     h.frames(2);
-    h.step(&json!({"click": {"handle": "dim_orientation:horizontal"}})).unwrap();
-    h.frames(2);
-    assert!(crate::dim_view::editing(), "clicking chip must keep the live editor open");
+    choose_orientation(&mut h, "horizontal");
+    assert!(crate::dim_view::editing(), "choosing in the palette must keep the live editor open");
     assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_dim_edit")), "editor retains focus");
     h.step(&json!({"text": "36"})).unwrap();
     h.step(&json!({"key": "Enter"})).unwrap();
@@ -3597,7 +4076,7 @@ fn choosing_aligned_horizontal_or_vertical_before_placing_overrides_cursor_infer
     let mid = [(a.x + b.x) * 0.5, (a.y + b.y) * 0.5];
     let above = [mid[0], a.y.max(b.y) + 30.0];
     h.frames(2);
-    h.step(&json!({"click": {"handle": "dim_orientation:aligned"}})).unwrap();
+    choose_orientation(&mut h, "aligned");
     h.step(&json!({"click": {"sketch": mid}})).unwrap();
     h.step(&json!({"move": {"sketch": above}})).unwrap();
     h.settle();
@@ -3615,9 +4094,8 @@ fn choosing_aligned_horizontal_or_vertical_before_placing_overrides_cursor_infer
     h.step(&json!({"click": {"sketch": [p1.x, p1.y]}})).unwrap();
     assert!(crate::dim_view::editing());
     h.frames(2);
-    h.step(&json!({"click": {"handle": "sketch_palette:dim_orientation:vertical"}})).unwrap();
-    h.frames(2);
-    assert!(crate::dim_view::editing(), "clicking Sketch Palette orientation keeps the live editor open");
+    choose_orientation(&mut h, "vertical");
+    assert!(crate::dim_view::editing(), "choosing in the Sketch Palette keeps the live editor open");
     h.step(&json!({"text": "5"})).unwrap();
     h.step(&json!({"key": "Enter"})).unwrap();
     h.settle();
@@ -3651,4 +4129,378 @@ fn dimension_orientation_shortcut_cycles_when_enabled() {
 
     h.step(&json!({"key": "Escape"})).unwrap();
     crate::dim_view::cancel();
+}
+
+fn tap_size_pointer(h: &mut Harness, at: egui::Pos2, source: crate::input_sources::Source) {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame};
+    h.frames(40);
+    for (pressed, phase) in [(true, Phase::Down), (false, Phase::Up)] {
+        let mut input = PointerFrame::default();
+        let mut event = PointerEvent::new(source, 1, phase, at, 0.0);
+        event.button = Some(0);
+        event.buttons = u16::from(pressed);
+        input.push(event);
+        h.frame_with_input(
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+            ],
+            input,
+        );
+    }
+    h.frames(3);
+}
+
+fn tap_size_pick(h: &mut Harness, point: [f64; 2], source: crate::input_sources::Source) {
+    let at = h.at(&json!({"sketch":point})).unwrap();
+    tap_size_pointer(h, egui::pos2(at[0] as f32, at[1] as f32), source);
+}
+
+fn tap_size_open(h: &mut Harness, source: crate::input_sources::Source) {
+    let rect = crate::scenario::rect_of("sketch:tap_size").expect("single direct-input selection offers a size");
+    assert!(rect.height() >= 44.0 && rect.width() >= 44.0);
+    tap_size_pointer(h, rect.center(), source);
+}
+
+#[test]
+fn tap_size_adds_a_full_line_length_only_on_accept_and_undo_removes_it() {
+    use crate::input_sources::Source;
+    let mut h = line([20., 10.]);
+    h.app.preferences.first_dimension_scales = false;
+    let before = h.app.session.doc.to_json();
+    tap_size_pick(&mut h, [6., 3.], Source::Pen);
+    tap_size_open(&mut h, Source::Pen);
+    assert!(crate::dim_view::editing(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.doc.to_json(), before, "opening the size is only a draft");
+    assert!(h.widget("8").is_some(), "the existing editor follows pen input");
+    type_value(&mut h, "30");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    let sketch = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert!(
+        sketch
+            .constraints
+            .iter()
+            .any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Length { value, .. } if (value - 30.).abs() < 1e-6))
+    );
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), before);
+    crate::dim_view::cancel();
+}
+
+#[test]
+fn tap_size_edits_an_existing_circle_radius_without_adding_a_dimension() {
+    use crate::input_sources::Source;
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.circle.center", json!({"center":[10,10],"radius":5})).unwrap();
+    let param = h.app.run("sketch.dimension", json!({"entities":["c1"],"type":"radius","value":5})).unwrap()["param"].as_str().unwrap().to_string();
+    h.settle();
+    let count = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap().constraints.len();
+    tap_size_pick(&mut h, [10., 15.], Source::Pen);
+    let expected = format!("R{}", crate::prefs::format_length(5., &h.app.session.doc.units, h.app.preferences.length_decimals));
+    assert!(h.widget(&expected).is_some(), "the offer keeps the existing radius convention");
+    tap_size_open(&mut h, Source::Pen);
+    assert!(crate::dim_view::editing());
+    type_value(&mut h, "7");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    assert_eq!(h.app.session.doc.param(&param).unwrap().expr, "7");
+    assert_eq!(h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap().constraints.len(), count);
+    crate::dim_view::cancel();
+}
+
+#[test]
+fn tap_size_refuses_an_over_constrained_size_without_adding_a_reference() {
+    use crate::input_sources::Source;
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.constraint.fix", json!({"entity":"l1"})).unwrap();
+    h.settle();
+    let before = h.app.session.doc.to_json();
+    let undo = h.app.session.undo.len();
+    tap_size_pick(&mut h, [6., 0.], Source::Pen);
+    tap_size_open(&mut h, Source::Pen);
+    assert!(!crate::dim_view::editing());
+    assert_eq!(h.app.session.doc.to_json(), before);
+    assert_eq!(h.app.session.undo.len(), undo);
+    let expected = tr!("ui.sketch_tap_size_fixed");
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(expected));
+}
+
+#[test]
+fn tap_size_touch_selection_offers_construction_geometry_and_mouse_selection_does_not() {
+    use crate::input_sources::Source;
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.construction", json!({"curves":["l1"],"value":true})).unwrap();
+    h.settle();
+    tap_size_pick(&mut h, [6., 0.], Source::Mouse);
+    assert!(matches!(h.app.session.selection.as_slice(), [solidcraft_engine::Sel::SketchCurve { id, .. }] if id == "l1"));
+    assert!(h.app.viewport.tap_size.is_none());
+    tap_size_pick(&mut h, [12., 0.], Source::Touch);
+    tap_size_open(&mut h, Source::Touch);
+    assert!(crate::dim_view::editing() && h.widget("8").is_some());
+    type_value(&mut h, "25");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    let sketch = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert!(sketch.curves[0].construction);
+    assert!(
+        sketch
+            .constraints
+            .iter()
+            .any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Length { value, .. } if (value - 25.).abs() < 1e-6))
+    );
+    tap_size_pick(&mut h, [18., 0.], Source::Touch);
+    let selected = h.app.session.selection.clone();
+    let at = crate::scenario::rect_of("sketch:tap_size").unwrap().center();
+    let mut mouse = crate::input_sources::PointerFrame::default();
+    mouse.push(crate::input_sources::PointerEvent::new(Source::Mouse, 2, crate::input_sources::Phase::Move, at, 0.0));
+    h.frame_with_input(vec![egui::Event::PointerMoved(at)], mouse);
+    h.frames(3);
+    assert!(h.app.viewport.tap_size.is_none());
+    assert!(crate::scenario::rect_of("sketch:tap_size").is_none(), "switching to the mouse removes the direct-input control");
+    assert_eq!(h.app.session.selection, selected, "mouse hover keeps the usual selection");
+    tap_size_pick(&mut h, [18., 0.], Source::Mouse);
+    assert!(h.app.viewport.tap_size.is_none());
+    crate::dim_view::cancel();
+}
+
+#[test]
+fn tap_size_new_circle_uses_diameter_and_new_arc_uses_radius_and_cancel_adds_nothing() {
+    use crate::input_sources::Source;
+    for (command, params, point, mark) in [
+        ("sketch.circle.center", json!({"center":[10,10],"radius":5}), [10., 15.], "Ø"),
+        ("sketch.arc.center_point", json!({"center":[10,10],"start":[15,10],"sweep":90}), [13.5355339, 13.5355339], "R"),
+    ] {
+        let mut h = line([20., 0.]);
+        h.app.preferences.first_dimension_scales = false;
+        h.app.run(command, params).unwrap();
+        h.settle();
+        let before = h.app.session.doc.to_json();
+        tap_size_pick(&mut h, point, Source::Pen);
+        tap_size_open(&mut h, Source::Pen);
+        assert!(crate::dim_view::editing());
+        type_value(&mut h, "12");
+        h.step(&json!({"key":"Escape"})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), before, "Cancel leaves no size dimension");
+        h.frames(5);
+        tap_size_open(&mut h, Source::Pen);
+        type_value(&mut h, "12");
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.settle();
+        let sketch = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        let dimension = sketch.constraints.iter().find(|c| c.param.is_some()).unwrap();
+        assert!(match mark {
+            "Ø" => matches!(dimension.kind, solidcraft_engine::sketch::ConstraintKind::Diameter { value, .. } if (value - 12.).abs() < 1e-6),
+            _ => matches!(dimension.kind, solidcraft_engine::sketch::ConstraintKind::Radius { value, .. } if (value - 12.).abs() < 1e-6),
+        });
+        crate::dim_view::cancel();
+    }
+}
+
+#[test]
+fn tap_size_reuses_an_axis_dimension_when_orientation_makes_it_the_full_line_length() {
+    use crate::input_sources::Source;
+    for (end, point, orientation) in [([20., 0.], [6., 0.], "horizontal"), ([0., 20.], [0., 6.], "vertical")] {
+        crate::dim_view::cancel();
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],end],"infer":false})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.cam.distance = 80.0;
+        h.app.cam.target = solidcraft_kernel::api::record::Vec3::new(end[0] * 0.5, end[1] * 0.5, 0.0);
+        // Explicit orientation makes the axis distance the full length.
+        h.app.run("sketch.constraint.horizontal_vertical", json!({"line":"l1","mode":orientation})).unwrap();
+        let param =
+            h.app.run("sketch.dimension", json!({"entities":["l1"],"type":orientation,"value":20})).unwrap()["param"].as_str().unwrap().to_string();
+        h.settle();
+        let count = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap().constraints.len();
+        tap_size_pick(&mut h, point, Source::Pen);
+        tap_size_open(&mut h, Source::Pen);
+        assert!(crate::dim_view::editing(), "{:?}", h.app.status);
+        type_value(&mut h, "25");
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.param(&param).unwrap().expr, "25");
+        assert_eq!(h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap().constraints.len(), count);
+        crate::dim_view::cancel();
+    }
+}
+
+#[test]
+fn tap_size_edits_an_existing_dimension_while_persistent_dimensions_stay_hidden() {
+    use crate::input_sources::Source;
+    let mut h = line([20., 0.]);
+    let param = h.app.run("sketch.dimension", json!({"entities":["l1"],"type":"length","value":20})).unwrap()["param"].as_str().unwrap().to_string();
+    h.settle();
+    crate::dim_view::edit_param(&h.app, &param);
+    h.frames(3);
+    h.app.run("sketch.options", json!({"show_dimensions":false})).unwrap();
+    h.settle();
+    assert!(h.widget(&format!("Dimension: {param}")).is_none(), "an ordinary editor keeps the existing hide-dimensions behaviour");
+    crate::dim_view::cancel();
+    tap_size_pick(&mut h, [6., 0.], Source::Pen);
+    tap_size_open(&mut h, Source::Pen);
+    assert!(crate::dim_view::editing());
+    assert!(h.widget(&format!("Dimension: {param}")).is_some(), "the existing value editor is rendered despite hidden dimensions");
+    assert!(h.widget("8").is_some(), "pen input still gets the shared pad");
+    type_value(&mut h, "30");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    assert_eq!(h.app.session.doc.param(&param).unwrap().expr, "30");
+    assert!(h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap().view.hide_dimensions);
+    crate::dim_view::cancel();
+}
+
+/// The plate of [`shown_dimensions`] with a changed value's rebuild computed off the window
+/// thread as soon as it is asked for, held there until the returned sender lets it go (#29138).
+fn shown_dimensions_off_thread() -> (Harness, std::sync::mpsc::Sender<()>) {
+    let (mut h, _) = shown_dimensions();
+    h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+    let (finish, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    (h, finish)
+}
+
+/// Double-click the shown dimension `param`, type `typed` and press Enter: the features the frame
+/// of Enter evaluated on the window thread, and the frame's wall time.
+fn enter_shown_value(h: &mut Harness, param: &str, typed: &str) -> (usize, std::time::Duration) {
+    let at = model_text(h, param);
+    h.step(&json!({"click":at,"double":true})).unwrap();
+    type_value(h, typed);
+    let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    let began = std::time::Instant::now();
+    solidcraft_engine::doc::progress::watch(window.clone(), || h.step(&json!({"key":"Enter"})).unwrap());
+    (window.features().0, began.elapsed())
+}
+
+/// Frames until no value computes off the window thread or waits its turn, then until the view
+/// has settled.
+fn until_computed(h: &mut Harness) {
+    let began = std::time::Instant::now();
+    while h.app.deferred.is_some() || !h.app.deferred_queue.is_empty() {
+        assert!(began.elapsed() < std::time::Duration::from_secs(300), "the value never came in");
+        std::thread::yield_now();
+        h.frame();
+    }
+    h.settle();
+}
+
+/// What a value leaves: the design, the undo steps, the status line and whether its box is open.
+fn outcome(h: &Harness) -> (String, usize, Option<(String, bool)>, bool) {
+    let status = h.app.status.as_ref().map(|(text, _, error)| (text.clone(), *error));
+    (h.app.session.doc.to_json(), h.app.session.undo.len(), status, crate::dim_view::editing())
+}
+
+/// A value typed for a shown dimension rebuilds the plate off the window thread, as the
+/// parameter table's change does (#29138): the frame of Enter evaluates no feature, the box waits
+/// closed and the design is as it was until the value is in. Then the design, its one undo step
+/// and the status line are those of the value applied at once (the frame of Enter evaluating the
+/// sketch and the plate).
+#[test]
+fn a_shown_dimension_value_is_rebuilt_off_the_window_thread() {
+    let (mut h, _) = shown_dimensions();
+    let undo = h.app.session.undo.len();
+    let (evaluated, _) = enter_shown_value(&mut h, "d2", "14");
+    assert!(evaluated > 0, "applied at once, the frame of Enter evaluates the plate");
+    h.settle();
+    let at_once = outcome(&h);
+    assert_eq!(at_once.1, undo + 1, "one undo step");
+    crate::dim_view::cancel();
+
+    let (mut h, finish) = shown_dimensions_off_thread();
+    let before = h.app.session.doc.to_json();
+    let (evaluated, _) = enter_shown_value(&mut h, "d2", "14");
+    assert_eq!(evaluated, 0, "the frame of Enter evaluates nothing on the window thread");
+    assert!(h.app.deferred.is_some(), "the rebuild computes beside the window");
+    assert!(!crate::dim_view::editing(), "the box waits closed for the outcome");
+    assert_eq!(h.app.session.doc.to_json(), before, "the design is as it was while it computes");
+    finish.send(()).unwrap();
+    until_computed(&mut h);
+    assert_eq!(outcome(&h), at_once, "the same design, undo step, status line and closed box");
+    assert!((plate_max(&h)[1] - 14.0).abs() < 1e-6, "{:?}", plate_max(&h));
+    crate::dim_view::cancel();
+}
+
+/// A refused value computed off the window thread opens its box again with the value and the
+/// error, the design untouched, as when it ran at once; Cancel while a value computes drops it
+/// with the box closed and the design as it was.
+#[test]
+fn a_refused_or_cancelled_shown_dimension_value_off_the_window_thread() {
+    let (mut h, _) = shown_dimensions();
+    enter_shown_value(&mut h, "d2", "nowhere + 1");
+    h.settle();
+    let at_once = outcome(&h);
+    assert!(at_once.2.as_ref().is_some_and(|(_, error)| *error) && at_once.3, "refused at once: {at_once:?}");
+    crate::dim_view::cancel();
+
+    let (mut h, finish) = shown_dimensions_off_thread();
+    enter_shown_value(&mut h, "d2", "nowhere + 1");
+    assert!(h.app.deferred.is_some() && !crate::dim_view::editing());
+    finish.send(()).unwrap();
+    until_computed(&mut h);
+    assert_eq!(outcome(&h), at_once, "the same error, the box open again on the refused value");
+    assert!(h.widget("Dimension: d2").is_some());
+    crate::dim_view::cancel();
+
+    let (mut h, finish) = shown_dimensions_off_thread();
+    let before = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    enter_shown_value(&mut h, "d2", "14");
+    assert!(h.app.deferred.is_some());
+    h.app.cancel_computing();
+    finish.send(()).ok();
+    h.frames(2);
+    assert!(h.app.dim_waiting.is_empty() && !crate::dim_view::editing(), "the value goes with its computation");
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), before);
+}
+
+/// Measurement (#29138), by hand or in the PR's job: how long the frame of Enter holds the window
+/// for a value typed for a shown dimension that 60 holes read, applied at once (as main does,
+/// `app.run` on the window thread) and computed off the window thread after the desktop's wait
+/// (`APPLY_AT_ONCE`), and how long from Enter until the plate is rebuilt. Alternated, 3 runs each.
+#[test]
+#[ignore = "a measurement: --include-ignored"]
+fn measure_the_window_held_by_a_shown_dimension_value() {
+    fn plate_with_holes(off_thread: bool) -> Harness {
+        crate::dim_view::cancel();
+        let mut h = Harness::new();
+        let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[200,100]})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities":["l1"],"value":200,"text_at":[100,-8]})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities":["l2"],"value":100,"text_at":[210,50]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"sketch":sketch,"distance":10,"body_name":"Plate"})).unwrap();
+        for i in 0..10 {
+            for j in 0..6 {
+                let base = [10 + 18 * i, 10 + 15 * j, -1];
+                h.app.run("solid.cylinder", json!({"base":base,"axis":[0,0,1],"radius":"d2 / 50","height":12,"operation":"cut"})).unwrap();
+            }
+        }
+        crate::browser::set_sketch_visible(&mut h.app, sketch, true);
+        h.app.session.visibility.shown_dimensions.push(sketch);
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.cam.distance = 400.0;
+        h.app.cam.target = cad_values::Vec3::new(100.0, 50.0, 0.0);
+        h.settle();
+        h.app.apply_off_thread = off_thread.then_some(crate::dialogs::APPLY_AT_ONCE);
+        h
+    }
+    for run in 0..3 {
+        for off_thread in [false, true] {
+            let mut h = plate_with_holes(off_thread);
+            let typed = format!("{}", 110 + 10 * run);
+            let (evaluated, held) = enter_shown_value(&mut h, "d2", &typed);
+            let after = std::time::Instant::now();
+            until_computed(&mut h);
+            // From Enter until the plate is rebuilt and the view settled.
+            let total = held + after.elapsed();
+            assert_eq!(h.app.session.doc.param("d2").unwrap().expr, typed);
+            let path = if off_thread { "head" } else { "main" };
+            eprintln!(
+                "DIM_HELD run={run} path={path} held_ms={:.1} evaluated_on_window={evaluated} total_ms={:.1}",
+                held.as_secs_f64() * 1e3,
+                total.as_secs_f64() * 1e3
+            );
+            crate::dim_view::cancel();
+        }
+    }
 }

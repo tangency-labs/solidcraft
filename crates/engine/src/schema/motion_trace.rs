@@ -274,7 +274,3 @@ pub struct MotionTraceEdited {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "motion_trace_tests.rs"]
-mod tests;

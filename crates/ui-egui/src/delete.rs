@@ -90,6 +90,11 @@ pub fn delete_selection(app: &mut SolveApp) {
         return;
     }
     let mut params = selection_params(app);
+    // The keys reach here only while no field has the keyboard: with nothing else picked, a frame
+    // or datum open in its tool goes as a selected item does.
+    if is_empty(&params) && crate::model_gdt::delete_editing(app, false) {
+        return;
+    }
     // In Edit Joint with nothing else selected, Delete means the joint being edited (#3749).
     if is_empty(&params)
         && let Some(id) = edited_joint(app)
@@ -132,7 +137,7 @@ fn joint_delete_blocked(app: &SolveApp) -> Option<&'static str> {
 /// after what is deleted, so it may compute off the window thread (#2678).
 pub fn request(app: &mut SolveApp, mut params: Value) {
     if let Some(params) = params.as_object_mut() {
-        params.entry("preserve_projection_link").or_insert(json!(app.ui.project_link_tools));
+        params.entry("preserve_projection_link").or_insert(json!(true));
     }
     let joints: Vec<u64> = params.get("joints").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
     if !joints.is_empty() {

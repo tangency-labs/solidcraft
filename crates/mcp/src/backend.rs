@@ -37,12 +37,63 @@ impl DesignState {
     }
 }
 
+/// Outcome error from calling `engine.batch`: distinguishes an explicit `{"ok": false}`
+/// reply (or pre-send unrun refusal) from a lost connection / bad reply where the app may have run.
+pub enum BatchCallError {
+    /// Explicit refusal from the app (`{"ok": false}`) or a pre-send unrun refusal.
+    AppRefused(String),
+    /// Transport failure or lost/malformed reply where the app may have run the call.
+    Transport(String),
+}
+
+/// External design-change event pushed by a backend subscription (`control.subscribe`).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub enum ChangeEvent {
+    /// The active design moved to `(document_id, revision)`.
+    Changed(DesignState),
+    /// Events were dropped on the wire; the caller should query `design_state()` once to resync.
+    Resync,
+    /// The subscription stream closed (for example because the desktop app quit or restarted).
+    Closed,
+}
+
+/// Result of attempting to open a push subscription for external design changes.
+#[cfg(not(target_arch = "wasm32"))]
+pub enum SubscribeOutcome {
+    /// Push subscription is active; `initial` holds the baseline reported by the handshake, and
+    /// dropping `guard` closes the stream cleanly.
+    Subscribed { initial: Option<DesignState>, guard: Box<dyn Send> },
+    /// The backend does not support push subscriptions; fall back to `design_state()` polling.
+    Unsupported,
+    /// The backend endpoint is temporarily unreachable or busy; back off before retrying.
+    Unavailable,
+}
+
 /// Something that answers control-channel methods: `engine.execute`, `engine.commands`,
 /// `document.inspect`, `ui.help` (build metadata), `ui.view`, `ui.render`, `ui.screenshot`, `control.running`, and
 /// `control.pending` (the result of a request that was still running when its call returned:
 /// `{pending: what | null, done?, reply?, lost?, running_s?}`).
 pub trait Backend {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String>;
+    fn call_batch(&mut self, params: Value) -> Result<Value, BatchCallError> {
+        self.call("engine.batch", params).map_err(|e| {
+            if e.starts_with(NOT_RUNNING)
+                || e.starts_with(STILL_RUNNING)
+                || e.contains(REFUSED_UNRUN)
+                || e.starts_with(solidcraft_control::NOT_RUN)
+                || e.starts_with("cancelled:")
+                || e.starts_with("stopped:")
+                || e.starts_with("unknown method")
+                || e.starts_with("engine.batch unavailable")
+                || solidcraft_engine::panels::commands::structured_error(&e).is_some()
+            {
+                BatchCallError::AppRefused(e)
+            } else {
+                BatchCallError::Transport(e)
+            }
+        })
+    }
     /// When this backend can switch between sessions, select one for the entire batch.
     fn batch_backend(&mut self) -> Option<&mut dyn Backend> {
         None
@@ -100,6 +151,18 @@ pub trait Backend {
     fn design_state(&mut self) -> Option<DesignState> {
         None
     }
+    /// The design as it is now, for a step's `delta`, worked out in the session itself
+    /// (`solidcraft_engine::step_delta`). `None`: the design is elsewhere (a bridged app), and
+    /// the delta reads it through the control channel instead.
+    fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {
+        None
+    }
+    /// Open a push subscription stream that delivers [`ChangeEvent`]s to `on_event` whenever the
+    /// active design changes externally, avoiding periodic `document.revision` polling.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn subscribe_changes(&mut self, _on_event: Box<dyn FnMut(ChangeEvent) + Send>) -> SubscribeOutcome {
+        SubscribeOutcome::Unsupported
+    }
 }
 
 /// How a tool error starts when a request is still running in the app after the wait: the
@@ -130,6 +193,9 @@ pub struct Headless {
     pub view: StandardView,
     /// Application layout persists across calls, outside Session/document undo.
     pub panels: solidcraft_engine::panels::PanelResult<solidcraft_engine::panels::commands::InMemoryPanelBackend>,
+    /// The design as the last step's `delta` left it ([`Backend::step_state`]): the next one
+    /// measures only the bodies that are not the very same as there.
+    last_step: Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>>,
 }
 
 impl Default for Headless {
@@ -148,7 +214,7 @@ impl Headless {
             }
             Err(e) => session.log.push(format!("image host unavailable: {e}")),
         }
-        Headless { session, view: StandardView::Iso, panels: solidcraft_engine::panels::commands::InMemoryPanelBackend::empty() }
+        Headless { session, view: StandardView::Iso, panels: solidcraft_engine::panels::commands::InMemoryPanelBackend::empty(), last_step: None }
     }
     pub fn with_panels(mut self, panels: solidcraft_engine::panels::commands::InMemoryPanelBackend) -> Self {
         self.panels = Ok(panels);
@@ -240,7 +306,7 @@ impl Headless {
             "document.revision" => s.execute("document.revision", &p).map_err(|e| e.to_string()),
             "document.selection" => Ok(json!({"selection": solidcraft_engine::selection_context::selection_reply(s)})),
             "ui.help" if p.get("item").is_none_or(Value::is_null) => {
-                Ok(json!({"version": env!("CARGO_PKG_VERSION"), "commit": solidcraft_engine::io::SOURCE_COMMIT}))
+                Ok(json!({"version": env!("CARGO_PKG_VERSION"), "commit": solidcraft_engine::io::source_commit()}))
             }
             "ui.view" => {
                 let v = str_p("view").unwrap_or("home");
@@ -299,17 +365,17 @@ impl Headless {
         }
     }
 }
-impl Backend for Headless {
-    fn supports_plugin_tools(&mut self) -> bool {
-        true
-    }
-    fn call(&mut self, method: &str, p: Value) -> Result<Value, String> {
+impl Headless {
+    fn call_headless(&mut self, method: &str, p: Value) -> Result<Value, String> {
         if let Some(doc) = p.get("document").filter(|v| !v.is_null()) {
             let matches_self = match doc {
                 Value::String(s) => {
                     let s = s.trim();
                     !s.is_empty()
-                        && (s == self.session.document_id || s == self.session.doc.name || self.session.path.as_deref().is_some_and(|p| p == s))
+                        && (s == self.session.document_id
+                            || s == self.session.doc.name
+                            // The same file however its path is spelled, as the desktop app finds a tab.
+                            || self.session.path.as_deref().is_some_and(|p| solidcraft_engine::io::vfs::same_file(p, s)))
                 }
                 _ => false,
             };
@@ -327,6 +393,17 @@ impl Backend for Headless {
         self.session.param_check = own;
         reply
     }
+}
+impl Backend for Headless {
+    fn supports_plugin_tools(&mut self) -> bool {
+        true
+    }
+    fn call(&mut self, method: &str, p: Value) -> Result<Value, String> {
+        self.call_headless(method, p)
+    }
+    fn call_batch(&mut self, params: Value) -> Result<Value, BatchCallError> {
+        self.call_headless("engine.batch", params).map_err(BatchCallError::AppRefused)
+    }
     fn has_ui(&self) -> bool {
         false
     }
@@ -338,6 +415,11 @@ impl Backend for Headless {
     }
     fn in_process(&self) -> bool {
         true
+    }
+    fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {
+        let now = std::sync::Arc::new(solidcraft_engine::step_delta::StepState::take(&self.session, self.last_step.as_deref()));
+        self.last_step = Some(now.clone());
+        Some(now)
     }
     fn param_check(&self) -> ParamCheck {
         self.session.param_check

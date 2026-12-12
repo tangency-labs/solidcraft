@@ -270,6 +270,7 @@ fn same_refusal(
                 at: Some(p),
                 face,
                 why,
+                ..
             },
             Error::TooLarge {
                 size: size_b,
@@ -277,6 +278,7 @@ fn same_refusal(
                 at: Some(q),
                 face: face_b,
                 why: why_b,
+                ..
             },
         ) => {
             size == size_b

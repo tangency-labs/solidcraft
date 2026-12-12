@@ -108,6 +108,7 @@ use crate::blend::fillet_law::FilletLaw;
 use crate::curve::curve::Curve;
 use crate::error::intersect::IntersectFailure;
 use crate::error::{Failure, Result, SolidError};
+use crate::geom::axis2_placement::axes_are_orthonormal;
 use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
@@ -128,6 +129,7 @@ use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
+use crate::surface::implicit::AnalyticSupport::{self, Cylinder, Torus};
 use crate::surface::surface::p1::SurfaceSolveContext;
 use crate::surface::surface::p2::surface_cache;
 use crate::surface::surface::p2::TsectCurveType;
@@ -190,6 +192,7 @@ impl PoleCorner {
 }
 
 /// The outputs of [`SurfaceIntersector::compute_next_point`].
+#[allow(clippy::struct_excessive_bools)] // step flags propagated directly to the tracer
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NextPoint {
     /// `rbFoundGoodPoint`: the next point passed the direction, angle and deviation
@@ -206,6 +209,9 @@ pub struct NextPoint {
     /// `rbBoundaryHit`: the step leaves a domain (or the next point could not be
     /// evaluated); the trace ends.
     pub boundary_hit: bool,
+    /// The previous point already reached a terminal singular contact (such as a
+    /// torus-cylinder tacnode); end the trace without step-halving retries.
+    pub terminal_contact: bool,
 }
 
 impl TsectPnt {
@@ -378,6 +384,125 @@ struct BoundaryWork {
     edge_crossings: Vec<TsectPnt>,
     /// `sDegeneratePoints`, `s3DPoints`, `sSurfIndex`.
     degenerate: Vec<DegeneratePoint>,
+}
+
+/// Certify the narrow case of a polynomial quadratic boundary against an
+/// axis-aligned bilinear grid. Both parameters must be on the same monotone
+/// side of the quadratic's turning point, and a better solve must witness
+/// the only plane root on that side. Anything outside this case is unchanged.
+fn redundant_quadratic_grid_seed(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    boundary: &Curve,
+    interval: &Extent1d,
+    seed: &Solution<()>,
+    solutions: &[Solution<()>],
+    mut admitted_crossing: impl FnMut(f64, Point2) -> bool,
+) -> Option<bool> {
+    let SurfaceKind::BSpline(grid) = surface.kind() else {
+        return None;
+    };
+    let net = grid.gw_nurb()?;
+    if net.degrees() != (1, 1) {
+        return None;
+    }
+    let points = net.cpts();
+    let mut points = points.iter().flatten();
+    let first = points.next()?.to_array();
+    let unit = |p: [f64; 4]| {
+        p.iter().all(|x| x.is_finite())
+            && p[2] != crate::nurbs::math::NOZ
+            && (p[3] == 1.0 || p[3] == crate::nurbs::math::NOW)
+    };
+    if !unit(first) {
+        return None;
+    }
+    let mut constant = [true; 3];
+    for p in points {
+        let q = p.to_array();
+        if !unit(q) {
+            return None;
+        }
+        for ((same, x), f) in constant.iter_mut().zip(q).zip(first) {
+            *same &= x == f;
+        }
+    }
+    let mut axes = (0..3).filter(|&i| constant.get(i).copied().unwrap_or(false));
+    let axis = axes.next()?;
+    if axes.next().is_some() {
+        return None;
+    }
+    let pieces = crate::blend::blend_corner::on_face::bezier_spans(k, boundary).ok()??;
+    let [([lo, hi], points)] = pieces.as_slice() else {
+        return None;
+    };
+    let [a, b, c] = points.as_slice() else {
+        return None;
+    };
+    if *lo != interval.min() || *hi != interval.max() || hi <= lo {
+        return None;
+    }
+    if [a, b, c].into_iter().any(|p| p[3] != 1.0) {
+        return None;
+    }
+    let plane = *first.get(axis)?;
+    let [a0, a1, a2] = [*a.get(axis)?, *b.get(axis)?, *c.get(axis)?];
+    let eps = 128.0
+        * f64::EPSILON
+        * plane
+            .abs()
+            .max(a0.abs())
+            .max(a1.abs())
+            .max(a2.abs())
+            .max(1.0);
+    let [p0, p1, p2] = [a0 - plane, a1 - plane, a2 - plane];
+    let (d0, d1) = (p1 - p0, p2 - p1);
+    if d0.abs() <= eps || d1.abs() <= eps || d0.is_sign_positive() == d1.is_sign_positive() {
+        return None;
+    }
+    let pivot = d0 / (d0 - d1);
+    let norm = |t: f64| (t - *lo) / (*hi - *lo);
+    let s = norm(par(&seed.start, 0));
+    // Neither an endpoint nor a seed at the turning point is considered here.
+    let margin = EFF_ZERO_SQRT;
+    if !(s > margin && s < 1.0 - margin && (s - pivot).abs() > margin) {
+        return None;
+    }
+    let offset = |t: f64| (1.0 - t) * ((1.0 - t) * p0 + t * p1) + t * ((1.0 - t) * p1 + t * p2);
+    let pivot_offset = offset(pivot);
+    let side_offset = if s < pivot { p0 } else { p2 };
+    if !(offset(s).abs() > eps
+        && seed.start.solution_value > eps
+        && pivot_offset.abs() > eps
+        && side_offset.abs() > eps
+        && pivot_offset.is_sign_positive() != side_offset.is_sign_positive())
+    {
+        return None;
+    }
+    Some(solutions.iter().any(|hit| {
+        if hit.solution_type != SolutionType::SingleValue || hit.start.solution_value.abs() > eps {
+            return false;
+        }
+        let t = par(&hit.start, 0);
+        let u = norm(t);
+        if !(u > margin
+            && u < 1.0 - margin
+            && (u - pivot).abs() > margin
+            && (u < pivot) == (s < pivot)
+            && offset(u).abs() <= eps)
+        {
+            return false;
+        }
+        let uv = Point2::new(par(&hit.start, 1), par(&hit.start, 2));
+        if !domain.contains_point(uv, EFF_ZERO) {
+            return false;
+        }
+        match (boundary.evaluate_point(k, t), surface.evaluate_point(k, uv)) {
+            (Ok(p), Ok(q)) => p.distance(q) <= eps && admitted_crossing(t, uv),
+            _ => false,
+        }
+    }))
 }
 
 impl SurfaceIntersector<'_> {
@@ -654,6 +779,59 @@ impl SurfaceIntersector<'_> {
                         // point: no previous point)
                         if ignored(self.compute_point_values(k, uvs, &mut tsp, None, None))?
                             .is_none()
+                        {
+                            continue;
+                        }
+
+                        if tsp.point_type == IntersectionPointType::Crossing
+                            && sol.start.solution_value > self.this_approx_tol_3d / 100.0
+                            && redundant_quadratic_grid_seed(
+                                k,
+                                self.surface(other),
+                                &other_domain,
+                                &tgt_curve,
+                                &bsc_ivl,
+                                &sol,
+                                &solutions,
+                                |t, uv| {
+                                    let mut witness_uvs = [Point2::new(0.0, 0.0); 2];
+                                    *at_mut(&mut witness_uvs, this) = this_uv(t);
+                                    *at_mut(&mut witness_uvs, other) = uv;
+                                    // An exact solve is only a witness if the normal
+                                    // crossing-admission checks would keep it.
+                                    let regular = |side| {
+                                        matches!(
+                                            surface_is_singularity(
+                                                k,
+                                                self.surface(side),
+                                                *at(&witness_uvs, side),
+                                            ),
+                                            Ok(false)
+                                        )
+                                    };
+                                    if !regular(this) || !regular(other) {
+                                        return false;
+                                    }
+                                    let mut witness = TsectPnt::zeroed();
+                                    witness.point_type = IntersectionPointType::Unknown;
+                                    if !matches!(
+                                        ignored(self.compute_point_values(
+                                            k,
+                                            witness_uvs,
+                                            &mut witness,
+                                            None,
+                                            None,
+                                        )),
+                                        Ok(Some(()))
+                                    ) || witness.point_type != IntersectionPointType::Crossing
+                                    {
+                                        return false;
+                                    }
+                                    matches!(self.classify_boundary_point(k, &witness),
+                                        Ok(class) if !class.degenerate && !class.beside_seam)
+                                },
+                            ) == Some(true)
+                            && !self.classify_boundary_point(k, &tsp)?.degenerate
                         {
                             continue;
                         }
@@ -1221,6 +1399,7 @@ impl SurfaceIntersector<'_> {
             angle_found_rad: None,
             clipped: false,
             boundary_hit: false,
+            terminal_contact: false,
         };
 
         // check state - both surfaces contain rPrevTSP
@@ -1245,10 +1424,20 @@ impl SurfaceIntersector<'_> {
         // remember clipping when it happens
         res.clipped = step_size < unclipped_step_size - EFF_ZERO * (1.0 + unclipped_step_size);
 
-        // when StepSize is clipped to zero - return a boundary hit with no next point
+        // when StepSize is clipped to zero - return a boundary hit with no next point,
+        // unless the trace is grazing a domain boundary at a near-zero angle and the
+        // predicted step stays within the boundary tolerance
+        let mut grazing_boundary = false;
         if is_zero(step_size) {
-            res.boundary_hit = true;
-            return Ok(res);
+            if let Some(grazing) = self.tangent_boundary_step(&prev_tsp, unclipped_step_size) {
+                step_size = grazing;
+                res.clipped =
+                    step_size < unclipped_step_size - EFF_ZERO * (1.0 + unclipped_step_size);
+                grazing_boundary = true;
+            } else {
+                res.boundary_hit = true;
+                return Ok(res);
+            }
         }
 
         // Set NextStep UVs for Surface0 and Surface1 (this safety clamp should no longer
@@ -1260,6 +1449,33 @@ impl SurfaceIntersector<'_> {
             ]
         };
         let [mut guess_uv0, mut guess_uv1] = guesses(step_size);
+
+        // The UV tangent line can hit the rim before the arch reaches it. Try the
+        // full step first: the analytic point must still lie in both domains.
+        let guess = [guess_uv0, guess_uv1];
+        let mut arch = self.step_on_tangent_rim_arch(k, &prev_tsp, guess, unclipped_step_size)?;
+        if arch.is_none() && res.clipped {
+            arch = self.step_on_tangent_rim_arch(k, &prev_tsp, guess, step_size)?;
+        }
+        if let Some(point) = arch {
+            return self.check_next_span(k, prev, next, &prev_tsp, point, res);
+        }
+
+        let mut tacnode =
+            self.step_on_torus_cylinder_tacnode(k, &prev_tsp, guess, unclipped_step_size)?;
+        if tacnode.is_none() && res.clipped {
+            tacnode = self.step_on_torus_cylinder_tacnode(k, &prev_tsp, guess, step_size)?;
+        }
+        match tacnode {
+            Some(TacnodeStep::StopAtContact) => {
+                res.terminal_contact = true;
+                return Ok(res);
+            }
+            Some(TacnodeStep::Point(point)) => {
+                return self.check_next_span(k, prev, next, &prev_tsp, *point, res);
+            }
+            None => {}
+        }
 
         // the previous point's m_vUVCurvePV, as RefinePoint may read it
         let previous_uv = [
@@ -1286,7 +1502,7 @@ impl SurfaceIntersector<'_> {
                     Err(_) => Ok(None),
                 }
             };
-        let Some(mut next_uvs) = refine([guess_uv0, guess_uv1], true)? else {
+        let Some(mut next_uvs) = refine([guess_uv0, guess_uv1], !grazing_boundary)? else {
             return Ok(res);
         };
 
@@ -1353,12 +1569,15 @@ impl SurfaceIntersector<'_> {
         }
 
         // set NextTSP values given its surface UV values (a next point: with the
-        // previous point)
+        // previous point). Reset `point_type` to `Unknown` before evaluating a freshly
+        // refined point so a reused `next` slot cannot inherit a stale `Singularity`
+        // flag (and frozen tangent) from an earlier trial step.
         let mut next_tsp = self.point(next)?.clone();
+        next_tsp.point_type = IntersectionPointType::Unknown;
         let r =
             self.compute_point_values(k, next_uvs, &mut next_tsp, Some(&prev_tsp), Some(step_size));
-        *self.point_mut(next)? = next_tsp.clone();
         if ignored(r)?.is_none() {
+            *self.point_mut(next)? = next_tsp;
             res.boundary_hit = true; // causes termination of current tracing
             return Ok(res);
         }
@@ -1368,9 +1587,23 @@ impl SurfaceIntersector<'_> {
             next_tsp.point_type,
             IntersectionPointType::TangentPoint | IntersectionPointType::Coincidence
         ) {
+            *self.point_mut(next)? = next_tsp;
             return Ok(res);
         }
 
+        self.check_next_span(k, prev, next, &prev_tsp, next_tsp, res)
+    }
+
+    fn check_next_span(
+        &mut self,
+        k: &Kernel,
+        prev: TsectId,
+        next: TsectId,
+        prev_tsp: &TsectPnt,
+        mut next_tsp: TsectPnt,
+        mut res: NextPoint,
+    ) -> Result<NextPoint> {
+        let s0 = SrfIndex::First;
         // Also make sure that the point is going in the same direction
         let line_param = line_closest_point(
             Vec3::from(prev_tsp.uv_pos(s0)),
@@ -1381,14 +1614,16 @@ impl SurfaceIntersector<'_> {
         if line_param < 0.0 {
             // mark NextTSP as SM_IP_CROSSING and quit
             if next_tsp.point_type == IntersectionPointType::Singularity {
-                self.point_mut(next)?.point_type = IntersectionPointType::Crossing;
+                next_tsp.point_type = IntersectionPointType::Crossing;
             }
+            *self.point_mut(next)? = next_tsp;
             return Ok(res);
         }
 
         // let NextTSP param = TsectPnt.Param + 3DCurve ArcLength
         let dist_moved = next_tsp.crv_pos().distance(prev_tsp.crv_pos());
-        self.point_mut(next)?.curve_parameter = prev_tsp.curve_parameter + dist_moved;
+        next_tsp.curve_parameter = prev_tsp.curve_parameter + dist_moved;
+        *self.point_mut(next)? = next_tsp;
 
         // the angle and deviation tests of the span
         let acc = self.test_span_accuracy(k, prev, next)?;
@@ -1396,6 +1631,442 @@ impl SurfaceIntersector<'_> {
         res.deviation_found = acc.deviation_found;
         res.angle_found_rad = Some(acc.angle_found_rad);
         Ok(res)
+    }
+
+    /// Corrects a crossing step on the arch of a torus and a cylinder
+    /// with perpendicular axes, axis separation R and the same minor radius r. In the
+    /// cylinder frame centred on the rim, x^2 + y^2 = r^2 and the torus equation gives
+    /// (sqrt((R + x)^2 + z^2) - R)^2 = x^2. The two factors are z = 0 (the rim) and
+    /// x = -z^2 / (4 R) (the arch, which has sqrt((R + x)^2 + z^2) = R - x >= R > 0 for
+    /// every R > 0, including horn and spindle tori with R <= r). The normals agree on
+    /// the whole rim, so a nearby parallel-normal solve can move an arch point onto the
+    /// rim away from the junction.
+    /// Use the predicted height near the rim and the torus axial coordinate at the arch's
+    /// apex, where height is stationary. Differentiate the factored equation instead of
+    /// crossing the normals at the junction. The regular marcher checks the resulting span.
+    fn step_on_tangent_rim_arch(
+        &self,
+        k: &Kernel,
+        prev: &TsectPnt,
+        guess: [Point2; 2],
+        step: f64,
+    ) -> Result<Option<TsectPnt>> {
+        if prev.point_type != IntersectionPointType::Crossing {
+            return Ok(None);
+        }
+        let surfaces = [SrfIndex::First, SrfIndex::Second];
+        let [a, b] = surfaces.map(|s| AnalyticSupport::of(self.surface(s)));
+        let (cyl, torus) = if matches!(a, Some(Torus { .. })) {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        let (
+            Some(Cylinder {
+                placement: c,
+                radius: r,
+            }),
+            Some(Torus {
+                placement: t,
+                major_radius: major,
+                minor_radius: minor,
+            }),
+        ) = (cyl, torus)
+        else {
+            return Ok(None);
+        };
+        let (axial, around) = (c.z_axis(), t.z_axis());
+        let centres = t.origin() - c.origin();
+        let from_torus = axial * centres.dot(axial) - centres;
+        let separation = from_torus.length();
+        let rounding = gamma(64) * (1.0 + major + r + c.origin().length() + t.origin().length());
+        if !(major > rounding
+            && r > rounding
+            && rounding < self.this_approx_tol_3d
+            && separation > rounding
+            && axes_are_orthonormal(c.x_axis(), c.y_axis())
+            && axes_are_orthonormal(t.x_axis(), t.y_axis())
+            && axial.dot(around).abs() <= gamma(32)
+            && from_torus.dot(around).abs() <= rounding
+            && (separation - major).abs() <= rounding
+            && (r - minor).abs() <= rounding)
+        {
+            return Ok(None);
+        }
+        let origin = t.origin() + from_torus;
+        let radial = from_torus / separation;
+        let old = prev.crv_pos() - origin;
+        let (old_x, old_y, old_z) = (old.dot(radial), old.dot(around), old.dot(axial));
+        let d = prev.crv_deriv();
+        let (dy, dz) = (d.dot(around), d.dot(axial));
+        if old_z.abs() <= rounding
+            || (old_x + old_z * old_z / (4.0 * major)).abs() > self.this_approx_tol_3d
+        {
+            return Ok(None);
+        }
+        let (x, y, z, tangent) = if dy.abs() > dz.abs() {
+            let y = old_y + dy * step;
+            let x = -crate::geom::vector3d::sqrt((r - y) * (r + y));
+            let z = crate::geom::vector3d::sqrt(-4.0 * major * x).copysign(old_z);
+            if !(x < -rounding && z.abs() > rounding) {
+                return Ok(None);
+            }
+            let dx_dy = -y / x;
+            let tangent = around + radial * dx_dy - axial * (2.0 * major * dx_dy / z);
+            (x, y, z, tangent * dy.signum())
+        } else {
+            let z = old_z + dz * step;
+            let z = if z * old_z <= 0.0 || z.abs() <= rounding {
+                0.0
+            } else {
+                z
+            };
+            let x = -z * z / (4.0 * major);
+            let y = crate::geom::vector3d::sqrt((r - x) * (r + x)).copysign(old_y);
+            if !y.is_finite() || y.abs() <= rounding {
+                return Ok(None);
+            }
+            let dx_dz = -z / (2.0 * major);
+            let tangent = axial + radial * dx_dz - around * (x * dx_dz / y);
+            (x, y, z, tangent * dz.signum())
+        };
+        if tangent.dot(d) <= 0.0 {
+            return Ok(None);
+        }
+        let root = origin + radial * x + around * y + axial * z;
+        let mut uvs = guess;
+        let mut boundary = false;
+        // Invert on each regular surface separately. The STEP generator inverse loses
+        // accuracy near its circle's extrema, even for points exactly on the arch.
+        for ((s, domain), uv) in surfaces.into_iter().zip(self.uv_domains).zip(&mut uvs) {
+            let solve = self.surface(s).local_point_solve_0::<ObjectHandle>(
+                k,
+                &domain,
+                SolverOperation::Intersect,
+                root,
+                *uv,
+            )?;
+            if !solve.found || solve.solution.start.solution_value > rounding {
+                return Ok(None);
+            }
+            *uv = Point2::new(
+                solve.solution.start.param(0)?,
+                solve.solution.start.param(1)?,
+            );
+            boundary |= domain
+                .is_point_on_boundary(*uv, EFF_ZERO * (1.0 + domain.max_dimension()))
+                .0;
+        }
+        if z == 0.0 && !boundary {
+            return Ok(None);
+        }
+        let mut point = TsectPnt::zeroed();
+        point.point_type = IntersectionPointType::Singularity;
+        *point.crv_deriv_mut() = tangent;
+        self.compute_point_values(k, uvs, &mut point, Some(prev), None)?;
+        if z != 0.0 {
+            point.point_type = IntersectionPointType::Crossing;
+        }
+        Ok(Some(point))
+    }
+
+    /// Allows a step when `clip_line` returned zero only because `prev_tsp` lies within
+    /// `are_same` of a domain side with an outward UV derivative component at most
+    /// `EFF_ZERO_SQRT * |v|`, while the predicted endpoint still lies inside that domain
+    /// within `clip_line`'s boundary slack (`EFF_ZERO_SQRT / 10000`). Any other domain's
+    /// positive clip is still honoured.
+    fn tangent_boundary_step(&self, prev_tsp: &TsectPnt, unclipped_step: f64) -> Option<f64> {
+        if !unclipped_step.is_finite() || unclipped_step <= 0.0 {
+            return None;
+        }
+        // Only analytic pairs involving a torus need this grazing-boundary step
+        // (torus flat-circle tangency against a plane/cylinder boundary, #30927);
+        // other pairs must stop at `clip_line == 0` so open-loop and boundary
+        // handling stay unchanged.
+        let supports = [
+            AnalyticSupport::of(self.surface(SrfIndex::First)),
+            AnalyticSupport::of(self.surface(SrfIndex::Second)),
+        ];
+        if !supports.iter().all(Option::is_some)
+            || !supports.iter().any(|s| matches!(s, Some(Torus { .. })))
+        {
+            return None;
+        }
+        let ps_tol = EFF_ZERO_SQRT / 10000.0;
+        let mut step = unclipped_step;
+        let mut grazing = [false; 2];
+        for ((s, domain), is_grazing) in [SrfIndex::First, SrfIndex::Second]
+            .into_iter()
+            .zip(self.uv_domains)
+            .zip(&mut grazing)
+        {
+            let p = prev_tsp.uv_pos(s);
+            let v = prev_tsp.uv_deriv(s);
+            let clipped = domain.clip_line(p, v, step);
+            if clipped < 0.0 {
+                return None;
+            }
+            if !is_zero(clipped) {
+                step = crate::math::min2(step, clipped);
+                continue;
+            }
+            let v_len = v.length();
+            if v_len <= EFF_ZERO {
+                return None;
+            }
+            let tan_tol = EFF_ZERO_SQRT * v_len;
+            let (min, max) = (domain.min(), domain.max());
+            if (crate::geom::tol::are_same(min.x, p.x) && v.x < -tan_tol)
+                || (crate::geom::tol::are_same(max.x, p.x) && v.x > tan_tol)
+                || (crate::geom::tol::are_same(min.y, p.y) && v.y < -tan_tol)
+                || (crate::geom::tol::are_same(max.y, p.y) && v.y > tan_tol)
+            {
+                return None;
+            }
+            *is_grazing = true;
+        }
+        if is_zero(step) {
+            return None;
+        }
+        for ((s, domain), is_grazing) in [SrfIndex::First, SrfIndex::Second]
+            .into_iter()
+            .zip(self.uv_domains)
+            .zip(grazing)
+        {
+            if is_grazing
+                && !domain.contains_point(prev_tsp.uv_pos(s) + prev_tsp.uv_deriv(s) * step, ps_tol)
+            {
+                return None;
+            }
+        }
+        Some(step)
+    }
+
+    /// Steps along an exact crossing branch near a single-point tangential contact where a
+    /// ring torus's flat top or bottom circle touches an extreme generator line of a
+    /// perpendicular-axis cylinder of different radius (`r_c != r_t`).
+    ///
+    /// At the contact `P*`, both surfaces share the same tangent plane and have zero normal
+    /// curvature along the cylinder axis, so two smooth branches meet tangentially in a
+    /// tacnode. Near `P*`, the surface gap between the two branches falls far below the
+    /// approximation tolerance while the branches remain further apart, causing a generic
+    /// local solve to drift across branches or stall short of `P*`.
+    ///
+    /// In local coordinates centred at `P*` with `e_x` along the cylinder axis, `e_y` toward
+    /// the torus axis, and `e_z` into both bodies, substituting `z = s^2` gives
+    /// `y(s) = tau * s * sqrt(2 r_c - s^2)`, `rho(s) = R + sigma * s * sqrt(2 r_t - s^2)`,
+    /// and `x^2 = (a_t + a_c) * (2 R + a_t - a_c)`, which is strictly increasing in `s` near
+    /// `s = 0` and gives each branch and its exact tangent all the way to `x = 0` (`P*`).
+    #[allow(clippy::too_many_lines)]
+    fn step_on_torus_cylinder_tacnode(
+        &self,
+        k: &Kernel,
+        prev: &TsectPnt,
+        guess: [Point2; 2],
+        step: f64,
+    ) -> Result<Option<TacnodeStep>> {
+        if !matches!(
+            prev.point_type,
+            IntersectionPointType::Crossing
+                | IntersectionPointType::TangentCurve
+                | IntersectionPointType::Singularity
+        ) {
+            return Ok(None);
+        }
+        let surfaces = [SrfIndex::First, SrfIndex::Second];
+        let [a, b] = surfaces.map(|s| AnalyticSupport::of(self.surface(s)));
+        let (cyl, torus) = if matches!(a, Some(Torus { .. })) {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        let (
+            Some(Cylinder {
+                placement: c,
+                radius: r_c,
+            }),
+            Some(Torus {
+                placement: t,
+                major_radius: major,
+                minor_radius: r_t,
+            }),
+        ) = (cyl, torus)
+        else {
+            return Ok(None);
+        };
+        let (axial, around) = (c.z_axis(), t.z_axis());
+        let centres = t.origin() - c.origin();
+        let c0 = c.origin() + axial * centres.dot(axial);
+        let delta = c0 - t.origin();
+        let s_a = delta.dot(around);
+        let v_rad = delta - around * s_a;
+        let sep = v_rad.length();
+        let rounding = gamma(64) * (1.0 + major + r_c + c.origin().length() + t.origin().length());
+        if !(major > r_t
+            && r_t > rounding
+            && r_c > rounding
+            && (r_c - r_t).abs() > rounding
+            && rounding < self.this_approx_tol_3d
+            && sep > rounding
+            && axes_are_orthonormal(c.x_axis(), c.y_axis())
+            && axes_are_orthonormal(t.x_axis(), t.y_axis())
+            && axial.dot(around).abs() <= gamma(32)
+            && (sep - major).abs() <= rounding)
+        {
+            return Ok(None);
+        }
+        let s_t = if ((s_a + r_c) - r_t).abs() <= rounding {
+            1.0
+        } else if ((s_a - r_c) + r_t).abs() <= rounding {
+            -1.0
+        } else {
+            return Ok(None);
+        };
+        let p_star = t.origin() + v_rad + around * (s_t * r_t);
+        let e_x = axial;
+        let e_y = -v_rad / sep;
+        let e_z = -around * s_t;
+
+        let old = prev.crv_pos() - p_star;
+        let (old_x, old_y, old_z) = (old.dot(e_x), old.dot(e_y), old.dot(e_z));
+        if old_x.abs() <= rounding && old_y.abs() <= rounding && old_z.abs() <= rounding {
+            return Ok((self.curve_points.len() > 1).then_some(TacnodeStep::StopAtContact));
+        }
+        let z_max = if r_c > major {
+            crate::math::min2(
+                crate::math::min2(r_t, r_c),
+                r_c - crate::geom::vector3d::sqrt(r_c * r_c - major * major),
+            )
+        } else {
+            crate::math::min2(r_t, r_c)
+        };
+        let five_deg = 5.0 * (crate::math::PI / 180.0);
+        if prev.tangent_plane_angle_rad > five_deg || old_z <= 0.0 || old_z >= z_max {
+            return Ok(None);
+        }
+        let old_rho =
+            crate::geom::vector3d::sqrt(old_x * old_x + (major - old_y) * (major - old_y));
+        let cyl_err = (crate::geom::vector3d::sqrt(old_y * old_y + (old_z - r_c) * (old_z - r_c))
+            - r_c)
+            .abs();
+        let tor_err = (crate::geom::vector3d::sqrt(
+            (old_rho - major) * (old_rho - major) + (old_z - r_t) * (old_z - r_t),
+        ) - r_t)
+            .abs();
+        if cyl_err > self.this_approx_tol_3d || tor_err > self.this_approx_tol_3d {
+            return Ok(None);
+        }
+        let sigma = if old_rho >= major { 1.0 } else { -1.0 };
+        let tau = if old_y >= 0.0 { 1.0 } else { -1.0 };
+        let slope0 = 2.0
+            * major
+            * (sigma * crate::geom::vector3d::sqrt(2.0 * r_t)
+                + tau * crate::geom::vector3d::sqrt(2.0 * r_c));
+        if !slope0.is_finite() || slope0 <= rounding {
+            return Ok(None);
+        }
+        let d = prev.crv_deriv();
+        let d_x = d.dot(e_x);
+        if d_x.abs() <= 0.5 {
+            return Ok(None);
+        }
+        let x_new = old_x + d_x * step;
+        let at_star = x_new * old_x <= 0.0 || x_new.abs() <= rounding;
+        let (x, y, z, tangent) = if at_star {
+            (0.0, 0.0, 0.0, e_x * d_x.signum())
+        } else {
+            let x2 = x_new * x_new;
+            let s_max = crate::geom::vector3d::sqrt(z_max);
+            let eval = |s: f64| -> Option<(f64, f64, f64, f64)> {
+                let rad_c = 2.0 * r_c - s * s;
+                let rad_t = 2.0 * r_t - s * s;
+                if !(rad_c > 0.0 && rad_t > 0.0) {
+                    return None;
+                }
+                let sc = crate::geom::vector3d::sqrt(rad_c);
+                let st = crate::geom::vector3d::sqrt(rad_t);
+                let a_c = tau * s * sc;
+                let a_t = sigma * s * st;
+                let f = (a_t + a_c) * (2.0 * major + a_t - a_c) - x2;
+                let da_c = tau * (2.0 * r_c - 2.0 * s * s) / sc;
+                let da_t = sigma * (2.0 * r_t - 2.0 * s * s) / st;
+                let fp = 2.0 * (major + a_t) * da_t + 2.0 * (major - a_c) * da_c;
+                Some((f, fp, a_c, da_c))
+            };
+            let (mut lo, mut hi) = (0.0, s_max);
+            let Some((f_hi, _, _, _)) = eval(hi) else {
+                return Ok(None);
+            };
+            if f_hi <= 0.0 {
+                return Ok(None);
+            }
+            let mut s = crate::math::min2(x2 / slope0, 0.5 * s_max);
+            let mut solved = None;
+            for _ in 0..40 {
+                let Some((f, fp, a_c, da_c)) = eval(s) else {
+                    return Ok(None);
+                };
+                if f < 0.0 {
+                    lo = s;
+                } else {
+                    hi = s;
+                }
+                if f.abs() <= gamma(32) * (x2 + 1e-30) || (hi - lo) <= gamma(16) * (1.0 + s) {
+                    solved = Some((s, fp, a_c, da_c));
+                    break;
+                }
+                let cand = if fp > 0.0 {
+                    s - f / fp
+                } else {
+                    0.5 * (lo + hi)
+                };
+                s = if cand > lo && cand < hi {
+                    cand
+                } else {
+                    0.5 * (lo + hi)
+                };
+            }
+            let Some((s, fp, y, dy_ds)) = solved else {
+                return Ok(None);
+            };
+            if !fp.is_finite() || fp <= 0.0 {
+                return Ok(None);
+            }
+            let z = s * s;
+            let dy_dx = (2.0 * x_new / fp) * dy_ds;
+            let dz_dx = (2.0 * x_new / fp) * (2.0 * s);
+            let tangent = (e_x + e_y * dy_dx + e_z * dz_dx) * d_x.signum();
+            (x_new, y, z, tangent)
+        };
+        if tangent.dot(d) <= 0.0 {
+            return Ok(None);
+        }
+        let root = p_star + e_x * x + e_y * y + e_z * z;
+        let mut uvs = guess;
+        for ((s, domain), uv) in surfaces.into_iter().zip(self.uv_domains).zip(&mut uvs) {
+            let solve = self.surface(s).local_point_solve_0::<ObjectHandle>(
+                k,
+                &domain,
+                SolverOperation::Intersect,
+                root,
+                *uv,
+            )?;
+            if !solve.found || solve.solution.start.solution_value > rounding {
+                return Ok(None);
+            }
+            *uv = Point2::new(
+                solve.solution.start.param(0)?,
+                solve.solution.start.param(1)?,
+            );
+        }
+        let mut point = TsectPnt::zeroed();
+        point.point_type = IntersectionPointType::Singularity;
+        *point.crv_deriv_mut() = tangent;
+        self.compute_point_values(k, uvs, &mut point, Some(prev), None)?;
+        if !at_star {
+            point.point_type = IntersectionPointType::Crossing;
+        }
+        Ok(Some(TacnodeStep::Point(Box::new(point))))
     }
 
     /// Not upstream (#18488): where the trace stalls at its last point `at` (its step no
@@ -2136,8 +2807,10 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
         }
     }
 
-    // If we have a start point check for a closed curve situation
-    if let Some(sp) = v.intersector().start_point {
+    // If we have a start point check for a closed curve situation (not upstream: a boundary
+    // start point too)
+    let start_point = v.intersector().start_point;
+    if let Some(sp) = start_point.or_else(|| v.intersector().boundary_start) {
         // Don't check if we are only starting the curve
         if prev1 != Some(sp) {
             let p1 = need_prev()?;
@@ -2148,14 +2821,29 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
                 .curve_points
                 .get(n.saturating_sub(2))
                 .copied();
+            // Not upstream: a step that lands on the boundary start point is back at it. A
+            // curve that touches the boundary there is clipped to the boundary at the touch, so
+            // its step lands on the point exactly, and the span test leaves a span's ends out.
+            let landed = start_point.is_none() && {
+                let i = v.intersector();
+                let (a, b) = (i.point(sp)?, i.point(next)?);
+                let same_uv = |s: SrfIndex, d: usize| {
+                    let domain = i.uv_domains.get(d).map_or(0.0, Extent2d::max_dimension);
+                    a.uv_pos(s).distance(b.uv_pos(s)) < EFF_ZERO * (1.0 + domain)
+                };
+                a.crv_pos().distance(b.crv_pos()) < tol
+                    && same_uv(SrfIndex::First, 0)
+                    && same_uv(SrfIndex::Second, 1)
+            };
             if prev2 != Some(sp)
-                && is_point_on_tsect_curve(
-                    k,
-                    v.intersector().point(sp)?,
-                    v.intersector().point(p1)?,
-                    v.intersector().point(next)?,
-                    tol,
-                )?
+                && (landed
+                    || is_point_on_tsect_curve(
+                        k,
+                        v.intersector().point(sp)?,
+                        v.intersector().point(p1)?,
+                        v.intersector().point(next)?,
+                        tol,
+                    )?)
             {
                 // Have found loop around
                 update_tsect_point_with(v, k, p1, next, sp)?;
@@ -2275,6 +2963,14 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
 }
 
 // ---- callees ----------------------------------------------------------------------------------
+
+/// Result of [`SurfaceIntersector::step_on_torus_cylinder_tacnode`].
+enum TacnodeStep {
+    /// The previous point is already at the tacnode contact; stop tracing this half-branch.
+    StopAtContact,
+    /// The next analytic point along the current branch (at the contact or still on the branch).
+    Point(Box<TsectPnt>),
+}
 
 /// `surface.IsSingularity(uv, eSingDir)` (default tolerance): the plane override
 /// (never singular); other kinds run `SmSurface::IsSingularity`.
@@ -2788,6 +3484,28 @@ mod tests {
         assert!(si.clipped_by_through_point);
     }
 
+    /// A trace is on its extension once it has no given point left to reach (#30537): past
+    /// its last through point with no end point, or running back from its start.
+    #[test]
+    fn a_trace_is_on_its_extension_past_its_last_given_point() {
+        let k = &Kernel::default();
+        let (a, b) = two_planes();
+        let mut si = intersector(k, &a, &b);
+        let p0 = si.alloc_point(crossing(&si, 0.2, 0.0));
+        let th = si.alloc_point(crossing(&si, 0.4, -1.0));
+        let end = si.alloc_point(crossing(&si, 0.9, -1.0));
+        let next = si.alloc_point(crossing(&si, 0.6, 0.4));
+        si.add_point_to_curve(p0).expect("curve");
+        si.add_through_point(th).expect("through");
+        assert!(!si.on_extension(), "a through point ahead");
+        assert_eq!(si.test_point(&Kernel::default(), next).expect("test"), None);
+        assert!(si.on_extension(), "past the last through point");
+        si.end_point = Some(end);
+        assert!(!si.on_extension(), "an end point ahead");
+        si.extending_back = true;
+        assert!(si.on_extension(), "back from the start");
+    }
+
     /// A through point at v 0.03 against a span at v 0.98..1.08: (matched, next v, stored v).
     fn through_point_one_period_away(period: Option<f64>) -> (bool, f64, f64) {
         through_point_one_period_away_on(period, [0.98, 1.08])
@@ -3182,5 +3900,266 @@ mod tests {
             found.iter().all(|ivl| ivl.min() == 0.5 && ivl.max() < 1.0),
             "{found:?}"
         );
+    }
+
+    /// A plane whose top boundary is tangent to a torus's flat top circle meets the torus
+    /// along a curve that approaches that boundary quartically (`z = 25 - (y - 15)^4 / 2000`).
+    /// The trace must step cleanly through the tangency without stalling short and leaving an
+    /// open gap (#30927).
+    #[test]
+    fn grazing_plane_torus_intersection_traces_across_tangent_boundary() {
+        use crate::surface::torus::{Torus, TorusOptions};
+
+        let k = &Kernel::default();
+        let torus = Surface::from(
+            Torus::new(
+                k,
+                Point3::new(10.0, 15.0, 22.5),
+                Vec3::X,
+                Vec3::Y,
+                Extent2d::from_bounds(0.0, 0.0, 360.0, 360.0),
+                10.0,
+                2.5,
+                TorusOptions::default(),
+            )
+            .expect("torus"),
+        );
+        let plane = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 15.0),
+            Vec3::Y,
+            Vec3::Z,
+            Point2::new(20.0, 10.0),
+            &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+        ));
+        let tdom = torus.natural_uv_domain_with_nurb(k).expect("tdom");
+        let pdom = plane.natural_uv_domain_with_nurb(k).expect("pdom");
+        let sols = torus
+            .global_surface_intersect(k, &tdom, &plane, &pdom, [true, true], Some(1e-5), None)
+            .expect("ssi");
+        let crossing: Vec<_> = sols
+            .curves_3d
+            .iter()
+            .zip(&sols.curve_types)
+            .filter(|(_, &ty)| ty == TsectCurveType::Crossing)
+            .map(|(c, _)| c)
+            .collect();
+        assert!(!crossing.is_empty(), "expected crossing curves");
+        // Every interior crossing endpoint (away from the plane exit boundary y = 20) must
+        // pair up cleanly, leaving zero gap near the quartic tangency (0, 15, 25).
+        let mut interior_endpoints = Vec::new();
+        for c in &crossing {
+            let ivl = c.natural_interval();
+            for t in [ivl.min(), ivl.max()] {
+                let p = c.evaluate_point(k, t).expect("endpoint");
+                if (p.y - 20.0).abs() > 1e-5 {
+                    interior_endpoints.push(p);
+                }
+            }
+        }
+        let mut used = vec![false; interior_endpoints.len()];
+        for i in 0..interior_endpoints.len() {
+            if used[i] {
+                continue;
+            }
+            let mate = (i + 1..interior_endpoints.len()).find(|&j| {
+                !used[j] && interior_endpoints[i].distance(interior_endpoints[j]) <= 1e-5
+            });
+            assert!(
+                mate.is_some(),
+                "unpaired interior crossing endpoint {:?}; all interior endpoints: {interior_endpoints:?}",
+                interior_endpoints[i]
+            );
+            used[i] = true;
+            used[mate.expect("checked")] = true;
+        }
+        // The traced intersection must pass right through the quartic tangency (0, 15, 25).
+        let contact = Point3::new(0.0, 15.0, 25.0);
+        let min_dist = crossing
+            .iter()
+            .map(|c| {
+                let ivl = c.natural_interval();
+                let n: u32 = 200;
+                let best_i = (0..=n)
+                    .min_by(|&a, &b| {
+                        let ta =
+                            ivl.min() + (ivl.max() - ivl.min()) * (f64::from(a) / f64::from(n));
+                        let tb =
+                            ivl.min() + (ivl.max() - ivl.min()) * (f64::from(b) / f64::from(n));
+                        let da = c.evaluate_point(k, ta).expect("eval").distance(contact);
+                        let db = c.evaluate_point(k, tb).expect("eval").distance(contact);
+                        da.total_cmp(&db)
+                    })
+                    .expect("non-empty");
+                let mut lo = ivl.min()
+                    + (ivl.max() - ivl.min())
+                        * (f64::from(best_i.saturating_sub(1)) / f64::from(n));
+                let mut hi = ivl.min()
+                    + (ivl.max() - ivl.min()) * (f64::from((best_i + 1).min(n)) / f64::from(n));
+                for _ in 0..40 {
+                    let m1 = lo + (hi - lo) / 3.0;
+                    let m2 = hi - (hi - lo) / 3.0;
+                    let d1 = c.evaluate_point(k, m1).expect("eval").distance(contact);
+                    let d2 = c.evaluate_point(k, m2).expect("eval").distance(contact);
+                    if d1 < d2 {
+                        hi = m2;
+                    } else {
+                        lo = m1;
+                    }
+                }
+                c.evaluate_point(k, 0.5 * (lo + hi))
+                    .expect("eval")
+                    .distance(contact)
+            })
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            min_dist <= 1e-5,
+            "expected crossing curve to pass through tangency {contact:?}, min distance {min_dist}"
+        );
+    }
+
+    /// A perpendicular-axis cylinder whose extreme generator is internally tangent to a
+    /// torus's flat top or bottom circle (`r_c != r_t`) forms a tacnode where two smooth
+    /// crossing branches meet tangentially at `P*`. Both bottom-circle (`r_c > r_t`) and
+    /// top-circle (`r_c < r_t`) configurations must trace every branch cleanly into `P*`
+    /// without stalling short (#30927).
+    #[test]
+    fn torus_cylinder_tacnode_branches_meet_at_exact_contact() {
+        use crate::surface::cone::Cone;
+        use crate::surface::torus::{Torus, TorusOptions};
+
+        let k = &Kernel::default();
+        let cases = [
+            // Bottom-circle tangency with r_c > r_t (contact at (30, 0, 12.5))
+            (
+                "bottom r_c > r_t",
+                Point3::new(30.0, 12.5, 15.0),
+                12.5,
+                2.5,
+                Point3::new(17.5, 0.0, 20.0),
+                7.5,
+                22.5,
+                Point3::new(30.0, 0.0, 12.5),
+            ),
+            // Top-circle tangency with r_c < r_t (contact at (0, -10, 3))
+            (
+                "top r_c < r_t",
+                Point3::new(0.0, 0.0, 0.0),
+                10.0,
+                3.0,
+                Point3::new(-12.0, -10.0, 2.0),
+                1.0,
+                24.0,
+                Point3::new(0.0, -10.0, 3.0),
+            ),
+        ];
+        for (label, t_center, major, r_t, c_origin, r_c, c_height, contact) in cases {
+            let torus = Surface::from(
+                Torus::new(
+                    k,
+                    t_center,
+                    Vec3::X,
+                    Vec3::Y,
+                    Extent2d::from_bounds(0.0, 0.0, 360.0, 360.0),
+                    major,
+                    r_t,
+                    TorusOptions::default(),
+                )
+                .expect("torus"),
+            );
+            let mut cyl = Cone::new_cylinder_bounded(
+                c_origin,
+                Vec3::Y,
+                Vec3::Z,
+                r_c,
+                0.0,
+                360.0,
+                c_height,
+                false,
+                false,
+                false,
+            );
+            cyl.make_nurb(k).expect("cyl nurb");
+            let cyl = Surface::from(cyl);
+            let tdom = torus.natural_uv_domain_with_nurb(k).expect("tdom");
+            let cdom = cyl.natural_uv_domain_with_nurb(k).expect("cdom");
+            let sols = torus
+                .global_surface_intersect(k, &tdom, &cyl, &cdom, [true, true], Some(1e-5), None)
+                .expect("ssi");
+            let mut endpoints = Vec::new();
+            let mut contact_branches = std::collections::BTreeSet::new();
+            for (c, &ty) in sols.curves_3d.iter().zip(&sols.curve_types) {
+                if ty != TsectCurveType::Crossing {
+                    continue;
+                }
+                let ivl = c.natural_interval();
+                let p_start = c.evaluate_point(k, ivl.min()).expect("start");
+                let p_end = c.evaluate_point(k, ivl.max()).expect("end");
+                endpoints.push(p_start);
+                endpoints.push(p_end);
+                // Classify which of the four distinct half-branches meets `contact` using an
+                // interior sample near the contact end (axial sign + radial/lateral sign).
+                let sample_t = if p_start.distance(contact) <= 1e-5 {
+                    Some(ivl.min() + 0.1 * (ivl.max() - ivl.min()))
+                } else if p_end.distance(contact) <= 1e-5 {
+                    Some(ivl.max() - 0.1 * (ivl.max() - ivl.min()))
+                } else {
+                    None
+                };
+                if let Some(t) = sample_t {
+                    let pt = c.evaluate_point(k, t).expect("branch sample");
+                    let ax_sign = pt.x >= contact.x;
+                    // For r_c > r_t, the two crossing branches differ in rho vs major;
+                    // for r_c < r_t, they differ in y vs contact.y.
+                    let branch_sign = if r_c > r_t {
+                        let dx = pt.x - t_center.x;
+                        let dy = pt.y - t_center.y;
+                        (dx * dx + dy * dy) >= major * major
+                    } else {
+                        pt.y >= contact.y
+                    };
+                    contact_branches.insert((ax_sign, branch_sign));
+                }
+            }
+            let at_contact = endpoints
+                .iter()
+                .filter(|p| p.distance(contact) <= 1e-5)
+                .count();
+            assert_eq!(
+                at_contact, 4,
+                "{label}: expected 4 branch ends meeting at tacnode {contact:?}, got {at_contact}; endpoints: {endpoints:?}"
+            );
+            assert_eq!(
+                contact_branches.len(),
+                4,
+                "{label}: expected all 4 distinct half-branches meeting at {contact:?}, got {contact_branches:?}"
+            );
+            // Every remaining interior endpoint (away from the cylinder's axial end caps)
+            // must pair up (seam splits) with zero dangling truncated branch ends.
+            let x_min = c_origin.x;
+            let x_max = c_origin.x + c_height;
+            let rest: Vec<Point3> = endpoints
+                .into_iter()
+                .filter(|p| {
+                    p.distance(contact) > 1e-5
+                        && (p.x - x_min).abs() > 1e-5
+                        && (p.x - x_max).abs() > 1e-5
+                })
+                .collect();
+            let mut used = vec![false; rest.len()];
+            for i in 0..rest.len() {
+                if used[i] {
+                    continue;
+                }
+                let mate =
+                    (i + 1..rest.len()).find(|&j| !used[j] && rest[i].distance(rest[j]) <= 1e-5);
+                assert!(
+                    mate.is_some(),
+                    "{label}: dangling crossing endpoint {:?}; rest: {rest:?}",
+                    rest[i]
+                );
+                used[i] = true;
+                used[mate.expect("checked")] = true;
+            }
+        }
     }
 }

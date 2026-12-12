@@ -18,46 +18,14 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use serde::{Deserialize, Serialize};
 use solidcore_record::brep::Brep as Record;
 use solidcraft_smlib::CheckLevel;
 
 use crate::body::Body;
 use crate::{KernelError, Result};
 
-/// When SMLib's full check of a result runs during a model evaluation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Validation {
-    /// After every sweep, boolean and blend: a step whose result fails the check fails the
-    /// feature there (how every evaluation checked before the mode existed).
-    EachStep,
-    /// Once per feature: the steps inside a feature are not checked, and each body the feature
-    /// makes or changes is checked before it is kept, so a feature that makes a body the check
-    /// refuses still fails, with the check's reason.
-    #[default]
-    EachFeature,
-    /// Never (experimental): a body the check would refuse is kept.
-    Off,
-}
-
-impl Validation {
-    pub const ALL: [Validation; 3] = [Validation::EachStep, Validation::EachFeature, Validation::Off];
-
-    /// The mode's name: `each_step`, `each_feature` or `off` (as it is saved and sent).
-    pub fn id(self) -> &'static str {
-        match self {
-            Validation::EachStep => "each_step",
-            Validation::EachFeature => "each_feature",
-            Validation::Off => "off",
-        }
-    }
-
-    /// The mode named `id` ([`Validation::id`]), `None` for anything else.
-    pub fn parse(id: &str) -> Option<Validation> {
-        Validation::ALL.into_iter().find(|v| v.id() == id)
-    }
-}
+/// When a kernel's full check of a result runs during a model evaluation: kernel-api's value.
+pub use solidcraft_kernel_api::validation::Validation;
 
 /// One feature's work under a mode, shared with the worker threads it starts.
 #[derive(Debug)]
@@ -193,6 +161,8 @@ pub(crate) struct Unchecked {
     of: Of,
     /// The step, as its own refusal names it (`SMLib fillet`).
     what: String,
+    /// Exact identity of operand zero for a subtract, not an arbitrary Boolean.
+    pub(crate) cut_target: Option<usize>,
     /// The bodies the step combined (to name one that already fails the check): let go once the
     /// check takes them.
     operands: std::sync::Mutex<Option<Vec<Operand>>>,
@@ -237,7 +207,7 @@ impl Unchecked {
             crate::body::RecordCell::Held(h) => Of::Held(Arc::downgrade(h)),
             r => Of::Record(Arc::downgrade(r.arc())),
         };
-        Unchecked { of, what: what.to_string(), operands: std::sync::Mutex::new(Some(operands)) }
+        Unchecked { of, what: what.to_string(), cut_target: None, operands: std::sync::Mutex::new(Some(operands)) }
     }
 
     /// The step's operands, taken (once), when this is `record`'s.
@@ -278,9 +248,9 @@ pub(crate) fn check_decoded(what: &str, record: &Record) -> Result<DecodedCheck>
     let brep = match solidcraft_smlib::Brep::from_record(record, true) {
         Ok(b) => b,
         Err(solidcraft_smlib::Error::Record(u)) => return Ok(DecodedCheck::Refused(u.to_string())),
-        Err(e) => return Err(KernelError::smlib(format!("{what}: re-import"), e)),
+        Err(e) => return Err(crate::smlib_error(format!("{what}: re-import"), e)),
     };
-    brep.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib(format!("{what}: check"), e))
+    brep.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e))
 }
 
 /// [`check_decoded`] of `body`'s record, on the form [`Body::smlib`] keeps for the operations
@@ -293,8 +263,8 @@ fn check_imported(what: &str, body: &Body) -> Result<DecodedCheck> {
     if let Some(held) = held_check(body) {
         return held;
     }
-    match body.smlib().and_then(|b| b.try_clone().map_err(|e| KernelError::smlib("SMLib copy", e))) {
-        Ok(copy) => copy.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib(format!("{what}: check"), e)),
+    match body.smlib().and_then(|b| b.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))) {
+        Ok(copy) => copy.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e)),
         Err(_) => check_decoded(what, body.record()),
     }
 }
@@ -384,7 +354,7 @@ fn test_names(text: &str) -> Option<Vec<&str>> {
         if line.ends_with("failed tests:") || line.ends_with("failed test:") {
             continue;
         }
-        let end = [line.find(" ("), line.find(" [owner")].into_iter().flatten().min().unwrap_or(line.len());
+        let end = [line.find(" ("), line.find(" [owner"), line.find(" [edge")].into_iter().flatten().min().unwrap_or(line.len());
         let name = line.get(..end)?.trim_end();
         name.contains("::Test #").then_some(())?;
         names.push(name);
@@ -480,6 +450,46 @@ fn changed_entities_from_history(body: &Body) -> Option<(Vec<usize>, Vec<usize>)
     Some((changed_faces, changed_edges))
 }
 
+/// The original target face at the failing UV trim. The message test is only
+/// a cheap gate for the second check; edge identity never comes from its text.
+pub(crate) fn grazing_cut_face(
+    body: &Body,
+    detail: &str,
+    checks: &[solidcraft_smlib::Result<solidcraft_smlib::CheckReport>],
+    target_faces: usize,
+    tool_faces: usize,
+) -> Option<usize> {
+    use crate::history::{EdgeOrigin, FaceOrigin};
+    let [a, b] = checks else { return None };
+    if ![a, b].into_iter().all(|c| c.as_ref().is_ok_and(|r| r.is_valid())) {
+        return None;
+    }
+    let names = test_names(detail)?;
+    if !matches!(names.as_slice(), [name] if matches_named_test(name, &["SmBSplineCurve::Test #13 Bad CurveCusp"])) {
+        return None;
+    }
+    let history = body.history()?;
+    if history.operands != 2 {
+        return None;
+    }
+    let (decoded, order) = solidcore_ops::Body::from_record(body.record(), true).ok()?;
+    let edge = decoded.tight_uv_trim_edge(&order).ok()??;
+    let [EdgeOrigin::Meet { a, b }] = history.edges.get(edge)?.origins.as_slice() else { return None };
+    let (face, tool) = match (a.single()?, b.single()?) {
+        (FaceOrigin::Face { operand: 0, face }, FaceOrigin::Face { operand: 1, face: tool })
+        | (FaceOrigin::Face { operand: 1, face: tool }, FaceOrigin::Face { operand: 0, face }) => (face, tool),
+        _ => return None,
+    };
+    (face < target_faces && tool < tool_faces).then_some(face)
+}
+
+pub(crate) fn cut_refusal(detail: String, face: Option<(usize, usize)>) -> KernelError {
+    match face {
+        Some((target_id, face)) => KernelError::GrazingCut { detail, target_id, face },
+        None => KernelError::Failed(detail),
+    }
+}
+
 /// Locality-verified waiver for pre-existing `Bad CurveCusp` warnings carried over on untouched
 /// faces/edges of an imported operand: returns `true` only when [`inherited_curve_cusps_only`]
 /// holds AND [`failing_check_local`] confirms zero check failures on every face and edge created
@@ -501,6 +511,117 @@ pub(crate) fn inherited_untouched_curve_cusps(
     matches!(failing_check_local(body, &changed_faces, &changed_edges), Ok(None))
 }
 
+/// SMLib's warning-level tests of a B-spline curve: each is labelled a warning in SMLib's own
+/// table (`SmBSplineCurve`'s "Warn …" and "… Warning: …" labels, `solidcore-kernel`
+/// `geom/assert_array/labels.rs`), or says how the curve is stored ([`STORAGE_TESTS`]). They
+/// say a curve has a near-kink, a slow or zero-speed point or repeated control points: its
+/// shape is still a valid edge, as other kernels take it (solidcore#3653). Test #9 and #10
+/// (`ERROR: Curve kinks back on itself`) are not here.
+const WARNING_TESTS: &[&str] = &[
+    "SmBSplineCurve::Test #3 Warn Coincident CPts",
+    "SmBSplineCurve::Test #4 Warn Coincident CPts",
+    "SmBSplineCurve::Test #5 Bad SpeedPt",
+    "SmBSplineCurve::Test #6 Bad SpeedPt",
+    "SmBSplineCurve::Test #7 Bad CurveKink",
+    "SmBSplineCurve::Test #8 Bad CurveKink",
+    "SmBSplineCurve::Test #11 Bad SpeedPt",
+    "SmBSplineCurve::Test #12 Bad SpeedPt",
+    "SmBSplineCurve::Test #13 Bad CurveCusp",
+    "SmBSplineCurve::Test #14 Bad CurveCusp",
+    "SmBSplineCurve::Test #15 Bad Repeated CPts",
+    "SmPolarConversion::Test #3 Angles",
+];
+
+/// Whether `detail`, the check of a step's result, fails only [`WARNING_TESTS`], each of which
+/// an operand's check (`operands`, as [`refuses`] takes them) already fails, and every operand
+/// check ran. An operand that passes the check never gets here: the waiver only ever applies
+/// to a part that came in with the warnings (an imported part), never to a valid one.
+fn inherited_warnings_only(detail: &str, operands: &[solidcraft_smlib::Result<solidcraft_smlib::CheckReport>]) -> bool {
+    let Some(names) = test_names(detail).filter(|n| !n.is_empty()) else { return false };
+    let Ok(checks) = operands.iter().map(|c| c.as_ref()).collect::<std::result::Result<Vec<_>, _>>() else { return false };
+    let had: Vec<&str> = checks.iter().filter_map(|c| test_names(&c.text)).flatten().collect();
+    names.iter().all(|n| matches_named_test(n, WARNING_TESTS) && had.contains(n))
+}
+
+/// Waiver for warning-level curve tests ([`WARNING_TESTS`]) a part came in with (solidcore#3653):
+/// `true` only when the result fails nothing but warnings its operands already fail
+/// ([`inherited_warnings_only`]) AND the faces and edges the operation created or modified (its
+/// [`crate::history::History`]) fail no warning more often than the faces and edges of the
+/// operands (`operands`, in the history's operand order) they came from. A face trimmed beside a
+/// warned edge keeps that edge's warnings, which it had; a curve the step made (where faces meet,
+/// a round's rails, a curve it split in two) is held to the full check, as on a valid part.
+/// Without exact history nothing is waived.
+pub(crate) fn inherited_untouched_warnings(
+    body: &Body,
+    detail: &str,
+    checks: &[solidcraft_smlib::Result<solidcraft_smlib::CheckReport>],
+    operands: &[&Body],
+) -> bool {
+    use crate::history::{EdgeOrigin, FaceOrigin};
+    if !inherited_warnings_only(detail, checks) {
+        return false;
+    }
+    let (Some(history), Some((changed_faces, changed_edges))) = (body.history(), changed_entities_from_history(body)) else {
+        return false;
+    };
+    let made = match failing_check_local(body, &changed_faces, &changed_edges) {
+        Ok(None) => return true,
+        Ok(Some(made)) => made,
+        Err(_) => return false,
+    };
+    // What the changed entities came from, operand by operand.
+    let mut from: Vec<(Vec<usize>, Vec<usize>)> = vec![(Vec::new(), Vec::new()); operands.len()];
+    for f in &changed_faces {
+        for o in history.faces.get(*f).map(|f| f.origins.as_slice()).unwrap_or_default() {
+            if let FaceOrigin::Face { operand, face } | FaceOrigin::Offset { operand, face } = *o
+                && let Some((faces, _)) = from.get_mut(operand)
+            {
+                faces.push(face);
+            }
+        }
+    }
+    for e in &changed_edges {
+        for o in history.edges.get(*e).map(|e| e.origins.as_slice()).unwrap_or_default() {
+            if let EdgeOrigin::Edge { operand, edge } = *o
+                && let Some((_, edges)) = from.get_mut(operand)
+            {
+                edges.push(edge);
+            }
+        }
+    }
+    let mut had: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (operand, (mut faces, mut edges)) in operands.iter().zip(from) {
+        faces.sort_unstable();
+        faces.dedup();
+        edges.sort_unstable();
+        edges.dedup();
+        if faces.is_empty() && edges.is_empty() {
+            continue;
+        }
+        match failing_check_local(operand, &faces, &edges) {
+            Ok(Some(f)) => f.tests.into_iter().for_each(|t| *had.entry(t.name).or_insert(0) += t.times),
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+    }
+    made.tests.iter().all(|t| matches_named_test(&t.name, WARNING_TESTS) && t.times <= had.get(&t.name).copied().unwrap_or(0))
+}
+
+/// Whether a step whose result SMLib's check refuses with `detail` takes it anyway: the result
+/// fails only what its operands (`checks`, as [`refuses`] takes them) already fail and the step
+/// did not make ([`inherited`], [`inherited_untouched_curve_cusps`],
+/// [`inherited_untouched_warnings`]). `body` is the result with its history, when there is one,
+/// and `operands` the bodies it was made from, in its history's order.
+pub(crate) fn accepts_inherited(
+    body: Option<&Body>,
+    detail: &str,
+    checks: &[solidcraft_smlib::Result<solidcraft_smlib::CheckReport>],
+    operands: &[&Body],
+) -> bool {
+    inherited(detail, checks)
+        || body.is_some_and(|b| inherited_untouched_curve_cusps(b, detail, checks) || inherited_untouched_warnings(b, detail, checks, operands))
+}
+
 /// Whether `err` is a step refusal caused solely by SMLib's check rejecting the result while
 /// every input operand passed SMLib's check (the operation itself succeeded).
 pub fn is_result_only_check_refusal(err: &KernelError) -> bool {
@@ -516,13 +637,14 @@ pub fn check_kept(body: &Body) -> Result<()> {
         return Ok(());
     }
     match body.unchecked.as_deref().and_then(|u| u.take(&body.record).map(|o| (u, o))) {
-        Some((u, operands)) => verdict(&u.what, Some(body), check_imported(&u.what, body), &operands),
-        None if body.held_body().is_some() => verdict("SMLib", Some(body), check_imported("SMLib", body), &[]),
+        Some((u, operands)) => verdict(&u.what, Some(body), check_imported(&u.what, body), &operands, u.cut_target),
+        None if body.held_body().is_some() => verdict("SMLib", Some(body), check_imported("SMLib", body), &[], None),
         None => verdict(
             "SMLib",
             Some(body),
-            body.smlib()?.check(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib("SMLib: check", e)),
+            body.smlib()?.check(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error("SMLib: check", e)),
             &[],
+            None,
         ),
     }
 }
@@ -535,17 +657,31 @@ pub fn kept_check_intact(body: &Body) -> bool {
 }
 
 /// What [`check_kept`] makes of SMLib's check of what step `what` made of `operands`.
-fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operands: &[Operand]) -> Result<()> {
+fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operands: &[Operand], cut_target: Option<usize>) -> Result<()> {
     match check? {
         DecodedCheck::Valid => Ok(()),
         DecodedCheck::Refused(detail) => {
             let checks: Vec<_> =
                 operands.iter().map(|o| solidcraft_smlib::Brep::from_record(o.record(), true).and_then(|s| s.check_owned(CheckLevel::All))).collect();
-            if inherited(&detail, &checks) || body.is_some_and(|b| inherited_untouched_curve_cusps(b, &detail, &checks)) {
+            // The operands as bodies, made only for a result that fails no more than warnings.
+            let bodies = || operands.iter().filter_map(|o| Body::from_record((**o.record()).clone()).ok()).collect::<Vec<_>>();
+            let accepted = inherited(&detail, &checks)
+                || (inherited_warnings_only(&detail, &checks) || inherited_curve_cusps_only(&detail, &checks)) && {
+                    let bodies = bodies();
+                    let refs: Vec<&Body> = bodies.iter().collect();
+                    refs.len() == operands.len() && accepts_inherited(body, &detail, &checks, &refs)
+                };
+            if accepted {
                 return Ok(());
             }
+            let face = cut_target.and_then(|id| {
+                let [target, tool] = operands else { return None };
+                let body = body?;
+                grazing_cut_face(body, &detail, &checks, target.record().faces.len(), tool.record().faces.len()).map(|face| (id, face))
+            });
             let detail = with_fold_note(&detail, &checks);
-            Err(KernelError::Failed(format!("{what}: {}: {detail}", refuses(checks.into_iter()))))
+            let detail = format!("{what}: {}: {detail}", refuses(checks.into_iter()));
+            Err(cut_refusal(detail, face))
         }
     }
 }
@@ -561,9 +697,127 @@ pub fn failing_check(body: &Body) -> Result<Option<CheckFailure>> {
     if body.is_mesh() || body.smlib_refusal().is_some() {
         return Ok(None);
     }
-    let copy = body.smlib()?.try_clone().map_err(|e| KernelError::smlib("SMLib copy", e))?;
-    let check = copy.check_owned(solidcraft_smlib::CheckLevel::All).map_err(|e| KernelError::smlib("SMLib's check", e))?;
-    Ok(CheckFailure::of(&check))
+    // Known already, unless the work is stopped: a stopped check says so, as it always has.
+    if !solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
+        && let Some(known) = known_check(body)
+    {
+        return Ok(check_failure_of(&known));
+    }
+    let copy = body.smlib()?.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))?;
+    let check = copy.check_owned(solidcraft_smlib::CheckLevel::All).map_err(|e| crate::smlib_error("SMLib's check", e))?;
+    let failure = check_failure_of(&check);
+    know(body, |k| k.check = Some(check));
+    Ok(failure)
+}
+
+/// What is known of a body's record, made once and shared by the body's clones
+/// ([`Body::known`]): SMLib's whole check of it ([`failing_check`]) and the heals tried on it that
+/// kept nothing (`crate::tolerance_heal`). The check is a function of the record, and each heal of
+/// the record and the check it decides on ([`Heal::on`]), so what one caller found the next takes
+/// instead of running it again: the import checks and heals a part, and Repair Part, which runs
+/// the same heals on the same part, answers at once (solidcore#3653). A check or heal that was
+/// stopped or failed inside the kernel leaves nothing known.
+#[derive(Debug, Default)]
+pub(crate) struct Known {
+    /// SMLib's check of the body ([`failing_check`]).
+    pub(crate) check: Option<solidcraft_smlib::CheckReport>,
+    /// Heals tried on this record that kept nothing.
+    pub(crate) tried: Tried,
+    /// Bad-gap repairs tried on this record that kept nothing: the gap (its bits), the check it
+    /// decided on ([`decided_on`]), and what the repair refused, or the error it gave.
+    pub(crate) gaps: Vec<(u64, Option<CheckFailure>, Result<Vec<String>>)>,
+}
+
+/// Heals tried on a record that kept nothing ([`Known::tried`]): each `None` when not tried,
+/// else how it ended and the check it decided on, which a second try on that check gives again.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Tried {
+    /// The tolerance heal (`crate::heal_tolerance_defects`).
+    pub(crate) tolerance: Option<Heal>,
+    /// The curve-cusp heal (`crate::heal_curve_cusps`).
+    pub(crate) cusps: Option<Heal>,
+    /// The periodic-seam heal.
+    pub(crate) seams: Option<Heal>,
+    /// Repair Part's turn of a closed solid that faces inward (it was not turned).
+    pub(crate) outward: bool,
+}
+
+/// A heal tried on a record that kept nothing ([`Tried`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Heal {
+    pub(crate) untaken: Untaken,
+    /// The check it decided on ([`decided_on`]; `None`: the body's own): a heal decides by the
+    /// check its caller gives, so it answers again only a caller deciding on the same one.
+    pub(crate) on: Option<CheckFailure>,
+}
+
+/// How a heal that kept nothing ended ([`Tried`]): with nothing it could prove better, or with the
+/// error it gave (it could not run on the record). A heal that was stopped, or failed inside the
+/// kernel, is not known: it is run again.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Untaken {
+    NotKept,
+    Failed(KernelError),
+}
+
+impl Untaken {
+    /// How the heal that gave `r` ended, when it kept nothing and a second try gives the same.
+    pub(crate) fn of<T>(r: &Result<Option<T>>) -> Option<Untaken> {
+        match r {
+            Ok(None) => Some(Untaken::NotKept),
+            Ok(Some(_)) | Err(KernelError::Heal(crate::HealFailure::Stopped) | KernelError::Internal(_)) => None,
+            Err(e) => Some(Untaken::Failed(e.clone())),
+        }
+    }
+
+    /// What the heal gave when it ended so.
+    pub(crate) fn again<T>(&self) -> Result<Option<T>> {
+        match self {
+            Untaken::NotKept => Ok(None),
+            Untaken::Failed(e) => Err(e.clone()),
+        }
+    }
+}
+
+/// The SMLib check of `body` already known ([`Known::check`]).
+pub(crate) fn known_check(body: &Body) -> Option<solidcraft_smlib::CheckReport> {
+    body.known.lock().ok().and_then(|k| k.check.clone())
+}
+
+/// The check a heal of `body` given `own` decides on, as [`Heal::on`] keeps it: `None` for the
+/// body's own check (`own` not given, or the check known of its record), else `own`.
+pub(crate) fn decided_on(body: &Body, own: Option<&CheckFailure>) -> Option<CheckFailure> {
+    own.filter(|own| known_check(body).and_then(|k| check_failure_of(&k)).as_ref() != Some(*own)).cloned()
+}
+
+/// The heals already tried on `body`'s record that kept nothing ([`Known::tried`]).
+pub(crate) fn tried(body: &Body) -> Tried {
+    body.known.lock().map(|k| k.tried.clone()).unwrap_or_default()
+}
+
+/// What the bad-gap repair at `gap` deciding on `on` refused on `body`'s record (or why it
+/// could not run), when it was tried so and kept nothing ([`Known::gaps`]).
+pub(crate) fn tried_gap(body: &Body, gap: f64, on: &Option<CheckFailure>) -> Option<Result<Vec<String>>> {
+    let known = body.known.lock().ok()?;
+    known.gaps.iter().find(|(g, c, _)| *g == gap.to_bits() && c == on).map(|(_, _, refused)| refused.clone())
+}
+
+/// Whether what a heal of `body` just found is the record's for good, so it may be kept
+/// ([`Known::tried`]): the work was not stopped or cancelled, and the body's solidcore-ops form,
+/// which every heal starts from, was made or refused for good ([`Body::ops_settled`]), not left
+/// unmade by a conversion stopped part way.
+pub(crate) fn settled(body: &Body) -> bool {
+    !solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) && !crate::watch::cancelled() && body.ops_settled()
+}
+
+/// Record what was found of `body`'s record ([`Known`]).
+pub(crate) fn know(body: &Body, f: impl FnOnce(&mut Known)) {
+    if body.held_body().is_some() {
+        return;
+    }
+    if let Ok(mut k) = body.known.lock() {
+        f(&mut k);
+    }
 }
 
 /// [`failing_check`] of only some of the body's entities (indices in its record): the faces
@@ -591,82 +845,52 @@ pub(crate) fn failing_check_local(body: &Body, faces: &[usize], edges: &[usize])
         Some((at(faces, &o.faces)?, at(edges, &o.edges)?))
     });
     let Some((faces, edges)) = numbered else { return failing_check(body) };
-    let check = brep.check_local(&faces, &edges, CheckLevel::All).map_err(|e| KernelError::smlib("SMLib's check", e))?;
-    Ok(CheckFailure::of(&check))
+    let check = brep.check_local(&faces, &edges, CheckLevel::All).map_err(|e| crate::smlib_error("SMLib's check", e))?;
+    Ok(check_failure_of(&check))
 }
 
-/// What SMLib's check failed in a body: how many tests failed, and each test that failed, where
-/// the check reports it (its site: the test's number and name, and the kind of entity it failed
-/// on), with how many times. Shown in a line ([`std::fmt::Display`]): `3 failed tests: SmEdge::Test
-/// #7 Bad Edge Length: less than edge tolerance (×2); SmLoop::Test #2 Bad Loop Orient`, in the
-/// order the check first reported them. Each failure's own values stay in the check's text.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckFailure {
-    /// Failed tests, as the check counts them.
-    pub failures: usize,
-    /// The tests that failed, each once, in the order the check first reported them.
-    pub tests: Vec<FailedTest>,
-}
+/// What SMLib's check failed in a body, shown in a line: the interface's.
+pub use solidcraft_kernel_api::{CheckFailure, FailedTest};
 
-/// One test SMLib's check failed: its site in the check.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FailedTest {
-    /// The test as the check names it (`SmEdge::Test #7 Bad Edge Length: less than edge
-    /// tolerance`), without the values of each failure.
-    pub name: String,
-    /// The test's number (`7`), when the check gives one.
-    pub number: Option<u32>,
-    /// The kinds of entity it failed on (`SmVertex`), each once, when the check names them.
-    pub owners: Vec<String>,
-    /// How many times it failed.
-    pub times: usize,
-}
-
-impl CheckFailure {
-    /// The failure `check` reports, `None` when it passes.
-    pub fn of(check: &solidcraft_smlib::CheckReport) -> Option<CheckFailure> {
-        if check.is_valid() {
-            return None;
-        }
-        let mut tests: Vec<FailedTest> = Vec::new();
-        // "AssertValid skipped" says why the second half of the check did not run: not a test failed.
-        for line in check.text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("AssertValid skipped")) {
-            // The test's name ends where its values or its owner start.
-            let name =
-                [line.find(" ("), line.find(" [owner")].into_iter().flatten().min().map_or(line, |end| line.get(..end).unwrap_or(line)).trim_end();
-            let owner = line.rsplit_once("[owner ").and_then(|(_, rest)| rest.strip_suffix(']')).map(str::trim).filter(|o| !o.is_empty());
-            let i = match tests.iter().position(|t| t.name == name) {
-                Some(i) => i,
-                None => {
-                    let number = name.split_once("Test #").and_then(|(_, rest)| {
-                        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-                        digits.parse().ok()
-                    });
-                    tests.push(FailedTest { name: name.to_string(), number, owners: Vec::new(), times: 0 });
-                    tests.len() - 1
-                }
-            };
-            if let Some(t) = tests.get_mut(i) {
-                t.times += 1;
-                if let Some(owner) = owner.filter(|o| !t.owners.iter().any(|known| known == o)) {
-                    t.owners.push(owner.to_string());
-                }
+/// The failure `check` reports, `None` when it passes.
+pub fn check_failure_of(check: &solidcraft_smlib::CheckReport) -> Option<CheckFailure> {
+    if check.is_valid() {
+        return None;
+    }
+    let mut tests: Vec<FailedTest> = Vec::new();
+    // "AssertValid skipped" says why the second half of the check did not run: not a test failed.
+    for line in check.text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("AssertValid skipped")) {
+        // The test's name ends where its values or its owner start.
+        let name = [line.find(" ("), line.find(" [owner"), line.find(" [edge")]
+            .into_iter()
+            .flatten()
+            .min()
+            .map_or(line, |end| line.get(..end).unwrap_or(line))
+            .trim_end();
+        let owner = line.rsplit_once("[owner ").and_then(|(_, rest)| rest.split_once(']')).map(|(owner, _)| owner.trim()).filter(|o| !o.is_empty());
+        let edge = line.rsplit_once("[edge ").and_then(|(_, rest)| rest.split_once(']')).and_then(|(n, _)| n.trim().parse::<u32>().ok());
+        let i = match tests.iter().position(|t| t.name == name) {
+            Some(i) => i,
+            None => {
+                let number = name.split_once("Test #").and_then(|(_, rest)| {
+                    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                    digits.parse().ok()
+                });
+                tests.push(FailedTest { name: name.to_string(), number, owners: Vec::new(), edges: Vec::new(), times: 0 });
+                tests.len() - 1
+            }
+        };
+        if let Some(t) = tests.get_mut(i) {
+            t.times += 1;
+            if let Some(owner) = owner.filter(|o| !t.owners.iter().any(|known| known == o)) {
+                t.owners.push(owner.to_string());
+            }
+            if let Some(edge) = edge.filter(|e| !t.edges.contains(e)) {
+                t.edges.push(edge);
             }
         }
-        Some(CheckFailure { failures: check.failures, tests })
     }
-}
-
-impl std::fmt::Display for CheckFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = if self.failures == 1 { "" } else { "s" };
-        write!(f, "{} failed test{s}: ", self.failures)?;
-        for (i, t) in self.tests.iter().enumerate() {
-            let sep = if i == 0 { "" } else { "; " };
-            if t.times > 1 { write!(f, "{sep}{} (×{})", t.name, t.times)? } else { write!(f, "{sep}{}", t.name)? }
-        }
-        Ok(())
-    }
+    Some(CheckFailure { failures: check.failures, tests })
 }
 
 /// [`check_kept`] of a body, ready to run on another thread ([`detach_kept`]), under the token
@@ -678,7 +902,7 @@ enum Kept {
     Nothing,
     /// A step's result, taken with its operands: a clone of the body, which shares its record and
     /// the SMLib form made from it ([`check_imported`]).
-    Step { what: String, body: Box<Body>, operands: Vec<Operand> },
+    Step { what: String, body: Box<Body>, operands: Vec<Operand>, cut_target: Option<usize> },
     /// A copy of the body's SMLib form, made when the check was detached.
     Copy(Box<Result<solidcraft_smlib::Brep>>),
 }
@@ -693,13 +917,13 @@ pub fn detach_kept(body: &Body) -> KeptCheck {
         return KeptCheck(Kept::Nothing, stop);
     }
     if let Some((u, operands)) = body.unchecked.as_deref().and_then(|u| u.take(&body.record).map(|o| (u, o))) {
-        return KeptCheck(Kept::Step { what: u.what.clone(), body: Box::new(body.clone()), operands }, stop);
+        return KeptCheck(Kept::Step { what: u.what.clone(), body: Box::new(body.clone()), operands, cut_target: u.cut_target }, stop);
     }
     // Another kernel's body does not change: its kernel checks it when the check runs.
     if body.held_body().is_some() {
-        return KeptCheck(Kept::Step { what: "SMLib".to_string(), body: Box::new(body.clone()), operands: Vec::new() }, stop);
+        return KeptCheck(Kept::Step { what: "SMLib".to_string(), body: Box::new(body.clone()), operands: Vec::new(), cut_target: None }, stop);
     }
-    KeptCheck(Kept::Copy(Box::new(body.smlib().and_then(|b| b.try_clone().map_err(|e| KernelError::smlib("SMLib copy", e))))), stop)
+    KeptCheck(Kept::Copy(Box::new(body.smlib().and_then(|b| b.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))))), stop)
 }
 
 impl KeptCheck {
@@ -715,12 +939,13 @@ impl Kept {
         match self {
             Kept::Nothing => Ok(()),
             // Both branches own the SMLib form they check: the work's token stops them.
-            Kept::Step { what, body, operands } => verdict(&what, Some(&body), check_imported(&what, &body), &operands),
+            Kept::Step { what, body, operands, cut_target } => verdict(&what, Some(&body), check_imported(&what, &body), &operands, cut_target),
             Kept::Copy(copy) => verdict(
                 "SMLib",
                 None,
-                (*copy)?.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| KernelError::smlib("SMLib: check", e)),
+                (*copy)?.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error("SMLib: check", e)),
                 &[],
+                None,
             ),
         }
     }
@@ -782,7 +1007,7 @@ mod tests {
                 t.number.map(|n| n.to_string()),
                 t.name.split_once("Test #").map(|(_, r)| r.chars().take_while(char::is_ascii_digit).collect())
             );
-            assert!(t.owners.iter().all(|o| lines.iter().any(|l| l.starts_with(&t.name) && l.ends_with(&format!("[owner {o}]")))), "{t:?}");
+            assert!(t.owners.iter().all(|o| lines.iter().any(|l| l.starts_with(&t.name) && l.contains(&format!("[owner {o}]")))), "{t:?}");
         }
         assert!(failure.to_string().starts_with(&format!("{} failed test", report.failures)), "{failure}");
         assert_eq!(failing_check(&good).unwrap(), None, "the box passes");
@@ -830,6 +1055,33 @@ mod tests {
             !inherited(&detail(spline), &[Ok(report(spline)), Err(solidcraft_smlib::Error::Argument)]),
             "an operand whose check could not run refuses, whatever the other one fails"
         );
+    }
+
+    /// A check line that carries only an edge tag (no values, no owner) still gives the plain test name.
+    #[test]
+    fn a_line_tagged_with_an_edge_gives_the_plain_test_name() {
+        let names = test_names("1 failed test:\nSmEdge::Test #61 Valid: Bad Edge [edge 7]").expect("a test line");
+        assert_eq!(names, ["SmEdge::Test #61 Valid: Bad Edge"]);
+    }
+
+    #[test]
+    fn a_failed_test_on_an_edge_keeps_its_owner_and_counts_with_the_others() {
+        let line = |edge: u32| {
+            format!(
+                "SmEdge::Test #61 Valid: Bad Edge fails pE->ValidateGeometry(FALSE) check [owner SmEdge] [edge {edge}]
+"
+            )
+        };
+        let check = solidcraft_smlib::CheckReport { failures: 2, text: line(4) + &line(17) };
+        let failure = check_failure_of(&check).unwrap();
+        assert_eq!(failure.tests.len(), 1, "{failure:?}");
+        let test = &failure.tests[0];
+        assert_eq!((test.number, test.times, test.owners.as_slice()), (Some(61), 2, &["SmEdge".to_string()][..]));
+        assert_eq!(test.name, "SmEdge::Test #61 Valid: Bad Edge fails pE->ValidateGeometry(FALSE) check");
+        assert_eq!(test.edges, [4, 17]);
+        assert!(failure.to_string().ends_with("(×2) on edges 4, 17"), "{failure}");
+        let many = solidcraft_smlib::CheckReport { failures: 10, text: (0..10).map(line).collect() };
+        assert!(check_failure_of(&many).unwrap().to_string().ends_with("(×10) on edges 0, 1, 2, 3, 4, 5, 6, 7 and 2 more"));
     }
 
     #[test]
@@ -1220,5 +1472,161 @@ mod tests {
             !inherited_untouched_curve_cusps(&joined, &detail(cusp14), &[Ok(report("")), Ok(report(""))]),
             "new cusp not present on operands must be refused"
         );
+    }
+
+    /// A box whose edge along x runs on a B-spline that stops at its middle (a double interior
+    /// knot with three equal control points there: zero speed, SMLib's warnings `#6 Bad SpeedPt`
+    /// and `#15 Bad Repeated CPts`), its shape still the straight edge, as an imported part's
+    /// curves come (solidcore#3653).
+    fn box_with_a_slow_edge() -> Body {
+        use solidcore_record::Vec3;
+        use solidcore_record::brep::{Curve, Curve2, Loop, Surface};
+        let mut rec = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap().record().clone();
+        let (ei, a, b, [t0, t1]) = rec
+            .edges
+            .iter()
+            .enumerate()
+            .find_map(|(i, e)| match e.curve {
+                Curve::Line { start, end } if (start[0] - end[0]).abs() > 5.0 => Some((i as u32, start, end, e.interval)),
+                _ => None,
+            })
+            .expect("an edge along x");
+        let at = |s: f64| [a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1]), a[2] + s * (b[2] - a[2])];
+        let tm = 0.5 * (t0 + t1);
+        rec.edges[ei as usize].curve =
+            Curve::Spline { knots: vec![t0, t0, t0, tm, tm, t1, t1, t1], points: vec![at(0.0), at(0.5), at(0.5), at(0.5), at(1.0)] };
+        for face in &mut rec.faces {
+            let Surface::Plane { origin, u_axis, v_axis } = face.surface else { continue };
+            let uv = |p: [f64; 3]| {
+                let d = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+                [d[0] * u_axis[0] + d[1] * u_axis[1] + d[2] * u_axis[2], d[0] * v_axis[0] + d[1] * v_axis[1] + d[2] * v_axis[2]]
+            };
+            for l in &mut face.loops {
+                let Loop::Edges { edges } = l else { continue };
+                for oe in edges.iter_mut().filter(|oe| oe.edge == ei) {
+                    oe.pcurve = Curve2::Spline {
+                        knots: vec![t0, t0, t0, tm, tm, t1, t1, t1],
+                        points: vec![uv(at(0.0)), uv(at(0.5)), uv(at(0.5)), uv(at(0.5)), uv(at(1.0))],
+                    };
+                }
+            }
+        }
+        Body::from_record(rec).unwrap()
+    }
+
+    /// solidcore#3653: a part that comes in failing only SMLib's warning-level curve tests can be
+    /// cut where those curves are not: the cut's result keeps the warnings on the edge it never
+    /// touched and is taken, under each mode that checks. A warning no operand had is the step's
+    /// own and still refuses, so a valid part's refusals are unchanged (an operand that passes the
+    /// check has no warnings to carry).
+    #[test]
+    fn a_part_failing_only_curve_warnings_can_be_cut_away_from_them() {
+        use solidcore_record::Vec3;
+        let part = box_with_a_slow_edge();
+        let check = failing_check(&part).unwrap().expect("the slow edge fails SMLib's check");
+        assert!(check.tests.iter().all(|t| matches_named_test(&t.name, WARNING_TESTS)), "only warnings: {check}");
+        assert!(check.tests.iter().any(|t| t.name.contains("SpeedPt")), "{check}");
+        // The slow edge runs along x at one of the box's y/z extremes: cut the opposite corner.
+        let slow = part.record().edges.iter().find(|e| matches!(e.curve, solidcore_record::brep::Curve::Spline { .. })).unwrap();
+        let p = part.record().vertices[slow.vertices[0] as usize].point;
+        let far = |c: f64| if c < 5.0 { 7.0 } else { -1.0 };
+        let tool_min = Vec3::new(3.0, far(p[1]), far(p[2]));
+        let tool = crate::box_solid(tool_min, tool_min + Vec3::new(4.0, 4.0, 4.0)).unwrap();
+        for mode in [Validation::EachFeature, Validation::EachStep] {
+            let (cut, deferred) = validating(mode, || crate::boolean(&part, &tool, crate::BoolOp::Cut));
+            let cut = cut.unwrap_or_else(|e| panic!("{mode:?}: {e}")).expect("a body");
+            if deferred {
+                check_kept(&cut).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            }
+            let kept = failing_check(&cut).unwrap().expect("the untouched slow edge still warns");
+            assert!(kept.tests.iter().all(|t| matches_named_test(&t.name, WARNING_TESTS)), "{kept}");
+        }
+        // A warning the operands never had is the step's own: not waived.
+        let report = |text: &str| solidcraft_smlib::CheckReport { failures: text.lines().count(), text: text.to_string() };
+        let speed = "SmBSplineCurve::Test #6 Bad SpeedPt: 3D BSplineCurve Warning: zero-length derivative at interior multiple knot (offset=     0, tolerance= 1e-12) [owner SmBSplineCurve]";
+        let detail = format!("1 failed tests:\n{speed}");
+        assert!(!inherited_warnings_only(&detail, &[Ok(report("")), Ok(report(""))]), "operands that pass the check");
+        assert!(inherited_warnings_only(&detail, &[Ok(report(speed)), Ok(report(""))]));
+        assert!(!inherited_warnings_only(&detail, &[Ok(report(speed)), Err(solidcraft_smlib::Error::Argument)]), "an operand not checked");
+        let kink = "SmBSplineCurve::Test #9 Bad CurveCusp: 2D BSplineCurve ERROR: Curve kinks back on itself at interior knot [owner SmBSplineCurve]";
+        assert!(!inherited_warnings_only(&format!("1 failed tests:\n{kink}"), &[Ok(report(kink))]), "a curve that kinks back is no warning");
+        // Without the result's history nothing is waived.
+        let cut = crate::boolean(&part, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+        let checks = [part.smlib().unwrap().check(CheckLevel::All), tool.smlib().unwrap().check(CheckLevel::All)];
+        let detail = cut.smlib().unwrap().check(CheckLevel::All).unwrap().text;
+        assert!(accepts_inherited(Some(&cut), &detail, &checks, &[&part, &tool]));
+        assert!(!accepts_inherited(Some(&cut.clone().without_history()), &detail, &checks, &[&part, &tool]));
+        assert!(!accepts_inherited(None, &detail, &checks, &[&part, &tool]));
+    }
+
+    /// solidcore#3653: Repair Part refused on a part keeps what it found of the part's record (its
+    /// check, and each heal that kept nothing), so the same repair asked again, as the evaluation's
+    /// certified run asks it, answers the same at once; a heal given another check than the part's
+    /// own decides on that check, and none of it is taken or kept for it.
+    #[test]
+    fn a_refused_repair_is_answered_again_from_what_it_found() {
+        let part = box_with_a_slow_edge();
+        let opts = crate::RepairOptions { gap: 0.2, patch_holes: false, heal_first: true };
+        let first = crate::repair(&part, &opts).expect_err("only warnings: nothing the repair fixes");
+        let found = tried(&part);
+        assert!(known_check(&part).is_some(), "the repair checked the part");
+        assert!(found.tolerance.is_some() && found.cusps.is_some() && found.seams.is_some() && found.outward, "{found:?}");
+        assert!(tried_gap(&part, 0.2, &None).is_some() && tried_gap(&part, 0.3, &None).is_none(), "{:?}", part.known);
+        // A clone shares the record, and what is known of it.
+        let again = crate::repair(&part.clone(), &opts).expect_err("refused again");
+        assert_eq!(again, first);
+        // A check given that is not the part's own is not the record's verdict.
+        let other = CheckFailure {
+            failures: 1,
+            tests: vec![FailedTest { name: "other".into(), number: None, owners: Vec::new(), edges: Vec::new(), times: 1 }],
+        };
+        let fresh = box_with_a_slow_edge();
+        let _ = crate::tolerance_heal::heal_given_check(&fresh, Some(&other));
+        assert_eq!(tried(&fresh).tolerance.map(|h| h.on), Some(Some(other.clone())), "kept with the check it decided on");
+        assert_ne!(decided_on(&fresh, None), Some(other), "the part's own check is another: a heal on it runs");
+    }
+
+    /// solidcore#3653, with a public part: `curve_warnings_block.step` is a 12-face block the
+    /// kernel cut from the input of CADGenBench task 214 around one of its imported B-spline
+    /// edges, which fails five of SMLib's warning-level tests (near-kinks, slow and zero-speed
+    /// points, repeated control points) and nothing else, as the part does. A 1 mm slab cut off
+    /// each of its six sides, clear of that edge and through the faces beside it, builds under
+    /// each mode that checks, and the result fails no warning more often than the block.
+    #[test]
+    fn an_imported_part_failing_only_curve_warnings_is_cut_on_every_side() {
+        let text = include_str!("../../../tests/step-regressions/curve_warnings_block.step");
+        let part = crate::step_import(text).unwrap().bodies.remove(0).body;
+        let had = failing_check(&part).unwrap().expect("the block fails SMLib's check");
+        assert!(had.tests.iter().all(|t| matches_named_test(&t.name, WARNING_TESTS)), "only warnings: {had}");
+        assert_eq!(had.tests.len(), 5, "{had}");
+        let b = part.exact_bounds().unwrap();
+        let volume = crate::measure(&part).unwrap().volume;
+        let (lo, hi) = ([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z]);
+        for axis in 0..3 {
+            for top in [false, true] {
+                let (mut from, mut to) = (lo.map(|c| c - 1.0), hi.map(|c| c + 1.0));
+                if top {
+                    from[axis] = hi[axis] - 1.0;
+                } else {
+                    to[axis] = lo[axis] + 1.0;
+                }
+                let v = |p: [f64; 3]| solidcore_record::Vec3::new(p[0], p[1], p[2]);
+                let slab = crate::box_solid(v(from), v(to)).unwrap();
+                for mode in [Validation::EachFeature, Validation::EachStep] {
+                    let (cut, deferred) = validating(mode, || crate::boolean(&part, &slab, crate::BoolOp::Cut));
+                    let cut = cut.unwrap_or_else(|e| panic!("axis {axis} top {top} {mode:?}: {e}")).expect("a body");
+                    if deferred {
+                        check_kept(&cut).unwrap_or_else(|e| panic!("axis {axis} top {top} {mode:?}: {e}"));
+                    }
+                    let removed = volume - crate::measure(&cut).unwrap().volume;
+                    assert!(removed > 0.0, "axis {axis} top {top}: the slab cuts the block ({removed})");
+                    let left = failing_check(&cut).unwrap().expect("the edge still warns");
+                    for t in &left.tests {
+                        let before = had.tests.iter().find(|h| h.name == t.name).map_or(0, |h| h.times);
+                        assert!(matches_named_test(&t.name, WARNING_TESTS) && t.times <= before, "axis {axis} top {top}: {left}");
+                    }
+                }
+            }
+        }
     }
 }

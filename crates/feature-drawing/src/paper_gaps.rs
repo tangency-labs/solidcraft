@@ -5,6 +5,7 @@
 //! Coordinates are finite within ±100000; margins are finite within 0..=5000 paper units.
 
 use crate::{Refused, Result};
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use cad_values::Vec3;
 use solidcraft_math::prelude::*;
@@ -239,7 +240,7 @@ pub fn cut_arc(
                 continue;
             }
             let point = w + e * u;
-            for t in fractions(point.y.atan2(point.x)) {
+            for t in fractions(point.y.det_atan2(point.x)) {
                 let (lo, hi) = ((t - half).max(0.0), (t + half).min(1.0));
                 if lo < hi {
                     cuts.push((lo, hi));
@@ -257,12 +258,12 @@ pub fn cut_arc(
             .collect();
         let mut breaks = vec![0.0, 1.0];
         for &(a, b, d) in &terms {
-            let r = a.hypot(b);
+            let r = a.det_hypot(b);
             if r <= EPS || d.abs() > r {
                 continue;
             }
-            let phase = b.atan2(a);
-            let spread = (-d / r).clamp(-1.0, 1.0).acos();
+            let phase = b.det_atan2(a);
+            let spread = (-d / r).clamp(-1.0, 1.0).det_acos();
             for angle in [phase - spread, phase + spread] {
                 breaks.extend(fractions(angle).into_iter().filter(|t| (0.0..=1.0).contains(t)));
             }
@@ -273,7 +274,7 @@ pub fn cut_arc(
             if hi - lo <= 0.0 {
                 continue;
             }
-            let (cos, sin) = (at((lo + hi) / 2.0).cos(), at((lo + hi) / 2.0).sin());
+            let (cos, sin) = (at((lo + hi) / 2.0).det_cos(), at((lo + hi) / 2.0).det_sin());
             if terms.iter().all(|&(a, b, d)| a * cos + b * sin + d >= 0.0) {
                 cuts.push((lo, hi));
             }

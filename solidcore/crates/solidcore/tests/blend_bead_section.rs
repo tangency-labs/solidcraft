@@ -32,7 +32,7 @@ use solidcore::blend::weld_bead::{
 use solidcore::boolean::api_brep::boolean_union;
 use solidcore::curve::curve::Curve;
 use solidcore::error::blend::{BlendFailure, WeldGap};
-use solidcore::error::FitMeasure;
+use solidcore::error::{Bound, Failure, FitMeasure, Remedy};
 use solidcore::error::{ErrorKind, Reason, SolidError};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::axis2_placement::Axis2Placement;
@@ -1059,6 +1059,8 @@ fn a_bead_apart_past_its_sagitta_bound_is_refused_with_the_bound() {
     assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
     let fit = err.fit().unwrap();
     assert_eq!(fit.measure, FitMeasure::Sagitta, "{err}");
+    // a smaller sagitta builds, and so does the fit itself (the retry below)
+    assert_eq!((fit.bound, fit.inclusive), (Bound::AtMost, true), "{err}");
     let want = 50.0_f64.sqrt() / 2.0 * det::tan(3.0 * PI / 8.0);
     // the fit is the float below the planar bead's closed-form bound: never past the closed
     // form, and within rounding of it
@@ -1169,21 +1171,30 @@ impl Tube {
 
 /// The tubes united, and their joint lines: the edges lying on two of them.
 fn tubes(k: &mut Kernel, tubes: &[Tube]) -> (Brep, Vec<EdgeId>) {
-    let body = |k: &mut Kernel, t: Tube| {
+    let spun: Vec<(Tube, f64)> = tubes.iter().map(|&t| (t, 0.0)).collect();
+    spun_tubes(k, &spun)
+}
+
+/// [`tubes`], each turned about its own axis by its angle (radians) first: the same tubes,
+/// their seams elsewhere.
+fn spun_tubes(k: &mut Kernel, tubes: &[(Tube, f64)]) -> (Brep, Vec<EdgeId>) {
+    let body = |k: &mut Kernel, t: Tube, spin: f64| {
         let mut c = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), t.r, t.len).unwrap();
         let helper = if t.d.z.abs() < 0.9 {
             Vec3::new(0.0, 0.0, 1.0)
         } else {
             Vec3::new(1.0, 0.0, 0.0)
         };
-        let x = helper.cross(t.d).unitize().unwrap();
+        let x0 = helper.cross(t.d).unitize().unwrap();
+        let (sin, cos) = det::sin_cos(spin);
+        let x = x0 * cos + t.d.cross(x0) * sin;
         let pl = Axis2Placement::new(t.o, x, t.d.cross(x));
         solidcore::topology::brep::p5::transform(k, &mut c, &pl, None, false).unwrap();
         c
     };
-    let mut b = body(k, tubes[0]);
-    for &t in &tubes[1..] {
-        let c = body(k, t);
+    let mut b = body(k, tubes[0].0, tubes[0].1);
+    for &(t, spin) in &tubes[1..] {
+        let c = body(k, t, spin);
         b = boolean_union(k, b, c).unwrap();
     }
     let joints = b
@@ -1196,7 +1207,7 @@ fn tubes(k: &mut Kernel, tubes: &[Tube]) -> (Brep, Vec<EdgeId>) {
             let m = curve
                 .evaluate(k, 0.5 * (ivl.min() + ivl.max()), 0, true, false)
                 .unwrap()[0];
-            tubes.iter().filter(|t| t.off(m) < 1e-5).count() >= 2
+            tubes.iter().filter(|(t, _)| t.off(m) < 1e-5).count() >= 2
         })
         .collect();
     (b, joints)
@@ -1265,6 +1276,131 @@ fn a_bead_round_a_rod_on_a_plate_is_sound() {
             let got = volume_to(&k, &mut body, 1e-5);
             assert!((got - want).abs() < 1e-3 * want, "{got} {want}");
         }
+    }
+}
+
+/// A stud of radius 5 and a pipe 60 x 4 (outer radius 30, bore 26) standing on a plate: the
+/// bead round each foot, at throats 3 and 4 (legs `a sqrt 2`), is a sound body of 12 faces,
+/// both as one body and with the plate and the round part as two bodies apart. As one body, flat,
+/// its volume is the triangle swept round the axis (Pappus, to the fit). The pipe's beads took
+/// 5 to 23 s each in a release build, a second for each of their new trims' distance proofs,
+/// before those proofs closed at the largest gap (T349).
+#[test]
+fn beads_round_a_stud_and_a_pipe_on_a_plate_are_sound() {
+    use solidcore::blend::weld_bead::{beads_among, BeadJoint};
+    use solidcore::boolean::api_brep::boolean_difference;
+    // the face of `b` the edges nearest `p` and `q` share
+    let face = |k: &Kernel, b: &Brep, p: [f64; 3], q: [f64; 3]| -> FaceId {
+        let a = edge::faces(b, pick(k, b, p), None).unwrap();
+        let c = edge::faces(b, pick(k, b, q), None).unwrap();
+        a.into_iter().find(|f| c.contains(f)).unwrap()
+    };
+    // a plate 100 square, its top at z = 0, and a round part of outer radius `r` standing on it
+    // (hollow to `inner` when given), 30 high
+    let parts = |k: &mut Kernel, r: f64, inner: Option<f64>| -> [Brep; 2] {
+        let plate = create_box(k, Point3::new(-50.0, -50.0, -10.0), 100.0, 100.0, 10.0).unwrap();
+        let mut round = create_cylinder(k, Point3::ZERO, r, 30.0).unwrap();
+        if let Some(i) = inner {
+            let bore = create_cylinder(k, Point3::new(0.0, 0.0, -1.0), i, 32.0).unwrap();
+            round = boolean_difference(k, round, bore).unwrap();
+        }
+        [plate, round]
+    };
+    for (r, inner) in [(5.0, None), (30.0, Some(26.0))] {
+        for throat in [3.0, 4.0] {
+            let l = throat * std::f64::consts::SQRT_2;
+            let size = ChamferSize::Distances([l; 2]);
+            let what = format!("radius {r}, throat {throat}");
+            // one body
+            let mut k = kernel();
+            let [plate, round] = parts(&mut k, r, inner);
+            let mut part = boolean_union(&mut k, plate, round).unwrap();
+            let joint = pick(&k, &part, [r, 0.0, 0.0]);
+            let mut body =
+                weld_bead_body(&mut k, &mut part, &[joint], &[size], 0.0, &[], &[], SQUARE)
+                    .unwrap_or_else(|e| panic!("{what}, one body: {e}"));
+            assert_eq!(body.face_list().len(), 12, "{what}, one body");
+            assert_sound(&mut k, &mut body, &format!("{what}, one body"));
+            let want = l * l / 2.0 * 2.0 * PI * (r + l / 3.0);
+            let got = volume_to(&k, &mut body, 1e-5);
+            assert!((got - want).abs() < 1e-3 * want, "{what}: {got} {want}");
+            // two parts apart
+            let mut k = kernel();
+            let [mut plate, mut round] = parts(&mut k, r, inner);
+            let top = face(&k, &plate, [0.0, -50.0, 0.0], [0.0, 50.0, 0.0]);
+            let side = face(&k, &round, [r, 0.0, 0.0], [r, 0.0, 30.0]);
+            let joints = [BeadJoint::Faces {
+                bodies: [1, 0],
+                faces: [side, top],
+                joint: Box::new(Curve::from(
+                    create_arc(Point3::ZERO, r, -180.0, 180.0).unwrap(),
+                )),
+            }];
+            let mut body = {
+                let mut refs: Vec<&mut Brep> = vec![&mut plate, &mut round];
+                beads_among(&mut k, &mut refs, &joints, &[size], 0.0, &[], SQUARE)
+                    .unwrap_or_else(|e| panic!("{what}, two parts: {e}"))
+            };
+            assert_eq!(body.face_list().len(), 12, "{what}, two parts");
+            assert_sound(&mut k, &mut body, &format!("{what}, two parts"));
+        }
+    }
+}
+
+/// T348: the stud (radius 5, throat 3) and the pipe (60 x 4, throat 4) of
+/// [`beads_round_a_stud_and_a_pipe_on_a_plate_are_sound`], two parts apart, standing at
+/// (650, -550) as in a design laid out away from the origin: each bead is the same sound body of
+/// 12 faces, its volume the triangle swept round the axis (Pappus, to the fit). The feet's proof
+/// enclosed the joint and the supports about the origin, so its boxes widened with the distance
+/// and past about 100 mm it ran out of halvings: "the blend could not be certified within its
+/// tolerance in the work allowed".
+#[test]
+fn beads_round_a_stud_and_a_pipe_away_from_the_origin_are_sound() {
+    use solidcore::blend::weld_bead::{beads_among, BeadJoint};
+    use solidcore::boolean::api_brep::boolean_difference;
+    let [cx, cy] = [650.0, -550.0];
+    let face = |k: &Kernel, b: &Brep, p: [f64; 3], q: [f64; 3]| -> FaceId {
+        let a = edge::faces(b, pick(k, b, p), None).unwrap();
+        let c = edge::faces(b, pick(k, b, q), None).unwrap();
+        a.into_iter().find(|f| c.contains(f)).unwrap()
+    };
+    for (r, inner, throat) in [(5.0, None, 3.0), (30.0, Some(26.0), 4.0)] {
+        let what = format!("radius {r}, throat {throat} at ({cx}, {cy})");
+        let l = throat * std::f64::consts::SQRT_2;
+        let size = ChamferSize::Distances([l; 2]);
+        let mut k = kernel();
+        let mut plate = create_box(
+            &mut k,
+            Point3::new(cx - 50.0, cy - 50.0, -10.0),
+            100.0,
+            100.0,
+            10.0,
+        )
+        .unwrap();
+        let mut round = create_cylinder(&mut k, Point3::new(cx, cy, 0.0), r, 30.0).unwrap();
+        if let Some(i) = inner {
+            let bore = create_cylinder(&mut k, Point3::new(cx, cy, -1.0), i, 32.0).unwrap();
+            round = boolean_difference(&mut k, round, bore).unwrap();
+        }
+        let top = face(&k, &plate, [cx, cy - 50.0, 0.0], [cx, cy + 50.0, 0.0]);
+        let side = face(&k, &round, [cx + r, cy, 0.0], [cx + r, cy, 30.0]);
+        let joints = [BeadJoint::Faces {
+            bodies: [1, 0],
+            faces: [side, top],
+            joint: Box::new(Curve::from(
+                create_arc(Point3::new(cx, cy, 0.0), r, -180.0, 180.0).unwrap(),
+            )),
+        }];
+        let mut body = {
+            let mut refs: Vec<&mut Brep> = vec![&mut plate, &mut round];
+            beads_among(&mut k, &mut refs, &joints, &[size], 0.0, &[], SQUARE)
+                .unwrap_or_else(|e| panic!("{what}: {e}"))
+        };
+        assert_eq!(body.face_list().len(), 12, "{what}");
+        assert_sound(&mut k, &mut body, &what);
+        let want = l * l / 2.0 * 2.0 * PI * (r + l / 3.0);
+        let got = volume_to(&k, &mut body, 1e-5);
+        assert!((got - want).abs() < 1e-3 * want, "{what}: {got} {want}");
     }
 }
 
@@ -1646,47 +1782,47 @@ fn a_foot_blend_keeps_its_legs_round_a_tube_joint() {
     assert!(smb(&k, &part) == before, "the tubes changed");
 }
 
-/// Round the tee at legs of 20 some stations are found only from their neighbour's foot: the
-/// root's direction into the face (a foot's first start) misses there, and the foot of the
-/// station before (its second start) finds it. The joint is walked up as a build walks it,
-/// each station from the one before. What is found is a station: each foot at its leg from
-/// the root, square to the joint, on its own tube. Without the second start it is a miss.
+/// Round the tee at legs of 20 every station is found from the root's direction into the face
+/// alone (a foot's first start), and walking the joint up as a build walks it, each station
+/// from the one before, finds the same feet. Each foot is at its leg from the root, square to
+/// the joint, on its own tube. Before the foot's Newton wrapped a step past a tube's seam
+/// (#24180 W80), 14 of these 400 stations missed from the root's direction, where a foot lay
+/// past the seam, and were found only from their neighbour's foot.
 #[test]
-fn a_station_the_root_s_direction_misses_is_found_from_its_neighbour_s_foot() {
+fn every_station_round_the_tee_is_found_from_the_root_s_direction() {
     let joint = branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0));
     let mut k = kernel();
     let (part, joints) = tubes(&mut k, &joint);
     let blend = FootBlend::of_edge(&k, &part, joints[0], None).unwrap();
     let (lo, hi) = (blend.interval().min(), blend.interval().max());
     let legs = [20.0, 20.0];
-    let at = |i: u32| lo + (hi - lo) * f64::from(i) / 400.0;
     let mut near = None;
-    for i in 0..23 {
-        near = Some(blend.station(&k, at(i), legs, near.as_ref()).unwrap());
+    for i in 0..400 {
+        let t = lo + (hi - lo) * f64::from(i) / 400.0;
+        let alone = blend
+            .station(&k, t, legs, None)
+            .unwrap_or_else(|e| panic!("t {t}: {e}"));
+        let walked = blend.station(&k, t, legs, near.as_ref()).unwrap();
+        let mut on = Vec::new();
+        for (foot, other) in alone.feet.into_iter().zip(walked.feet) {
+            assert!(foot.distance(other) <= 1e-9, "t {t}: {foot:?} {other:?}");
+            let w = foot - alone.root;
+            assert!(
+                (w.length() - 20.0).abs() <= 1e-6,
+                "t {t}: a leg of {}",
+                w.length()
+            );
+            assert!(
+                w.dot(alone.tangent).abs() <= 1e-6,
+                "t {t}: not square to the joint"
+            );
+            let tube = joint.iter().position(|tb| tb.off(foot) <= 1e-6);
+            assert!(tube.is_some(), "t {t}: a foot off both tubes");
+            on.push(tube);
+        }
+        assert_ne!(on[0], on[1], "t {t}: both feet on one tube");
+        near = Some(walked);
     }
-    let t = at(23);
-    assert!(
-        blend.station(&k, t, legs, None).is_err(),
-        "t {t}: found from the root's direction, so this station does not test the second start"
-    );
-    let s = blend.station(&k, t, legs, near.as_ref()).unwrap();
-    let mut on = Vec::new();
-    for foot in s.feet {
-        let w = foot - s.root;
-        assert!(
-            (w.length() - 20.0).abs() <= 1e-6,
-            "t {t}: a leg of {}",
-            w.length()
-        );
-        assert!(
-            w.dot(s.tangent).abs() <= 1e-6,
-            "t {t}: not square to the joint"
-        );
-        let tube = joint.iter().position(|tb| tb.off(foot) <= 1e-6);
-        assert!(tube.is_some(), "t {t}: a foot off both tubes");
-        on.push(tube);
-    }
-    assert_ne!(on[0], on[1], "t {t}: both feet on one tube");
 }
 
 /// The foot blend's section face between planes (equal and unequal legs, chord, convex and
@@ -2075,7 +2211,8 @@ fn a_toe_past_its_face_is_refused_with_the_leg_that_fits() {
 /// A sagitta past its bound is refused with the bound: between planes at 90 degrees with 5 mm
 /// legs the concave bound is (c / 2) tan(22.5 degrees) = 1.4645, the sagitta that fits a hair
 /// below it, which builds. Round the T-joint a concave bead too deep names a depth that fits,
-/// and a bead a tenth shallower than it builds. Neither part changes.
+/// and a bead a tenth shallower than it builds. Neither part changes. The fit is the refusal's
+/// remedy.
 #[test]
 fn a_sagitta_past_its_bound_is_refused_with_the_sagitta_that_fits() {
     let mut k = kernel();
@@ -2089,6 +2226,11 @@ fn a_sagitta_past_its_bound_is_refused_with_the_sagitta_that_fits() {
     assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
     let fit = err.fit().unwrap();
     assert_eq!(fit.measure, FitMeasure::Sagitta, "{err}");
+    assert_eq!(
+        err.failure().and_then(Failure::remedy),
+        Some(Remedy::Resize { fit: Some(fit) }),
+        "{err}"
+    );
     let bound = 5.0 * 2f64.sqrt() / 2.0 * det::tan(PI / 8.0);
     assert!((fit.size - bound).abs() <= 1e-6, "{err}: against {bound}");
     assert!(weld_bead_body(
@@ -3889,6 +4031,7 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
     let joint = pick(&k, &b, at);
     for leg in [1.0, 1e6] {
         let mut no_size = 0;
+        let mut none_builds = 0;
         for face in edge::faces(&b, joint, None).unwrap() {
             let size = ChamferSize::Distances([leg, 5.0]);
             let along = [Some(pair_first(&b, joint, face))];
@@ -3901,6 +4044,24 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
                 matches!(planar.blend_failure(), Some(BlendFailure::NoRoom(_))),
                 "{leg} along {face:?}, planar: {planar:?}"
             );
+            // where it finds that no leg builds (the narrow face) it names no fit, as no size
+            // is one; a fit it names is a size the body builds
+            match planar.fit() {
+                None => {
+                    assert_eq!(
+                        planar.none_builds(),
+                        Some(FitMeasure::Leg),
+                        "{leg} along {face:?}, planar: {planar:?}"
+                    );
+                    none_builds += 1;
+                }
+                Some(fit) => {
+                    assert!(
+                        fit.size >= smallest && planar.none_builds().is_none(),
+                        "{leg} along {face:?}, planar: {planar:?}"
+                    );
+                }
+            }
             // the whole edge named: the foot blend's
             let err = weld_bead_body(
                 &mut k,
@@ -3921,6 +4082,8 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
                 ),
                 "{leg} along {face:?}: {err:?}"
             );
+            // nor that no leg builds: the feet missed are samples, not a proof
+            assert_eq!(err.none_builds(), None, "{leg} along {face:?}: {err:?}");
             match err.fit() {
                 None => no_size += 1,
                 Some(fit) => assert!(fit.size >= smallest, "{leg} along {face:?}: {err:?}"),
@@ -3929,6 +4092,10 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
         assert!(
             no_size >= 1,
             "{leg}: the narrow face's refusal names a size"
+        );
+        assert!(
+            none_builds >= 1,
+            "{leg}: no planar refusal finds that no leg builds"
         );
     }
     let size = ChamferSize::Distances([1.0, 5.0]);
@@ -3945,6 +4112,7 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
         .unwrap();
     assert!(format!("{err:?}").contains("NoToeAtLeg"), "{err:?}");
     assert_eq!(err.fit().map(|f| f.size), None, "{err:?}");
+    assert_eq!(err.none_builds(), None, "{err:?}");
 }
 
 /// A leg below the body's resolution is refused for its size by the welds' one entry point
@@ -6613,6 +6781,25 @@ fn the_pair_angle_and_the_inside_corners_are_read_without_changing_the_part() {
     assert!(smb(&k, &b) == before, "the sheet changed");
 }
 
+/// A read of the edge's uses that fails is `inside_corners`' error, not "no corner here": a corner
+/// whose face has lost its surface gives back the read's own error ("a face with no surface"),
+/// where a pair refused as invalid input would have left an empty list.
+#[test]
+fn a_failed_read_of_an_edge_use_is_the_inside_corners_error() {
+    let mut k = kernel();
+    let (mut b, at) = corner(&mut k, FRAC_PI_2);
+    let e = pick(&k, &b, at);
+    let corners = inside_corners(&k, &b, e).unwrap();
+    let [face, _] = corners[0];
+    b.face_mut(face).unwrap().surface = None;
+    let err = inside_corners(&k, &b, e).expect_err("a face with no surface read as no corner");
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+    assert!(
+        err.to_string().contains("a face with no surface"),
+        "not the read's error: {err}"
+    );
+}
+
 mod among {
     //! Beads of one weld on several parts (`beads_among`): a gusset standing on a plate against a
     //! square post, three separate bodies, with a bead on each pair (gusset and plate, gusset and
@@ -7498,5 +7685,103 @@ mod among {
                 assert!(got > 0.0 && got < square, "{end:?}: {got} {square}");
             }
         }
+    }
+}
+
+/// #24180 W80: a foot just past its tube's seam is found. Round a 20 mm branch on a 40 mm main,
+/// the branch turned 45 degrees about its own axis, the branch's feet at legs of 2.5 cross its
+/// seam near s = 63.27: there the root lies on one side of the seam and the foot on the other.
+/// Every station solves, each foot at its leg from the root, square to the joint, on its own
+/// tube. Before, the foot's Newton stepped past the seam, the surface held its parameter at the
+/// seam, and the station did not converge.
+#[test]
+fn a_foot_just_past_its_tube_s_seam_is_found() {
+    let [main, branch] = branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0));
+    let joint = [main, branch];
+    let mut k = kernel();
+    let (part, joints) = spun_tubes(&mut k, &[(main, 0.0), (branch, 45.0_f64.to_radians())]);
+    assert_eq!(joints.len(), 1);
+    let blend = FootBlend::of_edge(&k, &part, joints[0], None).unwrap();
+    let (lo, hi) = (blend.interval().min(), blend.interval().max());
+    let crossing = 63.273_436_976_265_145;
+    assert!(lo < crossing && crossing < hi, "[{lo}, {hi}]");
+    let ts = (0..2000)
+        .map(|i| lo + (hi - lo) * (f64::from(i) + 0.5) / 2000.0)
+        .chain([crossing]);
+    for t in ts {
+        let s = blend
+            .station(&k, t, [2.5, 2.5], None)
+            .unwrap_or_else(|e| panic!("t {t}: {e}"));
+        let mut on = Vec::new();
+        for foot in s.feet {
+            let w = foot - s.root;
+            assert!(
+                (w.length() - 2.5).abs() <= 1e-9,
+                "t {t}: a leg of {}",
+                w.length()
+            );
+            assert!(
+                w.dot(s.tangent).abs() <= 1e-9,
+                "t {t}: not square to the joint"
+            );
+            on.push(joint.iter().position(|tb| tb.off(foot) <= 1e-9));
+        }
+        assert!(
+            on.iter().all(Option::is_some) && on[0] != on[1],
+            "t {t}: {on:?}"
+        );
+    }
+}
+
+/// The angle (degrees) about `t`'s axis of `p`, from where the tube's seam lies when it is
+/// turned `spin` (radians) as [`spun_tubes`] turns it.
+fn angle_from_seam(t: Tube, spin: f64, p: Point3) -> f64 {
+    let helper = if t.d.z.abs() < 0.9 {
+        Vec3::new(0.0, 0.0, 1.0)
+    } else {
+        Vec3::new(1.0, 0.0, 0.0)
+    };
+    let x0 = helper.cross(t.d).unitize().unwrap();
+    let (sin, cos) = det::sin_cos(spin);
+    let x = x0 * cos + t.d.cross(x0) * sin;
+    let w = p - t.o;
+    det::atan2(w.dot(t.d.cross(x)), w.dot(x)).to_degrees()
+}
+
+/// #24180 W80: round a 20 mm branch on a 40 mm main the bead is sound however the branch is
+/// turned about its own axis (the same tubes, its seam elsewhere), in steps of 15 degrees, at
+/// legs of 3, with the volume of the branch not turned. The closed joint starts on the
+/// branch's seam, so its first segment cut lies on it at every turn (checked); only at the
+/// joint's symmetric points (turns of 0, 90, 180 and 270) does the strip's end run along the
+/// seam. At any other turn the strip on the branch crosses the seam where it ends, and its
+/// face was built over the support's natural domain with its edges a period apart: unsound,
+/// with no error. The strip's support is now turned so its seam lies in the strip's gap.
+#[test]
+fn a_bead_round_a_tube_joint_is_sound_however_the_branch_is_turned() {
+    let [main, branch] = branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0));
+    let size = ChamferSize::Distances([3.0; 2]);
+    let mut first = None;
+    for step in 0..24 {
+        let spin = (15.0 * f64::from(step)).to_radians();
+        let what = format!("branch turned {}", 15 * step);
+        let mut k = kernel();
+        let (mut part, joints) = spun_tubes(&mut k, &[(main, 0.0), (branch, spin)]);
+        assert_eq!(joints.len(), 1, "{what}");
+        let lo = edge::interval(&part, joints[0]).unwrap().min();
+        let curve = edge::curve(&part, joints[0]).unwrap().unwrap();
+        let start = curve.evaluate(&k, lo, 0, true, false).unwrap()[0];
+        let off = angle_from_seam(branch, spin, start);
+        assert!(
+            off.abs() <= 1e-6,
+            "{what}: the first cut {off} degrees off the seam"
+        );
+        let before = smb(&k, &part);
+        let mut body = weld_bead_body(&mut k, &mut part, &joints, &[size], 0.0, &[], &[], SQUARE)
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(smb(&k, &part) == before, "{what}: the tubes changed");
+        assert_sound(&mut k, &mut body, &what);
+        let v = volume_to(&k, &mut body, 1e-5);
+        let v0 = *first.get_or_insert(v);
+        assert!((v - v0).abs() <= 1e-3 * v0, "{what}: {v} against {v0}");
     }
 }

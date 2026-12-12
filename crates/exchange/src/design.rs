@@ -172,6 +172,7 @@ impl Design {
                         let kind = solidcraft_doc::FeatureKind::Split {
                             body: solidcraft_doc::BodyName(body.0.clone()),
                             plane: solidcraft_doc::PlaneRef::Custom { plane: cut_plane },
+                            keep_name_at: None,
                             tool: None,
                             tool_plane: false,
                             tool_sheet: solidcraft_doc::SplitSheet::default(),
@@ -181,6 +182,7 @@ impl Design {
                             line: None,
                             curves: Vec::new(),
                             extend: true,
+                            whole_curves: false,
                         };
                         let label = if crossed.len() > 1 { format!("{name} ({body})") } else { name.clone() };
                         features

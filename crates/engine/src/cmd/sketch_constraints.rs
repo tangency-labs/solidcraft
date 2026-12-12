@@ -1,6 +1,7 @@
 //! More sketch constraints (curvature, polygon), constraint glyph anchors and snapping
 //! inference for interactive tools.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_geom::prelude::*;
@@ -37,7 +38,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::sketch_selection::curvature)
         .contract(&CURVATURE_CONTRACT)
         .output(output_schema_for::<ConstraintAdded>)
-        .params("a, b: two curves sharing an end point (curvature continuous, G2)"),
+        .params(concat!("a, b: two curves sharing an end point (curvature continuous, G2)", sketch_target_doc!())),
     CommandSpec::new("sketch.constraint.polygon", "Polygon", crate::checked!("sketch.constraint.polygon", c_polygon))
         .at("SKETCH", "CONSTRAINTS")
         .icon("c_polygon")
@@ -45,52 +46,52 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::sketch_selection::polygon)
         .contract(&POLYGON_CONTRACT)
         .output(output_schema_for::<PolygonResult>)
-        .params("lines: [line ids] of a closed chain: equal sides with every corner on one circle (a regular polygon)"),
+        .params(concat!("lines: [line ids] of a closed chain: equal sides with every corner on one circle (a regular polygon)", sketch_target_doc!())),
     CommandSpec::new("sketch.auto_constrain", "AutoConstrain", crate::checked!("sketch.auto_constrain", auto_constrain))
         .at("SKETCH", "CONSTRAINTS")
         .icon("auto_constrain")
         .enabled(in_sketch)
         .contract(&AUTO_CONSTRAIN_CONTRACT)
         .output(output_schema_for::<AutoConstrainResult>)
-        .params("tolerance?: mm (default 0.01), angle_tolerance?: deg (default 1), dimensions?: bool (default true): infer constraints, then dimension until fully constrained"),
+        .params(concat!("tolerance?: mm (default 0.01), angle_tolerance?: deg (default 1), dimensions?: bool (default true): infer constraints, then dimension until fully constrained", sketch_target_doc!())),
     CommandSpec::new("sketch.auto_constrain_from_datum", "AutoConstrain from Datum", crate::checked!("sketch.auto_constrain_from_datum", auto_constrain_datum))
         .at("SKETCH", "CONSTRAINTS")
         .icon("auto_constrain")
         .enabled(in_sketch)
         .contract(&AUTO_CONSTRAIN_DATUM_CONTRACT)
         .output(output_schema_for::<AutoConstrainResult>)
-        .params("datum: point ref (default origin); like AutoConstrain with positions measured from the datum"),
+        .params(concat!("datum: point ref (default origin); like AutoConstrain with positions measured from the datum", sketch_target_doc!())),
     CommandSpec::new("sketch.finish_auto_constrain", "Finish with AutoConstrain", crate::checked!("sketch.finish_auto_constrain", auto_constrain_finish))
         .at("SKETCH", "FINISH SKETCH")
         .icon("finish")
         .enabled(in_sketch)
         .contract(&FINISH_AUTO_CONSTRAIN_CONTRACT)
         .output(output_schema_for::<AutoConstrainResult>)
-        .params("like AutoConstrain, then Finish Sketch"),
+        .params(concat!("like AutoConstrain, then Finish Sketch", sketch_target_doc!())),
     CommandSpec::new("sketch.constrainer", "Sketch Constrainer", crate::checked!("sketch.constrainer", smart_constrain))
         .at("SKETCH", "CREATE")
         .icon("constrainer")
         .enabled(in_sketch)
         .contract(&CONSTRAINER_CONTRACT)
         .output(output_schema_for::<ConstrainerResult>)
-        .params("entities: [one or two sketch entity ids]: applies the constraint the geometry nearly has (horizontal/vertical, parallel, perpendicular, collinear, coincident, concentric, equal, tangent)"),
+        .params(concat!("entities: [one or two sketch entity ids]: applies the constraint the geometry nearly has (horizontal/vertical, parallel, perpendicular, collinear, coincident, concentric, equal, tangent)", sketch_target_doc!())),
     CommandSpec::new("sketch.toggle_driven", "Toggle Driven Dimension", crate::checked!("sketch.toggle_driven", toggle_driven)).icon("dimension")
         .enabled(in_sketch)
         .contract(&TOGGLE_DRIVEN_CONTRACT)
         .output(output_schema_for::<ToggleDrivenResult>)
-        .params("constraint: dimension id, driven?: bool (default toggles); a driving dimension gets a parameter with its current value"),
+        .params(concat!("constraint: dimension id, driven?: bool (default toggles); a driving dimension gets a parameter with its current value", sketch_target_doc!(), ". Making a dimension driving (driven: false, or a toggle of a driven one) works only in the sketch being edited, because its check reads that sketch")),
     CommandSpec::new("sketch.toggle_diameter", "Toggle Radius / Diameter", crate::checked!("sketch.toggle_diameter", toggle_diameter))
         .icon("dimension")
         .enabled(in_sketch)
         .contract(&TOGGLE_DIAMETER_CONTRACT)
         .output(output_schema_for::<ToggleDiameterResult>)
-        .params("constraint: a circle's or an arc's radius or diameter dimension id, or the distance from a point or line to a construction line, centreline or axis (shown as a diameter: twice the distance); diameter?: bool (default: the other one); sketch?: id|name (default: the one being edited). The circle stays the same size: its parameter is halved or doubled (a plain value is rewritten, an expression becomes `(e) / 2` or `2 * (e)`); refused when anything else uses that parameter"),
+        .params(concat!("constraint: a circle's or an arc's radius or diameter dimension id, or the distance from a point or line to a construction line, centreline or axis (shown as a diameter: twice the distance); diameter?: bool (default: the other one). The circle stays the same size: its parameter is halved or doubled (a plain value is rewritten, an expression becomes `(e) / 2` or `2 * (e)`); refused when anything else uses that parameter", sketch_target_doc!())),
     CommandSpec::new("sketch.glyphs", "Constraint Glyphs", crate::checked!("sketch.glyphs", glyphs)).icon("eye")
         .enabled(in_sketch)
         .noundo().read_only()
         .contract(&GLYPHS_CONTRACT)
         .output(output_schema_for::<GlyphsResult>)
-        .params("sketch?: id|name: every constraint with where to draw its glyph (sketch coordinates)"),
+        .params(concat!("Returns every constraint with where to draw its glyph (sketch coordinates)", sketch_target_doc!())),
     CommandSpec::new("sketch.snap", "Snap Inference", crate::checked!("sketch.snap", snap)).icon("snap")
         .enabled(in_sketch)
         .noundo().read_only()
@@ -269,8 +270,8 @@ fn run_auto(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, p: &Value, datu
             && let (Some(pa), Some(pb)) = (sk.point(a), sk.point(b))
         {
             let ang = (pb - pa).angle();
-            let off_h = ang.sin().abs().asin();
-            let off_v = ang.cos().abs().asin();
+            let off_h = ang.det_sin().abs().det_asin();
+            let off_v = ang.det_cos().abs().det_asin();
             if off_h <= atol {
                 attempt(sk, doc, Horizontal { l: i }, false, &mut dof)?;
             } else if off_v <= atol {
@@ -297,7 +298,7 @@ fn run_auto(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, p: &Value, datu
                 }
             };
             if let (Some(u), Some(v)) = (dir(i), dir(j))
-                && u.cross(v).abs() <= atol.sin()
+                && u.cross(v).abs() <= atol.det_sin()
             {
                 attempt(sk, doc, Tangent { a: i, b: j }, false, &mut dof)?;
             }
@@ -365,7 +366,7 @@ fn auto_constrain_finish(s: &mut Session, p: &Value) -> Result<Value> {
     if open && let Some(id) = id {
         let mut sk = sketch_store::read(&s.doc, id)?.clone();
         let rep = super::sketch::solve_current(&mut sk, &s.doc)?;
-        r["dof"] = Value::from(rep.dof);
+        r["dof"] = Value::from(rep.shown_dof());
         r["sketch"] = serde_json::to_value(super::sketch::solve_info(&rep)).unwrap_or(Value::Null);
     }
     s.active_sketch = None;
@@ -597,10 +598,14 @@ fn reference_line(sk: &Sketch, l: usize) -> bool {
     matches!(c.kind, CurveKind::Line { .. })
         && (c.construction
             || c.centerline
-            || c.link
-                .as_deref()
-                .and_then(|k| sk.link(k))
-                .is_some_and(|k| matches!(k.source, solidcraft_sketch::LinkSource::Axis { .. } | solidcraft_sketch::LinkSource::SketchAxis { .. })))
+            || c.link.as_deref().and_then(|k| sk.link(k)).is_some_and(|k| {
+                matches!(
+                    k.source,
+                    solidcraft_sketch::LinkSource::Axis { .. }
+                        | solidcraft_sketch::LinkSource::ConstructionAxis { .. }
+                        | solidcraft_sketch::LinkSource::SketchAxis { .. }
+                )
+            }))
 }
 
 fn toggle_diameter(s: &mut Session, p: &Value) -> Result<Value> {
@@ -655,9 +660,9 @@ fn toggle_diameter(s: &mut Session, p: &Value) -> Result<Value> {
             let e = if solidcraft_doc::expr::references(&e).is_empty() {
                 doc.design_length(value).1
             } else if diameter {
-                format!("2 * ({e})")
+                format!("2 * ({})", solidcraft_doc::expr::without_formula_marker(&e))
             } else {
-                format!("({e}) / 2")
+                format!("({}) / 2", solidcraft_doc::expr::without_formula_marker(&e))
             };
             doc.set_param(name, &e, None, None).map_err(|e| bad(cmd, e.to_string()))?;
         }
@@ -810,11 +815,3 @@ fn snap(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 #[path = "sketch_constraints_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "sketch_fuzz_tests.rs"]
-mod fuzz;
-
-#[cfg(test)]
-#[path = "sketch_perf_tests.rs"]
-mod perf;

@@ -24,6 +24,7 @@
 // The SmBrepData records are filled field by field, as FlatToBrepData fills them after ReSet.
 #![allow(clippy::field_reassign_with_default)]
 
+use cad_geom::det::DetMath;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -59,6 +60,7 @@ use solidcore::topology::brep_data_write::FromBrepEnv;
 use solidcore::topology::topology::NotifyRecords;
 use solidcore::topology::{Brep, EdgeId, EdgeuseId, FaceId, ShellId, VertexId, edge, shell, vertex};
 use solidcore::{EntityRef, Kernel, Point2, Point3, SolidError, Vec3};
+use solidcore_ops::pcurve::drop_unsupported_knots;
 use solidcore_record::brep::approximation_tolerance;
 
 use crate::flat::*;
@@ -307,10 +309,12 @@ struct NurbsOut<'a> {
 
 /// `smu_AddSmBSplineCurve3d`: the curve's NURB, its control points made cartesian.
 fn add_bspline_curve_3d(nurb: &NurbCurve, o: NurbsOut<'_>) -> Result<()> {
-    o.count.push(count(nurb.cpts().len())?);
+    let (mut knots, mut cpts) = (nurb.knots().to_vec(), nurb.cpts().to_vec());
+    drop_unsupported_knots(nurb.degree(), &mut knots, &mut cpts);
+    o.count.push(count(cpts.len())?);
     o.order.push(count(nurb.degree())?.saturating_add(1));
-    o.knots.extend_from_slice(nurb.knots());
-    for p in nurb.cpts() {
+    o.knots.extend(knots);
+    for p in &cpts {
         let (mut x, mut y, mut z, mut w) = (p.x, p.y, p.z, 1.0);
         if p.w != NOW {
             x /= p.w;
@@ -342,7 +346,9 @@ fn add_bspline_curve_2d(o: &mut Out, trim: Option<&NurbCurve>, same: bool, remap
         o.i(EDGEUSE_NURBS_ORDER).push(0);
         return Ok(());
     };
-    o.i(EDGEUSE_NURBS_VERTEX_COUNT).push(count(nurb.cpts().len())?);
+    let (mut knots, mut cpts) = (nurb.knots().to_vec(), nurb.cpts().to_vec());
+    drop_unsupported_knots(nurb.degree(), &mut knots, &mut cpts);
+    o.i(EDGEUSE_NURBS_VERTEX_COUNT).push(count(cpts.len())?);
     o.i(EDGEUSE_NURBS_ORDER).push(count(nurb.degree())?.saturating_add(1));
     let knot = |k: f64| match remap {
         Some(r) if k == r[1] => r[3],
@@ -350,11 +356,11 @@ fn add_bspline_curve_2d(o: &mut Out, trim: Option<&NurbCurve>, same: bool, remap
         None => k,
     };
     if same {
-        o.r(EDGEUSE_NURBS_KNOTS).extend(nurb.knots().iter().map(|k| knot(*k)));
+        o.r(EDGEUSE_NURBS_KNOTS).extend(knots.iter().map(|k| knot(*k)));
     } else {
-        o.r(EDGEUSE_NURBS_KNOTS).extend(nurb.knots().iter().rev().map(|k| -knot(*k)));
+        o.r(EDGEUSE_NURBS_KNOTS).extend(knots.iter().rev().map(|k| -knot(*k)));
     }
-    let points: Vec<_> = if same { nurb.cpts().iter().collect() } else { nurb.cpts().iter().rev().collect() };
+    let points: Vec<_> = if same { cpts.iter().collect() } else { cpts.iter().rev().collect() };
     for p in points {
         let (mut x, mut y, mut w) = (p.x, p.y, 1.0);
         if p.w != NOW {
@@ -381,18 +387,25 @@ fn add_bspline_surface(o: &mut Out, nurb: &NurbSurface) -> Result<()> {
     if !spans(u) || !spans(v) {
         return Err(bad("NURBS surface has degenerate knots and can't be converted"));
     }
-    let (nu, nv) = (nurb.n().saturating_add(1), nurb.m().saturating_add(1));
-    o.i(FACE_NURBS_U_VERTEX_COUNT).push(count(nu)?);
-    o.i(FACE_NURBS_V_VERTEX_COUNT).push(count(nv)?);
+    let nv = nurb.m().saturating_add(1);
+    // A knot of multiplicity above degree + 1 carries a row (column) of control points with no
+    // support, which the record refuses: both go, and the surface is the same.
+    let (mut u, mut v) = (u.to_vec(), v.to_vec());
+    let mut rows: Vec<_> = nurb.rows().collect();
+    if rows.iter().any(|row| row.len() != nv) {
+        return Err(bad("NURBS surface net"));
+    }
+    drop_unsupported_knots(nurb.p(), &mut u, &mut rows);
+    let mut columns: Vec<usize> = (0..nv).collect();
+    drop_unsupported_knots(nurb.q(), &mut v, &mut columns);
+    o.i(FACE_NURBS_U_VERTEX_COUNT).push(count(rows.len())?);
+    o.i(FACE_NURBS_V_VERTEX_COUNT).push(count(columns.len())?);
     o.i(FACE_NURBS_U_ORDER).push(count(nurb.p())?.saturating_add(1));
     o.i(FACE_NURBS_V_ORDER).push(count(nurb.q())?.saturating_add(1));
-    o.r(FACE_NURBS_U_KNOTS).extend_from_slice(u);
-    o.r(FACE_NURBS_V_KNOTS).extend_from_slice(v);
-    for row in nurb.rows() {
-        if row.len() != nv {
-            return Err(bad("NURBS surface net"));
-        }
-        for p in row {
+    o.r(FACE_NURBS_U_KNOTS).extend(u);
+    o.r(FACE_NURBS_V_KNOTS).extend(v);
+    for row in rows {
+        for p in columns.iter().filter_map(|&c| row.get(c)) {
             let (mut x, mut y, mut z, mut w) = (p.x, p.y, p.z, 1.0);
             if p.w != NOW {
                 w = p.w;
@@ -1025,6 +1038,7 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
                 o.r3(FACE_PLANE_ORIGIN, pos.origin());
                 o.r3(FACE_PLANE_AXIS, pos.z_axis());
                 o.r3(FACE_PLANE_REF_DIRECTION, pos.x_axis());
+                o.r3(FACE_PLANE_Y_AXIS, pos.y_axis());
             }
             SurfaceKind::Cone(c) if c.is_cylinder_class() => {
                 let pos = c.canonical().origin;
@@ -1764,6 +1778,7 @@ fn validate(f: &In<'_>) -> Option<Shape> {
     if !(lens(FACE_PLANE_ORIGIN, 3 * n_p)
         && lens(FACE_PLANE_AXIS, 3 * n_p)
         && lens(FACE_PLANE_REF_DIRECTION, 3 * n_p)
+        && lens(FACE_PLANE_Y_AXIS, 3 * n_p)
         && lens(FACE_CYLINDER_ORIGIN, 3 * n_cy)
         && lens(FACE_CYLINDER_AXIS, 3 * n_cy)
         && lens(FACE_CYLINDER_REF_DIRECTION, 3 * n_cy)
@@ -1787,7 +1802,9 @@ fn validate(f: &In<'_>) -> Option<Shape> {
     }
     let positive = |id: i32, i: usize| f.r(id).get(i).is_some_and(|&r| r > 0.0);
     for i in 0..n_p {
-        if !good_frame(f.r(FACE_PLANE_AXIS), f.r(FACE_PLANE_REF_DIRECTION), i) {
+        if !good_frame(f.r(FACE_PLANE_AXIS), f.r(FACE_PLANE_REF_DIRECTION), i)
+            || !good_frame(f.r(FACE_PLANE_REF_DIRECTION), f.r(FACE_PLANE_Y_AXIS), i)
+        {
             return None;
         }
     }
@@ -2130,10 +2147,39 @@ fn torus_of_arrays(k: &Kernel, f: &In<'_>, j: usize, nurbs: &BSplineSurface, fou
     Torus::from_label_unless_found_stands(k, p, major, minor, nurbs, found).map_err(sc("Torus::from_label_unless_found_stands"))
 }
 
+fn cylinder_parameters(f: &In<'_>, j: usize) -> Result<(Axis2Placement, f64)> {
+    let placement = placement(get3(f.r(FACE_CYLINDER_ORIGIN), j)?, get3(f.r(FACE_CYLINDER_AXIS), j)?, get3(f.r(FACE_CYLINDER_REF_DIRECTION), j)?)?;
+    Ok((placement, get(f.r(FACE_CYLINDER_RADIUS), j)?))
+}
+
+/// Keep a written cylinder's axis and radius when the kernel proves them on its NURBS form.
+/// Fitting the circle again moves its centre and radius by rounding, which separates the
+/// cylinders of one thread into different axes and radius groups.
+fn cylinder_on_written_form(k: &Kernel, f: &In<'_>, j: usize, form: &BSplineSurface) -> Result<Option<Surface>> {
+    let Ok((placement, radius)) = cylinder_parameters(f, j) else { return Ok(None) };
+    let label = match Cone::create_canonical_cylinder_from_written_frame(k, &placement, radius) {
+        Ok(cylinder) => Surface::from(cylinder),
+        Err(e) if e.is_unported_or_cancelled() => return Err(sc("SmCylinder::CreateCanonical")(e)),
+        Err(_) => return Ok(None),
+    };
+    match solidcore_ops::face_surface::analytic_on_written_form(k, form.copy(), &label) {
+        Ok(kept) => Ok(kept),
+        Err(e) if e.is_unported_or_cancelled() => Err(sc("AnalyticSupport::build")(e)),
+        Err(_) => Ok(None),
+    }
+}
+
 /// `Placement`: X the reference direction, Y the axis cross it (`SetCanonical`).
 fn placement(origin: Point3, z: Vec3, x: Vec3) -> Result<Axis2Placement> {
     let mut p = Axis2Placement::default();
     p.set_canonical(origin, x, z.cross(x)).map_err(|_| bad("a frame that spans no plane"))?;
+    Ok(p)
+}
+
+/// The plane's actual two axes, through the kernel's single canonical-placement policy.
+pub(crate) fn plane_placement(origin: [f64; 3], x: [f64; 3], y: [f64; 3]) -> Result<Axis2Placement> {
+    let mut p = Axis2Placement::default();
+    p.set_canonical(Vec3::from_array(origin), Vec3::from_array(x), Vec3::from_array(y)).map_err(|_| bad("a frame that spans no plane"))?;
     Ok(p)
 }
 
@@ -2159,7 +2205,12 @@ fn same_nurbs_curve(a: &NurbCurve, b: &NurbCurve) -> bool {
 /// canonical entry (frame and radii; the domain from `ConicDomainOfNurbs`), keeping that NURBS.
 /// A circle's NURBS must pass SMLib's own test (`SmCircle::IsNurbCurveCircle`), whose circle is
 /// not the one kept (its frame has its x axis towards the NURBS's start), and the kept circle
-/// must hold the same NURBS (`SameNurbsCurve`); either failing is `SM_ERR_INVALID_INPUT`.
+/// must hold the same NURBS (`SameNurbsCurve`), else `SM_ERR_INVALID_INPUT`. Here, unlike
+/// upstream, a circle whose NURBS fails the test is read as that NURBS, as
+/// [`classify_edge_curve`] writes such a circle on the way out: the test scales its zero with the
+/// curve's distance from the origin, so an arc a tolerance long passes it near the origin and
+/// fails it once the body is moved far away. The edge's range is already in the NURBS's
+/// parameter, as every edge's with a form is.
 fn make_edge_curve(k: &Kernel, ty: i64, d_min: f64, d_max: f64, e: &EdgeIn<'_>, c: &mut Cursor, form: bool) -> Result<Curve> {
     if form {
         let circle = ty == CURVE_CIRCLE_I;
@@ -2178,7 +2229,7 @@ fn make_edge_curve(k: &Kernel, ty: i64, d_min: f64, d_max: f64, e: &EdgeIn<'_>, 
             (get3(e.ellipse_center, i)?, get3(e.ellipse_axis, i)?, get3(e.ellipse_ref, i)?, get(e.ellipse_x, i)?, get(e.ellipse_y, i)?)
         };
         if circle && !circle_test_finds(k, &nurbs)? {
-            return Err(bad("a circle NURBS SMLib's circle test rejects"));
+            return Ok(Curve::from(nurbs));
         }
         let domain = conic_domain_of_nurbs(&nurbs, o, &mut z, &mut x, rx, ry).ok_or_else(|| bad("a conic NURBS off its conic"))?;
         let opts = EllipseOptions { dim: 3, nurb: Some(&nurbs), inside_out: false };
@@ -2248,8 +2299,8 @@ fn conic_domain_of_nurbs(nurbs: &BSplineCurve, o: Point3, z: &mut Vec3, x: &mut 
         let d = p - o;
         let (u, v) = (d.dot(*x) / rx, d.dot(y) / ry);
         // (hypot - 1) scaled by the larger radius bounds the point's distance off the conic in its plane
-        let on = ((u.hypot(v)) - 1.0).abs() * rx.max(ry) <= tol && d.dot(*z).abs() <= tol;
-        on.then(|| v.atan2(u) * 180.0 / std::f64::consts::PI)
+        let on = ((u.det_hypot(v)) - 1.0).abs() * rx.max(ry) <= tol && d.dot(*z).abs() <= tol;
+        on.then(|| v.det_atan2(u) * 180.0 / std::f64::consts::PI)
     };
     let n = 16;
     let (mut a0, mut prev) = (0.0, 0.0);
@@ -2408,12 +2459,18 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
         let mut surface: Surface = if form {
             // an analytic face with its NURBS form: that NURBS as the class the arrays name
             i_sphere += usize::from(ty == SURFACE_SPHERE_I);
+            let j_cyl = i_cyl;
             i_cyl += usize::from(ty == SURFACE_CYLINDER_I);
             i_cone += usize::from(ty == SURFACE_CONE_I);
             let j_torus = i_torus;
             i_torus += usize::from(ty == SURFACE_TORUS_I);
             let nurbs = bspline_surface_3d(f, &mut nurbs_cursor)?;
-            let found = analytic_of_nurbs(k, &nurbs, ty, xsect)?;
+            let written =
+                if ty == SURFACE_CYLINDER_I && f.0.preserve_thread_cylinders { cylinder_on_written_form(k, f, j_cyl, &nurbs)? } else { None };
+            let found = match written {
+                Some(cylinder) => Some(cylinder),
+                None => analytic_of_nurbs(k, &nurbs, ty, xsect)?,
+            };
             // a torus the form does not prove, or that was not found: the arrays' own, where
             // the kernel proves the form on it
             let found = if ty == SURFACE_TORUS_I {
@@ -2432,9 +2489,12 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                 // a few ten-thousandths of a millimetre deep) is its NURBS form, exactly: the face
                 // keeps that, on the range and trims it already carries. So is a torus no reading
                 // gives: its tube shows too short an arc for SMLib's test to find it, and the
-                // arrays' own numbers are not proved on the form.
-                None if ty == SURFACE_CONE_I || ty == SURFACE_TORUS_I => Surface::from(nurbs),
-                None => return Err(Error::Solidcore(format!("flat arrays: face {i}: a NURBS form that is not its analytic surface"))),
+                // arrays' own numbers are not proved on the form. So, unlike upstream, is a sphere
+                // or cylinder SMLib's test does not find in its form: the test scales its zero with
+                // the form's distance from the origin, so a wall a thousandth of a millimetre about
+                // its axis is found at the origin and not 100 m from it; the form is the face
+                // exactly, on the range and trims it carries.
+                None => Surface::from(nurbs),
             }
         } else if ty == SURFACE_SPHERE_I {
             let j = i_sphere;
@@ -2444,14 +2504,18 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
         } else if ty == SURFACE_PLANE_I {
             let j = i_plane;
             i_plane += 1;
-            let p = placement(get3(f.r(FACE_PLANE_ORIGIN), j)?, get3(f.r(FACE_PLANE_AXIS), j)?, get3(f.r(FACE_PLANE_REF_DIRECTION), j)?)?;
+            let p = plane_placement(
+                get3(f.r(FACE_PLANE_ORIGIN), j)?.to_array(),
+                get3(f.r(FACE_PLANE_REF_DIRECTION), j)?.to_array(),
+                get3(f.r(FACE_PLANE_Y_AXIS), j)?.to_array(),
+            )?;
             // its domain is restricted below without changing its parameterisation
             Surface::from(Plane::create_canonical(&p).map_err(sc("SmPlane::CreateCanonical"))?)
         } else if ty == SURFACE_CYLINDER_I {
             let j = i_cyl;
             i_cyl += 1;
-            let p = placement(get3(f.r(FACE_CYLINDER_ORIGIN), j)?, get3(f.r(FACE_CYLINDER_AXIS), j)?, get3(f.r(FACE_CYLINDER_REF_DIRECTION), j)?)?;
-            Surface::from(Cone::create_canonical_cylinder(k, &p, get(f.r(FACE_CYLINDER_RADIUS), j)?).map_err(sc("SmCylinder::CreateCanonical"))?)
+            let (placement, radius) = cylinder_parameters(f, j)?;
+            Surface::from(Cone::create_canonical_cylinder(k, &placement, radius).map_err(sc("SmCylinder::CreateCanonical"))?)
         } else if ty == SURFACE_CONE_I {
             let j = i_cone;
             i_cone += 1;
@@ -2471,7 +2535,7 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                 // the finite segment, built at its bottom and its axial parameter then [0, height]
                 let (vmin, vmax) = (domain.v_min(), domain.v_max());
                 let height = vmax - vmin;
-                let tan = deg2rad(semi).tan();
+                let tan = deg2rad(semi).det_tan();
                 let (bottom, top) = (radius + vmin * tan, radius + vmax * tan);
                 if height > EFF_ZERO && bottom >= -EFF_ZERO && top >= -EFF_ZERO {
                     origin += z * vmin;

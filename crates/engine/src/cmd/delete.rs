@@ -25,7 +25,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("selection.delete", "De
     .contract(&DELETE_CONTRACT)
     .output(output_schema_for::<SelectionDeleteResult>)
     .params(
-        "items?: [selection items]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names]; preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_joints, would_fail, skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames and datum features too), placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, centre_marks, centre_lines, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?: [the ids that went], deleted: the names of the views that went with those asked for",
+        "items?: [selection items]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names] (an occurrence goes alone while its component has others; a component's last occurrence takes the component with it, with its subcomponents, occurrences and features, as component.delete does);preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_joints, would_fail, skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames and datum features too), placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, centre_marks, centre_lines, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?: [the ids that went], deleted: the names of the views that went with those asked for",
     )];
 
 /// Run another command's body inside this one (so the whole delete is one undo step).
@@ -124,7 +124,8 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
             dimensions.push(*object);
         } else if open.balloons.by_id(*object).is_some() {
             balloons.push(*object);
-        } else if open.notes.by_id(*object).is_some() {
+        } else if let Some(note) = open.notes.by_id(*object) {
+            super::drawing_note::refuse_format(note, cmd)?;
             notes.push(*object);
         } else if open.centre_mark(*object).is_some() {
             centre_marks.push(*object);
@@ -337,6 +338,12 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     // the person meant the mesh, so the face stands for its body (#18464).
     let mesh_names: Vec<String> =
         s.world_state().map(|w| w.bodies.iter().filter(|b| b.body.is_mesh()).map(|b| b.name.clone()).collect()).unwrap_or_default();
+    // A name alone is found as every command finds a construction feature by name: the active
+    // component's own first, and a name several share is refused with their ids (#28953).
+    let picked = |name: &str, feature: Option<u64>, what: &str| match feature {
+        Some(id) => Ok(s.doc.feature(id)),
+        None => super::construct::construction_feature(s, name, what, cmd),
+    };
     for x in &items {
         match x {
             Sel::Face { body, .. } if mesh_names.contains(body) => bodies.push(body.clone()),
@@ -350,17 +357,19 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 features.push(*id);
             }
-            Sel::Plane { name } => match s.doc.find_feature(name) {
+            // The picked feature by its id when the pick carries one: another can share its name
+            // (#28984). An id that is gone deletes nothing, never a feature named like it.
+            Sel::Plane { name, feature } => match picked(name, *feature, "plane")? {
                 Some(f) if matches!(f.kind, FeatureKind::ConstructionPlane { .. }) => features.push(f.id),
                 _ => skip("the origin planes can't be deleted".into()),
             },
-            Sel::Axis { name } => match s.doc.find_feature(name) {
+            Sel::Axis { name, feature } => match picked(name, *feature, "axis")? {
                 Some(f) if matches!(f.kind, FeatureKind::ConstructionAxis { .. }) => features.push(f.id),
                 _ => skip("the origin axes can't be deleted".into()),
             },
             Sel::SketchMidpoint { .. } => skip("a midpoint belongs to its sketch edge".into()),
             Sel::PlacedSketchPoint { .. } => skip("a point on another copy of a part is deleted in its sketch".into()),
-            Sel::ConstructionPoint { name } => match s.doc.find_feature(name) {
+            Sel::ConstructionPoint { name, feature } => match picked(name, *feature, "construction point")? {
                 Some(f) if matches!(f.kind, FeatureKind::ConstructionPoint { .. }) => features.push(f.id),
                 _ => skip(format!("no construction point named \"{name}\"")),
             },
@@ -371,7 +380,8 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             },
             Sel::Edge { .. } | Sel::Vertex { .. } => skip("edges and vertices are deleted with their body or face".into()),
             Sel::PointCloudPoint { .. } => skip("points belong to their point cloud".into()),
-            // In the sketch being edited, a profile stands for the curves around it (#7107);
+            // In the sketch being edited, a profile stands for the curves around it, but not those it
+            // shares with another region (#7107, #29415);
             // its holes are shapes of their own and stay. A letter's outline stands for its
             // whole text, so no counters are left behind.
             Sel::Profile { sketch, index } if s.active_sketch == Some(*sketch) => {
@@ -380,7 +390,13 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
                     skip("nothing around that profile can be deleted".into());
                     continue;
                 };
-                let outer = ss.profiles.get(*index).map(|pr| solidcraft_sketch::distinct_curves(&pr.outer_curves)).unwrap_or_default();
+                // A curve that also bounds another region stays with that region (#29415).
+                let shared = |id: &String| ss.profiles.iter().enumerate().any(|(i, other)| i != *index && other.outer_curves.contains(id));
+                let outer = ss
+                    .profiles
+                    .get(*index)
+                    .map(|pr| solidcraft_sketch::distinct_curves(&pr.outer_curves).into_iter().filter(|id| !shared(id)).collect::<Vec<_>>())
+                    .unwrap_or_default();
                 let before = entities.len();
                 for c in outer.iter().filter_map(|id| sk.curves.iter().find(|c| &c.id == id)) {
                     let text = c.link.as_ref().filter(|l| sk.link(l).is_some_and(|l| l.kind == solidcraft_sketch::LinkKind::Text));
@@ -829,6 +845,22 @@ mod tests {
         }
     }
 
+    /// A plane given by name only (no feature id) is the active component's own, as every other
+    /// command finds a construction plane by name (#28953): two components may each hold a `Mid`.
+    #[test]
+    fn a_plane_given_by_name_deletes_the_active_components_own() {
+        let mut s = Session::default();
+        let plane = |s: &mut Session, component: &str, offset: f64| {
+            run(s, "component.create", json!({"name": component, "parent": 0}));
+            run(s, "construct.plane.offset", json!({"base": "XY", "offset": offset, "name": "Mid"}))["feature"].as_u64().unwrap()
+        };
+        let left = plane(&mut s, "Left", 5.0);
+        let right = plane(&mut s, "Right", 7.0);
+        run(&mut s, "selection.delete", json!({"items": [{"type": "plane", "name": "Mid"}]}));
+        assert!(s.doc.feature(left).is_some(), "Left's `Mid` stays");
+        assert!(s.doc.feature(right).is_none(), "the active component's own `Mid` goes");
+    }
+
     #[test]
     fn faces_alone_are_refused_and_hostile_input_too() {
         let (mut s, _) = part();
@@ -989,6 +1021,7 @@ mod tests {
             settings: ViewOverrides::default(),
             reference_shown_percent: 0.0,
             centre_marks: None,
+            breaks: None,
             label: None,
             rotation: 0.0,
         };
@@ -1084,6 +1117,7 @@ mod tests {
             settings: ViewOverrides::default(),
             reference_shown_percent: 0.0,
             centre_marks: None,
+            breaks: None,
             label: None,
             rotation: 0.0,
         };
@@ -1376,6 +1410,27 @@ mod tests {
         let err = s.execute("selection.delete", &item).unwrap_err().to_string();
         assert!(err.contains("a profile goes with its sketch"), "{err}");
         assert_eq!(curves(&s, sk), before);
+    }
+
+    /// A region of two overlapping rectangles goes with Delete while sketching (#29415): only the
+    /// lines that bound that region alone go; the lines it shares with the neighbouring region stay.
+    #[test]
+    fn a_profile_keeps_the_curves_it_shares_with_another_profile() {
+        let mut s = Session::default();
+        let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 10], "p1": [60, 30]}));
+        let index = {
+            let st = s.model.state();
+            solidcraft_sketch::profile_at_point(&st.sketch(sk).unwrap().profiles, cad_values::Vec2::new(5.0, 5.0)).unwrap()
+        };
+        let count = |s: &Session| s.model.state().sketch(sk).unwrap().sketch.curves.len();
+        assert_eq!(count(&s), 8);
+        run(&mut s, "selection.delete", json!({"items": [{"type": "profile", "sketch": sk, "index": index}]}));
+        // The left and bottom sides of the first rectangle bound only that region.
+        assert_eq!(count(&s), 6, "the lines shared with the overlap stay");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(count(&s), 8);
     }
 
     /// A picked letter goes with its whole text, counters too (an O's inside is a profile of

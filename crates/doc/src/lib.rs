@@ -9,6 +9,7 @@ pub mod annotations;
 pub mod appearance;
 pub mod appearance_pack;
 mod assembly;
+pub mod bend_notes;
 pub mod blob;
 mod body_transfer;
 mod body_transfer_sheet;
@@ -42,6 +43,7 @@ pub mod drawing_view;
 mod driven_own;
 pub mod end_cap;
 pub mod end_plate;
+pub mod end_plate_mating;
 mod envelope;
 mod eval;
 pub mod expr;
@@ -76,7 +78,9 @@ pub use inline_params::Defined;
 pub mod joints;
 pub mod json_budget;
 pub mod json_layout;
+pub mod kernel_stamp;
 mod lineage;
+pub mod markup_image;
 mod mesh_reconstruct;
 pub mod metadata;
 pub mod midsurface;
@@ -88,6 +92,7 @@ pub use notes::Note;
 mod name_lookup;
 mod names;
 pub mod naming;
+pub mod occurrence_mirror;
 mod occurrence_tree;
 mod params;
 pub mod persistent_name;
@@ -145,6 +150,7 @@ mod sheet_surface_features;
 mod sheet_surface_fold;
 mod sheet_surface_jog;
 mod sheet_surface_perforation;
+mod sheet_surface_profile;
 mod sheet_surface_shadow;
 mod sheet_surface_tab;
 pub mod sketch_equation;
@@ -168,9 +174,12 @@ pub use sheet_surface_cuts::Loose;
 pub use sheet_surface_cuts::Recess;
 pub use sheet_surface_features::OUTSIDE_BEND_OPEN;
 pub use sheet_surface_features::{CornerJoinKind, CornerJoinParams, SheetEdgeName};
+pub use sheet_surface_profile::PROFILE_OFF_PLANE;
+mod symmetric_thicken_skin_names;
 pub mod text_params;
 pub mod thread_forms;
 pub mod tolerance;
+pub mod weld_beads;
 pub mod weld_build;
 pub mod weld_edge;
 pub mod weld_fillet;
@@ -182,6 +191,8 @@ pub mod weld_fusion;
 pub mod weld_groove;
 pub mod weld_groove_bent;
 pub mod weld_groove_revolved;
+pub mod weld_import;
+pub mod weld_import_place;
 pub mod weld_joints;
 pub mod weld_passes;
 pub mod weld_plug;
@@ -201,17 +212,21 @@ pub use assembly::ExpressedMove;
 pub use assembly::ExpressedShift;
 pub use assembly::IDENTITY;
 pub use assembly::MAX_EXPRESSED_MOVES;
+pub use assembly::MAX_OCCURRENCES;
 pub use assembly::MAX_PLACEMENT_DEPTH;
 pub use assembly::MAX_PLACEMENTS;
 pub use assembly::Mat;
 pub use assembly::MoveSpace;
 pub use assembly::Occurrence;
+pub use assembly::OccurrenceBatch;
 pub use assembly::SharedMat;
 pub use assembly::WorldNames;
 pub use assembly::apply_point;
 pub use assembly::apply_vector;
 pub use assembly::capture_sketch_plane_placement;
 pub use assembly::eval_captured_joint;
+pub use assembly::exact_placement;
+pub use assembly::is_composed_placement;
 pub use assembly::is_identity;
 pub use assembly::is_placement;
 pub use assembly::map_dir_expr;
@@ -232,7 +247,6 @@ pub use eval::ExtrudeEnds;
 pub use eval::FeatureChecksProgress;
 pub use eval::FeatureResult;
 pub use eval::GrownFaces;
-pub use eval::KeptEvaluation;
 pub use eval::KeptResults;
 pub use eval::KeptSeparate;
 pub use eval::MAX_PATTERN_INSTANCES;
@@ -250,9 +264,13 @@ pub use eval::RevolveExtent;
 pub use eval::SavedModel;
 pub use eval::SketchCopy;
 pub use eval::SolvedSketch;
+pub use eval::THREAD_CLEARANCE_COSMETIC;
+pub use eval::THREAD_CLEARANCE_NEGATIVE;
+pub use eval::THREAD_CLEARANCE_TAPER;
 pub use eval::THREAD_OFFSET_NEGATIVE;
 pub use eval::THREAD_OFFSET_WITH_TIP;
 pub use eval::ThreadInfo;
+pub use eval::align_motion;
 pub use eval::blend_edge_by_name;
 pub use eval::blend_target;
 pub use eval::cell_grid::MAX_CUT_CELLS;
@@ -268,7 +286,6 @@ pub use eval::emboss_middle;
 pub use eval::emboss_placement;
 pub use eval::face_point_names;
 pub use eval::face_point_state;
-pub use eval::feature_operation;
 pub use eval::feature_pattern_matrices;
 pub use eval::from_slope_height;
 pub use eval::hole_direction_at;
@@ -297,6 +314,7 @@ pub use eval::resolve_sketch_pattern_rows;
 pub use eval::revolve_extent;
 pub use eval::revolve_extent_for_handle;
 pub use eval::revolve_extent_with_convention;
+pub use eval::revolve_to_plane_point;
 pub use eval::same_extrude_from_face;
 pub use eval::second_side;
 pub use eval::select_profiles;
@@ -308,11 +326,13 @@ pub use eval::state_in_frame;
 pub use eval::state_in_frame_at;
 pub use eval::suggested_thread;
 pub use eval::suggested_thread_in;
+pub use eval::swept_cable_body;
 pub use eval::tab_slot::TabSlotJoint;
 pub use eval::tab_slot::TabSlotLeftOut;
 pub use eval::tab_slot::TabSlotReport;
 pub use eval::tab_slot::offset_plate_text as tab_slot_offset_plate_text;
 pub use eval::tangent_face_chain;
+pub use eval::thin_wall_paths;
 pub use eval::through_all_distance;
 pub use eval::through_all_kept_distance;
 pub use eval::through_all_side;
@@ -325,8 +345,12 @@ pub use eval::world_state_as_designed;
 pub use eval::world_state_moved_reusing;
 pub use eval::world_state_moved_reusing_keeping_forms;
 pub use eval::world_state_reusing;
+pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
+pub use eval::{feature_operation, keeps_removed_material};
+pub use eval::{installation_now, solved_shape};
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
+pub use name_lookup::pick_reach;
 pub use names::BodyName;
 pub use names::FeatureId;
 pub use names::FeatureName;
@@ -530,6 +554,8 @@ pub enum ProfileFallbackKind {
     SidedCut,
     /// A sided pick whose closest loop by shared curves is taken.
     SidedShared,
+    /// A loop none of whose curves is drawn any more was left out.
+    Gone,
 }
 
 /// A profile fallback note read back from a feature's warning text, with the untouched text
@@ -666,6 +692,7 @@ fn profile_fallback_no_profile_note(text: &str, start: usize) -> Option<ProfileF
     const MORE: &str = " any more (";
     const SIDED_MORE: &str = " any more; using the profile that lies the same way on ";
     const HAIRLINE: &str = " no longer on it, a hairline piece the profile search now leaves out); using the profile with the rest of its curves";
+    const GONE: &str = "each of those curves deleted or made construction); leaving it out of the feature";
     const SHARED: &str = "); using the profile that shares ";
     const CUT: &str = " is cut by another curve now; using the ";
     const MARKER: &str = "no profile of ";
@@ -708,6 +735,22 @@ fn profile_fallback_no_profile_note(text: &str, start: usize) -> Option<ProfileF
             continue;
         }
         let tail = &text[at + MORE.len()..];
+        // Read first: the other tails are searched for, so they could reach into a later note.
+        if let Some(after) = tail.strip_prefix(GONE) {
+            return Some(ProfileFallbackText {
+                kind: ProfileFallbackKind::Gone,
+                before: &text[..start],
+                after,
+                sketch,
+                curves,
+                changes: "",
+                gone: "",
+                sides: "",
+                count: 0,
+                shared: 0,
+                total: 0,
+            });
+        }
         let (kind, changes, gone, shared, total, after) = if let Some((gone, after)) = tail.split_once(HAIRLINE)
             && !gone.contains(SHARED)
             && !gone.contains(MARKER)
@@ -768,6 +811,8 @@ mod named_projection_tests;
 mod old_cap_anchor_tests;
 #[cfg(test)]
 mod profile_fallback_l10n_tests;
+#[cfg(test)]
+mod prune_params_tests;
 #[cfg(test)]
 mod saved_text_font_tests;
 #[cfg(test)]

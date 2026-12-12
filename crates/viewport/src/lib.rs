@@ -9,6 +9,9 @@
 //! `solidcraft-viewport-egui`.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 
 mod analysis;
 pub mod app_icon;
@@ -20,6 +23,7 @@ mod footprint;
 pub mod grid;
 pub mod hatch;
 mod pick;
+pub mod point_snap;
 mod raster;
 mod scene;
 pub mod surface;
@@ -30,6 +34,7 @@ pub use analysis::AnalysisMode;
 pub use analysis::SceneAnalysis;
 pub use camera::Camera;
 pub use camera::CameraAnim;
+pub use camera::Captured;
 pub use camera::FrameFace;
 pub use camera::Mat4;
 pub use camera::Quat;
@@ -41,9 +46,12 @@ pub use camera::dial_turn;
 pub use camera::ease_in_out;
 pub use camera::frame_or_none;
 pub use camera::nearest_axis;
+pub use camera::serialize_captured;
+pub use camera::stated_frame;
 pub use footprint::Footprint;
 pub use footprint::footprint;
 pub use pick::DrawnPoint;
+pub use pick::moved_past;
 pub use pick::nearest_drawn_point;
 pub use pick::nearest_on_screen_segment;
 pub use raster::Canvas;

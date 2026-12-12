@@ -1067,6 +1067,111 @@ fn product_preview_rebuild_cost() {
     }
 }
 
+/// The memory this process holds, in MB (Linux; 0 elsewhere).
+fn resident_mb() -> f64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kb = status.lines().find_map(|l| l.strip_prefix("VmRSS:")).and_then(|l| l.split_whitespace().next()?.parse::<f64>().ok());
+    kb.unwrap_or(0.0) / 1024.0
+}
+
+/// An assembly of one detailed component (~8,400 triangles) placed `placed` times, with none of
+/// its placed copies meshed, as opening a design leaves it.
+fn placed_wheels(placed: usize) -> Harness {
+    let mut h = Harness::new();
+    h.app.run("solid.torus", json!({"major": 40, "minor": 6, "center": [0, 0, 0], "body_name": "Wheel"})).unwrap();
+    h.app.run("component.from_bodies", json!({"bodies": ["Wheel"]})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let across = (placed as f64).sqrt().ceil().max(1.0) as usize;
+    h.app
+        .run(
+            "solid.pattern.rectangular",
+            json!({"components": ["Wheel"], "dir1": [1, 0, 0], "count1": across, "spacing1": 100, "dir2": [0, 1, 0], "count2": placed.div_ceil(across), "spacing2": 100}),
+        )
+        .unwrap();
+    h.app.run("solid.box", json!({"length": 4, "width": 3, "height": 5, "corner": [0, 0, 500], "body_name": "Stock"})).unwrap();
+    h
+}
+
+/// What a command's preview costs on an assembly: the one a worker makes of a body added, first
+/// and (the median of nine) as a value of it changes, then Extrude's own of a picked face, made
+/// on the window's thread at each pick; with the memory each leaves held. Run with
+/// `--ignored --nocapture`.
+#[test]
+#[ignore = "manual preview measurement"]
+fn assembly_preview_cost() {
+    for placed in [400usize, 1600] {
+        let h = placed_wheels(placed);
+        let bodies = h.app.session.world_state().unwrap().bodies.len();
+        let colors = crate::preview::colors(&h.app);
+        let preview = |length: usize| {
+            let commands = vec![("solid.box".to_string(), json!({"length": length, "width": 5, "height": 5, "corner": [0, 0, 300]}))];
+            ms(|| drop(crate::preview::compute(&h.app.session, &commands, colors).unwrap()))
+        };
+        let held = resident_mb();
+        let first = preview(1);
+        let first_mb = resident_mb() - held;
+        let mut again: Vec<f64> = (2..11).map(preview).collect();
+        again.sort_by(f64::total_cmp);
+        let again = again[again.len() / 2];
+
+        let mut h = placed_wheels(placed);
+        let world = h.app.session.world_state().unwrap();
+        let faces = world.body("Stock").unwrap().body.faces(0.001).unwrap();
+        let top = faces.into_iter().find(|f| f.plane_normal.is_some_and(|n| n.z > 0.99)).unwrap();
+        h.app.session.selection = vec![solidcraft_engine::Sel::Face { body: "Stock".into(), index: top.index, point: top.centroid }];
+        h.app.start("solid.extrude");
+        if let crate::dialogs::Kind::Extrude { distance, operation, auto_op, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            *distance = "2".into();
+            *operation = 0;
+            *auto_op = false;
+        }
+        let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let pick = || {
+            ms(|| {
+                let built = crate::extrude_preview::StraightPreview::default().compute(&h.app, &commands, colors);
+                assert!(matches!(built, Some(Ok(_))), "Extrude previews the face itself");
+            })
+        };
+        let held = resident_mb();
+        let extrude = pick();
+        let extrude_mb = resident_mb() - held;
+        let extrude_again = pick();
+        println!(
+            "PREVIEW bodies={bodies} first_ms={first:.1} first_mb={first_mb:.0} again_ms={again:.1} extrude_ms={extrude:.1} extrude_mb={extrude_mb:.0} extrude_again_ms={extrude_again:.1}"
+        );
+    }
+}
+
+/// What the joints' marks cost the frame drawn after a click on an assembly: the first one, and
+/// the median of nine. Run with `--ignored --nocapture`.
+#[test]
+#[ignore = "manual joint mark measurement"]
+fn joint_marks_cost() {
+    let mut h = placed_wheels(1600);
+    for (name, x) in [("Frame", 200), ("Arm", 230)] {
+        h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [x, 0, 300]})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    }
+    h.app.run("joint.as_built", json!({"type": "rigid", "a": "Frame:1", "b": "Arm:1"})).unwrap();
+    let names: Vec<String> = h.app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let marks = |h: &Harness| {
+        let proj = crate::viewport::projection(&h.app, rect);
+        ms(|| drop(crate::dialogs_assembly::joint_glyph_plan(&h.app, &proj)))
+    };
+    let held = resident_mb();
+    let first = marks(&h);
+    let first_mb = resident_mb() - held;
+    let mut clicks = Vec::new();
+    for name in names.iter().take(9) {
+        h.app.run("select.set", json!({"items": [{"type": "body", "name": name}]})).unwrap();
+        clicks.push(marks(&h));
+    }
+    clicks.sort_by(f64::total_cmp);
+    println!("JOINTMARKS bodies={} first_ms={first:.1} first_mb={first_mb:.0} click_ms={:.2}", names.len(), clicks[clicks.len() / 2]);
+}
+
 #[test]
 fn pop_out_interface_scales_only_its_own_viewport_and_pointer() {
     let ctx = egui::Context::default();
@@ -1093,4 +1198,35 @@ fn pop_out_interface_scales_only_its_own_viewport_and_pointer() {
         assert_eq!(ui.input(|i| i.pointer.hover_pos()), Some(pointer));
     })
     .drop_without_applying_deltas();
+}
+
+/// What the open viewport menu costs per frame for many selected bodies of an assembly (the
+/// placement of each selected body is looked up for Isolate and Enable), with and without an
+/// uncaptured move. Run with `--ignored --nocapture`.
+#[test]
+#[ignore = "manual menu measurement"]
+fn viewport_menu_items_cost_by_selected_bodies() {
+    for moved in [false, true] {
+        let mut h = assembly(300, 500);
+        if moved {
+            let first = h.app.session.doc.occurrences.iter().find(|o| o.parent == 0).unwrap().clone();
+            if first.grounded {
+                h.app.run("occurrence.ground", json!({"occurrence": first.id, "grounded": false})).unwrap();
+            }
+            h.app.run("occurrence.move", json!({"occurrence": first.id, "translate": [7, 0, 0], "capture": false})).unwrap();
+            assert!(!h.app.session.pending_moves.is_empty());
+        }
+        let st = h.app.session.world_state().unwrap();
+        let placed: Vec<String> = st.bodies.iter().filter(|b| h.app.session.doc.model_body_component(b) != 0).map(|b| b.name.clone()).collect();
+        drop(st);
+        for n in [1, 20, 50, 200] {
+            let n = n.min(placed.len());
+            h.app.session.selection = placed.iter().take(n).map(|name| solidcraft_engine::Sel::Body { name: name.clone() }).collect();
+            drop(crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport));
+            let mut times: Vec<f64> =
+                (0..5).map(|_| ms(|| drop(crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport)))).collect();
+            times.sort_by(f64::total_cmp);
+            println!("MENUITEMS uncaptured_move={moved} selected={n} items_median_ms={:.2} items_max_ms={:.2}", times[2], times[4]);
+        }
+    }
 }

@@ -171,6 +171,15 @@ const OP_PARTIAL: &str = "intersect::curve_class::p7::test_for_partial_coinciden
 const OP_FILLET: &str = "intersect::curve_class::p7::set_do_filleting_geometry";
 const OP_GEOM: &str = "intersect::curve_class::p7";
 
+/// How many roundings of a solve onto a seam a vertex may lie off the seam and still be
+/// on it, for [`CurveClassification::has_near_misses`]: the surface intersector solves a
+/// seam crossing to `SM_EFF_ZERO * (1 + size)` (`root_beside_seam`), and a vertex placed
+/// so lies off the seam by that rounding times the crossing's conditioning. Two crossing
+/// cylinders of radius 2000 to 5000 at a sine of 0.8 put their vertices 1.12 roundings
+/// off; 16 leaves a margin of 14 over that, and keeps a real offset of a part's size
+/// (a cut 2e-5 beside a seam 2e5 from the origin) a near miss.
+const SOLVED_SEAM_ROUNDINGS: f64 = 16.0;
+
 /// `SM_UNDEF_ULONG`: the loop index of a touch found without a target list.
 pub const UNDEF_LOOP_INDEX: u64 = 123_456_789;
 
@@ -734,7 +743,9 @@ impl<O: ClassObject> CurveClassification<O> {
     /// `in_surface_gaps` and a surface 1 (see [`PointClassification::gap_3d`]). A vertex
     /// end that far off is measured again across the curve within surface 1, when the
     /// classification has a surface 1 and a UV curve 1 on it ([`Self::gap_across_curve`]),
-    /// and is a near miss only when that gap reaches the threshold too: an offset along
+    /// and is a near miss only when that gap reaches the threshold too, at least the
+    /// rounding of a solve onto the seam at the vertex's size (`SOLVED_SEAM_ROUNDINGS`,
+    /// within the vertex's zone tolerance): an offset along
     /// the curve or off the surface leaves no sliver beside the curve (deviation, see the
     /// file header). A coincident edge's gap is counted as upstream.
     ///
@@ -773,7 +784,23 @@ impl<O: ClassObject> CurveClassification<O> {
                 Some(s) => self.gap_across_curve(k, geometry, pc, t, end, s)?,
                 None => None,
             };
-            if across.is_some_and(|gap| gap < near_miss_dist_3d) {
+            // a vertex the surface intersector solved onto the seam is off it by its
+            // solve's rounding, `SM_EFF_ZERO` times `1 + size`, times the crossing's
+            // conditioning; a large part's vertex is no nearer a miss for that. Past the
+            // fixed floor the floor is `SOLVED_SEAM_ROUNDINGS` of those roundings at the
+            // vertex's size (`max(1, size)`: nothing changes below unit size), never past
+            // the vertex's zone tolerance
+            let mut floor = near_miss_dist_3d;
+            if let Some((_, size)) = across {
+                let solved = SOLVED_SEAM_ROUNDINGS * EFF_ZERO * max2(1.0, size);
+                if solved > floor {
+                    floor = max2(
+                        floor,
+                        min2(solved, object_zone_tol_3d(k, geometry, pc.object())?),
+                    );
+                }
+            }
+            if across.is_some_and(|(gap, _)| gap < floor) {
                 return Ok(false);
             }
             // A shared classification boundary is the same vertex from
@@ -818,14 +845,11 @@ impl<O: ClassObject> CurveClassification<O> {
                 }
             }
             let threshold = if on_curve && !self.edge_runs_beside(k, geometry, pc)? {
-                max2(
-                    near_miss_dist_3d,
-                    object_zone_tol_3d(k, geometry, pc.object())?,
-                )
+                max2(floor, object_zone_tol_3d(k, geometry, pc.object())?)
             } else {
-                near_miss_dist_3d
+                floor
             };
-            Ok(across.is_none_or(|gap| gap >= threshold))
+            Ok(across.is_none_or(|(gap, _)| gap >= threshold))
         };
 
         for ivl in self.intervals() {
@@ -1108,7 +1132,8 @@ impl<O: ClassObject> CurveClassification<O> {
     /// `end`, its start without) across the curve within `surface`: the component of the
     /// vertex's offset from `C(t)` along `n × C'(t)`, `n` the surface normal at the UV
     /// curve 1's point, which shares the curve's parameter (the seam's `CrvOnSurf` and
-    /// its UV curve). The tangent is the interval's own, from its side of `t`. `None`
+    /// its UV curve), with the vertex's size (its largest coordinate). The tangent is the
+    /// interval's own, from its side of `t`. `None`
     /// where that direction is not available: no curve or UV curve 1, a vanishing
     /// tangent or normal, or an evaluation that fails.
     ///
@@ -1125,7 +1150,7 @@ impl<O: ClassObject> CurveClassification<O> {
         t: f64,
         end: bool,
         surface: &Surface,
-    ) -> Result<Option<f64>> {
+    ) -> Result<Option<(f64, f64)>> {
         let (Some(curve), Some(uv_curve)) = (
             self.curve().and_then(|c| geometry.curve(c)),
             self.uv_curve1().and_then(|c| geometry.curve(c)),
@@ -1151,7 +1176,10 @@ impl<O: ClassObject> CurveClassification<O> {
         let Some(vertex) = ignored(pc.find_obj_point_3d(k, geometry))? else {
             return Ok(None);
         };
-        Ok(Some((vertex - point).dot(across).abs()))
+        Ok(Some((
+            (vertex - point).dot(across).abs(),
+            vertex.max_dimension(),
+        )))
     }
 
     /// Whether interval `index` of `self` or of its partner `other` (`self` again to
@@ -3945,8 +3973,12 @@ fn ruling_frame(
     domain: Extent1d,
 ) -> Result<Option<([Ivl; 3], [Ivl; 3])>> {
     const MARGIN: f64 = 1e-12;
-    let swap_uv = matches!(surface.kind(), SurfaceKind::Cone(cone) if cone.rev.swap_uv());
-    if !(matches!(seam.kind(), CurveKind::Line(_)) || constant_angle_uv_line(uv_seam, swap_uv)) {
+    let SurfaceKind::Cone(cone) = surface.kind() else {
+        return Ok(None);
+    };
+    let swap_uv = cone.rev.swap_uv();
+    let const_angle = constant_angle_uv_line(uv_seam, swap_uv);
+    if !(matches!(seam.kind(), CurveKind::Line(_)) || const_angle) {
         return Ok(None);
     }
     let stations = [domain.min(), domain.mid(), domain.max()];
@@ -3994,12 +4026,113 @@ fn ruling_frame(
     {
         return Ok(None);
     }
+    // Derive the meridian plane directly from the cone's analytic placement when the
+    // seam is a constant-angle ruling. Every point on the ruling at STEP angle `u`
+    // satisfies `(P - O) · (Z × R(u)) = 0` identically with `R(u) = cos(u) X + sin(u) Y`,
+    // avoiding the `MARGIN * (1 + |p0|)` bloat that swamps `near_miss_dist_3d` (1e-9)
+    // on large or off-origin cylinders and cones.
+    if const_angle {
+        if let Some(frame) = analytic_cone_meridian_frame(k, cone, uv_seam, domain, p0, p2)? {
+            return Ok(Some(frame));
+        }
+    }
     let across = (n0 / normal_length).cross(direction);
     let widen = |v: f64| Ivl::new(v - MARGIN * (1.0 + v.abs()), v + MARGIN * (1.0 + v.abs()));
     Ok(Some((
         [p0.x, p0.y, p0.z].map(widen),
         [across.x, across.y, across.z].map(widen),
     )))
+}
+
+/// Exact interval enclosure of the meridian plane `(P - O) · (Z × R(u)) = 0` for a
+/// constant-angle ruling on `cone` over `domain`, where `O, X, Y, Z` come from the cone's
+/// stored analytic placement and `R(u) = cos(u) X + sin(u) Y`.
+fn analytic_cone_meridian_frame(
+    k: &Kernel,
+    cone: &crate::surface::cone::Cone,
+    uv_seam: &Curve,
+    domain: Extent1d,
+    p0: Point3,
+    p2: Point3,
+) -> Result<Option<([Ivl; 3], [Ivl; 3])>> {
+    const MARGIN: f64 = 1e-12;
+    let pos = cone.rev.position();
+    let (r_o, r_x, r_y, s_z) = (pos.origin(), pos.x_axis(), pos.y_axis(), pos.z_axis());
+    let finite_vec = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    if !(finite_vec(r_o) && finite_vec(r_x) && finite_vec(r_y) && finite_vec(s_z)) {
+        return Ok(None);
+    }
+    let mut step_angles = [0.0_f64; 3];
+    for (slot, t) in step_angles
+        .iter_mut()
+        .zip([domain.min(), domain.mid(), domain.max()])
+    {
+        let Some(uv) = ignored(uv_seam.evaluate_point(k, t))? else {
+            return Ok(None);
+        };
+        let Some(step_uv) =
+            ignored(cone.convert_uv_from_nurbs_to_step(k, Point2::new(uv.x, uv.y)))?
+        else {
+            return Ok(None);
+        };
+        if !step_uv.x.is_finite() {
+            return Ok(None);
+        }
+        *slot = step_uv.x;
+    }
+    let u_deg = step_angles[0];
+    if step_angles[1] != u_deg || step_angles[2] != u_deg {
+        return Ok(None);
+    }
+    // Exact quadrant multiples avoid trig rounding completely (natural seams sit at 0° / 360°).
+    let rem = u_deg.rem_euclid(360.0);
+    let radial = if rem == 0.0 || rem == 360.0 {
+        interval_point(r_x)
+    } else if rem == 90.0 {
+        interval_point(r_y)
+    } else if rem == 180.0 {
+        interval_point(-r_x)
+    } else if rem == 270.0 {
+        interval_point(-r_y)
+    } else {
+        let rad = rem * (std::f64::consts::PI / 180.0);
+        let eps = 16.0 * f64::EPSILON;
+        let c = crate::math::det::cos(rad);
+        let s = crate::math::det::sin(rad);
+        if !(c.is_finite() && s.is_finite()) {
+            return Ok(None);
+        }
+        let ci = Ivl::new(c - eps, c + eps);
+        let si = Ivl::new(s - eps, s + eps);
+        let [rx_x, rx_y, rx_z] = interval_point(r_x);
+        let [ry_x, ry_y, ry_z] = interval_point(r_y);
+        [
+            ci * rx_x + si * ry_x,
+            ci * rx_y + si * ry_y,
+            ci * rx_z + si * ry_z,
+        ]
+    };
+    let origin = interval_point(r_o);
+    let across = interval_cross(interval_point(s_z), radial);
+    let across_len = interval_dot(across, across).sqrt();
+    if !(across_len.lo > 0.0 && across_len.hi.is_finite()) {
+        return Ok(None);
+    }
+    let mut seam_off = 0.0_f64;
+    for p in [p0, p2] {
+        let [px, py, pz] = interval_point(p);
+        let [ox, oy, oz] = origin;
+        let off = [px - ox, py - oy, pz - oz];
+        let dist = interval_dot(off, across) / across_len;
+        if dist.mig() > MARGIN * (1.0 + (p - r_o).length()) {
+            return Ok(None);
+        }
+        seam_off = seam_off.max(dist.lo.abs().max(dist.hi.abs()));
+    }
+    // The strip is the analytic plane and the seam (a line, so its ends bound it) lies up
+    // to seam_off from it: widen the origin so the proof covers the seam, not only the plane.
+    let origin = origin.map(|c| Ivl::new(c.lo - seam_off, c.hi + seam_off));
+    Ok(Some((origin, across)))
 }
 
 /// Convex-hull strip bound. For `Q(t) = sum alpha_i(t) Q_i`, `alpha_i >= 0`,
@@ -5152,6 +5285,104 @@ mod tests {
         assert!(ruling_frame(&k, &Curve::from(seam), &uv, &surface, domain)
             .unwrap()
             .is_some());
+    }
+
+    /// solidcraft#28439: on a large, off-origin, obliquely oriented cylinder (`r = 5000`,
+    /// `height = 30000`), `ruling_frame` derives the exact analytic meridian plane so
+    /// `native_curve_in_strip` proves the seam line lies within `1e-9` and still disproves
+    /// a line displaced across the seam by `5e-9`.
+    #[test]
+    fn large_off_origin_rotated_cylinder_seam_proves_coincident_and_rejects_near_miss() {
+        use crate::nurbs::b_spline_surface::p1::SurfParamType;
+        use crate::surface::cone::Cone;
+
+        let k = Kernel::default();
+        let origin = Point3::new(50_000.0, -40_000.0, 30_000.0);
+        // Orthonormal frame rotated obliquely about (1, 1, 1).
+        let x_axis = Vec3::new(1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0);
+        let y_axis = Vec3::new(2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0);
+        let z_axis = x_axis.cross(y_axis);
+        let radius = 5_000.0;
+        let height = 30_000.0;
+
+        let mut cyl = Cone::new_cylinder_bounded(
+            origin, x_axis, y_axis, radius, 0.0, 360.0, height, false, false, false,
+        );
+        cyl.make_nurb(&k).unwrap();
+        let cone_copy = cyl.clone();
+        let surface = Surface::from(cyl);
+        let seam = surface
+            .create_seam_curve(&k, SurfParamType::U, true)
+            .unwrap()
+            .unwrap();
+        let uv = seam.uv_curve().clone();
+        let domain = seam.natural_interval();
+        let (frame_origin, across) = ruling_frame(&k, &Curve::from(seam), &uv, &surface, domain)
+            .unwrap()
+            .expect("exact analytic meridian frame");
+
+        let threshold = EFF_ZERO * 1000.0; // 1e-9
+        let seam_start = origin + x_axis * radius;
+        let seam_end = seam_start + z_axis * height;
+        let exact_line = line(
+            [seam_start.x, seam_start.y, seam_start.z],
+            [seam_end.x, seam_end.y, seam_end.z],
+        );
+        assert_eq!(
+            native_curve_in_strip(
+                &exact_line,
+                exact_line.natural_interval(),
+                frame_origin,
+                across,
+                threshold,
+            ),
+            Some(true),
+            "exact seam line on r=5000 off-origin cylinder must prove inside 1e-9 strip"
+        );
+
+        let offset_start = seam_start + y_axis * 5e-9;
+        let offset_end = seam_end + y_axis * 5e-9;
+        let beside_line = line(
+            [offset_start.x, offset_start.y, offset_start.z],
+            [offset_end.x, offset_end.y, offset_end.z],
+        );
+        assert_eq!(
+            native_curve_in_strip(
+                &beside_line,
+                beside_line.natural_interval(),
+                frame_origin,
+                across,
+                threshold,
+            ),
+            Some(false),
+            "line 5e-9 across the seam must still disprove coincidence"
+        );
+
+        // Seam whose far end sits ~2.5e-8 off the analytic meridian plane (still inside
+        // MARGIN * (1 + |p2 - O|) ≈ 3.04e-8 at this scale): analytic_cone_meridian_frame
+        // must carry that seam offset into the returned origin so a line on the analytic
+        // plane no longer proves coincident within 1e-9.
+        let (shifted_origin, shifted_across) = analytic_cone_meridian_frame(
+            &k,
+            &cone_copy,
+            &uv,
+            domain,
+            seam_start,
+            seam_end + y_axis * 2.5e-8,
+        )
+        .unwrap()
+        .expect("shifted seam still within MARGIN * (1 + |p - O|) of analytic meridian");
+        assert_ne!(
+            native_curve_in_strip(
+                &exact_line,
+                exact_line.natural_interval(),
+                shifted_origin,
+                shifted_across,
+                threshold,
+            ),
+            Some(true),
+            "seam shifted 2.5e-8 off the meridian plane must not prove analytic-plane line coincident"
+        );
     }
 
     /// A full circle of radius `r` about `centre` in the plane through `centre` spanned by
