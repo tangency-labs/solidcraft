@@ -2492,3 +2492,20 @@ fn scale_of_a_moved_part_takes_an_object_origin() {
         assert!(near(lo, Vec3::new(37.0, 0.0, 0.0)) && near(hi, Vec3::new(97.0, 40.0, 20.0)), "{origin}: {lo:?} {hi:?}");
     }
 }
+
+/// #31152: bodies of one part placed twice inside a grounded assembly held by a rigid group move
+/// together; the assembly stays grounded.
+#[test]
+fn moving_repeated_placements_held_by_a_rigid_group_in_a_grounded_assembly_works() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Asm"}));
+    run(&mut s, "component.create", json!({"name": "Hand", "parent": "Asm"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Body1"}));
+    run(&mut s, "occurrence.copy", json!({"occurrence": "Hand:1", "translate": [50, 0, 0]}));
+    run(&mut s, "joint.rigid_group", json!({"occurrences": ["Asm:1", "Hand:1", "Hand:2"]}));
+    let before = world_bbox(&s, "Body1");
+    run(&mut s, "solid.move", json!({"bodies": ["Body1", "Body1 (Asm:1/Hand:2)"], "translate": [0, 0, 80]}));
+    let after = world_bbox(&s, "Body1");
+    assert!(near(after.0, before.0 + Vec3::new(0.0, 0.0, 80.0)), "{after:?} from {before:?}");
+    assert!(s.doc.occurrences.iter().any(|o| o.name.starts_with("Asm") && o.grounded), "Asm stays grounded");
+}
