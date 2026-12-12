@@ -10,10 +10,11 @@
 //! box's side, where the outer loop's polygon closes. Every iso line of a closed surface is
 //! therefore one line across the box, cut where it crosses the loops.
 
+use cad_geom::det::DetMath;
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
 use crate::body::Body;
 use crate::point_path::{MAX_CURVE_POINTS, curve_path};
@@ -42,7 +43,7 @@ pub struct IsoLine {
 /// A face's surface and its loops in (u, v), read once for any number of iso lines.
 pub(crate) struct FaceTrims<'a> {
     surface: &'a brep::Surface,
-    eval: SurfaceEval,
+    eval: ExactSurface,
     pub(crate) domain: [[f64; 2]; 2],
     spans: Vec<TrimSpan<'a>>,
 }
@@ -122,7 +123,7 @@ impl<'a> FaceTrims<'a> {
     pub(crate) fn new(body: &'a Body, face: usize) -> Result<FaceTrims<'a>> {
         let f = body.record().faces.get(face).ok_or_else(|| KernelError::Invalid(format!("the body has no face {face}")))?;
         let surface = f.parameters();
-        let eval = SurfaceEval::new(surface).map_err(|e| KernelError::Failed(format!("iso curve: {e}")))?;
+        let eval = ExactSurface::new(surface).map_err(|e| KernelError::Failed(format!("iso curve: {e}")))?;
         let mut spans = Vec::new();
         for wire in &f.loops {
             let brep::Loop::Edges { edges } = wire else { continue };
@@ -384,37 +385,37 @@ fn iso_record(surface: &brep::Surface, along_u: bool, fixed: f64, (a, b): (f64, 
             if along_u {
                 circle(o + z * fixed, x, y, *radius)
             } else {
-                let r = (x * fixed.cos() + y * fixed.sin()) * *radius;
+                let r = (x * fixed.det_cos() + y * fixed.det_sin()) * *radius;
                 line(o + r + z * a, o + r + z * b)
             }
         }
         Surface::Cone { frame: f, radius_at_origin, half_angle } => {
             let (o, x, y, z) = frame(f);
-            let r = |h: f64| radius_at_origin + h * half_angle.tan();
+            let r = |h: f64| radius_at_origin + h * half_angle.det_tan();
             if along_u {
                 circle(o + z * fixed, x, y, r(fixed))
             } else {
-                let dir = x * fixed.cos() + y * fixed.sin();
+                let dir = x * fixed.det_cos() + y * fixed.det_sin();
                 line(o + dir * r(a) + z * a, o + dir * r(b) + z * b)
             }
         }
         Surface::Sphere { frame: f, radius } => {
             let (o, x, y, z) = frame(f);
             if along_u {
-                circle(o + z * (radius * fixed.sin()), x, y, radius * fixed.cos())
+                circle(o + z * (radius * fixed.det_sin()), x, y, radius * fixed.det_cos())
             } else {
-                circle(o, x * fixed.cos() + y * fixed.sin(), z, *radius)
+                circle(o, x * fixed.det_cos() + y * fixed.det_sin(), z, *radius)
             }
         }
         Surface::Torus { frame: f, major_radius, minor_radius, tube_start } => {
             let (o, x, y, z) = frame(f);
             if along_u {
                 let w = fixed + tube_start;
-                circle(o + z * (minor_radius * w.sin()), x, y, major_radius + minor_radius * w.cos())
+                circle(o + z * (minor_radius * w.det_sin()), x, y, major_radius + minor_radius * w.det_cos())
             } else {
                 // The tube circle from its start, so its angle is v.
-                let dir = x * fixed.cos() + y * fixed.sin();
-                let (s, c) = tube_start.sin_cos();
+                let dir = x * fixed.det_cos() + y * fixed.det_sin();
+                let (s, c) = tube_start.det_sin_cos();
                 circle(o + dir * *major_radius, dir * c + z * s, z * c - dir * s, *minor_radius)
             }
         }

@@ -15,7 +15,7 @@ use solidcore::topology::FaceId;
 use solidcore_convert::brep::{to_kernel, to_record, Unsupported};
 use solidcore_record::brep::Brep as Record;
 
-use crate::body::{finish, refused, Expect};
+use crate::body::{finish_under, refused, Contract, Expect};
 use crate::error::status;
 use crate::order;
 use crate::session::run;
@@ -97,6 +97,34 @@ pub fn morph_by_surface(
     control_face_idx: usize,
     options: &MorphOptions,
 ) -> Result<Record> {
+    morph_by_surface_with(
+        target,
+        base,
+        base_face_idx,
+        control,
+        control_face_idx,
+        options,
+        Contract::Proved,
+    )
+}
+
+/// [`morph_by_surface`] under `contract`. [`Contract::Proved`] is [`morph_by_surface`]'s own: a
+/// closed target proved a valid solid facing out, and its result proved so too. Under
+/// [`Contract::Closed`] a closed target counts as a solid by its topology and the result is
+/// given by the topology test alone ([`finish_under`]), for a caller that checks the result
+/// itself (SolidCraft checks every feature's body once): no proof is made of either.
+///
+/// # Errors
+/// Those of [`morph_by_surface`], the result's under `contract`.
+pub fn morph_by_surface_with(
+    target: &Record,
+    base: &Record,
+    base_face_idx: usize,
+    control: &Record,
+    control_face_idx: usize,
+    options: &MorphOptions,
+    contract: Contract,
+) -> Result<Record> {
     let mut refusal: Option<Error> = None;
     let out = run("morph::by_surface", |k| {
         let (mut target_brep, target_order) = match to_kernel(k, target, true) {
@@ -157,7 +185,8 @@ pub fn morph_by_surface(
             }
         };
 
-        let expect = Expect::of(k, &mut target_brep)?;
+        // (Closed: the topology test alone, the target's missing trims given as a proof would)
+        let expect = Expect::of_under(k, &mut target_brep, contract)?;
 
         let projection = match options.projection {
             MorphProjection::Normal => CoreProjectionMode::Normal,
@@ -202,8 +231,8 @@ pub fn morph_by_surface(
             }
         };
 
-        let mut finished = match finish(k, deformed, expect)? {
-            Ok(b) => b,
+        let mut finished = match finish_under(k, deformed, expect, contract)? {
+            Ok((b, _)) => b,
             Err(e) => {
                 refusal = Some(e);
                 return Ok(None);

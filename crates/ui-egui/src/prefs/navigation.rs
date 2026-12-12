@@ -207,6 +207,12 @@ fn orbit(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
                 crate::scenario::publish_target(&format!("prefs:option:{}", option.label), rect);
             }
         }
+        let selection = setting::orbit_around_selection(app, ui).backing_on_hover_text(tr!("nav.orbit_around_selection.help"));
+        crate::scenario::publish_target("prefs:orbit_around_selection", selection.rect);
+        ui.add_enabled_ui(app.preferences.orbit_around_selection, |ui| {
+            let keep = setting::orbit_keep_selection_centre(app, ui).backing_on_hover_text(tr!("nav.orbit_keep_selection_centre.help"));
+            crate::scenario::publish_target("prefs:orbit_keep_selection_centre", keep.rect);
+        });
     });
     ui_kit::settings_section(ui, "orbit_style", tr!(app, "prefs.navigation.orbit_style"), |ui| {
         let label = tr!(app, "ui.orbit");

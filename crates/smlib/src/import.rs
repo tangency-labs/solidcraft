@@ -16,6 +16,7 @@
 //! the record (`crate::export`). [`arrays`] sends the copies as they are; a boolean's operand goes
 //! through [`arrays_touching`], which gives them back to SMLib shared (`touching`).
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use solidcore_record::brep as b;
@@ -52,6 +53,9 @@ pub struct Arrays {
     /// face, so the body built from them takes these faces' sides by turning them over
     /// ([`crate::Brep::from_record`]).
     pub backward: Vec<u32>,
+    /// Preserve certified cylindrical labels on plain or rounded shafts and retained screw
+    /// walls so later cuts and offsets use their written axes and radii.
+    pub(crate) preserve_thread_cylinders: bool,
 }
 
 impl Arrays {
@@ -160,11 +164,37 @@ fn runtime_shells(shells: &[u32], material: bool, joined: &[(u32, u32)]) -> Vec<
     groups.into_iter().map(|(_, members)| members).collect()
 }
 
+/// A solid shaft and its circular end rounds keep the same cylinder label
+/// when a later thread cut uses its axis and radius.
+fn is_round_shaft(body: &b::Brep) -> bool {
+    use b::blend::{BlendDefinition, ExactClassRecord};
+    if !(3..=5).contains(&body.faces.len()) || body.shells.len() != 1 || !matches!(body.regions.as_slice(), [_, material] if !material.void) {
+        return false;
+    }
+    let mut cylindrical = 0;
+    let mut planar = 0;
+    for face in &body.faces {
+        match &face.surface {
+            b::Surface::Cylinder { .. } => cylindrical += 1,
+            b::Surface::Plane { .. } | b::Surface::PlaneThrough { .. } => planar += 1,
+            b::Surface::Blend { definition }
+                if matches!(definition.as_ref(), BlendDefinition::ExactRound(round)
+                    if round.class == ExactClassRecord::Circle && round.order == 1) => {}
+            _ => return false,
+        }
+    }
+    cylindrical == 1 && planar == 2
+}
+
 /// The flat arrays; `analytic`: a plane on any axes goes as SMLib's plane (else, off unit
 /// orthogonal axes, as the bilinear patch it is). The uses in `bare` go without UV trims. The
 /// shells `joined` pairs are one runtime shell on their empty side ([`runtime_shells`]).
 fn laid_out(brep: &b::Brep, trusted: bool, analytic: bool, bare: &HashSet<(u32, u32, u32)>, joined: &[(u32, u32)]) -> R<Arrays> {
-    let mut a = Arrays { backward: solidcore_ops::backward_sheet_faces(brep), ..Arrays::default() };
+    let mut a = Arrays {
+        backward: solidcore_ops::backward_sheet_faces(brep),
+        preserve_thread_cylinders: brep.faces.iter().any(|face| matches!(face.surface, b::Surface::Sweep { .. })),
+        ..Arrays::default()
+    };
 
     // Regions and shells. Each region gets its own copy of each shell it lists.
     let enclosed_by: HashMap<u32, usize> =
@@ -480,7 +510,7 @@ fn quarter_param(phi: f64) -> f64 {
     let c = std::f64::consts::FRAC_1_SQRT_2;
     let angle = |s: f64| {
         let (b0, b1, b2) = ((1.0 - s) * (1.0 - s), 2.0 * s * (1.0 - s) * c, s * s);
-        (b1 + b2).atan2(b0 + b1)
+        (b1 + b2).det_atan2(b0 + b1)
     };
     let (mut lo, mut hi) = (0.0f64, 1.0f64);
     for _ in 0..64 {
@@ -548,11 +578,11 @@ fn revolution(
         let x0 = sub(*p, centre);
         let y0 = cross(z, x0);
         // Start at the face's first angle.
-        let (s0, c0) = a0.sin_cos();
+        let (s0, c0) = a0.det_sin_cos();
         let (x, y) = (add(scale(x0, c0), scale(y0, s0)), sub(scale(y0, c0), scale(x0, s0)));
         let row = (0..9)
             .map(|k| {
-                let (sk, ck) = (k as f64 * std::f64::consts::FRAC_PI_4).sin_cos();
+                let (sk, ck) = (k as f64 * std::f64::consts::FRAC_PI_4).det_sin_cos();
                 let (f, wk) = if k % 2 == 1 { (1.0 / c, c) } else { (1.0, 1.0) };
                 (place(add(centre, scale(add(scale(x, ck), scale(y, sk)), f))), w * wk)
             })
@@ -601,25 +631,30 @@ fn plane(a: &mut Arrays, origin: [f64; 3], u: [f64; 3], v: [f64; 3], domain: [[f
     if !(lu > 0.0 && ln > 0.0 && lu.is_finite() && ln.is_finite()) {
         return Err(Unsupported::Invalid("plane axes"));
     }
-    let (x, z) = (scale(u, 1.0 / lu), scale(n, 1.0 / ln));
-    let y = cross(z, x);
-    let range = if x == u && y == v {
-        // Equal surface coefficients mean equal parameters. Projecting onto the same
-        // rounded axes again changes the domain on every record import.
-        [u0, v0, u1, v1]
+    let same_bits = |a: [f64; 3], b: [f64; 3]| a.map(f64::to_bits) == b.map(f64::to_bits);
+    let kept = crate::core::plane_placement(origin, u, v).ok().filter(|p| same_bits(p.x_axis().to_array(), u) && same_bits(p.y_axis().to_array(), v));
+    let (p, range) = if let Some(p) = kept {
+        // Identical coefficients mean identical parameters, including a loose modeled range.
+        (p, [u0, v0, u1, v1])
     } else {
+        // Keep the historical normal when axes change: canonicalizing a nearly parallel raw
+        // pair can choose an arbitrary perpendicular plane instead of the record's plane.
+        let (x, z) = (scale(u, 1.0 / lu), scale(n, 1.0 / ln));
+        let p = crate::core::plane_placement(origin, x, cross(z, x)).map_err(|_| Unsupported::Invalid("plane axes"))?;
+        let (x, y) = (p.x_axis().to_array(), p.y_axis().to_array());
         let corners = [[u0, v0], [u0, v1], [u1, v0], [u1, v1]].map(|[s, t]| {
             let d = add(scale(u, s), scale(v, t));
             [dot(d, x), dot(d, y)]
         });
         let lo = |k: usize| corners.iter().map(|c| c[k]).fold(f64::INFINITY, f64::min);
         let hi = |k: usize| corners.iter().map(|c| c[k]).fold(f64::NEG_INFINITY, f64::max);
-        [lo(0), lo(1), hi(0), hi(1)]
+        (p, [lo(0), lo(1), hi(0), hi(1)])
     };
     a.i(flat::FACE_SURFACE_TYPE).push(i64::from(flat::SURFACE_PLANE));
     a.r3(flat::FACE_PLANE_ORIGIN, origin);
-    a.r3(flat::FACE_PLANE_AXIS, z);
-    a.r3(flat::FACE_PLANE_REF_DIRECTION, x);
+    a.r3(flat::FACE_PLANE_AXIS, p.z_axis().to_array());
+    a.r3(flat::FACE_PLANE_REF_DIRECTION, p.x_axis().to_array());
+    a.r3(flat::FACE_PLANE_Y_AXIS, p.y_axis().to_array());
     a.r(flat::FACE_RANGE).extend(range);
     Ok(())
 }
@@ -847,6 +882,20 @@ impl crate::Brep {
             .and_then(|a| crate::Brep::from_arrays(&a).and_then(|body| body.adopt_unchecked(brep, unchecked)).and_then(|body| body.sided(&a)));
         crate::trace::imported(&r, brep, trusted, false);
         r
+    }
+
+    /// Import round shaft stock with its written cylinder labels, where SMLib
+    /// can certify them on their forms. Other stock uses the ordinary import.
+    pub fn from_round_shaft_record(brep: &b::Brep, trusted: bool, unchecked: &[usize]) -> crate::Result<Option<Self>> {
+        if !is_round_shaft(brep) {
+            return Ok(None);
+        }
+        let r = arrays(brep, trusted).map_err(crate::Error::Record).and_then(|mut a| {
+            a.preserve_thread_cylinders = true;
+            Self::from_arrays(&a).and_then(|body| body.adopt_unchecked(brep, unchecked)).and_then(|body| body.sided(&a))
+        });
+        crate::trace::imported(&r, brep, trusted, false);
+        r.map(Some)
     }
 
     /// [`crate::Brep::from_record`] of a record whose regions already list their enclosing shell

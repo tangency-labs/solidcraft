@@ -14,6 +14,7 @@
 use super::*;
 use crate::prefs::NavigatorTexture;
 use crate::view_gizmo::Shape;
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::Mesh;
 use std::sync::{Arc, Mutex};
 
@@ -174,7 +175,7 @@ fn visible_edges(mesh: &Mesh, view: &View, r: &Raster) -> Vec<(usize, [f64; 2], 
             };
             let mut run: Option<[f64; 2]> = None;
             let piece = |stretch: &mut (Vec<(usize, [f64; 2], [f64; 2])>, f64), start: [f64; 2], end: [f64; 2]| {
-                stretch.1 += (end[0] - start[0]).hypot(end[1] - start[1]);
+                stretch.1 += (end[0] - start[0]).det_hypot(end[1] - start[1]);
                 stretch.0.push((e, start, end));
             };
             for s in 0..steps {
@@ -299,7 +300,7 @@ fn face_samples(r: &Raster, mesh: &Mesh) -> Vec<(u32, usize)> {
         let Some(f) = face(t) else { continue };
         let Some((sx, sy, n)) = sums.get(&f) else { continue };
         let (x, y) = xy(i);
-        let d = (x - sx / n).powi(2) + (y - sy / n).powi(2);
+        let d = (x - sx / n).det_powi(2) + (y - sy / n).det_powi(2);
         let e = best.entry(f).or_insert((f64::INFINITY, i));
         if d < e.0 {
             *e = (d, i);
@@ -796,5 +797,39 @@ mod tests {
         h.frames(2);
         assert!(crate::scenario::rect_of("axis_view:turn_around").is_none());
         assert_eq!(crate::scenario::rect_of("axis_view:home"), Some(home));
+    }
+
+    /// #27674: with the view panned so the camera looks past the model, Turn Around on the custom
+    /// Navigator turns the model in place: its middle stays where it is on screen in every frame
+    /// of the animated turn. It used to swing to one side and back.
+    #[test]
+    fn custom_navigator_turn_around_keeps_the_model_in_place_while_the_view_turns() {
+        let mut h = boxed();
+        h.app.animate_view("home");
+        h.settle();
+        custom(&mut h);
+        h.call("ui.prefs", json!({"navigator_fit": false, "look_at_anim": true}));
+        // The camera looks at a point beside and behind the box.
+        let (right, _, back) = h.app.cam.basis();
+        h.app.cam.target = h.app.cam.target + right * 30.0 - back * 60.0;
+        h.frames(2);
+        let rect = h.app.viewport.rect.unwrap();
+        let pivot = crate::viewport::navigator_controls::custom_pivot(&h.app).unwrap();
+        let screen_pos = |h: &crate::scenario::Harness| crate::viewport::projection(&h.app, rect).to_screen(pivot).unwrap();
+        let (before, before_screen) = (h.app.cam, screen_pos(&h));
+        let at = crate::scenario::rect_of("axis_view:turn_around").unwrap().center();
+        for pressed in [true, false] {
+            h.frame_with(crate::test_support::pointer(at, pressed));
+        }
+        let mut frames = 0;
+        while h.app.cam_anim.is_some() {
+            h.frame();
+            frames += 1;
+            assert!(frames < 2000, "the turn ends");
+            let moved = screen_pos(&h).distance(before_screen);
+            assert!(moved < 1.0, "frame {frames}: the model's middle moved {moved} px on screen");
+        }
+        assert!(frames > 3, "the turn was animated: {frames} frames");
+        assert!(h.app.cam.back().dist(-before.back()) < 1e-6 && h.app.cam.basis().1.dist(before.basis().1) < 1e-6);
     }
 }

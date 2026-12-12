@@ -35,12 +35,13 @@ reply carries its own profile while recording.
 
 # Keeping main fast: the speed and quality gate (2026-12-04, #26304)
 
-Every pull request that reaches a kernel rig area runs that area's cases, and the ladder, and
-compares them with what main recorded for the same cases on its own rig run (no second build). It
-fails on a case it makes more than 2× and 0.25 s slower (confirmed by 3 more runs of its build), on
-an output that opens up or gets twice as dense, and on twice the calls into the kernel with a
-slower case. See `tests/kernel-cases/README.md` ("The speed and
-quality gate") for the rules, and run `cargo xtask perf` before pushing to see the same comparison.
+The rig's cases, and the ladder, run on two builds side by side: locally with `cargo xtask perf
+--area <area>` (or `--ladder`), which you run before pushing a kernel speed change, and nightly on
+main against last night's main (2026-12-08: no longer on every pull request, whose extra build and
+repeated runs cost too much CI). A case made more than 2× and 0.25 s slower (confirmed by 3 more
+runs of each build), an output that opens up or gets twice as dense, or twice the calls into the
+kernel with a slower case fails locally and opens an issue nightly. See `tests/kernel-cases/README.md`
+("The speed and quality gate") for the rules.
 The gate sees only what the cases exercise: on the release binaries it caught #25995 (7.5× and 129
 faces against 46), #24689 (3.1×) and #22596 (9.8×), and #25994 failed its checks; #23681 (28 ms a
 call on a small part) stayed under the 0.25 s floor. A case that scales with the model (holes,
@@ -79,6 +80,34 @@ Both bodies are the same: `a_record_with_its_enclosing_shell_first_keeps_its_ord
 (`crates/smlib`) compares their exports and volume and counts the containment tests, none when the
 order is kept. A file built the same way, opened with `solidcraft-cli bench-open`, took
 3.63 s to import before (3.61–3.90 s, three runs) and 1.76 s after (1.73–1.94 s).
+
+## STEP import: periodic-seam completion skips enclosing-shell ray tests (2026-12-07)
+
+The previous change removed `put_enclosing_shells_first` from `from_record_enclosing_first` when
+building the final SMLib body, but `solidcore_ops::pcurve::complete_periodic_seams_noted` still
+converted each imported record via `solidcore_convert::brep::to_kernel`, which ran
+`put_enclosing_shells_first` again on every solid with voids. Neither periodic-seam completion nor
+`to_record` reads a region's shell list order (`to_record` derives each region's outer shell
+topologically via face-use mates from the infinite region), and the temporary kernel body is
+discarded immediately after `to_record`.
+
+`solidcore_convert::brep::to_kernel_enclosing_first` now constructs the temporary kernel body
+without re-running `put_enclosing_shells_first`, and `complete_periodic_seams_noted` calls it.
+Measured on `release` builds (3 runs each, Windows 11, 24 threads) via
+`solidcraft_kernel_solidcore::step_import_shared` against `upstream/main` (`1014683ca1`):
+
+| Model | Bodies | Before median (range) | After median (range) | Delta |
+|---|---:|---:|---:|---:|
+| Assembly A (25 bodies; one 3,774-face part with 33 voids) | 25 | 16,005 ms (15,942–16,967) | 9,120 ms (9,088–9,832) | -43.0% (1.76×) |
+| Assembly B (28 bodies; voided parts) | 28 | 7,830 ms (7,808–8,242) | 6,228 ms (6,226–6,379) | -20.5% (1.26×) |
+| Assembly C (53 bodies) | 53 | 4,071 ms (4,059–4,205) | 3,903 ms (3,894–4,279) | -4.1% |
+| A4Tv2 assembly (262 bodies; includes a 954-face part with 5 voids) | 262 | 47,331 ms (44,166–47,624) | 46,305 ms (43,558–49,063) | -2.2% |
+| Assembly D (34 bodies, no voids) | 34 | 12,002 ms (11,779–12,108) | 12,008 ms (11,807–12,147) | +0.05% |
+| Part E (1 body, no voids) | 1 | 3,149 ms (3,103–3,840) | 3,176 ms (3,121–3,866) | +0.9% |
+
+All 80 in-repo STEP corpus files (`tests/kernel-cases/import`, `tests/step-conformance`,
+`tests/step-regressions`, `tests/synthetic-step/step`, `solidcore-step/tests/fixtures`) produced
+identical body and warning counts (80/80 ok, 89 bodies, 85 warnings, 0 diffs).
 
 ## An imported SVG: one search, and a preview imported once (2026-11-25)
 

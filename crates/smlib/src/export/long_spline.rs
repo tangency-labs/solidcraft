@@ -12,9 +12,9 @@ use solidcore_ops::Error;
 use solidcore_ops::curve_knots::reduce_to_points;
 use solidcore_record::brep as b;
 
-/// The most control points an exported edge curve keeps: the cap the portable record had
-/// (`brep::knots`) before it took [`b::MAX_SPLINE_CONTROLS`]. A face's UV trim is kept up to
-/// the record's own cap.
+/// The most control points a non-rational exported edge curve keeps: the cap the portable record
+/// had (`brep::knots`) before it took [`b::MAX_SPLINE_CONTROLS`]. A face's UV trim and a rational
+/// edge spline are kept up to the record's own cap ([`b::MAX_SPLINE_CONTROLS`]).
 pub(super) const MAX_POINTS: usize = 4096;
 
 /// An edge's curves within the record's size, and the proved largest distance of either from what
@@ -26,9 +26,10 @@ pub(super) struct Reduced {
 }
 
 /// `curve` and the NURBS form of the edge (`nurbs`, the curve its parameter is on when that is not
-/// `curve`) with at most [`MAX_POINTS`] control points each, within `budget` of what they were
-/// everywhere. The points of `interval` (the edge's ends) are not moved. Only B-splines are
-/// reduced: a rational spline over the cap is refused with the reason.
+/// `curve`) within the export's cap: a non-rational B-spline over [`MAX_POINTS`] is reduced to at
+/// most [`MAX_POINTS`] control points within `budget` of what it was everywhere (without moving
+/// the points of `interval`, the edge's ends), while a rational spline is kept as it is up to
+/// [`b::MAX_SPLINE_CONTROLS`] and refused past it.
 pub(super) fn within_cap(curve: b::Curve, nurbs: Option<b::Curve>, interval: [f64; 2], budget: f64) -> Res<Reduced> {
     let (curve, on_curve) = reduce(curve, interval, budget)?;
     let (nurbs, on_nurbs) = match nurbs {
@@ -56,9 +57,10 @@ fn reduce(curve: b::Curve, interval: [f64; 2], budget: f64) -> Res<(b::Curve, f6
                 Err(e) => Err(invalid(format!("edge spline to reduce ({e})"))),
             }
         }
-        b::Curve::RationalSpline { homogeneous, .. } if homogeneous.len() > MAX_POINTS => Err(unsupported(format!(
-            "a rational edge spline of {} control points, more than the {MAX_POINTS} the record holds: knot removal certifies a bound for B-splines only",
-            homogeneous.len()
+        b::Curve::RationalSpline { homogeneous, .. } if homogeneous.len() > b::MAX_SPLINE_CONTROLS => Err(unsupported(format!(
+            "a rational edge spline of {} control points, more than the {} the record holds: knot removal certifies a bound for B-splines only",
+            homogeneous.len(),
+            b::MAX_SPLINE_CONTROLS,
         ))),
         _ => Ok((curve, 0.0)),
     }

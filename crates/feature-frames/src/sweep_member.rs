@@ -9,6 +9,7 @@
 //! (docs/definitions-and-certificates.md §4.2).
 //! Not upstream. Deviations: none. No recursion; at most 1000 path pieces.
 
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::PlaneDirection;
 // The outward-rounded interval of the bend-clearance bound: the kernel's, until the router
@@ -37,7 +38,7 @@ pub const PARTS_TOLERANCE: f64 = 1e-13;
 /// `v` turned right-handed about the unit `axis` by `angle` (Rodrigues): the rotation the
 /// kernel's sweep carries its frames with, in the same operation order.
 fn rotate(v: Vec3, axis: Vec3, angle: f64) -> Vec3 {
-    v * angle.cos() + axis.cross(v) * angle.sin() + axis * (axis.dot(v) * (1.0 - angle.cos()))
+    v * angle.det_cos() + axis.cross(v) * angle.det_sin() + axis * (axis.dot(v) * (1.0 - angle.det_cos()))
 }
 
 fn finite(p: Vec3) -> bool {
@@ -101,7 +102,7 @@ impl Piece {
         }
         let u = a - center;
         let v = b - center;
-        let angle = normal.dot(u.cross(v)).atan2(u.dot(v)).rem_euclid(std::f64::consts::TAU);
+        let angle = normal.dot(u.cross(v)).det_atan2(u.dot(v)).rem_euclid(std::f64::consts::TAU);
         Self::arc(a, b, center, normal, angle)
     }
 
@@ -202,7 +203,7 @@ pub fn orient(pieces: &mut [Piece]) -> Result<(), Refusal> {
             if p.a.distance(b) > 1e-6 {
                 return Err(Refusal::Connection(i));
             }
-            if p.t0.dot(tangent) < 1e-6_f64.cos() {
+            if p.t0.dot(tangent) < 1e-6_f64.det_cos() {
                 return Err(Refusal::Tangency(i));
             }
         }
@@ -226,7 +227,7 @@ pub fn member_axes(d: Vec3, angle: f64) -> Option<(Vec3, Vec3)> {
         Some(y) => (y.cross(d), y),
         None => (Vec3::X, d.cross(Vec3::X)),
     };
-    let (c, s) = (angle.cos(), angle.sin());
+    let (c, s) = (angle.det_cos(), angle.det_sin());
     Some((x * c + y * s, y * c - x * s))
 }
 

@@ -133,6 +133,14 @@
 //!   interval-intersection errors, as the fork does; upstream drops them and installs
 //!   unset intersections. Earlier successful edits and parameter snapping remain;
 //!   the operation is not transactional.
+//! - **The cubic round a rail crossing (solidcore-native, #29150).**
+//!   `sm_CreateCubicRailRailInterpolant`'s curve is [`cubic_rail_rail_curve`]: a cubic
+//!   whose handles lie on the two tangent lines, the bulge factor of the way to the rails'
+//!   crossing, the same from either end. Upstream builds it with degree 2 over a cubic's
+//!   knots (one handle is then dropped, by which rail comes first) and scales the handles
+//!   by the lengths of the derivative vectors it is given: at one end of a rib's tip the
+//!   curve left the face and the corner did not return, at the mirror end it doubled back
+//!   and the corner was refused.
 //! - **Arguments.** Out-params become return values; `SmContext` arguments are the
 //!   [`Kernel`]; `int iDebugLevel` arguments and debug drawing are dropped.
 //!   `sm_TwoPntsIntersection` takes the start and end *points* of its `SmVertex`
@@ -3464,11 +3472,12 @@ pub fn adjust_uv_on_seam(
     Ok(())
 }
 
-/// `sm_CreateCubicRailRailInterpolant`: a 2D (parameter space) cubic through the
+/// `sm_CreateCubicRailRailInterpolant`: a 2D (parameter space) cubic round the
 /// intersection of two solvers' rails on `face`, from `start_pnt` with `start_tangent`
-/// to `end_pnt` with `end_tangent`; `bulge_factor` in `[0, 1]` sets the tangent lengths
-/// (bigger is sharper). `hold_end_radii` is passed to `RailRailIntersect` (the fork's
-/// `bHoldEndRadii`, tangency-labs/smlib@465b62b; `true` is upstream).
+/// to `end_pnt` with `end_tangent`; `bulge_factor` in `[0, 1]` sets how far towards the
+/// intersection its handles go (bigger is sharper). The curve itself is
+/// [`cubic_rail_rail_curve`]. `hold_end_radii` is passed to `RailRailIntersect` (the
+/// fork's `bHoldEndRadii`, tangency-labs/smlib@465b62b; `true` is upstream).
 ///
 /// # Errors
 ///
@@ -3551,24 +3560,61 @@ pub fn create_cubic_rail_rail_interpolant(
     // SmPoint2d to SmPoint3d: z = 0
     let uv_pnt = Point3::from(tsect_pnt1.uv_pos(rail_srf));
 
-    let vec = uv_pnt - start_pnt;
-    let len = bulge_factor * vec.length();
-    let angle = start_tangent.angle_between(vec)?;
-    let len1 = (len / det::cos(angle)).abs();
-    let p1 = start_pnt + start_tangent * len1;
-    let vec = uv_pnt - end_pnt;
-    let len = bulge_factor * vec.length();
+    cubic_rail_rail_curve(
+        start_pnt,
+        start_tangent,
+        end_pnt,
+        end_tangent,
+        uv_pnt,
+        bulge_factor,
+    )
+}
 
-    let angle = end_tangent.angle_between(vec)?;
-    let len1 = (len / det::cos(angle)).abs();
-    let p2 = end_pnt + end_tangent * len1;
+/// The curve of [`create_cubic_rail_rail_interpolant`] from its data: a 2D cubic of two
+/// spans from `start_pnt` to `end_pnt`, leaving along `start_tangent` and `end_tangent`
+/// (each pointing away from its end; only their directions are read) and bending round
+/// `crossing`, where the two rails meet. Its control points are the ends, the crossing,
+/// and between them one handle on each tangent line, placed so that its projection on
+/// the line from its end to the crossing is `bulge_factor` of that line. So the curve
+/// stays inside its control polygon, and it is the same curve from either end.
+///
+/// Not as upstream (#29150). `sm_CreateCubicRailRailInterpolant` passes degree 2 to
+/// `SmBSplineCurve::CreateCanonical` with these five control points and the knot
+/// multiplicities 4, 1, 4 of a cubic, and `N_IgesCorrectCrvKnots` then drops the start
+/// handle only: the curve depended on which rail it started from. It also scales the
+/// handles by the lengths of the tangents it is given, which are first derivatives of
+/// the rails' interpolant over its parameter range, not directions: a handle's distance
+/// grew with the square of the corner's size and went past the crossing (at the rib tip
+/// of #29150 by 14.7 mm, off the face).
+///
+/// # Errors
+///
+/// Those of the unitisations (a zero tangent), the angle computations and
+/// [`BSplineCurve::create_canonical`].
+pub(crate) fn cubic_rail_rail_curve(
+    start_pnt: Point3,
+    start_tangent: Vec3,
+    end_pnt: Point3,
+    end_tangent: Vec3,
+    crossing: Point3,
+    bulge_factor: f64,
+) -> Result<BSplineCurve> {
+    let handle = |end: Point3, tangent: Vec3| -> Result<Point3> {
+        let direction = tangent.unitize()?;
+        let to_crossing = crossing - end;
+        let angle = direction.angle_between(to_crossing)?;
+        let len = (bulge_factor * to_crossing.length() / det::cos(angle)).abs();
+        Ok(end + direction * len)
+    };
+    let p1 = handle(start_pnt, start_tangent)?;
+    let p2 = handle(end_pnt, end_tangent)?;
 
-    let cntrl_poly = [start_pnt, p1, uv_pnt, p2, end_pnt];
+    let cntrl_poly = [start_pnt, p1, crossing, p2, end_pnt];
     let knots = [0.0, 0.5, 1.0];
     let knot_mult = [4, 1, 4];
     BSplineCurve::create_canonical(&CanonicalData {
         dim: 2,
-        degree: 2,
+        degree: 3,
         control_points: &cntrl_poly,
         form: BSplineCurveForm::Unspecified,
         knot_multiplicities: &knot_mult,
@@ -5008,6 +5054,86 @@ mod tests {
         .unwrap();
         assert_eq!(c.degree().unwrap(), 3);
         assert_eq!(c.dim(), 2);
+    }
+
+    /// The corner curve at the tip of a rib 1 mm rounds run up to (#29150), in the
+    /// parameter space of the wall the rib stands on: from `s` on the upright round's
+    /// contact line to `e` on the level one's, round their crossing `x`. The tangents
+    /// are the first derivatives of the rails' interpolant there, as the caller has
+    /// them: 11.7 and 4 long.
+    fn rib_tip_corner_curve_data() -> (Point3, Vec3, Point3, Vec3, Point3) {
+        let s = Point3::new(11.0, 16.323_825_022_320_094, 0.0);
+        let e = Point3::new(13.0, 22.176_174_977_679_9, 0.0);
+        let x = Point3::new(11.0, 22.176_174_977_679_9, 0.0);
+        let ts = Vec3::new(0.0, 11.704_699_910_719_611, 0.0);
+        let te = Vec3::new(-4.0, 0.0, 0.0);
+        (s, ts, e, te, x)
+    }
+
+    /// The curve is the same whichever rail it starts from: the mirror image of a
+    /// corner has the mirror image of its curve (#29150, where one side of a rib got a
+    /// curve that shot 14.7 mm past the crossing and the other side one that did not).
+    #[test]
+    fn cubic_rail_rail_curve_is_the_same_from_either_end() {
+        let (s, ts, e, te, x) = rib_tip_corner_curve_data();
+        let forward = cubic_rail_rail_curve(s, ts, e, te, x, 0.3).unwrap();
+        let backward = cubic_rail_rail_curve(e, te, s, ts, x, 0.3).unwrap();
+        for i in 0..=16 {
+            let t = f64::from(i) / 16.0;
+            let a = forward.evaluate_point(t).unwrap();
+            let b = backward.evaluate_point(1.0 - t).unwrap();
+            assert!(a.distance(b) < 1e-12, "at {t}: {a:?} and {b:?}");
+        }
+    }
+
+    /// The curve is a cubic whose handles lie on the rails, `bulge_factor` of the way
+    /// from each end to the crossing, however long the tangents passed in are: it
+    /// stays in the triangle of its ends and the crossing, and leaves along the rails.
+    #[test]
+    fn cubic_rail_rail_curve_stays_between_its_ends_and_the_crossing() {
+        let (s, ts, e, te, x) = rib_tip_corner_curve_data();
+        let c = cubic_rail_rail_curve(s, ts, e, te, x, 0.3).unwrap();
+        assert_eq!(c.degree().unwrap(), 3);
+        assert_eq!(c.dim(), 2);
+        let handles: Vec<Point3> = c
+            .control_points()
+            .unwrap()
+            .iter()
+            .map(|p| Point3::new(p.x, p.y, 0.0))
+            .collect();
+        let expected = [s, s + (x - s) * 0.3, x, e + (x - e) * 0.3, e];
+        assert_eq!(handles.len(), expected.len());
+        for (h, want) in handles.iter().zip(expected) {
+            assert!(h.distance(want) < 1e-12, "{h:?} for {want:?}");
+        }
+        // inside the triangle s, x, e: right of the upright rail, below the level one,
+        // and on the crossing's side of the chord
+        let chord = e - s;
+        for i in 0..=64 {
+            let p = c.evaluate_point(f64::from(i) / 64.0).unwrap();
+            assert!(
+                p.x >= s.x - 1e-12 && p.y <= e.y + 1e-12,
+                "{p:?} is past a rail"
+            );
+            let side = chord.x * (p.y - s.y) - chord.y * (p.x - s.x);
+            assert!(side >= -1e-12, "{p:?} is on the far side of the chord");
+        }
+        // the same curve for unit tangents
+        let unit = cubic_rail_rail_curve(
+            s,
+            Vec3::new(0.0, 1.0, 0.0),
+            e,
+            Vec3::new(-1.0, 0.0, 0.0),
+            x,
+            0.3,
+        )
+        .unwrap();
+        for i in 0..=16 {
+            let t = f64::from(i) / 16.0;
+            let a = c.evaluate_point(t).unwrap();
+            let b = unit.evaluate_point(t).unwrap();
+            assert!(a.distance(b) < 1e-12, "at {t}: {a:?} and {b:?}");
+        }
     }
 
     #[test]

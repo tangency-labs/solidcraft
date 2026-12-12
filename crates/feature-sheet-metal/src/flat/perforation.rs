@@ -27,6 +27,7 @@
 //! evaluations.
 
 use crate::data::{HoleMass, HolePanel};
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::PI;
 
@@ -221,7 +222,7 @@ pub fn cut_holes(
     // own and the neighbouring cells of that size's grid. A size's cells are as wide as its widest
     // hole and the contact distance, so two holes that touch lie at most a cell apart.
     let cut: Vec<(Vec2, f64, u64)> = holes.iter().zip(&out).filter(|(_, on)| on.is_some()).map(|(&((c, r), field, _), _)| (c, r, field)).collect();
-    let size = |r: f64| r.log2().floor() as i32;
+    let size = |r: f64| r.det_log2().floor() as i32;
     let key = |p: Vec2, cell: f64| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64);
     let mut grids: BTreeMap<i32, SizeGrid> = BTreeMap::new();
     for h in &cut {
@@ -498,10 +499,10 @@ impl Sum {
         middle: Vec3,
     ) -> Option<()> {
         // Across: w = cw + r sin θ, so the chord at w is 2 r cos θ and dw = r cos θ dθ.
-        let angle = |w: f64| (((w - cw) / r).clamp(-1.0, 1.0)).asin();
+        let angle = |w: f64| (((w - cw) / r).clamp(-1.0, 1.0)).det_asin();
         let (th0, th1) = (angle(w0), angle(w1));
         for (theta, weight) in panels(th0, th1) {
-            let (sin, cos) = theta.sin_cos();
+            let (sin, cos) = theta.det_sin_cos();
             let (w, half) = (cw + r * sin, r * cos);
             let dw = weight * r * cos;
             for (xa, wa) in GAUSS_3 {
@@ -530,15 +531,15 @@ impl Sum {
         // Its walls: round the hole's edge, where it lies across from w0 to w1, through the
         // thickness. A wall's way round the edge is stretched across by the volume's stretch, and
         // its way through the thickness is not.
-        let (s0, s1) = ((((w0 - cw) / r).clamp(-1.0, 1.0)).asin(), (((w1 - cw) / r).clamp(-1.0, 1.0)).asin());
+        let (s0, s1) = ((((w0 - cw) / r).clamp(-1.0, 1.0)).det_asin(), (((w1 - cw) / r).clamp(-1.0, 1.0)).det_asin());
         for (b0, b1) in [(s0, s1), (PI - s1, PI - s0)] {
             for (beta, weight) in panels(b0, b1) {
-                let (sin, cos) = beta.sin_cos();
+                let (sin, cos) = beta.det_sin_cos();
                 let p = at(ca + r * cos, cw + r * sin);
                 for (xd, wd) in GAUSS_8 {
                     let depth = t / 2.0 * (1.0 + xd);
                     let (_, stretch) = map(p, depth)?;
-                    self.walls += weight * r * (sin * sin + (stretch * cos).powi(2)).sqrt() * wd * t / 2.0;
+                    self.walls += weight * r * (sin * sin + (stretch * cos).det_powi(2)).sqrt() * wd * t / 2.0;
                 }
             }
         }

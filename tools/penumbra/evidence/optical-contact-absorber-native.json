@@ -1,0 +1,68 @@
+{
+  "scope": "native controlled black-absorber contact with one certified shadeless ideal opaque box and one smooth dielectric",
+  "original_opus_contacts_now_allowed": false,
+  "original_geometry_changed": false,
+  "resolution": [
+    256,
+    184
+  ],
+  "samples": 48,
+  "both_valid_placements": [
+    "fully enclosed",
+    "strictly inset exact shared face"
+  ],
+  "refusals": [
+    "legacy host for either contact arm",
+    "interpenetrating opaque box",
+    "small positive air gap",
+    "nonblack opaque material"
+  ],
+  "backends": {
+    "radeon": {
+      "no_absorber_matches_regular_host": true,
+      "enclosed": {
+        "coverage_unchanged_vs_baseline": true,
+        "no_linear_rgb_channel_increased": true,
+        "affected_pixels": 1472,
+        "raw_reversed_identical": true,
+        "linear_exr_sha256": "4c583b857d5b0ab692055f9aa0b274913c488fbc47be0c7a59f44e9faee61150"
+      },
+      "bonded": {
+        "coverage_unchanged_vs_baseline": true,
+        "no_linear_rgb_channel_increased": true,
+        "affected_pixels": 1260,
+        "raw_reversed_identical": true,
+        "linear_exr_sha256": "d58ef571ade424697a1b1ea137c1491ac83b054b4c112ce972b8ec41508dfa85"
+      },
+      "prior_exports_byte_identical": 30
+    },
+    "software": {
+      "no_absorber_matches_regular_host": true,
+      "enclosed": {
+        "coverage_unchanged_vs_baseline": true,
+        "no_linear_rgb_channel_increased": true,
+        "affected_pixels": 1472,
+        "raw_reversed_identical": true,
+        "linear_exr_sha256": "187141f3159f2aeccdabd567b2d771f5fa0b67353e2ba0cb0d5254baa8224ae4"
+      },
+      "bonded": {
+        "coverage_unchanged_vs_baseline": true,
+        "no_linear_rgb_channel_increased": true,
+        "affected_pixels": 1260,
+        "raw_reversed_identical": true,
+        "linear_exr_sha256": "95b572cdfec06eed74a20750c1fe26cf9329c2ed09bb254b8a38550b084899d0"
+      },
+      "prior_exports_byte_identical": 30
+    }
+  },
+  "affected_pixel_mask_exact_cross_backend": true,
+  "absorption_delta_cross_backend": {
+    "enclosed": {
+      "max_absolute_linear_rgb_difference": 3.5762786865234375e-07
+    },
+    "bonded": {
+      "max_absolute_linear_rgb_difference": 3.5762786865234375e-07
+    }
+  },
+  "gallery_sha256": "52f9dd3c39c44aeb06e7372a61f27322d58b26eec0759b3ec4084a9686dff7ac"
+}

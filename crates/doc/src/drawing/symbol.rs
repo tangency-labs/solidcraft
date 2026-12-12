@@ -153,7 +153,14 @@ impl Document {
     pub fn resolve_placements(&self, model: &Model, drawing: &Drawing, wanted: &[u64]) -> Result<Vec<End>> {
         let mut lookup = Lookup::new(self, model);
         let placed = |id: &u64| drawing.placed_symbols.by_id(*id).ok_or_else(|| DocError::Unknown(format!("placed symbol {}", ids::encode(*id))));
-        wanted.iter().map(|id| Ok(placed(id)?.anchor.end(&mut lookup))).collect()
+        wanted
+            .iter()
+            .map(|id| {
+                let p = placed(id)?;
+                let basis = p.anchor.view().and_then(|v| drawing.resolve_view(v).ok().map(|r| r.basis));
+                Ok(p.anchor.end(&mut lookup, basis.as_ref()))
+            })
+            .collect()
     }
 }
 

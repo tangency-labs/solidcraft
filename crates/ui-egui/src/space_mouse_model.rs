@@ -5,6 +5,7 @@
 //! it rests in (slide), and the gauge beside it rises and falls (pull up, press down).
 //! It's a generic cap on a round base, drawn in code, not any maker's device.
 
+use cad_geom::det::DetMath;
 use egui::{Pos2, Shape, Stroke};
 use solidcraft_space_mouse::{Calibration, Kind, Step};
 
@@ -64,12 +65,12 @@ impl Pose {
 
 /// Which way the user looks at the device.
 fn eye() -> P3 {
-    [0.0, -PITCH.cos(), PITCH.sin()]
+    [0.0, -PITCH.det_cos(), PITCH.det_sin()]
 }
 
 /// The device's space on screen, as a share of `scale`, y down.
 fn project(p: P3) -> [f32; 2] {
-    [p[0], -(p[1] * PITCH.sin() + p[2] * PITCH.cos())]
+    [p[0], -(p[1] * PITCH.det_sin() + p[2] * PITCH.det_cos())]
 }
 
 /// How big the device is in `rect`, in points per base radius, and where a point in its space
@@ -106,7 +107,7 @@ pub(crate) fn paint(ui: &egui::Ui, rect: egui::Rect, pose: &Pose, moving: [bool;
     painter.add(Shape::convex_polygon(hull(base), base_side, outline));
     painter.add(Shape::convex_polygon(ring(BASE_RADIUS, BASE_HEIGHT).into_iter().map(at).collect(), base_top, outline));
     for i in 0..24 {
-        let (sin, cos) = (i as f32 / 24.0 * std::f32::consts::TAU).sin_cos();
+        let (sin, cos) = (i as f32 / 24.0 * std::f32::consts::TAU).det_sin_cos();
         let (inner, outer) = if i % 6 == 0 { (0.58, 0.76) } else { (0.62, 0.71) };
         painter.line_segment([at([inner * cos, inner * sin, BASE_HEIGHT]), at([outer * cos, outer * sin, BASE_HEIGHT])], outline);
     }
@@ -420,13 +421,14 @@ pub(crate) fn demo_repaint_after(seconds: f32, focused: bool) -> std::time::Dura
 fn ring(radius: f32, height: f32) -> Vec<P3> {
     (0..48)
         .map(|i| {
-            let (sin, cos) = (i as f32 / 48.0 * std::f32::consts::TAU).sin_cos();
+            let (sin, cos) = (i as f32 / 48.0 * std::f32::consts::TAU).det_sin_cos();
             [radius * cos, radius * sin, height]
         })
         .collect()
 }
 
 pub(crate) mod ball {
+    use cad_geom::det::DetMath;
     use egui::{Pos2, Shape, Stroke};
 
     use super::{BASE_HEIGHT, BASE_RADIUS, P3, add, apply, dot, eye, hull, ring, rotate_x, rotate_y, rotate_z, scaled, view};
@@ -475,7 +477,7 @@ pub(crate) mod ball {
             let k = i as f32 + 0.5;
             let up = 1.0 - 2.0 * k / DOTS as f32;
             let round = (1.0 - up * up).max(0.0).sqrt();
-            let (sin, cos) = (k * std::f32::consts::PI * (3.0 - 5.0_f32.sqrt())).sin_cos();
+            let (sin, cos) = (k * std::f32::consts::PI * (3.0 - 5.0_f32.sqrt())).det_sin_cos();
             apply(&self.turn, [round * cos, round * sin, up])
         }
     }
@@ -505,7 +507,7 @@ pub(crate) mod ball {
         let band = |from: usize, to: usize, [ra, ha]: [f32; 2], [rb, hb]: [f32; 2], colour| {
             let mut mesh = egui::Mesh::default();
             for i in from..=to {
-                let (sin, cos) = (i as f32 / 48.0 * std::f32::consts::TAU).sin_cos();
+                let (sin, cos) = (i as f32 / 48.0 * std::f32::consts::TAU).det_sin_cos();
                 mesh.colored_vertex(at([ra * cos, ra * sin, ha]), colour);
                 mesh.colored_vertex(at([rb * cos, rb * sin, hb]), colour);
             }
@@ -519,7 +521,7 @@ pub(crate) mod ball {
         let half = |from: usize, to: usize, front: bool| {
             band(from, to, [inner, RING_HEIGHT], [outer, RING_HEIGHT], ring_top);
             for i in 0..NOTCHES {
-                let (sin, cos) = (i as f32 / NOTCHES as f32 * std::f32::consts::TAU - ball.wheel).sin_cos();
+                let (sin, cos) = (i as f32 / NOTCHES as f32 * std::f32::consts::TAU - ball.wheel).det_sin_cos();
                 if (sin < 0.0) == front {
                     let (a, b) = (inner + 0.03, outer - 0.03);
                     painter.line_segment([at([a * cos, a * sin, RING_HEIGHT]), at([b * cos, b * sin, RING_HEIGHT])], notch);
@@ -619,18 +621,18 @@ fn dot(a: P3, b: P3) -> f32 {
 
 /// Turns about right: positive takes up toward away.
 fn rotate_x(angle: f32) -> [P3; 3] {
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = angle.det_sin_cos();
     [[1.0, 0.0, 0.0], [0.0, cos, -sin], [0.0, sin, cos]]
 }
 
 /// Turns about away: positive takes up toward right.
 fn rotate_y(angle: f32) -> [P3; 3] {
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = angle.det_sin_cos();
     [[cos, 0.0, -sin], [0.0, 1.0, 0.0], [sin, 0.0, cos]]
 }
 
 /// Turns about up: positive is anticlockwise seen from above.
 fn rotate_z(angle: f32) -> [P3; 3] {
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = angle.det_sin_cos();
     [[cos, sin, 0.0], [-sin, cos, 0.0], [0.0, 0.0, 1.0]]
 }

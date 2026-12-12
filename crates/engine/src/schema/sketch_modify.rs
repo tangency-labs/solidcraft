@@ -428,7 +428,10 @@ pub struct BreakParams {
     #[schemars(with = "Point2")]
     pub at: Option<Vec2>,
     /// Positions to break at, 1 to 1000, in mm, projected onto the curve; duplicates are
-    /// merged. When this key is there, `at` is not used.
+    /// merged. A position on a point already held on the curve, such as a Divide Curve point,
+    /// ends both pieces on that point; on a line or arc this includes a point held at another
+    /// line's middle, such as a center rectangle's centre. When this key is there, `at` is not
+    /// used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<Point2>", length(max = 1000))]
     pub points: Option<Vec<Vec2>>,
@@ -554,10 +557,12 @@ impl ExtendParams {
 /// Round one or several corners of a sketch with an arc of one radius, tangent to both curves.
 /// The corner is two lines, or a line and an arc, or two arcs, that meet at a point. Two lines
 /// that share no end are first brought to where they meet (the nearer end of a line that stops
-/// short moves there, and a line that runs past is cut there, losing its shorter piece). With
-/// several corners the first arc carries the radius dimension and the rest are equal to it. A
-/// corner that dimensions or constraints measure to stays as a virtual sharp corner on both
-/// curves' extensions. An ellipse's axis line is never a side of a corner. One undo step.
+/// short moves there, and a line that runs past is cut there, losing its shorter piece). Two
+/// circles given as `a` and `b` that cross are cut there alike, each losing its shorter piece,
+/// and both crossings are rounded. With several corners the first arc carries the radius
+/// dimension and the rest are equal to it. A corner that dimensions or constraints measure to
+/// stays as a virtual sharp corner on both curves' extensions. An ellipse's axis line is never a
+/// side of a corner. One undo step.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = fillet_required)]
 pub struct FilletParams {
@@ -767,6 +772,18 @@ pub struct OffsetParams {
     #[serde(default)]
     #[schemars(schema_with = "instances_schema")]
     pub instances: Option<Value>,
+    /// Make the offset curves construction geometry, which is not part of a profile. Default:
+    /// false.
+    #[serde(default)]
+    pub construction: Option<bool>,
+    /// The name of the parameter that holds `distance` and drives the offset. Default: a
+    /// generated name.
+    #[serde(default)]
+    pub param: Option<String>,
+    /// The name of the parameter that holds `distance2`, which it needs. Default: a generated
+    /// name.
+    #[serde(default)]
+    pub param2: Option<String>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
@@ -799,6 +816,15 @@ fn length(p: &Value, key: &str) -> Read<Option<Expr>> {
     }
 }
 
+/// `key` as the offset reads a parameter's name: text, and `null` is left out.
+fn name_or_null(p: &Value, key: &str) -> Read<Option<String>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("`{key}` must be a parameter name (a string)")),
+    }
+}
+
 impl OffsetParams {
     fn read(p: &Value) -> Read<Self> {
         let curves = names(p, "curves")?;
@@ -821,8 +847,11 @@ impl OffsetParams {
         };
         let distance2 = length(p, "distance2")?;
         let instances = Self::instances(p)?;
+        let construction = flag(p, "construction")?;
+        let param = name_or_null(p, "param")?;
+        let param2 = name_or_null(p, "param2")?;
         let sketch = sketch_of(p)?;
-        Ok(OffsetParams { curves, distance, side, chain, flip, direction, symmetric, distance2, instances, sketch })
+        Ok(OffsetParams { curves, distance, side, chain, flip, direction, symmetric, distance2, instances, construction, param, param2, sketch })
     }
 
     /// `instances`, as `offset_instances` reads it before it looks at the design: a number is a
@@ -1527,6 +1556,10 @@ pub enum TrimOutcome {
         /// Single-line offsets whose linked extents the trim released.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         offset_released: Vec<String>,
+        /// The projected curve the kept piece follows when the model changes: the trim cut a live
+        /// copy of it and the curve itself stays, hidden, in its link.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        follows: Option<String>,
     },
 }
 
@@ -1539,6 +1572,14 @@ impl TrimOutcome {
             | TrimOutcome::Trimmed { offset_released, .. } => {
                 *offset_released = ids;
             }
+        }
+        self
+    }
+
+    /// The outcome with the projected curve the kept piece follows.
+    pub fn following(mut self, source: Option<String>) -> Self {
+        if let TrimOutcome::Trimmed { follows, .. } = &mut self {
+            *follows = source;
         }
         self
     }
@@ -1591,6 +1632,9 @@ pub struct BreakResult {
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Created>,
+    /// The projected curve the pieces follow when the model changes (it stays, hidden, in its link).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1604,6 +1648,10 @@ pub struct ExtendResult {
     pub moved: String,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// The projected curve the extended copy follows when the model changes (it stays, hidden, in
+    /// its link).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1813,7 +1861,3 @@ pub struct PatternResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "sketch_modify_tests.rs"]
-mod tests;

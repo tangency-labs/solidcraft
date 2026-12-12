@@ -170,6 +170,13 @@ pub struct SketchDimensionParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub half_axes: Option<bool>,
+    /// Ids from `entities` of circles or arcs to measure to their far edge, the side that faces
+    /// away from the other entity (#26202): from a line, the distance to the far edge; between
+    /// two circles, the far edge of each one named (both: the overall extent); a slot's two caps
+    /// both named: the slot's overall length. Default: none, the near edges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<String>")]
+    pub far: Option<Vec<String>>,
     /// `driven` (any case): when the sketch already determines the dimension, place it as a
     /// driven (reference) dimension instead of refusing it; the reply then has `redundant` and
     /// `determined_by`. Any other text refuses it. Read only when the dimension turns out to be
@@ -231,6 +238,13 @@ impl SketchDimensionParams {
         let name = text(o, "name")?;
         let previous_axis = text(o, "previous_axis")?;
         let half_axes = flag(o, "half_axes", Some("`half_axes` must be true or false"))?;
+        let far = match given(o, "far") {
+            None => None,
+            Some(Value::Array(list)) if list.iter().all(Value::is_string) => {
+                Some(list.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            }
+            Some(_) => return Err("`far` must list the ids of circles or arcs among `entities`".into()),
+        };
         // The sketch is read after the entities; a model reference among them is left to the
         // handler, which looks the sketch up first (see `DimensionEntities::read`).
         let sketch = typed::<SketchTarget>(o, "sketch")?;
@@ -257,6 +271,7 @@ impl SketchDimensionParams {
             scale_about_origin,
             previous_axis,
             half_axes,
+            far,
             if_redundant,
             tolerance,
         })
@@ -323,10 +338,6 @@ pub struct DimensionResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "sketch_dimension_tests.rs"]
-mod tests;
 
 /// Set, change or clear a sketch dimension's tolerance, its role and its count (RFC 0025), without
 /// typing its value again. One undo step.

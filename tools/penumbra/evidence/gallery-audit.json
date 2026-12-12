@@ -1,0 +1,213 @@
+{
+  "cards": 26,
+  "items": [
+    {
+      "file": "first-wavefront-prototypes.jpg",
+      "dimensions": [
+        835,
+        323
+      ],
+      "sha256": "d03850a2cf57e99f16f91dcacbdf4edb46135fc3237262608904771360deea72"
+    },
+    {
+      "file": "first-native-cad-image.jpg",
+      "dimensions": [
+        649,
+        463
+      ],
+      "sha256": "564ea74646d743a9006a251e87af1b2f7759f651c3fe5b4ef885f32b31cf3a76"
+    },
+    {
+      "file": "first-analytic-glass.jpg",
+      "dimensions": [
+        652,
+        350
+      ],
+      "sha256": "8ae8a647d8d38357983721c1fe3f9de42837a63d4702ed036619a7689698530c"
+    },
+    {
+      "file": "lens-caustic-focus.jpg",
+      "dimensions": [
+        835,
+        323
+      ],
+      "sha256": "2604ee2ce08498b3f217908efff520ef9450bb9f1562b77ff27a1d5fff0fdb12"
+    },
+    {
+      "file": "early-oidn-derivative.jpg",
+      "dimensions": [
+        752,
+        386
+      ],
+      "sha256": "2e19c73d69d31ab9b46c2148ca048898c7955f652769d66eb52a183b8a9155a5"
+    },
+    {
+      "file": "roughness-reference-comparison.jpg",
+      "dimensions": [
+        712,
+        358
+      ],
+      "sha256": "00ffec107684fea96b23d4dba907f8b11c17c9b9b8026eedaae9929c47616457"
+    },
+    {
+      "file": "glass-roughness.jpg",
+      "dimensions": [
+        913,
+        339
+      ],
+      "sha256": "3557d5d09f9108a893ae389794aacbb568f0a21bfd2da8cff4edc08c75023208"
+    },
+    {
+      "file": "torus-frosted-comparison.jpg",
+      "dimensions": [
+        774,
+        391
+      ],
+      "sha256": "e6785896e362ec47d87e6d64c7a0e99d429a79773f25ff996b18cfe6f01401c4"
+    },
+    {
+      "file": "walnut-and-abs-coats.jpg",
+      "dimensions": [
+        564,
+        551
+      ],
+      "sha256": "ca04a61e3fce860bfc2a7207b1628fc97aa75085a500298b667da69f85cb781e"
+    },
+    {
+      "file": "opus-346-parts.jpg",
+      "dimensions": [
+        884,
+        416
+      ],
+      "sha256": "d320af098b7fcd2d82a02bf079043b5a597c2339eba3c39a8a037ec68d42549f"
+    },
+    {
+      "file": "opus-seed-and-budget.jpg",
+      "dimensions": [
+        913,
+        339
+      ],
+      "sha256": "f1f793d7a89ad84ae4b2d71164d1d9a0b1f1c5b1d0e3333543295bd839c53301"
+    },
+    {
+      "file": "machined-finishes.jpg",
+      "dimensions": [
+        712,
+        352
+      ],
+      "sha256": "8680d7212ac998f66b70ea20beac5356a50a0d189ed373f117abaa75ce52a1a1"
+    },
+    {
+      "file": "assembly-editable-brushing.jpg",
+      "dimensions": [
+        884,
+        341
+      ],
+      "sha256": "3f37307cc46bd7276b6cbe49b5de4d775e85b7fb3978d6dbc4e67f41b2c1951b"
+    },
+    {
+      "file": "embedded-normal-map.jpg",
+      "dimensions": [
+        712,
+        352
+      ],
+      "sha256": "7995e841566a624f170a6978a9250ce75a1da1f0e6c039c008f476b9cf779ed3"
+    },
+    {
+      "file": "fdm-native-scale.jpg",
+      "dimensions": [
+        566,
+        645
+      ],
+      "sha256": "cfea1eb2e06ac51d877b5c02e49a8036d88fc179dd5db2a5e15651b8f6f59e58"
+    },
+    {
+      "file": "polymer-finish-lobes.jpg",
+      "dimensions": [
+        930,
+        594
+      ],
+      "sha256": "99ad27deeecafb17f40523d4f564f65c784934b4e02a87011137723b3168216a"
+    },
+    {
+      "file": "five-finish-library.jpg",
+      "dimensions": [
+        792,
+        850
+      ],
+      "sha256": "2444fba711b06c860368806c458cf2237f39e3fd0f72beb8daebf4e660deb356"
+    },
+    {
+      "file": "scanned-oak-veneer.jpg",
+      "dimensions": [
+        796,
+        569
+      ],
+      "sha256": "10bd2965d484384fa00c63daaf2914ce34c7a8cce32082d4fb959fa58605fb9d"
+    },
+    {
+      "file": "directional-glass-shadows.jpg",
+      "dimensions": [
+        913,
+        339
+      ],
+      "sha256": "af4b0cab2274fbac95a88f5c601c417988062d6972623bfeaae2a3adcb5248c6"
+    },
+    {
+      "file": "caustic-emitter-extent.jpg",
+      "dimensions": [
+        764,
+        376
+      ],
+      "sha256": "aac120eddc0f96e27fd4b198c1b780299e93c87f939adbf4b9a5088678f9c2af"
+    },
+    {
+      "file": "caustic-occluder.jpg",
+      "dimensions": [
+        913,
+        339
+      ],
+      "sha256": "db12789232501d09ff9ede7c2da081af884360e2e3cf494ef7a5bcd6283e7460"
+    },
+    {
+      "file": "two-panel-color.jpg",
+      "dimensions": [
+        913,
+        339
+      ],
+      "sha256": "0809bf07196cfbb99a0af2a6deb8fad601c7d956ac13239d97845b81ec69fc2a"
+    },
+    {
+      "file": "opus-punctual-receiver.jpg",
+      "dimensions": [
+        855,
+        590
+      ],
+      "sha256": "b09a9d5fa9c9955e336070a24bedd4c9362d51c1f553b51d0b3e1321f26229db"
+    },
+    {
+      "file": "amber-caustic-absorption.jpg",
+      "dimensions": [
+        764,
+        376
+      ],
+      "sha256": "ec3dd7a29d1179d84d30f4a9a1ec4de379425ca5e52ff0d13407c5e4686541d6"
+    },
+    {
+      "file": "spectral-receiver.jpg",
+      "dimensions": [
+        712,
+        352
+      ],
+      "sha256": "d0bd2032d25a231134b2c5a6ea3e6ddf6b88ef1ab804b4695d7d77c7c86d8284"
+    },
+    {
+      "file": "opus-motion-pilot.jpg",
+      "dimensions": [
+        757,
+        530
+      ],
+      "sha256": "0c1e021b38a2aa36ca385a8744576593bd9e69207301de861f16b08dfa4dca60"
+    }
+  ]
+}

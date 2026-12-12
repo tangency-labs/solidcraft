@@ -201,9 +201,11 @@ fn outcome(k: &mut Kernel, op: usize) -> solidcore::Result<f64> {
 /// vertex as a loop end and `FixGaps` failed reading it ("topology handle is unknown").
 /// `MarkCommon` ignores the closure's own failure, as upstream does, and starts a new pass;
 /// each Boolean must then give the right body or a typed refusal. Today all three refuse:
-/// by the merge's refusal to grow an edge past pointer test 59's limit, where closing the loop
-/// along the coincident sides asks for 0.985 mm (#23570; before it, with 1001 from a later
-/// `MergeCurveClasses`, the coincident side faces, WR-473); taking
+/// A − B and A ∩ B with `LoopLeftOpenAcrossCut` (the proved open loop across the coincident
+/// sides, #23570; before #28719, `IIREdgeBrep` hit `EdgeMergeOverreaches` because splitting an
+/// edge truncated its live B-spline curve out from under the classification) and A ∪ B with
+/// `NoSectorForNewEdgeuse` (1001 in `topology::brep::p6`; before #23570, with 1001 from a later
+/// `MergeCurveClasses`, WR-473); taking
 /// the coincident section edges for crossings per span pair (WR-647, the flag's former per-span crossing rule)
 /// gave A − B an empty body here.
 /// The right volumes follow from the operands: A ∩ B is the skin through sections 2..4
@@ -224,16 +226,22 @@ fn issue_17200_no_dangling_vertex_after_failed_squeeze() {
                 (v - want).abs() <= 1e-6 * want,
                 "op {op}: volume {v}, want {want}"
             ),
-            // a typed refusal: the later `MergeCurveClasses`' 1001, or (#23570) the merge's
-            // refusal to grow an edge past pointer test 59's limit, which closing the loop along
-            // the coincident sides asks for in all three (0.985 mm against 0.01); never
-            // "topology handle is unknown"
+            // a typed refusal: `LoopLeftOpenAcrossCut` / `EdgeMergeOverreaches` (#23570),
+            // `NoSectorForNewEdgeuse` (1001 in `topology::brep::p6` for A ∪ B), or a later
+            // `MergeCurveClasses` 1001; never "topology handle is unknown"
             Err(e) => assert!(
                 matches!(e, solidcore::SolidError::Failed(_))
                     && ((e.operation()
                         == "boolean::topology_intersector::p3::merge_curve_classes"
                         && e.sm_status() == Some(1001))
-                        || e.is_edge_merge_overreach()),
+                        || e.is_edge_merge_overreach()
+                        || matches!(
+                            e.boolean_failure(),
+                            Some(
+                                solidcore::error::boolean::BooleanFailure::LoopLeftOpenAcrossCut { .. }
+                            )
+                        )
+                        || (e.operation() == "topology::brep::p6" && e.sm_status() == Some(1001))),
                 "op {op}: {e:?}"
             ),
         }

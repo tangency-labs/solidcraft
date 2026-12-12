@@ -1,7 +1,7 @@
 //! Blender interchange is pure Rust and uses the same transactional Form editor.
 use super::*;
 use crate::doc::forms::{Definition, Placement};
-use crate::geom::subdivision::primitives::Parameters;
+use solidcraft_feature_forms::primitives::Parameters;
 use solidcraft_io::blend::{Import, Object};
 use std::collections::BTreeSet;
 mod surface;
@@ -25,13 +25,13 @@ fn definition(object: &Object, file: &str) -> Definition {
     let mut cage = object.cage.clone();
     let (min, max) = cage.points.iter().fold(
         (
-            solidcraft_kernel::api::record::Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
-            solidcraft_kernel::api::record::Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            solidcraft_kernel::api::Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
+            solidcraft_kernel::api::Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
         ),
         |(a, b), &p| {
             (
-                solidcraft_kernel::api::record::Vec3::new(a.x.min(p.x), a.y.min(p.y), a.z.min(p.z)),
-                solidcraft_kernel::api::record::Vec3::new(b.x.max(p.x), b.y.max(p.y), b.z.max(p.z)),
+                solidcraft_kernel::api::Vec3::new(a.x.min(p.x), a.y.min(p.y), a.z.min(p.z)),
+                solidcraft_kernel::api::Vec3::new(b.x.max(p.x), b.y.max(p.y), b.z.max(p.z)),
             )
         },
     );

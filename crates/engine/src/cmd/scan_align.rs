@@ -36,7 +36,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .params(
     "cloud?: point cloud id or name | occurrence?/occurrences?/path?/paths?: mesh occurrence(s) to align (give cloud or occurrences, not both); \
      plane: {points: [[x,y,z], ...]} (>= 3 noncollinear samples) | XY|XZ|YZ | construction plane name | {origin, normal} | {face: [x,y,z]}; \
-     direction: {from: [x,y,z], to: [x,y,z]} | {vector: [x,y,z]} | X|Y|Z|-X|-Y|-Z | construction axis name (projected into primary plane); \
+     direction: {from: [x,y,z], to: [x,y,z]} | {vector: [x,y,z]} | X|Y|Z|-X|-Y|-Z | construction axis name or id (projected into primary plane); \
      origin: [x,y,z] | \"origin\" (projected onto primary plane); \
      target?: \"world\" (default) | XY|XZ|YZ | construction plane name | {origin, x_axis, z_axis}; \
      flip_normal?: bool; flip_direction?: bool; tolerance?: mm (default 1e-6); \
@@ -137,8 +137,18 @@ fn resolve_direction(s: &Session, v: &Value, cmd: &str) -> Result<DirectionInput
         if let Some(vec) = axis {
             return Ok(DirectionInput::Vector(vec));
         }
+        // A construction axis as other commands find it: by its name or its id (a dialog's pick,
+        // #28984), read by its id (#28953). A name several axes hold is refused.
+        let feature = s
+            .doc
+            .find_one_feature_in(trimmed, Some(s.active_component), |f| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionAxis { .. }))
+            .map_err(|ids| {
+                let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                bad(cmd, format!("several construction axes are called `{trimmed}` (ids {ids}): give its id"))
+            })?
+            .map_or(0, |f| f.id);
         let world = s.world_state()?;
-        let (_, dir) = solidcraft_doc::joints::resolve_axis_ref(&s.placed_document(), &world, 0, &AxisRef::construction(trimmed))
+        let (_, dir) = solidcraft_doc::joints::resolve_axis_ref(&s.placed_document(), &world, 0, &AxisRef::construction(feature))
             .map_err(|e| bad(cmd, format!("unknown direction axis `{trimmed}`: {e}")))?;
         return Ok(DirectionInput::Vector(to_arr(dir)));
     }
@@ -239,31 +249,51 @@ fn matrix_rows_4x4(m: &Mat) -> Vec<f64> {
 /// occurrence id of another target path (for example `[A]` and `[B, c]` where `A` and `B` share a
 /// component defining child `c`). Updating both `A` and `c` would double-transform `A`'s copy of `c`.
 fn reject_shared_definition_overlap(doc: &solidcraft_doc::Document, paths: &[Vec<u64>], cmd: &str) -> Result<()> {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     let terminals: Vec<u64> = paths.iter().filter_map(|p| p.last().copied()).collect();
-    for (i, &root_occ_id) in terminals.iter().enumerate() {
-        let Some(root_occ) = doc.occurrences.iter().find(|o| o.id == root_occ_id) else { continue };
-        let mut stack = vec![root_occ.component];
-        let mut visited_comps = HashSet::new();
-        let mut descendant_occs = HashSet::new();
-        while let Some(comp_id) = stack.pop() {
-            if !visited_comps.insert(comp_id) {
-                continue;
-            }
-            for o in &doc.occurrences {
-                if o.parent == comp_id {
-                    descendant_occs.insert(o.id);
-                    stack.push(o.component);
+    // An overlap needs two terminals; skip the index for a single target.
+    if terminals.len() < 2 {
+        return Ok(());
+    }
+    // First occurrence per id (as a linear `find` would pick), children per parent component, terminal multiplicities.
+    let mut occ_comp: HashMap<u64, u64> = HashMap::new();
+    let mut comp_children: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
+    for o in &doc.occurrences {
+        occ_comp.entry(o.id).or_insert(o.component);
+        comp_children.entry(o.parent).or_default().push((o.id, o.component));
+    }
+    let mut counts: HashMap<u64, usize> = HashMap::new();
+    for &t in &terminals {
+        *counts.entry(t).or_insert(0) += 1;
+    }
+    // Per root component: (terminals inside its descendant set, with multiplicity, and the set itself).
+    let mut memo: HashMap<u64, (usize, HashSet<u64>)> = HashMap::new();
+    for &root_occ_id in &terminals {
+        let Some(&root_comp) = occ_comp.get(&root_occ_id) else { continue };
+        let (hits, descendant_occs) = memo.entry(root_comp).or_insert_with(|| {
+            let mut stack = vec![root_comp];
+            let mut visited_comps = HashSet::new();
+            let mut descendant_occs = HashSet::new();
+            while let Some(comp_id) = stack.pop() {
+                if !visited_comps.insert(comp_id) {
+                    continue;
+                }
+                for &(id, component) in comp_children.get(&comp_id).into_iter().flatten() {
+                    #[cfg(test)]
+                    OVERLAP_VISITS.with(|c| c.set(c.get() + 1));
+                    descendant_occs.insert(id);
+                    stack.push(component);
                 }
             }
-        }
-        for (j, &other_occ_id) in terminals.iter().enumerate() {
-            if i != j && descendant_occs.contains(&other_occ_id) {
-                return Err(bad(
-                    cmd,
-                    "cannot align an occurrence together with a nested occurrence inside a shared component definition; align the parent occurrences instead",
-                ));
-            }
+            let hits: usize = descendant_occs.iter().map(|id| counts.get(id).copied().unwrap_or(0)).sum();
+            (hits, descendant_occs)
+        });
+        // Any other terminal (different index) inside the descendants; the terminal itself counts once if it is inside.
+        if *hits > usize::from(descendant_occs.contains(&root_occ_id)) {
+            return Err(bad(
+                cmd,
+                "cannot align an occurrence together with a nested occurrence inside a shared component definition; align the parent occurrences instead",
+            ));
         }
     }
     Ok(())
@@ -473,8 +503,19 @@ fn align(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(result).map_err(|e| EngineError::Other(e.to_string()))
 }
 
+// Test counter: occurrence records examined by the overlap check (the index pass is counted by the tests).
+#[cfg(test)]
+thread_local! {
+    static OVERLAP_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "scan_align_overlap_tests.rs"]
+mod overlap_tests;
+
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use serde_json::{Value, json};
     use solidcraft_doc::point_cloud::{ColorBy, Colors, Complex, PointCloud, Points};
@@ -489,8 +530,8 @@ mod tests {
     fn tilt(p: Vec3) -> Vec3 {
         // Rotate 25° about X, then 35° about Y, then translate by (80, -40, 25).
         let (ax, ay) = (25.0_f64.to_radians(), 35.0_f64.to_radians());
-        let (sx, cx) = ax.sin_cos();
-        let (sy, cy) = ay.sin_cos();
+        let (sx, cx) = ax.det_sin_cos();
+        let (sy, cy) = ay.det_sin_cos();
         let y1 = p.y * cx - p.z * sx;
         let z1 = p.y * sx + p.z * cx;
         let x2 = p.x * cy + z1 * sy;

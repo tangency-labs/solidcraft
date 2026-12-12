@@ -1,4 +1,5 @@
 //! Bounded desktop preparation of independent imported bodies, collected in file order.
+use cad_geom::det::DetMath;
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::p21::{Entity, Param};
@@ -373,47 +374,56 @@ pub(super) enum Healed {
 /// when the import already ran it ([`crate::tolerance_heal::heal_given_check`]; `None`: the heal
 /// runs it when it needs it).
 pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) -> Healed {
-    let mut cur_body = None;
-    let mut notes = Vec::new();
-    let mut latest_check: Option<crate::CheckFailure> = None;
-    let mut face_source: Option<Vec<usize>> = None;
+    let mut current_body = part.body.clone();
+    let mut current_origin = part.face_origin.clone();
+    let mut current_source: Vec<usize> = (0..part.face_origin.len()).collect();
+    let mut summaries = Vec::new();
+    let mut latest_check: Option<crate::CheckFailure> = own.cloned();
+    let mut any_kept = false;
 
-    match crate::tolerance_heal::heal_given_check(&part.body, own) {
-        Ok(Some((b, h))) => {
-            notes.push(h.summary());
-            latest_check = h.check;
-            face_source = Some(h.face_source);
-            cur_body = Some(b);
+    match crate::tolerance_heal::heal_given_check(&current_body, own) {
+        Ok(Some((body, heal))) => {
+            let Some(origin) = heal.face_source.iter().map(|&f| current_origin.get(f).copied()).collect::<Option<Vec<u64>>>() else {
+                return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
+                    "the heal of item #{item} named a face the part does not have"
+                ))));
+            };
+            summaries.push(heal.summary());
+            current_body = body;
+            current_origin = origin;
+            current_source = heal.face_source;
+            latest_check = heal.check;
+            any_kept = true;
         }
         Ok(None) => {}
         Err(KernelError::Heal(crate::HealFailure::Stopped)) => return Healed::Stopped,
         Err(e) => return Healed::CouldNotRun(e),
     }
 
-    if cur_body.is_none() || latest_check.is_some() {
-        let target = cur_body.as_ref().unwrap_or(&part.body);
-        let target_own = if cur_body.is_some() { latest_check.as_ref() } else { own };
-        match crate::tolerance_heal::heal_curve_cusps_given_check(target, target_own) {
-            Ok(Some((b2, h2))) => {
-                notes.push(h2.summary());
-                latest_check = h2.check;
-                face_source = Some(match face_source {
-                    Some(prev) => {
-                        let Some(mapped) = h2.face_source.iter().map(|&f| prev.get(f).copied()).collect::<Option<Vec<usize>>>() else {
-                            return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
-                                "the curve cusp heal of item #{item} named a face the part does not have"
-                            ))));
-                        };
-                        mapped
-                    }
-                    None => h2.face_source,
-                });
-                cur_body = Some(b2);
+    if !any_kept || latest_check.is_some() {
+        match crate::tolerance_heal::heal_curve_cusps_given_check(&current_body, latest_check.as_ref()) {
+            Ok(Some((body, cusp))) => {
+                let Some(origin) = cusp.face_source.iter().map(|&f| current_origin.get(f).copied()).collect::<Option<Vec<u64>>>() else {
+                    return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
+                        "the curve cusp heal of item #{item} named a face the part does not have"
+                    ))));
+                };
+                let Some(mapped_source) = cusp.face_source.iter().map(|&f| current_source.get(f).copied()).collect::<Option<Vec<usize>>>() else {
+                    return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
+                        "the curve cusp heal of item #{item} lost source face mapping"
+                    ))));
+                };
+                summaries.push(cusp.summary());
+                current_body = body;
+                current_origin = origin;
+                current_source = mapped_source;
+                latest_check = cusp.check;
+                any_kept = true;
             }
             Ok(None) => {}
             Err(KernelError::Heal(crate::HealFailure::Stopped)) => return Healed::Stopped,
             Err(e) => {
-                if cur_body.is_none() {
+                if !any_kept {
                     return Healed::CouldNotRun(e);
                 }
                 if matches!(e, KernelError::Internal(_)) {
@@ -425,17 +435,55 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) ->
         }
     }
 
-    let (Some(body), Some(face_source)) = (cur_body, face_source) else {
+    if latest_check.is_some() {
+        match crate::tolerance_heal::heal_periodic_seams(&current_body, latest_check.as_ref()) {
+            Ok(crate::tolerance_heal::SeamHealOutcome::Healed(body, seam)) => {
+                let Some(origin) = seam.face_source.iter().map(|&f| current_origin.get(f).copied()).collect::<Option<Vec<u64>>>() else {
+                    return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
+                        "the seam heal of item #{item} named a face the part does not have"
+                    ))));
+                };
+                let Some(mapped_source) = seam.face_source.iter().map(|&f| current_source.get(f).copied()).collect::<Option<Vec<usize>>>() else {
+                    return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
+                        "the seam heal of item #{item} lost source face mapping"
+                    ))));
+                };
+                summaries.push(seam.summary());
+                current_body = *body;
+                current_origin = origin;
+                current_source = mapped_source;
+                latest_check = seam.check;
+                any_kept = true;
+            }
+            Ok(crate::tolerance_heal::SeamHealOutcome::Unchanged) => {}
+            Err(KernelError::Heal(crate::HealFailure::Stopped)) => return Healed::Stopped,
+            Err(e @ KernelError::Internal(_)) => {
+                if !any_kept {
+                    return Healed::CouldNotRun(e);
+                }
+                log::warn!(target: "step", "the periodic-seam heal of item #{item} failed after earlier heal: {e}");
+            }
+            Err(e) => {
+                if !any_kept {
+                    return Healed::CouldNotRun(e);
+                }
+                log::debug!(target: "step", "the periodic-seam heal of item #{item} could not run after earlier heal: {e}");
+            }
+        }
+    }
+
+    if !any_kept {
         return Healed::NotKept;
+    }
+    let healed = Part {
+        body: current_body,
+        closed: part.closed,
+        file_faces: part.file_faces,
+        face_origin: current_origin,
+        refused: part.refused.clone(),
+        split_edges: part.split_edges,
     };
-    let Some(face_origin) = face_source.iter().map(|&f| part.face_origin.get(f).copied()).collect::<Option<Vec<u64>>>() else {
-        return Healed::CouldNotRun(KernelError::Heal(crate::HealFailure::CouldNotRun(format!(
-            "the heal of item #{item} named a face the part does not have"
-        ))));
-    };
-    let healed =
-        Part { body, closed: part.closed, file_faces: part.file_faces, face_origin, refused: part.refused.clone(), split_edges: part.split_edges };
-    Healed::Kept(Box::new(healed), format!("healed SMLib's check failures: {}", notes.join("; ")), latest_check, face_source)
+    Healed::Kept(Box::new(healed), format!("healed SMLib's check failures: {}", summaries.join("; ")), latest_check, current_source)
 }
 
 /// The part's body where its instance goes: the very same body at the identity (it keeps the
@@ -610,7 +658,7 @@ fn faces_in_record_order(record: &solidcore_record::brep::Brep, body: &solidcore
         a.loops.iter().zip(&b.loops).all(|(x, y)| {
             let (Some(p), Some(q)) = (corners(record, x), corners(body, y)) else { return false };
             p.len() == q.len()
-                && p.iter().all(|(u, tu)| q.iter().any(|(w, tw)| (0..3).map(|k| (u[k] - w[k]).powi(2)).sum::<f64>().sqrt() <= tu + tw + slack))
+                && p.iter().all(|(u, tu)| q.iter().any(|(w, tw)| (0..3).map(|k| (u[k] - w[k]).det_powi(2)).sum::<f64>().sqrt() <= tu + tw + slack))
         })
     })
 }

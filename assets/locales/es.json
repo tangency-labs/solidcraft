@@ -8904,8 +8904,6 @@
   "ui.profiles": "Perfiles",
   "ui.project": "Proyectar",
   "ui.project_face_edges_sketch": "Proyectar aristas de caras en bocetos nuevos",
-  "ui.project_link_tools": "Visualización y selección de proyecciones",
-  "ui.project_link_tools_note": "Solo para esta sesión. Agrupa las acciones de proyección, muestra las filas de proyección y proyecta la geometría de otro boceto mientras añades restricciones o cotas. Desactivado mantiene los menús y la selección actuales.",
   "ui.project_references_construction": "Proyectar referencias como geometría de construcción",
   "ui.project_references_construction_note": "Proyectar, Intersecar, Incluir geometría 3D y las aristas de cara de un boceto nuevo sobre una cara crean geometría de construcción: referencias sobre las que dibujar, excluidas de los perfiles. Siguen vinculadas al modelo.",
   "ui.projection_of_new_drawings": "Proyección de los dibujos nuevos",

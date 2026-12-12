@@ -35,6 +35,7 @@
 //!   `VERTEX_TOLERANCE`), never below a floor of 10⁻⁶ of the body's size (at least 10⁻⁵ mm),
 //!   which is the body's; from a library without them, SMLib's intersection tolerance (or the
 //!   floor where larger) for the body, every edge and every vertex.
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 
@@ -100,15 +101,7 @@ impl Brep {
 
     /// [`Brep::to_native`], with what the mapping kept as SMLib wrote it.
     pub fn to_native_report(&self) -> std::result::Result<(b::Brep, Report), ExportError> {
-        let arrays = self.arrays().map_err(ExportError::Smlib)?;
-        let r = native_ordered(&arrays).and_then(|(mut brep, report, order)| {
-            self.with_definitions(&mut brep, &order)?;
-            Ok((brep, report))
-        });
-        if let Ok((record, _)) = &r {
-            crate::trace::exported(self, record);
-        }
-        r
+        self.to_native_ordered_report().map(|(brep, _, report)| (brep, report))
     }
 
     /// [`Brep::to_native`], with where each of SMLib's faces and edges went in the record's
@@ -122,14 +115,61 @@ impl Brep {
     /// [`Brep::to_native_ordered`], with what the mapping kept as SMLib wrote it and repaired.
     pub fn to_native_ordered_report(&self) -> std::result::Result<(b::Brep, Order, Report), ExportError> {
         let arrays = self.arrays().map_err(ExportError::Smlib)?;
-        let r = native_ordered(&arrays).and_then(|(mut brep, report, order)| {
-            self.with_definitions(&mut brep, &order)?;
-            Ok((brep, order, report))
-        });
+        let r = match native_ordered(&arrays) {
+            Ok((mut brep, report, order)) => {
+                self.with_definitions(&mut brep, &order)?;
+                Ok((brep, order, report))
+            }
+            Err(refused @ ExportError::PcurveTooLarge(_)) => self.exact_offset_record()?.ok_or(refused),
+            Err(refused) => Err(refused),
+        };
         if let Ok((record, _, _)) = &r {
             crate::trace::exported(self, record);
         }
         r
+    }
+
+    /// A large offset screw fit can exceed the evaluator's budget for recreating pcurves from
+    /// flat arrays. Its own record already carries the trims and the exact screw definition.
+    fn exact_offset_record(&self) -> Res<Option<(b::Brep, Order, Report)>> {
+        let body = self.core();
+        let sweeps = crate::core::definition::sweeps(body).map_err(ExportError::Smlib)?;
+        if !sweeps.iter().flatten().any(|definition| definition.normal_offset.is_some()) {
+            return Ok(None);
+        }
+        let (record, canonical) = crate::core::call::ops("offset screw record", || body.to_record()).map_err(ExportError::Smlib)?;
+        let own = body.own_order();
+        let record_faces = canonical.record_faces();
+        let record_edges = canonical.record_edges();
+        let own_edges: HashMap<_, _> = own.edges.iter().enumerate().map(|(index, &edge)| (edge, index)).collect();
+        let faces = own
+            .faces
+            .iter()
+            .map(|face| record_faces.get(face).map(|&index| index as usize).ok_or_else(|| invalid("offset record face order")))
+            .collect::<Res<_>>()?;
+        let edges = own
+            .edges
+            .iter()
+            .map(|edge| record_edges.get(edge).map(|&index| index as usize).ok_or_else(|| invalid("offset record edge order")))
+            .collect::<Res<_>>()?;
+        let pieces = canonical
+            .pieces(&record)
+            .map_err(|error| invalid(format!("offset record edge pieces: {error}")))?
+            .into_iter()
+            .map(|piece| {
+                Ok(Piece {
+                    edge: *own_edges.get(&piece.kernel).ok_or_else(|| invalid("offset record edge piece"))?,
+                    canonical: piece.edge as usize,
+                    faces: piece.faces.into_iter().map(|face| face as usize).collect(),
+                })
+            })
+            .collect::<Res<_>>()?;
+        let report = Report {
+            nurbs_edges: record.edges.iter().filter(|edge| matches!(edge.curve, b::Curve::Spline { .. } | b::Curve::RationalSpline { .. })).count(),
+            split_edges: canonical.split_edges,
+            ..Report::default()
+        };
+        Ok(Some((record, Order { faces, edges, pieces }, report)))
     }
 
     /// [`Brep::to_native_ordered`] of a sheet made only to read a file's trims from
@@ -210,6 +250,8 @@ pub enum ExportError {
     Smlib(super::Error),
     /// SMLib holds something schema 4 (or this mapping) has no record for, named.
     Unsupported(String),
+    /// Reconstructing the flat record's UV trims exceeded the evaluator's budget.
+    PcurveTooLarge(String),
     /// The arrays are malformed or inconsistent.
     Invalid(String),
 }
@@ -219,6 +261,7 @@ impl std::fmt::Display for ExportError {
         match self {
             ExportError::Smlib(e) => write!(f, "SMLib export: {e}"),
             ExportError::Unsupported(what) => write!(f, "SMLib export: not supported yet: {what}"),
+            ExportError::PcurveTooLarge(what) => write!(f, "SMLib export: pcurve: {what}"),
             ExportError::Invalid(what) => write!(f, "SMLib export: {what}"),
         }
     }
@@ -363,12 +406,20 @@ fn surfaces(flat: View, n_faces: usize) -> Res<Vec<(b::Surface, Option<b::Surfac
         }
         let surface = match kind {
             SURFACE_PLANE => {
-                let f = frame(
-                    v3(flat.f(FACE_PLANE_ORIGIN), i, "plane")?,
-                    v3(flat.f(FACE_PLANE_AXIS), i, "plane")?,
-                    v3(flat.f(FACE_PLANE_REF_DIRECTION), i, "plane")?,
-                );
-                b::Surface::Plane { origin: f.origin, u_axis: f.x_axis, v_axis: f.y_axis }
+                let origin = v3(flat.f(FACE_PLANE_ORIGIN), i, "plane")?;
+                let u_axis = v3(flat.f(FACE_PLANE_REF_DIRECTION), i, "plane")?;
+                let v_axis = v3(flat.f(FACE_PLANE_Y_AXIS), i, "plane")?;
+                let normal = v3(flat.f(FACE_PLANE_AXIS), i, "plane")?;
+                let derived_v_axis = cross(normal, u_axis);
+                // A coordinate-aligned normal can carry roundoff in its zero components.
+                // In that frame the old cross product can leave second-order terms at zero.
+                let axis_aligned = normal.iter().all(|n| n.abs() == 1.0 || n.abs() <= f64::EPSILON);
+                let use_derived = v_axis
+                    .into_iter()
+                    .zip(derived_v_axis)
+                    .all(|(stored, derived)| stored == derived || (axis_aligned && stored == 0.0 && derived.abs() <= f64::EPSILON * f64::EPSILON));
+                let v_axis = if use_derived { derived_v_axis } else { v_axis };
+                b::Surface::Plane { origin, u_axis, v_axis }
             }
             SURFACE_CYLINDER => b::Surface::Cylinder {
                 frame: frame(
@@ -448,12 +499,12 @@ fn surfaces(flat: View, n_faces: usize) -> Res<Vec<(b::Surface, Option<b::Surfac
 /// `form`, the NURBS the edge runs on over `range`: what [`b::Edge::curve_interval`] reads (an
 /// ellipse's radii scale its axes, not the way its angle turns).
 fn along(f: b::Frame, form: &b::Curve, range: [f64; 2]) -> Res<b::Frame> {
-    let eval = solidcraft_kernel_services::brep::eval::CurveEval::new(form).map_err(|e| invalid(format!("circle NURBS form: {e}")))?;
+    let eval = solidcore_ops::eval_curve::ExactCurve::read(form).map_err(|e| invalid(format!("circle NURBS form: {e}")))?;
     let [t0, t1] = range;
     let (p, q) = (eval.point(t0), eval.point(t0 + 1e-3 * (t1 - t0)));
     let (Some(p), Some(q)) = (p, q) else { return Err(invalid("circle NURBS form")) };
     let (o, x, y) = (Vec3::from(f.origin), Vec3::from(f.x_axis), Vec3::from(f.y_axis));
-    let angle = |s: Vec3| (s - o).dot(y).atan2((s - o).dot(x));
+    let angle = |s: Vec3| (s - o).dot(y).det_atan2((s - o).dot(x));
     let step = (angle(q) - angle(p)).rem_euclid(TAU);
     Ok(if step > std::f64::consts::PI { b::Frame { y_axis: [-f.y_axis[0], -f.y_axis[1], -f.y_axis[2]], ..f } } else { f })
 }
@@ -751,7 +802,9 @@ fn mapped(
             // not the edge's own unit trim is refused as before.
             let far = |x: f64, t: f64| end(x, t).is_some() || (x - t).abs() >= 0.25 * (t1 - t0).abs();
             if a == 0.0 && z == 1.0 && t1 - t0 > 1e-6 && far(a, t0) && far(z, t1) {
-                let carried: Vec<f64> = k.iter().map(|x| t0 * (1.0 - *x) + t1 * *x).collect();
+                let mut carried: Vec<f64> = k.iter().map(|x| t0 * (1.0 - *x) + t1 * *x).collect();
+                let mut points = points.clone();
+                solidcore_ops::pcurve::drop_unsupported_knots(degree, &mut carried, &mut points);
                 if carried_along_edge(&build(&carried, &points)) {
                     return Ok((carried, points));
                 }
@@ -779,16 +832,9 @@ fn mapped(
                 *x = t1;
             }
         }
+        // The end spans left without length, and any the map's rounding closed inside.
         let mut points = points;
-        let run_at_start = k.iter().take_while(|x| **x == t0).count();
-        let surplus = run_at_start.saturating_sub(degree + 1).min(n.saturating_sub(degree + 1));
-        k.drain(..surplus);
-        points.drain(..surplus);
-        let run_at_end = k.iter().rev().take_while(|x| **x == t1).count();
-        let n = points.len();
-        let surplus = run_at_end.saturating_sub(degree + 1).min(n.saturating_sub(degree + 1));
-        k.truncate(k.len() - surplus);
-        points.truncate(n - surplus);
+        solidcore_ops::pcurve::drop_unsupported_knots(degree, &mut k, &mut points);
         Ok((k, points))
     }
     Ok(match trim {
@@ -823,7 +869,7 @@ fn along_edge(trim: &b::Curve2, surface: &b::Surface, curve: Option<&solidcore_o
         return false;
     };
     ts.iter().zip(&on_face).all(|(t, p)| match curve.point(*t) {
-        Some(q) => (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt() <= reach,
+        Some(q) => (0..3).map(|c| (p[c] - q[c]).det_powi(2)).sum::<f64>().sqrt() <= reach,
         None => false,
     })
 }
@@ -1035,7 +1081,7 @@ fn native_ordered(arrays: &Arrays) -> Res<(b::Brep, Report, Order)> {
                         let reach = tolerances.edges.as_ref().and_then(|t| t.get(e)).copied().unwrap_or(tolerance) + edge.grown;
                         let evaluator = solidcore_ops::pcurve::EdgePointEval::new(curve);
                         let on_edge = |s: f64, t: f64| match evaluator.as_ref().and_then(|c| Some((c.point(s)?, c.point(t)?))) {
-                            Some((p, q)) => (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt() <= reach,
+                            Some((p, q)) => (0..3).map(|c| (p[c] - q[c]).det_powi(2)).sum::<f64>().sqrt() <= reach,
                             _ => false,
                         };
                         let carried_along_edge = |carried: &b::Curve2| along_edge(carried, params, evaluator.as_ref(), edge.interval, reach);
@@ -1918,7 +1964,10 @@ fn pcurves<'a>(
         }
         uses.push(loop_uses);
     }
-    let mut curves = solidcore_ops::pcurve::pcurves_within(surface, &uses, tolerance, Some(domain)).map_err(|e| invalid(format!("pcurve: {e}")))?;
+    let mut curves = solidcore_ops::pcurve::pcurves_within(surface, &uses, tolerance, Some(domain)).map_err(|error| match error {
+        solidcore_ops::pcurve::Error::TooLarge(detail) => ExportError::PcurveTooLarge(detail),
+        other => invalid(format!("pcurve: {other}")),
+    })?;
     into_domain(surface, domain, &mut curves);
     Ok(curves)
 }

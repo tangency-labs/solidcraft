@@ -8,6 +8,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         ui_kit::settings_heading(ui, tr!(app, "prefs.structure.pen"), tr!(app, "prefs.structure.pen_note"));
         device(app, ui);
+        if app.preferences.pen_wheel {
+            ui_kit::settings_section(ui, "pen_wheel", tr!(app, "prefs.pen.right_click_wheel"), |ui| wheel(app, ui));
+        }
         ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| touch(app, ui));
         ui_kit::settings_section(ui, "pen_buttons", tr!(app, "ui.3d_mouse_buttons"), |ui| buttons(app, ui));
         reports(app, ui);
@@ -19,7 +22,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
 fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     app.pen_detector.poll();
-    if let Some(crate::pen_detection::Reply::Found(caps)) = app.pen_detector.reply {
+    if let Some(caps) = app.pen_detector.capabilities() {
         app.pointers.note_pen_descriptor(caps);
     }
     let caps = app.pointers.pen_caps();
@@ -44,7 +47,7 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 ui_kit::settings_state_badge(ui, app.tr_by_id(name), ui_kit::SettingsBadgeTone::Neutral);
                             }
                         }
-                        if let Some(crate::pen_detection::Reply::Found(descriptor)) = app.pen_detector.reply {
+                        if let Some(descriptor) = app.pen_detector.capabilities() {
                             for (has, name) in [(descriptor.pressure, "ui.pen_report_pressure"), (descriptor.in_range, "ui.pen_proximity")] {
                                 if has {
                                     ui_kit::settings_state_badge(ui, app.tr_by_id(name), ui_kit::SettingsBadgeTone::Neutral);
@@ -70,7 +73,90 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
         // Only the web app reads pens yet (docs/input-sources.md).
         #[cfg(target_arch = "wasm32")]
         super::sketch::check(ui, "pencil_mode", "prefs.pencil_mode", Some("prefs.pencil_navigation_tip"), &mut app.preferences.pencil_mode);
+        right_click(app, ui);
     });
+}
+
+/// What a pen's right-click in the view opens: the pen wheel or the menu a mouse gets.
+fn right_click(app: &mut SolveApp, ui: &mut egui::Ui) {
+    ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
+        ui_kit::row(ui, tr!(app, "prefs.pen.right_click_opens"), |ui| {
+            let mut selected = usize::from(!app.preferences.pen_wheel);
+            let options = [tr!(app, "prefs.pen.right_click_wheel"), tr!(app, "prefs.pen.right_click_menu")];
+            let response = ui_kit::segmented(ui, &mut selected, &options, Default::default());
+            if response {
+                app.preferences.pen_wheel = selected == 0;
+            }
+        });
+    });
+}
+
+/// Seven clockwise overrides and a reserved More wedge, using the button jobs' command picker.
+fn wheel(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let (_, jobs) = button_job_entries(app, false);
+    let mut entries = vec![("selection".to_string(), tr!(app, "prefs.pen.wheel_selection").to_string())];
+    entries.extend(jobs.into_iter().filter(|(value, _)| value.starts_with("cmd:")));
+    ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
+        hint_under_controls(ui, tr!(app, "prefs.pen.wheel_hint"), "pen_wheel_hint");
+        for position in 0..crate::pen_wheel::EDITABLE_SLOTS {
+            let name = tr!(app, "prefs.pen.wheel_slot", number = &(position + 1).to_string()).to_string();
+            ui_kit::row(ui, &name, |ui| {
+                ui.horizontal(|ui| {
+                    let t = Tokens::get();
+                    let width =
+                        (ui.available_width() - 2.0 * (t.form_close_size - t.space_4) - 2.0 * ui.spacing().item_spacing.x).max(t.control_height);
+                    let current = app.preferences.pen_wheel_slots.get(position).cloned().flatten();
+                    let choice = ui
+                        .allocate_ui_with_layout(egui::vec2(width, t.control_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            wheel_picker(ui, position, current.as_deref(), &entries)
+                        })
+                        .inner;
+                    if let Some(choice) = choice
+                        && let Some(slot) = app.preferences.pen_wheel_slots.get_mut(position)
+                    {
+                        *slot = choice;
+                    }
+                    for (glyph, label, side, target) in [
+                        (ui_kit::MOVE_UP, tr!(app, "prefs.pen.wheel_up"), "up", position.checked_sub(1)),
+                        (
+                            ui_kit::MOVE_DOWN,
+                            tr!(app, "prefs.pen.wheel_down"),
+                            "down",
+                            (position + 1 < crate::pen_wheel::EDITABLE_SLOTS).then_some(position + 1),
+                        ),
+                    ] {
+                        let response = ui_kit::compact_button(ui, glyph, label, target.is_some(), false);
+                        crate::scenario::publish_target(&format!("prefs:pen_wheel_{side}:{position}"), response.rect);
+                        if response.clicked()
+                            && let Some(target) = target
+                        {
+                            crate::pen_wheel::reorder(&mut app.preferences.pen_wheel_slots, position, target);
+                        }
+                    }
+                });
+            });
+        }
+        ui_kit::row(ui, "", |ui| {
+            let reset = ui_kit::button(ui, tr!(app, "ui.reset"), ui_kit::Button::Normal);
+            crate::scenario::publish_target("prefs:pen_wheel_reset", reset.rect);
+            if reset.clicked() {
+                app.preferences.pen_wheel_slots = Default::default();
+            }
+        });
+    });
+}
+
+/// The same command entries, disambiguated labels and searchable widget as the 3D mouse picker.
+fn wheel_picker(ui: &mut egui::Ui, position: usize, current: Option<&str>, entries: &[(String, String)]) -> Option<Option<String>> {
+    let options: Vec<_> = entries.iter().map(|(value, label)| ui_kit::SearchOption { value, label, handle: Some(value) }).collect();
+    let filter_id = egui::Id::unique(("sc_pen_wheel_filter", position));
+    let mut filter: String = ui.data_mut(|data| data.get_temp(filter_id).unwrap_or_default());
+    let value = current.map_or_else(|| "selection".to_string(), |id| format!("cmd:{id}"));
+    let shown = picked_label(entries, &value, || current.unwrap_or_default().to_string());
+    let id = format!("sc_pen_wheel_slot_{position}");
+    let chosen = ui_kit::searchable_dropdown(ui, &id, &shown, &mut filter, &options, None, None);
+    ui.data_mut(|data| data.insert_temp(filter_id, filter));
+    chosen.map(|value| value.strip_prefix("cmd:").map(str::to_string))
 }
 
 /// The platform supplies this only where descriptor detection is available.
@@ -86,9 +172,23 @@ fn detection(app: &mut SolveApp, ui: &mut egui::Ui) {
             if response.clicked() {
                 app.pen_detector.start();
             }
+            if app.pen_detector.tap_request.is_some() {
+                let tap = ui_kit::button(ui, tr!(app, "ui.pen_tap_find"), ui_kit::Button::Normal);
+                crate::scenario::publish_target("prefs:pen_tap_find", tap.rect);
+                if tap.clicked() {
+                    app.pen_detector.start_tap();
+                }
+            }
         });
     });
-    let text = match app.pen_detector.reply {
+    let text = match app.pen_detector.reply.as_ref() {
+        Some(Reply::Ready) => None,
+        Some(Reply::PageFallback) => Some(tr!(app, "ui.pen_tap_page_fallback")),
+        Some(Reply::TapWaiting) => Some(tr!(app, "ui.pen_tap_wait")),
+        Some(Reply::Matched(_)) => Some(tr!(app, "ui.pen_tap_matched")),
+        Some(Reply::Restored(_)) => Some(tr!(app, "ui.pen_tap_restored")),
+        Some(Reply::Choices { refused: true, .. }) => Some(tr!(app, "ui.pen_tap_refused")),
+        Some(Reply::Choices { .. }) => Some(tr!(app, "ui.pen_tap_unmatched")),
         Some(Reply::Found(_)) => Some(tr!(app, "ui.pen_detect_found")),
         Some(Reply::Cancelled) => Some(tr!(app, "ui.pen_detect_cancelled")),
         Some(Reply::Unavailable) => Some(tr!(app, "ui.pen_detect_unavailable")),
@@ -96,6 +196,20 @@ fn detection(app: &mut SolveApp, ui: &mut egui::Ui) {
     };
     if let Some(text) = text {
         ui_kit::text(ui, text, ui_kit::Text::Hint("pen_detect_result"));
+    }
+    if let Some(Reply::Choices { candidates, .. }) = app.pen_detector.reply.as_ref() {
+        let candidates = candidates.clone();
+        for (index, caps) in candidates.into_iter().enumerate() {
+            ui_kit::row(ui, "", |ui| {
+                let label = app.tr_by_id(crate::pen_detection::label_key(caps));
+                let response = ui_kit::button(ui, format!("{}. {label}", index + 1), ui_kit::Button::Normal);
+                crate::scenario::publish_target(&format!("prefs:pen_tap_candidate:{index}"), response.rect);
+                if response.clicked() {
+                    app.pen_detector.choose(index);
+                    ui.ctx().request_repaint();
+                }
+            });
+        }
     }
 }
 
@@ -330,6 +444,14 @@ fn button_bits(buttons: u16) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pen_page_reset_restores_selection_slots() {
+        let mut prefs = super::Prefs::default();
+        prefs.pen_wheel_slots[2] = Some("edit.undo".into());
+        super::super::reset_preferences(&mut prefs, super::PAGE_PEN);
+        assert!(prefs.pen_wheel_slots.iter().all(Option::is_none));
+    }
+
     /// The pen buttons' picker tells the sketch and the solid Fillet apart, as the 3D mouse's does
     /// (#25978).
     #[test]
@@ -444,6 +566,44 @@ mod tests {
         assert_eq!(app.pointers.pen_reading(), None);
         assert!(!crate::pen_offer::offerable(&app), "descriptor discovery does not count as the first pen input");
         assert!(!app.pen_detector.pending());
+    }
+
+    #[test]
+    fn tap_discovery_keeps_waiting_then_offers_descriptor_choices() {
+        use crate::pen_detection::{Capabilities, Reply};
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.pen_detector.request = Some(Box::new(|| std::sync::mpsc::channel().1));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rx = std::cell::RefCell::new(Some(rx));
+        app.pen_detector.tap_request = Some(Box::new(move || rx.borrow_mut().take().unwrap()));
+        let caps = Capabilities { barrel: true, secondary_barrel: true, eraser: true, ..Default::default() };
+        app.pen_detector.choose = Some(Box::new(move |index| (index == 0).then_some(caps)));
+        app.pen_detector.start_tap();
+        tx.send(Reply::TapWaiting).unwrap();
+        app.pen_detector.poll();
+        assert!(app.pen_detector.pending());
+        assert_eq!(app.pen_detector.reply, Some(Reply::TapWaiting));
+        // Both updates may arrive before one frame is drawn.
+        tx.send(Reply::TapWaiting).unwrap();
+        tx.send(Reply::Choices { candidates: vec![caps], refused: true }).unwrap();
+        app.pen_detector.poll();
+        assert!(!app.pen_detector.pending());
+        let ctx = crate::fonts::test_context();
+        let output = ctx.run_ui(Default::default(), |ui| super::detection(&mut app, ui));
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "Tap to find my pen"), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("Pen with 2 side buttons and an eraser")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("blocked pen reports")), "{texts:?}");
+        app.pen_detector.choose(0);
+        assert_eq!(app.pen_detector.reply, Some(Reply::Found(caps)));
+        assert_eq!(app.pointers.pen_reading(), None);
     }
 
     #[test]

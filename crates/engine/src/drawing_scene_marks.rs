@@ -9,7 +9,7 @@ use solidcraft_doc::drawing::auto_marks::{
     CircularEdge, LineCandidate, MAX_GROUP_EDGES, MarkCandidate, axis_lines, bolt_circles, circular_edges, group_candidates, resolve_exclusions,
 };
 use solidcraft_doc::drawing::view::ResolvedView;
-use solidcraft_feature_drawing::drawing_centre_mark;
+use solidcraft_feature_drawing::{detail_window, drawing_centre_mark};
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind};
@@ -265,7 +265,7 @@ fn to_detail_window(windows: &BTreeMap<u64, solidcraft_geom::drawing_detail::Sha
     let (Some(group), Some(window)) = (mark.group.as_ref(), windows.get(&mark.view)) else {
         return;
     };
-    match solidcraft_geom::paper::clip::clipped(group, &solidcraft_geom::paper::Clip::from(*window)) {
+    match solidcraft_geom::paper::clip::clipped(group, &detail_window::to_clip(*window)) {
         Ok(cut) if cut.items.is_empty() => mark.group = None,
         Ok(cut) => mark.group = Some(cut),
         Err(e) => {

@@ -294,9 +294,11 @@ fn p21_decode(text: &str) -> String {
         let end = rest.find("\\X0\\").unwrap_or(rest.len());
         let hex = &rest[..end];
         let mut units = Vec::new();
+        // The file's own text: a run that is not hex digits (a character of several bytes) ends
+        // the digits read, never splits a character.
         let mut i = 0;
-        while i + width <= hex.len() {
-            if let Ok(n) = u32::from_str_radix(&hex[i..i + width], 16) {
+        while let Some(digits) = hex.get(i..i + width) {
+            if let Ok(n) = u32::from_str_radix(digits, 16) {
                 units.push(n);
             }
             i += width;
@@ -509,6 +511,18 @@ mod tests {
         assert!(stamped.is_ascii());
         assert_eq!(read(stamped.as_bytes()), Some((StampedKind::Step, Some(s))));
         assert_eq!(read(step.as_bytes()), Some((StampedKind::Step, None)));
+    }
+
+    /// A STEP file to check is anyone's file: an escape holding characters of several bytes where
+    /// its hex digits should be is read as far as it goes, and the stamp beside it still is.
+    #[test]
+    fn a_step_escape_with_other_characters_in_it_reads_without_a_crash() {
+        let hash = "0123456789abcdef".repeat(4);
+        for escape in ["\\X2\\aaa\u{e9}\\X0\\", "\\X4\\aaaaaaa\u{e9}\\X0\\", "\\X2\\00E\u{1F527}"] {
+            let step = format!("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('{escape}','solidcraft:design-hash={hash}'),'2;1');\nENDSEC;\n");
+            let found = read(step.as_bytes());
+            assert_eq!(found.and_then(|(_, stamp)| stamp).map(|s| s.design_hash), Some(hash.clone()), "{escape}");
+        }
     }
 
     /// A signed design's facts: the content the newest record signed is the file's content, and the

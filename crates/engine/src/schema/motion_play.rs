@@ -238,7 +238,3 @@ pub struct StudyExported {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "motion_play_tests.rs"]
-mod tests;

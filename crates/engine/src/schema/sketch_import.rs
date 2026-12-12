@@ -643,8 +643,8 @@ pub struct SketchSolve {
 }
 
 /// Save a sketch's curves as an ASCII DXF: to the file `path`, or, without it, as text in the
-/// reply. Construction curves are left out; splines and other curves are written as line
-/// segments.
+/// reply. Construction curves are left out; without `curves`, splines and other curves are
+/// written as line segments.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportDxfParams {
@@ -671,6 +671,11 @@ pub struct ExportDxfParams {
     /// `true` writes closed loops as LWPOLYLINE with arc bulges. Default: false (LINE and ARC).
     #[serde(default, deserialize_with = "dxf_join")]
     pub join: Option<bool>,
+    /// As the flat pattern's DXF. exact: an ellipse as ELLIPSE, splines and the other curves as
+    /// SPLINE (an AutoCAD 2000 file). arcs: tangent arcs and lines within 0.001 mm, for machines
+    /// that read only those. Default: splines and other curves as line segments.
+    #[serde(default)]
+    pub curves: Option<super::sheet::DxfCurvesParam>,
 }
 
 /// The units `sketch.export_dxf` takes, in lower case (the handler reads them in any case).

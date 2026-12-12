@@ -198,7 +198,3 @@ fn fits(scene: std::result::Result<&Scene, &String>, s: &Session, occurrence: u6
         None => Fits::No,
     }
 }
-
-#[cfg(test)]
-#[path = "fastener_rationalize_tests.rs"]
-mod tests;

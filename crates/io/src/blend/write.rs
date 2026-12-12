@@ -1,7 +1,7 @@
 //! Original, minimal SDNA writer. Only scene, collection, object and control-mesh
 //! records are emitted; there are no startup templates, scripts or UI assets.
 use super::{MAX_BLEND_BYTES, Object, Result, SurfaceObject, bad};
-use solidcraft_geom::subdivision::Cage;
+use solidcraft_feature_forms::Cage;
 use std::collections::{BTreeMap, BTreeSet};
 
 type Fields = Vec<(&'static str, &'static str)>;
@@ -591,7 +591,7 @@ mod tests {
     use super::*;
     use crate::blend::dna::File;
     use solidcraft_geom::{Mesh, Vec3Geom};
-    use solidcraft_kernel::api::record::Vec3;
+    use solidcraft_kernel::api::Vec3;
 
     #[test]
     fn import_reports_unsupported_boundary_smoothing_and_saved_levels_without_changing_the_object() {
@@ -640,9 +640,7 @@ mod tests {
     fn import_uses_the_active_scenes_units_and_refuses_a_broken_scene_pointer() {
         let bytes = write(&[Object {
             name: "Scene units".into(),
-            cage: solidcraft_geom::subdivision::primitives::Parameters { dimensions: [10.; 3], segments: [1; 3], ..Default::default() }
-                .build()
-                .unwrap(),
+            cage: solidcraft_feature_forms::primitives::Parameters { dimensions: [10.; 3], segments: [1; 3], ..Default::default() }.build().unwrap(),
             levels: 1,
         }])
         .unwrap();

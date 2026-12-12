@@ -122,7 +122,7 @@ fn each_body_is_tessellated_once_not_once_per_pair() {
     let (before, after) = same(&bodies, &ids);
     let n = bodies.len();
     assert_eq!(before, n * (n - 1));
-    assert_eq!(after, n);
+    assert!(after <= n, "{after} of {n}");
     assert!(before >= 20 * after, "{before} -> {after}");
 }
 
@@ -134,4 +134,81 @@ fn collide_counts() {
     let ids: Vec<u64> = (0..bodies.len() as u64).collect();
     let (before, after) = same(&bodies, &ids);
     println!("bodies {} pairs {}: tessellations before {before}, after {after}", bodies.len(), bodies.len() * (bodies.len() - 1) / 2);
+}
+
+/// #29794: a pair whose exact boxes are apart is left out before either body is tessellated.
+mod exact_boxes_first {
+    use super::*;
+    use cad_geom::det::DetMath;
+
+    /// Turned, filleted and tilted shapes, each within 25 mm of the origin.
+    fn shapes() -> Vec<Body> {
+        vec![
+            solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::new(0.3, -0.4, 1.0), 3.0, 8.0).unwrap(),
+            solidcraft_kernel::sphere(Vec3::new(-12.0, 4.0, 2.0), 3.5).unwrap(),
+            solidcraft_kernel::torus(Vec3::new(5.0, -15.0, 1.0), 4.0, 1.0).unwrap(),
+            solidcraft_kernel::fillet(&cube(0.0, 0.0, 0.0, 10.0).unwrap(), &[Vec3::new(10.0, 5.0, 10.0)], 2.0).unwrap(),
+        ]
+    }
+
+    /// A translation by `t`, turned first about X then Z when `turned` (column-major).
+    fn placement(t: [f64; 3], turned: bool) -> [[f64; 4]; 4] {
+        let (a, b) = if turned { (0.5f64, 0.7f64) } else { (0.0, 0.0) };
+        let ((sa, ca), (sb, cb)) = (a.det_sin_cos(), b.det_sin_cos());
+        [[ca, sa, 0.0, 0.0], [-sa * cb, ca * cb, sb, 0.0], [sa * sb, -ca * sb, cb, 0.0], [t[0], t[1], t[2], 1.0]]
+    }
+
+    #[test]
+    fn a_mesh_lies_in_its_exact_box_grown_by_a_quarter_of_the_tolerance() {
+        for s in shapes() {
+            for (t, turned) in [([0.0; 3], false), ([1e4, -3e3, 250.0], false), ([40.0, 7.0, -3.0], true), ([-2e4, 5e3, 1e3], true)] {
+                let b = solidcraft_kernel::transform_matrix(&s, placement(t, turned)).unwrap();
+                let exact = b.exact_bounds().unwrap();
+                // The least margin a pair gives: this body's own tolerance (a pair takes the larger).
+                let grown = exact.inflated(1e-4 * b.size().max(1.0) * 0.25);
+                let mesh = b.mesh(&solidcraft_kernel::MeshTolerance::chord((b.size() * 1e-3).max(1e-3))).unwrap();
+                assert!(!mesh.positions.is_empty());
+                let out = mesh.positions.iter().filter(|p| !grown.contains(**p)).count();
+                assert_eq!(out, 0, "{out} of {} vertices outside the grown exact box {grown:?}", mesh.positions.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_or_non_finite_box_keeps_the_pair() {
+        let unit = |x: f64| Some(Aabb3 { min: Vec3::new(x, 0.0, 0.0), max: Vec3::new(x + 1.0, 1.0, 1.0) });
+        let tol = 1e-4;
+        assert!(apart_by_exact_boxes(unit(0.0), unit(5.0), tol));
+        // Face to face: apart, as `mesh_overlap` has it; overlapping by under the tolerance: kept.
+        assert!(apart_by_exact_boxes(unit(0.0), unit(1.0), tol));
+        assert!(!apart_by_exact_boxes(unit(0.0), unit(1.0 - 0.6 * tol), tol));
+        let (nan, inf) = (f64::NAN, f64::INFINITY);
+        for bad in [
+            None,
+            Some(Aabb3::EMPTY),
+            Some(Aabb3 { min: Vec3::new(nan, 0.0, 0.0), max: Vec3::new(1.0, 1.0, 1.0) }),
+            Some(Aabb3 { min: Vec3::ZERO, max: Vec3::new(inf, 1.0, 1.0) }),
+        ] {
+            assert!(!apart_by_exact_boxes(bad, unit(5.0), tol));
+            assert!(!apart_by_exact_boxes(unit(5.0), bad, tol));
+        }
+        assert!(!apart_by_exact_boxes(unit(0.0), unit(5.0), nan));
+    }
+
+    #[test]
+    fn only_the_bodies_of_pairs_near_each_other_are_tessellated() {
+        let shapes = shapes();
+        let mut bodies: Vec<Body> = (0..24)
+            .map(|k| solidcraft_kernel::transform_matrix(&shapes[k % 4], placement([100.0 * k as f64, 0.0, 0.0], k % 8 >= 4)).unwrap())
+            .collect();
+        // A plate under the filleted cube at x = 300, face to face: apart.
+        bodies.extend(box_solid(Vec3::new(295.0, -5.0, -10.0), Vec3::new(315.0, 15.0, 0.0)).ok());
+        // A second tilted cylinder through the first: the one pair that is tessellated.
+        bodies.push(solidcraft_kernel::transform_matrix(&shapes[0], placement([1.0, 0.0, 0.0], false)).unwrap());
+        let ids: Vec<u64> = (0..bodies.len() as u64).collect();
+        let n = bodies.len();
+        let (before, after) = same(&bodies, &ids);
+        assert_eq!(before, n * (n - 1));
+        assert_eq!(after, 2, "{after} of {n} bodies tessellated");
+    }
 }

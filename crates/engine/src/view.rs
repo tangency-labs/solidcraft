@@ -2,11 +2,12 @@
 //! grid and the origin. Used by the headless snapshot renderer; the GPU viewport draws the same
 //! content.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
 use cad_values::{Plane, Vec2, Vec3};
-use solidcraft_color::AnalysisColors;
+use solidcraft_color::{AnalysisColors, KernelKindColors};
 use solidcraft_geom::Aabb3;
 use solidcraft_sketch::{CurveKind, Sketch};
 use solidcraft_viewport::{AnalysisMode, Camera, Rgb, Scene, SceneAnalysis, SceneLine, SceneMesh};
@@ -186,6 +187,8 @@ pub struct Palette {
     pub isocurve: Rgb,
     /// The surface analysis colours.
     pub analysis: AnalysisColors,
+    /// The Surface Types view's colour of each kind of face.
+    pub kernel_kinds: KernelKindColors,
 }
 
 impl Palette {
@@ -212,6 +215,7 @@ impl Palette {
         hatch: solidcraft_viewport::SECTION_HATCH,
         isocurve: colors::ISOCURVE,
         analysis: AnalysisColors::DEFAULT,
+        kernel_kinds: KernelKindColors::DEFAULT,
     };
 
     /// Built-in dark theme viewport palette (matching `solidcraft_theme`'s dark viewport tokens).
@@ -233,6 +237,23 @@ impl Default for Palette {
     fn default() -> Self {
         Palette::DEFAULT
     }
+}
+
+/// Each face of `body` the Surface Types view colours, with its kind's colour: every face but the
+/// kinds drawn in the body's own colour (a plane).
+pub fn surface_types_face_colors(
+    body: &solidcraft_kernel::Body,
+    colors: &KernelKindColors,
+) -> Vec<(u32, Rgb, Option<solidcraft_viewport::surface::OpaqueSurface>)> {
+    solidcraft_kernel::face_kinds(body)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(f, kind)| {
+            let at = solidcraft_kernel::FaceKind::ALL.iter().position(|k| *k == kind)?;
+            let [r, g, b] = colors.of(at)?;
+            Some((u32::try_from(f).ok()?, Rgb(r, g, b), None))
+        })
+        .collect()
 }
 
 /// Pre-warms the display meshes of unmeshed visible bodies in parallel so framing a large assembly
@@ -478,7 +499,7 @@ fn grid_blend(half_height: f64) -> Option<GridBlend> {
     if !raw.is_finite() || !minor.is_finite() || raw <= 1e-3 || minor <= 0.0 {
         return None;
     }
-    let p = 10f64.powf((minor.log10() + 1e-9).floor());
+    let p = 10f64.det_powf((minor.det_log10() + 1e-9).floor());
     let mantissa = (minor / p).round();
     // The neighbouring steps of the 1, 2, 5 sequence.
     let (finer, coarser) = if mantissa < 1.5 {
@@ -489,17 +510,17 @@ fn grid_blend(half_height: f64) -> Option<GridBlend> {
         (minor * 0.4, minor * 2.0)
     };
     let half = GRID_LEVEL_BLEND * 0.5;
-    let l = raw.log10();
+    let l = raw.det_log10();
     // Zooming out, the switch into the coarser level comes at `log10(coarser)`; zooming in,
     // the switch into this level was at `log10(minor)`, below which the finer level returns.
-    let (lo, hi) = if coarser.log10() - l < half {
+    let (lo, hi) = if coarser.det_log10() - l < half {
         (minor, coarser)
-    } else if l - minor.log10() < half && finer >= 1e-3 * (1.0 - 1e-9) {
+    } else if l - minor.det_log10() < half && finer >= 1e-3 * (1.0 - 1e-9) {
         (finer, minor)
     } else {
         return None;
     };
-    let s = ((l - hi.log10()) / GRID_LEVEL_BLEND + 0.5).clamp(0.0, 1.0);
+    let s = ((l - hi.det_log10()) / GRID_LEVEL_BLEND + 0.5).clamp(0.0, 1.0);
     // The switch from 2 to 5 is the only one whose coarser step is not a whole multiple of the
     // finer one. It takes the same zoom range as the others, so the grid is cross-fading at the
     // same zooms as before; its two halves are each as long as half a nested cross-fade.
@@ -896,8 +917,9 @@ fn sketch_lines_in(
     // While a group is open for editing its contents, they take the group's colour and the rest
     // of the sketch the colour of a sketch not being edited.
     let open = if active { sk.open_contents().map(|(_, curves)| curves) } else { None };
+    let shown = sketch_curves_visible(sk);
     for (i, c) in sk.curves.iter().enumerate() {
-        if !sketch_curve_visible(sk, i) {
+        if !shown.get(i).copied().unwrap_or(false) {
             continue;
         }
         let determined_now = determined.get(i).copied().unwrap_or(false);
@@ -928,10 +950,22 @@ fn sketch_lines_in(
         }
     }
     // Virtual sharp corners (kept by fillets and chamfers): thin extension lines from the
-    // curves to the corner, like construction geometry.
+    // curves to the corner, like construction geometry. An arc's extension comes as short pieces
+    // end to end: they join into one polyline, so its dashes run on instead of restarting at each.
     for (_, ext) in sk.virtual_corners() {
+        let mut run: Vec<Vec2> = Vec::new();
         for (a, b) in ext {
-            out.push((vec![plane.to_world(a), plane.to_world(b)], p.sketch_construction, true));
+            if !run.is_empty() && run.last() != Some(&a) {
+                out.push((run.iter().map(|q| plane.to_world(*q)).collect(), p.sketch_construction, true));
+                run.clear();
+            }
+            if run.is_empty() {
+                run.push(a);
+            }
+            run.push(b);
+        }
+        if !run.is_empty() {
+            out.push((run.iter().map(|q| plane.to_world(*q)).collect(), p.sketch_construction, true));
         }
     }
     // 3D curves are in world coordinates already.
@@ -961,8 +995,23 @@ fn sketch_lines_in(
 /// Drawing and picking share this one answer so they cannot drift: geometry that is not on
 /// screen is never clickable, and geometry on screen always is.
 pub fn sketch_curve_visible(sk: &Sketch, i: usize) -> bool {
+    curve_visible_with(sk, i, || sk.cut_source_of(i))
+}
+
+/// [`sketch_curve_visible`] for every curve at once (by index): the hidden cut sources are found
+/// once for the whole sketch, for a loop over its curves.
+pub fn sketch_curves_visible(sk: &Sketch) -> Vec<bool> {
+    let sources = sk.cut_sources();
+    (0..sk.curves.len()).map(|i| curve_visible_with(sk, i, || sources.get(i).copied().unwrap_or(false))).collect()
+}
+
+fn curve_visible_with(sk: &Sketch, i: usize, cut_source: impl FnOnce() -> bool) -> bool {
     let Some(c) = sk.curves.get(i) else { return false };
     if c.spline_handle_of.is_some() || (c.spline_control_polygon_of.is_some() && sk.view.hide_control_polygons) {
+        return false;
+    }
+    // The linked source of a trimmed projection stays in its link, but its pieces stand for it.
+    if c.link.is_some() && c.construction && cut_source() {
         return false;
     }
     if c.link.is_some() && !sk.is_text_curve(i) {
@@ -1020,7 +1069,8 @@ pub fn spline_handle_display_line(sk: &Sketch, i: usize) -> Option<(Vec2, Vec2)>
 
 /// Point roles shown and picked individually. Associated offsets keep their generated
 /// fit nodes private until their association is broken, except an open offset's two ends,
-/// which other curves snap and constrain to. Build once per sketch/frame.
+/// which other curves snap and constrain to. A projected control point spline shows its two
+/// ends only. Build once per sketch/frame.
 pub struct SketchPointVisibility<'a> {
     hidden: std::collections::HashSet<&'a str>,
 }
@@ -1052,10 +1102,36 @@ impl<'a> SketchPointVisibility<'a> {
             .filter(|p| p.link.as_deref().is_some_and(|l| text.contains(l) || concealed.contains(l)))
             .map(|p| p.id.as_str())
             .collect();
-        for curve in sk.curves.iter().filter(|c| outputs.contains(c.id.as_str())) {
+        // A projected (linked) control point spline is fixed to its source and its control points
+        // lie off the curve and cannot be moved, so they only cluttered it: it shows as the curve
+        // and its two ends.
+        let projected = |c: &&solidcraft_sketch::Curve| c.link.is_some() && matches!(c.kind, CurveKind::Spline { control: true, .. });
+        for curve in sk.curves.iter().filter(|c| outputs.contains(c.id.as_str()) || projected(c)) {
             let ends = curve.kind.ends();
             let interior = curve.kind.point_ids().into_iter().filter(|i| ends.is_none_or(|(a, b)| *i != a && *i != b));
             hidden.extend(interior.filter_map(|i| sk.points.get(i).map(|p| p.id.as_str())));
+        }
+        // The points of a projected curve that pieces were cut from (#8979), where no other curve
+        // uses them: the trimmed-away end of a projected edge is not there to snap to.
+        let sources = sk.cut_sources();
+        if sources.contains(&true) {
+            let mut shown = vec![false; sk.points.len()];
+            let mut cut = vec![false; sk.points.len()];
+            for (i, curve) in sk.curves.iter().enumerate() {
+                let flags = if sources.get(i).copied().unwrap_or(false) { &mut cut } else { &mut shown };
+                for p in curve.kind.point_ids() {
+                    if let Some(f) = flags.get_mut(p) {
+                        *f = true;
+                    }
+                }
+            }
+            hidden.extend(
+                sk.points
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| cut.get(*i).copied().unwrap_or(false) && !shown.get(*i).copied().unwrap_or(true))
+                    .map(|(_, p)| p.id.as_str()),
+            );
         }
         for handle in sk.curves.iter().flat_map(|curve| match &curve.kind {
             CurveKind::Spline { handles, .. } => handles.as_slice(),
@@ -1363,6 +1439,9 @@ fn build_scene(
         let to8 = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
         let color = if selected {
             p.body_selected
+        } else if s.surface_types {
+            // Surface Types: a plane keeps the stock grey, whatever look the body has.
+            p.body
         } else if let Some([r, g, b]) = component_color(s, body.component) {
             Rgb(r, g, b)
         } else {
@@ -1371,6 +1450,10 @@ fn build_scene(
         let mut all_faces_opaque: Option<bool> = None;
         let face_colors = if selected || s.colored_components.is_some() {
             Vec::new()
+        } else if s.surface_types {
+            // Surface Types: each face in its kind's colour, whatever look the design gives it.
+            all_faces_opaque = Some(true);
+            surface_types_face_colors(&body.body, &p.kernel_kinds)
         } else {
             let mut out = Vec::new();
             let mut opaque = true;
@@ -1391,7 +1474,7 @@ fn build_scene(
         // The body's finish (metallic, roughness, IOR), if its appearance has one: the picture
         // shades the body with it, as the modelling viewport does. A body drawn in another
         // colour (a selection, a coloured component) or drawn see-through has none.
-        let finish = if selected || s.colored_components.is_some() || component_color(s, body.component).is_some() {
+        let finish = if selected || s.surface_types || s.colored_components.is_some() || component_color(s, body.component).is_some() {
             None
         } else {
             let look = s.doc.model_body_look(body).map(|l| l.opaque_surface()).transpose().map_err(|e| EngineError::Other(e.to_string()))?;
@@ -1872,7 +1955,8 @@ fn consumed_sketches(doc: &solidcraft_doc::Document) -> impl Iterator<Item = u64
         | FeatureKind::SheetTab { sketch, .. }
         | FeatureKind::SheetBead { sketch, .. }
         | FeatureKind::Hole { points: Some(SketchPoints { sketch, single: false, .. }), .. }
-        | FeatureKind::SheetPerforate { sketch: Some(sketch), .. } => Some(sketch.0),
+        | FeatureKind::SheetPerforate { sketch: Some(sketch), .. }
+        | FeatureKind::SheetFlange { profile: Some(sketch), .. } => Some(sketch.0),
         _ => None,
     })
 }

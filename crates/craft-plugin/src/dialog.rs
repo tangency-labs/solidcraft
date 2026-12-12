@@ -76,8 +76,11 @@ pub fn apply(schema: &Value, values: &Value, protected: &BTreeSet<String>, reply
     crate::check_input(&partial, &update.values)?;
     if complete {
         for (key, field) in &update.fields {
+            // A listed string with no choices listed is a text box: it takes any string.
+            let listed = schema.get("properties").and_then(|p| p.get(key)).is_some_and(|p| crate::hook_choices_field(p).unwrap_or(false));
             if let (Some(choices), Some(value)) = (field.get("choices").and_then(Value::as_array), update.values.get(key))
-                && !choices.iter().any(|choice| crate::conditions::scalar_equal(choice, value))
+                && !(listed && choices.is_empty())
+                && !choices.iter().any(|choice| crate::conditions::scalar_equal(choice_value(choice), value))
             {
                 return Err(bad(key, &format!("`{key}` is outside the dialog hook's available choices")));
             }
@@ -138,7 +141,11 @@ fn patch(schema: &Value, baseline: &Value, protected: &BTreeSet<String>, reply: 
         {
             return Err(bad(key, "hook cannot relax declarative conditions"));
         }
-        if let Some(choices) = field.get("choices").and_then(Value::as_array) {
+        if let Some(choices) = field.get("choices").and_then(Value::as_array)
+            && properties.get(key).is_some_and(|p| crate::hook_choices_field(p).unwrap_or(false))
+        {
+            listed_choices(key, properties.get(key).unwrap_or(&Value::Null), choices)?;
+        } else if let Some(choices) = field.get("choices").and_then(Value::as_array) {
             let options = properties
                 .get(key)
                 .and_then(|p| p.get("oneOf"))
@@ -160,6 +167,9 @@ fn patch(schema: &Value, baseline: &Value, protected: &BTreeSet<String>, reply: 
                 next = index + 1;
             }
         }
+        // A listed string with no choices listed is a text box: its default or value is any string.
+        let unlisted = properties.get(key).is_some_and(|p| crate::hook_choices_field(p).unwrap_or(false))
+            && field.get("choices").and_then(Value::as_array).is_some_and(Vec::is_empty);
         for value in [field.get("default"), field.get("value")].into_iter().flatten() {
             if let Some(options) = properties.get(key).and_then(|p| p.get("oneOf")).and_then(Value::as_array)
                 && let Some(index) = options.iter().position(|option| option.get("const").is_some_and(|c| crate::conditions::scalar_equal(c, value)))
@@ -167,7 +177,12 @@ fn patch(schema: &Value, baseline: &Value, protected: &BTreeSet<String>, reply: 
             {
                 return Err(bad(key, "hook value violates a declarative condition"));
             }
-            if field.get("choices").and_then(Value::as_array).is_some_and(|c| !c.iter().any(|c| crate::conditions::scalar_equal(c, value))) {
+            if !unlisted
+                && field
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .is_some_and(|c| !c.iter().any(|c| crate::conditions::scalar_equal(choice_value(c), value)))
+            {
                 return Err(bad(key, "hook default/value is outside its choices"));
             }
         }
@@ -179,6 +194,50 @@ fn patch(schema: &Value, baseline: &Value, protected: &BTreeSet<String>, reply: 
     }
     crate::check_input(&partial, &values)?;
     Ok((fields, values))
+}
+
+/// The most choices a hook lists for a [`crate::HOOK_CHOICES_KEY`] field.
+pub const MAX_LISTED_CHOICES: usize = 256;
+/// The longest title a listed choice shows, in characters.
+pub const MAX_CHOICE_TITLE_CHARS: usize = 256;
+
+/// The value a choice sends: a listed `{"const": value, "title": shown}` option's `const`, or the
+/// choice itself.
+pub fn choice_value(choice: &Value) -> &Value {
+    choice.get("const").unwrap_or(choice)
+}
+
+/// Check the choices a hook lists for a [`crate::HOOK_CHOICES_KEY`] field: at most
+/// [`MAX_LISTED_CHOICES`], each a string or `{"const": string, "title"?: string}`, its value one
+/// the property takes, no value twice, and titles of printable text. An empty list leaves the
+/// field a text box.
+fn listed_choices(key: &str, property: &Value, choices: &[Value]) -> Result<()> {
+    if choices.len() > MAX_LISTED_CHOICES {
+        return Err(bad(key, "a hook lists at most 256 choices"));
+    }
+    let mut seen = BTreeSet::new();
+    for choice in choices {
+        let value = match choice {
+            Value::String(value) => value,
+            Value::Object(option) => {
+                if option.keys().any(|k| k != "const" && k != "title") {
+                    return Err(bad(key, "a listed choice has only const and title"));
+                }
+                if option.get("title").is_some_and(|t| {
+                    t.as_str().is_none_or(|t| t.trim().is_empty() || t.chars().count() > MAX_CHOICE_TITLE_CHARS || t.chars().any(char::is_control))
+                }) {
+                    return Err(bad(key, "a listed choice's title is printable text of at most 256 characters"));
+                }
+                option.get("const").and_then(Value::as_str).ok_or_else(|| bad(key, "a listed choice's const is a string"))?
+            }
+            _ => return Err(bad(key, "a listed choice is a string or an object")),
+        };
+        crate::input::check_value(property, &Value::String(value.to_owned())).map_err(|_| bad(key, "a listed choice does not fit the schema"))?;
+        if !seen.insert(value) {
+            return Err(bad(key, "a hook lists each choice once"));
+        }
+    }
+    Ok(())
 }
 
 pub const MAX_PREFIX_BYTES: u64 = 64 * 1024;

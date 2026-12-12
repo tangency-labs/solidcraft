@@ -801,10 +801,8 @@ fn smooth_pole_boundary(ps: &[Vec<Patch>], side: PoleSide) -> Result<Option<(Vec
     Ok(Some((pole, n_hat)))
 }
 
-/// The point `S` and unit normal `n` (`S_u x S_v`, normalised) of the surface whose
-/// patches are `ps` at `(u, v)`. On a patch with a collapsed boundary side (order-1 pole),
-/// factors out the vanishing boundary parameter so the exact limit normal is evaluated all
-/// the way to the pole.
+/// [`PatchEval::point_and_normal`] on the patch of `ps` holding `(u, v)`.
+#[cfg(test)]
 fn point_and_normal(
     ub: &[f64],
     vb: &[f64],
@@ -816,62 +814,163 @@ fn point_and_normal(
         .get(span_of(ub, u))
         .and_then(|r| r.get(span_of(vb, v)))
         .ok_or_else(|| invalid("no patch at the parameter"))?;
-    let (s, t) = local(patch.range, u, v);
-    if let Some((side, pole)) = detect_pole(patch) {
-        let (p_shifted, _) = shift_and_zero_pole(patch, side, pole)?;
-        let p_v1 = side.to_v1_vec(&p_shifted);
-        let w_v1 = patch.w.as_ref().map(|w| side.to_v1_scalar(w));
-        if let Some(q) = div_v1_3(&p_v1) {
-            let (sc, tc) = side.to_v1_uv(s, t);
-            let l = 1.0 - tc;
-            let qv_pt = eval3(&q, sc, tc);
-            let qu = eval3(&deriv_u3(&q), sc, tc);
-            let qdv = eval3(&deriv_v3(&q), sc, tc);
-            let (point, au_tilde, av) = match &w_v1 {
-                None => (pole + qv_pt * l, qu, qdv * l - qv_pt),
-                Some(w) => {
-                    let wv = w.eval(sc, tc);
-                    let wu = w.deriv_u().eval(sc, tc);
-                    let wdv = w.deriv_v().eval(sc, tc);
-                    (
-                        pole + qv_pt * (l / wv),
-                        qu * wv - qv_pt * wu,
-                        (qdv * wv - qv_pt * wdv) * l - qv_pt * wv,
-                    )
-                }
+    PatchEval::of(patch).point_and_normal(u, v)
+}
+
+/// [`PatchEval::point_and_normal`] on the patch holding `(u, v)`, its [`PatchEval`] made once
+/// for every point a net samples on it.
+fn point_and_normal_in(
+    ub: &[f64],
+    vb: &[f64],
+    evals: &[Vec<PatchEval>],
+    u: f64,
+    v: f64,
+) -> Result<(Vec3, Vec3)> {
+    evals
+        .get(span_of(ub, u))
+        .and_then(|r| r.get(span_of(vb, v)))
+        .ok_or_else(|| invalid("no patch at the parameter"))?
+        .point_and_normal(u, v)
+}
+
+/// A rational patch's weight and its two first derivatives.
+type WeightDerivs = (Bernstein2, Bernstein2, Bernstein2);
+
+/// What [`PatchEval::point_and_normal`] evaluates on one patch, made once per patch: the
+/// derivative patches, and on a patch with a pole the shifted patch divided by the vanishing
+/// parameter.
+struct PatchEval {
+    range: [f64; 4],
+    /// The patch's own form; the error a pole's shift gives, returned at every point of the
+    /// patch as before.
+    form: Result<PatchForm>,
+}
+
+enum PatchForm {
+    /// A pole at `side`, in its `V1` coordinates: `q`, `q_u`, `q_v`, and the weight's.
+    Pole {
+        side: PoleSide,
+        pole: Vec3,
+        q: Bernstein3,
+        qu: Bernstein3,
+        qdv: Bernstein3,
+        w: Option<WeightDerivs>,
+    },
+    /// `P`, `P_u`, `P_v`, and the weight's.
+    Plain {
+        p: Bernstein3,
+        pu: Bernstein3,
+        pv: Bernstein3,
+        w: Option<WeightDerivs>,
+    },
+}
+
+impl PatchEval {
+    fn of(patch: &Patch) -> Self {
+        let weight = |w: &Bernstein2| (w.clone(), w.deriv_u(), w.deriv_v());
+        let pole_form = || -> Result<Option<PatchForm>> {
+            let Some((side, pole)) = detect_pole(patch) else {
+                return Ok(None);
             };
-            let n = au_tilde.cross(av) * side.normal_sign();
-            let len = n.length();
-            if !positive(len) {
-                return Err(SolidError::Degenerate {
-                    operation: OP,
-                    entity: None,
-                });
-            }
-            return Ok((point, n * (1.0 / len)));
+            let (p_shifted, _) = shift_and_zero_pole(patch, side, pole)?;
+            let p_v1 = side.to_v1_vec(&p_shifted);
+            let w_v1 = patch.w.as_ref().map(|w| side.to_v1_scalar(w));
+            Ok(div_v1_3(&p_v1).map(|q| PatchForm::Pole {
+                side,
+                pole,
+                qu: deriv_u3(&q),
+                qdv: deriv_v3(&q),
+                q,
+                w: w_v1.as_ref().map(weight),
+            }))
+        };
+        let form = pole_form().map(|f| {
+            f.unwrap_or_else(|| PatchForm::Plain {
+                pu: deriv_u3(&patch.p),
+                pv: deriv_v3(&patch.p),
+                p: patch.p.clone(),
+                w: patch.w.as_ref().map(weight),
+            })
+        });
+        Self {
+            range: patch.range,
+            form,
         }
     }
-    let p = eval3(&patch.p, s, t);
-    let pu = eval3(&deriv_u3(&patch.p), s, t);
-    let pv = eval3(&deriv_v3(&patch.p), s, t);
-    let (point, au, av) = match &patch.w {
-        None => (p, pu, pv),
-        Some(w) => {
-            let wv = w.eval(s, t);
-            let wu = w.deriv_u().eval(s, t);
-            let wdv = w.deriv_v().eval(s, t);
-            (p * (1.0 / wv), pu * wv - p * wu, pv * wv - p * wdv)
-        }
-    };
-    let n = au.cross(av);
-    let len = n.length();
-    if !positive(len) {
-        return Err(SolidError::Degenerate {
+
+    /// The point `S` and unit normal `n` (`S_u x S_v`, normalised) of the surface at `(u, v)`
+    /// on this patch. On a patch with a collapsed boundary side (order-1 pole), factors out
+    /// the vanishing boundary parameter so the exact limit normal is evaluated all the way to
+    /// the pole.
+    fn point_and_normal(&self, u: f64, v: f64) -> Result<(Vec3, Vec3)> {
+        let (s, t) = local(self.range, u, v);
+        let degenerate = || SolidError::Degenerate {
             operation: OP,
             entity: None,
-        });
+        };
+        match self.form.as_ref().map_err(Clone::clone)? {
+            PatchForm::Pole {
+                side,
+                pole,
+                q,
+                qu,
+                qdv,
+                w,
+            } => {
+                let (sc, tc) = side.to_v1_uv(s, t);
+                let l = 1.0 - tc;
+                let qv_pt = eval3(q, sc, tc);
+                let qu = eval3(qu, sc, tc);
+                let qdv = eval3(qdv, sc, tc);
+                let (point, au_tilde, av) = match w {
+                    None => (*pole + qv_pt * l, qu, qdv * l - qv_pt),
+                    Some((w, wu, wdv)) => {
+                        let wv = w.eval(sc, tc);
+                        let wu = wu.eval(sc, tc);
+                        let wdv = wdv.eval(sc, tc);
+                        (
+                            *pole + qv_pt * (l / wv),
+                            qu * wv - qv_pt * wu,
+                            (qdv * wv - qv_pt * wdv) * l - qv_pt * wv,
+                        )
+                    }
+                };
+                let n = au_tilde.cross(av) * side.normal_sign();
+                let len = n.length();
+                if !positive(len) {
+                    return Err(degenerate());
+                }
+                Ok((point, n * (1.0 / len)))
+            }
+            PatchForm::Plain { p, pu, pv, w } => {
+                let p = eval3(p, s, t);
+                let pu = eval3(pu, s, t);
+                let pv = eval3(pv, s, t);
+                let (point, au, av) = match w {
+                    None => (p, pu, pv),
+                    Some((w, wu, wdv)) => {
+                        let wv = w.eval(s, t);
+                        let wu = wu.eval(s, t);
+                        let wdv = wdv.eval(s, t);
+                        (p * (1.0 / wv), pu * wv - p * wu, pv * wv - p * wdv)
+                    }
+                };
+                let n = au.cross(av);
+                let len = n.length();
+                if !positive(len) {
+                    return Err(degenerate());
+                }
+                Ok((point, n * (1.0 / len)))
+            }
+        }
     }
-    Ok((point, n * (1.0 / len)))
+}
+
+/// Each patch's [`PatchEval`], as `ps` is laid out.
+fn patch_evals(ps: &[Vec<Patch>]) -> Vec<Vec<PatchEval>> {
+    ps.iter()
+        .map(|row| row.iter().map(PatchEval::of).collect())
+        .collect()
 }
 
 /// A certified offset: the B-spline and the bound on its distance from the exact
@@ -998,24 +1097,33 @@ fn joint_pairs(
 /// Whether `s` closes on itself in u (`along_u`) or v: its last row (column) of control
 /// points is its first, and the joint where they meet, its last patches' high end against
 /// its first patches' low end, is proved tangent continuous as [`joint_meets`] proves an
-/// interior one (to half `tol` at the distance `d`). Its offset is then closed and tangent
-/// continuous across that seam, as the offset of any other proved joint is, and
-/// [`certified_offset`] builds it so ([`close_seam`]): the seam is the parametrisation's,
-/// not the surface's (a closed outline's sweep, drafted or not).
+/// interior one (to half `tol` at the distance `d`), with its two boundary curves within
+/// half `tol` of each other (`BSplineSurface::boundary_gap_bound`). Its offset is then
+/// closed and tangent continuous across that seam, as the offset of any other proved joint
+/// is, and [`certified_offset`] builds it so ([`close_seam`]): the seam is the
+/// parametrisation's, not the surface's (a closed outline's sweep or closed-form round,
+/// even when its endpoints differ by floating-point rounding, #29345).
 ///
 /// # Errors
 ///
-/// Those of the joint's test.
+/// Those of the closure bound and the joint's test.
 fn seam_meets(s: &Nurb, along_u: bool, d: f64, tol: f64) -> Result<bool> {
-    let closed = if along_u {
-        match (s.rows().next(), s.rows().last()) {
-            (Some(first), Some(last)) => first == last,
-            _ => false,
-        }
+    if !positive(tol) {
+        return Ok(false);
+    }
+    let bs = crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(s.clone(), false);
+    let param = if along_u {
+        crate::nurbs::b_spline_surface::SurfParamType::U
     } else {
-        s.rows().all(|row| row.first() == row.last())
+        crate::nurbs::b_spline_surface::SurfParamType::V
     };
-    if !closed {
+    let Some(gap) = bs.boundary_gap_bound(param)? else {
+        return Ok(false);
+    };
+    if !matches!(
+        gap.partial_cmp(&(0.5 * tol)),
+        Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
+    ) {
         return Ok(false);
     }
     seam_normals_within(s, along_u, d, tol)
@@ -2469,12 +2577,12 @@ pub fn sampled_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<(Certifi
 ///
 /// # Errors
 ///
-/// `InvalidInput` for a distance that is not finite; those of [`point_and_normal`].
+/// `InvalidInput` for a distance that is not finite; those of [`PatchEval::point_and_normal`].
 #[allow(clippy::too_many_arguments)]
 fn sampled_patch_bound(
     ub: &[f64],
     vb: &[f64],
-    ps: &[Vec<Patch>],
+    evals: &[Vec<PatchEval>],
     sub: [f64; 4],
     gpatch: &Bernstein3,
     d: f64,
@@ -2492,7 +2600,7 @@ fn sampled_patch_bound(
         for (j, o) in row.iter_mut().enumerate() {
             let t = at(j);
             let v = c + (e - c) * t;
-            let (point, n) = point_and_normal(ub, vb, ps, u, v)?;
+            let (point, n) = point_and_normal_in(ub, vb, evals, u, v)?;
             *o = point + n * d;
             let gap = (eval3(gpatch, s, t) - *o).length();
             if !gap.is_finite() {
@@ -2543,6 +2651,7 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
     let (sub, sub_mults) = breakpoints(s.u_knots(), p)?;
     let (svb, svb_mults) = breakpoints(s.v_knots(), q)?;
     let (ub, vb, ps) = patches(s)?;
+    let evals = patch_evals(&ps);
     // the joints at multiplicity p (q) proved tangent continuous (an exact extension's)
     let smooth = |mults: &[usize], deg: usize, along_u: bool| -> Result<Vec<bool>> {
         mults
@@ -2595,7 +2704,7 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
                 let pt = if let Some(q) = clamped {
                     q
                 } else {
-                    let (point, n) = point_and_normal(&ub, &vb, &ps, u, v)?;
+                    let (point, n) = point_and_normal_in(&ub, &vb, &evals, u, v)?;
                     point + n * d
                 };
                 row.push(pt);
@@ -2632,9 +2741,16 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
                         proofs.push(proof);
                         (proof.bound, proof.splits)
                     }
-                    Judge::Sampled => {
-                        sampled_patch_bound(&ub, &vb, &ps, [a, bb, c, e], gpatch, d, tol, (um, vm))?
-                    }
+                    Judge::Sampled => sampled_patch_bound(
+                        &ub,
+                        &vb,
+                        &evals,
+                        [a, bb, c, e],
+                        gpatch,
+                        d,
+                        tol,
+                        (um, vm),
+                    )?,
                 };
                 split_u.extend(splits[0]);
                 split_v.extend(splits[1]);
@@ -5315,6 +5431,64 @@ mod tests {
         .unwrap();
         assert!(!seam_normals_within(&sq_nurb, true, 0.25, 1e-4).unwrap());
         assert!(seam_normals_within(&sq_nurb, true, 0.0, 1e-4).unwrap());
+    }
+
+    /// Regression for solidcraft#29345: a smooth closed surface whose seam endpoints differ by
+    /// floating-point rounding (within `tol / 2`) still triggers `close_seam` during
+    /// `certified_offset`, closing the offset seam bit-for-bit so `AssertValid` Test #5 does not
+    /// read a tiny overshoot across the seam as a 180-degree reversal. A genuinely open seam
+    /// (gap > `tol / 2`) is not closed.
+    #[test]
+    fn seam_meets_closes_offset_when_base_seam_differs_by_rounding() {
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let circle = [
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, c),
+            (0.0, 1.0, 1.0),
+            (-1.0, 1.0, c),
+            (-1.0, 0.0, 1.0),
+            (-1.0, -1.0, c),
+            (0.0, -1.0, 1.0),
+            (1.0, -1.0, c),
+            (1.0, 0.0, 1.0),
+        ];
+        let pt = |x: f64, y: f64, z: f64, w: f64| CPoint::new(x * w, y * w, z * w, w);
+        let mut net: Vec<Vec<CPoint>> = circle
+            .iter()
+            .map(|&(x, y, w)| vec![pt(x, y, 0.0, w), pt(x, y, 2.0, w)])
+            .collect();
+        // Perturb the last seam row by 1e-11 (well within tol / 2 = 5e-5, past bit equality).
+        net[8][1] = pt(1.0, 1.0e-11, 2.0, 1.0);
+        let ku = vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ];
+        let kv = vec![0.0, 0.0, 1.0, 1.0];
+        let cyl = Nurb::new(net.clone(), 2, 1, ku.clone(), kv.clone()).unwrap();
+        assert!(seam_meets(&cyl, true, -0.5, 1e-4).unwrap());
+
+        let k = Kernel::default();
+        let co = certified_offset(&k, &cyl, -0.5, 1e-4).unwrap();
+        assert_eq!(
+            co.surface.rows().next(),
+            co.surface.rows().last(),
+            "offset seam should be closed bit-for-bit"
+        );
+        let bs = crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(co.surface, false);
+        let cnet = bs.control_point_net().unwrap();
+        assert!(
+            !crate::surface::surface::assert_valid::grid_has_non_monotonic_points_to_rounding(
+                &cnet.points,
+                cnet.v_count,
+                true,
+                false,
+            )
+            .unwrap()
+        );
+
+        // A genuinely open gap past tol / 2 must not be treated as closed.
+        net[8][1] = pt(1.0, 1.0e-3, 2.0, 1.0);
+        let open = Nurb::new(net, 2, 1, ku, kv).unwrap();
+        assert!(!seam_meets(&open, true, -0.5, 1e-4).unwrap());
     }
 
     /// `boundary_lies_on_quadric` certifies a revolved boundary curve on its coaxial cylinder

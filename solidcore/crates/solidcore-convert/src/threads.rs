@@ -50,6 +50,7 @@ pub fn item(i: ThreadItem) -> kc::Item {
         ThreadItem::Knuckle => kc::Item::Knuckle,
         ThreadItem::StiInch => kc::Item::StiInch,
         ThreadItem::StiMetric => kc::Item::StiMetric,
+        ThreadItem::CameraFilter => kc::Item::CameraFilter,
         ThreadItem::Custom => kc::Item::Custom,
     }
 }
@@ -87,6 +88,7 @@ pub fn record_item(i: kc::Item) -> ThreadItem {
         kc::Item::Knuckle => ThreadItem::Knuckle,
         kc::Item::StiInch => ThreadItem::StiInch,
         kc::Item::StiMetric => ThreadItem::StiMetric,
+        kc::Item::CameraFilter => ThreadItem::CameraFilter,
         kc::Item::Custom => ThreadItem::Custom,
     }
 }
@@ -280,7 +282,7 @@ pub fn class(t: kc::Thread, c: &ThreadClass) -> Option<kc::Class> {
     t.classes().into_iter().find(named).or_else(|| {
         let iso_metric = matches!(
             t.item(),
-            kc::Item::IsoMetricCoarse | kc::Item::IsoMetricFine
+            kc::Item::IsoMetricCoarse | kc::Item::IsoMetricFine | kc::Item::CameraFilter
         );
         iso_metric
             .then(|| solidcore::threads::metric::Class::from_name(&c.name))

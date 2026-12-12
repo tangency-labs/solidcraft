@@ -390,7 +390,3 @@ pub enum ContinuityResult {
         param_warnings: Vec<String>,
     },
 }
-
-#[cfg(test)]
-#[path = "surface_analysis_tests.rs"]
-mod tests;

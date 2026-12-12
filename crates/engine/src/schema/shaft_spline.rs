@@ -294,7 +294,3 @@ pub struct ShaftSplineAdded {
     #[serde(flatten)]
     pub numbers: ShaftSplineNumbers,
 }
-
-#[cfg(test)]
-#[path = "shaft_spline_tests.rs"]
-mod tests;

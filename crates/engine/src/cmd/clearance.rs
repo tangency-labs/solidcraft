@@ -12,7 +12,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use solidcraft_geom::mesh_distance::{TriangleSet, box_gap};
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::{Aabb3, Mesh};
+use solidcraft_geom::{Aabb3, Bvh, Mesh, NearestBoxes};
 use solidcraft_kernel::{BodyDistance, DistanceShape, KernelFormMask};
 
 use super::CommandSpec;
@@ -757,7 +757,7 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     // A threaded part in a tapped hole of its own thread is told apart (and left out when asked).
-    let engaged = super::thread_engagement::ThreadIndex::new(&st.threads);
+    let engaged = super::thread_engagement::ThreadIndex::new(&st);
     let mut thread_engagements = Vec::new();
     let overlaps = engaged.sift(summary.overlaps, |o| (o.a.as_str(), o.b.as_str()), ignore_engaged, &mut thread_engagements);
     let near = engaged.sift(summary.near, |n| (n.a.as_str(), n.b.as_str()), ignore_engaged, &mut thread_engagements);
@@ -1360,6 +1360,12 @@ fn measure_near_origin(body: &solidcraft_kernel::Body, at: cad_values::Vec3) -> 
 /// Each subject's `count` nearest bodies, nearest first: pairs are measured in the order of their
 /// boxes' gaps (a lower bound of their distance), in rounds, until the boxes of the next ones
 /// are farther apart than the last neighbour kept. `known` holds distances already measured.
+///
+/// A subject's candidates are the bodies of `0..n` that `allowed` (a pure test) lets pair with it
+/// at a finite box gap, met in the order of (box gap, body). They are met one at a time from a
+/// [`Bvh`] of the boxes ([`Candidates`]), rather than listed and sorted in full for every subject,
+/// and a subject's measured neighbours are read from the bodies it has a distance to (`met`)
+/// rather than by looking every candidate up in `known`: the same pairs, in the same order.
 fn nearest_lists(
     subjects: &[usize],
     n: usize,
@@ -1374,16 +1380,51 @@ fn nearest_lists(
         (Some(a), Some(b)) => box_gap(a, b),
         _ => f64::INFINITY,
     };
+    // The hierarchy leaves out boxes that are not finite, and orders gaps exactly only for a
+    // finite target ([`solidcraft_geom::NearestBoxes`]): with such a box, the full sorted list.
+    let finite = |b: &Aabb3| [b.min, b.max].iter().all(|p| p.is_finite());
+    let tree = if boxes.iter().all(|b| b.is_empty() || finite(b)) { Bvh::try_new(boxes.get(..n).unwrap_or(boxes)).ok() } else { None };
     // Each subject's candidates, by box gap.
-    let mut order: BTreeMap<usize, (Vec<(f64, usize)>, usize)> = BTreeMap::new();
-    for &i in subjects {
-        let mut c: Vec<(f64, usize)> = (0..n).filter(|&j| allowed(i, j)).map(|j| (gap_of(i, j), j)).filter(|(g, _)| g.is_finite()).collect();
-        c.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
-        order.insert(i, (c, 0));
+    let start = |i: usize| match &tree {
+        Some(t) => Candidates::Tree(t.nearest_boxes(boxes, boxes.get(i).copied().unwrap_or(Aabb3::EMPTY))),
+        None => {
+            #[cfg(test)]
+            tests::LISTED.with(|c| c.set(c.get() + n));
+            let mut c: Vec<(f64, usize)> = (0..n).filter(|&j| allowed(i, j)).map(|j| (gap_of(i, j), j)).filter(|(g, _)| g.is_finite()).collect();
+            c.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+            Candidates::List(c, 0)
+        }
+    };
+    let mut order: BTreeMap<usize, Candidates> = subjects.iter().map(|&i| (i, start(i))).collect();
+    // The bodies each body has a distance to in `known` (only its `key` form is ever looked up).
+    let mut met: HashMap<usize, Vec<usize>> = HashMap::new();
+    let add_met = |met: &mut HashMap<usize, Vec<usize>>, (a, b): (usize, usize)| {
+        met.entry(a).or_default().push(b);
+        if a != b {
+            met.entry(b).or_default().push(a);
+        }
+    };
+    for &k in known.keys() {
+        if k.0 <= k.1 {
+            add_met(&mut met, k);
+        }
     }
     let mut failed: HashSet<(usize, usize)> = HashSet::new();
-    let measured = |known: &HashMap<(usize, usize), f64>, i: usize, c: &[(f64, usize)]| -> Vec<(usize, f64)> {
-        let mut l: Vec<(usize, f64)> = c.iter().filter_map(|&(_, j)| known.get(&key(i, j)).map(|d| (j, *d))).collect();
+    // The measured candidates of `i`, nearest first: those of the bodies it has a distance to that
+    // pass the candidates' test.
+    let measured = |known: &HashMap<(usize, usize), f64>, met: &HashMap<usize, Vec<usize>>, i: usize| -> Vec<(usize, f64)> {
+        let mut l: Vec<(usize, f64)> = Vec::new();
+        for &j in met.get(&i).into_iter().flatten() {
+            #[cfg(test)]
+            tests::SCANNED.with(|c| c.set(c.get() + 1));
+            if j < n
+                && allowed(i, j)
+                && gap_of(i, j).is_finite()
+                && let Some(&d) = known.get(&key(i, j))
+            {
+                l.push((j, d));
+            }
+        }
         l.sort_by(|x, y| x.1.total_cmp(&y.1).then(x.0.cmp(&y.0)));
         l
     };
@@ -1391,15 +1432,15 @@ fn nearest_lists(
     for _ in 0..n.max(1) {
         let mut todo: Vec<(usize, usize)> = Vec::new();
         let mut todo_set: HashSet<(usize, usize)> = HashSet::new();
-        for (&i, (c, next)) in order.iter_mut() {
-            let have = measured(known, i, c);
+        for (&i, c) in order.iter_mut() {
+            let have = measured(known, &met, i);
+            // Candidates whose boxes are farther apart than the `count`-th neighbour measured are
+            // left for a later round.
+            let bound = count.checked_sub(1).and_then(|k| have.get(k)).map_or(f64::INFINITY, |x| x.1);
             let mut added = 0;
-            while let Some(&(g, j)) = c.get(*next) {
-                let bound = if have.len() >= count { have.get(count - 1).map_or(f64::INFINITY, |x| x.1) } else { f64::INFINITY };
-                if g > bound || added >= count {
-                    break;
-                }
-                *next += 1;
+            while added < count
+                && let Some(j) = c.next_within(bound, i, allowed)
+            {
                 let k = key(i, j);
                 if !known.contains_key(&k) && !failed.contains(&k) && todo_set.insert(k) {
                     todo.push(k);
@@ -1413,7 +1454,9 @@ fn nearest_lists(
         for (k, r) in todo.iter().zip(measure(&todo)) {
             match r {
                 Ok(Some(d)) => {
-                    known.insert(*k, d);
+                    if known.insert(*k, d).is_none() {
+                        add_met(&mut met, *k);
+                    }
                 }
                 _ => {
                     failed.insert(*k);
@@ -1421,7 +1464,40 @@ fn nearest_lists(
             }
         }
     }
-    order.iter().map(|(&i, (c, _))| (i, measured(known, i, c).into_iter().take(count).collect())).collect()
+    order.keys().map(|&i| (i, measured(known, &met, i).into_iter().take(count).collect())).collect()
+}
+
+/// One subject's candidates, met in the order of the full list of them sorted by (box gap, body):
+/// from a best-first walk of the boxes' [`Bvh`], or that list itself when some box is not finite.
+enum Candidates<'a> {
+    Tree(NearestBoxes<'a>),
+    /// The list, and the next in it.
+    List(Vec<(f64, usize)>, usize),
+}
+
+impl Candidates<'_> {
+    /// The next candidate of `subject`, unless its box gap is more than `bound`: then `None`, and
+    /// it is still next.
+    fn next_within(&mut self, bound: f64, subject: usize, allowed: &dyn Fn(usize, usize) -> bool) -> Option<usize> {
+        match self {
+            Candidates::Tree(walk) => loop {
+                let (_, j) = walk.next_within(bound)?;
+                #[cfg(test)]
+                tests::LISTED.with(|c| c.set(c.get() + 1));
+                if allowed(subject, j as usize) {
+                    return Some(j as usize);
+                }
+            },
+            Candidates::List(list, next) => {
+                let &(g, j) = list.get(*next)?;
+                if g > bound {
+                    return None;
+                }
+                *next += 1;
+                Some(j)
+            }
+        }
+    }
 }
 
 /// Counts of participating bodies partitioned by subject/against membership, for exact algebraic

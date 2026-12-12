@@ -23,6 +23,7 @@ pub mod segments;
 pub use solidcore_kernel::sweep::skin_ends;
 pub mod skin_flat_walls;
 pub mod skin_planar_g1;
+pub mod skin_round_walls;
 pub mod stations;
 pub mod swept_volume;
 pub use solidcore_kernel::sweep::topology_sweep;

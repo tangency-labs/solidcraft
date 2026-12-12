@@ -626,7 +626,7 @@ mod tests {
             );
             return;
         }
-        let fired = super::super::topology_brep_p5::transform_certificate::replay_matches_golden(
+        let fired = super::super::topology_brep_p5::transform_certificate::replay_certified(
             &Runner,
         );
         for c in SCALED {

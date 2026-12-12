@@ -22,8 +22,8 @@ use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::srf_basic::Surface as NlSurface;
 use crate::nurbs::srf_nurb::EuclidNet;
 
-/// The highest spline degree the evaluator takes (`cad-nurbs`, shared with the applications).
-pub use cad_nurbs::MAX_SPLINE_DEGREE;
+/// The highest spline degree the evaluator takes (`solidcore-nurbs`, shared with the applications).
+pub use solidcore_nurbs::MAX_SPLINE_DEGREE;
 /// Most knots in one evaluable knot vector. A record spline of `131_072` controls has at most
 /// degree 16, so at most `131_089` knots; `262_144` covers that.
 pub const MAX_EVAL_KNOTS: usize = 1 << 18;
@@ -64,7 +64,7 @@ pub(crate) fn trig_derivative(t: f64, k: usize) -> (f64, f64) {
 }
 
 /// Whether `knots` fit a spline of degree `p` over `n` control points the evaluator takes.
-pub(crate) fn basis_check(p: usize, n: usize, knots: &[f64]) -> bool {
+pub fn basis_check(p: usize, n: usize, knots: &[f64]) -> bool {
     (1..=MAX_SPLINE_DEGREE).contains(&p)
         && n > p
         && n.checked_add(p).and_then(|last| last.checked_add(1)) == Some(knots.len())
@@ -674,6 +674,46 @@ impl EvalSurface {
                 Some((d[2][0], d[1][1], d[0][2]))
             }
         }
+    }
+
+    /// The first three derivatives of the parameter line `uv + t * direction` on a spline open
+    /// in both directions, from its [`Self::partials`]. At the boundary they describe the
+    /// continuation of the end span. `None` on a plane, a revolution or a closed spline, outside
+    /// the knots and at an interior knot, where the two spans' jets can differ and the caller
+    /// must choose a side.
+    #[must_use]
+    pub fn spline_line_derivatives(&self, uv: [f64; 2], direction: [f64; 2]) -> Option<[Vec3; 3]> {
+        let EvalSurface::Nurbs(n) = self else {
+            return None;
+        };
+        if n.closed != [false, false] {
+            return None;
+        }
+        for axis in 0..2 {
+            let k = n.knots.get(axis)?;
+            let lo = *n.degree.get(axis)?;
+            let hi = *n.count.get(axis)?;
+            let t = *uv.get(axis)?;
+            let interior = k.get(lo.checked_add(1)?..hi)?;
+            if t < *k.get(lo)?
+                || t > *k.get(hi)?
+                || interior.get(interior.partition_point(|k| *k < t)) == Some(&t)
+            {
+                return None;
+            }
+        }
+        let d = self.partials(uv[0], uv[1])?;
+        let [u, v] = direction;
+        let d1 = d[1][0] * u + d[0][1] * v;
+        let d2 = d[2][0] * (u * u) + d[1][1] * (2.0 * u * v) + d[0][2] * (v * v);
+        let d3 = d[3][0] * (u * u * u)
+            + d[2][1] * (3.0 * u * u * v)
+            + d[1][2] * (3.0 * u * v * v)
+            + d[0][3] * (v * v * v);
+        [d1, d2, d3]
+            .iter()
+            .all(|v| v.is_finite())
+            .then_some([d1, d2, d3])
     }
 
     /// The partial derivatives at (u, v) up to the fourth order ([`Partials`]), exactly: a closed

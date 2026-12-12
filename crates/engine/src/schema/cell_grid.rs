@@ -182,7 +182,3 @@ pub struct CellGridParams {
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
-
-#[cfg(test)]
-#[path = "cell_grid_tests.rs"]
-mod tests;

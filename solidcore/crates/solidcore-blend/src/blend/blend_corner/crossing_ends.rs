@@ -1,4 +1,4 @@
-//! Chamfers whose Ends meet across an unblended edge, built in two passes.
+//! Chamfers whose Ends meet across an unblended edge, built in passes.
 //!
 //! Two chamfered edges `E_i` and `E_j` on a face `A` end at the two vertices `V_i`,
 //! `V_j` of an edge `e` of `A` that is not chamfered (a box's top edges after its upright
@@ -11,11 +11,11 @@
 //! Upstream: none. A chamfer here is a plane between two planes: near the corner it keeps
 //! the half-space on the material's side of its plane, and the part it leaves is the
 //! intersection of the part with those half-spaces. Intersections commute, so the edges
-//! chamfered in two passes, no two edges of one pass meeting this way, build the same
-//! solid as the joint chamfer would: each End of the second pass is the single-edge End
-//! on the first pass's chamfer, the chamfer planes meeting along their common line
-//! (#17026; the box of `solidcore-ops/tests/blend_chamfer_corner.rs` matches the closed
-//! form of its volume in either order).
+//! chamfered in passes, no two edges of one pass meeting this way, build the same solid
+//! as the joint chamfer would: each End of a later pass is the single-edge End on an
+//! earlier pass's chamfer, the chamfer planes meeting along their common line (#17026,
+//! SolidCraft #16831; the boxes of `solidcore-ops/tests/blend_chamfer_corner.rs` match
+//! the closed forms of their volumes in either order).
 //!
 //! Where the bands meet. Along `e`, from `V_i` towards `V_j` (unit `u`, length `L`), the
 //! band of `E_i` on `A` reaches `d_i / sin(theta_i)`, `theta_i` the angle between `E_i` and
@@ -30,14 +30,27 @@
 //! Only a selection of straight convex edges between two planes is planned, each at its
 //! own distance on both faces. A meeting end is a vertex of three edges (the picked edge,
 //! `e` and a side edge), with `A`'s corner convex there; `e` is straight and not picked,
-//! its other face a plane. Picked edges that share a vertex go in one pass, so every corner the joint
-//! construction would build between picked edges is built by it in that pass. Meeting
-//! pairs must split the picks into two passes (an odd ring of them does not, and is left to
-//! the joint construction). With no meeting pair the plan is
+//! its other face a plane. Picked edges that share a vertex go in one pass (a run), so
+//! every corner the joint construction would build between picked edges is built by it in
+//! that pass, except where a run links the two picks of a meeting (a box's four top edges
+//! after one upright edge was chamfered: the chain's two ends meet across that chamfer's
+//! short edge). There the later pick of the meeting, in the selection's order, leaves its
+//! run and goes alone (the earlier one where the later runs straight on into another pick,
+//! two edges in line, which built apart would split their chamfer in two), and its corners
+//! with the run are built in turns: the later pass's End is the single-edge End on the
+//! chamfer the earlier one made, the same solid as the joint corner, by the same commuting
+//! half-spaces (measured also where that corner is a part's inner corner, its third edge
+//! concave: the L prism of the tests above). Asked for facets, a pick ending at a corner
+//! whose every edge is picked never goes alone (in turns that corner would be the mitre):
+//! the other pick of the meeting does, or, where it cannot either, the plan is
+//! [`CrossingEndPlan::NotApplicable`]. The runs are then coloured over the
+//! meetings breadth first, each taking the first pass its coloured neighbours do not:
+//! two passes, or more where the meetings close an odd ring (a box's top edges after three
+//! of its upright edges were chamfered). With no meeting pair the plan is
 //! [`CrossingEndPlan::NotApplicable`].
 //!
 //! Deviations: not a port. No recursion: the grouping is a breadth-first walk over at most
-//! the picked edges.
+//! the picked edges, and each detachment takes one more pick out of the runs.
 
 use crate::blend::blend_corner::mixed::leaving;
 use crate::blend::fillet_overflow::outward_plane;
@@ -60,28 +73,49 @@ const OP: &str = "blend::blend_corner::crossing_ends::plan";
 pub enum CrossingEndPlan {
     /// No Ends meet that way: the ordinary joint construction.
     NotApplicable,
-    /// The two passes, each built with the ordinary construction.
+    /// The passes, in order, each built with the ordinary construction.
     Passes(CrossingEndPasses),
 }
 
-/// The picked edges, with their distances, of each of the two passes.
+/// The picked edges, with their distances, of each pass in order (two or more).
 pub struct CrossingEndPasses {
-    first: Vec<(EdgeId, f64)>,
-    second: Vec<(EdgeId, f64)>,
+    passes: Vec<Vec<(EdgeId, f64)>>,
 }
 
 // A temporary kernel attribute below the applications' range, the ops overflow mark and
 // the separate Ends' trailing mark.
-const SECOND_ID: u64 = ids::USER_1 - 3;
+const LATER_ID: u64 = ids::USER_1 - 3;
 
+/// A pick of a later pass (`pass`, its index `pick` there), carried through the passes before
+/// it.
 #[derive(Debug, Clone, PartialEq)]
-struct Second(usize);
+struct Later {
+    pass: usize,
+    pick: usize,
+}
 
-impl AttributeHandlers for Second {}
+impl AttributeHandlers for Later {}
 
 fn reserve<T>(vec: &mut Vec<T>, count: usize) -> Result<()> {
     vec.try_reserve_exact(count)
         .map_err(|_| SolidError::topology(OP, TopologyFailure::AllocationFailed))
+}
+
+/// `item` pushed on `vec`, its room grown as `Vec` grows it (by doubling), the allocation
+/// checked.
+fn push<T>(vec: &mut Vec<T>, item: T) -> Result<()> {
+    vec.try_reserve(1)
+        .map_err(|_| SolidError::topology(OP, TopologyFailure::AllocationFailed))?;
+    vec.push(item);
+    Ok(())
+}
+
+/// `count` copies of `value`, the allocation checked.
+fn filled<T: Clone>(count: usize, value: T) -> Result<Vec<T>> {
+    let mut vec = Vec::new();
+    reserve(&mut vec, count)?;
+    vec.resize(count, value);
+    Ok(vec)
 }
 
 /// A picked edge as the plan reads it: a straight edge between two planes.
@@ -256,12 +290,22 @@ fn meets(k: &Kernel, b: &Brep, picks: &[Pick], c: &Candidate, roundoff: f64) -> 
     Ok(overlap.is_finite() && overlap > b.tolerance())
 }
 
-/// Plan the passes of chamfering `picked` at `sizes` (one for all, or one per edge).
+/// Plan the passes of chamfering `picked` at `sizes` (one for all, or one per edge). With
+/// `facet` (the corner type [`crate::blend::blend_corner::BlendChamferCorner::Facet`]) no
+/// pass splits a corner whose every edge is picked, so the joint construction builds its
+/// facet; where that leaves no pick to go alone the plan is
+/// [`CrossingEndPlan::NotApplicable`].
 ///
 /// # Errors
 /// Cancellation, allocation and failures reading the B-rep or classifying an edge's
 /// convexity (on a copy: the target is left as it was).
-pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], sizes: &[f64]) -> Result<CrossingEndPlan> {
+pub fn plan(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    sizes: &[f64],
+    facet: bool,
+) -> Result<CrossingEndPlan> {
     k.check_cancelled(OP)?;
     let count = picked.len();
     if count < 2 || (sizes.len() != 1 && sizes.len() != count) {
@@ -281,28 +325,6 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], sizes: &[f64]) -> Resul
             return Ok(CrossingEndPlan::NotApplicable);
         };
         picks.push(p);
-    }
-
-    // picks sharing a vertex go together: each pick's component, named by its first member
-    let mut component: Vec<usize> = (0..count).collect();
-    for i in 0..count {
-        for j in 0..i {
-            let (Some(p), Some(q)) = (picks.get(i), picks.get(j)) else {
-                continue;
-            };
-            if !p.ends.iter().any(|v| q.ends.contains(v)) {
-                continue;
-            }
-            let (Some(&ci), Some(&cj)) = (component.get(i), component.get(j)) else {
-                continue;
-            };
-            let (keep, merge) = (ci.min(cj), ci.max(cj));
-            for c in &mut component {
-                if *c == merge {
-                    *c = keep;
-                }
-            }
-        }
     }
 
     let mut candidates = Vec::new();
@@ -333,96 +355,217 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], sizes: &[f64]) -> Resul
     }
 
     let roundoff = gamma(64);
-    let mut joins = Vec::new();
+    let mut meetings: Vec<[usize; 2]> = Vec::new();
     for c in &candidates {
         k.check_cancelled(OP)?;
-        if !meets(k, b, &picks, c, roundoff)? {
-            continue;
+        if meets(k, b, &picks, c, roundoff)? && !meetings.contains(&c.picks) {
+            push(&mut meetings, c.picks)?;
         }
-        let [i, j] = c.picks;
-        let (Some(&ci), Some(&cj)) = (component.get(i), component.get(j)) else {
-            return Ok(CrossingEndPlan::NotApplicable);
-        };
-        if ci == cj {
-            return Ok(CrossingEndPlan::NotApplicable);
-        }
-        joins.push((ci, cj));
     }
-    if joins.is_empty() {
+    if meetings.is_empty() {
         return Ok(CrossingEndPlan::NotApplicable);
     }
 
-    // two-colour the components over the meetings, breadth first from the earliest
-    let mut colour: Vec<Option<bool>> = vec![None; count];
+    // The pairs of picks that share a vertex, and the picks that run straight on there into
+    // another pick (two edges in line: a side split in two, or an imported part's).
+    let mut adjacent: Vec<[usize; 2]> = Vec::new();
+    let mut in_line = filled(count, false)?;
+    for i in 0..count {
+        k.check_cancelled(OP)?;
+        for j in 0..i {
+            let (Some(p), Some(q)) = (picks.get(i), picks.get(j)) else {
+                continue;
+            };
+            let mut touch = false;
+            for v in p.ends {
+                if !q.ends.contains(&v) {
+                    continue;
+                }
+                touch = true;
+                let across = leaving(k, b, p.edge, v, OP)?
+                    .cross(leaving(k, b, q.edge, v, OP)?)
+                    .length();
+                // in line, or no direction to tell (NaN): kept with its run
+                if across.is_nan() || across <= roundoff {
+                    for x in [i, j] {
+                        if let Some(line) = in_line.get_mut(x) {
+                            *line = true;
+                        }
+                    }
+                }
+            }
+            if touch {
+                push(&mut adjacent, [i, j])?;
+            }
+        }
+    }
+
+    // Picks sharing a vertex go together, so the joint construction builds their corner.
+    // Where such a run links the two picks of a meeting (a box's four top edges after one
+    // upright edge was chamfered: a chain whose two ends meet across the upright chamfer's
+    // short edge), the later pick of the meeting leaves the run and goes on its own; the
+    // earlier one where the later runs straight on into another pick (built apart, it would
+    // end in the middle of the straight edge and split the chamfer there).
+    // Asked for facets, a pick that ends at a corner whose every edge is picked stays in its
+    // run: built in turns, that corner would be the mitre, not the facet asked for.
+    let mut keeps_corner = filled(count, false)?;
+    if facet {
+        for (i, p) in picks.iter().enumerate() {
+            k.check_cancelled(OP)?;
+            for v in p.ends {
+                let at = vertex::edges(b, v, None)?.len();
+                let picked_at = picks.iter().filter(|q| q.ends.contains(&v)).count();
+                if at >= 3 && picked_at == at {
+                    if let Some(keep) = keeps_corner.get_mut(i) {
+                        *keep = true;
+                    }
+                }
+            }
+        }
+    }
+    let mut detached = filled(count, false)?;
+    let mut component = components(count, &adjacent, &detached)?;
+    while let Some(&[i, j]) = meetings
+        .iter()
+        .find(|[i, j]| component.get(*i) == component.get(*j))
+    {
+        k.check_cancelled(OP)?;
+        let Some(alone) = [i.max(j), i.min(j)].into_iter().find(|&p| {
+            in_line.get(p) == Some(&false)
+                && keeps_corner.get(p) == Some(&false)
+                && detached.get(p) == Some(&false)
+        }) else {
+            return Ok(CrossingEndPlan::NotApplicable);
+        };
+        let Some(slot) = detached.get_mut(alone) else {
+            return Ok(CrossingEndPlan::NotApplicable);
+        };
+        *slot = true;
+        component = components(count, &adjacent, &detached)?;
+    }
+
+    // Colour the components over the meetings, breadth first from the earliest, each the
+    // first pass none of its coloured neighbours takes: two passes where the meetings close
+    // no odd ring, a third where they do.
+    let mut pass_of: Vec<Option<usize>> = filled(count, None)?;
+    let mut seen = filled(count, false)?;
     let mut queue = Vec::new();
+    let mut taken = Vec::new();
     reserve(&mut queue, count)?;
     for start in 0..count {
-        if component.get(start) != Some(&start) || colour.get(start) != Some(&None) {
+        if component.get(start) != Some(&start) || seen.get(start) != Some(&false) {
             continue;
         }
-        if let Some(c) = colour.get_mut(start) {
-            *c = Some(false);
+        if let Some(s) = seen.get_mut(start) {
+            *s = true;
         }
         queue.clear();
         queue.push(start);
         let mut next = 0;
         while let Some(&at) = queue.get(next) {
             next += 1;
-            let Some(Some(here)) = colour.get(at).copied() else {
-                continue;
-            };
-            for &(a, z) in &joins {
-                let other = if a == at {
-                    z
-                } else if z == at {
-                    a
+            k.check_cancelled(OP)?;
+            taken.clear();
+            for &[a, z] in &meetings {
+                let (Some(&ca), Some(&cz)) = (component.get(a), component.get(z)) else {
+                    return Ok(CrossingEndPlan::NotApplicable);
+                };
+                let other = if ca == at {
+                    cz
+                } else if cz == at {
+                    ca
                 } else {
                     continue;
                 };
-                match colour.get(other).copied().flatten() {
-                    Some(there) if there == here => return Ok(CrossingEndPlan::NotApplicable),
-                    Some(_) => {}
-                    None => {
-                        if let Some(c) = colour.get_mut(other) {
-                            *c = Some(!here);
-                        }
-                        queue.push(other);
-                    }
+                if let Some(pass) = pass_of.get(other).copied().flatten() {
+                    push(&mut taken, pass)?;
+                } else if let Some(s) = seen.get_mut(other).filter(|s| !**s) {
+                    *s = true;
+                    push(&mut queue, other)?;
                 }
+            }
+            // at most `count` passes are taken, so one of `0..=count` is free
+            let (Some(free), Some(slot)) = (
+                (0..=count).find(|pass| !taken.contains(pass)),
+                pass_of.get_mut(at),
+            ) else {
+                return Ok(CrossingEndPlan::NotApplicable);
+            };
+            *slot = Some(free);
+        }
+    }
+
+    // each pick's pass, then the passes in order, each sized before it is filled
+    let mut pass_index = Vec::new();
+    reserve(&mut pass_index, count)?;
+    for i in 0..count {
+        let Some(n) = component
+            .get(i)
+            .and_then(|&c| pass_of.get(c).copied().flatten())
+        else {
+            return Ok(CrossingEndPlan::NotApplicable);
+        };
+        pass_index.push(n);
+    }
+    let Some(&last) = pass_index.iter().max() else {
+        return Ok(CrossingEndPlan::NotApplicable);
+    };
+    if last == 0 {
+        return Ok(CrossingEndPlan::NotApplicable);
+    }
+    let mut passes: Vec<Vec<(EdgeId, f64)>> = Vec::new();
+    for n in 0..=last {
+        k.check_cancelled(OP)?;
+        let size = pass_index.iter().filter(|&&m| m == n).count();
+        if size == 0 {
+            return Ok(CrossingEndPlan::NotApplicable);
+        }
+        let mut pass = Vec::new();
+        reserve(&mut pass, size)?;
+        for (p, _) in picks.iter().zip(&pass_index).filter(|&(_, &m)| m == n) {
+            pass.push((p.edge, p.size));
+        }
+        push(&mut passes, pass)?;
+    }
+    Ok(CrossingEndPlan::Passes(CrossingEndPasses { passes }))
+}
+
+/// Each pick's component, named by its first member: picks sharing a vertex (the pairs
+/// `adjacent`) go together, except that a detached pick stands alone.
+fn components(count: usize, adjacent: &[[usize; 2]], detached: &[bool]) -> Result<Vec<usize>> {
+    let mut component = Vec::new();
+    reserve(&mut component, count)?;
+    component.extend(0..count);
+    for &[i, j] in adjacent {
+        if detached.get(i) != Some(&false) || detached.get(j) != Some(&false) {
+            continue;
+        }
+        let (Some(&ci), Some(&cj)) = (component.get(i), component.get(j)) else {
+            continue;
+        };
+        if ci == cj {
+            continue;
+        }
+        let (keep, merge) = (ci.min(cj), ci.max(cj));
+        for c in &mut component {
+            if *c == merge {
+                *c = keep;
             }
         }
     }
-
-    let mut first = Vec::new();
-    let mut second = Vec::new();
-    reserve(&mut first, count)?;
-    reserve(&mut second, count)?;
-    for (i, p) in picks.iter().enumerate() {
-        let side = component
-            .get(i)
-            .and_then(|&c| colour.get(c).copied().flatten());
-        match side {
-            Some(true) => second.push((p.edge, p.size)),
-            Some(false) => first.push((p.edge, p.size)),
-            None => return Ok(CrossingEndPlan::NotApplicable),
-        }
-    }
-    if first.is_empty() || second.is_empty() {
-        return Ok(CrossingEndPlan::NotApplicable);
-    }
-    Ok(CrossingEndPlan::Passes(CrossingEndPasses { first, second }))
+    Ok(component)
 }
 
 impl CrossingEndPasses {
-    /// Run the two passes with the caller's ordinary chamfer construction, the second on
-    /// what the first left of its picked edges (every piece of each, tracked through the
-    /// first pass). The caller supplies its normal transaction so a refusal or
-    /// cancellation undoes both.
+    /// Run the passes in order with the caller's ordinary chamfer construction, each on what
+    /// the passes before it left of its picked edges (every piece of each, tracked through
+    /// them). The caller supplies its normal transaction so a refusal or cancellation undoes
+    /// them all.
     ///
     /// # Errors
-    /// A cancelled operation, allocation or topology failure, a picked edge of the second
-    /// pass the first one took off whole ([`BlendFailure::CornerRefused`] there), or the
-    /// errors of either pass.
+    /// A cancelled operation, allocation or topology failure, a picked edge of a later pass
+    /// an earlier one took off whole ([`BlendFailure::CornerRefused`] there), or the errors
+    /// of any pass.
     pub fn build<E>(
         self,
         k: &mut Kernel,
@@ -434,54 +577,74 @@ impl CrossingEndPasses {
             &[f64],
         ) -> Result<std::result::Result<(), E>>,
     ) -> Result<std::result::Result<(), E>> {
-        for (i, &(e, _)) in self.second.iter().enumerate() {
-            k.check_cancelled(OP)?;
-            b.add_attribute(
-                EntityRef::Edge(e),
-                Attribute::application(SECOND_ID, Behavior::Copy, Second(i)),
-            )?;
-        }
-        let (edges, sizes): (Vec<EdgeId>, Vec<f64>) = self.first.iter().copied().unzip();
-        if let Err(refusal) = pass(k, b, &edges, &sizes)? {
-            return Ok(Err(refusal));
-        }
-
-        let mut tagged = Vec::new();
-        for &e in b.edge_list() {
-            k.check_cancelled(OP)?;
-            for (handle, attribute) in b.entity_attributes(EntityRef::Edge(e)) {
-                if attribute.attribute_id() != SECOND_ID {
-                    continue;
-                }
-                if let Some(Second(i)) = attribute.application_value::<Second>() {
-                    tagged.push((e, handle, *i));
-                }
+        for (n, picks) in self.passes.iter().enumerate().skip(1) {
+            for (i, &(e, _)) in picks.iter().enumerate() {
+                k.check_cancelled(OP)?;
+                b.add_attribute(
+                    EntityRef::Edge(e),
+                    Attribute::application(LATER_ID, Behavior::Copy, Later { pass: n, pick: i }),
+                )?;
             }
         }
-        let mut found = vec![false; self.second.len()];
-        let mut edges = Vec::new();
-        let mut sizes = Vec::new();
-        reserve(&mut edges, tagged.len())?;
-        reserve(&mut sizes, tagged.len())?;
-        for (e, handle, i) in tagged {
-            b.remove_attribute(EntityRef::Edge(e), handle)?;
-            let (Some(&(_, size)), Some(seen)) = (self.second.get(i), found.get_mut(i)) else {
-                continue;
+        for (n, picks) in self.passes.iter().enumerate() {
+            k.check_cancelled(OP)?;
+            let (edges, sizes): (Vec<EdgeId>, Vec<f64>) = if n == 0 {
+                picks.iter().copied().unzip()
+            } else {
+                carried(k, b, n, picks)?
             };
-            *seen = true;
-            if !edges.contains(&e) {
-                edges.push(e);
-                sizes.push(size);
+            if let Err(refusal) = pass(k, b, &edges, &sizes)? {
+                return Ok(Err(refusal));
             }
         }
-        if let Some(lost) = found.iter().position(|seen| !seen) {
-            let failure = Failure::new(OP, BlendFailure::CornerRefused);
-            return Err(match self.second.get(lost) {
-                Some(&(e, _)) => failure.at(EntityRef::Edge(e)).into_error(),
-                None => failure.into_error(),
-            });
-        }
-        k.check_cancelled(OP)?;
-        pass(k, b, &edges, &sizes)
+        Ok(Ok(()))
     }
+}
+
+/// What the passes before pass `n` left of its `picks`, with their distances, their marks
+/// taken off.
+fn carried(
+    k: &Kernel,
+    b: &mut Brep,
+    n: usize,
+    picks: &[(EdgeId, f64)],
+) -> Result<(Vec<EdgeId>, Vec<f64>)> {
+    let mut tagged = Vec::new();
+    for &e in b.edge_list() {
+        k.check_cancelled(OP)?;
+        for (handle, attribute) in b.entity_attributes(EntityRef::Edge(e)) {
+            if attribute.attribute_id() != LATER_ID {
+                continue;
+            }
+            if let Some(&Later { pass, pick }) = attribute.application_value::<Later>() {
+                if pass == n {
+                    push(&mut tagged, (e, handle, pick))?;
+                }
+            }
+        }
+    }
+    let mut found = filled(picks.len(), false)?;
+    let mut edges = Vec::new();
+    let mut sizes = Vec::new();
+    reserve(&mut edges, tagged.len())?;
+    reserve(&mut sizes, tagged.len())?;
+    for (e, handle, i) in tagged {
+        b.remove_attribute(EntityRef::Edge(e), handle)?;
+        let (Some(&(_, size)), Some(seen)) = (picks.get(i), found.get_mut(i)) else {
+            continue;
+        };
+        *seen = true;
+        if !edges.contains(&e) {
+            edges.push(e);
+            sizes.push(size);
+        }
+    }
+    if let Some(lost) = found.iter().position(|seen| !seen) {
+        let failure = Failure::new(OP, BlendFailure::CornerRefused);
+        return Err(match picks.get(lost) {
+            Some(&(e, _)) => failure.at(EntityRef::Edge(e)).into_error(),
+            None => failure.into_error(),
+        });
+    }
+    Ok((edges, sizes))
 }

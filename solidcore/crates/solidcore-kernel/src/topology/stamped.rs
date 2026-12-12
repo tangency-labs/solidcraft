@@ -12,6 +12,9 @@
 //!
 //! A stamp is conservative: a mutable access that changes nothing still counts. Interior
 //! caches that geometry fills through `&self` are not writes; they never change a result.
+//!
+//! A [`WriteLog`] notes the items an arena's accessors write; the arena's stamp tells
+//! whether it saw every write.
 
 use std::sync::Arc;
 
@@ -91,6 +94,64 @@ impl<T: core::fmt::Debug> core::fmt::Debug for Stamped<T> {
     /// The value alone, as without the stamp.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         self.value.fmt(f)
+    }
+}
+
+/// The ids of the items written through one stamped arena since a stamp of it: each
+/// mutable access noted with the one item it reaches. The arena's stamp proves the log
+/// whole: when it has moved by exactly the writes noted, no other access wrote.
+#[derive(Debug)]
+pub(crate) struct WriteLog<I> {
+    since: Stamp,
+    writes: u64,
+    ids: Vec<I>,
+    /// More distinct ids than the arena has slots were noted (ids of no item): `ids` was
+    /// dropped and the log proves nothing.
+    lost: bool,
+}
+
+impl<I: Copy + Ord> WriteLog<I> {
+    /// An empty log from `since`, the arena's stamp now.
+    pub(crate) fn new(since: Stamp) -> Self {
+        Self {
+            since,
+            writes: 0,
+            ids: Vec::new(),
+            lost: false,
+        }
+    }
+
+    /// Notes one mutable access of the arena, reaching item `id` at most. `slots`, the
+    /// arena's slot count, bounds the ids kept: past twice that, repeats are dropped.
+    pub(crate) fn note(&mut self, id: I, slots: usize) {
+        self.writes = self.writes.wrapping_add(1);
+        if self.lost || self.ids.last() == Some(&id) {
+            return;
+        }
+        self.ids.push(id);
+        let bound = slots.saturating_add(64);
+        if self.ids.len() > bound.saturating_mul(2) {
+            self.ids.sort_unstable();
+            self.ids.dedup();
+            if self.ids.len() > bound {
+                self.lost = true;
+                self.ids = Vec::new();
+            }
+        }
+    }
+
+    /// The ids written, ascending and once each, when `now` (the arena's stamp) shows that
+    /// the log noted every write since it began; `None` otherwise.
+    pub(crate) fn written(&self, now: &Stamp) -> Option<Vec<I>> {
+        let whole = !self.lost
+            && now.origin == self.since.origin
+            && now.writes.wrapping_sub(self.since.writes) == self.writes;
+        whole.then(|| {
+            let mut ids = self.ids.clone();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        })
     }
 }
 

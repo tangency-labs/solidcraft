@@ -642,6 +642,100 @@ impl Curve {
         })
     }
 
+    /// Axis-aligned bounding box guaranteed to contain every point of `self` over
+    /// `interval`, computed in `O(log n + p)` from the curve's exact endpoints, active
+    /// B-spline control points, or analytic ellipse axes. Returns `None` for curve kinds
+    /// or malformed data without such a box.
+    #[must_use]
+    pub(crate) fn interval_hull_box(
+        &self,
+        k: &Kernel,
+        interval: &Extent1d,
+    ) -> Option<(Point3, Point3)> {
+        use crate::nurbs::math::NOW;
+        let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        let mut add = |e: Point3| {
+            lo = Point3::new(lo.x.min(e.x), lo.y.min(e.y), lo.z.min(e.z));
+            hi = Point3::new(hi.x.max(e.x), hi.y.max(e.y), hi.z.max(e.z));
+        };
+        match self.kind() {
+            CurveKind::Line(_) => {
+                for t in [interval.min(), interval.max()] {
+                    let e = self.evaluate_point(k, t).ok()?;
+                    add(e);
+                }
+            }
+            CurveKind::BSpline(c) => {
+                let nurb = c.nurb.as_ref()?;
+                let (c_lo, c_hi) = nurb.active_cpts_range(interval.min(), interval.max())?;
+                let active = nurb.cpts().get(c_lo..=c_hi)?;
+                if active.is_empty() {
+                    return None;
+                }
+                for cp in active {
+                    if !(cp.w == NOW || (cp.w > 0.0 && cp.w.is_finite())) {
+                        return None;
+                    }
+                    add(cp.to_euclid());
+                }
+            }
+            CurveKind::Ellipse(e) if self.dim() == 3 => {
+                let pos = e.position();
+                let o = pos.origin();
+                let x = pos.x_axis();
+                let y = pos.y_axis();
+                let rx = e.x_radius().abs();
+                let ry = e.y_radius().abs();
+                if ![o.x, o.y, o.z, x.x, x.y, x.z, y.x, y.y, y.z, rx, ry]
+                    .iter()
+                    .all(|v| v.is_finite())
+                {
+                    return None;
+                }
+                let ex = rx * x.x.abs() + ry * y.x.abs();
+                let ey = rx * x.y.abs() + ry * y.y.abs();
+                let ez = rx * x.z.abs() + ry * y.z.abs();
+                lo = Point3::new(o.x - ex, o.y - ey, o.z - ez);
+                hi = Point3::new(o.x + ex, o.y + ey, o.z + ez);
+            }
+            _ => return None,
+        }
+        if ![lo.x, lo.y, lo.z, hi.x, hi.y, hi.z]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return None;
+        }
+        Some((lo, hi))
+    }
+}
+
+/// Whether two axis-aligned boxes `[a_lo, a_hi]` and `[b_lo, b_hi]` are separated by
+/// more than `reach` (plus a conservative evaluation-rounding slack) along at least one
+/// coordinate axis. Returns `false` if any input or `reach` is non-finite or negative.
+#[must_use]
+pub(crate) fn boxes_apart(
+    a_lo: Point3,
+    a_hi: Point3,
+    b_lo: Point3,
+    b_hi: Point3,
+    reach: f64,
+) -> bool {
+    if !reach.is_finite() || reach < 0.0 {
+        return false;
+    }
+    let apart = |al: f64, ah: f64, bl: f64, bh: f64| {
+        let scale = al.abs().max(ah.abs()).max(bl.abs()).max(bh.abs());
+        let margin = reach + 1e-6 * (1.0 + (ah - al).max(0.0) + (bh - bl).max(0.0) + scale);
+        ah + margin < bl || bh + margin < al
+    };
+    apart(a_lo.x, a_hi.x, b_lo.x, b_hi.x)
+        || apart(a_lo.y, a_hi.y, b_lo.y, b_hi.y)
+        || apart(a_lo.z, a_hi.z, b_lo.z, b_hi.z)
+}
+
+impl Curve {
     /// `IsPlanar`: [`PseudoBox::is_planar`] of the pseudo box of the curve over its
     /// natural interval (`tol == EFF_ZERO` lets the box pick its scaled zero).
     ///
@@ -2728,6 +2822,160 @@ mod tests {
         );
     }
 
+    /// A cubic B-spline of 24 control points on a helix of radius 10, 3 turns over 30: many
+    /// spans, none a line or conic, so a drop without a guess runs the global solve.
+    fn helix_spline() -> Curve {
+        use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
+        let n = 24;
+        let points: Vec<Vec3> = (0..n)
+            .map(|i| {
+                let t = f64::from(i) / f64::from(n - 1);
+                let (s, c) = det::sin_cos(3.0 * std::f64::consts::TAU * t);
+                Vec3::new(10.0 * c, 10.0 * s, 30.0 * t)
+            })
+            .collect();
+        let inner = n - 4;
+        let knots: Vec<f64> = (0..=inner + 1)
+            .map(|i| f64::from(i) / f64::from(inner + 1))
+            .collect();
+        let mut mults = vec![1usize; knots.len()];
+        mults[0] = 4;
+        mults[knots.len() - 1] = 4;
+        Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 3,
+                control_points: &points,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &mults,
+                knots: &knots,
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        )
+    }
+
+    /// A nearest point asked with no tolerance (`BIG_DOUBLE`, as the blend's band checks ask) is
+    /// the one asked with a small tolerance, to the bit, from points on, near and far from the
+    /// curve: the single minimum's cull keeps at most its merge margin of tolerance
+    /// (`GlobalSolver::cull_tolerance`), which culls no span that could hold the answer.
+    #[test]
+    fn a_nearest_point_without_tolerance_is_the_one_with_tolerance() {
+        let c = helix_spline();
+        let ivl = c.natural_interval();
+        let k = Kernel::default();
+        let points = [
+            Vec3::new(0.0, 0.0, 15.0),
+            Vec3::new(12.0, 1.0, 4.0),
+            Vec3::new(-9.5, 3.0, 21.0),
+            Vec3::new(40.0, -25.0, -10.0),
+            Vec3::new(10.0, 0.0, 0.0),
+        ];
+        for p in points {
+            let drop = |tol: f64| {
+                c.drop_point(&k, &ivl, p, None, tol, None, SolverOperation::Minimize)
+                    .unwrap()
+            };
+            let (free, held) = (drop(BIG_DOUBLE), drop(1e-3));
+            assert!(free.success && held.success, "{p:?}");
+            assert_eq!(free.parameter.to_bits(), held.parameter.to_bits(), "{p:?}");
+            assert_eq!(free.distance.to_bits(), held.distance.to_bits(), "{p:?}");
+        }
+    }
+
+    /// The same of an offset curve (#27545 review): its cache's spans are cubic Hermite fits,
+    /// whose boxes hold the fit rather than the curve, so its tree does not vouch for them
+    /// (a B-spline's does) and a nearest point without tolerance culls with the solve's own,
+    /// as upstream; the answer is the one asked with a small tolerance, to the bit.
+    #[test]
+    fn a_nearest_point_on_an_offset_curve_without_tolerance_is_the_one_with_tolerance() {
+        use crate::curve::curve::p5::make_curve_cache;
+        use crate::curve::offset_curve::OffsetCurve;
+        let helix = helix_spline();
+        let ivl = helix.natural_interval();
+        let c = Curve::from(OffsetCurve::new(3, helix_spline(), ivl, Vec3::Z, 2.0, true).unwrap());
+        let k = Kernel::default();
+        let vouches = |curve: &Curve| {
+            make_curve_cache::<u32>(&k, curve, None)
+                .unwrap()
+                .tree()
+                .unwrap()
+                .boxes_hold_pieces()
+        };
+        assert!(vouches(&helix), "a B-spline's spans are pieces of it");
+        assert!(!vouches(&c), "an offset curve's spans are fits");
+        let points = [
+            Vec3::new(0.0, 0.0, 15.0),
+            Vec3::new(12.0, 1.0, 4.0),
+            Vec3::new(-9.5, 3.0, 21.0),
+            Vec3::new(40.0, -25.0, -10.0),
+            Vec3::new(12.0, 0.0, 0.0),
+        ];
+        for p in points {
+            let drop = |tol: f64| {
+                c.drop_point(&k, &ivl, p, None, tol, None, SolverOperation::Minimize)
+                    .unwrap()
+            };
+            let (free, held) = (drop(BIG_DOUBLE), drop(1e-3));
+            assert!(free.success && held.success, "{p:?}");
+            assert_eq!(free.parameter.to_bits(), held.parameter.to_bits(), "{p:?}");
+            assert_eq!(free.distance.to_bits(), held.distance.to_bits(), "{p:?}");
+        }
+    }
+
+    /// A nearest point asked with a distance limit short of the curve still finds the point
+    /// within the limit plus the tolerance: while no kept solution reaches the limit the
+    /// solve culls with its own tolerance, not the capped margin
+    /// (`GlobalSolver::cull_tolerance`; the goldens case `curve.ellipse_p1` gen0177).
+    #[test]
+    fn a_nearest_point_past_a_distance_limit_is_found_within_the_tolerance() {
+        let c = helix_spline();
+        let ivl = c.natural_interval();
+        let k = Kernel::default();
+        for p in [Vec3::new(12.0, 1.0, 4.0), Vec3::new(-9.5, 3.0, 21.0)] {
+            let free = c
+                .drop_point(
+                    &k,
+                    &ivl,
+                    p,
+                    None,
+                    BIG_DOUBLE,
+                    None,
+                    SolverOperation::Minimize,
+                )
+                .unwrap();
+            assert!(
+                free.success && free.distance > 0.5,
+                "{p:?} {}",
+                free.distance
+            );
+            let opts = GlobalPointSolveOptions::<crate::geom::solution_array::OperandObject> {
+                target_distance: Some(free.distance - 0.5),
+                ..GlobalPointSolveOptions::default()
+            };
+            let sols = c
+                .global_point_solve(
+                    &k,
+                    &ivl,
+                    SolverOperation::Minimize,
+                    p,
+                    1.0,
+                    SolutionRequested::Single,
+                    &opts,
+                )
+                .unwrap();
+            assert_eq!(sols.len(), 1, "{p:?}");
+            let found = sols.as_slice()[0].start.solution_value;
+            assert!(
+                (found - free.distance).abs() < 1e-9,
+                "{p:?} {found} {}",
+                free.distance
+            );
+        }
+    }
+
     #[test]
     fn drop_point_with_guess() {
         let c = quarter_line();
@@ -2994,5 +3242,34 @@ mod tests {
         assert!((sub_on.distance - 0.375).abs() < 1.0e-12, "{sub_on:?}");
         assert!((sub_on.this_t - 0.25).abs() < 1.0e-12, "{sub_on:?}");
         assert!((sub_on.other_t - 0.25).abs() < 1.0e-12, "{sub_on:?}");
+    }
+
+    #[test]
+    fn interval_hull_box_isolates_joined_polyline_span() {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+
+        let k = Kernel::default();
+        // 8-span degree-1 polyline along X with unit spacing.
+        let pts: Vec<CPoint> = (0..=8)
+            .map(|i| CPoint::new(f64::from(i) * 10.0, f64::from(i % 2), 0.0, NOW))
+            .collect();
+        let mut knots = vec![0.0, 0.0];
+        for i in 1..8 {
+            knots.push(f64::from(i));
+        }
+        knots.extend([8.0, 8.0]);
+        let mut bs = BSplineCurve::new(3);
+        bs.nurb = Some(NurbCurve::new(pts, 1, knots).unwrap());
+        let poly = Curve::from(bs);
+
+        let span2 = Extent1d::from_min_max(2.0, 3.0);
+        let span6 = Extent1d::from_min_max(6.0, 7.0);
+        let (lo2, hi2) = poly.interval_hull_box(&k, &span2).unwrap();
+        let (lo6, hi6) = poly.interval_hull_box(&k, &span6).unwrap();
+        assert!((lo2.x - 20.0).abs() < 1e-12 && (hi2.x - 30.0).abs() < 1e-12);
+        assert!((lo6.x - 60.0).abs() < 1e-12 && (hi6.x - 70.0).abs() < 1e-12);
+        assert!(boxes_apart(lo2, hi2, lo6, hi6, 1e-3));
+        assert!(!boxes_apart(lo2, hi2, lo6, hi6, 35.0));
     }
 }

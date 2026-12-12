@@ -2,6 +2,7 @@
 //! known by hand; the repository's second font (BIZ UDPGothic, `assets/fonts/biz-udp-gothic`) stands for
 //! a real one.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::path::PathBuf;
 
@@ -319,6 +320,29 @@ fn a_warm_family_cache_still_resolves_full_names() {
     }
 }
 
+/// A font file read before it was a whole font (a copy still being written) is read again once it
+/// is written, by its path and by its name; so is a font replaced by another one at the same path.
+#[test]
+fn a_font_file_written_again_is_read_again() {
+    let folder = Folder::new("written-again");
+    let dirs = std::slice::from_ref(&folder.0);
+    let file = folder.0.join("late.ttf");
+    let path = file.to_string_lossy().into_owned();
+    std::fs::write(&file, "half of a font").unwrap();
+    assert!(font_data(Some(&path)).err().unwrap().to_string().contains("is not a TrueType/OpenType font"));
+    assert!(find_family_in(dirs, "Late Block").unwrap().is_none());
+    let bar = || Glyph { ch: 'I', advance: 200, contours: vec![block(0, 0, 100, 700)] };
+    let late = build_font("Late Block", &[bar()]);
+    std::fs::write(&file, &late).unwrap();
+    assert_eq!(font_data(Some(&path)).unwrap().bytes(), late.as_slice());
+    assert_eq!(find_family_in(dirs, "Late Block").unwrap().expect("the font written since").bytes(), late.as_slice());
+    let other = build_font("Other Block", &[bar(), Glyph { ch: 'H', advance: 700, contours: vec![block(0, 0, 600, 700)] }]);
+    std::fs::write(&file, &other).unwrap();
+    assert_eq!(font_data(Some(&path)).unwrap().bytes(), other.as_slice());
+    assert_eq!(find_family_in(dirs, "Other Block").unwrap().expect("the font that replaced it").bytes(), other.as_slice());
+    assert!(find_family_in(dirs, "Late Block").unwrap().is_none());
+}
+
 #[test]
 fn unknown_fonts_and_unreadable_files_are_errors() {
     let folder = Folder::new("errors");
@@ -349,7 +373,7 @@ fn a_font_name_is_a_path_when_it_has_a_separator_or_a_font_extension() {
 fn a_text_that_the_font_makes_too_large_is_refused() {
     // A glyph of 300 corner points, 20 000 lines at most in a link: 66 of them are 19 800 lines, 67 are 20 100.
     let ring: Vec<(i16, i16)> =
-        (0..300).map(|i| ((500.0 * (f64::from(i) * 0.0209).cos()) as i16, (500.0 * (f64::from(i) * 0.0209).sin()) as i16)).collect();
+        (0..300).map(|i| ((500.0 * (f64::from(i) * 0.0209).det_cos()) as i16, (500.0 * (f64::from(i) * 0.0209).det_sin()) as i16)).collect();
     let font = build_font("Many", &[Glyph { ch: 'H', advance: 100, contours: vec![ring] }]);
     let folder = Folder::new("large");
     let path = folder.0.join("many.ttf").to_string_lossy().into_owned();

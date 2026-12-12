@@ -1,12 +1,13 @@
-//! A body's display plan in the form the viewport evaluates on the GPU. The kernel plans with the
-//! one mesher in solidcore-tess (RFC 0003, item 1.1), so [`crate::ModelBody::gpu_plan_at`] shares
-//! the cached [`crate::ModelBody::display_plan_at`] allocation directly without cloning it.
+//! A body's display plan in the form the viewport evaluates on the GPU. The kernel hands its plan
+//! out as plain data the viewport reads ([`solidcraft_kernel::api::TessPlan`]), so
+//! [`crate::ModelBody::gpu_plan_at`] shares the cached [`crate::ModelBody::display_plan_at`]
+//! allocation directly without cloning it.
 
-use solidcraft_geom::tess::TessPlan;
+use solidcraft_kernel::api::TessPlan;
 
-/// `plan` in the form the viewport evaluates on the GPU: solidcore-tess's plan, which the kernel's
-/// already is.
-pub fn gpu_plan(plan: &TessPlan) -> solidcraft_kernel::services::tess::TessPlan {
+/// `plan` in the form the viewport evaluates on the GPU: the plan's plain data, which the
+/// kernel's already is.
+pub fn gpu_plan(plan: &TessPlan) -> solidcraft_kernel::api::TessPlan {
     plan.clone()
 }
 

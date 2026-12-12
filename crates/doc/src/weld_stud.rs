@@ -29,6 +29,7 @@
 //! ends in proportion (Q203). ISO 13918 gives no collar for short-cycle (784) or tip-ignition
 //! (786) studs, which are flanged: those take proportions of the diameter, not from a standard.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use cad_values::Vec3;
@@ -225,7 +226,7 @@ pub fn stud_site_from_edge(
     settings: &WeldSettings,
     level: Level,
 ) -> Result<Stud> {
-    let Some(RecordCurve::Circle { frame, radius }) = stud.record().edges.get(edge).map(|e| &e.curve) else {
+    let Some(RecordCurve::Circle { frame, radius }) = stud.edge_exact(edge).map(|e| e.curve) else {
         return Err(StudRefusal::NotRound("edge"));
     };
     let axis = cross(frame.x_axis, frame.y_axis);
@@ -248,14 +249,14 @@ pub fn stud_site_from_side(
     settings: &WeldSettings,
     level: Level,
 ) -> Result<Stud> {
-    let Some(Surface::Cylinder { frame, radius }) = stud.record().faces.get(side).map(|f| &f.surface) else {
+    let Some(Surface::Cylinder { frame, radius }) = stud.face_exact(side).map(|f| f.surface) else {
         return Err(StudRefusal::NotRound("side face"));
     };
     let axis = cross(frame.x_axis, frame.y_axis);
     // the foot: the side face's round end nearest the face, where the stud really ends
     let mut foot: Option<(f64, [f64; 3])> = None;
     for e in stud.rim_edges(&[side])? {
-        let Some(RecordCurve::Circle { frame: end, .. }) = stud.record().edges.get(e).map(|e| &e.curve) else {
+        let Some(RecordCurve::Circle { frame: end, .. }) = stud.edge_exact(e).map(|e| e.curve) else {
             continue;
         };
         let Some(meet) = base.face_square_level(face, vec3(axis), vec3(end.origin))? else {
@@ -337,7 +338,7 @@ fn on_face(
     // the stud's axis out of the face, and how far it leans
     let along = affine::distance_along([0.0; 3], n, a);
     let a = if along < 0.0 { scale(a, -1.0) } else { a };
-    let lean = along.abs().min(1.0).acos().to_degrees();
+    let lean = along.abs().min(1.0).det_acos().to_degrees();
     if lean > band(Deviation::Tilt).map_or(0.0, |b| b.silent) {
         notices.push(StudNotice::Tilted { degrees: lean });
     }

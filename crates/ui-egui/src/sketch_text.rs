@@ -1451,6 +1451,44 @@ mod tests {
         assert!(matches!(&h.app.session.doc.sketch(sid).unwrap().link(&link).unwrap().source, LinkSource::Text { text, .. } if text == "A\nB"));
     }
 
+    /// #29737: words that start with `=` are built from parameters, and the Text box lists their
+    /// names as a value field does: `=p_S` offers the text parameter `p_SerialNo`, Tab takes it, and
+    /// OK gives the text its words, `x038-007`, kept as the expression. Plain words list nothing.
+    #[test]
+    fn the_text_box_lists_parameters_once_its_words_start_with_equals() {
+        let (mut h, link, _) = setup();
+        h.app.run("parameters.add", json!({"name": "p_SerialNo", "unit": "text", "expression": "x038-007"})).unwrap();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        h.step(&json!({"text": "p_S"})).unwrap();
+        h.frames(2);
+        assert!(crate::expression_complete::popup_state(&h.ctx).is_none(), "plain words list no names");
+        for _ in 0..3 {
+            h.step(&json!({"key": "Backspace"})).unwrap();
+        }
+        // Words in quotes are text, not a name (#29737 review).
+        h.step(&json!({"text": "='p_S"})).unwrap();
+        h.frames(2);
+        assert!(crate::expression_complete::popup_state(&h.ctx).is_none(), "`='p_S` lists no names");
+        for _ in 0..5 {
+            h.step(&json!({"key": "Backspace"})).unwrap();
+        }
+        h.step(&json!({"text": "=p_S"})).unwrap();
+        h.frames(2);
+        assert_eq!(tx(&h.app).text, "=p_S");
+        assert!(crate::expression_complete::popup_state(&h.ctx).is_some(), "`=p_S` lists p_SerialNo");
+        h.step(&json!({"key": "Tab"})).unwrap();
+        h.frames(2);
+        assert_eq!(tx(&h.app).text, "=p_SerialNo");
+        assert!(editing(&h.app), "taking the name leaves the dialog open");
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(2);
+        assert!(!editing(&h.app), "{:?}", h.app.session.log);
+        let sid = h.app.session.active_sketch.unwrap();
+        let source = &h.app.session.doc.sketch(sid).unwrap().link(&link).unwrap().source;
+        assert!(matches!(source, LinkSource::Text { text, .. } if text == "x038-007"), "{source:?}");
+    }
+
     /// The hint is there while the Text box is being typed in, and gone once the focus is elsewhere
     /// (#17121 review). The rest of the dialog stays where it is when it goes.
     #[test]

@@ -1,0 +1,74 @@
+{
+  "en": {
+    "help.solid.wedge": "Creates a wedge from a box size and the X and Z spans of its face along Y, from a corner point. Use it for ramps, tapered blocks and triangular prisms without drawing a sketch first.",
+    "ui.wedge_title": "WEDGE",
+    "ui.wedge_top_face": "Top face",
+    "ui.wedge_top_x_min": "Top X min",
+    "ui.wedge_top_x_max": "Top X max",
+    "ui.wedge_top_z_min": "Top Z min",
+    "ui.wedge_top_z_max": "Top Z max"
+  },
+  "ar": {
+    "help.solid.wedge": "ينشئ إسفينًا من أبعاد صندوق وامتدادَي X وZ لوجهه على طول Y، بدءًا من نقطة زاوية. استخدمه للمنحدرات والكتل المستدقة والمواشير المثلثة دون إنشاء رسم أولًا.",
+    "ui.wedge_title": "إسفين",
+    "ui.wedge_top_face": "الوجه العلوي",
+    "ui.wedge_top_x_min": "أدنى X علوي",
+    "ui.wedge_top_x_max": "أقصى X علوي",
+    "ui.wedge_top_z_min": "أدنى Z علوي",
+    "ui.wedge_top_z_max": "أقصى Z علوي"
+  },
+  "de": {
+    "help.solid.wedge": "Erzeugt einen Keil aus Quadermaßen sowie den X- und Z-Bereichen seiner Fläche entlang Y, ausgehend von einem Eckpunkt. Für Rampen, verjüngte Blöcke und Dreiecksprismen ohne vorherige Skizze.",
+    "ui.wedge_title": "KEIL",
+    "ui.wedge_top_face": "Oberfläche",
+    "ui.wedge_top_x_min": "Oben X min",
+    "ui.wedge_top_x_max": "Oben X max",
+    "ui.wedge_top_z_min": "Oben Z min",
+    "ui.wedge_top_z_max": "Oben Z max"
+  },
+  "he": {
+    "help.solid.wedge": "יוצר טריז ממידות תיבה ומתחומי X ו-Z של הפאה שלה לאורך Y, מנקודת פינה. מתאים לרמפות, לבלוקים מתחדדים ולמנסרות משולשות בלי לשרטט סקיצה תחילה.",
+    "ui.wedge_title": "טריז",
+    "ui.wedge_top_face": "פאה עליונה",
+    "ui.wedge_top_x_min": "X עליון מינ׳",
+    "ui.wedge_top_x_max": "X עליון מקס׳",
+    "ui.wedge_top_z_min": "Z עליון מינ׳",
+    "ui.wedge_top_z_max": "Z עליון מקס׳"
+  },
+  "ja": {
+    "help.solid.wedge": "角の点から、直方体の寸法と Y 方向の面の X・Z 範囲を指定してくさびを作成します。スケッチを描かずにスロープ、テーパーブロック、三角柱を作るのに使います。",
+    "ui.wedge_title": "くさび",
+    "ui.wedge_top_face": "上面",
+    "ui.wedge_top_x_min": "上面 X 最小",
+    "ui.wedge_top_x_max": "上面 X 最大",
+    "ui.wedge_top_z_min": "上面 Z 最小",
+    "ui.wedge_top_z_max": "上面 Z 最大"
+  },
+  "ko": {
+    "help.solid.wedge": "모서리 점에서 상자 크기와 Y 방향 면의 X 및 Z 범위로 쐐기를 만듭니다. 스케치를 먼저 그리지 않고 경사로, 테이퍼 블록, 삼각기둥을 만들 때 사용합니다.",
+    "ui.wedge_title": "쐐기",
+    "ui.wedge_top_face": "윗면",
+    "ui.wedge_top_x_min": "윗면 X 최소",
+    "ui.wedge_top_x_max": "윗면 X 최대",
+    "ui.wedge_top_z_min": "윗면 Z 최소",
+    "ui.wedge_top_z_max": "윗면 Z 최대"
+  },
+  "vi": {
+    "help.solid.wedge": "Tạo hình nêm từ kích thước hộp và khoảng X, Z của mặt dọc theo trục Y, tính từ một điểm góc. Dùng cho mặt dốc, khối vát và lăng trụ tam giác mà không cần vẽ phác thảo trước.",
+    "ui.wedge_title": "HÌNH NÊM",
+    "ui.wedge_top_face": "Mặt trên",
+    "ui.wedge_top_x_min": "X trên tối thiểu",
+    "ui.wedge_top_x_max": "X trên tối đa",
+    "ui.wedge_top_z_min": "Z trên tối thiểu",
+    "ui.wedge_top_z_max": "Z trên tối đa"
+  },
+  "zh": {
+    "help.solid.wedge": "从角点出发，按长方体尺寸及沿 Y 方向端面的 X 和 Z 范围创建楔形。无需先绘制草图即可用于斜坡、锥形块和三棱柱。",
+    "ui.wedge_title": "楔形",
+    "ui.wedge_top_face": "顶面",
+    "ui.wedge_top_x_min": "顶面 X 最小",
+    "ui.wedge_top_x_max": "顶面 X 最大",
+    "ui.wedge_top_z_min": "顶面 Z 最小",
+    "ui.wedge_top_z_max": "顶面 Z 最大"
+  }
+}

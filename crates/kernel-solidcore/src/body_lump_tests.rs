@@ -1,5 +1,6 @@
 use super::*;
 use crate::{BoolOp, boolean, box_solid, measure, sphere, step_export, step_import};
+use cad_geom::det::DetMath;
 
 fn cube(half: f64) -> Body {
     box_solid(Vec3::new(-half, -half, -half), Vec3::new(half, half, half)).unwrap()
@@ -312,7 +313,7 @@ fn points_just_inside_a_cylinder_wall_are_inside_at_any_seam() {
         let points: Vec<Vec3> = (0..720)
             .map(|i| {
                 let a = (f64::from(i) * 0.5).to_radians();
-                Vec3::new(9.97 * a.cos(), 9.97 * a.sin(), 10.0)
+                Vec3::new(9.97 * a.det_cos(), 9.97 * a.det_sin(), 10.0)
             })
             .collect();
         let outside: Vec<f64> =
@@ -402,7 +403,7 @@ fn outline_cuts_answer_through_solidcore() {
     let normal = x.cross(y);
     let mut cuts = cut.outline_cuts(&on_sphere(&cut), &contour, [0.0, TAU], Vec3::ZERO, normal).unwrap();
     cuts.sort_by(f64::total_cmp);
-    let low = 0.6f64.asin();
+    let low = 0.6f64.det_asin();
     assert!(cuts.len() == 2 && (cuts[0] - low).abs() < 1e-9 && (cuts[1] - (PI - low)).abs() < 1e-9, "{cuts:?}");
     let ball = sphere(Vec3::ZERO, 5.0).unwrap();
     assert_eq!(ball.outline_cuts(&on_sphere(&ball), &contour, [0.0, TAU], Vec3::ZERO, normal).unwrap(), Vec::<f64>::new());

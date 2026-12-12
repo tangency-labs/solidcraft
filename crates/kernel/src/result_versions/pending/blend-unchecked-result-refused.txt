@@ -1,0 +1,1 @@
+blend: Vertex Chamfer and Variable Fillet along a chain refuse a result SMLib's check did not run on (SMLib refuses it) instead of keeping it as checked (#31255)

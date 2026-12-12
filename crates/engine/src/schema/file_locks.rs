@@ -147,7 +147,3 @@ pub struct LockOwner {
     /// When the lock was last written (Unix seconds).
     pub refreshed: u64,
 }
-
-#[cfg(test)]
-#[path = "file_locks_tests.rs"]
-mod tests;

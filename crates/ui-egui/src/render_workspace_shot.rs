@@ -1,9 +1,10 @@
 //! Standalone Shot editor and transient frame composition. Commands own every edit.
 use super::{RenderSelection, Stage, inspector};
 use crate::{SolveApp, ui_kit};
+use cad_geom::det::DetMath;
 use egui::{Rect, pos2, vec2};
 use serde_json::{Value, json};
-use solidcraft_engine::doc::render_settings::{RenderSettings, RenderSetup};
+use solidcraft_engine::doc::render_settings::{RenderJob, RenderSettings, RenderSetup, largest_accepted_size};
 use solidcraft_theme::Tokens;
 
 #[derive(Clone, Debug, Default)]
@@ -99,6 +100,23 @@ pub(super) fn edit_settings(app: &mut SolveApp, name: &str, patch: Value) -> Res
 pub(super) fn choose_aspect(app: &mut SolveApp, name: &str, index: usize) -> Result<(), String> {
     let Some((aspect, width, height, _)) = ASPECTS.get(index) else { return Err(tr!(app, "render.frame_invalid_aspect").into()) };
     if *width > 0 {
+        // A preset larger than the render takes gets the largest size of its shape that it does
+        // take (#28842): the workspace's own shot as its Render button checks it, and a saved
+        // shot as saving it checks its job and, for a CPU job, as Render checks it once the shot
+        // is active. The panel shows the size it got.
+        let current = name == app.render_workspace.view.name;
+        let saved = app.session.doc.render.setups.get(name);
+        let accepts = |width, height| {
+            (!current || super::cpu::validate_image_size(app, width, height).is_ok())
+                && saved.is_none_or(|saved| {
+                    RenderSetup { width, height, ..saved.clone() }.validate().is_ok()
+                        && match &saved.job {
+                            Some(RenderJob::CpuRaytrace { options, .. }) if !current => super::cpu::saved_job_takes_size(options, width, height),
+                            _ => true,
+                        }
+                })
+        };
+        let (width, height) = largest_accepted_size(*width, *height, accepts).unwrap_or((*width, *height));
         edit_settings(app, name, json!({"width":width,"height":height}))?;
     }
     app.run("view.render_frame", json!({"aspect":aspect}))?;
@@ -556,10 +574,14 @@ pub(crate) fn overlay(app: &mut SolveApp, ui: &mut egui::Ui, viewport: Rect) {
     let aspect = ASPECTS.get(index).map(|(key, ..)| *key).unwrap_or("custom");
     let aspect = if aspect == "custom" { tr!(app, "render.frame_custom") } else { aspect };
     let label = format!("{aspect} · {} × {}", saved.width, saved.height);
+    // The frame reaches up behind the step bar: the chip starts where the panels' room does, so
+    // it covers no step (#28321).
+    let top =
+        app.universal_panel_frame().map_or(frame.top(), |panels| frame.top().max(crate::panel_runtime::egui_rect(panels.layout.capacity).top()));
     ui_kit::Container::navigation_card(
         ui.ctx(),
         egui::Id::unique("render_frame_size_chip"),
-        frame.left_top() + vec2(t.space_8, t.space_8),
+        pos2(frame.left() + t.space_8, top + t.space_8),
         egui::Align2::LEFT_TOP,
         |ui| {
             ui_kit::text(ui, &label, ui_kit::Text::Inline);
@@ -567,7 +589,7 @@ pub(crate) fn overlay(app: &mut SolveApp, ui: &mut egui::Ui, viewport: Rect) {
     );
     let lens = if app.cam.fov > 0.0 {
         // Full-frame equivalent using the vertical 24 mm sensor dimension.
-        let mm = 12.0 / (app.cam.fov / 2.0).tan();
+        let mm = 12.0 / (app.cam.fov / 2.0).det_tan();
         tr!("render.frame_lens", fov = &format!("{:.0}", app.cam.fov.to_degrees()), mm = &format!("{mm:.0}"))
     } else {
         tr!(app, "render.stage_orthographic").to_string()

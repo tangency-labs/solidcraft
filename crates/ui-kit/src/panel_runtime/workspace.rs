@@ -345,6 +345,10 @@ pub struct WorkspacePanelHost {
     side_card_key: Option<(InstanceId, u64, LogicalRect, u64)>,
     drag_paint: DragPaint,
     pending_escape: bool,
+    /// Input events of a pass that egui discards during a drag. egui runs that pass again without
+    /// its events, so the host reads them in the repeated pass; a release there still ends the
+    /// drag (#27762).
+    carried_events: Vec<egui::Event>,
     last_rejection: Option<PanelError>,
     overlays: BTreeMap<InstanceId, Vec<RegisteredOverlay>>,
     observed_focus: Option<InstanceId>,
@@ -441,6 +445,18 @@ impl WorkspacePanelHost {
         };
         if changed {
             self.invalidate_geometry();
+        }
+    }
+
+    /// `keep_clear`: where side columns start below and floats stay clear of, the
+    /// axis navigator's places. `navigator`: its own place, the only one a drop covers.
+    pub fn set_keep_clear(&mut self, keep_clear: Option<LogicalRect>, navigator: Option<LogicalRect>) {
+        let keep_clear = keep_clear.filter(|bounds| bounds.validate().is_ok());
+        let navigator = navigator.filter(|bounds| bounds.validate().is_ok()).filter(|_| keep_clear.is_some());
+        if self.options.geometry.keep_clear != keep_clear || self.options.geometry.navigator != navigator {
+            self.invalidate_geometry();
+            self.options.geometry.keep_clear = keep_clear;
+            self.options.geometry.navigator = navigator;
         }
     }
 
@@ -586,6 +602,7 @@ impl WorkspacePanelHost {
             side_card_key: None,
             drag_paint: DragPaint::default(),
             pending_escape: false,
+            carried_events: Vec::new(),
             last_rejection: None,
             overlays: BTreeMap::new(),
             observed_focus: None,
@@ -1498,6 +1515,7 @@ impl WorkspacePanelHost {
             pointer_events.clear();
             self.clear_menu();
             self.pending_escape = false;
+            self.carried_events.clear();
             self.preview_started = None;
             self.focus_request = None;
             self.last_input_frame = Some(frame_number);
@@ -1584,9 +1602,22 @@ impl WorkspacePanelHost {
                     frame.events.push(HostEvent::Focus { target: control.target.clone() });
                 }
             }
-        } else if !ui.is_enabled() || !ui.is_visible() || !ui.input(|input| input.focused) {
-            self.interaction.cancel();
-            frame.preview = None;
+        } else if ui.is_enabled() && ui.ctx().will_discard() && ui.input(|input| input.focused) {
+            // A pass that content asked to discard also reads as not visible. egui runs it again
+            // with the held buttons and the pointer position, but without its events: keep a drag
+            // in progress and hand its events to the repeated pass, so a release there still ends
+            // the drag (#27762).
+            if self.interaction.is_captured() {
+                let room = 4097usize.saturating_sub(self.carried_events.len());
+                let events = ui.input(|input| input.events.iter().take(room).cloned().collect::<Vec<_>>());
+                self.carried_events.extend(events);
+            }
+        } else {
+            self.carried_events.clear();
+            if !ui.is_enabled() || !ui.is_visible() || !ui.input(|input| input.focused) {
+                self.interaction.cancel();
+                frame.preview = None;
+            }
         }
         if let Some(preview) = &frame.preview
             && !(self.live_drag && self.interaction.move_source().is_some())
@@ -2108,7 +2139,9 @@ impl WorkspacePanelHost {
         extra: Vec<(egui::Id, HostPointerEvent)>,
     ) {
         self.interaction.set_drag_out(self.drag_out_context(ui));
-        let raw = ui.input(|input| input.events.iter().take(4097).cloned().collect::<Vec<_>>());
+        let mut raw = std::mem::take(&mut self.carried_events);
+        let room = 4097usize.saturating_sub(raw.len());
+        raw.extend(ui.input(|input| input.events.iter().take(room).cloned().collect::<Vec<_>>()));
         if raw.len() > 4096 {
             self.interaction.cancel();
             frame.preview = None;

@@ -211,7 +211,3 @@ fn move_objects(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = MoveResult { moved: moved.into_iter().map(ids::encode).collect(), not_moved, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
-
-#[cfg(test)]
-#[path = "drawing_object_tests.rs"]
-mod tests;

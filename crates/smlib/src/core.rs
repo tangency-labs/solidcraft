@@ -51,7 +51,7 @@ mod trim_tests;
 
 #[cfg(test)]
 pub(crate) use convert::from_arrays;
-pub(crate) use convert::{from_arrays_with_shell_order, to_arrays, to_arrays_sampled_trims};
+pub(crate) use convert::{from_arrays_with_shell_order, plane_placement, to_arrays, to_arrays_sampled_trims};
 pub(crate) use measure::{
     area, bounds, check, check_local, check_scoped, check_with, classify_point, classify_points, curve_face_gap_bound, edge_face_distance,
     face_flat_corners, is_manifold_solid, mass_properties, solid_count,
@@ -264,7 +264,7 @@ fn call_on<T: dump::Answer>(
     let r = match caught {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => {
-            code = Some(crate::failure::FailureCode::of_kernel(call, &e));
+            code = Some(e.failure_code(call));
             Err(Error::Solidcore(format!("{call}: {e}")))
         }
         Err(p) => {

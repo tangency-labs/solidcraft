@@ -887,10 +887,15 @@ fn read_openpgp_record(bytes: &[u8]) -> std::result::Result<(ProvenanceRecord, M
 fn verify_openpgp(key: &[u8], signature: &[u8], message: &[u8]) -> std::result::Result<(String, Option<String>), String> {
     let (key, _) = SignedPublicKey::from_reader_single(Cursor::new(key)).map_err(|error| format!("public key: {error}"))?;
     let (signature, _) = DetachedSignature::from_reader_single(Cursor::new(signature)).map_err(|error| format!("signature: {error}"))?;
+    // Which key made the signature: the primary key, else one of its subkeys. Only that
+    // subkey's state counts: RFC 9580 section 5.2.1 (0x28) revokes the one subkey, so a
+    // revoked or expired encryption subkey says nothing about the key that signed.
+    let by_primary = signature.verify(&key, message).is_ok();
+    let by_subkey = if by_primary { None } else { key.public_subkeys.iter().find(|subkey| signature.verify(*subkey, message).is_ok()) };
     // The key's own paperwork: how long it is good for, and whether it was revoked. Read
     // BEFORE the bindings: a key that was revoked does not get to be valid because its
     // bindings verify.
-    check_key_state(&key)?;
+    check_key_state(&key, by_subkey)?;
     // RFC 9580 section 9.5: no signature that the result depends on may use a weak hash. rPGP
     // verifies MD5, SHA-1 and RIPEMD-160 with RSA and DSA keys, so the check is here.
     if let Some(why) = refused_hash(signature.signature.hash_alg()) {
@@ -901,17 +906,9 @@ fn verify_openpgp(key: &[u8], signature: &[u8], message: &[u8]) -> std::result::
     // binding to the primary key (and back-signature), have to verify. A signature is reported
     // under the primary key's fingerprint, so trusting the primary covers its bound subkeys.
     key.verify_bindings().map_err(|error| format!("the OpenPGP key bindings do not verify: {error}"))?;
-    let mut verified = signature.verify(&key, message).is_ok();
-    if !verified {
-        for subkey in &key.public_subkeys {
-            if signature.verify(subkey, message).is_ok() {
-                subkey.verify_bindings(&key.primary_key).map_err(|error| format!("the OpenPGP subkey binding does not verify: {error}"))?;
-                verified = true;
-                break;
-            }
-        }
-    }
-    if !verified {
+    if let Some(subkey) = by_subkey {
+        subkey.verify_bindings(&key.primary_key).map_err(|error| format!("the OpenPGP subkey binding does not verify: {error}"))?;
+    } else if !by_primary {
         return Err("the OpenPGP signature does not verify".into());
     }
     let fingerprint = format!("{:X}", key.fingerprint());
@@ -978,11 +975,12 @@ fn check_key_hashes(key: &SignedPublicKey) -> std::result::Result<(), String> {
 
 /// Whether the key that signed is good for: not expired, not revoked (#15722).
 ///
-/// The key's self-signature says how long the key is good for (the expiry is the day it
-/// was signed plus the time it carries), and a revocation signature says the key is not
+/// The key's self-signature says how long the key is good for (the expiry is the day the
+/// key was made plus the time it carries), and a revocation signature says the key is not
 /// good any more. Neither was read before: a signature made by a key that had expired, or
-/// that had been revoked, was still reported as valid.
-fn check_key_state(key: &SignedPublicKey) -> std::result::Result<(), String> {
+/// that had been revoked, was still reported as valid. `signer` is the subkey that made the
+/// signature, if a subkey did: its own revocation and expiry count, and no other subkey's do.
+fn check_key_state(key: &SignedPublicKey, signer: Option<&pgp::composed::SignedPublicSubKey>) -> std::result::Result<(), String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or_default();
     // The primary key's revocation: the parser puts the revocation signatures (the 0x20
     // ones) there and nothing else.
@@ -992,7 +990,8 @@ fn check_key_state(key: &SignedPublicKey) -> std::result::Result<(), String> {
     // The primary key's expiry: the self-signature says when the key stops being good.
     // A renewed key keeps the old self-signature next to the new one, so the newest
     // self-signature of each user ID is the one that counts (#15722).
-    let expiry = key.details.users.iter().filter_map(|user| expiry_at(user.signatures.iter())).min();
+    let made = key.primary_key.created_at().as_secs();
+    let expiry = key.details.users.iter().filter_map(|user| expiry_at(made, user.signatures.iter())).min();
     if let Some(expiry) = expiry
         && expiry <= now
     {
@@ -1000,12 +999,12 @@ fn check_key_state(key: &SignedPublicKey) -> std::result::Result<(), String> {
     }
     // The signing subkey: its own revocation and its own expiry. A subkey that is bound to
     // a live primary key can still be revoked on its own.
-    for subkey in &key.public_subkeys {
+    if let Some(subkey) = signer {
         if subkey.signatures.iter().any(|signature| signature.typ() == Some(pgp::packet::SignatureType::SubkeyRevocation)) {
             return Err("the signing key's subkey was revoked".into());
         }
         let bindings = subkey.signatures.iter().filter(|signature| signature.typ() == Some(pgp::packet::SignatureType::SubkeyBinding));
-        if let Some(expiry) = expiry_at(bindings)
+        if let Some(expiry) = expiry_at(subkey.key.created_at().as_secs(), bindings)
             && expiry <= now
         {
             return Err(format!("the signing key's subkey expired on {}", day(expiry)));
@@ -1014,24 +1013,29 @@ fn check_key_state(key: &SignedPublicKey) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// The day the key stops being good for, in seconds since the epoch.
+/// The day the key stops being good for, in seconds since the epoch. `made` is the day
+/// the key (or subkey) the signatures bind was made.
 ///
-/// The expiry is the day the self-signature was made plus the time it carries. A key
-/// that was renewed keeps the older self-signature next to the newer one, and it is
-/// the newer one that says how long the key is good for, so the self-signature with
+/// A key that was renewed keeps the older self-signature next to the newer one, and it
+/// is the newer one that says how long the key is good for, so the self-signature with
 /// the latest creation time is the one that counts (#15722).
-fn expiry_at<'a>(signatures: impl Iterator<Item = &'a pgp::packet::Signature>) -> Option<u64> {
+fn expiry_at<'a>(made: u32, signatures: impl Iterator<Item = &'a pgp::packet::Signature>) -> Option<u64> {
     let newest = signatures
         .filter_map(|signature| signature.created().map(|created| (created.as_secs(), signature)))
         .max_by_key(|(created, _)| *created)
         .map(|(_, signature)| signature);
-    newest.and_then(|signature| expiry_of(signature.created().map(|created| created.as_secs()), signature.key_expiration_time()))
+    newest.and_then(|signature| expiry_of(Some(made), signature.key_expiration_time()))
 }
 
-/// The day a key stops being good for: the day its self-signature was made plus the
-/// time that self-signature carries.
-fn expiry_of(created: Option<u32>, expiry: Option<pgp::types::Duration>) -> Option<u64> {
-    Some(u64::from(created?) + u64::from(expiry?.as_secs()))
+/// The day a key stops being good for: the day the key was made plus the time its
+/// self-signature carries. RFC 9580 section 5.2.3.13 counts that time from the key's
+/// creation, not from the signature's, and a time of zero means the key never expires.
+fn expiry_of(made: Option<u32>, expiry: Option<pgp::types::Duration>) -> Option<u64> {
+    let expiry = expiry?.as_secs();
+    if expiry == 0 {
+        return None;
+    }
+    Some(u64::from(made?) + u64::from(expiry))
 }
 
 /// The day a time is, as `YYYY-MM-DD`.
@@ -1112,10 +1116,12 @@ mod tests {
         fn build_with(seed: u64, key_type: pgp::composed::KeyType, subkey: bool, unbound: bool) -> TestPgpSigner {
             let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
             let mut params = pgp::composed::SecretKeyParamsBuilder::default();
-            params.key_type(key_type.clone()).can_certify(false).can_sign(true);
+            // Made long ago, as a real key is, so a test can renew it.
+            let made = pgp::types::Timestamp::from_secs(days_ago(400));
+            params.key_type(key_type.clone()).can_certify(false).can_sign(true).created_at(made);
             params.primary_user_id("SolidCraft Test <test@solidcraft.invalid>".into());
             if subkey {
-                params.subkey(pgp::composed::SubkeyParamsBuilder::default().key_type(key_type).can_sign(true).build().unwrap());
+                params.subkey(pgp::composed::SubkeyParamsBuilder::default().key_type(key_type).can_sign(true).created_at(made).build().unwrap());
             }
             let key = params.build().unwrap().generate(&mut rng).unwrap();
             let mut public_key = key.to_public_key();
@@ -1140,11 +1146,17 @@ mod tests {
         /// The same key with its signing subkey bound by a binding signature made with
         /// `binding` and a back-signature made with `back`.
         fn subkey_bound_with(&self, binding: HashAlgorithm, back: HashAlgorithm) -> Vec<u8> {
+            self.subkey_bound_until(binding, back, days_ago(0), 3_650)
+        }
+
+        /// The same key with its signing subkey bound by a binding made on day `created`
+        /// that carries an expiry of `expiry` days.
+        fn subkey_bound_until(&self, binding: HashAlgorithm, back: HashAlgorithm, created: u32, expiry: u32) -> Vec<u8> {
             let mut public_key = self.key.to_public_key();
             let password = pgp::types::Password::empty();
             let primary = &self.key.primary_key;
             let secret_subkey = &self.key.secret_subkeys[0].key;
-            let now = pgp::types::Timestamp::now();
+            let now = pgp::types::Timestamp::from_secs(created);
             let mut back_config = pgp::packet::SignatureConfig::v4(pgp::packet::SignatureType::KeyBinding, secret_subkey.algorithm(), back);
             back_config.hashed_subpackets = vec![
                 pgp::packet::Subpacket::regular(pgp::packet::SubpacketData::SignatureCreationTime(now)).unwrap(),
@@ -1157,6 +1169,8 @@ mod tests {
             config.hashed_subpackets = vec![
                 pgp::packet::Subpacket::regular(pgp::packet::SubpacketData::SignatureCreationTime(now)).unwrap(),
                 pgp::packet::Subpacket::regular(pgp::packet::SubpacketData::KeyFlags(flags)).unwrap(),
+                pgp::packet::Subpacket::regular(pgp::packet::SubpacketData::KeyExpirationTime(pgp::types::Duration::from_secs(expiry * 86_400)))
+                    .unwrap(),
                 pgp::packet::Subpacket::regular(pgp::packet::SubpacketData::IssuerFingerprint(primary.fingerprint())).unwrap(),
                 pgp::packet::Subpacket::regular(pgp::packet::SubpacketData::EmbeddedSignature(Box::new(backsig))).unwrap(),
             ];
@@ -1197,6 +1211,15 @@ mod tests {
             let id = public_key.details.users[0].id.clone();
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs() as u32).unwrap_or_default();
             public_key.details.users[0].signatures = vec![self.self_certification(&id, now - 30 * 86_400, 86_400)];
+            PgpSerialize::to_bytes(&public_key).unwrap()
+        }
+
+        /// The same key with one self-signature, made on day `created` and carrying an
+        /// expiry of `expiry` days.
+        fn self_signed_until(&self, created: u32, expiry: u32) -> Vec<u8> {
+            let mut public_key = self.key.to_public_key();
+            let id = public_key.details.users[0].id.clone();
+            public_key.details.users[0].signatures = vec![self.self_certification(&id, created, expiry * 86_400)];
             PgpSerialize::to_bytes(&public_key).unwrap()
         }
 
@@ -1246,6 +1269,50 @@ mod tests {
             public_key.details.revocation_signatures.push(revocation);
             PgpSerialize::to_bytes(&public_key).unwrap()
         }
+
+        /// The same key with its subkey revoked (a 0x28 signature by the primary key).
+        fn subkey_revoked_public(&self) -> Vec<u8> {
+            let mut public_key = self.key.to_public_key();
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs() as u32).unwrap_or_default();
+            let revocation = self.subkey_signature(&public_key, pgp::packet::SignatureType::SubkeyRevocation, now, None);
+            public_key.public_subkeys[0].signatures.push(revocation);
+            PgpSerialize::to_bytes(&public_key).unwrap()
+        }
+
+        /// The same key with its subkey bound by one binding that ran out a month ago, and
+        /// no key flags: an expired subkey that cannot sign, such as an encryption subkey
+        /// left behind when only the primary key's expiry was renewed.
+        fn subkey_expired_public(&self) -> Vec<u8> {
+            let mut public_key = self.key.to_public_key();
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs() as u32).unwrap_or_default();
+            let binding = self.subkey_signature(&public_key, pgp::packet::SignatureType::SubkeyBinding, now - 30 * 86_400, Some(86_400));
+            public_key.public_subkeys[0].signatures = vec![binding];
+            PgpSerialize::to_bytes(&public_key).unwrap()
+        }
+
+        /// A signature of type `typ` by the primary key over its first subkey, made on day
+        /// `created`, with a key expiry of `expiry` seconds when given.
+        fn subkey_signature(
+            &self,
+            public_key: &SignedPublicKey,
+            typ: pgp::packet::SignatureType,
+            created: u32,
+            expiry: Option<u32>,
+        ) -> pgp::packet::Signature {
+            let primary = &self.key.primary_key;
+            let mut config = pgp::packet::SignatureConfig::v4(typ, primary.algorithm(), HashAlgorithm::Sha256);
+            config.hashed_subpackets = vec![
+                pgp::packet::Subpacket::regular(pgp::packet::SubpacketData::SignatureCreationTime(pgp::types::Timestamp::from_secs(created)))
+                    .unwrap(),
+                pgp::packet::Subpacket::regular(pgp::packet::SubpacketData::IssuerFingerprint(primary.fingerprint())).unwrap(),
+            ];
+            if let Some(expiry) = expiry {
+                config.hashed_subpackets.push(
+                    pgp::packet::Subpacket::regular(pgp::packet::SubpacketData::KeyExpirationTime(pgp::types::Duration::from_secs(expiry))).unwrap(),
+                );
+            }
+            config.sign_subkey_binding(primary, primary.public_key(), &pgp::types::Password::empty(), &public_key.public_subkeys[0].key).unwrap()
+        }
     }
 
     impl OpenPgpSigner for TestPgpSigner {
@@ -1261,6 +1328,12 @@ mod tests {
             let signature = PgpSerialize::to_bytes(&signature).map_err(|error| invalid(format!("test signature: {error}")))?;
             Ok(OpenPgpSignature { signature, key: self.public.clone() })
         }
+    }
+
+    /// The day `days` days before now, in seconds since the epoch.
+    fn days_ago(days: u32) -> u32 {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs() as u32).unwrap_or_default();
+        now - days * 86_400
     }
 
     fn save<'a>(
@@ -1530,6 +1603,20 @@ mod tests {
         let (read, model) = crate::read_design_with_model(&signed).unwrap();
         assert!(model.is_none(), "a signed design is evaluated from its timeline");
         assert_eq!(read.name, "Plate");
+        // Read for a window, its cache is given only to show while the design is evaluated.
+        // Read for anything else, it is not read at all.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signed.sc");
+        std::fs::write(&path, &signed).unwrap();
+        let file = crate::read_design_file_to_show(&path.to_string_lossy(), None::<fn(crate::DesignPreview)>, false).unwrap();
+        assert!(file.signed && file.model.is_none() && file.stale.is_none());
+        assert_eq!(file.shown.map(|m| m.bodies.len()), Some(saved.bodies.len()), "shown as saved");
+        let file = crate::read_design_file_once(&path.to_string_lossy(), None::<fn(crate::DesignPreview)>, false).unwrap();
+        assert!(file.signed && file.model.is_none() && file.stale.is_none() && file.shown.is_none(), "not read for a script");
+        let path = dir.path().join("unsigned.sc");
+        std::fs::write(&path, &unsigned).unwrap();
+        let file = crate::read_design_file_to_show(&path.to_string_lossy(), None::<fn(crate::DesignPreview)>, false).unwrap();
+        assert!(file.model.is_some() && file.shown.is_none());
     }
 
     #[test]
@@ -1692,6 +1779,28 @@ mod tests {
         assert_eq!(read_design(&expired).unwrap().name, "Plate");
     }
 
+    /// RFC 9580 section 5.2.1: a subkey revocation (0x28) revokes that one subkey, and a
+    /// subkey's expiry is that subkey's. A design the primary key signed stays valid when
+    /// another subkey of the key was revoked or ran out, as a rotated or unrenewed
+    /// encryption subkey does; it was reported as revoked or expired. The subkey that
+    /// signed is still held to both.
+    #[test]
+    fn only_the_subkey_that_signed_is_held_to_its_revocation_and_expiry() {
+        let mut by_primary = TestPgpSigner::with_signing_subkey(34, false);
+        by_primary.sign_with_subkey = false;
+        let bytes = signed_pgp(&Document::new("Plate"), &by_primary, &ProvenanceChain::default());
+        for key in [by_primary.subkey_revoked_public(), by_primary.subkey_expired_public()] {
+            let report = report(&with_key(&bytes, key)).unwrap();
+            assert_eq!(report.status, ProvenanceStatus::Valid);
+        }
+        let by_subkey = TestPgpSigner::with_signing_subkey(35, false);
+        let bytes = signed_pgp(&Document::new("Plate"), &by_subkey, &ProvenanceChain::default());
+        for (key, word) in [(by_subkey.subkey_revoked_public(), "revoked"), (by_subkey.subkey_expired_public(), "expired")] {
+            let report = report(&with_key(&bytes, key)).unwrap();
+            assert!(matches!(&report.status, ProvenanceStatus::Invalid(reason) if reason.contains(word)), "{word}: {:?}", report.status);
+        }
+    }
+
     /// A signed design with its OpenPGP record changed by `change`.
     fn with_record(bytes: &[u8], change: impl FnOnce(&mut OpenPgpWire)) -> Vec<u8> {
         let entries = read_entries(bytes);
@@ -1800,13 +1909,45 @@ mod tests {
         }
     }
 
-    /// #15722: a key stops being good for on the day its self-signature was made plus the
-    /// time that self-signature carries.
+    /// #15722: a key stops being good for on the day it was made plus the time its
+    /// self-signature carries (RFC 9580 section 5.2.3.13); a time of zero never runs out.
     #[test]
-    fn a_key_expires_on_the_day_it_was_signed_plus_its_time() {
+    fn a_key_expires_on_the_day_it_was_made_plus_its_time() {
         assert_eq!(expiry_of(Some(1_000), Some(pgp::types::Duration::from_secs(86_400))), Some(87_400));
         assert_eq!(expiry_of(Some(1_000), None), None, "a key with no expiry never expires");
         assert_eq!(expiry_of(None, Some(pgp::types::Duration::from_secs(1))), None, "a key with no creation day has no expiry");
+        assert_eq!(expiry_of(Some(1_000), Some(pgp::types::Duration::from_secs(0))), None, "an expiry of zero never runs out");
+    }
+
+    /// RFC 9580 section 5.2.3.13 counts a key's expiry from the day the key was made. A key
+    /// made 400 days ago and renewed 10 days ago until its 395th day expired 5 days ago; it
+    /// used to be read as good until 385 days from now, counted from the renewal.
+    #[test]
+    fn a_renewed_key_past_its_expiry_is_expired() {
+        let signer = TestPgpSigner::new(34);
+        let bytes = signed_pgp(&Document::new("Plate"), &signer, &ProvenanceChain::default());
+        assert_refused(&with_key(&bytes, signer.self_signed_until(days_ago(10), 395)), "expired");
+    }
+
+    /// A self-signature whose expiry is zero says the key never expires (RFC 9580 section
+    /// 5.2.3.13); it used to be read as a key that ran out the day it was signed.
+    #[test]
+    fn a_key_whose_expiry_is_zero_never_expires() {
+        let signer = TestPgpSigner::new(35);
+        let bytes = signed_pgp(&Document::new("Plate"), &signer, &ProvenanceChain::default());
+        assert_eq!(report(&with_key(&bytes, signer.self_signed_until(days_ago(10), 0))).unwrap().status, ProvenanceStatus::Valid);
+    }
+
+    /// A subkey's expiry is counted from the day the subkey was made, the same way.
+    #[test]
+    fn a_renewed_subkey_past_its_expiry_is_expired() {
+        let signer = TestPgpSigner::with_signing_subkey(36, false);
+        let bytes = signed_pgp(&Document::new("Plate"), &signer, &ProvenanceChain::default());
+        let strong = HashAlgorithm::Sha256;
+        let renewed = signer.subkey_bound_until(strong, strong, days_ago(10), 395);
+        assert_refused(&with_key(&bytes, renewed), "subkey expired");
+        let never = signer.subkey_bound_until(strong, strong, days_ago(10), 0);
+        assert_eq!(report(&with_key(&bytes, never)).unwrap().status, ProvenanceStatus::Valid);
     }
 
     /// The day a time is, the way the message about an expired key says it.

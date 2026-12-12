@@ -829,14 +829,11 @@ pub(crate) mod form {
         };
         Some((curve_out(label)?, i, form))
     }
-    /// The parameter box of a face on `label` over its boundary ([`k::form::extent`]), a boundary
-    /// point on a pole where the label is collapsed there within `reach` mm (the face's
-    /// tolerance).
+    /// The parameter box of a face on `label` over its boundary ([`k::form::extent`] through
+    /// [`solidcore_ops::eval_surface::extent`]), a boundary point on a pole where the label is
+    /// collapsed there within `reach` mm (the face's tolerance).
     pub(crate) fn extent(label: &Surface, loops: &[Vec<(&Curve, [f64; 2], bool)>], reach: f64) -> Option<[[f64; 2]; 2]> {
-        let converted: Vec<Vec<(k::Curve, [f64; 2], bool)>> =
-            loops.iter().map(|l| l.iter().map(|(cv, i, f)| Some((curve_in(cv)?, *i, *f))).collect::<Option<_>>()).collect::<Option<_>>()?;
-        let borrowed: Vec<Vec<(&k::Curve, [f64; 2], bool)>> = converted.iter().map(|l| l.iter().map(|(cv, i, f)| (cv, *i, *f)).collect()).collect();
-        k::form::extent(&surface_in(label)?, &borrowed, reach).ok().flatten()
+        solidcore_ops::eval_surface::extent(label, loops, reach).ok().flatten()
     }
 }
 

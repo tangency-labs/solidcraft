@@ -299,7 +299,7 @@ pub fn bent_groove_weld(picks: [&BentPick<'_>; 2], options: &FillOptions) -> Res
 
 /// Whether `pick` is a T joint's through part: its one groove face is its one outer face, in range.
 fn through(pick: &BentPick<'_>) -> bool {
-    matches!((pick.faces, pick.outer), ([f], [o]) if f == o && *f < pick.part.record().faces.len())
+    matches!((pick.faces, pick.outer), ([f], [o]) if f == o && *f < pick.part.topology().face_count())
 }
 
 /// The picks' faces checked: some groove and outer faces, all the part's, none both.
@@ -307,7 +307,7 @@ fn checked(pick: &BentPick<'_>, part: JointPart) -> Result<()> {
     if pick.faces.is_empty() || pick.outer.is_empty() {
         return Err(GrooveRefusal::Invalid("no groove or outer face picked").into());
     }
-    let n = pick.part.record().faces.len();
+    let n = pick.part.topology().face_count();
     if pick.faces.iter().chain(pick.outer).any(|&f| f >= n) {
         return Err(GrooveRefusal::Invalid("a groove or outer face the part does not have").into());
     }
@@ -339,8 +339,8 @@ fn toe_edges(pick: &BentPick<'_>, part: JointPart) -> Result<Vec<(usize, usize)>
 /// end vertex of lowest index), each as its one line or arc ([`line_or_arc`]) running that way.
 fn toe_run(pick: &BentPick<'_>, tol: f64) -> Result<Vec<Toe>> {
     let edges = toe_edges(pick, JointPart::Left)?;
-    let record = pick.part.record();
-    let vertices = |e: usize| record.edges.get(e).map(|edge| edge.vertices).ok_or(GrooveRefusal::Invalid("an edge the kernel does not have"));
+    let topology = pick.part.topology();
+    let vertices = |e: usize| topology.edge_vertices(e).ok_or(GrooveRefusal::Invalid("an edge the kernel does not have"));
     let mut count: BTreeMap<u32, usize> = BTreeMap::new();
     for &(e, _) in &edges {
         let [a, b] = vertices(e)?;

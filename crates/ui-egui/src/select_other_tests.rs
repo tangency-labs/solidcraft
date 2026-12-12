@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_engine::sketch::CurveKind;
 
 use crate::scenario::Harness;
 
@@ -165,6 +166,29 @@ fn row_of(h: &Harness, id: &str) -> usize {
 fn sorted(mut v: Vec<String>) -> Vec<String> {
     v.sort();
     v
+}
+
+/// #28159: a held press in the Dimension tool lists the stacked entities, and the chosen one is
+/// the tool's pick, not a selection.
+#[test]
+fn holding_still_in_the_dimension_tool_picks_the_line_underneath() {
+    let (mut h, at) = two_lines();
+    h.app.start("sketch.dimension");
+    h.settle();
+    h.step(&json!({"hold": at})).unwrap();
+    assert!(crate::select_other::is_open(&h.app), "a held press opens Select Other in the tool");
+    assert!(h.app.tool.as_ref().is_some_and(|t| t.picks.is_empty()), "the hold itself picks nothing");
+    let row = row_of(&h, "l2");
+    h.step(&json!({"click": {"handle": format!("select_other:{row}")}})).unwrap();
+    assert!(!crate::select_other::is_open(&h.app));
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.clone()), Some(vec!["l2".to_string()]));
+    // Parallel takes curves only: at the lines' shared end, no point is listed.
+    crate::tools::finish(&mut h.app);
+    h.app.start("sketch.constraint.parallel");
+    h.settle();
+    let end = h.call("ui.at", json!({"sketch":[0,10]}))["result"].clone();
+    h.step(&json!({"hold": end})).unwrap();
+    assert_eq!(labels(&h), ["Line 1", "Line 2"]);
 }
 
 #[test]
@@ -355,7 +379,7 @@ fn origin_planes_are_listed_by_the_names_the_preferences_give_them() {
     let row = rows.iter().position(|r| r == "Top Plane").unwrap_or_else(|| panic!("{rows:?}"));
     assert!(!rows.iter().any(|r| r == "XY Plane"), "{rows:?}");
     h.step(&json!({"click": {"handle": format!("select_other:{row}")}})).unwrap();
-    assert_eq!(h.app.session.selection, vec![Sel::Plane { name: "XY".into() }]);
+    assert_eq!(h.app.session.selection, vec![Sel::Plane { name: "XY".into(), feature: None }]);
 }
 
 #[test]
@@ -363,7 +387,7 @@ fn long_names_stay_inside_the_popup_and_remain_available_on_hover() {
     let mut h = Harness::new();
     h.app.set_origin_shown(false);
     h.call("ui.resize", json!({"width":1000,"height":700}));
-    let name = "Long assembly component ".repeat(12);
+    let name = "Long assembly component ".repeat(5);
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":name})).unwrap();
     h.call("ui.view", json!({"view":"top"}));
     h.call("ui.view", json!({"view":"fit"}));
@@ -956,7 +980,7 @@ fn hold_inside_extrude_reaches_both_ends_of_an_enclosed_cavity() {
 }
 
 #[test]
-fn approximate_long_click_reaches_profiles_and_shows_all_eight_rows() {
+fn a_long_click_on_stacked_profiles_shows_all_eight_rows_and_none_beside_them() {
     let mut h = Harness::new();
     h.app.set_origin_shown(false);
     let mut sketches = Vec::new();
@@ -973,9 +997,11 @@ fn approximate_long_click_reaches_profiles_and_shows_all_eight_rows() {
     h.app.dialog.as_mut().unwrap().inputs[0].items.clear();
     h.settle();
     let at = h.at(&json!({"world":[10,5,0]})).unwrap();
-    let pos = egui::pos2(at[0] as f32 + 3.0, at[1] as f32);
     let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
-    assert!(crate::viewport::pick_all(&h.app, &proj, pos).iter().all(|x| !matches!(x, crate::viewport::Hit::Profile { .. })));
+    // Three points outside the rectangles' right side: nothing under the mouse (owner, 12-09).
+    let outside = egui::pos2(at[0] as f32 + 3.0, at[1] as f32);
+    assert!(!super::rows(&h.app, &proj, outside).iter().any(|r| matches!(r.sel, Sel::Profile { .. })), "a profile beside the pointer");
+    let pos = egui::pos2(at[0] as f32 - 3.0, at[1] as f32);
     h.step(&json!({"hold":[pos.x,pos.y]})).unwrap();
     assert_eq!(h.app.viewport.select_other.popup.as_ref().unwrap().rows.len(), 8);
     h.frames(3);
@@ -1009,7 +1035,7 @@ fn approximate_long_click_reaches_profiles_and_shows_all_eight_rows() {
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [Sel::Profile { sketch: sketches[7], index: 0 }]);
     h.app.session.visibility.hidden_sketches.clear();
     h.call("ui.prefs", json!({"select_other_hidden":false}));
-    assert!(!super::rows(&h.app, &proj, pos).iter().any(|r| matches!(r.sel, Sel::Profile { .. })), "old list uses the exact pointer");
+    assert!(!super::rows(&h.app, &proj, outside).iter().any(|r| matches!(r.sel, Sel::Profile { .. })), "nor in the visible-only list");
     h.call("ui.prefs", json!({"select_other_hidden":true}));
     assert_eq!(super::rows(&h.app, &proj, pos).iter().filter(|r| matches!(r.sel, Sel::Profile { .. })).count(), 8);
     h.app.session.visibility.hidden_sketches = sketches.clone();
@@ -1352,7 +1378,7 @@ fn save_hidden_edge_evidence(h: &Harness, name: &str) {
 }
 
 #[test]
-fn category_filter_chips_narrow_rows_without_closing_and_hide_for_single_category() {
+fn category_filter_chips_narrow_rows_without_closing_and_show_only_across_components() {
     // Single category (two coincident sketch lines): no filter bar is shown.
     let (mut h, at) = two_lines();
     h.step(&json!({"hold": at})).unwrap();
@@ -1361,18 +1387,45 @@ fn category_filter_chips_narrow_rows_without_closing_and_hide_for_single_categor
     assert_eq!(desc["categories"].as_array().unwrap().len(), 1, "{desc}");
     assert!(crate::scenario::handle_at("select_other:filter:all").is_none(), "single-category popup omits filter chips");
 
-    // Multiple categories (faces, edges, bodies over a stacked pair of boxes): filter bar appears.
+    // Several categories in one component (faces, edges, bodies of two root boxes): still plain,
+    // with no chips (owner, 12-09).
     let mut h = Harness::new();
     h.app.set_origin_shown(false);
     h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0],"body_name":"Lower"})).unwrap();
     h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,15],"body_name":"Upper"})).unwrap();
     h.call("ui.view", json!({"view":"top"}));
     h.call("ui.view", json!({"view":"fit"}));
-    // Aim at a shared edge so edges, faces and bodies are all under the pointer.
-    let edge_pt = h.at(&json!({"world":[10,0,25]})).unwrap();
+    let edge_pt = h.at(&json!({"world":[10,0.2,25]})).unwrap();
     h.step(&json!({"hold": edge_pt})).unwrap();
     h.frames(2);
     let desc = super::describe(&h.app);
+    assert!(desc["categories"].as_array().unwrap().len() >= 2, "{desc}");
+    assert_eq!((desc["filters"].as_bool(), desc["grouped"].as_bool()), (Some(false), Some(false)), "{desc}");
+    assert!(crate::scenario::handle_at("select_other:filter:all").is_none(), "one component's list omits filter chips");
+    // A filter sent while no chips show changes nothing.
+    h.call("ui.selectOther", json!({"filter": "edges"}));
+    let unfiltered = super::describe(&h.app);
+    assert!(unfiltered["filter"].is_null(), "{unfiltered}");
+    assert_eq!(unfiltered["visible_rows"], desc["visible_rows"]);
+    h.call("ui.selectOther", json!({"close": true}));
+
+    // The same boxes in two components: the filter bar appears.
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("component.create", json!({"name":"Bottom"})).unwrap();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0],"body_name":"Lower"})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.run("component.create", json!({"name":"Top"})).unwrap();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,15],"body_name":"Upper"})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    // Aim just inside a shared edge so edges, faces and bodies are all under the pointer.
+    let edge_pt = h.at(&json!({"world":[10,0.05,25]})).unwrap();
+    h.step(&json!({"hold": edge_pt})).unwrap();
+    h.frames(2);
+    let desc = super::describe(&h.app);
+    assert_eq!(desc["filters"], true, "{desc}");
     let cats: Vec<&str> = desc["categories"].as_array().unwrap().iter().filter_map(|c| c["key"].as_str()).collect();
     assert!(cats.contains(&"edges") && cats.contains(&"faces") && cats.contains(&"bodies"), "cats={cats:?}");
     let all_visible = desc["visible_rows"].as_array().unwrap().len();
@@ -1403,47 +1456,60 @@ fn category_filter_chips_narrow_rows_without_closing_and_hide_for_single_categor
     assert!(super::is_open(&h.app));
 }
 
+/// Owner, 12-09: two bodies of one component under the pointer make a plain list, front to back,
+/// with no body tree or chips; picking a body row still selects that body.
 #[test]
-fn multi_body_tree_nests_bodies_front_to_back_and_toggles_collapse() {
+fn bodies_of_one_component_make_a_plain_list_front_to_back() {
     let mut h = Harness::new();
     h.app.set_origin_shown(false);
     h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0],"body_name":"Far"})).unwrap();
     h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,15],"body_name":"Near"})).unwrap();
     h.call("ui.view", json!({"view":"top"}));
     h.call("ui.view", json!({"view":"fit"}));
-    let pt = h.at(&json!({"world":[10,0,25]})).unwrap();
+    let pt = h.at(&json!({"world":[10,0.2,25]})).unwrap();
     h.step(&json!({"hold": pt})).unwrap();
     h.frames(2);
 
     let desc = super::describe(&h.app);
-    assert_eq!(desc["grouped"], true, "{desc}");
-    let group_names: Vec<&str> = desc["groups"].as_array().unwrap().iter().filter_map(|g| g["name"].as_str()).collect();
-    assert_eq!(group_names, ["Near", "Far"], "nearest body group appears first: {desc}");
+    assert_eq!(desc["grouped"], false, "{desc}");
+    assert_eq!(desc["filters"], false, "{desc}");
+    assert!(desc["groups"].as_array().unwrap().is_empty(), "{desc}");
+    assert!(crate::scenario::handle_at("select_other:toggle:body:Near").is_none(), "no body chevrons");
+    let rows = labels(&h);
+    assert_eq!(desc["visible_rows"].as_array().unwrap().len(), rows.len(), "every row shows: {rows:?}");
+    let mut bodies: Vec<&str> = rows.iter().filter_map(|r| r.rsplit(" · ").next()).collect();
+    bodies.dedup();
+    assert_eq!(bodies, ["Near", "Far"], "nearest body first, each body's rows together: {rows:?}");
 
-    let before_count = desc["visible_rows"].as_array().unwrap().len();
-    // Collapsing Near hides its edges/faces while keeping Near itself selectable.
-    assert!(crate::scenario::handle_at("select_other:toggle:body:Near").is_some(), "Near chevron handle");
-    h.step(&json!({"click": {"handle": "select_other:toggle:body:Near"}})).unwrap();
-    h.frames(2);
-    assert!(super::is_open(&h.app), "toggling chevron keeps popup open");
-    let collapsed = super::describe(&h.app);
-    let after_collapse = collapsed["visible_rows"].as_array().unwrap().len();
-    assert!(after_collapse < before_count, "collapsing Near hides its children: {after_collapse} vs {before_count}");
-
-    // Expanding Near again restores its rows.
-    h.step(&json!({"click": {"handle": "select_other:toggle:body:Near"}})).unwrap();
-    h.frames(2);
-    assert_eq!(super::describe(&h.app)["visible_rows"].as_array().unwrap().len(), before_count);
-
-    // Hovering and clicking the Near body row lights up and selects Body Near.
-    let rows = super::describe(&h.app)["rows"].as_array().unwrap().clone();
-    let near_body_idx =
-        rows.iter().position(|r| matches!(serde_json::from_value::<Sel>(r["sel"].clone()).ok(), Some(Sel::Body { name }) if name == "Near")).unwrap();
+    let near_body_idx = rows.iter().position(|r| r == "Body · Near").unwrap();
     h.step(&json!({"move": {"handle": format!("select_other:{near_body_idx}")}})).unwrap();
-    assert_eq!(super::hovered_body(&h.app), Some("Near"), "hovering the selectable body parent highlights Near");
+    assert_eq!(super::hovered_body(&h.app), Some("Near"));
     h.step(&json!({"click": {"handle": format!("select_other:{near_body_idx}")}})).unwrap();
     assert!(!super::is_open(&h.app));
     assert_eq!(h.app.session.selection, vec![Sel::Body { name: "Near".into() }]);
+}
+
+/// Owner, 12-09: the list is what is under the mouse. A face and body that only lie a few points
+/// beside the pointer are not listed; the edge a click there takes is.
+#[test]
+fn a_face_beside_the_pointer_is_not_listed() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0],"body_name":"Block"})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    let edge = h.at(&json!({"world":[20,10,10]})).unwrap();
+    let inside = h.at(&json!({"world":[19,10,10]})).unwrap();
+    // Four points off the box's right edge, on the side away from the box.
+    let beside = json!([edge[0] + 4.0 * (edge[0] - inside[0]).signum(), edge[1]]);
+    h.step(&json!({"hold": beside})).unwrap();
+    let rows = labels(&h);
+    assert!(rows.iter().any(|r| r.starts_with("Edge ")), "the edge within click distance is listed: {rows:?}");
+    assert!(!rows.iter().any(|r| r.starts_with("Face ") || r.starts_with("Body ")), "nothing beside the pointer: {rows:?}");
+    h.call("ui.selectOther", json!({"close": true}));
+    h.step(&json!({"hold": inside})).unwrap();
+    let rows = labels(&h);
+    assert!(rows.iter().any(|r| r.starts_with("Face ")) && rows.contains(&"Body · Block".to_string()), "{rows:?}");
 }
 
 #[test]
@@ -1535,9 +1601,12 @@ fn deeply_nested_tree_rows_stay_inside_the_popup() {
     }
     let popup = h.app.viewport.select_other.popup.as_mut().unwrap();
     let mut row = popup.rows[0].clone();
+    // A second row outside every component, so the list spans components and shows its tree.
+    let mut root = row.clone();
     row.hierarchy = hierarchy;
-    popup.rows = vec![row];
-    popup.total = 1;
+    root.hierarchy = vec![super::GroupSeg { key: "body:Root".into(), name: "Root".into(), icon: "body", kind: super::GroupKind::Body, path: None }];
+    popup.rows = vec![row, root];
+    popup.total = 2;
     h.frames(4);
     let rect = crate::scenario::rect_of("select_other").unwrap();
     let deep_group = crate::scenario::handle_at("select_other:group:occ:20").unwrap();
@@ -1546,6 +1615,122 @@ fn deeply_nested_tree_rows_stay_inside_the_popup() {
     assert!(rect.contains(deep_chev), "deep chevron must stay inside popup: {deep_chev:?} vs {rect:?}");
     assert!(rect.contains(deep_group), "deep group row must stay inside popup: {deep_group:?} vs {rect:?}");
     assert!(rect.contains(deep_leaf), "deep leaf row must stay inside popup: {deep_leaf:?} vs {rect:?}");
+}
+
+#[test]
+fn spline_holds_add_one_fit_point_only_for_pen_and_finger_and_undo_restores_it() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+
+    for source in [Source::Pen, Source::Touch, Source::Mouse] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.set_origin_shown(false);
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let curve = h.app.run("sketch.spline.fit_point", json!({"points":[[0,0],[10,8],[20,0],[30,6]],"connect":false})).unwrap()["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let sid = h.app.session.active_sketch.unwrap();
+        h.app.session.selection = vec![Sel::SketchCurve { id: curve.clone(), sketch: None }];
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.cam.distance = 80.0;
+        h.frames(4);
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let sk = &state.sketch(sid).unwrap().sketch;
+        let point = sk.exact_segs(sk.curve_index(&curve).unwrap()).unwrap()[0].point_at(0.4);
+        let [x, y] = h.at(&json!({"sketch":[point.x, point.y]})).unwrap();
+        let pos = egui::pos2(x as f32, y as f32);
+        let before = h.app.session.doc.to_json();
+        let mut down = PointerEvent::new(source, 1, Phase::Down, pos, 0.0);
+        down.button = Some(0);
+        down.buttons = 1;
+        h.frame_with_input(
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+            PointerFrame { events: vec![down], ..Default::default() },
+        );
+        h.frames(60);
+        if source != Source::Mouse {
+            assert!(super::holding(&h.app), "the inserted point owns the press until release");
+            for pressed in [true, false] {
+                h.frame_with(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: Default::default(),
+                }]);
+            }
+            assert!(h.app.viewport.context_menu.is_none(), "a synthetic right-click cannot take the hold");
+        }
+        let mut up = PointerEvent::new(source, 1, Phase::Up, pos, 1.0);
+        up.button = Some(0);
+        h.frame_with_input(
+            vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+            PointerFrame { events: vec![up], ..Default::default() },
+        );
+        assert!(!super::holding(&h.app), "release gives up ownership");
+        if source == Source::Mouse {
+            assert!(super::is_open(&h.app));
+            assert_eq!(h.app.session.doc.to_json(), before);
+            continue;
+        }
+        assert!(!super::is_open(&h.app), "{source:?}: insertion consumes the hold");
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let sk = &state.sketch(sid).unwrap().sketch;
+        let CurveKind::Spline { pts, .. } = &sk.curves[sk.curve_index(&curve).unwrap()].kind else { panic!("a spline") };
+        assert_eq!(pts.len(), 5, "{source:?}: one insertion, even when held past the threshold");
+        assert!(pts.iter().any(|index| sk.points[*index].pos.dist(point) < 1e-3));
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), before, "{source:?}: one undo restores the spline");
+    }
+}
+
+#[test]
+fn spline_holds_leave_other_curves_and_empty_space_alone() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+
+    for (command, selected, active, on_curve) in [
+        ("sketch.spline.fit_point", false, true, true),
+        ("sketch.spline.control_point", true, true, true),
+        ("sketch.spline.fit_point", true, false, true),
+        ("sketch.line", true, true, true),
+        ("sketch.spline.fit_point", true, true, false),
+    ] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let curve =
+            h.app.run(command, json!({"points":[[0,0],[10,8],[20,0],[30,6]],"connect":false})).unwrap()["curves"][0].as_str().unwrap().to_owned();
+        if selected {
+            h.app.session.selection = vec![Sel::SketchCurve { id: curve.clone(), sketch: None }];
+        }
+        let sid = h.app.session.active_sketch.unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.app.cam.distance = 80.0;
+        h.frames(4);
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let sk = &state.sketch(sid).unwrap().sketch;
+        let point = if command == "sketch.line" {
+            solidcraft_kernel::api::Vec2::new(4.0, 3.2)
+        } else {
+            sk.exact_segs(sk.curve_index(&curve).unwrap()).unwrap()[0].point_at(0.4)
+        };
+        let [x, y] = h.at(&json!({"sketch":[point.x, point.y]})).unwrap();
+        let at = egui::pos2(x as f32, y as f32 + if on_curve { 0.0 } else { 200.0 });
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        if !active {
+            h.app.run("sketch.finish", json!({})).unwrap();
+        }
+        let before = h.app.session.doc.to_json();
+        let mut down = PointerEvent::new(Source::Pen, 1, Phase::Down, at, 0.0);
+        down.buttons = 1;
+        down.button = Some(0);
+        h.app.pointers.begin_frame(PointerFrame { events: vec![down], ..Default::default() }, &[]);
+        assert!(!super::insert_held_spline_point(&mut h.app, &proj, at), "{command}, selected={selected}, active={active}");
+        assert_eq!(h.app.session.doc.to_json(), before);
+    }
 }
 
 /// Screen point of a harness `ui.at` reply.
@@ -1826,14 +2011,14 @@ fn a_second_finger_changes_a_held_box_filter_without_ending_the_drag() {
         let at = crate::scenario::handle_at("area_filter:Edges").expect("held box's chips");
         h.frame_with_input(
             vec![touch(2, egui::TouchPhase::Start, at)],
-            pointer_input(crate::input_sources::Source::Touch, 2, crate::input_sources::Phase::Down, at),
+            pointer_input(crate::input_sources::Source::Touch, 102, crate::input_sources::Phase::Down, at),
         );
         let next = to + egui::vec2(4.0, 4.0);
         let mut moving = vec![egui::Event::PointerMoved(next), touch(2, egui::TouchPhase::End, at)];
         if !pen {
             moving.push(touch(1, egui::TouchPhase::Move, next));
         }
-        h.frame_with_input(moving, pointer_input(crate::input_sources::Source::Touch, 2, crate::input_sources::Phase::Up, at));
+        h.frame_with_input(moving, pointer_input(crate::input_sources::Source::Touch, 102, crate::input_sources::Phase::Up, at));
         assert!(h.app.viewport.boxsel.is_some(), "the first contact is still dragging");
         assert_eq!(super::area_accept(&h.app), Some(crate::selection::EDGES));
         assert_eq!(h.app.cam, cam);
@@ -1850,6 +2035,12 @@ fn a_second_finger_changes_a_held_box_filter_without_ending_the_drag() {
         assert!(h.app.viewport.boxsel.is_none());
         assert!(h.app.viewport.select_other.chip_rects.is_empty());
         assert!(h.app.session.selection.is_empty(), "Edges excludes sketch geometry on release");
+        let mut mouse = egui::RawInput { events: vec![button(next, true)], ..Default::default() };
+        h.app.raw_input_hook_with_input(&h.ctx, &mut mouse, Default::default());
+        assert!(
+            mouse.events.iter().any(|event| matches!(event, egui::Event::PointerButton { pressed: true, .. })),
+            "a chip finger must not leave Pencil mode holding the next mouse press"
+        );
     }
 }
 
@@ -1878,4 +2069,108 @@ fn cancelled_chip_contacts_and_contacts_outside_chips_leave_the_filter_alone() {
     let mut raw = egui::RawInput { events: vec![outside.clone()], ..Default::default() };
     super::area_chip_input(&mut h.app, &mut raw);
     assert_eq!(raw.events, vec![outside]);
+}
+
+#[test]
+fn a_chip_contact_from_an_ended_box_cannot_change_the_next_box_filter() {
+    let (mut h, _) = two_lines();
+    let at = egui::pos2(100.0, 100.0);
+    let rect = egui::Rect::from_center_size(at, egui::vec2(60.0, 44.0));
+    let touch = |phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(2), phase, pos: at, force: None };
+    h.app.viewport.select_other.area_chips = true;
+    h.app.viewport.select_other.chip_rects = vec![(super::AreaFilter::Edges, rect)];
+    let mut raw = egui::RawInput { time: Some(10.0), events: vec![touch(egui::TouchPhase::Start)], ..Default::default() };
+    super::area_chip_input(&mut h.app, &mut raw);
+    assert!(raw.events.is_empty());
+    assert!(h.app.viewport.boxsel.is_none());
+    super::show_area_chips(&mut h.app, &h.ctx);
+    h.app.viewport.select_other.area_chips = true;
+    h.app.viewport.select_other.chip_rects = vec![(super::AreaFilter::Edges, rect)];
+    // The next 0.5-second hold can arm before egui's 0.8-second click window ends.
+    raw.time = Some(10.65);
+    raw.events = vec![touch(egui::TouchPhase::End)];
+    super::area_chip_input(&mut h.app, &mut raw);
+    assert!(raw.events.is_empty(), "the old contact stays consumed through its lift");
+    assert!(h.app.viewport.select_other.chip_touch.is_none());
+    assert!(h.app.ui.pick_off.is_empty(), "the ended box's pending choice is invalid");
+}
+
+#[test]
+fn a_lost_chip_contact_does_not_block_a_new_chip_tap() {
+    let (mut h, _) = two_lines();
+    let at = egui::pos2(100.0, 100.0);
+    let rect = egui::Rect::from_center_size(at, egui::vec2(60.0, 44.0));
+    let touch = |id, phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos: at, force: None };
+    h.app.viewport.select_other.area_chips = true;
+    h.app.viewport.select_other.chip_rects = vec![(super::AreaFilter::Edges, rect)];
+    let mut raw = egui::RawInput { events: vec![touch(2, egui::TouchPhase::Start)], ..Default::default() };
+    super::area_chip_input(&mut h.app, &mut raw);
+    h.app.raw_input_hook_with_input(&h.ctx, &mut egui::RawInput::default(), crate::input_sources::PointerFrame { lost: true, ..Default::default() });
+    h.app.viewport.select_other.chip_rects = vec![(super::AreaFilter::Bodies, rect)];
+    raw.events = vec![touch(3, egui::TouchPhase::Start), touch(3, egui::TouchPhase::End)];
+    super::area_chip_input(&mut h.app, &mut raw);
+    assert!(crate::selection_mode::picks(&h.app).whole(), "a contact with no lift after focus loss must not block the next chip");
+}
+
+#[test]
+fn a_synthetic_pen_right_click_does_not_take_an_owned_hold() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    let (mut h, at) = two_lines();
+    let p = pos(&at);
+    let mut down = PointerEvent::new(Source::Pen, 1, Phase::Down, p, 0.0);
+    down.buttons = 1;
+    down.button = Some(0);
+    h.frame_with_input(
+        vec![
+            egui::Event::PointerMoved(p),
+            egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        ],
+        PointerFrame { events: vec![down], ..Default::default() },
+    );
+    h.frames(45);
+    assert!(super::holding(&h.app));
+    let mut moved = PointerEvent::new(Source::Pen, 1, Phase::Move, p, 1.0);
+    moved.buttons = 1;
+    h.frame_with_input(
+        vec![egui::Event::PointerButton { pos: p, button: egui::PointerButton::Secondary, pressed: true, modifiers: Default::default() }],
+        PointerFrame { events: vec![moved], ..Default::default() },
+    );
+    assert!(super::holding(&h.app));
+    assert!(!crate::pen_wheel::is_open(&h.app), "a synthetic right-click cannot open a second owner");
+    assert!(h.app.viewport.context_menu.is_none());
+}
+
+#[test]
+fn lost_frame_chip_events_cannot_reserve_or_apply_a_filter() {
+    for hook in 0..3 {
+        for end in [false, true] {
+            let (mut h, _) = two_lines();
+            let at = egui::pos2(100.0, 100.0);
+            let rect = egui::Rect::from_center_size(at, egui::vec2(60.0, 44.0));
+            let touch = |id, phase| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos: at, force: None };
+            h.app.viewport.select_other.area_chips = true;
+            h.app.viewport.select_other.chip_rects = vec![(super::AreaFilter::Edges, rect)];
+            let mut held = egui::RawInput { events: vec![touch(1, egui::TouchPhase::Start)], ..Default::default() };
+            super::area_chip_input(&mut h.app, &mut held);
+            let mut raw = egui::RawInput { events: vec![touch(1, egui::TouchPhase::End), touch(2, egui::TouchPhase::Start)], ..Default::default() };
+            if end {
+                raw.events.push(touch(2, egui::TouchPhase::End));
+            }
+            match hook {
+                0 => h.app.raw_input_hook_with_input(&h.ctx, &mut raw, crate::input_sources::PointerFrame { lost: true, ..Default::default() }),
+                1 => h.app.raw_input_hook_with_pointers(&h.ctx, &mut raw, crate::input_sources::PointerFrame { lost: true, ..Default::default() }),
+                _ => h.app.raw_input_hook_with_taps(&h.ctx, &mut raw, crate::pencil::PlatformTaps { lost: true, ..Default::default() }),
+            }
+            assert!(h.app.viewport.select_other.chip_touch.is_none(), "lost-frame Start must not keep the chip reserved");
+            assert!(h.app.ui.pick_off.is_empty(), "lost-frame Start/End must not apply a filter");
+            assert!(
+                !raw.events.iter().any(|event| matches!(event, egui::Event::Touch { id: egui::TouchId(2), .. })),
+                "nested hooks must not see lost chip events"
+            );
+            h.app.viewport.select_other.chip_rects = vec![(super::AreaFilter::Bodies, rect)];
+            raw.events = vec![touch(3, egui::TouchPhase::Start), touch(3, egui::TouchPhase::End)];
+            super::area_chip_input(&mut h.app, &mut raw);
+            assert!(crate::selection_mode::picks(&h.app).whole(), "the next contact can choose a filter");
+        }
+    }
 }

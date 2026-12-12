@@ -326,7 +326,7 @@ impl Query {
             );
             if matches!(edge, [59, 75] | [157, 158] | [155, 158]) {
                 for depth in [4_i32, 12, 20, 24] {
-                    let width = 0.5_f64.powi(depth);
+                    let width = cad_geom::det::powi(0.5, depth);
                     for start in [0.0, 0.5, 1.0 - width] {
                         let restriction = solidcraft_engine::geom::bspline::bezier_segment(controls, start, start + width);
                         let detail = restriction.map_or_else(|error| error.to_string(), |controls| self.visibility.certificate_diagnostic(&controls));
@@ -595,7 +595,8 @@ mod tests {
     }
 
     fn primitive_region_matrix(ui_default_tolerance: bool) {
-        use solidcraft_engine::{doc::forms::Definition, geom::subdivision::primitives::Parameters};
+        use solidcraft_engine::doc::forms::Definition;
+        use solidcraft_feature_forms::primitives::Parameters;
         let mut failures = Vec::new();
         for kind in ["box", "plane", "quadball", "sphere", "cylinder", "torus", "tube", "pipe"] {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

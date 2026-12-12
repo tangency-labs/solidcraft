@@ -9,20 +9,24 @@
 //! the edge's exact pcurve in that face (the use's own pcurve, so a seam a face meets itself
 //! across is the same test with its two pcurves), turned by the side the shell uses the face on.
 //! The edge is smooth when the normals agree within [`ANGLE`] and the curvatures within [`BEND`]
-//! at every station; it is a crease where the normals differ by more than the
-//! evaluation can account for anywhere (a crease far too small to see is both). Smoothness is
-//! display-only: the edge keeps its identity, stays pickable and stays in the wireframe, and its
-//! faces stay apart (pieces of one surface are [`crate::topo::seam_flags`]'s business). Unknown
-//! geometry (a station that does not evaluate) keeps its existing presentation.
+//! at every station and its faces are of one kind ([`one_kind`]: both analytic, or both
+//! freeform), so a G2 round's boundary on a plane or a cylinder stays drawn. It is a crease
+//! where the normals differ by more than the evaluation can account for anywhere (a crease far
+//! too small to see is both). Smoothness is display-only: the edge keeps its identity, stays
+//! pickable and stays in the wireframe, and its faces stay apart (pieces of one surface are
+//! [`crate::topo::seam_flags`]'s business). Unknown geometry (a station that does not evaluate)
+//! keeps its existing presentation.
 //!
 //! A drawing view's tangent edges are wider ([`tangent_joins`]): every join whose faces meet
 //! with one tangent plane (G1) at every station, a fillet's boundary included, and never an
 //! authored split.
+use cad_geom::det::DetMath;
+use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
-use solidcore_record::brep::{Brep, Loop, Shell};
+use solidcore_record::brep::{Brep, Loop, Shell, Surface};
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 
 use crate::body::Body;
 
@@ -106,7 +110,7 @@ pub(crate) fn tangent_joins(body: &Body, mesh: &Mesh) -> Vec<bool> {
 
 /// A face ready to evaluate: its surface and the sign that turns the natural normal outward.
 struct FaceEval {
-    surface: SurfaceEval,
+    surface: ExactSurface,
     side: f64,
 }
 
@@ -128,7 +132,7 @@ fn face_evals(record: &Brep) -> Vec<Option<FaceEval>> {
         .iter()
         .zip(forward)
         .map(|(face, forward)| {
-            let surface = SurfaceEval::new(face.parameters()).ok()?;
+            let surface = ExactSurface::new(face.parameters()).ok()?;
             Some(FaceEval { surface, side: if forward? { 1.0 } else { -1.0 } })
         })
         .collect()
@@ -207,7 +211,7 @@ fn join(record: &Brep, faces: &[Option<FaceEval>], e: usize, length: f64, work: 
     if !(t0.is_finite() && t1.is_finite() && t0 < t1 && edge.tolerance.is_finite() && edge.tolerance >= 0.) {
         return unknown;
     }
-    let curve = CurveEval::new(edge.parameters()).ok();
+    let curve = ExactCurve::read(edge.parameters()).ok();
     let (mut measured, mut smooth, mut crease, mut tangent) = (false, true, false, true);
     // The middles of the spans, then the two ends (`true`: an end, skipped where it says nothing).
     let middles = (0..STATIONS).map(|k| (t0 + (t1 - t0) * (k as f64 + 0.5) / STATIONS as f64, false));
@@ -222,7 +226,7 @@ fn join(record: &Brep, faces: &[Option<FaceEval>], e: usize, length: f64, work: 
             None if end => continue,
             None => return unknown,
         };
-        let angle = sa.normal.cross(sb.normal).len().atan2(sa.normal.dot(sb.normal));
+        let angle = sa.normal.cross(sb.normal).len().det_atan2(sa.normal.dot(sb.normal));
         if !angle.is_finite() {
             return unknown;
         }
@@ -252,6 +256,30 @@ fn same_bend(a: &Station, b: &Station, along: Option<Vec3>, length: f64) -> bool
     let (Some(ka), Some(kb)) = (a.across(w), b.across(w)) else { return false };
     let scale = ka.abs().max(kb.abs()).max(1. / length);
     (ka - kb).abs() <= BEND * scale
+}
+
+/// Are the faces at edge `e` of one kind: both analytic (plane, cylinder, cone, sphere, torus)
+/// or both freeform? Pieces of one smooth surface are (a sphere's or a cylinder's seam, the spans
+/// of one sweep or spline). A freeform face meeting an analytic one with G2 is a curvature-
+/// continuous round or loft ending on the part's own faces: a feature line, drawn.
+fn one_kind(record: &Brep, e: usize) -> bool {
+    let analytic = |face: u32| {
+        record.faces.get(face as usize).map(|f| {
+            matches!(
+                f.surface,
+                Surface::Plane { .. }
+                    | Surface::PlaneThrough { .. }
+                    | Surface::Cylinder { .. }
+                    | Surface::Cone { .. }
+                    | Surface::Sphere { .. }
+                    | Surface::Torus { .. }
+                    | Surface::BallPatch { .. }
+            )
+        })
+    };
+    let Some(edge) = record.edges.get(e) else { return true };
+    let kinds: Vec<Option<bool>> = edge.uses.iter().map(|u| analytic(u.face)).collect();
+    kinds.windows(2).all(|w| matches!(w, [Some(a), Some(b)] if a == b))
 }
 
 /// Does the mesh's edge `e` bound the faces the record's edge `e` is used by? A mesh that says
@@ -300,7 +328,7 @@ fn classify(body: &Body, mesh: &Mesh, mut work: usize) -> Flags {
             let length: f64 = line.windows(2).map(|w| if let [a, b] = w { a.dist(*b) } else { 0. }).sum();
             let Join { smooth: g2, crease, tangent } =
                 if length > 0. && length.is_finite() { join(&rec, &faces, current, length, &mut work) } else { Join::default() };
-            if let (true, Some(flag)) = (g2, smooth.get_mut(current)) {
+            if let (true, Some(flag)) = (g2 && one_kind(&rec, current), smooth.get_mut(current)) {
                 *flag = true;
             }
             if let (true, Some(flag)) = (tangent, tangent_joins.get_mut(current)) {
@@ -330,7 +358,7 @@ fn whole_joins(record: &Brep, measured: &[usize], smooth: &mut [bool], mut work:
     let mut ends: std::collections::HashMap<u32, Vec<(usize, Vec<u32>, Vec3)>> = std::collections::HashMap::new();
     for &e in measured {
         let Some(edge) = record.edges.get(e) else { continue };
-        let Some(curve) = CurveEval::new(edge.parameters()).ok() else { continue };
+        let Some(curve) = ExactCurve::read(edge.parameters()).ok() else { continue };
         let mut faces: Vec<u32> = edge.uses.iter().map(|u| u.face).collect();
         faces.sort_unstable();
         faces.dedup();
@@ -355,7 +383,7 @@ fn whole_joins(record: &Brep, measured: &[usize], smooth: &mut [bool], mut work:
         }
         i
     }
-    let cos = ANGLE.cos();
+    let cos = ANGLE.det_cos();
     'vertices: for at in ends.values() {
         for (i, (a, fa, da)) in at.iter().enumerate() {
             for (b, fb, db) in at.iter().skip(i + 1) {
@@ -389,14 +417,15 @@ fn whole_joins(record: &Brep, measured: &[usize], smooth: &mut [bool], mut work:
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcore_record::brep::Surface;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 
     fn circle(radius: f64, count: usize) -> Loop2 {
         let step = std::f64::consts::TAU / count as f64;
-        let k = 4. / 3. * (step / 4.).tan() * radius;
-        let point = |angle: f64| Vec2::new(angle.cos(), angle.sin()) * radius;
-        let tangent = |angle: f64| Vec2::new(-angle.sin(), angle.cos()) * k;
+        let k = 4. / 3. * (step / 4.).det_tan() * radius;
+        let point = |angle: f64| Vec2::new(angle.det_cos(), angle.det_sin()) * radius;
+        let tangent = |angle: f64| Vec2::new(-angle.det_sin(), angle.det_cos()) * k;
         Loop2 {
             segs: (0..count)
                 .map(|i| {
@@ -525,7 +554,7 @@ mod tests {
     fn creased(degrees: f64) -> (Body, Mesh, usize) {
         let mut outer = circle(10., 8);
         if let Seg2::Cubic { p0, p1, .. } = &mut outer.segs[0] {
-            p1.x += (p1.y - p0.y) * degrees.to_radians().tan();
+            p1.x += (p1.y - p0.y) * degrees.to_radians().det_tan();
         }
         let body = crate::extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0., 3.).unwrap().remove(0);
         let mesh = body.mesh(&crate::MeshTolerance::chord(0.02)).unwrap();
@@ -623,7 +652,7 @@ mod tests {
         let uprights = |n: usize| {
             let at = |k: usize| {
                 let a = std::f64::consts::TAU * k as f64 / n as f64;
-                Vec2::new(20. * a.cos(), 20. * a.sin())
+                Vec2::new(20. * a.det_cos(), 20. * a.det_sin())
             };
             let outer = Loop2::polygon(&(0..n).map(at).collect::<Vec<_>>());
             let body = crate::extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0., 3.).unwrap().remove(0);
@@ -672,10 +701,72 @@ mod tests {
         }
     }
 
+    /// A tube's outer top rim rounded with a curvature-continuous (G2) fillet: the round meets
+    /// the top face and the outer wall with one curvature across (none), so both joins are G2,
+    /// but there the round's surface ends on the part's own faces: they are not pieces of one
+    /// surface, and are drawn as a plain round's are.
+    #[test]
+    fn a_g2_rounds_boundaries_on_a_tube_are_drawn() {
+        let region = Region2 { outer: Loop2::circle(Vec2::ZERO, 10.), holes: vec![Loop2::circle(Vec2::ZERO, 7.).reversed()] };
+        let tube = crate::extrude(&Plane::XY, &[region], 0., 12.).unwrap().remove(0);
+        let rim = [Vec3::new(10., 0., 12.)];
+        for (name, rounded) in [("g2", crate::fillet_g2(&tube, &rim, 1.5).unwrap()), ("round", crate::fillet(&tube, &rim, 1.5).unwrap())] {
+            let mesh = rounded.mesh(&crate::MeshTolerance::chord(0.02)).unwrap();
+            let rec = crate::native::brep_record(&rounded).unwrap();
+            let round: Vec<u32> = (0..rec.faces.len() as u32)
+                .filter(|f| {
+                    !matches!(rec.faces[*f as usize].surface, Surface::Plane { .. } | Surface::PlaneThrough { .. } | Surface::Cylinder { .. })
+                })
+                .collect();
+            assert!(!round.is_empty(), "{name}: the round's face");
+            let boundaries: Vec<usize> = (0..mesh.edges.len())
+                .filter(|e| {
+                    let fs = &mesh.edge_faces[*e];
+                    fs.len() == 2 && fs.iter().any(|f| round.contains(f)) && fs.iter().any(|f| !round.contains(f))
+                })
+                .collect();
+            assert!(boundaries.len() >= 2, "{name}: the round ends on the top face and on the outer wall: {boundaries:?}");
+            for e in boundaries {
+                assert!(
+                    mesh.shaded_edge_visible(e) && mesh.edge_pickable(e),
+                    "{name}: boundary {e} is drawn (smooth: {:?})",
+                    mesh.smooth_edges.get(e)
+                );
+            }
+        }
+    }
+
+    /// A line running into a cubic with one tangent and one curvature (the cubic's first three
+    /// control points are collinear), extruded: the side faces are a plane and a freeform face
+    /// that meet with G2. They are of two kinds, so the join is drawn, as a G1 one always was.
+    #[test]
+    fn a_g2_line_to_spline_join_is_drawn() {
+        let (a, b, c, d) = (Vec2::ZERO, Vec2::new(20., 0.), Vec2::new(30., 10.), Vec2::new(0., 10.));
+        let outer = Loop2 {
+            segs: vec![
+                Seg2::Line { a, b },
+                Seg2::Cubic { p0: b, p1: Vec2::new(24., 0.), p2: Vec2::new(28., 0.), p3: c },
+                Seg2::Line { a: c, b: d },
+                Seg2::Line { a: d, b: a },
+            ],
+        };
+        let body = crate::extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0., 5.).unwrap().remove(0);
+        let mesh = body.mesh(&crate::MeshTolerance::chord(0.02)).unwrap();
+        let joins: Vec<usize> = (0..mesh.edges.len())
+            .filter(|&i| {
+                let line = &mesh.edges[i];
+                line.first().zip(line.last()).is_some_and(|(p, q)| (p.x - 20.).abs() < 1e-6 && p.y.abs() < 1e-6 && (p.z - q.z).abs() > 4.9)
+            })
+            .collect();
+        assert_eq!(joins.len(), 1, "the one upright edge where the line meets the spline");
+        let i = joins[0];
+        assert!(!mesh.sharp_edges[i] && mesh.shaded_edge_visible(i) && mesh.edge_pickable(i), "edge {i}: G2 across two kinds is drawn");
+    }
+
     #[test]
     fn a_degenerate_normal_says_nothing() {
         let face = FaceEval {
-            surface: SurfaceEval::new(&Surface::Sphere {
+            surface: ExactSurface::new(&Surface::Sphere {
                 frame: solidcore_record::brep::Frame { origin: [0.; 3], x_axis: [1., 0., 0.], y_axis: [0., 1., 0.] },
                 radius: 2.,
             })

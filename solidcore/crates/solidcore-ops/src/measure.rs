@@ -31,6 +31,7 @@ use solidcore::query::api_queries::{
     edge_face_gap_samples, edge_trim_gap_bound, face_internal_point, face_normal_at_edge,
 };
 use solidcore::query::brep::{BrepClassifier, BrepQuery, LazyBrep, LiveBrepObjects, Ray};
+use solidcore::query::circle_edge;
 use solidcore::query::face::p1 as face_p1;
 use solidcore::query::face_normal_angle::normal_angle_interval;
 use solidcore::topology::brep::mirror::transform_matrix;
@@ -69,6 +70,7 @@ impl Answer for Vec<Result<PointClass>> {}
 impl Answer for Vec<Result<PointLocation>> {}
 impl Answer for Vec<f64> {}
 impl Answer for Vec<(usize, [f64; 3])> {}
+impl Answer for Vec<[[f64; 3]; 2]> {}
 impl Answer for Vec<solidcore::query::FaceLineHit> {}
 
 /// A kernel measure that has a read-only form, under one lock of the body
@@ -107,6 +109,17 @@ fn centroidal_properties(
         store: &store,
         key_of: &|_| ObjectKey(0),
     })
+}
+
+/// A circular edge with its axis out of the body ([`Body::rim_circle`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RimCircle {
+    /// The circle's centre.
+    pub center: [f64; 3],
+    /// The unit axis of the circle, pointing out of the body the edge bounds.
+    pub axis: [f64; 3],
+    /// The circle's radius.
+    pub radius: f64,
 }
 
 /// A planar face square to a direction ([`Body::face_square_level`]).
@@ -324,6 +337,31 @@ pub fn locate_points(
     points
         .iter()
         .map(|&p| locate(k, &mut classifier, tol, p))
+        .collect()
+}
+
+/// Like [`locate_points`], with each point carrying its own 3D zone tolerance (for example, a
+/// witness vertex of another operand whose vertex tolerance may be coarser than `b`'s). Each
+/// point is classified at the larger of its own tolerance and `b`'s zone tolerance, matching
+/// the intersection band between a vertex and `b`'s boundary.
+#[must_use]
+pub(crate) fn locate_points_with_tolerances(
+    k: &Kernel,
+    b: &Brep,
+    points: &[([f64; 3], f64)],
+) -> Vec<std::result::Result<Located, LocateFailure>> {
+    let body_tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let mut classifier = BrepClassifier::of_brep(b);
+    points
+        .iter()
+        .map(|&(p, tol)| {
+            let tol = if tol.is_finite() && tol > body_tol {
+                tol
+            } else {
+                body_tol
+            };
+            locate(k, &mut classifier, tol, p)
+        })
         .collect()
 }
 
@@ -1029,6 +1067,58 @@ impl Body {
         Ok((lo, hi))
     }
 
+    /// A box around the whole body, not tight (`SmBrep::CalculateBoundingBox`): the union of its
+    /// vertices and of its edges' and faces' own enclosing boxes, each grown by the entity's
+    /// tolerance, the box the ray tracer's grid is built on. No extremum is solved for it, so it
+    /// costs far less than [`Body::bounds`]; every point of the body lies inside it.
+    ///
+    /// # Errors
+    /// As [`Body::bounds`].
+    pub fn loose_bounds(&self) -> Result<([f64; 3], [f64; 3])> {
+        let x = read_body("loose_bounds", self, |k, b| brep_bounding_box(k, b, false))?;
+        let (lo, hi) = (array(x.min()), array(x.max()));
+        let finite = lo.iter().chain(&hi).all(|v| v.is_finite());
+        if !finite || lo.iter().zip(&hi).any(|(a, b)| a > b) {
+            return Err(Error::Status(crate::error::INVALID_INPUT));
+        }
+        Ok((lo, hi))
+    }
+
+    /// Which way a closed shell faces, told by a ray: `Some(true)` where the first face a ray
+    /// from outside [`Body::loose_bounds`] meets, inside the face (not at an edge or a vertex)
+    /// and clear of grazing it (`|n . d|` above `1e-3` past the normal's bound), faces against
+    /// the ray, so out of what the shell encloses; `Some(false)` where it faces along it. Up to
+    /// three skew rays at the box's middle; `None` where none tells. For a closed shell that
+    /// its faces use each edge of once each way round (so it faces out everywhere or nowhere),
+    /// the sign of the volume it encloses.
+    ///
+    /// # Errors
+    /// Those of [`Body::loose_bounds`] and [`Body::face_normal_at_point`]; a ray the kernel
+    /// cannot fire tells nothing.
+    pub fn faces_out_by_ray(&self, order: &Order) -> Result<Option<bool>> {
+        let (lo, hi) = self.loose_bounds()?;
+        let (lo, hi) = (point(lo)?, point(hi)?);
+        for i in 0..3 {
+            let Some((origin, dir)) = solidcore::math::skew_ray_at_box(lo, hi, i) else {
+                continue;
+            };
+            let Ok(Some(hit)) = self.fire_ray(order, array(origin), array(dir)) else {
+                continue;
+            };
+            let RayEntity::Face(face) = hit.entity else {
+                continue;
+            };
+            let at = solidcore::math::ray_point(origin, dir, hit.distance);
+            let Some(n) = self.face_normal_at_point(order, face, array(at))? else {
+                continue;
+            };
+            if let Some(out) = solidcore::math::faces_against_ray(point(n.value)?, n.bound, dir) {
+                return Ok(Some(out));
+            }
+        }
+        Ok(None)
+    }
+
     /// How far the body reaches along the normal of the plane through `origin` with axes `x`
     /// and `y` (`x × y` made unit), measured from that plane: the least and the greatest level
     /// of its points, `[low, high]`. A copy of the body is moved rigidly into the plane's own
@@ -1304,8 +1394,16 @@ impl Body {
         direction: [f64; 3],
     ) -> Result<Option<FaceRayHit>> {
         let ray = Ray::new(point(origin)?, point(direction)?).map_err(|_| Error::Argument)?;
-        let hit = with_body("face_hit_by_ray", self, |k, b| {
-            BrepQuery::of_brep(b).first_face_hit(k, b, ray)
+        // the B-rep cache the body keeps for its rays (#24499), shared with `fire_ray`, and
+        // the face caches its solves made: made once, not once a ray, while the body is as
+        // they were made from
+        // the B-rep lent copy on write: a ray whose solve makes no lazy edit (the trims and
+        // face caches already made) copies nothing
+        let hit = with_body_rays("face_hit_by_ray", self, |k, mut b, kept| {
+            let query = BrepQuery::of_brep(&b);
+            let (cache, faces) =
+                RayCache::kept_with_faces(kept, k, &b, query.effective_identity().keys)?;
+            query.first_face_hit_in(k, &mut b, cache, faces, ray)
         })?;
         let Some(hit) = hit else {
             return Ok(None);
@@ -1649,9 +1747,11 @@ impl Body {
     /// the body and kept with it for the next (#24499): a pick of one ray a call
     /// no longer makes it again each call. It is used again only while the body is as it was
     /// made from: a ray whose solve made UV trims or raised tolerances has the next ray make it
-    /// again, and any other change of the body drops it. Each call is otherwise as before: the
-    /// body's snapshot is taken first and put back when the ray fails, and a failure is
-    /// reported as any call's is.
+    /// again, and any other change of the body drops it. The body is lent copy on write
+    /// ([`Brep::with_rollback_on_write`](solidcore::Brep::with_rollback_on_write)): its
+    /// snapshot is taken at the solve's first lazy edit and put back when the ray fails, so a
+    /// ray whose solve and sectoring write nothing (a face hit once the face's trims and caches
+    /// are made) copies nothing; a failure is reported as any call's is.
     ///
     /// # Errors
     /// [`Error::Argument`] for a coordinate that is not finite, a direction of no length (both
@@ -1666,15 +1766,20 @@ impl Body {
     ) -> Result<Option<RayHit>> {
         let ray = Ray::new(point(origin)?, point(direction)?).map_err(|_| Error::Argument)?;
         let hit = with_body_rays("fire_ray", self, |k, b, kept| {
-            let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
-            let query = BrepQuery::of_brep(b);
+            // the B-rep lent copy on write, as `face_hit_by_ray` lends it: a ray whose solve and
+            // sectoring make no lazy edit copies nothing
+            let tol = brep_zone_tol_3d(k, &b, SmallTopoType::NormalSize);
+            let query = BrepQuery::of_brep(&b);
             let identity = query.effective_identity();
-            let cache = RayCache::kept(kept, k, b, identity.keys)?;
-            let fired = solidcore::topology::brep::p2::ray_fire(
+            // the face caches its solves make kept with the B-rep cache, for the next ray (as
+            // `face_hit_by_ray` keeps them)
+            let (cache, faces) = RayCache::kept_with_faces(kept, k, &b, identity.keys)?;
+            let fired = solidcore::topology::brep::p2::ray_fire_kept(
                 k,
                 b,
                 identity.brep_id,
                 cache,
+                faces,
                 identity.keys,
                 identity.owner_of,
                 ray.origin(),
@@ -1820,6 +1925,30 @@ impl Body {
             .collect::<Result<Vec<_>>>()?;
         with_body("face_distances_within", self, |k, b| {
             q::faces_closest_distances_within(k, b, BrepId::from_index(0), &faces, &points, reach)
+        })
+    }
+
+    /// Each record face's box, least corner then greatest, in record order
+    /// ([`solidcore::query::api_queries::face_reach_box`]): the kernel's loose face box (the one
+    /// [`Body::face_distances_within`] skips faces by), grown by the face's tolerance and at least
+    /// the zone tolerance the closest-point solve works to. A point further than `r` from a face's
+    /// box is further than `r` from the face, by any distance the kernel measures to it
+    /// ([`Body::closest_to_point`]). The body is only read.
+    ///
+    /// # Errors
+    /// The kernel's error for a face it cannot box.
+    pub fn face_boxes(&self, order: &Order) -> Result<Vec<[[f64; 3]; 2]>> {
+        let faces = (0..order.faces.len())
+            .map(|f| order::face(order, f))
+            .collect::<Result<Vec<_>>>()?;
+        read_body("face_boxes", self, |k, b| {
+            faces
+                .iter()
+                .map(|&f| {
+                    let x = q::face_reach_box(k, b, f)?;
+                    Ok([array(x.min()), array(x.max())])
+                })
+                .collect::<solidcore::Result<Vec<_>>>()
         })
     }
 
@@ -2559,6 +2688,85 @@ impl Body {
                 Err(e) => return Ok(Err(e)),
             };
             Ok(Ok(normal_angle_interval(k, b, f, fu, d)?))
+        })?
+    }
+
+    /// The circular record edge (through `order`) point `p` picks, of the edges listed in
+    /// `among` (every edge when it is empty), with its distance: the edge whose circle
+    /// ([`circle_edge::edge_circle`]) is nearest `p` within `tolerance`, measured to the edge
+    /// (`edge_closest_point`) or to the circle's centre (`point_distance`), whichever is nearer,
+    /// so a pick on a rim or at its centre takes it. The first of equally near edges; `None`
+    /// when no circular edge is within `tolerance`.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the edges, or a coordinate or a tolerance that is
+    /// not finite; the kernel's error.
+    pub fn circle_edge_at(
+        &self,
+        order: &Order,
+        p: [f64; 3],
+        tolerance: f64,
+        among: &[usize],
+    ) -> Result<Option<(usize, f64)>> {
+        let at = point(p)?;
+        if !tolerance.is_finite() {
+            return Err(Error::Argument);
+        }
+        let all: Vec<usize> = (0..order.edges.len()).collect();
+        let among = if among.is_empty() { &all[..] } else { among };
+        let edges = among
+            .iter()
+            .map(|&i| order::edge(order, i).map(|e| (i, e)))
+            .collect::<Result<Vec<_>>>()?;
+        read_body("circle_edge_at", self, |k, b| {
+            let mut best: Option<(usize, f64)> = None;
+            for (i, e) in edges {
+                let Some(c) = circle_edge::edge_circle(k, b, e)? else {
+                    continue;
+                };
+                let to_centre = q::point_distance(at, c.center)?.value;
+                let d = match answer(q::edge_closest_point(k, b, e, at))? {
+                    Some(on) if on.closest.distance < to_centre => on.closest.distance,
+                    _ => to_centre,
+                };
+                if d <= tolerance && best.is_none_or(|(_, x)| d < x) {
+                    best = Some((i, d));
+                }
+            }
+            Ok(best)
+        })
+    }
+
+    /// Record edge `edge`'s circle ([`circle_edge::edge_circle`]) with its axis pointing out of
+    /// the body ([`circle_edge::axis_out_of_material`], from the outward normals of the faces
+    /// along the edge at its middle, [`Body::face_normal_at_edge`]): out of a hole's or a
+    /// boss's cap. `None` for an edge that is no circle, and for a circle between two faces
+    /// that lean neither way along its axis (two walls).
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the edges; those of
+    /// [`Body::face_normal_at_edge`]; the kernel's error.
+    pub fn rim_circle(&self, order: &Order, edge: usize) -> Result<Option<RimCircle>> {
+        let e = order::edge(order, edge)?;
+        with_body("rim_circle", self, |k, b| {
+            let Some(c) = circle_edge::edge_circle(k, b, e)? else {
+                return Ok(Ok(None));
+            };
+            let mut normals = Vec::new();
+            for f in edge::faces(b, e, None)? {
+                let fu = match outer_faceuse(b, f)? {
+                    Ok(fu) => fu,
+                    Err(e) => return Ok(Err(e)),
+                };
+                let n = face_normal_at_edge(k, b, e, f, fu)?;
+                normals.push((n.normal.value, n.normal.bound));
+            }
+            let axis = circle_edge::axis_out_of_material(c.axis, &normals)?;
+            Ok(Ok(axis.map(|axis| RimCircle {
+                center: array(c.center),
+                axis: array(axis),
+                radius: c.radius,
+            })))
         })?
     }
 
@@ -3966,6 +4174,64 @@ pub(crate) mod tests {
         assert_eq!(located[3], Err(LocateFailure::NotFinite));
     }
 
+    /// A 20 x 20 x 10 block with a hole r 3 through it at (6, 6) and a boss r 2, 5 high, on its
+    /// top at (14, 14): a pick on a rim or at its centre takes that rim, and its axis points out
+    /// of the block's top or bottom there (up at the hole's top and on the boss's top, down at
+    /// the hole's bottom); a point far from every circle, or a box's edge, takes none.
+    #[test]
+    fn a_rim_is_picked_on_it_or_at_its_centre_and_points_out_of_its_cap() {
+        all_fixes();
+        let block = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]).unwrap();
+        let hole = crate::make_cylinder([6.0, 6.0, -1.0], 3.0, 12.0).unwrap();
+        let boss = crate::make_cylinder([14.0, 14.0, 10.0], 2.0, 5.0).unwrap();
+        let b = crate::boolean::boolean(block, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let o = kernel_order(&b);
+        let rim = |p: [f64; 3]| {
+            let (e, d) = b.circle_edge_at(&o, p, 0.1, &[]).unwrap().expect("a rim");
+            (b.rim_circle(&o, e).unwrap().expect("faces a way"), d)
+        };
+        let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-7);
+        for (pick, centre, up, gap) in [
+            ([9.0, 6.0, 10.0], [6.0, 6.0, 10.0], 1.0, 0.0),
+            ([6.0, 6.0, 10.05], [6.0, 6.0, 10.0], 1.0, 0.05),
+            ([6.0, 3.0, 0.0], [6.0, 6.0, 0.0], -1.0, 0.0),
+            ([14.0, 14.0, 15.0], [14.0, 14.0, 15.0], 1.0, 0.0),
+            ([14.0, 16.0, 10.0], [14.0, 14.0, 10.0], 1.0, 0.0),
+        ] {
+            let (c, d) = rim(pick);
+            assert!(near(c.center, centre), "{pick:?}: {c:?}");
+            assert!(near(c.axis, [0.0, 0.0, up]), "{pick:?}: {c:?}");
+            assert!((d - gap).abs() < 1e-7, "{pick:?}: {d}");
+        }
+        assert_eq!(
+            b.circle_edge_at(&o, [10.0, 0.0, 0.0], 0.1, &[]).unwrap(),
+            None
+        );
+        assert_eq!(
+            b.circle_edge_at(&o, [6.0, 6.0, 5.0], 0.1, &[]).unwrap(),
+            None
+        );
+        // among some edges only: the nearer of the hole's two rims to a point on its wall
+        let rims: Vec<usize> = [[9.0, 6.0, 10.0], [9.0, 6.0, 0.0]]
+            .iter()
+            .map(|&p| b.circle_edge_at(&o, p, 0.1, &[]).unwrap().unwrap().0)
+            .collect();
+        let (e, d) = b
+            .circle_edge_at(&o, [9.0, 6.0, 2.0], 100.0, &rims)
+            .unwrap()
+            .unwrap();
+        assert_eq!((e, (d - 2.0).abs() < 1e-7), (rims[1], true));
+        assert_eq!(
+            b.circle_edge_at(&o, [0.0; 3], 0.1, &[o.edges.len()]),
+            Err(Error::Argument)
+        );
+    }
+
     /// Two 10 mm cubes and the cube [3, 7]^3 inside the first, its faces turned
     /// (`SwapUV`: each surface's normal reversed, the face's other use made upward) so that
     /// they point into the cavity, as an import or `OrientTrimmedSurfaces` may leave them.
@@ -4685,6 +4951,23 @@ pub(crate) mod tests {
     /// A box's reach along a plane's normal, from the plane: away from the origin, and on a
     /// plane whose normal is not a world axis's direction (its world box would overstate it).
     /// The box itself does not move; axes that make no plane are refused.
+    /// A box faces out by a ray from outside its loose box, which holds it.
+    #[test]
+    fn a_box_faces_out_by_a_ray() {
+        all_fixes();
+        let b = make_box([1.0, 2.0, 3.0], [10.0, 20.0, 30.0]).unwrap();
+        let (lo, hi) = b.loose_bounds().unwrap();
+        assert!(
+            lo.iter().zip([1.0, 2.0, 3.0]).all(|(l, c)| *l <= c),
+            "{lo:?}"
+        );
+        assert!(
+            hi.iter().zip([11.0, 22.0, 33.0]).all(|(h, c)| *h >= c),
+            "{hi:?}"
+        );
+        assert_eq!(b.faces_out_by_ray(&b.own_order()).unwrap(), Some(true));
+    }
+
     #[test]
     fn levels_along_a_plane_are_the_bodys_own() {
         all_fixes();
@@ -4797,6 +5080,44 @@ pub(crate) mod tests {
         })
         .unwrap()
         .unwrap();
+    }
+
+    /// The boxes are the kernel's (`face_reach_box`, tested there), one per record face in record
+    /// order: each holds the point the kernel finds nearest on its own face, and the hole's wall
+    /// is boxed on its own, not as the plate (#28826).
+    #[test]
+    fn face_boxes_forward_the_kernels_box_of_each_record_face() {
+        all_fixes();
+        let plate = make_box([-5.0, -5.0, 0.0], [10.0, 10.0, 1.0]).unwrap();
+        let hole = crate::make_cylinder([0.0, 0.0, -1.0], 2.0, 3.0).unwrap();
+        let body = crate::boolean::boolean(plate, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let order = kernel_order(&body);
+        let boxes = body.face_boxes(&order).unwrap();
+        assert_eq!(boxes.len(), order.faces.len());
+        let holds =
+            |[lo, hi]: [[f64; 3]; 2], p: [f64; 3]| (0..3).all(|i| lo[i] <= p[i] && p[i] <= hi[i]);
+        let mut walls = 0;
+        for (f, &b) in boxes.iter().enumerate() {
+            for p in [
+                [0.0, 0.0, 0.5],
+                [3.0, 1.0, 1.0],
+                [-7.0, 2.0, 4.0],
+                [0.5, -9.0, -2.0],
+            ] {
+                let d = body
+                    .closest_to_point(&order, &[f], &[], p)
+                    .unwrap()
+                    .unwrap();
+                assert!(holds(b, d.to), "face {f} {b:?} {p:?}: {d:?}");
+            }
+            if body.face_plane_normal(&order, f).unwrap().is_none() {
+                walls += 1;
+                assert!(b[0][0] > -2.001 && b[1][0] < 2.001, "{b:?}");
+            }
+        }
+        assert!(walls > 0);
     }
 
     #[test]

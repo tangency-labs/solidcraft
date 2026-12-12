@@ -8,7 +8,7 @@
 
 pub use crate::ops::machinability::{Corner, Gap, MAX_SETUPS, Report, Round, ThinWall, Undercut};
 
-use solidcraft_kernel::body::Body;
+use solidcraft_kernel::Body;
 use solidcraft_kernel::{KernelError, Result, guard};
 
 /// The rounds, sharp corners, undercuts, thin walls and gaps of `body` against `setups` (directions
@@ -26,6 +26,7 @@ use solidcraft_kernel::{KernelError, Result, guard};
 pub fn analyse(body: &Body, setups: &[[f64; 3]], min_wall: f64, max_gap: f64) -> Result<Report> {
     body.require_brep("a machinability check")?;
     guard("machinability", || {
-        crate::ops::machinability::analyse(body.record(), setups, min_wall, max_gap).map_err(|e| KernelError::Invalid(format!("machinability: {e}")))
+        crate::ops::machinability::analyse(body.try_record()?, setups, min_wall, max_gap)
+            .map_err(|e| KernelError::Invalid(format!("machinability: {e}")))
     })
 }

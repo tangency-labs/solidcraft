@@ -4,14 +4,14 @@
 //! every other edge kept by a point at its middle).
 use super::Body;
 use crate::{KernelError, Result, guard};
+use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self};
-use solidcraft_kernel_services::brep::eval::CurveEval;
 use std::sync::Arc;
 
 /// Points along a record edge (ends and three inside).
 fn edge_points(e: &brep::Edge) -> Vec<Vec3> {
-    let Ok(c) = CurveEval::new(e.parameters()) else { return Vec::new() };
+    let Ok(c) = ExactCurve::read(e.parameters()) else { return Vec::new() };
     let [t0, t1] = e.interval;
     (0..=4).filter_map(|k| c.point(t0 + (t1 - t0) * k as f64 / 4.0)).collect()
 }
@@ -19,11 +19,11 @@ fn edge_points(e: &brep::Edge) -> Vec<Vec3> {
 /// The point halfway along a record edge's interval.
 fn edge_middle(e: &brep::Edge) -> Option<Vec3> {
     let [t0, t1] = e.interval;
-    CurveEval::new(e.parameters()).ok()?.point(0.5 * (t0 + t1))
+    ExactCurve::read(e.parameters()).ok()?.point(0.5 * (t0 + t1))
 }
 
 fn failed(e: impl crate::Cause) -> KernelError {
-    KernelError::smlib("SMLib planar regularization", e)
+    crate::smlib_error("SMLib planar regularization", e)
 }
 
 impl Body {

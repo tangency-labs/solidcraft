@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
 use solidcore_record::brep as b;
 use solidcraft_geom::prelude::*;
@@ -290,6 +291,23 @@ fn a_box_with_every_edge_rounded_has_eight_g2_corners() {
     assert_eq!(m.faces, 6 + 12 + 8);
 }
 
+/// The sewn G2 corners' check reads the volume's sign from which way the shell faces, not from
+/// integrating it: the same verdict as the full check, on the rounded box, and on the box turned
+/// inside out (its faces facing in: refused either way).
+#[test]
+fn the_facing_check_gives_the_full_checks_verdict() {
+    let (body, edges) = box_corner();
+    let g2 = fillet_g2_corners(&body, &edges, 5.0, &[]).unwrap();
+    assert!(g2.validity_facing_out().is_empty(), "{:?}", g2.validity_facing_out());
+    assert_eq!(g2.validity_facing_out(), g2.validity());
+    let all: Vec<(usize, bool)> = (0..body.face_count()).map(|f| (f, true)).collect();
+    let flipped = crate::surfaces::taken(&body, body.record(), &all).unwrap();
+    let full = flipped.validity();
+    eprintln!("the box turned inside out: {full:?}");
+    assert!(!full.is_empty());
+    assert_eq!(flipped.validity_facing_out(), full);
+}
+
 /// What the G2 corner cannot do is refused: a setback naming no corner, one that does not reach
 /// past where the rounds meet; two rounded edges at a corner are no G2 corner, the plain fillet.
 #[test]
@@ -370,7 +388,7 @@ fn curvature_rounds_meet_at_a_g2_corner() {
     assert!(smlib_n > 0 && smlib_clear <= CURVATURE_SHARE / 5.0, "SMLib's own corner: {smlib_clear} over {smlib_n} stations");
     // Both differ only within the setback cube (side 1.5 r = 7.5) at the corner.
     let (a, b) = (measure(&g2).unwrap().volume, measure(&smlib_corner).unwrap().volume);
-    assert!((a - b).abs() < 7.5f64.powi(3), "{a} vs {b}");
+    assert!((a - b).abs() < 7.5f64.det_powi(3), "{a} vs {b}");
 }
 
 /// fillets/every-box-corner-three-edges-r3-curvature-setback-3-5 (tangency-labs/solidcraft#13913):

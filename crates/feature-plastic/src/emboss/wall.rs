@@ -1,6 +1,7 @@
 //! Closed-form maths of a plane or an ellipse meeting a cylindrical wall, and of the cosine a
 //! wrapped profile unrolls to; all on plain numbers.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_math::prelude::*;
 
@@ -44,7 +45,7 @@ pub(super) fn wall_frame(normal: Vec3, w: Vec3, axis: Vec3, radius: f64, convex:
 pub(super) fn angle_about(p: Vec3, o: Vec3, axis: Vec3, radial: Vec3, tangent: Vec3) -> f64 {
     let w = p - o;
     let w = w - axis * w.dot(axis);
-    w.dot(tangent).atan2(w.dot(radial))
+    w.dot(tangent).det_atan2(w.dot(radial))
 }
 
 /// Whether the line from `a` to `b` runs along the direction `axis`, to `tol` (and a relative
@@ -113,16 +114,16 @@ pub(super) fn ellipse_on_wall(
 /// The box `[x_low, x_high, y_low, y_high]` round the cosine `y = zc + p cos(x / r) + q sin(x / r)`
 /// between `xa` and `xb` (either order), exact: its extremes are where its derivative is zero.
 pub(super) fn wave_bounds(xa: f64, xb: f64, r: f64, zc: f64, p: f64, q: f64) -> [f64; 4] {
-    let height = |x: f64| zc + p * (x / r).cos() + q * (x / r).sin();
+    let height = |x: f64| zc + p * (x / r).det_cos() + q * (x / r).det_sin();
     let (lo, hi) = (xa.min(xb), xa.max(xb));
     if !(r.is_finite() && r > 0.0) {
         // No unrolling: the box that holds the cosine at any phase.
-        let amp = p.hypot(q);
+        let amp = p.det_hypot(q);
         return [lo, hi, zc - amp, zc + amp];
     }
     let (ya, yb) = (height(lo), height(hi));
     let (mut zl, mut zh) = (ya.min(yb), ya.max(yb));
-    let (amp, peak) = (p.hypot(q), q.atan2(p));
+    let (amp, peak) = (p.det_hypot(q), q.det_atan2(p));
     let pi = std::f64::consts::PI;
     let mut k = ((lo / r - peak) / pi).ceil();
     let mut seen = 0;

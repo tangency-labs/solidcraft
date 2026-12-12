@@ -26,7 +26,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::query::face::p2::{point_classify_prepared, BrepCacheFace, PointClassifyOptions};
 use crate::surface::surface::p1::get_surface_cache_with_face;
 use crate::surface::surface_cache::p1::{FaceContainment, SurfaceCache};
-use crate::surface::trim_srf_cache::CacheFace;
+use crate::surface::trim_srf_cache::{CacheFace, TrimSrfCache};
 use crate::topology::{Brep, FaceId};
 
 /// Face operations needed by a trimmed surface cache.
@@ -190,6 +190,13 @@ impl<O: Copy + PartialEq> CacheFace<O> for MappedCacheFace<'_, O> {
 
     fn edgeuse_uv_trim_curve(&self, edgeuse: O) -> Result<Option<BSplineCurve>> {
         self.inner.edgeuse_uv_trim_curve(self.entity(edgeuse)?)
+    }
+
+    fn edgeuse_uv_trim_memo(
+        &self,
+        edgeuse: O,
+    ) -> Result<Option<crate::surface::trim_srf_cache::TrimCurveMemo>> {
+        self.inner.edgeuse_uv_trim_memo(self.entity(edgeuse)?)
     }
 
     fn vertexuse_uv_point(&mut self, k: &Kernel, vertexuse: O) -> Result<Point2> {
@@ -356,6 +363,63 @@ pub fn prepare_face_surface_cache<O: Copy + PartialEq>(
     entity_of: &dyn Fn(O) -> Result<EntityRef>,
 ) -> Result<SurfaceCache<O>> {
     face_surface_cache(k, b, face, surface_handle, handle_of, entity_of, true)
+        .map(|prepared| prepared.cache.into_base())
+}
+
+/// A face's trimmed cache built with its tree ([`prepare_face_trim_cache`]).
+#[derive(Debug)]
+pub struct PreparedTrimCache<O> {
+    /// The cache: its base and the edge-use and polygon-edge geometry implanted in its tree.
+    pub cache: TrimSrfCache<O>,
+    /// The cache's UV domain as the lookup made it, before the tree build (which can
+    /// change it): what a new cache of the same face state has.
+    pub uv_domain_before_tree: Extent2d,
+    /// The tolerances the tree build read ([`face_build_tolerances`]), when they could be
+    /// read.
+    pub build_tolerances: Option<Vec<f64>>,
+}
+
+/// The tolerances a trimmed cache's tree build reads from the face: the face's zone
+/// tolerance, then for each loop use its edge uses' zone tolerances and its vertex uses'
+/// vertex tolerances, in the build's order. The build sizes the vertex extents and the
+/// cache's UV domain by them, so a tolerance raised after a build (a neighbouring face's
+/// UV trim curves, a solve) makes a build of the same face differ.
+///
+/// # Errors
+///
+/// Those of the face's topology lookups.
+pub(crate) fn face_build_tolerances(
+    k: &Kernel,
+    face: &dyn CacheFace<EntityRef>,
+) -> Result<Vec<f64>> {
+    let mut tolerances = vec![face.zone_tol_3d(k, face.face())?];
+    for lu in face.upward_loopuses()? {
+        for eu in face.loopuse_edgeuses(lu)? {
+            tolerances.push(face.zone_tol_3d(k, eu)?);
+        }
+        for vu in face.loopuse_vertexuses(lu)? {
+            tolerances.push(face.vertexuse_vertex_tolerance(vu)?);
+        }
+    }
+    Ok(tolerances)
+}
+
+/// [`prepare_face_surface_cache`] with the whole trimmed cache it builds, for a caller that
+/// keeps the build as the cache the face's surface keeps (instead of building that one
+/// again).
+///
+/// # Errors
+///
+/// As [`prepare_face_surface_cache`].
+pub fn prepare_face_trim_cache<O: Copy + PartialEq>(
+    k: &Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    surface_handle: O,
+    handle_of: &dyn Fn(EntityRef) -> Result<O>,
+    entity_of: &dyn Fn(O) -> Result<EntityRef>,
+) -> Result<PreparedTrimCache<O>> {
+    face_surface_cache(k, b, face, surface_handle, handle_of, entity_of, true)
 }
 
 /// [`prepare_face_surface_cache`] without the solve's `GetTree`: the cache as
@@ -378,6 +442,7 @@ pub fn prepare_face_surface_cache_state<O: Copy + PartialEq>(
     entity_of: &dyn Fn(O) -> Result<EntityRef>,
 ) -> Result<SurfaceCache<O>> {
     face_surface_cache(k, b, face, surface_handle, handle_of, entity_of, false)
+        .map(|prepared| prepared.cache.into_base())
 }
 
 fn face_surface_cache<O: Copy + PartialEq>(
@@ -388,7 +453,7 @@ fn face_surface_cache<O: Copy + PartialEq>(
     handle_of: &dyn Fn(EntityRef) -> Result<O>,
     entity_of: &dyn Fn(O) -> Result<EntityRef>,
     get_tree: bool,
-) -> Result<SurfaceCache<O>> {
+) -> Result<PreparedTrimCache<O>> {
     const OP: &str = "surface::surface_cache::face_context::prepare_face_surface_cache";
     // the cache refers to the face's surface (an exact evaluation copy: the face's
     // B-rep is changed through the face while the cache is built)
@@ -400,6 +465,7 @@ fn face_surface_cache<O: Copy + PartialEq>(
         .clone_for_evaluation()?;
     let mut mapped = MappedCacheFace::new(BrepCacheFace { b, f: face }, handle_of, entity_of)?;
     let mut cache = get_surface_cache_with_face(k, &surface, Some(surface_handle), &mut mapped)?;
+    let uv_domain_before_tree = cache.base().uv_domain();
     // A Boolean operation can defer the factory's tree build until GetTree.
     if get_tree
         && (cache.base().tree().is_none()
@@ -409,5 +475,12 @@ fn face_surface_cache<O: Copy + PartialEq>(
     {
         cache.build_tree_with_face(k, &mut mapped)?;
     }
-    Ok(cache.into_base())
+    let build_tolerances = get_tree
+        .then(|| face_build_tolerances(k, &mapped.inner).ok())
+        .flatten();
+    Ok(PreparedTrimCache {
+        cache,
+        uv_domain_before_tree,
+        build_tolerances,
+    })
 }
