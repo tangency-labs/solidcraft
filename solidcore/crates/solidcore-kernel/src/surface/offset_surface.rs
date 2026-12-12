@@ -123,6 +123,9 @@
 //!   `SmSurface` reference, so a base that is itself an offset runs the `SmSurface` body
 //!   too: `SmOffsetSurface::GetSingularities()` (no arguments, returning the stored
 //!   flags) hides the virtual rather than overriding it.
+//! - **Normal past the domain.** Not upstream: where the base extends as itself, and at a
+//!   clamped base pole where the #13610 limit applies, `EvaluateNormal` answers with the
+//!   base's (or its extension's) normal instead of differentiating the offset.
 
 use crate::math::det;
 use core::f64::consts::PI;
@@ -366,6 +369,248 @@ fn get(out: &[Vec3], idx: usize) -> Result<Vec3> {
             "upstream reads past the end of the derivative array",
         )
     })
+}
+
+/// The simple evaluation of an offset at a point of a collapsed boundary of its base (a
+/// pole), as the limit from inside the domain (#13610).
+///
+/// Along a collapsed boundary `u = u0` the base's `Bv` vanishes, so the normal's numerator
+/// `N = Bu x Bv` vanishes on the whole line and `N = (u - u0) G` with
+/// `G^(i,j) = N^(i+1,j) / (i + 1)` there (Taylor in `u`; for a collapsed `v = v0` the roles
+/// swap). Inside the domain the unit normal is `sign * G / |G|` (`sign` is -1 at the upper
+/// end, where `u - u0 < 0`), which has a limit at the boundary: `G` in place of `N` in
+/// every formula of the regular path. `N`'s derivatives are those of the product
+/// (Leibniz), from the base's derivatives up to the order `hod + 2`.
+///
+/// Returns `false`, writing nothing, and the existing path runs: where the base cannot give
+/// the order `hod + 2`; where `|Bu x Bv|` is not negligible against `G` over the inward
+/// `span` (the point is regular and keeps the normal of its actual tangents); and where
+/// `|G| < tol` (no limit normal), as main's limit declines.
+#[allow(clippy::too_many_arguments)]
+fn collapsed_boundary_limit(
+    k: &Kernel,
+    surface: &Surface,
+    uv: Point2,
+    hod: usize,
+    [hu, hv]: [usize; 2],
+    [base_u_side, base_v_side]: [Side; 2],
+    only_upper_half: bool,
+    (across_u, sign): (bool, f64),
+    span: f64,
+    tol: f64,
+    offset_distance: f64,
+    out: &mut [Vec3],
+) -> Result<bool> {
+    const BINOMIAL: [[f64; 4]; 4] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0, 0.0],
+        [1.0, 2.0, 1.0, 0.0],
+        [1.0, 3.0, 3.0, 1.0],
+    ];
+    let defect = |why: &'static str| -> SolidError {
+        Failure::new(OP_EVAL, SurfaceFailure::Defect { why }).into_error()
+    };
+    let order = hod + 2;
+    let m = match surface.evaluate_simple(
+        k,
+        uv,
+        order,
+        order,
+        EvaluateFlags {
+            u_side: base_u_side,
+            v_side: base_v_side,
+            only_upper_half: true,
+            non_zero_tangents: false,
+        },
+    ) {
+        Ok(m) => m,
+        Err(e)
+            if matches!(
+                e.surface_failure(),
+                Some(SurfaceFailure::DerivativeOrderTooHigh { .. })
+            ) || (order > 3 && e.kind() == crate::error::ErrorKind::InvalidInput) =>
+        {
+            // SrfInVolume, also under CurveBounded or Step, reports its order cap 3 as
+            // invalid input; each order up to 3 already succeeded at this point
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    let d = |i: usize, j: usize| at(&m, i, j);
+    let binomial = |n: usize, r: usize| -> Result<f64> {
+        BINOMIAL
+            .get(n)
+            .and_then(|row| row.get(r))
+            .copied()
+            .ok_or_else(|| defect("a binomial past order 3, though hod + 2 <= MAX_DERIVATIVE"))
+    };
+    // N^(i,j) of N = Bu x Bv
+    let numerator = |i: usize, j: usize| -> Result<Vec3> {
+        let mut sum = Vec3::new(0.0, 0.0, 0.0);
+        for a in 0..=i {
+            for b in 0..=j {
+                let term = d(1 + a, b)?.cross(d(i - a, 1 + j - b)?);
+                sum += (binomial(i, a)? * binomial(j, b)?) * term;
+            }
+        }
+        Ok(sum)
+    };
+    // G^(i,j), oriented as the normal inside the domain
+    let g = |i: usize, j: usize| -> Result<Vec3> {
+        let (ni, nj, over) = if across_u {
+            (i + 1, j, i + 1)
+        } else {
+            (i, j + 1, j + 1)
+        };
+        let over = match over {
+            1 => 1.0,
+            2 => 2.0,
+            3 => 3.0,
+            _ => return Err(defect("a limit derivative past order 2 was asked for")),
+        };
+        Ok((sign / over) * numerator(ni, nj)?)
+    };
+
+    let cond_uv = (only_upper_half && hod >= 2) || (!only_upper_half && hu >= 1 && hv >= 1);
+
+    let c = g(0, 0)?;
+    let m_len = c.length();
+    if d(1, 0)?.cross(d(0, 1)?).length() > 10.0 * EFF_ZERO * m_len * (1.0 + span) {
+        return Ok(false);
+    }
+    if m_len < tol {
+        // No limit normal either (a higher-order degenerate pole): the existing path runs.
+        return Ok(false);
+    }
+    let n = c / m_len;
+    put(out, 0, d(0, 0)? + offset_distance * n)?;
+
+    let zero = Vec3::new(0.0, 0.0, 0.0);
+    let (mut cu, mut cv) = (zero, zero);
+    let (mut mu, mut mv) = (0.0, 0.0);
+    let (mut nu, mut nv, mut nuu, mut nuv, mut nvv) = (zero, zero, zero, zero, zero);
+    if hod >= 1 {
+        cu = g(1, 0)?;
+        mu = n.dot(cu);
+        nu = (cu - mu * n) / m_len;
+        cv = g(0, 1)?;
+        mv = n.dot(cv);
+        nv = (cv - mv * n) / m_len;
+    }
+    if hu >= 1 {
+        put(out, hv + 1, d(1, 0)? + offset_distance * nu)?;
+    }
+    if hv >= 1 {
+        put(out, 1, d(0, 1)? + offset_distance * nv)?;
+    }
+    if hod >= 2 {
+        let cuu = g(2, 0)?;
+        let muu = (cu.dot(cu) + c.dot(cuu) - mu * mu) / m_len;
+        nuu = (cuu - 2.0 * mu * nu - muu * n) / m_len;
+        let cuv = g(1, 1)?;
+        let muv = (cu.dot(cv) + c.dot(cuv) - mu * mv) / m_len;
+        nuv = (cuv - mu * nv - mv * nu - muv * n) / m_len;
+        let cvv = g(0, 2)?;
+        let mvv = (cv.dot(cv) + c.dot(cvv) - mv * mv) / m_len;
+        nvv = (cvv - 2.0 * mv * nv - mvv * n) / m_len;
+    }
+    if hu >= 2 {
+        put(out, 2 * (hv + 1), d(2, 0)? + offset_distance * nuu)?;
+    }
+    if cond_uv {
+        put(out, hv + 2, d(1, 1)? + offset_distance * nuv)?;
+    }
+    if hv >= 2 {
+        put(out, 2, d(0, 2)? + offset_distance * nvv)?;
+    }
+    Ok(true)
+}
+
+/// The gate of [`collapsed_boundary_limit`] (#13610): `uv` on a boundary of `domain` that
+/// the base's own record verifies as collapsed, with the base's derivatives `d` (up to
+/// order `hod + 1`) showing it a pole. Returns whether the limit was taken and written
+/// to `out`; `false` where the existing path runs.
+#[allow(clippy::too_many_arguments)]
+fn collapsed_pole_limit(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    uv: Point2,
+    hod: usize,
+    [hu, hv]: [usize; 2],
+    base_sides: [Side; 2],
+    only_upper_half: bool,
+    d: &dyn Fn(usize, usize) -> Result<Vec3>,
+    tol: f64,
+    offset_distance: f64,
+    out: &mut [Vec3],
+) -> Result<bool> {
+    let mut on = 0;
+    if domain.x_length() > 0.0 {
+        let u_tol = 10.0 * EFF_ZERO * (1.0 + domain.x_length());
+        on |= domain.point_boundaries(uv, u_tol) & (SS_UMIN | SS_UMAX);
+    }
+    if domain.y_length() > 0.0 {
+        let v_tol = 10.0 * EFF_ZERO * (1.0 + domain.y_length());
+        on |= domain.point_boundaries(uv, v_tol) & (SS_VMIN | SS_VMAX);
+    }
+    if on == 0
+        || hod + 2 > crate::nurbs::math::MAX_DERIVATIVE
+        || d(1, 0)?.cross(d(0, 1)?).length() >= tol
+    {
+        return Ok(false);
+    }
+    let mut constant_along_v = true;
+    let mut constant_along_u = true;
+    for order in 1..=hod + 1 {
+        constant_along_v &= d(0, order)?.length() < tol;
+        constant_along_u &= d(order, 0)?.length() < tol;
+    }
+    let u_side = match on & (SS_UMIN | SS_UMAX) {
+        SS_UMIN if constant_along_v => Some((SS_UMIN, 1.0)),
+        SS_UMAX if constant_along_v => Some((SS_UMAX, -1.0)),
+        _ => None,
+    };
+    let v_side = match on & (SS_VMIN | SS_VMAX) {
+        SS_VMIN if constant_along_u => Some((SS_VMIN, 1.0)),
+        SS_VMAX if constant_along_u => Some((SS_VMAX, -1.0)),
+        _ => None,
+    };
+    let across = match (u_side, v_side) {
+        (Some((bit, sign)), None) => Some((bit, (true, sign))),
+        (None, Some((bit, sign))) => Some((bit, (false, sign))),
+        _ => None,
+    };
+    let across = match across {
+        Some((bit, across))
+            if ignored(base_singularities(k, surface))?.is_some_and(|s| s & bit != 0) =>
+        {
+            Some(across)
+        }
+        _ => None,
+    };
+    let Some(across) = across else {
+        return Ok(false);
+    };
+    let span = if across.0 {
+        domain.x_length()
+    } else {
+        domain.y_length()
+    };
+    collapsed_boundary_limit(
+        k,
+        surface,
+        uv,
+        hod,
+        [hu, hv],
+        base_sides,
+        only_upper_half,
+        across,
+        span,
+        tol,
+        offset_distance,
+        out,
+    )
 }
 
 /// `lHighestOffsetDeriv`: the highest total order an evaluation asks for (`None` on
@@ -1381,7 +1626,10 @@ impl OffsetSurface {
 
     /// The unit normal at `uv` (`EvaluateNormal`): the base surface's inside its
     /// domain, else the `SmSurface::EvaluateNormal` body on the offset (whose
-    /// evaluations may extend the base).
+    /// evaluations may extend the base). Not upstream's: past the domain, an extension
+    /// that is the base carried on ([`Self::as_itself_normal`]), and a clamped pole where
+    /// the #13610 limit applies ([`Self::clamped_pole_normal`]: the base's normal at the
+    /// clamped point), answer before that body.
     ///
     /// # Errors
     ///
@@ -1400,6 +1648,10 @@ impl OffsetSurface {
             self.surface.evaluate_normal(k, uv, u_side, v_side)
         } else if let Some(n) =
             self.with_extension(|ext| self.as_itself_normal(k, ext, uv, u_side, v_side))?
+        {
+            Ok(n)
+        } else if let Some(n) =
+            self.with_extension(|ext| self.clamped_pole_normal(k, ext, uv, u_side, v_side))
         {
             Ok(n)
         } else {
@@ -1446,6 +1698,84 @@ impl OffsetSurface {
         }
     }
 
+    /// Not upstream's: past the base's domain, at a base pole the offset's evaluation clamps
+    /// to and takes the #13610 limit at, the normal is the base's at the clamped point. The
+    /// generic body differentiates the offset there, which is not degenerate with the exact
+    /// limit, and reads the normal from the wrong pairing of its derivatives (reversed on a
+    /// `u` side, off by `d * (n_uv . n) / |B_uv|` on a general pole). `None` where no limit
+    /// applies, where an extension is in use, for a zero offset, and where any of its
+    /// evaluations fails (the generic body answers, or reports, as before, also past nested
+    /// offsets the nested base refuses).
+    fn clamped_pole_normal(
+        &self,
+        k: &Kernel,
+        ext: &mut Extension<'_>,
+        uv: Point2,
+        u_side: Side,
+        v_side: Side,
+    ) -> Option<Vec3> {
+        const HOD: usize = 2;
+        let Ok((base, offset_distance)) = self.nested_base(OP_EVAL) else {
+            return None;
+        };
+        let Ok((use_ext, uv, domain)) = self.select_surface(k, ext, base, uv) else {
+            return None;
+        };
+        if use_ext || offset_distance == 0.0 {
+            return None;
+        }
+        // an error of the probe below is the generic body's to report, as before
+        let Ok(m) = base.evaluate_simple(
+            k,
+            uv,
+            HOD + 1,
+            HOD + 1,
+            EvaluateFlags {
+                u_side: DEFAULT_BASE_SIDES[0],
+                v_side: DEFAULT_BASE_SIDES[1],
+                only_upper_half: true,
+                non_zero_tangents: false,
+            },
+        ) else {
+            return None;
+        };
+        let d = |i: usize, j: usize| -> Result<Vec3> {
+            if i + j > HOD + 1 {
+                return Err(Failure::new(
+                    OP_EVAL,
+                    SurfaceFailure::Defect {
+                        why: "a base derivative past the order evaluated was asked for",
+                    },
+                )
+                .into_error());
+            }
+            at(&m, i, j)
+        };
+        let Ok(b) = d(0, 0) else {
+            return None;
+        };
+        let tol = 10.0 * EFF_ZERO * (1.0 + b.max_dimension());
+        let mut scratch = [Vec3::UNDEF; MAT_LEN];
+        let limit = collapsed_pole_limit(
+            k,
+            base,
+            &domain,
+            uv,
+            HOD,
+            [HOD, HOD],
+            DEFAULT_BASE_SIDES,
+            true,
+            &d,
+            tol,
+            offset_distance,
+            &mut scratch,
+        );
+        if !matches!(limit, Ok(true)) {
+            return None;
+        }
+        self.surface.evaluate_normal(k, uv, u_side, v_side).ok()
+    }
+
     /// [`OffsetSurface::evaluate_normal`], storing an extension its evaluations make.
     ///
     /// # Errors
@@ -1465,6 +1795,11 @@ impl OffsetSurface {
         let own = self.with_extension(|ext| self.as_itself_normal(k, ext, uv, u_side, v_side));
         self.fold_pending_extension();
         if let Some(n) = own? {
+            return Ok(n);
+        }
+        let pole = self.with_extension(|ext| self.clamped_pole_normal(k, ext, uv, u_side, v_side));
+        self.fold_pending_extension();
+        if let Some(n) = pole {
             return Ok(n);
         }
         self.with_evaluator(|eval| base_evaluate_normal(k, eval, uv, u_side, v_side))
@@ -1794,7 +2129,8 @@ impl OffsetSurface {
         //    cross-limit `N1`; and
         // 4. the limiting unit normal is constant along the collapsed boundary
         //    (`||dn/dt|| * span <= 10 * EFF_ZERO`), restricting this path to smooth common-tangent-
-        //    plane poles and leaving sharp cones / non-planar apexes on upstream's path.
+        //    plane poles; sharp cones and non-planar apexes take the limit along the evaluated
+        //    parameter line below (#13610).
         // For `Simple` evaluation, falling through to `evaluate_1st_derivatives` replaces
         // `m_len = |bu x bv|` with an arbitrary ~tol step-off norm and amplifies floating-point
         // noise in `cu`/`cv` into ~1e-5 garbage tangents, hiding the offset surface's pole from
@@ -2084,6 +2420,32 @@ impl OffsetSurface {
             if hv >= 3 {
                 put(out, 3, extrapolate(3)?)?;
             }
+            return Ok(());
+        }
+
+        // A simple evaluation on a collapsed boundary of the base (a pole) takes the limit
+        // from inside the domain (#13610). The collapsed side is read from the base's
+        // derivatives and must be in the base's own record, as for main's limit above:
+        // the offset's record is not refreshed by `reverse` or `swap_uv`. Orders past
+        // MAX_DERIVATIVE, or a point where both or neither side qualifies, keep the path
+        // below.
+        if do_eval_simple
+            && !use_ext
+            && collapsed_pole_limit(
+                k,
+                surface,
+                &domain,
+                uv,
+                hod,
+                [hu, hv],
+                [base_u_side, base_v_side],
+                only_upper_half,
+                &d,
+                tol,
+                offset_distance,
+                out,
+            )?
+        {
             return Ok(());
         }
 
@@ -4217,6 +4579,11 @@ impl SurfaceEvaluate for OffsetEval<'_> {
         let domain = self.off.surface.natural_uv_domain_with_nurb(k)?;
         if domain.contains_point(uv, 0.0) {
             self.off.surface.evaluate_normal(k, uv, u_side, v_side)
+        } else if let Some(n) = self
+            .off
+            .with_extension(|ext| self.off.clamped_pole_normal(k, ext, uv, u_side, v_side))
+        {
+            Ok(n)
         } else {
             base_evaluate_normal(k, self, uv, u_side, v_side)
         }
@@ -4251,6 +4618,766 @@ mod tests {
     fn offset(d: f64) -> OffsetSurface {
         let k = Kernel::default();
         OffsetSurface::new(&k, d, plane(), true, crate::geom::extent2d::SS_NONE).unwrap()
+    }
+
+    /// #13610's dome: a quadratic net whose first row is the point (0, 0, 1), offset by 0.2.
+    /// Indexed `[u][v]`; its pole is the u = 0 row.
+    const DOME_13610_ROWS: [[[f64; 3]; 4]; 4] = [
+        [
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [-0.0, 0.0, 1.0],
+            [-0.0, 0.0, 1.0],
+        ],
+        [
+            [0.3333333333333333, 0.0, 0.8888888888888888],
+            [0.16666666666666669, 0.28867513459481287, 0.8888888888888888],
+            [
+                -0.16666666666666657,
+                0.28867513459481287,
+                0.8888888888888888,
+            ],
+            [
+                -0.3333333333333333,
+                4.082155997157844e-17,
+                0.8888888888888888,
+            ],
+        ],
+        [
+            [0.6666666666666666, 0.0, 0.5555555555555556],
+            [0.33333333333333337, 0.5773502691896257, 0.5555555555555556],
+            [-0.33333333333333315, 0.5773502691896257, 0.5555555555555556],
+            [
+                -0.6666666666666666,
+                8.164311994315688e-17,
+                0.5555555555555556,
+            ],
+        ],
+        [
+            [1.0, 0.0, 0.0],
+            [0.5000000000000001, 0.8660254037844386, 0.0],
+            [-0.4999999999999998, 0.8660254037844387, 0.0],
+            [-1.0, 1.2246467991473532e-16, 0.0],
+        ],
+    ];
+
+    fn dome_13610_with(
+        rows: &[[[f64; 3]; 4]; 4],
+        distance: f64,
+        singularities: u32,
+    ) -> OffsetSurface {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let w = -f64::MAX;
+        let net = rows
+            .iter()
+            .map(|r| r.iter().map(|&[x, y, z]| CPoint::new(x, y, z, w)).collect())
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0];
+        let nl = NlSurface::new(net, 2, 2, knots.clone(), knots).unwrap();
+        let base = Surface::from(BSplineSurface::from_nurb(nl, false));
+        OffsetSurface::new(&Kernel::default(), distance, base, true, singularities).unwrap()
+    }
+
+    /// The dome with its pole at u = 0 (`SS_UMIN`).
+    fn dome_13610() -> OffsetSurface {
+        dome_13610_with(&DOME_13610_ROWS, 0.2, SS_UMIN)
+    }
+
+    /// The dome with its rows reversed: the pole at u = 1 (`SS_UMAX`). The base normal flips,
+    /// so the distance does too and the offset is the dome's.
+    fn dome_13610_reversed() -> OffsetSurface {
+        let mut rows = DOME_13610_ROWS;
+        rows.reverse();
+        dome_13610_with(&rows, -0.2, SS_UMAX)
+    }
+
+    /// The dome transposed: the pole at v = 0 (`SS_VMIN`), the distance flipped as above.
+    fn dome_13610_transposed() -> OffsetSurface {
+        let rows: [[[f64; 3]; 4]; 4] =
+            std::array::from_fn(|i| std::array::from_fn(|j| DOME_13610_ROWS[j][i]));
+        dome_13610_with(&rows, -0.2, SS_VMIN)
+    }
+
+    /// The dome transposed with its columns reversed: the pole at v = 1 (`SS_VMAX`).
+    fn dome_13610_transposed_reversed() -> OffsetSurface {
+        let rows: [[[f64; 3]; 4]; 4] =
+            std::array::from_fn(|i| std::array::from_fn(|j| DOME_13610_ROWS[3 - j][i]));
+        dome_13610_with(&rows, 0.2, SS_VMAX)
+    }
+
+    /// The dome's limit at its pole (u = 0, v = 0.5): `(0,1).x`, `(1,0).y`, `(1,1).x`.
+    const DOME_13610_A: f64 = -0.248_868_406_735_302_2;
+    const DOME_13610_B: f64 = 1.279_844_877_855_972;
+    const DOME_13610_C: f64 = -3.100_179_375_173_321;
+
+    /// The simple and the exact evaluation at `uv` give `want`, each `((i, j), component,
+    /// value)`, within 1e-9.
+    fn assert_dome_limit(off: &OffsetSurface, uv: Point2, want: [((usize, usize), usize, f64); 3]) {
+        let k = &Kernel::default();
+        for m in [
+            off.evaluate_simple(k, uv, 1, 1, flags(false, false))
+                .unwrap(),
+            off.evaluate(k, uv, 1, 1, flags(false, false)).unwrap(),
+        ] {
+            for ((i, j), c, value) in want {
+                let got = [m[i][j].x, m[i][j].y, m[i][j].z][c];
+                assert!(
+                    (got - value).abs() < 1e-9,
+                    "({i},{j})[{c}] = {got}, want {value}"
+                );
+            }
+        }
+    }
+
+    /// At a point `uv` of a collapsed boundary, the simple and the exact evaluation give the
+    /// regular point, and their first-order outputs are those of the limit (the values at
+    /// `inside`, next to the boundary).
+    fn assert_collapsed_limit(off: &OffsetSurface, uv: Point2, inside: Point2) {
+        let k = &Kernel::default();
+        let p = off.evaluate_point(k, uv).unwrap();
+        let near = off
+            .evaluate_simple(k, inside, 1, 1, flags(false, false))
+            .unwrap();
+        for m in [
+            off.evaluate_simple(k, uv, 1, 1, flags(false, false))
+                .unwrap(),
+            off.evaluate(k, uv, 1, 1, flags(false, false)).unwrap(),
+        ] {
+            assert!(
+                (p - m[0][0]).length() < 1e-12,
+                "the point moved: {:?} vs {p:?}",
+                m[0][0]
+            );
+            for (i, j) in [(1, 0), (0, 1), (1, 1)] {
+                assert!(
+                    (m[i][j] - near[i][j]).length() < 1e-4,
+                    "({i},{j}) not the limit: {:?} vs {:?}",
+                    m[i][j],
+                    near[i][j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn issue_13610_simple_offset_derivatives_at_a_collapsed_boundary_are_the_limits() {
+        let off = dome_13610();
+        let uv = Point2::new(0.0, 0.5);
+        assert_dome_limit(
+            &off,
+            uv,
+            [
+                ((0, 1), 0, DOME_13610_A),
+                ((1, 0), 1, DOME_13610_B),
+                ((1, 1), 0, DOME_13610_C),
+            ],
+        );
+        assert_collapsed_limit(&off, uv, Point2::new(1e-6, 0.5));
+    }
+
+    /// A point within main's boundary tolerance `10 * EFF_ZERO * (1 + span)` of the pole takes
+    /// the limit too.
+    #[test]
+    fn issue_13610_point_within_the_boundary_tolerance_takes_the_limit() {
+        assert_dome_limit(
+            &dome_13610(),
+            Point2::new(2e-12, 0.5),
+            [
+                ((0, 1), 0, DOME_13610_A),
+                ((1, 0), 1, DOME_13610_B),
+                ((1, 1), 0, DOME_13610_C),
+            ],
+        );
+    }
+
+    #[test]
+    fn issue_13610_limit_at_the_pole_on_the_upper_u_side() {
+        let off = dome_13610_reversed();
+        let uv = Point2::new(1.0, 0.5);
+        assert_collapsed_limit(&off, uv, Point2::new(1.0 - 1e-6, 0.5));
+        assert_dome_limit(
+            &off,
+            uv,
+            [
+                ((0, 1), 0, DOME_13610_A),
+                ((1, 0), 1, -DOME_13610_B),
+                ((1, 1), 0, -DOME_13610_C),
+            ],
+        );
+    }
+
+    #[test]
+    fn issue_13610_limit_at_the_pole_on_the_lower_v_side() {
+        let off = dome_13610_transposed();
+        let uv = Point2::new(0.5, 0.0);
+        assert_collapsed_limit(&off, uv, Point2::new(0.5, 1e-6));
+        assert_dome_limit(
+            &off,
+            uv,
+            [
+                ((1, 0), 0, DOME_13610_A),
+                ((0, 1), 1, DOME_13610_B),
+                ((1, 1), 0, DOME_13610_C),
+            ],
+        );
+    }
+
+    #[test]
+    fn issue_13610_limit_at_the_pole_on_the_upper_v_side() {
+        let k = &Kernel::default();
+        let off = dome_13610_transposed_reversed();
+        let uv = Point2::new(0.5, 1.0);
+        let inside = Point2::new(0.5, 1.0 - 1e-6);
+        assert_collapsed_limit(&off, uv, inside);
+        assert_dome_limit(
+            &off,
+            uv,
+            [
+                ((1, 0), 0, DOME_13610_A),
+                ((0, 1), 1, -DOME_13610_B),
+                ((1, 1), 0, -DOME_13610_C),
+            ],
+        );
+        // the second-order entries, with the upper-half flags that keep the order at two
+        let m = off
+            .evaluate_simple(k, uv, 2, 2, flags(false, true))
+            .unwrap();
+        let near = off.evaluate(k, inside, 2, 2, flags(false, true)).unwrap();
+        for (i, j) in [(2, 0), (1, 1), (0, 2)] {
+            assert!(
+                (m[i][j] - near[i][j]).length() <= 1e-4 * (1.0 + near[i][j].length()),
+                "({i},{j}) not the limit: {:?} vs {:?}",
+                m[i][j],
+                near[i][j]
+            );
+        }
+    }
+
+    /// At a corner the record can name the side that is not collapsed: the collapsed side is
+    /// read from the base, and the limit is the same.
+    #[test]
+    fn issue_13610_collapsed_side_at_a_corner_is_read_from_the_base() {
+        let off = dome_13610_with(&DOME_13610_ROWS, 0.2, SS_VMIN);
+        assert_collapsed_limit(&off, Point2::new(0.0, 0.0), Point2::new(1e-6, 0.0));
+        let off = dome_13610_with(&DOME_13610_ROWS, 0.2, SS_UMIN | SS_VMIN);
+        assert_collapsed_limit(&off, Point2::new(0.0, 0.0), Point2::new(1e-6, 0.0));
+    }
+
+    /// The gate reads the base's record, not the offset's: a record that names no side, its
+    /// `copy`, and an offset reversed or swapped after it was built (whose record is not
+    /// refreshed) all take the limit.
+    #[test]
+    fn issue_13610_limit_does_not_depend_on_the_offsets_record() {
+        let k = &Kernel::default();
+        let dome = [
+            ((0, 1), 0, DOME_13610_A),
+            ((1, 0), 1, DOME_13610_B),
+            ((1, 1), 0, DOME_13610_C),
+        ];
+        let off = dome_13610_with(&DOME_13610_ROWS, 0.2, crate::geom::extent2d::SS_NONE);
+        assert_dome_limit(&off, Point2::new(0.0, 0.5), dome);
+        assert_dome_limit(&off.copy(k).unwrap(), Point2::new(0.0, 0.5), dome);
+
+        let mut reversed = dome_13610();
+        reversed.reverse(k, SurfParamType::U).unwrap();
+        assert_collapsed_limit(
+            &reversed,
+            Point2::new(1.0, 0.5),
+            Point2::new(1.0 - 1e-6, 0.5),
+        );
+
+        let mut swapped = dome_13610();
+        swapped.swap_uv(k).unwrap();
+        assert_dome_limit(
+            &swapped,
+            Point2::new(0.5, 0.0),
+            [
+                ((1, 0), 0, DOME_13610_A),
+                ((0, 1), 1, DOME_13610_B),
+                ((1, 1), 0, DOME_13610_C),
+            ],
+        );
+    }
+
+    type Net13610 = Vec<Vec<[f64; 3]>>;
+
+    fn offset_of_net_13610(net: &Net13610, degree: usize, distance: f64) -> OffsetSurface {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let w = -f64::MAX;
+        let points = net
+            .iter()
+            .map(|r| r.iter().map(|&[x, y, z]| CPoint::new(x, y, z, w)).collect())
+            .collect();
+        let inner = net.len() - degree - 1;
+        let mut knots = vec![0.0; degree + 1];
+        knots.extend((1..=inner).map(|i| i as f64 / (inner + 1) as f64));
+        knots.extend(vec![1.0; degree + 1]);
+        let nl = NlSurface::new(points, degree, degree, knots.clone(), knots).unwrap();
+        let base = Surface::from(BSplineSurface::from_nurb(nl, false));
+        OffsetSurface::new(
+            &Kernel::default(),
+            distance,
+            base,
+            true,
+            crate::geom::extent2d::SS_NONE,
+        )
+        .unwrap()
+    }
+
+    /// A 5 x 5 net whose last row in v is one apex, the rows' other ends on a curve that is
+    /// neither a circle nor planar.
+    fn cone_net_13610() -> Net13610 {
+        let apex = [0.1, -0.2, 0.3];
+        (0..5)
+            .map(|i| {
+                let a = 0.5 * f64::from(i);
+                let c = [
+                    1.2 * det::cos(a) * (1.0 + 0.25 * det::sin(2.0 * a)),
+                    0.8 * det::sin(a),
+                    0.6 + 0.4 * det::sin(1.7 * a + 0.3),
+                ];
+                (0..5)
+                    .map(|j| {
+                        let t = 1.0 - f64::from(j) / 4.0;
+                        std::array::from_fn(|x| apex[x] + t * (c[x] - apex[x]))
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// A 5 x 5 net whose first row in u is one point and that curves in both directions
+    /// and is not a surface of revolution.
+    fn general_pole_net_13610() -> Net13610 {
+        (0..5)
+            .map(|i| {
+                let r = f64::from(i);
+                (0..5)
+                    .map(|j| {
+                        let a = 0.9 * f64::from(j);
+                        [
+                            0.5 * r * det::cos(a) + 0.05 * r * r * f64::from(j),
+                            0.4 * r * det::sin(a) + 0.1 * r * r * det::cos(0.7 * a),
+                            0.3 * r + 0.15 * r * r * det::sin(2.0 * a) + 0.1 * r * det::cos(a),
+                        ]
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The net with its pole carried to each of the four sides.
+    fn net_variants_13610(net: &Net13610) -> Vec<Net13610> {
+        let transposed: Net13610 = (0..net[0].len())
+            .map(|j| net.iter().map(|row| row[j]).collect())
+            .collect();
+        let mut out = Vec::new();
+        for n in [net, &transposed] {
+            let mut reversed = n.clone();
+            reversed.reverse();
+            out.push(n.clone());
+            out.push(reversed);
+        }
+        out
+    }
+
+    /// Past the domain at a pole the offset's normal is the base's at the point the offset
+    /// evaluates, as inside the domain. At 178b594fd3d4 the generic body read the limit's
+    /// derivatives: a cone-like pole came out reversed on one side, a general pole off by
+    /// about `d (n_uv . n) / |B_uv|`.
+    #[test]
+    fn issue_13610_normal_past_a_clamped_pole_is_the_bases() {
+        let k = &Kernel::default();
+        let l = Side::Left;
+        let mut failures = Vec::new();
+        for (name, degree, net) in [
+            ("cone", 2, cone_net_13610()),
+            ("general", 3, general_pole_net_13610()),
+        ] {
+            for (v, variant) in net_variants_13610(&net).iter().enumerate() {
+                for distance in [0.1, -0.1] {
+                    for swap in [false, true] {
+                        let mut off = offset_of_net_13610(variant, degree, distance);
+                        if swap {
+                            off.swap_uv(k).unwrap();
+                        }
+                        let record = base_singularities(k, &off.surface).unwrap();
+                        let dom = off.surface.natural_uv_domain_with_nurb(k).unwrap();
+                        let (su, sv) = (dom.x_length(), dom.y_length());
+                        let (u0, u1) = (dom.u_min(), dom.u_max());
+                        let (v0, v1) = (dom.v_min(), dom.v_max());
+                        let mut asked = Vec::new();
+                        let across_u = [
+                            (u0 - 0.5 * su, record & SS_UMIN),
+                            (u1 + 0.5 * su, record & SS_UMAX),
+                        ];
+                        for (u, bit) in across_u {
+                            if bit != 0 {
+                                for pv in [0.5 * (v0 + v1), v0 - 0.5 * sv, v1 + 0.5 * sv] {
+                                    asked.push(Point2::new(u, pv));
+                                }
+                            }
+                        }
+                        let across_v = [
+                            (v0 - 0.5 * sv, record & SS_VMIN),
+                            (v1 + 0.5 * sv, record & SS_VMAX),
+                        ];
+                        for (pv, bit) in across_v {
+                            if bit != 0 {
+                                for u in [0.5 * (u0 + u1), u0 - 0.5 * su, u1 + 0.5 * su] {
+                                    asked.push(Point2::new(u, pv));
+                                }
+                            }
+                        }
+                        if asked.is_empty() {
+                            failures.push(format!(
+                                "{name} variant {v} d {distance} swap {swap}: no pole recorded"
+                            ));
+                        }
+                        for uv in asked {
+                            let eu = off.evaluated_uv(k, uv).unwrap();
+                            let want = off.evaluate_normal(k, eu, l, l).unwrap();
+                            let inward = Point2::new(
+                                eu.x + if eu.x - u0 < u1 - eu.x {
+                                    1e-7 * su
+                                } else {
+                                    -1e-7 * su
+                                },
+                                eu.y + if eu.y - v0 < v1 - eu.y {
+                                    1e-7 * sv
+                                } else {
+                                    -1e-7 * sv
+                                },
+                            );
+                            let inside = off.evaluate_normal(k, inward, l, l).unwrap();
+                            let mut ext = off.copy(k).unwrap();
+                            let got = [
+                                off.evaluate_normal(k, uv, l, l).unwrap(),
+                                ext.evaluate_normal_extending(k, uv, l, l).unwrap(),
+                                OffsetEval::new(&off).evaluate_normal(k, uv, l, l).unwrap(),
+                            ];
+                            for (which, n) in got.into_iter().enumerate() {
+                                if (n - want).length() > 1e-12 || (n - inside).length() > 1e-5 {
+                                    failures.push(format!(
+                                        "{name} variant {v} d {distance} swap {swap} at ({:.3}, {:.3}) path {which}: {n:?} want {want:?}",
+                                        uv.x, uv.y
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} failures:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// Past the domain at a regular boundary point nothing is taken from a limit: the
+    /// generic body answers, as before.
+    #[test]
+    fn issue_13610_normal_past_a_regular_boundary_is_the_generic_bodys() {
+        let k = &Kernel::default();
+        let off = dome_13610();
+        let uv = Point2::new(1.5, 0.5);
+        let want =
+            base_evaluate_normal(k, &OffsetEval::new(&off), uv, Side::Left, Side::Left).unwrap();
+        let got = off.evaluate_normal(k, uv, Side::Left, Side::Left).unwrap();
+        assert!((got - want).length() < 1e-15, "{got:?} want {want:?}");
+    }
+
+    /// Where the pole probe cannot run (offsets nested three deep: the nested base is
+    /// refused) the generic body answers or reports as before, never the probe's error.
+    #[test]
+    fn issue_13610_normal_past_a_pole_the_probe_cannot_take_is_the_generic_bodys() {
+        let k = &Kernel::default();
+        let inner = OffsetSurface::new(
+            k,
+            0.1,
+            Surface::from(dome_13610()),
+            true,
+            crate::geom::extent2d::SS_NONE,
+        )
+        .unwrap();
+        let off = OffsetSurface::new(
+            k,
+            0.1,
+            Surface::from(inner),
+            true,
+            crate::geom::extent2d::SS_NONE,
+        )
+        .unwrap();
+        for uv in [Point2::new(-0.5, 0.5), Point2::new(-0.5, 1.5)] {
+            let want = base_evaluate_normal(k, &OffsetEval::new(&off), uv, Side::Left, Side::Left);
+            let got = off.evaluate_normal(k, uv, Side::Left, Side::Left);
+            assert_eq!(format!("{got:?}"), format!("{want:?}"));
+        }
+    }
+
+    /// A third-order limit needs base derivatives of order 5, past the evaluator's largest
+    /// order: the request keeps main's path and values (not the limits, #13610 stays open
+    /// for them), recorded on main cc04a168c4e.
+    #[test]
+    fn issue_13610_third_order_request_at_a_pole_keeps_its_status() {
+        let k = &Kernel::default();
+        let off = dome_13610();
+        let uv = Point2::new(0.0, 0.5);
+        let m = off
+            .evaluate_simple(k, uv, 3, 0, flags(false, false))
+            .unwrap();
+        assert!((m[0][0] - off.evaluate_point(k, uv).unwrap()).length() < 1e-12);
+        assert!(
+            (m[1][0].y - 1.154_697_275_438_388).abs() < 1e-12,
+            "{:?}",
+            m[1][0]
+        );
+        let d3 = -1.103_243_879_687_360_9e22;
+        assert!((m[3][0].y - d3).abs() < 1e-9 * d3.abs(), "{:?}", m[3][0]);
+    }
+
+    /// An offset of the dome in a twist volume (`SrfInVolume`, which reports its order cap 3
+    /// as invalid input): first order takes the limit; second order keeps main's values,
+    /// recorded on main cc04a168c4e, instead of failing.
+    #[test]
+    fn issue_13610_srf_in_volume_pole_declines_where_the_base_stops_at_order_3() {
+        use crate::surface::srf_in_volume::SrfInVolume;
+        use crate::surface::twist_volume::TwistVolume;
+        let k = &Kernel::default();
+        let volume = TwistVolume::create(Vec3::ZERO, Vec3::Z, Vec3::X, 4.0, 1e-3);
+        let base = SrfInVolume::new(k, dome_13610().base_surface().clone(), true, volume, 0, 3);
+        let base = Surface::from(base.unwrap());
+        let off = OffsetSurface::new(k, 0.2, base, true, SS_UMIN).unwrap();
+        let uv = Point2::new(0.0, 0.5);
+        let e = off
+            .base_surface()
+            .evaluate_simple(k, uv, 4, 4, flags(false, true))
+            .unwrap_err();
+        assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput);
+        let near = off
+            .evaluate_simple(k, Point2::new(1e-6, 0.5), 1, 1, flags(false, false))
+            .unwrap();
+        for (hu, hv) in [(1, 0), (0, 1)] {
+            let m = off
+                .evaluate_simple(k, uv, hu, hv, flags(false, false))
+                .unwrap();
+            assert!(
+                (m[hu][hv] - near[hu][hv]).length() < 1e-4,
+                "({hu},{hv}) {:?} vs {:?}",
+                m[hu][hv],
+                near[hu][hv]
+            );
+        }
+        let m = off
+            .evaluate_simple(k, uv, 1, 1, flags(false, false))
+            .unwrap();
+        let main_d11 = -30_165_867_485.733_59;
+        assert!(
+            (m[1][1].y - main_d11).abs() < 1e-9 * main_d11.abs(),
+            "{:?}",
+            m[1][1]
+        );
+    }
+
+    /// The same decline when the `SrfInVolume` base is wrapped in a `CurveBounded`.
+    #[test]
+    fn issue_13610_wrapped_srf_in_volume_pole_declines_where_the_base_stops_at_order_3() {
+        use crate::surface::curve_bounded_surface::CurveBoundedSurface;
+        use crate::surface::srf_in_volume::SrfInVolume;
+        use crate::surface::twist_volume::TwistVolume;
+        let k = &Kernel::default();
+        let volume = TwistVolume::create(Vec3::ZERO, Vec3::Z, Vec3::X, 4.0, 1e-3);
+        let base = SrfInVolume::new(k, dome_13610().base_surface().clone(), true, volume, 0, 3);
+        let wrapped =
+            CurveBoundedSurface::new(Surface::from(base.unwrap()), Vec::new(), Vec::new(), true)
+                .unwrap();
+        let off = OffsetSurface::new(k, 0.2, Surface::from(wrapped), true, SS_UMIN).unwrap();
+        let m = off
+            .evaluate_simple(k, Point2::new(0.0, 0.5), 1, 1, flags(false, false))
+            .unwrap();
+        let main_d11 = -30_165_867_485.733_59;
+        assert!(
+            (m[1][1].y - main_d11).abs() < 1e-9 * main_d11.abs(),
+            "{:?}",
+            m[1][1]
+        );
+    }
+
+    /// Where the limit declines, the request keeps main's status, recorded on main
+    /// cc04a168c4e: `|G|` below the tolerance (a pole whose first two rows coincide), both
+    /// sides collapsed (a corner), and neither side collapsed (`Bu` vanishing at one boundary
+    /// point only, where main's values are huge).
+    #[test]
+    fn issue_13610_limit_declines_keep_mains_status() {
+        let k = &Kernel::default();
+        let no_normal = |off: &OffsetSurface, uv: Point2| {
+            for (hu, hv, upper) in [(1, 1, false), (2, 2, true)] {
+                let e = off
+                    .evaluate_simple(k, uv, hu, hv, flags(false, upper))
+                    .unwrap_err();
+                assert_eq!(
+                    e.surface_failure(),
+                    Some(&SurfaceFailure::NoNormal),
+                    "({hu},{hv},{upper})"
+                );
+            }
+        };
+        let mut rows = DOME_13610_ROWS;
+        rows[1] = rows[0];
+        no_normal(&dome_13610_with(&rows, 0.2, SS_UMIN), Point2::new(0.0, 0.5));
+
+        let mut rows = DOME_13610_ROWS;
+        for row in &mut rows {
+            row[0] = DOME_13610_ROWS[0][0];
+        }
+        no_normal(
+            &dome_13610_with(&rows, 0.2, SS_UMIN | SS_VMIN),
+            Point2::new(0.0, 0.0),
+        );
+
+        let c = [0.0, 1.0, 2.0, 3.0];
+        let mut rows: [[[f64; 3]; 4]; 4] =
+            std::array::from_fn(|i| std::array::from_fn(|j| [c[i], c[j], 0.0]));
+        for (j, p) in rows[1].iter_mut().enumerate() {
+            let s = if j >= 2 { -1.0 } else { 1.0 };
+            *p = [s * 0.25, c[j], s * 0.1];
+        }
+        let off = dome_13610_with(&rows, 0.2, SS_UMIN);
+        let m = off
+            .evaluate_simple(k, Point2::new(0.0, 0.5), 1, 1, flags(false, false))
+            .unwrap();
+        let main_d10 = 20_062_695_924.764_893;
+        assert!(
+            (m[1][0].x - main_d10).abs() < 1e-9 * main_d10,
+            "{:?}",
+            m[1][0]
+        );
+    }
+
+    /// An offset by 2 of a Step-wrapped base, whose evaluator stops at order 3, with its
+    /// record built from the base.
+    fn step_offset_13610(base: Surface) -> OffsetSurface {
+        use crate::surface::surface::p1::StepSurface;
+        let k = Kernel::default();
+        let base = Surface::from(StepSurface::new(base, true).unwrap());
+        OffsetSurface::new(&k, 2.0, base, true, SS_UNKNOWN).unwrap()
+    }
+
+    /// At a pole of a base that stops at order 3: `evaluate_point` is within 1e-6 of
+    /// `want_point`; requests of orders 0 and 1 succeed with that point (to 1e-12) and first
+    /// derivatives within 1e-6 of those at `inside`; second-order ones need the base's order
+    /// 4, so the limit declines and they keep main's status, `NoNormal`.
+    fn assert_capped_base_pole(off: &OffsetSurface, uv: Point2, inside: Point2, want_point: Vec3) {
+        let k = &Kernel::default();
+        assert_eq!(
+            off.base_surface()
+                .evaluate_simple(k, uv, 4, 4, flags(false, true))
+                .unwrap_err()
+                .surface_failure(),
+            Some(&SurfaceFailure::DerivativeOrderTooHigh { max: 3 })
+        );
+        let point = off.evaluate_point(k, uv).unwrap();
+        assert!((point - want_point).length() < 1e-6, "point {point:?}");
+        for (hu, hv, upper) in [(0, 0, false), (1, 0, false), (0, 1, false), (1, 1, true)] {
+            let m = off
+                .evaluate_simple(k, uv, hu, hv, flags(false, upper))
+                .unwrap();
+            let near = off
+                .evaluate_simple(k, inside, hu, hv, flags(false, upper))
+                .unwrap();
+            assert!(
+                (m[0][0] - point).length() < 1e-12,
+                "({hu},{hv}) point {:?} vs {point:?}",
+                m[0][0]
+            );
+            for (i, j) in [(1, 0), (0, 1)] {
+                if i <= hu && j <= hv {
+                    assert!(
+                        (m[i][j] - near[i][j]).length() < 1e-6,
+                        "({hu},{hv}): ({i},{j}) {:?} vs {:?}",
+                        m[i][j],
+                        near[i][j]
+                    );
+                }
+            }
+        }
+        for (hu, hv, upper) in [(1, 1, false), (2, 2, true), (2, 0, true), (0, 2, true)] {
+            let e = off
+                .evaluate_simple(k, uv, hu, hv, flags(false, upper))
+                .unwrap_err();
+            assert_eq!(
+                e.surface_failure(),
+                Some(&SurfaceFailure::NoNormal),
+                "({hu},{hv},{upper})"
+            );
+        }
+    }
+
+    #[test]
+    fn issue_13610_step_wrapped_sphere_pole_declines_where_the_base_stops_at_order_3() {
+        use crate::surface::sphere::{Sphere, SphereOptions};
+        let sphere = Sphere::new(
+            &Kernel::default(),
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Extent2d::from_bounds(0.0, -90.0, 360.0, 90.0),
+            5.0,
+            SphereOptions::default(),
+        )
+        .unwrap();
+        let off = step_offset_13610(Surface::from(sphere));
+        assert_eq!(off.singularities() & (SS_VMIN | SS_VMAX), SS_VMIN | SS_VMAX);
+        assert_capped_base_pole(
+            &off,
+            Point2::new(60.0, 90.0),
+            Point2::new(60.0, 90.0 - 1e-6),
+            Vec3::new(0.0, 0.0, 7.0),
+        );
+        assert_capped_base_pole(
+            &off,
+            Point2::new(60.0, -90.0),
+            Point2::new(60.0, -90.0 + 1e-6),
+            Vec3::new(0.0, 0.0, -7.0),
+        );
+    }
+
+    /// The apex of a Step-wrapped cone: main's `evaluate_simple` fails there at every order
+    /// (`NoNormal`) while its `evaluate_point` succeeds; orders 0 and 1 now take the limit
+    /// along the ruling and agree with `evaluate_point`.
+    #[test]
+    fn issue_13610_step_wrapped_cone_apex_declines_where_the_base_stops_at_order_3() {
+        use crate::surface::cone::Cone;
+        let cone = Cone::new_bounded(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            3.0,
+            0.0,
+            0.0,
+            360.0,
+            4.0,
+            false,
+            false,
+            false,
+        );
+        let off = step_offset_13610(Surface::from(cone));
+        assert_ne!(off.singularities() & SS_VMAX, 0);
+        // the apex (0, 0, 4) plus 2 along the ruling's normal (4 cos 60, 4 sin 60, 3) / 5
+        let (c, s) = (0.5, 0.866_025_403_784_438_6);
+        assert_capped_base_pole(
+            &off,
+            Point2::new(60.0, 4.0),
+            Point2::new(60.0, 4.0 - 1e-6),
+            Vec3::new(1.6 * c, 1.6 * s, 5.2),
+        );
     }
 
     #[test]
@@ -6017,6 +7144,27 @@ mod tests {
             "regular boundary point must keep +Z normal to ({}, 0, {d}), got {:?}",
             0.5 * a,
             ev_bdy[0][0]
+        );
+
+        // The same boundary 100 up, where `|S_u x S_v| = 100 a` falls under `tol` and the base's
+        // record flags `SS_VMIN`: the collapsed-side limit must not take it for a pole either.
+        let p_up = |u: f64, v: f64| CPoint::new(a * (1.0 - 2.0 * v) * u, 100.0 * v, 100.0, NOW);
+        let net_up = vec![
+            vec![p_up(0.0, 0.0), p_up(0.0, 1.0)],
+            vec![p_up(1.0, 0.0), p_up(1.0, 1.0)],
+        ];
+        let base_up = Surface::from(
+            BSplineSurface::from_data(1, 1, 1, 1, 3, 3, &net_up, &knots, &knots).unwrap(),
+        );
+        assert_ne!(base_singularities(&k, &base_up).unwrap() & SS_VMIN, 0);
+        let off_up = Surface::from(OffsetSurface::new(&k, d, base_up, true, SS_VMIN).unwrap());
+        let ev_up = off_up
+            .evaluate_simple(&k, Point2::new(0.5, 0.0), 0, 0, EvaluateFlags::default())
+            .unwrap();
+        assert!(
+            (ev_up[0][0] - Vec3::new(0.5 * a, 0.0, 100.0 + d)).length() < 1e-9,
+            "regular boundary point must keep +Z normal, got {:?}",
+            ev_up[0][0]
         );
     }
 
