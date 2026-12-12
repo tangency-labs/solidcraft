@@ -305,12 +305,29 @@ fn saved_or_initial(app: &SolveApp) -> RenderSetup {
 /// A setup switch/reload replaces its numeric editor draft, never a completed image or camera.
 pub(super) fn load(app: &mut SolveApp) {
     let persisted = app.session.doc.render.setups.contains_key(&app.render_workspace.view.name);
+    if app.render_workspace.view.clean_name != app.render_workspace.view.name {
+        app.render_workspace.view.explicit_image_method = false;
+    }
     let setup = saved_or_initial(app);
     load_values(&mut app.render_workspace.view, setup);
     app.render_workspace.view.dirty = false;
     app.render_workspace.revision = app.session.revision;
     // Keep the explicit Restore Saved Camera action: loading options does not navigate.
     app.render_workspace.view.clean_setup = draft(app).ok();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let view = &mut app.render_workspace.view;
+        if view.automatic_shot.as_ref().is_some_and(|(name, _)| name != &view.name) {
+            view.automatic_shot = None;
+        }
+        if !persisted
+            && !view.explicit_image_method
+            && view.automatic_shot.is_none()
+            && let Some(clean) = &view.clean_setup
+        {
+            view.automatic_shot = Some((view.name.clone(), Box::new(clean.clone())));
+        }
+    }
     app.render_workspace.view.clean_persisted = persisted;
     app.render_workspace.view.clean_name = app.render_workspace.view.name.clone();
     super::light::loaded(app);

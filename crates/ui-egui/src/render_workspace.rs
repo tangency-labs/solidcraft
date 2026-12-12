@@ -448,6 +448,11 @@ pub struct ViewState {
     framings: std::collections::BTreeMap<u64, ViewFraming>,
     /// The CPU sampling choice was initialised or explicitly selected in this draft.
     cpu_sampling_initialized: bool,
+    /// An explicit method choice also counts when it equals the opening method.
+    explicit_image_method: bool,
+    /// The supported numerical baseline of a genuinely new shot in this document session.
+    #[cfg(not(target_arch = "wasm32"))]
+    automatic_shot: Option<(String, Box<RenderSetup>)>,
     clean_setup: Option<RenderSetup>,
     /// Whether the clean baseline existed in the design, distinguishing Undo removal from
     /// an unsaved initial choice that must survive preference or host changes.
@@ -582,6 +587,9 @@ impl Default for ViewState {
             framing_view: None,
             framings: Default::default(),
             cpu_sampling_initialized: false,
+            explicit_image_method: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            automatic_shot: None,
             clean_setup: None,
             clean_persisted: false,
             clean_name: "Studio".into(),
@@ -1558,6 +1566,15 @@ fn image_params(app: &SolveApp) -> Result<serde_json::Value, String> {
     image_request(app)
 }
 
+/// Only an ordinary single-shot Check / Render can use the new-shot default.
+fn single_image_params(app: &SolveApp) -> Result<serde_json::Value, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(request) = penumbra::automatic_request(app) {
+        return request;
+    }
+    image_params(app)
+}
+
 /// Pure request construction is shared with offline setup editing; host checks stay above.
 fn image_request(app: &SolveApp) -> Result<serde_json::Value, String> {
     light::filter_request(app, raw_image_request(app)?)
@@ -1721,6 +1738,7 @@ fn select_image_method(app: &mut SolveApp, method: ImageMethod) {
         }
         return;
     }
+    app.render_workspace.view.explicit_image_method = true;
     app.render_workspace.view.method = method;
     if method == ImageMethod::CpuRaytrace && !app.render_workspace.view.cpu_sampling_initialized {
         let options = &mut app.render_workspace.view.raytrace;
@@ -1753,6 +1771,8 @@ fn method_selector(app: &mut SolveApp, ui: &mut egui::Ui) {
 fn method_dropdown(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Response {
     let current = app.render_workspace.view.method;
     let label = app.tr_by_id(current.label()).to_string();
+    #[cfg(not(target_arch = "wasm32"))]
+    let label = penumbra::automatic_label(app).unwrap_or(label);
     let bounded =
         celestial_switch_active(app) || app.render_workspace.view.studio.volume.is_some() || app.render_workspace.view.studio.caustics.is_some();
     let width = ui.available_width().min(solidcraft_theme::Tokens::get().form_card_width);

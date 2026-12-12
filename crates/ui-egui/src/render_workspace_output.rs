@@ -361,7 +361,7 @@ pub(super) fn scene_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     let title = tr!(app, "render.scene_ready").to_string();
     ui_kit::section(ui, "render_scene_ready", &title, true, |ui| {
         let state = match &app.render_workspace.view.inspector.checked {
-            Some(check) if check.current(app) && super::image_params(app).as_ref().ok() == Some(&check.request) => {
+            Some(check) if check.current(app) && super::single_image_params(app).as_ref().ok() == Some(&check.request) => {
                 tr!("render.scene_check_passed", notes = &check.reply.get("warnings").and_then(Value::as_array).map_or(0, Vec::len).to_string())
             }
             Some(_) => tr!(app, "render.scene_check_stale").to_string(),
@@ -887,7 +887,7 @@ fn check_note_link(app: &mut SolveApp, ui: &mut egui::Ui, index: usize, line: &C
 }
 fn request_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     let view = &app.render_workspace.view;
-    let check = view.inspector.checked.as_ref().filter(|c| c.current(app) && super::image_params(app).as_ref().ok() == Some(&c.request));
+    let check = view.inspector.checked.as_ref().filter(|c| c.current(app) && super::single_image_params(app).as_ref().ok() == Some(&c.request));
     let memory = check
         .and_then(|c| c.reply["admission"]["estimated_total_bytes"].as_u64())
         .map_or_else(|| tr!(app, "render.children.not_checked").into(), |b| format!("{:.2} MiB", b as f64 / 1048576.0));
@@ -1200,7 +1200,7 @@ pub(super) fn quality_choices(app: &mut SolveApp, ui: &mut egui::Ui) {
 
 pub(super) fn check_summary(app: &SolveApp) -> String {
     let state = match &app.render_workspace.view.inspector.checked {
-        Some(check) if check.current(app) && super::image_params(app).as_ref().ok() == Some(&check.request) => {
+        Some(check) if check.current(app) && super::single_image_params(app).as_ref().ok() == Some(&check.request) => {
             if check.reply["error"].is_string() {
                 return tr!(app, "render.output_check_failed").into();
             }
@@ -1279,7 +1279,12 @@ fn apply_size(app: &mut SolveApp, width: u32, height: u32, custom: bool) -> Resu
     let mut saved = app.session.doc.render.setups.get(&name).cloned().unwrap_or_default();
     saved.width = width;
     saved.height = height;
-    if saved.validate().is_err() {
+    #[cfg(not(target_arch = "wasm32"))]
+    let capture_new_automatic_job =
+        super::prepare::enabled(app) && !app.session.doc.render.setups.contains_key(&name) && super::penumbra::eligible_new_shot(app);
+    #[cfg(target_arch = "wasm32")]
+    let capture_new_automatic_job = false;
+    if saved.validate().is_err() || capture_new_automatic_job {
         // A larger preset needs the explicitly selected executor's resource profile,
         // rather than the smaller raster profile of an older saved shot.
         patch["job"] = serde_json::to_value(setups::snapshot(app)?.job).map_err(|error| error.to_string())?;
@@ -1409,13 +1414,13 @@ fn check_lines(app: &SolveApp) -> Vec<CheckLine> {
     {
         return vec![CheckLine { key: "backend_pending", label: app.tr_by_id(key).into(), status: Warning }];
     }
-    if let Err(error) = super::image_params(app) {
+    if let Err(error) = super::single_image_params(app) {
         return vec![CheckLine { key: "error", label: error, status: Error }];
     }
     let Some(check) = &app.render_workspace.view.inspector.checked else {
         return Vec::new();
     };
-    if !check.current(app) || super::image_params(app).as_ref().ok() != Some(&check.request) {
+    if !check.current(app) || super::single_image_params(app).as_ref().ok() != Some(&check.request) {
         return vec![CheckLine { key: "stale", label: tr!(app, "render.review_stale").into(), status: Warning }];
     }
     if let Some(error) = check.reply["error"].as_str() {
@@ -1633,7 +1638,7 @@ fn diagnostics(app: &mut SolveApp, ui: &mut egui::Ui) {
     if let Some(check) = &app.render_workspace.view.inspector.checked {
         json_details(app, ui, "render.diag_preflight_details", &check.reply);
     }
-    cpu::checked_status(app, ui, super::image_params(app).as_ref().ok());
+    cpu::checked_status(app, ui, super::single_image_params(app).as_ref().ok());
     if let Some(job) = job {
         cpu::captured_status(app, ui, &job);
         json_details(app, ui, "render.diag_job_details", &job);

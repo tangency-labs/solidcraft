@@ -100,7 +100,7 @@ pub(super) fn action_ready(app: &SolveApp, id: &str) -> Result<(), String> {
             if super::prepare::busy(app) || (id == "render.start" && busy(app)) {
                 return Err(tr!(app, "render.ribbon_job_active").into());
             }
-            super::image_params(app).map(|_| ())
+            super::single_image_params(app).map(|_| ())
         }
         "render.result.regrade" => {
             if busy(app) {
@@ -160,7 +160,8 @@ pub(super) fn command_info(app: &SolveApp, command: &CommandSpec) -> CommandInfo
 }
 
 /// Execute the same explicit request from either the ribbon or the sticky footer.
-/// No action falls back to a default executor, saved shot or a different result.
+/// Only an unedited new shot can make an automatic executor choice; saved
+/// shots, explicit choices, batch and retained results keep their own intent.
 pub(super) fn perform_job(app: &mut SolveApp, id: &str) -> Result<(), String> {
     action_ready(app, id)?;
     if matches!(id, "render.start" | "render.batch" | "render.result.regrade") {
@@ -170,13 +171,13 @@ pub(super) fn perform_job(app: &mut SolveApp, id: &str) -> Result<(), String> {
                 let source = app.render_workspace.view.completed.ok_or_else(|| tr!(app, "render.ribbon_no_result").to_string())?;
                 json!({"job":source,"presentation":presentation(app)})
             }
-            _ => super::image_params(app)?,
+            _ => super::single_image_params(app)?,
         };
         return submit_final(app, id, params);
     }
     match id {
         "render.preflight" => {
-            let request = super::image_params(app)?;
+            let request = super::single_image_params(app)?;
             if super::prepare::enabled(app) {
                 return super::prepare::begin_ui(app, solidcraft_engine::render_preparation::Kind::Check, request);
             }
@@ -264,6 +265,7 @@ pub(super) struct PendingFinal {
 }
 pub(super) fn final_visual(app: &SolveApp) -> serde_json::Value {
     json!({"request":super::image_request(app).ok(),"presentation":presentation(app),
+        "explicit_image_method":app.render_workspace.view.explicit_image_method,
         "hidden_bodies":app.session.visibility.hidden_bodies,"hidden_occurrences":app.session.visibility.hidden_occurrences})
 }
 /// Submit the exact click-time request only after live capture/work has released its leases.

@@ -158,9 +158,16 @@ fn apply(app: &mut SolveApp, draft: &mut Draft) -> Result<(), String> {
                 }
                 app.run("render.library.studio.prepare", prepare)?;
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            let automatic_environment =
+                id.as_str() == "render.preset.apply" && super::super::penumbra::can_keep_native_environment(app, &params["id"]);
             app.run(id, params.clone())?;
             if id.as_str() != "render.library.appearance.apply" {
                 setups::load(app);
+                #[cfg(not(target_arch = "wasm32"))]
+                if automatic_environment {
+                    super::super::penumbra::remember_native_environment(app);
+                }
             }
         }
         Apply::Maps { id, target, plane, scale, rotation_rad } => {
