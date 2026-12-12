@@ -1534,6 +1534,115 @@ fn extrude_to_a_construction_point_follows_it() {
     assert_block(&mut s, "Post", (20.0 * 10.0 * 40.0, 0.0, 40.0));
 }
 
+/// To and From Object on points of another sketch end on the planes through them, parallel to
+/// the profile, and follow the points when a dimension moves them, also after a save and reload
+/// (#29553): the extrude keeps the points, not where they were when they were picked. A sketch
+/// later in the timeline is refused.
+#[test]
+fn extrude_between_points_of_another_sketch_follows_them() {
+    let mut s = base_rectangle();
+    // With the parameter schema checked, as agents call it: it takes the sketch points too.
+    s.param_check = crate::schema::ParamCheck::Strict;
+    run(&mut s, "parameters.add", json!({"name": "F", "expression": "5 mm"}));
+    // On XZ, beside the profile: the sketch's y runs down the world's Z, so the points sit at
+    // negative y to stand above the profile.
+    let side = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Side"}))["sketch"].as_u64().unwrap();
+    for (x, h) in [(50, "F"), (60, "H")] {
+        let point = run(&mut s, "sketch.point", json!({"point": [x, -10]}))["point"].as_str().unwrap().to_string();
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", point], "type": "horizontal", "value": x.to_string()}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", point], "type": "vertical", "value": h}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let params = json!({"sketch": "Base", "from": {"sketch": side, "point": "p1"}, "to": {"sketch": side, "point": "p2"}, "body_name": "Post"});
+    let post = run(&mut s, "solid.extrude", params.clone())["feature"].as_u64().unwrap();
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 20.0, 5.0, 25.0));
+    let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let mut cold = Session::new(doc);
+    for current in [&mut s, &mut cold] {
+        run(current, "parameters.change", json!({"name": "H", "expression": "40 mm"}));
+        run(current, "parameters.change", json!({"name": "F", "expression": "8 mm"}));
+        assert_block(current, "Post", (20.0 * 10.0 * 32.0, 8.0, 40.0));
+    }
+    // The second side takes a sketch point too: from the profile up to H = 40 and down to a
+    // point 10 mm below it.
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Low"}));
+    run(&mut s, "sketch.point", json!({"point": [50, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let low = s.doc.find_feature("Low").unwrap().id;
+    let two = json!({"sketch": "Base", "to": {"sketch": side, "point": "p2"}, "to2": {"sketch": low, "point": "p1"}, "body_name": "Two"});
+    run(&mut s, "solid.extrude", two);
+    assert_block(&mut s, "Two", (20.0 * 10.0 * 50.0, -10.0, 40.0));
+    // The strict check reads the sketch as the handler does: by its id or name, nothing else.
+    let bad = json!({"sketch": "Base", "to": {"sketch": true, "point": "p1"}, "body_name": "Bad"});
+    let err = s.execute("solid.extrude", &bad).unwrap_err().to_string();
+    assert!(err.contains("`to` must be a point"), "{err}");
+    // A sketch drawn after the extrude is not there yet where the extrude stands.
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Later"}));
+    run(&mut s, "sketch.point", json!({"point": [50, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let later = s.doc.find_feature("Later").unwrap().id;
+    let mut params = params;
+    params["to"] = json!({"sketch": later, "point": "p1"});
+    let err = s.execute("timeline.redefine", &json!({"feature": post, "command": "solid.extrude", "params": params})).unwrap_err().to_string();
+    assert!(err.contains("must come before"), "{err}");
+}
+
+/// `operation: auto` reads a sketch point To Object where its part puts it (#29553): the point
+/// is 5 mm below the profile in its part, which is moved up 40, so it stands 35 mm above. The
+/// extrude goes up, away from the block under the profile, and joins it; read where the point
+/// stands in its own part, it would go down into the block and cut it.
+#[test]
+fn auto_operation_reads_a_sketch_point_where_its_part_puts_it() {
+    let mut s = base_rectangle();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, -10], "length": 20, "width": 10, "height": 10, "body_name": "Under"}));
+    run(&mut s, "component.create", json!({"name": "Marker"}));
+    let marker = s.doc.occurrence_of(s.doc.find_component("Marker").unwrap()).unwrap().id;
+    let side = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Side"}))["sketch"].as_u64().unwrap();
+    let point = run(&mut s, "sketch.point", json!({"point": [50, 5]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": marker, "translate": [0, 0, 40], "move_grounded": true}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Base", "to": {"sketch": side, "point": point}, "operation": "auto"}));
+    assert_block(&mut s, "Under", (20.0 * 10.0 * 45.0, -10.0, 35.0));
+}
+
+/// To Object on a point of a sketch inside a part ends where the part puts it, and follows the
+/// part when it moves (#29553): the extrude reads the part's placement, so the move rebuilds it.
+#[test]
+fn extrude_to_a_point_of_a_parts_sketch_follows_the_part() {
+    let mut s = base_rectangle();
+    run(&mut s, "component.create", json!({"name": "Marker"}));
+    let marker = s.doc.occurrence_of(s.doc.find_component("Marker").unwrap()).unwrap().id;
+    let side = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Side"}))["sketch"].as_u64().unwrap();
+    let point = run(&mut s, "sketch.point", json!({"point": [50, -20]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Base", "to": {"sketch": side, "point": point}, "body_name": "Post"}));
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 20.0, 0.0, 20.0));
+    run(&mut s, "occurrence.move", json!({"occurrence": marker, "translate": [0, 0, 15], "move_grounded": true}));
+    assert_block(&mut s, "Post", (20.0 * 10.0 * 35.0, 0.0, 35.0));
+    // In a part moved up 5 mm: to a point of its own sketch, 20 mm up in the part, and to the
+    // other part's point, at z 35 in the world.
+    run(&mut s, "component.create", json!({"name": "Holder", "parent": 0}));
+    let holder = s.doc.occurrence_of(s.doc.find_component("Holder").unwrap()).unwrap().id;
+    run(&mut s, "occurrence.move", json!({"occurrence": holder, "translate": [0, 0, 5], "move_grounded": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Foot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let own = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "OwnSide"}))["sketch"].as_u64().unwrap();
+    let own_point = run(&mut s, "sketch.point", json!({"point": [70, -20]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Foot", "to": {"sketch": own, "point": own_point}, "body_name": "Leg"}));
+    assert_block(&mut s, "Leg", (20.0 * 10.0 * 20.0, 5.0, 25.0));
+    run(&mut s, "solid.extrude", json!({"sketch": "Foot", "to": {"sketch": side, "point": point}, "body_name": "Reach"}));
+    assert_block(&mut s, "Reach", (20.0 * 10.0 * 30.0, 5.0, 35.0));
+    // Moving the other part again rebuilds the extrude in this one, which reads its placement:
+    // the point goes to z 45, and the leg to its own point stays as it was.
+    run(&mut s, "occurrence.move", json!({"occurrence": marker, "translate": [0, 0, 10], "move_grounded": true}));
+    assert_block(&mut s, "Reach", (20.0 * 10.0 * 40.0, 5.0, 45.0));
+    assert_block(&mut s, "Leg", (20.0 * 10.0 * 20.0, 5.0, 25.0));
+}
+
 /// From Object on one construction plane and To Object on another: the extrusion runs between
 /// them and follows both (#8527).
 #[test]
@@ -2734,4 +2843,70 @@ fn a_pattern_count_can_be_edited_after_the_design_is_reopened() {
     run(&mut o, "timeline.edit", json!({"feature": "Pat", "set": {"pattern.count": "4"}}));
     assert_removed(before, volume_of(&mut o, "b"), SECTOR_6_13_FOUR);
     let _ = std::fs::remove_file(&path);
+}
+
+/// Both halves of a split keep the cut face under one name, so a To pick on it is on two bodies.
+/// The two faces lie on one plane, so the extrude ends there whichever half it reads: a circle
+/// of radius 3 sketched 15 mm away builds a 15 mm cylinder (#31138). It was refused, saying the
+/// face "no longer exists as it was picked", though it was picked a moment before.
+#[test]
+fn extrude_to_the_cut_face_of_a_split_ends_on_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 27, "width": 35, "height": 11, "operation": "new"}));
+    run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S1", "offset": -5}));
+    run(&mut s, "sketch.circle.center", json!({"center": [17, 5], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "to": [10, 17, 5], "operation": "new", "body_name": "Pin"}));
+    let volume = volume_of(&mut s, "Pin");
+    let expected = PI * 9.0 * 15.0;
+    assert!((volume - expected).abs() < 1e-3 * expected, "volume {volume}, expected {expected}");
+}
+
+/// The extrude still ends on the cut face when a body made before the split later gets a face
+/// through the same point: a block whose top is raised from z = 4 to z = 5 under the To point.
+/// The build looked the end up again as the nearest face over all bodies, and at a tie the
+/// earlier body won, so the block's top, a face along the extrusion, could become the end.
+#[test]
+fn extrude_to_the_cut_face_of_a_split_keeps_it_when_another_body_reaches_the_point() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "stop_height", "expression": "4 mm"}));
+    run(&mut s, "solid.box", json!({"corner": [8, 15, 0], "length": 4, "width": 4, "height": "stop_height", "body_name": "Stop"}));
+    run(&mut s, "solid.box", json!({"length": 27, "width": 35, "height": 11, "operation": "new", "body_name": "Block"}));
+    run(&mut s, "solid.split_body", json!({"body": "Block", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S1", "offset": -5}));
+    run(&mut s, "sketch.circle.center", json!({"center": [17, 5], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "to": [10, 17, 5], "operation": "new", "body_name": "Pin"}));
+    run(&mut s, "parameters.change", json!({"name": "stop_height", "expression": "5 mm"}));
+    let volume = volume_of(&mut s, "Pin");
+    let expected = PI * 9.0 * 15.0;
+    assert!((volume - expected).abs() < 1e-3 * expected, "volume {volume}, expected {expected}");
+}
+
+/// A revolve To the cut face of a split turns to the picked point, as it does to a construction
+/// point there: a ring section (radius 20 to 25, 5 high) about Z to [10, 10, 5] on the cut face
+/// x = 10 turns 45° one way or 315° the other. It was refused, saying the face "no longer exists
+/// as it was picked", because both halves keep the cut face's name (#31138).
+#[test]
+fn revolve_to_the_cut_face_of_a_split_turns_to_it() {
+    let ring = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(s, "sketch.line", json!({"points": [[20, 0], [25, 0], [25, 5], [20, 5]], "closed": true}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let mut point = Session::default();
+    ring(&mut point);
+    run(&mut point, "construct.point.vertex", json!({"point": {"point": [10, 10, 5]}, "name": "Stop"}));
+    run(&mut point, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": {"construct_point": "Stop"}, "body_name": "Arc"}));
+    let expected = volume_of(&mut point, "Arc");
+    let turned = |degrees: f64| PI * (625.0 - 400.0) * 5.0 * degrees / 360.0;
+    assert!([45.0, 315.0].iter().any(|d| (expected - turned(*d)).abs() < 1e-3 * expected), "to the point: {expected}");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 27, "width": 35, "height": 11, "operation": "new"}));
+    run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    ring(&mut s);
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": [10, 10, 5], "operation": "new", "body_name": "Arc"}));
+    let volume = volume_of(&mut s, "Arc");
+    assert!((volume - expected).abs() < 1e-3 * expected, "volume {volume}, expected {expected}");
 }

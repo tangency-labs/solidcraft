@@ -1,1 +1,0 @@
-offset: a thickened sheet whose faces' offsets meet its rim edges' offsets at two points of a crease (a loft from a circle to a rectangle) is closed at the rim corner instead of refused (#29124)

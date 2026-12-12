@@ -372,8 +372,10 @@ fn bridge_env(xdg_data_home: Option<std::ffi::OsString>, control_dir: Option<std
 /// What every session is told about where it is. An agent with no route for it in
 /// [`session_new_params`] doesn't get it.
 pub const SYSTEM_NOTE: &str = "You are running inside SolidCraft, a parametric 3D CAD application, as the user's assistant. \
-The open design is reachable through the `solidcraft-app` MCP server: use its tools (list_commands, batch, execute, inspect_design, \
-measure, screenshot, set_parameter, undo, skill_reference) to read and change the design the user is looking at, and verify with \
+The open design is reachable through the `solidcraft-app` MCP server. Call each of its tools by exactly the name your tool list \
+gives it: in Claude Code that is the full name (`mcp__solidcraft-app__inspect_design`, `mcp__solidcraft-app__batch` and so on), \
+not the short name this note and the server's instructions use; where your list gives the short name, use that. Its tools (find_commands, call_command, batch, inspect_design, measure, \
+body_topology, screenshot, pending, skill_reference) read and change the design the user is looking at; verify with \
 measure or inspect_design. Before building anything beyond one primitive, read `skill_reference` for `solidcraft-modeling` (its \
 SKILL.md has the workflow, its reference.md the command shapes and this version's traps). Work like tests for CAD: before \
 building, write down the checks the result must pass with the numbers you expect (critical dimensions and fits, hole positions, \
@@ -384,7 +386,7 @@ name the cause in one line and fix that. Report the results, say plainly what st
 passing check. Prefer one `batch` over many small calls. Saving, opening or exporting files waits for the user's approval in \
 the chat, and each message allows a limited number of changes. Don't use shell tools and don't write files: work through the SolidCraft \
 tools. Read a file or folder with your own read tools only when the user attached it by path; to read another, ask the user to attach it. \
-For a simple Hole whose placement is uncertain, or if the user asks to review it before applying, use execute with command `assistant.review_hole` \
+For a simple Hole whose placement is uncertain, or if the user asks to review it before applying, use call_command with id `assistant.review_hole` \
 and params {target: exact body name, position: [x,y,z] on its face, diameter, depth?}. All numbers are in millimetres; omit depth for through all. \
 Call it on its own. It waits for the person to review the cut in the model or cancel. The result of an applied review is the actual Hole result; \
 do not drill it again or bypass a cancellation. Use the normal `solid.hole` for fully specified edits without review. \
@@ -398,15 +400,51 @@ and explain the limitation instead of drawing an imitation. Keep answers short."
 /// file is cut here.
 pub const INSTRUCTIONS_LIMIT: usize = 8_000;
 
+/// Trimmed custom instructions capped at [`INSTRUCTIONS_LIMIT`].
+pub fn normalized_instructions(instructions: &str) -> String {
+    let text: String = instructions.trim().chars().take(INSTRUCTIONS_LIMIT).collect();
+    text.trim_end().to_owned()
+}
+
 /// [`SYSTEM_NOTE`] with the user's custom instructions (#8220) after it. Blank instructions leave
 /// the note as it is.
 pub fn system_note(instructions: &str) -> String {
-    let text: String = instructions.trim().chars().take(INSTRUCTIONS_LIMIT).collect();
-    let text = text.trim_end();
+    let text = normalized_instructions(instructions);
     if text.is_empty() {
         return SYSTEM_NOTE.to_string();
     }
     format!("{SYSTEM_NOTE}\n\nThe user's custom instructions, set in SolidCraft's preferences:\n{text}")
+}
+
+/// Note prepended to the next prompt of a running ACP session when the user edits or clears
+/// custom instructions in SolidCraft's preferences (#30782).
+pub fn instructions_update_note(instructions: &str) -> String {
+    let text = normalized_instructions(instructions);
+    if text.is_empty() {
+        "[SolidCraft preferences update] The user cleared their custom instructions in SolidCraft's preferences. Disregard any earlier custom instructions for the rest of this conversation.".to_string()
+    } else {
+        format!(
+            "[SolidCraft preferences update] The user updated their custom instructions in SolidCraft's preferences. Follow these updated custom instructions for the rest of this conversation (replacing any earlier custom instructions):\n{text}"
+        )
+    }
+}
+
+/// Prepend an [`instructions_update_note`] to `parts` without mutating the visible transcript.
+pub fn prepend_instructions_update(parts: &[super::backend::PromptPart], instructions: &str) -> Vec<super::backend::PromptPart> {
+    use super::backend::PromptPart;
+    let note = instructions_update_note(instructions);
+    let mut out = Vec::with_capacity(parts.len() + 1);
+    match parts.split_first() {
+        Some((PromptPart::Text(first), rest)) => {
+            out.push(PromptPart::Text(format!("{note}\n\n{first}")));
+            out.extend(rest.iter().cloned());
+        }
+        _ => {
+            out.push(PromptPart::Text(note));
+            out.extend(parts.iter().cloned());
+        }
+    }
+    out
 }
 
 /// The Claude Code adapter's own tools that reach the computer rather than the design: turned off
@@ -1063,6 +1101,30 @@ mod tests {
         // their server, e.g. `mcp__solidcraft-app__batch`).
         assert!(BRIDGE_NAME.contains("solidcraft"));
         assert!(is_bridge_tool(&format!("mcp__{BRIDGE_NAME}__batch"), Some("other")));
+    }
+
+    /// #29607: a Claude Code agent called the bridge's `inspect_design` by its short name, which
+    /// no tool of its list has. The note says to use exactly the name the agent's tool list gives:
+    /// the full name in Claude Code, the short one where the list has it (an API endpoint's
+    /// conversation gets the same note, and its tools are `inspect_design`, `batch`). It names
+    /// only tools the bridge lists (`solidcraft_mcp::CORE_TOOLS`): Claude Code calls nothing else.
+    #[test]
+    fn the_note_names_the_bridges_tools_as_the_agent_calls_them() {
+        for tool in ["inspect_design", "batch"] {
+            assert!(SYSTEM_NOTE.contains(&format!("`mcp__{BRIDGE_NAME}__{tool}`")), "{tool}");
+        }
+        assert!(SYSTEM_NOTE.contains("by exactly the name your tool list gives it"));
+        assert!(SYSTEM_NOTE.contains("where your list gives the short name, use that"));
+        assert!(!SYSTEM_NOTE.contains("never by the short name"));
+        for tool in
+            ["find_commands", "call_command", "batch", "inspect_design", "measure", "body_topology", "screenshot", "pending", "skill_reference"]
+        {
+            assert!(SYSTEM_NOTE.contains(tool), "{tool}");
+        }
+        for unlisted in ["list_commands", "set_parameter", "undo", "use execute"] {
+            assert!(!SYSTEM_NOTE.contains(unlisted), "{unlisted}");
+        }
+        assert!(SYSTEM_NOTE.contains("call_command with id `assistant.review_hole`"));
     }
 
     /// #20731: the note sends drawing work to the real commands and says to explain a limitation
