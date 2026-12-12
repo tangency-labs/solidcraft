@@ -58,6 +58,8 @@ pub struct State {
     drawing_settings: Option<drawing_settings::Settings>,
     apply_template: Option<templates::ApplyTemplate>,
     rename_sheet: Option<u64>,
+    /// The view whose Edit View opens with its Name field ready to type in (#24734).
+    rename_view: Option<u64>,
     sheet_menu: Option<SheetMenu>,
     /// The sheet or drawing waiting on its delete Confirm: (document, drawing, row).
     delete: Option<(u64, u64, MenuRow)>,
@@ -130,6 +132,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.drawing_settings = None;
         app.drawing_workspace.apply_template = None;
         app.drawing_workspace.rename_sheet = None;
+        app.drawing_workspace.rename_view = None;
         app.drawing_workspace.sheet_menu = None;
         app.drawing_workspace.delete = None;
         app.drawing_workspace.first_sheet = None;
@@ -438,6 +441,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.settings_open = false;
     app.drawing_workspace.sheet_menu = None;
     app.drawing_workspace.rename_sheet = None;
+    app.drawing_workspace.rename_view = None;
     app.drawing_workspace.options = None;
     app.drawing_workspace.placement = None;
     app.drawing_workspace.note = None;
@@ -622,6 +626,15 @@ pub(crate) fn hide_body_in_view(app: &mut SolveApp, view: u64, body: solidcraft_
 
 /// Edit object `object` of the open drawing, as a double-click on it at `at` does (the menu's Edit,
 /// with `at` where the menu was opened).
+/// Edit View on view `view`, its Name field ready to type in (#24734).
+pub(crate) fn rename_view(app: &mut SolveApp, view: u64) {
+    if app.session.drawing("drawing.inspect").ok().and_then(|drawing| drawing.view(view)).is_none() {
+        return;
+    }
+    edit_object(app, "view", view);
+    app.drawing_workspace.rename_view = Some(view);
+}
+
 pub(crate) fn edit(app: &mut SolveApp, object: u64, at: egui::Pos2) {
     let Some(kind) = app.session.drawing("drawing.inspect").ok().and_then(|drawing| page_for(drawing, object)) else { return };
     // A dimension's or a note's text is edited where it is drawn; the menu has no pointer on it,

@@ -46,6 +46,7 @@ fn fixture() -> (Session, String, usize, usize) {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));

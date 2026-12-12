@@ -67,6 +67,7 @@ pub(crate) fn plate() -> Drawing {
             breaks: None,
             label: None,
             rotation: 0.0,
+            name: String::new(),
         })]);
         id
     };
