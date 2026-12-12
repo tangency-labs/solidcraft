@@ -100,28 +100,26 @@ fn an_equal_chamfer_wider_than_its_wall_is_refused_naming_the_largest_that_fits(
 /// equal chamfer and a two-sided one alike, and both build as they do with Certify geometry on.
 #[test]
 fn a_chamfer_the_fast_run_fails_inside_the_blend_builds_in_its_certified_run() {
+    let outline = [[500.0, 0.0], [379.0, 75.7], [0.0, 90.0], [-379.0, 75.7], [-500.0, 0.0], [-329.0, -65.7], [0.0, -110.0], [329.0, -65.7]];
     solidcraft_kernel::rigor::following_designs(|| {
-        for two_sided in [false, true] {
-            let mut s = Session::default();
-            run(&mut s, "document.certify_geometry", json!({"on": false}));
-            run(&mut s, "sketch.create", json!({"plane": "XY"}));
-            run(
-                &mut s,
-                "sketch.spline.fit_point",
-                json!({"periodic": true, "points": [[500, 0], [379, 75.7], [0, 90], [-379, 75.7], [-500, 0], [-329, -65.7], [0, -110], [329, -65.7]]}),
-            );
-            run(&mut s, "sketch.finish", json!({}));
-            run(&mut s, "solid.extrude", json!({"distance": 1, "operation": "new", "body_name": "Part"}));
-            run(&mut s, "solid.shell", json!({"faces": [], "thickness": 0.24, "body": "Part"}));
-            let chamfer = if two_sided {
-                json!({"edges": [[0, -109.76, 0.76]], "distance": 0.2, "distance2": 0.2})
-            } else {
-                json!({"edges": [[0, -109.76, 0.76]], "distance": 0.2})
-            };
-            run(&mut s, "solid.chamfer", chamfer);
-            assert_eq!(chamfer_error(&s), None, "two-sided: {two_sided}");
-            let v = volume(&mut s);
-            assert!((v - 77374.4834).abs() < 1e-2, "two-sided: {two_sided}: {v}");
+        for (scale, want) in [(1.0, 77374.4834), (0.3, 7027.5780), (0.1, 801.0401)] {
+            let points: Vec<[f64; 2]> = outline.iter().map(|p| [p[0] * scale, p[1] * scale]).collect();
+            let edge = json!([[0.0, -110.0 * scale + 0.24, 0.76]]);
+            for two_sided in [false, true] {
+                let mut s = Session::default();
+                run(&mut s, "document.certify_geometry", json!({"on": false}));
+                run(&mut s, "sketch.create", json!({"plane": "XY"}));
+                run(&mut s, "sketch.spline.fit_point", json!({"periodic": true, "points": points}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"distance": 1, "operation": "new", "body_name": "Part"}));
+                run(&mut s, "solid.shell", json!({"faces": [], "thickness": 0.24, "body": "Part"}));
+                let chamfer =
+                    if two_sided { json!({"edges": edge, "distance": 0.2, "distance2": 0.2}) } else { json!({"edges": edge, "distance": 0.2}) };
+                run(&mut s, "solid.chamfer", chamfer);
+                assert_eq!(chamfer_error(&s), None, "scale {scale}, two-sided: {two_sided}");
+                let v = volume(&mut s);
+                assert!((v - want).abs() < 1e-2, "scale {scale}, two-sided: {two_sided}: {v}, want {want}");
+            }
         }
     });
 }
