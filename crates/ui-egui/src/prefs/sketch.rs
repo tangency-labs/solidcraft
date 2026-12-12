@@ -515,13 +515,6 @@ fn selecting(app: &mut SolveApp, ui: &mut egui::Ui) {
             Some("ui.selection_shift_add_only_tip"),
             &mut app.preferences.selection_shift_add_only,
         );
-        check(
-            ui,
-            "selection_click_adds",
-            "prefs.selection_click_adds",
-            Some("prefs.selection_click_adds_tip"),
-            &mut app.preferences.selection_click_adds,
-        );
         // Draw after the checkbox so the Shift legend reflects this frame's change.
         let click = tr!(app, "prefs.click");
         let shift = tr!(app, "prefs.shift");

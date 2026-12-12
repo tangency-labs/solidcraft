@@ -10570,7 +10570,6 @@ mod tests {
                 ("sketch_open_look_at", "prefs.sketch_open_look_at"),
                 ("escape_twice_finishes_sketch", "prefs.sketch.escape_twice_finishes"),
                 ("selection_shift_add_only", "prefs.shift_add_ctrl_toggle"),
-                ("selection_click_adds", "prefs.selection_click_adds"),
                 ("prefer_free_sketch_points", "prefs.sketch.prefer_free_points"),
                 ("select_3d_curve_points", "prefs.sketch.select_3d_curve_points"),
                 ("select_other_hidden", "prefs.sketch.select_other_hidden"),

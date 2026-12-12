@@ -61,7 +61,8 @@ impl SelectionFilter {
         add("shape:lasso", "navbar.shape_lasso", None, Choice::Shape(true))?;
         add("reset", "navbar.filters_reset", Some("reset"), Choice::Reset)?;
         add("pick_filters", "navbar.pick_filters", None, Choice::FilterSummary)?;
-        // Add mode (#24826) beside the modes it changes: two clicks here, not a Preferences visit.
+        // Add mode (#24826) beside the modes it changes, and only here: a mode switched while
+        // working belongs in the tool's own menu, not in Preferences.
         add("click_adds", "prefs.selection_click_adds", None, Choice::ClickAdds)?;
         Ok(Self { id, entries })
     }
