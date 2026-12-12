@@ -4058,6 +4058,7 @@ mod tests {
             "ui.updateView",
             "ui.folderVisible",
             "ui.groupContentsVisible",
+            "ui.bodiesFolderVisible",
             "ui.sketchesFolderVisible",
             "ui.originAll",
             "ui.originPart",

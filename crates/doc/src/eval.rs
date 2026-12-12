@@ -239,6 +239,23 @@ fn name_grazing_cut_face<'a>(error: kernel::KernelError, _inputs: impl IntoItera
     error
 }
 
+/// A Delete Face refusal or failure with the faces the pick took on its own (`took`, the rest of a
+/// picked face's surface) named: nobody picked them, so without their names a plane beside the pick
+/// seems to be left out of the heal when it was deleted with it. Errors that are neither (a body
+/// too large, say) stay as they are.
+fn name_faces_taken_along(error: kernel::KernelError, took: &[usize]) -> kernel::KernelError {
+    let list = took.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+    let note = match took {
+        [] => return error,
+        [_] => format!(" (the pick also takes face {list}, which joins it on the same surface)"),
+        _ => format!(" (the pick also takes faces {list}, which join it on the same surface)"),
+    };
+    match error {
+        kernel::KernelError::Invalid(why) => kernel::KernelError::Invalid(why + &note),
+        e => e.failed_and(&note),
+    }
+}
+
 #[cfg(all(test, feature = "solidcore"))]
 mod grazing_cut_face_tests {
     use super::*;
@@ -1889,6 +1906,10 @@ impl GrownFaces {
         let why = match (self.growth, n) {
             (kernel::Growth::Enclosed, 1) => "the face closed in by the pick",
             (kernel::Growth::Enclosed, _) => "the faces closed in by the pick",
+            (kernel::Growth::Stranded, 1) => "the face left with nothing to close against",
+            (kernel::Growth::Stranded, _) => "the faces left with nothing to close against",
+            (kernel::Growth::Emptied, 1) => "the face the heal shrank to nothing",
+            (kernel::Growth::Emptied, _) => "the faces the heal shrank to nothing",
         };
         if n == 1 { format!("Delete Face: also removed 1 face ({why})") } else { format!("Delete Face: also removed {n} faces ({why})") }
     }
@@ -3816,6 +3837,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
         "emboss-newell-local".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::SheetRecognize { .. }) {
+        // Saved sheet-metal recognitions predating profile areas and centres summed about a
+        // point of the loop (#29898) rebuild once.
+        "recognize-profile-area-local-29898".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Patch { .. } | FeatureKind::Repair { .. } | FeatureKind::Form { .. }) {
         // Saved fills (Patch, Repair's patched holes, Form Surface) predating the fill solved
@@ -7737,6 +7763,21 @@ fn geo_construction_owners(doc: &Document, comp: u64, g: &crate::construct::GeoR
             }
         }
         crate::construct::GeoRef::Snap { of, .. } => geo_construction_owners(doc, comp, of, out),
+        // A point or curve of a sketch in another component stands where that component is
+        // placed, so a Hole or Extrude To Object on it reads that placement (#29553); wires fixed
+        // in the world are read through the root's.
+        crate::construct::GeoRef::SketchPoint { sketch, .. }
+        | crate::construct::GeoRef::SketchCurve { sketch, .. }
+        | crate::construct::GeoRef::SketchPlane { sketch } => {
+            if let Some(owner) = doc.feature(*sketch).map(|f| f.component)
+                && owner != comp
+            {
+                out.insert(owner);
+            }
+            if doc.sketch(*sketch).is_ok_and(|sk| sk.wires.iter().any(|w| w.space == solidcraft_sketch::WireSpace::World)) {
+                out.insert(0);
+            }
+        }
         _ => {}
     }
 }
@@ -13609,8 +13650,16 @@ fn apply_traced_with(
             let joined = join(state, tools, &target_idx)?;
             if f.touching == crate::Touching::Separate && !joined.all_apart {
                 let mut kept = None;
-                for name in joined.names {
-                    kept = kept.max(separate_touching(state, &name)?);
+                // The pieces split off take the names `body.rename` stored for them in this
+                // feature's `body_names` (#30840), in the order the bodies they came from are
+                // listed. A join makes no body of its own, so those slots are free; a body
+                // Pattern keeps its copies' names there, so its pieces are numbered only.
+                let stored: &[String] = if matches!(f.kind, FeatureKind::Pattern { .. }) { &[] } else { &f.body_names };
+                let mut names = joined.names;
+                names.sort_by_key(|n| state.bodies.iter().position(|b| b.name == *n));
+                let mut extra = 0usize;
+                for name in names {
+                    kept = kept.max(separate_touching(state, &name, stored, &mut extra)?);
                 }
                 if let Some(k) = kept {
                     let most = state.kept_separate.entry(f.id).or_insert(k);
@@ -14116,7 +14165,11 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
 /// geometry where SMLib left the contact out) becomes a body of its own, named as a cut's pieces
 /// are; groups that touch nothing stay in the joined body, which keeps its name. How
 /// the pieces split off touched, when any were (a sheet metal or mesh body keeps its pieces).
-fn separate_touching(state: &mut ModelState, name: &str) -> Result<Option<KeptSeparate>> {
+///
+/// The pieces split off take the names in `stored` from the place `extra` keeps, where one is
+/// set and free; they stay the pieces of the body's own feature, so one with no stored name
+/// follows a rename of the body.
+fn separate_touching(state: &mut ModelState, name: &str, stored: &[String], extra: &mut usize) -> Result<Option<KeptSeparate>> {
     let Some(i) = state.bodies.iter().position(|b| b.name == name) else { return Ok(None) };
     let Some(mb) = state.bodies.get(i).filter(|b| !b.body.is_mesh() && !state.surface_sheets.iter().any(|s| s.body == name)) else { return Ok(None) };
     let n = mb.body.material_region_count();
@@ -14201,7 +14254,7 @@ fn separate_touching(state: &mut ModelState, name: &str) -> Result<Option<KeptSe
     let parts: Vec<Vec<usize>> = std::iter::once(kept).chain(groups.into_iter().zip(&stays).filter(|(_, s)| !**s).map(|(g, _)| g)).collect();
     let pieces = mb.body.parts(&parts)?;
     let mut taken: std::collections::BTreeSet<String> = state.bodies.iter().map(|b| b.name.clone()).collect();
-    let named = named_pieces(mb, pieces, &mut taken);
+    let named = named_pieces_of(mb, pieces, &mut taken, mb.feature, stored, extra);
     state.bodies.splice(i..=i, named);
     Ok(Some(most))
 }
@@ -14276,14 +14329,6 @@ fn groups_from_body(mb: &ModelBody, groups: &[Vec<usize>]) -> Option<Vec<bool>> 
     Some(groups.iter().map(|g| g.iter().any(|&k| holds(k))).collect())
 }
 
-/// The bodies the pieces of `mb` become: the first keeps its name, the others are numbered after
-/// it ("Bar (1)") on past the names already `taken`. Each piece's faces are named after the
-/// whole's, worked out once for the whole (so pieces of one face in different bodies are told
-/// apart).
-fn named_pieces(mb: &ModelBody, pieces: Vec<Body>, taken: &mut std::collections::BTreeSet<String>) -> Vec<ModelBody> {
-    named_pieces_of(mb, pieces, taken, mb.feature, &[], &mut 0)
-}
-
 /// The bodies of the material a cut that keeps what it removes took from `from` (#29393): a new
 /// body of `feature`'s, in `from`'s component and frame, as a piece of a split is. It takes the
 /// name stored for it in the feature's `kept_names` at `kept`, where one is set and free, else the
@@ -14345,9 +14390,11 @@ fn kept_pieces(
     Ok(pieces)
 }
 
-/// [`named_pieces`] for a feature that made the pieces past the first: they are `feature`'s, and
-/// take the names stored for it from `stored`, from the place `extra` keeps (#10123), where one
-/// is set and free.
+/// The bodies the pieces of `mb` become: the first keeps its name, the others are numbered after
+/// it ("Bar (1)") on past the names already `taken`. Each piece's faces are named after the
+/// whole's, worked out once for the whole (so pieces of one face in different bodies are told
+/// apart). The pieces past the first are `feature`'s, and take the names stored from `stored`,
+/// from the place `extra` keeps (#10123), where one is set and free.
 fn named_pieces_of(
     mb: &ModelBody,
     pieces: Vec<Body>,
@@ -17155,15 +17202,48 @@ fn sketch_plane_follows_face(doc: &Document, sketch: u64) -> bool {
     }
 }
 
-/// Where a hole's To Object is ([`hole_depth_to`]): its stored point, or the construction plane
-/// or point it follows, found again in the hole's component (#8527).
+/// Where a hole's To Object is ([`hole_depth_to`]): its stored point, or the construction plane,
+/// point or sketch point it follows, found again in the hole's component (#8527, #29553).
 pub(crate) fn hole_to_at(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Option<crate::construct::ObjectAt>> {
     let FeatureKind::Hole { to, to_ref, .. } = &f.kind else { return Ok(None) };
     Ok(match (to_ref, to) {
+        // A sketch's points stand in its own component's frame: moved into the frame the hole
+        // starts in (its spots' sketch's, else its own), as Extrude's To / From are, so the hole
+        // ends where the point is shown (#29553).
+        (Some(r @ crate::ObjectRef(crate::construct::GeoRef::SketchPoint { .. })), _) => {
+            let (frame, offset) = hole_start_frame(doc, st, f);
+            let framed = &*state_in_frame(doc, st, frame)?;
+            let at = crate::construct::object_at(&crate::construct::Ctx { doc, vals, st: framed, depth: 0, component: frame }, r)?;
+            // A start picked on a body with an offset of its own is in that body's frame, past
+            // its component's: the point is taken out of the offset too.
+            match offset.and_then(|m| crate::mat_inverse(&m)) {
+                Some(inv) => Some(moved_object(&at, &inv, None)?),
+                None => Some(at),
+            }
+        }
         (Some(r), _) => Some(crate::construct::object_at(&crate::construct::Ctx { doc, vals, st, depth: 0, component: f.component }, r)?),
         (None, Some(p)) => Some(crate::construct::ObjectAt::Point(Vec3::from(*p))),
         (None, None) => None,
     })
+}
+
+/// The frame a hole starts in: the component of its spots' sketch ([`tools_component`]), else,
+/// for a position picked on a face, the component of the body picked there with that body's own
+/// offset (the command keeps such a pick in the body's frame), else the hole's own component.
+/// The body picked is among the hole's targets ([`hole_targets`]): a pick on a body of another
+/// component is stored as the hole's one participant, so two bodies with the same faces in
+/// their own frames are told apart by it.
+fn hole_start_frame(doc: &Document, st: &ModelState, f: &Feature) -> (u64, Option<Mat>) {
+    if let Some(c) = tools_component(doc, f) {
+        return (c, None);
+    }
+    if let FeatureKind::Hole { position, points: None, position_in_component: false, .. } = &f.kind {
+        let p = position.0;
+        if let Some(b) = hole_targets(st, f).into_iter().find(|b| crate::appearance::face_index_at(b, p).is_some()) {
+            return (doc.model_body_component(b), doc.model_body_offset(b).copied());
+        }
+    }
+    (f.component, None)
 }
 
 /// A hole's depth: down to the To Object (where the hole's axis meets the face there, else the
@@ -27512,6 +27592,7 @@ mod model_cache;
 mod more;
 pub use cable_body::{installation_now, solved_shape, swept_cable_body};
 pub use model_cache::{PendingChecks, SavedModel};
+pub use more::align_motion;
 #[path = "eval_ancestry.rs"]
 mod ancestry;
 #[path = "eval_cell_grid.rs"]
@@ -31578,17 +31659,19 @@ fn eval_feature_kind(
                 }
             }
             let all = kernel::with_same_surface(&mb.body, &picked);
+            let took: Vec<usize> = all.iter().copied().filter(|fi| !picked.contains(fi)).collect();
+            let named = |e| name_faces_taken_along(e, &took);
             st.grown_pick.remove(&f.id);
             let left = match (*heal, *grow) {
                 (true, true) => {
-                    let grown = kernel::delete_faces_grown(&mb.body, &all)?;
+                    let grown = kernel::delete_faces_grown(&mb.body, &all).map_err(named)?;
                     if let Some(growth) = grown.growth.filter(|_| !grown.added.is_empty()) {
                         st.grown_pick.insert(f.id, GrownFaces { body: mb.name.clone(), faces: grown.added, growth });
                     }
                     grown.body
                 }
-                (true, false) => kernel::delete_faces(&mb.body, &all)?,
-                (false, _) => kernel::remove_faces(&mb.body, &all)?,
+                (true, false) => kernel::delete_faces(&mb.body, &all).map_err(named)?,
+                (false, _) => kernel::remove_faces(&mb.body, &all).map_err(named)?,
             };
             let nb = Traced::step(left, &[&mb.traced()]);
             if let Some(slot) = st.bodies.get_mut(i) {
