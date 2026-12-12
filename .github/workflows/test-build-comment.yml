@@ -1,0 +1,119 @@
+# Comments on a pull request with the result of its test build (test-build.yml), then removes the
+# build: label so it can be added again.
+#
+# Why a separate workflow: test-build.yml builds a PR on `pull_request`, so a fork's run has a
+# read-only token and cannot comment (see its threat model). This runs on workflow_run, from main's
+# copy of this file, with write access, and so it must never check out or run PR code. It reads
+# nothing the PR's run wrote: no artifacts' contents, no outputs, no logs. Only GitHub's own records:
+# the run's event, head repository, branch and SHA, its jobs' conclusions and its artifacts' names
+# and ids. The PR is the open one whose head is exactly the run's head SHA, so a run can only ever
+# comment on the PR it built.
+name: Test build comment
+
+on:
+  workflow_run:
+    workflows: ["Test build"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  comment:
+    name: Comment on the PR
+    # Cancelled: a newer request for the same label replaced this run, and that run comments.
+    if: >-
+      github.repository_owner == 'tangency-labs' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Edit the PR's test-build comment, then remove the label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          case "$SHA" in *[!0-9a-f]* | "") echo "::error::Bad head SHA"; exit 1 ;; esac
+          jobs="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs" --paginate --jq '.jobs[] | [.name, (.conclusion // "")] | @tsv')"
+          result() { awk -F'\t' -v n="$1" '$1 == n { print $2; exit }' <<<"$jobs"; }
+          # A label that is not build:* runs nothing past Plan; nothing to say.
+          if [ "$(result Plan)" != success ]; then echo "Plan did not run: not a build: label."; exit 0; fi
+          r_windows="$(result 'Windows portable')"
+          r_linux="$(result 'Linux AppImage')"
+          r_macos="$(result 'macOS dmg (Apple Silicon)')"
+
+          # The PR: open, and its head is exactly this run's commit.
+          head="$(jq -rn --arg h "$HEAD_OWNER:$HEAD_BRANCH" '$h|@uri')"
+          pr="$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100&head=$head" --jq "[.[] | select(.head.sha == \"$SHA\" and .head.repo.full_name == \"$HEAD_REPO\") | .number] | first // empty")"
+          if [ -z "$pr" ]; then echo "No open PR has head $SHA (pushed again since?); nothing to comment on."; exit 0; fi
+
+          base="$(gh api "repos/$HEAD_REPO/contents/Cargo.toml?ref=$SHA" -H 'Accept: application/vnd.github.raw' |
+            awk '/^\[/ { p = ($0 == "[workspace.package]"); next } p && $1 == "version" { gsub(/[" ]/, "", $3); print $3; exit }')"
+          case "$base" in [0-9]*.[0-9]*.[0-9]*) ;; *) base="0.0.0" ;; esac
+          short="${SHA:0:7}"
+          version="${base%%-*}-test+$short"
+
+          # Artifact links from the run's artifact list (name -> id); the names are test-build.yml's own.
+          url() { # platform
+            local id
+            id="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts" --paginate \
+              --jq ".artifacts[] | select(.name == \"solidcraft-$short-$1\") | .id" | head -n1)"
+            [ -n "$id" ] && echo "https://github.com/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts/$id"
+          }
+
+          marker='<!-- solidcraft-test-build -->'
+          declare -A line
+          id="$(gh api "repos/$GITHUB_REPOSITORY/issues/$pr/comments" --paginate --jq ".[] | select(.body | startswith(\"$marker\")) | .id" | head -n1)"
+          if [ -n "$id" ]; then
+            while IFS= read -r l; do
+              case "$l" in "- **"*) name="${l#- \*\*}"; name="${name%%\*\**}"; line[$name]="$l" ;; esac
+            done < <(gh api "repos/$GITHUB_REPOSITORY/issues/comments/$id" --jq .body)
+          fi
+          expires="$(date -u -d '+7 days' '+%Y-%m-%d')"
+          add() { # platform result
+            local u
+            case "$2" in
+              success)
+                u="$(url "$1" || true)"
+                if [ -n "$u" ]; then
+                  line[$1]="- **$1** at \`$short\` (\`$version\`): [download the artifact]($u), kept until $expires"
+                else
+                  line[$1]="- **$1** at \`$short\` (\`$version\`): built, see the [run]($RUN_URL)"
+                fi ;;
+              failure) line[$1]="- **$1** at \`$short\`: the build failed, see the [run]($RUN_URL)" ;;
+              *) ;; # skipped (not asked for) or cancelled
+            esac
+          }
+          add windows-portable "$r_windows"
+          add linux-appimage "$r_linux"
+          add macos-dmg "$r_macos"
+          body="$marker"$'\n'"Test builds of this PR (unsigned; not releases). Each line is the last build of that platform."$'\n\n'
+          for k in $(printf '%s\n' "${!line[@]}" | sort); do body+="${line[$k]}"$'\n'; done
+          body+=$'\n'"Add the \`build:windows\`, \`build:linux\`, \`build:macos\` or \`build:all\` label to build again."
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -f body="$body" >/dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$pr/comments" -f body="$body" >/dev/null
+          fi
+
+          # Off again, so it can be added again: the label this run answered, from which jobs ran.
+          ran=0; label=""
+          for p in windows:"$r_windows" linux:"$r_linux" macos:"$r_macos"; do
+            case "${p#*:}" in success | failure) ran=$((ran + 1)); label="build:${p%%:*}" ;; esac
+          done
+          [ "$ran" -gt 1 ] && label="build:all"
+          if [ -n "$label" ]; then
+            # Already gone (a newer run took it): fine.
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$pr/labels/$(jq -rn --arg l "$label" '$l|@uri')" >/dev/null || true
+          fi
