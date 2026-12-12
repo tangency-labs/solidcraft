@@ -951,7 +951,10 @@ fn law_up_to_tools(
 /// side of it, is refused, as the stop refuses it. Where the long strip folds over itself (or its
 /// corners cut one of its strips away), a shorter one is built
 /// ([`solidcore_ops::ruled_strip::up_to_target`]): only a body the strip reaches before it folds
-/// is accepted.
+/// is accepted. Where no strip that was built meets the body all along (a body smaller than the
+/// extension, the long strip folding or not), the longest of them that the body missed in part is
+/// cut by the surfaces of the faces it meets first, extended ([`law_past_the_body`]), never a
+/// longer one that folds.
 fn law_up_to_body(body: &Body, at: &[Vec3], record: &brep::Brep, edges: &BTreeSet<usize>, angle: f64, target: &Body) -> Result<(Body, Vec<usize>)> {
     let reach = reach_of(body, at, target)?;
     let inside = (0..body.face_count()).map(|f| crate::surface_untrim::face_point(body, f)).collect::<Result<Vec<_>>>()?;
@@ -964,28 +967,36 @@ fn law_up_to_body(body: &Body, at: &[Vec3], record: &brep::Brep, edges: &BTreeSe
     // failure over any other ([`noted`]): the search takes any failure as a fold while it
     // lengthens a strip again, and this says why instead.
     let mut refused = None;
+    // The longest strip that was built and that the body missed in part.
+    let mut longest_missed: Option<f64> = None;
     let attempt = |length: f64| -> Result<Option<Body>> {
         let long = law(body, at, edges.len(), angle, length).map_err(|e| noted(&mut refused, e, false))?;
         match crate::surface_trim::stop_extension(&long, body, &inside, target) {
             Ok(cut) => Ok(Some(crate::record::after(cut, &long, &crate::record::counts(&[body])))),
-            Err(e) if missed_by(&e) => Ok(None),
+            Err(e) if missed_by(&e) => {
+                longest_missed = Some(longest_missed.map_or(length, |l| l.max(length)));
+                Ok(None)
+            }
             Err(e) => Err(noted(&mut refused, e, true)),
         }
     };
     let found = solidcore_ops::ruled_strip::up_to_target(reach, attempt, folds)?;
-    match reached_body(found, refused) {
-        Ok(cut) => Ok((cut, Vec::new())),
-        Err(missed) if missed_by(&missed) => law_past_the_body(body, at, record, edges, angle, target, reach, &inside, missed),
-        Err(e) => Err(e),
+    // Missed, or folded past a strip the body missed in part, the stop refusing none.
+    let short = matches!(found, Reach::Missed | Reach::Folded) && refused.is_none();
+    match (reached_body(found, refused), longest_missed) {
+        (Ok(cut), _) => Ok((cut, Vec::new())),
+        (Err(missed), Some(length)) if short => law_past_the_body(body, at, record, edges, angle, target, length, &inside, missed),
+        (Err(e), _) => Err(e),
     }
 }
 
 /// A law extension up to a whole body smaller than it ([`law_up_to_body`] found part of the strip
-/// that never meets it): the strip `reach` long, sewn to the surface, meets the target first on
+/// that never meets it): the strip `reach` long (one that was built and that the body missed in
+/// part, so short of any fold), sewn to the surface, meets the target first on
 /// some faces ([`crate::surface_trim::faces_met_first`]); of those whose surfaces pass the surface
 /// by ([`stopping_faces`]), the strip is cut by the surfaces, each extended, as up to one face,
-/// and sewn to the surface ([`law_up_to_tools`]). With those faces. `missed` is told where the
-/// long strip can't be built or meets no face from in front. Refused, as [`past_the_body`]
+/// and sewn to the surface ([`law_up_to_tools`]). With those faces. `missed` (the search's miss
+/// or fold) is told where the strip can't be built or meets no face from in front. Refused, as [`past_the_body`]
 /// refuses it, where the cut does not end on those faces where the strip meets them.
 #[allow(clippy::too_many_arguments)]
 fn law_past_the_body(
@@ -1867,7 +1878,8 @@ mod tests {
     /// top arc leaning 60° in folds 10 / sin 60° = 11.547 out (its rulings meet on the axis); up
     /// to the plane z = 22 its rulings are 2 / cos 60° = 4 long, a quarter of the cone frustum from
     /// radius 10 to 10 − 4 sin 60° = 10 − 2√3 with slant 4, π/4 · (20 − 2√3) · 4 more: π (120 − 2√3).
-    /// Up to z = 26 (rulings 12 long, past the fold) it is refused as a fold. The square at 0° up to
+    /// Up to z = 26 (rulings 12 long, past the fold) it is refused as a fold; so is a whole body
+    /// there. The square at 0° up to
     /// the plane x = 500 (far out, but short of the long strip's end): 10 × 500 = 5000.
     #[test]
     fn a_law_extension_up_to_a_target_short_of_a_fold_or_far_out() {
@@ -1881,6 +1893,19 @@ mod tests {
         assert!((measure(&out).unwrap().bbox.max.z - 22.0).abs() < 1e-6, "{:?}", measure(&out).unwrap().bbox);
         let z26 = plane(Vec3::new(0.0, 0.0, 26.0), Vec3::Z);
         let e = extend_surface(&c, &top, &law(-60.0, ExtendLimit::UpTo(&z26))).unwrap_err();
+        assert!(e.to_string().contains("fold"), "{e}");
+        // Up to a whole slab z 22…22.2 over the whole frustum (x, y −1…12): its underside stops
+        // it, the same. Over x −1…3 only (part of the arc, #31077) the long strip folds and each
+        // shorter one misses the slab in part: the underside's plane, extended, stops the rest at
+        // a strip that was built short of the fold, the same again. A slab z 26…26.2 over
+        // x −1…3 lies past the fold: refused as one.
+        let slab = |x1: f64, z: f64| crate::box_solid(Vec3::new(-1.0, -1.0, z), Vec3::new(x1, 12.0, z + 0.2)).unwrap();
+        for (x1, what) in [(12.0, "whole"), (3.0, "part")] {
+            let out = extend_surface(&c, &top, &law(-60.0, ExtendLimit::UpToBody(&slab(x1, 22.0)))).unwrap();
+            assert!(rel(area(&out), want) < 1e-3, "{what}: {} vs {want}", area(&out)); // (measured on meshes)
+            assert!((measure(&out).unwrap().bbox.max.z - 22.0).abs() < 1e-6, "{what}: {:?}", measure(&out).unwrap().bbox);
+        }
+        let e = extend_surface(&c, &top, &law(-60.0, ExtendLimit::UpToBody(&slab(3.0, 26.0)))).unwrap_err();
         assert!(e.to_string().contains("fold"), "{e}");
         let s = square();
         let x500 = plane(Vec3::new(500.0, 0.0, 0.0), Vec3::X);
