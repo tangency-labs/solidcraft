@@ -98,20 +98,7 @@ pub fn frame_point(origin: [f64; 3], x: [f64; 3], y: [f64; 3], [u, v_]: [f64; 2]
 /// The unit normal `x × y` of a frame; `None` where `x` and `y` are parallel or not finite.
 #[must_use]
 pub fn frame_normal(x: [f64; 3], y: [f64; 3]) -> Option<[f64; 3]> {
-    // As the kernel's `length_and_unit`: scaled by its largest coordinate first, so neither
-    // squaring overflows nor underflows, and the same bits.
-    let n = v(x).cross(v(y));
-    let finite = n.x.is_finite() && n.y.is_finite() && n.z.is_finite();
-    let mut scale = if n.x.abs() > n.y.abs() { n.x.abs() } else { n.y.abs() };
-    if n.z.abs() > scale {
-        scale = n.z.abs();
-    }
-    if !(finite && scale > 0.0) {
-        return None;
-    }
-    let scaled = n / scale;
-    let len_sq = (scaled.x * scaled.x) + (scaled.y * scaled.y) + (scaled.z * scaled.z);
-    Some(if (len_sq - 1.0).abs() > 1.0e-24 { (scaled / len_sq.sqrt()).into() } else { scaled.into() })
+    cad_geom::frame::unit_cross(x, y)
 }
 
 /// The point `t` along `direction` from `p`.
@@ -201,7 +188,12 @@ pub fn heights(points: &[[f64; 3]], o: [f64; 3], direction: [f64; 3]) -> Option<
     if points.is_empty() {
         return None;
     }
-    Some(points.iter().map(|p| (v(*p) - v(o)).dot(v(direction))).fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(x), h.max(x))))
+    Some(
+        points
+            .iter()
+            .map(|p| cad_geom::vector::distance_along(*p, o, direction))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(x), h.max(x))),
+    )
 }
 
 /// Whether a wall face spanning the angles `lo ..= hi` about its axis goes the whole way round.
@@ -236,7 +228,7 @@ pub fn wall_side((lo, hi): (f64, f64), radius: f64, tol: f64) -> Option<f64> {
 /// a profile there runs off the plane onto the wall.
 #[must_use]
 pub fn past_contact(points: &[[f64; 3]], contact: [f64; 3], tangent: [f64; 3], side: f64, tol: f64) -> bool {
-    points.iter().any(|p| (v(*p) - v(contact)).dot(v(tangent)) * side > tol)
+    points.iter().any(|p| cad_geom::vector::distance_along(*p, contact, tangent) * side > tol)
 }
 
 /// The point at angle `turn` (from `radial` towards `tangent`) round the wall of `radius` about

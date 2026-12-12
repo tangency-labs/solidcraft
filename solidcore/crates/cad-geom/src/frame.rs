@@ -4,7 +4,7 @@
 //! `geom::form_pipe::sweep`) operation for operation, and those modules call these, so the two
 //! give the same bits.
 
-use crate::vector::{add, cross, dot, length, length_squared, scaled, sub};
+use crate::vector::{add, cross, dot, length, length_and_unit, length_squared, scaled, sub};
 
 /// A direction whose length is not above this has no direction for [`frame`].
 pub const DIRECTION_EPS: f64 = 1e-9;
@@ -43,6 +43,14 @@ pub fn frame(x: [f64; 3], xy: [f64; 3]) -> Option<[[f64; 3]; 3]> {
     let x = unit(x)?;
     let z = unit(cross(x, xy))?;
     Some([x, cross(z, x), z])
+}
+
+/// The unit normal `x × y` of a frame, scaled by its largest coordinate before it is made unit
+/// so that neither squaring overflows nor underflows; `None` where `x` and `y` are parallel or
+/// the product is not finite.
+#[must_use]
+pub fn unit_cross(x: [f64; 3], y: [f64; 3]) -> Option<[f64; 3]> {
+    length_and_unit(cross(x, y)).map(|(_, unit)| unit)
 }
 
 /// Why [`transport`] gives no direction. Its words are the kernel's Form pipe words.
@@ -102,6 +110,24 @@ mod tests {
         assert!(frame([1.0, 0.0, 0.0], [2.0, 0.0, 0.0]).is_none());
         assert!(frame([1e-10, 0.0, 0.0], [0.0, 1.0, 0.0]).is_none());
         assert!(!proper_axes(axes, 1.0));
+    }
+
+    #[test]
+    fn a_unit_cross_is_unit_at_any_scale_and_none_when_parallel() {
+        assert_eq!(
+            unit_cross([2.0, 0.0, 0.0], [0.0, 3.0, 0.0]),
+            Some([0.0, 0.0, 1.0])
+        );
+        assert_eq!(
+            unit_cross([1e150, 0.0, 0.0], [0.0, 1e150, 0.0]),
+            Some([0.0, 0.0, 1.0])
+        );
+        assert_eq!(
+            unit_cross([1e-150, 0.0, 0.0], [0.0, 1e-150, 0.0]),
+            Some([0.0, 0.0, 1.0])
+        );
+        assert!(unit_cross([1.0, 0.0, 0.0], [2.0, 0.0, 0.0]).is_none());
+        assert!(unit_cross([f64::NAN, 0.0, 0.0], [0.0, 1.0, 0.0]).is_none());
     }
 
     #[test]
