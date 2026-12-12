@@ -198,7 +198,10 @@ pub fn list(dir: &Path) -> Result<Vec<Entry>, String> {
         if let Some(kind) = kind {
             let shown = if kind == Kind::Folder { name } else { path.file_stem().map_or(name.clone(), |s| s.to_string_lossy().to_string()) };
             let count = if kind == Kind::Folder { parts_in(&path) } else { 0 };
-            let meta = item.metadata().ok();
+            // A link's own time and length stay as they are when the part it points to is saved
+            // again: the stamp is of the file the picture is drawn from.
+            let linked = item.file_type().is_ok_and(|t| t.is_symlink());
+            let meta = if linked { std::fs::metadata(&path).ok() } else { item.metadata().ok() };
             let modified = meta.as_ref().and_then(|m| m.modified().ok());
             let len = meta.as_ref().filter(|m| m.is_file()).map_or(0, std::fs::Metadata::len);
             out.push(Entry { path, name: shown, kind, count, modified, len });
@@ -457,15 +460,29 @@ fn start_pictures(l: &mut LibraryState) {
         for key in &slow {
             l.thumbs.insert(key.clone(), None);
         }
-        if let Some(rx) = spawn_pictures(l, slow) {
-            l.slow_pictures.push(rx);
+        match spawn_pictures(l, slow.clone()) {
+            Some(rx) => l.slow_pictures.push(rx),
+            None => forget_pictures(l, &slow),
         }
     }
     if !keys.is_empty() {
         for key in &keys {
             l.thumbs.insert(key.clone(), None);
         }
-        l.pictures = spawn_pictures(l, keys);
+        l.pictures = spawn_pictures(l, keys.clone());
+        if l.pictures.is_none() {
+            forget_pictures(l, &keys);
+        }
+    }
+}
+
+/// No thread could be started to draw `keys`: their blank placeholders go, so the cards ask
+/// again.
+#[cfg(not(target_arch = "wasm32"))]
+fn forget_pictures(l: &mut LibraryState, keys: &[String]) {
+    for key in keys {
+        l.thumbs.remove(key);
+        l.drawn.remove(key);
     }
 }
 
@@ -1175,13 +1192,20 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
         take_listing(app, (dir.clone(), list(&dir)));
     }
     if let Some(name) = p.get("insert").and_then(serde_json::Value::as_str) {
-        let e = app
-            .parts_library
-            .entries
-            .iter()
-            .find(|e| e.name == name && e.kind != Kind::Folder)
-            .cloned()
-            .ok_or_else(|| format!("no part `{name}` in the shown folder"))?;
+        // A part's file name picks it alone; its name, which a design and a STEP file can share
+        // (`Bracket.solidcraft`, `Bracket.step`), picks it only when no other part has it.
+        let parts = || app.parts_library.entries.iter().filter(|e| e.kind != Kind::Folder);
+        let file_name = |e: &Entry| e.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        let named: Vec<&Entry> = parts().filter(|e| e.name == name).collect();
+        let e = match (parts().find(|e| file_name(e) == name), named.as_slice()) {
+            (Some(e), _) => e.clone(),
+            (None, [e]) => (*e).clone(),
+            (None, []) => return Err(format!("no part `{name}` in the shown folder")),
+            (None, several) => {
+                let files: Vec<String> = several.iter().map(|e| file_name(e)).collect();
+                return Err(format!("several parts in the shown folder are named `{name}` ({}): give the file name", files.join(", ")));
+            }
+        };
         let at = p
             .get("at")
             .and_then(|v| v.as_array())
@@ -1348,6 +1372,45 @@ mod tests {
         assert!(l.thumbs.contains_key(&key), "the new file's picture is taken");
     }
 
+    /// A card of a link is stamped from the file the link points to, which its picture is drawn
+    /// from: saving that file again draws the picture again.
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn a_linked_part_is_stamped_from_the_file_it_points_to() {
+        let h = crate::scenario::Harness::new();
+        let (shelf, parts) = (h.dir.join("shelf"), h.dir.join("parts"));
+        std::fs::create_dir_all(&shelf).unwrap();
+        std::fs::create_dir_all(&parts).unwrap();
+        let target = shelf.join("adapter.step");
+        std::fs::write(&target, "ISO-10303-21; half").unwrap();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&target, parts.join("adapter.step"));
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&target, parts.join("adapter.step"));
+        // Making links may need rights this account lacks (Windows without Developer Mode).
+        if made.is_err() {
+            return;
+        }
+        let listed = || list(&parts).unwrap().remove(0);
+        let before = listed();
+        assert_eq!(before.len, 18, "the length of the file, not of the link");
+        std::fs::write(&target, "ISO-10303-21; the whole file, written again").unwrap();
+        assert_ne!(listed().stamp(), before.stamp(), "the listing sees the file written again");
+    }
+
+    /// Pictures no thread could be started for are asked for again.
+    #[test]
+    fn pictures_no_thread_was_started_for_are_asked_for_again() {
+        let mut l = LibraryState::default();
+        let key = "adapter.step".to_string();
+        assert!(thumb(&mut l, &key, (None, 1)).is_none());
+        l.queued.clear();
+        l.thumbs.insert(key.clone(), None);
+        forget_pictures(&mut l, std::slice::from_ref(&key));
+        assert!(thumb(&mut l, &key, (None, 1)).is_none());
+        assert_eq!(l.queued, std::slice::from_ref(&key));
+    }
+
     /// The header's Sort by button opens the four orders, the current one marked; picking one
     /// reorders the cards and the choice is remembered with the preferences (#23334).
     #[test]
@@ -1453,6 +1516,31 @@ mod tests {
         h.frames(2);
         assert!(h.app.parts_library.shown.is_none(), "hidden");
         assert!(control(&mut h.app, &json!({"folder": h.dir.join("bracket.solidcraft").to_string_lossy()})).is_err(), "a file is not a folder");
+    }
+
+    /// A design and a STEP file of one name (`Bracket.solidcraft`, `Bracket.step`) list as two
+    /// parts named `Bracket`. Inserting `Bracket` is refused with both file names, instead of
+    /// inserting whichever the folder listed first; each file name inserts that file.
+    #[test]
+    fn the_library_inserts_a_part_by_its_file_name_when_two_share_a_name() {
+        let mut h = crate::scenario::Harness::new();
+        let mut s = solidcraft_engine::Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        s.execute("file.save", &json!({"path": h.dir.join("Bracket.solidcraft")})).unwrap();
+        let mut c = solidcraft_engine::Session::default();
+        c.execute("solid.cylinder", &json!({"radius": 3, "height": 12})).unwrap();
+        c.execute("file.export", &json!({"path": h.dir.join("Bracket.step")})).unwrap();
+        let r = control(&mut h.app, &json!({"folder": h.dir.to_string_lossy()})).unwrap();
+        assert_eq!(r["entries"].as_array().unwrap().iter().filter(|e| e["name"] == "Bracket").count(), 2, "{r}");
+        let why = control(&mut h.app, &json!({"insert": "Bracket"})).expect_err("two parts are named Bracket");
+        assert!(why.contains("Bracket.solidcraft") && why.contains("Bracket.step"), "{why}");
+        assert!(h.app.session.model.state().bodies.is_empty(), "nothing inserted");
+        control(&mut h.app, &json!({"insert": "Bracket.step"})).unwrap();
+        let links = h.app.session.execute("component.links", &json!({})).unwrap();
+        assert!(links["links"].as_array().is_none_or(Vec::is_empty), "the STEP file is imported, not the design linked: {links}");
+        control(&mut h.app, &json!({"insert": "Bracket.solidcraft", "at": [50, 0, 0]})).unwrap();
+        let links = h.app.session.execute("component.links", &json!({})).unwrap();
+        assert_eq!(links["links"][0]["name"], "Bracket", "{links}");
     }
 
     /// A card's insertion chooses a saved row while keeping its drop position and reused

@@ -5195,6 +5195,21 @@ mod tests {
         assert_eq!(got_mixed.iter().filter(|r| r.holes.len() == 1).count(), 3);
     }
 
+    /// A circle drawn twice at one place is one region far from the origin too (#5543): the two
+    /// copies start at different angles, and their centres, summed about the origin, lost their
+    /// digits there and came out further apart than a repeat may be, so both were kept.
+    #[test]
+    fn a_circle_drawn_twice_far_from_the_origin_is_one_region() {
+        for far in [0.0, 1e3, 1e6, 1e7] {
+            let centre = Vec2::new(far, 0.7 * far);
+            let solid = |l: Loop2| Region2 { outer: l, holes: Vec::new() };
+            let twice = [solid(Loop2::circle(centre, 5.0)), solid(Loop2::circle_from(centre, 5.0, 1.0))];
+            let merged = merge_regions(&twice);
+            assert_eq!(merged.len(), 1, "{far}: {} regions", merged.len());
+            assert!((merged[0].area() - 25.0 * std::f64::consts::PI).abs() < 1e-6, "{far}: area {}", merged[0].area());
+        }
+    }
+
     /// The stand-in of tangency-labs/solidcore#3448 drawn directly: a ring (circles of radius 124
     /// and 120) and 40 teeth, each a 6 x 30 rectangle from radius 90 to 120 turned by j/40 of a
     /// turn, whose outer side touches the inner circle at its middle. Merged with the ring, every
