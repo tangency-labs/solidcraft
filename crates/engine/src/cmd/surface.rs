@@ -4420,6 +4420,112 @@ mod tests {
         assert!((area(&s, "Half") - want).abs() < want * 1e-3, "{} vs {want}", area(&s, "Half")); // (measured on meshes)
     }
 
+    /// #30989: a trimmed edge of a curved sheet extends, the issue's script. The half cylinder
+    /// r 10, 20 high, cut flat at z = 15 and its top extended 5: the wall continues up its
+    /// cylinder to 20 high, π · 10 · 20 = 200π. Cut by the plane through (0, 0, 15) with normal
+    /// (0, 0.5, 1) and its slanted top extended 5: unrolled (s = 10θ) the top is
+    /// z = 15 − 5 sin(s/10), the new top its parallel curve 5 above, carried on along its end
+    /// tangents (slope ∓1/2) from s = √5 and 10π − √5 to the sides, so the area is
+    /// 150π − 100 + 5L − 25 atan(1/2) + 12.5 = 538.6268884 (L = 33.2958361, the old top's
+    /// length; solidcore's `trim_extend::curved` test derives it). In every mode the surface is
+    /// left only along its rulings, where the cylinder is itself, so each is the same; still one
+    /// face. Areas integrated on the exact surface; the design reopens to the same.
+    #[test]
+    fn extend_a_trimmed_edge_of_a_half_cylinder() {
+        let pi = std::f64::consts::PI;
+        for (normal, pick, want) in [([0.0, 0.0, 1.0], [0.0, 10.0, 15.0], 200.0 * pi), ([0.0, 0.5, 1.0], [0.0, 10.0, 10.0], 538.626_888_352_582_6)] {
+            for mode in ["natural", "tangent", "curvature"] {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arc"}));
+                let arc = run(&mut s, "sketch.arc.three_point", json!({"start": [10, 0], "end": [-10, 0], "through": [0, 10]}))["created"]["curves"]
+                    [0]
+                .as_str()
+                .unwrap()
+                .to_string();
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.extrude", json!({"sketch": "Arc", "curves": [arc], "distance": 20, "body_name": "Half"}));
+                run(&mut s, "surface.trim", json!({"body": "Half", "plane": {"origin": [0, 0, 15], "normal": normal}, "keep": [0, 10, 1]}));
+                run(&mut s, "surface.extend", json!({"body": "Half", "edges": [pick], "distance": 5, "mode": mode}));
+                let a = area(&s, "Half");
+                assert!((a - want).abs() < want * 1e-6, "{normal:?} {mode}: {a} vs {want}");
+                assert_eq!(s.world_state().unwrap().body("Half").unwrap().body.face_count(), 1, "{normal:?} {mode}");
+                let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                assert!((area(&cold, "Half") - a).abs() < 1e-9, "{normal:?} {mode}");
+            }
+        }
+    }
+
+    /// #30989 on a spline wall (a B-spline surface, no analytic kind): a fit-point spline
+    /// extruded 20 (one wall), cut flat at z = 15 and its top extended 5. The wall is the spline
+    /// swept straight up, so its area is the spline's length times the height: the extended
+    /// wall is the cut one times 20/15, and the same as the wall made 15 high and extended 5
+    /// (its top a whole side of its box, the untrimmed route). In every mode: the surface is left
+    /// only along its straight rulings, where every continuation is the same line. One face.
+    #[test]
+    fn extend_a_trimmed_edge_of_a_spline_wall() {
+        let wall = |s: &mut Session, height: f64, name: &str| {
+            run(s, "sketch.create", json!({"plane": "XY", "name": format!("S{name}")}));
+            run(s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, -3], [30, 4], [40, 0]], "ids": ["s1"]}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.extrude", json!({"sketch": format!("S{name}"), "curves": ["s1"], "distance": height, "body_name": name}));
+        };
+        for mode in ["natural", "tangent", "curvature"] {
+            let mut s = Session::default();
+            wall(&mut s, 20.0, "Cut");
+            run(&mut s, "surface.trim", json!({"body": "Cut", "plane": {"origin": [0, 0, 15], "normal": [0, 0, 1]}, "keep": [10, 5, 1]}));
+            let cut = area(&s, "Cut");
+            run(&mut s, "surface.extend", json!({"body": "Cut", "edges": [[10, 5, 15]], "distance": 5, "mode": mode}));
+            let grown = area(&s, "Cut");
+            assert!((grown - cut * 20.0 / 15.0).abs() < grown * 1e-6, "{mode}: {grown} vs {cut} · 20/15");
+            assert_eq!(s.world_state().unwrap().body("Cut").unwrap().body.face_count(), 1, "{mode}");
+            wall(&mut s, 15.0, "Whole");
+            run(&mut s, "surface.extend", json!({"body": "Whole", "edges": [[10, 5, 15]], "distance": 5, "mode": mode}));
+            let whole = area(&s, "Whole");
+            assert!((grown - whole).abs() < grown * 1e-6, "{mode}: {grown} vs untrimmed {whole}");
+        }
+    }
+
+    /// #30989: a trimmed edge of a curved sheet extends up to a target too. The half cylinder
+    /// cut flat at z = 15, its top extended up to the plane z = 25, to a face of a block whose
+    /// underside is z = 25 (its plane), and to the whole block: each the half cylinder 25 high,
+    /// π · 10 · 25 = 250π, one face. The plane and the face in every mode (the cylinder continued
+    /// along its rulings is itself); the whole body Natural only, as for any edge.
+    #[test]
+    fn extend_a_trimmed_edge_of_a_half_cylinder_up_to_a_target() {
+        let want = 250.0 * std::f64::consts::PI;
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arc"}));
+        let arc = run(&mut s, "sketch.arc.three_point", json!({"start": [10, 0], "end": [-10, 0], "through": [0, 10]}))["created"]["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Arc", "curves": [arc], "distance": 20, "body_name": "Half"}));
+        run(&mut s, "surface.trim", json!({"body": "Half", "plane": {"origin": [0, 0, 15], "normal": [0, 0, 1]}, "keep": [0, 10, 1]}));
+        run(&mut s, "solid.box", json!({"corner": [-20, -20, 25], "length": 40, "width": 40, "height": 5, "body_name": "Lid"}));
+        let top = [0.0, 10.0, 15.0];
+        let mut asks = Vec::new();
+        for mode in ["natural", "tangent", "curvature"] {
+            asks.push(json!({"body": "Half", "edges": [top], "mode": mode, "up_to": {"origin": [0, 0, 25], "normal": [0, 0, 1]}}));
+            asks.push(json!({"body": "Half", "edges": [top], "mode": mode, "up_to": {"body": "Lid", "point": [0, 0, 25]}}));
+        }
+        asks.push(json!({"body": "Half", "edges": [top], "up_to": {"body": "Lid"}}));
+        for ask in asks {
+            run(&mut s, "surface.extend", ask.clone());
+            let a = area(&s, "Half");
+            assert!((a - want).abs() < want * 1e-6, "{ask}: {a} vs {want}");
+            assert_eq!(s.world_state().unwrap().body("Half").unwrap().body.face_count(), 1, "{ask}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+        // The same edge picked twice: the first pick moves it, so the second finds no edge there
+        // and the request is refused, the design as it was.
+        let before = s.doc.features.len();
+        let twice = json!({"body": "Half", "edges": [top, top], "distance": 5});
+        let e = s.execute("surface.extend", &twice).unwrap_err().to_string();
+        assert!(e.contains("no edge at"), "{e}");
+        assert_eq!(s.doc.features.len(), before);
+    }
+
     /// Requests Extend can't take are refused and leave the design as it was.
     #[test]
     fn extend_refuses_bad_requests() {

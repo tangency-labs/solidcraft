@@ -104,7 +104,7 @@ pub(crate) fn untrim_face(body: &Body, point: [f64; 3], tol: f64, holes: Option<
 /// attributes of those they continue. The edge is picked as the capi picked it: the nearest by
 /// the kernel's closest point, the first of equal ones in the face's loop order (a sheet of one
 /// face; another sheet's edges in the body's order), within `tol`. A sheet ops cannot extend is
-/// [`Error::Unsupported`]; a distance below the side's resolution, or one the extension cannot
+/// [`Error::Unported`] with ops' reason; a distance below the side's resolution, or one the extension cannot
 /// meet, is [`Error::NotExact`], as before. How exactly an accepted extension meets `distance`
 /// is ops' rule for its route: a surface continued past its box measures `distance` across the
 /// side to within 1e-9, while a plane whose trim grows moves a line or arc edge out exactly and a
@@ -138,13 +138,15 @@ pub(crate) fn extend_sheet(sheet: &Body, point: [f64; 3], tol: f64, distance: f6
 }
 
 /// solidcore-ops' refusal of an Extend as the capi words it: a sheet it cannot extend is
-/// [`Error::Unsupported`]; a distance it cannot meet exactly, or one too short for the side to
-/// carry, is [`Error::NotExact`]; the rest as solidcore-ops' calls are worded ([`refused`]).
+/// [`Error::Unported`] with ops' reason (a trimmed edge whose trim cannot grow, a sheet no route
+/// takes), kept for the application to show; a distance it cannot meet exactly, or one too short
+/// for the side to carry, is [`Error::NotExact`]; the rest as solidcore-ops' calls are worded
+/// ([`refused`]).
 fn extend_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
     use solidcore_ops::Error as Ops;
     match e {
         Ops::Argument => Error::Argument,
-        Ops::Unsupported(_) => Error::Unsupported,
+        Ops::Unsupported(why) => Error::Unported(why),
         Ops::NotExact | Ops::TooFar { .. } | Ops::NoEffect => Error::NotExact,
         e => refused(call, e, detail),
     }

@@ -318,7 +318,8 @@ fn hostile_extend_arguments_are_refused() {
         assert_eq!(extend_sheet(&s, p, TOL, t, Continuation::Natural).err(), Some(Error::Argument), "distance {t}");
     }
     let cube = make_box([0.0; 3], [10.0; 3]).unwrap();
-    assert_eq!(extend_sheet(&cube, p, TOL, 5.0, Continuation::Natural).err(), Some(Error::Unsupported));
+    // solidcore-ops' reason is carried, not dropped (#30989)
+    assert_eq!(extend_sheet(&cube, p, TOL, 5.0, Continuation::Natural).err(), Some(Error::Unported("plane faces that do not merge into one")));
 }
 
 /// A plane face that is not its plane's whole box, a 20 mm square with a 3 mm hole, grows its trim

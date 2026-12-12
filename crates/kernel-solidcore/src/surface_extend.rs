@@ -11,7 +11,12 @@
 //! The face is extended where it is its surface's whole parameter box and the edge is a whole
 //! side of it: the box grows past that side, the sides next to it continue along the surface's
 //! parameter lines, and the face stays one face on the extended surface. Edges picked on two
-//! sides grow the box on both, meeting at the box's corner.
+//! sides grow the box on both, meeting at the box's corner. A face trimmed within its surface
+//! (the edge not a whole side of its box: a trimmed edge) grows its trim instead: the edge moved
+//! out across the surface by the distance, the edges next to it carried along their tangents to
+//! meet it, the surface continued past its box (as the mode says) only where the moved edge
+//! needs it, and the face stays one face (solidcore-ops' Extend, solidcore's
+//! `extend_trim_on_surface`; a plane's trim grows within its plane the same way).
 //!
 //! A body of several faces grows face by face, each extended alone as above and the faces sewn
 //! back together. A side that lengthens is shared with the face next to it: that face grows too,
@@ -26,9 +31,10 @@
 //! ([`crate::untrim`]). A plane's straight edges pushed out with their neighbours lengthened
 //! keep the exact planar extension ([`crate::surfaces::extend`]).
 //!
-//! Refused rather than built: edges between two faces, edges of holes, and (not supported yet)
-//! an edge that is not a whole side of its surface's box (a trimmed edge, whose extension is no
-//! curve SMLib holds exactly).
+//! Refused rather than built: edges between two faces, edges of holes, and a trimmed edge whose
+//! trim cannot grow, with solidcore's reason (an edge next to it carried along its tangent never
+//! meets the moved edge; the moved edge folds over itself, the distance past its radius of
+//! curvature across the surface; the surface cannot be continued where the moved edge runs).
 //!
 //! A fourth mode, law, builds the extension from the picked edges themselves, not from the
 //! surface's box, so a trimmed edge extends too: a ruled strip leaving the edge at a constant
@@ -435,9 +441,10 @@ fn one_face(body: &Body, at: &[Vec3], distance: f64, mode: ExtendMode) -> Result
     let mut sheet = sb.tagged(0).map_err(|e| failed("tag", e))?;
     for p in at {
         sheet = sheet.extend_sheet([p.x, p.y, p.z], reach, distance, how).map_err(|e| match e {
-            solidcraft_smlib::Error::Unsupported => KernelError::Invalid(
-                "not supported yet: extending an edge that is not a whole side of its surface's parameter box (a trimmed edge)".into(),
-            ),
+            solidcraft_smlib::Error::Unsupported => KernelError::Invalid("not supported yet: extending this edge".into()),
+            // solidcore-ops' reason for a sheet it cannot extend yet (a trimmed edge whose trim
+            // cannot grow, a sheet no route takes), kept rather than dropped
+            solidcraft_smlib::Error::Unported(why) => KernelError::Invalid(format!("not supported yet: extending this edge: {why}")),
             solidcraft_smlib::Error::NotExact => KernelError::Invalid(format!(
                 "the surface cannot be extended exactly {distance} mm there: the extension would run past a pole of its surface, wrap round it, or not reach that length"
             )),
@@ -1093,7 +1100,15 @@ mod tests {
     /// strip (radius 10) cut by the slanted plane z = 15 − y/2 and offset 2 outward. The offset is
     /// the cylinder of radius 12 under the edge C(φ) = (12 cos φ, 12 sin φ, 15 − 5 sin φ),
     /// 0 ≤ φ ≤ π/2, area ∫ 12 (15 − 5 sin φ) dφ = 90π − 60. The edge is no side of the surface's
-    /// box: the other modes refuse it. The law extension at 0°, 3 long, is the ruled surface
+    /// box: the other modes grow its trim across the cylinder (#30989). Unrolled (s = 12φ) the
+    /// edge is z = 15 − 5 sin(s/12), s from 0 to 6π, and moved 3 it is its parallel curve 3
+    /// above: at φ = 0 (slope −5/12, normal (5, 12)/13) it ends at s = 15/13 and is carried on
+    /// along its tangent to the side s = 0, at z = 15 + 36/13 + 25/52 = 18.25; at φ = π/2 (slope
+    /// 0) it meets the side itself, at z = 13. Area: 90π − 60 under the edge, plus the band
+    /// 3L − (9/2) atan(5/12) (L the edge's length, the band turning atan(5/12) toward its far
+    /// side), less what lies before the end normal at φ = 0 (15 · 15/13 + (6/5)(15/13)²), plus
+    /// the carried end's trapezoid under it: 281.7702. The surface is left nowhere, so every mode
+    /// gives it. The law extension at 0°, 3 long, is the ruled surface
     /// C(φ) + v D(φ), 0 ≤ v ≤ 3, D the unit direction tangent to the cylinder, square to the edge
     /// and away from the face; its area ∫∫ |C' × D + v D' × D| dv dφ is integrated here from those
     /// formulas (the far edge is the kernel's fair curve through the rulings' ends, so 1e-3).
@@ -1107,9 +1122,20 @@ mod tests {
         assert!(rel(area(&off), base) < 1e-3, "{} vs {base}", area(&off)); // (measured on meshes)
         let on_edge = |phi: f64| Vec3::new(12.0 * phi.det_cos(), 12.0 * phi.det_sin(), 15.0 - 5.0 * phi.det_sin());
         let at = [on_edge(FRAC_PI_4)];
+        let n = 4000;
+        let length = (0..n)
+            .map(|i| FRAC_PI_2 * (i as f64 + 0.5) / n as f64)
+            .map(|phi| 12.0 * (1.0 + (5.0 / 12.0 * phi.det_cos()).det_powi(2)).sqrt())
+            .sum::<f64>()
+            * (FRAC_PI_2 / n as f64);
+        let s0: f64 = 15.0 / 13.0;
+        let corner: f64 = 15.0 + 36.0 / 13.0 + 5.0 / 12.0 * s0;
+        assert!((corner - 18.25).abs() < 1e-12);
+        let grown = base + 3.0 * length - 4.5 * (5.0f64 / 12.0).det_atan() - (15.0 * s0 + 1.2 * s0 * s0) + s0 * (corner + 15.0 + 36.0 / 13.0) / 2.0;
         for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature] {
-            let e = extend_surface(&off, &at, &with(mode, ExtendLimit::Distance(3.0), true)).unwrap_err();
-            assert!(e.to_string().contains("trimmed"), "{mode:?}: {e}");
+            let out = extend_surface(&off, &at, &with(mode, ExtendLimit::Distance(3.0), true)).unwrap();
+            assert_eq!(out.face_count(), 1, "{mode:?}");
+            assert!(rel(area(&out), grown) < 1e-3, "{mode:?}: {} vs {grown}", area(&out)); // (measured on meshes)
         }
         let out = extend_surface(&off, &at, &law(0.0, ExtendLimit::Distance(3.0))).unwrap();
         // The strip by its formulas.
