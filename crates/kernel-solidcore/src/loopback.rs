@@ -218,6 +218,11 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Some(made.map(|left| left.map(Self::hold_made)).map_err(BackendError::from))
     }
 
+    fn union_all(&self, bodies: &[&dyn HeldBody]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let own: Vec<&Body> = bodies.iter().map(|b| Self::own(*b)).collect::<Option<_>>()?;
+        Self::held(crate::union_all(&own))
+    }
+
     fn fillet(
         &self,
         body: &dyn HeldBody,
