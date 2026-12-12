@@ -656,8 +656,7 @@ impl Harness {
             if popup || chrome || !hidden {
                 return shown.ok_or_else(|| format!("handle `{name}` is not shown"));
             }
-            let distance = (at.y - body.center().y).abs().max(100.0);
-            self.call("ui.scroll", json!({"x":body.center().x,"y":body.center().y,"delta":if at.y < body.top() {distance} else {-distance}}));
+            self.call("ui.scroll", json!({"x":body.center().x,"y":body.center().y,"delta":if at.y < body.top() {100} else {-100}}));
             for _ in 0..120 {
                 if self.ctx.input(|input| !input.is_scrolling()) {
                     break;
