@@ -1645,7 +1645,7 @@ impl OffsetSurface {
         {
             Ok(n)
         } else if let Some(n) =
-            self.with_extension(|ext| self.clamped_pole_normal(k, ext, uv, u_side, v_side))?
+            self.with_extension(|ext| self.clamped_pole_normal(k, ext, uv, u_side, v_side))
         {
             Ok(n)
         } else {
@@ -1707,16 +1707,16 @@ impl OffsetSurface {
         uv: Point2,
         u_side: Side,
         v_side: Side,
-    ) -> Result<Option<Vec3>> {
+    ) -> Option<Vec3> {
         const HOD: usize = 2;
         let Ok((base, offset_distance)) = self.nested_base(OP_EVAL) else {
-            return Ok(None);
+            return None;
         };
         let Ok((use_ext, uv, domain)) = self.select_surface(k, ext, base, uv) else {
-            return Ok(None);
+            return None;
         };
         if use_ext || offset_distance == 0.0 {
-            return Ok(None);
+            return None;
         }
         // an error of the probe below is the generic body's to report, as before
         let Ok(m) = base.evaluate_simple(
@@ -1731,7 +1731,7 @@ impl OffsetSurface {
                 non_zero_tangents: false,
             },
         ) else {
-            return Ok(None);
+            return None;
         };
         let d = |i: usize, j: usize| -> Result<Vec3> {
             if i + j > HOD + 1 {
@@ -1746,7 +1746,7 @@ impl OffsetSurface {
             at(&m, i, j)
         };
         let Ok(b) = d(0, 0) else {
-            return Ok(None);
+            return None;
         };
         let tol = 10.0 * EFF_ZERO * (1.0 + b.max_dimension());
         let mut scratch = [Vec3::UNDEF; MAT_LEN];
@@ -1765,9 +1765,9 @@ impl OffsetSurface {
             &mut scratch,
         );
         if !matches!(limit, Ok(Some(_))) {
-            return Ok(None);
+            return None;
         }
-        Ok(self.surface.evaluate_normal(k, uv, u_side, v_side).ok())
+        self.surface.evaluate_normal(k, uv, u_side, v_side).ok()
     }
 
     /// [`OffsetSurface::evaluate_normal`], storing an extension its evaluations make.
@@ -1793,7 +1793,7 @@ impl OffsetSurface {
         }
         let pole = self.with_extension(|ext| self.clamped_pole_normal(k, ext, uv, u_side, v_side));
         self.fold_pending_extension();
-        if let Some(n) = pole? {
+        if let Some(n) = pole {
             return Ok(n);
         }
         self.with_evaluator(|eval| base_evaluate_normal(k, eval, uv, u_side, v_side))
@@ -4576,7 +4576,7 @@ impl SurfaceEvaluate for OffsetEval<'_> {
             self.off.surface.evaluate_normal(k, uv, u_side, v_side)
         } else if let Some(n) = self
             .off
-            .with_extension(|ext| self.off.clamped_pole_normal(k, ext, uv, u_side, v_side))?
+            .with_extension(|ext| self.off.clamped_pole_normal(k, ext, uv, u_side, v_side))
         {
             Ok(n)
         } else {
