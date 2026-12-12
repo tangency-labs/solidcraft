@@ -413,11 +413,11 @@ impl EdgeSpine {
         }
     }
 
-    /// Closest point `f` on the spine to `c` and the signed distance `(c - f) . nj` along the
-    /// unit fan normal `nj` closest in angle to `c - f`: exact Euclidean distance `||c - f||`
-    /// inside the fan, and the exact signed distance to the adjacent face's tangent plane
-    /// outside it. `None` on a circle's axis (no unique foot).
-    fn foot_and_signed_distance(&self, c: Point3) -> Option<(Point3, f64)> {
+    /// Distance `||c - f||` to the spine and signed distance `(c - f) . nj` along the unit fan
+    /// normal `nj` closest in angle to `c - f`: exact Euclidean distance inside the fan and
+    /// exact signed distance to the adjacent face's tangent plane outside it. Well-defined even
+    /// on a circle's axis (where every spine point is equidistant with `dr = -major`).
+    fn distance_and_signed(&self, c: Point3) -> (f64, f64) {
         match *self {
             Self::Circle {
                 origin,
@@ -433,15 +433,10 @@ impl EdgeSpine {
                 let w = c - origin;
                 let (wx, wy, wz) = (w.dot(x), w.dot(y), w.dot(z));
                 let r_c = det::hypot(wx, wy);
-                if !(r_c > EFF_ZERO) {
-                    return None;
-                }
-                let rho_hat = (x * wx + y * wy) * (1.0 / r_c);
-                let foot = origin + rho_hat * major;
                 let dr = r_c - major;
                 let dist = det::hypot(dr, wz);
                 if !(dist > EFF_ZERO) {
-                    return Some((foot, 0.0));
+                    return (0.0, 0.0);
                 }
                 let phi = det::atan2(wz, dr) * RAD_TO_DEG;
                 let diff = (phi - fan_mid + 180.0).rem_euclid(360.0) - 180.0;
@@ -452,7 +447,7 @@ impl EdgeSpine {
                 } else {
                     dr * hi_cs.0 + wz * hi_cs.1
                 };
-                Some((foot, signed))
+                (dist, signed)
             }
             Self::Line {
                 origin,
@@ -471,9 +466,10 @@ impl EdgeSpine {
                 let z_clamped = smos_max(z_min, smos_min(z_max, wz));
                 let foot = origin + z * z_clamped;
                 let d = c - foot;
+                let dist = c.distance(foot);
                 let r_xy = det::hypot(wx, wy);
                 if !(r_xy > EFF_ZERO) {
-                    return Some((foot, 0.0));
+                    return (dist, 0.0);
                 }
                 let phi = det::atan2(wy, wx) * RAD_TO_DEG;
                 let diff = (phi - fan_mid + 180.0).rem_euclid(360.0) - 180.0;
@@ -484,7 +480,39 @@ impl EdgeSpine {
                 } else {
                     d.dot(n_hi)
                 };
-                Some((foot, signed))
+                (dist, signed)
+            }
+        }
+    }
+
+    /// Unique closest point on the spine to `c`, or `None` on a circle's axis.
+    fn foot(&self, c: Point3) -> Option<Point3> {
+        match *self {
+            Self::Circle {
+                origin,
+                x,
+                y,
+                major,
+                ..
+            } => {
+                let w = c - origin;
+                let (wx, wy) = (w.dot(x), w.dot(y));
+                let r_c = det::hypot(wx, wy);
+                if !(r_c > EFF_ZERO) {
+                    return None;
+                }
+                let rho_hat = (x * wx + y * wy) * (1.0 / r_c);
+                Some(origin + rho_hat * major)
+            }
+            Self::Line {
+                origin,
+                z,
+                z_min,
+                z_max,
+                ..
+            } => {
+                let wz = (c - origin).dot(z);
+                Some(origin + z * smos_max(z_min, smos_min(z_max, wz)))
             }
         }
     }
@@ -649,10 +677,8 @@ impl BallSearch {
         // normal fan in closed form instead of running degenerate 2D global drops.
         if let Some(spine) = self.spines.get(lj).copied().flatten() {
             k.check_cancelled(OP)?;
-            let Some((f0, h_0)) = spine.foot_and_signed_distance(q) else {
-                return Ok(None);
-            };
-            if q.distance(f0) > 2.0 * reach + self.approx_tol_3d {
+            let (dist0, h_0) = spine.distance_and_signed(q);
+            if dist0 > 2.0 * reach + self.approx_tol_3d {
                 return Ok(None);
             }
             if !(h_0 > 0.0) {
@@ -670,9 +696,8 @@ impl BallSearch {
             }
             let mut h_edge = |rho: f64| -> Result<Option<f64>> {
                 let c = q + n * (rho * ratio_k);
-                Ok(spine
-                    .foot_and_signed_distance(c)
-                    .map(|(_, signed)| signed - rho * ratio_j))
+                let (_, signed) = spine.distance_and_signed(c);
+                Ok(Some(signed - rho * ratio_j))
             };
             let mut lo = 0.0;
             let mut h_lo = h_0;
@@ -690,7 +715,7 @@ impl BallSearch {
                     break;
                 };
                 let centre = q + n * (rho * ratio_k);
-                let Some((foot, _)) = spine.foot_and_signed_distance(centre) else {
+                let Some(foot) = spine.foot(centre) else {
                     break;
                 };
                 return Ok(Some((rho, q.distance(foot), centre)));
@@ -3311,28 +3336,63 @@ mod tests {
             .expect("circular edge support spine");
 
         // Inside the fan (dr = 3, dz = 4): exact Euclidean distance = 5.
-        let (foot, d) = spine
-            .foot_and_signed_distance(Point3::new(13.0, 0.0, 64.0))
-            .unwrap();
+        let p_in = Point3::new(13.0, 0.0, 64.0);
+        let foot = spine.foot(p_in).unwrap();
+        let (_, d) = spine.distance_and_signed(p_in);
         assert!(foot.distance(Point3::new(10.0, 0.0, 60.0)) < 1e-12);
         assert!((d - 5.0).abs() < 1e-12, "inside fan: {d}");
 
         // Below the rim (wall side, z = 20, r = 33): clamped to +radial -> r - 10 = 23.
-        let (_, d_wall) = spine
-            .foot_and_signed_distance(Point3::new(33.0, 0.0, 20.0))
-            .unwrap();
+        let (_, d_wall) = spine.distance_and_signed(Point3::new(33.0, 0.0, 20.0));
         assert!((d_wall - 23.0).abs() < 1e-12, "wall side: {d_wall}");
 
         // Above the cap (r = 4, z = 72): clamped to +Z -> z - 60 = 12.
-        let (_, d_cap) = spine
-            .foot_and_signed_distance(Point3::new(4.0, 0.0, 72.0))
-            .unwrap();
+        let (_, d_cap) = spine.distance_and_signed(Point3::new(4.0, 0.0, 72.0));
         assert!((d_cap - 12.0).abs() < 1e-12, "cap side: {d_cap}");
 
+        // On the circle's axis (r = 0, z = 72): foot is non-unique, signed distance stays 12
+        // so an axis-crossing scan sample does not abort the search.
+        let p_axis = Point3::new(0.0, 0.0, 72.0);
+        assert!(spine.foot(p_axis).is_none());
+        let (dist_axis, d_axis) = spine.distance_and_signed(p_axis);
+        assert!((dist_axis - crate::math::det::hypot(10.0, 12.0)).abs() < 1e-12);
+        assert!((d_axis - 12.0).abs() < 1e-12, "on axis: {d_axis}");
+
+        // Ray crossing the axis at rho = 1 (`q = (1, 0, 72)`, `n = -X`): exact touching radius
+        // satisfies `(r_c - 10)^2 + 12^2 = rho^2` with `r_c = rho - 1`, giving `rho = 265 / 22`,
+        // regardless of whether a coarse sample (`max = 32`, `hi = 1`) lands on the axis.
+        let q = Point3::new(1.0, 0.0, 72.0);
+        let n = Vec3::new(-1.0, 0.0, 0.0);
+        let want = 265.0 / 22.0;
+        for max in [32.0_f64, 64.0] {
+            let mut h_edge = |rho: f64| -> crate::error::Result<Option<f64>> {
+                let (_, signed) = spine.distance_and_signed(q + n * rho);
+                Ok(Some(signed - rho))
+            };
+            let (_, mut h_lo) = spine.distance_and_signed(q);
+            let mut lo = 0.0;
+            let mut found = None;
+            for i in 1..=super::STEPS {
+                let hi = max * i as f64 / super::STEPS as f64;
+                let h_hi = h_edge(hi).unwrap().unwrap();
+                if h_hi > 0.0 {
+                    lo = hi;
+                    h_lo = h_hi;
+                    continue;
+                }
+                let rho = root_between(&mut h_edge, (lo, h_lo), (hi, h_hi))
+                    .unwrap()
+                    .unwrap();
+                assert!(spine.foot(q + n * rho).is_some());
+                found = Some(rho);
+                break;
+            }
+            let got = found.expect("axis-crossing ray finds off-axis root");
+            assert!((got - want).abs() < 1e-12, "max {max}: {got} vs {want}");
+        }
+
         // Inside the solid (r = 5, z = 50): negative signed distance.
-        let (_, d_in) = spine
-            .foot_and_signed_distance(Point3::new(5.0, 0.0, 50.0))
-            .unwrap();
+        let (_, d_in) = spine.distance_and_signed(Point3::new(5.0, 0.0, 50.0));
         assert!(d_in < 0.0, "inside solid must be negative: {d_in}");
     }
 
@@ -3359,22 +3419,18 @@ mod tests {
             .expect("straight edge support spine");
 
         // Inside the [0, 90] deg fan: (3, 4, 10) -> distance 5 to (0, 0, 10).
-        let (foot, d) = spine
-            .foot_and_signed_distance(Point3::new(3.0, 4.0, 10.0))
-            .unwrap();
+        let p_in = Point3::new(3.0, 4.0, 10.0);
+        let foot = spine.foot(p_in).unwrap();
+        let (_, d) = spine.distance_and_signed(p_in);
         assert!(foot.distance(Point3::new(0.0, 0.0, 10.0)) < 1e-12);
         assert!((d - 5.0).abs() < 1e-12, "inside fan: {d}");
 
         // Past the +X face (x = 7, y = -5, z = 10): clamped to +X -> signed distance 7.
-        let (_, d_x) = spine
-            .foot_and_signed_distance(Point3::new(7.0, -5.0, 10.0))
-            .unwrap();
+        let (_, d_x) = spine.distance_and_signed(Point3::new(7.0, -5.0, 10.0));
         assert!((d_x - 7.0).abs() < 1e-12, "+X side: {d_x}");
 
         // Inside the solid (x = -4, y = -3, z = 10): negative signed distance.
-        let (_, d_in) = spine
-            .foot_and_signed_distance(Point3::new(-4.0, -3.0, 10.0))
-            .unwrap();
+        let (_, d_in) = spine.distance_and_signed(Point3::new(-4.0, -3.0, 10.0));
         assert!(d_in < 0.0, "inside solid must be negative: {d_in}");
     }
 }
