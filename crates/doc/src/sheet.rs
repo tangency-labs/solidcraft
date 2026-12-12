@@ -937,6 +937,27 @@ pub fn sheet_edge_names_for(doc: &crate::Document, st: &crate::ModelState, body:
     sheet_edge_names_in(st, pts, |s| st.body(&s.body).is_some_and(|b| doc.component_within(doc.model_body_component(b), owner)))
 }
 
+/// Persistent edge names for a flange, respecting an edge's own sheet when it has one.
+pub fn flange_edge_names_for(
+    doc: &crate::Document,
+    st: &crate::ModelState,
+    body: &Option<crate::BodyName>,
+    owner: u64,
+    edges: &[crate::FlangeEdge],
+) -> Vec<String> {
+    if edges.iter().all(|edge| edge.body.is_none()) {
+        let points: Vec<_> = edges.iter().map(|edge| edge.point.0).collect();
+        return sheet_edge_names_for(doc, st, body, owner, &points);
+    }
+    edges
+        .iter()
+        .map(|edge| {
+            let scope = edge.body.as_ref().or(body.as_ref()).cloned();
+            sheet_edge_names_for(doc, st, &scope, owner, &[edge.point.0]).into_iter().next().unwrap_or_default()
+        })
+        .collect()
+}
+
 fn sheet_edge_names_in(st: &crate::ModelState, pts: &[Vec3], allowed: impl Fn(&crate::SurfaceSheet) -> bool) -> Vec<String> {
     pts.iter()
         .map(|p| {

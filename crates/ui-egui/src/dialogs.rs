@@ -15193,7 +15193,7 @@ mod refused_ok_tests {
         };
         *height = "20 mm".into();
         *height_from = 2;
-        *own = vec![(points[0], "90 deg".into(), "20 mm".into()), (points[1], "90 deg".into(), "22 mm".into())];
+        *own = vec![((body.clone(), points[0]), "90 deg".into(), "20 mm".into()), ((body.clone(), points[1]), "90 deg".into(), "22 mm".into())];
         corners.push(crate::dialogs_sheet::FlangeCorner {
             sources: sources.clone(),
             kind: 1,
@@ -15364,7 +15364,7 @@ mod refused_ok_tests {
         };
         *height = "20 mm".into();
         *height_from = 2;
-        *own = vec![(points[0], "90 deg".into(), "20 mm".into()), (points[1], "90 deg".into(), "22 mm".into())];
+        *own = vec![((body.clone(), points[0]), "90 deg".into(), "20 mm".into()), ((body.clone(), points[1]), "90 deg".into(), "22 mm".into())];
         let baseline = preview_commands(&harness.app, &dialog).unwrap()[0].1.clone();
         let before = serde_json::to_value(&harness.app.session.doc).unwrap();
         harness.app.dialog = Some(dialog);

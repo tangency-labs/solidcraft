@@ -350,6 +350,10 @@ pub struct SegmentRow {
     pub equal: bool,
 }
 
+type FlangeEdgeKey = (String, Vec3);
+type FlangeEdgeOwn = (FlangeEdgeKey, String, String);
+type FlangeEdgeSegments = (FlangeEdgeKey, Vec<SegmentRow>);
+
 /// An edge flange's corner controls, identified by source rims rather than viewport picks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlangeCorner {
@@ -473,9 +477,9 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// Contour flange: the width on the other side of the sketch plane.
                 reverse: bool,
                 rule: usize,
-                /// Edge flanges: the edges with an angle and/or a height of their own (the picked point,
-                /// angle, height; an empty text means the dialog's), from the rows per edge.
-                own: Vec<(Vec3, String, String)>,
+                /// Edge flanges: the edges with an angle and/or a height of their own (the picked
+                /// body and point, angle, height; an empty text means the dialog's), from the rows.
+                own: Vec<FlangeEdgeOwn>,
                 /// Edge flanges: the corner relief shape of their own (index into `FLANGE_RELIEF_LABELS`;
                 /// 0 is the rule's) and its size (empty: the rule's).
                 relief: usize,
@@ -487,9 +491,9 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// the far edge of the one before it (the command's `then`).
                 then: Vec<(String, String, bool)>,
                 /// Edge flanges: the picked edges' segments (the command's per-edge `segments`),
-                /// by the point of the edge each belongs to: one stretch of that edge each, with
-                /// its own fractions, angle, height and side; an edge with none is the whole edge.
-                segments: Vec<(Vec3, Vec<SegmentRow>)>,
+                /// by each edge's body and picked point: one stretch of that edge each, with its own
+                /// fractions, angle, height and side; an edge with none is the whole edge.
+                segments: Vec<FlangeEdgeSegments>,
                 /// Edge flanges: Profile Sketch (#3516). A new flange draws its profile sketch and is
                 /// made from it (the command's `profile_sketch`); an edited one keeps the sketch it
                 /// has while this stays ticked, and becomes a plain flange when it is cleared.
@@ -782,11 +786,12 @@ pub(crate) fn recognize_inputs() -> Vec<SelInput> {
 /// `solidcraft_engine::frames` (for nested or repeated placements) and ensures coincident edges on
 /// a hidden or inactive component are never targeted instead of the picked sheet.
 fn picked_edge_body(inputs: &[SelInput]) -> Option<String> {
-    let mut names = items(inputs, 0).iter().filter_map(|sel| match sel {
-        Sel::Edge { body, .. } if !body.is_empty() => Some(body.as_str()),
-        _ => None,
-    });
+    let edges = edge_picks(inputs);
+    let mut names = edges.iter().map(|(body, _)| *body);
     let first = names.next()?;
+    if first.is_empty() {
+        return None;
+    }
     names.all(|n| n == first).then(|| first.to_string())
 }
 
@@ -1071,7 +1076,7 @@ pub struct FlangeReferences {
     picks: Vec<Sel>,
     revision: u64,
     keys: Vec<String>,
-    points: std::collections::BTreeMap<String, Vec3>,
+    points: std::collections::BTreeMap<String, FlangeEdgeKey>,
     hovered: Option<Sel>,
 }
 
@@ -1084,16 +1089,14 @@ pub(super) fn hovered_edge(k: &Sm) -> Option<&Sel> {
 }
 
 impl FlangeReferences {
-    fn refresh(&mut self, app: &SolveApp, picks: &[Sel], own: &mut [(Vec3, String, String)], segments: &mut [(Vec3, Vec<SegmentRow>)]) {
+    fn refresh(&mut self, app: &SolveApp, picks: &[Sel], own: &mut [FlangeEdgeOwn], segments: &mut [FlangeEdgeSegments]) {
         if self.revision == app.session.revision && self.picks == picks {
             return;
         }
         self.revision = app.session.revision;
         self.picks = picks.to_vec();
         self.keys.clear();
-        let points = picks.edge_points();
         let state = crate::open_meshing::session_world(&app.session);
-        let names = solidcraft_engine::doc::sheet::sheet_edge_names(&state, &points);
         let edges: Vec<_> = picks
             .iter()
             .filter_map(|s| match s {
@@ -1101,6 +1104,21 @@ impl FlangeReferences {
                 _ => None,
             })
             .collect();
+        let names = edges
+            .iter()
+            .map(|(body, _, point)| {
+                solidcraft_engine::doc::sheet::sheet_edge_names_for(
+                    &app.session.doc,
+                    &state,
+                    &Some((*body).into()),
+                    app.session.active_component,
+                    std::slice::from_ref(point),
+                )
+                .into_iter()
+                .next()
+                .unwrap_or_default()
+            })
+            .collect::<Vec<_>>();
         let mut named_counts = std::collections::BTreeMap::new();
         let mut topology_counts = std::collections::BTreeMap::new();
         for ((body, index, _), name) in edges.iter().zip(&names) {
@@ -1118,15 +1136,17 @@ impl FlangeReferences {
                 // Keep its individual inputs separate until the caller resolves the ambiguity.
                 format!("edge:{body}:topology:{}:{index}:{:x}:{:x}:{:x}", self.revision, point.x.to_bits(), point.y.to_bits(), point.z.to_bits())
             };
-            // Re-picking a different point on this same rim retains its overrides and stretch drafts.
-            if let Some(old) = self.points.insert(key.clone(), point)
-                && old != point
+            // Re-picking a different point on this same body's rim retains its overrides and
+            // stretch drafts.
+            let body = body.to_string();
+            if let Some(old) = self.points.insert(key.clone(), (body.clone(), point))
+                && old != (body.clone(), point)
             {
-                if let Some(entry) = own.iter_mut().find(|entry| entry.0 == old) {
-                    entry.0 = point;
+                if let Some(entry) = own.iter_mut().find(|entry| entry.0.0 == old.0 && entry.0.1 == old.1) {
+                    entry.0.1 = point;
                 }
-                if let Some(entry) = segments.iter_mut().find(|entry| entry.0 == old) {
-                    entry.0 = point;
+                if let Some(entry) = segments.iter_mut().find(|entry| entry.0.0 == old.0 && entry.0.1 == old.1) {
+                    entry.0.1 = point;
                 }
             }
             self.keys.push(key);
@@ -1254,16 +1274,16 @@ impl EdgeRow<'_> {
 fn edge_rows<'a>(
     picks: &'a [Sel],
     keys: &'a [String],
-    own: &mut Vec<(Vec3, String, String)>,
-    segments: &mut Vec<(Vec3, Vec<SegmentRow>)>,
+    own: &mut Vec<FlangeEdgeOwn>,
+    segments: &mut Vec<FlangeEdgeSegments>,
     flip: bool,
 ) -> Vec<EdgeRow<'a>> {
     let mut rows: Vec<EdgeRow<'_>> = Vec::new();
     let mut first = std::collections::BTreeMap::<(usize, usize), usize>::new();
     for (n, (pick, key)) in picks.iter().filter(|pick| matches!(pick, Sel::Edge { .. })).zip(keys).enumerate() {
         let Sel::Edge { body, index, point } = pick else { continue };
-        let oi = own_slot(own, *point);
-        let si = segments_slot(segments, *point);
+        let oi = own_slot(own, body, *point);
+        let si = segments_slot(segments, body, *point);
         let alias = first.get(&(oi, si)).and_then(|&i| rows.get(i)).map(|prior| (prior.angle.clone(), prior.height.clone(), prior.list.clone()));
         let (angle, height, list) = if let Some(shared) = &alias {
             shared.clone()
@@ -2053,31 +2073,54 @@ fn edge_points(inputs: &[SelInput]) -> Vec<Value> {
 }
 
 /// The picked edges' points.
+#[cfg(test)]
 fn edge_point_list(inputs: &[SelInput]) -> Vec<Vec3> {
     items(inputs, 0).edge_points()
 }
 
-/// Where the own angle and height of the edge picked at `p` are kept (an empty entry on first use).
-fn own_slot(own: &mut Vec<(Vec3, String, String)>, p: Vec3) -> usize {
-    own.iter().position(|o| o.0.dist(p) < 1e-9).unwrap_or_else(|| {
-        own.push((p, String::new(), String::new()));
+fn edge_picks(inputs: &[SelInput]) -> Vec<(&str, Vec3)> {
+    items(inputs, 0)
+        .iter()
+        .filter_map(|sel| match sel {
+            Sel::Edge { body, point, .. } => Some((body.as_str(), *point)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn edge_picks_have_mixed_bodies(inputs: &[SelInput]) -> bool {
+    edge_picks(inputs).iter().map(|(body, _)| *body).collect::<std::collections::BTreeSet<_>>().len() > 1
+}
+
+/// Where the own angle and height of the edge picked on `body` at `p` are kept (empty on first use).
+fn own_slot(own: &mut Vec<FlangeEdgeOwn>, body: &str, p: Vec3) -> usize {
+    own.iter().position(|o| o.0.0 == body && o.0.1.dist(p) < 1e-9).unwrap_or_else(|| {
+        own.push(((body.to_string(), p), String::new(), String::new()));
         own.len() - 1
     })
 }
 
 /// The edges for `sheet.flange`, each with the stretches the dialog holds for that edge (the
 /// command's per-edge `segments`); an edge with none is the whole edge, as before.
-fn flange_edges_segmented(inputs: &[SelInput], own: &[(Vec3, String, String)], segments: &[(Vec3, Vec<SegmentRow>)]) -> Result<Vec<Value>, String> {
+fn flange_edges_segmented(inputs: &[SelInput], own: &[FlangeEdgeOwn], segments: &[FlangeEdgeSegments]) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
-    for (n, p) in edge_point_list(inputs).into_iter().enumerate() {
-        let (a, h) = own.iter().find(|o| o.0.dist(p) < 1e-9).map(|o| (o.1.trim(), o.2.trim())).unwrap_or(("", ""));
-        let list = segments.iter().find(|s| s.0.dist(p) < 1e-9).map(|s| s.1.as_slice()).unwrap_or(&[]);
+    let edges = edge_picks(inputs);
+    let mixed_bodies = edge_picks_have_mixed_bodies(inputs);
+    if mixed_bodies && edges.iter().any(|(body, _)| body.is_empty()) {
+        return Err("each flange edge must identify its body when edges from multiple bodies are picked".into());
+    }
+    for (n, (body, p)) in edges.into_iter().enumerate() {
+        let (a, h) = own.iter().find(|o| o.0.0 == body && o.0.1.dist(p) < 1e-9).map(|o| (o.1.trim(), o.2.trim())).unwrap_or(("", ""));
+        let list = segments.iter().find(|s| s.0.0 == body && s.0.1.dist(p) < 1e-9).map(|s| s.1.as_slice()).unwrap_or(&[]);
         // An edge with nothing of its own is the plain point it always was.
-        if a.is_empty() && h.is_empty() && list.is_empty() {
+        if a.is_empty() && h.is_empty() && list.is_empty() && !mixed_bodies {
             out.push(pt(p));
             continue;
         }
         let mut edge = json!({"point": pt(p)});
+        if mixed_bodies {
+            edge["body"] = json!(body);
+        }
         if !a.is_empty() {
             edge["angle"] = json!(a);
         }
@@ -2140,10 +2183,10 @@ fn profile_refusal(edges: &[Value], bends: usize, height_from: usize) -> Option<
     }
 }
 
-/// Where the segments of the edge picked at `p` are kept (an empty entry on first use).
-fn segments_slot(segments: &mut Vec<(Vec3, Vec<SegmentRow>)>, p: Vec3) -> usize {
-    segments.iter().position(|s| s.0.dist(p) < 1e-9).unwrap_or_else(|| {
-        segments.push((p, Vec::new()));
+/// Where the segments of the edge picked on `body` at `p` are kept (empty on first use).
+fn segments_slot(segments: &mut Vec<FlangeEdgeSegments>, body: &str, p: Vec3) -> usize {
+    segments.iter().position(|s| s.0.0 == body && s.0.1.dist(p) < 1e-9).unwrap_or_else(|| {
+        segments.push(((body.to_string(), p), Vec::new()));
         segments.len() - 1
     })
 }
@@ -2432,8 +2475,10 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
                     // A split edge takes no `then` in v1: a chain needs one far edge to stand on,
                     // and the refusal names the edge whose segments took it away.
                     if !then.is_empty() {
-                        let split =
-                            edge_point_list(inputs).iter().position(|p| segments.iter().any(|(q, list)| q.dist(*p) < 1e-9 && !list.is_empty()));
+                        let picks = edge_picks(inputs);
+                        let split = picks.iter().position(|(body, p)| {
+                            segments.iter().any(|((segment_body, q), list)| segment_body == *body && q.dist(*p) < 1e-9 && !list.is_empty())
+                        });
                         if let Some(n) = split {
                             return Err(format!(
                                 "edge {} is split into segments: a split edge takes no `then`; bend each segment's far edge in its own feature",
@@ -2696,6 +2741,9 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
     k.fill_simple_params(&mut p);
     if let Value::Object(m) = &mut p {
         for (k, v) in extra {
+            if k == "body" && cmd == "sheet.flange" && m.get("type").and_then(Value::as_str) == Some("edge") && edge_picks_have_mixed_bodies(inputs) {
+                continue;
+            }
             // A sketch line picked in an edited fold or jog replaces the two points it was made
             // from: the engine reads `points` before `sketch` and `curve`.
             if k == "points" && m.contains_key("curve") {
@@ -2777,17 +2825,17 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             // The edges' segments, by the point of the edge each belongs to: the fractions the
             // design has (a split edge keeps them; the equal stretches are the dialog's own), each
             // stretch's own angle, height and side, and an explicit side kept explicit.
-            let mut segments: Vec<(Vec3, Vec<SegmentRow>)> = Vec::new();
-            // The edges, and the angle and height some have of their own (kept by the point the
-            // edge's selection carries).
+            let mut segments: Vec<FlangeEdgeSegments> = Vec::new();
+            // The edges, and their settings, keyed by both body and picked point.
             let (mut picked, mut own) = (Vec::new(), Vec::new());
             let body_filter = body.as_ref().map(|b| b.0.as_str());
             for e in edges {
-                let Some(sel) = edge_sel_on(s, body_filter, e.point.0) else { continue };
-                let Sel::Edge { point, .. } = &sel else { continue };
+                let edge_body = e.body.as_ref().or(body.as_ref()).map(|b| b.0.as_str());
+                let Some(sel) = edge_sel_on(s, edge_body.or(body_filter), e.point.0) else { continue };
+                let Sel::Edge { body: selected_body, point, .. } = &sel else { continue };
                 if e.angle.is_some() || e.height.is_some() {
                     own.push((
-                        *point,
+                        (selected_body.clone(), *point),
                         e.angle.as_deref().map(str::to_string).unwrap_or_default(),
                         e.height.as_deref().map(str::to_string).unwrap_or_default(),
                     ));
@@ -2807,7 +2855,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
                             equal: false,
                         })
                         .collect();
-                    segments.push((*point, rows));
+                    segments.push(((selected_body.clone(), *point), rows));
                 }
                 picked.push(sel);
             }

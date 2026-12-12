@@ -7,7 +7,7 @@ use crate::apply_point;
 use crate::sheet;
 use cad_geom::det::DetMath;
 use cad_values::{Loop2, Seg2};
-use solidcraft_feature_sheet_metal::Rigid3;
+use solidcraft_feature_sheet_metal::{JointKind, Rigid3};
 use solidcraft_geom::{Aabb3, ArcMap, Ring};
 
 pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
@@ -1767,6 +1767,110 @@ pub(super) fn sheet_eval(
     warning: &mut Option<String>,
 ) -> Result<()> {
     use crate::sheet;
+    if let FeatureKind::SheetFlange { edges, body, corners, profile, .. } = &f.kind
+        && edges.iter().any(|edge| edge.body.is_some())
+    {
+        if profile.is_some() && (edges.len() != 1 || edges.iter().any(|edge| !edge.segments.is_empty())) {
+            return Err(DocError::Invalid("a flange from a profile sketch takes one edge, without segments".into()));
+        }
+        let mut groups: Vec<(crate::BodyName, Vec<usize>)> = Vec::new();
+        for (index, edge) in edges.iter().enumerate() {
+            if let (Some(feature_body), Some(edge_body)) = (body, &edge.body)
+                && feature_body != edge_body
+            {
+                return Err(DocError::Invalid(format!("edge {} names a different body from the flange", index + 1)));
+            }
+            let scope = edge.body.as_ref().or(body.as_ref()).cloned();
+            let sheet = surface_sheet_at(doc, st, &scope, f.edge_names.get(index).map(String::as_str), Some(edge.point.0), f.component)
+                .and_then(|i| st.surface_sheets.get(i))
+                .ok_or_else(|| DocError::Invalid(format!("edge {}: no matching sheet body", index + 1)))?;
+            let built = st.body(&sheet.body).ok_or_else(|| DocError::reselect(&sheet.body))?;
+            if !doc.component_within(doc.model_body_component(built), f.component) {
+                return Err(DocError::Invalid(format!("edge {}: sheet body is outside the active component", index + 1)));
+            }
+            let name = crate::BodyName(sheet.body.clone());
+            if let Some((_, indices)) = groups.iter_mut().find(|(body, _)| body == &name) {
+                indices.push(index);
+            } else {
+                groups.push((name, vec![index]));
+            }
+        }
+        if groups.len() > 1 && !corners.is_empty() {
+            return Err(DocError::Invalid("not supported yet: corner choices on flanges from different bodies".into()));
+        }
+        let mut next = st.clone();
+        let mut notes = warning.clone();
+        let group_count = groups.len();
+        let mut new_bends = Vec::with_capacity(groups.len());
+        for (name, indices) in groups {
+            let first_joint = next.surface_sheets.iter().find(|sheet| sheet.body == name.0).map_or(0, |sheet| sheet.sheet.joints.len());
+            let mut part = f.clone();
+            if let FeatureKind::SheetFlange { edges: selected, body: target, .. } = &mut part.kind {
+                *selected = indices.iter().filter_map(|&i| edges.get(i).cloned()).collect();
+                for edge in selected {
+                    edge.body = None;
+                }
+                *target = Some(name.clone());
+            }
+            part.edge_names = indices.iter().map(|&i| f.edge_names.get(i).cloned().unwrap_or_default()).collect();
+            sheet_eval(doc, vals, &part, &mut next, &mut notes)?;
+            let bends: Vec<usize> = next
+                .surface_sheets
+                .iter()
+                .find(|sheet| sheet.body == name.0)
+                .map(|sheet| {
+                    sheet
+                        .sheet
+                        .joints
+                        .iter()
+                        .enumerate()
+                        .skip(first_joint)
+                        .filter_map(|(index, joint)| matches!(joint.kind, JointKind::Bend(_)).then_some(index))
+                        .collect()
+                })
+                .unwrap_or_default();
+            new_bends.push((name, bends));
+        }
+        let mut mitered = false;
+        for first in 0..new_bends.len() {
+            for second in first + 1..new_bends.len() {
+                let (Some((first_name, first_joints)), Some((second_name, second_joints))) = (new_bends.get(first), new_bends.get(second)) else {
+                    continue;
+                };
+                let (Some(first_index), Some(second_index)) = (
+                    next.surface_sheets.iter().position(|sheet| sheet.body == first_name.0),
+                    next.surface_sheets.iter().position(|sheet| sheet.body == second_name.0),
+                ) else {
+                    continue;
+                };
+                for &first_joint in first_joints {
+                    for &second_joint in second_joints {
+                        let (first_sheet, second_sheet) = if first_index < second_index {
+                            let (before, after) = next.surface_sheets.split_at_mut(second_index);
+                            (before.get_mut(first_index), after.first_mut())
+                        } else {
+                            let (before, after) = next.surface_sheets.split_at_mut(first_index);
+                            (after.first_mut(), before.get_mut(second_index))
+                        };
+                        let (Some(first_sheet), Some(second_sheet)) = (first_sheet, second_sheet) else {
+                            continue;
+                        };
+                        if crate::sheet_surface_features::miter_external_flange_corner(first_sheet, first_joint, second_sheet, second_joint)? {
+                            rebuild_surface_sheet(&mut next, first_index)?;
+                            rebuild_surface_sheet(&mut next, second_index)?;
+                            mitered = true;
+                        }
+                    }
+                }
+            }
+        }
+        if group_count > 1 && !mitered {
+            append_warning(&mut notes, "flanges on different bodies do not share a mitered corner".into());
+        }
+        *st = next;
+        *warning = notes;
+        return Ok(());
+    }
     match &f.kind {
         FeatureKind::SheetBase { sketch, profiles, rule, flip } => {
             let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();

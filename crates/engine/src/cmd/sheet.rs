@@ -61,7 +61,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "base: sketch + profiles? (omitted: nested outlines keep holes; rule?, flip?) | contour: sketch + curves (open chain of lines and tangent arcs) + distance; radius? (default: rule); \
          orientation?: center|side1|side2 (where the contour lies across the sheet thickness; default side1); \
          symmetric?: bool (the distance each way across the sketch plane; total width is twice the distance); rule?, flip?, reverse? | \
-         edge: edges: [[x,y,z] on top/bottom edges, or {point: [x,y,z], angle?, height?, segments?} for an edge with its own angle and height, \
+         edge: edges: [[x,y,z] on top/bottom edges, or {point: [x,y,z], body?, angle?, height?, segments?} for an edge with its own body, angle and height, \
          or split into 1…64 segments [{from, to, angle?, height?, flip?}] that tile the stretch the sheet still has there (from, to are \
          fractions 0…1 of it, first from 0, last to 1; consecutive segments that match make one bend)] + \
          height (along the flange, to its far edge), angle? (default 90 deg), radius? (default: rule), \
@@ -315,8 +315,8 @@ pub(crate) fn sheet_points(v: Option<&Value>) -> std::result::Result<Vec<Vec3>, 
     a.iter().map(|v| vec3(v).or_else(|| v.get("point").and_then(vec3)).ok_or("must contain [x, y, z] points")).collect()
 }
 
-/// The `edges` of an edge flange: points `[x, y, z]` on sheet edges, or `{point, angle?, height?}`
-/// for an edge with its own angle and height (expressions, checked like the feature's).
+/// The `edges` of an edge flange: points `[x, y, z]` on sheet edges, or
+/// `{point, body?, angle?, height?}` for an edge with its own sheet or values.
 /// Most bends `then` may add after an edge flange's own.
 const MAX_THEN: usize = 16;
 
@@ -426,9 +426,16 @@ fn draw_profile_sketch(s: &mut Session, p: &Value, plain: FeatureKind, cmd: &str
 fn far_edge_picks(s: &Session, before: &std::collections::BTreeMap<String, usize>, cmd: &str) -> Result<Vec<FlangeEdge>> {
     let st = s.model.state();
     let mut picks: Vec<FlangeEdge> = Vec::new();
+    let changed = st.surface_sheets.iter().filter(|sk| before.get(&sk.body).is_some_and(|&n| sk.sheet.panels.len() > n)).count();
     for sk in &st.surface_sheets {
         let from = before.get(&sk.body).copied().unwrap_or(sk.sheet.panels.len());
-        picks.extend((from..sk.sheet.panels.len()).filter_map(|p| sk.far_edge_point(p)).map(FlangeEdge::at));
+        picks.extend((from..sk.sheet.panels.len()).filter_map(|p| sk.far_edge_point(p)).map(|point| {
+            let mut edge = FlangeEdge::at(point);
+            if changed > 1 {
+                edge.body = Some(BodyName(sk.body.clone()));
+            }
+            edge
+        }));
     }
     if picks.is_empty() {
         return Err(bad(cmd, "the flange has no far edge to bend again"));
@@ -459,7 +466,7 @@ fn flange_edges(s: &Session, p: &Value, cmd: &str) -> Result<Vec<FlangeEdge>> {
 }
 
 /// The message for `edges` that are not a list of points or edges.
-const FLANGE_EDGE_LIST: &str = "`edges` must list points [x, y, z] on sheet edges, or {point, angle?, height?}";
+const FLANGE_EDGE_LIST: &str = "`edges` must list points [x, y, z] on sheet edges, or {point, body?, angle?, height?}";
 
 /// An edge flange's `edges` as a list of 1…1000 items, without the design.
 pub(crate) fn flange_edge_list(v: Option<&Value>) -> std::result::Result<&Vec<Value>, &'static str> {
@@ -477,13 +484,13 @@ pub(crate) const MAX_SEGMENTS: usize = 64;
 /// Item `i` of an edge flange's `edges`, without the design: whether its expressions suit the
 /// design is checked by the handler.
 pub(crate) fn flange_edge(i: usize, v: &Value) -> std::result::Result<FlangeEdge, String> {
-    const KEYS: [&str; 4] = ["point", "angle", "height", "segments"];
+    const KEYS: [&str; 5] = ["point", "body", "angle", "height", "segments"];
     // A bare point, as before: [x, y, z] or {x, y, z}.
     let Some(o) = v.as_object().filter(|o| KEYS.iter().any(|k| o.contains_key(*k))) else {
         return vec3(v).map(FlangeEdge::at).ok_or_else(|| format!("edges[{i}]: {FLANGE_EDGE_LIST}"));
     };
     if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) {
-        return Err(format!("edges[{i}]: unknown key `{k}` (an edge takes point, angle, height and segments)"));
+        return Err(format!("edges[{i}]: unknown key `{k}` (an edge takes point, body, angle, height and segments)"));
     }
     let point = o.get("point").and_then(vec3).ok_or_else(|| format!("edges[{i}]: `point` must be [x, y, z]"))?;
     let own = |k: &str| -> std::result::Result<Option<solidcraft_doc::Expr>, String> {
@@ -496,7 +503,13 @@ pub(crate) fn flange_edge(i: usize, v: &Value) -> std::result::Result<FlangeEdge
         Some(v) => flange_segments(i, v)?,
         None => Vec::new(),
     };
-    Ok(FlangeEdge { point: Position(point), angle: own("angle")?, height: own("height")?, segments })
+    let body = match o.get("body").filter(|v| !v.is_null()) {
+        Some(v) => Some(BodyName(
+            v.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| format!("edges[{i}]: `body` must be a non-empty body name"))?.to_string(),
+        )),
+        None => None,
+    };
+    Ok(FlangeEdge { point: Position(point), body, angle: own("angle")?, height: own("height")?, segments })
 }
 
 /// The `segments` of edge `i`: 1…[`MAX_SEGMENTS`] stretches of the edge that tile it, each
@@ -591,6 +604,10 @@ const SET_BACKS: [&str; 4] = ["start_setback", "end_setback", "start_extension",
 /// (#25467). Hidden or inactive sibling/parent components never take part.
 fn sheet_body_in_active_component(s: &Session, p: &Value, cmd: &str) -> Result<Option<String>> {
     let Some(given) = str_(p, "body") else { return Ok(None) };
+    sheet_body_name_in_active_component(s, given, cmd).map(Some)
+}
+
+fn sheet_body_name_in_active_component(s: &Session, given: &str, cmd: &str) -> Result<String> {
     let st = s.model.state();
     let name = if st.body(given).is_some() { given.to_string() } else { s.own_body_name(given).unwrap_or_else(|| given.to_string()) };
     if let Some(mb) = st.body(&name) {
@@ -600,7 +617,7 @@ fn sheet_body_in_active_component(s: &Session, p: &Value, cmd: &str) -> Result<O
             return Err(bad(cmd, format!("`{name}` belongs to inactive component '{comp}': activate '{comp}' first")));
         }
     }
-    Ok(Some(name))
+    Ok(name)
 }
 
 /// A length or an angle under `key` that may be left out: `None` when absent, null or blank (a
@@ -708,7 +725,12 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
             )
         }
         FlangeType::Edge => {
-            let edges = flange_edges(s, p, cmd)?;
+            let mut edges = flange_edges(s, p, cmd)?;
+            for edge in &mut edges {
+                if let Some(body) = &mut edge.body {
+                    body.0 = sheet_body_name_in_active_component(s, &body.0, cmd)?;
+                }
+            }
             let corners = flange_corners(s, p, cmd)?;
             let then = then_steps(s, p, cmd)?;
             if !then.is_empty() && edges.iter().any(|e| !e.segments.is_empty()) {

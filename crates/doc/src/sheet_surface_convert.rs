@@ -3059,7 +3059,7 @@ fn close_body_corners(
 ) -> Result<ClosedCorners> {
     let t = model.thickness;
     let before = model.clone();
-    let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, gap, j, Some(body_joints), &|_, _| false)?;
+    let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, gap, j, Some(body_joints), &|_, _| false, false)?;
     let limits: Vec<(f64, f64, usize, Vec2)> = model
         .joints
         .iter()
@@ -3072,7 +3072,7 @@ fn close_body_corners(
     // A flange end moves by `slope` for each mm of gap.
     if gap != limit && (gap - limit).abs() * slope <= tol {
         *model = before;
-        let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, limit, j, Some(body_joints), &|_, _| false)?;
+        let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, limit, j, Some(body_joints), &|_, _| false, false)?;
         return Ok(ClosedCorners { origins: next, limit: Some(limit), cut: Vec::new() });
     }
     let cut = limits.iter().filter(|(l, s, ..)| gap > *l && (gap - *l) * *s > tol).map(|(_, _, panel, c)| (*panel, *c)).collect();
@@ -4162,6 +4162,9 @@ pub struct SurfaceSheet {
     /// their length). No corner is closed there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept_ends: Vec<(usize, bool)>,
+    /// Bend ends cut by a miter against another sheet, which must survive settling this sheet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_miter_ends: Vec<(usize, bool)>,
     /// Where the flat is cut along a junction of a split edge whose two stretches bend to opposite
     /// sides (see [`SurfaceSheet::junctions`]), as last laid out: each `[start, end]` in the flat,
     /// from the deeper of the two bends' lines on the panel they stand on out to the nearer of
@@ -4698,6 +4701,7 @@ impl SurfaceSheet {
             torn: Vec::new(),
             junctions: Vec::new(),
             kept_ends: Vec::new(),
+            external_miter_ends: Vec::new(),
             slits: Vec::new(),
             notes: c.notes.clone(),
             // The engravings Convert keeps; Recognize reads a body's own once it is built.
@@ -4934,6 +4938,7 @@ impl SurfaceSheet {
             torn: Vec::new(),
             junctions: Vec::new(),
             kept_ends: Vec::new(),
+            external_miter_ends: Vec::new(),
             slits: Vec::new(),
             notes: Vec::new(),
             recesses: Vec::new(),
@@ -5754,6 +5759,21 @@ impl SurfaceSheet {
     /// Settles where the sheet's bends end (see [`settle`]), from where its development `dev`
     /// folds its panels.
     fn settle(&mut self, dev: &Development) -> Result<()> {
+        let external = self
+            .external_miter_ends
+            .iter()
+            .map(|&(joint, at_end)| {
+                let Some(Joint { kind: JointKind::Bend(bend), .. }) = self.sheet.joints.get(joint) else {
+                    return err("the external flange miter has no bend");
+                };
+                let (near, far, relief) =
+                    if at_end { (bend.ends.near.1, bend.ends.far.1, bend.relief.1) } else { (bend.ends.near.0, bend.ends.far.0, bend.relief.0) };
+                if !matches!(relief, Relief::Tear { .. }) {
+                    return err("the external flange miter has no tear");
+                }
+                Ok((joint, at_end, near, far, relief))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let folded = fold_onto(&self.sheet, dev, &self.places)?;
         let places: Vec<Rigid3> =
             folded.places.iter().copied().collect::<Option<_>>().ok_or_else(|| DocError::Invalid("a panel of the sheet has no place".into()))?;
@@ -5775,6 +5795,23 @@ impl SurfaceSheet {
         let butt = move |joint: usize, at_end: bool| butts(&junctions, joint, at_end);
         let mut torn = Vec::new();
         self.notes = settle(&mut self.sheet, &places, &self.reliefs, &chosen, &shaped, &butt, (reach * 1e-6).max(1e-6), &at, &mut torn)?;
+        for (joint, at_end, near, far, relief) in external {
+            let Some(Joint { kind: JointKind::Bend(bend), .. }) = self.sheet.joints.get_mut(joint) else {
+                return err("the external flange miter has no bend");
+            };
+            if at_end {
+                bend.ends.near.1 = bend.ends.near.1.min(near);
+                bend.ends.far.1 = bend.ends.far.1.min(far);
+                bend.relief.1 = relief;
+            } else {
+                bend.ends.near.0 = bend.ends.near.0.max(near);
+                bend.ends.far.0 = bend.ends.far.0.max(far);
+                bend.relief.0 = relief;
+            }
+            if bend.ends.near.0 >= bend.ends.near.1 || bend.ends.far.0 >= bend.ends.far.1 {
+                return err("the external flange miter would cut away its bend");
+            }
+        }
         self.torn = torn;
         Ok(())
     }

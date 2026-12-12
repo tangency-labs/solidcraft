@@ -1205,6 +1205,13 @@ fn edge_flanges_can_have_an_angle_and_a_height_of_their_own() {
             .collect();
         assert_eq!(edges.len(), 4);
         let point = |i: usize| if let Sel::Edge { point, .. } = &edges[i] { *point } else { Vec3::ZERO };
+        let edge_bodies: Vec<_> = edges
+            .iter()
+            .map(|edge| match edge {
+                Sel::Edge { body, .. } => body.clone(),
+                _ => String::new(),
+            })
+            .collect();
         app.session.selection = edges.clone();
         app.start("sheet.flange");
         let mut d = app.dialog.clone().unwrap();
@@ -1212,9 +1219,9 @@ fn edge_flanges_can_have_an_angle_and_a_height_of_their_own() {
             *height = "20 mm".into();
             *angle = "75 deg".into();
             // The second edge: its own angle; the fourth: both; the third: texts left blank.
-            own.push((point(1), "100 deg".into(), String::new()));
-            own.push((point(3), "90 deg".into(), "15 mm".into()));
-            own.push((point(2), "  ".into(), String::new()));
+            own.push(((edge_bodies[1].clone(), point(1)), "100 deg".into(), String::new()));
+            own.push(((edge_bodies[3].clone(), point(3)), "90 deg".into(), "15 mm".into()));
+            own.push(((edge_bodies[2].clone(), point(2)), "  ".into(), String::new()));
         }
         let c = apply_commands(&app, &d).unwrap();
         assert_eq!(
@@ -1233,8 +1240,8 @@ fn edge_flanges_can_have_an_angle_and_a_height_of_their_own() {
         assert_eq!(e.inputs[0].items.len(), 4);
         let Kind::Sheet(Sm::Flange { own, .. }) = &e.kind else { panic!("not a flange dialog") };
         assert_eq!(own.len(), 2, "{own:?}");
-        assert!(own.iter().any(|o| o.0.dist(point(1)) < 1e-9 && o.1 == "100 deg" && o.2.is_empty()), "{own:?}");
-        assert!(own.iter().any(|o| o.0.dist(point(3)) < 1e-9 && o.1 == "90 deg" && o.2 == "15 mm"), "{own:?}");
+        assert!(own.iter().any(|o| o.0.1.dist(point(1)) < 1e-9 && o.1 == "100 deg" && o.2.is_empty()), "{own:?}");
+        assert!(own.iter().any(|o| o.0.1.dist(point(3)) < 1e-9 && o.1 == "90 deg" && o.2 == "15 mm"), "{own:?}");
         let volume = |app: &mut SolveApp| app.session.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
         let before = volume(&mut app);
         let c = apply_commands(&app, &e).unwrap();
@@ -1263,16 +1270,16 @@ fn unnamed_flange_edge_keeps_its_draft_across_another_hit_on_its_topology() {
     let first = Vec3::new(1.0, 0.0, 0.0);
     let next = Vec3::new(8.0, 0.0, 0.0);
     let pick = |body: &str, index, point| Sel::Edge { body: body.into(), index, point };
-    let mut own = vec![(first, "65 deg".into(), "18 mm".into())];
-    let mut segments = vec![(first, Vec::new())];
+    let mut own = vec![(("Sheet".into(), first), "65 deg".into(), "18 mm".into())];
+    let mut segments = vec![(("Sheet".into(), first), Vec::new())];
     add_segment(&mut segments[0].1);
     references.refresh(&app, &[pick("Sheet", 7, first)], &mut own, &mut segments);
     let original = references.keys[0].clone();
     references.refresh(&app, &[pick("Other", 7, Vec3::ZERO), pick("Sheet", 7, next)], &mut own, &mut segments);
     assert_eq!(references.keys[1], original);
     assert_ne!(references.keys[0], original);
-    assert_eq!(own[0], (next, "65 deg".into(), "18 mm".into()));
-    assert_eq!(segments[0].0, next);
+    assert_eq!(own[0], (("Sheet".into(), next), "65 deg".into(), "18 mm".into()));
+    assert_eq!(segments[0].0, ("Sheet".into(), next));
     assert_eq!(segments[0].1.len(), 1);
 }
 
@@ -1340,10 +1347,11 @@ fn edge_reference_cards_keep_overrides_with_their_rims_and_corner_actions_in_one
     assert_eq!(edges[2]["point"], json!([25., 0., 0.]));
     assert!(edges[0].is_array() && edges[1].is_array(), "the other two references retain the common height");
     let source = edge_point_list(&d.inputs)[2];
+    let source_body = body_for_edge_pick(&d.inputs, source);
     let d = h.app.dialog.as_mut().unwrap();
     // Split the same edge with the override, giving each half its own bend.
     let Kind::Sheet(Sm::Flange { segments, .. }) = &mut d.kind else { panic!("expected edge flange") };
-    let slot = segments_slot(segments, source);
+    let slot = segments_slot(segments, &source_body, source);
     let list = &mut segments[slot].1;
     add_segment(list);
     add_segment(list);
@@ -1568,7 +1576,8 @@ fn flange_body_exposes_reference_edits_to_a_headless_host() {
     assert_eq!(drafts, &expected, "only the overlap direction changes");
 
     let last = *edge_point_list(&dialog.inputs).last().unwrap();
-    let slot = segments_slot(segments, last);
+    let last_body = body_for_edge_pick(&dialog.inputs, last);
+    let slot = segments_slot(segments, &last_body, last);
     let rows = &mut segments[slot].1;
     for height in ["11 mm", "12 mm", "13 mm"] {
         add_segment(rows);
@@ -2801,10 +2810,11 @@ fn an_edge_flange_can_be_split_into_segments() {
     app.start("sheet.flange");
     let mut d = app.dialog.clone().unwrap();
     let p = edge_point_list(&d.inputs)[0];
+    let body = body_for_edge_pick(&d.inputs, p);
     if let Kind::Sheet(Sm::Flange { height, angle, segments, .. }) = &mut d.kind {
         *height = "20 mm".into();
         *angle = "90 deg".into();
-        let slot = segments_slot(segments, p);
+        let slot = segments_slot(segments, &body, p);
         let list = &mut segments[slot].1;
         add_segment(list);
         list[0].height = "20 mm".into();
@@ -3148,10 +3158,11 @@ fn then_with_segments_is_refused_with_a_message() {
     app.start("sheet.flange");
     let mut d = app.dialog.clone().unwrap();
     let p = edge_point_list(&d.inputs)[0];
+    let body = body_for_edge_pick(&d.inputs, p);
     if let Kind::Sheet(Sm::Flange { height, angle, segments, then, .. }) = &mut d.kind {
         *height = "20 mm".into();
         *angle = "90 deg".into();
-        let slot = segments_slot(segments, p);
+        let slot = segments_slot(segments, &body, p);
         add_segment(&mut segments[slot].1);
         add_segment(&mut segments[slot].1);
         then.push(("45 deg".into(), "20 mm".into(), false));
@@ -3534,8 +3545,9 @@ fn a_new_flange_window_starts_with_the_last_profile_sketch_choice_across_session
 fn profile_sketch_refuses_an_edge_with_an_angle_of_its_own() {
     let (app, mut d) = profile_dialog(&[[50.0, 0.0, 2.5], [50.0, 60.0, 2.5]], true);
     let first = edge_point_list(&d.inputs)[0];
+    let body = body_for_edge_pick(&d.inputs, first);
     if let Kind::Sheet(Sm::Flange { own, .. }) = &mut d.kind {
-        let slot = own_slot(own, first);
+        let slot = own_slot(own, &body, first);
         own[slot].1 = "45 deg".into();
     }
     // The second edge is taken out of the picks.
@@ -3553,7 +3565,11 @@ fn profile_sketch_refuses_an_edge_with_an_angle_of_its_own() {
 }
 
 /// The edge's own angle and height, as the dialog holds them.
-fn own_of(d: &crate::dialogs::Dialog) -> &[(Vec3, String, String)] {
+fn body_for_edge_pick(inputs: &[SelInput], point: Vec3) -> String {
+    edge_picks(inputs).into_iter().find(|(_, picked)| picked.dist(point) < 1e-9).map(|(body, _)| body.to_string()).unwrap_or_default()
+}
+
+fn own_of(d: &crate::dialogs::Dialog) -> &[FlangeEdgeOwn] {
     match &d.kind {
         Kind::Sheet(Sm::Flange { own, .. }) => own,
         _ => &[],
@@ -4008,3 +4024,119 @@ fn editing_an_unfold_keeps_its_fixed_point() {
     app.run("timeline.redefine", json!({"feature": id, "command": "sheet.unfold", "params": {"fixed": null}})).unwrap();
     assert_ne!(app.session.doc.feature(id).unwrap().kind, before);
 }
+
+#[test]
+fn flange_dialog_keeps_each_picked_edges_body() {
+    for reverse in [false, true] {
+        let mut app = SolveApp::new(Session::default(), Services::default());
+        app.home.open = false;
+        for (name, x) in [("First", 0.0), ("Second", 150.0)] {
+            app.run("sketch.create", json!({"plane": "XY", "name": format!("{name}Sketch")})).unwrap();
+            app.run("sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 100.0, 60]})).unwrap();
+            app.run("sketch.finish", json!({})).unwrap();
+            app.run("sheet.flange", json!({"sketch": format!("{name}Sketch"), "body_name": name})).unwrap();
+        }
+        let mut edges = vec![
+            crate::dialogs::edge_sel_on(&app.session, Some("First"), Vec3::new(50.0, 0.0, 0.0)).unwrap(),
+            crate::dialogs::edge_sel_on(&app.session, Some("Second"), Vec3::new(200.0, 0.0, 0.0)).unwrap(),
+        ];
+        if reverse {
+            edges.reverse();
+        }
+        app.session.selection = edges.clone();
+        app.start("sheet.flange");
+        let commands = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+        let preview_commands = crate::dialogs::preview_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+        let mut preview = Session::new(solidcraft_engine::doc::Document::from_json(&app.session.doc.to_json()).unwrap());
+        for (command, params) in preview_commands {
+            preview.execute(&command, &params).unwrap();
+        }
+        let preview_state = preview.model.state();
+        for name in ["First", "Second"] {
+            assert_eq!(
+                preview_state.surface_sheets.iter().find(|sheet| sheet.body == name).unwrap().sheet.panels.len(),
+                2,
+                "{name}, reverse={reverse}"
+            );
+        }
+        assert_eq!(commands.len(), 1);
+        let params = &commands[0].1;
+        assert!(params.get("body").is_none(), "mixed picks must not retain a feature-wide body: {params}");
+        let serialized = params["edges"].as_array().unwrap();
+        let bodies: Vec<_> = serialized.iter().map(|edge| edge["body"].as_str().unwrap()).collect();
+        let expected_bodies: Vec<_> = edges
+            .iter()
+            .filter_map(|edge| match edge {
+                Sel::Edge { body, .. } => Some(body.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bodies, expected_bodies, "reverse={reverse}");
+        run_all(&mut app, commands);
+        let state = app.session.model.state();
+        for name in ["First", "Second"] {
+            assert_eq!(state.surface_sheets.iter().find(|sheet| sheet.body == name).unwrap().sheet.panels.len(), 2, "{name}, reverse={reverse}");
+        }
+        let feature = app.session.doc.features.last().unwrap().id;
+        let names = app.session.doc.feature(feature).unwrap().edge_names.clone();
+        let mut edit = edit_dialog(&app, feature, None).unwrap();
+        let identities = |picks: &[Sel]| {
+            picks
+                .iter()
+                .map(|pick| match pick {
+                    Sel::Edge { body, point, .. } => (body.clone(), *point),
+                    _ => panic!("expected an edge"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(identities(&edit.inputs[0].items), identities(&edges), "reverse={reverse}");
+        if let Kind::Sheet(Sm::Flange { height, .. }) = &mut edit.kind {
+            *height = "25 mm".into();
+        } else {
+            panic!("expected a flange dialog");
+        }
+        let edit_commands = apply_commands(&app, &edit).unwrap();
+        assert_eq!(edit_commands[0].0, "timeline.redefine");
+        run_all(&mut app, edit_commands);
+        let edited = app.session.doc.feature(feature).unwrap();
+        assert_eq!(edited.edge_names, names, "redefining keeps each edge's identity");
+        assert!(matches!(&edited.kind, FeatureKind::SheetFlange { height, .. } if height.as_str() == "25 mm"));
+        let state = app.session.model.state();
+        for name in ["First", "Second"] {
+            assert_eq!(state.surface_sheets.iter().find(|sheet| sheet.body == name).unwrap().sheet.panels.len(), 2, "{name}, reverse={reverse}");
+        }
+    }
+}
+
+#[test]
+fn flange_dialog_keeps_settings_separate_for_coincident_edges() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.home.open = false;
+    for name in ["First", "Second"] {
+        app.run("sketch.create", json!({"plane": "XY", "name": format!("{name}Sketch")})).unwrap();
+        app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+        app.run("sheet.flange", json!({"sketch": format!("{name}Sketch"), "body_name": name})).unwrap();
+    }
+    let point = Vec3::new(50.0, 0.0, 0.0);
+    app.session.selection = vec![
+        crate::dialogs::edge_sel_on(&app.session, Some("First"), point).unwrap(),
+        crate::dialogs::edge_sel_on(&app.session, Some("Second"), point).unwrap(),
+    ];
+    app.start("sheet.flange");
+    if let Kind::Sheet(Sm::Flange { own, segments, .. }) = &mut app.dialog.as_mut().unwrap().kind {
+        own.push((("First".into(), point), "35 deg".into(), "12 mm".into()));
+        segments
+            .push((("Second".into(), point), vec![SegmentRow { from: "0".into(), to: "1".into(), angle: "60 deg".into(), ..Default::default() }]));
+    }
+    let commands = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    let params = &commands[0].1;
+    assert!(params.get("body").is_none(), "mixed picks must not retain a feature-wide body: {params}");
+    let serialized = params["edges"].as_array().unwrap();
+    let first = serialized.iter().find(|edge| edge["body"] == "First").unwrap();
+    assert_eq!(first["angle"], "35 deg");
+    assert_eq!(first["height"], "12 mm");
+    assert!(first.get("segments").is_none());
+    let second = serialized.iter().find(|edge| edge["body"] == "Second").unwrap();
+    assert_eq!(second["segments"][0]["angle"], "60 deg");
+    assert!(second.get("angle").is_none());

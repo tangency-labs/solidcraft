@@ -1340,11 +1340,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         }
         // Sheet metal edges are named by the sheet model.
         FeatureKind::SheetFlange { edges, body, .. } => {
-            let points: Vec<_> = edges.iter().map(|e| e.point).collect();
-            (
-                Vec::new(),
-                solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state(), body, s.active_component, &solidcraft_doc::plain(&points)),
-            )
+            (Vec::new(), solidcraft_doc::sheet::flange_edge_names_for(&s.doc, &s.model.state(), body, s.active_component, edges))
         }
         FeatureKind::SheetHem { edges, body, .. } => (
             Vec::new(),
