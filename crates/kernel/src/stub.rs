@@ -8,6 +8,8 @@
 pub mod assemble;
 /// The stub build's bodies: one another kernel holds, each operation on its geometry refused.
 pub mod body;
+/// The stub build's Forms maths, each call refused or unanswered.
+pub mod form_services;
 /// The stub build's analytic surfaces of a record's faces, unanswered.
 pub mod offset;
 /// The stub build's sweep path searches, unanswered.
