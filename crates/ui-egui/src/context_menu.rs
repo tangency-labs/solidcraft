@@ -205,6 +205,14 @@ pub enum Target {
         plane: u64,
         id: String,
     },
+    /// A feature in the Parents and Children window (#26058).
+    RelationsNode {
+        id: u64,
+    },
+    /// An origin plane, axis or point in the Parents and Children window.
+    RelationsOrigin {
+        name: String,
+    },
 }
 
 /// A command entry: label, icon, shortcut and enablement come from the registry.
@@ -830,6 +838,8 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::PointCloud { id } => crate::browser::point_cloud_items(app, *id),
         Target::SketchLink { sketch, link } => sketch_link_items(app, *sketch, link),
         Target::SketchGroup { sketch, group } => sketch_group_row_items(app, *sketch, group),
+        Target::RelationsNode { id } => crate::relations_view::node_items(app, *id),
+        Target::RelationsOrigin { name } => crate::relations_view::origin_items(app, name),
         Target::Origin => crate::browser::origin_items(app),
         Target::NamedViews => vec![act("ui.newView", "New Named View", "perspective")],
         Target::ViewGizmo => view_gizmo_items(app),
@@ -1162,6 +1172,7 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         Item::sep(),
         zoom_item(vec![Sel::Feature { id }], exists),
         act("ui.findTimeline", "Find in Timeline", "rollback").with(find).on(exists),
+        one(crate::relations_view::menu_item(app, id)),
     ]);
     // A body transfer leads back to where its bodies came from (#26732).
     if let Some(f) = feature.filter(|_| !rule.many) {
@@ -1763,6 +1774,7 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
         Item::sep(),
         zoom_item(vec![Sel::Feature { id }], true),
         act("ui.findTimeline", "Find in Timeline", "rollback").with(find),
+        rule.one(crate::relations_view::menu_item(app, id)),
     ];
     items.retain(|item| parts || item.id != "component.move_sketches.to_parts");
     if ink {
@@ -1849,6 +1861,7 @@ fn plane_items(app: &SolveApp, id: u64) -> Vec<Item> {
         Item::sep(),
         zoom_item(vec![Sel::Feature { id }], true),
         act("ui.findTimeline", "Find in Timeline", "rollback").with(json!({ "feature": id })),
+        crate::timeline::menu_rule(app, id).one(crate::relations_view::menu_item(app, id)),
     ]);
     items
 }
@@ -2965,6 +2978,9 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         "ui.repeat" => {
             app.repeat_last();
         }
+        "ui.relations" | "ui.relationsCentre" => {
+            crate::relations_view::run(app, &item.id, &p);
+        }
         "ui.insertOpenDesign" => {
             let (Some(path), name) = (p.get("path").and_then(Value::as_str), p.get("name").and_then(Value::as_str).unwrap_or_default()) else {
                 return;
@@ -3607,6 +3623,16 @@ pub fn open_from(app: &SolveApp, opener: Rect, target: &Target) -> bool {
     app.viewport.context_menu.is_some() && app.menu.target == *target && app.menu.opener == Some(opener)
 }
 
+/// Close the menu, open or about to open, when its target is one of these: their window went away.
+pub(crate) fn close_on(app: &mut SolveApp, on: impl Fn(&Target) -> bool) {
+    if app.menu.pending.as_ref().is_some_and(|(_, target, _)| on(target)) {
+        app.menu.pending = None;
+    }
+    if app.viewport.context_menu.is_some() && on(&app.menu.target) {
+        close(app);
+    }
+}
+
 pub fn close(app: &mut SolveApp) {
     app.viewport.context_menu = None;
     app.menu.wheel = None;
@@ -3702,6 +3728,8 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::SavedSection { name } => doc.saved_sections.iter().any(|s| s.name == *name),
         Target::FrameTubes => matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Frame(m)) if !m.picked_tubes.is_empty()),
         Target::LoftOutline => crate::loft_handles::menu_valid(app),
+        Target::RelationsNode { id } => feature(*id) && crate::relations_view::has_node(app, &crate::relations_view::NodeKey::Feature(*id)),
+        Target::RelationsOrigin { name } => crate::relations_view::has_node(app, &crate::relations_view::NodeKey::Origin(name.clone())),
     };
     if found {
         return Ok(());

@@ -793,6 +793,7 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     // What every selected feature made, under the rule.
     let find = if rule.many { json!({ "features": targets }) } else { json!({ "feature": id }) };
     v.push(Item::action("ui.findBrowser", "Find in Browser", "list").with(find));
+    v.push(rule.one(crate::relations_view::menu_item(app, id)));
     if !rule.many {
         v.extend(transfer_items(&feature.kind, id));
     }

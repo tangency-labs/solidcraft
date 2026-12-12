@@ -2434,7 +2434,18 @@ fn construction_plane_row_opens_its_menu() {
     let labels: Vec<&str> = menu["items"].as_array().unwrap().iter().filter_map(|i| i["label"].as_str()).filter(|l| !l.is_empty()).collect();
     assert_eq!(
         labels,
-        ["Create Sketch", "Section View", "Edit Feature", "Reset Size", "Delete", "Rename", "Show/Hide", "Zoom to Selection", "Find in Timeline"]
+        [
+            "Create Sketch",
+            "Section View",
+            "Edit Feature",
+            "Reset Size",
+            "Delete",
+            "Rename",
+            "Show/Hide",
+            "Zoom to Selection",
+            "Find in Timeline",
+            "Parents and Children…"
+        ]
     );
     let reset = menu["items"].as_array().unwrap().iter().find(|i| i["label"] == "Reset Size").unwrap();
     assert_eq!(reset["enabled"], false, "a plane never resized has no size to reset: {reset}");
