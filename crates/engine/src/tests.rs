@@ -4636,6 +4636,29 @@ fn holes_at_sketch_points_threads_and_components() {
     assert_eq!(reopened.world_state().unwrap().threads.len(), s.world_state().unwrap().threads.len());
 }
 
+// Circle overlap from the two sectors less the two triangles.
+fn offset_rim_lens(r: f64, small: f64, d: f64) -> f64 {
+    r * r * ((d * d + r * r - small * small) / (2.0 * d * r)).det_acos()
+        + small * small * ((d * d + small * small - r * r) / (2.0 * d * small)).det_acos()
+        - 0.5 * ((-d + r + small) * (d + r - small) * (d - r + small) * (d + r + small)).sqrt()
+}
+
+#[test]
+fn offset_face_beside_a_boss_overhanging_the_rim() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 60, "body_name": "Part"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2.4, "height": 4.8, "base": [17.60001, 0, 60], "operation": "join", "targets": ["Part"]}));
+    run(&mut s, "solid.offset_face", json!({"faces": [[0, 0, 60]], "distance": 2.4, "body": "Part"}));
+    // Main cylinder to 62.4, boss above it to 64.8, and the boss's
+    // overhang outside the main disc from 60 to 62.4.
+    let outside = PI * 2.4 * 2.4 - offset_rim_lens(20.0, 2.4, 17.60001);
+    let expected = PI * 400.0 * 62.4 + PI * 2.4 * 2.4 * 2.4 + outside * 2.4;
+    let m = run(&mut s, "inspect.measure", json!({"bodies": ["Part"]}));
+    assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+    let v = m["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(rel(v, expected) < 1e-8, "{v} vs {expected}");
+}
+
 #[test]
 fn pipe_scale_offset_bounding_and_materials() {
     let mut s = Session::default();

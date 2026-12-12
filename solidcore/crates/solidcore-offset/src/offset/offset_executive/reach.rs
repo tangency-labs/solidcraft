@@ -2928,6 +2928,44 @@ fn corner_with_quadric(
     line_with_quadric(planes_line(p, a, b, tangent_sine), q, tolerance)
 }
 
+/// A whole cylinder section bounds every corner on it, including a near-tangent
+/// meeting with another cylinder. For axis `a` and plane normal `n`, with `a·n`
+/// certified nonzero, the section is an ellipse centred at
+/// `c = o + a ((P-o)·n)/(a·n)`. Its semi-axes are `r` and
+/// `r |a| |n| / |a·n|`, so every section point is within
+/// `|c-p| + r |a| |n| / |a·n|` of `p`, by the triangle inequality.
+/// Axis and normal need not be unit. All arithmetic is enclosed; no existence
+/// of a three-surface meeting is assumed. Parallel or uncertified sections and
+/// nonfinite bounds return `None`.
+fn circular_section_reach(p: Vec3, plane: Tangent, q: &Implicit) -> Option<f64> {
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    } = *q
+    else {
+        return None;
+    };
+    if tan_angle != 0.0 || radius < 0.0 {
+        return None;
+    }
+    let o = Dv::constant(origin);
+    let a = Dv::constant(axis);
+    let n = Dv::constant(plane.raw);
+    let divisor = a.dot(n);
+    if !divisor.excludes_zero() {
+        return None;
+    }
+    let t = Dv::constant(plane.point).sub(o).dot(n) / divisor;
+    let delta = o.add(a.scale(t)).sub(Dv::constant(p));
+    // Use the lower bound on |a·n| so the quotient encloses the major radius.
+    let major =
+        Ivl::from(radius) * a.dot(a).v.sqrt() * n.dot(n).v.sqrt() / Ivl::from(divisor.v.mig());
+    let reach = (delta.dot(delta).v.sqrt() + major).hi;
+    reach.is_finite().then_some(reach)
+}
+
 /// Where the plane `a` and two cylinders on one axis direction, `q` and another (or a
 /// cylinder `q` and a cone on its axis line), meet at a corner, from the vertex `p`: where
 /// the line of `a` and their radical plane `radical` meets `q` ([`quadric::Radical`],
@@ -4401,7 +4439,15 @@ fn corner(
                                     match meeting {
                                         CornerMeeting::Within(reach) => Some(reach),
                                         CornerMeeting::Nowhere => None,
-                                        CornerMeeting::Uncertified => return Err(refuse()),
+                                        // Only an uncertified radical-plane meeting needs
+                                        // the whole-section enclosure. A certified local
+                                        // reach (especially a kept straight edge) must stand:
+                                        // extending to the far rim changes the trimming work.
+                                        CornerMeeting::Uncertified => Some(
+                                            circular_section_reach(p, plane, a)
+                                                .or_else(|| circular_section_reach(p, plane, c))
+                                                .ok_or_else(refuse)?,
+                                        ),
                                     }
                                 } else {
                                     let section =
@@ -5065,6 +5111,93 @@ mod tests {
             room.is_some_and(|r| (8.00005..8.0001).contains(&r)),
             "{room:?}"
         );
+    }
+
+    #[test]
+    fn a_cylinder_section_bounds_near_tangent_rim_corners() {
+        let q = Implicit::Cone {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            radius: 20.0,
+            tan_angle: 0.0,
+        };
+        for distance in [2.4, 16.0] {
+            let plane = Tangent {
+                point: Vec3::new(0.0, 0.0, 60.0 + distance),
+                raw: Vec3::Z,
+                normal: Vec3::Z,
+            };
+            let bound = circular_section_reach(Vec3::new(20.0, 0.0, 60.0), plane, &q).unwrap();
+            assert!(bound >= distance && bound < 50.0);
+        }
+    }
+
+    #[test]
+    fn a_top_offset_beside_a_boss_overhanging_the_rim_builds_a_valid_body() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::offset::offset_faces::OffsetFacesExecutive;
+        use crate::primitive::api_primitives::create_cylinder;
+        use crate::surface::plane::Plane;
+        use crate::topology::brep::p2;
+
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let drum = create_cylinder(&mut k, Point3::ZERO, 20.0, 60.0).unwrap();
+        let boss = create_cylinder(&mut k, Point3::new(17.60001, 0.0, 60.0), 2.4, 4.8).unwrap();
+        let mut b = boolean_union(&mut k, drum, boss).unwrap();
+        // Pick the exposed upward cap, excluding the boss underside at the same z.
+        let top: Vec<_> = bp1::faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&f| {
+                let face = b.face(f).unwrap();
+                let s = face.surface.as_ref().unwrap();
+                let SurfaceKind::Plane(plane) = s.kind() else {
+                    return false;
+                };
+                let fu = super::super::p2::select_offset_faceuse(&b, f, false, false, OP).unwrap();
+                let normal = if b.faceuse(fu).unwrap().orientation == OrientType::Opposite {
+                    -plane.position().z_axis()
+                } else {
+                    plane.position().z_axis()
+                };
+                s.is_kind_of(Plane::TYPE).unwrap()
+                    && (s.evaluate_point(&k, face.uv_domain.mid()).unwrap().z - 60.0).abs() < 1e-9
+                    && normal.z > 0.0
+            })
+            .collect();
+        assert_eq!(top.len(), 1);
+        let mut ex = OffsetFacesExecutive::new();
+        ex.offset_faces(&mut k, &mut b, &top, 2.4).unwrap();
+        assert!(p2::is_closed_manifold(&b).unwrap());
+        assert!(p2::is_manifold_solid(&b).unwrap());
+    }
+
+    #[test]
+    fn tilted_cylinder_sections_enclose_their_farthest_points() {
+        // At p = c = 0, the farthest distance is the major semi-axis.
+        // Tilted axis: |a|=5, |n|=1, a·n=4, r=2 => 5/2.
+        // Tilted plane and nonunit axis: |a|=2, |n|=5, a·n=8 => 5/2.
+        for (axis, raw) in [
+            (Vec3::new(0.0, 3.0, 4.0), Vec3::Z),
+            (Vec3::new(0.0, 0.0, 2.0), Vec3::new(3.0, 0.0, 4.0)),
+        ] {
+            let q = Implicit::Cone {
+                origin: Vec3::ZERO,
+                axis,
+                radius: 2.0,
+                tan_angle: 0.0,
+            };
+            let plane = Tangent {
+                point: Vec3::ZERO,
+                normal: raw / raw.length(),
+                raw,
+            };
+            let bound = circular_section_reach(Vec3::ZERO, plane, &q).unwrap();
+            assert!((2.5..2.500_001).contains(&bound), "{bound}");
+        }
     }
 
     fn plane_at_x(x: f64) -> Surface {

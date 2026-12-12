@@ -1,0 +1,1 @@
+offset: bound cylinder sections at near-tangent rim corners by their whole ellipses instead of requiring a certified three-surface root (#18571, #29697)
