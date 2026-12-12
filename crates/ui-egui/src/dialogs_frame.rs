@@ -1242,7 +1242,7 @@ fn corner_rows(host: &mut impl ToolBody, d: &mut Dialog, lit: Option<usize>, cro
         enter |= host.highlighted(
             &label,
             lit == Some(n),
-            [Field::reference_card(&card, &label, "frame_member", true, fields).with_card_delete(solidcraft_panel_layout::form::CardDelete {
+            [Field::reference_card(&card, &label, "frame_member", true, fields).with_card_delete(solidcraft_ui_intent::form::CardDelete {
                 tooltip: remove_tip,
                 target: &remove_target,
                 clicked: &mut remove,

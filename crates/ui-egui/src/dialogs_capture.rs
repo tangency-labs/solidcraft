@@ -8,7 +8,7 @@ use crate::{
 };
 use serde_json::{Map, Value, json};
 use solidcraft_engine::doc::{CapturedJoint, CapturedOccurrenceMove, Document, Mat, MoveSpace, expr::Kind as ValueKind, joints::JointKind};
-use solidcraft_panel_layout::form::Quantity;
+use solidcraft_ui_intent::form::Quantity;
 use solidcraft_ui_text::tr_by_id;
 use std::collections::BTreeMap;
 
@@ -669,7 +669,7 @@ mod tests {
     #[test]
     fn complete_body_edits_only_the_chosen_reference_in_a_mixed_capture() {
         use crate::dialogs::tool_body::{Picks, describe};
-        use solidcraft_panel_layout::form::Element;
+        use solidcraft_ui_intent::form::Element;
 
         struct EditJoint {
             visits: usize,
@@ -680,7 +680,7 @@ mod tests {
                 assert!(picks.inputs().is_empty());
             }
             fn fields(&mut self, mut fields: Vec<Field<'_>>) {
-                solidcraft_panel_layout::form::validate(&fields).unwrap();
+                solidcraft_ui_intent::form::validate(&fields).unwrap();
                 if let [field] = fields.as_slice() {
                     assert_eq!(field.id, "name");
                     self.name = true;
@@ -695,7 +695,7 @@ mod tests {
                 let Element::Section { expanded: false, children, .. } = &mut joints.element else { panic!("expected folded joint section") };
                 let [joint] = children.as_mut_slice() else { panic!("expected one joint") };
                 assert!(joint.id.starts_with("joint:"));
-                let Element::ReferenceCard { children, .. } = &mut joint.element else { panic!("expected reference card") };
+                let Element::Reference { children, .. } = &mut joint.element else { panic!("expected settings for a reference") };
                 let [dof] = children.as_mut_slice() else { panic!("expected one DOF") };
                 assert_eq!(dof.id, "dof:0");
                 let Element::Expression { value, quantity: Some(Quantity::Angle), .. } = &mut dof.element else { panic!("expected angle") };

@@ -1,0 +1,1 @@
+boolean: a lens whose two edges lie within the sum of their tolerances is collapsed after a boolean instead of refused by face test 33 (tangency-labs/solidcore#3670)

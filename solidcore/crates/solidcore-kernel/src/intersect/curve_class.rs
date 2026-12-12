@@ -16,6 +16,7 @@ pub mod p6;
 pub mod p7;
 pub mod p8;
 pub mod p9;
+pub mod shared_vertex_run;
 pub mod witness;
 
 pub use p1::{

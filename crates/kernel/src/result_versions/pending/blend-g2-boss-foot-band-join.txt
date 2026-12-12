@@ -1,0 +1,1 @@
+blend: a G2 round at a boss's foot that runs onto a rounded corner builds at the radii it was refused at (#15417)

@@ -1,0 +1,1 @@
+boolean: a crossing traced inside a curved strip proved within tolerance is dropped, and an edge running along its neighbour into their shared corner meets it there only (#15417)

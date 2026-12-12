@@ -35,7 +35,12 @@ pub(super) fn same_normal_direction(a: [f64; 3], b: [f64; 3]) -> bool {
 /// Normalized topology. Retained facet slots keep their original order and winding.
 #[derive(Debug)]
 pub(super) struct PreparedTopology {
+    /// Vertices that never move: on a boundary, a normal seam, an uncertain edge,
+    /// or a crease end or corner (one, or three or more, sharp edges).
     pub protected: Vec<bool>,
+    /// For a vertex inside one sharp crease, its two neighbours along the crease.
+    /// Such a vertex may move only onto one of them.
+    pub crease: Vec<Option<[usize; 2]>>,
     pub retained: Vec<bool>,
     pub triangles: usize,
     pub closed: bool,
@@ -170,7 +175,28 @@ fn validate(indices: &[u32], positions: &[[f64; 3]]) -> Result<Vec<bool>> {
     validate_with_cancel(indices, positions, None, &mut || false).map(|topology| topology.protected)
 }
 
+/// Sharp edges met at a vertex while the edge table is scanned.
+#[derive(Clone, Copy)]
+enum Feature {
+    None,
+    One(u32),
+    Two(u32, u32),
+    Fixed,
+}
+
+impl Feature {
+    fn sharp(self, other: u32) -> Self {
+        match self {
+            Self::None => Self::One(other),
+            Self::One(a) => Self::Two(a, other),
+            Self::Two(..) | Self::Fixed => Self::Fixed,
+        }
+    }
+}
+
 /// Validate topology and mark endpoints of boundary, sharp and normal-seam edges.
+/// A vertex with exactly two sharp edges and no other feature edge lies inside a
+/// crease: it is not protected but may only slide along that crease.
 pub(super) fn validate_with_cancel(
     indices: &[u32],
     positions: &[[f64; 3]],
@@ -254,11 +280,7 @@ pub(super) fn validate_with_cancel(
     sort_records(&mut edges, cancel)?;
     check_cancel(cancel)?;
 
-    let mut protected = Vec::new();
-    protected
-        .try_reserve_exact(positions.len())
-        .map_err(|_| invalid("mesh topology is too large"))?;
-    protected.resize(positions.len(), false);
+    let mut features = filled(positions.len(), Feature::None)?;
     let triangle = |face: usize| {
         let start = face.checked_mul(3)?;
         let end = start.checked_add(3)?;
@@ -299,16 +321,22 @@ pub(super) fn validate_with_cancel(
         }
         let lo = (key >> 32) as u32;
         let hi = key as u32;
-        let already_protected = *protected
-            .get(lo as usize)
-            .ok_or_else(|| invalid("invalid triangle indices"))?
-            && *protected
+        let already_fixed = matches!(
+            features
+                .get(lo as usize)
+                .ok_or_else(|| invalid("invalid triangle indices"))?,
+            Feature::Fixed
+        ) && matches!(
+            features
                 .get(hi as usize)
-                .ok_or_else(|| invalid("invalid triangle indices"))?;
-        let sharp = match end - i {
+                .ok_or_else(|| invalid("invalid triangle indices"))?,
+            Feature::Fixed
+        );
+        // `Some(true)` fixes both endpoints, `Some(false)` is a clean sharp edge.
+        let feature = match end - i {
             1 => {
                 closed = false;
-                true
+                Some(true)
             }
             2 => {
                 let second = edges
@@ -318,8 +346,8 @@ pub(super) fn validate_with_cancel(
                 if first & 1 == second & 1 {
                     return Err(invalid("non-manifold or inconsistently wound edge"));
                 }
-                if already_protected {
-                    false
+                if already_fixed {
+                    None
                 } else {
                     let seam = if let Some(normals) = corner_normals {
                         let mut seam = false;
@@ -334,27 +362,44 @@ pub(super) fn validate_with_cancel(
                     } else {
                         false
                     };
-                    // An uncertain face normal must not remove a potentially sharp edge.
-                    seam || normal(first >> 1)
-                        .zip(normal(second >> 1))
-                        .is_none_or(|(a, b)| dot(a, b) <= 0.8660254037844386)
+                    // An uncertain face normal must not remove a potentially sharp
+                    // edge, nor let a vertex slide along it.
+                    match normal(first >> 1).zip(normal(second >> 1)) {
+                        _ if seam => Some(true),
+                        None => Some(true),
+                        Some((a, b)) => (dot(a, b) <= 0.8660254037844386).then_some(false),
+                    }
                 }
             }
             _ => return Err(invalid("non-manifold or inconsistently wound edge")),
         };
-        if sharp {
-            *protected
-                .get_mut(lo as usize)
-                .ok_or_else(|| invalid("invalid triangle indices"))? = true;
-            *protected
-                .get_mut(hi as usize)
-                .ok_or_else(|| invalid("invalid triangle indices"))? = true;
+        if let Some(fixed) = feature {
+            for (vertex, other) in [(lo, hi), (hi, lo)] {
+                let slot = features
+                    .get_mut(vertex as usize)
+                    .ok_or_else(|| invalid("invalid triangle indices"))?;
+                *slot = if fixed {
+                    Feature::Fixed
+                } else {
+                    slot.sharp(other)
+                };
+            }
         }
         i = end;
     }
     check_cancel(cancel)?;
+    let mut protected = buffer(positions.len())?;
+    let mut crease = buffer(positions.len())?;
+    for feature in features {
+        protected.push(matches!(feature, Feature::One(_) | Feature::Fixed));
+        crease.push(match feature {
+            Feature::Two(a, b) => Some([a as usize, b as usize]),
+            _ => None,
+        });
+    }
     Ok(PreparedTopology {
         protected,
+        crease,
         retained,
         triangles,
         closed,
@@ -407,7 +452,15 @@ mod tests {
         for y in 0..3 {
             positions[y * 3 + 2][2] = 1.0;
         }
-        assert_eq!(validate(&indices, &positions).unwrap(), vec![true; 9]);
+        // The fold along x = 1 leaves the middle vertex inside a crease.
+        let topology = validate_with_cancel(&indices, &positions, None, &mut || false).unwrap();
+        assert_eq!(topology.protected, boundary);
+        assert_eq!(topology.crease[4], Some([1, 7]));
+        assert!(topology
+            .crease
+            .iter()
+            .enumerate()
+            .all(|(v, c)| c.is_none() || v == 4));
     }
 
     #[test]

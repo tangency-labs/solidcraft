@@ -428,7 +428,9 @@ fn filtered_sign(det: f64, permanent: f64, error: f64) -> Option<i8> {
     }
 }
 
-fn orient2(a: [f64; 3], b: [f64; 3], c: [f64; 3], axis: usize) -> Option<i8> {
+/// The exact sign of the turn `a b c` seen along coordinate `axis` (`None` past the
+/// exact range, or for a non-finite coordinate).
+pub(super) fn orient2(a: [f64; 3], b: [f64; 3], c: [f64; 3], axis: usize) -> Option<i8> {
     let (x, y) = match axis {
         0 => (1, 2),
         1 => (2, 0),
@@ -467,7 +469,9 @@ fn orient2_exact(a: [f64; 3], b: [f64; 3], c: [f64; 3], axis: usize) -> Option<i
     )?))
 }
 
-fn orient3(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> Option<i8> {
+/// The exact sign of the volume of `a b c d`: 0 when the four are coplanar (`None` past
+/// the exact range, or for a non-finite coordinate).
+pub(super) fn orient3(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> Option<i8> {
     if (a == b || a == c || a == d || b == c || b == d || c == d)
         && a.iter()
             .chain(&b)

@@ -53,7 +53,7 @@ New shared crate `crates/ui-intent`: toolkit-free, wasm, `serde` + `schemars`, d
   - `Canvas { kind: CanvasKind, data, fallback }` (D7)
 - `validate()` and a published JSON Schema.
 
-`panel-layout::form`/`tool` move into `ui-intent` once the adapter (D17) is in place; `ui-kit::Item` is replaced by menu nodes and `ui-kit::Menu` becomes the desktop menu presenter.
+Tool forms and completion actions live in `solidcraft_ui_intent::form` and `solidcraft_ui_intent::tool`. The adapter (D17) uses these form types. `ui-kit::Item` is replaced by menu nodes and `ui-kit::Menu` becomes the desktop menu presenter.
 
 ### D2. Snapshot + intent, with an explicit interaction contract
 ```rust
@@ -166,5 +166,5 @@ A `Field → Node` adapter in `tool_form` builds the borrowed `Field`s each fram
 
 ## 5. Owner decisions (2026-12-05)
 1. **Familiar-layout names** use the real product name followed by "style" (e.g. "SolidWorks style", "Onshape style", "Shapr3D style"). Arrangement only; no icons, labels or text are copied (D4).
-2. **#26033 is retargeted** onto `ui-intent`: after PR-01 lands, it moves `panel-layout::form`/`tool` into `ui-intent` together with its semantic-layout work (absorbs PR-12). The adapter (D17) then wraps the `ui-intent` form types.
+2. **#26033 is retargeted** onto `ui-intent`: it brings the tool form types into that crate alongside its semantic layouts (absorbs PR-12). The adapter (D17) then wraps the `ui-intent` form types.
 3. **VR (#18712) and iPad (#25639) are not paused.** After the M1 gate their authors are asked to build on the intent queue and `HostCaps`.

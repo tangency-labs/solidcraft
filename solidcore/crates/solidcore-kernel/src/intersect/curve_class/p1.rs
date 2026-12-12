@@ -631,6 +631,13 @@ pub struct CurveClassification<O> {
     /// witness ([`super::witness`]) make a range of the curve on a boundary edge a
     /// single point, where the two faces' surfaces show the contact is one point.
     pub(super) tangency_partner: Option<O>,
+    /// Not upstream: the boundary edge of the classifying face whose own curve is
+    /// classified here, as a topology handle. It is set only by
+    /// [`crate::query::face::p2::curve_on_classify_mut_with_seams_and_own_edge`] for its
+    /// run. It lets a run of the curve along another edge of the face, to the vertex the
+    /// two edges share, be the contact they have at that vertex
+    /// ([`super::shared_vertex_run`]).
+    pub(super) own_edge: Option<O>,
     /// Explicit ordinary face classification policy, retained with that face's result.
     pub(super) native_material_face: Option<O>,
     pub(super) native_foreign_support: Option<NativeForeignSupport<O>>,
@@ -787,6 +794,7 @@ impl<O: ClassObject> CurveClassification<O> {
             source_edge_zone: None,
             seam_hint: None,
             tangency_partner: None,
+            own_edge: None,
             native_material_face: None,
             native_foreign_support: None,
             tgt_loops_only: false,
@@ -871,6 +879,7 @@ impl<O: ClassObject> CurveClassification<O> {
                 .map(|(h, s)| f(h).map(|h| (h, s)))
                 .transpose()?,
             tangency_partner: self.tangency_partner.map(&mut *f).transpose()?,
+            own_edge: self.own_edge.map(&mut *f).transpose()?,
             tgt_loops_only: self.tgt_loops_only,
             tgt_loops,
             other_classification: self.other_classification.map(&mut *f).transpose()?,
@@ -1199,6 +1208,19 @@ impl<O: ClassObject> CurveClassification<O> {
     /// curve is classified here (see the field).
     pub fn set_tangency_partner(&mut self, partner: Option<O>) {
         self.tangency_partner = partner;
+    }
+
+    /// Not upstream: the boundary edge of the classifying face whose own curve is
+    /// classified here (see the field).
+    #[must_use]
+    pub const fn own_edge(&self) -> Option<O> {
+        self.own_edge
+    }
+
+    /// Not upstream: sets the boundary edge of the classifying face whose own curve is
+    /// classified here (see the field).
+    pub fn set_own_edge(&mut self, edge: Option<O>) {
+        self.own_edge = edge;
     }
 
     /// Not upstream: whether the classification's face is known to have no seam edge, so

@@ -198,6 +198,23 @@ pub(super) fn sketch_of<'a>(
     st.sketches.iter().rev().map(|ss| &**ss).find(|ss| has(&ss.sketch))
 }
 
+/// The kind of a picked sketch curve that Measure doesn't read (the picks it does read are line,
+/// circle and arc), so the refusal can name it.
+fn unmeasured_curve(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<&'static str> {
+    use solidcraft_sketch::CurveKind;
+    let (ss, id) = match sel {
+        Sel::SketchCurve { id, sketch } => (sketch_of(s, st, *sketch, |sk| sk.curve_index(id).is_some())?, id),
+        Sel::ExternalSketchCurve { sketch, id } => (sketch_of(s, st, Some(*sketch), |_| true)?, id),
+        _ => return None,
+    };
+    match ss.sketch.curves.get(ss.sketch.curve_index(id)?)?.kind {
+        CurveKind::Line { .. } | CurveKind::Circle { .. } | CurveKind::Arc { .. } => None,
+        CurveKind::Ellipse { .. } => Some("ellipse"),
+        CurveKind::Spline { .. } => Some("spline"),
+        CurveKind::Conic { .. } => Some("conic"),
+    }
+}
+
 fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str) -> Option<Item> {
     use solidcraft_sketch::CurveKind;
     let sk = &ss.sketch;
@@ -875,10 +892,10 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     let world = s.world_state()?;
     let mut described = Vec::new();
     for x in &sels {
-        described.push(
-            describe(s, &world, x)
-                .ok_or_else(|| bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, sketch curves or profiles)"))?,
-        );
+        described.push(describe(s, &world, x).ok_or_else(|| match unmeasured_curve(s, &world, x) {
+            Some(kind) => bad(cmd, format!("a sketch {kind} can't be measured yet: Measure reads sketch lines, circles and arcs (#30971)")),
+            None => bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, sketch curves or profiles)"),
+        })?);
     }
     let mut out =
         MeasuredItems { items: described.iter().map(|d| d.json.as_object().cloned().unwrap_or_default()).collect(), ..MeasuredItems::default() };

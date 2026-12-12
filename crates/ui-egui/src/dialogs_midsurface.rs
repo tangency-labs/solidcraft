@@ -388,7 +388,7 @@ mod tests {
     use crate::Services;
     use crate::dialogs::tool_body::Picks;
     use solidcraft_engine::Session;
-    use solidcraft_panel_layout::form::Element;
+    use solidcraft_ui_intent::form::Element;
 
     /// An analysis reply for a 40 x 30 x 2 plate: the wall the analysis is sure of, and the
     /// plate's 40 mm length as a pair that needs a decision.
@@ -501,7 +501,7 @@ mod tests {
                 self.paths.push(path.clone());
                 match field.element {
                     Element::Section { children, .. } => self.walk(&path, children),
-                    Element::ReferenceCard { children, .. } => {
+                    Element::Reference { children, .. } => {
                         self.cards.push(path.clone());
                         self.walk(&path, children);
                     }
@@ -537,7 +537,7 @@ mod tests {
         fn picks(&mut self, _: Picks<'_>) {}
 
         fn fields(&mut self, fields: Vec<Field<'_>>) {
-            solidcraft_panel_layout::form::validate(&fields).unwrap();
+            solidcraft_ui_intent::form::validate(&fields).unwrap();
             self.walk("", fields);
         }
     }

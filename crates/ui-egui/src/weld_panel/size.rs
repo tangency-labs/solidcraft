@@ -2,7 +2,7 @@
 use super::*;
 use crate::tool_form::{Content, Field, Report};
 
-use solidcraft_panel_layout::form::weld::SizeRow;
+use solidcraft_ui_intent::form::weld::SizeRow;
 
 fn equal_leg(source: &str, by_leg: bool) -> Option<f64> {
     let source = crate::ui_kit::parse_number(source).filter(|v| *v > 0.0)?;
@@ -99,7 +99,7 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             sink,
             [Field::accessory(
                 "size_figure",
-                crate::tool_form::Accessory::WeldSize(solidcraft_panel_layout::form::weld::SizeSection {
+                crate::tool_form::Accessory::WeldSize(solidcraft_ui_intent::form::weld::SizeSection {
                     figure,
                     geometry: figure_state,
                     rows,

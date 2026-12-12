@@ -13,8 +13,8 @@ use cad_geom::det::DetMath;
 #[cfg(test)]
 use egui::{Pos2, Rect, Shape, pos2, vec2};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
-pub(crate) use solidcraft_panel_layout::form::HoleDimension as Dim;
-use solidcraft_panel_layout::form::HoleSection as Section;
+pub(crate) use solidcraft_ui_intent::form::HoleDimension as Dim;
+use solidcraft_ui_intent::form::HoleSection as Section;
 
 /// The clearance fits, as the Hole dialog lists them: (label id, the command's `fit`).
 pub(crate) const CLEARANCE_FITS: [(&str, &str); 3] = [("ui.fit_close", "close"), ("ui.fit_normal", "normal"), ("ui.fit_loose", "loose")];
