@@ -14513,7 +14513,14 @@ fn small_tab_side_round_ends_on_its_earlier_round() {
 fn tab_side_round_reaches_the_curved_seam_of_an_earlier_round() {
     use solidcore::topology::face::p2 as face;
 
-    all_fixes();
+    // The continuation does not depend on the rail-trace switch.
+    solidcore_ops::session::set_thread_fixes(
+        solidcore::kernel::UpstreamFixes::NAMES
+            .iter()
+            .copied()
+            .filter(|&name| name != "fillet_trace_reaches_rails"),
+    )
+    .unwrap();
     // SolidCraft construction from a thin extruded circle and a joined rectangle,
     // saved immediately after rounding their concave end edge by 10.2 mm.
     let body = Body::from_smb(
@@ -14542,6 +14549,7 @@ fn tab_side_round_reaches_the_curved_seam_of_an_earlier_round() {
             (bore * bore - half_width * half_width).sqrt(),
         ],
     );
+    // "Certify geometry" is off for new designs (the app's default).
     let result = solidcore_ops::session::certifying(false, || {
         blend_with(
             &body,
@@ -14585,6 +14593,10 @@ fn tab_side_round_reaches_the_curved_seam_of_an_earlier_round() {
     let [round_face] = round_faces.as_slice() else {
         panic!("expected one cylindrical R1 round along the side: {round_faces:?}");
     };
+    // The R1 rail meets the bore where the round's axis, at 1 mm from the side
+    // and 28 mm from the bore's axis, projects onto the bore: past the old seam's
+    // end at x = 2.5.
+    let rim_contact = (half_width + 1.0) * bore / (bore - 1.0);
     assert!(
         brep.edge_list().iter().any(|&e| {
             let neighbors = edge::faces(&brep, e, None).unwrap();
@@ -14595,6 +14607,15 @@ fn tab_side_round_reaches_the_curved_seam_of_an_earlier_round() {
                         SurfaceKind::BSpline(_)
                     )
                 })
+                && {
+                    let (a, z) = edge::start_end_vertices(&brep, e).unwrap();
+                    let tol = edge::tolerance(&brep, e).unwrap();
+                    [a, z].into_iter().flatten().any(|vertex| {
+                        let point = brep.vertex(vertex).unwrap().point;
+                        (point.x - rim_contact).abs() <= tol
+                            && ((point.x * point.x + point.z * point.z).sqrt() - bore).abs() <= tol
+                    })
+                }
         }),
         "the new round must end on the earlier spline round"
     );
