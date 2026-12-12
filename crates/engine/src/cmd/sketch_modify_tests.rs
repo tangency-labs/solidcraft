@@ -10015,3 +10015,28 @@ fn bench_offset_leaves_out_corner_tests() {
         println!("| {name} | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
     }
 }
+
+// Refs #5152: Extend must continue past its previous stop and from a joined L corner.
+#[test]
+fn extend_continues_past_a_previous_stop_and_from_a_joined_corner() {
+    let mut s = new_sketch();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 30], [30, 30]]}))["curves"])[0].clone();
+    run(&mut s, "sketch.line", json!({"points": [[40, 20], [40, 40]]}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 20], [60, 40]]}));
+    // The intersections with the two vertical supports are (40,30) and (60,30).
+    for (at, expected) in [(30, 40), (40, 60)] {
+        run(&mut s, "sketch.extend", json!({"curve": line, "at": [at, 30]}));
+        let sk = sketch(&s);
+        let end = sk.resolve_point(&format!("{line}.end")).and_then(|i| sk.point(i)).unwrap();
+        assert!(end.dist(Vec2::new(f64::from(expected), 30.0)) < 1e-7, "{end:?}");
+    }
+
+    let mut s = new_sketch();
+    let lines = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 20]]}))["curves"]);
+    run(&mut s, "sketch.line", json!({"points": [[50, -10], [50, 10]]}));
+    run(&mut s, "sketch.extend", json!({"curve": lines[0], "at": [30, 0]}));
+    let sk = sketch(&s);
+    let end = sk.resolve_point(&format!("{}.end", lines[0])).and_then(|i| sk.point(i)).unwrap();
+    // The horizontal support y=0 meets the wall x=50 at (50,0).
+    assert!(end.dist(Vec2::new(50.0, 0.0)) < 1e-7, "{end:?}");
+}
