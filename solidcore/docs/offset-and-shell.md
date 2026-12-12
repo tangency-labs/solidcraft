@@ -587,11 +587,10 @@ mated, ends at its new vertex (a lamina edge still ends at its vertex's image); 
 is not on the edge's curve, the mate is refused (`OffsetFailure::TangentEndOffCurve`).
 
 **A plane crossing a kept rail.** At a three-face corner, a kept spline and a kept
-quadric can meet tangentially along a boundary row. When the plane moves, the reach
-uses the plane's intersection with that row. The Bernstein bound places the original
-row on the quadric within the body's tolerance. A one-parameter root enclosure proves
-where the moved plane crosses the row and bounds the distance from the old vertex
-(`Net::kept_quadric_row_corner`).
+quadric can meet tangentially along an edge. The Bernstein identity test places the
+edge's rational curve on the quadric to rounding. Opposite signed plane heights
+enclose a crossing on the edge's trimmed interval. The control hull of that bracket
+bounds the distance from the old vertex (`kept_rail_corner` in `reach.rs`).
 
 **Loops that touch at a vertex.** Where two loops of a moved face share a vertex (a hole's rim
 touching the outer rim within tolerance, which the boolean merges into one vertex), or one loop
