@@ -511,33 +511,26 @@ impl ConfigRule {
         copy.map_features(&maps.features);
         Some(copy)
     }
-    /// Name each feature `map` has an id for by that id instead. Whether `map` had one for every
-    /// feature the rule names.
-    pub fn map_features(&mut self, map: &BTreeMap<u64, u64>) -> bool {
-        fn remap(condition: &mut RuleCondition, map: &BTreeMap<u64, u64>, all: &mut bool) {
+    /// Name each feature `map` has an id for by that id instead; the others stay as they are.
+    pub fn map_features(&mut self, map: &BTreeMap<u64, u64>) {
+        fn remap(condition: &mut RuleCondition, map: &BTreeMap<u64, u64>) {
             match condition {
-                RuleCondition::Suppression { feature, .. } => match map.get(feature) {
-                    Some(id) => *feature = *id,
-                    None => *all = false,
-                },
+                RuleCondition::Suppression { feature, .. } => {
+                    *feature = map.get(feature).copied().unwrap_or(*feature);
+                }
                 RuleCondition::All { conditions } | RuleCondition::Any { conditions } => {
                     for condition in conditions {
-                        remap(condition, map, all);
+                        remap(condition, map);
                     }
                 }
-                RuleCondition::Not { condition } => remap(condition, map, all),
+                RuleCondition::Not { condition } => remap(condition, map),
                 _ => {}
             }
         }
-        let mut all = true;
-        remap(&mut self.condition, map, &mut all);
+        remap(&mut self.condition, map);
         if let RuleEffect::DriveSuppression { feature, .. } = &mut self.effect {
-            match map.get(feature) {
-                Some(id) => *feature = *id,
-                None => all = false,
-            }
+            *feature = map.get(feature).copied().unwrap_or(*feature);
         }
-        all
     }
     /// The features the rule names: those its condition reads and the one it drives.
     pub fn feature_references(&self) -> Vec<u64> {

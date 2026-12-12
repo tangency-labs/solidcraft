@@ -300,13 +300,25 @@ fn a_resized_part_or_an_edited_gear_stays_suppressed_where_a_configuration_suppr
         json!({"rule": {"id": "tip", "name": "Tip follows head", "condition": {"type": "suppression", "feature": first, "value": true},
             "effect": {"type": "drive_suppression", "feature": last, "value": true}}}),
     );
+    // A rule that reads a feature left alone (the plate) and drives one built again keeps both.
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "4 mm"}));
+    let (plate, gear_first) = (s.doc.features[0].id, own(&s, gear)[0]);
+    run(
+        &mut s,
+        "config.rule",
+        json!({"rules": [{"id": "range", "name": "Width range", "condition": {"type": "always"},
+            "effect": {"type": "parameter_range", "parameter": "w", "minimum": "2 mm", "maximum": "9 mm"}},
+            {"id": "plate", "name": "Gear goes with the plate", "condition": {"type": "suppression", "feature": plate, "value": true},
+            "effect": {"type": "drive_suppression", "feature": gear_first, "value": true}}]}),
+    );
     run(&mut s, "parts.resize", json!({"component": bolt, "size": "M8"}));
     run(&mut s, "gear.edit", json!({"component": gear, "teeth": 24}));
     let now: Vec<u64> = own(&s, bolt).into_iter().chain(own(&s, gear)).collect();
     let columns: Vec<u64> = s.doc.configs.columns.iter().filter_map(|c| if let Column::Suppress(id) = c { Some(*id) } else { None }).collect();
     assert_eq!(columns, now, "every feature of the new bolt and gear keeps its column");
-    assert_eq!(s.doc.configs.rules.len(), 1);
-    assert_eq!(s.doc.configs.rules[0].feature_references(), [own(&s, bolt)[0], *own(&s, bolt).last().unwrap()]);
+    let rules: Vec<(&str, Vec<u64>)> = s.doc.configs.rules.iter().map(|r| (r.id.as_str(), r.feature_references())).collect();
+    let (bolt_now, gear_now) = (own(&s, bolt), own(&s, gear));
+    assert_eq!(rules, [("tip", vec![bolt_now[0], bolt_now[bolt_now.len() - 1]]), ("range", vec![]), ("plate", vec![plate, gear_now[0]])]);
     let bodies = |s: &Session| s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
     for _ in 0..2 {
         run(&mut s, "config.activate", json!({"row": "Bare"}));
