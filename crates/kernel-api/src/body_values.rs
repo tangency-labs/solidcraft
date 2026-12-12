@@ -4,7 +4,8 @@
 //! ([`FaceLabel`]), and the sides of a plane through a point that enter its material
 //! ([`MaterialSides`]), where a ray first meets it ([`RayPick`]), and a face or edge as the
 //! application sees it ([`FaceInfo`], [`EdgeInfo`]), and what kind of curve an edge runs on
-//! ([`EdgeCurveKind`]).
+//! ([`EdgeCurveKind`]), and an edge of a face's boundary with the face across it
+//! ([`BoundaryEdge`]).
 //! Moved unchanged from solidcore's adapter, which re-exports them, so a build
 //! with no kernel names them too.
 
@@ -81,6 +82,14 @@ pub struct MaterialSides {
     pub negative: bool,
     /// Material lies immediately on the `+normal` side.
     pub positive: bool,
+}
+
+/// An edge of a face's boundary loop (the kernel's `face_boundaries`): its index in the body's edge
+/// order and the one other face it bounds, if exactly one.
+#[derive(Clone, Debug)]
+pub struct BoundaryEdge {
+    pub edge: usize,
+    pub neighbor: Option<usize>,
 }
 
 /// A B-rep edge as seen by the rest of the application.
