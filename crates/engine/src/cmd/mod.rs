@@ -478,6 +478,16 @@ pub(crate) fn newly_failing_features(s: &Session, worked: &BTreeSet<u64>) -> Vec
         .collect()
 }
 
+/// [`newly_failing_features`] with the history rolled back: the features after the marker are
+/// not built, so the whole history is checked, as it was (`before_doc`, its model `before`) and as
+/// it is now (#3471).
+pub(crate) fn newly_failing_in_history(s: &Session, before_doc: &solidcraft_doc::Document, before: &solidcraft_doc::Model) -> Vec<FailingFeature> {
+    edit::newly_broken_in_history(before_doc, before, &s.doc, &s.model)
+        .into_iter()
+        .map(|(feature, error)| FailingFeature { feature, error })
+        .collect()
+}
+
 pub type Run = fn(&mut Session, &Value) -> Result<Value>;
 /// A command's form for one frame of an interactive gesture: its result and the sketch it
 /// changed, for [`Session::execute`] to show without evaluating the rest of the model (`None`:

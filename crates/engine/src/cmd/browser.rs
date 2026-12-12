@@ -2061,14 +2061,15 @@ fn usable_camera(cam: &solidcraft_viewport::Camera) -> bool {
 fn standard_view_name_warning(name: &str) -> Option<String> {
     solidcraft_viewport::StandardView::parse(name)?;
     // `home` goes to the design's own Home view when it keeps one, and to the iso view otherwise.
-    let reads = if name.eq_ignore_ascii_case("home") {
-        "the design's Home view, or the iso view when the design has none of its own"
+    Some(if name.eq_ignore_ascii_case("home") {
+        format!(
+            "`{name}` is the design's Home view first, or the iso view when the design keeps no Home view of its own, so this saved view cannot be restored by its name: give it a name of its own"
+        )
     } else {
-        "the standard view"
-    };
-    Some(format!(
-        "view.apply reads `{name}` as {reads} first, so a view called `{name}` cannot be restored by its name: give the view a name of its own"
-    ))
+        format!(
+            "`{name}` is also a standard view's name, and view.apply turns to that standard view first, so this saved view cannot be restored by its name: give it a name of its own"
+        )
+    })
 }
 
 fn view_save(s: &mut Session, p: &Value) -> Result<Value> {
