@@ -5435,6 +5435,99 @@ fn a_round_too_small_to_change_the_part_is_refused() {
     assert!(volume(&b) < before);
 }
 
+/// #31046: a plate with a D-shaped hole (a circle of radius 3.03 cut flat at x = 2.25) whose rim
+/// edges are rounded 0.06. Where the arc's round meets the flat's, the short edge between them
+/// turns its faces by acos(2.25 / 3.03), 42 degrees, at its top and fades to tangent where both
+/// rounds run into the plate's face. Rounds of 0.01 to 0.05 of it stand thousandths off the
+/// crease at the top, far past its tolerance, and build; they were refused as too small, by the
+/// turn at the station nearest the fading end (4.3 degrees).
+#[test]
+fn a_small_round_of_a_crease_that_fades_to_tangent_builds() {
+    use solidcore_ops::boolean::{boolean, union_all};
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    // The arc of radius `r` about the z axis from `a0` to `a1` in z = 0, as a rational
+    // quadratic B-spline of `n` equal pieces.
+    let arc = |r: f64, a0: f64, a1: f64, n: usize| {
+        let d = (a1 - a0) / n as f64;
+        let w = det::cos(d / 2.0);
+        let mut points = vec![[r * det::cos(a0), r * det::sin(a0), 0.0, 1.0]];
+        let mut knots = vec![0.0; 3];
+        for i in 0..n {
+            let (m, e) = (a0 + d * (i as f64 + 0.5), a0 + d * (i as f64 + 1.0));
+            points.push([r / w * det::cos(m), r / w * det::sin(m), 0.0, w]);
+            points.push([r * det::cos(e), r * det::sin(e), 0.0, 1.0]);
+            if i + 1 < n {
+                let k = (i + 1) as f64 / n as f64;
+                knots.extend([k, k]);
+            }
+        }
+        knots.extend([1.0; 3]);
+        Curve::Nurbs {
+            degree: 2,
+            points,
+            knots,
+        }
+    };
+    let edges_where = |b: &Body, keep: &dyn Fn(&[[f64; 3]]) -> bool| -> Vec<usize> {
+        let order = b.own_order();
+        (0..b.counts().unwrap()[1])
+            .filter(|&e| keep(&b.edge_points(&order, e, 5).unwrap()))
+            .collect()
+    };
+    let (r, flat) = (3.03_f64, 2.25_f64);
+    let t0 = det::acos(flat / r);
+    let h = r * det::sin(t0);
+    let d = vec![
+        arc(r, t0, 2.0 * PI - t0, 4),
+        Curve::Line {
+            start: [flat, -h, 0.0],
+            end: [flat, h, 0.0],
+        },
+    ];
+    let prism =
+        |dir: f64| extrude(&d, [0.0, 0.0, dir], 3.0, 0.0, DraftCorner::Curvature, true).unwrap();
+    let hole = union_all(vec![prism(1.0), prism(-1.0)]).unwrap();
+    let plate = make_box([-5.0, -5.0, -1.5], [10.0, 10.0, 3.0]).unwrap();
+    let body = boolean(plate, hole, BooleanOp::Subtract).unwrap().unwrap();
+    let rims = edges_where(&body, &|q| {
+        q.iter()
+            .all(|p| (p[2].abs() - 1.5).abs() < 1e-9 && p[0].hypot(p[1]) < 4.0)
+    });
+    assert_eq!(rims.len(), 4);
+    let mitre_first = BlendOptions {
+        turn: Turn::MitreFirst,
+        ..BlendOptions::default()
+    };
+    blend_with(
+        &body,
+        Blend::Round,
+        &rims,
+        &[0.06],
+        &[],
+        Corners::Filled,
+        mitre_first,
+    )
+    .unwrap();
+    let before = volume(&body);
+    // the short edge at the top corner, from (2.25, -2.03, 1.44) to (2.31, -2.05, 1.5)
+    let short = edges_where(&body, &|q| {
+        q.iter()
+            .all(|p| p[0] > 2.24 && p[0] < 2.32 && p[1] < -2.0 && p[1] > -2.1 && p[2] > 1.43)
+            && (q[4][2] - q[0][2]).abs() > 0.02
+    });
+    assert_eq!(short.len(), 1);
+    for size in [0.01, 0.03, 0.05] {
+        let b = body.copy().unwrap();
+        blend(&b, Blend::Round, &short, &[size], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("a round of {size} builds: {e:?}"));
+        let added = volume(&b) - before;
+        assert!(added > 0.0 && added < 1e-5, "{size}: {added}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{size}");
+    }
+}
+
 /// #3351: on a square edge of a body of tolerance 1e-5, a round narrower across its faces
 /// than eight tolerances (its chord, r*sqrt(2), below 8e-5) is refused as too small, naming
 /// the smallest that builds, 8e-5/sqrt(2) and one part in a million: 2e-5 lies within
