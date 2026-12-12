@@ -3840,9 +3840,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved tapped holes predating the skipped-thread note must rebuild once.
         "hole-thread-note".hash(&mut h);
     }
-    if matches!(f.kind, FeatureKind::Hole { thread: Some(_), thread_depth: Some(_), modeled: true, .. }) {
-        // Saved modelled threads predating the warning of a thread depth past the wall (#30844) rebuild once.
-        "modeled-thread-depth-warning-30844".hash(&mut h);
+    if matches!(f.kind, FeatureKind::Hole { thread: Some(_), thread_depth: Some(_), .. }) {
+        // Saved tapped holes with a thread depth rebuild once (#30844): one past its wall is no
+        // longer refused when cosmetic, and carries a warning when modelled.
+        "thread-depth-past-wall-30844".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Hole { far: Some(_), .. }) {
         // Saved holes with a far seat, built before seats that meet were refused, are checked once.
@@ -27690,8 +27691,8 @@ pub(crate) mod tab_slot;
 /// Cuts or lists a tapped hole's thread at `spots`, drilled along `dir` as deep as `reaches`
 /// (measured before the hole was cut). `id` names the thread's faces. A `copy` whose spot
 /// has no bore wall missed the material and is skipped; one whose wall cannot take the thread
-/// is left unthreaded and counted in the result. A modelled thread whose depth runs past its wall
-/// threads the whole wall and sets `short` to that depth and the wall's length, for a warning.
+/// is left unthreaded and counted in the result. A thread whose depth runs past the wall it
+/// reaches threads that whole wall and sets `short` to that depth and the wall's length, for a warning.
 #[allow(clippy::too_many_arguments)]
 fn hole_threads(
     doc: &Document,
@@ -27800,11 +27801,7 @@ fn hole_threads(
             let useful = |t: &ThreadInfo| (t.axis_point + t.axis * t.start - p).dot(dir).max((t.axis_point + t.axis * t.end - p).dot(dir));
             let available = threads.last().map_or(0.0, |t| useful(t) - first);
             if depth > available + 1e-9 {
-                return Err(DocError::Invalid(format!(
-                    "thread depth {} mm exceeds the cylindrical wall's useful length of {} mm; reduce the thread depth or use full thread depth",
-                    show_mm(depth),
-                    show_mm(available)
-                )));
+                short.set(Some((depth, available)));
             }
             // Stop `depth` past the first wall's start in the drilling direction,
             // independently of the wall probe's position and the cylinder surface's
