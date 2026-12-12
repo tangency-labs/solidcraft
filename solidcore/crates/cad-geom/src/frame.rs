@@ -45,6 +45,22 @@ pub fn frame(x: [f64; 3], xy: [f64; 3]) -> Option<[[f64; 3]; 3]> {
     Some([x, cross(z, x), z])
 }
 
+/// The unit axes and the major radius of the ellipse about `center` lying in the plane of
+/// `normal`, its major axis running to `major_end`: `x` is the unit direction from `center` to
+/// `major_end`, `y` is the unit `normal` crossed with `x`, and the radius is the distance to
+/// `major_end`. `None` for a `major_end` on `center` or a `normal` with no length, or numbers
+/// that are not finite.
+#[must_use]
+pub fn ellipse_axes(
+    center: [f64; 3],
+    major_end: [f64; 3],
+    normal: [f64; 3],
+) -> Option<([f64; 3], [f64; 3], f64)> {
+    let (radius, x) = length_and_unit(sub(major_end, center))?;
+    let (_, n) = length_and_unit(normal)?;
+    Some((x, cross(n, x), radius))
+}
+
 /// The unit normal `x × y` of a frame, scaled by its largest coordinate before it is made unit
 /// so that neither squaring overflows nor underflows; `None` where `x` and `y` are parallel or
 /// the product is not finite.
@@ -110,6 +126,15 @@ mod tests {
         assert!(frame([1.0, 0.0, 0.0], [2.0, 0.0, 0.0]).is_none());
         assert!(frame([1e-10, 0.0, 0.0], [0.0, 1.0, 0.0]).is_none());
         assert!(!proper_axes(axes, 1.0));
+    }
+
+    #[test]
+    fn an_ellipse_has_its_major_direction_and_the_normal_crossed_with_it() {
+        let (x, y, radius) =
+            ellipse_axes([1.0, 2.0, 3.0], [1.0, 9.0, 3.0], [0.0, 0.0, 2.0]).unwrap();
+        assert_eq!((x, y, radius), ([0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], 7.0));
+        assert!(ellipse_axes([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], [0.0, 0.0, 1.0]).is_none());
+        assert!(ellipse_axes([1.0, 2.0, 3.0], [1.0, 9.0, 3.0], [0.0; 3]).is_none());
     }
 
     #[test]
