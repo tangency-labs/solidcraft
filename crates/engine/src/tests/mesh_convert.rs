@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_derive::json;
 use solidcraft_doc::{Document, FeatureKind, MeshData};
@@ -1910,7 +1911,7 @@ fn an_image_relief_refuses_what_it_cannot_make() {
 #[test]
 fn an_image_relief_stands_on_a_mesh_body_and_on_another_relief() {
     let white = grey_png(10, 10, 255);
-    let (least, most) = ((4.8f64 - 2.0 * 0.5).powi(2), 6.6f64.powi(2));
+    let (least, most) = ((4.8f64 - 2.0 * 0.5).det_powi(2), 6.6f64.det_powi(2));
     let top = |s: &Session, name: &str| {
         let state = s.model.state();
         let (p, _) = state.body(name).unwrap().body.triangle_mesh().unwrap();

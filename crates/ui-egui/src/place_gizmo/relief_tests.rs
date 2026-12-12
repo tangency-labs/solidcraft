@@ -1,6 +1,7 @@
 //! The Image Relief handles: the marker drags the image's centre across the model, the grip
 //! turns the image as Angle.
 
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
@@ -67,7 +68,7 @@ fn the_marker_moves_the_image_and_the_grip_turns_it() {
     let ball = h.at(&json!({"handle": "relief:position"})).unwrap();
     let grip = h.at(&json!({"handle": "relief:rotate"})).unwrap();
     let (dx, dy) = (grip[0] - ball[0], grip[1] - ball[1]);
-    assert!(dx.hypot(dy) > 20.0, "the grip stands off the marker: {grip:?} {ball:?}");
+    assert!(dx.det_hypot(dy) > 20.0, "the grip stands off the marker: {grip:?} {ball:?}");
     h.step(&json!({"drag": [grip, [ball[0] - dy, ball[1] + dx]], "steps": 16})).unwrap();
     h.settle();
     assert!(["90 deg", "-90 deg", "270 deg"].contains(&angle(&h).as_str()), "turned a quarter: {}", angle(&h));
