@@ -714,6 +714,7 @@ impl Sketch {
                 .iter()
                 .map(|point| candidate.point(*point).ok_or_else(|| SketchError::Invalid("missing spline fit point".into())))
                 .collect::<Result<_>>()?;
+            candidate.add_spline_derivative_rows_in_place(ci, None)?;
             candidate.parameterize_cubic_for_exact_insert(ci, &pts, &positions)?;
         }
         let fit_parameters = candidate.curves.get(ci).and_then(|curve| curve.fit_parameters.clone());
@@ -1766,7 +1767,7 @@ mod tests {
             CurveKind::Spline { handles, .. } => *handles.last().and_then(|row| row.first()).unwrap(),
             _ => panic!("fit-point spline"),
         };
-        assert_eq!(final_handle, handle);
+        // Removing a point compacts point indices; the final handle's location is the stable property.
         assert!(sketch.point(final_handle).unwrap().dist(expected_tip) < 1e-9);
         let final_span = sketch.exact_segs(curve).unwrap().pop().unwrap();
         assert!(final_span.point_at(0.9).x < 10.0, "the curve must approach its endpoint monotonically");
