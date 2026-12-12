@@ -2635,6 +2635,86 @@ fn a_wall_with_no_room_is_refused_before_the_kernel() {
     );
 }
 
+/// A plate is narrower across its thickness than the requested end-face move. Its width limits
+/// a ball around the end of the inward step, but the end can move along the plate's length.
+#[test]
+fn a_thin_plate_end_moves_inward_along_its_length() {
+    all_fixes();
+    let b = make_box([0.0; 3], [30.0, 0.008, 20.0]).unwrap();
+    let o = order(&b);
+    let end = through(&b, &o, [30.0, 0.004, 10.0]);
+    offset_faces(&b, &o, &[end], -0.02).unwrap();
+
+    let (record, o) = b.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+    assert!(b.is_manifold_solid().unwrap());
+    assert!(rel(volume(&b), 29.98 * 0.008 * 20.0) < 1e-9);
+    assert_offset_plane(&b, &o, &record, [29.98, 0.004, 10.0], [1.0, 0.0, 0.0]);
+}
+
+/// A split can leave a planar cap's UV domain much larger than its trim. Load the cap with
+/// wider plane parameters around its unchanged 30 by 20 mm rectangle.
+#[test]
+fn a_planar_cap_with_a_large_uv_domain_moves_inward() {
+    all_fixes();
+    let input = block();
+    let (mut record, o) = input.to_record().unwrap();
+    for interval in &mut record.faces[top(&input, &o)].domain {
+        interval[1] += 10_000.0;
+    }
+    let (b, o) = Body::from_record(&record, true).unwrap();
+    let lid = through(&b, &o, [15.0, 10.0, 10.0]);
+    offset_faces_with(&b, &o, &[lid], -0.02, Contract::Closed).unwrap();
+
+    let (record, o) = b.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+    assert!(b.is_manifold_solid().unwrap());
+    assert!(rel(volume(&b), 30.0 * 20.0 * 9.98) < 1e-9);
+    assert_offset_plane(&b, &o, &record, [15.0, 10.0, 9.98], [0.0, 0.0, 1.0]);
+}
+
+/// The arms of this L-shaped cap are narrower than the first grid cell centre is from the
+/// side on every grid over its 100 mm square. Lines across that square still meet each arm.
+#[test]
+fn a_planar_cap_with_narrow_arms_moves_inward() {
+    all_fixes();
+    let block = make_box([0.0; 3], [100.0, 100.0, 10.0]).unwrap();
+    let corner = make_box([1.0, 1.0, -1.0], [100.0, 100.0, 12.0]).unwrap();
+    let b = crate::boolean::boolean(block, corner, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let o = order(&b);
+    let lid = through(&b, &o, [0.5, 50.0, 10.0]);
+    offset_faces(&b, &o, &[lid], -0.02).unwrap();
+
+    let (record, o) = b.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    assert_eq!(b.counts().unwrap(), [8, 18, 12]);
+    assert!(b.is_manifold_solid().unwrap());
+    assert!(rel(volume(&b), (100.0 * 100.0 - 99.0 * 99.0) * 9.98) < 1e-9);
+    assert_offset_plane(&b, &o, &record, [0.5, 50.0, 9.98], [0.0, 0.0, 1.0]);
+}
+
+fn assert_offset_plane(
+    b: &Body,
+    o: &Order,
+    record: &solidcore_record::brep::Brep,
+    point: [f64; 3],
+    outward: [f64; 3],
+) {
+    let f = through(b, o, point);
+    assert!(matches!(
+        record.faces[f].surface,
+        solidcore_record::brep::Surface::Plane { .. }
+    ));
+    let normal = b.face_plane_normal(o, f).unwrap().unwrap();
+    for (got, want) in normal.value.into_iter().zip(outward) {
+        assert!((got - want).abs() <= 1e-9 + normal.bound, "{normal:?}");
+    }
+}
+
 /// `b` shelled closed by `wall`, checked: one valid body of two shells, the inner one round a
 /// void region, of `whole - cavity` (to 1e-9 of the whole and 1e-3 of the cavity, so a cavity
 /// left out fails; but never below 1e-12 of the whole, the volume's own rounding, where the
@@ -13178,6 +13258,62 @@ fn offset_non_uniformly_scaled_sphere_stays_closed_solid() {
         cut_vol > 0.0 && cut_vol < disc_vol,
         "cut volume {cut_vol} should be strictly between 0 and disc volume {disc_vol}"
     );
+}
+
+/// solidcraft#27457: a 34 x 20 x 12 block with a countersunk hole as Hole cuts it: a 90 degree
+/// cone from its rim of radius `rim` on the top face to 0.9 `bore`, then a cylinder of radius
+/// `bore` from z = 2 up. The cylinder's seam is `turn` radians round from the cone's.
+#[allow(clippy::disallowed_methods)] // the bore's placement, not ops geometry
+fn tapped_countersink_block(bore: f64, rim: f64, turn: f64) -> Body {
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let block = make_box([-17.0, -10.0, 0.0], [34.0, 20.0, 12.0]).unwrap();
+    let deep = rim - 0.9 * bore;
+    let cone = crate::make_cone([0.0, 0.0, 12.0 - deep], 0.9 * bore, rim, deep).unwrap();
+    let drill = make_cylinder([0.0, 0.0, 2.0], bore, 14.0).unwrap();
+    drill
+        .transform(&crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], turn).unwrap())
+        .unwrap();
+    cut(cut(block, cone), drill)
+}
+
+/// solidcraft#27457: the bore of a countersunk hole is moved to another radius, as a modelled
+/// Thread moves it from its tap drill to its minor diameter (M3, M5 and M8 here), or 1.5 in.
+/// The cut that made the bore ends its seam's UV trim where it found the cone: up to 3.5e-11
+/// off the seam (`turn` 0), or at the cone's seam, 2.1e-6 off it (`turn` 1e-6), both within the
+/// seam edge's tolerance of 1e-5. The move was refused, "its surface opens across its seam".
+/// With the bore at radius r the 90 degree cone is s - r high for a rim of radius s, so the hole
+/// takes out pi r^2 (10 - (s - r)) + pi (s - r) (s^2 + s r + r^2) / 3. The block's 6 faces, the
+/// cone, the bore and its floor; its 12 edges, 3 circles and 2 seams; its 8 vertices and one on
+/// each circle.
+#[test]
+fn a_countersunk_holes_bore_moves_to_another_radius() {
+    all_fixes();
+    for (bore, rim, to, turn) in [
+        (1.25, 3.25, 1.229_367, 0.0),
+        (2.1, 5.0, 2.066_987_5, 1e-6),
+        (3.4, 7.5, 3.323_417_5, 0.0),
+        (2.1, 5.0, 0.6, 0.0),
+    ] {
+        let case = format!("bore {bore} to {to}, turn {turn}");
+        let b = tapped_countersink_block(bore, rim, turn);
+        // (the face is found on a twin: the kernel moved the bore of a body already searched by
+        // point before this was fixed, and Hole's body is not)
+        let twin = tapped_countersink_block(bore, rim, turn);
+        let wall = through(&twin, &order(&twin), [0.0, bore, 4.0]);
+        offset_faces(&b, &order(&b), &[wall], bore - to).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let cone = rim - to;
+        let hole =
+            PI * to * to * (10.0 - cone) + PI * cone * (rim * rim + rim * to + to * to) / 3.0;
+        let (got, want) = (volume(&b), 8160.0 - hole);
+        assert!(rel(got, want) < 1e-9, "{case}: {got} {want}");
+        assert_eq!(b.counts().unwrap(), [9, 17, 11], "{case}");
+        let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+        assert_eq!(failures, 0, "{case}");
+    }
 }
 
 #[test]

@@ -220,6 +220,27 @@ fn the_sheet_draws_each_frame_and_datum_with_its_leader() {
     }
 }
 
+/// A frame on the sheet writes its tolerance in the drawing's units, as the dimensions beside it
+/// do: 0.127 mm on a drawing in inches draws as 0.005, the same strokes as a 0.005 mm frame on a
+/// drawing in millimetres, not as 0.127.
+#[test]
+fn the_sheet_writes_a_frames_tolerance_in_the_drawings_units() {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    let drawn = |tolerance_mm: f64, units: &str| -> Vec<Item> {
+        let (mut s, view, top, _) = fixture();
+        run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, 30]}));
+        let frame = json!({"view": view, "controls": edge(top), "at": [10, 40], "characteristic": "parallelism", "tolerance_mm": tolerance_mm, "datums": [{"letters": "A"}]});
+        run(&mut s, FRAME_ADD, frame);
+        run(&mut s, "drawing.set", json!({"units": units}));
+        let d = s.drawing("test").unwrap().clone();
+        let built = crate::drawing_scene::build(&s, &d, d.sheets[0].id).unwrap();
+        let group = built.scene.groups.iter().find(|g| g.kind == ObjectKind::FeatureFrame).expect("the frame is drawn");
+        group.items.clone()
+    };
+    assert_eq!(drawn(0.127, "in"), drawn(0.005, "mm"), "0.127 mm reads 0.005 in inches");
+    assert_ne!(drawn(0.127, "in"), drawn(0.127, "mm"), "not 0.127");
+}
+
 /// The fixture's box and hole, with no drawing: model annotations (RFC 0025) need none.
 fn model_fixture() -> Session {
     let mut s = Session::default();

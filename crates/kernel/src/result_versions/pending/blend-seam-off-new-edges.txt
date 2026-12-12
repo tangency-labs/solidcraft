@@ -1,0 +1,1 @@
+blend: a fillet, chamfer or weld whose internal boolean leaves a new edge along a periodic face's seam has that seam moved into the gap its boundary leaves, so a boolean the seam test refused now builds there and can change the result (#4280)

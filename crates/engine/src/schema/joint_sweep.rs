@@ -257,6 +257,10 @@ pub struct SweepResult {
     pub touching_at_start: Vec<[String; 2]>,
     /// Where the bodies of each of `touching_at_start` sit, in the same order.
     pub touching_parts: Vec<[PartPlace; 2]>,
+    /// Pairs of `touching_at_start` with bodies that only turned about their own axis of
+    /// revolution, such as a shaft in its bearing: those bodies were not measured, as such a turn
+    /// cannot take them further into each other.
+    pub turning_in_place: Vec<[String; 2]>,
     /// The time budget asked for, in seconds, or `null`.
     pub budget_s: Option<f64>,
     /// Whether a budget ran out before the sweep was done.

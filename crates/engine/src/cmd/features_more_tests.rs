@@ -4567,6 +4567,37 @@ fn coil_from_a_sketch_cuts_a_thread_groove() {
 
 /// The flat faces of a d 20, pitch 7 coil of 3.25 turns about Z: each face's normal and the
 /// helix's unit tangent at the end it caps (#20737).
+// Refs #1411: replay the reported command through the engine, with a target
+// large enough to contain the whole coil (the original target was not shared).
+#[test]
+fn reported_coil_intersect_completes_with_a_target_and_refuses_without_one() {
+    let params = json!({"diameter":"40 mm", "operation":"intersect", "pitch":"8 mm",
+        "revolutions":"4", "section_size":"3 mm"});
+    let mut empty = Session::default();
+    let error = empty.execute("solid.coil", &params).unwrap_err().to_string();
+    assert!(error.contains("there is no body to cut or intersect"), "{error}");
+    assert!(empty.model.state().bodies.is_empty());
+
+    // Intersecting and cutting the same coil from the same cylinder split it: the two
+    // volumes are both positive and add up to the cylinder's, pi * 25^2 * 40 mm³.
+    let mut parts = Vec::new();
+    for operation in ["intersect", "cut"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius":25, "height":40}));
+        let mut coil = params.clone();
+        coil["operation"] = json!(operation);
+        run(&mut s, "solid.coil", coil);
+        let result = measure(&mut s);
+        assert_eq!(result["body_count"], 1, "{operation}: {result}");
+        let v = result["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(v > 0.0, "{operation}: {result}");
+        parts.push(v);
+    }
+    let cylinder = std::f64::consts::PI * 25.0 * 25.0 * 40.0;
+    let sum: f64 = parts.iter().sum();
+    assert!((sum - cylinder).abs() < 1e-6 * cylinder, "{parts:?} add up to {sum}, expected {cylinder}");
+}
+
 fn coil_ends(end_cut: Option<&str>, clockwise: bool) -> (Session, Vec<(cad_values::Vec3, cad_values::Vec3)>) {
     use cad_values::Vec3;
     use std::f64::consts::TAU;
@@ -8598,5 +8629,31 @@ fn redefining_a_sweep_or_extrude_of_a_face_keeps_its_sketch_before_it() {
         let made = run(command, params.clone())["feature"].as_u64().unwrap();
         run("timeline.redefine", json!({"feature": made, "command": command, "params": params}));
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command}");
+    }
+}
+
+/// #29866: a block whose underside is 0.00002 mm or 0.0001 mm below a cone's apex leaves the
+/// cone's tip, a cone of that height with a base radius 0.15 / 0.2 of it: volume
+/// `pi/3 r^2 h`, 4.712e-15 and 5.890e-13 mm³. The body is measured at that volume instead
+/// of refused as having none, as the 0.001 mm tip (5.890e-10 mm³) already was.
+#[test]
+fn the_tip_a_block_leaves_of_a_cone_is_measured() {
+    for h in [0.000_02_f64, 0.000_1, 0.001] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cone",
+            json!({"radius": 0.15, "top_radius": 0.0, "height": 0.2, "base": [0.3, 0.2, 0.0], "axis": [0, 0, 1], "body_name": "A"}),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 0.6, "width": 0.4, "height": 0.25, "corner": [0.0, 0.0, 0.2 - h], "operation": "intersect", "targets": ["A"]}),
+        );
+        let r = 0.15 * h / 0.2;
+        let exact = std::f64::consts::PI / 3.0 * r * r * h;
+        let measured = measure(&mut s);
+        let got = measured["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+        assert!((got - exact).abs() <= 1e-6 * exact, "tip {h}: {got} against {exact}: {measured}");
     }
 }

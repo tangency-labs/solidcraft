@@ -1782,10 +1782,18 @@ fn taper_angle_steps_by_one_degree() {
         crate::dialogs::Kind::Extrude { taper, .. } => taper.clone(),
         other => panic!("extrude: {other:?}"),
     };
+    assert_eq!(taper(&h), "0°");
     h.step(&json!({"click":{"handle":"dialog:Taper Angle up"}})).unwrap();
-    assert_eq!(taper(&h), "1 deg");
+    assert_eq!(taper(&h), "1°");
     h.step(&json!({"click":{"handle":"dialog:Taper Angle down"}})).unwrap();
-    assert_eq!(taper(&h), "0 deg");
+    assert_eq!(taper(&h), "0°");
+
+    h.step(&json!({"click":{"handle":"dialog:Taper Angle"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"key":"Backspace"})).unwrap();
+    assert_eq!(taper(&h), "");
+    h.step(&json!({"click":{"handle":"dialog:Taper Angle up"}})).unwrap();
+    assert_eq!(taper(&h), "1°");
 }
 
 /// Taper Angle 2 (#22419) shows with Two Sides only. Empty, it shows the first side's taper
@@ -2647,10 +2655,11 @@ fn undo_takes_back_a_dialogs_handle_drag_before_the_design() {
     for keyboard_free in [false, true] {
         let mut h = new_extrude_over_a_box();
         let depth = h.app.session.undo.len();
-        assert_eq!(taper(&h).as_deref(), Some("0 deg"));
+        assert_eq!(taper(&h).as_deref(), Some("0°"));
         drag_taper(&mut h);
         let dragged = taper(&h).unwrap();
-        assert_ne!(dragged, "0 deg", "the drag tilts the walls");
+        assert!(dragged.ends_with('°'));
+        assert_ne!(dragged, "0°", "the drag tilts the walls");
         if keyboard_free {
             h.ctx.memory_mut(|m| m.stop_text_input());
             h.frames(1);
@@ -2658,13 +2667,13 @@ fn undo_takes_back_a_dialogs_handle_drag_before_the_design() {
             assert!(h.ctx.memory(|m| m.focused()).is_some(), "the value box has the keyboard back");
         }
         key(&mut h, "Z");
-        assert_eq!(taper(&h).as_deref(), Some("0 deg"), "keyboard free: {keyboard_free}");
+        assert_eq!(taper(&h).as_deref(), Some("0°"), "keyboard free: {keyboard_free}");
         assert_eq!(h.app.session.undo.len(), depth, "the design is left as it was");
         key(&mut h, "Y");
         assert_eq!(taper(&h), Some(dragged.clone()), "Redo drags it again");
         assert_eq!(h.app.session.redo.len(), 0);
         key(&mut h, "Z");
-        assert_eq!(taper(&h).as_deref(), Some("0 deg"));
+        assert_eq!(taper(&h).as_deref(), Some("0°"));
         if keyboard_free {
             key(&mut h, "Z");
             assert_eq!(h.app.session.undo.len(), depth - 1, "no drag left: the design's Undo, as before");
@@ -2673,21 +2682,24 @@ fn undo_takes_back_a_dialogs_handle_drag_before_the_design() {
 }
 
 // A value typed after the drag is not thrown away by Undo: the drags are forgotten instead.
+// After the taper handle's drag the view's box holds Taper Angle (#31135), so the value typed
+// there is the taper.
 #[test]
 fn undo_leaves_a_handle_drag_once_a_value_is_typed_after_it() {
     let mut h = new_extrude_over_a_box();
+    let Some(crate::dialogs::Kind::Extrude { distance: before, .. }) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("extrude") };
     drag_taper(&mut h);
-    let dragged = taper(&h).unwrap();
+    assert_ne!(taper(&h).as_deref(), Some("0 deg"), "the drag tilts the walls");
     h.step(&json!({"key":"A","cmd":true})).unwrap();
-    h.step(&json!({"text":"7 mm"})).unwrap();
+    h.step(&json!({"text":"7 deg"})).unwrap();
     h.frames(2);
     h.ctx.memory_mut(|m| m.stop_text_input());
     h.frames(1);
     let depth = h.app.session.undo.len();
     key(&mut h, "Z");
-    assert_eq!(taper(&h), Some(dragged));
+    assert_eq!(taper(&h).as_deref(), Some("7 deg"), "the typed angle stays");
     let Some(crate::dialogs::Kind::Extrude { distance, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("extrude") };
-    assert_eq!(distance, "7 mm");
+    assert_eq!(*distance, before, "the distance is left as it was");
     assert_eq!(h.app.session.undo.len(), depth - 1, "the key works as before");
 }
 
@@ -2698,9 +2710,9 @@ fn undo_on_another_key_takes_back_a_handle_drag() {
     crate::keymap::bind(&mut h.app, "edit.undo", "Ctrl+U", true).unwrap();
     let depth = h.app.session.undo.len();
     drag_taper(&mut h);
-    assert_ne!(taper(&h).as_deref(), Some("0 deg"));
+    assert_ne!(taper(&h).as_deref(), Some("0°"));
     key(&mut h, "U");
-    assert_eq!(taper(&h).as_deref(), Some("0 deg"));
+    assert_eq!(taper(&h).as_deref(), Some("0°"));
     assert_eq!(h.app.session.undo.len(), depth);
 }
 
@@ -3014,4 +3026,55 @@ fn extent_type_to_next_is_kept_on_an_edit() {
     h.step(&json!({"widget":"OK"})).unwrap();
     assert!(h.app.dialog.is_none());
     assert!(extent(&h).to_next, "OK keeps To Next");
+}
+
+/// The texts in the value box in the view, left to right: its label, then its value.
+fn view_box_texts(h: &Harness) -> Vec<String> {
+    fn walk(shape: &egui::Shape, area: egui::Rect, out: &mut Vec<(f32, String)>) {
+        match shape {
+            egui::Shape::Text(t) if area.contains(t.pos) && !t.galley.job.text.trim().is_empty() => {
+                out.push((t.pos.x, t.galley.job.text.trim().to_string()));
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, area, out)),
+            _ => {}
+        }
+    }
+    let area = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_canvas_area"))).expect("the value box in the view");
+    let mut texts = Vec::new();
+    h.shapes.iter().for_each(|s| walk(&s.shape, area, &mut texts));
+    texts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    texts.into_iter().map(|(_, text)| text).collect()
+}
+
+/// #31135: grabbing the taper handle puts Taper Angle in the view's box, where it can be typed;
+/// grabbing the distance arrow brings Distance back, and the angle typed stays.
+#[test]
+fn the_view_box_follows_the_taper_handle_and_back_to_the_arrow() {
+    let mut h = new_extrude_over_a_box();
+    let texts = view_box_texts(&h);
+    assert!(texts.iter().any(|t| t == "Distance") && !texts.iter().any(|t| t == "Taper Angle"), "{texts:?}");
+    drag_taper(&mut h);
+    let dragged = taper(&h).unwrap();
+    assert_ne!(dragged, "0 deg", "the drag tilts the walls");
+    let texts = view_box_texts(&h);
+    assert!(texts.iter().any(|t| t == "Taper Angle") && texts.contains(&dragged), "the box shows the taper: {texts:?}");
+    // Typed into the box, the angle goes to the window's Taper Angle.
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_canvas_value")), "the box has the keyboard");
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    h.step(&json!({"text": "3 deg"})).unwrap();
+    h.frames(3);
+    assert_eq!(taper(&h).as_deref(), Some("3 deg"), "the typed angle is the taper");
+    let distance = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(crate::dialogs::Kind::Extrude { distance, .. }) => distance.clone(),
+        _ => String::new(),
+    };
+    let before = distance(&h);
+    // The distance arrow grabbed: the box is Distance's again.
+    let at = crate::scenario::handle_at("arrow").unwrap();
+    h.step(&json!({"drag":[[at.x, at.y],[at.x, at.y - 40.0]], "steps": 6})).unwrap();
+    h.frames(3);
+    assert_ne!(distance(&h), before, "the arrow drag changes the distance");
+    let texts = view_box_texts(&h);
+    assert!(texts.iter().any(|t| t == "Distance") && !texts.iter().any(|t| t == "Taper Angle"), "{texts:?}");
+    assert_eq!(taper(&h).as_deref(), Some("3 deg"), "the angle typed stays");
 }
