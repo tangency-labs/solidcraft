@@ -1,0 +1,177 @@
+{
+  "en": {
+    "nav.space_mouse_orbit_differs.label": "Use a different Orbit around for the 3D mouse",
+    "nav.space_mouse_orbit_differs.help": "Off: the 3D mouse turns about the same point as the mouse. On: choose the 3D mouse's own point below.",
+    "ui.3d_mouse_orbit_around_moved": "What the 3D mouse turns about is set by Orbit around in Preferences › Navigation."
+  },
+  "ar": {
+    "nav.space_mouse_orbit_differs.label": "استخدام «التدوير حول» مختلف للفأرة ثلاثية الأبعاد",
+    "nav.space_mouse_orbit_differs.help": "إيقاف: تدور الفأرة ثلاثية الأبعاد حول النقطة نفسها التي تدور حولها الفأرة. تشغيل: اختر نقطة خاصة بالفأرة ثلاثية الأبعاد أدناه.",
+    "ui.3d_mouse_orbit_around_moved": "يُحدِّد «التدوير حول» في التفضيلات › التنقل ما تدور حوله الفأرة ثلاثية الأبعاد."
+  },
+  "bs": {
+    "nav.space_mouse_orbit_differs.label": "Koristi drugačije „Orbitiraj oko“ za 3D miš",
+    "nav.space_mouse_orbit_differs.help": "Isključeno: 3D miš okreće pogled oko iste tačke kao miš. Uključeno: ispod odaberite posebnu tačku za 3D miš.",
+    "ui.3d_mouse_orbit_around_moved": "Oko čega se 3D miš okreće bira se u „Orbitiraj oko“ pod Postavke › Navigacija."
+  },
+  "ca": {
+    "nav.space_mouse_orbit_differs.label": "Utilitza un «Orbitar al voltant de» diferent per al ratolí 3D",
+    "nav.space_mouse_orbit_differs.help": "Desactivat: el ratolí 3D gira al voltant del mateix punt que el ratolí. Activat: trieu a sota el punt propi del ratolí 3D.",
+    "ui.3d_mouse_orbit_around_moved": "El punt al voltant del qual gira el ratolí 3D es tria a «Orbitar al voltant de», a Preferències › Navegació."
+  },
+  "cs": {
+    "nav.space_mouse_orbit_differs.label": "Použít pro 3D myš jiné „Otáčet kolem“",
+    "nav.space_mouse_orbit_differs.help": "Vypnuto: 3D myš otáčí pohled kolem stejného bodu jako myš. Zapnuto: níže zvolte vlastní bod pro 3D myš.",
+    "ui.3d_mouse_orbit_around_moved": "Kolem čeho 3D myš otáčí, určuje „Otáčet kolem“ v Předvolby › Navigace."
+  },
+  "da": {
+    "nav.space_mouse_orbit_differs.label": "Brug en anden „Rotér omkring“ til 3D-musen",
+    "nav.space_mouse_orbit_differs.help": "Fra: 3D-musen drejer om samme punkt som musen. Til: vælg 3D-musens eget punkt nedenfor.",
+    "ui.3d_mouse_orbit_around_moved": "Hvad 3D-musen drejer om, vælges under „Rotér omkring“ i Indstillinger › Navigation."
+  },
+  "de": {
+    "nav.space_mouse_orbit_differs.label": "Für die 3D-Maus ein anderes „Umkreisen um“ verwenden",
+    "nav.space_mouse_orbit_differs.help": "Aus: Die 3D-Maus dreht um denselben Punkt wie die Maus. Ein: Unten einen eigenen Punkt für die 3D-Maus wählen.",
+    "ui.3d_mouse_orbit_around_moved": "Worum sich die 3D-Maus dreht, legt „Umkreisen um“ unter Einstellungen › Navigation fest."
+  },
+  "es": {
+    "nav.space_mouse_orbit_differs.label": "Usar un «Orbitar alrededor de» distinto para el ratón 3D",
+    "nav.space_mouse_orbit_differs.help": "Desactivado: el ratón 3D gira alrededor del mismo punto que el ratón. Activado: elige abajo el punto propio del ratón 3D.",
+    "ui.3d_mouse_orbit_around_moved": "El punto alrededor del que gira el ratón 3D se elige en «Orbitar alrededor de», en Preferencias › Navegación."
+  },
+  "fi": {
+    "nav.space_mouse_orbit_differs.label": "Käytä 3D-hiirelle eri ”Kierrä kohteen ympäri” -valintaa",
+    "nav.space_mouse_orbit_differs.help": "Pois: 3D-hiiri kiertää saman pisteen ympäri kuin hiiri. Päällä: valitse 3D-hiiren oma piste alta.",
+    "ui.3d_mouse_orbit_around_moved": "Sen, minkä ympäri 3D-hiiri kiertää, valitsee ”Kierrä kohteen ympäri” kohdassa Asetukset › Navigointi."
+  },
+  "fr": {
+    "nav.space_mouse_orbit_differs.label": "Utiliser un autre « Orbite autour de » pour la souris 3D",
+    "nav.space_mouse_orbit_differs.help": "Désactivé : la souris 3D fait tourner la vue autour du même point que la souris. Activé : choisissez ci-dessous le point propre à la souris 3D.",
+    "ui.3d_mouse_orbit_around_moved": "Le point autour duquel tourne la souris 3D se règle dans « Orbite autour de », sous Préférences › Navigation."
+  },
+  "gl": {
+    "nav.space_mouse_orbit_differs.label": "Usar un «Orbitar arredor de» distinto para o rato 3D",
+    "nav.space_mouse_orbit_differs.help": "Desactivado: o rato 3D xira arredor do mesmo punto ca o rato. Activado: escolle abaixo o punto propio do rato 3D.",
+    "ui.3d_mouse_orbit_around_moved": "O punto arredor do que xira o rato 3D escóllese en «Orbitar arredor de», en Preferencias › Navegación."
+  },
+  "he": {
+    "nav.space_mouse_orbit_differs.label": "שימוש ב„סיבוב מבט סביב” אחר לעכבר התלת־ממדי",
+    "nav.space_mouse_orbit_differs.help": "כבוי: העכבר התלת־ממדי מסובב סביב אותה נקודה כמו העכבר. מופעל: בחרו למטה נקודה משלו לעכבר התלת־ממדי.",
+    "ui.3d_mouse_orbit_around_moved": "סביב מה העכבר התלת־ממדי מסובב נקבע ב„סיבוב מבט סביב” בהעדפות › ניווט."
+  },
+  "hr": {
+    "nav.space_mouse_orbit_differs.label": "Koristi drugačije „Orbitiraj oko” za 3D miš",
+    "nav.space_mouse_orbit_differs.help": "Isključeno: 3D miš okreće pogled oko iste točke kao miš. Uključeno: ispod odaberite zasebnu točku za 3D miš.",
+    "ui.3d_mouse_orbit_around_moved": "Oko čega se 3D miš okreće bira se u „Orbitiraj oko” pod Postavke › Navigacija."
+  },
+  "hu": {
+    "nav.space_mouse_orbit_differs.label": "Más „Keringés e körül” beállítás a 3D-egérhez",
+    "nav.space_mouse_orbit_differs.help": "Ki: a 3D-egér ugyanazon pont körül forgat, mint az egér. Be: alább válassza ki a 3D-egér saját pontját.",
+    "ui.3d_mouse_orbit_around_moved": "Azt, hogy a 3D-egér mi körül forgat, a „Keringés e körül” adja meg a Beállítások › Navigáció oldalon."
+  },
+  "id": {
+    "nav.space_mouse_orbit_differs.label": "Gunakan „Orbit di sekitar” yang berbeda untuk mouse 3D",
+    "nav.space_mouse_orbit_differs.help": "Mati: mouse 3D memutar tampilan di titik yang sama dengan mouse. Hidup: pilih titik khusus mouse 3D di bawah.",
+    "ui.3d_mouse_orbit_around_moved": "Titik putar mouse 3D diatur oleh „Orbit di sekitar” di Preferensi › Navigasi."
+  },
+  "it": {
+    "nav.space_mouse_orbit_differs.label": "Usa un «Orbita attorno a» diverso per il mouse 3D",
+    "nav.space_mouse_orbit_differs.help": "Disattivato: il mouse 3D ruota attorno allo stesso punto del mouse. Attivato: scegli qui sotto il punto proprio del mouse 3D.",
+    "ui.3d_mouse_orbit_around_moved": "Il punto attorno a cui ruota il mouse 3D si sceglie in «Orbita attorno a», in Preferenze › Navigazione."
+  },
+  "ja": {
+    "nav.space_mouse_orbit_differs.label": "3Dマウスに別の回転中心を使う",
+    "nav.space_mouse_orbit_differs.help": "オフ: 3Dマウスはマウスと同じ点を中心に回転します。オン: 3Dマウス用の点を下で選びます。",
+    "ui.3d_mouse_orbit_around_moved": "3Dマウスの回転中心は、環境設定 › ナビゲーションの「回転中心」で設定します。"
+  },
+  "ka": {
+    "nav.space_mouse_orbit_differs.label": "3D მაუსისთვის სხვა ორბიტის ცენტრის გამოყენება",
+    "nav.space_mouse_orbit_differs.help": "გამორთული: 3D მაუსი ხედს იმავე წერტილის გარშემო აბრუნებს, რომლის გარშემოც მაუსი. ჩართული: ქვემოთ აირჩიეთ 3D მაუსის საკუთარი წერტილი.",
+    "ui.3d_mouse_orbit_around_moved": "რის გარშემო აბრუნებს 3D მაუსი, ირჩევა „ორბიტის ცენტრში“, პარამეტრები › ნავიგაცია."
+  },
+  "ko": {
+    "nav.space_mouse_orbit_differs.label": "3D 마우스에 다른 궤도 회전 기준 사용",
+    "nav.space_mouse_orbit_differs.help": "끄기: 3D 마우스가 마우스와 같은 점을 중심으로 회전합니다. 켜기: 아래에서 3D 마우스 전용 점을 고릅니다.",
+    "ui.3d_mouse_orbit_around_moved": "3D 마우스의 회전 중심은 환경설정 › 탐색의 궤도 회전 기준에서 정합니다."
+  },
+  "lo": {
+    "nav.space_mouse_orbit_differs.label": "ໃຊ້ຈຸດໝູນອ້ອມຮອບອື່ນສຳລັບເມົາສ໌ 3D",
+    "nav.space_mouse_orbit_differs.help": "ປິດ: ເມົາສ໌ 3D ໝູນອ້ອມຈຸດດຽວກັບເມົາສ໌. ເປີດ: ເລືອກຈຸດຂອງເມົາສ໌ 3D ເອງຢູ່ລຸ່ມນີ້.",
+    "ui.3d_mouse_orbit_around_moved": "ຈຸດທີ່ເມົາສ໌ 3D ໝູນອ້ອມຮອບຕັ້ງຢູ່ໃນ ໝຸນອ້ອມຮອບ ໃນ ການຕັ້ງຄ່າ › ການນຳທາງ."
+  },
+  "lv": {
+    "nav.space_mouse_orbit_differs.label": "Izmantot citu „Orbitēt ap” 3D pelei",
+    "nav.space_mouse_orbit_differs.help": "Izslēgts: 3D pele griež skatu ap to pašu punktu kā pele. Ieslēgts: zemāk izvēlieties 3D peles punktu.",
+    "ui.3d_mouse_orbit_around_moved": "Ap ko griežas 3D pele, nosaka „Orbitēt ap” sadaļā Iestatījumi › Navigācija."
+  },
+  "ms": {
+    "nav.space_mouse_orbit_differs.label": "Guna „Orbit mengelilingi” yang berbeza untuk tetikus 3D",
+    "nav.space_mouse_orbit_differs.help": "Mati: tetikus 3D memusing pandangan pada titik yang sama dengan tetikus. Hidup: pilih titik tetikus 3D sendiri di bawah.",
+    "ui.3d_mouse_orbit_around_moved": "Titik pusingan tetikus 3D ditetapkan oleh „Orbit mengelilingi” dalam Keutamaan › Navigasi."
+  },
+  "nb": {
+    "nav.space_mouse_orbit_differs.label": "Bruk en annen «Roter visningen rundt» for 3D-musen",
+    "nav.space_mouse_orbit_differs.help": "Av: 3D-musen dreier rundt samme punkt som musen. På: velg 3D-musens eget punkt nedenfor.",
+    "ui.3d_mouse_orbit_around_moved": "Hva 3D-musen dreier rundt, velges i «Roter visningen rundt» under Innstillinger › Navigasjon."
+  },
+  "nl": {
+    "nav.space_mouse_orbit_differs.label": "Een ander ‘Roteren rond’ gebruiken voor de 3D-muis",
+    "nav.space_mouse_orbit_differs.help": "Uit: de 3D-muis draait om hetzelfde punt als de muis. Aan: kies hieronder een eigen punt voor de 3D-muis.",
+    "ui.3d_mouse_orbit_around_moved": "Waar de 3D-muis om draait, stel je in bij ‘Roteren rond’ onder Voorkeuren › Navigatie."
+  },
+  "pl": {
+    "nav.space_mouse_orbit_differs.label": "Użyj innego „Obracaj wokół” dla myszy 3D",
+    "nav.space_mouse_orbit_differs.help": "Wyłączone: mysz 3D obraca widok wokół tego samego punktu co mysz. Włączone: wybierz poniżej własny punkt myszy 3D.",
+    "ui.3d_mouse_orbit_around_moved": "Wokół czego obraca mysz 3D, ustala „Obracaj wokół” w Preferencje › Nawigacja."
+  },
+  "pt-BR": {
+    "nav.space_mouse_orbit_differs.label": "Usar um “Orbitar em torno de” diferente para o mouse 3D",
+    "nav.space_mouse_orbit_differs.help": "Desativado: o mouse 3D gira em torno do mesmo ponto que o mouse. Ativado: escolha abaixo o ponto próprio do mouse 3D.",
+    "ui.3d_mouse_orbit_around_moved": "O ponto em torno do qual o mouse 3D gira é definido em “Orbitar em torno de”, em Preferências › Navegação."
+  },
+  "ro": {
+    "nav.space_mouse_orbit_differs.label": "Folosește alt „Orbitare în jurul” pentru mouse-ul 3D",
+    "nav.space_mouse_orbit_differs.help": "Dezactivat: mouse-ul 3D rotește în jurul aceluiași punct ca mouse-ul. Activat: alege mai jos punctul propriu al mouse-ului 3D.",
+    "ui.3d_mouse_orbit_around_moved": "Punctul în jurul căruia rotește mouse-ul 3D se alege la „Orbitare în jurul”, în Preferințe › Navigare."
+  },
+  "ru": {
+    "nav.space_mouse_orbit_differs.label": "Отдельное «Вращать вокруг» для 3D-мыши",
+    "nav.space_mouse_orbit_differs.help": "Выкл.: 3D-мышь вращает вид вокруг той же точки, что и мышь. Вкл.: выберите ниже свою точку для 3D-мыши.",
+    "ui.3d_mouse_orbit_around_moved": "Вокруг чего вращает 3D-мышь, задаёт «Вращать вокруг» в Настройки › Навигация."
+  },
+  "sr": {
+    "nav.space_mouse_orbit_differs.label": "Користи другачије „Орбитирај око” за 3D миш",
+    "nav.space_mouse_orbit_differs.help": "Искључено: 3D миш окреће поглед око исте тачке као миш. Укључено: испод изаберите посебну тачку за 3D миш.",
+    "ui.3d_mouse_orbit_around_moved": "Око чега се 3D миш окреће бира се у „Орбитирај око” под Подешавања › Навигација."
+  },
+  "sv": {
+    "nav.space_mouse_orbit_differs.label": "Använd en annan ”Orbitera runt” för 3D-musen",
+    "nav.space_mouse_orbit_differs.help": "Av: 3D-musen vrider runt samma punkt som musen. På: välj 3D-musens egen punkt nedan.",
+    "ui.3d_mouse_orbit_around_moved": "Vad 3D-musen vrider runt väljs i ”Orbitera runt” under Inställningar › Navigering."
+  },
+  "tr": {
+    "nav.space_mouse_orbit_differs.label": "3D fare için farklı bir “Etrafında döndür” kullan",
+    "nav.space_mouse_orbit_differs.help": "Kapalı: 3D fare görünümü fareyle aynı nokta etrafında döndürür. Açık: 3D farenin kendi noktasını aşağıdan seçin.",
+    "ui.3d_mouse_orbit_around_moved": "3D farenin neyin etrafında döndüreceği Tercihler › Gezinme altındaki “Etrafında döndür” ile belirlenir."
+  },
+  "uk": {
+    "nav.space_mouse_orbit_differs.label": "Окреме «Обертати навколо» для 3D-миші",
+    "nav.space_mouse_orbit_differs.help": "Вимкнено: 3D-миша обертає вигляд навколо тієї ж точки, що й миша. Увімкнено: виберіть нижче власну точку для 3D-миші.",
+    "ui.3d_mouse_orbit_around_moved": "Навколо чого обертає 3D-миша, задає «Обертати навколо» в Параметри › Навігація."
+  },
+  "vi": {
+    "nav.space_mouse_orbit_differs.label": "Dùng điểm Xoay quanh riêng cho chuột 3D",
+    "nav.space_mouse_orbit_differs.help": "Tắt: chuột 3D xoay quanh cùng điểm với chuột. Bật: chọn điểm riêng cho chuột 3D bên dưới.",
+    "ui.3d_mouse_orbit_around_moved": "Điểm chuột 3D xoay quanh được đặt bằng Xoay quanh trong Tùy chọn › Điều hướng."
+  },
+  "zh": {
+    "nav.space_mouse_orbit_differs.label": "为 3D 鼠标使用不同的环绕点",
+    "nav.space_mouse_orbit_differs.help": "关：3D 鼠标与鼠标绕同一点旋转。开：在下方为 3D 鼠标另选一点。",
+    "ui.3d_mouse_orbit_around_moved": "3D 鼠标绕哪一点旋转，在 偏好设置 › 导航 的“环绕”中设置。"
+  },
+  "zh-TW": {
+    "nav.space_mouse_orbit_differs.label": "為 3D 游標使用不同的環繞點",
+    "nav.space_mouse_orbit_differs.help": "關：3D 游標與滑鼠繞同一點旋轉。開：在下方為 3D 游標另選一點。",
+    "ui.3d_mouse_orbit_around_moved": "3D 游標繞哪一點旋轉，在 偏好設定 › 導覽 的「環繞」中設定。"
+  }
+}

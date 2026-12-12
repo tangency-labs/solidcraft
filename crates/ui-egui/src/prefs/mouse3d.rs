@@ -162,43 +162,11 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
 
 fn orbit(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::settings_section(ui, "space_mouse_orbit", tr!(app, "ui.orbit"), |ui| {
-        let orbits = [tr!(app, "ui.3d_mouse_orbit_traced").to_owned(), tr!(app, "ui.3d_mouse_orbit_classic").to_owned()];
-        let label = tr!(app, "ui.3d_mouse_orbit");
-        let help = tr!(app, "ui.3d_mouse_orbit_tip");
         let motion_label = tr!(app, "ui.3d_mouse_motion_model").to_owned();
-        let width = [label, motion_label.as_str()].into_iter().map(|l| ui_kit::ContentWidth::label(ui, l)).fold(0.0, f32::max)
-            + Tokens::get().space_16
-            + Tokens::get().space_4;
-        ui_kit::settings_form(ui, width, |ui| {
-            motion(app, ui, &motion_label);
-            ui_kit::settings_row_help(ui, label, help, |ui| {
-                crate::ui_kit::settings_search::note_choices(ui, &orbits.each_ref().map(String::as_str));
-                let mut selected = usize::from(!app.preferences.space_mouse_model_pivot);
-                let response = ui.scope(|ui| {
-                    ui_kit::segmented(
-                        ui,
-                        &mut selected,
-                        &orbits.each_ref().map(String::as_str),
-                        ui_kit::Segments {
-                            intrinsic: true,
-                            targets: &["prefs:3d_mouse_orbit_traced", "prefs:3d_mouse_orbit_classic"],
-                            ..Default::default()
-                        },
-                    )
-                });
-                if response.inner {
-                    app.preferences.space_mouse_model_pivot = selected == 0;
-                }
-                if !crate::ui_kit::settings_search::texts_hit(ui, &[label]) {
-                    for option in &orbits {
-                        if let Some(rect) = crate::scenario::rect_of(&format!("dialog:{label}:{option}")) {
-                            crate::ui_kit::settings_search::remember(ui, option, rect);
-                            crate::ui_kit::settings_search::follow(ui, option, rect);
-                        }
-                    }
-                }
-            });
-        });
+        let width = ui_kit::ContentWidth::label(ui, &motion_label) + Tokens::get().space_16 + Tokens::get().space_4;
+        ui_kit::settings_form(ui, width, |ui| motion(app, ui, &motion_label));
+        // What the 3D mouse turns around is Navigation's Orbit around, with the mouse's.
+        ui.horizontal_wrapped(|ui| ui_kit::settings_inline_note(ui, tr!(app, "ui.3d_mouse_orbit_around_moved")));
         ui.add_enabled_ui(app.preferences.space_mouse_enabled, |ui| {
             setting::space_mouse_sketch_orbit(app, ui).backing_on_hover_text(tr!("ui.3d_mouse_sketch_orbit_tip"));
             setting::space_mouse_horizon_lock(app, ui).backing_on_hover_text(tr!("ui.3d_mouse_horizon_lock_tip"));

@@ -2636,6 +2636,131 @@ pub(super) const ORBIT_ORIGIN: Figure = Figure {
     ],
 };
 
+pub(super) const ORBIT_TRACED: Figure = Figure {
+    size: [120.0, 64.0],
+    ops: &[
+        Op::Rect { r: [0.0, 0.0, 120.0, 64.0], radius: 0.0, fill: Some(P { ink: Ink::Ground, a: 1.0 }), line: None },
+        Op::Rect {
+            r: [8.0, 5.0, 104.0, 54.0],
+            radius: 5.0,
+            fill: None,
+            line: Some(L { ink: Ink::Line, a: 1.0, w: 1.0, dash: [3.0, 3.0], round: false }),
+        },
+        Op::Poly {
+            pts: &[[60.0, 5.0], [60.0, 11.0]],
+            closed: false,
+            fill: None,
+            grad: None,
+            line: Some(L { ink: Ink::Line, a: 1.0, w: 1.2, dash: [0.0, 0.0], round: false }),
+        },
+        Op::Poly {
+            pts: &[[60.0, 53.0], [60.0, 59.0]],
+            closed: false,
+            fill: None,
+            grad: None,
+            line: Some(L { ink: Ink::Line, a: 1.0, w: 1.2, dash: [0.0, 0.0], round: false }),
+        },
+        Op::Poly {
+            pts: &[[8.0, 32.0], [14.0, 32.0]],
+            closed: false,
+            fill: None,
+            grad: None,
+            line: Some(L { ink: Ink::Line, a: 1.0, w: 1.2, dash: [0.0, 0.0], round: false }),
+        },
+        Op::Poly {
+            pts: &[[106.0, 32.0], [112.0, 32.0]],
+            closed: false,
+            fill: None,
+            grad: None,
+            line: Some(L { ink: Ink::Line, a: 1.0, w: 1.2, dash: [0.0, 0.0], round: false }),
+        },
+        Op::Poly {
+            pts: &[
+                [28.0, 32.0],
+                [28.615, 30.244],
+                [30.436, 28.556],
+                [33.393, 27.0],
+                [37.373, 25.636],
+                [42.222, 24.517],
+                [47.754, 23.685],
+                [53.757, 23.173],
+                [60.0, 23.0],
+                [66.243, 23.173],
+                [72.246, 23.685],
+                [77.778, 24.517],
+                [82.627, 25.636],
+                [86.607, 27.0],
+                [89.564, 28.556],
+                [91.385, 30.244],
+                [92.0, 32.0],
+            ],
+            closed: false,
+            fill: None,
+            grad: None,
+            line: Some(L { ink: Ink::Accent, a: 0.6, w: 1.2, dash: [3.0, 3.0], round: false }),
+        },
+        Op::Poly {
+            pts: &[[39.144, 22.0], [53.0, 30.0], [53.0, 46.0], [39.144, 38.0]],
+            closed: true,
+            fill: Some(P { ink: Ink::Left, a: 1.0 }),
+            grad: None,
+            line: Some(L { ink: Ink::Line, a: 1.0, w: 0.9, dash: [0.0, 0.0], round: false }),
+        },
+        Op::Poly {
+            pts: &[[66.856, 22.0], [53.0, 30.0], [53.0, 46.0], [66.856, 38.0]],
+            closed: true,
+            fill: Some(P { ink: Ink::Right, a: 1.0 }),
+            grad: None,
+            line: Some(L { ink: Ink::Line, a: 1.0, w: 0.9, dash: [0.0, 0.0], round: false }),
+        },
+        Op::Poly {
+            pts: &[[53.0, 14.0], [66.856, 22.0], [53.0, 30.0], [39.144, 22.0]],
+            closed: true,
+            fill: Some(P { ink: Ink::Top, a: 1.0 }),
+            grad: None,
+            line: Some(L { ink: Ink::Line, a: 1.0, w: 0.9, dash: [0.0, 0.0], round: false }),
+        },
+        Op::Poly {
+            pts: &[
+                [28.0, 32.0],
+                [28.615, 33.756],
+                [30.436, 35.444],
+                [33.393, 37.0],
+                [37.373, 38.364],
+                [42.222, 39.483],
+                [47.754, 40.315],
+                [53.757, 40.827],
+                [60.0, 41.0],
+                [66.243, 40.827],
+                [72.246, 40.315],
+                [77.778, 39.483],
+                [82.627, 38.364],
+                [86.607, 37.0],
+                [89.564, 35.444],
+                [91.385, 33.756],
+                [92.0, 32.0],
+            ],
+            closed: false,
+            fill: None,
+            grad: None,
+            line: Some(L { ink: Ink::Accent, a: 1.0, w: 2.0, dash: [0.0, 0.0], round: true }),
+        },
+        Op::Poly {
+            pts: &[[92.0, 26.5], [88.6, 32.8], [95.4, 32.8]],
+            closed: true,
+            fill: Some(P { ink: Ink::Accent, a: 1.0 }),
+            grad: None,
+            line: None,
+        },
+        Op::Circle {
+            c: [60.0, 32.0, 3.8],
+            fill: Some(P { ink: Ink::Ground, a: 1.0 }),
+            line: Some(L { ink: Ink::Reference, a: 1.0, w: 1.5, dash: [0.0, 0.0], round: false }),
+        },
+        Op::Circle { c: [60.0, 32.0, 1.4], fill: Some(P { ink: Ink::Reference, a: 1.0 }), line: None },
+    ],
+};
+
 pub(super) const QUICK_MEASURE: Figure = Figure {
     size: [120.0, 64.0],
     ops: &[
@@ -4307,6 +4432,11 @@ pub fn paint_orbit_origin(p: &Painter, rect: Rect) {
     paint(p, rect, &ORBIT_ORIGIN, None, None);
 }
 
+/// The `orbit-traced` figure of `docs/design/preferences/figures`.
+pub fn paint_orbit_traced(p: &Painter, rect: Rect) {
+    paint(p, rect, &ORBIT_TRACED, None, None);
+}
+
 /// The `quick-measure` figure of `docs/design/preferences/figures`.
 pub fn paint_quick_measure(p: &Painter, rect: Rect) {
     paint(p, rect, &QUICK_MEASURE, None, None);
@@ -4452,6 +4582,7 @@ pub const FIGURES: &[(&str, [f32; 2], fn(&Painter, Rect))] = &[
     ("orbit-centre", ORBIT_CENTRE.size, paint_orbit_centre),
     ("orbit-cursor", ORBIT_CURSOR.size, paint_orbit_cursor),
     ("orbit-origin", ORBIT_ORIGIN.size, paint_orbit_origin),
+    ("orbit-traced", ORBIT_TRACED.size, paint_orbit_traced),
     ("quick-measure", QUICK_MEASURE.size, paint_quick_measure),
     ("select-bodies", SELECT_BODIES.size, paint_select_bodies),
     ("select-faces-edges", SELECT_FACES_EDGES.size, paint_select_faces_edges),
