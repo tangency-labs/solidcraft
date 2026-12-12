@@ -2029,3 +2029,243 @@ fn face_internal_points_lie_inside_each_face_and_honour_cancel() {
     }
     assert_eq!(plate_faces.len(), 7);
 }
+
+/// Each record face of `b` as the pull-side facts take it: planes and cylinders as their
+/// analytic surfaces, anything else as none.
+fn analytic_surfaces(
+    b: &Body,
+    record: &Brep,
+    order: &Order,
+) -> Vec<Option<solidcore_ops::face_surface::Analytic>> {
+    use solidcore_ops::face_surface::Analytic as A;
+    (0..order.faces.len())
+        .map(|i| match record.faces.get(i).map(|f| &f.surface) {
+            Some(Surface::Plane { origin, .. } | Surface::PlaneThrough { origin, .. }) => {
+                b.face_plane_normal(order, i).unwrap().map(|n| A::Plane {
+                    point: *origin,
+                    normal: n.value,
+                })
+            }
+            Some(Surface::Cylinder { frame, radius }) => {
+                let [x, y] = [frame.x_axis, frame.y_axis];
+                let axis = [
+                    x[1] * y[2] - x[2] * y[1],
+                    x[2] * y[0] - x[0] * y[2],
+                    x[0] * y[1] - x[1] * y[0],
+                ];
+                Some(A::Cylinder {
+                    origin: frame.origin,
+                    axis,
+                    radius: *radius,
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The pull-side facts of a 40 × 30 × 20 block about the origin, pulled along x from YZ: the
+/// four sides lie along the pull with every normal square to it, the two ends across it, and
+/// nothing catches. A Ø6 hole along z at x = 5 lies across the pull, off the plane, and is a
+/// hole; through the plane (x = 0) the same hole is cut through its axis. A slot through the
+/// block between x = 3 and 7 leaves its far face (x = 7, facing back at the plane) over
+/// material: an overhang. A groove across the top splits its plane in two pieces that share the
+/// plane's id. A pull with no direction is refused.
+#[test]
+fn pull_side_finds_each_face_s_facts_on_a_block() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::pull_side::{Catch, Lie, Pull, Shape};
+    all_fixes();
+    let pull = Pull {
+        origin: [0.0; 3],
+        direction: [1.0, 0.0, 0.0],
+        on_plane: 1e-9,
+        size: 54.0,
+    };
+    let block = || make_box([-20.0, -15.0, -10.0], [40.0, 30.0, 20.0]).unwrap();
+    let facts = |b: &Body| {
+        let (record, order) = b.to_record().unwrap();
+        let surfaces = analytic_surfaces(b, &record, &order);
+        b.pull_side(&order, &surfaces, &pull).unwrap().faces
+    };
+    let count = |faces: &[solidcore_ops::pull_side::FaceFacts], lie: Lie| {
+        faces.iter().filter(|f| f.lie == lie).count()
+    };
+
+    let faces = facts(&block());
+    assert_eq!(
+        (count(&faces, Lie::Along), count(&faces, Lie::Across)),
+        (4, 2),
+        "{faces:?}"
+    );
+    assert!(
+        faces
+            .iter()
+            .all(|f| f.catch == Catch::Free && f.shape == Shape::Plane),
+        "{faces:?}"
+    );
+    for f in faces.iter().filter(|f| f.lie == Lie::Along) {
+        let [lo, hi] = f.normals.unwrap();
+        assert!(
+            (lo - PI / 2.0).abs() < 1e-9 && (hi - PI / 2.0).abs() < 1e-9,
+            "{f:?}"
+        );
+    }
+    // the four sides are four planes, and the two ends two more
+    let mut planes: Vec<usize> = faces.iter().filter_map(|f| f.plane).collect();
+    planes.dedup();
+    assert_eq!(planes.len(), 6, "{faces:?}");
+
+    let hole_at = |x: f64| {
+        let hole = make_cylinder([x, 0.0, -15.0], 3.0, 30.0).unwrap();
+        boolean(block(), hole, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let faces = facts(&hole_at(5.0));
+    let holes: Vec<_> = faces
+        .iter()
+        .filter(|f| f.shape == Shape::Cylinder)
+        .collect();
+    assert!(
+        !holes.is_empty()
+            && holes
+                .iter()
+                .all(|f| f.lie == Lie::RoundAcross && f.catch == Catch::Hole),
+        "{holes:?}"
+    );
+    let faces = facts(&hole_at(0.0));
+    assert!(
+        faces
+            .iter()
+            .any(|f| f.shape == Shape::Cylinder && f.lie == Lie::CutThroughAxis),
+        "{faces:?}"
+    );
+
+    let slot = make_box([3.0, -20.0, -5.0], [4.0, 40.0, 10.0]).unwrap();
+    let b = boolean(block(), slot, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let surfaces = analytic_surfaces(&b, &record, &order);
+    let faces = facts(&b);
+    let far = surfaces.iter().position(|s| {
+        matches!(s, Some(solidcore_ops::face_surface::Analytic::Plane { normal, point }) if normal[0] < -0.99 && (point[0] - 7.0).abs() < 1e-9)
+    });
+    assert!(
+        far.is_some_and(|f| faces.get(f).is_some_and(|x| x.catch == Catch::Overhang)),
+        "{far:?} {faces:?}"
+    );
+
+    // A groove across the top (x = 3 to 7, 5 deep) splits the top plane in two: both pieces
+    // are one plane, so they share its id.
+    let groove = make_box([3.0, -20.0, 5.0], [4.0, 40.0, 10.0]).unwrap();
+    let b = boolean(block(), groove, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let surfaces = analytic_surfaces(&b, &record, &order);
+    let faces = facts(&b);
+    let tops: Vec<usize> = (0..surfaces.len())
+        .filter(|&i| {
+            matches!(surfaces.get(i), Some(Some(solidcore_ops::face_surface::Analytic::Plane { normal, point })) if normal[2] > 0.99 && (point[2] - 10.0).abs() < 1e-9)
+        })
+        .collect();
+    let ids: Vec<Option<usize>> = tops
+        .iter()
+        .map(|&i| faces.get(i).and_then(|f| f.plane))
+        .collect();
+    assert!(
+        tops.len() == 2 && ids.iter().all(|id| id.is_some() && *id == ids[0]),
+        "{tops:?} {ids:?}"
+    );
+
+    // A window 0.02 mm high through a block 10 m across: the ray starts 0.014 mm under the
+    // ceiling (x = 7), so it meets the floor (x = 6.98) 0.006 mm on, which still counts.
+    let big = || make_box([-20.0, -5000.0, -5000.0], [40.0, 10000.0, 10000.0]).unwrap();
+    let narrow = make_box([6.98, -6000.0, -5.0], [0.02, 12000.0, 10.0]).unwrap();
+    let b = boolean(big(), narrow, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let surfaces = analytic_surfaces(&b, &record, &order);
+    let wide = Pull {
+        size: 14200.0,
+        ..pull
+    };
+    let faces = b.pull_side(&order, &surfaces, &wide).unwrap().faces;
+    let ceiling = surfaces.iter().position(|s| {
+        matches!(s, Some(solidcore_ops::face_surface::Analytic::Plane { normal, point }) if normal[0] < -0.99 && (point[0] - 7.0).abs() < 1e-9)
+    });
+    assert!(
+        ceiling.is_some_and(|f| faces.get(f).is_some_and(|x| x.catch == Catch::Overhang)),
+        "{ceiling:?} {faces:?}"
+    );
+    // A window from behind the plane (x = -3) to x = 7: the ray from its ceiling meets nothing
+    // before the plane, as the window opens onto it.
+    let across = make_box([-3.0, -20.0, -5.0], [10.0, 40.0, 10.0]).unwrap();
+    let b = boolean(block(), across, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let faces = facts(&b);
+    assert!(
+        faces.iter().all(|f| f.catch != Catch::Overhang),
+        "{faces:?}"
+    );
+    // A window whose floor lies just behind the plane (x = -0.005, nearer than the 0.014 mm the
+    // ray starts under the ceiling): the ray meets the floor, but behind the plane, so the
+    // window still opens onto it.
+    let behind = make_box([-0.005, -6000.0, -5.0], [7.005, 12000.0, 10.0]).unwrap();
+    let b = boolean(big(), behind, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let surfaces = analytic_surfaces(&b, &record, &order);
+    let faces = b.pull_side(&order, &surfaces, &wide).unwrap().faces;
+    assert!(
+        faces.iter().all(|f| f.catch != Catch::Overhang),
+        "{faces:?}"
+    );
+
+    // The grooved block a million millimetres from the origin, beside the plane: the two
+    // pieces of its top are still one plane, and no two other faces share one.
+    let off = 1e6;
+    let far_block = make_box([-20.0, off - 15.0, off - 10.0], [40.0, 30.0, 20.0]).unwrap();
+    let far_groove = make_box([3.0, off - 20.0, off + 5.0], [4.0, 40.0, 10.0]).unwrap();
+    let b = boolean(far_block, far_groove, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let surfaces = analytic_surfaces(&b, &record, &order);
+    let faces = facts(&b);
+    let tops: Vec<usize> = (0..surfaces.len())
+        .filter(|&i| {
+            matches!(surfaces.get(i), Some(Some(solidcore_ops::face_surface::Analytic::Plane { normal, point })) if normal[2] > 0.99 && (point[2] - (off + 10.0)).abs() < 1e-6)
+        })
+        .collect();
+    let ids: Vec<Option<usize>> = tops
+        .iter()
+        .map(|&i| faces.get(i).and_then(|f| f.plane))
+        .collect();
+    assert!(
+        tops.len() == 2 && ids.iter().all(|id| id.is_some() && *id == ids[0]),
+        "{tops:?} {ids:?}"
+    );
+    let mut planes: Vec<Option<usize>> = faces.iter().map(|f| f.plane).collect();
+    planes.sort_unstable();
+    planes.dedup();
+    // bottom, top, the groove's floor and two walls, two ends and two sides
+    assert!(
+        planes.len() == 9 && planes.iter().all(Option::is_some),
+        "{planes:?} {faces:?}"
+    );
+
+    let b = block();
+    let (record, order) = b.to_record().unwrap();
+    let surfaces = analytic_surfaces(&b, &record, &order);
+    let none = Pull {
+        direction: [0.0; 3],
+        ..pull
+    };
+    assert!(b.pull_side(&order, &surfaces, &none).is_err());
+}
