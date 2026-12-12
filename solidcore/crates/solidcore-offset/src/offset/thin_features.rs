@@ -64,7 +64,7 @@ const MAX_DIRECTIONS: usize = 64;
 
 /// The angle within which two faces at an edge count as tangent (degrees): a tangent edge is
 /// not crossed, so a feature is never grown across a blend into the face it stands on.
-const TANGENT_DEG: f64 = 0.5;
+pub(in crate::offset) const TANGENT_DEG: f64 = 0.5;
 
 /// Whether `e` is the refusal of an offset by a feature narrower than twice the wall: a face
 /// whose offset collapses, folds, or meets its opposite face, or an edge whose offset closes

@@ -35,7 +35,7 @@ fn point(p: CPoint) -> Option<Point3> {
     (q.x.is_finite() && q.y.is_finite() && q.z.is_finite()).then_some(q)
 }
 
-fn projection(q: Point3, origin: Point3, direction: Vec3) -> (f64, f64) {
+pub(super) fn projection(q: Point3, origin: Point3, direction: Vec3) -> (f64, f64) {
     let d = direction.dot(q - origin);
     let magnitude = direction.x.abs() * (q.x.abs() + origin.x.abs())
         + direction.y.abs() * (q.y.abs() + origin.y.abs())
@@ -44,7 +44,7 @@ fn projection(q: Point3, origin: Point3, direction: Vec3) -> (f64, f64) {
     (d - rounding, d + rounding)
 }
 
-fn edge_hull(
+pub(super) fn edge_hull(
     k: &Kernel,
     b: &Brep,
     e: EdgeId,
@@ -71,7 +71,7 @@ fn edge_hull(
     Ok(true)
 }
 
-fn face_hull(
+pub(super) fn face_hull(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
