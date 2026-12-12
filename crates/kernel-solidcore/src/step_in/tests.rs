@@ -3313,8 +3313,9 @@ fn occurrences_keep_their_usage_names_and_skip_placeholders() {
 }
 
 /// A product named by a placeholder (Onshape names every product `'0'` and writes the part's
-/// own name on its shape representation) takes its shape representation's name. A product's
-/// own name stays, and so does a placeholder when the representation has no name.
+/// own name on its shape representation) takes its shape representation's name, written as a
+/// simple or a complex instance. A product's own name stays, and so does a placeholder when the
+/// representation has no name.
 #[test]
 fn a_placeholder_product_takes_its_shape_representations_name() {
     let usual = two_instance_assembly();
@@ -3328,8 +3329,18 @@ fn a_placeholder_product_takes_its_shape_representations_name() {
         assert_ne!(named, t);
         named
     };
+    // The same representation as a complex instance: its name is in the REPRESENTATION record.
+    let complex_named_shape = |t: String| {
+        let complex = t.replace(
+            "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101,#65),#20);",
+            "#60=(ADVANCED_BREP_SHAPE_REPRESENTATION()REPRESENTATION('Hinge leaf',(#101,#65),#20)SHAPE_REPRESENTATION());",
+        );
+        assert_ne!(complex, t);
+        complex
+    };
     for (text, expected) in [
         (named_shape(product_named("0")), "Hinge leaf"),
+        (complex_named_shape(product_named("0")), "Hinge leaf"),
         (named_shape(product_named("")), "Hinge leaf"),
         (named_shape(usual.clone()), "Block"),
         (product_named("0"), "0"),

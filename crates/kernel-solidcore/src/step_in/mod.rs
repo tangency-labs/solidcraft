@@ -397,16 +397,23 @@ fn context_units(ex: &Exchange, ctx: Option<u64>, cache: &mut HashMap<u64, Units
 
 /// Items and context of a representation entity.
 fn representation(e: &Entity) -> Option<(Vec<u64>, Option<u64>)> {
-    let p = if e.is_complex() {
-        e.record("REPRESENTATION")
-            .or_else(|| e.records.iter().find(|r| r.name.ends_with("REPRESENTATION") && r.params.len() >= 3).map(|r| r.params.as_slice()))?
-    } else if e.name().ends_with("REPRESENTATION") {
-        e.params()
-    } else {
-        return None;
-    };
+    let p = representation_params(e)?;
     let items = p.get(1)?.as_list()?.iter().filter_map(Param::as_ref_id).collect();
     Some((items, p.get(2).and_then(Param::as_ref_id)))
+}
+
+/// The attributes (name, items, context) of a representation entity: its own, or in a complex
+/// instance those of its `REPRESENTATION` record, which holds them whatever its subtypes are;
+/// `None` for anything else.
+fn representation_params(e: &Entity) -> Option<&[Param]> {
+    if e.is_complex() {
+        e.record("REPRESENTATION")
+            .or_else(|| e.records.iter().find(|r| r.name.ends_with("REPRESENTATION") && r.params.len() >= 3).map(|r| r.params.as_slice()))
+    } else if e.name().ends_with("REPRESENTATION") {
+        Some(e.params())
+    } else {
+        None
+    }
 }
 
 /// A placement: a column-major 4×4 matrix (columns 0–2 the images of x, y and z, column 3 the
@@ -1645,7 +1652,7 @@ impl Reader {
     /// The name of the first of `pd`'s shape representations that has a usable one.
     fn shape_name(&self, pd: u64) -> Option<String> {
         self.pd_reps.get(&pd)?.iter().find_map(|rep| {
-            let name = self.ex.get(*rep)?.params().first()?.as_str()?.trim();
+            let name = representation_params(self.ex.get(*rep)?)?.first()?.as_str()?.trim();
             usable_identifier(name).then(|| name.to_string())
         })
     }
