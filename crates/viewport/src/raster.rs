@@ -112,19 +112,19 @@ pub fn shade(n: Vec3, view_dir: Vec3, base: [f64; 3]) -> [f64; 3] {
 /// Render a scene with the camera into an RGBA canvas of `w × h` pixels.
 pub fn render(scene: &Scene, cam: &Camera, w: usize, h: usize) -> Canvas {
     let background = scene.background.unwrap_or((Rgb(236, 240, 245), Rgb(205, 212, 222)));
-    render_over(scene, cam, w, h, background, scene.background_middle)
+    render_full_canvas(scene, cam, w, h, background, scene.background_middle)
 }
 
 /// [`render`] over the `(top, bottom)` gradient, through `middle` if given, instead of the
 /// scene's own background.
-fn render_over(scene: &Scene, cam: &Camera, w: usize, h: usize, background: (Rgb, Rgb), middle: Option<Rgb>) -> Canvas {
+fn render_full_canvas(scene: &Scene, cam: &Camera, w: usize, h: usize, background: (Rgb, Rgb), middle: Option<Rgb>) -> Canvas {
     let (w, h) = (w.clamp(1, MAX_DIM), h.clamp(1, MAX_DIM));
-    raster_over::<true>(scene, cam, [w, h], 0..h, background, middle, None)
+    render_over::<true>(scene, cam, [w, h], 0..h, background, middle, None)
 }
 
 /// The same screen coverage, depth tests and section caps are used for shaded pictures and for
 /// recording which meshes contribute pixels. Coverage only renders one strip at a time.
-fn raster_over<const DRAW: bool>(
+fn render_over<const DRAW: bool>(
     scene: &Scene,
     cam: &Camera,
     [w, h]: [usize; 2],
@@ -642,8 +642,8 @@ pub fn render_png(scene: &Scene, cam: &Camera, w: usize, h: usize) -> Option<Vec
 /// Render on a transparent background: the scene drawn over black and over white, and the
 /// alpha recovered from the difference (exact for the anti-aliased edges).
 pub fn render_transparent(scene: &Scene, cam: &Camera, w: usize, h: usize) -> Canvas {
-    let black = render_over(scene, cam, w, h, (Rgb(0, 0, 0), Rgb(0, 0, 0)), None);
-    let mut out = render_over(scene, cam, w, h, (Rgb(255, 255, 255), Rgb(255, 255, 255)), None);
+    let black = render_full_canvas(scene, cam, w, h, (Rgb(0, 0, 0), Rgb(0, 0, 0)), None);
+    let mut out = render_full_canvas(scene, cam, w, h, (Rgb(255, 255, 255), Rgb(255, 255, 255)), None);
     unblend(&mut out.rgba, &black.rgba);
     out
 }

@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use super::{MAX_DIM, SS, raster_over};
+use super::{MAX_DIM, SS, render_over};
 use crate::{Camera, Rgb, Scene};
 
 /// Which output pixels a mesh contributes to in the model render.
@@ -34,7 +34,7 @@ pub fn mesh_visibility(scene: &Scene, cam: &Camera, width: usize, height: usize)
     for start in (0..height).step_by(rows_per_tile) {
         let rows = start..height.min(start + rows_per_tile);
         let mut tile = CoverageTile::new([width, height], rows.clone(), &mut stats, !scene.clip.is_empty());
-        raster_over::<false>(scene, cam, [width, height], rows, (Rgb(0, 0, 0), Rgb(0, 0, 0)), None, Some(&mut tile));
+        render_over::<false>(scene, cam, [width, height], rows, (Rgb(0, 0, 0), Rgb(0, 0, 0)), None, Some(&mut tile));
     }
     Ok(stats.into_iter().map(|item| item.visible).collect())
 }
