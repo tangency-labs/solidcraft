@@ -3316,7 +3316,7 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
     if let Some(id) = request.document_id.as_deref()
         && id != app.session.document_id
     {
-        return Err("the active document changed; nothing was closed".into());
+        return Err(close_guard_error(app, id));
     }
     if app.agent_chat.following_document && !app.preferences.agent_shared_session {
         return Err("cannot close a design tab during an assistant turn unless shared session across tabs is enabled".into());
@@ -3372,6 +3372,16 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
         param_warnings: Vec::new(),
     })
     .map_err(|e| format!("document.close: {e}"))
+}
+
+/// Why `document.close` refused a `document_id` that is not the active design's: it names another
+/// open tab (the call closes only the active one), or no open design at all.
+fn close_guard_error(app: &SolveApp, id: &str) -> String {
+    if open_sessions(app).iter().any(|s| s.document_id == id) {
+        "that document_id is an open design but not the active one; nothing was closed (document.close closes the active design: pass the design as `document` to close it behind the shown one, or show it first with document.activate)".into()
+    } else {
+        "no open design has that document_id; nothing was closed (document.list names the open designs)".into()
+    }
 }
 
 fn dirty_close_error(read_only: bool) -> String {
