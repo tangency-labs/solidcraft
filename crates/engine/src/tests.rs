@@ -14190,6 +14190,9 @@ fn tangent_cylinder_legs_join_a_half_torus() {
     run(&mut s, "solid.box", json!({"length":100,"width":50,"height":20,"corner":[-50,-50,-10],"operation":"cut"}));
     for x in [35.5, -35.5] {
         run(&mut s, "solid.cylinder", json!({"diameter":10,"height":30,"base":[x,0,0],"axis":[0,-1,0],"operation":"join"}));
+        let joined = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(joined["body_count"], 1, "leg at x={x} must join the torus");
+        assert_eq!(joined["bodies"][0]["closed"], true, "leg at x={x} must leave a closed body");
     }
     let measured = run(&mut s, "inspect.measure", json!({}));
     assert_eq!(measured["body_count"], 1);
