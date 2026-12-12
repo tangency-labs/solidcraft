@@ -1556,7 +1556,7 @@ pub fn beads_among_with_notices(
     ends: [BeadEnd; 2],
     corner: OutsideCorner,
 ) -> Result<(Brep, Vec<BeadNotice>)> {
-    beads_among_within(k, parts, joints, sizes, sagitta, spans, &[], ends, corner)
+    beads_among_within(k, parts, joints, sizes, face, spans, &[], ends, corner)
 }
 
 /// [`beads_among_with_notices`] with each joint's bead only within stretches of it (#24180
@@ -1580,7 +1580,7 @@ pub fn beads_among_within(
     parts: &mut [&mut Brep],
     joints: &[BeadJoint],
     sizes: &[ChamferSize],
-    sagitta: f64,
+    face: impl Into<BeadFace>,
     spans: &[BeadSpan],
     within: &[Option<Vec<[f64; 2]>>],
     ends: [BeadEnd; 2],
@@ -2105,8 +2105,8 @@ fn beads_together(
                     let refused = blend.fit_over(k, legs, face, params, refused)?;
                     let refused = no_leg_below_resolution(resolution, refused);
                     let refused =
-                        smallest_face_fit(k, parts, joints, sizes, i, spans, face, refused);
-                    return Err(ends_at_face_fit(k, &built, face, ends, refused));
+                        smallest_sagitta_fit(k, parts, joints, sizes, i, spans, face, refused);
+                    return Err(ends_at_sagitta_fit(k, &built, face, ends, refused));
                 }
             }
         }
