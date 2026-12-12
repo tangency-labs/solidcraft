@@ -324,7 +324,12 @@ file name (alternate data streams), reserved device names with any extension (`N
 `COM1.txt`, …) and short 8.3 names (`PROGRA~1`) are refused before any file system call, and the
 resolved path is checked again, so a link or junction that leads to a share is refused too. This
 includes a `sketch.text` font given as a file path and the font file a design's text names when
-the design is opened; installed fonts named by family still work.
+the design is opened. An installed font named by its family still works when its file is in the
+system's installed-font folders (`%WINDIR%\Fonts` and `%LOCALAPPDATA%\Microsoft\Windows\Fonts` on
+Windows, `/System/Library/Fonts`, `/Library/Fonts` and `~/Library/Fonts` on macOS, the XDG,
+`~/.fonts`, `/usr/local/share/fonts`, `/usr/share/fonts` and Flatpak host font folders on Linux).
+An agent can't read fonts found only through `SOLIDCRAFT_FONT_DIRS`, `CRAFT_FONTS_DIR`,
+Fontconfig or the Windows registry outside those folders.
 The server spells its own folders (scratch, recovery) with long names, so they work when the
 temporary folder's path has a short name (`…\NAME~1.XYZ\AppData\Local\Temp`, as Windows often
 gives when the user folder's name is long).

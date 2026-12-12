@@ -575,6 +575,22 @@ pub fn font_dirs() -> Vec<PathBuf> {
         return Vec::new();
     }
     let mut dirs = font_override_dirs();
+    dirs.extend(installed_font_folders());
+    #[cfg(target_os = "linux")]
+    dirs.push(fontconfig_source());
+    #[cfg(windows)]
+    dirs.extend(registry_font_files().iter().cloned());
+    dirs
+}
+
+/// The system's and the user's own font folders, without the folders named by
+/// `SOLIDCRAFT_FONT_DIRS` or `CRAFT_FONTS_DIR`, the fonts fontconfig or the Windows registry list one
+/// by one, or anything in the browser. An agent may read fonts in these folders (`vfs::install_checks`).
+pub fn installed_font_folders() -> Vec<PathBuf> {
+    if cfg!(target_arch = "wasm32") {
+        return Vec::new();
+    }
+    let mut dirs = Vec::new();
     let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
     if cfg!(windows) {
         dirs.push(env("WINDIR").or_else(|| env("SystemRoot")).unwrap_or_else(|| PathBuf::from("C:\\Windows")).join("Fonts"));
@@ -601,11 +617,8 @@ pub fn font_dirs() -> Vec<PathBuf> {
         {
             dirs.push(PathBuf::from("/run/host/fonts"));
             dirs.push(PathBuf::from("/run/host/user-fonts"));
-            dirs.push(fontconfig_source());
         }
     }
-    #[cfg(windows)]
-    dirs.extend(registry_font_files().iter().cloned());
     dirs
 }
 
