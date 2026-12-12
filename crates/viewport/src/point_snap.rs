@@ -10,7 +10,9 @@
 //! normal: the drag's move then goes on along that normal by the gap. Whether two faces face and
 //! overlap, and the gap, are `cad_geom::plane_geom::flush_gap`'s; this picks the pair on screen.
 
+use cad_geom::affine::row_at;
 use cad_geom::plane_geom::{FlatOutline, FlushTarget, flush_gap};
+use cad_geom::vec_geom::screen_distance;
 use cad_geom::vector::{distance_along, dot, length, unit, unit_ortho_vectors};
 use cad_values::Vec3;
 
@@ -46,7 +48,7 @@ pub struct AffineScreen {
 
 impl AffineScreen {
     fn at(&self, p: [f64; 3]) -> (f64, f64) {
-        (dot([self.x[0], self.x[1], self.x[2]], p) + self.x[3], dot([self.y[0], self.y[1], self.y[2]], p) + self.y[3])
+        (row_at(self.x, p), row_at(self.y, p))
     }
 
     /// How far a unit step along `u` moves a point on screen.
@@ -158,7 +160,7 @@ pub fn snap_points_in(
     let view = unit(view.into())?;
     // A unit step square to the view, to measure screen units per model unit.
     let side: Vec3 = unit_ortho_vectors(view, None).ok()?[1].into();
-    let dist = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1);
+    let dist = screen_distance;
     // The fixed points on screen, by x, so each moving point looks only at those in reach.
     let mut shown: Vec<((f32, f32), usize)> =
         fixed.iter().enumerate().filter(|(_, f)| f.point).filter_map(|(i, f)| Some((to_screen(f.at)?, i))).collect();
