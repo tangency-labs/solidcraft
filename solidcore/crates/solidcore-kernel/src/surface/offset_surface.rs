@@ -5099,8 +5099,22 @@ mod tests {
     #[test]
     fn issue_13610_normal_past_a_pole_the_probe_cannot_take_is_the_generic_bodys() {
         let k = &Kernel::default();
-        let inner = OffsetSurface::new(k, 0.1, Surface::from(dome_13610()), true, SS_NONE).unwrap();
-        let off = OffsetSurface::new(k, 0.1, Surface::from(inner), true, SS_NONE).unwrap();
+        let inner = OffsetSurface::new(
+            k,
+            0.1,
+            Surface::from(dome_13610()),
+            true,
+            crate::geom::extent2d::SS_NONE,
+        )
+        .unwrap();
+        let off = OffsetSurface::new(
+            k,
+            0.1,
+            Surface::from(inner),
+            true,
+            crate::geom::extent2d::SS_NONE,
+        )
+        .unwrap();
         for uv in [Point2::new(-0.5, 0.5), Point2::new(-0.5, 1.5)] {
             let want = base_evaluate_normal(k, &OffsetEval::new(&off), uv, Side::Left, Side::Left);
             let got = off.evaluate_normal(k, uv, Side::Left, Side::Left);
