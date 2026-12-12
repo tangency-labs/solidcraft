@@ -1720,6 +1720,42 @@ fn fit_curves_to_a_mesh_section() {
     assert!(s.execute("sketch.fit_curves_to_section", &json!({"body": "nope"})).is_err());
 }
 
+/// Fit Curves to Section takes a part's further placement by the name the world gives it, as
+/// Intersect does, and fits that placement's section. A 30 x 20 x 10 box in a part, placed again
+/// 50 mm up: the plane z = 55 crosses only the second placement, in a 30 x 20 rectangle. The name
+/// used to be refused ("no body `Body1 (Part:2)`").
+#[test]
+fn fit_curves_to_the_section_of_a_further_placement() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 0, 50]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 55}));
+    let r = run(&mut s, "sketch.fit_curves_to_section", json!({"body": "Body1 (Part:2)"}));
+    assert_eq!(r["curves"].as_array().unwrap().len(), 4, "{r}");
+    let si = inspect(&mut s);
+    assert!(si["links"].as_array().unwrap().is_empty(), "{si}");
+    let mut corners: Vec<[i64; 2]> = si["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["id"] != "origin")
+        .map(|p| [p["at"][0].as_f64().unwrap().round() as i64, p["at"][1].as_f64().unwrap().round() as i64])
+        .collect();
+    corners.sort();
+    corners.dedup();
+    assert_eq!(corners, [[0, 0], [0, 20], [30, 0], [30, 20]], "{si}");
+    run(&mut s, "sketch.finish", json!({}));
+    // A move not yet captured counts too: the first placement moved up to z = 100, uncaptured,
+    // is fitted where it is shown, on the plane z = 105.
+    let first = s.doc.occurrences.iter().map(|o| o.id).min().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": first, "translate": [0, 0, 100], "capture": false}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 105}));
+    let r = run(&mut s, "sketch.fit_curves_to_section", json!({"body": "Body1"}));
+    assert_eq!(r["curves"].as_array().unwrap().len(), 4, "{r}");
+}
+
 /// A 60 x 40 x 12 mm plate with its four upright edges rounded (radius 10), a boss of radius 12
 /// on it up to z = 30, a bore of radius 7 through both and two bolt holes of radius 3: the body
 /// `Mount`.
