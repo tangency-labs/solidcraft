@@ -8750,8 +8750,8 @@ Shape { geometry Box { size 2 2 2 } }",
 
     /// A design saved by another build while a 3D sketch's wire solve failed (`report.wires.ok`
     /// not `true`) re-solves that 3D sketch and rebuilds downstream features on open (both in a
-    /// window's background rebuild and in a scripted open), even though sketches carry an empty
-    /// kernel result tag (`results: {}`).
+    /// window's background rebuild and in a scripted open): 0.62.0 saved its sketches with an
+    /// empty tag (`results: {}`), which names no sketch solve, so they are solved again.
     #[test]
     fn a_design_saved_with_a_failing_3d_wire_report_resolves_on_open() {
         use solidcraft_geom::Vec3Geom as _;
@@ -8851,9 +8851,15 @@ Shape { geometry Box { size 2 2 2 } }",
                 }
             }
         }
+        // 0.62.0 saved every sketch with an empty tag: its sketches named no sketch solve.
+        let sketches: Vec<u64> =
+            s.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })).map(|f| f.id).collect();
         for feat in saved.records["features"].as_array_mut().unwrap() {
             if feat["id"].as_u64() == Some(route) {
                 feat["warning"] = json!("the 3D sketch constraints conflict (k5)");
+            }
+            if feat["id"].as_u64().is_some_and(|id| sketches.contains(&id)) {
+                feat["results"] = json!({});
             }
         }
         let path = with_stale_model(dir.path(), "failed-3d-wires.sc", &s.doc, &saved);
