@@ -2154,14 +2154,8 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     // the bodies of every one of them, as Show/Hide does; otherwise this component's.
     let picked = &app.tree.picked_components;
     let several = id != 0 && picked.len() > 1 && picked.contains(&id);
-    let mut selected_bodies: Vec<String> = Vec::new();
-    for c in if several { picked.clone() } else { vec![id] } {
-        for body in component_bodies(app, c) {
-            if !selected_bodies.contains(&body) {
-                selected_bodies.push(body);
-            }
-        }
-    }
+    // Show/Hide's list reaches every placement of each picked component; this one's alone is `bodies`.
+    let selected_bodies = if several { visibility_bodies.clone() } else { bodies.clone() };
     let selected_names = json!(selected_bodies);
     let has_selected_bodies = !selected_bodies.is_empty();
     // The clipboard: Copy takes the selection (the row right-clicked); Paste puts what was copied

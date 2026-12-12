@@ -997,6 +997,19 @@ fn component_material_and_export_take_every_picked_component() {
     let (both, own) = (json!({"bodies": ["Base", "Lid"]}), json!({"bodies": ["Pin"]}));
     let own_export = json!({"bodies": ["Pin"], "component": ids[2]});
     assert_eq!(seen, [both.clone(), both.clone(), both.clone(), both, own.clone(), own_export, own.clone(), own]);
+
+    // Base placed a second time: the picked rows take the bodies of that placement too, as
+    // Show/Hide does, so none is left out of the exported file.
+    let base = app.session.doc.components.iter().find(|c| c.id == ids[0]).unwrap().name.clone();
+    app.run("occurrence.copy", json!({"component": base, "translate": [0, 30, 0]})).unwrap();
+    app.tree.picked_components = ids[..2].to_vec();
+    let shown = crate::browser::selected_component_bodies(&app, ids[0]);
+    assert!(shown.len() > 2, "{shown:?}");
+    let menu = context_menu::entries(&app, &Target::Component { id: ids[0] });
+    for id in ["ui.material", "ui.export", "ui.saveMesh", "ui.sendToSlicer"] {
+        let item = menu.iter().flat_map(|i| std::iter::once(i).chain(&i.children)).find(|i| i.id == id).unwrap();
+        assert_eq!(item.params.as_ref().unwrap()["bodies"], json!(shown), "{id}");
+    }
 }
 
 /// #27732: New Group on a component's menu makes a group for that component's bodies; no group
