@@ -1,0 +1,9 @@
+{
+ "why": "body 0: check: 3 failed: SmFace::Test #34 Face has partially Coincident Edges: Face has partially Coincident Edges. [owner SmFace]",
+ "distance": {
+  "body_count": 0.0,
+  "built": 0.0,
+  "valid": 1.0,
+  "volume": 0.0
+ }
+}

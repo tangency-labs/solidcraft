@@ -1,0 +1,12 @@
+{
+ "why": "faces 8 (want 10); edges 18 (want 24); vertices 12 (want 16)",
+ "distance": {
+  "body_count": 0.0,
+  "built": 0.0,
+  "edges": 6.0,
+  "faces": 2.0,
+  "valid": 0.0,
+  "vertices": 4.0,
+  "volume": 0.0
+ }
+}

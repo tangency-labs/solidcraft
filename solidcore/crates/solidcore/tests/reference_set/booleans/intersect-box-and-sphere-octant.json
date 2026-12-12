@@ -1,0 +1,78 @@
+{
+ "case": "intersect-box-and-sphere-octant",
+ "family": "booleans",
+ "what": "a 20 cube at the origin meets a sphere of radius 10 about its corner: a sphere's octant",
+ "derivation": [
+  "V = (4/3 pi r^3) / 8 = 523.598776",
+  "A = 4 pi r^2 / 8 + 3 quarter discs pi r^2 / 4 = 392.699082",
+  "F = 1 sphere piece + 3 quarter discs; E = 3 arcs + 3 lines; V = the corner + 3 on the axes (one the sphere's pole)"
+ ],
+ "cross_check": "Euler-Poincare: V - E + F - R = 4 - 6 + 4 - 0 = 2 = 2 (S - G) = 2 (1 - 0)",
+ "calls": [
+  {
+   "op": "make_box",
+   "inputs": [],
+   "params": {
+    "origin": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     20,
+     20,
+     20
+    ]
+   },
+   "outputs": [
+    "a"
+   ]
+  },
+  {
+   "op": "make_sphere",
+   "inputs": [],
+   "params": {
+    "center": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "radius": 10.0
+   },
+   "outputs": [
+    "b"
+   ]
+  },
+  {
+   "op": "boolean",
+   "inputs": [
+    "a",
+    "b"
+   ],
+   "params": {
+    "op": "intersect"
+   },
+   "outputs": [
+    "c"
+   ]
+  }
+ ],
+ "result": [
+  {
+   "made": "c"
+  }
+ ],
+ "expected": {
+  "body_count": 1,
+  "volume_mm3": 523.598776,
+  "area_mm2": 392.699082,
+  "faces": 4,
+  "edges": 6,
+  "vertices": 4,
+  "genus": 0,
+  "source": "analytic",
+  "tolerance": {
+   "rel": 1e-06
+  }
+ }
+}

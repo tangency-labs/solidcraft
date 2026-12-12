@@ -1,0 +1,83 @@
+{
+ "case": "union-boxes-overlapping-flush-top-and-bottom",
+ "family": "booleans",
+ "what": "a 40 x 30 x 20 box joined to a 20 x 20 x 20 box overlapping it by 10, both from z 0 to 20",
+ "derivation": [
+  "V = 24000 + 8000 - 10 * 20 * 20 = 28000",
+  "footprint: 1200 + 400 - 200 = 1400, its outline (0,0) (40,0) (40,5) (50,5) (50,25) (40,25) (40,30) (0,30): perimeter 160",
+  "A = 2 * 1400 + 160 * 20 = 6000",
+  "F = top + bottom (coplanar faces merged) + 8 sides; E = 8 + 8 + 8; V = 16"
+ ],
+ "cross_check": "Euler-Poincare: V - E + F - R = 16 - 24 + 10 - 0 = 2 = 2 (S - G) = 2 (1 - 0)",
+ "calls": [
+  {
+   "op": "make_box",
+   "inputs": [],
+   "params": {
+    "origin": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     40,
+     30,
+     20
+    ]
+   },
+   "outputs": [
+    "a"
+   ]
+  },
+  {
+   "op": "make_box",
+   "inputs": [],
+   "params": {
+    "origin": [
+     30,
+     5,
+     0
+    ],
+    "size": [
+     20,
+     20,
+     20
+    ]
+   },
+   "outputs": [
+    "b"
+   ]
+  },
+  {
+   "op": "boolean",
+   "inputs": [
+    "a",
+    "b"
+   ],
+   "params": {
+    "op": "union"
+   },
+   "outputs": [
+    "c"
+   ]
+  }
+ ],
+ "result": [
+  {
+   "made": "c"
+  }
+ ],
+ "expected": {
+  "body_count": 1,
+  "volume_mm3": 28000.0,
+  "area_mm2": 6000.0,
+  "faces": 10,
+  "edges": 24,
+  "vertices": 16,
+  "genus": 0,
+  "source": "analytic",
+  "tolerance": {
+   "rel": 1e-06
+  }
+ }
+}

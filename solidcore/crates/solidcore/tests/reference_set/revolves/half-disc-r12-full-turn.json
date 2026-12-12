@@ -1,0 +1,91 @@
+{
+ "case": "half-disc-r12-full-turn",
+ "family": "revolves",
+ "what": "a half disc on the axis revolved a full turn: a sphere",
+ "derivation": [
+  "Pappus: V = 2 pi (4 r / 3 pi) (pi r^2 / 2) = 4/3 pi r^3 = 7238.229474",
+  "A = 2 pi (2 r / pi) (pi r) = 4 pi r^2 = 1809.557368",
+  "F = 1 sphere (the line on the axis sweeps nothing); E = 1 seam; V = 2 poles",
+  "Topology as the B-rep writes it (solidcore docs/validity-and-tolerances.md section 6): a closed curve is one edge with one vertex, a face across its closed surface's seam carries one seam edge, a pole is a vertex; a plane has no seam."
+ ],
+ "cross_check": "Euler-Poincare: V - E + F - R = 2 - 1 + 1 - 0 = 2 = 2 (S - G) = 2 (1 - 0)",
+ "calls": [
+  {
+   "op": "revolve",
+   "inputs": [],
+   "params": {
+    "profile": [
+     {
+      "arc": {
+       "center": [
+        0.0,
+        0.0,
+        0.0
+       ],
+       "axis": [
+        0.0,
+        -1.0,
+        0.0
+       ],
+       "reference": [
+        0.0,
+        0.0,
+        -1.0
+       ],
+       "radius": 12.0,
+       "start": 0.0,
+       "end": 3.141592653589793
+      }
+     },
+     {
+      "line": {
+       "start": [
+        0.0,
+        0.0,
+        12.0
+       ],
+       "end": [
+        0.0,
+        0.0,
+        -12.0
+       ]
+      }
+     }
+    ],
+    "origin": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "angle": 6.283185307179586,
+    "cap": true
+   },
+   "outputs": [
+    "b1"
+   ]
+  }
+ ],
+ "result": [
+  {
+   "made": "b1"
+  }
+ ],
+ "expected": {
+  "body_count": 1,
+  "volume_mm3": 7238.229474,
+  "area_mm2": 1809.557368,
+  "faces": 1,
+  "edges": 1,
+  "vertices": 2,
+  "genus": 0,
+  "source": "analytic",
+  "tolerance": {
+   "rel": 1e-06
+  }
+ }
+}

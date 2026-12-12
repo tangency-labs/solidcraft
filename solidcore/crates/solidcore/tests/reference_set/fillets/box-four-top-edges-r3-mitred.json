@@ -1,0 +1,93 @@
+{
+ "case": "box-four-top-edges-r3-mitred",
+ "family": "fillets",
+ "what": "the four top edges of a 40 x 30 x 20 box rounded, radius 3, the vertical edges left sharp: the rounds meet in mitres",
+ "derivation": [
+  "Each round removes (1 - pi/4) r^2 per unit length; at a corner the two rounds' removed prisms overlap in a region whose slice at depth t below the top is a square of side a(t) = r - sqrt(r^2 - (r - t)^2)",
+  "overlap = integral_0^r a^2 dt = r^3 (5/3 - pi/2) = 2.588499177 per corner",
+  "V = 24000 - (1 - pi/4) r^2 * 140 + 4 * overlap = 23739.955683",
+  "Each round is a quarter cylinder cut by 45 degree mitre planes at both ends: area r (pi/2) L - pi r^2 + 2 r^2",
+  "A = (40 - 2r)(30 - 2r) top + 1200 bottom + 2 (40 + 30)(20 - r) sides + r (pi/2) 140 + 4 (2 - pi) r^2 = 5014.637122",
+  "F = 6 + 4 rounds; V = 4 bottom + per top corner 2 (where the mitre meets the sharp edge and the top) = 12; E = 4 bottom + 4 vertical + 4 side tangents + 4 top tangents + 4 mitres = 20"
+ ],
+ "cross_check": "Euler-Poincare: V - E + F - R = 12 - 20 + 10 - 0 = 2 = 2 (S - G) = 2 (1 - 0)",
+ "calls": [
+  {
+   "op": "make_box",
+   "inputs": [],
+   "params": {
+    "origin": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     40,
+     30,
+     20
+    ]
+   },
+   "outputs": [
+    "a"
+   ]
+  },
+  {
+   "op": "blend_dropping",
+   "inputs": [
+    "a"
+   ],
+   "params": {
+    "kind": "round",
+    "sizes": [
+     3.0
+    ],
+    "turn": "mitre",
+    "edges": {
+     "through": [
+      [
+       20.0,
+       0.0,
+       20.0
+      ],
+      [
+       40.0,
+       15.0,
+       20.0
+      ],
+      [
+       20.0,
+       30.0,
+       20.0
+      ],
+      [
+       0.0,
+       15.0,
+       20.0
+      ]
+     ]
+    }
+   },
+   "outputs": [
+    "b"
+   ]
+  }
+ ],
+ "result": [
+  {
+   "made": "b"
+  }
+ ],
+ "expected": {
+  "body_count": 1,
+  "volume_mm3": 23739.955683,
+  "area_mm2": 5014.637122,
+  "faces": 10,
+  "edges": 20,
+  "vertices": 12,
+  "genus": 0,
+  "source": "analytic",
+  "tolerance": {
+   "rel": 0.0001
+  }
+ }
+}

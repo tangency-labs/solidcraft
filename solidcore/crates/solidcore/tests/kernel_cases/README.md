@@ -107,6 +107,63 @@ cargo test --release -p solidcore-ops --test kernel_cases -- --ignored --nocaptu
 
 replays every entry through `solidcore-ops`' public operations, with SolidCraft's fixes (every flag on, as SolidCraft's `fixes()`; built in tests by `tests/support/solidcraft_fixes.rs`), and grades it against its `rig` values (a hand-written entry, against `expected`): the bodies' count, their face, edge and vertex counts against the records' (`outcome.raw_counts`; the rig's merge faces across analytic surfaces) exactly, the volume within `expected.tolerance` (the rig's relative 1e-3 where none is given), and every refusal where the rig's trace has one. It prints, per area, pass, fail, unsupported (not the kernel's alone, rated unsupported by the rig, or not carried by the conversion yet), unported (an operation `solidcore-ops` doesn't have yet, named) and known-failing, and fails on a case that fails, a listed case whose result moves from the rig's (fixed, or failing differently: shrink the list), or a hang. The test is `#[ignore]`d, so the workspace run skips it; run it with `--ignored`. Environment: `KERNEL_CASES_AREA` (comma-separated areas, `ladder` taking every tier: the CI shards), `KERNEL_CASES_CASE` (a substring of the case's path), `KERNEL_CASES_TIMEOUT_S` (180 by default), `KERNEL_CASES_REPORT` (a file for the table) and `KERNEL_CASES_REPORT_ONLY` (report without failing).
 
+## The reference set
+
+The reference set is the kernel's cases whose right answer is known without running a kernel: volume, area, face, edge and vertex counts and validity, each from a closed form or an independent cross-check, with a tolerance. Every case runs at once on every thread, and the whole set must finish in under 60 s. CI runs it on every pull request that touches `solidcore/` (`ci.yml`, SolidCore checks (kernel rig), step "Reference set"). It is the gate for "is the kernel right", where the nightly results check (`crates/goldens`) only asks "did anything move".
+
+```sh
+cargo test --profile goldens -p solidcore-ops --test kernel_cases -- --ignored --exact reference_set::reference_set --nocapture
+```
+
+It has two kinds of case:
+- **Its own cases**, `../reference_set/<family>/<case>.json`: primitives, revolves (Pappus), sweeps (Pappus), booleans, fillets, shells and threads, each made from nothing by its calls.
+- **Corpus cases**, listed in `../reference_set/from_rig.txt` (`<area>/<case>`, one per line): entries here whose `expected.source` is `analytic`, whose result is the kernel's alone (`expressible`), that end in a body, and that run in under 2 s. They are graded against `expected`, never against `rig` (the rig's values are a kernel's output).
+
+The runner, `crates/solidcore-ops/tests/reference_set/mod.rs`, measures how far each case is from each target. A met target is at distance 0.
+- `built`: 1 when the case refused or failed before its result.
+- `body_count`, `faces`, `edges`, `vertices`, `shells`: how far the count lies outside the expected count or `[min, max]` range. Counts are the record's (`to_record`).
+- `volume`, `area`: the relative error, or 0 when within `expected.tolerance.rel` (default 1e-3). A range is not widened by the tolerance.
+- `valid`: 1 unless every body passes the kernel's full check (`CheckLevel::All`) and, unless `expected.valid` is `false`, is one closed solid facing out (`check_solid`).
+- `euler`: when the case gives `genus`, how far `V - E + F - R` is from `2 (S - G)`. `R` is the loops past each face's first; `S` is the shells.
+
+A case passes when every distance is 0.
+
+### Known failing: distance, not just failure
+
+`../reference_set_known_failing/<id>.json` lists each case that misses a target today: `{"why": ..., "distance": {target: value}}`. The `<id>` is `<family>/<case>` for the set's own cases and `rig/<area>/<case>` for corpus cases. The test fails when:
+- a case that is not listed misses a target (a regression);
+- a listed case is further from any target than its file says: a count larger, a relative error more than 0.1% larger, a case that built now refused;
+- a listed case is closer to a target than its file says (a count smaller, a relative error at least 10% smaller, a refusal that now builds), or passes. This is progress: record it in the same pull request. `REFERENCE_SET_RECORD=1` rewrites the files from the run, deleting those of cases that pass and keeping each `why`;
+- a file names a case the set does not have;
+- the set takes 60 s or more, wall clock.
+
+`REFERENCE_SET_CASE=<substring>` runs only the cases whose id contains it, with no time limit and no list checks. `REFERENCE_SET_JOBS` sets the threads (default: all of them). `REFERENCE_SET_REPORT` writes the table to a file. The report gives pass, known failing and failing per family, the slowest cases, and every missing case's distances.
+
+### Adding a case to the reference set
+
+1. **Derive the answer first, by hand.** Write down the closed form for the volume and the area: Pappus for revolves and sweeps along lines and arcs, the Steiner formula for rounded boxes, `V = theta rbar A` for screw sweeps, inclusion and exclusion for booleans. Write down the counts from the construction. A closed curve is one edge with one vertex, a face across a closed surface's seam carries one seam edge, a pole is a vertex, and a plane has no seam (`docs/validity-and-tolerances.md` §6). Where a count has two legitimate layouts, give the range and name both. Check the counts with Euler-Poincaré and give `genus`. Where no closed form exists, give an independent cross-check, such as a quadrature of the exact integrand (the threads' flank areas). **Never take a value from a kernel's output, solidcore's included**, and never from commercial CAD.
+2. **Write the case**, `../reference_set/<family>/<case>.json`:
+   ```json
+   {
+    "case": "box-one-edge-r4",
+    "family": "fillets",
+    "what": "one 40 long top edge of a 40 x 30 x 20 box rounded, radius 4",
+    "derivation": ["V = 24000 - (1 - pi/4) r^2 L = ...", "A = ...", "F = 7, E = 15, V = 10"],
+    "cross_check": "Euler-Poincare: V - E + F - R = 10 - 15 + 7 - 0 = 2 = 2 (S - G) = 2 (1 - 0)",
+    "calls": [{"op": "make_box", "inputs": [], "params": {"origin": [0, 0, 0], "size": [40, 30, 20]}, "outputs": ["a"]},
+              {"op": "blend_dropping", "inputs": ["a"], "params": {"kind": "round", "sizes": [4.0], "turn": "mitre", "edges": {"through": [[20, 0, 20]]}}, "outputs": ["b"]}],
+    "result": [{"made": "b"}],
+    "expected": {"source": "analytic", "body_count": 1, "volume_mm3": 23862.6548, "area_mm2": 5124.4602,
+                 "faces": 7, "edges": 15, "vertices": 10, "genus": 0, "tolerance": {"rel": 1e-4}}
+   }
+   ```
+   The calls are the corpus's (`calls` in [An entry](#an-entry)), plus the primitives `make_box`, `make_cylinder`, `make_cone`, `make_torus` and `make_sphere`. A case has no operand records: every body is made by a call. Picks are geometric, never record indices. An edge is picked by a point inside it (`{"through": [p, …]}`, the one edge within 1e-6 mm), a face by a point inside it (`{"at": [p, …]}`). `derivation` is required, and at least three of volume, area and the counts are graded.
+3. **Choose the tolerance before you run it.** Use relative 1e-6 for bodies of exact planes, cylinders, cones, spheres and tori, and 1e-4 for fitted surfaces (blends, swept walls, threads). Never choose it to fit a result.
+4. **Run it**, with `REFERENCE_SET_CASE=<case>`. If it misses a target, first look for a mistake in the derivation, the construction or the convention, without reading the kernel's numbers. Then list it as known failing (`REFERENCE_SET_RECORD=1`, and write its `why`) and file the kernel issue. Never change an expected value to the kernel's.
+5. **Keep it fast.** Each case runs in under 2 s on the CI runner (the report lists every case of 1 s or more). A slower case stays in the rig, not here: the whole set has 60 s, and is meant to take seconds.
+
+A corpus case joins by its line in `from_rig.txt`. Its `expected` must already be worked out by hand (`source: analytic`).
+
 ## Updating
 
 Re-export SolidCraft's cases at the new pin and replace their entries in one pull request, keeping the cases added here. The SolidCraft and solidcore commits are in `manifest.json`.

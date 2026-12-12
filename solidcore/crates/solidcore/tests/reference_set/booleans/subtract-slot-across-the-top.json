@@ -1,0 +1,82 @@
+{
+ "case": "subtract-slot-across-the-top",
+ "family": "booleans",
+ "what": "a 10 wide, 5 deep slot cut across the top of a 40 x 30 x 20 box (the tool overhangs both sides)",
+ "derivation": [
+  "V = 24000 - 10 * 30 * 5 = 22500",
+  "A = 5200 - 300 (top) + 300 (slot floor) + 2 * 5 * 30 (slot walls) - 2 * 10 * 5 (the notches in front and back) = 5400",
+  "F = bottom + 4 sides + 2 top pieces + floor + 2 walls = 10; V = 8 + 4 notch corners on front and back = 16; E = V + F - 2 = 24"
+ ],
+ "cross_check": "Euler-Poincare: V - E + F - R = 16 - 24 + 10 - 0 = 2 = 2 (S - G) = 2 (1 - 0)",
+ "calls": [
+  {
+   "op": "make_box",
+   "inputs": [],
+   "params": {
+    "origin": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     40,
+     30,
+     20
+    ]
+   },
+   "outputs": [
+    "a"
+   ]
+  },
+  {
+   "op": "make_box",
+   "inputs": [],
+   "params": {
+    "origin": [
+     15,
+     -1,
+     15
+    ],
+    "size": [
+     10,
+     32,
+     6
+    ]
+   },
+   "outputs": [
+    "b"
+   ]
+  },
+  {
+   "op": "boolean",
+   "inputs": [
+    "a",
+    "b"
+   ],
+   "params": {
+    "op": "subtract"
+   },
+   "outputs": [
+    "c"
+   ]
+  }
+ ],
+ "result": [
+  {
+   "made": "c"
+  }
+ ],
+ "expected": {
+  "body_count": 1,
+  "volume_mm3": 22500.0,
+  "area_mm2": 5400.0,
+  "faces": 10,
+  "edges": 24,
+  "vertices": 16,
+  "genus": 0,
+  "source": "analytic",
+  "tolerance": {
+   "rel": 1e-06
+  }
+ }
+}

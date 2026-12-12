@@ -1,0 +1,110 @@
+{
+ "case": "trapezoid-pitch-4-two-turns",
+ "family": "threads",
+ "what": "a trapezoidal section (base 2 on radius 8, crest 1 at radius 9.5), 2 turns of pitch 4",
+ "derivation": [
+  "profile area 2.250000000 (shoelace), centroid radius 8.666666667",
+  "a screw motion keeps volume: V = theta rbar A with theta = 2 pi turns = 12.566370614: V = 245.044227",
+  "each profile edge (r(s), z(s)) sweeps a screw surface of area theta * integral_0^1 sqrt(r'^2 (r^2 + c^2) + z'^2 r^2) ds, c = pitch / 2 pi (a cylinder's band: 2 pi r h turns)",
+  "walls by Simpson's rule (20000 panels) 668.982354 + 2 end caps 4.500000: A = 673.482354",
+  "F = 4 walls in half turns (4 each, the screw sweep's layout) + 2 caps = 18"
+ ],
+ "calls": [
+  {
+   "op": "screw_sweep",
+   "inputs": [],
+   "params": {
+    "profile": [
+     {
+      "line": {
+       "start": [
+        8.0,
+        0.0,
+        0.0
+       ],
+       "end": [
+        9.5,
+        0.0,
+        0.5
+       ]
+      }
+     },
+     {
+      "line": {
+       "start": [
+        9.5,
+        0.0,
+        0.5
+       ],
+       "end": [
+        9.5,
+        0.0,
+        1.5
+       ]
+      }
+     },
+     {
+      "line": {
+       "start": [
+        9.5,
+        0.0,
+        1.5
+       ],
+       "end": [
+        8.0,
+        0.0,
+        2.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "start": [
+        8.0,
+        0.0,
+        2.0
+       ],
+       "end": [
+        8.0,
+        0.0,
+        0.0
+       ]
+      }
+     }
+    ],
+    "origin": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "pitch": 4.0,
+    "turns": 2.0,
+    "tolerance": 1e-05
+   },
+   "outputs": [
+    "b1"
+   ]
+  }
+ ],
+ "result": [
+  {
+   "made": "b1"
+  }
+ ],
+ "expected": {
+  "body_count": 1,
+  "volume_mm3": 245.044227,
+  "area_mm2": 673.482354,
+  "faces": 18,
+  "genus": 0,
+  "source": "analytic",
+  "tolerance": {
+   "rel": 0.0001
+  }
+ }
+}

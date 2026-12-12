@@ -1,0 +1,9 @@
+{
+ "why": "body 0: check: 4 failed: SmTrimmingTools::Test #1 UVEdge/UVEdge Gap: too large U Dir gap between loop Edge endPoints that are not on a singularity (offset=1.0000363, tolerance=   0.1) [owner SmLoop]; body 0: not a closed outward solid: the body is not a closed solid facing out: its pointer check fails",
+ "distance": {
+  "body_count": 0.0,
+  "built": 0.0,
+  "valid": 1.0,
+  "volume": 0.0
+ }
+}

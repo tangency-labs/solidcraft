@@ -1,0 +1,96 @@
+{
+ "case": "vee-60deg-pitch-1-5-three-turns",
+ "family": "threads",
+ "what": "a 60 degree vee section 1 high on radius 5, 3 turns of pitch 1.5",
+ "derivation": [
+  "profile area 0.433012702 (shoelace), centroid radius 5.288675135",
+  "a screw motion keeps volume: V = theta rbar A with theta = 2 pi turns = 18.849555922: V = 43.166680",
+  "each profile edge (r(s), z(s)) sweeps a screw surface of area theta * integral_0^1 sqrt(r'^2 (r^2 + c^2) + z'^2 r^2) ds, c = pitch / 2 pi (a cylinder's band: 2 pi r h turns)",
+  "walls by Simpson's rule (20000 panels) 299.216095 + 2 end caps 0.866025: A = 300.082121",
+  "F = 3 walls in half turns (6 each, the screw sweep's layout) + 2 caps = 20"
+ ],
+ "calls": [
+  {
+   "op": "screw_sweep",
+   "inputs": [],
+   "params": {
+    "profile": [
+     {
+      "line": {
+       "start": [
+        5.0,
+        0.0,
+        0.0
+       ],
+       "end": [
+        5.866025403784438,
+        0.0,
+        0.5
+       ]
+      }
+     },
+     {
+      "line": {
+       "start": [
+        5.866025403784438,
+        0.0,
+        0.5
+       ],
+       "end": [
+        5.0,
+        0.0,
+        1.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "start": [
+        5.0,
+        0.0,
+        1.0
+       ],
+       "end": [
+        5.0,
+        0.0,
+        0.0
+       ]
+      }
+     }
+    ],
+    "origin": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "pitch": 1.5,
+    "turns": 3.0,
+    "tolerance": 1e-05
+   },
+   "outputs": [
+    "b1"
+   ]
+  }
+ ],
+ "result": [
+  {
+   "made": "b1"
+  }
+ ],
+ "expected": {
+  "body_count": 1,
+  "volume_mm3": 43.16668,
+  "area_mm2": 300.082121,
+  "faces": 20,
+  "genus": 0,
+  "source": "analytic",
+  "tolerance": {
+   "rel": 0.0001
+  }
+ }
+}

@@ -1,0 +1,67 @@
+{
+ "case": "box-closed-wall-2",
+ "family": "shells",
+ "what": "a 40 x 30 x 20 box hollowed with a wall of 2 and no opening: a sealed void",
+ "derivation": [
+  "V = 24000 - 36 * 26 * 16 = 9024",
+  "A = 5200 + 2 (36 * 26 + 26 * 16 + 36 * 16) = 9056",
+  "F = 6 + 6, E = 12 + 12, V = 8 + 8, in 2 shells"
+ ],
+ "cross_check": "Euler-Poincare: V - E + F - R = 16 - 24 + 12 - 0 = 4 = 2 (S - G) = 2 (2 - 0)",
+ "calls": [
+  {
+   "op": "make_box",
+   "inputs": [],
+   "params": {
+    "origin": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     40,
+     30,
+     20
+    ]
+   },
+   "outputs": [
+    "a"
+   ]
+  },
+  {
+   "op": "shell",
+   "inputs": [
+    "a"
+   ],
+   "params": {
+    "open_faces": {
+     "kind": "face",
+     "picked": []
+    },
+    "thickness": -2.0
+   },
+   "outputs": [
+    "b"
+   ]
+  }
+ ],
+ "result": [
+  {
+   "made": "b"
+  }
+ ],
+ "expected": {
+  "body_count": 1,
+  "volume_mm3": 9024.0,
+  "area_mm2": 9056.0,
+  "faces": 12,
+  "edges": 24,
+  "vertices": 16,
+  "shells": 2,
+  "genus": 0,
+  "source": "analytic",
+  "tolerance": {
+   "rel": 1e-06
+  }
+ }
+}
