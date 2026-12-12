@@ -1589,6 +1589,56 @@ fn dimension_tool_dimensions_the_angle_between_two_edges() {
     assert!((number(&read["value"]) - 90.0).abs() < 1e-6, "{read}");
 }
 
+/// A sheet metal plate on A3 (#19754): rule T2 (2 mm, K-factor 0.5, inner radius 1 mm), 100 x 60
+/// with a Ø10 cut-out at (30, 35) and a 20 mm flange bent up along y = 0, its flat pattern view at
+/// 1:1 centred at (200, 150), with the drawing workspace open and the Dimension tool on. On paper the
+/// flat's free edge is at y = 111.43, its bend line at y = 130.00 (the flat's own y + 128.57) and the
+/// cut-out a circle of radius 5 about (180, 163.57).
+fn flat_plate_dimensioning() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    let rule = json!({"name": "T2", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "gap": "0.5 mm", "active": true});
+    h.app.run("sheet.manage_rules", rule).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [30, 35], "radius": 5})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sheet.flange", json!({"sketch": "Base", "body_name": "Plate"})).unwrap();
+    h.app.run("sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20})).unwrap();
+    h.app.run("drawing.create", json!({"first_sheet_paper": {"size": {"standard": "a3"}, "orientation": "landscape", "dpi": 300}})).unwrap();
+    h.app.run("drawing.view.flat", json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [200, 150]})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    h
+}
+
+/// On a flat pattern view the tool picks the flat's own lines (#19754): the flange's free edge and
+/// its bend line give the distance between them, square across; the cut-out gives its Ø10.
+#[test]
+fn dimension_tool_dimensions_a_flat_pattern() {
+    let mut h = flat_plate_dimensioning();
+    let ids = |h: &Harness| -> Vec<u64> { h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect() };
+    let before = ids(&h);
+    click_paper(&mut h, 200.0, 111.43);
+    click_paper(&mut h, 220.0, 130.0);
+    use crate::drawing_workspace::dimension::{Shape, picked_shapes};
+    assert!(matches!(picked_shapes(&h.app)[..], [Shape::Straight(_), Shape::Straight(_)]), "{:?}", picked_shapes(&h.app));
+    click_paper(&mut h, 270.0, 120.0);
+    let read = added_dimension(&mut h, &before);
+    let kind = &read["record"]["kind"]["flat_distance"];
+    assert!(kind["a"]["edge"].is_object() && kind["b"]["bend"].is_object(), "{read}");
+    assert!((number(&read["value"]) - 18.570796327).abs() < 1e-6, "{read}");
+    let before = ids(&h);
+    click_paper(&mut h, 185.0, 163.57);
+    assert!(matches!(picked_shapes(&h.app)[..], [Shape::Round(_)]), "{:?}", picked_shapes(&h.app));
+    click_paper(&mut h, 200.0, 180.0);
+    let read = added_dimension(&mut h, &before);
+    assert_eq!(read["text"], "Ø10.00", "{read}");
+}
+
 /// One round edge dimensions its size: the hole's rim, a whole circle, reads Ø12, its text where
 /// the click placed it.
 #[test]
