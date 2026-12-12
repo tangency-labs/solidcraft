@@ -1517,7 +1517,7 @@ pub const MAX_TRIANGLES: usize = 20_000_000;
 /// Most curves in one direction of a boundary network: solidcore's
 /// (`solidcore::nurbs::network::MAX_NETWORK_CURVES`), repeated here since kernel-api does not depend
 /// on solidcore; solidcore's adapter checks the two agree when it builds.
-pub const MAX_NETWORK_CURVES: usize = 32;
+pub const MAX_NETWORK_CURVES: usize = 64;
 
 /// The direction a set of faces runs straight along, as `straight_direction` finds it.
 #[derive(Debug, Clone, Copy, PartialEq)]
