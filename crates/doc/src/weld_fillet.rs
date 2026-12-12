@@ -1363,7 +1363,7 @@ mod tests {
     #[test]
     fn a_leaning_branch_tube_is_told_its_heel_and_toe() {
         let lean = 50.0_f64.to_radians();
-        let (part, [p, q]) = branch_on_main(5.0, Vec3::new(lean.sin(), 0.0, lean.cos()));
+        let (part, [p, q]) = branch_on_main(5.0, Vec3::new(lean.det_sin(), 0.0, lean.det_cos()));
         let reach = profiles::zone_tolerance().unwrap();
         let (f, g) = (part.face_within(p.into(), reach).unwrap().unwrap(), part.face_within(q.into(), reach).unwrap().unwrap());
         let beta = tube_beta(&part, f, &part, g);
@@ -1524,7 +1524,7 @@ mod tests {
     #[ignore = "#24180 W80: the bead round a 10 mm branch leaning 50 degrees on a 40 mm main is not certified"]
     fn a_fillet_weld_round_a_leaning_10_mm_branch_on_40_builds() {
         let lean = 50.0_f64.to_radians();
-        branch_builds(5.0, Vec3::new(lean.sin(), 0.0, lean.cos()), FilletSize::Throat(1.5));
+        branch_builds(5.0, Vec3::new(lean.det_sin(), 0.0, lean.det_cos()), FilletSize::Throat(1.5));
     }
 
     /// A branch rod of radius `r` along x from the axis of a main rod of radius 20 along z, as two
