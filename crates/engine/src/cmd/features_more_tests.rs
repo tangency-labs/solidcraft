@@ -4539,6 +4539,28 @@ fn coil_from_a_sketch_profile_sweeps_its_plane() {
     assert!((b["max"][2].as_f64().unwrap_or(f64::NAN) - 24.5).abs() < 1e-6, "{m}");
 }
 
+/// Refs #4393: a modelled shaft thread must leave the head and its round exact.
+#[test]
+fn modelled_shaft_thread_keeps_the_filleted_head_curved() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter":10,"height":20}));
+    run(&mut s, "solid.cylinder", json!({"diameter":24,"height":6,"base":[0,0,20],"operation":"join"}));
+    run(&mut s, "solid.fillet", json!({"edges":[[12,0,26]],"radius":2}));
+    run(&mut s, "solid.thread", json!({"face":[5,0,2],"designation":"M10","length":12,"modeled":true}));
+    let m = measure(&mut s);
+    assert_eq!(m["body_count"], 1, "{m}");
+    let b = &m["bodies"][0];
+    assert_eq!(b["closed"], true, "{b}");
+    // Both the head wall and the unthreaded shaft retain cylinders.
+    assert!(b["face_types"]["cylinder"].as_u64().unwrap_or(0) >= 2, "{b}");
+    assert!(b["face_types"]["other"].as_u64().unwrap_or(0) >= 1, "the round must remain curved: {b}");
+    // The head contains a radius-10, height-6 cylinder even after its R2 round.
+    // Thread and round remove material from the original two cylinders:
+    // pi * (5^2 * 20 + 12^2 * 6). These bounds are independent of tessellation.
+    let v = b["volume_mm3"].as_f64().unwrap();
+    assert!(v > 600.0 * std::f64::consts::PI && v < 1364.0 * std::f64::consts::PI, "{b}");
+}
+
 #[test]
 fn coil_from_a_sketch_cuts_a_thread_groove() {
     use std::f64::consts::PI;
@@ -7972,26 +7994,4 @@ fn bench_edge_mid_sampled_bodies() {
     for r in &rows {
         println!("{r}");
     }
-}
-
-/// Refs #4393: a modelled shaft thread must leave the head and its round exact.
-#[test]
-fn modelled_shaft_thread_keeps_the_filleted_head_curved() {
-    let mut s = Session::default();
-    run(&mut s, "solid.cylinder", json!({"diameter":10,"height":20}));
-    run(&mut s, "solid.cylinder", json!({"diameter":24,"height":6,"base":[0,0,20],"operation":"join"}));
-    run(&mut s, "solid.fillet", json!({"edges":[[12,0,26]],"radius":2}));
-    run(&mut s, "solid.thread", json!({"face":[5,0,2],"designation":"M10","length":12,"modeled":true}));
-    let m = measure(&mut s);
-    assert_eq!(m["body_count"], 1, "{m}");
-    let b = &m["bodies"][0];
-    assert_eq!(b["closed"], true, "{b}");
-    // Both the head wall and the unthreaded shaft retain cylinders.
-    assert!(b["face_types"]["cylinder"].as_u64().unwrap_or(0) >= 2, "{b}");
-    assert!(b["face_types"]["other"].as_u64().unwrap_or(0) >= 1, "the round must remain curved: {b}");
-    // The head contains a radius-10, height-6 cylinder even after its R2 round.
-    // Thread and round remove material from the original two cylinders:
-    // pi * (5^2 * 20 + 12^2 * 6). These bounds are independent of tessellation.
-    let v = b["volume_mm3"].as_f64().unwrap();
-    assert!(v > 600.0 * std::f64::consts::PI && v < 1364.0 * std::f64::consts::PI, "{b}");
 }
