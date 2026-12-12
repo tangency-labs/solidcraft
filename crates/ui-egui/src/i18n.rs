@@ -251,6 +251,8 @@ const DELETE_FACE_GREW: &[&str] = &[
     "diagnostic.delete_face_grew_emptied",
     "diagnostic.delete_face_grew_stranded_one",
     "diagnostic.delete_face_grew_stranded",
+    "diagnostic.delete_face_grew_lump_one",
+    "diagnostic.delete_face_grew_lump",
 ];
 
 /// The `no longer on it` / `new` clauses of a profile fallback note, in the interface language.
@@ -1106,7 +1108,7 @@ mod tests {
     fn delete_face_grown_note_is_translated_with_its_count() {
         install();
         use solidcraft_engine::kernel::Growth;
-        let growths = [(Growth::Enclosed, "enclosed"), (Growth::Emptied, "emptied"), (Growth::Stranded, "stranded")];
+        let growths = [(Growth::Enclosed, "enclosed"), (Growth::Emptied, "emptied"), (Growth::Stranded, "stranded"), (Growth::Lump, "lump")];
         for (growth, key) in growths {
             let note = |faces: Vec<usize>| solidcraft_engine::doc::GrownFaces { body: "Plate".into(), faces, growth }.notice();
             let (one, three) = (note(vec![6]), note(vec![6, 7, 8]));

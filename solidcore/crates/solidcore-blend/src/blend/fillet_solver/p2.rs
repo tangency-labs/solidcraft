@@ -692,35 +692,9 @@ fn run_tangent_seam_on_in_its_surface(
     solver: &FilletSolver,
     intervals: &mut ExtentNd,
 ) -> Result<bool> {
-    let filleted = match solver.edgeuse(0)? {
-        Some(eu) => eu::edge(b, eu)?,
-        None => None,
-    };
-    let Some(filleted) = filleted else {
+    let Some(at_start) = tangent_seam_corner(k, b, side_eu, side_edge, solver)? else {
         return Ok(false);
     };
-    let (filleted_start, filleted_end) = edge::start_end_vertices(b, filleted)?;
-    let (side_start, side_end) = edge::start_end_vertices(b, side_edge)?;
-    let on_filleted =
-        |v: Option<VertexId>| v.is_some() && (v == filleted_start || v == filleted_end);
-    // the end of the side edge at the corner, and only one
-    let (corner_vertex, at_start) = match (on_filleted(side_start), on_filleted(side_end)) {
-        (true, false) => (side_start, true),
-        (false, true) => (side_end, false),
-        _ => return Ok(false),
-    };
-    let Some(corner_vertex) = corner_vertex else {
-        return Ok(false);
-    };
-    if !crate::blend::fillet_corner::topology::check_tangential_edgeuse_at_vertex(
-        k,
-        b,
-        side_eu,
-        corner_vertex,
-        rad_to_deg(solver.tangency_tolerance()),
-    )? {
-        return Ok(false);
-    }
     let edge_ivl = intervals
         .get(0)
         .ok_or_else(|| invalid("no edge-use parameter interval"))?;
@@ -742,6 +716,110 @@ fn run_tangent_seam_on_in_its_surface(
         Extent1d::from_min_max(edge_ivl.min() - before, edge_ivl.max() + after),
     );
     Ok(true)
+}
+
+/// Which end of the tangent seam meets the filleted edge at the corner.
+fn tangent_seam_corner(
+    k: &Kernel,
+    b: &mut Brep,
+    side_eu: EdgeuseId,
+    side_edge: EdgeId,
+    solver: &FilletSolver,
+) -> Result<Option<bool>> {
+    let filleted = match solver.edgeuse(0)? {
+        Some(eu) => eu::edge(b, eu)?,
+        None => None,
+    };
+    let Some(filleted) = filleted else {
+        return Ok(None);
+    };
+    let (filleted_start, filleted_end) = edge::start_end_vertices(b, filleted)?;
+    let (side_start, side_end) = edge::start_end_vertices(b, side_edge)?;
+    let on_filleted =
+        |v: Option<VertexId>| v.is_some() && (v == filleted_start || v == filleted_end);
+    // the end of the side edge at the corner, and only one
+    let (corner_vertex, at_start) = match (side_start, side_end) {
+        (Some(v), far) if on_filleted(Some(v)) && !on_filleted(far) => (v, true),
+        (far, Some(v)) if on_filleted(Some(v)) && !on_filleted(far) => (v, false),
+        _ => return Ok(None),
+    };
+    let tangent = crate::blend::fillet_corner::topology::check_tangential_edgeuse_at_vertex(
+        k,
+        b,
+        side_eu,
+        corner_vertex,
+        rad_to_deg(solver.tangency_tolerance()),
+    )?;
+    Ok(tangent.then_some(at_start))
+}
+
+/// A curved continuation comes from the adjacent end face before any new surface is made.
+/// Only widen the search at the fillet's corner, and keep the original pcurve on its trim.
+#[allow(clippy::too_many_arguments)] // the rail solve's state, read in place
+fn curved_seam_uv(
+    k: &Kernel,
+    b: &mut Brep,
+    side_eu: EdgeuseId,
+    side_edge: EdgeId,
+    uv_trim: &Curve,
+    rail: &Surface,
+    solver: &FilletSolver,
+    intervals: &mut ExtentNd,
+) -> Result<Option<Curve>> {
+    use crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within;
+    use crate::surface::surface::{p4::NoObject, SurfaceKind};
+
+    if !matches!(rail.kind(), SurfaceKind::Cone(cone) if cone.is_cylinder())
+        || uv_trim.is_linear(k, EFF_ZERO, false)?.linear
+    {
+        return Ok(None);
+    }
+    let Some(at_start) = tangent_seam_corner(k, b, side_eu, side_edge, solver)? else {
+        return Ok(None);
+    };
+    let Some(seam) =
+        crate::blend::tangent_seam::continuation(k, b, side_eu, rail, solver.tangency_tolerance())?
+    else {
+        return Ok(None);
+    };
+    let old = uv_trim.natural_interval();
+    let full = seam.natural_interval();
+    let (a, z, join) = if at_start {
+        (full.min(), old.min(), old.min())
+    } else {
+        (old.max(), full.max(), old.max())
+    };
+    if !a.is_finite() || !z.is_finite() || a >= z {
+        return Ok(None);
+    }
+    let range = Extent1d::from_min_max(a, z);
+    let dom = rail.natural_uv_domain_with_nurb(k)?;
+    let tol = edge::tolerance(b, side_edge)?;
+    let drop = rail.drop_curve::<NoObject>(k, &dom, &seam, &range, tol, false, None, true)?;
+    let [uv] = drop.uv_curves.as_slice() else {
+        return Ok(None);
+    };
+    // Both charts must use the same periodic branch at the join.
+    let prior = uv_trim.evaluate_point(k, join)?;
+    let next = uv.evaluate_point(k, join)?;
+    let size = dom.size();
+    let resolution = solver.conversion_tol();
+    if !((prior.x - next.x).abs() <= resolution * size.x
+        && (prior.y - next.y).abs() <= resolution * size.y)
+    {
+        return Ok(None);
+    }
+    let bound =
+        trim_same_parameter_gap_bound_within(k, rail, &seam, uv, [a, z], 0.0, [tol, tol], None)?;
+    if !bound.is_some_and(|gap| gap <= tol) {
+        return Ok(None);
+    }
+    set_interval(
+        intervals,
+        0,
+        Extent1d::from_min_max(old.min().min(a), old.max().max(z)),
+    );
+    Ok(Some(uv.clone()))
 }
 
 /// How far in its own parameter the straight UV trim `uv_trim` runs on from `from` (one end
@@ -2765,9 +2843,10 @@ impl FilletSolver {
         // leaves its face across a cliff meets the side edge's line past the edge's
         // end; bounded to the edge's own interval, the solve found that point only
         // from a first guess already on it.
-        if k.fixes.fillet_trace_reaches_rails {
-            if let Some(side_edge) = side_edge {
-                let widened = run_side_edge_on_along_its_line(
+        let mut seam_uv = None;
+        if let Some(side_edge) = side_edge {
+            if k.fixes.fillet_trace_reaches_rails
+                && run_side_edge_on_along_its_line(
                     k,
                     b,
                     side_eu,
@@ -2777,14 +2856,24 @@ impl FilletSolver {
                     &domain,
                     ops.solver(),
                     &mut intervals,
-                )?;
+                )?
+            {
                 // Not upstream (WR-654, #1981): a B-spline trim clamps to its ends, so
                 // the widened interval reached no point of its line past them; a line
                 // trim on the other wall did, and the two rails' ends at the side vertex
                 // fell apart.
-                if widened {
-                    continue_bspline_trim_past_its_ends(&mut uv_trim);
-                }
+                continue_bspline_trim_past_its_ends(&mut uv_trim);
+            } else {
+                seam_uv = curved_seam_uv(
+                    k,
+                    b,
+                    side_eu,
+                    side_edge,
+                    &uv_trim,
+                    &base,
+                    ops.solver(),
+                    &mut intervals,
+                )?;
             }
         }
         set_interval(
@@ -2833,10 +2922,9 @@ impl FilletSolver {
 
         // specify the rail/curve intersection evaluate function for the NewtonRaphson Solver
         let ivl = uv_trim.natural_interval();
-        let mut eval = RailUvEval(
-            RailUvCurveIntersectEnfo::new(&uv_trim, ivl, rail_index, ops),
-            k,
-        );
+        let mut enfo = RailUvCurveIntersectEnfo::new(&uv_trim, ivl, rail_index, ops);
+        enfo.seam = seam_uv.as_ref();
+        let mut eval = RailUvEval(enfo, k);
         let mut ls = LocalSolveNd::new(&mut eval, Some(&intervals), Some(&periodicities));
         ls.set_desired_accuracy(EFF_ZERO_SQ);
         ls.set_boundary_handler(BoundaryHandler::TotalBoundaryHits, 8);
