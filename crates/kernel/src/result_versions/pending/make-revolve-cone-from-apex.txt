@@ -1,0 +1,1 @@
+make: a revolved line whose high end is on the axis sweeps its cone from the apex, so a nearly flat one passes the check (tangency-labs/solidcore#3689)
