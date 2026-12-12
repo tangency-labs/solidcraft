@@ -2169,6 +2169,22 @@ fn editing_a_cut_scoped_to_a_part_shows_all_and_keeps_the_part() {
     assert!((volume(&h, "A1") - 744.0).abs() < 1e-6, "A1 {}", volume(&h, "A1"));
     assert!((volume(&h, "A2") - 744.0).abs() < 1e-6, "A2 {}", volume(&h, "A2"));
     assert!((volume(&h, "R") - 1000.0).abs() < 1e-6, "R {}", volume(&h, "R"));
+    // Visibility is no part of the scope: with A2 hidden, a deeper cut (6 mm: 8 x 8 x 6 = 384 mm3
+    // out of each) still cuts it, and the part is kept.
+    h.app.run("browser.visibility", json!({"items": ["A2"], "visible": false})).unwrap();
+    open(&mut h);
+    assert_eq!(target_bodies(&h), Some(vec![]), "still All with A2 hidden");
+    {
+        let crate::dialogs::Kind::Extrude { distance, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("extrude") };
+        *distance = "6 mm".into();
+    }
+    h.frames(2);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert_eq!(stored(&h), solidcraft_engine::doc::part_scope_participants(part), "the edit keeps the part");
+    for (name, want) in [("A1", 616.0), ("A2", 616.0), ("R", 1000.0)] {
+        assert!((volume(&h, name) - want).abs() < 1e-6, "after the edit, A2 hidden: {name} {}", volume(&h, name));
+    }
 }
 
 #[test]

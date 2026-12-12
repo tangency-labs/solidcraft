@@ -3426,7 +3426,9 @@ fn extrude_auto_cut_from_a_hidden_bodys_face_leaves_it_alone() {
 }
 
 /// With `all_bodies_touched` (the window's All), the Auto Cut down from a hidden body's face cuts
-/// that body too: the probe still goes by the shown cube, but All takes hidden bodies.
+/// that body too: the probe still goes by the shown cube, but All takes hidden bodies. All stays
+/// inside the part the sketch is on (T-6296), so the top level's Block, which the rectangle also
+/// covers, is left alone.
 #[test]
 fn extrude_auto_cut_at_all_from_a_hidden_bodys_face_cuts_it_too() {
     let mut s = sketch_on_a_hidden_face("body", |s, at| {
@@ -3436,7 +3438,7 @@ fn extrude_auto_cut_at_all_from_a_hidden_bodys_face_cuts_it_too() {
     let f = s.doc.feature(feature).unwrap();
     assert!(matches!(f.kind, solidcraft_doc::FeatureKind::Extrude { operation: solidcraft_doc::Operation::Cut, .. }), "{:?}", f.kind);
     assert!(body_volume(&s, "Stock") < 1000.0 - 1.0, "Stock {:.1}", body_volume(&s, "Stock"));
-    assert!(body_volume(&s, "Block") < 1000.0 - 1.0, "Block {:.1}", body_volume(&s, "Block"));
+    assert!((body_volume(&s, "Block") - 1000.0).abs() < 1e-6, "Block {:.1}", body_volume(&s, "Block"));
 }
 
 #[test]
