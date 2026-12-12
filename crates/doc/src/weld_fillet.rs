@@ -336,9 +336,15 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
                 if f == g {
                     return Err(FilletRefusal::FacesApart { joint });
                 }
-                let shared = joint_edges(weld.part, f, g)?;
+                let mut shared = joint_edges(weld.part, f, g)?;
                 if shared.is_empty() {
                     return Err(FilletRefusal::FacesApart { joint });
+                }
+                // an edge an earlier pick found (the joint runs on past a notch to it) is welded
+                // once, as that pick has it: faces in its order, its joint's
+                shared.retain(|&(e, _)| !runs.iter().any(|r| r.edge == e));
+                if shared.is_empty() {
+                    continue;
                 }
                 let edges: Vec<usize> = shared.iter().map(|&(e, _)| e).collect();
                 pieces.push((joint, edge_pieces(weld.part, &edges)?));
@@ -820,9 +826,14 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
                     if f == g {
                         return Err(FilletRefusal::FacesApart { joint });
                     }
-                    let shared = joint_edges(parts[a], f, g)?;
+                    let mut shared = joint_edges(parts[a], f, g)?;
                     if shared.is_empty() {
                         return Err(FilletRefusal::FacesApart { joint });
+                    }
+                    // an edge of this part an earlier pick found is welded once, as that pick has it
+                    shared.retain(|&(e, _)| !placed.iter().any(|(p, ..)| matches!(p, Placed::Run { part, run } if *part == a && run.edge == e)));
+                    if shared.is_empty() {
+                        continue;
                     }
                     let edges: Vec<usize> = shared.iter().map(|&(e, _)| e).collect();
                     pieces.push((joint, edge_pieces(parts[a], &edges)?));
@@ -1314,6 +1325,36 @@ mod tests {
             assert!(
                 matches!(got.notices.as_slice(), [FilletNotice::StopsAtGap { joint: 1, stretches: 2, length }] if (length - 90.0).abs() <= 1e-3),
                 "{faces:?}: {:?}",
+                got.notices
+            );
+        }
+    }
+
+    /// The notch of [`a_fillet_weld_on_one_body_runs_on_past_a_notch`] picked by both its
+    /// stretches, as a weld saved before the joint ran on past the notch picks it: each pick finds
+    /// the whole joint, and its edges are welded once, by the first pick that finds them. The
+    /// triangle along 45 and 45 in two stretches, told once; the same with another part beside
+    /// it (a block well away), where the weld is built among its parts.
+    #[test]
+    fn a_notch_picked_by_both_stretches_is_welded_once() {
+        let web = box_solid(Vec3::new(45.0, 0.0, 10.0), Vec3::new(55.0, 100.0, 60.0)).unwrap();
+        let base = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 100.0, 10.0)).unwrap();
+        let one = solidcraft_kernel::boolean(&web, &base, BoolOp::Union).unwrap().unwrap();
+        let notch = box_solid(Vec3::new(-1.0, 45.0, -1.0), Vec3::new(47.0, 55.0, 11.0)).unwrap();
+        let one = solidcraft_kernel::boolean(&one, &notch, BoolOp::Cut).unwrap().unwrap();
+        let away = box_solid(Vec3::new(300.0, 0.0, 0.0), Vec3::new(310.0, 10.0, 10.0)).unwrap();
+        let picks = vec![FilletPick::Faces([[45.0, 20.0, 30.0], [30.0, 20.0, 10.0]]), FilletPick::Faces([[45.0, 80.0, 30.0], [30.0, 80.0, 10.0]])];
+        for among in [false, true] {
+            let mut w = weld(&one, picks.clone(), FilletSize::Legs([6.0, 6.0]), FilletFace::Flat);
+            if among {
+                w.others = vec![&away];
+            }
+            let got = fillet_weld(&w).unwrap_or_else(|e| panic!("among {among}: {e}"));
+            let v = got.body.volume_at(1e-9).unwrap();
+            assert!((v - 18.0 * 90.0).abs() <= 1e-2, "among {among}: {v}");
+            assert!(
+                matches!(got.notices.as_slice(), [FilletNotice::StopsAtGap { joint: 1, stretches: 2, length }] if (length - 90.0).abs() <= 1e-3),
+                "among {among}: {:?}",
                 got.notices
             );
         }
