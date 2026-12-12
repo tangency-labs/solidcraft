@@ -1,6 +1,6 @@
 //! Physical exclusion of stationary faces outside the edited thread.
 
-use super::{boxed, dot, Kernel, Result, Vec3};
+use super::{boxed, dot, Box3, Kernel, Result, Vec3};
 use crate::geom::{extent1d::Extent1d, extent2d::Extent2d, extent3d::Extent3d, vector2d::Point2};
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::query::face::p2::{face_vertices, point_classify, PointClassifyOptions};
@@ -14,7 +14,8 @@ use solidcore_kernel::blend::fillet_section::interval::Ivl;
 pub(super) struct ThreadExtent {
     pub origin: Vec3,
     pub axis: Vec3,
-    pub transverse: [[Ivl; 3]; 2],
+    pub axial: Box3,
+    pub transverse: [Box3; 2],
     pub radius: f64,
     pub height: Ivl,
 }
@@ -70,7 +71,7 @@ impl ThreadExtent {
             return false;
         }
         let bounds = self.coordinates(face, zone);
-        let axial = dot(bounds, boxed(self.axis.to_array()));
+        let axial = dot(bounds, self.axial);
         let [u, v] = self.transverse(bounds);
         axial.lo > self.height.hi
             || axial.hi < self.height.lo

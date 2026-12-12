@@ -15,7 +15,7 @@ use crate::surface::cone::Cone;
 use crate::surface::plane::Plane;
 use crate::surface::procedural_sweep::section_order::{
     cap_axial_motion, cap_box_parameters, cap_disk_parameters, cap_slab, parallel_cylinder_band,
-    plane_clears_thread, screw_meridian, slab_cylinder_band, Affine, Band, Flank,
+    plane_clears_thread, screw_meridian, slab_cylinder_band, unit_screw_axis, Affine, Band, Flank,
 };
 use crate::surface::procedural_sweep::{
     screw_offset::ScrewOffsetSection, ProceduralSweep, ScrewMotion,
@@ -421,6 +421,7 @@ pub fn thread_extension_reach(
     }
     let origin = motion.origin();
     let axis = motion.axis();
+    let axial = unit_screw_axis(axis)?;
     let [a, b] = first.2 .0;
     let [c, d] = second.2 .0;
     let Some((radial, transverse)) = screw_meridian(origin, axis, &[a, b, c, d]) else {
@@ -781,6 +782,7 @@ pub fn thread_extension_reach(
     let envelope = thread_extent::ThreadExtent {
         origin,
         axis,
+        axial,
         transverse,
         radius: (Ivl::from(upper.at(family).hi) + gap).hi,
         height: caps + Ivl::new(-gap.hi, gap.hi),
@@ -951,10 +953,7 @@ pub fn thread_extension_reach(
         );
         let source = required.hull(old);
         let point = flank.section.point_enclosure(source)?;
-        let height = dot(
-            subtract(point, boxed(origin.to_array())),
-            boxed(axis.to_array()),
-        );
+        let height = dot(subtract(point, boxed(origin.to_array())), axial);
         let angles = (caps - height) / rise;
         let [start, end] = family.turns;
         let extra = (Ivl::from(start) - Ivl::from(angles.lo))

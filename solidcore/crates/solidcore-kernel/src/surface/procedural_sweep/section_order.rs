@@ -817,7 +817,12 @@ impl Band {
     }
 }
 
-fn unit_screw_axis(axis: Vec3) -> Result<Box3> {
+/// Enclose the unit direction of the stored screw axis, preserving exact
+/// coordinate axes as point intervals.
+///
+/// # Errors
+/// A finite nonzero axis is not proved.
+pub fn unit_screw_axis(axis: Vec3) -> Result<Box3> {
     let v = boxed(axis.to_array());
     if [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z].contains(&axis) {
         return Ok(v);
@@ -1103,8 +1108,11 @@ pub fn plane_clears_thread(
         n,
         subtract(boxed(origin.to_array()), boxed(p.origin().to_array())),
     );
-    let axial = dot(n, boxed(axis.to_array())) * height;
-    let transverse = (norm(cross(n, boxed(axis.to_array()))) * Ivl::from(radius)).hi;
+    let Ok(axis) = unit_screw_axis(axis) else {
+        return false;
+    };
+    let axial = dot(n, axis) * height;
+    let transverse = (norm(cross(n, axis)) * Ivl::from(radius)).hi;
     let signed = centre + axial + Ivl::new(-transverse, transverse);
     let margin = (norm(n) * Ivl::from(tolerance)).hi;
     signed.lo.is_finite()
@@ -1136,13 +1144,7 @@ pub fn cap_disk_parameters(
             }
         })
     } else {
-        let axial = boxed(axis.to_array());
-        let length = norm(axial);
-        if !length.is_finite() || length.lo <= 0.0 {
-            return Err(bad("thread cap disk needs a finite nonzero axis"));
-        }
-        let unit = scale_box(axial, Ivl::from(1.0) / length);
-        let [x, y, z] = unit;
+        let [x, y, z] = unit_screw_axis(axis)?;
         // The radius projected onto a world coordinate is the disk radius
         // times the length of the other two components of the unit axis.
         [(x, y, z), (y, z, x), (z, x, y)].map(|(k, a, b)| {

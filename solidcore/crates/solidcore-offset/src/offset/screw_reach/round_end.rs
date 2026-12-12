@@ -1,6 +1,6 @@
 //! Exact circular rounding on the cylindrical land at the end of a screw.
 
-use super::{boxed, dot, norm, subtract, Box3, Kernel, Result, Surface, SurfaceKind, Vec3};
+use super::{boxed, dot, norm, subtract, Kernel, Result, Surface, SurfaceKind, Vec3};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::surface::procedural_blend::{exact::circle_round_torus, BlendRef};
 use solidcore_kernel::blend::fillet_section::interval::box3::scale;
@@ -227,7 +227,7 @@ pub(super) fn terminal_round(
     })
 }
 
-use crate::surface::procedural_sweep::section_order::{Affine, Flank};
+use crate::surface::procedural_sweep::section_order::{unit_screw_axis, Affine, Flank};
 use solidcore_kernel::blend::fillet_section::interval::sin_cos_certified;
 
 #[derive(Clone, Copy)]
@@ -245,12 +245,6 @@ pub(super) struct RoundMotion {
     tilt: Option<RoundTilt>,
     axial_side: f64,
     inner_rail: bool,
-}
-
-fn direction(vector: Vec3) -> Option<Box3> {
-    let v = boxed(vector.to_array());
-    let length = norm(v);
-    (length.is_finite() && length.lo > 0.0).then(|| scale(v, Ivl::from(1.0) / length))
 }
 
 fn between(before: Ivl, after: Ivl) -> Affine {
@@ -295,19 +289,28 @@ impl RoundMotion {
         else {
             return Ok(None);
         };
-        // Translation and radius changes keep the same torus axis. Keep the
-        // torus axis even when it differs slightly from the screw's axis.
-        if (kb != ka && kb != -ka) || ka.dot(axis) == 0.0 {
+        // A coordinate direction proves parallelism even when reading the
+        // two rounds yields different scales. Otherwise the two retained
+        // round axes must agree, up to orientation, throughout the move.
+        let cardinal = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z].contains(&axis)
+            && [ka, kb]
+                .into_iter()
+                .all(|k| k.cross(axis) == Vec3::ZERO && k.dot(axis) != 0.0);
+        if !cardinal && ((kb != ka && kb != -ka) || ka.dot(axis) == 0.0) {
             return Ok(None);
         }
-        let torus_axis = ka * ka.dot(axis).signum();
+        let torus_axis = if cardinal {
+            axis
+        } else {
+            ka * ka.dot(axis).signum()
+        };
         let side = (ca.origin() - a).dot(torus_axis).signum();
         if !cap_fit(&ca, a, torus_axis, side * ra, ma, tolerance)
             || !cap_fit(&cb, b, torus_axis, side * rb, mb, tolerance)
         {
             return Ok(None);
         }
-        let axis_box = boxed(axis.to_array());
+        let axis_box = unit_screw_axis(axis)?;
         let qa = subtract(boxed(a.to_array()), boxed(origin.to_array()));
         let qb = subtract(boxed(b.to_array()), boxed(origin.to_array()));
         let movement = subtract(boxed(b.to_array()), boxed(a.to_array()));
@@ -319,9 +322,8 @@ impl RoundMotion {
                 None,
             )
         } else {
-            let (Some(k), Some(t)) = (direction(axis), direction(torus_axis)) else {
-                return Ok(None);
-            };
+            let k = axis_box;
+            let t = unit_screw_axis(torus_axis)?;
             let cosine = dot(t, k);
             if cosine.lo <= 0.0 || !cosine.is_finite() {
                 return Ok(None);
