@@ -197,7 +197,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
         ui,
         &bar,
         requested.as_deref(),
-        |id| presenter::child(root, id).map(|menu| presenter::menu(menu, || pick_filters_row(app))).unwrap_or_default(),
+        |id| if id == SELECTION_MODE { selection_menu(app) } else { presenter::child(root, id).map(presenter::menu).unwrap_or_default() },
         |id| opened = Some(id.to_owned()),
     );
     if let Some(target) = opened.as_deref().and_then(|id| presenter::child(root, id)) {
@@ -295,21 +295,12 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, module: &Described, action:
             };
             context.and_then(|c| presenter::child(c, &key))
         }
+        // A selection-menu row belongs to the selection filter module.
+        NavAction::Activate(activation) => {
+            activation.post(&app.ui_runtime.post());
+            return;
+        }
         NavAction::Item { menu, item } => {
-            if menu == SELECTION_MODE {
-                match item.as_str() {
-                    "filters_reset" => return crate::selection_mode::reset_filters(app),
-                    "shape:0" | "shape:1" => {
-                        app.ui.lasso_select = item == "shape:1";
-                        return;
-                    }
-                    _ => {
-                        if let Some(filter) = item.strip_prefix("filter:") {
-                            return crate::selection_mode::toggle_filter(app, filter);
-                        }
-                    }
-                }
-            }
             let menu = if menu == ISOLATE { context.and_then(|c| presenter::child(c, ISOLATE)) } else { presenter::child(root, &menu) };
             menu.and_then(|node| presenter::choice(node, &item))
         }
@@ -376,54 +367,9 @@ pub(crate) fn paint_row(
     views.iter().zip(responses).filter_map(|(view, response)| Some((view.index, navigation_bar::find(view.id)?, response))).collect()
 }
 
-fn menu_row(id: impl Into<String>, label: impl Into<String>, icon: impl Into<String>, target: impl Into<String>) -> ui_kit::Item {
-    let (id, label, icon, target) = (id.into(), label.into(), icon.into(), target.into());
-    let mut item = ui_kit::Item::action(&id, &label, &icon);
-    if !target.is_empty() {
-        item.aliases.push(target);
-    }
-    item
-}
-
-/// The detailed pick, one row deep: which kinds of object a click can take, and the drag shape.
-/// Its flyout stays open, as several filters are often changed in one visit.
-fn pick_filters_row(app: &SolveApp) -> ui_kit::Item {
-    let off = crate::selection_mode::filters_off(app);
-    let filter = |id: &str, label: &str, indent: bool| {
-        let mut row = menu_row(format!("filter:{id}"), label, "", format!("nav:filter:{id}"));
-        row.checked = Some(!app.ui.pick_off.iter().any(|x| x == id));
-        row.indent = usize::from(indent);
-        row
-    };
-    let mut entries = vec![ui_kit::Item::heading(tr!(app, "navbar.filters_solid"))];
-    entries.extend(crate::selection_mode::SOLID_FILTERS.iter().map(|(id, label)| filter(id, solidcraft_ui_text::tr_label(label), false)));
-    entries.extend([ui_kit::Item::sep(), ui_kit::Item::heading(tr!(app, "navbar.filters_sketch"))]);
-    entries.extend(crate::selection_mode::SKETCH_FILTERS.iter().map(|(id, key, indent)| filter(id, app.tr_by_id(key), *indent)));
-    entries.extend([
-        ui_kit::Item::sep(),
-        ui_kit::Item::heading(tr!(app, "navbar.filters_shape")),
-        {
-            let mut item = menu_row("shape:0", tr!(app, "navbar.shape_rectangle"), "", "nav:shape:rectangle");
-            item.checked = Some(!app.ui.lasso_select);
-            item.radio = true;
-            item.keep_open = true;
-            item
-        },
-        {
-            let mut item = menu_row("shape:1", tr!(app, "navbar.shape_lasso"), "", "nav:shape:lasso");
-            item.checked = Some(app.ui.lasso_select);
-            item.radio = true;
-            item.keep_open = true;
-            item
-        },
-        ui_kit::Item::sep(),
-        menu_row("filters_reset", tr!(app, "navbar.filters_reset"), "reset", "nav:filter:reset"),
-    ]);
-    let mut row = menu_row("pick_filters", tr!(app, "navbar.pick_filters"), "filter", "nav:selection:pick_filters");
-    row.shortcut = if off > 0 { tr!("navbar.filters_off", count = &off.to_string()) } else { String::new() };
-    row.children = entries;
-    row.keep_open = true;
-    row
+/// "What a click picks": the selection filter module's modes, then its pick filters.
+fn selection_menu(app: &SolveApp) -> nav_bar::Menu {
+    nav_bar::Menu { entries: app.selection_filter_rows(ui_kit::present::selection_filter::Placement::Navigation), close_on_pick: true }
 }
 
 #[cfg(test)]

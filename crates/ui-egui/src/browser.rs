@@ -644,11 +644,15 @@ pub(crate) fn bodies_of_component(app: &SolveApp, id: u64) -> Vec<String> {
         world.bodies.iter().map(|b| b.name.clone()).collect()
     } else {
         let mut names = Vec::new();
-        let path = app.session.doc.first_path(id);
-        if !path.is_empty()
-            && let Ok(more) = app.session.occurrence_bodies(&path, true)
-        {
-            names.extend(more);
+        // Every placement of the component (#30679): a component shown in several places hides
+        // and shows through all of them, the way its Delete reaches all, not just the first.
+        let paths = app.session.doc.component_placement_paths(id).unwrap_or_else(|| vec![app.session.doc.first_path(id)]);
+        for path in &paths {
+            if !path.is_empty()
+                && let Ok(more) = app.session.occurrence_bodies(path, true)
+            {
+                names.extend(more);
+            }
         }
         names.extend(crate::context_menu::component_bodies(app, id));
         names
@@ -4562,11 +4566,18 @@ fn entry_row(
         } else {
             click_select(app, r.how.as_ref(), e.sel.clone());
         }
-        // A double-click or a slower second click renames the row (sketch double-clicks edit
-        // instead), like F2.
+        // A double-click on a construction plane, axis or point opens its editor, as its row in
+        // the Features folder does (#30163): an open sketch or tool ends first, and inside a
+        // placement its component is active while it is edited (#12720).
+        let edit = (r.double && !dialog_pick && folder == "construction").then(|| e.key.parse::<u64>().ok()).flatten();
+        if let Some(id) = edit {
+            app.edit_feature_in(id, path.map(|path| (comp, path)));
+        }
+        // A double-click or a slower second click renames the row (sketch and construction
+        // double-clicks edit instead), like F2.
         // Only a rename this click started is edited in the row: a refused one still open belongs
         // to its own row.
-        if (r.double || r.slow_rename)
+        if ((r.double && edit.is_none()) || r.slow_rename)
             && !dialog_pick
             && crate::context_menu::rename_selection(app, r.rect.map(|x| x.left_bottom()).unwrap_or_default())
             && let Some(rename) = app.menu.rename.as_mut()

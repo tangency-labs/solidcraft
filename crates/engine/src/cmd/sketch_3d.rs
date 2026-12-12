@@ -771,7 +771,7 @@ pub(super) fn coincident_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opt
 /// Whether a ref names 3D sketch geometry: a 3D point, a drawn or included 3D curve, or an
 /// included curve's end.
 fn is_3d(sk: &solidcraft_sketch::Sketch, r: &str) -> bool {
-    sk.wire_point(r).is_some() || sk.wire_index(r).is_some() || r.rsplit_once('.').is_some_and(|(id, _)| sk.wire_index(id).is_some())
+    sk.wire_point(r).is_some() || sk.wire_index(r).is_some() || r.rsplit_once(['.', '@']).is_some_and(|(id, _)| sk.wire_index(id).is_some())
 }
 
 /// The plane a 3D constraint of sketch `id` is held to, from a command's value (#10616): an
@@ -991,7 +991,7 @@ pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, cor
         e => e.into(),
     };
     let ((curves, constraints, param, virtual_corners, moved), info) = edit(s, p, cmd, true, |sk, doc| {
-        let r = doc.eval(radius, solidcraft_doc::expr::Kind::Length).map_err(|e| bad(cmd, format!("radius: {e}")))?;
+        let r = super::sketch::drawn_value(doc, radius, solidcraft_doc::expr::Kind::Length, false).map_err(|e| bad(cmd, format!("radius: {e}")))?;
         if !(r > 1e-9 && r < 1e8) {
             return Err(bad(cmd, "radius must be positive"));
         }
@@ -1001,7 +1001,7 @@ pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, cor
         // geometry of its last edit, from before a parameter changed.
         doc.apply_wire_values(&doc.param_values().0, sk)?;
         sk.solve_wires_with(None, false);
-        let param = doc.new_model_param(radius, "mm")?;
+        let param = doc.new_model_param(radius, &super::sketch::drawn_unit(doc, radius))?;
         let (mut arcs, mut constraints, mut corners, mut moved): (Vec<String>, Vec<String>, Vec<String>, Vec<String>) = Default::default();
         for (a, b) in &pairs {
             let made = sk.fillet_drawn_lines(a, b, r).map_err(said)?;

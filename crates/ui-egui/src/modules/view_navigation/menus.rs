@@ -79,7 +79,7 @@ pub(super) fn slot_menu(app: &SolveApp, state: &ViewState, slot: &Slot, id: &Nod
                     choice(crate::selection_mode::label_id(mode), icon, command("select.mode", json!({"mode":key})), state.pick_mode == mode),
                 )?;
             }
-            // The desktop appends its existing selection-filter flyout here.
+            // The bar shows the selection filter module's rows; these name the current mode.
             rows.value_tip(app, slot.label)?;
         }
         "visual_style" => {

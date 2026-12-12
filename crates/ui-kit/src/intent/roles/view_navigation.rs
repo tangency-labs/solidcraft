@@ -138,10 +138,6 @@ pub fn entries(menu: &Node) -> Vec<Item> {
     children(menu).iter().filter_map(|n| item(menu, n)).collect()
 }
 
-pub fn menu(node: &Node, filters: impl FnOnce() -> Item) -> Menu {
-    let mut entries = entries(node);
-    if key(node) == "selection_mode" {
-        entries.extend([Item::sep(), filters()]);
-    }
-    Menu { entries, close_on_pick: key(node) != "display" }
+pub fn menu(node: &Node) -> Menu {
+    Menu { entries: entries(node), close_on_pick: key(node) != "display" }
 }

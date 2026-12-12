@@ -55,6 +55,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::crv_fit::p1::ParamMethod;
 use crate::nurbs::knots::Side;
+use crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 
@@ -615,6 +616,94 @@ pub fn tangent_end_rib(
     approx_tol: f64,
     standoff_tol: f64,
 ) -> Result<TangentEndRib> {
+    tangent_end_rib_at_seam(
+        k,
+        fillet,
+        end,
+        order,
+        tangent_end,
+        other_end,
+        stop,
+        reverse,
+        approx_tol,
+        standoff_tol,
+        false,
+    )
+}
+
+/// [`tangent_end_rib`] at a tangent end on a continued seam. The rail's point is on its
+/// own support and proved within the seam's tolerance of the end face, so the seam is a
+/// touch. Where that point stands off the end surface ([`standoff_at`]: not zero, within
+/// what the model allows), the curve of the surfaces as they are misses it and no rib
+/// from it is certified (`docs/generic-blend.md` §3.1), so the end is the rib of the
+/// standoff, chosen before any rib is built; its trims are proved on both surfaces as
+/// they are, within the tolerances, and its failures are returned as they are. Where it
+/// does not, the end is the tangent end of [`tangent_end_rib`].
+#[allow(clippy::too_many_arguments)] // the same inputs as tangent_end_rib
+pub(super) fn tangent_end_rib_at_seam(
+    k: &Kernel,
+    fillet: &Surface,
+    end: &Surface,
+    order: u32,
+    tangent_end: Point3,
+    other_end: Point3,
+    stop: Option<Point3>,
+    reverse: bool,
+    approx_tol: f64,
+    standoff_tol: f64,
+    continued_seam: bool,
+) -> Result<TangentEndRib> {
+    // the touch's standoff, from the contact geometry alone (an event, not a retry)
+    let touch = if continued_seam {
+        standoff_at(k, end, order, tangent_end, standoff_tol)?
+    } else {
+        None
+    };
+    if let Some(standoff) = touch {
+        let rib = rib_of(
+            k,
+            fillet,
+            end,
+            order,
+            tangent_end,
+            other_end,
+            stop,
+            reverse,
+            approx_tol,
+            Some(standoff),
+            &core::cell::Cell::new(false),
+        )?;
+        // A rib on a cone or cylinder claims no bound (`TangentEndRib::bound`).
+        // Prove the finished trim on each surface as it is, in its own chart.
+        let edge = Curve::from(rib.curve_3d.clone());
+        let interval = edge.natural_interval();
+        for (face, uv, tol) in [
+            (fillet, &rib.fillet_uv, approx_tol),
+            (end, &rib.end_uv, standoff_tol.max(approx_tol)),
+        ] {
+            let uv = Curve::from(uv.clone());
+            let gap = trim_same_parameter_gap_bound_within(
+                k,
+                face,
+                &edge,
+                &uv,
+                [interval.min(), interval.max()],
+                0.0,
+                [tol, tol],
+                None,
+            )?;
+            if !gap.is_some_and(|gap| gap <= tol) {
+                return Err(SolidError::blend(
+                    OP_RIB,
+                    BlendFailure::NotCertified {
+                        halvings: 0,
+                        stations: rib.curve_3d.number_control_points()?,
+                    },
+                ));
+            }
+        }
+        return Ok(rib);
+    }
     // whether the rib of the surfaces as they are found no certified rib on enclosed faces:
     // not certified, or its stations stopped where a certified rib was sought
     let not_certified = core::cell::Cell::new(false);
