@@ -3,14 +3,9 @@
 use super::CommandSpec;
 use crate::params::{bad, req_expr};
 use crate::schema::weld::{
-<<<<<<< HEAD
-    WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldDesignStandard, WeldDesignStandardParams, WeldExecutionClass,
-    WeldExecutionClassParams, WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusParams, WeldStatuses,
-    WeldSymbolPlaceParams, WeldSymbolPlaced,
-=======
-    WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldEditParams, WeldEdited, WeldExecutionClass, WeldExecutionClassParams,
-    WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusParams, WeldStatuses, WeldSymbolPlaceParams, WeldSymbolPlaced,
->>>>>>> upstream/main
+    WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldDesignStandard, WeldDesignStandardParams, WeldEditParams, WeldEdited,
+    WeldExecutionClass, WeldExecutionClassParams, WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusParams,
+    WeldStatuses, WeldSymbolPlaceParams, WeldSymbolPlaced,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -20,11 +15,8 @@ use solidcraft_doc::weld::{MAX_WELDS, WeldPick, WeldRecord, WeldSettings};
 use solidcraft_doc::weld_symbol_place::Placement;
 const CREATE: TypedContract<WeldCreateParams> = TypedContract::new();
 const DELETE: TypedContract<WeldDeleteParams> = TypedContract::new();
-<<<<<<< HEAD
-const STANDARD: TypedContract<WeldDesignStandardParams> = TypedContract::new();
-=======
 const EDIT: TypedContract<WeldEditParams> = TypedContract::new();
->>>>>>> upstream/main
+const STANDARD: TypedContract<WeldDesignStandardParams> = TypedContract::new();
 const EXECUTION_CLASS: TypedContract<WeldExecutionClassParams> = TypedContract::new();
 const SIZE_UP_TO: TypedContract<WeldSizeUpToParams> = TypedContract::new();
 const STATUS: TypedContract<WeldStatusParams> = TypedContract::new();
@@ -291,7 +283,6 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let record = s.doc_mut().welds.remove(index);
     serde_json::to_value(WeldDeleted { deleted: record.id, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
-<<<<<<< HEAD
 /// The design's weld symbol standard (#24180 W42): set, cleared or read. One standard per design:
 /// setting or changing it rewrites every weld's `symbol_standard` to it, in the same undo step,
 /// because ISO 2553:2019 (4.7.2.1, Table 5) marks the side differently in system A and B, so a
@@ -318,7 +309,7 @@ fn standard(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc_mut().weld_standard = standard.clone();
     }
     serde_json::to_value(WeldDesignStandard { standard, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
-=======
+}
 /// The manufacturing data fields [`edit`] sets or clears on several welds at once.
 const EDITABLE: &[&str] = &["process", "position", "quality", "wps", "filler", "tail_text", "ndt"];
 /// Edit the manufacturing data of several welds at once (#24180 W65): every weld or none, in one
@@ -376,7 +367,6 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     serde_json::to_value(WeldEdited { edited: params.ids, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
->>>>>>> upstream/main
 }
 /// The design's execution class to EN 1090-2 (#24180 W43): set, cleared or read. Setting the class
 /// it already has changes nothing (no undo step).
