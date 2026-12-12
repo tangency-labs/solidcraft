@@ -629,6 +629,30 @@ impl CopiedModel {
     }
 }
 
+/// What the copied bodies `names` of `session` are made of and look like, in a design holding
+/// nothing else: each one's material (a material the design defines with its definition) and its
+/// look, its own or else its component's. A pasted body is made of and looks like that.
+fn copied_body_properties(session: &Session, names: &[String]) -> Document {
+    let mut doc = Document::new(&session.doc.name);
+    let state = session.model.state();
+    for name in names {
+        if let Some(material) = session.doc.resolved_body_material(name) {
+            if let Some(defined) = session.doc.user_material(material)
+                && !doc.user_materials.iter().any(|m| m.name == defined.name)
+            {
+                doc.user_materials.push(defined.clone());
+            }
+            doc.materials.insert(name.clone(), material.to_string());
+        }
+        let component = state.body(name).map(|body| session.doc.model_body_component(body)).filter(|c| *c != 0);
+        let look = session.doc.appearances.bodies.get(name).or_else(|| component.and_then(|c| session.doc.appearances.components.get(&c)));
+        if let Some(look) = look {
+            doc.appearances.bodies.insert(name.clone(), look.clone());
+        }
+    }
+    doc
+}
+
 /// Bodies, component placements or timeline features copied in one design, for pasting into another:
 /// only the minimal copied bodies/features and component state needed on paste,
 /// so the copy is what was copied without retaining the source tab's full `EvalCache` or unrelated
@@ -685,7 +709,7 @@ impl ForeignCopy {
         };
         let model = CopiedModel::of(session, &placed);
         let (doc, pending_moves) = if placed.is_empty() {
-            (Arc::new(Document::new(&session.doc.name)), std::collections::BTreeMap::new())
+            (Arc::new(copied_body_properties(session, &names)), std::collections::BTreeMap::new())
         } else {
             (session.doc.clone(), session.pending_moves.clone())
         };

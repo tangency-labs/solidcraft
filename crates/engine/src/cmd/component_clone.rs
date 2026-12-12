@@ -411,7 +411,7 @@ fn bring_sheet_rules(
 /// The physical materials the source design defines come with the copied bodies that use them:
 /// this design's of that name where its values are the same, else a copy, numbered where the
 /// name is taken.
-fn bring_materials(scratch: &mut Session, source: &Document, bodies: &BTreeMap<String, String>) -> Result<()> {
+pub(super) fn bring_materials(scratch: &mut Session, source: &Document, bodies: &BTreeMap<String, String>) -> Result<()> {
     let mut brought: BTreeMap<&str, String> = BTreeMap::new();
     for (old, new) in bodies {
         let Some(used) = source.materials.get(old) else { continue };

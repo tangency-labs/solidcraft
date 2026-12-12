@@ -473,3 +473,32 @@ fn a_copied_body_keeps_its_print_face_plastic_rule_and_edge_settings() {
     check(&source, "Cube (2)");
     check(&source, "Cube");
 }
+
+/// Bodies copied in another design paste made of what they were made of and looking as they
+/// looked there, as a copy in their own design does: their material (one that design defines
+/// comes along), their own look, else the look of the component they were in.
+#[test]
+fn bodies_from_another_design_keep_their_material_and_look() {
+    let mut source = design("Bracket");
+    run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+    run(&mut source, "material.assign", json!({"bodies": ["Cube"], "material": "Brass"}));
+    run(&mut source, "appearance.assign", json!({"bodies": ["Cube"], "color": "#abcdef"}));
+    let (part, _) = created(&mut source, "Part");
+    run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Peg"}));
+    run(&mut source, "material.create", json!({"name": "Alloy", "density_g_cm3": 20.0}));
+    run(&mut source, "material.assign", json!({"bodies": ["Peg"], "material": "Alloy"}));
+    run(&mut source, "appearance.assign", json!({"components": [part.to_string()], "color": "#123456"}));
+    run(&mut source, "component.activate", json!({"component": 0}));
+
+    let mut s = design("Frame");
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "body_name": "Cube"}));
+    s.foreign_copy = ForeignCopy::of(&source, vec!["Cube".into(), "Peg".into()], Vec::new()).ok().map(Arc::new);
+    let out = run(&mut s, "component.paste_from_design", json!({}));
+    assert_eq!(out["bodies"], json!(["Cube (2)", "Peg"]));
+    assert_eq!(s.doc.body_material("Cube (2)"), "Brass");
+    assert_eq!(s.doc.body_material("Peg"), "Alloy");
+    assert_eq!(s.doc.user_material("Alloy").map(|m| m.density), Some(20.0));
+    assert_eq!(s.doc.appearances.bodies.get("Cube (2)").map(|look| look.color), Some([0xab, 0xcd, 0xef]));
+    assert_eq!(s.doc.appearances.bodies.get("Peg").map(|look| look.color), Some([0x12, 0x34, 0x56]));
+    assert!(!s.doc.materials.contains_key("Cube"), "the body that was here keeps what it had");
+}

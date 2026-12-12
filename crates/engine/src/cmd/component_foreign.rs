@@ -89,6 +89,22 @@ pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(error) = scratch.model.result(id).and_then(|r| r.error.as_ref()) {
         return Err(bad(cmd, format!("the pasted bodies didn't import: {error}")));
     }
+    // Each body is made of and looks like what it was in its design: its material (one that design
+    // defines comes along) and its look, its own or else its component's.
+    let mut copied = std::collections::BTreeMap::new();
+    for (i, seen) in copy.bodies.iter().enumerate() {
+        let (Some(old), Some(new)) = (copy.names.get(i), names.get(i)) else { continue };
+        if let Some(material) = copy.doc.resolved_body_material(old) {
+            scratch.doc_mut().materials.insert(new.clone(), material.to_string());
+            copied.insert(old.clone(), new.clone());
+        }
+        let component = copy.world.body(seen).map(|body| copy.doc.model_body_component(body)).filter(|c| *c != 0);
+        let look = copy.doc.appearances.bodies.get(old).or_else(|| component.and_then(|c| copy.doc.appearances.components.get(&c)));
+        if let Some(look) = look {
+            scratch.doc_mut().appearances.bodies.insert(new.clone(), look.clone());
+        }
+    }
+    crate::cmd::component_clone::bring_materials(&mut scratch, &copy.doc, &copied)?;
     scratch.selection = names.iter().map(|name| crate::Sel::Body { name: name.clone() }).collect();
     s.accept_computed(scratch)?;
     Ok(json!({"bodies": names, "feature": feature, "component": to}))
