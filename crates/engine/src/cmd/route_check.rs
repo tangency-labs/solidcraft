@@ -9,6 +9,7 @@
 //! fit on the spans at each pose, and the centreline length with them rounded (part of #3719).
 
 use cad_geom::det::DetMath;
+use cad_geom::vec_geom::moved_distance;
 use serde_json::{Value, json};
 use solidcraft_doc::routes::{CableRoute, RouteAnchor};
 use solidcraft_feature_route::shape::{
@@ -20,9 +21,9 @@ use solidcraft_geom::mesh_distance::TriangleSet;
 use crate::params::bad;
 use crate::schema::motion_play::{ContactStop, LoopStop};
 use crate::schema::route_check::{
-    MAX_ANCHORS, RouteAnchorParam, RouteBend, RouteCheckParams, RouteChecked, RouteClearance, RouteJointValues, RouteLength, RouteOverlap, RoutePose,
-    RouteRounded, RouteRoundedSample, RouteSelfContact, RouteShape, RouteShapeSample, RouteSlackLoop, RouteSolvedInterference, RouteSolvedSample,
-    RouteSolvedVerdict, RouteTurn, RouteUnresolved, RouteUnrounded, RouteWallSample,
+    MAX_ANCHORS, RouteAnchorParam, RouteBend, RouteCheckParams, RouteChecked, RouteClearance, RouteDisplacement, RouteJointValues, RouteLength,
+    RouteOverlap, RoutePose, RouteRounded, RouteRoundedSample, RouteSelfContact, RouteShape, RouteShapeSample, RouteSlackLoop,
+    RouteSolvedInterference, RouteSolvedSample, RouteSolvedVerdict, RouteTurn, RouteUnresolved, RouteUnrounded, RouteWallSample,
 };
 use crate::{Result, Session, Vec3};
 
@@ -39,10 +40,12 @@ pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors
      are reported as not checked, never as clear; not with `against` — call twice to compare); wall?: {occurrence: id|name or occurrence path, \
      point: [x,y,z] on the plane, normal: [x,y,z] naming the cable's own side} — a planar wall the \
      cable leans on, read where the part places it and turning with it: the solve at each reached \
-     pose finds the cable's equilibrium leaning on it (one touch, pushed and never pulled; a dip \
-     the cable would take along a stretch is refused with the reason, never passed off as clear); \
-     the bends, the self-contact and `solved_against` all read the leaned shape (shape.wall says \
-     what the cable did at each pose: free | contact {at} | unsupported {reason} | not_solved); \
+     pose finds the cable's equilibrium leaning on it (one touch, pushed and never pulled; a \
+     stretch the cable would take along it held with its two lift-off ends, never passed off as \
+     clear); the bends, the self-contact and `solved_against` all read the leaned shape (shape.wall \
+     says what the cable did at each pose: free | contact {from, to, bend_mm?} — a touch's ends \
+     meet, a stretch's are apart, the bend a rounded wall props open | unsupported {reason} | \
+     not_solved); \
      cut_length?: the length the cable is cut to (mm, above 0): the \
      spare length at every pose, and the deepest slack loop a span forms with it; budget_s?: seconds the clearance and overlap checks run for \
      (above 0, at most 86400; past them they stop with what they found); study: id|name, or joint: id|name with from and to (degrees for \
@@ -599,6 +602,7 @@ fn shapes(
     let mut solved_at = Vec::with_capacity(sampled.len());
     let mut samples = Vec::with_capacity(sampled.len());
     let mut tightest: Option<RouteBend> = None;
+    let mut displacement: Option<RouteDisplacement> = None;
     let mut below = 0;
     let mut contact: Option<RouteSelfContact> = None;
     let mut wall_samples: Option<Vec<RouteWallSample>> = walls.first().is_some_and(Option::is_some).then(Vec::new);
@@ -632,6 +636,19 @@ fn shapes(
                         tightest = Some(RouteBend { sample, span: bend.span, radius_mm: bend.radius_mm, at: world(bend.at) });
                     }
                 }
+                // The one cable's displacement from where it was accepted: the farthest any
+                // point of the accepted shape lies from this pose's shape (the poses' own
+                // node counts differ - the resting's assembly among them - so the distance
+                // is point-to-polyline, not point-to-point).
+                if let Some(accepted) = initial {
+                    let moved = moved_distance(
+                        &accepted.spans.iter().flat_map(|sp| sp.points.iter()).copied().collect::<Vec<_>>(),
+                        &solved.spans.iter().flat_map(|sp| sp.points.iter()).copied().collect::<Vec<_>>(),
+                    );
+                    if displacement.as_ref().is_none_or(|d| moved > d.max_mm) {
+                        displacement = Some(RouteDisplacement { sample, max_mm: moved });
+                    }
+                }
                 if let Some(touch) = od.and_then(|od| solved.closest_contact(od))
                     && contact.as_ref().is_none_or(|c| touch.distance_mm < c.distance_mm)
                 {
@@ -641,8 +658,21 @@ fn shapes(
                 if let Some(wall_samples) = &mut wall_samples {
                     wall_samples.push(match touch {
                         Some(touch) => {
-                            let bend = solved.bends().into_iter().find(|b| b.span == touch.span && b.node == touch.node).map(|b| b.radius_mm);
-                            RouteWallSample::Contact { sample, at: world(touch.at), bend_mm: bend }
+                            let empty = Vec::new();
+                            let points = solved.spans.get(touch.span).map(|sp| &sp.points).unwrap_or(&empty);
+                            match (points.get(touch.first), points.get(touch.last)) {
+                                (Some(from), Some(to)) => {
+                                    let bend = solved
+                                        .bends()
+                                        .into_iter()
+                                        .filter(|b| b.span == touch.span && b.node >= touch.first && b.node <= touch.last)
+                                        .map(|b| b.radius_mm)
+                                        .fold(f64::INFINITY, f64::min);
+                                    let bend = (bend < f64::INFINITY).then_some(bend);
+                                    RouteWallSample::Contact { sample, from: world(*from), to: world(*to), bend_mm: bend }
+                                }
+                                _ => RouteWallSample::NotSolved { sample },
+                            }
                         }
                         None => RouteWallSample::Free { sample },
                     });
@@ -682,6 +712,7 @@ fn shapes(
             self_contact: od.map(|_| contact),
             followed_accepted,
             wall: wall_samples,
+            displacement,
         },
         solved_at,
     ))
