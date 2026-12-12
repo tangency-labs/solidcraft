@@ -19,7 +19,7 @@ The input is hostile. An event whose position is not finite is dropped. Every ot
 | Mouse | yes, with buttons | yes, with buttons |
 | Touch | yes, with pressure and contact size | yes, with force |
 | Pen | tip, eraser, pressure, tangential pressure, tilt, altitude/azimuth, twist, hover | not from winit 0.30 (see below) |
-| Coalesced / predicted samples | yes, where the browser has them | no |
+| Coalesced / predicted samples | yes, where the browser has them | coalesced: a frame's moves of one pointer are joined into one move, as a browser does; predicted: no |
 
 The web app reads the canvas's PointerEvents (`pointerdown`, `pointermove`, `pointerup`, `pointercancel`, `pointerover`, `pointerleave`, `getCoalescedEvents`, `getPredictedEvents`) in the window's capture phase, before eframe's listeners run a frame. It also reads Safari's `touchType` to tell which egui touches are an Apple Pencil's. The canvas has `touch-action: none`, so the browser doesn't take pen or finger gestures for scrolling or zooming the page. Button tracking for eframe (`mouse_buttons.rs`) is a separate problem and stays there.
 

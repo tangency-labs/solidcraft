@@ -12,7 +12,7 @@
 use std::time::Instant;
 
 use egui::Pos2;
-use solidcraft_ui_egui::input_sources::{MAX_CONTACTS, Phase, PointerEvent, PointerFrame, Source, Tilt};
+use solidcraft_ui_egui::input_sources::{MAX_CONTACTS, MAX_SAMPLES, Phase, PointerEvent, PointerFrame, Source, Tilt};
 use winit::event::{ElementState, Force, MouseButton, TouchPhase, WindowEvent};
 
 /// The mouse's id in the stream; touches use winit's own ids.
@@ -55,6 +55,25 @@ fn points(x: f64, y: f64, pixels_per_point: f32) -> Option<Pos2> {
     (pixels_per_point.is_finite() && pixels_per_point > 0.0 && pos.is_finite()).then_some(pos)
 }
 
+/// Add an event to the frame. A move joins the same pointer's last event in the frame when that
+/// is a move with the same buttons held, as a browser joins a frame's moves: every sample since
+/// then becomes the move's coalesced samples, oldest first and its own last, so the newest
+/// `MAX_SAMPLES` of them are kept.
+fn push(frame: &mut PointerFrame, mut event: PointerEvent) {
+    if event.phase == Phase::Move && event.sample.sanitized().is_some() {
+        let last = frame.events.iter().rposition(|e| e.source == event.source && e.id == event.id);
+        let joined = last.filter(|&i| frame.events.get(i).is_some_and(|e| e.phase == Phase::Move && e.buttons == event.buttons));
+        let mut samples = match joined {
+            Some(i) => frame.events.remove(i).coalesced,
+            None => Vec::new(),
+        };
+        samples.push(event.sample);
+        samples.drain(..samples.len().saturating_sub(MAX_SAMPLES));
+        event.coalesced = samples;
+    }
+    frame.push(event);
+}
+
 impl WinitPointers {
     /// Note one window event of the main window.
     pub fn note(&mut self, event: &WindowEvent, pixels_per_point: f32) {
@@ -64,16 +83,16 @@ impl WinitPointers {
             WindowEvent::CursorMoved { position, .. } => {
                 let Some(pos) = points(position.x, position.y, pixels_per_point) else { return };
                 self.cursor = Some(pos);
-                self.frame.push(mouse(Phase::Move, pos, self.buttons, None));
+                push(&mut self.frame, mouse(Phase::Move, pos, self.buttons, None));
             }
             WindowEvent::CursorEntered { .. } => {
                 if let Some(pos) = self.cursor {
-                    self.frame.push(mouse(Phase::Enter, pos, self.buttons, None));
+                    push(&mut self.frame, mouse(Phase::Enter, pos, self.buttons, None));
                 }
             }
             WindowEvent::CursorLeft { .. } => {
                 if let Some(pos) = self.cursor {
-                    self.frame.push(mouse(Phase::Leave, pos, self.buttons, None));
+                    push(&mut self.frame, mouse(Phase::Leave, pos, self.buttons, None));
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -88,7 +107,7 @@ impl WinitPointers {
                 }
                 let Some(pos) = self.cursor else { return };
                 let phase = if pressed { Phase::Down } else { Phase::Up };
-                self.frame.push(mouse(phase, pos, self.buttons, bits.map(|(_, number)| number)));
+                push(&mut self.frame, mouse(phase, pos, self.buttons, bits.map(|(_, number)| number)));
             }
             WindowEvent::Touch(touch) => {
                 let Some(pos) = points(touch.location.x, touch.location.y, pixels_per_point) else { return };
@@ -115,7 +134,7 @@ impl WinitPointers {
                 if let Some(Force::Calibrated { altitude_angle: Some(altitude), .. }) = touch.force {
                     e.sample.tilt = Tilt { altitude: Some(altitude as f32), ..Tilt::default() };
                 }
-                self.frame.push(e);
+                push(&mut self.frame, e);
             }
             WindowEvent::Focused(false) => {
                 self.buttons = 0;
@@ -173,6 +192,44 @@ mod tests {
         assert_eq!((f.events[1].id, f.events[1].is_primary, f.events[1].sample.pressure), (6, false, Some(0.5)));
         assert_eq!(f.events[1].sample.tilt.altitude, Some(std::f32::consts::FRAC_PI_2));
         assert_eq!((f.events[2].phase, f.events[2].buttons), (Phase::Up, 0));
+    }
+
+    /// A frame's moves of one pointer become one move carrying every sample, its own last, as a
+    /// browser reports them; another pointer's moves stay its own, and a press starts over.
+    #[test]
+    fn moves_join_per_pointer_like_the_browser() {
+        let mut p = WinitPointers::default();
+        p.note(&touch(1, TouchPhase::Started, 10.0, None), 1.0);
+        p.note(&touch(1, TouchPhase::Moved, 11.0, None), 1.0);
+        p.note(&touch(2, TouchPhase::Started, 50.0, None), 1.0);
+        p.note(&touch(1, TouchPhase::Moved, 12.0, None), 1.0);
+        p.note(&touch(2, TouchPhase::Moved, 51.0, None), 1.0);
+        p.note(&touch(1, TouchPhase::Moved, 13.0, None), 1.0);
+        let f = p.take();
+        let summary: Vec<_> = f.events.iter().map(|e| (e.id, e.phase, e.coalesced.iter().map(|s| s.pos.x).collect::<Vec<_>>())).collect();
+        assert_eq!(
+            summary,
+            vec![(1, Phase::Down, vec![]), (2, Phase::Down, vec![]), (2, Phase::Move, vec![51.0]), (1, Phase::Move, vec![11.0, 12.0, 13.0]),]
+        );
+        assert_eq!(f.events[3].sample.pos.x, 13.0);
+
+        // A held button changes what the move means: the mouse's drag doesn't join its hover.
+        let moved = |x| WindowEvent::CursorMoved { device_id: DeviceId::dummy(), position: PhysicalPosition::new(x, 0.0) };
+        p.note(&moved(1.0), 1.0);
+        p.note(&WindowEvent::MouseInput { device_id: DeviceId::dummy(), state: ElementState::Pressed, button: MouseButton::Left }, 1.0);
+        p.note(&moved(2.0), 1.0);
+        p.note(&moved(3.0), 1.0);
+        let phases: Vec<_> = p.take().events.iter().map(|e| (e.phase, e.coalesced.len())).collect();
+        assert_eq!(phases, vec![(Phase::Move, 1), (Phase::Down, 0), (Phase::Move, 2)]);
+
+        // Only the newest samples are kept.
+        for x in 0..(MAX_SAMPLES + 10) {
+            p.note(&moved(x as f64), 1.0);
+        }
+        let f = p.take();
+        assert_eq!(f.events.len(), 1);
+        assert_eq!(f.events[0].coalesced.len(), MAX_SAMPLES);
+        assert_eq!(f.events[0].coalesced.last().map(|s| s.pos.x), Some((MAX_SAMPLES + 9) as f32));
     }
 
     /// Unusable scales and positions are dropped; losing the focus loses every contact.
