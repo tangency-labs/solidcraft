@@ -43,7 +43,7 @@ crates/solidcore-kernel/src/geom/check_memo.rs	topology	4
 crates/solidcore-kernel/src/geom/check_memo.rs	topology::edge	2
 crates/solidcore-kernel/src/geom/check_memo.rs	topology::edgeuse::p1	6
 crates/solidcore-kernel/src/geom/check_memo.rs	topology::face::p2	3
-crates/solidcore-kernel/src/geom/check_memo.rs	topology::vertexuse	4
+crates/solidcore-kernel/src/geom/check_memo.rs	topology::vertexuse	3
 crates/solidcore-kernel/src/geom/content.rs	nurbs::math	1
 crates/solidcore-kernel/src/geom/datum/curve.rs	curve::curve::p2	1
 crates/solidcore-kernel/src/geom/datum/curve.rs	curve::from_parameters	1

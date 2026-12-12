@@ -162,6 +162,71 @@ fn parameters(target: &mut Document, source: &Document, features: &[Feature], ma
     Ok(())
 }
 
+/// A length typed as a sum or a parameter with no unit (`w`, `1+1`) is read in its design's
+/// display units. Before such a feature meets other units, write the old `units` into it: its
+/// lengths, the points that place it, and a sketch's typed point and text places. `values` are
+/// the parameters it reads. A formula's `=` (`=w`, #4681) is read only at the start, so it stays
+/// out of `(…)`. Replies whether anything was written.
+pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BTreeMap<String, solidcraft_doc::expr::Value>) -> bool {
+    use solidcraft_doc::expr::{self, Kind};
+    let Some((Kind::Length, scale)) = expr::unit_info(units.trim()) else { return false };
+    let rewritten = |e: &str| -> Option<String> {
+        // A radius saved from a bare diameter before #779, `(20) / 2`, opens as that diameter in
+        // the design's units, so it follows them as the bare number did.
+        let halved = e.trim().strip_prefix('(').and_then(|rest| rest.strip_suffix(") / 2")).is_some_and(expr::is_bare_number);
+        if halved || expr::is_literal(e) {
+            return None;
+        }
+        let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
+        // One that doesn't read here is left for the rebuild to report.
+        let value = expr::eval_with(e, &look).ok()?;
+        let written = value.unitless().then(|| format!("({}) * {scale} mm", e.trim_start().strip_prefix('=').unwrap_or(e)))?;
+        // As long as an expression may be.
+        (written.len() <= 4096).then_some(written)
+    };
+    let mut changed = false;
+    for (_, e, input) in kind.inputs_mut() {
+        if input == Kind::Length
+            && let Some(new) = rewritten(e)
+        {
+            *e = new.into();
+            changed = true;
+        }
+    }
+    for e in kind.placement_lengths_mut() {
+        if let Some(new) = rewritten(e) {
+            *e = new.into();
+            changed = true;
+        }
+    }
+    let FeatureKind::Sketch { sketch, .. } = kind else { return changed };
+    let points = sketch.points.iter_mut().filter_map(|p| p.exprs.as_deref_mut()).flat_map(|e| [&mut e.x, &mut e.y]);
+    let texts = sketch.links.iter_mut().filter_map(|l| match &mut l.source {
+        solidcraft_sketch::LinkSource::Text { exprs, .. } => Some([&mut exprs.x, &mut exprs.y, &mut exprs.height, &mut exprs.letter_spacing]),
+        _ => None,
+    });
+    for slot in points.chain(texts.flatten()) {
+        if let Some(new) = slot.as_deref().and_then(rewritten) {
+            *slot = Some(new);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Rename the parameters (`mapped`, old to new) a sketch's patterns and text words name: their
+/// expressions are outside FeatureKind's numeric inputs, and a text word has a language of its own.
+pub(super) fn clone_sketch_word_and_pattern_expressions(sketch: &mut solidcraft_sketch::Sketch, mapped: &BTreeMap<String, String>) {
+    for pattern in &mut sketch.patterns {
+        for e in pattern.count_expression.iter_mut().chain(pattern.expressions.values_mut()).chain(pattern.kind.row_expressions_mut()) {
+            *e = solidcraft_doc::clone_expression(e, mapped);
+        }
+    }
+    for e in sketch.text_word_exprs_mut() {
+        *e = text_expression(e, mapped);
+    }
+}
+
 fn text_expression(source: &str, mapped: &BTreeMap<String, String>) -> String {
     let mut result = source.to_string();
     let mut temporary = Vec::new();
@@ -237,7 +302,10 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let mut names = BTreeMap::new();
     let mut made = Vec::new();
     for feature in &copy.features {
-        let taken = |name: &str| scratch.doc.features.iter().any(|f| f.name == name);
+        // A name that would clash is taken too: a sketch's in any letter case.
+        let taken = |name: &str| {
+            scratch.doc.features.iter().any(|f| f.name == name) || [0, component].iter().any(|c| scratch.doc.name_clash(&feature.kind, name, *c))
+        };
         let name = if taken(&feature.name) { solidcraft_doc::copy_name(&feature.name, taken) } else { feature.name.clone() };
         let id = scratch.doc_mut().add_feature(feature.kind.clone(), Some(&name))?;
         let mut taken: BTreeSet<_> =
@@ -270,22 +338,8 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     for original in &copy.features {
         let mut feature = original.clone();
         let transform = transforms.get(&original.id).ok_or_else(|| bad(CMD, "missing copied sketch transform"))?;
-        // Nonliteral unitless length inputs are interpreted in their design's display units.
-        // Make that unit explicit before moving the expressions to a design with other units. A
-        // formula's `=` (`=w`, #4681) is read only at the start, so it stays out of `(…)`.
         if copy.doc.units != s.doc.units {
-            for (_, e, kind) in feature.kind.inputs_mut() {
-                if kind == solidcraft_doc::expr::Kind::Length
-                    && !solidcraft_doc::expr::is_literal(e)
-                    && let Some((solidcraft_doc::expr::Kind::Length, scale)) = solidcraft_doc::expr::unit_info(copy.doc.units.trim())
-                    && solidcraft_doc::expr::eval_with(e, &|name| {
-                        source_values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")))
-                    })?
-                    .unitless()
-                {
-                    *e = format!("({}) * {scale} mm", e.trim_start().strip_prefix('=').unwrap_or(e.as_str())).into();
-                }
-            }
+            keep_length_units(&mut feature.kind, &copy.doc.units, &source_values);
         }
         if let FeatureKind::Sketch { plane, sketch } = &mut feature.kind {
             let source = |id| transforms.get(&id).copied().unwrap_or(solidcraft_doc::IDENTITY);
@@ -295,15 +349,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         feature.remap_clone(&ids, &names, &BTreeMap::new(), &mapped, None)?;
         if let FeatureKind::Sketch { plane, sketch } = &mut feature.kind {
             reframe_wires(sketch, scratch.doc_mut(), transform, &world_shift)?;
-            // Patterns and text words have expressions outside FeatureKind's numeric inputs.
-            for pattern in &mut sketch.patterns {
-                for e in pattern.count_expression.iter_mut().chain(pattern.expressions.values_mut()).chain(pattern.kind.row_expressions_mut()) {
-                    *e = solidcraft_doc::clone_expression(e, &mapped);
-                }
-            }
-            for e in sketch.text_word_exprs_mut() {
-                *e = text_expression(e, &mapped);
-            }
+            clone_sketch_word_and_pattern_expressions(sketch, &mapped);
             if !solidcraft_doc::is_identity(transform) {
                 super::clipboard::explicit_planes(plane);
             }

@@ -33,6 +33,19 @@ fn bad(message: &str) -> SketchError {
     SketchError::Invalid(message.into())
 }
 
+/// The refusal of an offset of `curves` curves with `pieces` exact pieces in all, more than
+/// [`MAX_PIECES`]: how many there are, the limit, and how to get under it.
+fn too_many_pieces(pieces: usize, curves: usize) -> SketchError {
+    const REFIT: &str = "Fit Spline Within Tolerance, `sketch.spline.fit_tolerance`";
+    if curves > 1 {
+        bad(&format!(
+            "offset: the chain has {pieces} pieces in all, at most {MAX_PIECES} can be offset together; refit its splines with fewer points first ({REFIT}), or turn Chain off to offset one curve"
+        ))
+    } else {
+        bad(&format!("offset: the curve has {pieces} pieces, at most {MAX_PIECES} can be offset; refit it with fewer points first ({REFIT})"))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FreeformOffset {
     pub source: String,
@@ -625,9 +638,7 @@ impl Sketch {
         let source_id = self.curves.get(source).ok_or_else(|| bad("missing offset source"))?.id.clone();
         let source_pieces = self.exact_segs(source).ok_or_else(|| bad("offset source changed shape"))?.len();
         if source_pieces > MAX_PIECES {
-            return Err(bad(&format!(
-                "offset: the curve has {source_pieces} pieces, at most {MAX_PIECES} can be offset; refit it with fewer points first (Fit Spline Within Tolerance, `sketch.spline.fit_tolerance`)"
-            )));
+            return Err(too_many_pieces(source_pieces, 1));
         }
         let mut result = None;
         let mut failure = None;

@@ -30,7 +30,7 @@ pub use checks::ImportChecks;
 pub use checks::ImportHeals;
 use p21::{Entity, Exchange, Param};
 pub use pmi::{ReadPmi, step_read_pmi};
-pub use store::{ImportStore, set_import_store, wait_for_kept_imports, with_import_store};
+pub use store::{ImportStore, finish_kept_imports, set_import_store, wait_for_kept_imports, with_import_store};
 
 /// The representation the file's unlisted topology is read as, under an id the reader keeps for
 /// it (it is used only when the file's representations hold nothing to read).
@@ -1610,11 +1610,11 @@ impl Reader {
         }
     }
 
-    /// The name of an assembly occurrence: the usage's name, else its id, the first that is no
-    /// placeholder ([`placeholder_occurrence`]).
+    /// The usage's name, or a meaningful usage ID when the name is a placeholder.
     fn occurrence_name(&self, nauo: u64) -> Option<String> {
         let p = self.ex.get(nauo)?.params();
-        [p.get(1), p.first()].into_iter().flatten().filter_map(Param::as_str).map(str::trim).find(|n| !placeholder_occurrence(n)).map(str::to_string)
+        let label = |index| p.get(index).and_then(Param::as_str).map(str::trim).filter(|n| !placeholder_occurrence(n));
+        label(1).or_else(|| label(0).filter(|id| !generated_usage_id(id))).map(str::to_string)
     }
 
     fn product_name(&self, pd: u64) -> String {
@@ -2017,6 +2017,11 @@ fn generic_name(n: &str) -> bool {
 /// tools' exports give inner occurrences).
 fn placeholder_occurrence(n: &str) -> bool {
     placeholder_name(n) || writer_label(n)
+}
+
+/// Some STEP writers number their usage IDs `NAUO1`, `NAUO2`, and so on.
+fn generated_usage_id(id: &str) -> bool {
+    id.strip_prefix("NAUO").is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// `=>[` and `]` around numbers joined by `:`.

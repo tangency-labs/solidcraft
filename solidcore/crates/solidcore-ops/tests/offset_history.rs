@@ -178,3 +178,80 @@ fn face_at_z(b: &Body, o: &Order, z: f64) -> usize {
         })
         .unwrap()
 }
+
+/// #30905: a second `offset::shell` on a body must clear the `OFFSET_ROLE` marks left by the
+/// first shell from the notification store so only the faces made by the second shell carry
+/// `OFFSET_ROLE` (11 of 22 faces, matching the result when the first shell's marks are cleared
+/// before the second shell).
+#[test]
+fn a_second_shell_clears_earlier_offset_role_marks() {
+    use solidcore::error::EntityRef;
+    use solidcore::geom::attribute::ids;
+
+    let count_roles = |b: &Body| -> (usize, usize) {
+        let brep = b.lock();
+        let faces = brep.face_list();
+        let marked = faces
+            .iter()
+            .filter(|&&f| {
+                brep.entity_attributes(EntityRef::Face(f))
+                    .into_iter()
+                    .any(|(_, a)| a.attribute_id() == ids::OFFSET_ROLE)
+            })
+            .count();
+        (marked, faces.len())
+    };
+
+    let face_in_x_plane = |b: &Body, o: &Order, x: f64| -> usize {
+        (0..o.faces.len())
+            .find(|&f| {
+                b.face_plane_normal(o, f)
+                    .unwrap()
+                    .is_some_and(|n| n.value[0].abs() > 0.5)
+                    && (b.face_centroid(o, f, 1e-8).unwrap().centroid[0] - x).abs() < 1e-9
+            })
+            .unwrap()
+    };
+
+    // Test both outward (+2, +1 opening x = 0: #30905's exact 6/11 -> 11/22 case) and inward
+    // (-2, -0.5 opening x = 0) double shells against a fresh record-round-tripped baseline.
+    for (first_t, second_t, want_first) in
+        [(2.0_f64, 1.0_f64, (6, 11)), (-2.0_f64, -0.5_f64, (5, 11))]
+    {
+        let b = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 20.0]).unwrap();
+        let order = b.own_order();
+        let top = face_at_z(&b, &order, 20.0);
+        shell(&b, &order, &[top], first_t).unwrap();
+        assert_eq!(count_roles(&b), want_first, "first_t={first_t}");
+
+        // Baseline: stripping attributes via record round-trip before the second shell.
+        let (rec, _) = b.to_record().unwrap();
+        let (fresh, fresh_order) = Body::from_record(&rec, true).unwrap();
+        let fresh_side = face_in_x_plane(&fresh, &fresh_order, 0.0);
+        shell(&fresh, &fresh_order, &[fresh_side], second_t).unwrap();
+        let baseline = count_roles(&fresh);
+        if first_t > 0.0 {
+            assert_eq!(baseline, (11, 22));
+        }
+
+        // Second shell directly on `b` (carrying first shell's OFFSET_ROLE marks): must match.
+        let order = b.own_order();
+        let side = face_in_x_plane(&b, &order, 0.0);
+        shell(&b, &order, &[side], second_t).unwrap();
+        assert_eq!(count_roles(&b), baseline, "first_t={first_t}");
+
+        // Every face carrying OFFSET_ROLE must carry at most one OFFSET_ROLE attribute.
+        let brep = b.lock();
+        for &f in brep.face_list() {
+            let count = brep
+                .entity_attributes(EntityRef::Face(f))
+                .into_iter()
+                .filter(|(_, a)| a.attribute_id() == ids::OFFSET_ROLE)
+                .count();
+            assert!(
+                count <= 1,
+                "first_t={first_t}: face {f:?} carried {count} OFFSET_ROLE marks"
+            );
+        }
+    }
+}

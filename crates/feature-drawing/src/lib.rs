@@ -17,6 +17,7 @@ pub mod round_reach;
 pub mod section_reach;
 pub mod stroke_runs;
 pub mod view_break;
+pub mod view_orientation;
 
 /// Why a drawing helper refuses its input: the helper and the reason.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

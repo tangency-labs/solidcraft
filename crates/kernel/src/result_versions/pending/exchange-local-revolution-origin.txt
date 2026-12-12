@@ -1,1 +1,0 @@
-exchange: keep a recognised STEP revolution's axis origin beside its profile so small distant ellipsoids read back (#29923)

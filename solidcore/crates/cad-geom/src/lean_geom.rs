@@ -5,14 +5,28 @@ use cad_values::Vec3;
 
 use crate::vec_geom::Vec3Geom;
 
-/// A planar wall a cable leans on: the plane through `point`, the cable's own side of it the
-/// one its unit `normal` names — the cable stays where `(p − point)·normal` is zero or above.
+/// A wall a cable leans on: a plane, or a rounded one (a cylinder). The cable stays where the
+/// wall's `clearance` is zero or above, and leans on it where the clearance is zero — the
+/// touch's `outward` naming the cable's own side, the side the wall pushes it to.
 #[derive(Clone, Copy, Debug)]
-pub struct LeanWall {
-    /// A point on the plane.
-    pub point: Vec3,
-    /// The unit normal, naming the cable's own side of the wall.
-    pub normal: Vec3,
+pub enum LeanWall {
+    /// The plane through `point`, the cable's side of it the one `normal` names.
+    Plane {
+        /// A point on the plane.
+        point: Vec3,
+        /// The unit normal, naming the cable's own side of the wall.
+        normal: Vec3,
+    },
+    /// The cylinder of `radius` about the axis through `origin` along unit `axis`, the cable
+    /// outside it.
+    Cylinder {
+        /// A point on the axis.
+        origin: Vec3,
+        /// The unit axis direction.
+        axis: Vec3,
+        /// The cylinder's radius, in mm.
+        radius: f64,
+    },
 }
 
 /// A constraint vector from a values one, for the one plane distance.
@@ -21,11 +35,32 @@ fn v_of(p: Vec3) -> crate::constraint::V<f64> {
 }
 
 impl LeanWall {
-    /// The wall's clearance at `p`, in mm: zero on the plane, above it where the cable may
-    /// be, below it where the cable would cross the wall — the plane's own signed distance,
-    /// the one implementation of it.
+    /// The wall's clearance at `p`, in mm: zero on its surface, above it where the cable may
+    /// be, below it where the cable would cross the wall. A plane's is the plane's own signed
+    /// distance, the one implementation of it; a cylinder's is its radial one.
     pub fn clearance(&self, p: Vec3) -> f64 {
-        crate::constraint::plane_distance(v_of(p), v_of(self.point), v_of(self.normal))
+        match *self {
+            LeanWall::Plane { point, normal } => {
+                crate::constraint::plane_distance(v_of(p), v_of(point), v_of(normal))
+            }
+            LeanWall::Cylinder {
+                origin,
+                axis,
+                radius,
+            } => (p - origin - axis * (p - origin).dot(axis)).len() - radius,
+        }
+    }
+
+    /// The wall's unit normal at the point on its surface nearest `p`, naming the cable's own
+    /// side. `None` where the wall has no normal to name a side (a point on a cylinder's axis).
+    /// A rounded wall's turns with the touch; a plane's never moves.
+    pub fn outward(&self, p: Vec3) -> Option<Vec3> {
+        match *self {
+            LeanWall::Plane { normal, .. } => Some(normal),
+            LeanWall::Cylinder { origin, axis, .. } => {
+                (p - origin - axis * (p - origin).dot(axis)).normalized()
+            }
+        }
     }
 }
 
@@ -61,7 +96,7 @@ mod tests {
 
     #[test]
     fn clearance_reads_the_side_the_normal_names() {
-        let wall = LeanWall {
+        let wall = LeanWall::Plane {
             point: v(0.0, 0.0, 0.0),
             normal: v(0.0, 1.0, 0.0),
         };
@@ -84,6 +119,25 @@ mod tests {
         // Square to the wall it cannot turn at all.
         assert_eq!(turn_share(t, t), 0.0);
         assert!((turn_share(t, normal) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_cylinders_clearance_reads_outside_it() {
+        // The cylinder of radius 3 about the z axis through the origin.
+        let wall = LeanWall::Cylinder {
+            origin: v(0.0, 0.0, 0.0),
+            axis: v(0.0, 0.0, 1.0),
+            radius: 3.0,
+        };
+        // Outside, on, and inside by a millimetre — the height over the axis counts, not z.
+        assert_eq!(wall.clearance(v(5.0, 0.0, 100.0)), 2.0);
+        assert_eq!(wall.clearance(v(0.0, -3.0, -7.0)), 0.0);
+        assert_eq!(wall.clearance(v(2.0, 0.0, 0.0)), -1.0);
+        // The outward normal at a point is the radial one, from the axis to it.
+        assert_eq!(wall.outward(v(5.0, 0.0, 4.0)), Some(v(1.0, 0.0, 0.0)));
+        assert_eq!(wall.outward(v(0.0, -2.0, 9.0)), Some(v(0.0, -1.0, 0.0)));
+        // On the axis it has no side to name.
+        assert_eq!(wall.outward(v(0.0, 0.0, 5.0)), None);
     }
 
     #[test]

@@ -1,1 +1,0 @@
-offset: account for rational pole coordinate rounding in Surface::find_singularities so offset surfaces and shells on rational poles far from the origin see exact poles (#29999)

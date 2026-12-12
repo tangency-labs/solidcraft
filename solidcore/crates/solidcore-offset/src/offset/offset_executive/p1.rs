@@ -132,6 +132,7 @@ use crate::offset::offset_geometry_creation::{MateSsiAhead, OffsetGeometryCreati
 use crate::query::curve_surface_gap::point_face_gap_bound;
 use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1::{self as bp1, SetRegionVoidType};
 use crate::topology::brep::p4::shrink_geometry;
@@ -148,7 +149,7 @@ use crate::topology::topology_traverser::face_edges;
 use crate::topology::trimming_tools::iso_curve_seam;
 use crate::topology::{loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
 
-use super::edgeuse::{CapNotifications, MarkSource};
+use super::edgeuse::{CapNotifications, MarkSource, ThreadCylinderSectionCache};
 use super::p2::OffsetNotifications;
 
 const OP: &str = "offset::offset_executive::p1";
@@ -259,6 +260,7 @@ pub struct OffsetExecutive {
     pub(super) vertex_to_faces: Relation<VertexId, FaceId>,
     pub(super) blend_to_faces: Relation<FaceId, FaceId>,
     extended_surfaces: BTreeMap<u64, Surface>,
+    pub(super) thread_cylinder_sections: [Option<ThreadCylinderSectionCache>; 2],
     /// Not upstream: the intersections of the extended surfaces of two offset faces
     /// (in mate order) worked out ahead for the mapped edges' mates, each taken by the
     /// first mate of those faces whose inputs are the ones it was worked out from
@@ -269,6 +271,7 @@ pub struct OffsetExecutive {
     /// face and by each of its face uses, recorded as the face is offset.
     extension_reaches: BTreeMap<FaceId, f64>,
     thread_reach: Option<crate::offset::screw_reach::ThreadReach>,
+    rounded_thread_seam_joined: bool,
     faceuse_extension_reaches: BTreeMap<FaceuseId, f64>,
     /// Not upstream: the edge bounds the local operation's reaches have found, each edge's
     /// taken again from here for its other face ([`super::reach::EdgeBounds`]); forgotten
@@ -420,9 +423,11 @@ impl OffsetExecutive {
             vertex_to_faces: Relation::default(),
             blend_to_faces: Relation::default(),
             extended_surfaces: BTreeMap::new(),
+            thread_cylinder_sections: [None, None],
             mate_ssis_ahead: BTreeMap::new(),
             extension_reaches: BTreeMap::new(),
             thread_reach: None,
+            rounded_thread_seam_joined: false,
             faceuse_extension_reaches: BTreeMap::new(),
             edge_bounds: super::reach::EdgeBounds::default(),
             covered_recesses: Vec::new(),
@@ -1072,8 +1077,17 @@ impl OffsetExecutive {
         Ok(())
     }
 
-    pub(crate) fn set_thread_reach(&mut self, reach: crate::offset::screw_reach::ThreadReach) {
+    pub(crate) fn set_thread_reach(
+        &mut self,
+        reach: crate::offset::screw_reach::ThreadReach,
+        rounded_seam_joined: bool,
+    ) {
         self.thread_reach = Some(reach);
+        self.rounded_thread_seam_joined = rounded_seam_joined;
+    }
+
+    pub(super) fn refined_rounded_thread_corners(&self) -> bool {
+        self.rounded_thread_seam_joined
     }
 
     pub(super) fn has_thread_reach(&self) -> bool {
@@ -2632,7 +2646,11 @@ impl OffsetExecutive {
     /// # Errors
     ///
     /// Those of the attribute store; without an offset B-rep there is nothing to mark.
-    fn mark_offset_roles(&mut self, original: &mut Brep) -> Result<()> {
+    fn mark_offset_roles(
+        &mut self,
+        original: &mut Brep,
+        mut notifications: Option<&mut OffsetNotifications<'_>>,
+    ) -> Result<()> {
         let mut roles: Vec<(FaceId, i64)> = Vec::new();
         for fu in self.faceuse_to_faces.all_firsts() {
             for f in self.faceuse_to_faces.seconds(fu) {
@@ -2655,6 +2673,13 @@ impl OffsetExecutive {
             roles.push((f, ids::OFFSET_ROLE_EDGE));
         }
         clear_offset_roles(original)?;
+        if let Some(n) = notifications.as_deref_mut() {
+            super::attributes::clear_offset_roles_in_store(
+                original,
+                n.original_key_of,
+                n.attributes,
+            )?;
+        }
         let Some(offset) = self.offset_brep.as_mut() else {
             // no offset yet: no face to mark
             return Ok(());
@@ -2662,12 +2687,24 @@ impl OffsetExecutive {
         clear_offset_roles(offset)?;
         let mut marked: BTreeSet<FaceId> = BTreeSet::new();
         let faces: BTreeSet<FaceId> = offset.face_list().iter().copied().collect();
-        for (f, role) in roles {
-            if faces.contains(&f) && marked.insert(f) {
-                offset.add_attribute(
-                    EntityRef::Face(f),
-                    Attribute::long(ids::OFFSET_ROLE, role, Behavior::Copy),
-                )?;
+        if let Some(n) = notifications {
+            super::attributes::clear_offset_roles_in_store(offset, n.result_key_of, n.attributes)?;
+            for (f, role) in roles {
+                if faces.contains(&f) && marked.insert(f) {
+                    let key = (n.result_key_of)(EntityRef::Face(f)).key;
+                    let attr = Attribute::long(ids::OFFSET_ROLE, role, Behavior::Copy);
+                    let handle = n.attributes.insert(attr)?;
+                    n.attributes.add_attribute(key, handle)?;
+                }
+            }
+        } else {
+            for (f, role) in roles {
+                if faces.contains(&f) && marked.insert(f) {
+                    offset.add_attribute(
+                        EntityRef::Face(f),
+                        Attribute::long(ids::OFFSET_ROLE, role, Behavior::Copy),
+                    )?;
+                }
             }
         }
         Ok(())
@@ -2689,9 +2726,9 @@ impl OffsetExecutive {
         &mut self,
         kernel: &mut Kernel,
         original: &mut Brep,
-        notifications: Option<&mut OffsetNotifications<'_>>,
+        mut notifications: Option<&mut OffsetNotifications<'_>>,
     ) -> Result<Brep> {
-        self.mark_offset_roles(original)?;
+        self.mark_offset_roles(original, notifications.as_deref_mut())?;
         if !self.merge_results {
             self.clear_relations();
             let mut result = present(self.offset_brep.take(), NO_OFFSET)?;
@@ -2703,18 +2740,19 @@ impl OffsetExecutive {
             let run = |kernel: &mut Kernel,
                        result: &mut Brep,
                        edits: Option<&mut dyn StitchEditContext>|
-             -> Result<()> {
+             -> Result<bool> {
                 if create_offset_solid {
                     // Tol: StitchIntoShell() adds in the tols of the topology objects,
                     // so the Brep's tolerance should be plenty.
                     let stitch_tol_3d = result.tolerance();
                     stitch::stitch_into_shell_with(kernel, result, true, stitch_tol_3d, edits)?;
+                    Ok(false)
                 } else {
-                    stitch::stitch_into_solid_with(kernel, result, edits)?;
+                    let stitched = stitch::stitch_into_solid_with(kernel, result, edits)?;
+                    Ok(stitched.produces_a_solid)
                 }
-                Ok(())
             };
-            match notifications {
+            let solid = match notifications.as_deref_mut() {
                 Some(n) => {
                     let key_of = n.result_key_of;
                     let curve_ref = n.result_curve_ref;
@@ -2731,12 +2769,17 @@ impl OffsetExecutive {
                             curve_identity: CurveIdentity::Legacy(curve_ref),
                         };
                         run(kernel, &mut result, Some(&mut edits))
-                    })??;
+                    })??
                 }
                 None => run(kernel, &mut result, None)?,
-            }
+            };
 
-            if bp1::regions(&result, None)?.len() > 1 {
+            let regions = bp1::regions(&result, None)?;
+            let has_exterior = solid
+                && regions.len() == 2
+                && result.infinite_region() == regions.first().copied()
+                && self.thread_reach.is_some();
+            if !has_exterior && regions.len() > 1 {
                 let old = result.editing_enabled();
                 result.set_editing_enabled(false);
                 let r = stitch::find_and_set_infinite_region(
@@ -2748,6 +2791,13 @@ impl OffsetExecutive {
                 );
                 result.set_editing_enabled(old);
                 r?;
+            }
+            if let Some(n) = notifications {
+                super::attributes::write_back_attributes(
+                    &mut result,
+                    n.result_key_of,
+                    n.attributes,
+                )?;
             }
             return Ok(result);
         }
@@ -4869,11 +4919,11 @@ fn closed_rims_on_seam(
 }
 
 /// Whether vertex `v`, one end of seam `seam` on `seam_face`, may move to `point` (on the net's
-/// seam) within the tolerances it already has. Its other edges are the rim on the planar cap:
-/// one closed edge, or the rim split into several edges at `v` (a cap circle made of two arcs,
-/// T-202's group). Each of their ends at `v` and each of their faces other than `seam_face`
-/// must stay within the tolerance pass's gaps of `point`; their curves and other vertices do
-/// not move.
+/// seam) within the tolerances it already has. Its other edges are the rim on the adjacent face
+/// (a planar cap, cylinder/cone wall, or other certified surface): one closed edge, or the rim
+/// split into several edges at `v` (a cap circle made of two arcs, T-202's group). Each of their
+/// ends at `v` and each of their faces other than `seam_face` must stay within the tolerance
+/// pass's gaps of `point`; their curves and other vertices do not move.
 fn rim_vertex_move_fits(
     k: &Kernel,
     brep: &Brep,
@@ -4928,12 +4978,31 @@ fn rim_vertex_move_fits(
             if f == seam_face {
                 continue;
             }
-            // Shrinking can discard the cap's UV trim before this step. Its plane
-            // already determines the UV witness without the lost trim.
-            let Some(SurfaceKind::Plane(plane)) = face::surface(brep, f)?.map(Surface::kind) else {
+            // Shrinking can discard the adjacent face's UV trim before this step. A plane
+            // projects directly and any other surface drops onto its UV domain, then
+            // `point_face_gap_bound` certifies the gap within `tolerance`.
+            let Some(other_surface) = face::surface(brep, f)? else {
                 return Ok(false);
             };
-            let uv = plane.project_point_to_uv_domain(point);
+            let uv = if let SurfaceKind::Plane(plane) = other_surface.kind() {
+                plane.project_point_to_uv_domain(point)
+            } else {
+                let uv_domain = brep.face(f)?.uv_domain;
+                // Clone for evaluation so `drop_point` handles analytic and B-spline neighbours
+                // alike without needing an owned face tolerance; `point_face_gap_bound` certifies
+                // the resulting gap on `f`.
+                let eval_surface = other_surface.clone_for_evaluation()?;
+                match eval_surface.drop_point::<NoObject>(
+                    k,
+                    point,
+                    &uv_domain,
+                    &DropPointOptions::default(),
+                ) {
+                    Ok(dropped) if dropped.success => dropped.result_uv,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Ok(_) | Err(_) => return Ok(false),
+                }
+            };
             if !point_face_gap_bound(k, brep, f, point, uv)?.is_some_and(|gap| gap <= tolerance) {
                 return Ok(false);
             }
@@ -8232,6 +8301,79 @@ mod tests {
         assert_eq!(
             (b.faces().len(), b.edges().len(), b.vertices().len()),
             (6, 12, 8)
+        );
+    }
+
+    #[test]
+    fn rim_vertex_move_fits_certifies_bspline_and_cone_neighbours() {
+        let mut k = Kernel::default();
+        let origin = crate::math::Point3::new(100_000.0, -200_000.0, 50_000.0);
+        let mut cyl =
+            crate::primitive::api_primitives::create_cylinder(&mut k, origin, 20_000.0, 30_000.0)
+                .unwrap();
+        let side = crate::query::api_queries::get_faces(&cyl)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                matches!(
+                    cyl.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                    SurfaceKind::Cone(_)
+                )
+            })
+            .unwrap();
+        let seam = face_edges(&cyl, side)
+            .unwrap()
+            .into_iter()
+            .find(|&e| {
+                edge::faces(&cyl, e, None)
+                    .unwrap()
+                    .iter()
+                    .all(|&g| g == side)
+            })
+            .unwrap();
+        let (Some(v), _) = edge::start_end_vertices(&cyl, seam).unwrap() else {
+            panic!("cylinder seam must have start vertex");
+        };
+        let rim = vertex::edges(&cyl, v, None)
+            .unwrap()
+            .into_iter()
+            .find(|&e| e != seam)
+            .unwrap();
+        let other = edge::faces(&cyl, rim, None)
+            .unwrap()
+            .into_iter()
+            .find(|&g| g != side)
+            .unwrap();
+
+        // Convert the adjacent cap face to an explicit B-spline surface so `rim_vertex_move_fits`
+        // must project and certify against a B-spline neighbour far from the origin.
+        let orig = cyl.face(other).unwrap().surface.as_ref().unwrap().clone();
+        let bs = crate::blend::fillet_section::station::as_b_spline(&k, &orig)
+            .unwrap()
+            .unwrap()
+            .into_owned();
+        let bs_domain = bs.natural_uv_domain();
+        {
+            let rec = cyl.face_mut(other).unwrap();
+            rec.surface = Some(Surface::from(bs));
+            rec.uv_domain = bs_domain;
+        }
+        vertex::set_tolerance(&mut cyl, v, 1e-4, true, true).unwrap();
+        edge::set_tolerance(&mut cyl, seam, 1e-4, true, true).unwrap();
+        edge::set_tolerance(&mut cyl, rim, 1e-4, true, true).unwrap();
+
+        let p0 = vertex::point(&cyl, v).unwrap();
+        // Small tangential shift on the B-spline cap stays within tolerance and is certified.
+        let p_near = Vec3::new(p0.x + 2e-9, p0.y, p0.z);
+        assert!(
+            rim_vertex_move_fits(&k, &cyl, side, seam, v, p_near).unwrap(),
+            "B-spline neighbour within tolerance must be certified"
+        );
+        // Shift normal to the B-spline cap past tolerance must be refused.
+        let p_far = Vec3::new(p0.x, p0.y, p0.z + 1e-3);
+        assert!(
+            !rim_vertex_move_fits(&k, &cyl, side, seam, v, p_far).unwrap(),
+            "B-spline neighbour outside tolerance must be refused"
         );
     }
 }

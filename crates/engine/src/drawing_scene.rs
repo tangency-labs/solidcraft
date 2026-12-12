@@ -1289,9 +1289,6 @@ struct Drawn {
     plane_box: Option<Aabb2>,
     /// Original solid strokes kept only for broken views, bounded by cut_to_breaks.
     unbroken: Option<Arc<Group>>,
-    /// Whether the original projection had only exact straight strokes, before paper groups
-    /// discard curve accuracy and may simplify a sampled curve into one or more chords.
-    exact_break_strokes: bool,
     /// The frame its lines were drawn through, for its dimensions.
     frame: Option<ViewFrame>,
     /// What drew each item of `group`, for [`line_at`].
@@ -1435,6 +1432,8 @@ struct Lettering {
     language: String,
     font: String,
     text_direction: crate::drawing_dimension_paper::TextDirection,
+    /// The drawing's dimension text height: a change draws its dimensions again.
+    text_height: f64,
 }
 
 impl Lettering {
@@ -1445,6 +1444,7 @@ impl Lettering {
             language: d.language.clone(),
             font: d.font.clone(),
             text_direction: crate::drawing_dimension_paper::TextDirection::of(d),
+            text_height: d.text_height,
         }
     }
 }
@@ -1532,7 +1532,6 @@ fn draw(
         boundary,
         plane_box: None,
         unbroken: None,
-        exact_break_strokes: false,
         frame: None,
         owners: None,
         why: why.clone(),
@@ -1599,10 +1598,6 @@ fn draw(
     });
     match lines {
         Ok((lines, rect, hatched, phantom, outlines)) => {
-            let exact_break_strokes = lines.exact_break_strokes();
-            if view.breaks.is_some() && !exact_break_strokes {
-                return none(Status::Failed(BREAK_REQUIRES_EXACT_LINES.into()));
-            }
             let (mut group, mut drew) = paper_lines(&lines, id, view.line_group.value);
             // These edges bound the hatched material but have no surviving model edge to pick.
             drew.extend(std::iter::repeat_n(None, outlines.len()));
@@ -1634,7 +1629,7 @@ fn draw(
                     Ok(map) => map,
                     Err(e) => return none(Status::Failed(e.to_string())),
                 };
-                let (shortened, drew) = match cut_to_breaks(&group, &drew, &frame, &map, view.line_group.value) {
+                let (shortened, drew) = match cut_to_breaks(&group, &drew, &frame, &map, view.line_group.value, request.chord_mm) {
                     Ok(cut) => cut,
                     Err(why) => return none(Status::Failed(why)),
                 };
@@ -1690,7 +1685,6 @@ fn draw(
                 boundary,
                 plane_box: Some(around),
                 unbroken,
-                exact_break_strokes,
                 frame: Some(frame),
                 owners,
                 why: says,
@@ -1856,62 +1850,52 @@ fn cut_to_window(group: &Group, drew: &[Option<usize>], window: &Shape) -> std::
     Ok((Group { items, ..group.clone() }, owners))
 }
 
-const BREAK_REQUIRES_EXACT_LINES: &str = "not supported yet: a broken view contains a stroke without exact line or circular-arc geometry";
-
-/// Shorten straight strokes, solid or dashed, and translate wholly retained arcs, preserving source
-/// indices. The break marks span the solid outline only.
+/// Cut every stroke, solid or dashed, at the break lines and move each retained run with its side
+/// of the breaks, preserving source indices: straight lines and circular arcs exactly, other curves
+/// as chords within `chord_mm` on paper ([`solidcraft_feature_drawing::view_break::stroke`]). Each
+/// retained run stays one stroke, so a dashed line keeps its dashes. The break marks span the solid
+/// outline only.
 fn cut_to_breaks(
     group: &Group,
     drew: &[Option<usize>],
     frame: &ViewFrame,
     map: &solidcraft_geom::drawing_break::BreakMap,
     line_group: LineGroup,
+    chord_mm: f64,
 ) -> std::result::Result<(Group, Vec<Option<usize>>), String> {
     use solidcraft_feature_drawing::view_break;
-    const MAX_SEGMENTS: usize = 20_000;
     let mut items = Vec::new();
     let mut owners = Vec::new();
-    let mut retained = Vec::new();
-    let mut source_segments = 0usize;
+    let (mut retained, mut cut_points) = (Vec::new(), Vec::new());
+    // Bounds the work, and what is kept to a paper scene's records, so the simplification after
+    // the cut never starts on more than a view can hold.
+    let mut left = view_break::MAX_CUT_WORK;
+    let mut kept_segments = 0usize;
     for (at, item) in group.items.iter().enumerate() {
         let Item::Stroke { path, closed, width_mm, pattern } = item else {
-            return Err("not supported yet: a broken view must contain only line or circular-arc strokes".into());
+            return Err("not supported yet: a broken view must contain only strokes".into());
         };
+        let cut = view_break::stroke(frame, map, path, chord_mm, &mut left).map_err(|e| e.to_string())?;
         // A hidden (dashed) line is cut like any other, but only the outline's solid strokes say
         // where the break lines cross it.
-        let solid = pattern.is_none();
-        source_segments = source_segments.saturating_add(path.len());
-        if source_segments > MAX_SEGMENTS {
-            return Err("a broken view has more than 20,000 source segments".into());
+        if pattern.is_none() {
+            retained.extend(cut.outline);
+            cut_points.extend(cut.cut_points);
         }
-        for seg in path {
-            let parts = match seg {
-                Seg2::Line { a, b } => view_break::line(frame, map, *a, *b)
-                    .map_err(|e| e.to_string())?
-                    .into_iter()
-                    .map(|[a, b]| {
-                        if solid {
-                            retained.push([a, b]);
-                        }
-                        Seg2::Line { a, b }
-                    })
-                    .collect(),
-                _ => view_break::arc(frame, map, seg).map_err(|e| e.to_string())?.into_iter().collect::<Vec<_>>(),
-            };
-            for part in parts {
-                if items.len() == MAX_SEGMENTS {
-                    return Err("a broken view has more than 20,000 retained segments".into());
-                }
-                let closed = *closed && path.len() == 1 && matches!(part, Seg2::Arc { .. });
-                items.push(Item::Stroke { path: vec![part], closed, width_mm: *width_mm, pattern: pattern.clone() });
-                owners.push(drew.get(at).copied().flatten());
+        let closed = *closed && cut.ends_at_start;
+        for run in cut.runs {
+            kept_segments = kept_segments.saturating_add(run.len());
+            if kept_segments > MAX_RECORDS {
+                return Err(format!("a broken view has more than {MAX_RECORDS} retained segments"));
             }
+            items.push(Item::Stroke { path: run, closed, width_mm: *width_mm, pattern: pattern.clone() });
+            owners.push(drew.get(at).copied().flatten());
         }
     }
     if retained.is_empty() {
         return Err("the breaks remove the whole view".into());
     }
-    for marker in view_break::end_markers(frame, map, &retained).map_err(|e| e.to_string())? {
+    for marker in view_break::cut_end_markers(frame, map, &retained, &cut_points).map_err(|e| e.to_string())? {
         items.push(Item::Stroke { path: view_break::zigzag(marker), closed: false, width_mm: LineKind::Visible.width_mm(line_group), pattern: None });
         owners.push(None);
     }
@@ -1945,10 +1929,14 @@ pub fn validate_broken_view(s: &Session, candidate: &Drawing, id: u64) -> Result
             && entry.drawn.status == Status::Drawn
             && let (Some(original), Some(frame)) = (original, entry.drawn.frame.as_ref())
         {
-            if !entry.drawn.exact_break_strokes {
-                return Err(bad(COMMAND, BREAK_REQUIRES_EXACT_LINES));
+            let chord_mm = entry.drawn.chord_mm.unwrap_or(CHORD_MM);
+            let (cut, _) = cut_to_breaks(original, &[], frame, &map, view.line_group.value, chord_mm).map_err(|why| bad(COMMAND, why))?;
+            // What `draw` refuses after the cut is refused here too, so a saved break never draws as failed.
+            let cut = if cut.records() > MAX_RECORDS { simplify_view_group(&cut, chord_mm) } else { cut };
+            if cut.records() > MAX_RECORDS {
+                return Err(bad(COMMAND, format!("its lines are more than a paper scene's {MAX_RECORDS} records: choose a smaller scale")));
             }
-            return cut_to_breaks(original, &[], frame, &map, view.line_group.value).map(|_| ()).map_err(|why| bad(COMMAND, why));
+            return Ok(());
         }
     }
     // Programmatic calls need no open sheet. With no current provider entry, project once; the
@@ -1984,7 +1972,6 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         plane_box: None,
         unbroken: None,
         frame: None,
-        exact_break_strokes: false,
         owners: None,
         why: None,
         hatches: Vec::new(),
@@ -2022,7 +2009,6 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
-        exact_break_strokes: false,
         owners: None,
         why: None,
         hatches: Vec::new(),
@@ -2098,6 +2084,7 @@ fn draw_dimensions<'a>(
                     text_direction,
                     &lettering,
                     shape(record.view),
+                    crate::drawing_dimension_paper::text_height_mm(d, record),
                 )
             });
             let neighbours = if keeps_off_views(record) { shape(record.view).neighbours.to_vec() } else { Vec::new() };
@@ -2603,6 +2590,7 @@ pub(crate) fn label_box(s: &Session, sessions: &mut ViewSessions, d: &Drawing, i
         language: d.language.clone(),
         font: d.font.clone(),
         text_direction: crate::drawing_dimension_paper::TextDirection::of(d),
+        text_height: d.text_height,
     };
     let (labels, _) = view_labels(d, d.view(id).into_iter(), &lettering, false);
     let label = labels.into_iter().find(|label| !label.group.items.is_empty())?;
@@ -3166,7 +3154,10 @@ fn assemble<D: Borrow<Drawn>>(
     let total_records =
         views.iter().filter_map(|(_, _, d)| d.borrow().group.as_ref().map(|g| g.records())).fold(assembly.records, usize::saturating_add);
     let compact_sheet = total_records > MAX_RECORDS;
+    let (first_group, first_object) = (assembly.groups.len(), assembly.objects.len());
+    let mut joined: Vec<ViewRun> = Vec::with_capacity(views.len());
     for (view, centre, drawn) in views {
+        let (groups_before, objects_before) = (assembly.groups.len(), assembly.objects.len());
         let drawn: &Drawn = drawn.borrow();
         let mut status = drawn.status.clone();
         let (mut lines, mut records) = (None, None);
@@ -3213,8 +3204,43 @@ fn assemble<D: Borrow<Drawn>>(
             hatches: drawn.hatches.clone(),
             records,
         });
+        // What tells two views at one centre apart without their ids: what they drew.
+        let bounds = lines.map_or([0.0; 4], |b| [b.min.y, b.min.x, b.max.y, b.max.x]);
+        let key = [centre.y, centre.x, bounds[0], bounds[1], bounds[2], bounds[3], records.map_or(0.0, |n| n as f64)];
+        joined.push(ViewRun { key, groups: assembly.groups.len() - groups_before, objects: assembly.objects.len() - objects_before });
     }
+    paint_by_position(&mut assembly.groups, &mut assembly.objects, (first_group, first_object), &joined);
     Ok(assembly)
+}
+
+/// One view's place in the paint order: its centre and what it drew (see [`paint_by_position`]),
+/// and how many groups and objects it added to the sheet.
+struct ViewRun {
+    key: [f64; 7],
+    groups: usize,
+    objects: usize,
+}
+
+/// Reorders the views' groups and objects, which start at `first` in the runs `joined` gives, to
+/// paint from the top of the sheet down, then left to right, and by what they drew where two share
+/// a centre. The views arrive in id order, and ids are random: the same drawing made twice would
+/// otherwise export two different files (#30857). Objects follow the groups, as a pick takes the
+/// last of equal ones, which is the one painted last.
+fn paint_by_position(groups: &mut Vec<(u8, Group)>, objects: &mut Vec<(u8, SheetObject)>, first: (usize, usize), joined: &[ViewRun]) {
+    let mut order: Vec<usize> = (0..joined.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (a, b) = (&joined[a].key, &joined[b].key);
+        // Top of the sheet first: the larger y.
+        b[0].total_cmp(&a[0])
+            .then_with(|| a[1..].iter().zip(&b[1..]).map(|(x, y)| x.total_cmp(y)).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    fn reorder<T>(items: &mut Vec<T>, first: usize, counts: impl Iterator<Item = usize>, order: &[usize]) {
+        let mut own = items.split_off(first).into_iter();
+        let mut runs: Vec<Option<Vec<T>>> = counts.map(|count| Some(own.by_ref().take(count).collect())).collect();
+        items.extend(order.iter().flat_map(|&at| runs[at].take().unwrap_or_default()));
+    }
+    reorder(groups, first.0, joined.iter().map(|run| run.groups), &order);
+    reorder(objects, first.1, joined.iter().map(|run| run.objects), &order);
 }
 
 // Existing private sketch admission cases use this adapter over the canonical Assembly.

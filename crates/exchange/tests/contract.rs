@@ -237,6 +237,7 @@ fn materials_carry_density_and_card_properties() {
                 components: Vec::new(),
                 occurrences: Vec::new(),
                 join: false,
+                blend_copies_together: false,
                 body_name_template: None,
                 body_name_start: None,
             },
