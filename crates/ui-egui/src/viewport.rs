@@ -13657,7 +13657,7 @@ pub(crate) fn picked_selection(s: &solidcraft_engine::Session, sel: &Sel) -> Vec
     grouped_selection(s, sel)
 }
 
-pub(crate) use solidcraft_engine::pick_pieces::{edge_pieces, grouped_selection, grouped_selection_in, polyline_mid};
+pub(crate) use solidcraft_engine::pick_pieces::{edge_pieces, edge_pieces_from, grouped_selection, grouped_selection_in, polyline_mid};
 
 /// Measure keeps one entry per visible item, rather than using its two slots for kernel halves.
 /// A whole circle's pieces are one entry; a piece of an open edge a seam splits stays itself, as
@@ -13808,6 +13808,10 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
             }
             let m = b.mesh();
             if accept & EDGES != 0 {
+                // the body's whole-edge table, read once for this marquee when an edge inside
+                // needs it: a table a held body could not finish is not kept on the body, and
+                // reading it per edge rebuilt it for each one (#30729 review)
+                let mut table = None;
                 for (ei, e) in m.edges.iter().enumerate() {
                     // A window takes an edge when all its pieces are inside: only an edge that is
                     // itself inside is asked for them, so a marquee over a large model does not
@@ -13816,7 +13820,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
                     let takes = edge_pickable(app, &m, ei)
                         && bx.takes(&to2(e))
                         && (bx.crossing
-                            || if measuring { m.circular_rim(ei) } else { edge_pieces(b, &m, ei) }
+                            || if measuring { m.circular_rim(ei) } else { edge_pieces_from(table.get_or_insert_with(|| b.running_on()), &m, ei) }
                                 .iter()
                                 .all(|&i| m.edges.get(i).is_some_and(|p| bx.takes(&to2(p)))));
                     if takes {

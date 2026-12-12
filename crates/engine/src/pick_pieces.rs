@@ -32,8 +32,9 @@ pub fn edge_pieces(b: &crate::doc::ModelBody, m: &crate::geom::Mesh, edge: usize
 }
 
 /// [`edge_pieces`], the whole edges read from `table`, the body's
-/// [`crate::doc::ModelBody::running_on`].
-fn edge_pieces_from(table: &solidcraft_kernel::RunningOn, m: &crate::geom::Mesh, edge: usize) -> Vec<usize> {
+/// [`crate::doc::ModelBody::running_on`]: a pass over many edges of one body (a marquee) reads
+/// the table once and asks it for each edge.
+pub fn edge_pieces_from(table: &solidcraft_kernel::RunningOn, m: &crate::geom::Mesh, edge: usize) -> Vec<usize> {
     let mut pieces = m.circular_rim(edge);
     pieces.extend(table.whole_edge(edge));
     pieces.sort_unstable();
