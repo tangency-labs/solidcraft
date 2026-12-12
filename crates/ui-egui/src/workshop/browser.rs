@@ -415,17 +415,19 @@ pub(crate) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         return false;
     }
     install(app);
-    if !app.workshop.browser.open {
-        let button = ui_kit::button(ui, tr!("parts_library.find"), ui_kit::Button::Normal);
-        crate::scenario::publish_handle("library:find", button.rect.center());
-        if button.clicked() {
+    // One two-way switch between the folders on this computer and the Workshop's libraries; the
+    // current view is the highlighted segment.
+    let mut view = usize::from(app.workshop.browser.open);
+    let options = [tr!("parts_library.local"), tr!("parts_library.find")];
+    let targets = ["library:local", "library:find"];
+    if ui_kit::segmented(ui, &mut view, &options, ui_kit::Segments { targets: &targets, ..Default::default() }) {
+        if view == 1 {
             open(app);
+        } else {
+            app.workshop.browser.open = false;
         }
-        return false;
     }
-    let back = ui_kit::button(ui, tr!("parts_library.local"), ui_kit::Button::Normal);
-    if back.clicked() {
-        app.workshop.browser.open = false;
+    if !app.workshop.browser.open {
         return false;
     }
     ui_kit::search_field(ui, ui.scope_id().with("library_index_search"), &mut app.workshop.browser.query, tr!("parts_library.search"));
