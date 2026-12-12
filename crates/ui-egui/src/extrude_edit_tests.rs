@@ -190,6 +190,98 @@ fn a_history_step_cancels_the_editor_and_steps_from_the_design_marker() {
     assert_eq!(h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds().max.z, 10.0);
 }
 
+// A design another build saved opens with that build's model and is rebuilt beside the window,
+// which takes the rebuild once idle. Taken under an editor opened meanwhile, it left OK and
+// Cancel refusing the design as changed, with the marker still rolled back (#29683). The rebuild
+// waits for the editor to close, and is taken after it, on the design as OK or Cancel left it.
+#[test]
+fn an_editor_open_when_another_builds_design_is_rebuilt_keeps_ok_and_cancel() {
+    use std::io::{Read as _, Write as _};
+    let mut built = make(json!({}));
+    // The window leaves the SMLib checks of the last features running beside it, and a model is
+    // kept only once they have passed (`Model::saved_now`): a few frames end before them on a
+    // loaded machine, so wait for them.
+    built.app.session.settle_feature_checks(true);
+    let s = &built.app.session;
+    let saved = s.model.saved(&s.doc).unwrap();
+    let bytes =
+        solidcraft_engine::io::write_design_container_with_cache(&s.doc, solidcraft_engine::io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+    // Another day's build: another source digest, commit and version in its model's manifest.
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+    let mut file = std::io::Cursor::new(Vec::new());
+    let mut zip = zip::ZipWriter::new(&mut file);
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if name == "cache/model.json" {
+            let mut manifest: Value = serde_json::from_slice(&data).unwrap();
+            manifest["evaluation"] = json!(format!("{}/x86_64-windows", "0".repeat(64)));
+            manifest["build"] = json!(format!("{}/x86_64-windows", "1".repeat(40)));
+            manifest["app"] = json!("0.1.0-nightly.20200101");
+            data = serde_json::to_vec(&manifest).unwrap();
+        }
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(&data).unwrap();
+    }
+    zip.finish().unwrap();
+    let file = file.into_inner();
+    for ok in [true, false] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("another-build.sc");
+        std::fs::write(&path, &file).unwrap();
+        h.app.open_path_async(&path.to_string_lossy());
+        // A pointer moving over the window keeps it from being idle until the editor opens, so
+        // the rebuild cannot start before, however long the open takes.
+        let began = std::time::Instant::now();
+        while !h.app.file_load.idle() && began.elapsed() < std::time::Duration::from_secs(120) {
+            h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(640.0, 400.0))]);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(641.0, 400.0))]);
+        assert!(h.app.session.recheck_waiting(), "opened as that build saved it, rebuilt beside the window once idle");
+        open(&mut h);
+        assert!(h.app.session.recheck_waiting(), "the rebuild has not started before the editor opened");
+        assert_eq!(h.app.session.doc.marker, Some(1), "Edit Feature rolls back to the extrude");
+        // The rebuild ends while the editor is open, and the window stays idle for longer than
+        // the rebuild waits: 4 s on the harness clock, past the 1.5 s the last pointer move counts
+        // as input and the 1.5 s of idle after it.
+        let (ended, end) = std::sync::mpsc::channel();
+        h.app.session.on_recheck_end(std::sync::Arc::new(move || {
+            let _ = ended.send(());
+        }));
+        h.app.session.begin_recheck();
+        end.recv_timeout(std::time::Duration::from_secs(120)).unwrap();
+        h.frames(240);
+        if ok {
+            h.step(&json!({"click":{"handle":"dialog:Distance"}})).unwrap();
+            h.step(&json!({"key":"A","cmd":true})).unwrap();
+            h.step(&json!({"text":"15 mm"})).unwrap();
+            h.frames(3);
+            h.step(&json!({"widget":"OK"})).unwrap();
+        } else {
+            h.step(&json!({"widget":"Cancel"})).unwrap();
+        }
+        assert!(h.app.dialog.is_none() && h.app.editing_state.is_none(), "ok={ok}: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        assert_eq!(h.app.session.doc.marker, None, "ok={ok}: the marker is back at the end");
+        assert_eq!(extent(&h).distance, if ok { "15 mm" } else { "10 mm" });
+        assert!(h.app.session.rechecking(), "the rebuild waited for the editor");
+        // Once the window is idle again the rebuild is taken: an edited design is rebuilt again
+        // first, as it is now.
+        let began = std::time::Instant::now();
+        while h.app.session.rechecking() && began.elapsed() < std::time::Duration::from_secs(120) {
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!h.app.session.rechecking(), "ok={ok}: the rebuild is taken after the editor closed");
+        let top = crate::open_meshing::session_world(&h.app.session).body("Main").unwrap().mesh().bounds().max.z;
+        assert_eq!(top, if ok { 15.0 } else { 10.0 });
+        assert!(!h.app.session.is_dirty() || ok, "Cancel leaves nothing unsaved");
+    }
+}
+
 #[test]
 fn deleting_the_edited_feature_closes_its_editor_and_undo_restores_the_design() {
     let mut h = make(json!({}));
@@ -2398,6 +2490,56 @@ fn extrude_body_name_row_shows_for_new_body_and_a_typed_name_is_sent() {
     assert_eq!(sent(&h).as_deref(), Some("Slab"));
 }
 
+/// #29393: a Cut's window offers Keep Removed Material; ticked, Body Name names the kept body,
+/// and OK keeps the material the cut takes as that body. The 10 mm square, 10 deep, takes
+/// 5 × 5 × 10 = 250 mm³ off the corner of a block at (5, 5). Join sends neither, and the window
+/// reopens with the box ticked.
+#[test]
+fn extrude_cut_keeps_the_removed_material_as_the_body_named_in_body_name() {
+    use crate::dialogs::{Kind, apply_commands};
+    let checkbox = |h: &Harness| {
+        let label = tr!("ui.cut_keep_removed");
+        h.output.accesskit_update.as_ref().unwrap().nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::CheckBox && n.label() == Some(label))
+    };
+    let sent = |h: &Harness| {
+        let (cmd, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).ok().and_then(|cmds| cmds.into_iter().next()).unwrap();
+        let params = if cmd == "timeline.redefine" { params["params"].clone() } else { params };
+        (params.get("keep_removed").cloned(), params.get("body_name").and_then(Value::as_str).map(str::to_string))
+    };
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner": [5, 5, 0], "length": 20, "width": 20, "height": 10, "body_name": "Block"})).unwrap();
+    let mut h = make_in(h, json!({"operation": "cut", "targets": ["Block"]}));
+    open(&mut h);
+    assert!(checkbox(&h));
+    assert_eq!(sent(&h), (None, None));
+    h.step(&json!({"widget": tr!("ui.cut_keep_removed")})).unwrap();
+    h.app.dialog.as_mut().unwrap().extra.insert("body_name".into(), json!("Slug"));
+    h.frames(2);
+    assert_eq!(sent(&h), (Some(json!(true)), Some("Slug".into())));
+    // Join neither keeps what it removes nor names a body.
+    if let Some(Kind::Extrude { operation, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *operation = 1;
+    }
+    h.frames(2);
+    assert!(!checkbox(&h));
+    assert_eq!(sent(&h), (None, None));
+    if let Some(Kind::Extrude { operation, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *operation = 2;
+    }
+    h.frames(2);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    let state = h.app.session.model.state();
+    let names: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["Block", "Slug"]);
+    let volume = |name: &str| state.body(name).unwrap().measure().unwrap().volume;
+    assert!((volume("Slug") - 250.0).abs() < 1e-6 && (volume("Block") - 3_750.0).abs() < 1e-6, "{} {}", volume("Slug"), volume("Block"));
+    assert!(h.app.session.doc.find_feature("Depth").unwrap().keep_removed);
+    open(&mut h);
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("keep_removed"), Some(&json!(true)));
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("body_name"), Some(&json!("Slug")));
+}
+
 /// An extrude to a construction plane or point reopens with that reference as its To Object, and
 /// OK keeps it: the extrude still follows the plane when it moves (#8527).
 #[test]
@@ -2770,6 +2912,91 @@ fn editing_an_extrude_moves_it_into_a_new_component_and_back() {
     assert!(h.app.dialog.is_none());
     assert_eq!(component_of(&h, "Main"), 0);
     assert!(!h.app.session.doc.components.iter().any(|c| c.id == component));
+}
+
+/// The end of another sketch's line picked as To Object stays that sketch's point (#29553):
+/// 0.59.0 sent the place it snapped to, so the extrude kept that height when a dimension moved
+/// the point. The extrude here was saved that way, to (30, 0, 25). Reopened, the side sketch's
+/// line is hovered, which wakes its ends, and its top end is clicked into To Object: the command
+/// gets `{sketch, point}`, and the extrude follows the point to 40 mm. It reopens with the point.
+#[test]
+fn a_picked_sketch_point_to_object_follows_the_point() {
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    use solidcraft_engine::doc::construct::GeoRef;
+    use solidcraft_engine::geom::Vec3Geom as _;
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("parameters.add", json!({"name":"H","expression":"25 mm"})).unwrap();
+    // On XZ the sketch's y runs down the world's Z: the line stands from z 5 to z 25 at x 30.
+    let side = h.app.run("sketch.create", json!({"plane":"XZ","name":"Side"})).unwrap()["sketch"].as_u64().unwrap();
+    // A loose point drawn first where the line's top end is: the pick is the line's end, not it.
+    let loose = h.app.run("sketch.point", json!({"point":[30,-25]})).unwrap()["point"].as_str().unwrap().to_string();
+    h.app.run("sketch.line", json!({"points":[[30,-5],[30,-25]],"ids":["post"],"infer":false,"connect":false})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["origin","post.end"],"type":"horizontal","value":"30"})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["origin","post.end"],"type":"vertical","value":"H"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let top = solidcraft_engine::doc::construct::sketch_point_position(&state, side, "post.end").unwrap();
+    assert!(top.dist(Vec3::new(30.0, 0.0, 25.0)) < 1e-6, "{top:?}");
+    let mut h = make_in(h, json!({"to":[30, 0, 25]}));
+    assert_eq!(extent(&h).to_ref, None, "saved as the place");
+    open(&mut h);
+    let to = h.app.dialog.as_ref().unwrap().inputs.iter().position(|i| i.label == "To Object").expect("the To Object input");
+    h.app.dialog.as_mut().unwrap().active = to;
+    h.call("ui.view", json!({"view":"home"}));
+    h.settle();
+    h.app.cam.target = Vec3::new(15.0, 0.0, 12.0);
+    h.app.cam.distance = 160.0;
+    h.frames(4);
+    // Over the line, then onto its top end, which the line woke.
+    h.step(&json!({"move":{"world":[30, 0, 15]}})).unwrap();
+    h.step(&json!({"move":{"world":[30, 0, 25]}})).unwrap();
+    h.frames(2);
+    // Only hovered, not picked: the saved place stays a place.
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["params"]["to"], json!([30.0, 0.0, 25.0]), "{commands:?}");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[to].items.clear();
+    d.active = to;
+    h.step(&json!({"click":{"world":[30, 0, 25]}})).unwrap();
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    // The reopened extrude is redefined with its parameters.
+    let commands = crate::dialogs::apply_commands(&h.app, d).unwrap();
+    assert_eq!(commands[0].1["params"]["to"], json!({"sketch": side, "point": "post.end"}), "{commands:?}");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    assert_eq!(extent(&h).to_ref.map(|r| r.0), Some(GeoRef::SketchPoint { sketch: side, point: "post.end".into() }));
+    h.app.run("parameters.change", json!({"name":"H","expression":"40 mm"})).unwrap();
+    h.frames(2);
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let volume = solidcraft_engine::doc::kernel::measure(&state.body("Main").unwrap().body).unwrap().volume;
+    assert!((volume - 4000.0).abs() < 1e-6, "10 x 10 x 40 mm: {volume}");
+    let left = solidcraft_engine::doc::construct::sketch_point_position(&state, side, &loose).unwrap();
+    assert!(left.dist(Vec3::new(30.0, 0.0, 25.0)) < 1e-6, "the loose point stays: {left:?}");
+    open(&mut h);
+    let d = h.app.dialog.as_ref().unwrap();
+    let picked = d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()).cloned();
+    assert_eq!(picked, Some(Sel::ExternalSketchPoint { sketch: side, id: "post.end".into() }));
+    // OK on the reopened extrude sends the point again, not where it is now.
+    let commands = crate::dialogs::apply_commands(&h.app, d).unwrap();
+    assert_eq!(commands[0].1["params"]["to"], json!({"sketch": side, "point": "post.end"}), "{commands:?}");
+    // Two Sides: the second side's To Object takes the line's other end as its point too.
+    let d = h.app.dialog.as_mut().unwrap();
+    if let crate::dialogs::Kind::Extrude { direction, .. } = &mut d.kind {
+        *direction = crate::dialogs::TWO_SIDES;
+    }
+    crate::dialogs::set_object(&mut d.inputs, &mut d.active, crate::dialogs::TO_OBJECT2, true);
+    h.frames(2);
+    h.step(&json!({"move":{"world":[30, 0, 20]}})).unwrap();
+    h.step(&json!({"move":{"world":[30, 0, 5]}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click":{"world":[30, 0, 5]}})).unwrap();
+    h.frames(2);
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["params"]["to2"], json!({"sketch": side, "point": "post.start"}), "{commands:?}");
 }
 
 /// An extrude To Next opens with To Next chosen and keeps it on OK; choosing Distance takes it off.

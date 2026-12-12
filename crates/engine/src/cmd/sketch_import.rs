@@ -938,6 +938,14 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`layer` must be a string"));
     }
     let custom_layer = str_(p, "layer").map(str::trim).filter(|s| !s.is_empty());
+    if let Some(name) = custom_layer
+        && let Some(c) = solidcraft_io::DxfLayer::name_refusal(name)
+    {
+        return Err(bad(
+            cmd,
+            format!("`layer` {name:?} cannot be a DXF layer name: it holds {c:?}; use letters, digits, spaces and - _ . $ ( ) # +"),
+        ));
+    }
 
     let layers_val = p.get("layers").filter(|v| !v.is_null());
     if let Some(v) = layers_val
@@ -2787,6 +2795,13 @@ EOF
         assert!(s.execute("sketch.export_dxf", &json!({"units": 123})).is_err());
         assert!(s.execute("sketch.export_dxf", &json!({"units": "unknown_unit"})).is_err());
         assert!(s.execute("sketch.export_dxf", &json!({"layer": 456})).is_err());
+        // A line break in a layer name ends its group value early (the rest is read as the next
+        // group code), and a character DXF keeps for itself makes a layer DXF readers refuse.
+        for layer in ["CUT\nOUTER", "CUT/OUTER", "A:B", "Laser*", "CUT,OUTER"] {
+            let e = s.execute("sketch.export_dxf", &json!({"layer": layer})).unwrap_err().to_string();
+            assert!(e.contains("cannot be a DXF layer name"), "{layer:?}: {e}");
+        }
+        assert!(s.execute("sketch.export_dxf", &json!({"layer": "Laser cut (3 mm)"})).is_ok());
         assert!(s.execute("sketch.export_dxf", &json!({"layers": 123})).is_err());
         assert!(s.execute("sketch.export_dxf", &json!({"layers": "all"})).is_err());
         assert!(s.execute("sketch.export_dxf", &json!({"join": "true"})).is_err());

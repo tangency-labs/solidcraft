@@ -102,7 +102,12 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "no open design has that then_activate document_id (document.list names the open designs)"));
     }
     if s.is_dirty() {
-        return Err(bad(cmd, "the design has unsaved changes; save it before document.close"));
+        let msg = if s.read_only {
+            "the design was opened read-only and has unsaved changes; save it to another file with file.save_as before document.close"
+        } else {
+            "the design has unsaved changes; save it before document.close"
+        };
+        return Err(bad(cmd, msg));
     }
     if s.path.is_none() && s.doc.features.is_empty() && s.doc.params.is_empty() && s.doc.components.is_empty() {
         return Err(bad(cmd, "no open design to close"));
@@ -205,5 +210,21 @@ mod tests {
         assert!(s.doc.features.is_empty());
         let schema = output_schema_for::<DocumentCloseResult>();
         assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+    }
+
+    /// A clean read-only design closes normally; one with deliberate edits refuses and points to
+    /// `file.save_as` since `file.save` is refused on read-only designs (#30071).
+    #[test]
+    fn close_handles_clean_and_edited_read_only_designs() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        s.read_only = true;
+        let id = s.document_id.clone();
+        let err = s.execute("document.close", &json!({"document_id": id})).unwrap_err();
+        assert!(err.to_string().contains("file.save_as"), "{err}");
+
+        s.mark_saved();
+        let reply = s.execute("document.close", &json!({"document_id": id})).unwrap();
+        assert_eq!(reply["closed_document_id"], json!(id), "{reply}");
     }
 }

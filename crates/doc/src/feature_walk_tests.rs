@@ -322,3 +322,27 @@ fn a_conversion_without_bends_still_picks_its_first_face() {
         assert_eq!(kind.face_points().len(), 2, "bends {bends}: both picked faces are face picks");
     }
 }
+
+/// A Morph's projection direction is a direction of the model: moved into a turned frame (a
+/// component placed turned, or made while one is active), it turns with the bodies it projects,
+/// and the frame's shift does not move it. A mirror reverses it across the mirror plane.
+#[test]
+fn a_morphs_projection_direction_turns_with_its_frame() {
+    let v = serde_json::json!({"type": "surface_morph", "body": "B", "base": "B", "control": "B",
+        "projection": {"kind": "direction", "dir": [1.0, 0.0, 0.0]}, "scale": "1", "tolerance": "0.01 mm"});
+    let turned = |m: crate::Mat| -> Vec<f64> {
+        let mut kind: FeatureKind = serde_json::from_value(v.clone()).unwrap();
+        kind.transform_geometry(&m);
+        let saved = serde_json::to_value(&kind).unwrap();
+        saved["projection"]["dir"].as_array().unwrap().iter().map(|c| c.as_f64().unwrap()).collect()
+    };
+    let near = |got: &[f64], want: [f64; 3]| got.len() == 3 && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-12);
+    // A quarter turn about Z, then a shift of (5, 6, 7): x goes to y, and the shift is ignored.
+    let quarter = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, 6.0, 7.0, 1.0]];
+    let got = turned(quarter);
+    assert!(near(&got, [0.0, 1.0, 0.0]), "quarter turn: {got:?}, want (0, 1, 0)");
+    // A mirror in the plane x = 0 reverses it.
+    let mirror = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let got = turned(mirror);
+    assert!(near(&got, [-1.0, 0.0, 0.0]), "mirror: {got:?}, want (-1, 0, 0)");
+}

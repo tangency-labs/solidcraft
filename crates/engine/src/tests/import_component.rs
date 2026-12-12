@@ -249,11 +249,187 @@ fn a_step_assembly_comes_in_as_nested_components_with_its_instances() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A board: a `resistor` component placed three times, its placements renamed `R1`, `R2` and
+/// `C7` as a board's reference designators, exported as `board.step` in `dir`.
+fn board_file(dir: &std::path::Path) -> String {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "resistor", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 1, "height": 1, "body_name": "Res"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    for x in [5, 10] {
+        run(&mut s, "occurrence.copy", json!({"component": "resistor", "translate": [x, 0, 0]}));
+    }
+    let placed: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.parent == 0).map(|o| o.id).collect();
+    assert_eq!(placed.len(), 3);
+    for (id, name) in placed.iter().zip(["R1", "R2", "C7"]) {
+        s.doc_mut().occurrences.iter_mut().find(|o| o.id == *id).unwrap().name = name.to_string();
+    }
+    let path = dir.join("board.step").to_string_lossy().to_string();
+    run(&mut s, "file.export", json!({"path": path}));
+    path
+}
+
+/// The names of the placements of the component named `name`, in the order they were made.
+fn placement_names(s: &mut Session, name: &str) -> Vec<String> {
+    let list = components(s);
+    let id = component(&list, name)["id"].as_u64().unwrap();
+    s.doc.occurrences.iter().filter(|o| o.component == id).map(|o| o.name.clone()).collect()
+}
+
+/// An assembly's placements keep the names the file gives them (#29257: a board tool writes its
+/// reference designators there): exported and inserted again, they are the names they had, and
+/// the bodies of the later placements are named after them. A name a writer makes from
+/// its own tree (`=>[0:1:1:9]`) with a bare number for an id says nothing, so that placement
+/// gets the component's name and its number.
+#[test]
+fn a_step_assemblys_placements_keep_the_names_the_file_gives_them() {
+    let dir = temp_dir("occurrence-names");
+    let path = board_file(&dir);
+    let text = std::fs::read_to_string(&path).unwrap();
+    for name in ["R1", "R2", "C7"] {
+        assert!(text.contains(&format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('{name}','{name}',")), "{name}: {text}");
+    }
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!(placement_names(&mut s, "resistor"), ["R1", "R2", "C7"]);
+    let mut bodies: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    bodies.sort();
+    assert_eq!(bodies, ["Res", "Res (board:1/C7)", "Res (board:1/R2)"]);
+
+    let labelled = dir.join("labelled.step");
+    std::fs::write(&labelled, text.replace("NEXT_ASSEMBLY_USAGE_OCCURRENCE('C7','C7',", "NEXT_ASSEMBLY_USAGE_OCCURRENCE('3','=>[0:1:1:9]',"))
+        .unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": labelled.to_string_lossy()}));
+    assert_eq!(placement_names(&mut s, "resistor"), ["R1", "R2", "resistor:3"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #30170: a subassembly whose only part was already read for another one still gets its file,
+/// with that part linked in it.
+#[test]
+fn split_to_files_writes_a_subassembly_that_shares_all_its_parts() {
+    let dir = temp_dir("split-shared-part");
+    let p = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let q = box_solid(Vec3::ZERO, Vec3::new(5.0, 5.0, 5.0)).unwrap();
+    let part = |name: &str, body| ExportProduct {
+        name: name.into(),
+        bodies: vec![ExportBody { name: name.into(), body, color: None }],
+        children: Vec::new(),
+    };
+    let products = vec![
+        ExportProduct {
+            name: "TOP".into(),
+            bodies: Vec::new(),
+            children: vec![(1, at(0.0, 0.0, 0.0), "A-1".into()), (4, at(0.0, 40.0, 0.0), "S1-1".into())],
+        },
+        ExportProduct {
+            name: "A".into(),
+            bodies: Vec::new(),
+            children: vec![(2, at(0.0, 0.0, 0.0), "P-1".into()), (3, at(20.0, 0.0, 0.0), "Q-1".into())],
+        },
+        part("P", &p),
+        part("Q", &q),
+        ExportProduct { name: "S1".into(), bodies: Vec::new(), children: vec![(2, at(0.0, 0.0, 0.0), "P-2".into())] },
+    ];
+    let path = dir.join("shared.step");
+    std::fs::write(&path, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "split_to_files": true, "split_folder": out.to_string_lossy()}));
+    assert_eq!(r["split_files"].as_array().map(Vec::len), Some(5), "{r}");
+    let mut sub = Session::default();
+    run(&mut sub, "doc.open", json!({"path": out.join("S1.sc").to_string_lossy()}));
+    assert_eq!(sub.world_state().unwrap().bodies.len(), 1, "S1 links P");
+    assert_eq!(s.world_state().unwrap().bodies.len(), 3, "P twice and Q");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #30206: Open CASCADE's name for a part it has no name for is not taken as the body's name:
+/// with no named product it is the file's name, flattened or not.
+#[test]
+fn a_translators_made_up_name_gives_way_to_the_files() {
+    let dir = temp_dir("translator-name");
+    let path = bracket_step(&dir, StepHeader::default());
+    let text = std::fs::read_to_string(&path).unwrap();
+    let made_up = "'Open CASCADE STEP translator 7.8 1'";
+    let text = text.replace("'Bracket'", made_up).replace("'Wspornik'", "''");
+    std::fs::write(&path, text).unwrap();
+    for flatten in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path, "flatten": flatten}));
+        assert_eq!(body_names(&s), ["bracket"], "flatten: {flatten}");
+        assert!(s.doc.components.iter().all(|c| !c.name.contains("translator")), "{:?}", s.doc.components);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The import's bodies by name, sorted.
 fn body_names(s: &Session) -> Vec<String> {
     let mut names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
     names.sort();
     names
+}
+
+/// A placement the file names as SolidCraft names placements (`resistor:1`, which its export
+/// writes for a design whose placements keep their usual names) comes back with that name, not
+/// `resistor:1 (2)`: the name the import gave it first is its own, not another placement's. A name
+/// a placement gave up for the file's is free for a later placement.
+#[test]
+fn placements_named_as_solidcraft_names_them_keep_those_names() {
+    let dir = temp_dir("usual-names");
+    let text = std::fs::read_to_string(board_file(&dir)).unwrap();
+    let named = |names: [&str; 3]| {
+        let mut t = text.clone();
+        for (old, new) in ["R1", "R2", "C7"].iter().zip(names) {
+            t = t.replace(&format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('{old}','{old}',"), &format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('{new}','{new}',"));
+        }
+        t
+    };
+    for names in [["resistor:1", "resistor:2", "resistor:3"], ["R1", "resistor:1", "resistor:2"]] {
+        let path = dir.join("named.step");
+        std::fs::write(&path, named(names)).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        assert_eq!(placement_names(&mut s, "resistor"), names);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two sub-assemblies alike in everything but the names of their placements (each footprint of
+/// a board its own product, all named `Module`, placing the same part as `R1` in one and `R2` in
+/// the other) are two components, so each keeps its placement's name.
+#[test]
+fn alike_subassemblies_keep_the_names_of_their_own_placements() {
+    let dir = temp_dir("alike-modules");
+    let res = box_solid(Vec3::ZERO, Vec3::new(2.0, 1.0, 1.0)).unwrap();
+    let module = |name: &str, placement: &str| ExportProduct {
+        name: name.into(),
+        bodies: Vec::new(),
+        children: vec![(3, at(0.0, 0.0, 0.0), placement.into())],
+    };
+    let products = vec![
+        ExportProduct {
+            name: "Board".into(),
+            bodies: Vec::new(),
+            children: vec![(1, at(0.0, 0.0, 0.0), "Module-1".into()), (2, at(10.0, 0.0, 0.0), "Module-2".into())],
+        },
+        module("Module", "R1"),
+        // Written under another name, then renamed in the text: the writer keeps one product per
+        // name.
+        module("Twin", "R2"),
+        ExportProduct { name: "resistor".into(), bodies: vec![ExportBody { name: "Res".into(), body: &res, color: None }], children: Vec::new() },
+    ];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap().replace("'Twin'", "'Module'");
+    assert!(!text.contains("Twin"), "{text}");
+    let path = dir.join("modules.step");
+    std::fs::write(&path, text).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    assert_eq!(placement_names(&mut s, "resistor"), ["R1", "R2"]);
+    assert_eq!(shown_boxes(&s), file_boxes(&path.to_string_lossy()));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `flatten` brings an assembly in as bodies of the import's one component: no subcomponents,
@@ -339,7 +515,7 @@ fn a_flattened_step_assembly_is_one_component_of_bodies_where_the_file_places_th
     std::fs::write(&board, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
     let mut s = Session::default();
     let plain = run(&mut s, "file.insert_step", json!({"path": board.to_string_lossy()}));
-    assert!(plain["bodies"].to_string().contains("translator"), "nested, the reader's name stays: {plain}");
+    assert_eq!(plain["bodies"], json!(["U1"]), "nested, the part's name too (#30206): {plain}");
     let mut s = Session::default();
     run(&mut s, "file.insert_step", json!({"path": board.to_string_lossy(), "flatten": true}));
     assert_eq!(body_names(&s), ["U1", "U1 (2)"]);
@@ -385,8 +561,8 @@ fn an_imported_assembly_moves_as_one_until_it_is_unlocked() {
     let rig = occurrence_named(&s, "rig:1");
     let inside: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.id != rig).map(|o| o.id).collect();
     assert_eq!(inside.len(), 6);
-    let pin = corner_of(&s, "Pin:2");
-    let arm = corner_of(&s, "Arm:1");
+    let pin = corner_of(&s, "Pin-3");
+    let arm = corner_of(&s, "Arm-1");
 
     // The whole import is one rigid body: no part of it moves against the others. One rigid
     // group holds it, not a joint per placement.
@@ -406,14 +582,14 @@ fn an_imported_assembly_moves_as_one_until_it_is_unlocked() {
 
     // Moving the import's component moves everything in it.
     run(&mut s, "occurrence.move", json!({"occurrence": "rig:1", "translate": [0, 0, 50]}));
-    assert!(close(corner_of(&s, "Pin:2"), pin + Vec3::new(0.0, 0.0, 50.0)), "{:?}", corner_of(&s, "Pin:2"));
-    assert!(close(corner_of(&s, "Arm:1"), arm + Vec3::new(0.0, 0.0, 50.0)));
+    assert!(close(corner_of(&s, "Pin-3"), pin + Vec3::new(0.0, 0.0, 50.0)), "{:?}", corner_of(&s, "Pin-3"));
+    assert!(close(corner_of(&s, "Arm-1"), arm + Vec3::new(0.0, 0.0, 50.0)));
     // A part inside doesn't move on its own; the refusal says what to move instead.
-    for part in ["Pin:2", "Pin:1"] {
+    for part in ["Pin-3", "Pin-1"] {
         let e = s.execute("occurrence.move", &json!({"occurrence": part, "translate": [30, 0, 0]})).unwrap_err().to_string();
         assert!(e.contains("move rig"), "{e}");
     }
-    assert!(close(corner_of(&s, "Pin:2"), pin + Vec3::new(0.0, 0.0, 50.0)));
+    assert!(close(corner_of(&s, "Pin-3"), pin + Vec3::new(0.0, 0.0, 50.0)));
 
     // Next to a grounded part of mine the import is still one rigid body.
     run(&mut s, "component.create", json!({"name": "Mine"}));
@@ -427,18 +603,18 @@ fn an_imported_assembly_moves_as_one_until_it_is_unlocked() {
     assert!(r["conflicts"].as_array().unwrap().is_empty(), "{r}");
 
     // A joint from my part to a part inside the import moves the whole import there.
-    let arm_now = corner_of(&s, "Arm:1");
-    let pin_now = corner_of(&s, "Pin:2");
+    let arm_now = corner_of(&s, "Arm-1");
+    let pin_now = corner_of(&s, "Pin-3");
     let mine = occurrence_named(&s, "Mine:1");
-    let pin1 = occurrence_named(&s, "Pin:1");
+    let pin1 = occurrence_named(&s, "Pin-1");
     let slider = run(&mut s, "joint.as_built", json!({"type": "slider", "a": mine, "b": pin1, "name": "Slide"}));
     run(&mut s, "joint.drive", json!({"joint": slider["joint"], "value": 7}));
-    let shift = corner_of(&s, "Pin:2") - pin_now;
+    let shift = corner_of(&s, "Pin-3") - pin_now;
     assert!(shift.dist(Vec3::ZERO) > 1e-6, "the import moved");
-    assert!(close(corner_of(&s, "Arm:1"), arm_now + shift), "the arm moved with the pin: {:?} {:?}", corner_of(&s, "Arm:1"), arm_now + shift);
+    assert!(close(corner_of(&s, "Arm-1"), arm_now + shift), "the arm moved with the pin: {:?} {:?}", corner_of(&s, "Arm-1"), arm_now + shift);
     run(&mut s, "joint.delete", json!({"joint": slider["joint"]}));
-    let pin = corner_of(&s, "Pin:2") - Vec3::new(0.0, 0.0, 50.0);
-    let arm = corner_of(&s, "Arm:1") - Vec3::new(0.0, 0.0, 50.0);
+    let pin = corner_of(&s, "Pin-3") - Vec3::new(0.0, 0.0, 50.0);
+    let arm = corner_of(&s, "Arm-1") - Vec3::new(0.0, 0.0, 50.0);
 
     // A component inside the import is held by the import's group: unlocking it says so.
     let e = s.execute("component.unlock", &json!({"component": "Pin"})).unwrap_err().to_string();
@@ -449,9 +625,9 @@ fn an_imported_assembly_moves_as_one_until_it_is_unlocked() {
     let r = run(&mut s, "component.unlock", json!({"component": "rig"}));
     assert!(r["rigid_group"].is_u64() && s.doc.assembly.rigid_groups.is_empty(), "{r}");
     assert_eq!(s.undo.len(), undo + 1);
-    run(&mut s, "occurrence.move", json!({"occurrence": "Pin:2", "translate": [30, 0, 0]}));
-    assert!(close(corner_of(&s, "Pin:2"), pin + Vec3::new(30.0, 0.0, 50.0)), "{:?}", corner_of(&s, "Pin:2"));
-    assert!(close(corner_of(&s, "Arm:1"), arm + Vec3::new(0.0, 0.0, 50.0)), "the others stay");
+    run(&mut s, "occurrence.move", json!({"occurrence": "Pin-3", "translate": [30, 0, 0]}));
+    assert!(close(corner_of(&s, "Pin-3"), pin + Vec3::new(30.0, 0.0, 50.0)), "{:?}", corner_of(&s, "Pin-3"));
+    assert!(close(corner_of(&s, "Arm-1"), arm + Vec3::new(0.0, 0.0, 50.0)), "the others stay");
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.assembly.rigid_groups.len(), 1, "undo locks it again");
@@ -503,7 +679,7 @@ fn an_import_with_an_envelope_keeps_a_hidden_box_around_its_parts() {
     assert_eq!(moved[2], envelope[2] + 50_000, "{moved:?}");
 
     run(&mut s, "component.unlock", json!({"component": "rig"}));
-    run(&mut s, "occurrence.move", json!({"occurrence": "Pin:2", "translate": [0, 0, 30]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Pin-3", "translate": [0, 0, 30]}));
     let (grown, parts) = envelope_and_parts(&s, "rig Envelope");
     assert_eq!(grown, parts);
     assert_ne!(grown, moved, "the pin left the old box");
@@ -559,7 +735,7 @@ fn an_imports_rigid_group_holds_the_parts_it_placed() {
     run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [-50, 0, 0]}));
     let mine = occurrence_named(&s, "Mine:1");
     assert!(s.held_by_rigid_group(mine).is_none(), "my own part moves on its own");
-    assert!(s.held_by_rigid_group(occurrence_named(&s, "Pin:2")).is_some(), "the import's parts are still held");
+    assert!(s.held_by_rigid_group(occurrence_named(&s, "Pin-3")).is_some(), "the import's parts are still held");
 
     // A second assembly imported inside the first: unlocking it releases its parts, not the first's.
     run(&mut s, "component.activate", json!({"component": "rig"}));
@@ -926,7 +1102,7 @@ fn a_joint_on_an_imported_part_takes_its_own_hole() {
     let _ = std::fs::remove_dir_all(&dir);
 
     // A pin jointed into B's hole, picked on its wall.
-    let on_b = occurrence_named(&s, "B:1");
+    let on_b = occurrence_named(&s, "B-1");
     let pin = run(&mut s, "component.create", json!({"name": "Pin"}))["occurrence"].as_u64().unwrap();
     run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 10, "base": [0, -40, 0]}));
     run(&mut s, "component.activate", json!({"component": "root"}));
@@ -936,7 +1112,7 @@ fn a_joint_on_an_imported_part_takes_its_own_hole() {
     let st = s.model.state();
     // A's hole has the very name B's has (the case this is about).
     let solidcraft_doc::joints::Snap::CircleCenter { face: Some(name), .. } = &o.snap else { panic!("{:?}", o.snap) };
-    let a_comp = s.doc.occurrences.iter().find(|x| x.id == occurrence_named(&s, "A:1")).unwrap().component;
+    let a_comp = s.doc.occurrences.iter().find(|x| x.id == occurrence_named(&s, "A-1")).unwrap().component;
     let a_body = st.bodies.iter().find(|x| s.doc.model_body_component(x) == a_comp).unwrap();
     assert!(solidcraft_doc::naming::face_names(a_body).iter().any(|n| n == name), "{name}");
     let f = solidcraft_doc::joints::resolve_origin(&s.doc, &st, &o).unwrap();
@@ -1977,5 +2153,83 @@ fn split_to_files_refuses_a_dangling_symlink_target() {
         assert!(extras.is_empty(), "overwrite={overwrite}: unexpected files {extras:?}");
         assert!(std::fs::read_dir(&outside).unwrap().next().is_none(), "overwrite={overwrite}: outside not empty");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A STEP file of one part, `Block`: a 10 mm cube with the body `Block`.
+fn block_file(dir: &std::path::Path) -> String {
+    let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let products = vec![ExportProduct {
+        name: "Block".into(),
+        bodies: vec![ExportBody { name: "Block".into(), body: &block, color: None }],
+        children: Vec::new(),
+    }];
+    let path = dir.join("block.step").to_string_lossy().to_string();
+    std::fs::write(&path, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+    path
+}
+
+/// Deleting an Import moved into another component deletes the Import and its bodies only
+/// (#29633). The Import records the component it made, so the component it was moved into stays
+/// with its own features and every placement, placed once or twice, also after a save.
+#[test]
+fn deleting_an_import_moved_into_another_component_keeps_that_component() {
+    let dir = temp_dir("moved-import");
+    let path = block_file(&dir);
+    for placements in [1, 2] {
+        // The issue's steps: a component A with a plane, a STEP file inserted and its Import
+        // moved into A, the file's emptied component deleted.
+        let mut s = Session::default();
+        let a = run(&mut s, "component.create", json!({"name": "A"}))["component"].as_u64().unwrap();
+        let plane = run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Shelf"}))["feature"].as_u64().unwrap();
+        let inserted = run(&mut s, "file.insert_step", json!({"path": path, "link": false}));
+        let (made, import) = (inserted["component"].as_u64().unwrap(), inserted["feature"].as_u64().unwrap());
+        run(&mut s, "component.move_features", json!({"features": [import], "component": a}));
+        run(&mut s, "component.delete", json!({"component": made}));
+        if placements == 2 {
+            run(&mut s, "occurrence.copy", json!({"component": a, "translate": [30, 0, 0]}));
+        }
+        assert_eq!(s.model.state().bodies.len(), 1, "{placements}: the Import builds its body in A");
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for (mut s, when) in [(s, "as made"), (reopened, "reopened")] {
+            let placed = s.doc.occurrences.iter().filter(|o| o.component == a).cloned().collect::<Vec<_>>();
+            assert_eq!(placed.len(), placements, "{placements} {when}");
+            let reply = run(&mut s, "timeline.delete", json!({"feature": import}));
+            assert_eq!(reply["deleted"], json!([import]), "{placements} {when}: {reply}");
+            assert_eq!(s.doc.components.iter().map(|c| c.id).collect::<Vec<_>>(), [a], "{placements} {when}");
+            assert_eq!(s.doc.occurrences.iter().filter(|o| o.component == a).cloned().collect::<Vec<_>>(), placed, "{placements} {when}");
+            assert!(s.doc.feature(plane).is_some_and(|f| f.component == a), "{placements} {when}: the plane stays in A");
+            assert!(s.doc.feature(import).is_none() && s.model.state().bodies.is_empty(), "{placements} {when}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A design saved before an Import recorded the component it made marks the Import `inserted`.
+/// It opens with the Import recording the component it is in, and deleting the Import still
+/// takes that component, its placement and its body, as #4113 set.
+#[test]
+fn an_older_insert_mark_records_the_component_it_is_in_and_still_deletes_it() {
+    let dir = temp_dir("older-insert-mark");
+    let path = block_file(&dir);
+    let mut s = Session::default();
+    let kept = run(&mut s, "component.create", json!({"name": "Kept", "activate": false}))["component"].as_u64().unwrap();
+    let kept_placement = s.doc.occurrence_of(kept).unwrap().clone();
+    let inserted = run(&mut s, "file.insert_step", json!({"path": path, "link": false}));
+    let (made, import) = (inserted["component"].as_u64().unwrap(), inserted["feature"].as_u64().unwrap());
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    saved["format"] = json!("solidcraft/85");
+    saved.as_object_mut().unwrap().remove("format_pending");
+    let feature = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == json!(import)).unwrap().as_object_mut().unwrap();
+    assert_eq!(feature.remove("made_component"), Some(json!(made)));
+    feature.insert("inserted".into(), json!(true));
+
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    assert_eq!(old.doc.feature(import).unwrap().made_component, Some(made));
+    assert_eq!(old.model.state().bodies.len(), 1);
+    run(&mut old, "timeline.delete", json!({"feature": import}));
+    assert_eq!(old.doc.components.iter().map(|c| c.id).collect::<Vec<_>>(), [kept]);
+    assert_eq!(old.doc.occurrences, [kept_placement]);
+    assert!(old.model.state().bodies.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }

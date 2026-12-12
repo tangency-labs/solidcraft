@@ -89,6 +89,7 @@ pub enum ContextItem {
 /// What the user chose on the bar this frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NavAction {
+    Activate(std::sync::Arc<crate::menu::MenuActivation>),
     /// A slot that is not a menu was clicked (on the bar or in More).
     Slot(String),
     /// Row `item` of the menu of slot `menu` (or of its submenu) was picked.
@@ -343,6 +344,9 @@ fn context_menu(
 }
 
 fn nav_action(menu: &str, picked: &crate::Item) -> NavAction {
+    if let Some(activation) = &picked.activation {
+        return NavAction::Activate(activation.clone());
+    }
     let params = picked.params.as_ref();
     if let Some(context) = picked.id.strip_prefix("__nav_context:") {
         return NavAction::Context(match context {

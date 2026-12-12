@@ -1480,6 +1480,253 @@ fn assert_live(h: &Harness) {
     assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_dim_edit")));
 }
 
+/// #26202: the side of a circle the Dimension tool's click is on picks the edge the dimension
+/// goes to: the half that faces the other pick is its near edge, the half that faces away its far
+/// edge. Two circles clicked on their far sides give the overall extent; a line and the far side
+/// of a circle the distance to its far edge; near sides the gap, as before.
+#[test]
+fn clicks_on_the_far_side_of_circles_dimension_to_their_far_edges() {
+    use solidcraft_engine::sketch::{ConstraintKind as K, TwoCircles};
+    let circles = [("sketch.circle.center", json!({"center":[0,0],"radius":5})), ("sketch.circle.center", json!({"center":[20,0],"radius":3}))];
+    let line_circle =
+        [("sketch.line", json!({"points":[[-10,-10],[30,-10]],"infer":false})), ("sketch.circle.center", json!({"center":[10,5],"radius":5}))];
+    type Check = fn(&K) -> bool;
+    let cases: [(&[(&str, serde_json::Value)], [f64; 2], [[f64; 2]; 2], Check); 4] = [
+        // Centres 20 apart, radii 5 and 3: far edges 28 apart, near edges 12.
+        (
+            &circles,
+            [10., 0.],
+            [[-5., 0.], [23., 0.]],
+            |k| matches!(k, K::CircleCircleDistance { value, circles: TwoCircles::Overall, .. } if (value - 28.).abs() < 1e-6),
+        ),
+        (
+            &circles,
+            [10., 0.],
+            [[5., 0.], [17., 0.]],
+            |k| matches!(k, K::CircleCircleDistance { value, circles: TwoCircles::Apart, .. } if (value - 12.).abs() < 1e-6),
+        ),
+        (
+            &circles,
+            [10., 0.],
+            [[-5., 0.], [17., 0.]],
+            |k| matches!(k, K::CircleCircleDistance { value, circles: TwoCircles::FarA, .. } if (value - 22.).abs() < 1e-6),
+        ),
+        // The centre 15 above the line, radius 5: its top is 20 from the line.
+        (
+            &line_circle,
+            [10., 0.],
+            [[0., -10.], [10., 10.]],
+            |k| matches!(k, K::LineCircleDistance { value, far: true, .. } if (value - 20.).abs() < 1e-6),
+        ),
+    ];
+    for (setup, centre, picks, check) in cases {
+        let mut h = sketch_with(setup, centre);
+        let dims = dimension_count(&h);
+        for p in &picks {
+            h.step(&json!({"click":{"world":[p[0],p[1],0]}})).unwrap();
+        }
+        assert_live(&h);
+        h.step(&json!({"move":{"world":[centre[0],centre[1] + 12.0,0]}})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        let new = added(&h, dims);
+        assert_eq!(new.len(), 1, "{picks:?}: {new:?}");
+        assert!(check(&new[0].kind), "{picks:?}: {:?}", new[0].kind);
+    }
+}
+
+/// As for two points, moving the pointer while placing a dimension between two circles chooses
+/// how it measures: across from the circles the gap along the line through their centres,
+/// pulled past one up or down from it the gap along x, sideways the gap along y. Centres (0, 0)
+/// and (20, 12), radii 5 and 3: the near edges are 12 apart along x and 4 along y; clicked on
+/// their far sides, 28 apart along x.
+#[test]
+fn moving_the_text_of_a_dimension_between_circles_picks_horizontal_vertical_or_aligned() {
+    use solidcraft_engine::sketch::{ConstraintKind as K, LinearAxis as A, TwoCircles};
+    let circles = [("sketch.circle.center", json!({"center":[0,0],"radius":5})), ("sketch.circle.center", json!({"center":[20,12],"radius":3}))];
+    let u = cad_values::Vec2::new(20.0, 12.0) / cad_geom::det::hypot(20.0, 12.0);
+    let (near, far) = ([u * 5.0, cad_values::Vec2::new(20.0, 12.0) - u * 3.0], [-u * 5.0, cad_values::Vec2::new(20.0, 12.0) + u * 3.0]);
+    let aligned = cad_geom::det::hypot(20.0, 12.0) - 8.0;
+    for (picks, at, axis, circles_are, want) in [
+        (near, [4., 16.], A::Aligned, TwoCircles::Apart, aligned),
+        (near, [22., 20.], A::Horizontal, TwoCircles::Apart, 12.0),
+        (near, [30., 14.], A::Vertical, TwoCircles::Apart, 4.0),
+        (far, [26., 22.], A::Horizontal, TwoCircles::Overall, 28.0),
+    ] {
+        let mut h = sketch_with(&circles, [10., 6.]);
+        let dims = dimension_count(&h);
+        for p in picks {
+            h.step(&json!({"click":{"world":[p.x,p.y,0]}})).unwrap();
+        }
+        assert_live(&h);
+        h.step(&json!({"move":{"world":[at[0],at[1],0]}})).unwrap();
+        h.settle();
+        let preview = crate::dim_view::draft_preview().map(|(expr, c, _)| (expr, c.kind));
+        h.step(&json!({"key":"Enter"})).unwrap();
+        let new = added(&h, dims);
+        assert_eq!(new.len(), 1, "{at:?}: {new:?} (preview {preview:?})");
+        assert!(
+            matches!(new[0].kind, K::CircleCircleDistance { value, circles, axis: a, .. }
+                if a == axis && circles == circles_are && (value - want).abs() < 1e-5),
+            "{at:?}: {:?} (preview {preview:?})",
+            new[0].kind
+        );
+    }
+}
+
+/// From a point, the Dimension tool measures to the edge of the circle that was clicked, aligned,
+/// horizontal or vertical as the text is placed, and Enter adds what the preview shows. The
+/// circle has radius 5 and its centre at (20, 12) from the point (0, 0). Its near and far halves
+/// face along (20, 12); along x the edges are at 15 and 25, along y at 7 and 17. Then the centre
+/// is at (3, 20), above the point: a click on its right or left side gives the edge at 8 or −2.
+#[test]
+fn a_point_dimensions_to_the_clicked_edge_of_a_circle_along_the_axis_the_text_picks() {
+    use solidcraft_engine::sketch::{ConstraintKind as K, LinearAxis as A};
+    let apart = cad_geom::det::hypot(20.0, 12.0);
+    let u = cad_values::Vec2::new(20.0, 12.0) / apart;
+    let (near, far) = ([20.0 - 5.0 * u.x, 12.0 - 5.0 * u.y], [20.0 + 5.0 * u.x, 12.0 + 5.0 * u.y]);
+    let (slanted, above) = ([20., 12.], [3., 20.]);
+    for (centre, click, at, axis, want) in [
+        (slanted, near, [4., 14.], A::Aligned, apart - 5.0),
+        (slanted, far, [4., 14.], A::Aligned, apart + 5.0),
+        (slanted, near, [24., 24.], A::Horizontal, 15.0),
+        (slanted, far, [28., 25.], A::Horizontal, 25.0),
+        (slanted, near, [34., 14.], A::Vertical, 7.0),
+        (slanted, far, [-8., 1.], A::Vertical, 17.0),
+        (above, [8., 20.], [4., 30.], A::Horizontal, 8.0),
+        (above, [-2., 20.], [4., 30.], A::Horizontal, 2.0),
+    ] {
+        for circle_first in [false, true] {
+            let setup = [("sketch.point", json!({"point": [0, 0], "id": "pt"})), ("sketch.circle.center", json!({"center": centre, "radius": 5}))];
+            let mut h = sketch_with(&setup, [10., 10.]);
+            let dims = dimension_count(&h);
+            let mut clicks = [[0., 0.], click];
+            if circle_first {
+                clicks.reverse();
+            }
+            for p in clicks {
+                h.step(&json!({"click": {"world": [p[0], p[1], 0]}})).unwrap();
+            }
+            assert_live(&h);
+            h.step(&json!({"move": {"world": [at[0], at[1], 0]}})).unwrap();
+            h.settle();
+            let preview = crate::dim_view::draft_preview().map(|(_, c, _)| c.kind).unwrap();
+            h.step(&json!({"key": "Enter"})).unwrap();
+            let new = added(&h, dims);
+            assert_eq!(new.len(), 1, "{click:?} {at:?}: {new:?}");
+            for kind in [&preview, &new[0].kind] {
+                assert!(
+                    matches!(kind, K::PointCircleDistance { value, axis: a, .. } if *a == axis && (value - want).abs() < 1e-5),
+                    "{click:?} {at:?}: {kind:?}, expected {axis:?} {want}"
+                );
+            }
+        }
+    }
+}
+
+/// A point held on a circle of free radius 5 is 0 from its near edge whatever the radius is, and
+/// the diameter from its far one. Clicking the far edge gives a dimension that drives: 14 makes
+/// the radius 7.
+#[test]
+fn a_point_on_a_circle_dimensions_to_its_far_edge_and_drives_the_radius() {
+    use solidcraft_engine::sketch::ConstraintKind as K;
+    let setup = [
+        ("sketch.circle.center", json!({"center": [20, 12], "radius": 5})),
+        ("sketch.point", json!({"point": [15, 12], "id": "pt"})),
+        ("sketch.constraint.coincident", json!({"a": "pt", "b": "c1"})),
+    ];
+    let mut h = sketch_with(&setup, [10., 10.]);
+    let dims = dimension_count(&h);
+    for p in [[15., 12.], [25., 12.]] {
+        h.step(&json!({"click": {"world": [p[0], p[1], 0]}})).unwrap();
+    }
+    assert_live(&h);
+    keys(&mut h, "14");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    let new = added(&h, dims);
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(!new[0].driven && matches!(new[0].kind, K::PointCircleDistance { value, far: true, .. } if (value - 14.0).abs() < 1e-6), "{new:?}");
+    let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert!((sk.radius(sk.curve_index("c1").unwrap()).unwrap() - 7.0).abs() < 1e-6);
+}
+
+/// A value typed before the text is placed stays, and where the text then goes still picks the
+/// axis and the clicked edge: typed 30 from the point (0, 0) to the right side of a circle whose
+/// centre is above it, text pulled up past it, puts the rightmost point at x = 30.
+#[test]
+fn a_typed_value_keeps_the_clicked_edge_of_a_circle_when_the_text_moves() {
+    use solidcraft_engine::sketch::{ConstraintKind as K, LinearAxis as A};
+    let setup = [("sketch.point", json!({"point": [0, 0], "id": "pt"})), ("sketch.circle.center", json!({"center": [3, 20], "radius": 5}))];
+    let mut h = sketch_with(&setup, [10., 10.]);
+    let dims = dimension_count(&h);
+    for p in [[0., 0.], [8., 20.]] {
+        h.step(&json!({"click": {"world": [p[0], p[1], 0]}})).unwrap();
+    }
+    assert_live(&h);
+    keys(&mut h, "30");
+    h.step(&json!({"move": {"world": [4, 30, 0]}})).unwrap();
+    h.settle();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    let new = added(&h, dims);
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        matches!(new[0].kind, K::PointCircleDistance { value, far: true, axis: A::Horizontal, .. } if (value - 30.0).abs() < 1e-6),
+        "{:?}",
+        new[0].kind
+    );
+}
+
+/// Along x or y, a click picks a circle's edge by which side of its centre it is on: right of
+/// it the rightmost point, left of it the leftmost. Circles of radii 5 and 3 at (0, 0) and
+/// (4, 20), both clicked on their right side, the text pulled up past the second: the
+/// horizontal distance between their right edges, 7 − 5 = 2 (the second's far edge along x).
+/// Judged by the half that faces the other circle, both clicks would be near edges, which along
+/// x overlap; the dimension would then stay aligned.
+#[test]
+fn along_x_a_click_right_of_a_circles_centre_picks_its_rightmost_point() {
+    use solidcraft_engine::sketch::{ConstraintKind as K, LinearAxis as A, TwoCircles};
+    let circles = [("sketch.circle.center", json!({"center":[0,0],"radius":5})), ("sketch.circle.center", json!({"center":[4,20],"radius":3}))];
+    let mut h = sketch_with(&circles, [4., 14.]);
+    h.app.cam.distance = 120.0;
+    h.settle();
+    let dims = dimension_count(&h);
+    for p in [[5., 0.], [7., 20.]] {
+        h.step(&json!({"click":{"world":[p[0],p[1],0]}})).unwrap();
+    }
+    assert_live(&h);
+    h.step(&json!({"move":{"world":[6,32,0]}})).unwrap();
+    h.settle();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    let new = added(&h, dims);
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        matches!(new[0].kind, K::CircleCircleDistance { value, circles: TwoCircles::FarB, axis: A::Horizontal, .. } if (value - 2.0).abs() < 1e-5),
+        "{:?}",
+        new[0].kind
+    );
+}
+
+#[test]
+fn a_click_that_only_places_the_text_keeps_the_far_edges() {
+    use solidcraft_engine::sketch::{ConstraintKind as K, TwoCircles};
+    let circles = [("sketch.circle.center", json!({"center":[0,0],"radius":5})), ("sketch.circle.center", json!({"center":[20,0],"radius":3}))];
+    let mut h = sketch_with(&circles, [10., 0.]);
+    let dims = dimension_count(&h);
+    for p in [[-5., 0.], [23., 0.]] {
+        h.step(&json!({"click":{"world":[p[0],p[1],0]}})).unwrap();
+    }
+    assert_live(&h);
+    // On the near side of the first circle: it places the text and picks no edge.
+    h.step(&json!({"click":{"world":[5,0,0]}})).unwrap();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    let new = added(&h, dims);
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        matches!(new[0].kind, K::CircleCircleDistance { value, circles: TwoCircles::Overall, .. } if (value - 28.).abs() < 1e-6),
+        "{:?}",
+        new[0].kind
+    );
+}
+
 #[test]
 fn type_first_line_circle_arc_distance_and_angle_commit_one_undo_step_each() {
     use solidcraft_engine::sketch::ConstraintKind as K;
@@ -2960,6 +3207,7 @@ fn a_circle_centre_is_dimensioned_from_a_sketch_axis() {
     for (picks, typed, centre) in [(vec![[30., 20.], [0., 3.]], "40 mm", [40., 20.]), (vec![[30., 20.], [3., 0.]], "12 mm", [30., 12.])] {
         crate::dim_view::cancel();
         let mut h = Harness::new();
+        h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.app.run("sketch.circle.center", json!({"center":[30,20],"radius":5})).unwrap();
         // Sized already, so the first dimension below measures instead of scaling the sketch (#1365).
@@ -2989,6 +3237,7 @@ fn a_line_is_dimensioned_against_the_sketch_x_axis() {
     for (picks, typed) in [(vec![[5., 5.], [3., 0.]], "30 deg"), (vec![[20., 20.], [3., 0.]], "12 mm")] {
         crate::dim_view::cancel();
         let mut h = Harness::new();
+        h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.app.run("sketch.line", json!({"points":[[0,0],[20,20]]})).unwrap();
         // Sized already, so the first dimension below measures instead of scaling the sketch (#1365).
@@ -3805,6 +4054,17 @@ fn orientation_is_a_palette_dropdown_for_linear_targets_and_never_a_viewport_chi
     h.frames(2);
     assert!(crate::scenario::handle_at("sketch_palette:dim_orientation").is_none(), "row hides on a circle");
     assert!(no_viewport_chip(&h));
+    // With a line's end picked too, the dimension runs from that point to the circle's edge: the
+    // row is back, and Horizontal measures along x, 68 − 30 = 38 to the clicked far edge.
+    h.step(&json!({"click": {"sketch": [30.0, 20.0]}})).unwrap();
+    h.frames(2);
+    assert!(crate::scenario::handle_at("sketch_palette:dim_orientation").is_some(), "row shows for a point and a circle");
+    choose_orientation(&mut h, "horizontal");
+    let kind = crate::dim_view::draft_preview().map(|(_, c, _)| c.kind);
+    assert!(
+        matches!(kind, Some(solidcraft_engine::sketch::ConstraintKind::PointCircleDistance { value, far: true, .. }) if (value - 38.0).abs() < 1e-5),
+        "{kind:?}"
+    );
     h.step(&json!({"key": "Escape"})).unwrap();
     h.step(&json!({"key": "Escape"})).unwrap();
     crate::dim_view::cancel();

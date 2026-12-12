@@ -23,7 +23,7 @@
 //! solidcraft-cli oracle <case-dir>...                         replay recipes and compare with expected.json
 //! solidcraft-cli kernel-cases [--json] [--dumps=DIR] [--validation=MODE] <case-dir>... the kernel regression rig (tests/kernel-cases)
 //! solidcraft-cli mcp [--headless] [--in design|script] [--connect HOST:PORT [--token T]] [--allow-path DIR]... [--allow-any-path] [--require-allow-path]
-//!                    [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured] [--all-tools] [--step-mode]
+//!                    [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured] [--all-tools] [--step-mode] [--step-log FILE]
 //!                    [--http 127.0.0.1:PORT [--http-token-file FILE] [--http-info-file FILE]]
 //!                                                             MCP server on stdio or local loopback Streamable HTTP (docs/mcp.md)
 //! solidcraft-cli mcp setup [--dry-run] [--client NAME] [--live] (alias: mcp install) add it to OpenCode, Claude Desktop, Claude Code, Cursor
@@ -112,7 +112,7 @@ const USAGE_KERNEL_CASES: &str = "  solidcraft-cli kernel-cases <case-dir>... [-
 const USAGE_FUZZ: &str =
     "  solidcraft-cli fuzz [--from N] [--count N] [--jobs J] [--timeout S] [--steps N] [--minimise] [--out DIR] [--report FILE]\n";
 /// `mcp`'s lines in the usage.
-const USAGE_MCP: &str = "  solidcraft-cli mcp [--headless] [--in design.sc|script.json] [--connect 127.0.0.1:PORT [--token T]] [--allow-path DIR]... [--allow-any-path] [--require-allow-path]\n                     [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured] [--all-tools] [--step-mode]\n                     [--http 127.0.0.1:PORT [--http-token-file FILE] [--http-info-file FILE]]\n      (--http ADDR: serve MCP Streamable HTTP on a loopback address (127.0.0.1:PORT, 127.0.0.1:0, or [::1]:PORT;\n       non-loopback addresses are refused) so multiple local clients share one warm session; requires Authorization:\n       Bearer <token> supplied via --http-token-file / SOLIDCRAFT_MCP_TOKEN, or generated from OS entropy and\n       written to --http-info-file FILE as {\"url\", \"token\", \"pid\"} (0600 on Unix; on Windows place it in a\n       user-private directory); generated tokens are never printed to stderr)\n      (--compact, SOLIDCRAFT_MCP_COMPACT=1 or the app's Preferences › AI (with --connect): compact tool output for\n       agents: inspect_design summarises sketches and takes `sketches` by name and a `bodies` filter, and tool JSON\n       is not pretty-printed; off by default)\n      (--structured: every tool result also carries its reply as data, structuredContent {result, notes?}, for\n       programs that call the tools, such as a Python client; chat clients leave it off; off by default)\n      (tools/list gives the core tools: find_commands and call_command, which reach every command, with batch, measure,\n       inspect_design, body_topology, screenshot, skill_reference and pending (plus the six assistant_* tools when connected to the\n       desktop app for external clients); every other tool still answers by name. --all-tools or\n       SOLIDCRAFT_MCP_ALL_TOOLS=1 lists them all)\n      (--step-mode or SOLIDCRAFT_MCP_STEP_MODE=1: execute, call_command and batch add `delta`, what each command did\n       to the design, unless a call says delta: false; for local models, where checking every step costs time, not\n       tokens; off by default)\n  solidcraft-cli mcp setup [--dry-run] [--client opencode|claude-desktop|claude-code|cursor] [--live]\n      (adds a `solidcraft` server, with this program's path, to each installed AI client; --live adds `solidcraft-live` for the running app; alias: mcp install)\n";
+const USAGE_MCP: &str = "  solidcraft-cli mcp [--headless] [--in design.sc|script.json] [--connect 127.0.0.1:PORT [--token T]] [--allow-path DIR]... [--allow-any-path] [--require-allow-path]\n                     [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured] [--all-tools] [--step-mode] [--step-log FILE]\n                     [--http 127.0.0.1:PORT [--http-token-file FILE] [--http-info-file FILE]]\n      (--http ADDR: serve MCP Streamable HTTP on a loopback address (127.0.0.1:PORT, 127.0.0.1:0, or [::1]:PORT;\n       non-loopback addresses are refused) so multiple local clients share one warm session; requires Authorization:\n       Bearer <token> supplied via --http-token-file / SOLIDCRAFT_MCP_TOKEN, or generated from OS entropy and\n       written to --http-info-file FILE as {\"url\", \"token\", \"pid\"} (0600 on Unix; on Windows place it in a\n       user-private directory); generated tokens are never printed to stderr)\n      (--compact, SOLIDCRAFT_MCP_COMPACT=1 or the app's Preferences › AI (with --connect): compact tool output for\n       agents: inspect_design summarises sketches and takes `sketches` by name and a `bodies` filter, and tool JSON\n       is not pretty-printed; off by default)\n      (--structured: every tool result also carries its reply as data, structuredContent {result, notes?}, for\n       programs that call the tools, such as a Python client; chat clients leave it off; off by default)\n      (tools/list gives the core tools: find_commands and call_command, which reach every command, with batch, measure,\n       inspect_design, body_topology, screenshot, skill_reference and pending (plus the six assistant_* tools when connected to the\n       desktop app for external clients); every other tool still answers by name. --all-tools or\n       SOLIDCRAFT_MCP_ALL_TOOLS=1 lists them all)\n      (--step-mode or SOLIDCRAFT_MCP_STEP_MODE=1: execute, call_command and batch add `delta`, what each command did\n       to the design, unless a call says delta: false; for local models, where checking every step costs time, not\n       tokens; off by default)\n      (--step-log FILE or SOLIDCRAFT_MCP_STEP_LOG=FILE: append one JSON line per step that gets a delta, or that is\n       refused while one was asked: {tool, index?, command, params, delta or error, expect?, expectation?}; local only)\n  solidcraft-cli mcp setup [--dry-run] [--client opencode|claude-desktop|claude-code|cursor] [--live]\n      (adds a `solidcraft` server, with this program's path, to each installed AI client; --live adds `solidcraft-live` for the running app; alias: mcp install)\n";
 /// The plugin operations' lines in the usage. The macro holds one text for each operation, so
 /// `plugin --help` prints both and an operation's own `--help` prints its own lines alone
 /// (#19237): what the operation does, its arguments and its exit codes.
@@ -314,11 +314,31 @@ pub const SHORT_COMMIT: &str = env!("SOLIDCRAFT_SHORT_COMMIT");
 /// The UTC build date, `YYYY-MM-DD` (build_stamp.rs).
 pub const BUILD_DATE: &str = env!("SOLIDCRAFT_BUILD_DATE");
 
+/// A program's arguments as text, or why one can't be: an argument that is not valid Unicode (a
+/// file name in an older encoding on Linux, a lone UTF-16 surrogate on Windows) is refused, where
+/// `std::env::args` would stop the program. It is not read with `�` in its bad part: as a file
+/// name, that is another file, which a write would overwrite. The refusal shows it that way.
+pub fn text_arguments(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Vec<String>, String> {
+    args.into_iter()
+        .map(|arg| {
+            arg.into_string().map_err(|bad| {
+                format!("the argument `{}` is not valid Unicode, so it can't be used (`\u{FFFD}` marks the part that isn't)", bad.to_string_lossy())
+            })
+        })
+        .collect()
+}
+
 pub fn run() -> ExitCode {
     // The command families that live in crates of their own, before the first command lookup.
     solidcraft_engine_app::install();
     solidcraft_engine::io::set_source_commit(COMMIT);
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = match text_arguments(std::env::args_os().skip(1)) {
+        Ok(args) => args,
+        Err(e) => {
+            solidcraft_engine::note!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     // The app bundle's `solidcraft-cli` starts the app's own executable with `--cli`, so one
     // binary serves both the window and the CLI.
     if args.first().is_some_and(|arg| arg == "--cli") {
@@ -388,8 +408,10 @@ pub fn run() -> ExitCode {
     };
     #[cfg(not(feature = "solidcore-profile"))]
     let r = run_command(&args);
-    // The models kept for the designs this run opened are written before it ends: the next run
-    // opens them without rebuilding.
+    // The STEP imports this run converted are written before it ends: the next run of a design that
+    // holds one reads the kept import instead of the file. The models kept for the designs it
+    // opened likewise: the next run opens them without rebuilding.
+    solidcraft_engine::kernel::finish_kept_imports();
     solidcraft_engine::wait_for_kept_designs();
     // The table also when the command failed: where it spent its time before failing.
     let r = match (r, profiling.map(profiling::Profiling::finish)) {
@@ -809,6 +831,9 @@ fn read_session(
             warn(&warning);
         }
         let mut session = Session::opened_at_validating(doc, saved.as_ref(), Some(path), validation);
+        // As a window's `doc.open` sets it: the file's stamp, so `doc.info`'s `disk` says what
+        // was read from the file, on the command line as in the window (#30605).
+        session.disk = solidcraft_engine::io::design_lock::stamp(path);
         session.param_check = check;
         return Ok(session);
     }
@@ -2092,8 +2117,17 @@ fn cmd_mcp_setup(args: &[String]) -> Result<(), String> {
 }
 
 const MCP_HTTP_VALUED_FLAGS: &[&str] = &["--http", "--http-token-file", "--http-info-file"];
-const MCP_VALUED_FLAGS: &[&str] =
-    &["--in", "--connect", "--token", "--allow-path", "--param-check", "--http", "--http-token-file", "--http-info-file"];
+const MCP_VALUED_FLAGS: &[&str] = &[
+    "--in",
+    "--connect",
+    "--token",
+    "--allow-path",
+    "--param-check",
+    "--http",
+    "--http-token-file",
+    "--http-info-file",
+    solidcraft_mcp::STEP_LOG_FLAG,
+];
 const MCP_SWITCH_FLAGS: &[&str] = &[
     "--headless",
     "--allow-any-path",
@@ -2267,9 +2301,10 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
             }
         }
     };
+    let step_log = solidcraft_mcp::StepLog::named(flag(args, solidcraft_mcp::STEP_LOG_FLAG)).map_err(|e| format!("mcp: {e}"))?;
     match http {
-        Some(http) => serve_mcp_http(backend, scope, options, http),
-        None => serve_mcp(backend, scope, options),
+        Some(http) => serve_mcp_http(backend, scope, options, step_log, http),
+        None => serve_mcp(backend, scope, options, step_log),
     }
 }
 
@@ -2277,17 +2312,24 @@ fn serve_mcp(
     backend: Box<dyn solidcraft_mcp::Backend>,
     scope: Option<solidcraft_engine::io::vfs::PathScope>,
     options: solidcraft_mcp::Options,
+    step_log: Option<solidcraft_mcp::StepLog>,
 ) -> Result<(), String> {
     // Not the locked handles: the server reads stdin on a thread of its own (#14007).
     let stdin = std::io::BufReader::new(std::io::stdin());
     let stdout = std::io::stdout();
-    solidcraft_mcp::Server::new(backend).with_path_scope(scope).with_options(options).serve(stdin, stdout).map_err(|e| e.to_string())
+    solidcraft_mcp::Server::new(backend)
+        .with_path_scope(scope)
+        .with_options(options)
+        .with_step_log(step_log)
+        .serve(stdin, stdout)
+        .map_err(|e| e.to_string())
 }
 
 fn serve_mcp_http(
     backend: Box<dyn solidcraft_mcp::Backend>,
     scope: Option<solidcraft_engine::io::vfs::PathScope>,
     options: solidcraft_mcp::Options,
+    step_log: Option<solidcraft_mcp::StepLog>,
     http: McpHttpArgs,
 ) -> Result<(), String> {
     let listener = solidcraft_mcp::http::bind_loopback(http.addr).map_err(|e| format!("mcp: {e}"))?;
@@ -2317,6 +2359,7 @@ fn serve_mcp_http(
     solidcraft_mcp::Server::new(backend)
         .with_path_scope(scope)
         .with_options(options)
+        .with_step_log(step_log)
         .serve_http_listener(listener, config)
         .map_err(|e| format!("mcp: {e}"))
 }
@@ -2564,6 +2607,28 @@ mod tests {
         read_session, skipped_body_lines,
     };
 
+    /// An argument that is not valid Unicode is refused, by name, never a crash (`std::env::args`
+    /// panics on it) and never read with `�` in its bad part, which as a file to write would be
+    /// another file. Arguments that are all Unicode are read as given.
+    #[test]
+    fn an_argument_that_is_not_unicode_is_refused_not_read_as_another_name() {
+        #[cfg(unix)]
+        let bad = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(b"caf\xe9.json".to_vec())
+        };
+        #[cfg(windows)]
+        let bad = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[0x63, 0x61, 0x66, 0xD800, 0x2E, 0x6A, 0x73, 0x6F, 0x6E])
+        };
+        assert!(bad.to_str().is_none(), "the argument must not be Unicode");
+        let refused = super::text_arguments(["eval".into(), "valid.sc".into(), "--json-out".into(), bad]).unwrap_err();
+        assert!(refused.contains("`caf\u{FFFD}.json` is not valid Unicode"), "{refused}");
+        let read = super::text_arguments(["eval".into(), "café.sc".into(), "--json-out".into(), "out.json".into()]);
+        assert_eq!(read.unwrap(), ["eval", "café.sc", "--json-out", "out.json"]);
+    }
+
     /// The leading `--kernel`, `--kernel-route` and `--kernel-fallback` are the CLI's; a
     /// command's own come after it.
     #[test]
@@ -2613,6 +2678,10 @@ mod tests {
             |s: &Session| s.world_state().unwrap().bodies.iter().map(|b| solidcraft_engine::kernel::measure(&b.body).unwrap().volume).sum::<f64>();
         assert_eq!(volume(&s).to_bits(), volume(&built).to_bits());
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        // `doc.info`'s `disk` says what was read from the file on the command line too (#30605).
+        let disk = s.disk.expect("the design was opened from a file");
+        assert_eq!(disk.len as usize, bytes.len());
+        assert!(disk.modified_ns.is_some(), "the file's modified time is kept");
         // `--profile` records the evaluation, so the timeline is evaluated as before. Asked of
         // the command, not read off the process-wide profiler: the kernel cases these tests run
         // beside switch it on to count their own work, and a design opened meanwhile was
@@ -2806,6 +2875,8 @@ mod tests {
             "--structured",
             "--all-tools",
             "--step-mode",
+            "--step-log",
+            "steps.jsonl",
             "--http",
             "127.0.0.1:0",
             "--http-token-file",

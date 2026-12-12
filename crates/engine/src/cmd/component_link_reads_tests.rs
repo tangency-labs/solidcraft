@@ -143,6 +143,9 @@ fn reply_field(reply: &str, field: &str) -> Value {
 /// read once for each link that changed.
 #[test]
 fn many_plates_give_the_same_design_with_fewer_occurrence_reads() {
+    // The counts and the "nothing changed" verdict below rest on the process-global READS
+    // cache keeping this test's entries (#29786).
+    let _reads_guard = super::READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = scratch("many-plates");
     let links = 9;
     let (mut old_session, mut parts, files) = many_plates(&dir, links);
@@ -177,6 +180,9 @@ fn many_plates_give_the_same_design_with_fewer_occurrence_reads() {
 /// a copy.
 #[test]
 fn a_shared_source_goes_to_its_last_link() {
+    // The clone counts below rest on the process-global READS cache keeping this test's
+    // entries (#29786).
+    let _reads_guard = super::READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = scratch("shared-source");
     let (plate_file, block_file) = (dir.join("plate.solidcraft"), dir.join("block.solidcraft"));
     save_box(&plate_file, 30.0);

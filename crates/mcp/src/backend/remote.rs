@@ -753,6 +753,12 @@ impl Backend for Auto {
     fn in_process(&self) -> bool {
         self.remote.is_none()
     }
+    fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {
+        match (&self.remote, &mut self.headless) {
+            (None, Some(h)) => h.step_state(),
+            _ => None,
+        }
+    }
     fn param_check(&self) -> ParamCheck {
         match (&self.remote, &self.headless) {
             (Some(r), _) => r.param_check(),

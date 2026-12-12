@@ -1,0 +1,29 @@
+{
+  "es": {
+    "ASSEMBLE MODE": "MODO ENSAMBLAJE",
+    "Add row": "Añadir fila",
+    "Align points": "Alinear puntos",
+    "Bodies to ignore": "Cuerpos que ignorar",
+    "Circular edge": "Arista circular",
+    "End of Jog": "Final del escalón",
+    "FINISH ANNOTATE": "TERMINAR ANOTACIÓN",
+    "Head clearance": "Holgura de la cabeza",
+    "Jog Line": "Línea del escalón",
+    "Middle of Jog": "Centro del escalón",
+    "Offset": "Desfase",
+    "Ordering Code": "Código de pedido",
+    "Profile Sketch": "Boceto del perfil",
+    "Show Large": "Mostrar grandes",
+    "Show Small": "Mostrar pequeños",
+    "Small": "Pequeño",
+    "Smooth curvature change (G4)": "Cambio suave de curvatura (G4)",
+    "Start of Jog": "Inicio del escalón",
+    "This side": "Este lado",
+    "file.picker_unavailable": "El sistema no pudo abrir el cuadro de archivos. Tu diseño sigue abierto. Inténtalo de nuevo.",
+    "help.file.send_to_app": "Envía el diseño, o los cuerpos que elijas, a un programa que hayas añadido, en un formato que admita, y muestra el comando que ejecutó. Úsalo para pasar tu modelo a un visor, una herramienta CAM o una aplicación de sincronización.",
+    "keymap.move_key": "Mover {key} de {from} a {to}",
+    "measure.quick_copy_xyz": "Haz clic para copiar la medida y mostrar u ocultar sus distancias X, Y y Z",
+    "parameters.redesign.unnamed_driven": "(sin nombre)",
+    "plugin_data.not_loaded": "No se cargaron {count} archivos de complementos (el primero: {file}: {reason}). Usa Guardar como para conservar tus cambios; el archivo original no se sobrescribirá."
+  }
+}
