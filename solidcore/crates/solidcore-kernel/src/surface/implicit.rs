@@ -28,6 +28,8 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::torus::Torus;
 
 const OP: &str = "surface::implicit::lies_on";
+/// [`lies_on_conic`]'s operation, so its failures name it (#30695 review).
+const OP_CONIC: &str = "surface::implicit::lies_on_conic";
 
 /// An analytic surface by its implicit equation's data.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -203,7 +205,7 @@ impl BPoly {
 ///
 /// `SM_ERR` without NURB data; those of the Bézier decomposition.
 pub fn lies_on(form: &BSplineSurface, a: &Implicit) -> Result<bool> {
-    every_patch_on(form, a)
+    every_patch_on(form, a, OP)
 }
 
 /// Not upstream (#30689): whether `form` lies on the conic section `c`, as [`lies_on`] proves it
@@ -234,7 +236,7 @@ pub fn lies_on_conic(form: &BSplineSurface, c: &ConicSection) -> Result<bool> {
     {
         return Ok(false);
     }
-    every_patch_on(form, c)
+    every_patch_on(form, c, OP_CONIC)
 }
 
 /// An equation a Bézier patch's points are checked against: its residual on a patch of degrees
@@ -261,9 +263,9 @@ impl PatchEquation for Implicit {
 
 /// [`lies_on`] and [`lies_on_conic`]: every Bézier patch of `form`'s residual of `e` within its
 /// rounding.
-fn every_patch_on(form: &BSplineSurface, e: &impl PatchEquation) -> Result<bool> {
+fn every_patch_on(form: &BSplineSurface, e: &impl PatchEquation, op: &'static str) -> Result<bool> {
     let nurb = form.gw_nurb().ok_or_else(|| {
-        Failure::new(OP, SurfaceFailure::NoNurb)
+        Failure::new(op, SurfaceFailure::NoNurb)
             .with_status(SM_ERR)
             .into_error()
     })?;
