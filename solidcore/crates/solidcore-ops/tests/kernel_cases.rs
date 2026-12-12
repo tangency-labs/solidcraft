@@ -4706,17 +4706,11 @@ fn replay_entry(entry: &Path, e: &Value) -> Value {
     })
 }
 
-/// Moving the cap and flanks also keeps the exact circular transition when
-/// the result is written as a B-rep and read by a fresh kernel.
-#[test]
-fn tilted_thread_offset_keeps_the_round_with_a_moved_cap() {
-    use solidcore_ops::datum::{face_analytic, Analytic};
+fn reimport_thread_offset_case(entry: &str) -> Record {
     use solidcore_ops::CheckLevel;
-    use solidcore_record::brep::blend::{BlendDefinition, ExactClassRecord};
-    use solidcore_record::brep::Surface;
 
     session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
-    let entry = corpus().join("shell/31237-offset-tilted-rounded-thread-moved-cap.json");
+    let entry = corpus().join(entry);
     let case: Value = serde_json::from_slice(&std::fs::read(&entry).unwrap()).unwrap();
     let source = records(&entry, &case);
     let source = serde_json::from_value(source["b1"].clone()).unwrap();
@@ -4729,7 +4723,20 @@ fn tilted_thread_offset_keeps_the_round_with_a_moved_cap() {
     let (record, _) = result.body.to_record().unwrap();
     let (reopened, _) = Body::from_record(&record, true).unwrap();
     assert_eq!(reopened.check(CheckLevel::All).unwrap().failures, 0);
-    let (reopened, _) = reopened.to_record().unwrap();
+    let (record, _) = reopened.to_record().unwrap();
+    record
+}
+
+/// Moving the cap and flanks also keeps the exact circular transition when
+/// the result is written as a B-rep and read by a fresh kernel.
+#[test]
+fn tilted_thread_offset_keeps_the_round_with_a_moved_cap() {
+    use solidcore_ops::datum::{face_analytic, Analytic};
+    use solidcore_record::brep::blend::{BlendDefinition, ExactClassRecord};
+    use solidcore_record::brep::Surface;
+
+    let reopened =
+        reimport_thread_offset_case("shell/31237-offset-tilted-rounded-thread-moved-cap.json");
     assert!(
         reopened.faces.iter().enumerate().any(|(index, face)| {
             matches!(
@@ -4746,6 +4753,37 @@ fn tilted_thread_offset_keeps_the_round_with_a_moved_cap() {
         }),
         "the exact round at the moved cap did not survive reimport"
     );
+}
+
+/// The positive offset grows both lands and leaves the two unselected end planes fixed.
+#[test]
+fn tilted_thread_offset_expands_both_lands_with_a_fixed_cap() {
+    use solidcore_ops::datum::{face_analytic, Analytic};
+
+    let reopened = reimport_thread_offset_case(
+        "shell/31237-offset-tilted-rounded-thread-fixed-cap-outward.json",
+    );
+    let surfaces: Vec<_> = (0..reopened.faces.len())
+        .filter_map(|index| face_analytic(&reopened, index).ok())
+        .collect();
+    // The fixture starts with a 10 mm crest and an 8.646835306586814 mm root.
+    for expected in [10.0 + 0.05, 8.646835306586814 + 0.05] {
+        assert!(
+            surfaces.iter().any(|surface| matches!(surface,
+                Analytic::Cylinder { radius, .. } if (radius - expected).abs() < 1e-5
+            )),
+            "the reimported thread is missing the expanded land radius {expected} mm"
+        );
+    }
+    for height in [155.0, 170.0] {
+        assert!(
+            surfaces.iter().any(|surface| matches!(surface,
+                Analytic::Plane { point, normal } if (point[2] - height).abs() < 1e-5
+                    && normal[0].abs() < 1e-5 && normal[1].abs() < 1e-5
+            )),
+            "the reimported result is missing the fixed plane at {height} mm"
+        );
+    }
 }
 
 /// Two bands on one torus can have different trims and identical surface charts. A rim's

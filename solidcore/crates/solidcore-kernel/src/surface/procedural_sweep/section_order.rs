@@ -91,7 +91,8 @@ impl Inverse {
     /// Include the height dependence in both the edit and azimuth derivatives.
     ///
     /// # Errors
-    /// The coupled radial intersection is not proved transverse or bounded.
+    /// A motion bound is non-finite, or the coupled radial intersection is not
+    /// proved transverse or bounded.
     pub fn follow_cylinder(
         mut self,
         radius_rate: Ivl,
@@ -99,6 +100,15 @@ impl Inverse {
         radius_by_height: f64,
         rise: Ivl,
     ) -> Result<(Self, Ivl, f64)> {
+        if !radius_rate.is_finite()
+            || !radius_by_angle.is_finite()
+            || !radius_by_height.is_finite()
+            || !rise.is_finite()
+        {
+            return Err(bad(
+                "thread flank crossing has unbounded cylindrical motion",
+            ));
+        }
         if radius_by_height == 0.0 {
             return Ok((self, radius_rate, radius_by_angle));
         }
@@ -1283,6 +1293,39 @@ pub fn parallel_cylinder_band(
 mod tests {
     use super::*;
     use crate::surface::procedural_sweep::ScrewMotion;
+
+    #[test]
+    fn cylinder_motion_refuses_non_finite_bounds_before_the_zero_height_shortcut() {
+        let root = || Inverse {
+            source: Ivl::from(0.5),
+            height: Ivl::from(0.0),
+            height_rate: Ivl::from(0.5),
+            height_by_radius: Ivl::from(0.5),
+        };
+        let rate = Ivl::new(-0.25, 0.5);
+        let angle = 0.125;
+        let rise = Ivl::from(0.75);
+        let (unchanged, returned_rate, returned_angle) =
+            root().follow_cylinder(rate, angle, 0.0, rise).unwrap();
+        assert_eq!(unchanged.height_rate, Ivl::from(0.5));
+        assert_eq!(returned_rate, rate);
+        assert_eq!(returned_angle, angle);
+
+        for value in [f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
+            let unbounded = Ivl::from(value);
+            for result in [
+                root().follow_cylinder(unbounded, angle, 0.0, rise),
+                root().follow_cylinder(rate, value, 0.0, rise),
+                root().follow_cylinder(rate, angle, value, rise),
+                root().follow_cylinder(rate, angle, 0.0, unbounded),
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(SolidError::InvalidInput { operation: OP, .. })
+                ));
+            }
+        }
+    }
 
     #[test]
     fn a_translating_perpendicular_cap_adds_its_axial_travel() {
