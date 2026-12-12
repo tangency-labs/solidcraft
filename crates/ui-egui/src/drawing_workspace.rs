@@ -31,6 +31,24 @@ mod view_bodies;
 
 use panels::Tool;
 
+/// In addition to the model revision, keep track of drawing edits and native sheet
+/// projection progress, which can complete without another model revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StatusFrameKey {
+    revision: u64,
+    undo_len: usize,
+    redo_len: usize,
+    scene_generation: Option<u64>,
+    scene_working: Option<bool>,
+}
+
+impl StatusFrameKey {
+    /// A scene redraw may refresh status, but it does not invalidate a repair choice.
+    fn repair_context_changed(self, previous: Option<Self>, drawing_changed: bool) -> bool {
+        drawing_changed || previous.is_none_or(|old| (self.revision, self.undo_len, self.redo_len) != (old.revision, old.undo_len, old.redo_len))
+    }
+}
+
 #[derive(Default)]
 pub struct State {
     previous_tab: Option<String>,
@@ -87,6 +105,66 @@ pub struct State {
     pub(crate) sheet_selection: std::collections::HashMap<(u64, u64), u64>,
     pub(crate) sheet_picks: std::collections::HashMap<(u64, u64), Vec<solidcraft_engine::Sel>>,
     selection_sheet: Option<(u64, u64)>,
+    status_frame_key: Option<StatusFrameKey>,
+    status_drawing_id: Option<String>,
+    pub(crate) status_controller: crate::drawing_status_controller::DrawingStatusController,
+    status_dirty: bool,
+    status_error: Option<String>,
+    repair_ui: crate::drawing_repair_ui::RepairUiState,
+}
+
+fn invalidate_status_snapshot(app: &mut SolveApp) {
+    app.drawing_workspace.status_controller.invalidate();
+    app.drawing_workspace.status_dirty = true;
+    app.drawing_workspace.status_error = None;
+}
+
+pub(crate) fn invalidate_status(app: &mut SolveApp) {
+    invalidate_status_snapshot(app);
+    app.drawing_workspace.repair_ui.clear();
+}
+
+/// The explicit Update action only releases deferred drawing updates. Do not mark the
+/// sheet current or clear an in-progress repair: the next status refresh reads the engine.
+fn update_from_attention(app: &mut SolveApp) -> bool {
+    match crate::drawing_status_engine::request_update(|id, params| app.run(id, params)) {
+        Ok(()) => {
+            invalidate_status_snapshot(app);
+            true
+        }
+        Err(error) => {
+            app.set_status(error, true);
+            false
+        }
+    }
+}
+
+fn refresh_status_if_needed(app: &mut SolveApp) {
+    let (scene_generation, scene_working) = crate::drawing_sheet_page::status_scene(app);
+    let key = StatusFrameKey {
+        revision: app.session.revision,
+        undo_len: app.session.undo.len(),
+        redo_len: app.session.redo.len(),
+        scene_generation,
+        scene_working,
+    };
+    // A drawing may be closed and reopened without changing the source model revision.
+    // Never keep the transient "no drawing open" status error for the reopened sheet.
+    let drawing_id = app.session.drawing("drawing.inspect").ok().map(|drawing| solidcraft_engine::doc::ids::encode(drawing.id));
+    if !app.drawing_workspace.status_dirty
+        && app.drawing_workspace.status_frame_key == Some(key)
+        && app.drawing_workspace.status_drawing_id == drawing_id
+    {
+        return;
+    }
+    let drawing_changed = app.drawing_workspace.status_drawing_id != drawing_id;
+    if key.repair_context_changed(app.drawing_workspace.status_frame_key, drawing_changed) {
+        app.drawing_workspace.repair_ui.clear();
+    }
+    app.drawing_workspace.status_drawing_id = drawing_id;
+    app.drawing_workspace.status_frame_key = Some(key);
+    app.drawing_workspace.status_dirty = false;
+    app.drawing_workspace.status_error = crate::drawing_status_engine::refresh(&mut app.session, &mut app.drawing_workspace.status_controller).err();
 }
 
 pub fn active(app: &SolveApp) -> bool {
@@ -813,10 +891,10 @@ fn panel_width(app: &SolveApp) -> f32 {
 /// geometry or camera, only a note.
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     follow_selection(app);
-    if crate::drawing_sheet_page::show(app, ui) {
-        return;
+    if !crate::drawing_sheet_page::show(app, ui) {
+        show_setup(app, ui);
     }
-    show_setup(app, ui);
+    show_attention_overlay(app, ui);
 }
 
 /// The page that makes a drawing, filling `ui`: shown while no drawing is open.
@@ -827,6 +905,50 @@ pub(crate) fn show_setup(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui.painter().rect_filled(rect, 0.0, t.viewport_top);
     let bounds = crate::shell::workspace_content(app, rect);
     first_sheet::show(app, ui, bounds);
+}
+
+pub(crate) fn show_attention_overlay(app: &mut SolveApp, ui: &mut egui::Ui) {
+    // D07: status belongs to the sheet workspace, not the Browser tree.
+    // Keep the repair UI and its engine command path in the same overlay.
+    if app.session.drawing("drawing.inspect").is_err() {
+        if app.drawing_workspace.status_drawing_id.take().is_some() {
+            invalidate_status(app);
+            app.drawing_workspace.status_frame_key = None;
+        }
+        return;
+    }
+    {
+        let rect = ui.max_rect();
+        refresh_status_if_needed(app);
+        let ctx = ui.ctx().clone();
+        let container = Container::new(&ctx, Surface::ViewportStatus);
+        let frame = container.frame(&ctx, Tokens::get().panel, crate::frame::Side::Left).inner_margin(4);
+        container
+            .area(egui::Id::unique("drawing_attention_overlay"))
+            .fixed_pos(egui::pos2(rect.center().x, rect.top() + 12.0))
+            .pivot(egui::Align2::CENTER_TOP)
+            .order(egui::Order::Foreground)
+            .show(&ctx, |ui| {
+                Container::show_backing(ui, frame, |ui| {
+                    ui.set_max_width(360.0);
+                    let open_id = egui::Id::unique("drawing_attention_expanded");
+                    let open = ui.ctx().data(|data| data.get_temp::<bool>(open_id)).unwrap_or(false);
+                    let label = if let Some(error) = &app.drawing_workspace.status_error {
+                        solidcraft_ui_text::format("ui.drawing_attention.status_error", &[("error", error)])
+                    } else if let Some(snapshot) = app.drawing_workspace.status_controller.snapshot() {
+                        crate::drawing_attention_card::summary(snapshot)
+                    } else {
+                        solidcraft_ui_text::tr("ui.drawing_attention.other").to_owned()
+                    };
+                    if ui_kit::button(ui, &label, ui_kit::Button::Normal).clicked() {
+                        ui.ctx().data_mut(|data| data.insert_temp(open_id, !open));
+                    }
+                    if open {
+                        browser::show_attention(app, ui);
+                    }
+                });
+            });
+    }
 }
 
 const SHEETS_VISIBILITY: [(&str, &str); 4] = [
@@ -1671,8 +1793,52 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn drawing_status_refresh_key_tracks_scene_progress_and_drawing_edits() {
+        let base = super::StatusFrameKey { revision: 1, undo_len: 3, redo_len: 0, scene_generation: Some(1), scene_working: Some(true) };
+        assert_ne!(base, super::StatusFrameKey { scene_generation: Some(2), ..base });
+        assert_ne!(base, super::StatusFrameKey { scene_working: Some(false), ..base });
+        assert_ne!(base, super::StatusFrameKey { undo_len: 4, ..base });
+        assert_ne!(base, super::StatusFrameKey { redo_len: 1, ..base });
+        assert!(!super::StatusFrameKey { scene_generation: Some(2), ..base }.repair_context_changed(Some(base), false));
+        assert!(!super::StatusFrameKey { scene_working: Some(false), ..base }.repair_context_changed(Some(base), false));
+        assert!(!base.repair_context_changed(Some(base), false));
+        assert!(super::StatusFrameKey { revision: 2, ..base }.repair_context_changed(Some(base), false));
+        assert!(super::StatusFrameKey { undo_len: 4, ..base }.repair_context_changed(Some(base), false));
+        assert!(super::StatusFrameKey { redo_len: 1, ..base }.repair_context_changed(Some(base), false));
+        assert!(base.repair_context_changed(Some(base), true));
+        assert!(base.repair_context_changed(None, false));
+    }
+
     use super::*;
     use crate::scenario::Harness;
+
+    #[test]
+    fn attention_update_releases_deferred_drawing_without_adding_undo() {
+        let mut h = Harness::new();
+        drawing_with_a_view(&mut h).unwrap();
+        let sheet = h.app.session.drawing("test").unwrap().sheets[0].id;
+        let sheet_name = solidcraft_engine::doc::ids::encode(sheet);
+        h.app.run("drawing.scene", serde_json::json!({"sheet":sheet_name})).unwrap();
+        h.app.run("drawing.set", serde_json::json!({"updates":"deferred"})).unwrap();
+        // Edit the actual model while preserving the open drawing.
+        crate::workspace::enter(&mut h.app, "design").unwrap();
+        let feature = h.app.session.doc.features[0].id;
+        h.app.run("timeline.edit", serde_json::json!({"feature":feature.to_string(),"set":{"length":60}})).unwrap();
+        crate::workspace::enter(&mut h.app, "drawing").unwrap();
+        refresh_status_if_needed(&mut h.app);
+        assert!(h.app.drawing_workspace.status_controller.snapshot().unwrap().held);
+        let undo = h.app.session.undo.len();
+        assert!(update_from_attention(&mut h.app));
+        assert!(h.app.drawing_workspace.status_controller.snapshot().is_none(), "never display a stale snapshot as current");
+        refresh_status_if_needed(&mut h.app);
+        assert!(!h.app.drawing_workspace.status_controller.snapshot().unwrap().held);
+        h.app.run("drawing.scene", serde_json::json!({"sheet":sheet_name})).unwrap();
+        refresh_status_if_needed(&mut h.app);
+        let status = h.app.run("drawing.status", serde_json::json!({})).unwrap();
+        assert_eq!(status["views"][0]["status"], "current");
+        assert_eq!(h.app.session.undo.len(), undo, "update is not an edit");
+    }
 
     #[test]
     fn inline_sheet_object_editors_finish_the_previous_sketch_at_entry() {
@@ -4490,5 +4656,161 @@ mod tests {
         h.step(&json!({"widget": "OK"})).unwrap();
         h.frames(2);
         assert_eq!(base_dir(&h, custom_id), ViewDirection::Named(NamedView::Top));
+    }
+}
+
+#[cfg(test)]
+mod repair_through_the_browser {
+    use super::*;
+    use crate::scenario::Harness;
+    #[test]
+    fn attention_check_drawing_button_reports_findings_without_editing() {
+        use serde_json::json;
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[150,150]})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.ui.tab = "DRAWING PARTS".into();
+        h.frames(8);
+
+        let check_label = solidcraft_ui_text::tr_label("Check Drawing");
+        assert!(h.widget(check_label).is_none(), "Check Drawing should only appear in the expanded card on this tab");
+        let snapshot = h.app.drawing_workspace.status_controller.snapshot().expect("drawing status");
+        let summary = crate::drawing_attention_card::summary(snapshot);
+        h.step(&json!({"widget":summary})).unwrap();
+        h.frames(4);
+
+        let before = h.app.session.drawing("test").unwrap().clone();
+        let undo_before = h.app.session.undo.len();
+        let mut scratch = h.app.session.scratch();
+        let answer = scratch.execute("drawing.check", &json!({})).unwrap();
+        let count = answer["findings"].as_array().expect("drawing check findings").len();
+        let expected = match count {
+            0 => h.app.tr("ui.drawing_ribbon.check_clean").to_string(),
+            n => h.app.tr("ui.drawing_ribbon.check_found").replace("{count}", &n.to_string()),
+        };
+
+        h.app.status = None;
+        h.step(&json!({"widget":check_label})).unwrap();
+
+        assert_eq!(h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some((expected.as_str(), false)));
+        assert_eq!(h.app.session.drawing("test").unwrap(), &before);
+        assert_eq!(h.app.session.undo.len(), undo_before);
+    }
+
+    #[test]
+    fn repair_lost_bore_through_visible_buttons_review_confirm_and_undo() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.ui.show_browser = true;
+
+        // Real M2 acceptance plate, not a fixture card or a fake status response.
+        let recipe: serde_json::Value = serde_json::from_str(include_str!("../../../examples/acceptance/drawing_m2.json")).unwrap();
+        let executed = h.app.session.run_script(&recipe).unwrap();
+        assert_eq!(executed.len(), 27);
+        let view = executed.last().unwrap()["view"].clone();
+        let drawing = h.app.run("drawing.inspect", serde_json::json!({})).unwrap()["id"].as_str().unwrap().to_owned();
+        let added = h
+            .app
+            .run(
+                "drawing.dimension.add",
+                serde_json::json!({
+                    "view": view,
+                    "kind": {"radial": {"edge": [25, 20, 20]}}
+                }),
+            )
+            .unwrap();
+        let id = added["dimension"].as_str().unwrap().to_owned();
+        assert_eq!(added["status"], "ok");
+        enter(&mut h.app, true).unwrap();
+        h.frames(8);
+
+        // Round the upper Bore1 rim: engine reference is lost but a lower rim survives as a lead.
+        h.app.run("drawing.close", serde_json::json!({})).unwrap();
+        h.frames(3);
+        h.app
+            .run(
+                "solid.fillet",
+                serde_json::json!({
+                    "body": "Plate", "radius": 1, "edges": [[25, 20, 20]]
+                }),
+            )
+            .unwrap();
+        h.app.run("drawing.open", serde_json::json!({"drawing": drawing})).unwrap();
+        h.frames(10);
+        let before = h.app.run("drawing.dimension.inspect", serde_json::json!({"dimension": id})).unwrap();
+        assert_eq!(before["status"], "lost", "{before}");
+        let candidates = before["candidates"].as_array().expect("engine must supply repair leads");
+        assert!(!candidates.is_empty(), "{before}");
+        // Resolve the intended rim through the engine, then match its saved reference
+        // against the engine-provided candidates in independent scratch sessions.
+        let repair = |session: &mut solidcraft_engine::Session, pick: serde_json::Value| {
+            session.execute("drawing.dimension.repair", &serde_json::json!({"dimension":id,"slot":"edge","pick":pick}))
+        };
+        let mut expected_session = h.app.session.scratch();
+        repair(&mut expected_session, serde_json::json!({"edge":[25,20,19]})).expect("engine resolves known lower rim");
+        let expected = expected_session.execute("drawing.dimension.inspect", &serde_json::json!({"dimension":id})).unwrap();
+        assert!(expected["record"]["kind"].is_object());
+        let candidate_index = candidates
+            .iter()
+            .position(|pick| {
+                let mut scratch = h.app.session.scratch();
+                repair(&mut scratch, pick.clone()).is_ok()
+                    && scratch
+                        .execute("drawing.dimension.inspect", &serde_json::json!({"dimension":id}))
+                        .is_ok_and(|answer| answer["record"]["kind"] == expected["record"]["kind"])
+            })
+            .expect("engine candidate for known lower rim");
+        let pick = candidates[candidate_index].clone();
+        let undo_before = h.app.session.undo.len();
+        let drawing_record = h.app.session.drawing("drawing.inspect").unwrap();
+        let number = drawing_record
+            .sheets
+            .iter()
+            .find_map(|sheet| {
+                drawing_record.on_sheet(sheet.id).dimensions.iter().position(|object| solidcraft_engine::doc::ids::encode(*object) == id)
+            })
+            .expect("dimension must be on a sheet")
+            + 1;
+        let name = solidcraft_ui_text::format("ui.drawing_browser_dimension", &[("number", &number.to_string())]);
+        let action = solidcraft_ui_text::format("ui.drawing_repair.button", &[("id", &name)]);
+        let count = solidcraft_ui_text::format("ui.drawing_attention.count", &[("count", "1")]);
+        assert!(h.widget(&count).is_some(), "collapsed attention card must be visible");
+        h.step(&serde_json::json!({"widget":count})).unwrap();
+        h.frames(4);
+
+        // These are actual egui accessibility widget clicks with pointer events.
+        assert!(h.widget(&action).is_some(), "Repair button must be visible");
+        h.step(&serde_json::json!({"widget":action.clone()})).unwrap();
+        h.frames(4);
+        assert!(h.widget("Review repair").is_some(), "repair panel opens");
+        assert_eq!(h.app.session.undo.len(), undo_before, "opening repair must not mutate drawing");
+        if Some(candidate_index) != candidates.iter().position(|pick| crate::drawing_repair_ui::candidate_matches_slot("radial", "edge", pick)) {
+            let first = candidates.iter().position(|pick| crate::drawing_repair_ui::candidate_matches_slot("radial", "edge", pick)).unwrap();
+            h.step(&serde_json::json!({"widget":crate::drawing_repair_ui::candidate_option_label(first, &candidates[first], &std::collections::BTreeMap::new())})).unwrap();
+            h.frames(2);
+            h.step(&serde_json::json!({"widget":crate::drawing_repair_ui::candidate_option_label(candidate_index, &pick, &std::collections::BTreeMap::new())})).unwrap();
+            h.frames(2);
+        }
+        h.step(&serde_json::json!({"widget":"Review repair"})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.undo.len(), undo_before, "review is read-only");
+        assert!(h.widget("Confirm repair").is_some(), "only explicit confirmation may mutate");
+        h.step(&serde_json::json!({"widget":"Confirm repair"})).unwrap();
+        h.frames(6);
+        let repaired = h.app.run("drawing.dimension.inspect", serde_json::json!({"dimension":id})).unwrap();
+        assert_eq!(repaired["status"], "ok", "{repaired}");
+        assert_eq!(repaired["text"], "Ø10.00");
+        assert_eq!(repaired["record"]["kind"], expected["record"]["kind"]);
+        assert_eq!(h.app.session.undo.len(), undo_before + 1, "one undo step for confirmed repair");
+        assert!(h.widget(&action).is_none(), "fixed dimension must stop asking for repair");
+
+        h.app.run("edit.undo", serde_json::json!({})).unwrap();
+        h.frames(4);
+        let undone = h.app.run("drawing.dimension.inspect", serde_json::json!({"dimension":id})).unwrap();
+        assert_eq!(undone["status"], "lost", "undo must restore the lost reference");
     }
 }
