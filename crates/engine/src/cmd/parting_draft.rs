@@ -174,6 +174,9 @@ impl Session {
             Err(_) => return false,
         };
         let local = if editing.is_some() { local.get("params").cloned().unwrap_or(Value::Null) } else { local };
+        // the body as the command names it once mapped: a second placement's world name becomes
+        // its definition's
+        let body = local.get("body").and_then(Value::as_str).or(body);
         local.get("plane").is_some_and(|plane| self.parting_draft_flat_back(plane, body, editing))
     }
 }

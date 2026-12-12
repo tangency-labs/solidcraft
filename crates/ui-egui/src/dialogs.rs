@@ -13089,8 +13089,9 @@ fn parting_draft_picked_plane(app: &SolveApp, inputs: &[SelInput], editing: Opti
 }
 
 /// [`parting_draft_flat_back`], worked out again only when the plane or body picked, the saved
-/// plane, the feature edited, the active component or the design changes (kept in `cache`; the
-/// design by its document, which every edit and undo replaces).
+/// plane, the feature edited, the active component, the design or a placement changes (kept in
+/// `cache`; the design by its document, which every edit and undo replaces, and the session's
+/// revision, which every placement move counts).
 pub(crate) fn parting_draft_flat_back_kept(
     app: &SolveApp,
     cache: &std::cell::RefCell<Option<(String, bool)>>,
@@ -13101,7 +13102,7 @@ pub(crate) fn parting_draft_flat_back_kept(
     let picks = |i: usize| inputs.get(i).map(|input| input.items.as_slice()).unwrap_or_default();
     let s = &app.session;
     let design = std::sync::Arc::as_ptr(&s.doc) as usize;
-    let key = json!([picks(0), picks(1), saved, editing, s.active_component, design, s.pending_moves.len()]).to_string();
+    let key = json!([picks(0), picks(1), saved, editing, s.active_component, design, s.revision]).to_string();
     if let Some((kept, answer)) = cache.borrow().as_ref()
         && *kept == key
     {
@@ -13114,7 +13115,8 @@ pub(crate) fn parting_draft_flat_back_kept(
 
 /// Whether Parting Draft's plane only touches its body (a flat-back pattern): then there is one
 /// side, and Split body has nothing to split. The plane and the body as the command takes them:
-/// `saved`, an explicit plane kept from the feature, until another is picked; a picked one built
+/// `saved`, the plane kept from the feature until another is picked (an origin plane by its
+/// own name; an explicit one where the view shows it, mapped as a picked one); a picked one built
 /// as the command builds it, then mapped into the body's frame as the command maps it; and,
 /// `editing` the feature, the body as it was before it.
 pub(crate) fn parting_draft_flat_back(app: &SolveApp, inputs: &[SelInput], saved: Option<&Value>, editing: Option<u64>) -> bool {
@@ -13123,8 +13125,12 @@ pub(crate) fn parting_draft_flat_back(app: &SolveApp, inputs: &[SelInput], saved
         Sel::Body { name } => Some(name.as_str()),
         _ => None,
     });
-    if let Some(plane) = saved {
-        return s.parting_draft_flat_back(plane, body, editing);
+    // a saved origin plane's name is the component's own, read as the command reads it; a saved
+    // explicit plane is kept where the view shows it, so it is mapped as a picked one is
+    match saved {
+        Some(name @ Value::String(_)) => return s.parting_draft_flat_back(name, body, editing),
+        Some(plane) => return s.parting_draft_flat_back_shown(plane, body, editing),
+        None => {}
     }
     parting_draft_picked_plane(app, inputs, editing).is_some_and(|plane| s.parting_draft_flat_back_shown(&plane, body, editing))
 }

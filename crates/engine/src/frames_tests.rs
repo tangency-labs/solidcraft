@@ -2654,3 +2654,16 @@ fn scale_of_a_moved_part_takes_an_object_origin() {
         assert!(near(lo, Vec3::new(37.0, 0.0, 0.0)) && near(hi, Vec3::new(97.0, 40.0, 20.0)), "{origin}: {lo:?} {hi:?}");
     }
 }
+
+/// Parting Draft's Split check for a body picked by its second placement's world name: mapped to
+/// its definition's name with the plane, as the command maps it. Upper:2 (2 thick, shown from
+/// z = -2 to 0) crosses the plane at z = -1 and only touches the one at its bottom.
+#[test]
+fn parting_draft_split_check_maps_a_second_placement_s_body_name() {
+    let (s, _) = lower_and_uppers();
+    let body = Some("Upper block (Upper:2)");
+    let middle = json!({"origin": [20, 15, -1], "normal": [0, 0, 1]});
+    let bottom = json!({"origin": [20, 15, -2], "normal": [0, 0, 1]});
+    assert!(!s.parting_draft_flat_back_shown(&middle, body, None));
+    assert!(s.parting_draft_flat_back_shown(&bottom, body, None));
+}

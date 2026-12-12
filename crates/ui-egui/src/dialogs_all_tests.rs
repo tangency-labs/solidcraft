@@ -2884,8 +2884,20 @@ fn parting_draft_dialog_planes_and_kept_faces() {
     let cache = std::cell::RefCell::new(None);
     assert!(!crate::dialogs::parting_draft_flat_back_kept(&h.app, &cache, &d.inputs, None, None));
     assert!(!crate::dialogs::parting_draft_flat_back_kept(&h.app, &cache, &d.inputs, None, None));
-    let bottom = json!({"origin": [0, 0, 0], "normal": [0, 0, 1]});
+    // a saved explicit plane is where the view shows it: the block's bottom is 10 below XY
+    let bottom = json!({"origin": [0, 0, -10], "normal": [0, 0, 1]});
     assert!(crate::dialogs::parting_draft_flat_back_kept(&h.app, &cache, &d.inputs, Some(&bottom), None));
+    // and the design's XY saved as an explicit plane (local z = 10) crosses it, though read in the
+    // block's own frame it would lie on the block's bottom
+    let middle = json!({"origin": [0, 0, 0], "normal": [0, 0, 1]});
+    assert!(!crate::dialogs::parting_draft_flat_back_kept(&h.app, &cache, &d.inputs, Some(&middle), None));
+    // a placement moved again (without capturing it) works the answer out again: the block moved
+    // 10 further down now lies on the plane through its old middle
+    h.app.run("occurrence.move", json!({"occurrence": part["occurrence"], "translate": [0, 0, -10], "capture": false})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": part["occurrence"], "translate": [0, 0, -10], "capture": false})).unwrap();
+    let low = json!({"origin": [0, 0, -30], "normal": [0, 0, 1]});
+    let first = crate::dialogs::parting_draft_flat_back_kept(&h.app, &cache, &d.inputs, Some(&low), None);
+    assert_eq!(first, crate::dialogs::parting_draft_flat_back(&h.app, &d.inputs, Some(&low), None), "the kept answer is the answer");
 }
 
 /// The Offset Face dialog sends the body clicked where two bodies touch flush, so that body moves.
