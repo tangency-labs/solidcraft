@@ -4541,7 +4541,7 @@ fn run_shell_offset(
         // (not upstream, solidcore#3454) an edge whose inset passes the opening's plane:
         // the source is cut at that plane and each side's cavity made on its own
         if let Some(cavity) =
-            super::past_opening::cavity(kernel, &mut attributed, faces, options, notifications)?
+            super::past_opening::cavity(kernel, &attributed, faces, options, notifications)?
         {
             return Ok(cavity);
         }

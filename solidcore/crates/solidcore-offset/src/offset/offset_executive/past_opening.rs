@@ -335,7 +335,7 @@ fn sides(k: &mut Kernel, b: &Brep, p: Plane) -> Result<Option<[Side; 2]>> {
 /// The cavity of the inset shell of `source` (`open` kept, `options` inward) where an
 /// edge's inset passes the opening's plane: the source cut there, each side's cavity
 /// made on its own and the two united, registered with `caller` as the offset's result
-/// (module docs). `None` where it declines.
+/// (module docs). `None` where it declines; `source` is then as it came.
 ///
 /// # Errors
 ///
@@ -343,13 +343,22 @@ fn sides(k: &mut Kernel, b: &Brep, p: Plane) -> Result<Option<[Side; 2]>> {
 /// stores.
 pub(super) fn cavity(
     k: &mut Kernel,
-    source: &mut Brep,
+    source: &Brep,
     open: &[FaceId],
     options: ShellOptions,
     caller: &mut OffsetNotifications<'_>,
 ) -> Result<Option<Brep>> {
     let wall = -options.offset.distance;
-    let Some(p) = passes_opening(k, source, open, wall)? else {
+    // decided on a measurement copy: reading an edge's sector and a vertex's normal may
+    // build UV points, which the ordinary offset must not inherit where this declines;
+    // and a query the decision cannot answer declines it, as a refused step below does
+    let mut probe = source.clone_standing_for_self_keeping_definitions()?;
+    let decided = match passes_opening(k, &mut probe, open, wall) {
+        Ok(decided) => decided,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => None,
+    };
+    let Some(p) = decided else {
         return Ok(None);
     };
     let Some(parts) = sides(k, source, p)? else {
