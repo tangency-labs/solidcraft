@@ -79,10 +79,6 @@ SolidCraft changes to egui and eframe:
   `the_app_can_override_the_repaint_an_event_asks_for` (eframe). SolidCraft only: the two hooks
   are asked about the root viewport's events alone, since the event does not name its window;
   another window's events keep eframe's answer.
-- `crates/egui-winit/src/lib.rs`: while no pointer button is held, queued pointer motion joins
-  the motion of the same kind at the end of the queue (`PointerMoved` keeps the last position,
-  `MouseMoved` sums), so frames skipped for pointer motion do not pile up one event per platform
-  report. Test: `queued_pointer_motion_collapses_between_other_events`.
 - `crates/egui/src/context.rs`, `crates/egui/src/lib.rs`: `Context::widget_hits_at(pos)`, the
   hit test the next pass would start with, run between passes against the last pass's widgets
   (`begin_pass` and it share `prev_pass_hits`); `WidgetHits` is exported for it. Test:
@@ -120,6 +116,14 @@ SolidCraft changes to egui and eframe:
   under the pointer by that handle, and a window's title bar is laid out by its viewport: with
   the handle each window, the main one and every pop-out, publishes its own bar for one window
   procedure to answer from (`crates/ui-kit/src/window_chrome/caption.rs`, #13996).
+- `crates/egui/src/viewport.rs`, `crates/egui-winit/src/lib.rs`,
+  `crates/eframe/src/native/wgpu_integration.rs`: `ViewportBuilder::native_owner` /
+  `with_native_owner(ViewportId)` names the viewport whose native window owns this one, and
+  egui-winit's `create_window_with_owner` creates the window with that live owner (winit's
+  `WindowAttributes::with_owned_by`, below). eframe's wgpu runner keeps an owned viewport pending
+  until its owner's window exists, and a changed owner recreates the window. SolidCraft's pop-out
+  panels and views name the main window, so on Windows they stay above it and minimise with it
+  (#20963, `crates/ui-kit/src/window_chrome.rs`). egui has no way to name an owner window.
 
 - `crates/egui/src/widgets/text_edit/{builder.rs,mod.rs}`, `crates/egui/src/widgets/mod.rs`,
   `crates/egui/src/atomics/container_atom.rs`, `crates/egui/src/lib.rs`: a vertically centred
@@ -135,9 +139,14 @@ SolidCraft changes to egui and eframe:
   `TextEdit`'s hint, prefix and suffix atoms share its lifted baseline and centred labels in
   other atom containers read centred too. Only `Align::Center` rows are touched; top- and
   bottom-aligned edits are unchanged. Tests: `crates/egui/tests/text_edit_centering.rs`.
+- `crates/egui/src/containers/scene.rs`: `Scene::new`'s zoom range starts at `<f32>::EPSILON`, the
+  primitive's constant. The file's `use core::f32` made the bare `f32::EPSILON` the deprecated
+  module constant, a `deprecated` warning wherever egui is built from this folder.
 
-The SolidCraft 3D view uses both to skip frames for pointer motion that changes nothing it
-draws (`viewport::follow_pointer_without_frame` in `crates/ui-egui`).
+The SolidCraft 3D view uses `repaint_on_pointer_move` to skip frames for pointer motion that
+changes nothing it draws (`viewport::follow_pointer_without_frame` in `crates/ui-egui`). The
+motion queued over those frames is joined by the app, in its raw input hook
+(`window_chrome::collapse_pointer_motion` in `crates/ui-kit`), not by egui-winit.
 
 SolidCraft changes to egui-wgpu (paths relative to `crates/egui-wgpu`; these lived in a
 separate copy at `vendor/egui-wgpu` before egui was vendored as a whole):
@@ -148,11 +157,14 @@ separate copy at `vendor/egui-wgpu` before egui was vendored as a whole):
 - `src/winit.rs`: acquire a drawable before preparing paint callbacks, so a skipped
   surface frame cannot discard initialization commands for cached viewport meshes.
 - `src/renderer.rs`, `src/winit.rs`: `FrameCompositor`, an optional owner of a whole frame
-  (`Renderer::frame_compositor`, unset unless the blur behind panels is on, #8876), and
-  `Renderer::render_with_mesh_offset`, which continues an uploaded frame in another render pass;
-  the blur (`crates/ui-kit/src/blur_native.rs`) draws through them.
-- `src/renderer.rs`: `Callback::downcast_ref` (and `CallbackTrait: Any`), so tests can count the
-  kinds of paint callbacks a frame emitted (`crates/ui-egui/src/gpu.rs`).
+  (`Renderer::frame_compositor`, unset unless the blur behind panels is on, #8876), which
+  eframe's painter hands the frame to (`crates/ui-kit/src/blur_native.rs`). Our own runner's
+  painter (`crates/window-gpu`) has the same hook without a patch; this one goes when the app
+  runs there by default.
+- `src/renderer.rs`: `Callback::downcast_ref` (and `CallbackTrait: Any`). A rounded card clips the
+  view's tile and product-highlight pictures by wrapping their callbacks in one that delegates to
+  them (`crates/viewport-egui/src/rounded.rs`), and tests count the kinds of paint callbacks a
+  frame emitted (`crates/ui-egui/src/gpu.rs`). egui-wgpu keeps a callback's contents private.
 
 ## winit 0.30.13 (Apache-2.0, © The winit contributors, https://github.com/rust-windowing/winit)
 
@@ -283,6 +295,14 @@ SolidCraft changes:
   jumped back when the drag ended, and one opened on another screen did not come forward with
   its parent (#22313). A window with an explicit parent
   (`WindowAttributes::with_parent_window`) is a child window as in winit.
+- `src/platform_impl/macos/view.rs`: a mouse-moved event that this process posted itself reports
+  where the pointer is (`moved_point`, `posted_by`), not the place the event carries. AppKit posts
+  such an event when menu tracking ends, and a press in the top strip of a full-screen window ends
+  the hidden menu bar's. It gives the event the press's place in the window as a place on the
+  screen, which is off by the window's origin: nothing on the main screen in full screen, but on
+  any other screen the pointer jumped far away between the press and its release, so egui saw no
+  click and the application bar's tabs, their close buttons and its other buttons did nothing
+  there. Test: `a_mouse_moved_event_this_process_posted_reports_where_the_pointer_is`.
 
 ## occt-capi (MIT OR Apache-2.0; Open CASCADE itself LGPL-2.1-only WITH OCCT-exception-1.0)
 

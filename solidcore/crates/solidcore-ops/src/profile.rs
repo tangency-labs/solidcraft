@@ -1,6 +1,7 @@
-//! Planar profiles: line families clipped to a region (`solidcore::prism::profile::line_family`).
-//! Validate the stored families, convert inputs field by field, and ask the kernel for
-//! complete bounded marks. Named patterns and PAT parsing stay in the app.
+//! Planar profiles: line families clipped to a region (`solidcore::prism::profile::line_family`),
+//! and a segment's Bézier spans ([`seg_spans`]). Validate the stored families, convert inputs
+//! field by field, and ask the kernel for complete bounded marks. Named patterns and PAT parsing
+//! stay in the app.
 use solidcore::prism::profile::line_family as kernel;
 use solidcore_convert as convert;
 use solidcore_record::profile::line_family::{Invalid, LineFamily};
@@ -83,4 +84,40 @@ pub fn dot_region(at: Vec2, width: f64) -> Option<Region2> {
     kernel::dot_region(convert::vec2(at), width)
         .as_ref()
         .map(convert::record_region2)
+}
+
+/// A segment's homogeneous Bézier spans `(x w, y w, w)`, in the direction it runs: a line one
+/// span of degree 1, an arc rational quadratics of at most a quarter turn each, the others their
+/// own control points (`solidcore::prism::profile::Seg2::spans`). `None` for a malformed segment
+/// (an arc past two turns, a Bézier of no degree).
+#[must_use]
+pub fn seg_spans(seg: &Seg2) -> Option<Vec<Vec<[f64; 3]>>> {
+    convert::seg2(seg).spans()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{seg_spans, Seg2, Vec2};
+
+    /// A whole turn's spans are four quarter-turn conics, each middle weight `cos(π/4)`, ending
+    /// where the next starts.
+    #[test]
+    fn a_whole_arc_is_four_quarter_turn_conics() {
+        let arc = |sweep: f64| Seg2::Arc {
+            center: Vec2::new(50.0, 30.0),
+            radius: 10.0,
+            start: 0.0,
+            sweep,
+        };
+        let spans = seg_spans(&arc(std::f64::consts::TAU)).unwrap();
+        assert_eq!(spans.len(), 4);
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        for (s, next) in spans.iter().zip(spans.iter().cycle().skip(1)) {
+            assert_eq!(s.len(), 3);
+            assert!((s[1][2] - w).abs() <= 1e-15, "{s:?}");
+            let (end, start) = (s[2], next[0]);
+            assert!((end[0] - start[0]).abs() <= 1e-12 && (end[1] - start[1]).abs() <= 1e-12);
+        }
+        assert!(seg_spans(&arc(3.0 * std::f64::consts::TAU)).is_none());
+    }
 }

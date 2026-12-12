@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use solidcore_record::brep::Brep;
+use solidcraft_engine::kernel::api::record::brep::Brep;
 use solidcraft_engine::kernel::smlib_trace::Event;
 
 use crate::read_json;
@@ -85,7 +85,7 @@ impl<'a> Trace<'a> {
                             t.producer.insert(*id, t.calls.len());
                         }
                     }
-                    t.calls.push((*op, inputs, params, outputs, code.map(solidcraft_engine::kernel::ErrorCode::from)));
+                    t.calls.push((*op, inputs, params, outputs, code.map(solidcraft_engine::kernel::failure::error_code)));
                 }
             }
         }

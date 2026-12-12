@@ -1,0 +1,244 @@
+[
+  {
+    "call": {
+      "command": "sketch.blend_curve",
+      "params": {
+        "a": [
+          "$V",
+          0
+        ],
+        "b": "l2.start"
+      }
+    },
+    "field": ".a<SketchPoint>",
+    "note": "the point must be an existing curve end point by id; coordinates (even the exact mm position) are refused, so a coordinate form of this field cannot be exercised",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (sketch.blend_curve): invalid parameters for `sketch.blend_curve`: `a` must be the end point of a curve"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l1"
+          ],
+          "infer": false,
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "1 in",
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l2"
+          ],
+          "infer": false,
+          "points": [
+            [
+              "2 in",
+              "1 in"
+            ],
+            [
+              "3 in",
+              "1 in"
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.blend_curve",
+      "params": {
+        "a": {
+          "at": [
+            "$V",
+            0
+          ]
+        },
+        "b": "l2.start"
+      }
+    },
+    "field": ".a<SketchPoint>.at",
+    "note": "the point must be an existing curve end point by id; coordinates (even the exact mm position) are refused, so a coordinate form of this field cannot be exercised",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (sketch.blend_curve): invalid parameters for `sketch.blend_curve`: a point must be [x, y], a point id like \"l1.end\", or {at, ref}"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l1"
+          ],
+          "infer": false,
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "1 in",
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l2"
+          ],
+          "infer": false,
+          "points": [
+            [
+              "2 in",
+              "1 in"
+            ],
+            [
+              "3 in",
+              "1 in"
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.blend_curve",
+      "params": {
+        "a": [
+          "$V",
+          0
+        ],
+        "b": "l2.start"
+      }
+    },
+    "field": ".a<SketchPoint>[]",
+    "note": "the point must be an existing curve end point by id; coordinates (even the exact mm position) are refused, so a coordinate form of this field cannot be exercised",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (sketch.blend_curve): invalid parameters for `sketch.blend_curve`: `a` must be the end point of a curve"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l1"
+          ],
+          "infer": false,
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "1 in",
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l2"
+          ],
+          "infer": false,
+          "points": [
+            [
+              "2 in",
+              "1 in"
+            ],
+            [
+              "3 in",
+              "1 in"
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

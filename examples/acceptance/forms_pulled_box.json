@@ -1,0 +1,9 @@
+{
+  "description": "Create an 8 mm subdivision box, pull its top corner up by 1 mm, finish it as a new solid and measure the result.",
+  "commands": [
+    {"command": "form.prototype.create", "params": {"primitive": "box", "dimensions": [8, 8, 8], "segments": [1, 1, 1], "levels": 1}},
+    {"command": "form.prototype.set_vertices", "params": {"vertices": [0], "positions": [[-4, -4, 5]]}},
+    {"command": "form.prototype.commit", "params": {"name": "Pulled box", "operation": "new", "tolerance": 0.05}},
+    {"command": "inspect.measure", "params": {}}
+  ]
+}

@@ -1,0 +1,148 @@
+[
+  {
+    "call": {
+      "command": "solid.offset_face",
+      "params": {
+        "distance": "$V",
+        "faces": [
+          [
+            25.4,
+            25.4,
+            25.4
+          ]
+        ]
+      }
+    },
+    "field": ".distance",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 31.75,
+        "text": 31.75,
+        "unit": 31.75
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.offset_face",
+      "params": {
+        "distance": "0.25 in",
+        "faces": [
+          [
+            "$V",
+            12,
+            25.4
+          ]
+        ]
+      }
+    },
+    "field": ".faces<FaceRefs>[]<FaceRef>",
+    "note": "a pick on the top face; the reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 31.75,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.offset_face): invalid parameters for `solid.offset_face`: a face is a point [x, y, z] on it, or its name from model.faces"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.offset_face",
+      "params": {
+        "distance": "0.25 in",
+        "faces": [
+          {
+            "point": [
+              "$V",
+              12,
+              25.4
+            ]
+          }
+        ]
+      }
+    },
+    "field": ".faces<FaceRefs>[]<FaceRef>.point",
+    "note": "a pick on the top face; the reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 31.75,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.offset_face): invalid parameters for `solid.offset_face`: a face is a point [x, y, z] on it, or its name from model.faces"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

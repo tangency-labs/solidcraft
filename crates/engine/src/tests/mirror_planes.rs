@@ -2,7 +2,7 @@
 //! (user report: `solid.mirror` refused a construction plane although its docs list plane
 //! names).
 
-use serde_json::json;
+use solidcraft_derive::json;
 
 use super::run;
 use crate::*;

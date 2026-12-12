@@ -11,8 +11,10 @@
 //! A2.1 (span search).
 
 use crate::bspline::{Dir, HPoint, NurbsSurface, Side, SplineError, SplineResult, find_span, invalid, local_basis_array};
+use crate::fill_solve::Band;
 use crate::prelude::*;
-use solidcore_record::Vec3;
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 
 /// Most loop points a fill takes.
 pub const MAX_LOOP_POINTS: usize = 8192;
@@ -382,7 +384,7 @@ fn crown_net(
     let degree = base.degree();
     let knots = base.knots();
     let domain = base.domain();
-    let size = (domain[0][1] - domain[0][0]).hypot(domain[1][1] - domain[1][0]);
+    let size = (domain[0][1] - domain[0][0]).det_hypot(domain[1][1] - domain[1][0]);
     if !(size > 0.0 && size.is_finite()) {
         return invalid("the loop's extent is not finite");
     }
@@ -541,13 +543,13 @@ pub(crate) fn check_projectable(points: &[Vec3], uv: &[[f64; 2]]) -> SplineResul
     };
     for k in 0..m {
         let d = step(k);
-        let flat = d[0].hypot(d[1]);
+        let flat = d[0].det_hypot(d[1]);
         let space = p(k).dist(p(k + 1));
         if space > 0.0 && flat < MIN_STEP_SLOPE * space {
             return Err(SplineError::Unsupported("filling a loop that runs along its plane's normal".into()));
         }
         let e = step(k + 1);
-        let fe = e[0].hypot(e[1]);
+        let fe = e[0].det_hypot(e[1]);
         if flat > 0.0 && fe > 0.0 && (d[0] * e[0] + d[1] * e[1]) < FOLD_COS * flat * fe {
             return Err(SplineError::Unsupported("filling a loop that folds back on itself".into()));
         }
@@ -658,7 +660,7 @@ impl Grid {
     fn fit(&self, uv: &[[f64; 2]], h: &[f64]) -> SplineResult<Vec<f64>> {
         let [cu, cv] = self.count;
         let n = cu * cv;
-        let mut band = Band::new(n, 3 * cu + 3);
+        let mut band = Band::new(n, 3 * cu + 3)?;
         let mut rhs = vec![0.0; n];
         let mut fitted = 0usize;
         for (q, hk) in uv.iter().zip(h) {
@@ -686,7 +688,7 @@ impl Grid {
         // one-direction Gram matrices of the basis functions' derivatives.
         let lambda = SMOOTHNESS * fitted as f64 / n as f64 * self.cell(0) * self.cell(1);
         self.add_energy(&mut band, lambda);
-        band.solve(rhs)
+        band.solve(rhs).map_err(Into::into)
     }
 
     /// Add `lambda` times the thin-plate energy `∫∫ h_uu² + 2·h_uv² + h_vv²` over the grid's box
@@ -756,110 +758,10 @@ impl Grid {
     }
 }
 
-/// A symmetric banded matrix: the upper band, row `r` holding columns `r ..= r + bw`.
-#[derive(Clone)]
-pub(crate) struct Band {
-    n: usize,
-    bw: usize,
-    a: Vec<f64>,
-}
-
-impl Band {
-    pub(crate) fn new(n: usize, bw: usize) -> Band {
-        Band { n, bw, a: vec![0.0; n * (bw + 1)] }
-    }
-    fn index(&self, r: usize, s: usize) -> Option<usize> {
-        let (r, s) = if r <= s { (r, s) } else { (s, r) };
-        (s - r <= self.bw && s < self.n).then_some(r * (self.bw + 1) + (s - r))
-    }
-    fn get(&self, r: usize, s: usize) -> f64 {
-        self.index(r, s).and_then(|i| self.a.get(i)).copied().unwrap_or(0.0)
-    }
-    /// Add `v` at `(r, s)` with `r ≤ s` (the lower half is the same by symmetry: callers adding
-    /// a full outer product reach each stored entry once through `r ≤ s`).
-    pub(crate) fn add(&mut self, r: usize, s: usize, v: f64) {
-        if r <= s
-            && let Some(x) = self.index(r, s).and_then(|i| self.a.get_mut(i))
-        {
-            *x += v;
-        }
-    }
-    /// Solve `A·x = b` by banded Cholesky factorisation `A = Uᵀ·U`; an error when `A` is not
-    /// positive definite.
-    pub(crate) fn solve(self, b: Vec<f64>) -> SplineResult<Vec<f64>> {
-        self.factor_rows()?.substitute(b)
-    }
-
-    /// The Cholesky factor `U` of `A = Uᵀ·U`, in place, by rows: once row `r` of `U` is known,
-    /// the rows below it within the band are updated from it at once (right-looking), which walks
-    /// memory row by row instead of down columns. Each entry takes the same subtractions in the
-    /// same order as a column-by-column factor would, so the factor is that one's, bit for bit.
-    /// An error when `A` is not positive definite.
-    pub(crate) fn factor_rows(mut self) -> SplineResult<Band> {
-        let (n, bw) = (self.n, self.bw);
-        let w = bw + 1;
-        let mut row = vec![0.0; w];
-        for r in 0..n {
-            let Some(here) = self.a.get_mut(r * w..r * w + w) else { return invalid("the fit's equations are out of shape") };
-            let d = here.first().copied().unwrap_or(0.0);
-            if !(d > 0.0) {
-                return invalid("the fit's equations are singular");
-            }
-            let d = d.sqrt();
-            for (k, x) in here.iter_mut().enumerate() {
-                *x = if k == 0 { d } else { *x / d };
-            }
-            row.copy_from_slice(here);
-            let end = (r + bw + 1).min(n);
-            for s in r + 1..end {
-                let us = row.get(s - r).copied().unwrap_or(0.0);
-                if us == 0.0 {
-                    continue;
-                }
-                let len = end - s;
-                let (Some(dst), Some(src)) = (self.a.get_mut(s * w..s * w + len), row.get(s - r..s - r + len)) else {
-                    return invalid("the fit's equations are out of shape");
-                };
-                for (x, y) in dst.iter_mut().zip(src) {
-                    *x -= us * y;
-                }
-            }
-        }
-        Ok(self)
-    }
-
-    /// Solve `Uᵀ·U·x = b` with a factor from [`Band::factor_rows`].
-    pub(crate) fn substitute(&self, mut b: Vec<f64>) -> SplineResult<Vec<f64>> {
-        let (n, bw) = (self.n, self.bw);
-        // Uᵀ·y = b, then U·x = y.
-        for r in 0..n {
-            let mut v = b.get(r).copied().unwrap_or(0.0);
-            for k in r.saturating_sub(bw)..r {
-                v -= self.get(k, r) * b.get(k).copied().unwrap_or(0.0);
-            }
-            if let Some(x) = b.get_mut(r) {
-                *x = v / self.get(r, r);
-            }
-        }
-        for r in (0..n).rev() {
-            let mut v = b.get(r).copied().unwrap_or(0.0);
-            for s in r + 1..(r + bw + 1).min(n) {
-                v -= self.get(r, s) * b.get(s).copied().unwrap_or(0.0);
-            }
-            if let Some(x) = b.get_mut(r) {
-                *x = v / self.get(r, r);
-            }
-        }
-        if b.iter().any(|x| !x.is_finite()) {
-            return invalid("the fit is not finite");
-        }
-        Ok(b)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// The closed polygon through `corners` in space, side `k` from corner `k` to `k+1`.
     fn polygon3(corners: &[Vec3]) -> impl FnMut(usize, f64) -> Option<Vec3> + '_ {
@@ -880,7 +782,7 @@ mod tests {
     }
 
     fn ring(n: usize, r: f64) -> Vec<[f64; 2]> {
-        (0..n).map(|k| k as f64 * std::f64::consts::TAU / n as f64).map(|a| [r * a.cos(), r * a.sin()]).collect()
+        (0..n).map(|k| k as f64 * std::f64::consts::TAU / n as f64).map(|a| [r * a.det_cos(), r * a.det_sin()]).collect()
     }
 
     /// The farthest the surface is from `z` over the polygon's inside (sampled on a grid).
@@ -978,7 +880,7 @@ mod tests {
             let place = |p: Vec3| {
                 // Scaled, turned by 0.9 about `axis` (Rodrigues), moved.
                 let p = p * scale;
-                let (c, s) = (0.9f64.cos(), 0.9f64.sin());
+                let (c, s) = (0.9f64.det_cos(), 0.9f64.det_sin());
                 p * c + axis.cross(p) * s + axis * (axis.dot(p) * (1.0 - c)) + shift * scale
             };
             let mut moved = |k: usize, t: f64| lifted(&arrow, &z)(k, t).map(place);
@@ -1026,7 +928,7 @@ mod tests {
         let back = [[0.0, 0.0], [10.0, 0.0], [4.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
         assert!(unsupported(fill_loop(5, &mut lifted(&back, &flat), 1e-4, 0.0)));
         // A loop too wavy for one surface.
-        let wavy = |x: f64, y: f64| (x * 9.0).sin() * (y * 7.0).cos();
+        let wavy = |x: f64, y: f64| (x * 9.0).det_sin() * (y * 7.0).det_cos();
         assert!(unsupported(fill_loop(64, &mut lifted(&ring(64, 10.0), &wavy), 1e-6, 0.0)));
     }
 
@@ -1066,7 +968,7 @@ mod tests {
         // The middle of the box rises by `crown` times the loop's size: the bubble is 1 there.
         let [du, dv] = plain.surface.domain();
         let (uc, vc) = ((du[0] + du[1]) / 2.0, (dv[0] + dv[1]) / 2.0);
-        let size = (du[1] - du[0]).hypot(dv[1] - dv[0]);
+        let size = (du[1] - du[0]).det_hypot(dv[1] - dv[0]);
         let mid = |f: &LoopFill| f.surface.eval(uc, vc).unwrap_or(Vec3::ZERO);
         let bump = (mid(&full) - mid(&plain)).dot(plain.normal);
         eprintln!("crown {crown}: {} points took the bump, the middle rose by {bump} of {}", full.crowned, crown * size);

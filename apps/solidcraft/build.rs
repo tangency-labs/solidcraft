@@ -13,6 +13,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // overflows 1 MiB (#15438).
     if std::env::var("CARGO_CFG_TARGET_ENV")? == "msvc" {
         println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+        // OpenGL loads when the window first calls it, not when the program starts: Windows
+        // Server Core has no opengl32.dll (it has every other library the app imports), and
+        // `solidcraft-cli.exe` starts this program as the CLI there (src/cli_console.rs). The CLI
+        // never calls OpenGL: its headless devices use D3D12 or Vulkan (viewport-gpu `select`).
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:opengl32.dll");
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").ok_or("missing OUT_DIR")?);
     let copy = out.join("solidcraft.ico");

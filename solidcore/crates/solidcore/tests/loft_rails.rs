@@ -7,11 +7,14 @@
 )]
 
 use solidcore::curve::curve::Curve;
+use solidcore::curve::hermite_curve::HermiteCurve;
 use solidcore::error::sweep::SweepFailure;
 use solidcore::error::{Reason, SolidError};
+use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use solidcore::query::api_queries::surface_closest_point;
+use solidcore::surface::surface::SurfaceKind;
 use solidcore::sweep::loft_rails::{loft_rails, RailLoftOptions, RailSection, RailedLoft};
 use solidcore::sweep::stations::RailFit;
 use solidcore::Kernel;
@@ -491,6 +494,119 @@ fn four_rails_bulge_the_sides_of_a_square_loft_through_their_bulges() {
     }
 }
 
+/// #25084: the fuselage of SolidCraft's engine test
+/// `a_fuselage_lofted_along_four_rails_can_be_shelled` (#12188) with each ellipse given as one
+/// closed curve, as a sketch's ellipse is: a rational
+/// quadratic of four quarter arcs, starting at the end of its major axis. Four rails, each a
+/// natural cubic through its fit points, run along the top, the bottom and both sides. The side
+/// rail at +y runs through the first ellipse's start and a little round from the others' (about
+/// 7 and 30 degrees), so it runs beside the seam of the loft's one closed wall, its points found
+/// on either side of it. Each guided edge is certified within the tolerance, and sampled along
+/// each rail the skin is within it.
+#[test]
+fn a_fuselage_of_one_curve_ellipses_follows_a_rail_beside_its_seam() {
+    let mut k = Kernel::default();
+    // the ellipse in the plane x, centred at height z, semi-axes a along y and b along z
+    let ellipse = |x: f64, z: f64, a: f64, b: f64| {
+        let unit = [
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (0.0, 1.0),
+            (-1.0, 1.0),
+            (-1.0, 0.0),
+            (-1.0, -1.0),
+            (0.0, -1.0),
+            (1.0, -1.0),
+            (1.0, 0.0),
+        ];
+        let points: Vec<Point3> = unit
+            .iter()
+            .map(|&(u, v)| Point3::new(x, a * u, z + b * v))
+            .collect();
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        rational(
+            2,
+            &points,
+            &[1.0, w, 1.0, w, 1.0, w, 1.0, w, 1.0],
+            &[
+                0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+            ],
+        )
+    };
+    let at = [
+        (30.0, 0.0, 22.0, 20.0),
+        (150.0, 5.0, 40.0, 40.0),
+        (380.0, 5.0, 10.0, 10.0),
+    ];
+    let curves: Vec<Curve> = at.iter().map(|&(x, z, a, b)| ellipse(x, z, a, b)).collect();
+    let sections: Vec<RailSection> = at
+        .iter()
+        .zip(&curves)
+        .map(|(&(x, _, _, _), c)| RailSection {
+            origin: Point3::new(x, 0.0, 0.0),
+            normal: Vec3::X,
+            curves: vec![c],
+        })
+        .collect();
+    let in_xz = |p: &[(f64, f64)]| -> Vec<Point3> {
+        p.iter().map(|&(x, z)| Point3::new(x, 0.0, z)).collect()
+    };
+    let in_xy = |p: &[(f64, f64)]| -> Vec<Point3> {
+        p.iter().map(|&(x, y)| Point3::new(x, y, 0.0)).collect()
+    };
+    let rails = [
+        natural(&in_xz(&[
+            (30.0, 20.0),
+            (80.0, 42.0),
+            (150.0, 45.0),
+            (260.0, 35.0),
+            (380.0, 15.0),
+        ])),
+        natural(&in_xz(&[
+            (30.0, -20.0),
+            (90.0, -38.0),
+            (150.0, -35.0),
+            (270.0, -15.0),
+            (380.0, -5.0),
+        ])),
+        natural(&in_xy(&[
+            (30.0, 22.0),
+            (90.0, 40.0),
+            (150.0, 39.68626966596886),
+            (260.0, 26.0),
+            (380.0, 8.660254037844386),
+        ])),
+        natural(&in_xy(&[
+            (30.0, -22.0),
+            (90.0, -40.0),
+            (150.0, -39.68626966596886),
+            (260.0, -26.0),
+            (380.0, -8.660254037844386),
+        ])),
+    ];
+    let rail_refs: Vec<&Curve> = rails.iter().collect();
+    let tol = 0.05;
+    let opts = RailLoftOptions {
+        closed: true,
+        cap: true,
+        ..RailLoftOptions::new(tol)
+    };
+    let mut made = loft_rails(&mut k, &sections, &rail_refs, &opts).unwrap();
+    assert_eq!(
+        made.skin.side_faces.len(),
+        1,
+        "one curve per section, one wall"
+    );
+    assert_eq!(made.bounds.len(), 4, "{:?}", made.bounds);
+    for (rail, bound) in rails.iter().zip(&made.bounds) {
+        assert!(*bound <= tol, "{:?}", made.bounds);
+        let off = sampled_off(&k, &made, rail, 50);
+        assert!(off <= tol, "{off}");
+    }
+    // closed and capped: one wall and two end caps make a solid
+    assert!(solidcore::topology::brep::is_outward_solid(&mut k, &mut made.skin.brep).unwrap());
+}
+
 /// Six rails round a circle-to-circle frustum, each from a point of the lower circle to the
 /// point above it on the upper circle (twice the radius): straight rails along the frustum's
 /// wall, every guided edge certified and on the skin.
@@ -501,7 +617,7 @@ fn six_rails_round_a_circle_to_circle_frustum_stay_on_the_skin() {
         (0..=6_u32)
             .map(|i| {
                 let a = std::f64::consts::TAU * f64::from(i) / 6.0;
-                Point3::new(r * a.cos(), r * a.sin(), z)
+                Point3::new(r * det::cos(a), r * det::sin(a), z)
             })
             .collect()
     };
@@ -910,4 +1026,200 @@ fn a_straight_column_with_a_line_within_the_tolerance_builds_under_three_rails()
     let refs: Vec<&Curve> = rails.iter().collect();
     let made = loft_rails(&mut k, &sections, &refs, &RailLoftOptions::new(1e-6)).unwrap();
     assert!(made.bounds.iter().all(|b| *b <= 1e-6), "{:?}", made.bounds);
+}
+
+/// The half nose of solidcraft#7746: six closed sections on the planes y = 0 ... 128, each a
+/// line along its flat bottom (z = 10), a cubic over its top and a line down its inner side on
+/// x = 0, guided by a rail over the top in x = 0 and a rail along the bottom corner in z = 10
+/// (natural cubics through the sections' corners, as sketch splines). The plain loft keeps both
+/// columns of lines in their planes, and each rail lies in one of them, so every station is sized
+/// along x and z and not turned: the inner side stays on x = 0 and the bottom on z = 10, and the
+/// skin makes both flat walls planes. Turned about the loft's direction, the stations tilted the
+/// inner side up to 0.04 mm off x = 0, and the half no longer joined its mirror image.
+#[test]
+fn a_half_nose_along_two_rails_keeps_its_symmetry_plane_and_its_flat_bottom() {
+    let mut k = Kernel::default();
+    let ys = [0.0, 30.0, 60.0, 90.0, 115.0, 128.0];
+    let widths = [21.0, 19.5, 16.5, 12.5, 8.5, 5.5];
+    let heights = [40.0, 39.0, 36.0, 31.0, 23.0, 18.0];
+    let curves: Vec<[Curve; 3]> = ys
+        .iter()
+        .zip(widths.iter().zip(&heights))
+        .map(|(&y, (&w, &h))| {
+            let bottom = Point3::new(0.0, y, 10.0);
+            let corner = Point3::new(w, y, 10.0);
+            let top = Point3::new(0.0, y, h);
+            let over = spline(
+                3,
+                &[
+                    corner,
+                    Point3::new(w, y, 10.0 + 0.55 * (h - 10.0)),
+                    Point3::new(0.55 * w, y, h),
+                    top,
+                ],
+                &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            );
+            [line(bottom, corner), over, line(top, bottom)]
+        })
+        .collect();
+    let sections: Vec<RailSection<'_>> = ys
+        .iter()
+        .zip(&curves)
+        .map(|(&y, c)| RailSection {
+            origin: Point3::new(0.0, y, 0.0),
+            normal: Vec3::Y,
+            curves: c.iter().collect(),
+        })
+        .collect();
+    let top: Vec<Point3> = ys
+        .iter()
+        .zip(&heights)
+        .map(|(&y, &h)| Point3::new(0.0, y, h))
+        .collect();
+    let side: Vec<Point3> = ys
+        .iter()
+        .zip(&widths)
+        .map(|(&y, &w)| Point3::new(w, y, 10.0))
+        .collect();
+    let (top, side) = (natural(&top), natural(&side));
+    let opts = RailLoftOptions {
+        closed: true,
+        cap: true,
+        ..RailLoftOptions::new(1e-3)
+    };
+    let made = loft_rails(&mut k, &sections, &[&top, &side], &opts).unwrap();
+    assert!(made.bounds.iter().all(|b| *b <= 1e-3), "{:?}", made.bounds);
+    // the side walls that are planes, by their normals and heights
+    let planes: Vec<(Vec3, f64)> = made
+        .skin
+        .side_faces
+        .iter()
+        .filter_map(|&f| {
+            let s = made.skin.brep.face(f).unwrap().surface.as_ref()?;
+            let SurfaceKind::Plane(plane) = s.kind() else {
+                return None;
+            };
+            let (origin, normal, _) = plane.is_planar();
+            let n = normal.unitize().unwrap();
+            Some((n, origin.dot(n)))
+        })
+        .collect();
+    let on = |axis: Vec3, at: f64| {
+        planes
+            .iter()
+            .any(|(n, h)| n.cross(axis).length() <= 1e-12 && (h - at * n.dot(axis)).abs() <= 1e-9)
+    };
+    assert!(on(Vec3::X, 0.0), "no inner wall on x = 0: {planes:?}");
+    assert!(on(Vec3::Z, 10.0), "no bottom wall on z = 10: {planes:?}");
+    assert_eq!(planes.len(), 2, "{planes:?}");
+}
+
+/// The half disc of radius `r` on the plane y = `y`, its flat side on x = 0: the half circle
+/// from (0, y, -r) over (r, y, 0) to (0, y, r) (two rational quadratic quarters) and the line
+/// back down.
+fn half_disc(y: f64, r: f64) -> [Curve; 2] {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let p = |x: f64, z: f64| Point3::new(x, y, z);
+    [
+        rational(
+            2,
+            &[p(0.0, -r), p(r, -r), p(r, 0.0), p(r, r), p(0.0, r)],
+            &[1.0, h, 1.0, h, 1.0],
+            &[0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+        ),
+        line(p(0.0, r), p(0.0, -r)),
+    ]
+}
+
+/// A half frustum between half discs of radius 10 (y = 0) and 5 (y = 30), flat side on x = 0,
+/// along straight rails over the flat side's top edge (in x = 0) and along the rim at z = 0:
+/// the side in x = 0 is kept, every station is the half disc of the frustum, and the loft is
+/// the half frustum exactly, pi h (R1^2 + R1 R2 + R2^2) / 6 = 875 pi mm^3, its flat side a
+/// plane on x = 0 and its box from (0, 0, -10) to (10, 30, 10).
+#[test]
+fn a_half_frustum_along_two_straight_rails_is_exact() {
+    let mut k = Kernel::default();
+    let (lower, upper) = (half_disc(0.0, 10.0), half_disc(30.0, 5.0));
+    let sections = [
+        RailSection {
+            origin: Point3::ZERO,
+            normal: Vec3::Y,
+            curves: lower.iter().collect(),
+        },
+        RailSection {
+            origin: Point3::new(0.0, 30.0, 0.0),
+            normal: Vec3::Y,
+            curves: upper.iter().collect(),
+        },
+    ];
+    let top = line(Point3::new(0.0, 0.0, 10.0), Point3::new(0.0, 30.0, 5.0));
+    let rim = line(Point3::new(10.0, 0.0, 0.0), Point3::new(5.0, 30.0, 0.0));
+    let opts = RailLoftOptions {
+        closed: true,
+        cap: true,
+        ..RailLoftOptions::new(1e-6)
+    };
+    let mut made = loft_rails(&mut k, &sections, &[&top, &rim], &opts).unwrap();
+    assert!(made.bounds.iter().all(|b| *b <= 1e-6), "{:?}", made.bounds);
+    let volume =
+        solidcore::mass::integrator::properties::brep_volume_default(&k, &mut made.skin.brep, 1e-9)
+            .unwrap();
+    let want = 875.0 * std::f64::consts::PI;
+    assert!(
+        (volume - want).abs() <= 1e-12 * want,
+        "volume {volume} vs {want}"
+    );
+    let flat = made.skin.side_faces.iter().any(|&f| {
+        let Some(s) = made.skin.brep.face(f).unwrap().surface.as_ref() else {
+            return false;
+        };
+        let SurfaceKind::Plane(plane) = s.kind() else {
+            return false;
+        };
+        let (origin, normal, _) = plane.is_planar();
+        let n = normal.unitize().unwrap();
+        n.cross(Vec3::X).length() <= 1e-12 && origin.dot(n).abs() <= 1e-12
+    });
+    assert!(flat, "no flat side on x = 0");
+}
+
+/// A straight rail with no NURBS form (a Hermite cubic) along a loft whose sections have a side
+/// in a plane the rail lies in (the frustum of
+/// `a_straight_rail_tapering_similar_sections_gives_the_frustum`): the search for kept planes
+/// does not convert it (it keeps no plane), so the loft is refused where it was before, naming
+/// the guide rail, not "a section curve with no NURBS form".
+#[test]
+fn a_rail_with_no_nurbs_form_is_refused_as_a_rail_not_a_section_curve() {
+    let mut k = Kernel::default();
+    let at = |s: f64, z: f64| {
+        [
+            Point3::new(s, 0.0, z),
+            Point3::new(s, s, z),
+            Point3::new(0.0, s, z),
+        ]
+    };
+    let [a0, a1, a2] = at(1.0, 0.0);
+    let [b0, b1, b2] = at(2.0, 10.0);
+    let lower = [line(a0, a1), line(a1, a2)];
+    let upper = [line(b0, b1), line(b1, b2)];
+    let sections = [
+        RailSection {
+            origin: a0,
+            normal: Vec3::Z,
+            curves: lower.iter().collect(),
+        },
+        RailSection {
+            origin: b0,
+            normal: Vec3::Z,
+            curves: upper.iter().collect(),
+        },
+    ];
+    let rail = Curve::from(HermiteCurve::new(a0, b0 - a0, b0, b0 - a0, 3));
+    match loft_rails(&mut k, &sections, &[&rail], &RailLoftOptions::new(1e-6)) {
+        Err(SolidError::Unsupported { reason, .. }) => {
+            assert_eq!(reason, "a guide rail with no NURBS form");
+        }
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => panic!("a rail with no NURBS form built"),
+    }
 }

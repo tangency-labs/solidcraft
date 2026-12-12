@@ -48,6 +48,7 @@ use super::topology_brep_mirror::FILES as WRITE_FILES;
 use crate::case::{CaseContext, CaseSource};
 use crate::runner::default_cases;
 use crate::{Case, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// Generated `write_bytes` cases per run.
 pub const WRITE_GENERATED: usize = 200;
@@ -940,7 +941,7 @@ impl UnitDiff for Runner {
     }
 
     fn generate(&self, rng: &mut Rng) -> Option<Value> {
-        let scale = 10f64.powi(rng.range_i64(-2, 2) as i32);
+        let scale = det::powi(10f64, rng.range_i64(-2, 2) as i32);
         let mut size = || rng.uniform(1.0, 20.0) * scale;
         let size = [size(), size(), size()];
         let op = match rng.below(4) {
@@ -1054,8 +1055,8 @@ mod tests {
     /// no `%.16f` text left), and the file carries every double exactly: read back and
     /// written as a binary file, it gives the same bytes as the case's own binary file read
     /// back and written the same way. The certified cases must be exactly the
-    /// [`ASCII_FILES`] ASCII write cases that write a file, each with a committed golden
-    /// row.
+    /// [`ASCII_FILES`] ASCII write cases that write a file, none of them known
+    /// failing.
     #[test]
     fn ascii_files_carry_every_double_exactly() {
         let ctx = CaseContext {
@@ -1063,15 +1064,9 @@ mod tests {
             seeds: 16,
         };
         let cases = Runner.cases(&ctx).unwrap();
-        let golden = std::fs::read_to_string(
-            crate::case::repo_root().join("crates/goldens/expected/topology.api_files.jsonl"),
-        )
-        .unwrap();
-        let golden: std::collections::BTreeSet<String> = golden
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .filter_map(|v| v.get("case")?.as_str().map(str::to_string))
-            .collect();
+        let known =
+            crate::golden::known_failing(&crate::golden::default_dir(), "topology.api_files")
+                .unwrap();
         let mut covered = Vec::new();
         let mut lossy = Vec::new();
         for case in &cases {
@@ -1120,7 +1115,10 @@ mod tests {
             if loses {
                 lossy.push(name.clone());
             }
-            assert!(golden.contains(name), "{name}: no committed golden row");
+            assert!(
+                !known.contains_key(name),
+                "{name}: certified but listed known failing"
+            );
             covered.push(name.clone());
         }
         println!("ASCII_EXACT covered {}: {covered:?}", covered.len());

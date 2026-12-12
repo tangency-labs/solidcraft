@@ -63,8 +63,9 @@ fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) -> Result<(), String> {
 
 /// Collected files kept beside the code that ships them, held to the same rows as `assets/`:
 /// SolidCraft's look (its icon masters and tools, fonts, theme files and glyph drawing code) and
-/// the app's own marker and navigation cube drawing code.
+/// the app's own marker and navigator drawing code.
 const COLLECTED_OUTSIDE_ASSETS: &[&str] = &[
+    "crates/color/inputs/palette.toml",
     "crates/look/icons/",
     "crates/look/fonts/",
     "crates/look/themes/",
@@ -72,6 +73,7 @@ const COLLECTED_OUTSIDE_ASSETS: &[&str] = &[
     "crates/look/src/pointer.rs",
     "crates/look/src/compass.rs",
     "crates/ui-egui/src/icons/",
+    "crates/viewport/src/app_icon.rs",
 ];
 
 fn needs_attribution(path: &str) -> bool {
@@ -126,7 +128,7 @@ mod tests {
         assert!(!needs_attribution("assets/README.md"));
         assert!(!needs_attribution("crates/ui/src/widget.rs"));
         for path in [
-            "crates/look/icons/design/palette.toml",
+            "crates/color/inputs/palette.toml",
             "crates/look/fonts/ibm-plex-sans/OFL.txt",
             "crates/look/themes/nord.json",
             "crates/look/src/glyphs.rs",

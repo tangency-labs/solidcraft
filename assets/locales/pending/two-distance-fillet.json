@@ -1,0 +1,32 @@
+{
+  "en": {
+    "ui.fillet_flip_sides": "Flip sides",
+    "ui.fillet_flip_sides_tip": "Swap which face gets Distance 1 and Distance 2. Distance 1 starts on the more upward-facing face.",
+    "ui.fillet_two_distance": "Two distances"
+  },
+  "ar": {
+    "ui.fillet_flip_sides": "تبديل الجانبين",
+    "ui.fillet_flip_sides_tip": "بدّل الوجه الذي يأخذ المسافة 1 والوجه الذي يأخذ المسافة 2. تبدأ المسافة 1 على الوجه الأكثر اتجاهًا إلى الأعلى.",
+    "ui.fillet_two_distance": "مسافتان"
+  },
+  "he": {
+    "ui.fillet_flip_sides": "החלפת צדדים",
+    "ui.fillet_flip_sides_tip": "החלפה בין הפאה שמקבלת את מרחק 1 לזו שמקבלת את מרחק 2. מרחק 1 מתחיל בפאה הפונה יותר כלפי מעלה.",
+    "ui.fillet_two_distance": "שני מרחקים"
+  },
+  "ja": {
+    "ui.fillet_flip_sides": "面を入れ替え",
+    "ui.fillet_flip_sides_tip": "距離 1 と距離 2 を適用する面を入れ替えます。既定では、より上向きの面に距離 1 が適用されます。",
+    "ui.fillet_two_distance": "2 つの距離"
+  },
+  "vi": {
+    "ui.fillet_flip_sides": "Đổi bên",
+    "ui.fillet_flip_sides_tip": "Đổi mặt nhận Khoảng cách 1 và Khoảng cách 2. Khoảng cách 1 bắt đầu trên mặt hướng lên nhiều hơn.",
+    "ui.fillet_two_distance": "Hai khoảng cách"
+  },
+  "zh": {
+    "ui.fillet_flip_sides": "交换两侧",
+    "ui.fillet_flip_sides_tip": "交换哪个面使用距离 1、哪个面使用距离 2。距离 1 从更朝上的面开始。",
+    "ui.fillet_two_distance": "两个距离"
+  }
+}

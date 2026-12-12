@@ -261,7 +261,7 @@ fn weld_panel_advanced_header_is_frameless_and_stays_inside_the_card() {
             for shape in &output.shapes {
                 inspect(&shape.shape, card, row, shape.clip_rect, &mut bounds, &mut text);
             }
-            assert_eq!(text.iter().map(|(label, _)| label.as_str()).collect::<Vec<_>>(), [tr("ui.weld.section.advanced")]);
+            assert_eq!(text.iter().map(|(label, _)| label.as_str()).collect::<Vec<_>>(), [tr!("ui.weld.section.advanced")]);
             close(row.height(), 36.0, 0.5);
             println!("dark={dark}, open={open}: card {card:?}, painted {bounds:?}, Advanced {row:?}, text {text:?}");
         }
@@ -509,7 +509,7 @@ fn weld_panel_700_point_card_pins_chrome_while_only_body_scrolls() {
         let mut reference = None;
         let mut output = ctx.run_ui(RawInput::default(), |ui| {
             ui.set_width(342.0);
-            crate::ui_kit::footer(ui, "OK", tr("ui.weld.cancel"), true, crate::ui_kit::Footer::default());
+            crate::ui_kit::footer(ui, "OK", tr!("ui.weld.cancel"), true, crate::ui_kit::Footer::default());
             reference = Some((solidcraft_ui_registry::rect_of("dialog:cancel").unwrap(), solidcraft_ui_registry::rect_of("dialog:ok").unwrap()));
         });
         output.textures_delta.clear();
@@ -600,7 +600,7 @@ fn weld_symbol_flipped_side_moves_the_weld_to_the_other_side_of_the_line() {
 
 #[test]
 fn weld_symbol_record_maps_size_contour_sides_flags_and_process() {
-    use solidcraft_engine::geom::weld::{Contour, Kind, Size};
+    use solidcraft_feature_weld::symbol_drawing::{Contour, Kind, Size};
     crate::i18n::install();
     let mut state = WeldPanelState {
         size_by_leg: true,
@@ -644,6 +644,22 @@ fn weld_symbol_strip_has_iso_a_identification_line_and_arrow() {
     assert!(filled >= 1, "the arrow head is a filled triangle");
 }
 #[test]
+fn weld_type_switching_keeps_independent_dimensions_and_processes() {
+    let mut state = WeldPanelState::default();
+    state.pick_type(WeldType::Plug);
+    state.size.h = "plug_depth".into();
+    state.process = "111".into();
+    state.pick_type(WeldType::Butt);
+    assert_eq!(state.size.h, SizeValues::default().h);
+    state.size.h = "plate_thickness".into();
+    state.pick_type(WeldType::Plug);
+    assert_eq!(state.size.h, "plug_depth");
+    assert_eq!(state.process, "111");
+    state.pick_type(WeldType::Butt);
+    assert_eq!(state.size.h, "plate_thickness");
+}
+
+#[test]
 fn weld_panel_type_defaults_and_filtered_process_tables() {
     crate::i18n::install();
     use sections::look::numbers;
@@ -680,7 +696,7 @@ fn weld_panel_type_defaults_and_filtered_process_tables() {
 
 #[test]
 fn weld_symbol_full_penetration_keeps_contour_side_and_tail() {
-    use solidcraft_engine::geom::weld::{Contour, Kind};
+    use solidcraft_feature_weld::symbol_drawing::{Contour, Kind};
     let mut state = WeldPanelState::default();
     state.pick_type(WeldType::Butt);
     state.side = 1;
@@ -692,7 +708,10 @@ fn weld_symbol_full_penetration_keeps_contour_side_and_tail() {
     assert_eq!(side.contour, Some(Contour::Flush));
     assert_eq!(record.tail.as_deref(), Some("135"));
     state.pick_type(WeldType::Tack);
-    assert!(symbol::record(&state).is_err());
+    // A tack weld is the ISO 2553 basic symbol: no elementary symbol on either side, "tack" in the tail.
+    let tack = symbol::record(&state).unwrap();
+    assert!(tack.arrow_side.is_none() && tack.other_side.is_none());
+    assert!(tack.tail.as_deref().is_some_and(|tail| tail == "tack" || tail.ends_with("/tack")), "{:?}", tack.tail);
 }
 
 #[test]
@@ -778,15 +797,20 @@ fn weld_symbol_settings_change_painted_geometry_or_labels() {
 
 #[test]
 fn weld_standards_use_the_decided_identification_position_and_keep_the_arrow() {
-    use solidcraft_engine::geom::weld::{Convention, IdentificationLine};
+    use solidcraft_feature_weld::symbol_drawing::{Convention, IdentificationLine};
     let mut state = WeldPanelState::default();
-    assert_eq!(symbol::convention(&state), Convention::Iso2553_2019A { identification: IdentificationLine::Above });
-    state.side = 1;
-    assert_eq!(symbol::convention(&state), Convention::Iso2553_2019A { identification: IdentificationLine::Below });
+    // ISO 2553:2019 4.7.1 A: the dashed line is drawn below for the arrow side and the other side alike.
+    for side in [0, 1] {
+        state.side = side;
+        assert_eq!(symbol::convention(&state), Convention::Iso2553_2019A { identification: IdentificationLine::Below }, "side {side}");
+    }
     for (name, convention) in [("iso2553_2019_b", Convention::Iso2553_2019B), ("aws_a2_4_2020", Convention::AwsA2_4_2020)] {
         state.symbol_standard = name.into();
         state.size_by_leg = true;
-        assert_eq!(symbol::convention(&state), convention);
+        for side in [0, 1] {
+            state.side = side;
+            assert_eq!(symbol::convention(&state), convention, "{name} side {side}");
+        }
         let (defined, _, shapes, _) = symbol_frame(&state, false);
         assert!(defined);
         assert!(
@@ -794,6 +818,83 @@ fn weld_standards_use_the_decided_identification_position_and_keep_the_arrow() {
             "{name} keeps the arrowhead"
         );
     }
+}
+
+#[test]
+fn weld_symbol_iso_a_side_shows_by_the_line_the_symbol_sits_on() {
+    use solidcraft_engine::geom::paper::Item;
+    use solidcraft_feature_weld::symbol_drawing::{Style, TextRole};
+    use solidcraft_kernel::api::record::Seg2;
+    let h = Style::default().height_mm;
+    let mut state = WeldPanelState::default();
+    // Arrow side: the size sits above the continuous line (y = 0). Other side: below the dashed line.
+    for (side, size_baseline) in [(0, 0.25 * h), (1, -3.25 * h)] {
+        state.side = side;
+        let record = symbol::record(&state).expect("record");
+        let drawing = record
+            .draw(symbol::convention(&state), Style::default(), |v| Ok((v.to_string(), v)), |text, height| text.chars().count() as f64 * height * 0.6)
+            .expect("drawing");
+        let dashed: Vec<f64> = drawing
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Stroke { path, pattern: Some(_), .. } => Some(path),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|seg| match seg {
+                Seg2::Line { a, b } => Some([a.y, b.y]),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(!dashed.is_empty() && dashed.iter().all(|y| (y + 2.0 * h).abs() < 1e-9), "side {side}: dashed line below, {dashed:?}");
+        let size = drawing.text.iter().find(|text| matches!(text.role, TextRole::Size(_))).expect("size label");
+        assert!((size.baseline.y - size_baseline).abs() < 1e-9, "side {side}: size at {}", size.baseline.y);
+    }
+}
+
+#[test]
+fn weld_body_exposes_dimension_edits_to_a_host_without_a_canvas() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::{Accessory, Element, Field};
+
+    #[derive(Default)]
+    struct Host {
+        groups: Vec<String>,
+        dimensions: Vec<String>,
+    }
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            for field in fields {
+                match field.element {
+                    Element::Content(crate::tool_form::Content::Caption(_)) => self.groups.push(field.id.into()),
+                    Element::Accessory(Accessory::WeldSize(section)) => {
+                        for row in section.rows {
+                            self.dimensions.push(row.name.into());
+                            if row.name == "a" {
+                                *row.value = "10".into();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    crate::i18n::install();
+    let mut state = WeldPanelState::default();
+    let mut host = Host::default();
+    assert_eq!(show_body(&mut host, &mut state), WeldPanelEvent::None);
+    assert_eq!(host.groups, ["type", "where", "size", "face", "extent", "process", "look", "notices"]);
+    assert_eq!(host.dimensions, ["a"]);
+    state.size_by_leg = true;
+    assert_eq!(
+        symbol::record(&state).unwrap().arrow_side.unwrap().size,
+        Some(solidcraft_feature_weld::symbol_drawing::Size::Leg(10.0 * std::f64::consts::SQRT_2))
+    );
 }
 
 #[test]
@@ -812,6 +913,34 @@ fn weld_equal_leg_hint_uses_the_parsed_number_and_hides_for_expressions() {
 }
 
 #[test]
+fn editing_fillet_size_preserves_the_physical_weld_when_switching_dimension() {
+    use solidcraft_feature_weld::symbol_drawing::Size;
+    let ctx = context();
+    let mut state = WeldPanelState::default();
+    let type_dimension = |state: &mut WeldPanelState, letter, input: &str| {
+        state.size_by_leg = letter == "z";
+        if state.size_by_leg {
+            state.size.z.clear();
+        } else {
+            state.size.a.clear();
+        }
+        state.focus_dimension = Some(letter);
+        render(&ctx, state, false, vec![]);
+        render(&ctx, state, false, vec![Event::Text(input.into())]);
+    };
+    type_dimension(&mut state, "a", "10");
+    assert_eq!(state.size.a, "10");
+    state.size_by_leg = true;
+    assert_eq!(symbol::record(&state).unwrap().arrow_side.unwrap().size, Some(Size::Leg(10.0 * std::f64::consts::SQRT_2)));
+    type_dimension(&mut state, "z", "8");
+    assert_eq!(state.size.z, "8");
+    state.size_by_leg = false;
+    assert_eq!(symbol::record(&state).unwrap().arrow_side.unwrap().size, Some(Size::Throat(8.0 / std::f64::consts::SQRT_2)));
+    type_dimension(&mut state, "a", "plate/2");
+    assert_eq!((&*state.size.a, &*state.size.z), ("plate/2", "8"));
+}
+
+#[test]
 fn weld_sketch_dimension_click_focuses_the_corresponding_field() {
     let ctx = context();
     let mut state = WeldPanelState { advanced_open: true, ..WeldPanelState::default() };
@@ -824,4 +953,124 @@ fn weld_sketch_dimension_click_focuses_the_corresponding_field() {
         assert!(ctx.memory(|m| m.focused().is_some()), "{letter} focuses an expression editor");
         assert!(state.focus_dimension.is_none(), "{letter} was consumed by its field");
     }
+}
+
+/// The second half's face and height (#24180 W23): a pro option under Advanced, fillets only,
+/// shown once the "Different shape per half" switch is on.
+#[test]
+fn the_second_half_rows_show_only_with_different_halves_on_a_fillet() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    #[derive(Default)]
+    struct Host(Vec<String>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<crate::tool_form::Field<'_>>) {
+            self.0.extend(fields.into_iter().map(|field| field.id.to_string()));
+        }
+    }
+    let shown = |state: &mut WeldPanelState| {
+        let mut host = Host::default();
+        show_body(&mut host, state);
+        ["different_halves", "h1", "face2_profile", "h2"].into_iter().filter(|id| host.0.iter().any(|f| f == id)).collect::<Vec<_>>()
+    };
+    crate::i18n::install();
+    let mut state = WeldPanelState::default();
+    assert!(shown(&mut state).is_empty(), "Advanced closed");
+    state.advanced_open = true;
+    assert_eq!(shown(&mut state), ["different_halves"]);
+    state.different_halves = true;
+    assert_eq!(shown(&mut state), ["different_halves", "h1", "face2_profile", "h2"]);
+    state.pick_type(WeldType::Butt);
+    assert!(shown(&mut state).is_empty(), "a butt weld has one face");
+}
+
+/// Each half's height starts at 0.5 mm when "Different shape per half" turns on (#29353), shown in
+/// its field; a height typed for a half is kept through the switch going off and on.
+#[test]
+fn each_half_s_height_starts_at_half_a_millimetre_and_keeps_one_typed() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::{Accessory, Element};
+    #[derive(Default)]
+    struct Host(Vec<(String, String, String)>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<crate::tool_form::Field<'_>>) {
+            for field in fields {
+                if let Element::Accessory(Accessory::Dimension { value, placeholder, .. }) = field.element {
+                    self.0.push((field.id.to_string(), value.clone(), placeholder.to_string()));
+                }
+            }
+        }
+    }
+    let heights = |state: &mut WeldPanelState| {
+        let mut host = Host::default();
+        show_body(&mut host, state);
+        ["h1", "h2"].map(|id| host.0.iter().find(|(f, ..)| f == id).map(|(_, v, p)| (v.clone(), p.clone())))
+    };
+    let shown = |state: &WeldPanelState| [state.first_height().to_owned(), state.second_height().to_owned()];
+    crate::i18n::install();
+    let mut state = WeldPanelState { advanced_open: true, face: Face::Convex, ..WeldPanelState::default() };
+    state.different_halves = true;
+    let half = Some((String::new(), "0.5".to_owned()));
+    assert_eq!(heights(&mut state), [half.clone(), half]);
+    assert_eq!(shown(&state), ["0.5", "0.5"]);
+    state.size.h2 = "0.8".into();
+    state.different_halves = false;
+    assert_eq!(heights(&mut state), [None, None]);
+    state.different_halves = true;
+    assert_eq!(heights(&mut state)[1], Some(("0.8".to_owned(), "0.5".to_owned())));
+    assert_eq!(shown(&state), ["0.5", "0.8"]);
+}
+
+/// A flat half has no height: its height field is greyed out while that half's face is flat.
+#[test]
+fn a_flat_half_s_height_is_greyed_out() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    #[derive(Default)]
+    struct Host(Vec<(String, bool)>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<crate::tool_form::Field<'_>>) {
+            self.0.extend(fields.into_iter().map(|field| (field.id.to_string(), field.enabled)));
+        }
+    }
+    let enabled = |state: &mut WeldPanelState| {
+        let mut host = Host::default();
+        show_body(&mut host, state);
+        ["h1", "h2"].map(|id| host.0.iter().find(|(f, _)| f == id).map(|&(_, on)| on))
+    };
+    crate::i18n::install();
+    let mut state =
+        WeldPanelState { advanced_open: true, different_halves: true, face: Face::Convex, face2: Face::Flat, ..WeldPanelState::default() };
+    assert_eq!(enabled(&mut state), [Some(true), Some(false)]);
+    (state.face, state.face2) = (Face::Flat, Face::Concave);
+    assert_eq!(enabled(&mut state), [Some(false), Some(true)]);
+}
+
+/// Switching "Different shape per half" on starts the second half as the first, so the symbol
+/// keeps its contour until the second half is set.
+#[test]
+fn the_second_half_starts_as_the_first_when_switched_on() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::Element;
+    struct SwitchOn;
+    impl ToolBody for SwitchOn {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<crate::tool_form::Field<'_>>) {
+            for field in fields {
+                if let ("different_halves", Element::Toggle(_, on)) = (field.id, field.element) {
+                    *on = true;
+                }
+            }
+        }
+    }
+    crate::i18n::install();
+    let mut state = WeldPanelState { advanced_open: true, face: Face::Concave, face2: Face::Flat, ..WeldPanelState::default() };
+    show_body(&mut SwitchOn, &mut state);
+    assert!(state.different_halves);
+    assert_eq!(state.face2, Face::Concave);
+    assert!(symbol::record(&state).unwrap().arrow_side.unwrap().contour.is_some(), "equal halves keep the contour");
+    state.face2 = Face::Flat;
+    show_body(&mut SwitchOn, &mut state);
+    assert_eq!(state.face2, Face::Flat, "set while on: kept");
 }

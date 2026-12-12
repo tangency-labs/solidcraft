@@ -8,11 +8,12 @@
 //! applies it to the values it had when the drag started: [`ring_order`] says how a turn goes on
 //! top of the angles.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 
+use cad_values::Vec3;
 use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, vec2};
-use solidcore_record::Vec3;
 use solidcraft_engine::geom::Ring;
 
 use crate::viewport::{Proj, projected_polygon};
@@ -160,7 +161,7 @@ pub fn handle_point(name: &str, by: Vec3, turn: f64) -> Option<Vec3> {
             let i = axis(&r[1..])?;
             let (e1, e2) = Triad { center: c, translate: true, rotate: true, frame, axes: [true; 3], rings: [true; 3] }.basis(i);
             let th = turn.to_radians();
-            return Some(c + (e1 * th.cos() + e2 * th.sin()) * (RING * l) + by);
+            return Some(c + (e1 * th.det_cos() + e2 * th.det_sin()) * (RING * l) + by);
         }
         a => c + frame[axis(a)?] * (0.75 * l),
     };
@@ -178,7 +179,7 @@ pub(crate) fn ring_grip(proj: &Proj, t: &Triad, ring: usize) -> Option<f64> {
     let (e1, e2) = t.basis(ring);
     (0..72).map(|k| f64::from(k) * 5.0).find(|a| {
         let th = a.to_radians();
-        proj.to_screen(t.center + (e1 * th.cos() + e2 * th.sin()) * (RING * l)).is_some_and(|p| hit(&sh, p) == Some(Handle::Ring(ring)))
+        proj.to_screen(t.center + (e1 * th.det_cos() + e2 * th.det_sin()) * (RING * l)).is_some_and(|p| hit(&sh, p) == Some(Handle::Ring(ring)))
     })
 }
 
@@ -274,7 +275,7 @@ fn shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
             let (e1, e2) = t.basis(i);
             let pts: Vec<Pos2> = (0..=64)
                 .map(|k| k as f64 / 64.0 * std::f64::consts::TAU)
-                .filter_map(|th| proj.to_screen(c + (e1 * th.cos() + e2 * th.sin()) * (RING * l)))
+                .filter_map(|th| proj.to_screen(c + (e1 * th.det_cos() + e2 * th.det_sin()) * (RING * l)))
                 .collect();
             if pts.len() > 2 {
                 s.rings.push((i, pts));
@@ -300,7 +301,7 @@ fn hit(s: &Shapes, p: Pos2) -> Option<Handle> {
 }
 
 /// Millimetres per screen pixel at a point.
-fn mm_per_px(proj: &Proj, c: Vec3) -> Option<f64> {
+pub(crate) fn mm_per_px(proj: &Proj, c: Vec3) -> Option<f64> {
     let (_, view) = proj.ray(proj.to_screen(c)?);
     let u = view.any_perp().normalized()?;
     let (a, b) = (proj.to_screen(c)?, proj.to_screen(c + u)?);
@@ -313,8 +314,28 @@ pub(crate) fn ring_radius(proj: &Proj, centre: Vec3) -> Option<f64> {
     Some(mm_per_px(proj, centre)? * LEN_PX * RING)
 }
 
+/// Free to a tenth of a degree, but within a degree of a multiple of 5° it takes that multiple:
+/// any angle can be set and the round ones are easy to hit.
+pub(crate) fn sticky_angle(v: f64) -> f64 {
+    let five = snap(v, 5f64.to_radians(), false);
+    if (v - five).abs() <= 1f64.to_radians() { five } else { snap(v, 0.1f64.to_radians(), false) }
+}
+
 fn snap(v: f64, step: f64, free: bool) -> f64 {
     if free || step <= 0.0 { v } else { (v / step).round() * step }
+}
+
+/// Screen-aligned axes in the plane normal to the gizmo's view ray.
+pub(crate) fn view_plane_basis(proj: &Proj, at: Pos2) -> Option<[Vec3; 2]> {
+    let (right, _, _) = proj.cam.basis();
+    solidcraft_kernel::form_maths::view_plane_basis(proj.ray(at).1, right)
+}
+
+fn snap_plane(delta: Vec3, basis: [Vec3; 2], step: f64, free: bool) -> Vec3 {
+    if free || step <= 0.0 {
+        return delta;
+    }
+    solidcraft_kernel::form_maths::SnapFrame::plane(basis).and_then(|frame| frame.quantise(delta, step)).unwrap_or(delta)
 }
 
 /// Discard a suspended pointer gesture without reporting a final model change.
@@ -371,6 +392,18 @@ pub fn take_click(ui: &egui::Ui, id: egui::Id) -> Option<Handle> {
 
 /// Draw the triad and run a drag on it. `step` is the distance snap step.
 pub fn show(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64) -> Option<Drag> {
+    show_mode(ui, painter, proj, id, t, step, false)
+}
+pub(crate) fn show_mode(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64, scale: bool) -> Option<Drag> {
+    show_with(ui, painter, proj, id, t, step, scale, false)
+}
+/// As [`show`], with rings that report the turn unsnapped, for the caller to hold its own
+/// angle at the round ones ([`sticky_angle`]).
+pub(crate) fn show_sticky_rings(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64) -> Option<Drag> {
+    show_with(ui, painter, proj, id, t, step, false, true)
+}
+#[allow(clippy::too_many_arguments)]
+fn show_with(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64, scale: bool, sticky: bool) -> Option<Drag> {
     let tk = Tokens::get();
     ui.data_mut(|d| d.remove::<Handle>(id.with("click")));
     let l = mm_per_px(proj, t.center)? * LEN_PX;
@@ -399,9 +432,15 @@ pub fn show(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::I
         }
     }
     let state: Option<State> = ui.data(|d| d.get_temp(id));
-    let pointer = ui.input(|i| i.pointer.hover_pos());
+    let (pointer, press) = ui.input(|i| {
+        let press = i.pointer.primary_down().then(|| i.pointer.press_origin()).flatten();
+        (i.pointer.hover_pos(), press)
+    });
+    // egui starts a drag after the pointer has moved. Pick the handle under the
+    // original press so that a fast first move cannot switch the constraint.
     let yielding = YIELD.with(|y| y.replace(false));
-    let hovered = if state.is_none() && !yielding { pointer.filter(|_| ui.rect_contains_pointer(proj.rect)).and_then(|p| hit(&sh, p)) } else { None };
+    let hovered =
+        if state.is_none() && !yielding { press.or(pointer).filter(|_| ui.rect_contains_pointer(proj.rect)).and_then(|p| hit(&sh, p)) } else { None };
     let active = state.map(|s| s.handle).or(hovered);
     let hot = |h: Handle| active == Some(h);
     let col = |h: Handle, i: usize| if hot(h) { tk.accent } else { tk.axes()[i.min(2)] };
@@ -413,10 +452,20 @@ pub fn show(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::I
         painter.extend(projected_polygon(q, c.gamma_multiply(if hot(Handle::Plane(*i)) { 0.7 } else { 0.35 }), Stroke::new(1.0, c)));
     }
     for (i, a, b, _) in &sh.arrows {
-        arrow(painter, *a, *b, col(Handle::Axis(*i), *i), hot(Handle::Axis(*i)));
+        if scale {
+            let color = col(Handle::Axis(*i), *i);
+            painter.line_segment([*a, *b], Stroke::new(2.0, color));
+            painter.rect_filled(Rect::from_center_size(*b, vec2(10.0, 10.0)), 1.0, color);
+        } else {
+            arrow(painter, *a, *b, col(Handle::Axis(*i), *i), hot(Handle::Axis(*i)));
+        }
     }
     let bc = if hot(Handle::Ball) { tk.accent } else { Color32::from_gray(235) };
-    painter.circle(sh.ball, 6.0, bc, Stroke::new(1.5, Color32::from_gray(60)));
+    if scale {
+        painter.rect_filled(Rect::from_center_size(sh.ball, vec2(12.0, 12.0)), 1.0, bc);
+    } else {
+        painter.circle(sh.ball, 6.0, bc, Stroke::new(1.5, Color32::from_gray(60)));
+    }
     // The handle under the press itself, owned as `hovered` is (this layer, inside the view): a
     // press and release in one frame can end with the pointer somewhere else, even off the triad.
     let pressed = || {
@@ -441,7 +490,7 @@ pub fn show(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::I
         return None;
     };
     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-    let r = ui.interact(Rect::from_center_size(p, vec2(24.0, 24.0)), id.with("hit"), Sense::drag());
+    let r = crate::motion::handle(ui, Rect::from_center_size(p, vec2(24.0, 24.0)), id.with("hit"), Sense::drag());
     // Free drag is driven by the per-frame thread-local set from prefs::manipulator_free_held.
     let free = crate::tool_modifiers::manipulator_free();
     if state.is_some() || r.dragged() || r.drag_started() {
@@ -472,7 +521,7 @@ pub fn show(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::I
                 Handle::Ring(i) => {
                     let q = on_plane(proj, from, c, t.frame[i])? - c;
                     let (e1, e2) = t.basis(i);
-                    s.last = q.dot(e2).atan2(q.dot(e1));
+                    s.last = solidcraft_kernel::form_maths::ring_angle(q, e1, e2);
                 }
                 _ => s.grab = on_plane(proj, from, c, plane_normal(h))?,
             }
@@ -500,7 +549,7 @@ pub fn show(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::I
     let change = match st.handle {
         Handle::Axis(i) => {
             let v = match st.head_on {
-                Some((from, dir, scale)) => f64::from((p - from).dot(dir)) * scale,
+                Some((from, dir, scale)) => f64::from(solidcraft_kernel::form_maths::pixel_component((p - from).into(), dir.into())) * scale,
                 None => along(proj, p, st.center, t.frame[i]).map(|v| v - st.t0).unwrap_or(0.0),
             };
             Change::Translate(t.frame[i] * snap(v, step, free))
@@ -508,7 +557,7 @@ pub fn show(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::I
         Handle::Ring(i) => {
             if let Some(q) = on_plane(proj, p, st.center, t.frame[i]).map(|q| q - st.center) {
                 let (e1, e2) = t.basis(i);
-                let th = q.dot(e2).atan2(q.dot(e1));
+                let th = solidcraft_kernel::form_maths::ring_angle(q, e1, e2);
                 let mut d = th - st.last;
                 while d > std::f64::consts::PI {
                     d -= std::f64::consts::TAU;
@@ -519,12 +568,20 @@ pub fn show(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::I
                 st.turned += d;
                 st.last = th;
             }
-            Change::Rotate { axis: i, angle: snap(st.turned, 5f64.to_radians(), free) }
+            let angle = snap(st.turned, 5f64.to_radians(), free || sticky);
+            Change::Rotate { axis: i, angle }
         }
         h => {
             let d = on_plane(proj, p, st.center, plane_normal(h)).map(|q| q - st.grab).unwrap_or(Vec3::ZERO);
-            let [fx, fy, fz] = t.frame;
-            Change::Translate(fx * snap(d.dot(fx), step, free) + fy * snap(d.dot(fy), step, free) + fz * snap(d.dot(fz), step, free))
+            let basis = match h {
+                Handle::Plane(i) => Some([t.frame[(i + 1) % 3], t.frame[(i + 2) % 3]]),
+                Handle::Ball if t.axes.iter().filter(|on| **on).count() == 2 => {
+                    t.axes.iter().position(|on| !on).map(|i| [t.frame[(i + 1) % 3], t.frame[(i + 2) % 3]])
+                }
+                Handle::Ball => view_plane_basis(proj, sh.ball),
+                _ => None,
+            };
+            Change::Translate(basis.map_or(d, |basis| snap_plane(d, basis, step, free)))
         }
     };
     if done {
@@ -550,7 +607,7 @@ fn arrow(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32, hot: bool) {
 
 /// A 3×3 rotation (rows) about a unit axis.
 pub fn rotation(axis: Vec3, angle: f64) -> [[f64; 3]; 3] {
-    let (c, s) = (angle.cos(), angle.sin());
+    let (c, s) = (angle.det_cos(), angle.det_sin());
     let t = 1.0 - c;
     let (x, y, z) = (axis.x, axis.y, axis.z);
     [
@@ -613,7 +670,7 @@ pub fn ring_order(angles: [f64; 3], order: [usize; 3], ring: usize) -> Option<[u
 /// The axis and angle of a rotation (angle 0 for none).
 pub fn axis_angle(m: &[[f64; 3]; 3]) -> (Vec3, f64) {
     let tr = m[0][0] + m[1][1] + m[2][2];
-    let angle = ((tr - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
+    let angle = ((tr - 1.0) / 2.0).clamp(-1.0, 1.0).det_acos();
     if angle < 1e-12 {
         return (Vec3::Z, 0.0);
     }
@@ -639,6 +696,28 @@ pub fn axis_angle(m: &[[f64; 3]; 3]) -> (Vec3, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapped_drag_stays_in_an_oriented_plane() {
+        let normal = Vec3::new(0.6, 0.8, 0.0);
+        let along = Vec3::new(0.8, -0.6, 0.0);
+        let delta = along * 1.4 + Vec3::Z * 0.6;
+        let snapped = snap_plane(delta, [along, Vec3::Z], 1.0, false);
+        assert!(snapped.dot(normal).abs() < 1e-12);
+        assert!(snapped.dist(along + Vec3::Z) < 1e-12);
+        assert_eq!(snap_plane(delta, [along, Vec3::Z], 1.0, true), delta);
+    }
+
+    #[test]
+    fn sticky_angles_hold_the_multiples_of_five_degrees_and_take_any_other() {
+        let deg = |d: f64| (sticky_angle(d.to_radians()).to_degrees() * 1e6).round() / 1e6;
+        assert_eq!(deg(2.0), 2.0);
+        assert_eq!(deg(2.04), 2.0);
+        assert_eq!(deg(4.2), 5.0);
+        assert_eq!(deg(5.9), 5.0);
+        assert_eq!(deg(6.3), 6.3);
+        assert_eq!(deg(-29.1), -30.0);
+    }
 
     #[test]
     fn plane_squares_stay_within_the_triad() {

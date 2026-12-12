@@ -12,7 +12,10 @@
     clippy::disallowed_methods
 )]
 
-use solidcore_ops::curve_fit::{closed_cv_curve, ep_curve, ep_curve_with_ends, rebuild_within};
+use solidcore::math::det;
+use solidcore_ops::curve_fit::{
+    closed_cv_curve, curve_distance, ep_curve, ep_curve_with_ends, rebuild_within,
+};
 use solidcore_ops::Error;
 use solidcore_record::brep::{Curve, Natural, MAX_SPLINE_DEGREE};
 
@@ -21,7 +24,7 @@ fn arc_points() -> Vec<[f64; 3]> {
     (0..=8)
         .map(|i| {
             let t = f64::from(i) / 8.0 * 2.0 * std::f64::consts::FRAC_PI_3;
-            [50.0 * t.cos(), 50.0 * t.sin(), 0.0]
+            [50.0 * det::cos(t), 50.0 * det::sin(t), 0.0]
         })
         .collect()
 }
@@ -159,8 +162,8 @@ fn a_tolerance_below_the_rounding_of_the_curve_is_past_the_tolerance() {
 /// the origin, a unit each, are rebuilt with the first leg along the direction.
 #[test]
 fn an_end_leg_a_few_roundings_long_is_refused_not_turned() {
-    let g = 2.0_f64.powi(-23);
-    let base = 2.0_f64.powi(29);
+    let g = det::powi(2.0_f64, -23);
+    let base = det::powi(2.0_f64, 29);
     let steps = [[0.0, 0.0], [14.0, 3.0], [28.0, 12.0], [40.0, 40.0]];
     let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
     let d = [1.0, 2.0_f64.sqrt() - 1.2, 0.0];
@@ -308,4 +311,28 @@ fn bad_arguments_are_refused() {
         rebuild_within(&closed, 3, 1e-3, None, None).err(),
         Some(Error::Argument)
     );
+}
+
+/// Two rebuilds of one curve on `[0, 1]`, to 1e-3 and to 1e-5, are each within its tolerance of
+/// the curve at every parameter, so within 1e-3 + 1e-5 of each other: the distance
+/// [`curve_distance`] proves between them is no more (with each rebuild's own bound, which is
+/// tighter still). A curve is within rounding of itself; a line is not a spline.
+#[test]
+fn curve_distance_between_two_rebuilds_is_within_their_tolerances() {
+    let (curve, _) = ep_curve(&arc_points(), 3).unwrap();
+    let (coarse, b1) = rebuild_within(&curve, 3, 1e-3, None, None).unwrap();
+    let (fine, b2) = rebuild_within(&curve, 3, 1e-5, None, None).unwrap();
+    let d = curve_distance(&coarse, &fine).unwrap();
+    assert!(d <= b1 + b2 + 1e-12, "{d} > {b1} + {b2}");
+    assert!(d <= 1e-3 + 1e-5, "{d}");
+    let itself = curve_distance(&coarse, &coarse).unwrap();
+    assert!(itself < 1e-9, "{itself}");
+    let line = Curve::Line {
+        start: [0.0; 3],
+        end: [1.0, 0.0, 0.0],
+    };
+    assert!(matches!(
+        curve_distance(&coarse, &line),
+        Err(Error::Argument)
+    ));
 }

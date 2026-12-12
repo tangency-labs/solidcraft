@@ -166,3 +166,14 @@ fn a_tile_taller_than_its_text_area_keeps_the_title_at_the_top() {
     assert_eq!(crate::file_view::text_top(area, 40.0), 22.0, "a group that fits is centred");
     assert_eq!(crate::file_view::text_top(area, 60.0), 16.0, "a taller group starts at the top");
 }
+
+#[test]
+fn compact_table_row_height_drops_space_8_and_regular_is_unchanged() {
+    let t = Tokens::get();
+    assert_eq!(TableDensity::default(), TableDensity::Regular);
+    assert_eq!(table_row_height(), t.control_height + t.space_8);
+    assert_eq!(compact_table_row_height(), t.control_height);
+    assert_eq!(TableDensity::Regular.row_height(), table_row_height());
+    assert_eq!(TableDensity::Compact.row_height(), compact_table_row_height());
+    assert!(compact_table_row_height() < table_row_height());
+}

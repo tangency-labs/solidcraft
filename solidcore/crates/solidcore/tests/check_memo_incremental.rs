@@ -21,6 +21,7 @@ use solidcore::math::{Point3, Vec3};
 use solidcore::primitive::api_curves::{create_circle, create_line_segment};
 use solidcore::primitive::api_primitives as primitives;
 use solidcore::sweep::api_brep::create_linear_sweep;
+use solidcore::sweep::screw::screw_sweep;
 use solidcore::topology::brep::p10::TopologyEnv;
 use solidcore::topology::brep::p7::read_from_file;
 use solidcore::topology::brep::validation::{
@@ -205,6 +206,131 @@ fn a_boolean_result_after_its_input_checks_the_same() {
     assert_eq!(on(&mut k, &holed_block), full(&holed_block));
 }
 
+#[test]
+fn a_sphere_join_reuses_face_checks_when_vertex_face_gap_slots_change() {
+    let mut builder = Kernel::default();
+    let first = primitives::create_sphere(&mut builder, Point3::ZERO, 5.0).unwrap();
+    let second = primitives::create_sphere(&mut builder, Point3::new(6.0, 0.0, 0.0), 5.0).unwrap();
+    let joined = solidcore::boolean::api_brep::boolean_union(&mut builder, first, second).unwrap();
+    let make = || joined.clone_standing_for_self().unwrap();
+
+    let mut k = Kernel::default();
+    assert!(on(&mut k, &make).is_empty());
+
+    // Measure the real gap on every use. Normally only one use per vertex and
+    // face keeps its gap, since the surface parameters can jump across a seam.
+    let with_gaps = || {
+        use solidcore::topology::vertexuse::{calc_vertex_face_gap, has_vertex_face_gap};
+
+        let mut b = make();
+        for v in b.vertex_list().to_vec() {
+            for vu in b.vertex(v).unwrap().vertexuses.clone() {
+                if has_vertex_face_gap(&b, vu).unwrap() {
+                    let gap = calc_vertex_face_gap(&builder, &mut b, vu, true, false)
+                        .unwrap()
+                        .unwrap();
+                    b.vertexuse_mut(vu).unwrap().vertex_face_gap = gap;
+                }
+            }
+        }
+        b
+    };
+    let full_check = check_brep_full(
+        &mut Kernel::default(),
+        &mut with_gaps(),
+        CheckLevel::Level2,
+        ValidityScope::Body,
+    )
+    .unwrap();
+    let checked = check_brep(&mut k, &mut with_gaps(), CheckLevel::Level2).unwrap();
+    assert!(full_check.is_valid(), "{:?}", full_check.lines());
+    assert!(checked.is_valid(), "{:?}", checked.lines());
+    assert_eq!(checked.lines(), full_check.lines());
+    assert_eq!(checked.warnings().count(), full_check.warnings().count());
+    // Each sphere contributes one connected part of its surface to the union.
+    assert_eq!(joined.face_list().len(), 2);
+    assert_eq!(k.check_memo.borrow().last_clean()[0], 2);
+
+    let with_excessive_gap = || {
+        let mut b = make();
+        for vu in b.vertex(b.vertex_list()[0]).unwrap().vertexuses.clone() {
+            let gap = &mut b.vertexuse_mut(vu).unwrap().vertex_face_gap;
+            gap.vertexuse = Some(vu);
+            gap.gap_3d = 1.0;
+        }
+        b
+    };
+    let want = full(&with_excessive_gap);
+    assert!(!want.is_empty(), "the excessive gap passed");
+    assert_eq!(on(&mut k, &with_excessive_gap), want);
+    assert_eq!(k.check_memo.borrow().last_clean()[0], 2);
+}
+
+#[test]
+fn a_sphere_seam_is_checked_again_after_a_vertex_face_gap_changes() {
+    use solidcore::topology::vertex;
+
+    let sphere = primitives::create_sphere(&mut Kernel::default(), Point3::ZERO, 5.0).unwrap();
+    let face = sphere.face_list()[0];
+    let v = sphere.vertex_list()[0];
+    let seam_use = vertex::vertexuse_of_face(&sphere, v, Some(face))
+        .unwrap()
+        .unwrap();
+    let make = || sphere.clone_standing_for_self().unwrap();
+    let mut k = Kernel::default();
+    assert!(on(&mut k, &make).is_empty());
+
+    let unchanged = k.work_counters.vertex_drops();
+    assert!(on(&mut k, &make).is_empty());
+    let reused = k.work_counters.vertex_drops() - unchanged;
+    let changed = || {
+        let mut b = make();
+        // Stay below the tolerance pass's half-vertex-tolerance limit.
+        let length = b.vertex(v).unwrap().tolerance / 4.0;
+        let gap = &mut b.vertexuse_mut(seam_use).unwrap().vertex_face_gap;
+        gap.vertexuse = Some(seam_use);
+        gap.gap_3d = length;
+        b
+    };
+    let before = k.work_counters.vertex_drops();
+    assert_eq!(on(&mut k, &changed), full(&changed));
+    assert!(
+        k.work_counters.vertex_drops() - before > reused,
+        "the seam classification was reused after its input gap changed"
+    );
+}
+
+#[test]
+fn a_missing_trim_still_clears_its_stale_vertex_face_gap() {
+    use solidcore::topology::edgeuse::p1::{mate, set_uv_trim_curve, UvTrimCurveArg};
+
+    let mut b = plate(1);
+    let eu = b.edge(b.edge_list()[0]).unwrap().edgeuses[0];
+    let mate = mate(&b, eu).unwrap().unwrap();
+    set_uv_trim_curve(&mut b, eu, UvTrimCurveArg::Null, 0.0, true, None).unwrap();
+    let make = || b.clone_standing_for_self().unwrap();
+    let mut k = Kernel::default();
+    assert!(on(&mut k, &make).is_empty());
+
+    let stale = || {
+        let mut b = make();
+        for eu in [eu, mate] {
+            let vu = b.edgeuse(eu).unwrap().vertexuse.unwrap();
+            let gap = &mut b.vertexuse_mut(vu).unwrap().vertex_face_gap;
+            gap.vertexuse = Some(vu);
+            gap.gap_3d = 1.0;
+        }
+        b
+    };
+    // Building the missing trim replaces these gaps before the tolerance pass.
+    let want = full(&stale);
+    assert!(
+        want.is_empty(),
+        "the trim must clear the stale gaps: {want:?}"
+    );
+    assert_eq!(on(&mut k, &stale), want);
+}
+
 /// Moves vertex `v` of `b` by `dx` along x as a modelling step does (`SetPoint`), which
 /// resets the gaps its uses cached; writing the point alone would leave the check reading
 /// the gaps measured before the move.
@@ -326,6 +452,217 @@ fn moving_one_hole_leaves_the_other_vertices_clean() {
     assert_eq!(on(&mut k, &moved), want);
     let [_, _, vertices] = k.check_memo.borrow().last_clean();
     assert!(vertices > 0, "no vertex was clean");
+}
+
+/// A plate checked clean, then the same plate with one hole moved: the edges whose tests read
+/// nothing the move changed (the other holes' rims and seams and the outer edges) stay clean,
+/// though the top and bottom faces they run along have a moved loop. An edge's tests read of
+/// each of its faces only the surface, tolerance and domain, and the edge use's own trim.
+#[test]
+fn moving_one_hole_leaves_the_other_edges_clean() {
+    let mut k = Kernel::default();
+    assert!(on(&mut k, &|| plate(2)).is_empty());
+    let moved = || plate_with_first_hole_moved(2, 1.0);
+    assert!(on(&mut k, &moved).is_empty());
+    let [_, edges, _] = k.check_memo.borrow().last_clean();
+    // the moved hole's edges: its two rims and its seam, every vertex 3 from its new centre
+    let b = moved();
+    let at_moved_hole = |e: solidcore::topology::EdgeId| {
+        b.edge(e).unwrap().vertices.iter().all(|&v| {
+            let p = b.vertex(v).unwrap().point;
+            let (dx, dy) = (p.x - 11.0, p.y - 10.0);
+            (dx * dx + dy * dy - 9.0).abs() < 1e-6
+        })
+    };
+    let others = b.edge_list().iter().filter(|&&e| !at_moved_hole(e)).count();
+    assert_eq!(b.edge_list().len() - others, 3, "the moved hole's edges");
+    assert_eq!(edges, others, "edges clean after the move");
+}
+
+/// Two kernels sharing their memos (`Kernel::share_memos`), as an application's pools of
+/// kernels do when an operation runs on one kernel and the check of its result on another: a
+/// plate checked clean on the first leaves its neighbourhoods clean for the second, whose
+/// check of the same plate skips what the first kernel's own second check skips, and gives
+/// the full check's lines. A kernel that shares
+/// nothing finds nothing clean. The plate with a corner moved and a body tolerance of 1e-7
+/// ([`another_body_tolerance_is_tested_again`]) is then tested again on the second kernel and
+/// refused there as in full, though the first found the plate it looks like clean.
+#[test]
+fn a_kernel_sharing_memos_skips_what_another_found_clean_and_reports_the_same() {
+    let make = || plate(2);
+    let want = full(&make);
+    assert!(want.is_empty(), "the plate is valid: {want:?}");
+    let mut first = Kernel::default();
+    let mut second = Kernel::default();
+    second.share_memos(&first.shared_memos());
+    assert_eq!(on(&mut first, &make), want, "the first kernel");
+    assert_eq!(on(&mut second, &make), want, "the second kernel");
+    let shared = second.check_memo.borrow().last_clean();
+    assert_eq!(on(&mut first, &make), want, "the first kernel again");
+    let again = first.check_memo.borrow().last_clean();
+    assert_eq!(
+        shared, again,
+        "the second kernel skips what the first skips checking the plate again"
+    );
+    assert!(
+        shared.iter().all(|&n| n > 0),
+        "nothing was clean: {shared:?}"
+    );
+    let mut alone = Kernel::default();
+    assert_eq!(on(&mut alone, &make), want, "a kernel of its own");
+    assert_eq!(alone.check_memo.borrow().last_clean(), [0, 0, 0]);
+    let tight = || {
+        let mut b = plate(2);
+        let v = b.vertex_list()[0];
+        move_vertex(&mut b, v, 3e-4);
+        b.set_tolerance(1e-7);
+        b
+    };
+    let refused = full(&tight);
+    assert!(!refused.is_empty(), "the tight plate fails the full check");
+    assert_eq!(
+        on(&mut second, &tight),
+        refused,
+        "the tight plate on the second kernel"
+    );
+}
+
+/// A square tooth screw-swept two turns about z, as a modelled thread's or a coil's wall is
+/// made: its walls keep their sweep definition beside their nets.
+fn coil() -> Brep {
+    let rz = [(4.0, 0.0), (4.4, 0.0), (4.4, 0.4), (4.0, 0.4)];
+    let profile: Vec<Curve> = (0..4)
+        .map(|i| {
+            let ((ar, az), (br, bz)) = (rz[i], rz[(i + 1) % 4]);
+            Curve::from(
+                create_line_segment(Point3::new(ar, 0.0, az), Point3::new(br, 0.0, bz)).unwrap(),
+            )
+        })
+        .collect();
+    let mut k = Kernel::default();
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    screw_sweep(
+        &mut k,
+        &profile,
+        origin,
+        Vec3::new(0.0, 0.0, 1.0),
+        1.0,
+        2.0,
+        1e-4,
+    )
+    .unwrap()
+}
+
+/// A screw-swept body checked clean, then the same body again: every face, edge and vertex is
+/// clean the second time, its swept walls too, and the check says what the full check says.
+/// A wall's surface keeps its sweep definition, which had no content digest, so the walls and
+/// everything beside them were tested in full after every operation on a threaded body
+/// (#11615: each later hole 40 times slower on a plate with four modelled threads).
+#[test]
+fn a_screw_swept_wall_checked_clean_is_skipped_the_next_time() {
+    let b = coil();
+    let swept = b
+        .face_list()
+        .iter()
+        .filter(|&&f| {
+            solidcore::topology::face::p2::surface(&b, f)
+                .unwrap()
+                .is_some_and(|s| s.procedural_sweep().is_some())
+        })
+        .count();
+    assert!(swept > 0, "the coil has walls with a sweep definition");
+    let want = full(&coil);
+    assert!(want.is_empty(), "the coil is valid: {want:?}");
+    let mut k = Kernel::default();
+    assert_eq!(on(&mut k, &coil), want, "first check");
+    assert_eq!(on(&mut k, &coil), want, "second check");
+    let clean = k.check_memo.borrow().last_clean();
+    let all = [
+        b.face_list().len(),
+        b.edge_list().len(),
+        b.vertex_list().len(),
+    ];
+    assert_eq!(
+        clean, all,
+        "faces, edges and vertices clean the second time"
+    );
+}
+
+/// The check lines at `level` of a fresh body from `make`: in full (memo off) when `k` is
+/// `None`, else on `k` with its memo.
+fn at(k: Option<&mut Kernel>, make: &dyn Fn() -> Brep, level: CheckLevel) -> Vec<String> {
+    let mut b = make();
+    let out = match k {
+        Some(k) => check_brep(k, &mut b, level),
+        None => check_brep_full(&mut Kernel::default(), &mut b, level, ValidityScope::Body),
+    };
+    match out {
+        Ok(check) => check.lines(),
+        Err(e) => vec![format!("error: {e}")],
+    }
+}
+
+/// A level-2 check that passes leaves the body clean for a level-0 check (every level-0 test
+/// runs at level 2 with the same predicate), which then reports what the full level-0 check
+/// reports and skips every face, edge and vertex; a level-0 pass leaves nothing clean for
+/// level 2, whose tests are more.
+#[test]
+fn a_level_2_pass_is_clean_at_level_0_and_not_the_other_way() {
+    let make = || plate(3);
+    let b = make();
+    let all = [
+        b.face_list().len(),
+        b.edge_list().len(),
+        b.vertex_list().len(),
+    ];
+    let want0 = at(None, &make, CheckLevel::Level0);
+    let want2 = at(None, &make, CheckLevel::Level2);
+    assert!(want2.is_empty(), "the plate is valid: {want2:?}");
+    let mut k = Kernel::default();
+    assert_eq!(at(Some(&mut k), &make, CheckLevel::Level2), want2);
+    assert_eq!(at(Some(&mut k), &make, CheckLevel::Level0), want0);
+    assert_eq!(
+        k.check_memo.borrow().last_clean(),
+        all,
+        "level 0 after level 2"
+    );
+
+    let mut k = Kernel::default();
+    assert_eq!(at(Some(&mut k), &make, CheckLevel::Level0), want0);
+    assert_eq!(at(Some(&mut k), &make, CheckLevel::Level2), want2);
+    assert_eq!(
+        k.check_memo.borrow().last_clean(),
+        [0, 0, 0],
+        "level 2 after level 0"
+    );
+}
+
+/// Every vendored body checked at level 2 and then at level 0 on one kernel reports at level 0
+/// what the full level-0 check reports.
+#[test]
+fn every_vendored_body_checks_the_same_at_level_0_after_level_2() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut read = 0;
+    for dir in [root.join("tests/data"), root.join("../../fixtures")] {
+        for path in smb_files(&dir) {
+            let bytes = std::fs::read(&path).unwrap();
+            if read_smb(bytes.clone()).is_none() {
+                continue;
+            }
+            read += 1;
+            let make = || read_smb(bytes.clone()).unwrap();
+            let want = at(None, &make, CheckLevel::Level0);
+            let mut k = Kernel::default();
+            let _ = at(Some(&mut k), &make, CheckLevel::Level2);
+            assert_eq!(
+                at(Some(&mut k), &make, CheckLevel::Level0),
+                want,
+                "{}",
+                path.display()
+            );
+        }
+    }
+    assert!(read >= 20, "only {read} bodies read");
 }
 
 #[test]

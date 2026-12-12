@@ -38,7 +38,7 @@ impl eframe::App for Preview {
         ui.painter().rect_filled(ui.max_rect(), 0.0, ui.visuals().panel_fill);
         ui.add_space(t.space_12);
         ui.horizontal(|ui| {
-            ui_kit::checkbox(ui, solidcraft_ui_text::tr("ui.weld.preview.dark"), &mut self.dark);
+            ui_kit::checkbox(ui, solidcraft_ui_egui::tr!("ui.weld.preview.dark"), &mut self.dark);
             ui_kit::text(ui, &solidcraft_ui_text::format("ui.weld.preview.event", &[("event", &format!("{:?}", self.last))]), ui_kit::Text::Inline);
         });
         let card_height = (ui.available_height() - t.space_12).max(0.0);
@@ -62,7 +62,7 @@ impl eframe::App for Preview {
 
 fn main() -> eframe::Result {
     solidcraft_ui_egui::i18n::install();
-    let title = solidcraft_ui_text::tr("ui.weld.preview.title");
+    let title = solidcraft_ui_egui::tr!("ui.weld.preview.title");
     eframe::run_native(
         title,
         eframe::NativeOptions {

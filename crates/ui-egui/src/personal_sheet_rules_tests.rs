@@ -267,7 +267,7 @@ fn saving_refuses_a_rule_the_design_could_not_use() {
 }
 
 fn personal_sheet_rules_prompt_open(h: &Harness) -> bool {
-    super::name_prompt_open(&h.ctx, h.app.dialog.as_ref())
+    super::name_prompt_open(h.app.dialog.as_ref())
 }
 
 #[test]

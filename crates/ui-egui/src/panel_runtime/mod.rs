@@ -9,7 +9,6 @@ mod specimen;
 
 pub use app::*;
 pub use fixtures::*;
-#[cfg(test)]
 pub(crate) use plugin::instance_for as plugin_instance;
 pub(crate) use plugin::queue_selection;
 pub(crate) use preferences::PanelLayoutSnapshot;
@@ -21,6 +20,7 @@ pub(crate) use production::apply_placement_command;
 pub(crate) use production::place_assistant;
 pub(crate) use production::refresh_production;
 pub(crate) use production::register_content_focus;
+pub(crate) use production::reopen_history_panel;
 pub(crate) use production::report_content_composer_height;
 pub(crate) use production::report_content_extent;
 pub(crate) use production::shared_content_composer_height;

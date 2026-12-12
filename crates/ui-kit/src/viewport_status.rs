@@ -60,6 +60,8 @@ pub struct StatusPresentation {
     pub summary_popup: Option<Id>,
     pub summary_members: Vec<String>,
     pub summary_suspended: bool,
+    /// Whether a command dialog was open last frame: only its start dismisses a popup (#25927).
+    pub dialog_open: bool,
 }
 
 impl StatusPresentation {
@@ -286,6 +288,12 @@ pub fn viewport_status_item(ui: &mut Ui, item: &StatusItem, state: &mut StatusPr
     (response.rect, action)
 }
 
+/// The width the row, or the folded summary, took when last drawn.
+pub fn viewport_status_width(ctx: &egui::Context, summary: bool) -> Option<f32> {
+    let id = Id::unique(if summary { "viewport_status_summary" } else { "viewport_status_row" });
+    ctx.memory(|memory| memory.area_rect(id)).map(|rect| rect.width())
+}
+
 /// One oldest-first row. Only actual pills claim input; empty viewport space stays free.
 pub fn viewport_status_row(
     ctx: &egui::Context,
@@ -428,7 +436,7 @@ pub fn viewport_status_summary(
                 let button_id = Some(response.id);
                 let summary_popup = Some(response.id.with("shared_menu"));
                 let menu = if response.clicked() || super::Menu::response_is_open(&response) {
-                    let mut entries = vec![super::Item::heading(solidcraft_ui_text::tr("ui.viewport_status_summary_heading"))];
+                    let mut entries = vec![super::Item::heading(solidcraft_ui_text::tr_by_id("ui.viewport_status_summary_heading"))];
                     for item in items {
                         let mut children = Vec::new();
                         if item.editable {
@@ -457,7 +465,8 @@ pub fn viewport_status_summary(
                     }
                     entries.push(super::Item::sep());
                     let mut clear =
-                        super::Item::action("viewport_status_clear_all", solidcraft_ui_text::tr("ui.viewport_status_summary_clear"), "").key("Esc");
+                        super::Item::action("viewport_status_clear_all", solidcraft_ui_text::tr_by_id("ui.viewport_status_summary_clear"), "")
+                            .key("Esc");
                     clear.params = Some(serde_json::json!({"kind":"clear_all"}));
                     entries.push(clear);
                     super::Menu::button_items_output(&response, &entries)

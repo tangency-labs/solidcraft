@@ -1,0 +1,55 @@
+{
+  "area": "booleans",
+  "bodies": {
+    "b36": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b37": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b37",
+        "b36"
+      ],
+      "op": "boolean",
+      "outputs": [
+        "b38"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    }
+  ],
+  "case": "19326-pattern-of-ring-in-pockets",
+  "expected": {
+    "body_count": 1,
+    "method": "Block 70x130x40 less three 20x110x38 pockets = 113200. Each ring adds (20*110 - 19.2*109.2)*1.2 = 124.032 inside a pocket; the seed and three copies of a 2x2 pattern give 113200 + 4*124.032 = 113696.128",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#19326"
+    ],
+    "tolerance": 1e-06,
+    "volume_mm3": 113696.128,
+    "what": "a 2x2 pattern of a ring joined and cut inside pockets: the ring holes cut from the pocketed block, where a face was made in a region not all of its mated edges border"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "19326-pattern-of-ring-in-pockets.bodies.json.gz",
+  "result": [
+    {
+      "body": "Block",
+      "made": "b38"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#19326"
+  ],
+  "ungraded": [],
+  "what": "the cut of a 2x2 rectangular pattern of a ring in pockets",
+  "why_not": []
+}
