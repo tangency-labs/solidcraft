@@ -1427,6 +1427,14 @@ pub fn hidden_lines_on(
         }
     }
     stats.phase_ms[1] = clock.lap();
+    // An arc seen edge-on turns back on screen where it passes from its near half to its far
+    // half: cut it there, so each half is classified on its own (#19078).
+    for t in &mut tracks {
+        if let Some(p) = scene.get(t.placement) {
+            let folds = fold_cuts(t.c3(), t.range, p, view);
+            t.splits.extend(folds);
+        }
+    }
     // 4. Classify pieces between splits.
     let classified = ctx.map(&tracks, 16, |t| classify_track(t, &ctx, &shadows))?;
     let mut lines = Vec::new();
@@ -1472,6 +1480,10 @@ pub fn hidden_lines_on(
             piece.geometry = geometry.into_iter().map(|g| shift_seg(g, shift)).collect();
             piece.accuracy = accuracy;
             piece.points = piece.points.iter().map(|q| shifted(*q)).collect();
+        }
+        // An exact circle or ellipse seen edge-on: one line on paper, drawn once (#19078).
+        if t.acc == CurveAccuracy::Analytic && !matches!(t.c3(), C3::Line { .. }) {
+            join_edge_on(l, 1e-7 + 1e-9 * scale);
         }
     }
     Ok(Drawing {
@@ -2100,6 +2112,40 @@ fn classify_track(t: &Track, ctx: &Ctx, shadows: &ShadowIndex) -> Result<Vec<Pie
     Ok(pieces)
 }
 
+/// Where an arc seen edge-on turns back on screen, inside `range`: at base + k pi, where its
+/// screen image `centre + U cos t + V sin t` along its line is furthest from the centre. None for
+/// anything else. The rotation alone: a far translation would round the directions.
+fn fold_cuts(c: &C3, range: [f64; 2], p: &Placement, view: &View) -> Vec<f64> {
+    let C3::Arc { x, y, r, .. } = c else {
+        return Vec::new();
+    };
+    let [rx, ry, rz] = p.rotation;
+    let lin = |w: Vec3| view.screen(rx * w.x + ry * w.y + rz * w.z);
+    let (u, v) = (lin(*x * r[0]), lin(*y * r[1]));
+    let long = if det::hypot(u[0], u[1]) >= det::hypot(v[0], v[1]) {
+        u
+    } else {
+        v
+    };
+    let len = det::hypot(long[0], long[1]);
+    let cross = (u[0] * v[1] - u[1] * v[0]).abs();
+    if !(len > 0. && cross <= 1e-12 * len * len) {
+        return Vec::new();
+    }
+    let along = |w: [f64; 2]| (w[0] * long[0] + w[1] * long[1]) / len;
+    let base = det::atan2(along(v), along(u));
+    let pi = std::f64::consts::PI;
+    let (lo, hi) = (range[0].min(range[1]), range[0].max(range[1]));
+    if !(lo.is_finite() && hi.is_finite()) || hi - lo > 4. * pi {
+        return Vec::new();
+    }
+    let first = ((lo - base) / pi).ceil();
+    (0..6)
+        .map(|k| base + (first + f64::from(k)) * pi)
+        .filter(|t| *t > lo && *t < hi)
+        .collect()
+}
+
 /// Cuts the hidden pieces of an arc seen edge-on where it turns back on screen and where the
 /// other run has an end. Two parts of the line it folds onto are then either the same place or
 /// apart, so `cover` can drop the second of a pair. Other pieces are returned as they are, and
@@ -2613,6 +2659,127 @@ fn widened(accuracy: CurveAccuracy, bound: f64) -> CurveAccuracy {
             max_sample_deviation_mm: max_sample_deviation_mm + bound,
         },
     }
+}
+
+/// A circle or ellipse seen edge-on is one straight line on paper, but its pieces come out of
+/// [`classify_track`] and [`cover`] as they lie along the curve: one each side of its seam, and
+/// the far half's pieces lying over the near half's (#19078). On paper a point of that line is the
+/// image of two points of the curve, and it is drawn as the more visible of them. So the line's
+/// uncovered pieces are laid on it as intervals, joined per visibility (Visible over Uncertain over
+/// Hidden, each less the ones above it), and drawn as one piece per run. Covered pieces stay as
+/// they are; a line that is not one straight line of uncovered segments is left alone.
+fn join_edge_on(line: &mut Line, tol: f64) {
+    type Span<'a> = (f64, f64, &'a Piece);
+    // Each visibility's union, runs closer than `tol` joined, each run with the piece that lies
+    // most along it (whose other fields it keeps).
+    fn union<'a>(mut list: Vec<Span<'a>>, tol: f64) -> Vec<Span<'a>> {
+        list.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut out: Vec<(f64, f64, &'a Piece, f64)> = Vec::new();
+        for (lo, hi, piece) in list {
+            match out.last_mut() {
+                Some(run) if lo <= run.1 + tol => {
+                    if hi - lo > run.3 {
+                        run.2 = piece;
+                        run.3 = hi - lo;
+                    }
+                    run.1 = run.1.max(hi);
+                }
+                _ => out.push((lo, hi, piece, hi - lo)),
+            }
+        }
+        out.into_iter()
+            .map(|(lo, hi, piece, _)| (lo, hi, piece))
+            .collect()
+    }
+    // `runs` less every run of `above`, parts no longer than `tol` dropped.
+    fn less<'a>(runs: Vec<Span<'a>>, above: &[Span<'_>], tol: f64) -> Vec<Span<'a>> {
+        let mut out = Vec::new();
+        for (lo, hi, piece) in runs {
+            let mut rest = vec![(lo, hi)];
+            for &(alo, ahi, _) in above {
+                rest = rest
+                    .into_iter()
+                    .flat_map(|(l, h)| {
+                        if ahi <= l || alo >= h {
+                            vec![(l, h)]
+                        } else {
+                            vec![(l, alo.max(l)), (ahi.min(h), h)]
+                        }
+                    })
+                    .filter(|(l, h)| h - l > tol)
+                    .collect();
+            }
+            out.extend(rest.into_iter().map(|(l, h)| (l, h, piece)));
+        }
+        out
+    }
+    let segment = |piece: &Piece| match piece.geometry.as_slice() {
+        [Seg2::Line { a, b }] => Some((*a, *b)),
+        _ => None,
+    };
+    // The uncovered pieces with their segments; any other shape leaves the line as it is.
+    let mut open: Vec<(&Piece, Vec2, Vec2)> = Vec::new();
+    for piece in line.pieces.iter().filter(|p| !p.covered) {
+        let Some((a, b)) = segment(piece) else {
+            return;
+        };
+        open.push((piece, a, b));
+    }
+    if open.len() < 2 {
+        return;
+    }
+    // The line they lie on: through the longest segment.
+    let len = |a: Vec2, b: Vec2| det::hypot(b.x - a.x, b.y - a.y);
+    let Some(&(_, a, b)) = open
+        .iter()
+        .max_by(|x, y| len(x.1, x.2).total_cmp(&len(y.1, y.2)))
+    else {
+        return;
+    };
+    let length = len(a, b);
+    if !(length > tol) {
+        return;
+    }
+    let dir = Vec2::new((b.x - a.x) / length, (b.y - a.y) / length);
+    let along = |q: Vec2| (q.x - a.x) * dir.x + (q.y - a.y) * dir.y;
+    let off = |q: Vec2| ((q.x - a.x) * dir.y - (q.y - a.y) * dir.x).abs();
+    let (mut visible, mut uncertain, mut hidden) = (Vec::new(), Vec::new(), Vec::new());
+    for &(piece, p, q) in &open {
+        if off(p) > tol || off(q) > tol {
+            return;
+        }
+        let (s0, s1) = (along(p), along(q));
+        let span = (s0.min(s1), s0.max(s1), piece);
+        match piece.visibility {
+            Visibility::Visible => visible.push(span),
+            Visibility::Uncertain => uncertain.push(span),
+            Visibility::Hidden => hidden.push(span),
+        }
+    }
+    let visible = union(visible, tol);
+    let uncertain = less(union(uncertain, tol), &visible, tol);
+    let mut above = visible.clone();
+    above.extend(uncertain.iter().copied());
+    let hidden = less(union(hidden, tol), &above, tol);
+    let at = |s: f64| Vec2::new(a.x + dir.x * s, a.y + dir.y * s);
+    let mut pieces: Vec<Piece> = line.pieces.iter().filter(|p| p.covered).cloned().collect();
+    pieces.extend(
+        visible
+            .into_iter()
+            .chain(uncertain)
+            .chain(hidden)
+            .map(|(lo, hi, piece)| {
+                let (p, q) = (at(lo), at(hi));
+                Piece {
+                    geometry: vec![Seg2::Line { a: p, b: q }],
+                    points: vec![[p.x, p.y], [q.x, q.y]],
+                    sag: 0.,
+                    ..piece.clone()
+                }
+            }),
+    );
+    pieces.sort_by(|x, y| x.t[0].total_cmp(&y.t[0]));
+    line.pieces = pieces;
 }
 
 /// A piece's screen geometry: a line for a straight source, exact conic arcs for a circle or
