@@ -1,0 +1,1 @@
+offset: modeled external threads build when their selected side faces move together (#27927)

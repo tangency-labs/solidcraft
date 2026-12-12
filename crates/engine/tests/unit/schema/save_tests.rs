@@ -10,7 +10,8 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    let keys = ["cache", "cache_level", "compression", "format", "linked_bodies", "overwrite", "path", "preview", "sign", "signing_key"];
+    let keys =
+        ["also_export", "cache", "cache_level", "compression", "format", "linked_bodies", "overwrite", "path", "preview", "sign", "signing_key"];
     assert_keys(input_schema_for::<SaveParams>(), &keys);
     assert_keys(input_schema_for::<SaveAsParams>(), &keys);
 }
@@ -161,7 +162,7 @@ fn save_replies_match_the_output_schema() {
     assert!(first["bytes"].as_u64().is_some_and(|b| b > 0) && first["name"] == "part", "{first}");
     let mut keys: Vec<_> = first.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
     keys.sort();
-    assert_eq!(keys, ["bytes", "name", "path"], "{first}");
+    assert_eq!(keys, ["bytes", "name", "path", "print_faces_left_out"], "{first}");
     matches("file.save_as", &first);
     matches("file.save", &run("file.save", json!({})));
     matches("file.save", &run("file.save", json!({"path": null, "format": null})));
@@ -220,14 +221,16 @@ fn a_newer_files_reply_matches_the_output_schema() {
         cache_not_saved: None,
         warnings: Some(vec!["Not kept: x. The previous file is `a.sc.bak`.".into()]),
         link_warning: None,
+        print_faces_left_out: Vec::new(),
         not_kept: Some(vec!["x".into()]),
         param_warnings: Vec::new(),
         signature: None,
+        also_exported: None,
     })
     .unwrap_or_default();
     assert_eq!(
         lost,
-        json!({"path": "a.sc", "bytes": 3, "name": "a", "kept_format": "solidcraft/99", "warnings": ["Not kept: x. The previous file is `a.sc.bak`."], "not_kept": ["x"]})
+        json!({"path": "a.sc", "bytes": 3, "name": "a", "kept_format": "solidcraft/99", "warnings": ["Not kept: x. The previous file is `a.sc.bak`."], "print_faces_left_out": [], "not_kept": ["x"]})
     );
     matches("file.save", &lost);
     let _ = std::fs::remove_dir_all(&dir);
@@ -255,7 +258,7 @@ fn an_incomplete_link_check_reply_matches_the_output_schema() {
 /// is written unsigned and the warning says signing is only available from the app's Save (#18686).
 #[test]
 fn a_script_or_agent_cannot_sign_a_save() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
     let path = std::env::temp_dir().join(format!("solidcraft-script-sign-{}.sc", std::process::id()));
     let saved = s.execute("file.save", &json!({"path": path, "sign": true})).expect("the save is written, unsigned");
@@ -276,7 +279,7 @@ fn a_script_or_agent_cannot_sign_a_save() {
 #[test]
 fn cache_level_sets_how_hard_one_save_compresses_the_saved_model() {
     let dir = folder("cache-level");
-    let mut s = Session::default();
+    let mut s = crate::session();
     for i in 0..12 {
         s.execute("solid.box", &json!({"length": 10 + i, "width": 20, "height": 5, "corner": [40 * i, 0, 0], "operation": "new"}))
             .unwrap_or_else(|e| panic!("{e}"));
@@ -295,7 +298,7 @@ fn cache_level_sets_how_hard_one_save_compresses_the_saved_model() {
         let reply = s.execute("file.save_as", &json!({"path": path, "cache_level": level})).unwrap_or_else(|e| panic!("{e}"));
         let mut keys: Vec<_> = reply.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
         keys.sort();
-        assert_eq!(keys, ["bytes", "name", "path"], "{reply}");
+        assert_eq!(keys, ["bytes", "name", "path", "print_faces_left_out"], "{reply}");
         sizes.push(saved_model(&s, &path));
     }
     assert!(sizes[0] > sizes[1] && sizes[1] >= sizes[2], "{sizes:?}");

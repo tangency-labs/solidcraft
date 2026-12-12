@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, PI};
 
@@ -27,7 +28,7 @@ impl Lcg {
 }
 
 thread_local! {
-    static ID_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static ID_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A linear search of a sketch's points, curves or pattern relations on this thread (a call of
@@ -43,6 +44,29 @@ thread_local! {
 /// A search of every id in a sketch (is this id taken?) on this thread.
 pub(crate) fn count_id_scan() {
     ID_SCANS.with(|c| c.set(c.get() + 1));
+}
+
+/// The searches of every id counted on this thread since the last call.
+pub(crate) fn take_id_scans() -> usize {
+    ID_SCANS.with(|c| c.replace(0))
+}
+
+thread_local! {
+    static CHAIN_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A curve `Sketch::chain` looks at as a neighbour of the curve it reached, on this thread.
+pub(crate) fn count_chain_candidate() {
+    CHAIN_CANDIDATES.with(|c| c.set(c.get() + 1));
+}
+
+thread_local! {
+    static CONSTRAINT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A search of every constraint in a sketch (`same_constraint`) on this thread.
+pub(crate) fn count_constraint_scan() {
+    CONSTRAINT_SCANS.with(|c| c.set(c.get() + 1));
 }
 
 /// Run `f` with the constructive seed on or off, without the seed-on/seed-off comparison (for
@@ -576,6 +600,137 @@ fn a_tangent_to_an_ellipse_or_a_conic_touches_and_never_crosses() {
     }
 }
 
+/// The unit tangent of free-form curve `c` where its exact pieces pass nearest `q`, and the gap
+/// to it.
+fn tangent_nearest(sk: &Sketch, c: usize, q: Vec2) -> (Vec2, f64) {
+    let mut best = (Vec2::X, f64::INFINITY);
+    for seg in sk.exact_segs(c).unwrap() {
+        let t = seg.closest_param(q);
+        let gap = q.dist(seg.point_at(t));
+        if gap < best.1 {
+            best = (seg.derivative(t).normalized().unwrap(), gap);
+        }
+    }
+    best
+}
+
+/// The unit tangent of the rational cubic Bézier `ctrl` (weights `w`) where it passes nearest `q`,
+/// and the gap to it: sampled from its definition, the tangent by a central difference.
+fn rational_bezier_tangent_nearest(ctrl: [Vec2; 4], w: [f64; 4], q: Vec2) -> (Vec2, f64) {
+    let at = |t: f64| {
+        let u = 1.0 - t;
+        let b = [u * u * u, 3.0 * t * u * u, 3.0 * t * t * u, t * t * t];
+        let den: f64 = (0..4).map(|i| b[i] * w[i]).sum();
+        (0..4).fold(Vec2::ZERO, |sum, i| sum + ctrl[i] * (b[i] * w[i] / den))
+    };
+    let gap = |t: f64| q.dist(at(t));
+    let n = 10_000;
+    let i = (0..=n).min_by(|i, j| gap(*i as f64 / n as f64).total_cmp(&gap(*j as f64 / n as f64))).unwrap();
+    // Narrow the nearest sample down by thirds.
+    let (mut lo, mut hi) = ((i as f64 - 1.0) / n as f64, (i as f64 + 1.0) / n as f64);
+    for _ in 0..100 {
+        let (m1, m2) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+        if gap(m1) < gap(m2) { hi = m2 } else { lo = m1 }
+    }
+    let t = 0.5 * (lo + hi);
+    ((at(t + 1e-6) - at(t - 1e-6)).normalized().unwrap(), gap(t))
+}
+
+/// A fixed spline (fit, control, closed control or weighted), conic or ellipse, a line whose end is
+/// held on it partway along, as the end-tangent command leaves them: a Tangent then turns the line
+/// along the curve at that end. An open spline was read at its first point instead, a closed
+/// control spline and a conic not at all, and an ellipse along a chord of its display polyline
+/// (0.9° off here), so the line stayed across the curve and the solve said it was tangent.
+#[test]
+fn a_line_end_held_on_a_spline_conic_or_ellipse_is_tangent_there() {
+    use ConstraintKind::*;
+    for kind in ["fit spline", "control spline", "closed control spline", "weighted spline", "conic", "ellipse"] {
+        let mut sk = Sketch::new();
+        let points = |sk: &mut Sketch, at: &[Vec2]| at.iter().map(|p| sk.add_point(*p, None).unwrap()).collect::<Vec<_>>();
+        let c = match kind {
+            "conic" => {
+                let [a, apex, b] = points(&mut sk, &[v(0.0, 0.0), v(10.0, 20.0), v(20.0, 0.0)])[..] else { panic!("three points") };
+                sk.add_curve(CurveKind::Conic { a, b, apex, rho: 0.5 }, None).unwrap()
+            }
+            "ellipse" => {
+                let [c, m] = points(&mut sk, &[v(10.0, 0.0), v(22.0, 0.0)])[..] else { panic!("two points") };
+                sk.add_curve(CurveKind::Ellipse { c, m, r: 10.0 }, None).unwrap()
+            }
+            _ => {
+                let (control, periodic) = (kind != "fit spline", kind == "closed control spline");
+                let at: &[Vec2] = match kind {
+                    "fit spline" => &[v(0.0, 0.0), v(10.0, 10.0), v(20.0, 0.0)],
+                    "control spline" | "weighted spline" => &[v(0.0, 0.0), v(5.0, 15.0), v(15.0, 15.0), v(20.0, 0.0)],
+                    _ => &[v(0.0, 0.0), v(5.0, 15.0), v(15.0, 15.0), v(20.0, 0.0), v(10.0, -8.0)],
+                };
+                let pts = points(&mut sk, at);
+                // Unequal weights on a cubic: a rational curve with no exact Bézier or conic pieces.
+                let nurbs = (kind == "weighted spline")
+                    .then(|| Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: vec![1.0, 2.0, 1.0, 1.0] });
+                sk.add_curve(CurveKind::Spline { pts, control, degree: 3, periodic, nurbs, handles: Vec::new() }, None).unwrap()
+            }
+        };
+        for p in &mut sk.points {
+            p.fixed = true;
+        }
+        let l = sk.add_line(v(-5.0, 25.0), v(8.0, 9.5), None, None, None).unwrap();
+        let (_, end) = sk.curves[l].kind.ends().unwrap();
+        sk.add_constraint(PointOnCurve { p: end, c }, None).unwrap();
+        let on = solve(&mut sk);
+        assert!(on.ok(), "{kind}: {on:?}");
+        sk.add_constraint(Tangent { a: l, b: c }, None).unwrap();
+        let rep = solve(&mut sk);
+        assert!(rep.ok(), "{kind}: {rep:?}");
+        assert_eq!(rep.dof + 1, on.dof, "{kind}: the tangent takes one freedom");
+        let (a, b) = line_pts(&sk, l);
+        let (along, gap) = if kind == "weighted spline" {
+            let CurveKind::Spline { ref pts, .. } = sk.curves[c].kind else { panic!("a spline") };
+            let ctrl = [0, 1, 2, 3].map(|i| sk.points[pts[i]].pos);
+            rational_bezier_tangent_nearest(ctrl, [1.0, 2.0, 1.0, 1.0], b)
+        } else {
+            tangent_nearest(&sk, c, b)
+        };
+        let sine = (b - a).normalized().unwrap().cross(along);
+        assert!(gap < 1e-6, "{kind}: the end is {gap} off the curve");
+        assert!(sine.abs() < 1e-6, "{kind}: the line crosses the curve at its end (sine {sine})");
+    }
+}
+
+/// Two fit splines whose ends are joined by Coincident (not one shared point), the second drawn
+/// from its far end: a Tangent lines them up at the joint. It compared the first spline's end
+/// with the second's start, a whole spline away.
+#[test]
+fn splines_joined_by_coincident_ends_are_tangent_at_the_joint() {
+    use ConstraintKind::*;
+    for reversed in [false, true] {
+        let mut sk = Sketch::new();
+        let spline = |sk: &mut Sketch, at: &[Vec2]| {
+            let pts: Vec<usize> = at.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+            let ends = (pts[0], pts[pts.len() - 1]);
+            (
+                sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap(),
+                ends,
+            )
+        };
+        let (a, (_, a_end)) = spline(&mut sk, &[v(0.0, 0.0), v(10.0, 8.0), v(20.0, 0.0)]);
+        for p in &mut sk.points {
+            p.fixed = true;
+        }
+        let mut second = vec![v(20.5, 0.5), v(30.0, 10.0), v(40.0, -5.0)];
+        if reversed {
+            second.reverse();
+        }
+        let (b, (b_start, b_end)) = spline(&mut sk, &second);
+        sk.add_constraint(Coincident { p: a_end, q: if reversed { b_end } else { b_start } }, None).unwrap();
+        sk.add_constraint(Tangent { a, b }, None).unwrap();
+        let rep = solve(&mut sk);
+        assert!(rep.ok(), "reversed {reversed}: {rep:?}");
+        let joint = sk.points[a_end].pos;
+        let sine = tangent_nearest(&sk, a, joint).0.cross(tangent_nearest(&sk, b, joint).0);
+        assert!(sine.abs() < 1e-6, "reversed {reversed}: the splines meet at an angle (sine {sine})");
+    }
+}
+
 #[test]
 fn line_tangent_to_circle_and_angles() {
     let mut sk = Sketch::new();
@@ -764,7 +919,7 @@ fn profiles_join_unconstrained_nearby_line_arc_endpoints() {
     let mut sk = Sketch::new();
     let bottom_left = sk.add_point(v(0.0, 0.0), None).unwrap();
     let bottom_right = sk.add_point(v(20.0, 0.0), None).unwrap();
-    let arc_start = sk.add_point(v(20.00004, 5.0 - (25.0_f64 - 0.00004_f64.powi(2)).sqrt()), None).unwrap();
+    let arc_start = sk.add_point(v(20.00004, 5.0 - (25.0_f64 - 0.00004_f64.det_powi(2)).sqrt()), None).unwrap();
     let center = sk.add_point(v(20.0, 5.0), None).unwrap();
     let top_right = sk.add_point(v(20.0, 10.0), None).unwrap();
     let top_left = sk.add_point(v(0.0, 10.0), None).unwrap();
@@ -821,7 +976,7 @@ fn profiles_ignore_near_zero_arcs_left_by_a_split_at_a_touching_line() {
 /// by `lift`.
 fn tangent_joint_end_plate(lift: f64) -> Sketch {
     let mut sk = Sketch::new();
-    let knee = (50.0_f64.powi(2) - 11.125_f64.powi(2)).sqrt();
+    let knee = (50.0_f64.det_powi(2) - 11.125_f64.det_powi(2)).sqrt();
     let mut point = |x: f64, y: f64| sk.add_point(v(x, y), None).unwrap();
     let top_left = point(-14.0, 90.0);
     let top_right = point(14.0, 90.0);
@@ -858,7 +1013,7 @@ fn profiles_join_line_and_arc_ends_that_lie_on_each_other_at_a_tangent_joint() {
     assert_eq!(profiles[0].outer_curves.len(), 10, "{:?}", profiles[0].outer_curves);
     // The polygon through the corners, plus the segment the 50 mm arc adds, less the quarter
     // disc's segment the 25 mm arc takes away.
-    let knee = (50.0_f64.powi(2) - 11.125_f64.powi(2)).sqrt();
+    let knee = (50.0_f64.det_powi(2) - 11.125_f64.det_powi(2)).sqrt();
     let corners = [
         (25.0, -11.125),
         (90.0, -11.125),
@@ -875,8 +1030,8 @@ fn profiles_join_line_and_arc_ends_that_lie_on_each_other_at_a_tangent_joint() {
         let ((x0, y0), (x1, y1)) = (corners[i], corners[(i + 1) % corners.len()]);
         x0 * y1 - x1 * y0
     });
-    let segment = |r: f64, sweep: f64| r * r / 2.0 * (sweep - sweep.sin());
-    let area = polygon.sum::<f64>() / 2.0 + segment(50.0, 48.0_f64.atan2(14.0) - 11.125_f64.atan2(knee)) - segment(25.0, FRAC_PI_2);
+    let segment = |r: f64, sweep: f64| r * r / 2.0 * (sweep - sweep.det_sin());
+    let area = polygon.sum::<f64>() / 2.0 + segment(50.0, 48.0_f64.det_atan2(14.0) - 11.125_f64.det_atan2(knee)) - segment(25.0, FRAC_PI_2);
     assert!((profiles[0].area - area).abs() < 1e-6, "{} vs {area}", profiles[0].area);
 
     // Raised 1e-5 mm, the line's end is off the arc's circle and the arc's end off the line:
@@ -959,11 +1114,11 @@ fn profiles_split_at_crossings_and_touch_points() {
 fn close_parallel_chords_split_a_circle_into_three_profiles() {
     let radius: f64 = 10.0;
     let half_width: f64 = 0.0001;
-    let strip = 2.0 * (radius * radius * (half_width / radius).asin() + half_width * (radius * radius - half_width * half_width).sqrt());
+    let strip = 2.0 * (radius * radius * (half_width / radius).det_asin() + half_width * (radius * radius - half_width * half_width).sqrt());
     let cap = (PI * radius * radius - strip) / 2.0;
 
     for angle in [0.0, PI / 4.0, PI / 2.0] {
-        let along = v(angle.cos(), angle.sin());
+        let along = v(angle.det_cos(), angle.det_sin());
         let across = along.perp();
         let on_circle = (radius * radius - half_width * half_width).sqrt();
         for ends in [[13.0, 13.0], [on_circle, 13.0], [on_circle, on_circle]] {
@@ -1007,7 +1162,7 @@ fn chords_crossing_just_outside_a_circle_keep_its_three_regions() {
     assert!(outside[0].area > 0.0 && outside[0].area < 2.0 * gap * gap, "{}", outside[0].area);
     let disc = PI * radius * radius;
     let d = x / 2.0_f64.sqrt();
-    let cap = radius * radius * (d / radius).acos() - d * (radius * radius - d * d).sqrt();
+    let cap = radius * radius * (d / radius).det_acos() - d * (radius * radius - d * d).sqrt();
     let mut areas: Vec<_> = inside.iter().map(|profile| profile.area).collect();
     assert!((areas.iter().sum::<f64>() - disc).abs() < 1e-8, "{areas:?}");
     areas.sort_by(f64::total_cmp);
@@ -1045,8 +1200,8 @@ fn solver_tangencies_split_profiles() {
         let ps = find_profiles(&b);
         // The band: the trapezoid between the tangent points less the circular segments the
         // circles take from it (as exact sums: the hull less the two discs).
-        let alpha = ((r1 - r2) / d).asin();
-        let tangent_len = (d * d - (r1 - r2).powi(2)).sqrt();
+        let alpha = ((r1 - r2) / d).det_asin();
+        let tangent_len = (d * d - (r1 - r2).det_powi(2)).sqrt();
         let hull = r1 * r1 * (PI / 2.0 + alpha) + r2 * r2 * (PI / 2.0 - alpha) + (r1 + r2) * tangent_len;
         let total: f64 = ps.iter().map(|p| p.area).sum();
         assert_eq!(ps.len(), 3, "r {r1}, {r2}: {:?}", ps.iter().map(|p| p.area).collect::<Vec<_>>());
@@ -1113,6 +1268,95 @@ fn open_line_preserves_whole_boundary_only_when_it_does_not_divide_the_region() 
 fn reference_line(sk: &mut Sketch, a: Vec2, b: Vec2) -> usize {
     let link = sk.add_link(LinkKind::Project, LinkSource::SketchCurve { sketch: 1, curve: "edge".into() }, &[LinkGeom::Line(a, b)]).unwrap();
     sk.link_curves(&link)[0]
+}
+
+/// #28810: Sketch 6's right side, dragged onto projected edges that are straight conics.
+/// The outline around (80, 80) is one of the eight closed areas. It has to stay one after the
+/// side lies on those conics, including a hair off them (the overlap tolerance). A conic that
+/// actually bows off its chord still bounds the thin region under it.
+#[test]
+fn a_side_on_projected_straight_conics_keeps_the_outline() {
+    let probe = v(80.0, 80.0);
+    let open = issue_28810_sketch(None);
+    assert!(find_profiles(&open).iter().any(|p| p.area > 1.0 && p.contains(probe)), "the outline is missing before the drag");
+    for x in [96.0, 96.0 + 5e-6, 96.0 - 1e-6] {
+        let on_guide = issue_28810_sketch(Some(x));
+        let ps = find_profiles(&on_guide);
+        assert!(
+            ps.iter().any(|p| p.area > 1.0 && p.contains(probe)),
+            "side at x = {x}: the outline around (80, 80) disappeared ({})",
+            ps.iter().filter(|p| p.area > 1.0).count()
+        );
+    }
+
+    // Height 8e-6, the flat cubic's bow: the strip between the conic and its chord is a region.
+    let s = 8e-6;
+    let mut sk = Sketch::new();
+    let (a, b) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(10.0, 0.0), None).unwrap());
+    let apex = sk.add_point(v(5.0, s), None).unwrap();
+    sk.add_curve(CurveKind::Conic { a, b, apex, rho: 0.5 }, None).unwrap();
+    sk.add_line_pts(b, a, None).unwrap();
+    let ps = find_profiles(&sk);
+    assert_eq!(ps.len(), 1, "bowed conic: {:?}", ps.iter().map(|p| p.area).collect::<Vec<_>>());
+    // A rational quadratic at rho 0.5 reaches 1/2 of the apex height. Area is (2/3)*chord*that height.
+    assert!((ps[0].area - 2.0 / 3.0 * 10.0 * (s / 2.0)).abs() < 1e-9, "{}", ps[0].area);
+}
+
+/// Sketch 6 of #28810. `side_x` moves the right side onto the projected conics.
+fn issue_28810_sketch(side_x: Option<f64>) -> Sketch {
+    let mut xy = [
+        (94.261_817_958_559_1, 99.75620047360972),
+        (65.71120439569525, 135.2276132519692),
+        (69.18120075741885, 130.9164739128762),
+        (127.3923052212402, 177.7700559515196),
+        (73.07623493730576, 134.0515510630456),
+        (84.362_512_678_102_1, 120.0294280156036),
+        (57.09727341915589, 98.08388796412504),
+        (45.81099567824082, 112.1060110116835),
+        (78.09235837765966, 127.8194963752936),
+        (50.8271191187056, 105.8739563238076),
+        (65.71120439569526, 66.39144013348675),
+        (94.26181795855891, 66.39144013348675),
+        (96.00000000020866, 42.63932022526002),
+        (96.00000000004019, 66.66858199919234),
+        (96.00000000002659, 45.04821619181202),
+        (96.00000000023685, 87.4845057515612),
+        (96.00000000005379, 88.28894780657266),
+        (96.00000000041992, 65.00000000000003),
+        (96.00000000041992, 86.68006369654974),
+        (96.00000000041992, 65.00000000000001),
+        (96.00000000025092, 42.63932022520549),
+        (96.00000000041992, 44.87538820251668),
+    ];
+    if let Some(x) = side_x {
+        xy[0].0 = x;
+        xy[11].0 = x;
+    }
+    let mut sk = Sketch::new();
+    let mut id = vec![0usize];
+    for (x, y) in xy {
+        id.push(sk.add_point(v(x, y), None).unwrap());
+    }
+    let line = |sk: &mut Sketch, a: usize, b: usize, center: bool| {
+        let c = sk.add_line_pts(id[a], id[b], None).unwrap();
+        sk.curves[c].centerline = center;
+    };
+    line(&mut sk, 1, 2, false);
+    line(&mut sk, 3, 4, true);
+    line(&mut sk, 5, 6, false);
+    line(&mut sk, 6, 7, false);
+    line(&mut sk, 7, 8, false);
+    line(&mut sk, 8, 5, false);
+    line(&mut sk, 9, 10, false);
+    line(&mut sk, 11, 12, false);
+    line(&mut sk, 1, 12, false);
+    line(&mut sk, 11, 2, false);
+    for (a, apex, b, rho) in
+        [(13, 15, 14, 0.4186404614567351), (14, 17, 16, 0.4186404614567351), (16, 19, 18, 0.4186404614567351), (20, 22, 21, 0.4270509831238194)]
+    {
+        sk.add_curve(CurveKind::Conic { a: id[a], b: id[b], apex: id[apex], rho }, None).unwrap();
+    }
+    sk
 }
 
 /// #635: a side constrained onto a longer projected line lies on it only up to the solver's
@@ -1301,7 +1545,7 @@ fn near_overlaps_that_are_not_one_path_keep_their_regions() {
         let ps = find_profiles(&sk);
         let areas: Vec<f64> = ps.iter().map(|p| p.area).collect();
         assert_eq!(ps.len(), regions, "{d}: {areas:?}");
-        let lens = 2.0 * r * r * (d / (2.0 * r)).acos() - d / 2.0 * (4.0 * r * r - d * d).sqrt();
+        let lens = 2.0 * r * r * (d / (2.0 * r)).det_acos() - d / 2.0 * (4.0 * r * r - d * d).sqrt();
         let union = if regions == 1 { PI * r * r } else { 2.0 * PI * r * r - lens };
         assert!((areas.iter().sum::<f64>() - union).abs() < 1e-6, "{d}: {areas:?}");
         // Cut where they cross: no whole-circle identity.
@@ -1325,7 +1569,7 @@ fn curves_lying_on_one_another_do_not_chain_past_the_tolerance() {
     let (p0, p1) = (c + Vec2::from_angle(PI / 4.0) * r, c + Vec2::from_angle(3.0 * PI / 4.0) * r);
     sk.add_arc(c, p0, p1, [None, None, None], None).unwrap();
     let areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
-    let lens = 2.0 * r * r * (d / (2.0 * r)).acos() - d / 2.0 * (4.0 * r * r - d * d).sqrt();
+    let lens = 2.0 * r * r * (d / (2.0 * r)).det_acos() - d / 2.0 * (4.0 * r * r - d * d).sqrt();
     // The discs' union once, not each disc whole.
     assert!((areas.iter().sum::<f64>() - (2.0 * PI * r * r - lens)).abs() < 1e-6, "{areas:?}");
 
@@ -1366,7 +1610,7 @@ fn merging_adjacent_regions() {
 #[test]
 fn regions_sharing_an_arc_whose_tangent_end_is_split_merge_without_a_slit() {
     let delta: f64 = 5e-6; // radians on r 10: 5e-5 mm
-    let q = v(10.0 * delta.cos(), 10.0 * delta.sin());
+    let q = v(10.0 * delta.det_cos(), 10.0 * delta.det_sin());
     let quarter = cad_values::Region2 {
         outer: cad_values::Loop2 {
             segs: vec![
@@ -1995,7 +2239,7 @@ fn point_on_high_degree_control_spline_solves_accurately_across_open_periodic_an
     let ctrl: Vec<usize> = (0..28)
         .map(|i| {
             let x = i as f64 * 4.0;
-            let y = 12.0 * ((i as f64) * 0.45).sin();
+            let y = 12.0 * ((i as f64) * 0.45).det_sin();
             sk.add_point(v(x, y), None).unwrap()
         })
         .collect();
@@ -2005,7 +2249,7 @@ fn point_on_high_degree_control_spline_solves_accurately_across_open_periodic_an
     let mut constrained = Vec::new();
     for j in 0..10 {
         let x = 8.0 + j as f64 * 10.0;
-        let y = 12.0 * ((x / 4.0) * 0.45).sin() + if j % 2 == 0 { 1.5 } else { -1.5 };
+        let y = 12.0 * ((x / 4.0) * 0.45).det_sin() + if j % 2 == 0 { 1.5 } else { -1.5 };
         let p = sk.add_point(v(x, y), None).unwrap();
         sk.add_constraint(ConstraintKind::PointOnCurve { p, c: spline }, None).unwrap();
         constrained.push(p);
@@ -2032,8 +2276,8 @@ fn point_on_high_degree_control_spline_solves_accurately_across_open_periodic_an
     let loop_pts: Vec<usize> = (0..10)
         .map(|i| {
             let a = std::f64::consts::TAU * (i as f64) / 10.0;
-            let r = 20.0 + 3.0 * (2.0 * a).cos();
-            periodic_sk.add_point(v(r * a.cos(), r * a.sin()), None).unwrap()
+            let r = 20.0 + 3.0 * (2.0 * a).det_cos();
+            periodic_sk.add_point(v(r * a.det_cos(), r * a.det_sin()), None).unwrap()
         })
         .collect();
     let periodic_spline = periodic_sk
@@ -2257,7 +2501,7 @@ fn a_spline_keeps_its_joined_ends_and_closing_point() {
 #[test]
 fn profiles_line_passing_next_to_a_junction_splits_the_loop() {
     let o = v(0.0, 0.0);
-    let at = |r: f64, a: f64| v(r * a.cos(), r * a.sin());
+    let at = |r: f64, a: f64| v(r * a.det_cos(), r * a.det_sin());
     // A slot: half circles of radius 1 round (0, 0) and (-5, 0), joined by the lines y = 1 and
     // y = -1, which meet the arcs tangentially at (0, 1) and (0, -1).
     let mut sk = Sketch::new();
@@ -2651,9 +2895,9 @@ fn fit_splines_keep_their_spans_in_compact_control_form() {
                 .map(|i| {
                     if periodic {
                         let a = std::f64::consts::TAU * i as f64 / (count - 1) as f64;
-                        Vec2::new(10.0 * a.cos(), 7.0 * a.sin())
+                        Vec2::new(10.0 * a.det_cos(), 7.0 * a.det_sin())
                     } else {
-                        Vec2::new(0.01 * (i * i) as f64 + i as f64 * 0.1, (i as f64 * 0.37).sin() * 3.0)
+                        Vec2::new(0.01 * (i * i) as f64 + i as f64 * 0.1, (i as f64 * 0.37).det_sin() * 3.0)
                     }
                 })
                 .collect();
@@ -2803,7 +3047,7 @@ fn a_rational_cubic_raised_from_conics_is_its_conics() {
     // Every point of the spline lies on the ellipse.
     for k in 0..=40 {
         let q = nurbs.point(&ctrl, 3, k as f64 / 40.0).unwrap() - c;
-        assert!(((q.x / 5.0).powi(2) + (q.y / 2.0).powi(2) - 1.0).abs() < 1e-12, "{k}");
+        assert!(((q.x / 5.0).det_powi(2) + (q.y / 2.0).det_powi(2) - 1.0).abs() < 1e-12, "{k}");
     }
     // One weight moved: a cubic no conic was raised to, which keeps no exact pieces.
     let mut bent = nurbs.clone();
@@ -3664,8 +3908,8 @@ fn polyline_group_of(n: usize, scale: GroupScale) -> (Sketch, GroupMade, Vec<usi
     let pts: Vec<usize> = (0..n)
         .map(|i| {
             let t = i as f64 / n as f64 * std::f64::consts::TAU;
-            let r = 40.0 + 3.0 * (7.0 * t).sin();
-            sk.add_point(v(60.0 + r * t.cos(), 25.0 + r * t.sin()), None).unwrap()
+            let r = 40.0 + 3.0 * (7.0 * t).det_sin();
+            sk.add_point(v(60.0 + r * t.det_cos(), 25.0 + r * t.det_sin()), None).unwrap()
         })
         .collect();
     let lines: Vec<usize> = (0..n).map(|i| sk.add_line_pts(pts[i], pts[(i + 1) % n], None).unwrap()).collect();
@@ -4184,7 +4428,8 @@ fn a_free_group_is_left_to_lm_unless_two_of_its_points_are_placed() {
 #[test]
 fn the_seed_reads_no_constraint_a_group_holds() {
     let (mut sk, l, _, o, axis) = profile_group(GroupScale::Fixed);
-    let slope = sk.add_line(v(-50.0, 0.0), v(-50.0 + 30f64.to_radians().cos() * 20.0, 30f64.to_radians().sin() * 20.0), None, None, None).unwrap();
+    let slope =
+        sk.add_line(v(-50.0, 0.0), v(-50.0 + 30f64.to_radians().det_cos() * 20.0, 30f64.to_radians().det_sin() * 20.0), None, None, None).unwrap();
     sk.curves[slope].fixed = true;
     sk.add_constraint(ConstraintKind::Parallel { a: axis, b: slope }, None).unwrap();
     sk.add_constraint(ConstraintKind::Coincident { p: o, q: 0 }, None).unwrap();
@@ -4227,7 +4472,8 @@ fn ungrouping_a_turned_group_drops_the_relations_that_no_longer_hold() {
     let mut ids = group_ids(&sk, &l);
     ids.push(sk.curves[c].id.clone());
     let made = sk.make_group(&ids, GroupScale::Fixed, None, None).unwrap();
-    let slope = sk.add_line(v(-50.0, 0.0), v(-50.0 + 30f64.to_radians().cos() * 20.0, 30f64.to_radians().sin() * 20.0), None, None, None).unwrap();
+    let slope =
+        sk.add_line(v(-50.0, 0.0), v(-50.0 + 30f64.to_radians().det_cos() * 20.0, 30f64.to_radians().det_sin() * 20.0), None, None, None).unwrap();
     sk.curves[slope].fixed = true;
     sk.add_constraint(ConstraintKind::Parallel { a: l[0], b: slope }, None).unwrap();
     assert!(solve(&mut sk).ok());
@@ -4329,6 +4575,36 @@ fn a_batch_adds_points_and_curves_without_searching_for_ids() {
     assert_eq!(batched.fresh("p").unwrap(), one_by_one.fresh("p").unwrap(), "the counters carry on alike");
 }
 
+/// #28869: a link refused partway (its link and id already made when the sketch has no room for
+/// its curves) is dropped whole by going back to the mark taken before it, id counters
+/// included; a link that fits is made after it exactly as on the sketch it was never tried on.
+#[test]
+fn dropping_what_a_failed_link_added_gives_the_sketch_back() {
+    use crate::{LinkGeom, LinkKind, LinkSource};
+    let mut sk = Sketch::new();
+    let c = sk.add_point(v(0.0, 0.0), None).unwrap();
+    {
+        let mut batch = sk.batch();
+        for _ in 1..crate::limits::max_curves() {
+            batch.add_curve(CurveKind::Circle { c, r: 1.0 }, None).unwrap();
+        }
+    }
+    let before = sk.clone();
+    let mark = sk.added_mark();
+    let two = [LinkGeom::Line(v(0.0, 5.0), v(9.0, 5.0)), LinkGeom::Line(v(0.0, 7.0), v(9.0, 7.0))];
+    assert!(matches!(sk.add_link(LinkKind::Project, LinkSource::Origin, &two), Err(SketchError::TooLarge)));
+    assert_eq!(sk.links.len(), 1, "the link was made before its curves were refused");
+    sk.drop_added(mark);
+    assert_eq!(sk, before, "points, curves, links and counters as before");
+    let one = &two[..1];
+    let mut untried = before.clone();
+    assert_eq!(
+        sk.add_link(LinkKind::Project, LinkSource::Origin, one).unwrap(),
+        untried.add_link(LinkKind::Project, LinkSource::Origin, one).unwrap()
+    );
+    assert_eq!(sk, untried);
+}
+
 /// A fillet whose corner the solve leaves where it is stays that corner's arc, even when the
 /// reference it is judged against (the positions before a move, here the corner mirrored) shows
 /// it the other way round: ending its sweep where it started is no turn of the corner, and
@@ -4368,7 +4644,7 @@ fn a_mirrored_fillet_over_three_quarters_of_a_turn_stays_the_arc_its_lines_leave
     let mut sk = Sketch::new();
     let (fa, fb) = (-FRAC_PI_2, -FRAC_PI_2 + 300f64.to_radians());
     let (pa, pb) = (Vec2::from_angle(fa) * 5.0, Vec2::from_angle(fb) * 5.0);
-    let (da, db) = (v(-fa.sin(), fa.cos()), v(-fb.sin(), fb.cos()));
+    let (da, db) = (v(-fa.det_sin(), fa.det_cos()), v(-fb.det_sin(), fb.det_cos()));
     let l1 = sk.add_line(pa - da * 10.0, pa, None, None, None).unwrap();
     let CurveKind::Line { b: ta, .. } = sk.curves[l1].kind else { panic!() };
     let arc = sk.add_arc(v(0.0, 0.0), pa, pb, [None, Some(ta), None], None).unwrap();
@@ -4780,7 +5056,7 @@ fn cox_de_boor(knots: &[f64], pts: &[[f64; 2]], degree: usize, u: f64) -> [f64; 
 /// Cox–de Boor sum at its own parameters, and its exact pieces are its 30 knot spans (#19524).
 #[test]
 fn a_clamped_spline_with_non_uniform_knots_evaluates_as_the_cox_de_boor_sum() {
-    let raw: Vec<[f64; 2]> = (0..33).map(|i| [i as f64 * 0.7, (i as f64 * 0.9).sin() * 3.0]).collect();
+    let raw: Vec<[f64; 2]> = (0..33).map(|i| [i as f64 * 0.7, (i as f64 * 0.9).det_sin() * 3.0]).collect();
     let knots = non_uniform_knots();
     let nurbs = Nurbs { knots: knots.clone(), weights: Vec::new() };
     let ctrl: Vec<Vec2> = raw.iter().map(|q| v(q[0], q[1])).collect();
@@ -4835,9 +5111,9 @@ fn a_loose_spline_tangent_to_an_arc_at_a_corner_leaves_the_loop_whole() {
     // A cubic Bézier along the circle of radius 12.5 about (-2.5, 0), which touches the arc's
     // circle from outside at the corner, from 40 degrees down to the corner.
     let (c, r, sweep) = (v(-2.5, 0.0), 12.5_f64, 40_f64.to_radians());
-    let k = 4.0 / 3.0 * (sweep / 4.0).tan() * r;
-    let at = |a: f64| c + v(a.cos(), a.sin()) * r;
-    let tangent = |a: f64| v(-a.sin(), a.cos());
+    let k = 4.0 / 3.0 * (sweep / 4.0).det_tan() * r;
+    let at = |a: f64| c + v(a.det_cos(), a.det_sin()) * r;
+    let tangent = |a: f64| v(-a.det_sin(), a.det_cos());
     let cv = [at(sweep), at(sweep) - tangent(sweep) * k, corner + tangent(0.0) * k, corner];
     let pts: Vec<usize> = cv.iter().map(|&p| sk.add_point(p, None).unwrap()).collect();
     sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, Some("s1")).unwrap();
@@ -4918,7 +5194,7 @@ fn a_smooth_contour_fits_within_the_tolerance_through_few_points() {
     let given: Vec<Vec2> = (0..800)
         .map(|i| {
             let x = 80.0 * i as f64 / 799.0;
-            Vec2::new(x, 10.0 * (x / 10.0).sin())
+            Vec2::new(x, 10.0 * (x / 10.0).det_sin())
         })
         .collect();
     let fit = crate::fit_within_tolerance(&given, 0.01, false).unwrap();
@@ -4978,7 +5254,7 @@ fn a_closed_contour_drops_its_closing_repeat_and_fits() {
     let mut given: Vec<Vec2> = (0..100)
         .map(|i| {
             let a = std::f64::consts::TAU * i as f64 / 99.0;
-            Vec2::new(10.0 * a.cos(), 10.0 * a.sin())
+            Vec2::new(10.0 * a.det_cos(), 10.0 * a.det_sin())
         })
         .collect();
     given.push(given[0]);
@@ -5329,7 +5605,7 @@ fn spline_variants_round_trip_after_deleting_guides_and_points() {
 fn curvature_continuity_between_two_control_splines_solves_at_any_size() {
     let user = [[0.0, 0.0], [13.5, -10.0], [42.5, -2.0], [51.0, 9.5], [58.5, 19.0], [61.0, 28.0], [61.0, 41.0]];
     let mut tangent = user;
-    let l = 7.5f64.hypot(9.5) / 8.5f64.hypot(11.5);
+    let l = 7.5f64.det_hypot(9.5) / 8.5f64.det_hypot(11.5);
     tangent[4] = [51.0 + 8.5 * l, 9.5 + 11.5 * l];
     for (what, scale, pts) in [("as drawn", 1.0, user), ("a tenth", 0.1, user), ("ten times", 10.0, user), ("tangent", 1.0, tangent)] {
         let mut sk = Sketch::new();
@@ -5454,4 +5730,592 @@ fn a_tolerance_follows_the_dimension_rules_whatever_holds_it() {
     assert_eq!(pm(0.1, -0.05).suffix(mm), " +0.1/+0.05");
     assert_eq!(pm(-0.05, 0.1).suffix(mm), " -0.05/-0.1");
     assert_eq!(pm(0.1, 0.0).suffix(mm), " +0.1/0");
+}
+
+/// `Sketch::chain` follows each curve to the curves at its ends' roots (#28657).
+mod chain_adjacency {
+    use super::*;
+    use crate::union_find::{find, union};
+
+    /// The old `Sketch::chain`, kept as the reference: each curve reached is compared with every
+    /// curve. `pairs` counts those comparisons.
+    fn chain_old(sk: &Sketch, ci: usize, pairs: &mut usize) -> Vec<usize> {
+        if ci >= sk.curves.len() {
+            return Vec::new();
+        }
+        let mut root: Vec<usize> = (0..sk.points.len()).collect();
+        for c in &sk.constraints {
+            if let ConstraintKind::Coincident { p, q } = c.kind {
+                union(&mut root, p, q);
+            }
+        }
+        let ends: Vec<Vec<usize>> =
+            sk.curves.iter().map(|c| c.kind.ends().map(|(a, b)| vec![find(&mut root, a), find(&mut root, b)]).unwrap_or_default()).collect();
+        let ellipses: Vec<Vec<usize>> = (0..sk.curves.len())
+            .filter_map(|e| {
+                let (major, minor) = sk.ellipse_axis_lines(e)?;
+                Some(std::iter::once(e).chain(major.map(|(l, _)| l)).chain(minor.map(|(l, ..)| l)).collect())
+            })
+            .collect();
+        let mut seen = vec![false; sk.curves.len()];
+        let (mut stack, mut out) = (vec![ci], Vec::new());
+        while let Some(i) = stack.pop() {
+            if seen.get(i).copied().unwrap_or(true) {
+                continue;
+            }
+            seen[i] = true;
+            out.push(i);
+            let mine = ends[i].clone();
+            for (j, e) in ends.iter().enumerate() {
+                *pairs += 1;
+                if !seen[j] && e.iter().any(|p| mine.contains(p)) {
+                    stack.push(j);
+                }
+            }
+            for group in ellipses.iter().filter(|g| g.contains(&i)) {
+                stack.extend(group);
+            }
+        }
+        let first = out[0];
+        out.sort_unstable();
+        out.retain(|x| *x != first);
+        out.insert(0, first);
+        out
+    }
+
+    fn curve(sk: &mut Sketch, kind: CurveKind) -> usize {
+        let id = format!("t{}", sk.curves.len());
+        sk.curves.push(Curve {
+            id,
+            kind,
+            construction: false,
+            reversed: false,
+            link: None,
+            centerline: false,
+            fixed: false,
+            infinite: false,
+            spline_handle_of: None,
+            spline_control_polygon_of: None,
+            cut_from: None,
+        });
+        sk.curves.len() - 1
+    }
+
+    fn constraint(sk: &mut Sketch, kind: ConstraintKind, driven: bool) {
+        let id = format!("k{}", sk.constraints.len());
+        sk.constraints.push(Constraint {
+            id,
+            kind,
+            param: None,
+            driven,
+            driven_param: None,
+            text: None,
+            tolerance: None,
+            role: DimensionRole::Normal,
+            count: None,
+        });
+    }
+
+    /// `n` curves over few points, so ends are often shared: every curve kind, ellipses with
+    /// both, one or none of their axes, coincident constraints (some driven, some to a point out
+    /// of range) and lines with an end out of range.
+    fn random_sketch(rnd: &mut Lcg, n: usize) -> Sketch {
+        let mut sk = Sketch::new();
+        let np = n / 2 + 2;
+        for _ in 0..np {
+            sk.add_point(v(rnd.range(-50.0, 50.0), rnd.range(-50.0, 50.0)), None).unwrap();
+        }
+        let pick = |rnd: &mut Lcg, k: usize| ((rnd.next() * k as f64) as usize).min(k - 1);
+        for _ in 0..n {
+            let (a, b, c) = (pick(rnd, np), pick(rnd, np), pick(rnd, np));
+            let spline = |periodic| CurveKind::Spline { pts: vec![a, c, b], control: true, degree: 2, periodic, nurbs: None, handles: Vec::new() };
+            match pick(rnd, 9) {
+                0 | 1 => curve(&mut sk, CurveKind::Line { a, b }),
+                2 => curve(&mut sk, CurveKind::Arc { c, a, b }),
+                3 => curve(&mut sk, CurveKind::Circle { c, r: 2.0 }),
+                4 => curve(&mut sk, CurveKind::Conic { a, b, apex: c, rho: 0.5 }),
+                5 => curve(&mut sk, spline(rnd.next() < 0.3)),
+                6 => curve(&mut sk, CurveKind::Line { a: np + pick(rnd, 3), b }),
+                _ => {
+                    let e = curve(&mut sk, CurveKind::Ellipse { c, m: a, r: 3.0 });
+                    if rnd.next() < 0.7 {
+                        let major = curve(&mut sk, CurveKind::Line { a: b, b: a });
+                        constraint(&mut sk, ConstraintKind::Midpoint { p: c, l: major }, rnd.next() < 0.1);
+                    }
+                    if rnd.next() < 0.7 {
+                        let q = pick(rnd, np);
+                        let minor = curve(&mut sk, CurveKind::Line { a: q, b: pick(rnd, np) });
+                        constraint(&mut sk, ConstraintKind::Midpoint { p: c, l: minor }, false);
+                        constraint(&mut sk, ConstraintKind::PointOnCurve { p: q, c: e }, rnd.next() < 0.1);
+                    }
+                    e
+                }
+            };
+        }
+        for _ in 0..n / 4 {
+            let (p, q) = (pick(rnd, np + 3), pick(rnd, np + 3));
+            constraint(&mut sk, ConstraintKind::Coincident { p, q }, rnd.next() < 0.2);
+        }
+        sk
+    }
+
+    #[test]
+    fn chain_matches_the_old_scan() {
+        let mut rnd = Lcg(28657);
+        for round in 0..60 {
+            let sk = random_sketch(&mut rnd, 2 + round % 30);
+            for ci in 0..=sk.curves.len() {
+                assert_eq!(sk.chain(ci), chain_old(&sk, ci, &mut 0), "round {round}, curve {ci}");
+            }
+        }
+        // An empty sketch, and a curve past the end.
+        assert!(Sketch::new().chain(0).is_empty());
+        assert!(random_sketch(&mut rnd, 5).chain(usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn a_long_outline_looks_at_its_neighbours_only() {
+        // A closed outline of 2000 lines, an ellipse with its axes on it and a circle apart.
+        let n = 2000;
+        let mut sk = Sketch::new();
+        for k in 0..n {
+            let t = k as f64 / n as f64 * std::f64::consts::TAU;
+            sk.add_point(v(100.0 * t.det_cos(), 100.0 * t.det_sin()), None).unwrap();
+        }
+        for k in 0..n {
+            sk.add_line_pts(k, (k + 1) % n, None).unwrap();
+        }
+        let c = sk.add_point(v(0.0, 0.0), None).unwrap();
+        let e = curve(&mut sk, CurveKind::Ellipse { c, m: 0, r: 50.0 });
+        let major = sk.add_line_pts(n / 2, 0, None).unwrap();
+        constraint(&mut sk, ConstraintKind::Midpoint { p: c, l: major }, false);
+        sk.add_circle(v(300.0, 0.0), 5.0, None, None).unwrap();
+        let mut pairs = 0;
+        let old = chain_old(&sk, 1, &mut pairs);
+        CHAIN_CANDIDATES.with(|k| k.set(0));
+        assert_eq!(sk.chain(1), old);
+        let candidates = CHAIN_CANDIDATES.with(std::cell::Cell::get);
+        assert_eq!(old.len(), n + 2, "the outline, the ellipse and its axis");
+        assert!(old.contains(&e));
+        assert!(candidates * 200 < pairs, "{candidates} neighbours looked at, the old scan compared {pairs} pairs");
+    }
+}
+
+/// #28843: an infinite construction line has no ends, so where its two defining points sit along
+/// it is no freedom of the drawing. A vertical infinite line through the origin is fully defined:
+/// none shown (`dof` still counts the two slides, so a constraint that ties a point removes a
+/// freedom), and the line counts as determined though its points may slide. On its own it shows
+/// the two freedoms of a line in the plane, its angle and offset, and vertical leaves its offset,
+/// which leaves the line undetermined. A segment keeps its four. A point whose slide a row reads
+/// (a distance to a free point) keeps that freedom; the line's other point's slide is none.
+#[test]
+fn an_infinite_lines_points_sliding_along_it_are_no_freedom() {
+    let infinite = |sk: &mut Sketch, a: Vec2, b: Vec2| {
+        let p = sk.add_point(a, None).unwrap();
+        let q = sk.add_point(b, None).unwrap();
+        let l = sk.add_line_pts(p, q, None).unwrap();
+        sk.curves[l].infinite = true;
+        sk.curves[l].construction = true;
+        (p, q, l)
+    };
+    // The report's sketch: vertical, through the origin.
+    let mut sk = Sketch::new();
+    let (p, q, l) = infinite(&mut sk, v(0.0, 20.65), v(0.0, -20.0));
+    sk.add_constraint(ConstraintKind::Vertical { l }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: 0, c: l }, None).unwrap();
+    let rep = crate::solve(&mut sk);
+    assert!(rep.ok() && (rep.shown_dof(), rep.dof, rep.sliding) == (0, 2, 2), "{rep:?}");
+    assert!(rep.curve_determined[l] && !rep.point_determined[p] && !rep.point_determined[q], "{rep:?}");
+    // Free, then vertical only.
+    let mut sk = Sketch::new();
+    let (_, _, l) = infinite(&mut sk, v(3.0, -10.0), v(4.0, 10.0));
+    assert_eq!(crate::solve(&mut sk).shown_dof(), 2);
+    sk.add_constraint(ConstraintKind::Vertical { l }, None).unwrap();
+    let rep = crate::solve(&mut sk);
+    assert_eq!((rep.shown_dof(), rep.dof), (1, 3), "{rep:?}");
+    assert!(!rep.curve_determined[l], "the offset is free: {rep:?}");
+    // A segment.
+    let mut sk = Sketch::new();
+    let a = sk.add_point(v(3.0, -10.0), None).unwrap();
+    let b = sk.add_point(v(4.0, 10.0), None).unwrap();
+    sk.add_line_pts(a, b, None).unwrap();
+    assert_eq!(crate::solve(&mut sk).shown_dof(), 4);
+    // A slanted line through the origin at a fixed angle: determined, its points sliding.
+    let mut sk = Sketch::new();
+    let (_, _, l) = infinite(&mut sk, v(-3.0, -5.196), v(3.0, 5.196));
+    sk.add_constraint(ConstraintKind::LineAngle { l, value: 60f64.to_radians() }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: 0, c: l }, None).unwrap();
+    let rep = crate::solve(&mut sk);
+    assert!(rep.ok() && rep.shown_dof() == 0 && rep.curve_determined[l], "{rep:?}");
+    // A point a row reads: the distance from it to a free point keeps its slide (with the free
+    // point's two freedoms less the one distance); the line's other point's slide is none.
+    let mut sk = Sketch::new();
+    let (p, _, l) = infinite(&mut sk, v(0.0, 5.0), v(0.0, -5.0));
+    sk.add_constraint(ConstraintKind::Vertical { l }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: 0, c: l }, None).unwrap();
+    let free = sk.add_point(v(7.0, 9.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::Distance { p, q: free, value: 10.0 }, None).unwrap();
+    let rep = crate::solve(&mut sk);
+    assert_eq!((rep.shown_dof(), rep.sliding), (2, 1), "p's slide and the free point on its circle: {rep:?}");
+}
+
+/// #28843: a slanted infinite line fixed by its angle and its distance from the origin shows no
+/// freedom and counts as determined, whatever the angle, the distance and where its two points
+/// sit along it: the rows' central differences are not exactly zero along a slanted slide, so
+/// the slide is judged to the rank analysis' own tolerance.
+#[test]
+fn a_slanted_infinite_line_fixed_by_angle_and_offset_shows_no_freedom_wherever_its_points_sit() {
+    for degrees in [7.0_f64, 23.0, 45.0, 60.0, 89.5, 133.0] {
+        for offset in [0.5, 20.0, 200.0] {
+            for spread in [0.7, 3.0, 40.0] {
+                let d = v(degrees.to_radians().det_cos(), degrees.to_radians().det_sin());
+                let foot = v(-d.y, d.x) * offset;
+                let mut sk = Sketch::new();
+                let a = sk.add_point(foot + d * spread, None).unwrap();
+                let b = sk.add_point(foot - d * (2.3 * spread), None).unwrap();
+                let l = sk.add_line_pts(a, b, None).unwrap();
+                sk.curves[l].infinite = true;
+                sk.curves[l].construction = true;
+                sk.add_constraint(ConstraintKind::LineAngle { l, value: degrees.to_radians() }, None).unwrap();
+                sk.add_constraint(ConstraintKind::PointLineDistance { p: 0, l, value: offset }, None).unwrap();
+                let rep = crate::solve(&mut sk);
+                let at = format!("{degrees} deg, offset {offset}, spread {spread}");
+                assert!(rep.ok() && rep.shown_dof() == 0 && rep.curve_determined[l], "{at}: {rep:?}");
+            }
+        }
+    }
+}
+
+/// #28843: freedoms that are not a slide stay. Two free infinite lines kept parallel have an
+/// angle and two offsets (3), and a free point at a distance from an infinite line's point ties
+/// that point, which then keeps its slide: the line's two freedoms, the point's slide and the
+/// free point's one (4).
+#[test]
+fn freedoms_that_are_not_a_slide_along_an_infinite_line_stay() {
+    let infinite = |sk: &mut Sketch, a: Vec2, b: Vec2| {
+        let p = sk.add_point(a, None).unwrap();
+        let q = sk.add_point(b, None).unwrap();
+        let l = sk.add_line_pts(p, q, None).unwrap();
+        sk.curves[l].infinite = true;
+        sk.curves[l].construction = true;
+        (p, l)
+    };
+    let mut sk = Sketch::new();
+    let (_, l) = infinite(&mut sk, v(1.0, 2.0), v(9.0, 7.0));
+    let (_, m) = infinite(&mut sk, v(-3.0, 8.0), v(5.0, 13.0));
+    sk.add_constraint(ConstraintKind::Parallel { a: l, b: m }, None).unwrap();
+    assert_eq!(crate::solve(&mut sk).shown_dof(), 3);
+    let mut sk = Sketch::new();
+    let (p, _) = infinite(&mut sk, v(1.0, 2.0), v(9.0, 7.0));
+    let x = sk.add_point(v(4.0, 12.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::Distance { p, q: x, value: 10.0 }, None).unwrap();
+    assert_eq!(crate::solve(&mut sk).shown_dof(), 4);
+    // The same with the free point square across the line from the tied point: the distance
+    // reads the point's slide only to second order there, and it still keeps it.
+    let mut sk = Sketch::new();
+    let d = v(0.8, 0.6);
+    let (p, _) = infinite(&mut sk, v(1.0, 2.0), v(1.0, 2.0) + d * 10.0);
+    let x = sk.add_point(v(1.0, 2.0) + v(-d.y, d.x) * 10.0, None).unwrap();
+    sk.add_constraint(ConstraintKind::Distance { p, q: x, value: 10.0 }, None).unwrap();
+    assert_eq!(crate::solve(&mut sk).shown_dof(), 4);
+    // The same with the tied point fixed and far off, square across: the distance reads the
+    // slide to second order so weakly that a pose a short way off barely sees it. Only the
+    // other point's slide is no freedom.
+    for far in [100.0, 1000.0] {
+        let mut sk = Sketch::new();
+        let (p, _) = infinite(&mut sk, v(0.0, 0.0), v(10.0, 0.0));
+        let r = sk.add_point(v(0.0, far), None).unwrap();
+        sk.add_constraint(ConstraintKind::Fix { p: r }, None).unwrap();
+        sk.add_constraint(ConstraintKind::Distance { p, q: r, value: far }, None).unwrap();
+        let rep = crate::solve(&mut sk);
+        assert!(rep.ok() && (rep.dof, rep.sliding, rep.shown_dof()) == (3, 1, 2), "{far}: {rep:?}");
+    }
+    // A line through the origin still free to turn about it, with a point on it held at a height:
+    // its turn is its one freedom (the point slides along the line as it turns).
+    let mut sk = Sketch::new();
+    let (_, l) = infinite(&mut sk, v(-4.0, -3.0), v(8.0, 6.0));
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: 0, c: l }, None).unwrap();
+    let x = sk.add_point(v(20.0 / 3.0, 5.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: x, c: l }, None).unwrap();
+    sk.add_constraint(ConstraintKind::DistanceY { p: 0, q: x, value: 5.0 }, None).unwrap();
+    assert_eq!(crate::solve(&mut sk).shown_dof(), 1);
+}
+
+/// Adding many constraints searched every constraint (is it already said?) and every id for each
+/// one (#28858). A batch gives the same results one at a time does: the same checks and errors,
+/// the same ids in the same order, the first same constraint returned, the same refusal at the
+/// limit, with no search of the sketch for a constraint a table answers.
+#[test]
+fn a_batch_adds_constraints_as_one_at_a_time_does() {
+    use ConstraintKind::*;
+    let mut base = Sketch::new();
+    let lines = rect(&mut base, [v(0.0, 0.0), v(4.0, 0.0), v(4.0, 3.0), v(0.0, 3.0)]);
+    base.add_arc(v(10.0, 0.0), v(12.0, 0.0), v(10.0, 2.0), [None; 3], None).unwrap();
+    // An id the `k` counter comes to next is taken, so the next constraint skips it.
+    base.add_point(v(7.0, 7.0), Some("k3")).unwrap();
+    base.add_constraint(Fix { p: 1 }, None).unwrap();
+    base.add_constraint(Horizontal { l: lines[0] }, None).unwrap();
+    let (np, nc) = (base.points.len(), base.curves.len());
+    // Indices up to one past the last, which is refused.
+    let mut rng = Lcg(28858);
+    let mut pick = |n: usize| (rng.next() * (n + 1) as f64) as usize;
+    let world = vec![Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, 0.0, 1.0)];
+    let kinds: Vec<ConstraintKind> = (0..3000)
+        .map(|_| {
+            let (p, q, a, b, l) = (pick(np), pick(np), pick(nc), pick(nc), pick(nc));
+            match pick(8) {
+                0 => Fix { p },
+                1 => Coincident { p, q },
+                2 => Horizontal { l },
+                3 => Vertical { l },
+                4 => Parallel { a, b },
+                5 => Symmetric { p, q, l },
+                6 => Distance { p, q, value: 1.0 },
+                7 => Pierce { p, sketch: 7, curve: format!("l{a}"), plane: Plane::XY, world: world.clone() },
+                _ => Equal { a, b },
+            }
+        })
+        .collect();
+    let mut one_by_one = base.clone();
+    let mut batched = base.clone();
+    let want: Vec<_> = kinds.iter().map(|k| one_by_one.add_constraint(k.clone(), None)).collect();
+    let mut batch = batched.batch();
+    let got: Vec<_> = kinds.iter().map(|k| batch.add_constraint(k.clone(), None)).collect();
+    assert_eq!(got, want);
+    assert!(want.iter().any(Result::is_err) && want.iter().filter(|r| r.as_deref() == Ok("k1")).count() > 1, "refusals and repeats");
+    assert_eq!(batched, one_by_one, "the same constraints, ids and order");
+    assert_eq!(batched.fresh("k").unwrap(), one_by_one.fresh("k").unwrap(), "the counters carry on alike");
+
+    // At the limit, what the sketch already says is still returned and anything new refused.
+    for sk in [&mut one_by_one, &mut batched] {
+        let mut extra = sk.constraints[0].clone();
+        extra.kind = Distance { p: 0, q: 1, value: 2.0 };
+        sk.constraints.resize(limits::max_constraints(), extra);
+    }
+    let at_limit = [Fix { p: 1 }, Length { l: lines[1], value: 3.0 }];
+    let want: Vec<_> = at_limit.iter().map(|k| one_by_one.add_constraint(k.clone(), None)).collect();
+    let mut batch = batched.batch();
+    let got: Vec<_> = at_limit.iter().map(|k| batch.add_constraint(k.clone(), None)).collect();
+    assert_eq!(got, want);
+    assert_eq!(want, [Ok("k1".to_string()), Err(SketchError::TooLarge)]);
+
+    // A Fix on each of many points: no search of every constraint or id for any of them.
+    let mut one_by_one = Sketch::new();
+    for i in 0..2000 {
+        one_by_one.add_point(v(f64::from(i), 0.0), None).unwrap();
+    }
+    let mut batched = one_by_one.clone();
+    let counts = |f: &mut dyn FnMut()| {
+        CONSTRAINT_SCANS.with(|c| c.set(0));
+        ID_SCANS.with(|c| c.set(0));
+        f();
+        (CONSTRAINT_SCANS.with(std::cell::Cell::get), ID_SCANS.with(std::cell::Cell::get))
+    };
+    let before = counts(&mut || {
+        for p in 0..2000 {
+            one_by_one.add_constraint(Fix { p }, None).unwrap();
+        }
+    });
+    let mut batch = batched.batch();
+    let after = counts(&mut || {
+        for p in 0..2000 {
+            batch.add_constraint(Fix { p }, None).unwrap();
+        }
+    });
+    assert_eq!((before, after), ((2000, 2000), (0, 0)), "searches of every constraint and of every id");
+    assert_eq!(batched, one_by_one);
+}
+
+/// A component too large for a pose a short way off (over 400 unknowns): a slide some row reads
+/// stays a freedom there. The line's point `p` has a distance to each of 201 free points straight
+/// above it, which read its slide only to second order; only `q`'s slide, which nothing reads, is
+/// left out.
+#[test]
+fn a_read_slide_stays_a_freedom_in_a_component_too_large_to_step() {
+    let mut sk = Sketch::new();
+    let p = sk.add_point(v(0.0, 0.0), None).unwrap();
+    let q = sk.add_point(v(10.0, 0.0), None).unwrap();
+    let l = sk.add_line_pts(p, q, None).unwrap();
+    sk.curves[l].infinite = true;
+    sk.curves[l].construction = true;
+    for i in 1..=201 {
+        let x = sk.add_point(v(0.0, i as f64), None).unwrap();
+        sk.add_constraint(ConstraintKind::Distance { p, q: x, value: i as f64 }, None).unwrap();
+    }
+    let rep = crate::solve(&mut sk);
+    assert!(rep.ok() && (rep.dof, rep.sliding, rep.shown_dof()) == (205, 1, 204), "{rep:?}");
+}
+
+/// #28864: `sketch.line` added each segment with `Sketch::add_line`, which searched the whole
+/// sketch for an id four to six times, so a long polyline took time in proportion to the square
+/// of its length. A batch's `add_line` searches none and makes the same points, curves, ids and
+/// refusals as the old code (kept here as the reference).
+mod line_batch {
+    use super::*;
+    use std::cell::Cell;
+
+    type Added = std::result::Result<usize, SketchError>;
+
+    /// `Sketch::add_line` before #28864.
+    fn add_line_before(sk: &mut Sketch, p0: Vec2, p1: Vec2, a: Option<usize>, b: Option<usize>, id: Option<&str>) -> Added {
+        Sketch::check_pos(p0)?;
+        Sketch::check_pos(p1)?;
+        let id = sk.curve_id(id, "l", None)?;
+        let own = |sk: &mut Sketch, role: &str, p: Vec2| {
+            let own = format!("{id}.{role}");
+            if sk.id_taken(&own) { sk.add_point(p, None) } else { sk.add_point(p, Some(&own)) }
+        };
+        let a = match a {
+            Some(i) if i < sk.points.len() => i,
+            _ => own(sk, "start", p0)?,
+        };
+        let b = match b {
+            Some(i) if i < sk.points.len() && i != a => i,
+            _ => own(sk, "end", p1)?,
+        };
+        sk.add_line_pts(a, b, Some(&id))
+    }
+
+    fn pick(rng: &mut Lcg, n: u32) -> u32 {
+        (rng.next() * f64::from(n)) as u32
+    }
+
+    fn scans() -> usize {
+        ID_SCANS.with(Cell::get)
+    }
+
+    /// Random calls on a sketch already holding ids a line would take: grid positions (so ends
+    /// meet), now and then out of range; reused points in and out of range, or equal; ids free,
+    /// taken, empty, or forcing an end point to a fallback `p` id.
+    #[test]
+    fn a_batch_adds_lines_as_the_old_code_did_without_searching_for_ids() {
+        const IDS: [&str; 8] = ["l1", "l3", "p2", "p7", "l2.start", "l4.end", "x", ""];
+        let mut base = Sketch::new();
+        base.add_point(v(0.0, 0.0), Some("p2")).unwrap();
+        base.add_point(v(1.0, 0.0), Some("l2.start")).unwrap();
+        let (mut before, mut one_by_one, mut batched) = (base.clone(), base.clone(), base);
+        let mut batch = batched.batch();
+        let mut rng = Lcg(28864);
+        let (mut scans_before, mut ok, mut refused) = (0, 0, 0);
+        for _ in 0..600 {
+            let pos = |rng: &mut Lcg| match pick(rng, 40) {
+                0 => v(f64::NAN, 0.0),
+                1 => v(0.0, 1e300),
+                k => v(f64::from(k % 6), f64::from(k / 6)),
+            };
+            let (p0, p1) = (pos(&mut rng), pos(&mut rng));
+            let n = u32::try_from(before.points.len()).unwrap() + 2;
+            let end = |rng: &mut Lcg| (rng.next() < 0.5).then(|| pick(rng, n) as usize);
+            let (a, b) = (end(&mut rng), end(&mut rng));
+            let id = (rng.next() < 0.3).then(|| IDS[pick(&mut rng, 8) as usize]);
+            let start = scans();
+            let want = add_line_before(&mut before, p0, p1, a, b, id);
+            scans_before += scans() - start;
+            let start = scans();
+            let got = batch.add_line(p0, p1, a, b, id);
+            assert_eq!(scans(), start, "id searches of the whole sketch in a batch");
+            assert_eq!(format!("{got:?}"), format!("{want:?}"), "{p0:?} {p1:?} {a:?} {b:?} {id:?}");
+            assert_eq!(format!("{:?}", one_by_one.add_line(p0, p1, a, b, id)), format!("{want:?}"));
+            if want.is_ok() { ok += 1 } else { refused += 1 }
+        }
+        assert!(ok > 300 && refused > 50, "{ok} added, {refused} refused");
+        assert!(scans_before >= 2 * ok, "{scans_before} searches before for {ok} lines");
+        assert_eq!(batch.sketch(), &before);
+        assert_eq!(one_by_one, before);
+        assert_eq!(batched.fresh("l").unwrap(), before.fresh("l").unwrap(), "the counters carry on alike");
+    }
+
+    /// The size limits refuse at the same call and step: a point past the limit after the line's
+    /// first point was added, a curve past it before any point.
+    #[test]
+    fn a_batch_refuses_lines_past_the_limits_as_the_old_code_did() {
+        let max = crate::limits::max_points();
+        let mut full_points = Sketch::new();
+        let mut batch = full_points.batch();
+        while batch.sketch().points.len() < max - 3 {
+            batch.add_point(v(0.0, 0.0), None).unwrap();
+        }
+        let mut full_curves = Sketch::new();
+        let mut batch = full_curves.batch();
+        let (a, b) = (batch.add_point(v(0.0, 0.0), None).unwrap(), batch.add_point(v(1.0, 0.0), None).unwrap());
+        while batch.sketch().curves.len() < max - 1 {
+            batch.add_curve(CurveKind::Line { a, b }, None).unwrap();
+        }
+        for base in [full_points, full_curves] {
+            let (mut before, mut batched) = (base.clone(), base);
+            let mut batch = batched.batch();
+            let mut last = String::new();
+            for k in 0..3 {
+                let (p0, p1) = (v(5.0, f64::from(k)), v(6.0, f64::from(k)));
+                last = format!("{:?}", add_line_before(&mut before, p0, p1, None, None, None));
+                assert_eq!(format!("{:?}", batch.add_line(p0, p1, None, None, None)), last);
+            }
+            assert_eq!(last, "Err(TooLarge)");
+            assert_eq!(batch.sketch(), &before);
+        }
+    }
+}
+
+/// A line from the origin held perpendicular to an exact horizontal line is exactly vertical,
+/// however the profile tied to its far end was drawn. LM stops once every residual is below
+/// its tolerance, and a perpendicular's residual has no length in it: it left the line
+/// 1.6e-10 rad off vertical, so a revolve about it came out tilted (#30677). A Vertical line
+/// in its place, and the profile drawn at its solved size, are the controls.
+#[test]
+fn a_line_perpendicular_to_an_exact_horizontal_one_is_exactly_vertical() {
+    use ConstraintKind::*;
+    // The far end of the axis line, solved from a square ring section drawn `off` from its
+    // size, its axis held perpendicular to the horizontal line or vertical.
+    let axis_end = |off: f64, perpendicular: bool| {
+        let mut sk = Sketch::new();
+        let base = sk.add_line(v(0.0, 0.0), v(20.0, 0.0), None, None, None).unwrap();
+        let axis = sk.add_line(v(0.0, 0.0), v(0.0, -12.0), None, None, None).unwrap();
+        let [b0, b1] = [sk.curves[base].kind.point_ids()[0], sk.curves[base].kind.point_ids()[1]];
+        let [a0, a1] = [sk.curves[axis].kind.point_ids()[0], sk.curves[axis].kind.point_ids()[1]];
+        let corners = [v(5.0 + off, -2.0 - off), v(15.0 - off, -2.0 - off), v(15.0 - off, -12.0 + off), v(5.0 + off, -12.0 + off)];
+        let top = sk.add_line(corners[0], corners[1], None, None, None).unwrap();
+        let right = sk.add_line(corners[1], corners[2], sk.curves[top].kind.point_ids().get(1).copied(), None, None).unwrap();
+        let bottom = sk.add_line(corners[2], corners[3], sk.curves[right].kind.point_ids().get(1).copied(), None, None).unwrap();
+        let left = sk
+            .add_line(
+                corners[3],
+                corners[0],
+                sk.curves[bottom].kind.point_ids().get(1).copied(),
+                sk.curves[top].kind.point_ids().first().copied(),
+                None,
+            )
+            .unwrap();
+        let top_start = sk.curves[top].kind.point_ids()[0];
+        let [bottom_start, bottom_end] = [sk.curves[bottom].kind.point_ids()[0], sk.curves[bottom].kind.point_ids()[1]];
+        let held = if perpendicular { Perpendicular { a: axis, b: base } } else { Vertical { l: axis } };
+        for kind in [
+            Coincident { p: b0, q: 0 },
+            Coincident { p: a0, q: 0 },
+            Horizontal { l: base },
+            Distance { p: b0, q: b1, value: 20.0 },
+            held,
+            Horizontal { l: top },
+            Vertical { l: right },
+            Horizontal { l: bottom },
+            Vertical { l: left },
+            PointLineDistance { p: top_start, l: axis, value: 5.0 },
+            PointLineDistance { p: top_start, l: base, value: 2.0 },
+            HorizontalPoints { p: bottom_end, q: a1 },
+            Equal { a: top, b: right },
+            PointLineDistance { p: bottom_start, l: base, value: 12.0 },
+        ] {
+            sk.add_constraint(kind, None).unwrap();
+        }
+        let rep = solve(&mut sk);
+        assert!(rep.ok() && rep.dof == 0, "{rep:?}");
+        sk.points[a1].pos
+    };
+    for (off, perpendicular) in [(0.5, true), (0.5, false), (0.0, true)] {
+        let end = axis_end(off, perpendicular);
+        // Solved to rounding: every residual below 64 units in the last place of the largest
+        // coordinate (20), so the cosine is too and the 12 mm line's end is within 12 times that
+        // of x = 0 (3.4e-12; LM stopping at its tolerance of 1e-9 left it 8.9e-11 off).
+        let rounding = 12.0 * 20.0 * 64.0 * f64::EPSILON;
+        assert!(end.x.abs() < rounding && (end.y + 12.0).abs() < rounding, "off {off}, perpendicular {perpendicular}: {end:?}");
+    }
 }

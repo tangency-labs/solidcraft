@@ -14,7 +14,7 @@
 
 use core::ops::{Add, Div, Mul, Sub};
 
-use cad_nurbs::next_up;
+use solidcore_numerics::next_up;
 
 /// The unit roundoff of `f64`, `2^-53` (half [`f64::EPSILON`]), for rounding to nearest.
 pub const UNIT: f64 = f64::EPSILON * 0.5;
@@ -255,6 +255,18 @@ impl Ivl {
         )
     }
 
+    /// The range of the square, with zero as its lower bound where the interval spans zero.
+    #[must_use]
+    #[inline]
+    pub fn square(self) -> Self {
+        if !self.is_finite() {
+            return Self::whole();
+        }
+        let lower = Self::from(self.mig()) * Self::from(self.mig());
+        let upper = Self::from(self.mag()) * Self::from(self.mag());
+        Self::new(lower.lo.max(0.0), upper.hi)
+    }
+
     /// `sm_Mag`: the largest magnitude in it.
     #[must_use]
     #[inline]
@@ -312,6 +324,23 @@ impl Ivl {
         } else {
             Self::whole()
         }
+    }
+
+    /// Square roots of the non-negative part, one ulp outward, without the absolute
+    /// widening floor of [`Ivl::sqrt`]. An exact zero stays zero.
+    #[must_use]
+    pub fn sqrt_ulp(self) -> Self {
+        if !self.is_finite() || self.hi < 0.0 {
+            return Self::whole();
+        }
+        if self.hi == 0.0 {
+            return Self::from(0.0);
+        }
+        let root = Self::outward_ulp(
+            crate::vector::non_negative_sqrt(self.lo),
+            crate::vector::non_negative_sqrt(self.hi),
+        );
+        Self::new(root.lo.max(0.0), root.hi)
     }
 
     /// `self + b` rounded one ulp outward ([`Ivl::outward_ulp`]). Adding an exact 0 is
@@ -400,6 +429,31 @@ impl Ivl {
             quotients.into_iter().fold(f64::NEG_INFINITY, f64::max),
         )
     }
+}
+
+/// Upper bound on a three-vector's Euclidean length, or infinity if no finite
+/// bound is obtained. Scaling before squaring keeps extreme lengths
+/// in range; directed operations enclose positive results that round to zero.
+#[must_use]
+pub fn norm3_upper(v: [f64; 3]) -> f64 {
+    if !v.iter().all(|x| x.is_finite()) {
+        return f64::INFINITY;
+    }
+    let m = v[0].abs().max(v[1].abs()).max(v[2].abs());
+    if m == 0.0 {
+        return 0.0;
+    }
+    let scale = Ivl::from(m);
+    let squared = |x: f64| {
+        let t = Ivl::from(x.abs()).div_ulp(scale);
+        t.mul_ulp(t)
+    };
+    squared(v[0])
+        .add_ulp(squared(v[1]))
+        .add_ulp(squared(v[2]))
+        .sqrt_ulp()
+        .mul_ulp(scale)
+        .hi
 }
 
 impl Add for Ivl {
@@ -554,6 +608,24 @@ pub fn sin_cos_certified(angle: Ivl) -> (Ivl, Ivl) {
         1 => (c, negative(s)),
         2 => (negative(s), negative(c)),
         _ => (negative(c), s),
+    }
+}
+
+/// Tangent on an interval inside [-1.5, 1.5]. Monotonic endpoint evaluation uses
+/// the local Taylor enclosures for sine and cosine. If the interval exceeds the
+/// local range or a positive cosine cannot be proved, return the whole line.
+#[must_use]
+pub fn tan_certified(x: Ivl) -> Ivl {
+    if !x.is_finite() || x.mag() > 1.5 {
+        return Ivl::whole();
+    }
+    let endpoint = |x: f64| {
+        let (s, c) = sin_cos_local(Ivl::from(x));
+        (c.lo > 0.0).then(|| s / c)
+    };
+    match (endpoint(x.lo), endpoint(x.hi)) {
+        (Some(lo), Some(hi)) => Ivl::new(lo.lo, hi.hi),
+        _ => Ivl::whole(),
     }
 }
 
@@ -808,6 +880,37 @@ mod tests {
         assert_eq!(next_up(-0.0), f64::from_bits(1));
         assert_eq!(next_up(-f64::from_bits(1)), -0.0);
         assert_eq!(next_up(f64::MAX), f64::INFINITY);
+    }
+
+    #[test]
+    fn certified_tangent_refuses_intervals_outside_its_local_range() {
+        assert_eq!(tan_certified(Ivl::new(0.0, 2.0)), Ivl::whole());
+        let zero = tan_certified(Ivl::from(0.0));
+        assert!(zero.is_finite() && zero.lo <= 0.0 && zero.hi >= 0.0);
+    }
+
+    #[test]
+    fn square_leaves_undefined_bounds_unbounded() {
+        assert_eq!(Ivl::new(1.0, f64::NAN).square(), Ivl::whole());
+        assert_eq!(Ivl::new(2.0, 1.0).square(), Ivl::whole());
+    }
+
+    #[test]
+    fn tight_root_and_norm_keep_extreme_magnitudes() {
+        assert_eq!(Ivl::from(0.0).sqrt_ulp(), Ivl::from(0.0));
+        assert_eq!(Ivl::new(-2.0, -1.0).sqrt_ulp(), Ivl::whole());
+        let min = f64::from_bits(1);
+        let root = Ivl::from(min).sqrt_ulp();
+        let exact = f64::from_bits(486_u64 << 52); // 2^-537
+        assert!(root.lo <= exact && exact <= root.hi);
+        for e in [423_u64, 1023, 1623] {
+            let x = f64::from_bits(e << 52);
+            let len = norm3_upper([3.0 * x, 4.0 * x, 0.0]);
+            assert!(5.0 * x <= len && len < (5.0 + 1.0e-13) * x);
+        }
+        assert!(norm3_upper([min, 0.0, 0.0]) >= min);
+        assert_eq!(norm3_upper([0.0; 3]), 0.0);
+        assert_eq!(norm3_upper([f64::NAN, 1.0, 1.0]), f64::INFINITY);
     }
 
     #[test]

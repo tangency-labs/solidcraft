@@ -328,6 +328,7 @@ impl Curves for Solidcore {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// One cubic, (t, t³) on 0..2, held as two Bézier spans joined at t = 1: joined, every copy
     /// of that knot comes out, since the curve is one polynomial there, and what is left is that
@@ -405,7 +406,7 @@ mod tests {
         // (t, t³) on 0..1 and on 1..3: the second Bézier from the polynomial at t = 1 + 2 s.
         let b = |t0: f64, t1: f64| -> Vec<[f64; 2]> {
             let h = t1 - t0;
-            let y = [t0.powi(3), t0.powi(3) + h * t0 * t0, t0.powi(3) + 2.0 * h * t0 * t0 + h * h * t0, t1.powi(3)];
+            let y = [t0.det_powi(3), t0.det_powi(3) + h * t0 * t0, t0.det_powi(3) + 2.0 * h * t0 * t0 + h * h * t0, t1.det_powi(3)];
             (0..4).map(|i| [t0 + h * i as f64 / 3.0, y[i]]).collect()
         };
         let Curve::Spline { points, .. } = Solidcore.join_bezier_pieces(&[b(0.0, 1.0), b(1.0, 3.0)], 1e-9).unwrap() else { panic!("a spline") };

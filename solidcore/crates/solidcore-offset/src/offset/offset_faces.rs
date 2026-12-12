@@ -1072,6 +1072,119 @@ impl FaceOffsetBrep<MoveHandle> for MoveBrep<'_> {
     }
 }
 
+/// Exact identity of two affine normal-offset screw carriers on an open common
+/// chart. An extension changes the fitted profile/support, not the retained
+/// generator r + d N. Equal source, signed distance, invariant motion, affine
+/// map and shared rational turn spans therefore prove carrier identity. The
+/// strict interior witness below excludes disjoint supports and endpoint clamps.
+fn retained_offset_target_patch(
+    surface: &Surface,
+    face_domain: &crate::geom::extent2d::Extent2d,
+    target: &Surface,
+) -> Result<bool> {
+    use solidcore_kernel::blend::fillet_section::interval::Ivl;
+
+    let (Some(a), Some(b)) = (surface.procedural_sweep(), target.procedural_sweep()) else {
+        return Ok(false);
+    };
+    let (ad, bd) = (a.definition(), b.definition());
+    if ad.normal_offset_source().is_none()
+        || bd.normal_offset_source().is_none()
+        || !ad.same_affine_screw_chart(bd)?
+    {
+        return Ok(false);
+    }
+    let da = a.net().natural_uv_domain();
+    let db = b.net().natural_uv_domain();
+    let mut middle = [0.0; 2];
+    for (out, (fa, fb, sa, sb, ta, tb)) in middle.iter_mut().zip([
+        (
+            face_domain.min.x,
+            face_domain.max.x,
+            da.min.x,
+            da.max.x,
+            db.min.x,
+            db.max.x,
+        ),
+        (
+            face_domain.min.y,
+            face_domain.max.y,
+            da.min.y,
+            da.max.y,
+            db.min.y,
+            db.max.y,
+        ),
+    ]) {
+        if ![fa, fb, sa, sb, ta, tb].iter().all(|v| v.is_finite()) {
+            return Ok(false);
+        }
+        let lo = fa.max(sa).max(ta);
+        let hi = fb.min(sb).min(tb);
+        *out = 0.5 * lo + 0.5 * hi;
+        if !(lo < *out && *out < hi) {
+            return Ok(false);
+        }
+    }
+    let [u, v] = middle;
+    let ([aw, at], [bw, bt], swapped) = ad.definition_map();
+    if ![aw, at, bw, bt].iter().all(|value| value.is_finite()) || bw == 0.0 || bt == 0.0 {
+        return Ok(false);
+    }
+    let (p, q) = if swapped { (v, u) } else { (u, v) };
+    let w = Ivl::from(aw) + Ivl::from(bw) * Ivl::from(p);
+    let t = Ivl::from(at) + Ivl::from(bt) * Ivl::from(q);
+    for definition in [ad, bd] {
+        let profile = definition.profile().natural_interval();
+        let (Some(&first), Some(&last)) =
+            (definition.stations().first(), definition.stations().last())
+        else {
+            return Ok(false);
+        };
+        if !(profile.min() < w.lo && w.hi < profile.max() && first < t.lo && t.hi < last) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Offset one ordinary face with the existing geometry-creation executive.
+fn ordinary_face_offset(
+    k: &Kernel,
+    b: &Brep,
+    make: &OffsetGeometryCreation,
+    f: FaceId,
+    distance: f64,
+) -> Result<Surface> {
+    let mut fu = crate::topology::face::p2::outer_faceuse(b, f)?;
+    if let (Some(x), true) = (fu, distance < 0.0) {
+        fu = b.faceuse(x)?.mate;
+    }
+    let Some(fu) = fu else {
+        return Err(
+            Failure::new(OP, OffsetFailure::FaceHasNoOuterFaceuse { face: f })
+                .with_status(SM_ERR_INVALID_INPUT)
+                .into_error(),
+        );
+    };
+    let mut adapter = MoveBrep {
+        b,
+        surfaces: Vec::new(),
+        curves: Vec::new(),
+    };
+    let (surface, _) =
+        make.faceuse_offset_with_backend(k, &mut adapter, MoveHandle::Faceuse(fu), true)?;
+    // A face whose offset collapses onto its spine has no surface to move to (and
+    // since 758829c no other face's offset is missing without failing).
+    let Some(MoveHandle::NewSurface(i)) = surface else {
+        return Err(failed(OffsetFailure::MoveCollapses { face: f, distance }));
+    };
+    adapter
+        .surfaces
+        .into_iter()
+        .nth(i)
+        .ok_or_else(|| defect(MOVED_SURFACE_NOT_STORED, SM_ERR))
+}
+
 /// Whether face `f` lies on one of `targets` (the fork marks the target surfaces and
 /// asks whether a face's surface carries the mark; see the module deviations): nine
 /// points of the face's surface over its UV domain within `tol` of a target.
@@ -1093,6 +1206,11 @@ fn on_target(k: &Kernel, b: &Brep, f: FaceId, targets: &[Surface], tol: f64) -> 
         return Ok(false);
     };
     let domain = crate::topology::face::p2::uv_domain(b, f)?;
+    for target in targets {
+        if retained_offset_target_patch(s, &domain, target)? {
+            return Ok(true);
+        }
+    }
     let mut points = Vec::new();
     for i in 0..3u32 {
         for j in 0..3u32 {
@@ -1779,39 +1897,15 @@ impl OffsetFacesExecutive {
     /// One pass of [`Self::move_faces`]: the faces marked [`MARK_MOVED`] moved by
     /// `distance` in one local operation.
     fn move_by(&mut self, k: &mut Kernel, b: &mut Brep, distance: f64, tol: f64) -> Result<()> {
-        let make = OffsetGeometryCreation::new(distance.abs(), tol);
         let moved = marked_moved(b)?;
+        let make = OffsetGeometryCreation::new(distance.abs(), tol);
+        if self.try_prepared_screw_offset(k, b, &moved, distance, tol)? {
+            return Ok(());
+        }
         let mut faces = Vec::new();
         let mut surfaces = Vec::new();
         for f in moved {
-            let mut fu = crate::topology::face::p2::outer_faceuse(b, f)?;
-            if let (Some(x), true) = (fu, distance < 0.0) {
-                fu = b.faceuse(x)?.mate;
-            }
-            let Some(fu) = fu else {
-                return Err(
-                    Failure::new(OP, OffsetFailure::FaceHasNoOuterFaceuse { face: f })
-                        .with_status(SM_ERR_INVALID_INPUT)
-                        .into_error(),
-                );
-            };
-            let mut adapter = MoveBrep {
-                b,
-                surfaces: Vec::new(),
-                curves: Vec::new(),
-            };
-            let (surface, _) =
-                make.faceuse_offset_with_backend(k, &mut adapter, MoveHandle::Faceuse(fu), true)?;
-            // A face whose offset collapses onto its spine has no surface to move to (and
-            // since 758829c no other face's offset is missing without failing).
-            let Some(MoveHandle::NewSurface(i)) = surface else {
-                return Err(failed(OffsetFailure::MoveCollapses { face: f, distance }));
-            };
-            let surface = adapter
-                .surfaces
-                .into_iter()
-                .nth(i)
-                .ok_or_else(|| defect(MOVED_SURFACE_NOT_STORED, SM_ERR))?;
+            let surface = ordinary_face_offset(k, b, &make, f, distance)?;
             faces.push(f);
             surfaces.push(surface);
         }
@@ -1820,6 +1914,145 @@ impl OffsetFacesExecutive {
         local_operation_simple(k, b, &faces, surfaces)?;
 
         self.join_across_closed_walls(k, b, &targets, tol)
+    }
+
+    /// Try the prepared screw operation transactionally. A refusal leaves the
+    /// existing face-offset algorithms a body in its original state.
+    fn try_prepared_screw_offset(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        moved: &[FaceId],
+        distance: f64,
+        tol: f64,
+    ) -> Result<bool> {
+        let geometry = OffsetGeometryCreation::new(distance.abs(), tol);
+        let make = &geometry;
+        let exact = super::screw_reach::prepare_offset(k, b, moved, distance, |id| {
+            ordinary_face_offset(k, b, make, id, distance)
+        });
+        match exact {
+            Ok(Some(replacements)) => {
+                let seam =
+                    crate::error::ignored(super::screw_reach::rounded_seam::RoundedSeam::crossed(
+                        k,
+                        b,
+                        moved,
+                        &replacements,
+                    ))?
+                    .flatten();
+                let refusal = self.refusal;
+                let reason = self.reason.clone();
+                if let Some(seam) = seam {
+                    let rejoined = b.with_rollback(
+                        |body| self.offset_across_rounded_seam(k, body, seam, moved, distance, tol),
+                        |result| matches!(result, Ok(true)),
+                    );
+                    match rejoined {
+                        Ok(true) => return Ok(true),
+                        Ok(false) => {
+                            self.refusal = refusal;
+                            self.reason.clone_from(&reason);
+                        }
+                        Err(error) => {
+                            self.refusal = refusal;
+                            self.reason = reason;
+                            return Err(error);
+                        }
+                    }
+                }
+                let result = b.with_rollback(
+                    |body| self.apply_prepared_screw(k, body, replacements, moved, tol, false),
+                    Result::is_ok,
+                );
+                match result {
+                    Ok(()) => return Ok(true),
+                    Err(e) if super::screw_reach::refuses_move(&e) => return Err(e),
+                    Err(_) => {
+                        self.refusal = refusal;
+                        self.reason = reason;
+                    }
+                }
+            }
+            Err(e) if super::screw_reach::refuses_move(&e) => return Err(e),
+            Ok(None) | Err(_) => {}
+        }
+        Ok(false)
+    }
+
+    fn offset_across_rounded_seam(
+        &mut self,
+        k: &mut Kernel,
+        body: &mut Brep,
+        seam: super::screw_reach::rounded_seam::RoundedSeam,
+        moved: &[FaceId],
+        distance: f64,
+        tol: f64,
+    ) -> Result<bool> {
+        const PICKED: i64 = -6;
+        let Some(&first_moved) = moved.first() else {
+            return Ok(false);
+        };
+        for &face in moved {
+            FollowedBlendMark::add(body, Some(EntityRef::Face(face)), PICKED)?;
+        }
+        let joined = seam.joins_charts();
+        if !seam.rechart(k, body)? {
+            return Ok(false);
+        }
+        let mut selected = Vec::new();
+        for face in crate::topology::brep::p1::faces(body, None)? {
+            let id = EntityRef::Face(face);
+            let Some((handle, mark)) = FollowedBlendMark::on(body, id) else {
+                continue;
+            };
+            if mark.codes.contains(&PICKED) {
+                let mut codes = mark.codes.clone();
+                codes.retain(|&code| code != PICKED);
+                body.remove_attribute(id, handle)?;
+                if !codes.is_empty() {
+                    body.add_attribute(id, FollowedBlendMark::attribute(codes))?;
+                }
+                selected.push(face);
+            }
+        }
+        let geometry = OffsetGeometryCreation::new(distance.abs(), tol);
+        let Some(replacements) =
+            super::screw_reach::prepare_offset(k, body, &selected, distance, |id| {
+                ordinary_face_offset(k, body, &geometry, id, distance)
+            })?
+        else {
+            return Err(failed(OffsetFailure::ReachUncertified {
+                face: first_moved,
+            }));
+        };
+        self.apply_prepared_screw(k, body, replacements, &selected, tol, joined)?;
+        Ok(true)
+    }
+
+    fn apply_prepared_screw(
+        &mut self,
+        k: &mut Kernel,
+        body: &mut Brep,
+        replacements: Vec<(FaceId, Surface)>,
+        moved: &[FaceId],
+        tol: f64,
+        rounded_seam_joined: bool,
+    ) -> Result<()> {
+        let targets = replacements
+            .iter()
+            .filter(|(id, _)| moved.contains(id))
+            .map(|(_, surface)| surface.clone())
+            .collect::<Vec<_>>();
+        let (faces, surfaces): (Vec<_>, Vec<_>) = replacements.into_iter().unzip();
+        super::offset_executive::p2::local_operation_simple_for_thread(
+            k,
+            body,
+            &faces,
+            surfaces,
+            rounded_seam_joined,
+        )?;
+        self.join_across_closed_walls(k, body, &targets, tol)
     }
 
     /// The end of step 4 (fork 9504880, WR-566 addendum): the faces on the new surfaces collected, and the
@@ -2684,6 +2917,23 @@ impl OffsetFacesExecutive {
         distance: f64,
     ) -> Result<()> {
         let tol = b.tolerance();
+        // A circular thread end can retain its round directly on the two
+        // supporting surfaces. Its trimmed faces need not be taken off first.
+        let mut picked_round = false;
+        let mut picked_screw = false;
+        for &face in faces {
+            if let Some(surface) = b.face(face)?.surface.as_ref() {
+                picked_screw |= surface.kept_sweep().is_some();
+                picked_round |=
+                    crate::surface::procedural_blend::exact::circle_round_torus(surface)?.is_some();
+            }
+        }
+        if picked_round
+            && picked_screw
+            && self.try_prepared_screw_offset(k, b, faces, distance, tol)?
+        {
+            return Ok(());
+        }
 
         // (not in the fork, solidcraft#23043) a picked face that is a clean round is no face
         // to move: it is taken off and put back at a new radius; every other picked face moves

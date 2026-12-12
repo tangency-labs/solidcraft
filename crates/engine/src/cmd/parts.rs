@@ -12,6 +12,7 @@
 //! Seated at a hole, its cone lies in the hole's 90 degree countersink: pick the rim where the
 //! countersink meets the bore.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::thread_forms::{self, ThreadItem};
@@ -960,6 +961,17 @@ fn metric(size: &str) -> Option<(f64, f64)> {
     thread_numbers(&listed)
 }
 
+/// The standard a `head` names, as the Hole window lists it: `ISO 4762`, `ISO 7380-1` or
+/// `ISO 10642`, by that name or the family name `parts.insert` takes, in any case. None for any
+/// other text.
+pub(crate) fn head_standard(head: &str) -> Option<&'static str> {
+    let h = head.trim();
+    [("ISO 4762", "socket_head_cap_screw"), ("ISO 7380-1", "button_head_cap_screw"), ("ISO 10642", "countersunk_socket_screw")]
+        .into_iter()
+        .find(|(standard, family)| h.eq_ignore_ascii_case(standard) || h.eq_ignore_ascii_case(family))
+        .map(|(standard, _)| standard)
+}
+
 /// The head a counterbore seats, for `solid.hole`'s `head`: (head diameter dk, head height k)
 /// of a metric cap screw, by its standard (`ISO 4762`, `ISO 7380-1`) or the family name
 /// `parts.insert` takes. The size is written as `clearance` takes it (`M4`, or `M4x0.7` with the
@@ -1443,7 +1455,7 @@ fn nut_chamfer(s: &mut Session, af: f64, height: f64, width: f64) -> Result<()> 
     if w <= 0.0 {
         return Ok(());
     }
-    let drop = w * 20.0_f64.to_radians().tan();
+    let drop = w * 20.0_f64.to_radians().det_tan();
     let loops = vec![
         vec![Seg::Line(vec![(r_hex - w, height), (r_hex, height - drop), (r_hex, height)])],
         vec![Seg::Line(vec![(r_hex, drop), (r_hex, 0.0), (r_hex - w, 0.0)])],
@@ -1458,8 +1470,8 @@ fn crowned_rod(s: &mut Session, d: f64, len: f64, crown: f64, body_name: Option<
     let (r, h) = (d / 2.0, crown);
     let radius = (r * r + h * h) / (2.0 * h);
     // Halfway round an end's arc: half its angle, seen from the sphere's centre on the axis.
-    let half = (r / radius).asin() / 2.0;
-    let (mid_r, mid_depth) = (radius * half.sin(), radius * (1.0 - half.cos()));
+    let half = (r / radius).det_asin() / 2.0;
+    let (mid_r, mid_depth) = (radius * half.det_sin(), radius * (1.0 - half.det_cos()));
     // (r, z) → the XZ sketch, where a point's y is −z.
     let at = |(r, z): (f64, f64)| [r, -z];
     let (top, tip) = (0.0, -len);
@@ -1496,7 +1508,7 @@ fn crown(a: f64, c: f64, b: f64, k: f64) -> (f64, f64) {
     let r = (b * b + (k - zc) * (k - zc)).sqrt();
     // Halfway between the directions to the two ends.
     let (x, z) = ((a + b) / r, (c - zc + k - zc) / r);
-    let n = x.hypot(z);
+    let n = x.det_hypot(z);
     if n.is_finite() && n > 0.0 { (r * x / n, zc + r * z / n) } else { ((a + b) / 2.0, (c + k) / 2.0) }
 }
 
@@ -1658,8 +1670,39 @@ fn thread(s: &mut Session, mode: ThreadMode, (d, pitch): (f64, f64), at: Vec3, s
     }
 }
 
-/// Build a part in the active component.
+/// The commands that draw a part's sketches. An outline has no dimension, expression or link to
+/// the model, so nothing they read of the evaluated model reaches it.
+const DRAWING: &[&str] = &["sketch.create", "sketch.line", "sketch.arc.three_point", "sketch.polygon.circumscribed", "sketch.constraint.fix"];
+
+// The tests' reference: every command evaluates the design, as before #29955.
+#[cfg(test)]
+thread_local!(static EACH_EVALUATES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// Build a part in the active component. Each of its sketches is evaluated once, when it is
+/// finished, rather than after every command that draws it (#29955).
 fn build(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body_name: Option<&str>) -> Result<()> {
+    leaving_evaluation(s, DRAWING, |s| build_shape(s, family, sh, mode, body_name))
+}
+
+/// The commands that place a part's copies and seat them. A copy and a joint place parts: the
+/// joint's solve moves them at once, and what they read of the evaluated model, where the picked
+/// holes are, no new copy changes.
+const SEATING: &[&str] = &["occurrence.copy", "joint.create"];
+
+/// Run `f` with `commands` leaving the evaluation of their change to the next command that reads
+/// the model.
+fn leaving_evaluation<T>(s: &mut Session, commands: &'static [&'static str], f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+    s.leaves_evaluation = commands;
+    #[cfg(test)]
+    if EACH_EVALUATES.get() {
+        s.leaves_evaluation = &[];
+    }
+    let done = f(s);
+    s.leaves_evaluation = &[];
+    done
+}
+
+fn build_shape(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body_name: Option<&str>) -> Result<()> {
     let _frame = crate::frames::local_geometry();
     match *sh {
         Shape::Screw { d, pitch, len, head, socket, tip } => {
@@ -2268,37 +2311,43 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         // The first hole has the placement the component came with; each further hole places the
         // same part again. All are made before any is seated, while each is still at the part's
         // own origin, where the joint below takes the part's seating point to be.
-        let mut occurrences = vec![occ];
-        for _ in 1..seats.len() {
-            occurrences.push(
-                run(s, "occurrence.copy", json!({"component": comp}))?["occurrence"]
-                    .as_u64()
-                    .ok_or_else(|| bad(cmd, "the copy has no occurrence"))?,
-            );
-        }
-        let mut joints = Vec::new();
-        for (i, ((_, h, wall, seat_origin), o)) in seats.into_iter().zip(&occurrences).enumerate() {
-            // Seat it: its axis on the hole's, its seating plane on the hole's face, the shank
-            // going into the hole (the joint mates the part's −z with the face's outward z).
-            let seat = if i == 0 { format!("{name} seat") } else { format!("{name} seat {}", i + 1) };
-            // A countersunk head sinks into the part: the foot of its cone, not its top, goes on
-            // the rim picked (where the hole's cylinder meets its countersink), moved along the
-            // axis by the bore's radius over the shank's, so that its 90 degree cone lies on the
-            // countersink's, whose cone is as wide as the head's at the face. The difference is
-            // signed: a clearance hole is wider than the shank and the cone goes deeper, a tap
-            // drill is narrower and the cone goes higher. With no bore known, there is no move.
-            let at_rim = match sh {
-                Shape::Screw { d, head: Head::Countersunk { k, .. }, .. } => [0.0, 0.0, -k - wall.shank_offset(Some(d))],
-                _ => [0.0, 0.0, 0.0],
-            };
-            // On a flat face: seated at the picked point, its z the face's outward normal.
-            let host = match seat_origin {
-                SeatOrigin::Named(origin) => origin,
-                SeatOrigin::At(flat) => wall.origin(&h, flat),
-            };
-            let j = run(s, "joint.create", json!({"type": "rigid", "a": host, "b": {"occurrence": o, "point": at_rim, "z": part_z}, "name": seat}))?;
-            joints.push(j["joint"].as_u64().ok_or_else(|| bad(cmd, "the joint has no id"))?);
-        }
+        let (occurrences, joints) = leaving_evaluation(s, SEATING, |s| {
+            let mut occurrences = vec![occ];
+            for _ in 1..seats.len() {
+                occurrences.push(
+                    run(s, "occurrence.copy", json!({"component": comp}))?["occurrence"]
+                        .as_u64()
+                        .ok_or_else(|| bad(cmd, "the copy has no occurrence"))?,
+                );
+            }
+            let mut joints = Vec::new();
+            for (i, ((_, h, wall, seat_origin), o)) in seats.into_iter().zip(&occurrences).enumerate() {
+                // Seat it: its axis on the hole's, its seating plane on the hole's face, the shank
+                // going into the hole (the joint mates the part's −z with the face's outward z).
+                let seat = if i == 0 { format!("{name} seat") } else { format!("{name} seat {}", i + 1) };
+                // A countersunk head sinks into the part: the foot of its cone, not its top, goes on
+                // the rim picked (where the hole's cylinder meets its countersink), moved along the
+                // axis by the bore's radius over the shank's, so that its 90 degree cone lies on the
+                // countersink's, whose cone is as wide as the head's at the face. The difference is
+                // signed: a clearance hole is wider than the shank and the cone goes deeper, a tap
+                // drill is narrower and the cone goes higher. With no bore known, there is no move.
+                let at_rim = match sh {
+                    Shape::Screw { d, head: Head::Countersunk { k, .. }, .. } => [0.0, 0.0, -k - wall.shank_offset(Some(d))],
+                    _ => [0.0, 0.0, 0.0],
+                };
+                // On a flat face: seated at the picked point, its z the face's outward normal.
+                let host = match seat_origin {
+                    SeatOrigin::Named(origin) => origin,
+                    SeatOrigin::At(flat) => wall.origin(&h, flat),
+                };
+                let part = json!({"occurrence": o, "point": at_rim, "z": part_z});
+                let j = run(s, "joint.create", json!({"type": "rigid", "a": host, "b": part, "name": seat}))?;
+                joints.push(j["joint"].as_u64().ok_or_else(|| bad(cmd, "the joint has no id"))?);
+            }
+            Ok((occurrences, joints))
+        })?;
+        // Once for all of them: a hole costs what its own copy and joint do, whatever the design.
+        s.refresh();
         out.joint = joints.first().copied();
         out.directions = occurrences.iter().map(|o| head_direction(s, *o)).collect();
         out.occurrences = Some(occurrences);
@@ -2311,7 +2360,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
             Vec3::ZERO,
             Vec3::ZERO,
             Vec3::Z.cross(dir).normalized().unwrap_or(Vec3::X),
-            Vec3::Z.dot(dir).clamp(-1.0, 1.0).acos(),
+            Vec3::Z.dot(dir).clamp(-1.0, 1.0).det_acos(),
         );
         let mut m = m;
         m[3] = [pt.x, pt.y, pt.z, 1.0];
@@ -3055,6 +3104,7 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use serde_json::{Value, json};
     use solidcraft_geom::prelude::*;
 
@@ -3220,7 +3270,7 @@ mod tests {
         run(&mut n, "parts.insert", json!({"family": "hex_nut", "size": "M8"}));
         let (lo, hi) = bbox(&n, "Hex Nut M8");
         let (w, h) = ((hi.x - lo.x).max(hi.y - lo.y), hi.z - lo.z);
-        assert!((w - 13.0 / (std::f64::consts::PI / 6.0).cos()).abs() < 1e-6 && (h - 6.8).abs() < 1e-6, "{w} {h}");
+        assert!((w - 13.0 / (std::f64::consts::PI / 6.0).det_cos()).abs() < 1e-6 && (h - 6.8).abs() < 1e-6, "{w} {h}");
         // A 608 bearing: 8 x 22 x 7.
         let mut b = Session::default();
         run(&mut b, "parts.insert", json!({"family": "bearing", "size": "608"}));
@@ -3262,7 +3312,7 @@ mod tests {
     #[test]
     fn inch_parts_follow_the_asme_and_ansi_tables() {
         const IN: f64 = 25.4;
-        let across_corners = |af: f64| af / (std::f64::consts::PI / 6.0).cos();
+        let across_corners = |af: f64| af / (std::f64::consts::PI / 6.0).det_cos();
         let part_number = |s: &Session, out: &Value| {
             let comp = out["component"].as_u64().unwrap_or(0);
             s.doc.components.iter().find(|c| c.id == comp).and_then(|c| c.metadata.text(solidcraft_doc::metadata::PART_NUMBER)).map(str::to_string)
@@ -3396,7 +3446,7 @@ mod tests {
     /// than the ISO tables here and differ from them at some sizes.
     #[test]
     fn gost_parts_follow_the_gost_tables() {
-        let across_corners = |af: f64| af / (std::f64::consts::PI / 6.0).cos();
+        let across_corners = |af: f64| af / (std::f64::consts::PI / 6.0).det_cos();
         let part_number = |s: &Session, component: &Value| {
             let comp = component.as_u64().unwrap_or(0);
             s.doc.components.iter().find(|c| c.id == comp).and_then(|c| c.metadata.text(solidcraft_doc::metadata::PART_NUMBER)).map(str::to_string)
@@ -3599,7 +3649,7 @@ mod tests {
         // leaves a ring of material around the socket's corners at r = 2.31.
         let st = s.world_state().unwrap();
         let widest = |above: f64| {
-            st.bodies.iter().flat_map(|b| b.mesh().positions.clone()).filter(|p| p.z > above).map(|p| p.x.hypot(p.y)).fold(0.0, f64::max)
+            st.bodies.iter().flat_map(|b| b.mesh().positions.clone()).filter(|p| p.z > above).map(|p| p.x.det_hypot(p.y)).fold(0.0, f64::max)
         };
         assert!((5.2..5.26).contains(&widest(-0.1)), "the rim: {}", widest(-0.1));
         assert!((5.2..5.26).contains(&widest(0.3)), "the flank: {}", widest(0.3));
@@ -3660,7 +3710,7 @@ mod tests {
         // 3.72 down, where it meets the shank.
         let st = s.world_state().unwrap();
         let points: Vec<_> = st.bodies.iter().flat_map(|b| b.mesh().positions.clone()).collect();
-        let radius = |p: &cad_values::Vec3| p.x.hypot(p.y);
+        let radius = |p: &cad_values::Vec3| p.x.det_hypot(p.y);
         let rim = points.iter().filter(|p| p.z > -0.01).map(radius).fold(0.0, f64::max);
         let shank = points.iter().filter(|p| p.z < -3.8).map(radius).fold(0.0, f64::max);
         // The cone's foot is the highest ring of the shank's radius below the top; the mesh
@@ -3733,7 +3783,7 @@ mod tests {
         run(&mut n, "parts.insert", json!({"family": "hex_nut", "size": "M24"}));
         let (lo, hi) = bbox(&n, "Hex Nut M24");
         let (w, h) = ((hi.x - lo.x).max(hi.y - lo.y), hi.z - lo.z);
-        assert!((w - 36.0 / (std::f64::consts::PI / 6.0).cos()).abs() < 1e-6 && (h - 21.5).abs() < 1e-6, "{w} {h}");
+        assert!((w - 36.0 / (std::f64::consts::PI / 6.0).det_cos()).abs() < 1e-6 && (h - 21.5).abs() < 1e-6, "{w} {h}");
         // An M30 washer: Ø56 x 4.
         let mut w = Session::default();
         run(&mut w, "parts.insert", json!({"family": "washer", "size": "M30"}));
@@ -3980,7 +4030,7 @@ mod tests {
         run(&mut s, "parts.insert", json!({"family": "dowel_pin", "size": "2", "length": 8}));
         let (r, crown, len) = (1.0_f64, 0.27_f64, 8.0_f64);
         let radius = (r * r + crown * crown) / (2.0 * crown);
-        let cap = 2.0 * std::f64::consts::PI * (radius * r * r / 2.0 - (radius.powi(3) - (radius - crown).powi(3)) / 3.0);
+        let cap = 2.0 * std::f64::consts::PI * (radius * r * r / 2.0 - (radius.det_powi(3) - (radius - crown).det_powi(3)) / 3.0);
         let cylinder = std::f64::consts::PI * r * r * len;
         let got = volume(&mut s);
         assert!((got - (cylinder - 2.0 * cap)).abs() < 1e-3, "{got} against {cylinder} less two caps of {cap}");
@@ -5240,6 +5290,134 @@ mod tests {
             json!({"family": "socket_head_cap_screw", "size": "M2", "length": 8, "picks": [{"type": "edge", "body": "Block", "index": straight_edge, "point": [5.0, 0.0, 6.0]}]}),
         );
         assert!(r["joint"].is_number(), "{r}");
+    }
+
+    /// #29955: a part's sketch is evaluated once, when it is finished, not after every command
+    /// that draws it. The part, the rest of the design and the reply come out the same.
+    mod drawing_a_part {
+        use super::super::{EACH_EVALUATES, insert, resize};
+        use super::*;
+
+        type Command = fn(&mut Session, &Value) -> crate::Result<Value>;
+
+        /// `command` on a scratch session of `s`, as it runs, with the design evaluated after
+        /// every drawing command (as before) and then once per sketch: the same reply, design
+        /// and bodies. Returns the session and how many evaluations it saved.
+        fn same_part(s: &Session, command: Command, p: &Value) -> (Session, usize) {
+            let (_nested, _) = crate::frames::Nested::enter("parts.insert");
+            let [(old, was), (new, now)] = [true, false].map(|each| {
+                let mut c = s.scratch();
+                EACH_EVALUATES.set(each);
+                let reply = command(&mut c, p).unwrap_or_else(|e| panic!("{p}: {e}"));
+                EACH_EVALUATES.set(false);
+                (c, reply)
+            });
+            let bodies = |s: &Session| -> Vec<_> { s.model.state().bodies.iter().map(|b| (b.name.clone(), b.mesh().bounds())).collect() };
+            assert_eq!((now, bodies(&new)), (was, bodies(&old)), "{p}");
+            assert!(new.doc.to_json() == old.doc.to_json(), "{p}: another design");
+            assert!(!new.sketch_finish_pending && new.leaves_evaluation.is_empty(), "{p}");
+            let saved = old.evaluations - new.evaluations;
+            (new, saved)
+        }
+
+        /// Beside a driven dimension a feature follows, a four-bar whose loop is solved, and a
+        /// screw already seated, which is resized under a later feature.
+        #[test]
+        fn evaluates_the_design_once_per_sketch() {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [200, 0], "p1": [230, 40]}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "diag"}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": "diag / 2", "body_name": "Block"}));
+            for (name, [x, y]) in [("Ground", [0, 0]), ("Crank", [0, 20]), ("Coupler", [23, 30]), ("Rocker", [46, 40])] {
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                run(&mut s, "component.create", json!({"name": name, "grounded": name == "Ground"}));
+                run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [x, y, -5]}));
+            }
+            for (a, b, [x, y]) in
+                [("Ground", "Crank", [0, 0]), ("Crank", "Coupler", [0, 20]), ("Coupler", "Rocker", [46, 40]), ("Ground", "Rocker", [45, 0])]
+            {
+                let at = |part: &str| json!({"occurrence": part, "point": [x, y, 0], "z": [0, 0, 1]});
+                run(&mut s, "joint.create", json!({"type": "revolute", "name": format!("{a} {b}"), "flip": true, "a": at(a), "b": at(b)}));
+            }
+            run(&mut s, "joint.drive", json!({"joint": "Ground Crank", "value": 37}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 40, "width": 30, "height": 10, "operation": "new"}));
+            for x in [110, 130] {
+                run(&mut s, "solid.hole", json!({"position": [x, 15, 10], "diameter": 6.4}));
+            }
+            let seated = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "at": [113.2, 15, 10]}));
+            run(&mut s, "solid.box", json!({"corner": [100, 50, 0], "length": 9, "width": 9, "height": 9, "operation": "new", "body_name": "Later"}));
+            for (command, p) in [
+                (insert as Command, json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "at": [133.2, 15, 10]})),
+                (resize as Command, json!({"component": seated["component"], "size": "M5", "length": 25})),
+            ] {
+                // The head's outline (three lines, an arc) and the socket's hexagon: nine drawing
+                // commands, two evaluations.
+                assert_eq!(same_part(&s, command, &p).1, 7, "{p}");
+            }
+        }
+
+        /// A part seated at several holes is evaluated once, when all its copies are placed and
+        /// joined, not after each copy and each joint.
+        #[test]
+        fn seats_every_hole_and_evaluates_the_design_once() {
+            let mut s = Session::default();
+            // A plate that is free, on a hinge: each screw is joined to a part that can move.
+            run(&mut s, "component.create", json!({"name": "Base", "grounded": true}));
+            run(&mut s, "solid.box", json!({"corner": [0, 0, -5], "length": 5, "width": 5, "height": 5}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "component.create", json!({"name": "Plate", "grounded": false}));
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 30, "height": 10}));
+            for x in [20, 40, 60, 80] {
+                run(&mut s, "solid.hole", json!({"position": [x, 15, 10], "diameter": 6.4}));
+            }
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            let at = |part: &str| json!({"occurrence": part, "point": [0, 0, 0], "z": [0, 0, 1]});
+            run(&mut s, "joint.create", json!({"type": "revolute", "name": "Hinge", "flip": true, "a": at("Base"), "b": at("Plate")}));
+            // With a position captured, a design is evaluated after every change of a placement.
+            run(&mut s, "component.create", json!({"name": "Cover", "grounded": false}));
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 30], "length": 5, "width": 5, "height": 5}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "Cover:1", "translate": [0, 0, 50]}));
+            run(&mut s, "component.capture_position", json!({}));
+            assert!(s.doc.has_capture_position_timeline());
+            let insert_at = |picks: Value| json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "at": picks});
+            let [one, four] = [1, 4].map(|n| {
+                let picks: Vec<_> = [20., 40., 60., 80.].iter().take(n).map(|x| json!([x + 3.2, 15., 10.])).collect();
+                let p = insert_at(json!(picks));
+                let (_nested, _) = crate::frames::Nested::enter("parts.insert");
+                let mut c = s.scratch();
+                let before = c.evaluations;
+                let reply = insert(&mut c, &p).unwrap();
+                assert_eq!(reply["joints"].as_array().unwrap().len(), n, "{reply}");
+                (c.evaluations - before, same_part(&s, insert, &p).1)
+            });
+            assert_eq!(one.0, four.0, "four holes evaluate the design as often as one");
+            // Each further hole's copy and joint evaluated it, once each at least.
+            assert!(four.1 >= one.1 + 6, "{one:?} {four:?}");
+        }
+
+        /// Every family, inserted and resized. What a drawing command reads of the evaluated model
+        /// (the driven dimensions' values) reaches only dimensions, patterns and placed points,
+        /// and no outline has any.
+        #[test]
+        fn draws_every_family_the_same() {
+            let all = run(&mut Session::default(), "parts.library", json!({}));
+            for (family, sizes) in all["families"].as_array().unwrap().iter().map(|f| (&f["family"], &f["sizes"])) {
+                let (s, inserted) = same_part(&Session::default(), insert, &json!({"family": family, "size": sizes[0]["size"]}));
+                for f in &s.doc.features {
+                    let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &f.kind else { continue };
+                    assert!(sketch.links.is_empty() && sketch.wires.is_empty() && sketch.patterns.is_empty(), "{family} {}", f.name);
+                    assert!(sketch.points.iter().all(|p| p.exprs.is_none()), "{family} {}", f.name);
+                    assert!(!sketch.constraints.iter().any(|c| c.kind.is_dimension()), "{family} {}", f.name);
+                }
+                let part = s.doc.parts.keys().next().unwrap();
+                let (_, resized) = same_part(&s, resize, &json!({"component": part, "size": sizes[1]["size"]}));
+                assert!(inserted > 0 && resized > 0, "{family}: {inserted} {resized}");
+            }
+        }
     }
 }
 

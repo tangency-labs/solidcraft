@@ -2,6 +2,7 @@
 use super::{BreakMap, Invalid, Result};
 use crate::Aabb2;
 use crate::prelude::*;
+use crate::vec_geom::EPS;
 use cad_values::{Seg2, Vec2};
 
 /// A uniform model-plane-to-paper scale and the paper position of the plane origin.
@@ -61,10 +62,29 @@ pub fn line(frame: &Placement, map: &BreakMap, a: Vec2, b: Vec2) -> Result<Vec<[
         .map(|parts| parts.into_iter().map(|[a, b]| [a + by, b + by]).collect())
 }
 
-/// Translate an analytic circular arc only when its whole cut-normal support is
-/// proved to occupy one retained region, or omit it inside one removed band.
-/// Crossings and boundary contacts require curve clipping, which is not supported.
-pub fn arc(frame: &Placement, map: &BreakMap, arc: &Seg2) -> Result<Option<Seg2>> {
+/// The retained pieces of an analytic circular arc, in the arc's order, each moved as its side
+/// of the breaks moves. The arc is split exactly where its circle crosses a break line; a piece
+/// inside a removed band is left out, and the others keep the arc's radius and direction. An
+/// arc that only touches a break line is not split there.
+pub fn arc(frame: &Placement, map: &BreakMap, arc: &Seg2) -> Result<Vec<Seg2>> {
+    Ok(arc_pieces(frame, map, arc)?
+        .into_iter()
+        .map(|piece| piece.seg)
+        .collect())
+}
+
+/// A retained piece of an arc, and which of its ends are ends of the outline: an end the breaks
+/// cut, or an end of the arc itself. The start of a whole circle is no end of anything.
+struct ArcPiece {
+    seg: Seg2,
+    ends: [bool; 2],
+    /// A displayed point inside the piece and on no break line, for the break marks to tell
+    /// which way the piece goes from an end.
+    inside: Vec2,
+}
+
+fn arc_pieces(frame: &Placement, map: &BreakMap, arc: &Seg2) -> Result<Vec<ArcPiece>> {
+    use std::f64::consts::TAU;
     let Seg2::Arc {
         center,
         radius,
@@ -72,65 +92,255 @@ pub fn arc(frame: &Placement, map: &BreakMap, arc: &Seg2) -> Result<Option<Seg2>
         sweep,
     } = *arc
     else {
-        return Err(Invalid(
-            "not supported yet: a broken view contains a non-circular curve",
-        ));
+        return Err(Invalid("only a circular arc can be split as an arc"));
     };
     crate::sketch::check_arc(center, radius, start, sweep, map.paper_limit).map_err(Invalid)?;
-    let factor = frame.factor;
-    let origin = frame.origin;
+    // The circle in the model plane, where the bands are.
+    let middle = (center - frame.origin) / frame.factor;
+    let size = radius / frame.factor;
     let normal = map.normal();
-    let rotate = |p: Vec2| Vec2::new(p.dot(normal), p.dot(normal.perp()));
-    // Rotate the exact primitive into the cut-normal frame. Projecting its original
-    // axis-aligned box would overestimate support for an oblique cut.
-    let turn = rotate(Vec2::new(1.0, 0.0)).angle();
-    let bounds = crate::sketch::arc_bounds(
-        rotate((center - origin) / factor),
-        radius * (1.0 / factor),
-        turn + start,
-        sweep,
-    );
-    let (low, high) = (bounds.min.x, bounds.max.x);
-    if !low.is_finite() || !high.is_finite() {
-        return Err(Invalid("a curved edge needs finite bounds"));
-    }
-    // Enclose arithmetic and angle-reduction roundoff conservatively, including
-    // the original frame subtraction. Borderline curves are refused, not clipped
-    // or classified from an endpoint or a sampled point.
-    let extent = map.bands().iter().fold(1.0_f64, |size, band| {
-        size.max(band.start.abs()).max(band.end.abs())
-    });
-    let extent = extent
-        .max((center.length() + radius + origin.length()) / factor)
-        .max(low.abs())
-        .max(high.abs());
-    let tolerance = 128.0 * f64::EPSILON * extent * (1.0 + start.abs() + sweep.abs());
+    let towards = crate::det::atan2(normal.y, normal.x);
+    let (turn, direction) = (sweep.abs(), sweep.signum());
+    // The roundoff the map allows a point near a break line, as an angle on this circle:
+    // crossings closer than that to each other or to an end of the arc are not cuts.
+    let model_tolerance = map.paper_tolerance / frame.factor;
+    let angle_tolerance = (model_tolerance / size).max(64.0 * f64::EPSILON * (1.0 + start.abs()));
+    let mut inner = Vec::new();
     for band in map.bands() {
-        if high < band.start - tolerance {
-            break;
+        for line in [band.start, band.end] {
+            // Where normal . (middle + size (cos t, sin t)) = line: cos(t - towards) = reach.
+            let reach = (line - middle.dot(normal)) / size;
+            if !reach.is_finite() || reach.abs() >= 1.0 {
+                continue;
+            }
+            let half = crate::det::acos(reach);
+            for crossing in [towards + half, towards - half] {
+                let along = ((crossing - start) * direction).rem_euclid(TAU);
+                if along > angle_tolerance && along < turn - angle_tolerance {
+                    inner.push(along);
+                }
+            }
         }
-        if low > band.end + tolerance {
-            continue;
-        }
-        if low > band.start + tolerance && high < band.end - tolerance {
-            return Ok(None);
-        }
-        return Err(Invalid(
-            "not supported yet: a curved edge meets a break boundary",
-        ));
     }
-    let from = crate::sketch::seg_start(arc);
-    let Some(to) = paper_point(frame, map, from)? else {
-        return Err(Invalid("a curved edge has no retained translation"));
+    inner.sort_by(f64::total_cmp);
+    inner.dedup_by(|later, earlier| *later - *earlier <= angle_tolerance);
+    let cuts: Vec<f64> = std::iter::once(0.0)
+        .chain(inner)
+        .chain(std::iter::once(turn))
+        .collect();
+    let whole_turn = turn >= TAU - angle_tolerance;
+    let mut pieces = Vec::with_capacity(cuts.len());
+    for pair in cuts.windows(2) {
+        let (Some(&from), Some(&to)) = (pair.first(), pair.get(1)) else {
+            continue;
+        };
+        // No break line crosses the circle between two neighbouring cuts, so any point inside
+        // the piece says which side of every break the whole piece is on, except where the
+        // circle only touches a line. It touches a line at no more than two opposite points,
+        // and the piece's thirds are less than half a turn apart, so one of them is clear.
+        let mut sides = [1.0 / 3.0, 2.0 / 3.0].into_iter().map(|part| {
+            let (sin, cos) = crate::det::sin_cos(start + direction * (from + (to - from) * part));
+            map.shift_at((middle + Vec2::new(cos, sin) * size).dot(normal))
+        });
+        let (Some(Some(shift)), Some(Some(_))) = (sides.next(), sides.next()) else {
+            continue;
+        };
+        let center = center - map.axis * (shift / map.projection);
+        // A piece may start more than the largest start angle a curve takes; the same angle
+        // within one turn draws the same piece.
+        let mut piece_start = start + direction * from;
+        if piece_start.abs() > 1e6 {
+            piece_start = piece_start.rem_euclid(TAU);
+        }
+        let sweep = direction * (to - from);
+        crate::sketch::check_arc(center, radius, piece_start, sweep, map.paper_limit)
+            .map_err(Invalid)?;
+        // Of its middle and thirds, the point farthest from every break line: a touch is at one
+        // of them at most, as above, so the one chosen is never a touching point.
+        let clear = |part: f64| {
+            let at = start + direction * (from + (to - from) * part);
+            let (sin, cos) = crate::det::sin_cos(at);
+            let coordinate = (middle + Vec2::new(cos, sin) * size).dot(normal);
+            let room = map
+                .bands()
+                .iter()
+                .flat_map(|band| [band.start, band.end])
+                .fold(f64::INFINITY, |room, line| {
+                    room.min((coordinate - line).abs())
+                });
+            (room, center + Vec2::new(cos, sin) * radius)
+        };
+        let inside = [0.5, 1.0 / 3.0, 2.0 / 3.0]
+            .map(clear)
+            .into_iter()
+            .fold((f64::NEG_INFINITY, center), |best, next| {
+                if next.0 > best.0 { next } else { best }
+            })
+            .1;
+        pieces.push(ArcPiece {
+            seg: Seg2::Arc {
+                center,
+                radius,
+                start: piece_start,
+                sweep,
+            },
+            ends: [from > 0.0 || !whole_turn, to < turn || !whole_turn],
+            inside,
+        });
+    }
+    Ok(pieces)
+}
+
+/// How near, in paper millimetres, the end of one retained piece and the start of the next
+/// must be for them to stay one run of a stroke: as near as a paper scene's stroke takes them.
+const JOIN_MM: f64 = EPS;
+
+/// How many segments and pieces one view's breaks may work through: each source segment or chord
+/// cut and each piece kept counts one.
+pub const MAX_CUT_WORK: usize = 400_000;
+
+/// One unbroken paper stroke after the breaks.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CutStroke {
+    /// Each retained run of the stroke, end to end, in the stroke's order and displayed paper
+    /// coordinates. A run ends where the stroke meets a break line or leaves a removed band.
+    pub runs: Vec<Vec<Seg2>>,
+    /// The runs as straight pieces for [`end_markers`]: each straight piece as it is, and each
+    /// end of a curved piece as a chord to a point inside the piece that is on no break line.
+    pub outline: Vec<[Vec2; 2]>,
+    /// One run that ends where it starts: a closed stroke the breaks left whole.
+    pub ends_at_start: bool,
+}
+
+/// Takes one unit of a view's cutting work from `left`, or refuses when there is none.
+fn spend(left: &mut usize) -> Result<()> {
+    *left = left
+        .checked_sub(1)
+        .ok_or(Invalid("a broken view has too many lines to cut"))?;
+    Ok(())
+}
+
+impl CutStroke {
+    /// Add a retained piece: to the current run when it starts where that run ends, else as the
+    /// start of a new run. A straight piece is its own outline; a curved one gives a chord from
+    /// each outline end in `ends` to `inside`, a point of it on no break line.
+    fn push(
+        &mut self,
+        run: &mut Vec<Seg2>,
+        piece: Seg2,
+        curved: Option<([bool; 2], Vec2)>,
+        left: &mut usize,
+    ) -> Result<()> {
+        spend(left)?;
+        let from = crate::sketch::seg_start(&piece);
+        let to = crate::sketch::seg_end(&piece);
+        match curved {
+            None => self.outline.push([from, to]),
+            Some(([start, end], inside)) => {
+                if start {
+                    self.outline.push([from, inside]);
+                }
+                if end {
+                    self.outline.push([inside, to]);
+                }
+            }
+        }
+        let joins = run
+            .last()
+            .is_some_and(|last| crate::sketch::seg_end(last).dist(from) <= JOIN_MM);
+        if !joins && !run.is_empty() {
+            self.runs.push(std::mem::take(run));
+        }
+        run.push(piece);
+        Ok(())
+    }
+}
+
+/// An unbroken paper stroke `path` cut at the breaks: straight lines and circular arcs exactly
+/// ([`line`], [`arc`]), any other curve as chords within `chord` paper millimetres, then clipped
+/// as straight lines. Each segment or chord cut and each piece kept takes one unit of `left`, the
+/// view's remaining work ([`MAX_CUT_WORK`]); the stroke is refused when it runs out.
+pub fn stroke(
+    frame: &Placement,
+    map: &BreakMap,
+    path: &[Seg2],
+    chord: f64,
+    left: &mut usize,
+) -> Result<CutStroke> {
+    if !chord.is_finite() || chord <= 0.0 {
+        return Err(Invalid("a curve's chord must be finite and positive"));
+    }
+    let mut cut = CutStroke::default();
+    let mut run: Vec<Seg2> = Vec::new();
+    // A straight step too short for the map to give a direction (its model length within
+    // `EPS`) draws nothing: it is left out, not refused. A curve's samples that close are one.
+    let step = 2.0 * EPS * frame.factor;
+    for seg in path {
+        match *seg {
+            Seg2::Line { a, b } => {
+                spend(left)?;
+                if a.dist(b) <= step {
+                    continue;
+                }
+                for [a, b] in line(frame, map, a, b)? {
+                    cut.push(&mut run, Seg2::Line { a, b }, None, left)?;
+                }
+            }
+            Seg2::Arc { .. } => {
+                spend(left)?;
+                for piece in arc_pieces(frame, map, seg)? {
+                    cut.push(&mut run, piece.seg, Some((piece.ends, piece.inside)), left)?;
+                }
+            }
+            _ => {
+                let points = seg.polyline(chord);
+                let mut from = None;
+                for b in points {
+                    let Some(a) = from else {
+                        from = Some(b);
+                        continue;
+                    };
+                    if a.dist(b) <= step {
+                        continue;
+                    }
+                    spend(left)?;
+                    for [a, b] in line(frame, map, a, b)? {
+                        cut.push(&mut run, Seg2::Line { a, b }, None, left)?;
+                    }
+                    from = Some(b);
+                }
+            }
+        }
+    }
+    if !run.is_empty() {
+        cut.runs.push(run);
+    }
+    // A closed stroke cut somewhere else than where it starts: its last run carries on into its
+    // first, so they are one run, and a dashed line keeps its dashes across the join.
+    let rejoins = cut.runs.len() > 1
+        && match (
+            cut.runs.first().and_then(|run| run.first()),
+            cut.runs.last().and_then(|run| run.last()),
+        ) {
+            (Some(start), Some(end)) => {
+                crate::sketch::seg_end(end).dist(crate::sketch::seg_start(start)) <= JOIN_MM
+            }
+            _ => false,
+        };
+    if rejoins
+        && let Some(mut last) = cut.runs.pop()
+        && let Some(first) = cut.runs.first_mut()
+    {
+        last.append(first);
+        *first = last;
+    }
+    cut.ends_at_start = match cut.runs.as_slice() {
+        [only] => only.first().zip(only.last()).is_some_and(|(first, last)| {
+            crate::sketch::seg_end(last).dist(crate::sketch::seg_start(first)) <= JOIN_MM
+        }),
+        _ => false,
     };
-    let center = center + (to - from);
-    crate::sketch::check_arc(center, radius, start, sweep, map.paper_limit).map_err(Invalid)?;
-    Ok(Some(Seg2::Arc {
-        center,
-        radius,
-        start,
-        sweep,
-    }))
+    Ok(cut)
 }
 
 /// A conservative box after clipping the original paper box along the same breaks.

@@ -4,6 +4,7 @@
 //! `joint.find_limits` against the same stops met both ways, a slider, the four-bar's toggles
 //! and the Hinge Assembly sample.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -47,7 +48,7 @@ fn hinge(s: &Session) -> f64 {
 #[test]
 fn a_door_swings_until_it_meets_the_block() {
     let mut s = door();
-    let corner = |x: f64, y: f64| y.atan2(x) - (4.0 / x.hypot(y)).asin();
+    let corner = |x: f64, y: f64| y.det_atan2(x) - (4.0 / x.det_hypot(y)).det_asin();
     let expected =
         [(60.0, 30.0), (80.0, 30.0), (60.0, 50.0), (80.0, 50.0)].iter().map(|(x, y)| corner(*x, *y)).fold(f64::INFINITY, f64::min).to_degrees();
     let before = s.doc.clone();
@@ -132,7 +133,7 @@ fn a_thin_part_just_inside_a_limit_is_met() {
     );
     run(&mut s, "joint.limits", json!({"joint": "Hinge", "min": -30, "max": 10}));
     // The door's face through the hinge meets the plate's far upper corner (80.5, -26).
-    let expected = (-26.0f64).atan2(80.5).to_degrees();
+    let expected = (-26.0f64).det_atan2(80.5).to_degrees();
     let r = run(&mut s, "joint.sweep", json!({"joint": "Hinge", "from": 0, "to": -1800}));
     let by = &r["stopped_by"];
     assert!(by.is_object() && [&by["a"], &by["b"]].contains(&&json!("Plate:1")), "the plate stops it, not the limit: {r}");
@@ -212,7 +213,7 @@ fn a_sweep_out_of_time_stops_at_the_last_value_checked_clear() {
 fn an_excluded_pair_is_not_checked_and_pairs_name_their_place() {
     let mut s = door();
     block(&mut s, "Post", [20.0, 60.0, 0.0], [10.0, 10.0, 50.0]);
-    let corner = |x: f64, y: f64| y.atan2(x) - (4.0 / x.hypot(y)).asin();
+    let corner = |x: f64, y: f64| y.det_atan2(x) - (4.0 / x.det_hypot(y)).det_asin();
     let expected =
         [(20.0, 60.0), (30.0, 60.0), (20.0, 70.0), (30.0, 70.0)].iter().map(|(x, y)| corner(*x, *y)).fold(f64::INFINITY, f64::min).to_degrees();
     let all = run(&mut s, "joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90}));
@@ -308,7 +309,7 @@ fn a_contact_drive_stops_at_its_budget_only_when_asked() {
 
 /// A point turned about `c` by `a` radians in the XY plane.
 fn turn(p: Vec3, c: Vec3, a: f64) -> Vec3 {
-    let (sin, cos) = a.sin_cos();
+    let (sin, cos) = a.det_sin_cos();
     let d = p - c;
     Vec3::new(c.x + d.x * cos - d.y * sin, c.y + d.x * sin + d.y * cos, p.z)
 }
@@ -361,7 +362,7 @@ fn four_bar_at(v: f64, q0: Vec3) -> (Vec3, Vec3) {
     let (mut p, mut q) = (Vec3::new(0.0, 20.0, 0.0), q0);
     for k in 1..=n {
         let th = (90.0 + v * k as f64 / n as f64).to_radians();
-        p = Vec3::new(20.0 * th.cos(), 20.0 * th.sin(), 0.0);
+        p = Vec3::new(20.0 * th.det_cos(), 20.0 * th.det_sin(), 0.0);
         let [m1, m2] = meet(p, 50.0, O4, 40.0);
         q = if m1.dist(q) <= m2.dist(q) { m1 } else { m2 };
     }
@@ -369,7 +370,7 @@ fn four_bar_at(v: f64, q0: Vec3) -> (Vec3, Vec3) {
 }
 
 fn angle(d: Vec3) -> f64 {
-    d.y.atan2(d.x)
+    d.y.det_atan2(d.x)
 }
 
 /// The four-bar's rocker swings into a stop: the crank stops where the rocker's box first
@@ -397,7 +398,7 @@ fn a_four_bar_rocker_meets_a_stop() {
 #[test]
 fn a_four_bar_sweep_stops_where_its_loop_cannot_close() {
     let (mut s, _, q0) = four_bar();
-    let limit = ((900.0f64 - 3625.0) / 3600.0).acos().to_degrees() - q0.y.atan2(q0.x - 45.0).to_degrees();
+    let limit = ((900.0f64 - 3625.0) / 3600.0).det_acos().to_degrees() - q0.y.det_atan2(q0.x - 45.0).to_degrees();
     let r = run(&mut s, "joint.sweep", json!({"joint": "Rocker", "from": 0, "to": 100, "occurrences": ["Rocker"], "against": ["Ground"]}));
     assert_eq!(r["stopped_by"].as_str(), Some("loop"), "{r}");
     let at = num(&r["stopped_at"]);
@@ -466,9 +467,9 @@ fn by_parts(by: &Value, a: &str, b: &str) -> bool {
 fn find_limits_meets_the_block_both_ways_round() {
     let mut s = door();
     run(&mut s, "joint.limits", json!({"joint": "Hinge", "min": -30, "max": 10}));
-    let corner = |x: f64, y: f64| y.atan2(x) - (4.0 / x.hypot(y)).asin();
+    let corner = |x: f64, y: f64| y.det_atan2(x) - (4.0 / x.det_hypot(y)).det_asin();
     let max = [(60.0, 30.0), (80.0, 30.0), (60.0, 50.0), (80.0, 50.0)].iter().map(|(x, y)| corner(*x, *y)).fold(f64::INFINITY, f64::min).to_degrees();
-    let min = 50f64.atan2(60.0).to_degrees() - 360.0;
+    let min = 50f64.det_atan2(60.0).to_degrees() - 360.0;
     let before = s.doc.clone();
     let r = run(&mut s, "joint.find_limits", json!({"joint": "Hinge", "refine": 0.001}));
     assert_eq!(*s.doc, *before, "the search leaves the design as it was");
@@ -525,14 +526,72 @@ fn find_limits_of_a_slider_leaves_a_free_side_open() {
     assert!(num(&v["range"]) > 60.0, "the parts reach past the wall: {r}");
 }
 
+/// A bolt whose head rests on a block, its shank in the block's hole, on a cylindrical joint.
+fn bolt_on_block(side: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Base"}));
+    run(&mut s, "solid.box", json!({"length": side, "width": side, "height": 10, "center": [0, 0, 5]}));
+    run(&mut s, "solid.hole", json!({"faces": [[0, 0, 10]], "position": [0, 0, 10], "diameter": 10, "extent": "all"}));
+    run(&mut s, "component.activate.parent", json!({}));
+    run(&mut s, "component.create", json!({"name": "Bolt"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 20, "height": 5, "base": [0, 0, 10]}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 9.6, "height": 20, "base": [0, 0, -10], "operation": "join"}));
+    run(&mut s, "component.activate.parent", json!({}));
+    let joint = json!({"type": "cylindrical", "a": {"occurrence": "Base", "circle": [5, 0, 10]}, "b": {"occurrence": "Bolt", "circle": [10, 0, 10]}, "name": "J"});
+    run(&mut s, "joint.create", joint);
+    s
+}
+
+/// The bolt turned as a screw of `pitch` mm: how far it goes into the block before it stops (mm),
+/// and what ends the other side.
+fn screwed_in(side: f64, pitch: f64) -> (f64, Value) {
+    let mut s = bolt_on_block(side);
+    run(&mut s, "joint.screw", json!({"joint": "J", "pitch": pitch}));
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "J"}));
+    let (lo, hi, lo_by, hi_by) = limits(&r);
+    let (stop, by, other) = if lo_by.is_object() { (lo, lo_by, hi_by) } else { (hi, hi_by, lo_by) };
+    assert!(by_parts(&by, "Bolt:1", "Base:1"), "{side} mm block, {pitch} mm screw: {r}");
+    (stop.abs() / 360.0 * pitch, other)
+}
+
+/// A part already resting on another stops at once on the side that goes into it (#30205): the
+/// bolt's curved faces made the meshes' allowance about 0.11 mm, and the head went that far into
+/// the block, 41° of a 1 mm screw, before contact was reported.
+#[test]
+fn find_limits_of_a_bolt_resting_on_a_block_stops_at_once_going_in() {
+    // Slid along its axis: down into the block it stops where it is; up it is free.
+    let mut s = bolt_on_block(40.0);
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "J", "index": 1}));
+    assert_eq!(r["touching_at_start"].as_array().map(Vec::len), Some(1), "{r}");
+    assert!(num(&r["gap_tolerance_mm"]) > 0.02, "curved faces: the meshes have an allowance: {r}");
+    let v = &r["values"][0];
+    let (down, up) = if v["min_by"].is_object() { ("min", "max") } else { ("max", "min") };
+    let at = num(&v[down]);
+    assert!(at.abs() <= 0.011, "stops within `refine` of where it rests, not {at} mm: {r}");
+    assert!(by_parts(&v[format!("{down}_by")], "Bolt:1", "Base:1"), "{r}");
+    assert_eq!(v[format!("{up}_by")], "range", "{r}");
+    // As a 1 mm screw, turned down into the block: it stops within `refine` of where it rests
+    // (it went 0.115 mm, 41°), and turns freely the other way.
+    let (into, other) = screwed_in(40.0, 1.0);
+    assert!(into <= 0.011, "a 1 mm screw goes {into} mm into the block");
+    assert_eq!(other, "turn");
+    // On a wider block the allowance spans more samples than the sweep keeps: still at once.
+    let (into, _) = screwed_in(70.0, 1.0);
+    assert!(into <= 0.011, "on a 70 mm block it goes {into} mm in");
+    // A screw so fine that a whole turn goes in less than the allowance: the meshes find no
+    // stop, the exact volume where the turn ends does.
+    let (into, _) = screwed_in(40.0, 0.1);
+    assert!(into <= 0.011, "a 0.1 mm screw goes {into} mm in");
+}
+
 /// The four-bar's rocker swings between its toggles, where the loop can no longer close (|Q| =
 /// 70 and |Q| = 30, about 69.3° and 139.2° from the ground line): both sides stop there.
 #[test]
 fn find_limits_of_a_four_bar_rocker_stops_at_its_toggles() {
     let (mut s, _, q0) = four_bar();
-    let start = q0.y.atan2(q0.x - 45.0).to_degrees();
+    let start = q0.y.det_atan2(q0.x - 45.0).to_degrees();
     // |Q|² = 45² + 40² + 2·45·40·cos φ.
-    let toggle = |q: f64| ((q * q - 3625.0) / 3600.0).acos().to_degrees() - start;
+    let toggle = |q: f64| ((q * q - 3625.0) / 3600.0).det_acos().to_degrees() - start;
     let r = run(&mut s, "joint.find_limits", json!({"joint": "Rocker", "occurrences": ["Rocker"], "against": ["Ground"]}));
     let (lo, hi, lo_by, hi_by) = limits(&r);
     assert_eq!((lo_by, hi_by), (json!("loop"), json!("loop")), "{r}");
@@ -580,8 +639,9 @@ fn find_limits_sees_arms_meet_behind_pins_already_in_each_other() {
     let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, 1]});
     run(&mut s, "joint.create", json!({"type": "revolute", "a": at("Post"), "b": at("Arm"), "flip": true, "name": "Swing"}));
     let corners = [(40.0f64, 10.0f64), (50.0, 10.0), (40.0, 20.0), (50.0, 20.0)];
-    let max = corners.iter().map(|(x, y)| y.atan2(*x) - (2.0 / x.hypot(*y)).asin()).fold(f64::INFINITY, f64::min).to_degrees();
-    let min = corners.iter().map(|(x, y)| y.atan2(*x) + (2.0 / x.hypot(*y)).asin()).fold(f64::NEG_INFINITY, f64::max).to_degrees() - 360.0;
+    let max = corners.iter().map(|(x, y)| y.det_atan2(*x) - (2.0 / x.det_hypot(*y)).det_asin()).fold(f64::INFINITY, f64::min).to_degrees();
+    let min =
+        corners.iter().map(|(x, y)| y.det_atan2(*x) + (2.0 / x.det_hypot(*y)).det_asin()).fold(f64::NEG_INFINITY, f64::max).to_degrees() - 360.0;
     let r = run(&mut s, "joint.find_limits", json!({"joint": "Swing", "refine": 0.001}));
     let (lo, hi, lo_by, hi_by) = limits(&r);
     // The joint's value may grow either way round Z.

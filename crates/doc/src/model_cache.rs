@@ -327,10 +327,53 @@ fn bad(what: &str) -> DocError {
 /// A design holding a face or edge name saved before format 14 (marked
 /// [`crate::naming::LEGACY_MARK`]): it saves without a model.
 fn has_legacy_names(doc: &Document) -> bool {
-    let mark = format!("\"{}", crate::naming::LEGACY_MARK);
-    doc.features.iter().any(|f| match &f.kind {
-        FeatureKind::Import { .. } => f.face_names.iter().any(|n| n.starts_with(crate::naming::LEGACY_MARK)),
-        _ => serde_json::to_string(f).is_ok_and(|j| j.contains(&mark)),
+    let marked = |name: &String| crate::naming::legacy_name(name).is_some();
+    // A nested pick stores its name under `name`. Only unpack a feature when such a field
+    // could be marked. The format migration identifies actual picks by their type and point.
+    let name_prefix = format!("\"name\":\"{}", crate::naming::LEGACY_MARK);
+    doc.features.iter().any(|f| {
+        if f.face_names.iter().any(marked)
+            || matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }) && f.edge_names.iter().any(marked)
+        {
+            return true;
+        }
+        // A feature can reuse a joint origin picked on a face before format 14.
+        let marked_origin = |origin: &crate::joints::JointOrigin| origin.snap.face_names().into_iter().any(marked);
+        match &f.kind {
+            FeatureKind::Combine { placement, .. } if placement.iter().any(|c| marked_origin(&c.target) || marked_origin(&c.tool)) => return true,
+            FeatureKind::Align { from_frame, to_frame, .. }
+                if [from_frame, to_frame]
+                    .into_iter()
+                    .flatten()
+                    .any(|frame| matches!(frame, crate::AlignFrame::Origin { origin } if marked_origin(origin))) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        let encoded = match &f.kind {
+            FeatureKind::Import { .. } => return false,
+            FeatureKind::Sketch { plane, sketch } => {
+                if sketch.links.iter().any(|link| link.face_name.iter().chain(&link.edge_name).chain(&link.curve_edges).any(marked))
+                    || sketch.wire_constraints.iter().filter_map(|c| c.kind.model_plane()?.face_name.as_ref()).any(marked)
+                {
+                    return true;
+                }
+                // The sketch plane can contain picks. Text and its outline cannot.
+                serde_json::to_string(plane)
+            }
+            kind => serde_json::to_string(kind),
+        };
+        let Ok(encoded) = encoded else { return true };
+        if !encoded.contains(&name_prefix) {
+            return false;
+        }
+        let Ok(mut value) = crate::json_budget::from_str_bounded(&encoded, crate::json_budget::MAX_VALUE_MEMORY_BYTES) else { return true };
+        let mut found = false;
+        crate::format::visit_picked_names(&mut value, &mut |name| {
+            found |= name.as_str().and_then(crate::naming::legacy_name).is_some();
+        });
+        found
     })
 }
 
@@ -346,12 +389,16 @@ struct BodyKey {
     feature: u64,
     component: u64,
     transferred: bool,
+    kept_removed: bool,
     envelope: bool,
+    sheet: bool,
+    sketch_frames: usize,
     frame_member_line: Option<Arc<str>>,
     name: String,
     source_name: Option<String>,
     source_transform: [u64; 16],
     support_frame: Option<[[u64; 4]; 4]>,
+    split_from: Option<String>,
 }
 
 impl BodyKey {
@@ -370,12 +417,16 @@ impl BodyKey {
             feature: b.feature,
             component: b.component,
             transferred: b.transferred,
+            kept_removed: b.kept_removed,
             envelope: b.envelope,
+            sheet: b.sheet,
+            sketch_frames: b.sketch_frames.as_ref().map_or(0, |f| Arc::as_ptr(f) as usize),
             frame_member_line: b.frame_member_line.clone(),
             name: b.name.clone(),
             source_name: b.source_name.clone(),
             source_transform,
             support_frame: b.support_frame.as_deref().map(|m| m.map(|col| col.map(f64::to_bits))),
+            split_from: b.split_from.clone(),
         }
     }
 }
@@ -549,11 +600,28 @@ impl Writer {
         if b.transferred {
             r["transferred"] = json!(true);
         }
+        if b.kept_removed {
+            r["kept_removed"] = json!(true);
+        }
+        // A piece a feature split off a body names that body: a hole callout finds the lump a join
+        // left of the hole's own body by it.
+        if let Some(from) = &b.split_from {
+            r["split_from"] = json!(from);
+        }
         if let Ok(data) = b.round_member() {
             r["round_member"] = serde_json::to_value(data).ok()?;
         }
         if b.envelope {
             r["envelope"] = json!(true);
+        }
+        // A surface body whose shells close is no solid until Stitch makes it one (#21969).
+        if b.sheet {
+            r["sheet"] = json!(true);
+        }
+        // The frame a sketch on each face is drawn in, where what built the body gives one (a
+        // sheet's panel: the flat pattern's, #7990).
+        if let Some(frames) = b.sketch_frames.as_deref() {
+            r["sketch_frames"] = serde_json::to_value(frames).ok()?;
         }
         // The faces built with Certify Geometry off and not proved: the application's to keep,
         // not the record's ([`kernel::rigor`]).
@@ -960,6 +1028,9 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. })) {
                 records["round_member_records"] = json!(1);
             }
+            if has_modelled_tap(doc) {
+                records["tapped_thread_records"] = json!(1);
+            }
             if !doc.has_driven_params()
                 && !doc.has_capture_position_timeline()
                 && let Some(out) = records.as_object_mut()
@@ -1064,7 +1135,7 @@ impl SavedModel {
                 .into_iter()
                 .map(|SavedFaceInfo(aliases, bounds, verified, synonyms, former)| FaceInfo { aliases, synonyms, bounds, verified, former })
                 .collect();
-            names.push(Arc::new(Names { faces: Arc::new(faces), info }));
+            names.push(Arc::new(Names::new(faces, info)));
         }
         let sketches: Vec<Arc<SolvedSketch>> = kernel::map_on_threads(list("sketches")?, 16, |s: &Json| -> Result<Arc<SolvedSketch>> {
             let sketch: solidcraft_sketch::Sketch = serde_json::from_value(parse(s.get("sketch"))?).map_err(|_| bad("saved model: sketch"))?;
@@ -1113,12 +1184,26 @@ impl SavedModel {
             }
             b.frame_member_line = r.get("frame_member_line").map(|v| text(Some(v)).map(Arc::from)).transpose()?;
             b.transferred = r.get("transferred").and_then(Json::as_bool).unwrap_or(false);
+            b.kept_removed = r.get("kept_removed").and_then(Json::as_bool).unwrap_or(false);
+            // Older saved models keep none: their pieces read as bodies of their own until the
+            // design is evaluated again.
+            b.split_from = r.get("split_from").map(|v| text(Some(v))).transpose()?;
             if let Some(record) = r.get("round_member") {
                 let data: crate::frame_cope::RoundMember = serde_json::from_value(record.clone()).map_err(|_| bad("saved model: round member"))?;
                 data.validate()?;
                 b.certify_round_member(data);
             }
             b.envelope = r.get("envelope").and_then(Json::as_bool).unwrap_or(false);
+            // Older saved models keep neither: their closed surfaces read as solids and their
+            // panels' sketches as the model's frames, until the design is evaluated again.
+            b.sheet = r.get("sheet").and_then(Json::as_bool).unwrap_or(false);
+            if let Some(frames) = r.get("sketch_frames") {
+                let frames: Vec<Option<Plane>> = serde_json::from_value(frames.clone()).map_err(|_| bad("saved model: sketch frames"))?;
+                if frames.len() > b.body.face_count() {
+                    return Err(bad("saved model: sketch frames"));
+                }
+                b.sketch_frames = Some(Arc::new(frames));
+            }
             if let Some(faces) = r.get("unchecked_faces") {
                 let faces: Vec<usize> = serde_json::from_value(faces.clone()).map_err(|_| bad("saved model: unchecked faces"))?;
                 if faces.iter().any(|&f| f >= b.body.face_count()) {
@@ -1231,6 +1316,13 @@ impl SavedModel {
             let w = 1usize.saturating_add((t.body.len().saturating_add(t.designation.len())) / 64);
             thread_weight.push(thread_weight.last().copied().unwrap_or(0).saturating_add(w));
         }
+        // Each reference to a body clones its names, so long ones count by the 64 bytes.
+        let mut body_weight = vec![0usize];
+        for b in &model_bodies {
+            let text = [Some(b.name.len()), b.source_name.as_ref().map(|s| s.len()), b.split_from.as_ref().map(|s| s.len())];
+            let w = text.into_iter().flatten().fold(0usize, usize::saturating_add) / 64;
+            body_weight.push(body_weight.last().copied().unwrap_or(0).saturating_add(w));
+        }
         let records = list("states")?;
         // What every state holds, counted from its runs and its sketch-key set before any is
         // built (a hostile file cannot make the states clone more than MAX_HELD items).
@@ -1239,6 +1331,12 @@ impl SavedModel {
                 for run in s.get(key).and_then(Json::as_array).ok_or_else(|| bad("saved model: state"))? {
                     held = held.saturating_add(run.get(1).and_then(Json::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX));
                 }
+            }
+            // A body's text, by its run; a run past the list is refused where it is read.
+            for run in s.get("bodies").and_then(Json::as_array).into_iter().flatten() {
+                let at = |i: usize| run.get(i).and_then(Json::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+                let weight = |n: usize| body_weight.get(n.min(model_bodies.len())).copied().unwrap_or(usize::MAX);
+                held = held.saturating_add(weight(at(0).saturating_add(at(1))).saturating_sub(weight(at(0))));
             }
             // These are cloned deeply into every state: count a marking's text and a face
             // entry's points, so short runs of large records cannot exhaust memory.
@@ -1372,6 +1470,7 @@ impl SavedModel {
                 grown_pick: BTreeMap::new(),
                 // A Tab and Slot's report is for the evaluation that made it too.
                 tab_slots: BTreeMap::new(),
+                mating: BTreeMap::new(),
                 // Not kept either: a saved model's states carry no lineage, so the check of a
                 // legacy split's picks (`lineage::legacy_picks_digest`) finds no pieces in them
                 // and takes them as the design's evaluation they were saved as.
@@ -1383,6 +1482,8 @@ impl SavedModel {
                 // What a join added is read against the evaluation that made it.
                 grown: BTreeMap::new(),
                 hole_start_moved: BTreeMap::new(),
+                // Like the hole's note, read from the evaluation that made the cut.
+                cut_splits: BTreeMap::new(),
             };
             for (member, record) in st.frame_members.iter_mut().zip(s.get("frame_members").and_then(Json::as_array).into_iter().flatten()) {
                 // A pre-identity cache cannot prove a member safe to rebuild, so re-evaluate.
@@ -1723,6 +1824,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("round_member_records") {
             records["round_member_records"] = version.clone();
         }
+        if let Some(version) = self.records.get("tapped_thread_records") {
+            records["tapped_thread_records"] = version.clone();
+        }
         if let (Some(fp), Some(out)) = (self.records.get("doc_fingerprint"), records.as_object_mut()) {
             out.insert("doc_fingerprint".into(), fp.clone());
         }
@@ -1814,6 +1918,10 @@ impl Model {
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
             return Err(bad("saved model: member records need reevaluation"));
+        }
+        // A model saved before a modelled tapped hole kept its thread record lists none.
+        if has_modelled_tap(doc) && saved.records.get("tapped_thread_records").and_then(Json::as_u64) != Some(1) {
+            return Err(bad("saved model: tapped thread records need reevaluation"));
         }
         let mut states = saved.states()?;
         // A saved/thinned stock marker proves only record presence, not eligibility. Inspect
@@ -2327,11 +2435,62 @@ fn cache_adopted_result(
     key.reached
 }
 
+/// Whether `doc` has a tapped hole whose thread is cut into its wall.
+fn has_modelled_tap(doc: &Document) -> bool {
+    doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Hole { thread: Some(_), modeled: true, .. }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use cad_values::Vec2;
     use solidcraft_sketch::Sketch;
+
+    #[test]
+    fn sketch_text_starting_with_a_question_mark_keeps_the_saved_model() {
+        let mut doc = Document::new("sketch text");
+        let mut sketch = Sketch::default();
+        let source = solidcraft_sketch::LinkSource::Text {
+            text: "?A".into(),
+            at: Vec2::ZERO,
+            height: 8.0,
+            angle: 0.0,
+            font: None,
+            style: Default::default(),
+            exprs: Default::default(),
+        };
+        let outline = solidcraft_sketch::text_geometry("?A", Vec2::ZERO, 8.0, 0.0).unwrap();
+        sketch.add_link(solidcraft_sketch::LinkKind::Text, source, &outline).unwrap();
+        doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert_eq!(model.cache_skip_reason(&doc), None);
+        let saved = model.saved(&doc).expect("sketch text allows a model cache");
+        Model::adopt(&doc, &saved).expect("open the saved model");
+    }
+
+    #[test]
+    fn a_legacy_face_name_on_a_nested_plane_still_prevents_caching() {
+        let mut doc = Document::new("legacy sketch plane");
+        let base = PlaneRef::Face { plane: cad_values::Plane::XY, at: Vec3::ZERO, name: Some("?F1:top".into()), anchor: None, centred: false };
+        let plane = PlaneRef::Offset { base: Box::new(base), distance: "2".into() };
+        doc.add_feature(FeatureKind::Sketch { plane, sketch: Sketch::new() }, None).unwrap();
+        assert!(has_legacy_names(&doc));
+    }
+
+    #[test]
+    fn an_align_frame_keeps_a_legacy_face_name_from_a_joint_origin() {
+        let mut doc = Document::new("align to face");
+        let align = serde_json::from_value(json!({
+            "type": "align", "bodies": ["Body1"], "from": [0, 0, 0], "to": [1, 0, 0],
+            "to_frame": {"type": "origin", "origin": {"occurrence": 0, "snap": {
+                "type": "face_center", "pick": [1, 0, 0], "face": "?F1:top"
+            }}}
+        }))
+        .unwrap();
+        doc.add_feature(align, None).unwrap();
+        assert!(has_legacy_names(&doc));
+    }
 
     /// A failing sketch's lost projections read back as they were saved, so a design opened
     /// from its cache names them as the evaluation did.
@@ -2422,6 +2581,7 @@ mod tests {
                 turn: crate::FilletTurn::Auto,
                 tangent_chain: false,
                 edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
             },
             None,
         )
@@ -2488,6 +2648,7 @@ mod tests {
                 turn: crate::FilletTurn::Auto,
                 tangent_chain: false,
                 edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
             },
             None,
         )
@@ -2543,6 +2704,7 @@ mod tests {
                 turn: crate::FilletTurn::Auto,
                 tangent_chain: false,
                 edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
             },
             None,
         )
@@ -2630,6 +2792,7 @@ mod tests {
                     turn: crate::FilletTurn::Auto,
                     tangent_chain: false,
                     edge_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
                 },
                 None,
             )
@@ -2688,6 +2851,7 @@ mod tests {
                     turn: crate::FilletTurn::Auto,
                     tangent_chain: false,
                     edge_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
                 },
                 None,
             )
