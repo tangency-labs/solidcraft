@@ -83,7 +83,13 @@ fn marker_drags_the_snap_fit_onto_a_sketch_point_and_the_grip_points_the_catch()
 fn grip_shows_a_catch_the_combo_does_not_list_on_edit_feature() {
     let mut h = plate();
     h.call("ui.camera", json!({"target":[40,25,5],"distance":175}));
-    let made = h.app.run("plastic.snap_fit", json!({"position": [40, 25, 10], "hook": [1, 1, 0], "length": 8, "thickness": 1.5, "width": 4, "catch_depth": 1, "catch_length": 2})).unwrap();
+    let made = h
+        .app
+        .run(
+            "plastic.snap_fit",
+            json!({"position": [40, 25, 10], "hook": [1, 1, 0], "length": 8, "thickness": 1.5, "width": 4, "catch_depth": 1, "catch_length": 2}),
+        )
+        .unwrap();
     let name = made["name"].as_str().unwrap().to_string();
     h.settle();
     h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
