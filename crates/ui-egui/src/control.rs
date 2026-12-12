@@ -1633,6 +1633,8 @@ fn ui_workspace(app: &mut SolveApp, q: params::WorkspaceParams) -> Outcome {
 fn current_workspace(app: &SolveApp) -> &str {
     if let Some(id) = crate::plugin_workspaces::active_id(app) {
         id
+    } else if crate::embed_workspace::active(app) {
+        "fieldcraft"
     } else if crate::drawing_workspace::active(app) {
         "drawing"
     } else if crate::render_workspace::active(app) {

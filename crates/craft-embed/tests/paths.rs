@@ -12,6 +12,10 @@
 //! - resize to a new size and scale ([`app_resizes`]);
 //! - input forwarded by `Host::send_input` ([`app_takes_input`]);
 //! - tool sets both ways ([`tool_sets_travel_both_ways`]);
+//! - the host's save reaching a guest that speaks `document`, and its answer coming back, and a
+//!   save refused to a guest that does not ([`save_reaches_the_guest_and_its_answer_the_host`],
+//!   [`save_is_refused_to_a_guest_that_cannot`]), and an eframe app answering it through
+//!   `craft_embed::document` while its panel is hidden ([`eframe_app_saves_while_hidden`]);
 //! - the host's `GuestPanel` drawing the guest in a host egui pass and forwarding the host's own
 //!   pointer and keyboard ([`guest_panel_shows_and_forwards`]);
 //! - a guest that dies, a host that closes, and a guest of another protocol version
@@ -27,7 +31,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use craft_embed::app::{AppEnv, EmbeddableApp};
-use craft_embed::protocol::{GuestToHost, HostToGuest};
+use craft_embed::protocol::{DOCUMENT, GuestToHost, HostToGuest, SaveOutcome};
 use craft_embed::ui::GuestPanel;
 use craft_embed::{Guest, GuestEvent, Host, HostConfig, HostEvent, ToolSet};
 
@@ -319,6 +323,132 @@ fn raw_frames_cycle_the_pool() {
     });
     assert!(seen.iter().any(|event| matches!(event, HostEvent::Connected { app, .. } if app == "raw")));
     eprintln!("raw: the host saw {shown} of {RAW_FRAMES} frames");
+    close(&mut host);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Feature `document`: the host's save
+// ---------------------------------------------------------------------------------------------
+
+/// The path the saving guest says it wrote, for serial `serial`.
+fn saved_path(serial: u32) -> String {
+    format!("simulation-{serial}.fcm")
+}
+
+/// A guest that lists `document` in `Hello` gets the host's `Save`, and its `Saved` answer comes
+/// back to the host with the same serial.
+#[test]
+fn save_reaches_the_guest_and_its_answer_the_host() {
+    if craft_embed::is_embedded() {
+        let device = |_: &wgpu::Adapter| wgpu::DeviceDescriptor::default();
+        let mut guest = Guest::connect_with("saver", Vec::new(), &[DOCUMENT], &device).expect("guest handshake");
+        loop {
+            for event in guest.wait(Duration::from_secs(1)) {
+                match event {
+                    GuestEvent::Save { serial } => guest.saved(serial, SaveOutcome::Saved { path: saved_path(serial) }).expect("answer"),
+                    GuestEvent::Close => {
+                        guest.goodbye();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "save_reaches_the_guest_and_its_answer_the_host", config(SIZE.0, SIZE.1, Vec::new()));
+    let mut seen = Vec::new();
+    until("the guest's hello", || {
+        poll(&mut host, &mut seen);
+        host.is_connected().then_some(())
+    });
+    assert!(host.speaks(DOCUMENT));
+    for _ in 0..2 {
+        let serial = host.save().expect("save");
+        let outcome = until("the guest's answer", || {
+            poll(&mut host, &mut seen);
+            seen.iter().find_map(|event| match event {
+                HostEvent::Saved { serial: answered, outcome } if *answered == serial => Some(outcome.clone()),
+                _ => None,
+            })
+        });
+        assert_eq!(outcome, SaveOutcome::Saved { path: saved_path(serial) });
+    }
+    close(&mut host);
+}
+
+/// An eframe app that answers saves, as FieldCraft does inside SolidCraft.
+struct SavingApp;
+
+impl eframe::App for SavingApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        while let Some(request) = craft_embed::document::take_save_request(ui.ctx()) {
+            craft_embed::document::answer_save(ui.ctx(), request.serial, SaveOutcome::Saved { path: saved_path(request.serial) });
+        }
+    }
+}
+
+/// An app run by `eframe_guest::run` with `document` takes the host's save in a pass and its answer
+/// reaches the host, though the host never shows the panel (no `DrawNext`): the runner gives the
+/// save a pass that draws nothing.
+#[test]
+fn eframe_app_saves_while_hidden() {
+    if craft_embed::is_embedded() {
+        let options = craft_embed::eframe_guest::Options { document: true, ..Default::default() };
+        craft_embed::eframe_guest::run("SavingApp", Vec::new(), options, Box::new(|_| Ok(Box::new(SavingApp)))).expect("eframe guest");
+        return;
+    }
+
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "eframe_app_saves_while_hidden", config(SIZE.0, SIZE.1, Vec::new()));
+    let mut seen = Vec::new();
+    // `Host::poll` alone, never `begin_frame`: the panel stays hidden.
+    let hidden = |host: &mut Host, seen: &mut Vec<HostEvent>| {
+        for event in host.poll() {
+            if let HostEvent::Exited(reason) = &event {
+                panic!("guest exited: {reason}");
+            }
+            seen.push(event);
+        }
+    };
+    until("the guest's hello", || {
+        hidden(&mut host, &mut seen);
+        host.is_connected().then_some(())
+    });
+    assert!(host.speaks(DOCUMENT));
+    let serial = host.save().expect("save");
+    let outcome = until("the app's answer", || {
+        hidden(&mut host, &mut seen);
+        seen.iter().find_map(|event| match event {
+            HostEvent::Saved { serial: answered, outcome } if *answered == serial => Some(outcome.clone()),
+            _ => None,
+        })
+    });
+    assert_eq!(outcome, SaveOutcome::Saved { path: saved_path(serial) });
+    close(&mut host);
+}
+
+/// A guest that does not list `document` is never sent `Save`: the host refuses the save itself.
+#[test]
+fn save_is_refused_to_a_guest_that_cannot() {
+    if craft_embed::is_embedded() {
+        let mut guest = Guest::connect("plain", Vec::new()).expect("guest handshake");
+        while !guest.wait(Duration::from_secs(1)).iter().any(|event| matches!(event, GuestEvent::Close)) {}
+        guest.goodbye();
+        return;
+    }
+
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "save_is_refused_to_a_guest_that_cannot", config(SIZE.0, SIZE.1, Vec::new()));
+    let mut seen = Vec::new();
+    until("the guest's hello", || {
+        poll(&mut host, &mut seen);
+        host.is_connected().then_some(())
+    });
+    assert!(!host.speaks(DOCUMENT));
+    let refused = host.save().expect_err("a save the guest cannot answer");
+    assert!(refused.to_string().contains("cannot save"), "{refused}");
     close(&mut host);
 }
 
@@ -618,6 +748,7 @@ fn eframe_app_draws_with_msaa_and_depth() {
         let options = craft_embed::eframe_guest::Options {
             renderer: egui_wgpu::RendererOptions { msaa_samples: MSAA, depth_stencil_format: Some(DEPTH), ..Default::default() },
             device: None,
+            document: false,
         };
         craft_embed::eframe_guest::run("DepthApp", Vec::new(), options, Box::new(make_depth_app)).expect("eframe guest");
         return;
@@ -861,7 +992,7 @@ fn host_close_ends_guest_cleanly() {
 fn protocol_mismatch_is_refused() {
     if craft_embed::is_embedded() {
         let (mut tx, mut rx) = craft_embed::channel::connect_to_host().expect("channel");
-        tx.send(&GuestToHost::Hello { protocol: 999, app: "future".into(), tool_sets: Vec::new() }).expect("send Hello");
+        tx.send(&GuestToHost::Hello { protocol: 999, app: "future".into(), tool_sets: Vec::new(), features: Vec::new() }).expect("send Hello");
         // The host never welcomes it: what arrives, if anything, is `Close` from the host's `Drop`,
         // then the end of the channel.
         while let Ok((message, _)) = rx.recv_with_fds::<HostToGuest>() {

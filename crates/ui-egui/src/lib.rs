@@ -6355,6 +6355,7 @@ impl SolveApp {
             self.home.open = false;
         }
         self.ui.layout.publish(ui.ctx());
+        embed_workspace::frame(self, ui.ctx());
         self.preferences.dialog_buttons.publish(ui.ctx());
         self.preferences.toast_place.publish(ui.ctx());
         scenario::clear_handles();
@@ -6522,9 +6523,8 @@ impl SolveApp {
     }
 
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
-        embed_workspace::set_context(self, ui.ctx());
         if embed_workspace::active(self) {
-            // Another app fills the central area in place of the views; closing it shows them again.
+            // The FieldCraft workspace: FieldCraft in the viewport, below the ribbon.
             dim_view::set_model_drawn(Vec::new());
             embed_workspace::show(self, ui);
         } else if view_tiles::shown(self) && (self.preferences.workspace_follows_view || !drawing_workspace::active(self)) {

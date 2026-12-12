@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::channel::{self, Sender};
-use crate::protocol::{AdapterId, GuestToHost, HostToGuest, PROTOCOL_VERSION, ToolSet};
+use crate::protocol::{AdapterId, GuestToHost, HostToGuest, PROTOCOL_VERSION, SaveOutcome, ToolSet};
 use crate::surface::{self, POOL_SIZE, SharedTexture};
 use crate::{Error, Result};
 
@@ -26,6 +26,8 @@ pub enum GuestEvent {
     DrawNext,
     /// The host asked us to close, or it is gone. Either way: save recovery state and exit.
     Close,
+    /// The user saved in the host: save too, and answer with [`Guest::saved`] (feature `document`).
+    Save { serial: u32 },
 }
 
 /// What device to ask the GPU for, given the adapter: the same function eframe's
@@ -84,8 +86,20 @@ impl Guest {
         tool_sets: Vec<ToolSet>,
         device: &dyn Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>,
     ) -> Result<Guest> {
+        Self::connect_with(app, tool_sets, &[], device)
+    }
+
+    /// [`Guest::connect_with_device`], saying in `Hello` which `features` beyond the core messages
+    /// the app speaks (such as [`crate::protocol::DOCUMENT`]), so the host may send their messages.
+    pub fn connect_with(
+        app: &str,
+        tool_sets: Vec<ToolSet>,
+        features: &[(&str, u32)],
+        device: &dyn Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>,
+    ) -> Result<Guest> {
         let (mut tx, mut receiver) = channel::connect_to_host()?;
-        tx.send(&GuestToHost::Hello { protocol: PROTOCOL_VERSION, app: app.to_owned(), tool_sets })?;
+        let features = features.iter().map(|(name, version)| ((*name).to_owned(), *version)).collect();
+        tx.send(&GuestToHost::Hello { protocol: PROTOCOL_VERSION, app: app.to_owned(), tool_sets, features })?;
 
         let (welcome, _) = receiver.recv_with_fds::<HostToGuest>()?;
         let HostToGuest::Welcome { protocol, adapter: wanted, width, height, pixels_per_point, dark_mode, tool_sets } = welcome else {
@@ -218,6 +232,7 @@ impl Guest {
                 Some(HostToGuest::ToolSetsSet { enabled }) => events.push(GuestEvent::ToolSets(enabled)),
                 Some(HostToGuest::Welcome { .. }) => log::warn!("a second Welcome was ignored"),
                 Some(HostToGuest::DrawNext { .. }) => events.push(GuestEvent::DrawNext),
+                Some(HostToGuest::Save { serial }) => events.push(GuestEvent::Save { serial }),
                 Some(HostToGuest::Close) | None => {
                     self.host_gone |= message.is_none();
                     self.closed = true;
@@ -304,6 +319,12 @@ impl Guest {
     /// Tell the host the user changed tool sets from inside the guest.
     pub fn tool_sets_changed(&mut self, enabled: Vec<String>) -> Result<()> {
         self.send(&GuestToHost::ToolSetsChanged { enabled })?;
+        Ok(())
+    }
+
+    /// Answer the host's [`GuestEvent::Save`] number `serial`.
+    pub fn saved(&mut self, serial: u32, outcome: SaveOutcome) -> Result<()> {
+        self.send(&GuestToHost::Saved { serial, outcome })?;
         Ok(())
     }
 

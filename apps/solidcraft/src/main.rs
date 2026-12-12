@@ -2823,6 +2823,9 @@ fn main() -> eframe::Result {
         let guest = craft_embed::eframe_guest::Options {
             renderer: eframe::egui_wgpu::RendererOptions { msaa_samples: 1, ..Default::default() },
             device: guest_device,
+            // Saving from a host (FieldCraft's File › Save) comes with SolidCraft's side of the
+            // `document` feature; until then a host is told SolidCraft cannot save from it.
+            document: false,
         };
         craft_embed::eframe_guest::run(
             "SolidCraft",

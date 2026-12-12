@@ -17,13 +17,16 @@ use crate::ui::OffscreenUi;
 use crate::{Error, Result};
 
 /// How the guest draws: what the app's window would be given.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Options {
     /// The window's renderer options: MSAA sample count, depth and stencil format, dithering.
     pub renderer: egui_wgpu::RendererOptions,
     /// The window's device description (`WgpuSetupCreateNew::device_descriptor`), when the app
     /// needs GPU features or limits beyond wgpu's defaults.
     pub device: Option<DeviceDescriptor>,
+    /// The app saves when the user saves in the host (feature `document`): it takes the requests
+    /// with [`crate::document::take_save_request`] and answers each.
+    pub document: bool,
 }
 
 /// The app a window would run, made from the creation context.
@@ -33,9 +36,11 @@ pub type Creator<'a> =
 /// Connect to the host that started this process and run the app in its panel until the host
 /// closes it or the app closes itself.
 pub fn run(app_name: &str, tool_sets: Vec<ToolSet>, options: Options, creator: Creator<'_>) -> Result<()> {
+    let features: &[(&str, u32)] = if options.document { &[crate::protocol::DOCUMENT] } else { &[] };
+    let default_device = |_: &wgpu::Adapter| wgpu::DeviceDescriptor { label: Some("craft-embed guest"), ..Default::default() };
     let mut guest = match &options.device {
-        Some(device) => Guest::connect_with_device(app_name, tool_sets, device.as_ref())?,
-        None => Guest::connect(app_name, tool_sets)?,
+        Some(device) => Guest::connect_with(app_name, tool_sets, features, device.as_ref())?,
+        None => Guest::connect_with(app_name, tool_sets, features, &default_device)?,
     };
     let mut offscreen = OffscreenUi::with_options(&guest, options.renderer);
     offscreen.ctx.set_embed_viewports(true);
@@ -49,6 +54,7 @@ pub fn run(app_name: &str, tool_sets: Vec<ToolSet>, options: Options, creator: C
 
     let result = pace(&mut guest, &mut offscreen, |guest, offscreen, index, step| {
         let close = step.closing;
+        crate::document::give(&offscreen.ctx, step.saves);
         let clear = app.clear_color(&offscreen.ctx.global_style().visuals);
         let output = offscreen.frame_with(guest, index, clear, |ctx, mut input| {
             if close {
@@ -60,6 +66,9 @@ pub fn run(app_name: &str, tool_sets: Vec<ToolSet>, options: Options, creator: C
                 app.ui(ui, &mut frame);
             })
         })?;
+        for (serial, outcome) in crate::document::answers(&offscreen.ctx) {
+            guest.saved(serial, outcome)?;
+        }
         if let Some(text) = &output.copied {
             log::debug!("the app copied {} bytes (not passed to the host yet)", text.len());
         }
@@ -75,6 +84,8 @@ pub(crate) struct Step {
     pub closing: bool,
     /// The host's new choice of tool sets, when it changed.
     pub tool_sets: Option<Vec<String>>,
+    /// The saves the host asked for (feature `document`), by serial.
+    pub saves: Vec<u32>,
 }
 
 /// What one drawn frame asked for.
@@ -102,6 +113,7 @@ pub(crate) fn pace(
     mut draw: impl FnMut(&mut Guest, &mut OffscreenUi, Option<usize>, Step) -> Result<Pass>,
 ) -> Result<()> {
     let mut tool_sets = None;
+    let mut saves = Vec::new();
     let mut changed = true;
     let mut may_draw = true;
     let mut requested = false;
@@ -140,14 +152,28 @@ pub(crate) fn pace(
                     may_draw = true;
                     requested = false;
                 }
+                GuestEvent::Save { serial } => {
+                    saves.push(serial);
+                    changed = true;
+                }
             }
         }
         if closing {
-            draw(guest, offscreen, None, Step { closing: true, tool_sets: tool_sets.take() })?;
+            draw(guest, offscreen, None, Step { closing: true, tool_sets: tool_sets.take(), saves: std::mem::take(&mut saves) })?;
             if !guest.host_gone() {
                 guest.goodbye();
             }
             return Ok(());
+        }
+        // A save is due even while the panel is hidden, when no `DrawNext` comes: a pass that draws
+        // nothing hands it to the app. (A save that needs a file chosen in the panel waits until
+        // the panel shows.)
+        if !saves.is_empty() && !(changed && may_draw && guest.acquire().is_some()) {
+            let pass = draw(guest, offscreen, None, Step { closing: false, tool_sets: tool_sets.take(), saves: std::mem::take(&mut saves) })?;
+            if pass.close {
+                guest.goodbye();
+                return Ok(());
+            }
         }
         if repaint_at.is_some_and(|at| Instant::now() >= at) {
             repaint_at = None;
@@ -167,7 +193,7 @@ pub(crate) fn pace(
         let Some(index) = guest.acquire() else { continue };
 
         let started = Instant::now();
-        let pass = draw(guest, offscreen, Some(index), Step { closing: false, tool_sets: tool_sets.take() })?;
+        let pass = draw(guest, offscreen, Some(index), Step { closing: false, tool_sets: tool_sets.take(), saves: std::mem::take(&mut saves) })?;
         frame_rate.frame(&[("frame", started.elapsed()), ("on the GPU, from submission", guest.last_gpu_time())]);
         if pass.close {
             guest.goodbye();

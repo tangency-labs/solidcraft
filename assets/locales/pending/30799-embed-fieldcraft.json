@@ -4,55 +4,95 @@
     "cmd.app.embed.open": "Open FieldCraft",
     "ui.embed_close": "Close {app}",
     "ui.embed_stopped": "{app} has stopped: {reason}",
-    "ui.embed_restart": "Start {app} again"
+    "ui.embed_restart": "Start {app} again",
+    "ui.workspace_fieldcraft_description": "Simulate the design: mesh, loads, solve and results",
+    "ui.workspace_fieldcraft_tabs": "FieldCraft",
+    "ui.embed_saved": "{app} saved the simulation: {path}",
+    "ui.embed_save_failed": "{app} could not save the simulation: {reason}",
+    "ui.embed_save_cancelled": "{app} did not save the simulation: no file was chosen"
   },
   "ar": {
     "cmd.app.embed.close": "إغلاق FieldCraft",
     "cmd.app.embed.open": "فتح FieldCraft",
     "ui.embed_close": "إغلاق {app}",
     "ui.embed_stopped": "توقف {app}: {reason}",
-    "ui.embed_restart": "تشغيل {app} مرة أخرى"
+    "ui.embed_restart": "تشغيل {app} مرة أخرى",
+    "ui.workspace_fieldcraft_description": "محاكاة التصميم: الشبكة والأحمال والحل والنتائج",
+    "ui.workspace_fieldcraft_tabs": "FieldCraft",
+    "ui.embed_saved": "حفظ {app} المحاكاة: {path}",
+    "ui.embed_save_failed": "تعذّر على {app} حفظ المحاكاة: {reason}",
+    "ui.embed_save_cancelled": "لم يحفظ {app} المحاكاة: لم يتم اختيار ملف"
   },
   "de": {
     "cmd.app.embed.close": "FieldCraft schließen",
     "cmd.app.embed.open": "FieldCraft öffnen",
     "ui.embed_close": "{app} schließen",
     "ui.embed_stopped": "{app} wurde beendet: {reason}",
-    "ui.embed_restart": "{app} erneut starten"
+    "ui.embed_restart": "{app} erneut starten",
+    "ui.workspace_fieldcraft_description": "Den Entwurf simulieren: Netz, Lasten, Lösen und Ergebnisse",
+    "ui.workspace_fieldcraft_tabs": "FieldCraft",
+    "ui.embed_saved": "{app} hat die Simulation gespeichert: {path}",
+    "ui.embed_save_failed": "{app} konnte die Simulation nicht speichern: {reason}",
+    "ui.embed_save_cancelled": "{app} hat die Simulation nicht gespeichert: Es wurde keine Datei gewählt"
   },
   "he": {
     "cmd.app.embed.close": "סגירת FieldCraft",
     "cmd.app.embed.open": "פתיחת FieldCraft",
     "ui.embed_close": "סגירת {app}",
     "ui.embed_stopped": "{app} הפסיק לפעול: {reason}",
-    "ui.embed_restart": "הפעלת {app} מחדש"
+    "ui.embed_restart": "הפעלת {app} מחדש",
+    "ui.workspace_fieldcraft_description": "הדמיית התכן: רשת, עומסים, פתרון ותוצאות",
+    "ui.workspace_fieldcraft_tabs": "FieldCraft",
+    "ui.embed_saved": "{app} שמר את ההדמיה: {path}",
+    "ui.embed_save_failed": "{app} לא הצליח לשמור את ההדמיה: {reason}",
+    "ui.embed_save_cancelled": "{app} לא שמר את ההדמיה: לא נבחר קובץ"
   },
   "ja": {
     "cmd.app.embed.close": "FieldCraft を閉じる",
     "cmd.app.embed.open": "FieldCraft を開く",
     "ui.embed_close": "{app} を閉じる",
     "ui.embed_stopped": "{app} が停止しました: {reason}",
-    "ui.embed_restart": "{app} をもう一度起動"
+    "ui.embed_restart": "{app} をもう一度起動",
+    "ui.workspace_fieldcraft_description": "設計をシミュレーション: メッシュ、荷重、解析、結果",
+    "ui.workspace_fieldcraft_tabs": "FieldCraft",
+    "ui.embed_saved": "{app} がシミュレーションを保存しました: {path}",
+    "ui.embed_save_failed": "{app} はシミュレーションを保存できませんでした: {reason}",
+    "ui.embed_save_cancelled": "{app} はシミュレーションを保存しませんでした: ファイルが選択されていません"
   },
   "ko": {
     "cmd.app.embed.close": "FieldCraft 닫기",
     "cmd.app.embed.open": "FieldCraft 열기",
     "ui.embed_close": "{app} 닫기",
     "ui.embed_stopped": "{app}이(가) 중지되었습니다: {reason}",
-    "ui.embed_restart": "{app} 다시 시작"
+    "ui.embed_restart": "{app} 다시 시작",
+    "ui.workspace_fieldcraft_description": "설계 시뮬레이션: 메시, 하중, 해석 및 결과",
+    "ui.workspace_fieldcraft_tabs": "FieldCraft",
+    "ui.embed_saved": "{app}이(가) 시뮬레이션을 저장했습니다: {path}",
+    "ui.embed_save_failed": "{app}이(가) 시뮬레이션을 저장하지 못했습니다: {reason}",
+    "ui.embed_save_cancelled": "{app}이(가) 시뮬레이션을 저장하지 않았습니다: 파일을 선택하지 않았습니다"
   },
   "vi": {
     "cmd.app.embed.close": "Đóng FieldCraft",
     "cmd.app.embed.open": "Mở FieldCraft",
     "ui.embed_close": "Đóng {app}",
     "ui.embed_stopped": "{app} đã dừng: {reason}",
-    "ui.embed_restart": "Khởi động lại {app}"
+    "ui.embed_restart": "Khởi động lại {app}",
+    "ui.workspace_fieldcraft_description": "Mô phỏng thiết kế: lưới, tải trọng, giải và kết quả",
+    "ui.workspace_fieldcraft_tabs": "FieldCraft",
+    "ui.embed_saved": "{app} đã lưu mô phỏng: {path}",
+    "ui.embed_save_failed": "{app} không thể lưu mô phỏng: {reason}",
+    "ui.embed_save_cancelled": "{app} chưa lưu mô phỏng: chưa chọn tệp"
   },
   "zh": {
     "cmd.app.embed.close": "关闭 FieldCraft",
     "cmd.app.embed.open": "打开 FieldCraft",
     "ui.embed_close": "关闭 {app}",
     "ui.embed_stopped": "{app} 已停止：{reason}",
-    "ui.embed_restart": "重新启动 {app}"
+    "ui.embed_restart": "重新启动 {app}",
+    "ui.workspace_fieldcraft_description": "仿真设计：网格、载荷、求解和结果",
+    "ui.workspace_fieldcraft_tabs": "FieldCraft",
+    "ui.embed_saved": "{app} 已保存仿真：{path}",
+    "ui.embed_save_failed": "{app} 无法保存仿真：{reason}",
+    "ui.embed_save_cancelled": "{app} 未保存仿真：未选择文件"
   }
 }

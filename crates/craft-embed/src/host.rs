@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::Result;
 use crate::channel::{self, Fd, Sender};
-use crate::protocol::{AdapterId, GuestToHost, HostToGuest, PROTOCOL_VERSION, ToolSet};
+use crate::protocol::{AdapterId, DOCUMENT, GuestToHost, HostToGuest, PROTOCOL_VERSION, SaveOutcome, ToolSet};
 use crate::surface::{self, ImportSource, SharedTexture};
 
 /// What the host tells a guest at `Welcome`.
@@ -40,6 +40,11 @@ pub enum HostEvent {
     /// The guest is gone: it closed, crashed, or broke the protocol. The panel should say so
     /// and offer a restart.
     Exited(String),
+    /// The guest's answer to [`Host::save`] number `serial`.
+    Saved {
+        serial: u32,
+        outcome: SaveOutcome,
+    },
 }
 
 /// The frame currently on show.
@@ -77,6 +82,10 @@ pub struct Host {
     frame_requested: bool,
     started: Instant,
     exited: bool,
+    /// The features the guest listed in `Hello`, with their versions.
+    features: Vec<(String, u32)>,
+    /// The serial of the last `Save` sent.
+    save_serial: u32,
 }
 
 impl Host {
@@ -133,6 +142,8 @@ impl Host {
             frame_requested: false,
             started: Instant::now(),
             exited: false,
+            features: Vec::new(),
+            save_serial: 0,
         })
     }
 
@@ -147,7 +158,7 @@ impl Host {
                 break;
             };
             match message {
-                GuestToHost::Hello { protocol, app, tool_sets } => {
+                GuestToHost::Hello { protocol, app, tool_sets, features } => {
                     if protocol != PROTOCOL_VERSION {
                         self.exit(&mut events, &format!("the guest speaks protocol {protocol}, this host {PROTOCOL_VERSION}"));
                         break;
@@ -163,6 +174,7 @@ impl Host {
                     };
                     self.send(&mut events, &welcome);
                     self.connected = true;
+                    self.features = features;
                     events.push(HostEvent::Connected { app, tool_sets });
                 }
                 GuestToHost::SurfaceSet { generation, width, height, textures } => {
@@ -210,6 +222,7 @@ impl Host {
                     break;
                 }
                 GuestToHost::RequestFrame => self.frame_requested = true,
+                GuestToHost::Saved { serial, outcome } => events.push(HostEvent::Saved { serial, outcome }),
             }
         }
         events
@@ -309,6 +322,27 @@ impl Host {
     pub fn set_tool_sets(&mut self, enabled: Vec<String>) {
         self.config.tool_sets = enabled.clone();
         self.send_quietly(&HostToGuest::ToolSetsSet { enabled });
+    }
+
+    /// Whether the guest speaks `feature` (a name such as [`DOCUMENT`]'s) at `version` or later.
+    pub fn speaks(&self, feature: (&str, u32)) -> bool {
+        self.features.iter().any(|(name, version)| name == feature.0 && *version >= feature.1)
+    }
+
+    /// Ask the guest to save its work, as the user just saved in the host. Returns the serial its
+    /// [`HostEvent::Saved`] answer will carry. Refused when the guest is not connected or does not
+    /// speak feature [`DOCUMENT`].
+    pub fn save(&mut self) -> Result<u32> {
+        if !self.is_connected() {
+            return Err(crate::Error("the guest is not running".into()));
+        }
+        if !self.speaks(DOCUMENT) {
+            return Err(crate::Error("this version of the guest cannot save from the host".into()));
+        }
+        self.save_serial = self.save_serial.wrapping_add(1);
+        let serial = self.save_serial;
+        self.tx.send(&HostToGuest::Save { serial }).map_err(|e| crate::Error(format!("the guest stopped listening ({e})")))?;
+        Ok(serial)
     }
 
     /// Ask the guest to close. It answers by exiting, which `poll` reports as `Exited`.
