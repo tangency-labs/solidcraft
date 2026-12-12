@@ -110,6 +110,9 @@ pub(crate) struct Counts {
     /// Bodies whose edges a blend's pick was measured against ([`super::edge_within_reach`],
     /// [`super::edge_through`]).
     pub edge_searches: usize,
+    /// Models digested for the cache keys of the features that start from them
+    /// ([`super::ModelState::digest`]).
+    pub state_digests: usize,
 }
 
 thread_local! {
@@ -165,6 +168,7 @@ thread_local! {
             literal_reads: 0,
             refingerprint_values: 0,
             edge_searches: 0,
+            state_digests: 0,
         })
     };
 }
@@ -352,6 +356,7 @@ pub(crate) fn add(delta: Counts) {
         literal_reads,
         refingerprint_values,
         edge_searches,
+        state_digests,
     } = delta;
     count(|c| {
         c.moved += moved;
@@ -404,6 +409,7 @@ pub(crate) fn add(delta: Counts) {
         c.literal_reads += literal_reads;
         c.refingerprint_values += refingerprint_values;
         c.edge_searches += edge_searches;
+        c.state_digests += state_digests;
     });
 }
 
@@ -4988,6 +4994,149 @@ fn a_flange_lays_its_sheet_out_once() {
         assert_eq!(model.result(id).unwrap().error, None, "the flange at {p:?} builds");
         assert_eq!((naming, built), (0, 1), "the flange at {p:?}: flats laid out naming its pick, and building it");
     }
+}
+
+/// `sheets` flat sheets of the default rule, 150 x 100 mm, each flanged on its four rims by one
+/// flange feature and followed by `boxes` boxes apart from it: every feature after the first
+/// sheet starts from a model that holds sheets. The flanges' picks are named on the model as it is.
+fn flanged_sheets_and_boxes(sheets: usize, boxes: usize) -> (Document, Model) {
+    let mut doc = Document::new("flanged sheets");
+    let mut model = Model::new();
+    for k in 0..sheets {
+        let x = 300.0 * k as f64;
+        flat_sheet(&mut doc, Vec2::new(x, 0.0), 150.0, 100.0);
+        model.evaluate(&doc);
+        let picks = [Vec3::new(x + 75.0, 0.0, 2.5), Vec3::new(x + 75.0, 100.0, 2.5), Vec3::new(x, 50.0, 2.5), Vec3::new(x + 150.0, 50.0, 2.5)];
+        let names = crate::sheet::sheet_edge_names(&model.state(), &picks);
+        let flange = FeatureKind::SheetFlange {
+            edges: picks.iter().map(|p| FlangeEdge::at(*p)).collect(),
+            height: "20 mm".into(),
+            angle: "90 deg".into(),
+            radius: None,
+            position: "inside".into(),
+            flip: false,
+            body: None,
+            corner_relief_shape: None,
+            corner_relief: None,
+            height_from: None,
+            profile: None,
+            bend_relief_shape: None,
+            corners: Vec::new(),
+            offset: None,
+            start_setback: None,
+            end_setback: None,
+            start_extension: None,
+            end_extension: None,
+        };
+        let id = doc.add_feature(flange, None).unwrap();
+        doc.feature_mut(id).unwrap().edge_names = names;
+        for b in 0..boxes {
+            let block = FeatureKind::Box {
+                corner: point_expr(Vec3::new(x + 15.0 * b as f64, 200.0, 0.0)),
+                length: "10".into(),
+                width: "10".into(),
+                height: "4".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            };
+            doc.add_feature(block, None).unwrap();
+        }
+    }
+    model.evaluate(&doc);
+    for r in &model.results {
+        assert_eq!(r.error, None, "`{}` builds", r.name);
+    }
+    assert_eq!(model.state().surface_sheets.len(), sheets);
+    (doc, model)
+}
+
+/// An evaluation whose features all come from the cache (an edit set back: undo, redo) digests
+/// none of the models they start from again: each state's digest is worked out once, when a
+/// feature first starts from it, and kept with the cache. The digest serialises every sheet of
+/// the model, and every feature after the edit took it again on each evaluation.
+#[test]
+fn an_edit_set_back_digests_no_model_again() {
+    let mut doc = Document::new("sheets set back");
+    for k in 0..2 {
+        let x = 300.0 * k as f64;
+        flat_sheet(&mut doc, Vec2::new(x, 0.0), 150.0, 100.0);
+        for b in 0..2 {
+            let block = FeatureKind::Box {
+                corner: point_expr(Vec3::new(x + 15.0 * b as f64, 200.0, 0.0)),
+                length: "10".into(),
+                width: "10".into(),
+                height: "4".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            };
+            doc.add_feature(block, None).unwrap();
+        }
+    }
+    let mut model = Model::new();
+    let built = counted(|| model.evaluate(&doc)).state_digests;
+    assert!(built > 0, "each feature's key digests the model it starts from");
+    // The first box after the first sheet, set to 5 and back: every feature after it comes
+    // from the cache from then on.
+    let first_box = 2;
+    let mut again = Vec::new();
+    for height in [5, 4, 5, 4] {
+        set_box_height(&mut doc, first_box, height);
+        again.push(counted(|| model.evaluate(&doc)).state_digests);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "the design builds at {height}");
+    }
+    assert_eq!(model.last_recomputed, 0, "every feature comes from the cache");
+    assert_eq!(again.last(), Some(&0), "models digested by each evaluation after the build ({built}): {again:?}");
+    let mut fresh = Model::new();
+    fresh.evaluate(&doc);
+    assert_eq!(model.state().digest(), fresh.state().digest(), "the same model as an evaluation from scratch");
+}
+
+/// Sets the height of feature `index`, a box, to `height`.
+fn set_box_height(doc: &mut Document, index: usize, height: usize) {
+    match &mut doc.features[index].kind {
+        FeatureKind::Box { height: h, .. } => *h = height.to_string().into(),
+        _ => unreachable!("feature {index} is a box"),
+    }
+}
+
+/// What an evaluation of a design holding sheet metal costs when every feature comes from the
+/// cache (an edit set back: undo, redo): each feature's cache key digests the model it starts
+/// from, sheets included, before the cache is searched.
+/// `cargo test -p solidcraft-doc --lib -- cost_tests::sheet_state_digest_cost --ignored --nocapture`
+#[test]
+#[ignore]
+fn sheet_state_digest_cost() {
+    let (sheets, boxes) = (40, 7);
+    let (mut doc, mut model) = flanged_sheets_and_boxes(sheets, boxes);
+    let features = model.results.len();
+    let empty = Arc::new(ModelState::default());
+    let before: Vec<Arc<ModelState>> = std::iter::once(empty).chain(model.results.iter().map(|r| r.state.clone())).take(features).collect();
+    let json_bytes: usize = before.iter().map(|st| serde_json::to_string(&st.surface_sheets).unwrap().len()).sum();
+    let t = std::time::Instant::now();
+    for st in &before {
+        std::hint::black_box(st.digest());
+    }
+    let digests_ms = t.elapsed().as_secs_f64() * 1e3;
+    drop(before);
+    // The first sheet's first box, 5 high: every feature after it is built again.
+    let first_box = 3;
+    set_box_height(&mut doc, first_box, 5);
+    model.evaluate(&doc);
+    let mut cached_pass_ms = f64::MAX;
+    let mut restored = 0;
+    for run in 0..4 {
+        set_box_height(&mut doc, first_box, if run % 2 == 0 { 4 } else { 5 });
+        let t = std::time::Instant::now();
+        model.evaluate(&doc);
+        cached_pass_ms = cached_pass_ms.min(t.elapsed().as_secs_f64() * 1e3);
+        assert_eq!(model.last_recomputed, 0, "every feature comes from the cache");
+        restored = model.last_restored;
+    }
+    println!(
+        "SHEET_STATE_DIGEST sheets={sheets} features={features} restored={restored} sheet_json_bytes={json_bytes} all_digests_ms={digests_ms:.1} cached_pass_ms={cached_pass_ms:.1}"
+    );
 }
 
 /// A 1.5 mm disc of 50 mm radius with a 3.5 mm through hole at `radius` on X, patterned `count`
