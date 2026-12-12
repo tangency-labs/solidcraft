@@ -2271,6 +2271,7 @@ fn feature_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
         let mut s = Session::default();
         run(&mut s, "document.units", json!({"units": "in"}));
         run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+        run(&mut s, "parameters.add", json!({"name": "v", "expression": "1 mm"}));
         run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 1, "corner": [0, 0, 0]}));
         s
     };
@@ -2279,6 +2280,10 @@ fn feature_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
         ("solid.hole", json!({"position": [50, 50, 25.4], "thread": "M6", "depth": 22, "diameter": "w - 0.0035"})),
         ("solid.vertex_chamfer", json!({"vertices": [[101.6, 101.6, 25.4]], "distance": "1 - w"})),
         ("solid.hole", json!({"position": [50, 50, 25.4], "thread": "M6", "depth": 22, "thread_depth": "1 - w"})),
+        // A formula naming no parameter reads its bare numbers in inches too: 0.1965 in again.
+        ("solid.hole", json!({"position": [50, 50, 25.4], "thread": "M6", "depth": 22, "diameter": "0.1965 + 0"})),
+        // The size is checked as the rebuild reads it: 1 in less 1 mm, not 1 mm less 1 mm (division by zero).
+        ("solid.vertex_chamfer", json!({"vertices": [[101.6, 101.6, 25.4]], "distance": "1 mm + 1 mm * 1 mm / (1 - v)"})),
     ] {
         let mut s = boxed();
         run(&mut s, command, params.clone());

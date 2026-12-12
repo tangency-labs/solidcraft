@@ -1516,6 +1516,21 @@ fn press_in_hardware_cuts_its_mounting_hole_and_records_the_hardware() {
     assert_eq!(flat_circles(&mut s).len(), 1);
 }
 
+/// #9015: in an inch design, a stud's length `1 - w` (`w` 0.2 in) is saved as 0.8 in (20.32 mm),
+/// what the command answered, and not as 1 mm less 5.08 mm.
+#[test]
+fn a_stud_length_beside_a_parameter_is_saved_as_the_command_read_it() {
+    let mut s = plate();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+    let reply = run(&mut s, "sheet.hardware", json!({"kind": "stud", "thread": "M4", "length": "1 - w", "position": [30, 30, T]}));
+    let answered = reply["hardware"]["length"].as_f64().unwrap();
+    assert!((answered - 20.32).abs() < 1e-9, "{answered}");
+    let Some(sk) = s.model.state().surface_sheets.first().cloned() else { panic!("the plate is a sheet") };
+    let saved: Vec<Option<f64>> = sk.hardware.iter().map(|h| h.length).collect();
+    assert!(matches!(saved.as_slice(), [Some(l)] if (l - 20.32).abs() < 1e-9), "{saved:?}");
+}
+
 /// A stud's or standoff's length is saved with it and does not change the hole; a nut has none.
 #[test]
 fn a_stud_takes_its_length_and_a_nut_takes_none() {

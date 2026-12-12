@@ -1208,18 +1208,21 @@ pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
 
 /// The length `e` comes to as the feature reads it when it is rebuilt: a bare number beside a
 /// parameter is in the design's units (`1 - w` in an inch design is 1 in less `w`, #9015), where
-/// [`solidcraft_doc::Document::eval`] reads it as mm.
+/// [`solidcraft_doc::Document::eval`] reads it as mm. So does a bare number in a formula naming
+/// none (`1 + 0` is 1 in and 0 in).
 pub(super) fn built_length(s: &Session, e: &str) -> solidcraft_doc::Result<f64> {
-    // Only an expression naming a parameter reads differently; the rest need no parameter values.
-    if solidcraft_doc::expr::references(e).is_empty() {
+    // Only a formula reads differently; a plain number needs no parameter values.
+    if solidcraft_doc::expr::is_literal(e) {
         s.doc.eval(e, Kind::Length)
     } else {
         solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), e, Kind::Length)
     }
 }
 
+/// Whether `e` can be read as a `kind`: a length as the feature reads it ([`built_length`]).
 pub(super) fn check_expr(s: &Session, e: &str, kind: Kind, cmd: &str, what: &str) -> Result<()> {
-    s.doc.eval(e, kind).map(|_| ()).map_err(|err| bad(cmd, format!("{what}: {err}")))
+    let read = if kind == Kind::Length { built_length(s, e) } else { s.doc.eval(e, kind) };
+    read.map(|_| ()).map_err(|err| bad(cmd, format!("{what}: {err}")))
 }
 
 /// A number or an expression under `key` that may be left out: `None` when absent, null or blank
