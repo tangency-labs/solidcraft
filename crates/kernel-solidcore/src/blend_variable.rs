@@ -243,7 +243,8 @@ pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
     let made = crate::blend_smlib::fillet_variable_chain(body, edges, start, spline)?;
     // SMLib can build a law that varies along a chain through a curved edge with its round's
     // edges off its surfaces; refused here, so a caller can round the picked edge alone instead
-    if let Some(failure) = crate::validation::failing_check(&made)? {
+    // GATE: kept only on a check that ran; one SMLib's check does not run on is refused (gate)
+    if let Some(failure) = crate::validation::failing_check(&made)?.gate()? {
         return Err(KernelError::Failed(format!("SMLib's check refuses the round along the chain: {failure}")));
     }
     Ok(made)

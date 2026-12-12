@@ -2635,6 +2635,86 @@ fn a_wall_with_no_room_is_refused_before_the_kernel() {
     );
 }
 
+/// A plate is narrower across its thickness than the requested end-face move. Its width limits
+/// a ball around the end of the inward step, but the end can move along the plate's length.
+#[test]
+fn a_thin_plate_end_moves_inward_along_its_length() {
+    all_fixes();
+    let b = make_box([0.0; 3], [30.0, 0.008, 20.0]).unwrap();
+    let o = order(&b);
+    let end = through(&b, &o, [30.0, 0.004, 10.0]);
+    offset_faces(&b, &o, &[end], -0.02).unwrap();
+
+    let (record, o) = b.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+    assert!(b.is_manifold_solid().unwrap());
+    assert!(rel(volume(&b), 29.98 * 0.008 * 20.0) < 1e-9);
+    assert_offset_plane(&b, &o, &record, [29.98, 0.004, 10.0], [1.0, 0.0, 0.0]);
+}
+
+/// A split can leave a planar cap's UV domain much larger than its trim. Load the cap with
+/// wider plane parameters around its unchanged 30 by 20 mm rectangle.
+#[test]
+fn a_planar_cap_with_a_large_uv_domain_moves_inward() {
+    all_fixes();
+    let input = block();
+    let (mut record, o) = input.to_record().unwrap();
+    for interval in &mut record.faces[top(&input, &o)].domain {
+        interval[1] += 10_000.0;
+    }
+    let (b, o) = Body::from_record(&record, true).unwrap();
+    let lid = through(&b, &o, [15.0, 10.0, 10.0]);
+    offset_faces_with(&b, &o, &[lid], -0.02, Contract::Closed).unwrap();
+
+    let (record, o) = b.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+    assert!(b.is_manifold_solid().unwrap());
+    assert!(rel(volume(&b), 30.0 * 20.0 * 9.98) < 1e-9);
+    assert_offset_plane(&b, &o, &record, [15.0, 10.0, 9.98], [0.0, 0.0, 1.0]);
+}
+
+/// The arms of this L-shaped cap are narrower than the first grid cell centre is from the
+/// side on every grid over its 100 mm square. Lines across that square still meet each arm.
+#[test]
+fn a_planar_cap_with_narrow_arms_moves_inward() {
+    all_fixes();
+    let block = make_box([0.0; 3], [100.0, 100.0, 10.0]).unwrap();
+    let corner = make_box([1.0, 1.0, -1.0], [100.0, 100.0, 12.0]).unwrap();
+    let b = crate::boolean::boolean(block, corner, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let o = order(&b);
+    let lid = through(&b, &o, [0.5, 50.0, 10.0]);
+    offset_faces(&b, &o, &[lid], -0.02).unwrap();
+
+    let (record, o) = b.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    assert_eq!(b.counts().unwrap(), [8, 18, 12]);
+    assert!(b.is_manifold_solid().unwrap());
+    assert!(rel(volume(&b), (100.0 * 100.0 - 99.0 * 99.0) * 9.98) < 1e-9);
+    assert_offset_plane(&b, &o, &record, [0.5, 50.0, 9.98], [0.0, 0.0, 1.0]);
+}
+
+fn assert_offset_plane(
+    b: &Body,
+    o: &Order,
+    record: &solidcore_record::brep::Brep,
+    point: [f64; 3],
+    outward: [f64; 3],
+) {
+    let f = through(b, o, point);
+    assert!(matches!(
+        record.faces[f].surface,
+        solidcore_record::brep::Surface::Plane { .. }
+    ));
+    let normal = b.face_plane_normal(o, f).unwrap().unwrap();
+    for (got, want) in normal.value.into_iter().zip(outward) {
+        assert!((got - want).abs() <= 1e-9 + normal.bound, "{normal:?}");
+    }
+}
+
 /// `b` shelled closed by `wall`, checked: one valid body of two shells, the inner one round a
 /// void region, of `whole - cavity` (to 1e-9 of the whole and 1e-3 of the cavity, so a cavity
 /// left out fails; but never below 1e-12 of the whole, the volume's own rounding, where the

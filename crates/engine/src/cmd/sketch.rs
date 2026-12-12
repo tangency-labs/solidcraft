@@ -380,7 +380,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::sketch_selection::symmetry)
         .contract(&SYMMETRY_CONTRACT)
         .output(output_schema_for::<SymmetryResult>)
-        .params(concat!("a, b: two points or two curves (circles/arcs mirror their centres); mode?: endpoints (default) mirrors line ends, lines mirrors two supporting lines about an axis and leaves their ends free to slide; line: symmetry line id, or x / y for the sketch's own axes (a curve with that id wins; an axis becomes a linked construction line on it, reported in created); or point (or a point id as line, \"origin\" too): symmetric about that point, each pair joined by a construction line it is the midpoint of", sketch_target_doc!(), model_operand_doc!())),
+        .params(concat!("a, b: two points or two curves (circles/arcs mirror their centres); mode?: endpoints mirrors line ends, lines mirrors two supporting lines about an axis and leaves their ends free to slide (left out: endpoints, or lines for two lines whose ends cannot mirror, such as lines with different dimensioned lengths); line: symmetry line id, or x / y for the sketch's own axes (a curve with that id wins; an axis becomes a linked construction line on it, reported in created); or point (or a point id as line, \"origin\" too): symmetric about that point, each pair joined by a construction line it is the midpoint of", sketch_target_doc!(), model_operand_doc!())),
     CommandSpec::new("sketch.constraint.horizontal", "Horizontal", crate::checked!("sketch.constraint.horizontal", c_horizontal))
         .in_sketch_part()
         .at("SKETCH", "CONSTRAINTS")
@@ -2657,7 +2657,7 @@ fn rect_rounded(s: &mut Session, p: &Value) -> Result<Value> {
     let ((a, _), (b, _)) = (corner_arg(&s.doc, &sk, p, "p0", cmd, s.sheet_sketching())?, corner_arg(&s.doc, &sk, p, "p1", cmd, s.sheet_sketching())?);
     let b = if equal { square_corner(a, b, false, cmd)? } else { b };
     let r_expr = req_expr(cmd, p, "radius")?;
-    let r = s.doc.eval(&r_expr, Kind::Length).map_err(|e| bad(cmd, format!("radius: {e}")))?;
+    let r = drawn_value(&s.doc, &r_expr, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("radius: {e}")))?;
     if !(r > 1e-9 && r < 1e8) {
         return Err(bad(cmd, "radius must be positive"));
     }
@@ -2973,12 +2973,30 @@ fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String
     Ok((r, e.map(|e| (e, key == "diameter"))))
 }
 
+/// What `e` comes to as the sketch reads it when the design is rebuilt: a bare number beside a
+/// parameter is in the design's units (`1 - w` in an inch design is 1 in less `w`, #9015), where
+/// [`solidcraft_doc::Document::eval`] reads it as mm. A drawing sheet (`paper`) reads its own
+/// expressions in mm.
+pub(super) fn drawn_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind, paper: bool) -> solidcraft_doc::Result<f64> {
+    if paper || solidcraft_doc::expr::references(e).is_empty() {
+        doc.eval(e, kind)
+    } else {
+        solidcraft_doc::Document::eval_as_features(&doc.evaluation_values(), e, kind)
+    }
+}
+
+/// The unit of the parameter that holds a typed radius or offset: the design's, when the
+/// expression names a parameter, so that a rebuild reads `1 - w` as the command did; else mm.
+pub(super) fn drawn_unit(doc: &solidcraft_doc::Document, e: &str) -> String {
+    if solidcraft_doc::expr::references(e).is_empty() { "mm".into() } else { solidcraft_doc::expr::length_unit_or_mm(&doc.units).to_string() }
+}
+
 /// A length `key` typed as an expression over the design's parameters: what it comes to, and
 /// the expression when it names a parameter (then a dimension driven by them). A bare number
 /// reads in the design's unit, and an expression naming no parameter is just the number.
 pub(super) fn length_expr(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<(f64, Option<String>)> {
     let e = s.doc.with_design_unit(req_expr(cmd, p, key)?.as_str(), Kind::Length);
-    let v = s.doc.eval(&e, Kind::Length).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
+    let v = drawn_value(&s.doc, &e, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
     let driven = !solidcraft_doc::expr::references(&e).is_empty();
     Ok((v, driven.then_some(e)))
 }
@@ -2992,7 +3010,7 @@ pub(super) fn slot_width(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Opti
     let (w, driven) = match p.get("width") {
         Some(Value::String(_)) => {
             let e = s.doc.with_design_unit(req_expr(cmd, p, "width")?.as_str(), Kind::Length);
-            let w = s.doc.eval(&e, Kind::Length).map_err(|e| bad(cmd, format!("width: {e}")))?;
+            let w = drawn_value(&s.doc, &e, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("width: {e}")))?;
             let driven = !solidcraft_doc::expr::references(&e).is_empty();
             (w, driven.then_some(e))
         }
@@ -4959,7 +4977,9 @@ fn arc_end(sk: &Sketch, c: usize, q: usize) -> bool {
 fn c_symmetry(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.symmetry";
     let mode = SymmetryMode::read(p.get("mode")).map_err(|err| bad(cmd, err))?;
+    let mode_left_out = p.get("mode").is_none();
     let p = &super::sketch_project::project_operands(s, p, cmd, &["a", "b", "line", "point"])?;
+    let mut mirrored_lines_instead = false;
     let (ids, info) = edit(s, p, cmd, true, |sk, _| {
         let center = symmetry_center(sk, p, cmd)?;
         if matches!(mode, SymmetryMode::Lines) {
@@ -4977,9 +4997,11 @@ fn c_symmetry(s: &mut Session, p: &Value) -> Result<Value> {
         let l = line_or_axis_ref(sk, p.get("line"), cmd, "line")?;
         let ra = p.get("a").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`a` must be a point or curve"))?;
         let rb = p.get("b").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`b` must be a point or curve"))?;
-        let rep = solve(&mut sk.clone());
+        let before = sk.clone();
+        let rep = solve(&mut before.clone());
         let order = ent(sk, ra).zip(ent(sk, rb));
         let mut out = Vec::new();
+        let mut lines = None;
         match (sk.resolve_point(ra), sk.resolve_point(rb)) {
             (Some(a), Some(b)) => out.push(add_c(sk, ConstraintKind::Symmetric { p: a, q: b, l })?),
             _ => {
@@ -4994,6 +5016,7 @@ fn c_symmetry(s: &mut Session, p: &Value) -> Result<Value> {
                         let (p0, p1) = if mirror_pairing_is_crossed(sk, l, [a0, a1], [b0, b1]) { (b1, b0) } else { (b0, b1) };
                         out.push(add_c(sk, ConstraintKind::Symmetric { p: a0, q: p0, l })?);
                         out.push(add_c(sk, ConstraintKind::Symmetric { p: a1, q: p1, l })?);
+                        lines = mode_left_out.then_some((ca, cb));
                     }
                     (Some(_), Some(_)) => {
                         let pa = round_center(sk, ca).ok_or_else(|| bad(cmd, "symmetry needs two lines or two circles/arcs"))?;
@@ -5006,12 +5029,21 @@ fn c_symmetry(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         // The first entity and the symmetry line stay; the second mirrors onto it.
-        if let Some((a, b)) = order {
-            apply_in_order(sk, &rep, &[a, Ent::Curve(l)], b, cmd, &out)?;
+        if let Some((a, b)) = order
+            && let Err(refused) = apply_in_order(sk, &rep, &[a, Ent::Curve(l)], b, cmd, &out)
+        {
+            // Two lines whose ends cannot mirror (they keep different lengths, say) may still
+            // mirror as lines, when the call left the mode open (#30210). The refusal stays the
+            // one about the ends, the mode the call was read in.
+            let Some((ca, cb)) = lines else { return Err(refused) };
+            *sk = before;
+            mirrored_lines_instead = true;
+            return symmetry_lines(sk, ca, cb, l, cmd).map_err(|_| refused);
         }
         Ok(out)
     })?;
-    reply(cmd, SymmetryResult { constraints: ids, sketch: info, param_warnings: Vec::new() })
+    let note = mirrored_lines_instead.then(|| solidcraft_ui_text::format_with_shared_english("sketch.symmetry_lines_mirrored", &[]));
+    reply(cmd, SymmetryResult { constraints: ids, sketch: info, note, param_warnings: Vec::new() })
 }
 
 /// Mirror the supporting lines. Keep the first line and the axis where possible.

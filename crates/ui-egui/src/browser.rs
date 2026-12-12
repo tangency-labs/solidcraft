@@ -4566,11 +4566,18 @@ fn entry_row(
         } else {
             click_select(app, r.how.as_ref(), e.sel.clone());
         }
-        // A double-click or a slower second click renames the row (sketch double-clicks edit
-        // instead), like F2.
+        // A double-click on a construction plane, axis or point opens its editor, as its row in
+        // the Features folder does (#30163): an open sketch or tool ends first, and inside a
+        // placement its component is active while it is edited (#12720).
+        let edit = (r.double && !dialog_pick && folder == "construction").then(|| e.key.parse::<u64>().ok()).flatten();
+        if let Some(id) = edit {
+            app.edit_feature_in(id, path.map(|path| (comp, path)));
+        }
+        // A double-click or a slower second click renames the row (sketch and construction
+        // double-clicks edit instead), like F2.
         // Only a rename this click started is edited in the row: a refused one still open belongs
         // to its own row.
-        if (r.double || r.slow_rename)
+        if ((r.double && edit.is_none()) || r.slow_rename)
             && !dialog_pick
             && crate::context_menu::rename_selection(app, r.rect.map(|x| x.left_bottom()).unwrap_or_default())
             && let Some(rename) = app.menu.rename.as_mut()

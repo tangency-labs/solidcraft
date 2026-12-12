@@ -22,7 +22,7 @@ pub enum Family {
     Boolean,
     /// Fillets and chamfers.
     Blend,
-    /// Shells, thickening, face offsets and moves, drafts.
+    /// Shells, thickening, face offsets and moves, drafts, Delete Face's heals.
     Offset,
     /// Splits.
     Split,
@@ -196,6 +196,12 @@ pub(crate) fn mark(op: OpKind) {
     if let Some(family) = Family::of(op) {
         USED.with(|u| u.set(u.get() | family.bit()));
     }
+}
+
+/// Marks `family` used on this thread, for an operation the router does not route and so never
+/// marks through [`crate::which`] (Delete Face, the adapter's own).
+pub(crate) fn mark_family(family: Family) {
+    USED.with(|u| u.set(u.get() | family.bit()));
 }
 
 /// The families used on this thread since the last call, and starts over.

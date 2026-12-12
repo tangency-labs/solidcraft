@@ -1627,3 +1627,136 @@ fn an_interior_retraced_line_has_two_sides() {
         );
     }
 }
+
+/// #20804: shared builder for the 15-face thin planar crescent solid used across crescent
+/// tessellation regression tests.
+fn thin_planar_crescent_brep() -> (brep::Brep, f64) {
+    use solidcore_ops::make_cone;
+    use solidcore_ops::prism::extrude_planar_regions;
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+
+    let (a, through, c) = (Vec2::new(30.0, 15.0), Vec2::new(28.5355551, 18.5355551), Vec2::new(25.0, 20.0));
+    let denom = 2.0 * (a.x * (through.y - c.y) + through.x * (c.y - a.y) + c.x * (a.y - through.y));
+    let (a2, t2, c2) = (a.x * a.x + a.y * a.y, through.x * through.x + through.y * through.y, c.x * c.x + c.y * c.y);
+    let ux = (a2 * (through.y - c.y) + t2 * (c.y - a.y) + c2 * (a.y - through.y)) / denom;
+    let uy = (a2 * (c.x - through.x) + t2 * (a.x - c.x) + c2 * (through.x - a.x)) / denom;
+    let center = Vec2::new(ux, uy);
+    let radius = ((a.x - ux) * (a.x - ux) + (a.y - uy) * (a.y - uy)).sqrt();
+    let ang = |q: Vec2| det::atan2(q.y - center.y, q.x - center.x);
+    let ccw_span = |from: f64, to: f64| (to - from).rem_euclid(std::f64::consts::TAU);
+    let start = ang(a);
+    let ccw = ccw_span(start, ang(through)) < ccw_span(start, ang(c));
+    let sweep = if ccw { ccw_span(start, ang(c)) } else { -ccw_span(ang(c), start) };
+
+    let profile = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(30.0, 0.0) },
+                Seg2::Line { a: Vec2::new(30.0, 0.0), b: a },
+                Seg2::Arc { center, radius, start, sweep },
+                Seg2::Line { a: c, b: Vec2::new(0.0, 20.0) },
+                Seg2::Line { a: Vec2::new(0.0, 20.0), b: Vec2::new(0.0, 0.0) },
+            ],
+        },
+        holes: Vec::new(),
+    };
+    let block = extrude_planar_regions(&Plane::YZ, &[profile], 0.0, 91.0).expect("extrude block");
+    let cutter = make_box([15.0, 22.0, 17.0], [10.0, 13.0, 8.0]).expect("cutter box");
+    let cone1 = make_cone([0.0, 0.0, 0.0], 5.0, 0.0, 3.0).expect("cone 1");
+    cone1.transform(&[[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0], [15.0, 25.0, 15.0, 1.0]]).expect("move cone 1");
+    let cutter = boolean(cutter, cone1, BooleanOp::Subtract).expect("cut cone 1").expect("cutter after cone 1");
+    let cone2 = make_cone([0.0, 0.0, 0.0], 5.0, 0.0, 3.0).expect("cone 2");
+    cone2.transform(&[[0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [25.0, 25.0, 15.0, 1.0]]).expect("move cone 2");
+    let cutter = boolean(cutter, cone2, BooleanOp::Subtract).expect("cut cone 2").expect("cutter after cone 2");
+    let solid = boolean(block, cutter, BooleanOp::Subtract).expect("cut block").expect("solid");
+
+    let brep = record(&solid);
+    assert_eq!(brep.faces.len(), 15, "expected thin crescent cut geometry with 15 faces");
+    let (mut min, mut max) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for v in &brep.vertices {
+        for k in 0..3 {
+            min[k] = min[k].min(v.point[k]);
+            max[k] = max[k].max(v.point[k]);
+        }
+    }
+    let size = ((max[0] - min[0]) * (max[0] - min[0]) + (max[1] - min[1]) * (max[1] - min[1]) + (max[2] - min[2]) * (max[2] - min[2])).sqrt();
+    (brep, size)
+}
+
+/// Check consistent outward winding: positive signed enclosed volume and no triangle facing
+/// opposite its surface normals (allowing floating-point roundoff around zero for constant-axis
+/// boundary chord triangles orthogonal to an extruded cylinder's normal).
+fn assert_outward_normals(mesh: &Mesh, welded: &WeldedMesh, what: &str) {
+    let vol = enclosed_volume(welded);
+    assert!(vol > 0.0, "{what}: expected positive outward volume, got {vol}");
+    for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
+        let [a, b, c] = corners(mesh, t);
+        let facet = cross(sub(b, a), sub(c, a));
+        let n = t
+            .iter()
+            .map(|&i| mesh.normals[i as usize])
+            .fold([0.0; 3], |s, n| [s[0] + n.x, s[1] + n.y, s[2] + n.z]);
+        let scale = (dot(facet, facet) * dot(n, n)).sqrt();
+        assert!(
+            dot(facet, n) >= -1e-6 * scale,
+            "{what}: triangle {t:?} of face {f} faces opposite its surface normal: facet {facet:?}, surface {n:?}"
+        );
+    }
+}
+
+/// #20804: a solid whose boolean cut leaves a thin planar crescent (where opposite boundary sides
+/// snap onto an exterior slit across a narrow band of chords) must mesh closed without boundary
+/// refusals across the affected chords (`0.0044`, `0.0051`, `0.0061`).
+#[test]
+fn thin_planar_crescent_meshes_without_boundary_refusal() {
+    let (brep, size) = thin_planar_crescent_brep();
+    let chord = 0.0061;
+    let (plan, stats) = meshed(&brep, &MeshSpec::chord(chord), size, None);
+    assert!(stats.unmeshed.is_empty(), "chord {chord}: {:?}", stats.unmeshed);
+    let (mesh, refused) = plan.evaluate();
+    assert!(refused.is_empty(), "chord {chord}: {refused:?}");
+    let (welded, refused) = plan.welded().expect("welded");
+    assert!(refused.is_empty(), "chord {chord} welded: {refused:?}");
+    assert_closed(&welded, &format!("thin planar crescent at chord {chord}"));
+    assert_outward_normals(&mesh, &welded, &format!("thin planar crescent at chord {chord}"));
+}
+
+/// #20804: the same thin planar crescent solid on `PlanarFaces::Shaped` at chord `0.012` must
+/// resolve inside-out pinched tip lobes in `untangle` so every triangle has consistent outward
+/// winding with zero inverted edges.
+#[test]
+fn thin_planar_crescent_shaped_chord_0012_has_consistent_winding() {
+    let (brep, size) = thin_planar_crescent_brep();
+    let chord = 0.012;
+    let (plan, stats) = meshed(&brep, &MeshSpec::chord(chord), size, None);
+    assert!(stats.unmeshed.is_empty(), "chord {chord}: {:?}", stats.unmeshed);
+    let (mesh, refused) = plan.evaluate();
+    assert!(refused.is_empty(), "chord {chord}: {refused:?}");
+    let (welded, refused) = plan.welded().expect("welded");
+    assert!(refused.is_empty(), "chord {chord} welded: {refused:?}");
+    assert_closed(&welded, &format!("thin planar crescent at chord {chord}"));
+    assert_outward_normals(&mesh, &welded, &format!("thin planar crescent at chord {chord}"));
+
+    // Check exact bit-equality edge winding across the entire evaluated mesh too.
+    let mut bit_map: BTreeMap<[u64; 3], u32> = BTreeMap::new();
+    let mut bit_sides: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
+    let mut vertex_id = |p: P| -> u32 {
+        let key = [(p.x + 0.0).to_bits(), (p.y + 0.0).to_bits(), (p.z + 0.0).to_bits()];
+        let next = bit_map.len() as u32;
+        *bit_map.entry(key).or_insert(next)
+    };
+    for t in &mesh.triangles {
+        let vs = t.map(|i| vertex_id(mesh.positions[i as usize]));
+        for k in 0..3 {
+            let (a, b) = (vs[k], vs[(k + 1) % 3]);
+            let entry = bit_sides.entry((a.min(b), a.max(b))).or_default();
+            if a < b {
+                entry.0 += 1;
+            } else {
+                entry.1 += 1;
+            }
+        }
+    }
+    let bad = bit_sides.values().filter(|&&(fwd, bwd)| fwd != 1 || bwd != 1).count();
+    assert_eq!(bad, 0, "chord {chord}: {bad} bit-welded edges lack balanced (1, 1) winding");
+}

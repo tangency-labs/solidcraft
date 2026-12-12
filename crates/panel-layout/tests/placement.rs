@@ -127,3 +127,74 @@ fn floating_card_drags_docks_right_and_restores() -> TestResult {
     assert_eq!(card_placement(&restored)?, (Zone::Right, outer));
     Ok(())
 }
+
+fn side_spec(kind: &str, zones: &[Zone], min_width: f32, max_width: f32) -> PanelResult<PanelSpec> {
+    Ok(PanelSpec {
+        kind: PanelKind::new(kind)?,
+        title_key: format!("{kind}.title"),
+        icon: "card".into(),
+        allowed_zones: zones.iter().copied().chain([Zone::Floating]).collect(),
+        default_zone: Zone::Left,
+        min_size: Size { width: min_width, height: 100.0 },
+        default_size: Size { width: min_width, height: 200.0 },
+        max_size: Size { width: max_width, height: 1200.0 },
+        edge_rule: EdgeRule::None,
+        surface: PanelSurface::FollowZone,
+        features: PanelFeatures::default(),
+        side_height_policy: SideHeightPolicy::Content,
+        fixed_bottom_height: None,
+        bottom_always_open: false,
+        header_actions: Vec::new(),
+        text_heavy: false,
+    })
+}
+
+/// #31020: a closed panel remembers its tab group, and that group moved to the bottom strip,
+/// which the panel may not use (a sole tab keeps its group's id when it moves). Reopening opens
+/// the panel at its own remembered side and column, not in the other panel's column left on that
+/// side, whose width bounds it cannot share.
+#[test]
+fn closed_panel_reopens_in_its_own_column_after_its_group_moved_where_it_may_not_dock() -> TestResult {
+    let mut registry = PanelRegistry::default();
+    registry.register(side_spec("host.narrow", &[Zone::Left, Zone::Right], 300.0, 400.0)?)?;
+    registry.register(side_spec("host.wide", &[Zone::Left, Zone::Right], 500.0, 600.0)?)?;
+    registry.register(side_spec("host.strip", &[Zone::Left, Zone::Right, Zone::Bottom], 100.0, 1200.0)?)?;
+    let caps = HostCapabilities { native_windows: false, persistence: true, max_native_hosts: 0 };
+    let mut service = LayoutService::new(registry, Layout::empty(WorkspaceId::new("host.workspace")?), caps)?;
+    let (narrow, wide, strip) = (InstanceId::new("narrow")?, InstanceId::new("wide")?, InstanceId::new("strip")?);
+    let group = SectionId::new("group")?;
+    let column = ColumnId::new("narrow-column")?;
+    let open = |kind: &str, instance: &InstanceId, destination: Destination| -> PanelResult<Mutation> {
+        Ok(Mutation::Open { kind: PanelKind::new(kind)?, instance: instance.clone(), destination: Some(destination) })
+    };
+    let dock =
+        |section: SectionId, zone: Zone, size: Size| Destination::NewSection { section, index: 0, location: SectionLocation::Dock { zone }, size };
+    apply(&mut service, vec![open("host.wide", &wide, dock(SectionId::new("wide")?, Zone::Left, Size { width: 550.0, height: 300.0 }))?])?;
+    apply(
+        &mut service,
+        vec![open(
+            "host.strip",
+            &strip,
+            Destination::Relative {
+                section: SectionId::new("wide")?,
+                placement: RelativePlacement::BeforeColumn,
+                new_section: group.clone(),
+                new_column: Some(column.clone()),
+                size: Size { width: 350.0, height: 300.0 },
+            },
+        )?],
+    )?;
+    apply(&mut service, vec![open("host.narrow", &narrow, Destination::JoinTab { section: group.clone(), index: 1 })?])?;
+    apply(&mut service, vec![Mutation::Close { instance: narrow.clone() }])?;
+    apply(
+        &mut service,
+        vec![Mutation::Move { instance: strip.clone(), destination: dock(group.clone(), Zone::Bottom, Size { width: 350.0, height: 200.0 }) }],
+    )?;
+    assert_eq!(service.layout().section(&group)?.location.zone(), Zone::Bottom);
+
+    apply(&mut service, vec![Mutation::Open { kind: PanelKind::new("host.narrow")?, instance: narrow.clone(), destination: None }])?;
+    let reopened = service.layout().containing(&narrow)?;
+    assert_eq!((reopened.location.zone(), reopened.column.as_ref()), (Zone::Left, Some(&column)));
+    assert_ne!(reopened.id, group);
+    Ok(())
+}

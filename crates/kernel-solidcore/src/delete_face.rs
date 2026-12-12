@@ -839,7 +839,10 @@ fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
 /// ([`checked_locally`]), all the heal can break, so it takes their time and not the body's. A
 /// result that fails it is closed instead by taking the gap's wedge away from the body (or adding
 /// it) where the gap is one face between two walls ([`heal_by_wedge`]; `walls` are the
-/// neighbours' planes where every neighbour is a plane); any other is refused, saying why.
+/// neighbours' planes where every neighbour is a plane); any other is refused, saying why. A
+/// result the check cannot run on is not verified, so it goes the same way as one that fails
+/// it: the wedge where it applies (whose own check must then pass), else a refusal saying the
+/// check could not run. A stopped check is passed on as the stop.
 fn confirm_planar_heal(
     body: &Body,
     rec: &solidcore_record::brep::Brep,
@@ -847,17 +850,38 @@ fn confirm_planar_heal(
     walls: Option<&HashMap<usize, (Vec3, f64)>>,
     healed: Body,
 ) -> Result<Body> {
-    // A check that cannot run says nothing against the heal.
-    let Ok(Some(failure)) = checked_locally(body, &healed) else { return Ok(healed) };
+    let unverified = match checked_locally(body, &healed) {
+        Ok(None) => return Ok(healed),
+        Ok(Some(failure)) => Unverified::Failed(failure),
+        Err(e) if stopped() => return Err(e),
+        Err(e) => Unverified::NotRun(e),
+    };
     if let Some(planes) = walls
         && let Some(wedged) = heal_by_wedge(body, rec, del, planes)?
     {
         return Ok(wedged);
     }
     let f = del.first().copied().unwrap_or(0);
-    Err(fail(format!(
-        "closing the gap left by face {f} would run its neighbouring faces through the rest of the part ({failure}). Edit the feature that made the face in the timeline instead"
-    )))
+    Err(fail(match unverified {
+        Unverified::Failed(failure) => format!(
+            "closing the gap left by face {f} would run its neighbouring faces through the rest of the part ({failure}). Edit the feature that made the face in the timeline instead"
+        ),
+        Unverified::NotRun(e) => format!(
+            "closing the gap left by face {f} could not be checked against the rest of the part ({e}). Edit the feature that made the face in the timeline instead"
+        ),
+    }))
+}
+
+/// Why a heal's result was not taken: its check failed, or could not run.
+enum Unverified {
+    Failed(crate::validation::CheckFailure),
+    NotRun(KernelError),
+}
+
+/// Whether the work on this thread was stopped: an error then is the stop, passed on as it is,
+/// never read as a heal that failed.
+fn stopped() -> bool {
+    solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
 }
 
 /// SMLib's check of what an edit of `input` changed in `result`
@@ -866,9 +890,11 @@ fn confirm_planar_heal(
 /// (the edit's first operand) as it was; an edge unless its history takes it whole from one edge
 /// of `input` with the same curve, interval, tolerance, number of uses and end vertices. An
 /// unchanged edge between faces whose surfaces the edit keeps passes the check again. The whole
-/// check where `result` has no history to say which.
+/// check where `result` has no history to say which. A check that cannot run, or does not run
+/// because SMLib refuses `result` ([`crate::validation::Checked::gate`]), is the error why, never
+/// a pass.
 fn checked_locally(input: &Body, result: &Body) -> Result<Option<crate::validation::CheckFailure>> {
-    let Some(history) = result.history() else { return crate::validation::failing_check(result) };
+    let Some(history) = result.history() else { return crate::validation::failing_check(result)?.gate() };
     let (before, after) = (input.record(), result.record());
     let mut faces: BTreeSet<usize> = history
         .faces
@@ -897,23 +923,30 @@ fn checked_locally(input: &Body, result: &Body) -> Result<Option<crate::validati
         }
     }
     let faces: Vec<usize> = faces.into_iter().collect();
-    if let Some(failure) = crate::validation::failing_check_local(result, &faces, &edges)? {
+    if let Some(failure) = crate::validation::failing_check_local(result, &faces, &edges)?.gate()? {
         return Ok(Some(failure));
     }
-    Ok(crossing_loop(result, &faces))
+    crossing_loop(result, &faces)
 }
 
 /// A face among `faces` (record indices of `body`) whose loop runs across itself: SMLib's check
 /// compares two loops of a face (SmFace test #38), never one loop with itself, so a grown face
 /// whose new corner lies past a curved face of the part (a fillet's sharp corner beyond a larger
 /// round on the far side of the wall, T-3331) folds into a bow tie that the check lets pass. Its
-/// faces' normals then point the wrong way over the fold. A check that cannot run says nothing.
-fn crossing_loop(body: &Body, faces: &[usize]) -> Option<crate::validation::CheckFailure> {
-    let form = body.ops_body()?;
+/// faces' normals then point the wrong way over the fold. A check that cannot run (no
+/// solidcore-ops form of the body, or the check's own error) is the error why, never a pass: the
+/// caller then does not take the result.
+fn crossing_loop(body: &Body, faces: &[usize]) -> Result<Option<crate::validation::CheckFailure>> {
+    let form = body.ops_body_result("Delete Face's loop check", || fail("a mesh has no loops to check"))?;
     let (operand, order) = &*form;
-    let crossing = solidcraft_smlib::stop::unstoppable(|| operand.faces_with_crossing_loop(order, faces)).ok()?;
+    #[cfg(test)]
+    if let Some(e) = tests::forced_loop_check_error() {
+        return Err(e);
+    }
+    let crossing = solidcraft_smlib::stop::unstoppable(|| operand.faces_with_crossing_loop(order, faces))
+        .map_err(|e| KernelError::Failed(format!("Delete Face's loop check: {e}")))?;
     let times = crossing.len();
-    (times > 0).then(|| crate::validation::CheckFailure {
+    Ok((times > 0).then(|| crate::validation::CheckFailure {
         failures: times,
         tests: vec![crate::validation::FailedTest {
             name: "a face's loop crosses itself".into(),
@@ -922,7 +955,7 @@ fn crossing_loop(body: &Body, faces: &[usize]) -> Option<crate::validation::Chec
             edges: Vec::new(),
             times,
         }],
-    })
+    }))
 }
 
 /// The operand of an origin that has one.
@@ -944,8 +977,8 @@ fn operand_of(o: &FaceOrigin) -> Option<usize> {
 /// The wedge, its planes and which side of each, is the kernel's
 /// ([`solidcore_ops::gap_wedge::wedge`]); here it is confirmed against the body (its middle on
 /// the body's boundary, and for a round the segment it also holds already as the boolean leaves
-/// it) and applied. `None` where the selection is not that shape, or the boolean or its check
-/// fails.
+/// it) and applied. `None` where the selection is not that shape, or the boolean fails, or its
+/// check fails or cannot run. A stopped boolean or check is passed on as the stop.
 fn heal_by_wedge(
     body: &Body,
     rec: &solidcore_record::brep::Brep,
@@ -989,9 +1022,15 @@ fn heal_by_wedge(
             return Ok(None);
         }
     }
-    let Ok(Some(result)) = crate::boolean(body, &wedge_body, op) else { return Ok(None) };
-    if !matches!(checked_locally(body, &result), Ok(None)) {
-        return Ok(None);
+    let result = match crate::boolean(body, &wedge_body, op) {
+        Ok(Some(result)) => result,
+        Err(e) if stopped() => return Err(e),
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    match checked_locally(body, &result) {
+        Ok(None) => {}
+        Err(e) if stopped() => return Err(e),
+        Ok(Some(_)) | Err(_) => return Ok(None),
     }
     let Some(history) = result.history().cloned() else { return Ok(None) };
     // The wedge's faces lie on the neighbours' planes: their pieces are those neighbours.
@@ -1966,7 +2005,7 @@ mod tests {
         for radius in [6.0, 12.0] {
             assert_eq!(healed.classify_point(Vec3::new(radius, 0.0, 8.0)).unwrap(), crate::PointClass::OnBoundary);
         }
-        assert!(crate::failing_check(&healed).unwrap().is_none());
+        assert!(crate::failing_check(&healed).unwrap().passed());
         let expected = 8.0 * (12.0 * 12.0 - 6.0 * 6.0) * std::f64::consts::PI;
         let measured = healed.volume_at(1e-8).unwrap();
         assert!((measured - expected).abs() < 1e-6, "{measured} vs {expected}");
@@ -2420,7 +2459,7 @@ mod tests {
         let round = faces_where(&rounded, |p| ((p.x - 2.0).det_hypot(p.y + 24.5) - 2.0).abs() < 1e-2);
         assert_eq!(round.len(), 1, "{round:?}");
         let back = delete_faces(&rounded, &round).unwrap();
-        assert!(crate::failing_check(&back).unwrap().is_none(), "{:?}", crate::failing_check(&back));
+        assert!(crate::failing_check(&back).unwrap().passed(), "{:?}", crate::failing_check(&back));
         let want = 37.0 * 26.0 / 2.0 * 50.0 + 20.0 * 5.0 * 26.0;
         assert!((volume(&back) - want).abs() < 1e-9 * want, "{} against {want}", volume(&back));
     }
@@ -2523,7 +2562,7 @@ mod tests {
         assert!((pocketed.volume_at(1e-8).unwrap() - pocket_plate_volume()).abs() < 1e-6, "{}", pocketed.volume_at(1e-8).unwrap());
         let round = pocket_round(&pocketed, 3.0, 17.0);
         let healed = delete_faces(&pocketed, &round).unwrap();
-        assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
+        assert!(crate::failing_check(&healed).unwrap().passed(), "{:?}", crate::failing_check(&healed));
 
         let width = |x: f64| {
             let top = (15.0 + (25.0 - (x - 5.0).det_powi(2)).max(0.0).sqrt()).min(19.0);
@@ -2561,7 +2600,7 @@ mod tests {
         let pocketed = plate_with_a_pocket();
         let round = pocket_round(&pocketed, 3.0, 3.0);
         let healed = delete_faces(&pocketed, &round).unwrap();
-        assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
+        assert!(crate::failing_check(&healed).unwrap().passed(), "{:?}", crate::failing_check(&healed));
         assert_eq!(healed.face_count() + 1, pocketed.face_count());
         let want = pocket_plate_volume() - (4.0 - std::f64::consts::PI);
         assert!((healed.volume_at(1e-8).unwrap() - want).abs() < 1e-6, "{} against {want}", healed.volume_at(1e-8).unwrap());
@@ -2583,6 +2622,102 @@ mod tests {
             }
             Ok(b) => panic!("PROBE-OK check={:?} volume={:?}", crate::failing_check(&b), b.volume_at(1e-8)),
         }
+    }
+
+    thread_local! {
+        /// The error [`super::crossing_loop`] gives on this thread in place of running its check,
+        /// for each call: `None` runs the check.
+        static LOOP_CHECK_ERROR: std::cell::RefCell<Option<Box<dyn Fn() -> Option<crate::KernelError>>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The forced error of the loop check, where a test set one.
+    pub(super) fn forced_loop_check_error() -> Option<crate::KernelError> {
+        LOOP_CHECK_ERROR.with(|f| f.borrow().as_ref().and_then(|f| f()))
+    }
+
+    /// `run` with the loop check failing to run, each call giving `error()`.
+    fn with_loop_check_error<R>(error: impl Fn() -> Option<crate::KernelError> + 'static, run: impl FnOnce() -> R) -> R {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                LOOP_CHECK_ERROR.with(|f| *f.borrow_mut() = None);
+            }
+        }
+        LOOP_CHECK_ERROR.with(|f| *f.borrow_mut() = Some(Box::new(error)));
+        let _reset = Reset;
+        run()
+    }
+
+    fn loop_check_cannot_run() -> Option<crate::KernelError> {
+        Some(crate::KernelError::Failed("the loop check could not run".into()))
+    }
+
+    /// The planar heal of the round at (1, 1), which heals and passes its check
+    /// ([`deleting_a_pocket_round_inside_the_plate_extends_its_walls`]), is refused where the loop
+    /// check of its result cannot run: an unchecked result is never kept as if it passed. The
+    /// refusal says the check could not run, not that the faces cross. The wedge it then tries
+    /// runs the same check, which cannot run either, so it is not kept either.
+    #[test]
+    fn a_planar_heal_whose_loop_check_cannot_run_is_refused() {
+        let pocketed = plate_with_a_pocket();
+        let round = pocket_round(&pocketed, 3.0, 3.0);
+        let err = with_loop_check_error(loop_check_cannot_run, || delete_faces(&pocketed, &round)).unwrap_err();
+        let why = err.to_string();
+        assert!(why.contains("could not be checked against the rest of the part"), "{why}");
+        assert!(why.contains("the loop check could not run"), "{why}");
+        assert!(!why.contains("would run its neighbouring faces"), "{why}");
+        // The same pick with the check running heals, as before.
+        assert!(delete_faces(&pocketed, &round).is_ok());
+    }
+
+    /// The pocket round at (3, 3), which heals when SMLib's check of the heal runs and passes, is
+    /// refused where SMLib's check does not run on the healed part (SMLib refuses it): a heal
+    /// nobody checked is never kept as if it passed, and the wedge it then tries is not kept
+    /// either, for the same reason.
+    #[test]
+    fn a_planar_heal_smlib_does_not_check_is_refused() {
+        let pocketed = plate_with_a_pocket();
+        let round = pocket_round(&pocketed, 3.0, 3.0);
+        let err = crate::validation::with_check_refused(|| delete_faces(&pocketed, &round)).unwrap_err();
+        let why = err.to_string();
+        assert!(why.contains("could not be checked against the rest of the part"), "{why}");
+        assert!(why.contains("SMLib's check did not run") && why.contains("refused for a test"), "{why}");
+        assert!(delete_faces(&pocketed, &round).is_ok(), "checked, the heal is kept as before");
+    }
+
+    /// The round at (3, 17), whose planar heal fails its check and is closed by the wedge
+    /// ([`deleting_a_pocket_round_whose_sharp_corner_breaks_through_the_side`]), is refused where
+    /// the wedge's loop check cannot run. The planar heal's result fails SMLib's local check
+    /// (SmFace test #38) before its loop check is reached; the wedge's result reaches its loop
+    /// check, which cannot run, and the wedge is not kept. The refusal is the planar heal's,
+    /// naming the test its result failed.
+    #[test]
+    fn a_wedge_heal_whose_loop_check_cannot_run_is_refused() {
+        let pocketed = plate_with_a_pocket();
+        let round = pocket_round(&pocketed, 3.0, 17.0);
+        let err = with_loop_check_error(loop_check_cannot_run, || delete_faces(&pocketed, &round)).unwrap_err();
+        let why = err.to_string();
+        assert!(why.contains("would run its neighbouring faces through the rest of the part"), "{why}");
+        assert!(why.contains("SmFace::Test #38"), "{why}");
+    }
+
+    /// A Delete Face stopped while its loop check runs gives the stop's own error back: neither
+    /// the heal kept unchecked, nor a refusal.
+    #[test]
+    fn a_stopped_loop_check_gives_the_stop_back() {
+        let pocketed = plate_with_a_pocket();
+        let round = pocket_round(&pocketed, 3.0, 3.0);
+        let stop = solidcraft_smlib::stop::Stop::new();
+        let stopping = || {
+            if let Some(s) = solidcraft_smlib::stop::current() {
+                s.stop();
+            }
+            Some(crate::KernelError::Failed("cancelled".into()))
+        };
+        let err = stop.within(|| with_loop_check_error(stopping, || delete_faces(&pocketed, &round))).unwrap_err();
+        assert!(stop.is_stopped());
+        assert_eq!(err, crate::KernelError::Failed("cancelled".into()), "{err}");
     }
 
     /// An L bracket 40 wide with 4 thick legs 60 long (the base y -30..30, z 0..4, the upright
@@ -2611,7 +2746,7 @@ mod tests {
     fn deleting_an_inner_round_of_a_bracket_restores_its_sharp_corner() {
         let bracket = rounded_bracket(10.0);
         let healed = delete_faces(&bracket, &inner_round(&bracket)).unwrap();
-        assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
+        assert!(crate::failing_check(&healed).unwrap().passed(), "{:?}", crate::failing_check(&healed));
         let want = 18560.0 - 40.0 * (100.0 - 25.0 * std::f64::consts::PI);
         assert!((healed.volume_at(1e-8).unwrap() - want).abs() < 1e-6, "{} against {want}", healed.volume_at(1e-8).unwrap());
     }
@@ -2634,7 +2769,7 @@ mod tests {
     fn deleting_an_inner_round_whose_sharp_corner_lies_past_the_outer_round_leaves_the_two_legs() {
         let bracket = rounded_bracket(18.0);
         let healed = delete_faces(&bracket, &inner_round(&bracket)).unwrap();
-        assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
+        assert!(crate::failing_check(&healed).unwrap().passed(), "{:?}", crate::failing_check(&healed));
         let edge = |u: f64| (u * (324.0 - u * u).sqrt() + 324.0 * (u / 18.0).det_asin()) / 2.0;
         let meet = -(128.0f64.sqrt());
         let lobe = 14.0 * (meet + 14.0) - (edge(meet) - edge(-14.0));
