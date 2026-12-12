@@ -105,11 +105,13 @@ fn every_feature_menu_has_the_entry() {
 fn nodes_select_in_the_design_by_click_ctrl_click_and_box() {
     let (mut h, plate, round, bore) = plate();
     pick(&mut h, &Target::Timeline { feature: plate }, "ui.relations");
+    h.app.ui.show_timeline = false;
     h.frames(2);
     let (a, b) = (at(round), at(bore));
     h.step(&json!({"click": [a.x, a.y]})).unwrap();
     h.frames(2);
     assert_eq!(h.app.session.selection, vec![Sel::Feature { id: round }]);
+    assert!(!h.app.ui.show_timeline, "selecting in the graph opens no panel or folder");
     h.step(&json!({"click": [b.x, b.y], "ctrl": true})).unwrap();
     h.frames(2);
     assert_eq!(h.app.session.selection, vec![Sel::Feature { id: round }, Sel::Feature { id: bore }]);
@@ -149,6 +151,39 @@ fn a_node_menu_recentres_and_shows_or_hides() {
     assert!(!fillet.enabled, "a fillet made no body of its own");
 }
 
+/// V, the key the node menu shows for Show/Hide, does the same over the graph: the plate's body
+/// (a feature V leaves alone elsewhere) hides and shows again.
+#[test]
+fn the_show_hide_key_acts_on_the_selected_nodes_over_the_graph() {
+    let (mut h, plate, _, _) = plate();
+    pick(&mut h, &Target::Timeline { feature: plate }, "ui.relations");
+    h.frames(2);
+    let p = at(plate);
+    h.step(&json!({"click": [p.x, p.y]})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key": "V"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.visibility.hidden_bodies, vec!["Plate".to_string()]);
+    h.step(&json!({"key": "V"})).unwrap();
+    h.frames(2);
+    assert!(h.app.session.visibility.hidden_bodies.is_empty(), "shown again");
+}
+
+/// The window's edges resize it, as the Parameters card's do: the graph grows with it.
+#[test]
+fn the_window_resizes_by_its_corner() {
+    let (mut h, plate, _, _) = plate();
+    pick(&mut h, &Target::Timeline { feature: plate }, "ui.relations");
+    h.frames(2);
+    let before = solidcraft_ui_registry::rect_of("relations:canvas").unwrap();
+    let c = solidcraft_ui_registry::handle_at("relations:resize:corner").expect("the corner grip is drawn");
+    h.step(&json!({"drag": [[c.x, c.y], [c.x + 120.0, c.y + 60.0]], "steps": 6})).unwrap();
+    h.frames(3);
+    let after = solidcraft_ui_registry::rect_of("relations:canvas").unwrap();
+    assert!(after.width() > before.width() + 100.0, "{before:?} → {after:?}");
+    assert!(after.height() > before.height() + 40.0, "{before:?} → {after:?}");
+}
+
 /// The window follows the design, and says so when its feature is deleted.
 #[test]
 fn the_window_follows_edits_and_a_deleted_centre() {
@@ -162,8 +197,15 @@ fn the_window_follows_edits_and_a_deleted_centre() {
     h.app.run("timeline.delete", json!({"feature": plate})).unwrap();
     std::thread::sleep(REFRESH);
     h.frames(3);
-    assert!(h.app.relations_view.is_some(), "the window stays open");
-    assert!(solidcraft_ui_registry::handle_at("relations:canvas").is_none(), "with no graph, only the message");
+    let view = h.app.relations_view.as_ref().expect("the window stays open");
+    let gone = tr!(h.app, "ui.relations_gone").to_string();
+    assert_eq!(message(&h.app, view), Some(Ok(gone)), "it says the feature is gone, not an error");
+    assert!(solidcraft_ui_registry::rect_of("relations:canvas").is_none(), "with no graph, only the message");
+    h.app.run("edit.undo", json!({})).unwrap();
+    std::thread::sleep(REFRESH);
+    h.frames(3);
+    assert_eq!(message(&h.app, h.app.relations_view.as_ref().unwrap()), None, "undo brings the graph back");
+    assert_eq!(graph_of(&h).nodes.len(), 4);
 }
 
 /// The wheel zooms the graph, not the model view.
@@ -180,4 +222,33 @@ fn the_wheel_zooms_the_graph_and_leaves_the_model_view() {
     let after = h.app.relations_view.as_ref().and_then(|v| v.cam).map(|c| c.distance).unwrap();
     assert!((after - before).abs() > 1e-6, "the graph zoomed: {before} → {after}");
     assert!((h.app.cam.distance - model).abs() < 1e-9, "the model view kept its zoom");
+}
+
+/// CATIA's mouse (#26058 review): a middle drag over the graph pans it, and a left tap during
+/// that drag zooms it, while the model view behind the window stays where it was.
+#[test]
+fn catia_pan_and_zoom_over_the_graph_leave_the_model_view() {
+    let (mut h, plate, _, _) = plate();
+    crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("catia"));
+    pick(&mut h, &Target::Timeline { feature: plate }, "ui.relations");
+    // The design's own fit has ended: the model view stands still from here.
+    h.settle();
+    h.frames(30);
+    let graph = |h: &Harness| h.app.relations_view.as_ref().and_then(|v| v.cam).unwrap();
+    let model = h.app.cam;
+    h.frames(30);
+    assert_eq!((h.app.cam.target, h.app.cam.distance), (model.target, model.distance), "the model view is still");
+    let c = solidcraft_ui_registry::rect_of("relations:canvas").unwrap().center();
+    assert!(window_rect(&h.app).is_some_and(|w| w.contains(c)), "the window is known: {:?}", window_rect(&h.app));
+    assert!(crate::shell::covered(&h.app, c), "the model view counts the graph as covering it");
+    let before = graph(&h);
+    h.call("ui.drag", json!({"x0": c.x, "y0": c.y, "x1": c.x + 60.0, "y1": c.y + 30.0, "button": "middle", "steps": 6}));
+    h.frames(3);
+    let panned = graph(&h);
+    assert!((panned.target.x - before.target.x).abs() > 1e-6, "the graph panned: {:?} → {:?}", before.target, panned.target);
+    assert_eq!((h.app.cam.target, h.app.cam.distance), (model.target, model.distance), "the model view did not pan");
+    h.call("ui.drag", json!({"x0": c.x, "y0": c.y, "x1": c.x, "y1": c.y + 60.0, "button": "middle", "chord_tap": "left", "steps": 6}));
+    h.frames(3);
+    assert!((graph(&h).distance - panned.distance).abs() > 1e-6, "the graph zoomed");
+    assert_eq!((h.app.cam.target, h.app.cam.distance), (model.target, model.distance), "the model view did not zoom");
 }

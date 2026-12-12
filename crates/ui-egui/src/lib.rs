@@ -3090,7 +3090,8 @@ impl SolveApp {
         // the command search or a key bound to it, does the same: it used to run with no
         // parameters and answer "`visible` must be true or false" (#17912).
         if matches!(id, "ui.toggle_visibility" | "browser.visibility") {
-            if !context_menu::press_shortcut(self, "V") {
+            // Over the Parents and Children graph, it acts on the graph's selected nodes.
+            if !context_menu::press_shortcut(self, "V") && !relations_view::toggle_visibility(self) {
                 context_menu::toggle_visibility(self);
             }
             return;

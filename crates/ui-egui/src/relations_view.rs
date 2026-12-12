@@ -84,6 +84,47 @@ pub struct RelationsView {
     /// Where a box selection's drag started, and the box.
     drag_from: Option<Pos2>,
     boxsel: Option<BoxSel>,
+    /// The pointer was over the graph on the last frame: the Show/Hide key acts on its nodes.
+    hovered: bool,
+    /// Where the window was drawn on the last frame: the model view takes no pointer input there.
+    window: Option<Rect>,
+    /// The graph's own drag under way (which button pans or zooms, a CATIA chord), kept apart
+    /// from the model view's.
+    drag: Drag,
+}
+
+/// The navigation drag state that lasts from frame to frame in `app.viewport`. The graph keeps
+/// its own and swaps it in while it navigates: left there, a CATIA middle drag on the graph went
+/// on in the model view on the next frame and moved it too.
+#[derive(Clone, Copy, Default)]
+struct Drag {
+    nav: Option<crate::viewport::NavMode>,
+    primary_nav: Option<crate::viewport::NavMode>,
+    button_nav: Option<crate::viewport::ButtonNav>,
+    chord_latched: bool,
+    chord_press: bool,
+    left_chord_press: bool,
+    right_chord_press: bool,
+    right_drag: bool,
+    middle_clicked: bool,
+    zoom_shortcut_drag: bool,
+}
+
+impl Drag {
+    /// Put this drag state in the viewport and take what was there.
+    fn swap(&mut self, app: &mut SolveApp) {
+        let v = &mut app.viewport;
+        std::mem::swap(&mut self.nav, &mut v.nav);
+        std::mem::swap(&mut self.primary_nav, &mut v.primary_nav);
+        std::mem::swap(&mut self.button_nav, &mut v.button_nav);
+        std::mem::swap(&mut self.chord_latched, &mut v.chord_latched);
+        std::mem::swap(&mut self.chord_press, &mut v.chord_press);
+        std::mem::swap(&mut self.left_chord_press, &mut v.left_chord_press);
+        std::mem::swap(&mut self.right_chord_press, &mut v.right_chord_press);
+        std::mem::swap(&mut self.right_drag, &mut v.right_drag);
+        std::mem::swap(&mut self.middle_clicked, &mut v.middle_clicked);
+        std::mem::swap(&mut self.zoom_shortcut_drag, &mut v.zoom_shortcut_drag);
+    }
 }
 
 impl RelationsView {
@@ -96,6 +137,9 @@ impl RelationsView {
             fit: true,
             drag_from: None,
             boxsel: None,
+            hovered: false,
+            window: None,
+            drag: Drag::default(),
         }
     }
 }
@@ -263,8 +307,9 @@ fn fitted(rect: Rect, g: &Graph) -> Camera {
 /// fit (a middle double-click, by the user's preference): the graph fits itself then. Returns
 /// whether a left drag is free for a box selection (the navigation took no left button), and
 /// whether to fit.
-fn navigate(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, response: &egui::Response, cam: &mut Camera) -> (bool, bool) {
+fn navigate(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, response: &egui::Response, cam: &mut Camera, drag: &mut Drag) -> (bool, bool) {
     let mouse = app.viewport.mouse;
+    drag.swap(app);
     let mut out = (true, false);
     crate::navigation::with_camera(app, cam, |app| {
         let input = crate::navigation::handle(app, ui, rect, response, crate::navigation::NavCaps { orbit: false, pick: false });
@@ -273,6 +318,7 @@ fn navigate(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, response: &egui::
         out = (input.primary_nav.is_none() && input.mode.is_none(), fit);
     });
     app.viewport.mouse = mouse;
+    drag.swap(app);
     out
 }
 
@@ -306,12 +352,10 @@ pub(crate) fn boxed(selection: &[Sel], features: &[u64], add: bool) -> Vec<Sel> 
     out
 }
 
-fn select(app: &mut SolveApp, items: Vec<Sel>, focus: Option<u64>) {
+/// Make `items` the design's selection. The Browser's and History's folders stay as they are:
+/// moving about the graph opens none of them.
+fn select(app: &mut SolveApp, items: Vec<Sel>) {
     let _ = app.run("select.set", json!({ "items": items }));
-    if let Some(f) = focus {
-        crate::context_menu::reveal_features(app, f, &[], None);
-        crate::context_menu::show_revealed(app, f);
-    }
 }
 
 fn selected_features(app: &SolveApp) -> Vec<u64> {
@@ -362,6 +406,29 @@ fn visibility_item(app: &SolveApp, key: &NodeKey) -> Item {
     }
     let items: Vec<Value> = keys.iter().filter_map(|k| visibility(app, k)).flat_map(|(items, _)| items).collect();
     item.with(json!({ "items": items, "visible": !shown }))
+}
+
+/// Show/Hide (the V key) while the pointer is over the graph: the selected nodes, as their menu's
+/// Show/Hide does. When some are shown, all are hidden. `false` when the graph is not under the
+/// pointer or none of its nodes is selected: the key then acts as it does elsewhere.
+pub(crate) fn toggle_visibility(app: &mut SolveApp) -> bool {
+    let Some(view) = app.relations_view.as_ref().filter(|v| v.hovered) else { return false };
+    let Ok(g) = &view.graph else { return false };
+    let selected = selected_features(app);
+    let keys: Vec<NodeKey> =
+        g.nodes.iter().filter(|n| matches!(n.key, NodeKey::Feature(f) if selected.contains(&f))).map(|n| n.key.clone()).collect();
+    if keys.is_empty() {
+        return false;
+    }
+    let found: Vec<(Vec<Value>, bool)> = keys.iter().filter_map(|k| visibility(app, k)).collect();
+    if found.is_empty() {
+        app.set_status(tr!(app, "ui.relations_no_bodies").to_string(), false);
+        return true;
+    }
+    let hide = found.iter().any(|(_, shown)| *shown);
+    let items: Vec<Value> = found.into_iter().flat_map(|(items, _)| items).collect();
+    let _ = app.run("browser.visibility", json!({ "items": items, "visible": !hide }));
+    true
 }
 
 /// A feature node's menu.
@@ -421,28 +488,30 @@ fn dashed_rect(p: &egui::Painter, r: Rect, stroke: Stroke) {
 }
 
 /// The graph's canvas: input, then drawing.
-fn canvas(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut RelationsView) {
+fn canvas(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut RelationsView, height: f32) {
     let t = Tokens::get();
-    let g = match &view.graph {
-        Ok(g) => g.clone(),
-        Err(e) => {
-            ui_kit::text(ui, e, ui_kit::Text::Error("error"));
+    view.hovered = false;
+    match message(app, view) {
+        Some(Ok(gone)) => {
+            ui_kit::text(ui, &gone, ui_kit::Text::Cell);
             return;
         }
-    };
-    if app.session.doc.feature(view.centre).is_none() {
-        ui_kit::text(ui, tr!(app, "ui.relations_gone"), ui_kit::Text::Cell);
-        return;
+        Some(Err(e)) => {
+            ui_kit::text(ui, &e, ui_kit::Text::Error("error"));
+            return;
+        }
+        None => {}
     }
-    let height = (ui.ctx().content_rect().height() * 0.55).clamp(220.0, 560.0);
+    let Ok(g) = view.graph.clone() else { return };
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
     solidcraft_ui_registry::publish_target("relations:canvas", rect);
+    view.hovered = response.contains_pointer();
 
     let mut cam = view.cam.filter(|_| !view.fit).unwrap_or_else(|| fitted(rect, &g));
     view.fit = false;
     let mut box_free = true;
     if view.boxsel.is_none() {
-        let (free, fit) = navigate(app, ui, rect, &response, &mut cam);
+        let (free, fit) = navigate(app, ui, rect, &response, &mut cam, &mut view.drag);
         box_free = free;
         if fit {
             cam = fitted(rect, &g);
@@ -498,7 +567,7 @@ fn canvas(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut RelationsView) {
                 .filter_map(|(n, _)| if let NodeKey::Feature(id) = n.key { Some(id) } else { None })
                 .collect();
             let items = boxed(&app.session.selection, &taken, add);
-            select(app, items, taken.last().copied());
+            select(app, items);
         }
     }
     if response.clicked()
@@ -507,8 +576,7 @@ fn canvas(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut RelationsView) {
         match node_at(at).map(|i| &g.nodes[i].key) {
             Some(NodeKey::Feature(id)) => {
                 let items = clicked(&app.session.selection, *id, add, toggle);
-                let focus = items.contains(&Sel::Feature { id: *id }).then_some(*id);
-                select(app, items, focus);
+                select(app, items);
             }
             Some(NodeKey::Origin(_)) => {}
             None if !add => drop(app.run("select.clear", json!({}))),
@@ -607,6 +675,27 @@ fn canvas(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut RelationsView) {
     }
 }
 
+/// What the window shows instead of the graph: that its feature is gone (deleted, or undone
+/// away), or why the graph could not be read (`Err`).
+pub(crate) fn message(app: &SolveApp, view: &RelationsView) -> Option<Result<String, String>> {
+    if app.session.doc.feature(view.centre).is_none() {
+        return Some(Ok(tr!(app, "ui.relations_gone").to_string()));
+    }
+    view.graph.as_ref().err().map(|e| Err(e.clone()))
+}
+
+/// Where the window's width and graph height are kept once the user drags its edges.
+const SIZE: crate::card_resize::CardSize =
+    crate::card_resize::CardSize { width: "sc_relations_width", height: "sc_relations_height", handle: "relations" };
+
+/// The window, while it is open: the model view behind it takes no pointer input there, so a pan
+/// or zoom the user's mouse preset reads from the buttons (CATIA's middle drag) moves only the
+/// graph. `None` while the window draws itself (its view is taken out of the app then), so the
+/// graph's own navigation is not shut out.
+pub(crate) fn window_rect(app: &SolveApp) -> Option<Rect> {
+    app.relations_view.as_ref().and_then(|v| v.window)
+}
+
 /// Draw the window when it is open. Called once per frame.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut view) = app.relations_view.take() else { return };
@@ -623,10 +712,19 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Some(f) => tr!(app, "ui.relations_title", name = &crate::i18n::tr_name(&f.name)).to_string(),
         None => tr!(app, "cmd.timeline.relations").to_string(),
     };
-    let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_relations_view"), "graph", &title)
-        .cards(2.8)
-        .actions("", tr!("ui.close"), None)
-        .show(ctx, true, |ui| canvas(app, ui, &mut view));
+    // The size the user dragged the window to, else 2.8 cards wide and about half the screen high.
+    let t = Tokens::get();
+    let width = SIZE.width(ctx).unwrap_or(t.form_card_width * 2.8).max(crate::frame::DIALOG_MIN_W);
+    let height = SIZE.height(ctx).unwrap_or_else(|| (ctx.content_rect().height() * 0.55).clamp(220.0, 560.0));
+    let mut resize = crate::card_resize::Resize::None;
+    let window_id = egui::Id::unique("sc_relations_view");
+    let (closed, action) =
+        ui_kit::Window::new(window_id, "graph", &title).cards(width / t.form_card_width).actions("", tr!("ui.close"), None).show(ctx, true, |ui| {
+            canvas(app, ui, &mut view, height);
+            resize = SIZE.edges(ui, crate::frame::Side::Left, None);
+        });
+    SIZE.apply(ctx, resize, width, Some(height), ctx.content_rect());
+    view.window = ctx.memory(|m| m.area_rect(window_id));
     if closed || action != ui_kit::Action::None {
         return;
     }
