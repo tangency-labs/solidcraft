@@ -170,6 +170,7 @@ pub(super) fn stacks_ref(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
         };
         let (p, axis) = (first.point, canonical(first.axis));
         let mut members = members;
+        let mut taken: Vec<(usize, (f64, f64))> = Vec::new();
         for &s in &slots {
             crosses += 1;
             if crosses > MAX_CROSSES {
@@ -178,25 +179,10 @@ pub(super) fn stacks_ref(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
             if let Some(sl) = bore(s)
                 && line_takes_slot(sl, axis, p, o.axis_tolerance)
             {
-                // The slot joins the line only where a round bore could actually run
-                // with it: a bore far along the axis never reaches the slot's stretch,
-                // and a slot held by such a bore would lose the slots it should stack
-                // with.
-                let st = extent(sl, p, axis);
-                let reach = members.iter().any(|&m| {
-                    bore(m).is_some_and(|b| {
-                        let (m0, m1) = extent(b, p, axis);
-                        m0 <= st.1 + o.touching && st.0 <= m1 + o.touching
-                    })
-                });
-                if reach {
-                    members.push(s);
-                    if let Some(x) = threaded.get_mut(s) {
-                        *x = true;
-                    }
-                }
+                taken.push((s, extent(sl, p, axis)));
             }
         }
+        join_reached_slots_ref(&mut members, &mut threaded, &taken, |m| bore(m).map(|b| extent(b, p, axis)), o.touching);
         lines.push(Line { point: p, axis, members });
     }
     // Slots that no round hole runs through, on one centre line: the axis through the middle
@@ -345,4 +331,34 @@ pub(super) fn stacks_ref(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
         })
         .collect();
     Ok(Stacks { stacks: out, lone })
+}
+
+/// The slots of `taken` that join a line, let in pass by pass: each pass tries the slots still
+/// out against what the last pass let in (first the members' stretches), until a pass lets none
+/// in. The pass does the same with one sort ([`join_reached_slots`]).
+pub(super) fn join_reached_slots_ref(
+    members: &mut Vec<usize>,
+    threaded: &mut [bool],
+    taken: &[(usize, (f64, f64))],
+    stretch_of: impl Fn(usize) -> Option<(f64, f64)>,
+    touching: f64,
+) {
+    let mut joined = vec![false; taken.len()];
+    let mut newly: Vec<(f64, f64)> = members.iter().filter_map(|&m| stretch_of(m)).collect();
+    while !newly.is_empty() {
+        let mut next = Vec::new();
+        for (&(_, st), j) in taken.iter().zip(joined.iter_mut()) {
+            if !*j && newly.iter().any(|&(m0, m1)| m0 <= st.1 + touching && st.0 <= m1 + touching) {
+                *j = true;
+                next.push(st);
+            }
+        }
+        newly = next;
+    }
+    for (&(s, _), _) in taken.iter().zip(&joined).filter(|&(_, &j)| j) {
+        members.push(s);
+        if let Some(x) = threaded.get_mut(s) {
+            *x = true;
+        }
+    }
 }

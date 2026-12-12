@@ -64,6 +64,7 @@ fn full_preflight(input: &Path, shot: &str, out: &Path, tiled: bool) -> R<()> {
     Ok(())
 }
 fn main() -> R<()> {
+    solidcraft_engine_app::install();
     let a = std::env::args_os().collect::<Vec<_>>();
     if a.len() == 5 && (a[1] == "--full-preflight" || a[1] == "--full-preflight-tiled") {
         return full_preflight(Path::new(&a[2]), a[3].to_str().ok_or("invalid shot name")?, Path::new(&a[4]), a[1] == "--full-preflight-tiled");

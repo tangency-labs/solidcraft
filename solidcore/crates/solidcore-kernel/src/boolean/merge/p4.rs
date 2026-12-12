@@ -334,6 +334,9 @@ pub trait ManifoldIntersector {
         let _ = required_void;
         self.find_region_of_other_face(k, primary, other, faceuse)
     }
+    /// Record whether the intersection loop closed across common vertices so wrong-void
+    /// region recovery does not override an open-loop face before its refusal runs (#23570).
+    fn set_intersection_loop_closed(&mut self, _closed: bool) {}
     /// `PropagateOtherSrcRegionAttribs`: adapter target is `merge_p1` with source lookups
     /// and the contexts' notification handlers. Its ordinary status is ignored.
     fn propagate_regions(
@@ -1262,6 +1265,7 @@ fn mark_common(
             break;
         }
     }
+    intersector.set_intersection_loop_closed(state.intersection_loop_closed);
     Ok(())
 }
 
@@ -3286,7 +3290,10 @@ fn editing_stages(
     }
     // Not upstream (#23570): a loop left open across a cut is refused (`open_loop_evidence`), at
     // the end, where the merge would otherwise accept its result: the named refusals that come
-    // later in the merge (WR-619's leak) and ops' refutation of an empty result keep priority.
+    // later in the merge (WR-619's leak) keep priority, and a proved witness on a deleted face
+    // refutes an empty result here too instead of returning an empty B-rep as success (#28719;
+    // `result_empty` lets ops still give `EmptyRefuted` priority where an operand vertex proves
+    // material).
     // Passes that never settled leave the common edges unsure, and give no evidence.
     let open_loop = if state.intersection_loop_closed || !settled {
         None
@@ -3412,14 +3419,14 @@ fn editing_stages(
             );
         }
     }
-    // An empty result is left to ops, which refutes it where an operand's vertex shows material.
-    if let (Some(conflict), false) = (open_loop, primary.face_list().is_empty()) {
+    if let Some(conflict) = open_loop {
         return Err(SolidError::boolean(
             OP,
             BooleanFailure::LoopLeftOpenAcrossCut {
                 face: conflict.face,
                 edge: conflict.edge,
                 in_other: conflict.in_other,
+                result_empty: primary.face_list().is_empty(),
             },
         ));
     }

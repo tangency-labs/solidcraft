@@ -1,5 +1,6 @@
 //! Placement-cache changes must retain physical picking, pending positions and named joints.
 use crate::Session;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -82,7 +83,7 @@ fn geometry_independent_joint_drive_and_reach_keep_the_evaluated_model() {
         assert_eq!(session.evaluations, before);
         assert!(Arc::ptr_eq(&definitions, &session.model.state()));
         let m = crate::doc::joints::occurrence_world(&session.doc, occurrence);
-        let expected = Vec3::new(2. * angle.to_radians().cos(), 2. * angle.to_radians().sin(), 0.);
+        let expected = Vec3::new(2. * angle.to_radians().det_cos(), 2. * angle.to_radians().det_sin(), 0.);
         assert!(crate::doc::apply_point(&m, Vec3::new(2., 0., 0.)).dist(expected) < 1e-8);
         assert_fresh_world(&session);
     }
@@ -653,7 +654,8 @@ fn world_cache_releases_superseded_placed_kernel_forms_and_preserves_active_bodi
     let active_b = world3.bodies.iter().find(|b| b.source_name.as_deref() == Some("BoxB")).unwrap().clone();
     assert!(active_b.body.smlib_refusal().is_none());
     assert!(active_b.body.holds_kernel_form());
-    session.release_background_forms();
+    let forms = session.release_background_forms();
+    assert!(!forms.is_empty(), "the caller gets the forms, to free where it likes");
     assert!(!active_b.body.holds_kernel_form(), "background release must drop active WorldCache kernel forms");
     assert!(Arc::ptr_eq(&world3, &session.world_state().unwrap()), "background release must preserve the cached world state");
     assert!(active_b.measure().unwrap().volume > 0.0, "kernel forms must rebuild transparently on next use");

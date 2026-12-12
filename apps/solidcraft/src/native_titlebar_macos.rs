@@ -26,7 +26,7 @@ extern "C-unwind" fn never_moves_window(_view: &AnyObject, _cmd: Sel) -> Bool {
 /// Stop the content view of `window` from starting native window drags. Returns whether the
 /// method was installed.
 #[allow(unsafe_code)]
-pub fn install(window: &impl HasWindowHandle) -> bool {
+pub fn install(window: &dyn HasWindowHandle) -> bool {
     let Ok(handle) = window.window_handle() else { return false };
     let RawWindowHandle::AppKit(h) = handle.as_raw() else { return false };
     // SAFETY: an AppKit window handle's `ns_view` is the live main window's `NSView` (winit's

@@ -1095,17 +1095,59 @@ fn merge_boolean_by(
 
 fn merge_boolean_with_driver(
     k: &mut Kernel,
-    brep1: Brep,
-    brep2: Brep,
+    mut brep1: Brep,
+    mut brep2: Brep,
     operation: BooleanOperation,
     options: Option<MergeOptions>,
     method: MergeMethod,
     driver: crate::boolean::merge::p3::DependencyMerge,
 ) -> Result<(BooleanOutcome, Vec<EdgeId>)> {
+    use crate::geom::tol::{MODEL_SIZE_ESTIMATE, UNINIT_TOL, USE_DEFAULT, ZONE_TOL_3D};
+
+    struct RestoreZone<'a> {
+        kernel: &'a mut Kernel,
+        previous: f64,
+    }
+    impl Drop for RestoreZone<'_> {
+        fn drop(&mut self) {
+            self.kernel.tolerances.zone_tol_3d = self.previous;
+        }
+    }
+
+    // A model with its own finer scale can supply the scale of a default operand
+    // that cuts it. Leave the sizing of two default operands to the caller.
+    if matches!(method, MergeMethod::ByOperands)
+        && options.is_none()
+        && matches!(
+            operation,
+            BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
+        )
+        && k.context.stored_model_size_estimate() == USE_DEFAULT
+        && k.tolerances.model_size_estimate == MODEL_SIZE_ESTIMATE
+        && k.tolerances.zone_tol_3d == ZONE_TOL_3D
+    {
+        crate::boolean::operand_tolerances::size_default_peer(k, &mut brep1, &mut brep2)?;
+    }
+
+    // Curve intersection and trim classification use the kernel's zone for
+    // temporary geometry. The system default can collapse a shallow transverse
+    // cut onto an edge of a finer operand. Use the larger stored zone of the two
+    // operands, bounded above by the caller's zone.
+    let held = k.tolerances.zone_tol_3d;
+    let (first_zone, second_zone) = (brep1.tolerance(), brep2.tolerance());
+    if [first_zone, second_zone].into_iter().all(|zone| {
+        zone.is_finite() && zone > 0.0 && zone != UNINIT_TOL && zone != USE_DEFAULT && zone < held
+    }) {
+        k.tolerances.zone_tol_3d = first_zone.max(second_zone);
+    }
+    let scope = RestoreZone {
+        kernel: k,
+        previous: held,
+    };
     // (not upstream, tangency-labs/solidcraft#26422) the trims the boolean rebuilds on loose
     // edges are fitted tightly where a loose fit would raise the edge again
     // (`Caches::refit_loose_trims`)
-    k.with_loose_trim_refit(|k| {
+    scope.kernel.with_loose_trim_refit(|k| {
         merge_boolean_with_driver_in(k, brep1, brep2, operation, options, method, driver)
     })
 }
@@ -2013,6 +2055,161 @@ pub fn piecewise_merge(
     result.refresh_cached_topology();
     other.refresh_cached_topology();
     Ok(PiecewiseMergeOutcome { result, other })
+}
+
+/// Not upstream (#27249): the faces of `faces` (faces of `b`) that touch with their boundaries
+/// apart, directly or through others, as groups of indices into `faces`. Two faces touch so
+/// when they share no vertex and an edge of one meets an edge of the other within `b`'s
+/// tolerance. Their tight boxes ([`crate::query::api_queries::face_bounding_box`]) and those
+/// of the two edges, each grown by the tolerance, must not be disjoint (`AreDisjoint`, a
+/// prefilter on numeric boxes). A pair of edges whose curves are proved apart by the
+/// tolerance ([`Curve::proved_apart`] on their outward native hulls, never samples) does not
+/// meet; any other pair is intersected (`GlobalCurveIntersect` within the tolerance), and
+/// meets when that finds a point or a range. So a group holds only faces that meet, and two
+/// close edges the proof cannot settle cost an intersection, not a union.
+///
+/// Faces that share a vertex are taken to be related where they meet (an earlier boolean
+/// gave them that vertex) and are not grouped by that pair; a face wholly inside another,
+/// its boundary away from the other's, is not grouped either (whether the 2D boolean takes
+/// such an operand right is not settled here).
+///
+/// The 2D boolean (`SmApiBoolean2d`) relates the entities of its two operands, never those of
+/// one operand to each other, so an operand whose faces touch with their boundaries apart (a
+/// sheet of one face per closed outline) gives a wrong result or is refused there; uniting
+/// each group first gives the faces one vertex at each touch. Each face is in exactly one
+/// group, the groups in the order of their least index. Per-vertex and per-edge tolerances
+/// larger than `b`'s are not taken. Every two faces' boxes are compared, so the test grows
+/// with the square of the number of faces.
+///
+/// # Errors
+///
+/// Those of the box queries, the proofs and the intersections;
+/// `BooleanFailure::EdgeWithoutCurve` (class `invalid_input`) for an edge with no curve;
+/// [`SolidError::Cancelled`] when the call is cancelled.
+pub fn faces_that_meet(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[crate::topology::FaceId],
+) -> Result<Vec<Vec<usize>>> {
+    const OP: &str = "boolean::api_brep::faces_that_meet";
+    // the root of `i`, halving the path on the way (each face linked to its grandparent);
+    // at most as many steps as there are faces, as a root always links to a smaller index
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        for _ in 0..parent.len() {
+            let Some(&up) = parent.get(i) else { break };
+            if up == i {
+                break;
+            }
+            let grand = parent.get(up).copied().unwrap_or(up);
+            if let Some(slot) = parent.get_mut(i) {
+                *slot = grand;
+            }
+            i = grand;
+        }
+        i
+    }
+    let grow = b.tolerance();
+    // each face's grown box, vertices, and edges with their grown boxes
+    let mut boxes = Vec::new();
+    let mut corners = Vec::new();
+    let mut rims = Vec::new();
+    for &f in faces {
+        k.check_cancelled(OP)?;
+        let mut tight = crate::query::api_queries::face_bounding_box(k, b, f, true)?;
+        tight.expand_absolute(grow);
+        boxes.push(tight);
+        let mut own = crate::topology::face::p4::vertices(b, f, None, false, None)?;
+        own.sort_unstable();
+        own.dedup();
+        corners.push(own);
+        let mut edges = Vec::new();
+        for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
+            if edges.iter().any(|&(seen, _)| seen == e) {
+                continue;
+            }
+            let mut edge_box = crate::query::api_queries::edge_bounding_box(k, b, e, true)?;
+            edge_box.expand_absolute(grow);
+            edges.push((e, edge_box));
+        }
+        rims.push(edges);
+    }
+    // whether faces `i` and `j` touch with their boundaries apart
+    let touch = |i: usize, j: usize| -> Result<bool> {
+        let (Some(vi), Some(vj)) = (corners.get(i), corners.get(j)) else {
+            return Ok(false);
+        };
+        if vi.iter().any(|v| vj.binary_search(v).is_ok()) {
+            return Ok(false);
+        }
+        let (Some(ei), Some(ej)) = (rims.get(i), rims.get(j)) else {
+            return Ok(false);
+        };
+        for &(e, ref ebox) in ei {
+            for &(h, ref hbox) in ej {
+                if ebox.are_disjoint(hbox, 0.0) {
+                    continue;
+                }
+                let (de, dh) = (b.edge(e)?, b.edge(h)?);
+                let (Some(ce), Some(ch)) = (de.curve.as_ref(), dh.curve.as_ref()) else {
+                    return Err(SolidError::boolean(
+                        OP,
+                        crate::error::boolean::BooleanFailure::EdgeWithoutCurve,
+                    ));
+                };
+                // the proof settles most near pairs cheaply; the rest are intersected
+                if ce.proved_apart(k, de.interval, ch, dh.interval, grow)? {
+                    continue;
+                }
+                let met = ce.global_curve_intersect::<crate::topology::ObjectHandle>(
+                    k,
+                    &de.interval,
+                    ch,
+                    &dh.interval,
+                    grow,
+                    &crate::curve::curve::p8::CurveIntersectOptions::default(),
+                )?;
+                if !met.is_empty() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    };
+    let n = boxes.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    for (i, x) in boxes.iter().enumerate() {
+        k.check_cancelled(OP)?;
+        for (j, y) in boxes.iter().enumerate().skip(i + 1) {
+            if x.are_disjoint(y, 0.0) || !touch(i, j)? {
+                continue;
+            }
+            let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
+            if ri != rj {
+                if let Some(slot) = parent.get_mut(ri.max(rj)) {
+                    *slot = ri.min(rj);
+                }
+            }
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut group_of: Vec<Option<usize>> = vec![None; n];
+    for i in 0..n {
+        let r = root(&mut parent, i);
+        let at = if let Some(at) = group_of.get(r).copied().flatten() {
+            at
+        } else {
+            groups.push(Vec::new());
+            let at = groups.len() - 1;
+            if let Some(slot) = group_of.get_mut(r) {
+                *slot = Some(at);
+            }
+            at
+        };
+        if let Some(group) = groups.get_mut(at) {
+            group.push(i);
+        }
+    }
+    Ok(groups)
 }
 
 /// The planar 2D boolean of two B-reps whose faces all lie on one plane

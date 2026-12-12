@@ -38,6 +38,7 @@
 //!   bounds. Every run of a line starts where the line does, its glyphs placed along the whole line.
 //!   A text is measured once ([`PaperLines`]) and set from what was measured.
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -498,7 +499,7 @@ impl PaperLines {
         if self.runs.is_empty() {
             return Ok(None);
         }
-        let (sin, cos) = angle.sin_cos();
+        let (sin, cos) = angle.det_sin_cos();
         let place = |((along, down), run): &((f64, f64), TextRun)| TextRun {
             origin: at + Vec2::new(along * cos + down * sin, along * sin - down * cos),
             angle,
@@ -698,7 +699,7 @@ fn measure(
         }
         laid.push(line);
     }
-    let lean = SLANT_DEG.to_radians().tan();
+    let lean = SLANT_DEG.to_radians().det_tan();
     let mut placed: Vec<(usize, (f64, f64), TextRun)> = Vec::new();
     let mut source_spans = Vec::new();
     for (row, (line, laid, source)) in laid.iter().enumerate() {
