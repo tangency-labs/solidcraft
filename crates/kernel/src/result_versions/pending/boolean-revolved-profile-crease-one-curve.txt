@@ -1,0 +1,1 @@
+boolean: a face intersection across the crease of a revolved degree-1 profile is one curve that turns the corner there, not pieces ending at the crease (#18488)

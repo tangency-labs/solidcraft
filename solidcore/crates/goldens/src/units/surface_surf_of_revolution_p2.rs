@@ -730,4 +730,59 @@ mod tests {
             assert!(ok, "{op} never succeeds");
         }
     }
+
+    /// tangency-labs/solidcraft#18488: the rows whose curve count moved when the
+    /// surface/surface trace turned its corner on the knot lines of a revolved degree-1
+    /// profile, replayed through the tube certificate: each curve is one component, from
+    /// one side of the domain to the other.
+    /// - `gen0634`: a plane through a revolution whose degree-1 profile has a knot inside
+    ///   the domain: 2 curves meeting on the knot line -> 1 curve;
+    /// - `gen0737`: a plane cutting a revolution of a degree-1 profile with two interior
+    ///   knots in two components: 6 curves, each component cut at both knot lines -> 2.
+    #[test]
+    fn moved_count_rows_are_certified_components() {
+        let ctx = CaseContext {
+            root: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            seeds: 0,
+        };
+        let cases = Runner.cases(&ctx).unwrap();
+        for (name, n) in [("gen0634", 1), ("gen0737", 2)] {
+            let case = cases.iter().find(|c| c.name == name).unwrap();
+            let i: Inputs = case.parse().unwrap();
+            let k = Kernel::default();
+            let s = rust_surf(&k, i.surf.as_ref().unwrap()).unwrap().unwrap();
+            let OpIn::Gssi {
+                other: OtherIn::Plane { frame },
+                dom,
+                other_dom,
+                tol,
+            } = &i.op
+            else {
+                panic!("{name}: an intersection with a plane");
+            };
+            let [origin, x, y] = *frame;
+            let plane = Surface::from(
+                Plane::create_canonical(&Axis2Placement::new(v3(origin), v3(x), v3(y))).unwrap(),
+            );
+            let me = Surface::from(s.clone());
+            let d1 = dom_of(*dom, s.base().natural_uv_domain());
+            let d2 = dom_of(*other_dom, plane.natural_uv_domain_with_nurb(&k).unwrap());
+            let r = me
+                .global_surface_intersect(&k, &d1, &plane, &d2, [true, true], *tol, None)
+                .unwrap();
+            assert_eq!(r.curves_3d.len(), n, "{name}: {:?}", r.curve_types);
+            let chains: Vec<Vec<usize>> = (0..n).map(|c| vec![c]).collect();
+            let chains: Vec<&[usize]> = chains.iter().map(Vec::as_slice).collect();
+            crate::units::intersect_surface_intersector_p5::assert_certified_components(
+                &k,
+                [&me, &plane],
+                [&d1, &d2],
+                &r.curves_3d,
+                [&r.surface1_uv_curves, &r.surface2_uv_curves],
+                &r.curve_types,
+                &chains,
+                &[],
+            );
+        }
+    }
 }
