@@ -1260,7 +1260,8 @@ pub(super) fn project_operands(s: &mut Session, p: &Value, cmd: &str, keys: &[&s
 }
 
 /// A model edge picked against 3D geometry keeps its height, as in Include 3D Geometry.
-/// Vertex picks use the sketch's existing linked vertex projection.
+/// Vertex picks use the sketch's existing linked vertex projection. Another sketch's point or
+/// curve keeps its height when it is off the sketch's plane ([`include_off_plane_or_project`]).
 pub(super) fn project_3d_coincident_operands(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     project_operands_with(s, p, cmd, &["a", "b"], LinkKind::Include)
 }
@@ -1285,6 +1286,8 @@ fn project_operands_with(s: &mut Session, p: &Value, cmd: &str, keys: &[&str], e
         let Some(v) = p.get(*key) else { continue };
         if let Some(m) = middle_of(v) {
             out[*key] = json!({"midpoint": project_ref(s, &doc, id, &mut sk, &m, cmd, LinkKind::Project)?});
+        } else if edge_kind == LinkKind::Include && v.get("sketch").is_some() && model_ref(v) {
+            out[*key] = json!(include_off_plane_or_project(s, &doc, id, &mut sk, v, cmd)?);
         } else if model_ref(v) {
             let kind = if v.get("edge").is_some() { edge_kind } else { LinkKind::Project };
             out[*key] = json!(project_ref(s, &doc, id, &mut sk, v, cmd, kind)?);
@@ -1304,6 +1307,24 @@ pub(crate) fn model_ref(v: &Value) -> bool {
         || v.get("vertex").is_some()
         || (v.get("sketch").is_some() && (v.get("curve").is_some() || v.get("point").is_some()))
         || v.get("axis").and_then(Value::as_str).is_some_and(|a| matches!(a, "X" | "Y" | "Z"))
+}
+
+/// Another sketch's point or curve picked for a 3D Coincident (#30282). Off the sketch's plane it
+/// is included where it is in space, a 3D point or wire the 3D point is held to, so the two
+/// points really meet: its projection would leave them apart by its height off the plane. An
+/// included link that owns a 3D wire keeps it wherever its source moves later (#27440), so the
+/// constraint on it is kept. On the plane its projection is the geometry itself, so it is
+/// projected, as Project does: a projected point stays a point when its source moves.
+fn include_off_plane_or_project(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value, cmd: &str) -> Result<String> {
+    let before = sk.clone();
+    let included = project_ref(s, doc, id, sk, v, cmd, LinkKind::Include)?;
+    if sk.wires.iter().any(|w| w.id == included && w.link.is_some()) {
+        return Ok(included);
+    }
+    // On the plane, an included link owns no wire and would turn into one, dropping the
+    // constraint, once its source left the plane: project it instead.
+    *sk = before;
+    project_ref(s, doc, id, sk, v, cmd, LinkKind::Project)
 }
 
 /// Link a model reference and return its included wire, projected curve, or projected point.

@@ -7275,38 +7275,120 @@ fn intersect_lines_of_one_face_keep_their_places_when_the_section_starts_elsewhe
     assert_eq!(ids(&after), ids(&before), "the lower and upper wall lines keep their ids: {before:?} -> {after:?}");
 }
 
-/// In a 3D sketch, Coincident between a point of another sketch and a 3D spline's point holds
-/// the spline point on that point projected onto the sketch's plane, as projecting it first does
-/// (#30282). The projected point keeps the constraint when the source point moves.
+/// A flat sketch on XY with a line to `end`, and a 3D sketch on XZ with a spline: the flat sketch,
+/// the line and the 3D sketch.
+fn line_and_3d_spline(s: &mut Session, end: [f64; 2]) -> (u64, String, u64) {
+    let flat = run(s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    let line = run(s, "sketch.line", json!({"points": [[0, 0], end]}))["curves"][0].as_str().unwrap().to_string();
+    run(s, "sketch.finish", json!({}));
+    let id = run(s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+    run(s, "sketch.options", json!({"sketch_3d": true}));
+    run(s, "sketch.spline3d", json!({"points": [[0, 0, 0], [20, 10, 10], [50, 0, 20], [80, 5, 30]]}));
+    (flat, line, id)
+}
+
+/// Move the line's end in its own sketch, then finish it.
+fn move_line_end(s: &mut Session, flat: u64, line: &str, to: [f64; 2]) {
+    run(s, "sketch.edit", json!({"sketch": flat}));
+    run(s, "sketch.move_point", json!({"point": format!("{line}.end"), "to": to}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// In a 3D sketch, Coincident between a point of another sketch and a 3D spline's point makes
+/// them meet where the other point is in space (#30282). The line's end is (50, 20, 0) in the
+/// design, 20 mm off the XZ plane. 0.62.0 held the spline point to its projection, (50, 0, 0),
+/// which left the two "coincident" points 20 mm apart; now the point is included as a 3D point
+/// and the spline point is on it, at distance 0. The included point keeps its 3D wire wherever
+/// its source moves (#27440): moved elsewhere off the plane, and then onto it, the spline point
+/// follows and the constraint is kept.
 #[test]
 fn a_3d_point_is_made_coincident_with_another_sketchs_point() {
     let mut s = Session::default();
-    let flat = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
-    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [50, 20]]}))["curves"][0].as_str().unwrap().to_string();
-    run(&mut s, "sketch.finish", json!({}));
-    let id = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
-    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
-    run(&mut s, "sketch.spline3d", json!({"points": [[0, 0, 0], [20, 10, 10], [50, 0, 20], [80, 5, 30]]}));
+    let (flat, line, id) = line_and_3d_spline(&mut s, [50.0, 20.0]);
     let out = run(&mut s, "sketch.constraint.coincident", json!({"a": {"point": format!("{line}.end"), "sketch": flat}, "b": "w1.3"}));
     assert!(out["constraint"].is_string(), "{out}");
     let last = |s: &Session| {
         let st = s.model.state();
         let sk = &st.sketch(id).unwrap().sketch;
+        assert!(sk.points.iter().all(|p| p.id == "origin"), "no flat point is projected: {:?}", sk.points);
+        let held: Vec<Vec3> = sk.wires.iter().filter(|w| w.link.is_some()).flat_map(|w| w.pts.clone()).collect();
+        assert_eq!(held.len(), 1, "one included 3D point: {:?}", sk.wires);
+        let spline = sk.wires.iter().find(|w| w.id == "w1").unwrap();
+        (*spline.fit.last().unwrap(), held[0], sk.constraints.len() + sk.wire_constraints.len())
+    };
+    // Distances from the design origin, which every frame of the sketch keeps.
+    let (end, point, count) = last(&s);
+    assert!(end.dist(point) < 1e-6, "w1.3 at {end:?}, the other sketch's point at {point:?}");
+    assert!((point.len() - (50.0f64 * 50.0 + 20.0 * 20.0).sqrt()).abs() < 1e-6, "{point:?}");
+    move_line_end(&mut s, flat, &line, [60.0, 30.0]);
+    let (end, point, after) = last(&s);
+    assert_eq!(after, count, "the constraint is kept");
+    assert!(end.dist(point) < 1e-6, "{end:?} {point:?}");
+    assert!((point.len() - (60.0f64 * 60.0 + 30.0 * 30.0).sqrt()).abs() < 1e-6, "{point:?}");
+    // Onto the XZ plane, (70, 0, 0): still a 3D point, still held.
+    move_line_end(&mut s, flat, &line, [70.0, 0.0]);
+    let (end, point, after) = last(&s);
+    assert_eq!(after, count, "the constraint is kept");
+    assert!(end.dist(point) < 1e-6 && (point.len() - 70.0).abs() < 1e-6, "{end:?} {point:?}");
+}
+
+/// On the 3D sketch's plane another sketch's point is its own projection, so Coincident projects
+/// it as before (#30282): one flat point, the spline point on it, and the constraint kept when
+/// the source moves along the plane.
+#[test]
+fn a_3d_point_is_made_coincident_with_another_sketchs_point_on_its_plane() {
+    let mut s = Session::default();
+    // (50, 0) on XY is (50, 0, 0) in the design, on the XZ plane.
+    let (flat, line, id) = line_and_3d_spline(&mut s, [50.0, 0.0]);
+    let out = run(&mut s, "sketch.constraint.coincident", json!({"a": {"point": format!("{line}.end"), "sketch": flat}, "b": "w1.3"}));
+    assert!(out["constraint"].is_string(), "{out}");
+    let last = |s: &Session| {
+        let st = s.model.state();
+        let sk = &st.sketch(id).unwrap().sketch;
+        assert!(sk.wires.iter().all(|w| w.link.is_none()), "nothing is included in 3D: {:?}", sk.wires);
         let projected: Vec<_> = sk.points.iter().filter(|p| p.id != "origin").map(|p| p.pos).collect();
         assert_eq!(projected.len(), 1, "one projected point");
         let spline = sk.wires.iter().find(|w| w.id == "w1").unwrap();
         (*spline.fit.last().unwrap(), projected[0], sk.constraints.len() + sk.wire_constraints.len())
     };
-    // The line's end, (50, 20, 0) in the design, is (50, 0) on the XZ plane.
     let (end, point, count) = last(&s);
-    assert!((point.x - 50.0).abs() < 1e-9 && point.y.abs() < 1e-9, "{point:?}");
-    assert!((end.x - 50.0).abs() < 1e-6 && end.y.abs() < 1e-6 && end.z.abs() < 1e-6, "{end:?}");
-    run(&mut s, "sketch.finish", json!({}));
-    // The source point moves: the spline point follows, its constraint kept.
-    run(&mut s, "sketch.edit", json!({"sketch": flat}));
-    run(&mut s, "sketch.move_point", json!({"point": format!("{line}.end"), "to": [60, 30]}));
-    run(&mut s, "sketch.finish", json!({}));
+    assert!((point.x.abs() - 50.0).abs() < 1e-9 && point.y.abs() < 1e-9, "{point:?}");
+    assert!((end.len() - 50.0).abs() < 1e-6, "{end:?}");
+    move_line_end(&mut s, flat, &line, [60.0, 0.0]);
     let (end, point, after) = last(&s);
     assert_eq!(after, count, "the constraint is kept");
-    assert!((point.x - 60.0).abs() < 1e-6 && (end.x - 60.0).abs() < 1e-6, "{point:?} {end:?}");
+    assert!((point.x.abs() - 60.0).abs() < 1e-6 && (end.len() - 60.0).abs() < 1e-6, "{point:?} {end:?}");
+}
+
+/// A design saved by 0.62.0 holds an off-plane point's Coincident as a projected point (a
+/// Project link) with the 3D point held to it; that is also what projecting the point first
+/// stores. It reopens and rebuilds as saved: the projected point, the spline point on it 20 mm
+/// from the source, and no constraint lost. Only new Coincident commands include the point.
+#[test]
+fn a_saved_projected_coincident_keeps_its_projection() {
+    let mut s = Session::default();
+    let (flat, line, id) = line_and_3d_spline(&mut s, [50.0, 20.0]);
+    let projected = run(&mut s, "sketch.project", json!({"refs": [{"point": format!("{line}.end"), "sketch": flat}]}));
+    let point = {
+        let sk = s.doc.sketch(id).unwrap();
+        let points: Vec<_> = sk.points.iter().filter(|p| p.id != "origin").map(|p| p.id.clone()).collect();
+        assert_eq!(points.len(), 1, "{projected}");
+        points[0].clone()
+    };
+    run(&mut s, "sketch.constraint.coincident", json!({"a": point, "b": "w1.3"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let count = |s: &Session| {
+        let st = s.model.state();
+        let sk = &st.sketch(id).unwrap().sketch;
+        let end = *sk.wires.iter().find(|w| w.id == "w1").unwrap().fit.last().unwrap();
+        (end, sk.constraints.len() + sk.wire_constraints.len(), sk.wires.iter().filter(|w| w.link.is_some()).count())
+    };
+    let (_, before, _) = count(&s);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    reopened.execute("sketch.edit", &json!({"sketch": flat})).unwrap();
+    reopened.execute("sketch.finish", &json!({})).unwrap();
+    let (end, after, included) = count(&reopened);
+    assert_eq!(after, before, "no constraint is lost on open");
+    assert_eq!(included, 0, "the saved projection is not turned into a 3D point");
+    assert!((end.len() - 50.0).abs() < 1e-6, "the spline point stays on the projection: {end:?}");
 }
