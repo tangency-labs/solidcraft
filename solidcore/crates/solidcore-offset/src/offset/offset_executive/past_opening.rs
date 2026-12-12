@@ -96,11 +96,12 @@ fn on_plane(b: &Brep, f: FaceId, p: Plane, tolerance: f64) -> Result<Option<bool
 
 /// The plane of the opening: the open faces' plane, facing out of the body, where every
 /// face of `open` lies on it and no other face of `b` does.
-fn opening_plane(b: &Brep, open: &[FaceId]) -> Result<Option<Plane>> {
+fn opening_plane(k: &Kernel, b: &Brep, open: &[FaceId]) -> Result<Option<Plane>> {
     let Some(p) = open.first().map(|&f| plane(b, f)).transpose()?.flatten() else {
         return Ok(None);
     };
     for f in bp1::faces(b, None)? {
+        k.check_cancelled(OP)?;
         let lies = on_plane(b, f, p, b.tolerance())?;
         if lies != open.contains(&f).then_some(true) {
             return Ok(None);
@@ -119,6 +120,7 @@ fn reaches_past(k: &Kernel, b: &Brep, open: &[FaceId], p: Plane) -> Result<bool>
     let mut through: Vec<FaceId> = Vec::new();
     let mut beyond: Vec<(FaceId, Extent3d)> = Vec::new();
     for f in bp1::faces(b, None)? {
+        k.check_cancelled(OP)?;
         if open.contains(&f) {
             continue;
         }
@@ -157,6 +159,7 @@ fn reaches_past(k: &Kernel, b: &Brep, open: &[FaceId], p: Plane) -> Result<bool>
         }
     }
     for (f, held) in beyond {
+        k.check_cancelled(OP)?;
         let Some(surface) = b.face(f)?.surface.as_ref() else {
             return Ok(false);
         };
@@ -263,7 +266,7 @@ fn inset_passes(
 /// The opening's plane where the inset by `wall` of an edge of `b` passes it (module
 /// docs, "How it is decided"); `None` where none is proved to.
 fn passes_opening(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<Option<Plane>> {
-    let Some(p) = opening_plane(b, open)? else {
+    let Some(p) = opening_plane(k, b, open)? else {
         return Ok(None);
     };
     if !reaches_past(k, b, open, p)? {
