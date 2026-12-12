@@ -392,6 +392,63 @@ fn b_spline_part(c: &Curve) -> Option<&BSplineCurve> {
     }
 }
 
+fn continued_curved_seam(
+    k: &Kernel,
+    b: &Brep,
+    corner: &FilletCorner,
+    edge: EdgeId,
+    points: [Point3; 2],
+) -> Result<Option<Curve>> {
+    let Some(end_face) = corner.end_face else {
+        return Ok(None);
+    };
+    let Some(end_use) = edge::edgeuse_of_face(b, edge, Some(end_face))? else {
+        return Ok(None);
+    };
+    let Some(rail_use) = eu1::radial(b, end_use)? else {
+        return Ok(None);
+    };
+    let Some(rail_face) = eu1::face(b, rail_use)? else {
+        return Ok(None);
+    };
+    let (Some(rail), Some(uv)) = (
+        b.face(rail_face)?.surface.as_ref(),
+        eu1::uv_trim_curve(b, rail_use)?.0,
+    ) else {
+        return Ok(None);
+    };
+    if uv.is_linear(k, EFF_ZERO, false)?.linear {
+        return Ok(None);
+    }
+    let Some(curve) = crate::blend::tangent_seam::continuation(
+        k,
+        b,
+        rail_use,
+        rail,
+        corner.tangency_tol_radians,
+    )?
+    else {
+        return Ok(None);
+    };
+    let old = edge::interval(b, edge)?;
+    let tol = smax(edge::tolerance(b, edge)?, corner.this_approx_tol_3d());
+    for point in points {
+        let foot = curve.drop_point(
+            k,
+            &curve.natural_interval(),
+            point,
+            None,
+            tol,
+            None,
+            SolverOperation::Minimize,
+        )?;
+        if foot.success && foot.distance <= tol && !old.contains_value(foot.parameter, 0.0) {
+            return Ok(Some(curve));
+        }
+    }
+    Ok(None)
+}
+
 const OP_EXT_EDGE: &str = "blend::fillet_geom::p5::FilletBrep::calc_edge_on_extended_edge";
 
 /// Whether two faces of `faces` can meet tangentially at `vertex`: the angle between their
@@ -2076,7 +2133,8 @@ impl FilletBrep {
                 // (`SmEdge::AssertValid` test 13, `edge_form`): the standoff the end rib may
                 // be built with where the seam is a touch (`tangent_end_rib::Standoff`).
                 // None where the end surface is not a face's.
-                let standoff_tol = match surface2_id {
+                let tangent_point = if start_tangent { start_pnt } else { end_pnt };
+                let (standoff_tol, continued_seam) = match surface2_id {
                     Some(ExecutiveErrorObject::TargetFaceSurface { face, .. }) => {
                         let tangent_fv = if start_tangent { start_fv } else { end_fv };
                         let seam = match self
@@ -2090,32 +2148,42 @@ impl FilletBrep {
                         match seam {
                             Some(seam) => {
                                 use crate::geom::tol::{xsect_tol_3d_from_zones, zone_tol3d};
-                                xsect_tol_3d_from_zones(
+                                let tol = xsect_tol_3d_from_zones(
                                     k,
                                     zone_tol3d(k, edge::tolerance(target, seam)?),
                                     zone_tol3d(
                                         k,
                                         crate::topology::face::p2::tolerance(target, face)?,
                                     ),
-                                )
+                                );
+                                let continued = continued_curved_seam(
+                                    k,
+                                    target,
+                                    the_corner,
+                                    seam,
+                                    [tangent_point; 2],
+                                )?
+                                .is_some();
+                                (tol, continued)
                             }
-                            None => 0.0,
+                            None => (0.0, false),
                         }
                     }
-                    _ => 0.0,
+                    _ => (0.0, false),
                 };
                 match &surface {
-                    Some(surface) => super::tangent_end_rib::tangent_end_rib(
+                    Some(surface) => super::tangent_end_rib::tangent_end_rib_at_seam(
                         k,
                         &fillet_surface1,
                         surface,
                         order,
-                        if start_tangent { start_pnt } else { end_pnt },
+                        tangent_point,
                         other_end,
                         stop,
                         !start_tangent,
                         approx_tol,
                         standoff_tol,
+                        continued_seam,
                     )
                     .map(|rib| SrfSrfCurves {
                         curve_3d: Some(Curve::from(rib.curve_3d)),
@@ -2515,7 +2583,13 @@ impl FilletBrep {
         for p in points {
             reach = smax(reach, smin(p.distance(ends[0]), p.distance(ends[1])));
         }
-        let curve = if reach > EFF_ZERO {
+        // A curved seam can already run on in the end face's surface. Use the same
+        // curve whose projection gave the rail vertex, rather than extrapolating the
+        // trimmed 3D edge independently of the two faces.
+        let continuation = continued_curved_seam(k, target, corner, orig_edge, points)?;
+        let curve = if let Some(continuation) = continuation {
+            continuation
+        } else if reach > EFF_ZERO {
             let mut trim = ivl;
             seam.trim(k, &mut trim, TrimMode::Notify)?;
             let mut extended = seam;
