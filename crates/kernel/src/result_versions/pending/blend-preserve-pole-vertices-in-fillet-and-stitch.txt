@@ -1,0 +1,1 @@
+blend: keep closed-face pole vertices on their pole during filleting and stitching (#31120)

@@ -2692,11 +2692,14 @@ trait FaceQueries<O: ClassObject> {
     ) -> Result<()>;
 }
 
-/// Not upstream (#21421): `point`, the fillet's vertex position that
+/// Not upstream (#21421, #31120): `point`, the fillet's vertex position that
 /// [`set_do_filleting_geometry_with`] gives the body's vertex `v`, put on a seam of a face of
 /// `v` when its point on that seam lies within the vertex's tolerance of `point` and
-/// `1000 * EFF_ZERO` or more from it; otherwise `point` as it is. A `point` nearer the seam
-/// than that is on it as the seam check sees it, and keeps upstream's bits.
+/// `1000 * EFF_ZERO` or more from it; otherwise `point` as it is. When `v` already sits on a
+/// singular pole of a closed incident face (`vertex::poles_at`) and `point` leaves any of
+/// those poles, `v`'s current pole position is kept unchanged instead of snapping off the pole
+/// along the seam (which would expose an unedged seam stub). A `point` nearer the seam
+/// than `1000 * EFF_ZERO` is on it as the seam check sees it, and keeps the incoming bits.
 ///
 /// The seams are those `v` is on now (its point within `1000 * EFF_ZERO` of the face's seam,
 /// `IsOnSeam`), so that taking the fillet's position does not move the vertex off a seam it
@@ -2734,6 +2737,17 @@ fn onto_seam(k: &Kernel, b: &Brep, v: VertexId, point: Point3) -> Result<Point3>
     let near_miss = 1000.0 * EFF_ZERO;
     let tolerance = vertex::tolerance(b, v)?;
     let old = b.vertex(v)?.point;
+    // Keep a vertex that already sits on a closed face's singular pole on that pole:
+    // pulling it off along the seam exposes an unedged seam stub (`Face missing SeamEdge`).
+    let on_poles = vertex::poles_at(k, b, v, old)?;
+    if !on_poles.is_empty() {
+        let after_poles = vertex::poles_at(k, b, v, point)?;
+        return Ok(if on_poles.iter().any(|pole| !after_poles.contains(pole)) {
+            old
+        } else {
+            point
+        });
+    }
     // The seams, as (face, constant direction).
     let mut seams: Vec<(FaceId, SurfParamType)> = Vec::new();
     for f in vertex::faces(b, v)? {
@@ -5573,5 +5587,24 @@ mod tests {
                 (2, Extent1d::from_min_max(at(0.0), at(10.0)))
             ]
         );
+    }
+
+    #[test]
+    fn onto_seam_keeps_closed_sphere_pole_vertex_on_pole() {
+        use crate::primitive::api_primitives::create_sphere;
+        let mut k = Kernel::default();
+        let center = Point3::new(50.0, 0.0, 0.0);
+        let r = 2.5;
+        let ball = create_sphere(&mut k, center, r).unwrap();
+        let north = Point3::new(50.0, 0.0, r);
+        let pole_v = ball
+            .vertex_list()
+            .iter()
+            .copied()
+            .find(|&v| ball.vertex(v).unwrap().point.distance(north) < 1e-9)
+            .expect("north pole vertex");
+        let off_pole = Point3::new(50.0 + 3.74e-6, 1.0e-8, r - 2.8e-12);
+        let kept = onto_seam(&k, &ball, pole_v, off_pole).unwrap();
+        assert_eq!(kept, ball.vertex(pole_v).unwrap().point);
     }
 }
