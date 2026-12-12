@@ -12931,9 +12931,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     {
         // In Assemble mode Alt + left drag on a free part turns it (Shift too: about the grabbed
         // face's axis); a part that can't turn says why, as a plain drag does. Either way a drag
-        // that starts on a part draws no selection box.
+        // that starts on a part draws no selection box. With Drag set to Nothing no part turns:
+        // the drag is a selection box, as from empty space.
         if resp.drag_started_by(egui::PointerButton::Primary)
             && app.session.assembling()
+            && crate::drag_scope::moves_parts(app)
             && let Some(about_face) = crate::occurrence_rotate::keys(mods)
             && let Some(a) = ui.input(|i| i.pointer.press_origin())
             && rect.contains(a)
@@ -12962,6 +12964,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !crate::occurrence_drag::refuse(app, &proj, a)
             // Assemble mode drags parts; a face is not pulled.
             && !app.session.assembling()
+            // Drag set to Nothing: a drag on a part is a selection box, not a face pull.
+            && !crate::occurrence_drag::left_to_the_box(app, &proj, a)
         {
             crate::drag_extrude::press(app, &proj, a);
         }

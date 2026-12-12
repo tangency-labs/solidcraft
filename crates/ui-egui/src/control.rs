@@ -2679,6 +2679,8 @@ fn background_only_refusal(id: &str) -> Option<String> {
                 | "timeline.play"
                 | "ui.appBarReset"
                 | "ui.appBarCustomize"
+                // What a drag moves is the window's own choice, not a design's.
+                | "assembly.drag_scope"
                 | "render.start"
                 | "render.export"
                 | "render.preflight"
@@ -2981,6 +2983,15 @@ fn script_background(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// The drag scope is the window's choice: asked of a design in a background tab, it is
+    /// refused rather than answered without reaching the window.
+    #[test]
+    fn the_drag_scope_is_set_only_on_the_shown_design() {
+        let why = super::background_only_refusal("assembly.drag_scope").expect("refused in a background tab");
+        assert!(why.contains("requires the design tab to be active"), "{why}");
+        assert!(super::background_only_refusal("joint.reach").is_none());
+    }
+
     fn units_intent() -> Value {
         json!({"node":"status/units","instance":{"module":"status","instance":0},"act":"activate","phase":"commit"})
     }

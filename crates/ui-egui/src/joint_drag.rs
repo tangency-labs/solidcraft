@@ -241,6 +241,16 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let Some((chosen_idx, occurrence)) = chosen else {
         return false;
     };
+    // Drag set to Subassembly: a part with no joint of its own moves only with the subassembly
+    // around it, and every joint that would move that is outside the part's subassembly. Nothing
+    // moves; the status line says why, and the press draws no selection box.
+    if chosen_idx + 1 < path.len() && crate::drag_scope::reach_scope(app) == joints::ReachScope::Subassembly {
+        let picked = path.last().and_then(|o| s.doc.occurrences.iter().find(|x| x.id == *o)).map(|o| o.name.clone()).unwrap_or_default();
+        let text = tr!(app, "ui.drag_scope_subassembly_stays", name = &picked);
+        app.set_localized_status(text, false);
+        app.viewport.refused_press = true;
+        return true;
+    }
     let shown_path = path.get(..=chosen_idx).map(<[u64]>::to_vec).unwrap_or_default();
     // The point grabbed with the placement shown, moves not captured included, so a part an
     // exploded view shows apart or a non-first copy of an ordinary sub-assembly is taken where it
@@ -631,10 +641,18 @@ mod tests {
             press_and_move(&mut h, a, b);
             assert!(h.app.viewport.joint_drag.is_none() && h.app.viewport.occurrence_drag.is_none(), "no part drags ({assembling})");
             assert!(h.app.viewport.boxsel.is_some(), "the drag draws a selection box ({assembling})");
+            assert!(!crate::drag_extrude::started(&h.app), "no face is pulled ({assembling})");
             release(&mut h, b);
             assert!(arm_at(&h, end).dist(end) < 1e-9, "the arm stays ({assembling})");
             assert_eq!(h.app.session.undo.len(), undo);
         }
+        // Alt + drag on a part, which turns a free part in Assemble mode, is a selection box too.
+        run(&mut h, "assemble.begin", json!({}));
+        press_and_move_with(&mut h, a, b, egui::Modifiers::ALT);
+        assert!(h.app.viewport.boxsel.is_some() && h.app.viewport.occurrence_turn.is_none(), "an Alt-drag draws a selection box");
+        release(&mut h, b);
+        h.app.synthetic.push(egui::Event::ModifiersChanged(Default::default()));
+        run(&mut h, "assemble.finish", json!({}));
         run(&mut h, "assembly.drag_scope", json!({"scope": "assembly"}));
         press_and_move(&mut h, a, b);
         assert!(h.app.viewport.joint_drag.is_some(), "the arm drags again");
@@ -650,13 +668,14 @@ mod tests {
 
     /// Press at `a` and move to `b` in 12 frames, holding the button there.
     fn press_and_move(h: &mut Harness, a: egui::Pos2, b: egui::Pos2) {
+        press_and_move_with(h, a, b, Default::default());
+    }
+
+    /// [`press_and_move`] with `modifiers` held from the press.
+    fn press_and_move_with(h: &mut Harness, a: egui::Pos2, b: egui::Pos2, modifiers: egui::Modifiers) {
+        h.app.synthetic.push(egui::Event::ModifiersChanged(modifiers));
         h.app.synthetic.push(egui::Event::PointerMoved(a));
-        h.app.synthetic.push(egui::Event::PointerButton {
-            pos: a,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: Default::default(),
-        });
+        h.app.synthetic.push(egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers });
         h.app.synthetic.extend((1..=12).map(|k| egui::Event::PointerMoved(a + (b - a) * (k as f32 / 12.0))));
         play(h);
     }
@@ -1686,6 +1705,21 @@ mod tests {
         h.frames(3);
         let (a, b) = (screen(&mut h, top), screen(&mut h, Vec3::new(80.0, 15.0, 25.0)));
         (h, carriage, a, b)
+    }
+
+    /// With Drag set to Subassembly, a press on Cap, which has no joint of its own (the Carriage
+    /// subassembly's slider moves it), moves nothing: that slider is outside Cap's subassembly.
+    /// The press draws no selection box and adds no undo step.
+    #[test]
+    fn on_subassembly_a_part_only_its_subassembly_moves_stays() {
+        let (mut h, carriage, a, b) = slider_carriage();
+        run(&mut h, "assembly.drag_scope", json!({"scope": "subassembly"}));
+        let (before, undo) = (joints::occurrence_world(&h.app.session.doc, carriage), h.app.session.undo.len());
+        press_and_move(&mut h, a, b);
+        assert!(h.app.viewport.joint_drag.is_none() && h.app.viewport.boxsel.is_none(), "no drag, no selection box");
+        release(&mut h, b);
+        assert_eq!(joints::occurrence_world(&h.app.session.doc, carriage), before, "the carriage stays");
+        assert_eq!(h.app.session.undo.len(), undo);
     }
 
     /// #28787: dragging a part inside a rigid-grouped sub-assembly on a slider joint moves the

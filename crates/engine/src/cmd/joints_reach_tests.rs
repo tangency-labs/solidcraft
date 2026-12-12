@@ -1203,3 +1203,31 @@ fn a_reach_refuses_an_unknown_scope() {
     let e = s.execute("joint.reach", &p).expect_err("refused");
     assert!(e.to_string().contains("`scope` must be chain, subassembly or joint"), "{e}");
 }
+
+/// A motion link that carries a value in from a joint outside the subassembly does not move that
+/// joint under `scope: subassembly`: with the Wrist driven by the Shoulder, a drag on the Hand
+/// leaves the Shoulder where it is (and so the Wrist, whose value is the link's), and says why.
+#[test]
+fn a_subassembly_reach_keeps_a_linked_joint_outside_it_still() {
+    let tip = Vec3::new(120.0, 0.0, 0.0);
+    let mut s = arm_with_forearm_subassembly();
+    run(&mut s, "joint.motion_link", json!({"a": "Shoulder", "b": "Wrist", "ratio": 1}));
+    let before = values_of(&mut s, &["Shoulder", "Elbow", "Wrist"]);
+    let r = reach(&mut s, "Hand", tip, json!({"point": [70, 60, 0], "scope": "subassembly"}));
+    assert_eq!(r["moved"], false, "{r}");
+    assert!(r["reason"].as_str().is_some_and(|why| why.contains("subassembly")), "{r}");
+    assert_eq!(values_of(&mut s, &["Shoulder", "Elbow", "Wrist"]), before, "nothing outside the subassembly moved: {r}");
+    // The whole chain still reaches through the link.
+    let r = reach(&mut s, "Hand", tip, json!({"point": [70, 60, 0]}));
+    assert_eq!(r["moved"], true, "{r}");
+}
+
+/// A scope whose joints the `joints` list leaves out says so, rather than that its joint can't
+/// move.
+#[test]
+fn a_scope_the_joints_given_leave_out_says_so() {
+    let mut s = arm(true, 30.0);
+    let r = reach(&mut s, "Hand", Vec3::new(120.0, 0.0, 0.0), json!({"point": [70, 60, 0], "scope": "joint", "joints": ["Shoulder"]}));
+    assert_eq!(r["moved"], false, "{r}");
+    assert_eq!(r["reason"], "none of the joints given is in the scope asked for", "{r}");
+}

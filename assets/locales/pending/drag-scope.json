@@ -10,7 +10,8 @@
     "navbar.drag_scope.none": "Nothing (selection box)",
     "DRAG": "DRAG",
     "help.assembly.drag_scope": "Chooses what dragging a part moves: the whole assembly, only the subassembly it sits in, only its own joint, or nothing, so the drag draws a selection box. Also on the Navigation Bar.",
-    "Drag": "Drag"
+    "Drag": "Drag",
+    "ui.drag_scope_subassembly_stays": "Drag is set to Subassembly: {name} moves only with the subassembly around it, which stays where it is."
   },
   "ar": {
     "cmd.assembly.drag_scope": "نطاق السحب",
@@ -23,7 +24,8 @@
     "navbar.drag_scope.none": "لا شيء (مربع تحديد)",
     "DRAG": "السحب",
     "help.assembly.drag_scope": "يحدد ما يحرّكه سحب جزء: التجميع كله، أو التجميع الفرعي الذي يقع فيه فقط، أو مفصله فقط، أو لا شيء فيرسم السحب مربع تحديد. متاح أيضًا في شريط التنقل.",
-    "Drag": "السحب"
+    "Drag": "السحب",
+    "ui.drag_scope_subassembly_stays": "السحب مضبوط على التجميع الفرعي: {name} لا يتحرك إلا مع التجميع الفرعي المحيط به، والذي يبقى في مكانه."
   },
   "de": {
     "cmd.assembly.drag_scope": "Ziehbereich",
@@ -36,7 +38,8 @@
     "navbar.drag_scope.none": "Nichts (Auswahlrahmen)",
     "DRAG": "ZIEHEN",
     "help.assembly.drag_scope": "Legt fest, was das Ziehen eines Teils bewegt: die ganze Baugruppe, nur die Unterbaugruppe, in der es liegt, nur sein eigenes Gelenk oder nichts, sodass das Ziehen einen Auswahlrahmen aufzieht. Auch in der Navigationsleiste.",
-    "Drag": "Ziehen"
+    "Drag": "Ziehen",
+    "ui.drag_scope_subassembly_stays": "Ziehen ist auf Unterbaugruppe gestellt: {name} bewegt sich nur mit der Unterbaugruppe um es herum, und die bleibt, wo sie ist."
   },
   "he": {
     "cmd.assembly.drag_scope": "טווח גרירה",
@@ -49,7 +52,8 @@
     "navbar.drag_scope.none": "כלום (תיבת בחירה)",
     "DRAG": "גרירה",
     "help.assembly.drag_scope": "בוחר מה זז כשגוררים חלק: כל ההרכבה, רק תת-ההרכבה שהוא נמצא בה, רק המפרק שלו, או כלום, כך שהגרירה מציירת תיבת בחירה. זמין גם בסרגל הניווט.",
-    "Drag": "גרירה"
+    "Drag": "גרירה",
+    "ui.drag_scope_subassembly_stays": "הגרירה מוגדרת לתת-הרכבה: {name} זז רק יחד עם תת-ההרכבה שסביבו, והיא נשארת במקומה."
   },
   "ja": {
     "cmd.assembly.drag_scope": "ドラッグ範囲",
@@ -62,7 +66,8 @@
     "navbar.drag_scope.none": "なし（選択ボックス）",
     "DRAG": "ドラッグ",
     "help.assembly.drag_scope": "部品をドラッグしたときに動くものを選びます：アセンブリ全体、部品のあるサブアセンブリのみ、部品自身のジョイントのみ、または何も動かさずドラッグで選択ボックスを描きます。ナビゲーションバーにもあります。",
-    "Drag": "ドラッグ"
+    "Drag": "ドラッグ",
+    "ui.drag_scope_subassembly_stays": "ドラッグがサブアセンブリに設定されています：{name} は周囲のサブアセンブリと一緒にしか動かず、そのサブアセンブリはその場に留まります。"
   },
   "ko": {
     "cmd.assembly.drag_scope": "끌기 범위",
@@ -75,7 +80,8 @@
     "navbar.drag_scope.none": "없음(선택 상자)",
     "DRAG": "끌기",
     "help.assembly.drag_scope": "부품을 끌 때 무엇이 움직일지 고릅니다: 조립품 전체, 부품이 속한 하위 조립품만, 부품 자신의 조인트만, 또는 아무것도 움직이지 않고 끌기로 선택 상자를 그립니다. 탐색 막대에도 있습니다.",
-    "Drag": "끌기"
+    "Drag": "끌기",
+    "ui.drag_scope_subassembly_stays": "끌기가 하위 조립품으로 설정되어 있습니다: {name}은(는) 주변 하위 조립품과 함께만 움직이며, 그 하위 조립품은 제자리에 있습니다."
   },
   "vi": {
     "cmd.assembly.drag_scope": "Phạm vi kéo",
@@ -88,7 +94,8 @@
     "navbar.drag_scope.none": "Không gì (khung chọn)",
     "DRAG": "KÉO",
     "help.assembly.drag_scope": "Chọn những gì di chuyển khi kéo một chi tiết: toàn bộ cụm lắp, chỉ cụm lắp con chứa nó, chỉ khớp của chính nó, hoặc không gì cả để thao tác kéo vẽ một khung chọn. Cũng có trên thanh điều hướng.",
-    "Drag": "Kéo"
+    "Drag": "Kéo",
+    "ui.drag_scope_subassembly_stays": "Kéo đang đặt là Cụm lắp con: {name} chỉ di chuyển cùng cụm lắp con bao quanh nó, và cụm lắp con đó giữ nguyên vị trí."
   },
   "zh": {
     "cmd.assembly.drag_scope": "拖动范围",
@@ -101,6 +108,7 @@
     "navbar.drag_scope.none": "无（选择框）",
     "DRAG": "拖动",
     "help.assembly.drag_scope": "选择拖动零件时移动的内容：整个装配体、仅其所在的子装配体、仅其自身的关节，或不移动任何内容，此时拖动会绘制选择框。导航栏中也有。",
-    "Drag": "拖动"
+    "Drag": "拖动",
+    "ui.drag_scope_subassembly_stays": "拖动设置为子装配体：{name} 只能随其所在的子装配体移动，而该子装配体保持不动。"
   }
 }

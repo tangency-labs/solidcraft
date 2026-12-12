@@ -24,3 +24,25 @@ fn drag_scope(_s: &mut Session, p: &Value) -> Result<Value> {
     let asked = crate::schema::read::<DragScopeParams>(DRAG_SCOPE, p)?;
     Ok(json!(DragScopeResult { scope: asked.scope }))
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::Session;
+
+    /// Each scope comes back as asked, a missing or unknown one is refused, and the design and its
+    /// history are left as they were.
+    #[test]
+    fn the_scope_comes_back_and_nothing_else_changes() {
+        let mut s = Session::default();
+        let (doc, steps) = (s.doc.clone(), s.undo.len());
+        for scope in ["assembly", "subassembly", "joint", "none"] {
+            assert_eq!(s.execute(super::DRAG_SCOPE, &json!({ "scope": scope })).ok(), Some(json!({ "scope": scope })));
+        }
+        for bad in [json!({}), json!({"scope": "everything"}), json!({"scope": "none", "also": 1})] {
+            assert!(s.execute(super::DRAG_SCOPE, &bad).is_err(), "{bad}");
+        }
+        assert!(std::sync::Arc::ptr_eq(&s.doc, &doc) && s.undo.len() == steps);
+    }
+}
