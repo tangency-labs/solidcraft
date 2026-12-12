@@ -562,9 +562,15 @@ mod desktop {
             projection: app.cam.proj(aspect, near, far).to_f32(),
             reversed_z: false,
         };
+        let shown = app.session.uid;
         let state = &mut app.embed_workspace.desktop;
         let (Some(hosted), Some(render_state)) = (&mut state.hosted, &state.render_state) else { return };
         if hosted.stopped.is_some() || !hosted.host.offered_parts().iter().any(|part| part.role == Role::Layer3d) {
+            return;
+        }
+        // The app's results belong to the design it was given: laid over another tab's design they
+        // would sit on parts they were never solved on.
+        if hosted.design.as_ref().is_none_or(|(uid, ..)| *uid != shown) {
             return;
         }
         hosted.host.set_camera(camera);
