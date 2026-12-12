@@ -53,8 +53,8 @@ use crate::math::det;
 use core::cell::RefCell;
 
 use crate::blend::fillet_section::certificate::{
-    curve_derivs_over, knot_cuts, nurbs_partials_over_piece, nurbs_partials_over_piece_about,
-    partials_hull, NurbsCurve,
+    curve_derivs_over, knot_cuts, nurbs_partials_over_piece, partials_hull, partials_over_piece,
+    NurbsCurve, Shift,
 };
 use crate::blend::fillet_section::definition_box::{
     definition_enclosable, definition_partials_over_box, gn_def_face_of, GnDefFace,
@@ -293,10 +293,15 @@ fn cells(n: &Nurbs, u: Ivl, v: Ivl, continuity: usize, past_knots: bool) -> Opti
 type CellCuts = (Vec<(f64, f64, usize)>, Vec<(f64, f64, usize)>);
 
 /// The partials `P[a][b]`, `a + b <= lk`, of `S − o` over `u x v`, enclosed: for NURBS data
-/// the hull over the pieces the box covers ([`nurbs_partials_over_piece_about`]: a rational
-/// face's quotient then scales with the size of `S − o`, not with its distance from the
-/// origin); for a definition its enclosure ([`definition_partials`]) less `o`, which is
-/// not taken about `o`. `None` where a part is not enclosed.
+/// the hull over the pieces the box covers, each taken about `o` ([`partials_over_piece`]
+/// with [`Shift::ControlAbout`]): every control point is taken less `o` before the basis
+/// products are summed, so the sum's rounding is that of the net's distances from `o`,
+/// not from the origin (a sum's rounding grows with the size of its terms), and a rational
+/// face's quotient scales with the size of `S − o`. Taking `o` off after the sum left the
+/// point of #28037's round, 60 mm from the origin, 1.4e-12 wide where this leaves it
+/// 2.8e-13, and the separation near the tangent end ([`Rib::separation_over`]) is of that
+/// size. For a definition its enclosure ([`definition_partials`]) less `o`, which is not
+/// taken about `o`. `None` where a part is not enclosed.
 fn partials_about(f: &Face<'_>, u: Ivl, v: Ivl, lk: usize, o: [f64; 3]) -> Option<Partials<Ivl>> {
     let (n, past_knots) = match f {
         Face::Nurbs { net, past_knots } => (net, *past_knots),
@@ -312,7 +317,8 @@ fn partials_about(f: &Face<'_>, u: Ivl, v: Ivl, lk: usize, o: [f64; 3]) -> Optio
     let mut out: Option<Partials<Ivl>> = None;
     for &(a0, a1, ku) in &us {
         for &(b0, b1, kv) in &vs {
-            let p = nurbs_partials_over_piece_about(n, ku, kv, a0, a1, b0, b1, lk, o).ok()?;
+            let shift = Shift::ControlAbout(o);
+            let p = partials_over_piece(n, ku, kv, a0, a1, b0, b1, lk, None, shift).ok()?;
             out = Some(match out {
                 None => p,
                 Some(h) => partials_hull(h, &p, lk),
