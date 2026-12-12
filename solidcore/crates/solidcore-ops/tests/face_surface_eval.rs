@@ -301,3 +301,43 @@ fn two_faces_on_one_plane_are_one_surface_inside_their_box_and_an_inverted_box_i
         Err(Error::Refused { .. })
     ));
 }
+
+/// Radius 10 gives radial distances |rho - 10| at height 10, including the seam.
+#[test]
+fn cylinder_seam_nearest_from_middle() {
+    let body = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+    let (record, _) = body.to_record().unwrap();
+    let side = (0..record.faces.len())
+        .map(|i| FaceSurface::of(&record, i).unwrap())
+        .find(|s| {
+            s.closest_point_from_middle([0.0, 10.0, 10.0])
+                .unwrap()
+                .distance
+                < TOL
+        })
+        .unwrap();
+    for query in [
+        [10.0, 0.0, 10.0],
+        [12.0, 0.0, 10.0],
+        [5.0, 0.0, 10.0],
+        [10.0, 1e-9, 10.0],
+        [10.0, -1e-9, 10.0],
+        [0.0, 10.0, 10.0],
+    ] {
+        let rho = det::hypot(query[0], query[1]);
+        let expected = [10.0 * query[0] / rho, 10.0 * query[1] / rho, 10.0];
+        // Exercise both the convenience call and its shared, explicitly seeded solver.
+        let [[u0, u1], [v0, v1]] = side.domain();
+        for nearest in [
+            side.closest_point_from_middle(query).unwrap(),
+            side.closest_point(query, [0.5 * (u0 + u1), 0.5 * (v0 + v1)])
+                .unwrap(),
+        ] {
+            assert!(
+                length(sub(nearest.point, expected)) < TOL,
+                "{query:?}: {nearest:?}"
+            );
+            assert!((nearest.distance - (rho - 10.0).abs()).abs() < TOL);
+        }
+    }
+}
