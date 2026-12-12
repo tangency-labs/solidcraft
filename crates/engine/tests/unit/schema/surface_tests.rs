@@ -366,7 +366,21 @@ fn assert_sheet_keeps_todays_errors(id: &str, calls: &[Value]) {
 fn surface_extend_and_trim_contracts_and_replies() {
     assert_keys(
         input_schema_for::<SurfaceExtendParams>(),
-        &["angle", "body", "body_name", "body_names", "distance", "edges", "mode", "name", "neighbours", "participants", "stays_surface", "up_to"],
+        &[
+            "angle",
+            "body",
+            "body_name",
+            "body_names",
+            "distance",
+            "edges",
+            "extend_target",
+            "mode",
+            "name",
+            "neighbours",
+            "participants",
+            "stays_surface",
+            "up_to",
+        ],
     );
     assert_keys(
         input_schema_for::<SurfaceTrimParams>(),
