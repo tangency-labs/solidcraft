@@ -212,12 +212,15 @@ pub(super) fn fit(points: &[Vec2], closed: bool, tolerance: f64) -> Option<DxfSh
 /// extent past it, and with it the whole file.
 const MAX_DXF_LENGTH: f64 = 9_000_000.0;
 
-/// Whether the DXF writer can hold `shape`. It bounds an arc by its whole circle, so the circle
-/// must lie within the file's range on each axis: a 2 m edge that bows 0.05 mm is an arc of a
-/// 10 km circle, which it refuses.
+/// Whether the DXF writer can hold `shape`. It writes an arc's centre and radius, so each must be
+/// within the file's range: a 2 m edge that bows 0.05 mm is an arc of a 10 km circle, whose radius
+/// it refuses. The arc itself runs within about the tolerance of the drawing's own points. A circle
+/// it bounds by its whole extent, so that must be within range too.
 fn fits_the_file(shape: &DxfShape) -> bool {
+    let within = |value: f64| value.abs() <= MAX_DXF_LENGTH;
     match shape {
-        DxfShape::Arc { c, r, .. } | DxfShape::Circle { c, r } => c.x.abs() + r <= MAX_DXF_LENGTH && c.y.abs() + r <= MAX_DXF_LENGTH,
+        DxfShape::Arc { c, r, .. } => within(c.x) && within(c.y) && within(*r),
+        DxfShape::Circle { c, r } => within(c.x.abs() + r) && within(c.y.abs() + r),
         _ => true,
     }
 }
