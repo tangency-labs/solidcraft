@@ -564,7 +564,7 @@ pub fn text_field_tip(ui: &mut Ui, value: &mut String, hint: &str, tip: &str) ->
 /// Tokens: field tokens. Preserves the legacy Edit Dimension focus behavior.
 pub fn focused_field(ui: &mut Ui, value: &mut String) -> bool {
     let (enter, _, response) = editor(ui, value, "", true);
-    response.request_focus();
+    crate::hold_focus(&response);
     enter
 }
 
@@ -572,7 +572,7 @@ pub fn focused_field(ui: &mut Ui, value: &mut String) -> bool {
 /// accepted Enter. Tokens: `same as field`.
 pub fn focused_text_field(ui: &mut Ui, value: &mut String, hint: &str) -> bool {
     let (enter, _, response) = editor(ui, value, hint, false);
-    response.request_focus();
+    crate::hold_focus(&response);
     enter
 }
 

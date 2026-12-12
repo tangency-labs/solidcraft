@@ -87,6 +87,38 @@ fn volume(s: &Session, body: &str) -> f64 {
     s.model.state().body(body).map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).unwrap_or(0.0)
 }
 
+/// #29879: a right triangle 15 wide and 20 high, its upright side `gap` from an axis, revolved
+/// a full turn, which leaves a hole of radius `gap` down the middle. By Pappus its volume is the
+/// triangle's area, 150, times the path of its centroid, `gap + 5` from the axis:
+/// 2 pi (gap + 5) 150. Sketched and turned at (100000, -200000, 50000), the 0.001 row was refused
+/// when the revolve's result was read back ("flat arrays: face 1: a NURBS form that is not its
+/// analytic surface"); the same row at the origin, and the 0.01 row at that place, built. The
+/// rows replay the issue's script with only the gap and the place changed.
+#[test]
+fn a_thin_hole_revolved_far_from_the_origin_measures() {
+    let measured = |at: [f64; 3], gap: f64, far: f64| {
+        let script = json!({"commands": [
+            {"command": "sketch.create", "params": {"plane": {"origin": at, "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, -0.0, -1.0]}, "name": "sk0"}},
+            {"command": "sketch.line", "params": {"points": [[gap, -0.0], [far, -0.0], [gap, -20.0]], "closed": true}},
+            {"command": "sketch.finish", "params": {}},
+            {"command": "solid.revolve", "params": {"sketch": "sk0", "axis": {"origin": at, "dir": [0.0, 0.0, 1.0]}, "angle": "360.0 deg", "operation": "new", "name": "A", "body_name": "A"}}
+        ]});
+        let s = replay(&script.to_string());
+        let state = s.model.state();
+        let body = &state.body("A").unwrap().body;
+        match solidcraft_kernel::measure(body) {
+            Ok(m) => m.volume,
+            Err(e) => panic!("gap {gap} at {at:?}: {e:?}"),
+        }
+    };
+    let away = [100000.0, -200000.0, 50000.0];
+    for (at, gap, far) in [([0.0; 3], 0.001, 15.001), (away, 0.001, 15.001), (away, 0.01, 15.01)] {
+        let want = 2.0 * std::f64::consts::PI * (gap + 5.0) * 150.0;
+        let got = measured(at, gap, far);
+        assert!((got - want).abs() <= 1e-10 * want, "gap {gap} at {at:?}: volume {got}, want {want}");
+    }
+}
+
 /// #29709: a post lofted from a 4 mm square at z 60 to a circle of radius 2 at z 76 stands on
 /// a body's top beside a 4.8 mm square pad; the closed shell of wall 2.4 was refused ("the wall
 /// is thicker than the face curves"), though the post, narrower than two walls, stays solid on
