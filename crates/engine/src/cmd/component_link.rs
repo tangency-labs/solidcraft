@@ -3189,7 +3189,7 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
                     });
                 } else if has_repair
                     && !body.is_mesh()
-                    && let Ok(Some(check)) = solidcraft_kernel::failing_check(body)
+                    && let Ok(solidcraft_kernel::Checked::Failed(check)) = solidcraft_kernel::failing_check(body)
                 {
                     issues.push(solidcraft_kernel::ImportIssue {
                         kind: solidcraft_kernel::IssueKind::NeedsRepair,
