@@ -392,6 +392,70 @@ pub fn prepare_unless_freeform(
     prepare_until(b, opts, cancel, !opts.freeform)
 }
 
+/// Whether the face on `s` meets itself at an angle along its seam `c`: at a quarter, the
+/// middle and three quarters of the seam, the point's two (u, v) on opposite ends of the chart's
+/// domain, and the chart's normals there, which are one-sided at the domain's ends. The seam is
+/// a crease when at one of them the normals are more than 1e-4 rad apart. Anything that does
+/// not evaluate (a point not on the chart, a chart without ends there, as a plane's or a full
+/// turn's) says it is not, so the seam stays one, as it was.
+fn seam_is_a_crease(s: &S3, c: &C3) -> bool {
+    let dom = s.domain();
+    if !dom.iter().flatten().all(|x| x.is_finite()) {
+        return false;
+    }
+    let [t0, t1] = c.domain();
+    [0.25, 0.5, 0.75].iter().any(|k| {
+        let m = c.at(t0 + (t1 - t0) * k);
+        let Some(uv) = s.inverse(m, None) else {
+            return false;
+        };
+        // The other end of the domain in the direction the point is at an end of.
+        let other = (0..2).find_map(|i| {
+            let [lo, hi] = vec::at(dom, i);
+            let at = vec::at(uv, i);
+            let near = 1e-6 * (hi - lo);
+            let mut o = uv;
+            if (at - lo).abs() <= near {
+                vec::set(&mut o, i, hi);
+            } else if (hi - at).abs() <= near {
+                vec::set(&mut o, i, lo);
+            } else {
+                return None;
+            }
+            (vec::at(s.periods(), i).is_none()).then_some((i, o))
+        });
+        let Some((i, other)) = other else {
+            return false;
+        };
+        let size = 1e-6 * (1. + m.len());
+        let on = |uv: [f64; 2]| (s.point(uv) - m).len() <= size;
+        // The same other coordinate, or, where the two ends are parametrised differently, the
+        // point found from it on that end.
+        let other = if on(other) {
+            other
+        } else {
+            match s.inverse(m, Some(other)) {
+                Some(q)
+                    if (vec::at(q, i) - vec::at(other, i)).abs()
+                        <= 1e-6 * (1. + vec::at(other, i).abs()) =>
+                {
+                    q
+                }
+                _ => return false,
+            }
+        };
+        if !(on(uv) && on(other)) {
+            return false;
+        }
+        // The chart's normals at the domain's ends are one-sided differences, which tilt by
+        // about 2e-6 rad on a curved wall: a crease is an angle well past that, 1e-4 rad
+        // (0.006°), which no drawing would show as a corner anyway.
+        s.normal(uv)
+            .zip(s.normal(other))
+            .is_some_and(|(a, b)| a.cross(b).len() >= 1e-4 || a.dot(b) < 0.)
+    })
+}
+
 /// [`prepare_cancellable`], or `None` before the trims when `stop_at_freeform` and a face is
 /// freeform.
 fn prepare_until(
@@ -533,7 +597,18 @@ fn prepare_until(
         distinct.sort_unstable();
         distinct.dedup();
         let kind = if list.len() >= 2 && distinct.len() == 1 {
-            EdgeKind::Seam
+            // A face's own seam is a crease where the face's two sides meet at an angle there:
+            // a closed spline wall whose profile starts at a corner (#31051). It is drawn as
+            // the same corner between two faces would be.
+            let creased = distinct
+                .first()
+                .and_then(|f| surfaces.get(*f))
+                .is_some_and(|(s, _): &(S3, Analytic)| seam_is_a_crease(s, &c));
+            if creased {
+                EdgeKind::Sharp
+            } else {
+                EdgeKind::Seam
+            }
         } else if let [f1, f2] = distinct.as_slice() {
             let [t0, t1] = c.domain();
             let normals_parallel = [0.25, 0.5, 0.75].iter().all(|k| {
