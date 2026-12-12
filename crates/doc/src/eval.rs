@@ -26523,7 +26523,8 @@ fn replay_planned(
             // the body: the copies are seeded from the hole as carried, not from its authored
             // spot, where the body no longer is.
             let (carry, landed_in) = {
-                let aimed: &[String] = if !src.participants.is_empty() { &src.participants } else { &f.participants };
+                let (src_scope, f_scope) = (effective_participants(st, src), effective_participants(st, f));
+                let aimed: &[String] = if !src_scope.is_empty() { &src_scope } else { &f_scope };
                 let aimed: &[String] = if aimed.iter().any(|b| b == "*") { &[] } else { aimed };
                 // A mirrored hole carried by a body transfer is aimed at the body carrying it.
                 let aimed: &[String] = if transferred_mirror_hole(doc, st, f, src).is_some() { targets } else { aimed };
@@ -27802,7 +27803,8 @@ fn copy_targets<'a>(st: &ModelState, f: &'a Feature, src: &Feature) -> (Operatio
         }
         _ => feature_op(src),
     };
-    let targets = if targets.is_empty() { src.participants.clone() } else { targets };
+    // A part-scoped source's copies take part in the part's bodies, as the source does.
+    let targets = if targets.is_empty() { effective_participants(st, src).into_owned() } else { targets };
     let own = copies_may_use_source_component(f, src, op, &targets) && !st.bodies.iter().any(|b| b.in_default_scope(f) && b.feature != f.id);
     let scope = if own { std::borrow::Cow::Owned(Feature { component: src.component, ..f.clone() }) } else { std::borrow::Cow::Borrowed(f) };
     (op, targets, scope)
@@ -29939,6 +29941,22 @@ fn keep_edges_forced_to_fail() -> bool {
     }
 }
 
+/// The bodies `f` names as participants, as the evaluator reads them in `st`: a part scope
+/// (`*component:<id>`, T-6296) is every body of that component there now, so a body added to the
+/// part earlier in the history takes part too; any other list is `f`'s own. A part with no body
+/// left keeps the marker, which names no body and is refused as one. Every step that reads a
+/// feature's participants as body names (the feature itself, and a pattern's or mirror's copies
+/// of it) reads them through here.
+pub(crate) fn effective_participants<'a>(st: &ModelState, f: &'a Feature) -> std::borrow::Cow<'a, [String]> {
+    match f.part_scope() {
+        Some(component) => {
+            let names: Vec<String> = st.bodies.iter().filter(|b| !b.envelope && b.component == component).map(|b| b.name.clone()).collect();
+            if names.is_empty() { std::borrow::Cow::Borrowed(&f.participants) } else { std::borrow::Cow::Owned(names) }
+        }
+        None => std::borrow::Cow::Borrowed(&f.participants),
+    }
+}
+
 /// Evaluate one feature into its scratch state; the caller commits it only after validation.
 #[allow(clippy::too_many_arguments)]
 fn eval_feature(
@@ -29957,24 +29975,17 @@ fn eval_feature(
     sources: Option<&SourceStates>,
 ) -> Result<()> {
     JOINED_TARGETS.with(|n| n.borrow_mut().clear());
-    // A part scope (`*component:<id>`, T-6296) takes part in that component's bodies as they
-    // are now, so a body added to the part earlier in the history is cut too. It is read here,
-    // once, as the plain names every other step takes; a part with no body left keeps the
-    // marker, which names no body and is refused as one.
+    // A part scope (`*component:<id>`, T-6296) is read once, here, as the plain names every
+    // other step takes ([`effective_participants`]).
     let scoped;
-    let f = match f.part_scope() {
-        Some(component) => {
-            let names: Vec<String> = st.bodies.iter().filter(|b| !b.envelope && b.component == component).map(|b| b.name.clone()).collect();
-            if names.is_empty() {
-                f
-            } else {
-                let mut g = f.clone();
-                g.participants = names;
-                scoped = g;
-                &scoped
-            }
+    let f = match effective_participants(st, f) {
+        std::borrow::Cow::Owned(names) => {
+            let mut g = f.clone();
+            g.participants = names;
+            scoped = g;
+            &scoped
         }
-        None => f,
+        std::borrow::Cow::Borrowed(_) => f,
     };
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
     // What a Fillet's rounds do at the far edge of a face they are bigger than (#30466): keep it
