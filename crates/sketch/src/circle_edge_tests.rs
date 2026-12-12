@@ -679,3 +679,24 @@ fn a_click_picks_a_circles_edge_for_a_dimension_from_a_point() {
     let l = sk.add_line(v(0.0, 0.0), v(40.0, 0.0), None, None, None).unwrap();
     assert!(!picked_far_edge_from_point(&sk, l, p, v(20.0, 0.0), LinearAxis::Aligned));
 }
+
+/// An arc's radius grows and shrinks as its centre moves. Its ends are fixed at (5, 0) and
+/// (0, 5), so its centre lies at (a, a), and the point at (0, 10), level with the centre along
+/// y at the start. 4 from the near edge along x: radius − a = 4 with radius² = (5 − a)² + a², so
+/// a² − 18a + 9 = 0 and a = 9 − √72.
+#[test]
+fn a_dimension_along_x_opens_an_arcs_centre_level_with_the_point() {
+    let mut sk = Sketch::new();
+    let arc = sk.add_arc(v(0.0, 0.0), v(5.0, 0.0), v(0.0, 5.0), [None; 3], None).unwrap();
+    let CurveKind::Arc { c: centre, a, b, .. } = sk.curves[arc].kind else { panic!("not an arc") };
+    let p = sk.add_point(v(0.0, 10.0), None).unwrap();
+    for q in [a, b, p] {
+        sk.add_constraint(ConstraintKind::Fix { p: q }, None).unwrap();
+    }
+    let k = ConstraintKind::PointCircleDistance { p, c: arc, value: 4.0, inside: true, far: false, axis: LinearAxis::Horizontal };
+    sk.add_constraint(k, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    let at = 9.0 - 72f64.sqrt();
+    assert!(sk.points[centre].pos.dist(v(at, at)) < 1e-6, "{:?}", sk.points[centre].pos);
+}

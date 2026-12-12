@@ -1623,6 +1623,32 @@ fn a_point_dimensions_to_the_clicked_edge_of_a_circle_along_the_axis_the_text_pi
     }
 }
 
+/// A point held on a circle of free radius 5 is 0 from its near edge whatever the radius is, and
+/// the diameter from its far one. Clicking the far edge gives a dimension that drives: 14 makes
+/// the radius 7.
+#[test]
+fn a_point_on_a_circle_dimensions_to_its_far_edge_and_drives_the_radius() {
+    use solidcraft_engine::sketch::ConstraintKind as K;
+    let setup = [
+        ("sketch.circle.center", json!({"center": [20, 12], "radius": 5})),
+        ("sketch.point", json!({"point": [15, 12], "id": "pt"})),
+        ("sketch.constraint.coincident", json!({"a": "pt", "b": "c1"})),
+    ];
+    let mut h = sketch_with(&setup, [10., 10.]);
+    let dims = dimension_count(&h);
+    for p in [[15., 12.], [25., 12.]] {
+        h.step(&json!({"click": {"world": [p[0], p[1], 0]}})).unwrap();
+    }
+    assert_live(&h);
+    keys(&mut h, "14");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    let new = added(&h, dims);
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(!new[0].driven && matches!(new[0].kind, K::PointCircleDistance { value, far: true, .. } if (value - 14.0).abs() < 1e-6), "{new:?}");
+    let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert!((sk.radius(sk.curve_index("c1").unwrap()).unwrap() - 7.0).abs() < 1e-6);
+}
+
 /// A value typed before the text is placed stays, and where the text then goes still picks the
 /// axis and the clicked edge: typed 30 from the point (0, 0) to the right side of a circle whose
 /// centre is above it, text pulled up past it, puts the rightmost point at x = 30.

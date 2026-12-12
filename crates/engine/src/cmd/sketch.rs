@@ -5703,7 +5703,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                 // A point within the circle, or within its reach along the axis, measures how far
                 // inside its near edge it lies.
                 let inside = !far && d < r;
-                let gap = if far { d + r } else { (d - r).abs() };
+                let gap = cad_geom::sketch::circle_edge_gap(d, r, inside, far);
                 (ConstraintKind::PointCircleDistance { p: q, c, value: gap, inside, far, axis }, gap)
             }
             // Two circles or arcs: the gap between their edges, how far they overlap, or the

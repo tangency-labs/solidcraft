@@ -153,6 +153,17 @@ pub fn picked_far_edge_from_point(sk: &Sketch, c: usize, p: usize, at: Vec2, axi
     cad_geom::sketch::far_edge_from_point(centre, radius, point, at, axis.dir())
 }
 
+/// A dimension from a point to the near edge of a circle or arc, told again which side of that
+/// edge its point lies on now: a reference dimension follows its point across the edge, and one
+/// that starts to drive must hold the point where it is. Any other dimension stays as it is.
+pub fn settle_point_side(sk: &Sketch, kind: &mut ConstraintKind) {
+    if let ConstraintKind::PointCircleDistance { p, c, inside, far: false, axis, .. } = kind
+        && let (Some(centre), Some(r), Some(point)) = (sk.center(*c), sk.radius(*c), sk.point(*p))
+    {
+        *inside = cad_geom::sketch::apart_along(centre, point, axis.dir()).0 < r;
+    }
+}
+
 /// The frame of a dimension constraint (None for geometric constraints).
 pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
     use ConstraintKind::*;
@@ -219,8 +230,7 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
             // extreme point on that side.
             let q = sk.point(p)?;
             let (centre, r) = (sk.center(c)?, sk.radius(c)?);
-            let u = cad_geom::sketch::apart_along(centre, q, axis.dir()).1;
-            let edge = if far { centre - u * r } else { centre + u * r };
+            let (edge, u) = cad_geom::sketch::circle_edge_from_point(centre, r, q, far, axis.dir());
             DimFrame::Linear { p0: edge, p1: q, dir: axis.dir().unwrap_or_else(|| unit(q - edge, u)) }
         }
         CircleCircleDistance { a, b, circles, axis, .. } => {

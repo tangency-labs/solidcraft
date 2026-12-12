@@ -968,7 +968,7 @@ pub(crate) fn read_leaving_out(
             // The point lies radius ± the gap from the centre, along x or y when it measures so.
             PointCircleDistance { p, c, value, inside, far, axis } => {
                 if let (Some(rd), Some(r)) = (round(c), r_of(c))
-                    && let Some(d) = dim(crate::model::point_from_centre(value, r, inside, far))
+                    && let Some(d) = dim(cad_geom::sketch::apart_for_circle_edge_gap(value, r, inside, far))
                 {
                     rel(rd.c, p, along(axis, d));
                 }

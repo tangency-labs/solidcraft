@@ -583,3 +583,22 @@ fn a_point_over_or_inside_a_circle_dimensions_to_the_edge_named() {
     run(&mut s, "sketch.point", json!({"point": [20, 30], "id": "pt"}));
     assert!((measure(&mut s, json!({"entities": ["pt", "a1"], "far": ["a1"], "type": "horizontal", "driven": true})) - 30.0).abs() < 1e-5);
 }
+
+/// A reference dimension from a point 12 right of the centre, 7 outside the radius of 5. The
+/// point then moves to 3 from the centre, 2 within the edge. Made driving, the dimension holds
+/// it there instead of moving it out to 7 from the centre.
+#[test]
+fn a_reference_distance_whose_point_crossed_the_edge_drives_it_where_it_is() {
+    let mut s = circle_and_point([32.0, 15.0]);
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["pt", "c1"], "driven": true}));
+    let id = r["created"]["dimensions"][0].clone();
+    run(&mut s, "sketch.move", json!({"entities": ["pt"], "translate": [-9, 0]}));
+    near(&s, "pt", [23.0, 15.0]);
+    run(&mut s, "sketch.toggle_driven", json!({"constraint": id, "driven": false}));
+    near(&s, "pt", [23.0, 15.0]);
+    assert!(
+        matches!(last(&s), solidcraft_sketch::ConstraintKind::PointCircleDistance { value, inside: true, .. } if (value - 2.0).abs() < 1e-6),
+        "{:?}",
+        last(&s)
+    );
+}

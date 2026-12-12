@@ -532,19 +532,6 @@ impl TwoCircles {
     }
 }
 
-/// How far a point lies from the centre of a circle of radius `r` (along the axis it measures
-/// along) when its distance to the circle's edge is `value`, as `inside` and `far` of
-/// [`ConstraintKind::PointCircleDistance`] say. Negative when no place gives that distance.
-pub(crate) fn point_from_centre(value: f64, r: f64, inside: bool, far: bool) -> f64 {
-    if far {
-        value - r
-    } else if inside {
-        r - value
-    } else {
-        r + value
-    }
-}
-
 /// Geometric constraints and dimensions. Indices refer to `Sketch::points` (`p`, `q`) or
 /// `Sketch::curves` (`l`, `c`, `a`, `b`). Dimension values are millimetres or radians.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

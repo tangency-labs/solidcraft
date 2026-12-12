@@ -592,6 +592,71 @@ pub fn far_half_from_circle(
     on_far_half(centre, other, at, radius.max(other_radius))
 }
 
+/// How the distance from a point to the edge of a circle changes with how far the point lies
+/// from the centre, and with the radius: to the far edge, across the centre, it grows with both
+/// (`far`); outside, to the near edge, it grows with the first only; and for a point within the
+/// near edge (`inside`) it is how far within it lies, which grows with the radius only. The
+/// distance is the two weighted by these, +1 or −1 each.
+pub fn circle_edge_gap_slopes(inside: bool, far: bool) -> (f64, f64) {
+    match (far, inside) {
+        (true, _) => (1.0, 1.0),
+        (false, true) => (-1.0, 1.0),
+        (false, false) => (1.0, -1.0),
+    }
+}
+
+/// The distance to the edge of a circle of radius `radius` from a point `apart` from its centre,
+/// as `inside` and `far` say ([`circle_edge_gap_slopes`]). Along an axis, `apart` is their offset
+/// along it. Negative for a point on the other side of the near edge than `inside` says.
+pub fn circle_edge_gap(apart: f64, radius: f64, inside: bool, far: bool) -> f64 {
+    let (by_apart, by_radius) = circle_edge_gap_slopes(inside, far);
+    by_apart * apart + by_radius * radius
+}
+
+/// How far from the centre a point lies whose distance to the circle's edge is `gap`: the
+/// inverse of [`circle_edge_gap`]. Negative when no place gives that distance.
+pub fn apart_for_circle_edge_gap(gap: f64, radius: f64, inside: bool, far: bool) -> f64 {
+    let (by_apart, by_radius) = circle_edge_gap_slopes(inside, far);
+    by_apart * (gap - by_radius * radius)
+}
+
+/// How [`circle_edge_gap`] changes where the point lies level with the centre along the unit
+/// direction `dir`, so that the offset between them has no slope of its own: its gradients by
+/// the point and by the arc's `start`, opening the point along `dir` from the centre. The
+/// gradient by the centre is the reverse of their sum, as moving all three changes nothing. A
+/// circle has no `start`: its radius is its own. An arc's radius is the distance from `centre` to
+/// `start`, so it changes as the centre moves; of the two ways to open, along `dir` or back, its
+/// gradients take the one where that change adds to the offset's instead of undoing it.
+pub fn circle_edge_gap_opening(
+    centre: Vec2,
+    start: Option<Vec2>,
+    dir: Vec2,
+    inside: bool,
+    far: bool,
+) -> (Vec2, Vec2) {
+    let (by_apart, by_radius) = circle_edge_gap_slopes(inside, far);
+    let Some(out) = start.and_then(|start| line_direction(centre, start)) else {
+        return (dir * by_apart, Vec2::ZERO);
+    };
+    let back = by_apart * by_radius * crate::vec_geom::Vec2Geom::dot(out, dir) < 0.0;
+    let dir = if back { -dir } else { dir };
+    (dir * by_apart, out * by_radius)
+}
+
+/// The point of a circle's edge a dimension from `point` runs to, and the unit direction from
+/// the centre towards the point ([`apart_along`]): on the point's side of the centre, or with
+/// `far` across it. Along a unit axis `dir` it is the circle's extreme point on that side.
+pub fn circle_edge_from_point(
+    centre: Vec2,
+    radius: f64,
+    point: Vec2,
+    far: bool,
+    dir: Option<Vec2>,
+) -> (Vec2, Vec2) {
+    let (_, toward) = apart_along(centre, point, dir);
+    (centre + toward * if far { -radius } else { radius }, toward)
+}
+
 /// Whether a click at `at` on a circle or arc (centre `centre`, radius `radius`) picks its far
 /// edge for a dimension from `point`. Along a unit axis `dir`, the edge is the extreme point on
 /// the side of the centre the click is on (the leftmost or the rightmost, the lowest or the
@@ -777,6 +842,45 @@ mod tests {
         assert!(!far(-1.0, 23.0, Some(Vec2::X)) && far(7.0, 17.0, Some(Vec2::X)));
         assert!(!far(3.0, 15.0, Some(Vec2::Y)) && far(3.0, 25.0, Some(Vec2::Y)));
         assert!(far(3.0, 25.0, Some(Vec2::X)) && !far(3.0, 15.0, Some(Vec2::X)));
+    }
+
+    /// From 12 away, a circle of radius 5 is 7 away at its near edge and 17 at its far one; a
+    /// point 2 from the centre is 3 within the near edge and 7 from the far one. Each distance
+    /// gives back how far the point is from the centre. Between edge points: from (12, 0) to
+    /// (5, 0) and (−5, 0); along y, level with the centre, to the highest and the lowest.
+    #[test]
+    fn the_distance_from_a_point_to_either_edge_of_a_circle() {
+        for (apart, inside, far, gap) in [
+            (12.0, false, false, 7.0),
+            (12.0, false, true, 17.0),
+            (2.0, true, false, 3.0),
+            (2.0, false, true, 7.0),
+        ] {
+            assert_eq!(circle_edge_gap(apart, 5.0, inside, far), gap);
+            assert_eq!(apart_for_circle_edge_gap(gap, 5.0, inside, far), apart);
+        }
+        assert!(apart_for_circle_edge_gap(3.0, 5.0, false, true) < 0.0);
+        let (o, p) = (Vec2::new(0.0, 0.0), Vec2::new(12.0, 0.0));
+        let edge = |far, dir| circle_edge_from_point(o, 5.0, p, far, dir).0;
+        assert_eq!(edge(false, None), Vec2::new(5.0, 0.0));
+        assert_eq!(edge(true, None), Vec2::new(-5.0, 0.0));
+        assert_eq!(edge(false, Some(Vec2::Y)), Vec2::new(0.0, 5.0));
+        assert_eq!(edge(true, Some(Vec2::Y)), Vec2::new(0.0, -5.0));
+    }
+
+    /// An arc centred at the origin from (5, 0), the point straight above. Within the near edge
+    /// along x the distance is radius − offset: moving the centre right shortens the radius and
+    /// opens the offset, 2 less for each 1, so the point opens to the left. The far edge,
+    /// radius + offset, opens to the right. A circle's radius does not follow its centre.
+    #[test]
+    fn an_arcs_distance_opens_the_way_its_radius_helps() {
+        let (o, start) = (Vec2::new(0.0, 0.0), Some(Vec2::new(5.0, 0.0)));
+        let (x, none) = (Vec2::X, Vec2::new(0.0, 0.0));
+        assert_eq!(circle_edge_gap_opening(o, start, x, true, false), (x, x));
+        assert_eq!(circle_edge_gap_opening(o, start, x, false, true), (x, x));
+        assert_eq!(circle_edge_gap_opening(o, start, x, false, false), (-x, -x));
+        assert_eq!(circle_edge_gap_opening(o, None, x, true, false), (-x, none));
+        assert_eq!(circle_edge_gap_opening(o, None, x, false, true), (x, none));
     }
 
     /// From a point inside the circle, (2, 0) in a radius of 5 at the origin, the far edge is

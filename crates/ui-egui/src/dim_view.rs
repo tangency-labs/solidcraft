@@ -853,7 +853,24 @@ fn draft_of_kind(
     ellipse_as_before(app.preferences.ellipse_axes, &mut params);
     let mut far = far_picks(app, sketch, entities, LinearAxis::Aligned);
     with_far(&far, &mut params);
-    let mut result = scratch.execute("sketch.dimension", &params).map_err(|e| e.to_string())?;
+    let mut result = match scratch.execute("sketch.dimension", &params) {
+        Ok(result) => result,
+        // The sketch may already determine the near edge of a circle and not the far one that
+        // was clicked (a point on the circle: 0 and the diameter). A reference dimension tells
+        // which point and circle the picks are, and the clicked edge is tried below.
+        Err(refused) => {
+            let mut reference = app.session.scratch();
+            let mut measured = params.clone();
+            measured["driven"] = json!(true);
+            match reference.execute("sketch.dimension", &measured) {
+                Ok(result) if !driven && point_circle_choice(app, &reference, sketch, entities, at, orientation).is_some() => {
+                    scratch = reference;
+                    result
+                }
+                _ => return Err(refused.to_string()),
+            }
+        }
+    };
     // Along x or y, a circle's edge is the one on the side of its centre the click was on (its
     // leftmost or rightmost, lowest or highest point), not the half that faces the other circle.
     // Where that picks other edges, the dimension is made again with them, kept when it still

@@ -750,14 +750,7 @@ impl State<'_> {
     /// to the far edge, across the centre; along `axis`.
     fn point_circle_gap(&self, p: usize, c: usize, inside: bool, far: bool, axis: LinearAxis) -> f64 {
         let (cc, r) = self.round(c);
-        let d = cad_geom::sketch::apart_along(cc, self.p(p), axis.dir()).0;
-        if far {
-            d + r
-        } else if inside {
-            r - d
-        } else {
-            d - r
-        }
+        cad_geom::sketch::circle_edge_gap(cad_geom::sketch::apart_along(cc, self.p(p), axis.dir()).0, r, inside, far)
     }
     /// What a distance between two circles or arcs measures, as they lie (`circles`), along
     /// `axis`.
@@ -1731,14 +1724,16 @@ fn distance_opening_slope(s: &State, b: &Block, v: usize) -> Option<f64> {
         }
         // The same from a point to the edge of a circle, where the point lies at the centre, or
         // level with it across the axis. Along an axis a zero offset needs the slope too: there
-        // the dimension holds the point level with the centre.
+        // the dimension holds the point level with the centre. An arc's radius follows its centre
+        // and start.
         Block::User(_, ConstraintKind::PointCircleDistance { p, c, value, inside, far, axis }) => {
-            let centre = match s.sk.curves.get(*c).map(|x| &x.kind) {
-                Some(CurveKind::Circle { c: centre, .. } | CurveKind::Arc { c: centre, .. }) => *centre,
+            let (centre, start) = match s.sk.curves.get(*c).map(|x| &x.kind) {
+                Some(CurveKind::Circle { c: centre, .. }) => (*centre, None),
+                Some(CurveKind::Arc { c: centre, a, .. }) => (*centre, Some(*a)),
                 _ => return None,
             };
             let moves = |q: usize| matches!(s.lay.pvar.get(q).copied().flatten(), Some(first) if v == first || v == first + 1);
-            let apart = crate::model::point_from_centre(*value, s.round(*c).1, *inside, *far);
+            let apart = cad_geom::sketch::apart_for_circle_edge_gap(*value, s.round(*c).1, *inside, *far);
             if !(moves(centre) || moves(*p))
                 || (axis.is_aligned() && apart <= TOL)
                 || cad_geom::sketch::apart_along(s.p(centre), s.p(*p), axis.dir()).0 > TOL
@@ -1746,7 +1741,8 @@ fn distance_opening_slope(s: &State, b: &Block, v: usize) -> Option<f64> {
                 return None;
             }
             let dir = axis.dir().unwrap_or(Vec2::new(0.6, 0.8));
-            Some(if *inside && !*far { -1.0 } else { 1.0 } * (point(*p, dir) - point(centre, dir)))
+            let (of_point, of_start) = cad_geom::sketch::circle_edge_gap_opening(s.p(centre), start.map(|a| s.p(a)), dir, *inside, *far);
+            Some(point(*p, of_point) + start.map_or(0.0, |a| point(a, of_start)) - point(centre, of_point + of_start))
         }
         Block::User(_, ConstraintKind::PointLineDistance { p, l, value }) if *value > TOL => {
             let (a, b) = s.line(*l);
@@ -4354,7 +4350,7 @@ fn orients(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>)> 
                 if let Some(CurveKind::Circle { c: centre, .. } | CurveKind::Arc { c: centre, .. }) = s.sk.curves.get(c).map(|x| &x.kind)
                     && (free(p) || free(*centre))
                 {
-                    let apart = crate::model::point_from_centre(value, s.round(c).1, inside, far);
+                    let apart = cad_geom::sketch::apart_for_circle_edge_gap(value, s.round(c).1, inside, far);
                     let side = if axis == LinearAxis::Horizontal { Orient::SideX(*centre, p, apart) } else { Orient::SideY(*centre, p, apart) };
                     out.push((side, vec![*ci]));
                 }
