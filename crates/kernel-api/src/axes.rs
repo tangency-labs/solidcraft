@@ -95,6 +95,10 @@ pub trait SurfaceAxes: Backend {
     fn weld_section_ends(&self, body: &Self::Form, pieces: &mut [AxialPiece]);
     /// The axis faces `faces` (each a body and a face of it) are all revolved about.
     fn common_axis(&self, faces: &[(&Self::Form, usize)]) -> Result<CommonAxis, Self::Error>;
+    /// The axis `body` is a whole solid of revolution about (a point on it and its unit
+    /// direction): every face turned about it or a plane square to it, and the shell closed.
+    /// `None` for any other body, such as one turned only part of the way round or a sheet.
+    fn revolution_axis(&self, body: &Self::Form) -> Result<Option<([f64; 3], [f64; 3])>, Self::Error>;
     /// How faces `faces` of `body` lie about the line through `on` along `dir`, sampled on their
     /// exact edges and surfaces.
     fn faces_about_axis(&self, body: &Self::Form, faces: &[usize], on: Vec3, dir: Vec3) -> Result<AxisSpread, Self::Error>;
