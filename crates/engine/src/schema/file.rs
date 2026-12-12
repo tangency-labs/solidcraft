@@ -1285,6 +1285,9 @@ fn kicad_representation_schema(_: &mut SchemaGenerator) -> Schema {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct OpenParams {
+    /// Supported entry name inside a zip. Required when several supported files exist.
+    #[serde(default)]
+    pub entry: Option<String>,
     /// The file to open; the kind of file is read from its extension.
     pub path: OpenPath,
     /// true opens the file in a tab of its own, after the active one, and shows it, even when the

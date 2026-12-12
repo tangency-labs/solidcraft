@@ -138,6 +138,7 @@ pub use native_cad::native_cad_to_step;
 pub use native_cad::read_usd;
 pub use native_cad::usd_from_design;
 pub use native_cad::usd_records;
+pub mod open_zip;
 pub mod paper;
 mod pat;
 mod pcd;
@@ -2730,6 +2731,52 @@ mod test_unmeshable {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn open_zip_lists_supported_entries_and_nested_files() {
+        let inner = crate::safe_zip::write(&[("nested.stp", b"STEP")]).unwrap();
+        let bytes = crate::safe_zip::write(&[("part.step", b"STEP"), ("mesh.stl", b"STL"), ("notes.txt", b"text"), ("inner.zip", &inner)]).unwrap();
+        let entries = crate::open_zip::read(&bytes).unwrap();
+        assert_eq!(
+            entries.iter().map(|e| (e.name.as_str(), e.size, e.format)).collect::<Vec<_>>(),
+            vec![("part.step", 4, "step"), ("mesh.stl", 3, "stl"), ("inner.zip/nested.stp", 4, "step")]
+        );
+        let twice = crate::safe_zip::write(&[("outer.zip", &bytes)]).unwrap();
+        assert!(crate::open_zip::read(&twice).unwrap_err().contains("nesting"));
+    }
+
+    #[test]
+    fn open_zip_hostile_inputs_are_errors() {
+        assert!(crate::open_zip::read(b"garbage").is_err());
+        let good = crate::safe_zip::write(&[("part.step", b"STEP")]).unwrap();
+        assert!(crate::open_zip::read(&good[..good.len() / 2]).is_err());
+        let bomb = crate::safe_zip::write(&[("part.step", &vec![0; 1 << 20])]).unwrap();
+        assert!(crate::open_zip::read(&bomb).unwrap_err().contains("ratio"));
+        let names: Vec<String> = (0..=crate::open_zip::MAX_ENTRIES).map(|i| format!("{i}.step")).collect();
+        let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), b"x".as_slice())).collect();
+        assert!(crate::open_zip::read(&crate::safe_zip::write(&files).unwrap()).unwrap_err().contains("entries"));
+        for name in ["../part.step", "/part.step"] {
+            let bytes = crate::safe_zip::write(&[(name, b"STEP")]).unwrap();
+            assert!(crate::open_zip::read(&bytes).is_err());
+        }
+        // Modify central and local headers; the encrypted flag must get its own refusal.
+        let mut encrypted = good.clone();
+        for (signature, flag) in [(b"PK\x03\x04", 6), (b"PK\x01\x02", 8)] {
+            let start = encrypted.windows(4).position(|w| w == signature).unwrap();
+            encrypted[start + flag] |= 1;
+        }
+        assert!(crate::open_zip::read(&encrypted).unwrap_err().contains("Encrypted"));
+        let mut oversized = good.clone();
+        let central = oversized.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        oversized[central + 24..central + 28].copy_from_slice(&((crate::open_zip::MAX_TOTAL_BYTES + 1) as u32).to_le_bytes());
+        assert!(crate::open_zip::read(&oversized).is_err());
+        let mut lossy = good;
+        for (signature, offset) in [(b"PK\x03\x04", 30), (b"PK\x01\x02", 46)] {
+            let start = lossy.windows(4).position(|w| w == signature).unwrap();
+            lossy[start + offset] = 0xff;
+        }
+        assert!(crate::open_zip::read(&lossy).unwrap().first().unwrap().name.contains('\u{fffd}'));
+    }
     use super::*;
     use cad_geom::det::DetMath;
     use cad_values::Vec3;

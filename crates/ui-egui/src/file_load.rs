@@ -549,6 +549,8 @@ fn update_running_summary(file_load: &FileLoad) {
 }
 
 pub struct FileLoad {
+    zip_read: Option<Receiver<Result<(Request, Vec<solidcraft_engine::io::open_zip::Entry>), String>>>,
+    zip_pick: Option<(Request, Vec<solidcraft_engine::io::open_zip::Entry>, usize)>,
     summary_id: u64,
     import_questions: Option<Receiver<solidcraft_engine::plugin::import_consent::Question>>,
     import_question: Option<solidcraft_engine::plugin::import_consent::Question>,
@@ -580,6 +582,8 @@ pub struct FileLoad {
 impl Default for FileLoad {
     fn default() -> Self {
         Self {
+            zip_read: None,
+            zip_pick: None,
             summary_id: SUMMARY_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             import_questions: None,
             import_question: None,
@@ -616,7 +620,7 @@ impl FileLoad {
     }
     /// A file operation is under way: the design waits for it.
     pub fn busy(&self) -> bool {
-        self.running.as_ref().is_some_and(|r| !r.cancelled()) || !self.queued.is_empty()
+        self.zip_read.is_some() || self.zip_pick.is_some() || self.running.as_ref().is_some_and(|r| !r.cancelled()) || !self.queued.is_empty()
     }
     /// Whether a file operation is busy or has a ready in-place result waiting to land on `tab`,
     /// so new design mutations on that tab wait until it lands.
@@ -910,6 +914,29 @@ pub(crate) fn preferred_options(app: &SolveApp, path: &str) -> serde_json::Map<S
 
 /// Queue a file operation; on the web (no threads) it runs now.
 pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), String> {
+    if request.kind == Kind::Open
+        && request.reply.is_none()
+        && !request.options.contains_key("entry")
+        && solidcraft_engine::io::is_zip_path(&request.path)
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let read = move || {
+            let result = solidcraft_engine::io::vfs::scoped(request.scope.clone(), || {
+                let bytes = solidcraft_engine::io::vfs::read(&request.path, solidcraft_engine::io::open_zip::MAX_TOTAL_BYTES as usize)
+                    .map_err(|e| e.to_string())?;
+                solidcraft_engine::io::open_zip::read(&bytes)
+            })
+            .map(|entries| (request, entries));
+            let _ = tx.send(result);
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::Builder::new().name("zip-open".into()).spawn(read).map_err(|e| e.to_string())?;
+        #[cfg(target_arch = "wasm32")]
+        read();
+        app.file_load.zip_read = Some(rx);
+        return Ok(());
+    }
+
     // Starting `doc.open` closed Home before the file was chosen: `home_at_start` remembers it.
     let started_from_home = std::mem::take(&mut app.file_load.home_at_start);
     if request.kind == Kind::Open && request.reply.is_none() {
@@ -3167,6 +3194,8 @@ fn load_steps(
 }
 
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    show_zip(app, ctx);
+
     // The operations panel shows the file operation as a row with its progress and Cancel; the
     // card is the fallback where it cannot: Home, "Wait for files to open", the panel turned off,
     // or no room for it in the view. The panel is laid out after this decision, so the last frame's
@@ -3367,8 +3396,87 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
+/// A zip entry's size for the picker: bytes, KB or MB, one decimal past bytes.
+fn zip_entry_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    if bytes < KB {
+        format!("{bytes} B")
+    } else if bytes < KB * KB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (KB * KB) as f64)
+    }
+}
+
+fn show_zip(app: &mut SolveApp, ctx: &egui::Context) {
+    if let Some(rx) = app.file_load.zip_read.take() {
+        match rx.try_recv() {
+            Ok(Ok((mut request, entries))) => {
+                if entries.len() == 1 {
+                    if let Some(entry) = entries.first() {
+                        request.options.insert("entry".into(), json!(entry.name));
+                        if let Err(e) = begin_request(app, request) {
+                            app.set_status(e, true);
+                        }
+                    }
+                } else {
+                    app.file_load.zip_pick = Some((request, entries, 0));
+                }
+            }
+            Ok(Err(e)) => app.set_status(e, true),
+            Err(TryRecvError::Empty) => {
+                app.file_load.zip_read = Some(rx);
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => app.set_status(app.tr("ui.open_zip.stopped"), true),
+        }
+    }
+    let Some((mut request, entries, mut selected)) = app.file_load.zip_pick.take() else {
+        return;
+    };
+    let (closed, action) = ui_kit::Window::new(egui::Id::unique("open_zip"), "import", app.tr("ui.open_zip.title"))
+        .actions(app.tr("ui.open"), app.tr("ui.cancel"), None)
+        .show(ctx, entries.get(selected).is_some(), |ui| {
+            for (index, entry) in entries.iter().enumerate() {
+                let label = format!("{} · {} · {}", entry.name, zip_entry_size(entry.size), entry.format.to_uppercase());
+                let response = ui_kit::list_picker(ui, &format!("open_zip:{index}"), &label, selected == index);
+                crate::scenario::publish_handle(&format!("open_zip:{index}"), response.rect.center());
+                if response.clicked() {
+                    selected = index;
+                }
+            }
+        });
+    match action {
+        ui_kit::Action::Ok => {
+            if let Some(entry) = entries.get(selected) {
+                request.options.insert("entry".into(), json!(entry.name));
+                if let Err(e) = begin_request(app, request) {
+                    app.set_status(e, true);
+                }
+            }
+        }
+        ui_kit::Action::None if !closed => app.file_load.zip_pick = Some((request, entries, selected)),
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn open_zip_picker_lists_entries() {
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let bytes = solidcraft_engine::io::safe_zip::write(&[("one.step", b"STEP"), ("two.stl", b"STL")]).unwrap();
+        let entries = solidcraft_engine::io::open_zip::read(&bytes).unwrap();
+        app.file_load.zip_pick = Some((Request::new("parts.zip", Kind::Open), entries, 0));
+        let ctx = crate::fonts::test_context();
+        ctx.run_ui(Default::default(), |ui| show_zip(&mut app, ui.ctx())).drop_without_applying_deltas();
+        assert!(crate::scenario::handle_at("open_zip:0").is_some());
+        assert!(crate::scenario::handle_at("open_zip:1").is_some());
+        assert_eq!(super::zip_entry_size(4), "4 B");
+        assert_eq!(super::zip_entry_size(1536), "1.5 KB");
+        assert_eq!(super::zip_entry_size(3 * 1024 * 1024), "3.0 MB");
+    }
     use super::*;
 
     /// A board picked in a design that is no longer the one being worked in is refused, and a
