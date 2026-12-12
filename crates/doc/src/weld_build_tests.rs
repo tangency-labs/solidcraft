@@ -2063,6 +2063,36 @@ fn a_spot_from_one_click_on_the_top_sheet_builds_from_its_record() {
     same_moved(&build(false), &build(true), "spot from one click");
 }
 
+/// A click more on the top sheet: the spot it adds, built alone, with the beads built before, is
+/// the weld built whole ([`super::spots_added`]); a click on another sheet, a changed earlier
+/// click or another size builds the whole weld again.
+#[test]
+fn a_spot_clicked_after_others_is_built_alone() {
+    let [lower, upper] = sheets(false);
+    let parts: &[(&str, &Body)] = &[("lower", &lower), ("upper", &upper)];
+    let top = face_at(&upper, UP, [0.0, 0.0, 2.5]);
+    let click = |x: f64| face("upper", top, [x, 3.0, 2.5]);
+    let spot = |clicks: Vec<WeldPick>, d: f64| saved("spot", &[("d", d)], vec![("point", clicks)], |_| ());
+    let before = spot(vec![click(-8.0)], 5.0);
+    let now = spot(vec![click(-8.0), click(2.0), click(9.0)], 5.0);
+    let alone = super::spots_added(&before, &now).expect("two spots added");
+    assert_eq!(alone.picks["point"], now.picks["point"][1..]);
+    let mut pieces = built(&before, parts);
+    pieces.extend(built(&alone, parts));
+    let whole = built(&now, parts);
+    assert_eq!(pieces.len(), whole.len());
+    for (a, b) in pieces.iter().zip(&whole) {
+        let (va, vb) = (a.volume_at(1e-9).unwrap(), b.volume_at(1e-9).unwrap());
+        assert!((va - vb).abs() <= 1e-9 * vb.max(1.0), "{va} != {vb}");
+    }
+    let under = face_at(&lower, UP, [0.0, 0.0, 0.0]);
+    let elsewhere = spot(vec![click(-8.0), face("lower", under, [2.0, 3.0, 0.0])], 5.0);
+    assert!(super::spots_added(&before, &elsewhere).is_none());
+    assert!(super::spots_added(&before, &spot(vec![click(-7.0), click(2.0)], 5.0)).is_none());
+    assert!(super::spots_added(&before, &spot(vec![click(-8.0), click(2.0)], 4.0)).is_none());
+    assert!(super::spots_added(&before, &before).is_none());
+}
+
 #[test]
 fn a_plug_weld_from_its_hole_s_wall_alone_builds_from_its_record() {
     let build = |there: bool| {

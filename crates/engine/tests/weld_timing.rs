@@ -562,4 +562,26 @@ fn weld_interactions_timing() {
         }
         println!("WI   spans (cold) {cold_spans}");
     }
+    // 2: the third click on curved sheets, the preview of the first two kept: only its spot built
+    let name = "2 spot curved, 3rd click, 2 kept";
+    if !std::env::var("WT_ONLY").is_ok_and(|only| !name.contains(only.as_str())) {
+        let world = open();
+        let Some(three) = spots(&world, "Sheets on a curve", 3) else {
+            println!("WI | {name} | parts, faces or joint not found |");
+            return;
+        };
+        let mut two = three.clone();
+        if let Some(points) = two.picks.get_mut("point") {
+            points.truncate(2);
+        }
+        let shown = solidcraft_engine::weld_beads::build_weld_preview_saving(&mut two, &world);
+        let last = shown.ok().map(|p| (two, world.clone(), p));
+        for pass in ["cold", "warm"] {
+            let start = Instant::now();
+            let built = solidcraft_engine::weld_beads::build_weld_preview_adding(&mut three.clone(), &world, last.as_ref());
+            let took = ms(start);
+            let outcome = built.map_or_else(|why| format!("REFUSED: {why}"), |p| format!("{} beads", p.beads.len()));
+            println!("WI | {name} | {pass} build {took:.0} | {outcome} |");
+        }
+    }
 }

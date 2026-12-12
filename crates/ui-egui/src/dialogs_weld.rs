@@ -57,6 +57,8 @@ type Slot<T> = Arc<Mutex<Option<T>>>;
 struct Jobs {
     tell: Option<(String, Slot<Option<&'static str>>)>,
     build: Option<(String, Slot<Built>)>,
+    /// The last preview shown and what it was built from: a spot clicked after it builds alone.
+    last: Option<Arc<(solidcraft_engine::doc::weld::WeldSettings, Arc<ModelState>, solidcraft_engine::weld_beads::WeldPreview)>>,
 }
 
 /// A preview worked out off the window thread.
@@ -334,6 +336,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
         let plan = if shown.is_empty() { Ok(None) } else { app.session.weld_preview_plan(&p) };
         match plan {
             Ok(Some((mut settings, world))) => {
+                let last = state.jobs.last.clone();
                 state.jobs.build = Some((
                     key,
                     off_thread(move || Built {
@@ -341,7 +344,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                         closed: solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world),
                         // (the start its From/To or intermittent lengths chose afresh is saved in
                         // the settings kept with the preview, for OK to place)
-                        beads: solidcraft_engine::weld_beads::build_weld_preview_saving(&mut settings, &world),
+                        beads: solidcraft_engine::weld_beads::build_weld_preview_adding(&mut settings, &world, last.as_deref()),
                         from: (settings, world),
                     }),
                 ));
@@ -359,6 +362,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
         if key == state.previewed {
             // OK places these beads as they are: the weld is not built a second time, which
             // would hold the window for as long as the preview took
+            state.jobs.last = built.beads.as_ref().ok().map(|preview| Arc::new((built.from.0.clone(), built.from.1.clone(), preview.clone())));
             if let Ok(preview) = &built.beads {
                 app.session.keep_weld_preview(built.from.0, &built.from.1, preview.beads.clone());
             }

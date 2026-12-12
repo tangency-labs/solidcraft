@@ -3332,6 +3332,39 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     Ok(built)
 }
 
+/// The spots the spot weld `now` adds to `before`, as a weld of those spots alone, where its beads
+/// added to `before`'s are `now`'s (weld playground: each click on a sheet built every spot
+/// again): the same weld but for more places clicked on the same top sheet after the ones it had,
+/// each spot built on its own (resistance or fusion, not a projection weld's one stack, no point
+/// fixed by a sketch, one side). `None` otherwise.
+pub fn spots_added(before: &WeldSettings, now: &WeldSettings) -> Option<WeldSettings> {
+    if now.weld_type != "spot" || !matches!(heat(now), Ok(Heat::Resistance | Heat::Fusion(_))) || now.sides_apart().is_some() {
+        return None;
+    }
+    let (old, new) = (point_picks(before), point_picks(now));
+    let top = old.first()?.body.as_ref()?;
+    let added = new.strip_prefix(old).filter(|added| !added.is_empty())?;
+    if new.iter().any(|p| p.point.is_some() || p.body.as_ref() != Some(top)) {
+        return None;
+    }
+    let rest = |s: &WeldSettings| {
+        let mut s = s.clone();
+        s.picks.remove("point");
+        s
+    };
+    if rest(before) != rest(now) {
+        return None;
+    }
+    let mut alone = now.clone();
+    alone.picks.insert("point".to_owned(), added.to_vec());
+    Some(alone)
+}
+
+/// The `point` picks of `s`.
+fn point_picks(s: &WeldSettings) -> &[WeldPick] {
+    s.picks.get("point").map_or(&[][..], Vec::as_slice)
+}
+
 /// A spot's mark under two flat sheets lying one over the other, so the weld is seen from below
 /// as well: a thin disc of diameter `d` on the lower sheet's far face, straight under `at` on face
 /// `face` of the top sheet `top`. `None` for any other stack (more sheets, a face that is not

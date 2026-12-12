@@ -191,7 +191,7 @@ pub fn build_weld_preview_noted(settings: &WeldSettings, world: &ModelState) -> 
 }
 
 /// A weld's preview ([`build_weld_preview_saving`]).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct WeldPreview {
     pub beads: Vec<Body>,
     /// The builder's notices, as text.
@@ -234,6 +234,27 @@ pub fn build_weld_preview_saving(settings: &mut WeldSettings, world: &ModelState
             beads: built.bodies,
         })
         .map_err(|e| e.to_string())
+}
+
+/// [`build_weld_preview_saving`], where `last` (a preview, the weld and the model it was built
+/// from) is this spot weld with fewer spots on this model: its beads as they are and only the
+/// spots `settings` adds built ([`solidcraft_doc::weld_build::spots_added`]), so a click builds
+/// one spot, not all of them again. A note the added spots repeat is told once.
+pub fn build_weld_preview_adding(
+    settings: &mut WeldSettings,
+    world: &Arc<ModelState>,
+    last: Option<&(WeldSettings, Arc<ModelState>, WeldPreview)>,
+) -> Result<WeldPreview, String> {
+    let reuse = last
+        .filter(|(_, model, _)| Arc::ptr_eq(model, world))
+        .and_then(|(before, _, shown)| Some((solidcraft_doc::weld_build::spots_added(before, settings)?, shown)));
+    let Some((mut alone, shown)) = reuse else {
+        return build_weld_preview_saving(settings, world);
+    };
+    let added = build_weld_preview_saving(&mut alone, world)?;
+    let mut notes = shown.notes.clone();
+    notes.extend(added.notes.into_iter().filter(|n| !shown.notes.contains(n)));
+    Ok(WeldPreview { beads: shown.beads.iter().cloned().chain(added.beads).collect(), notes, ..WeldPreview::default() })
 }
 
 /// [`build`], saving in `settings` the start it chose afresh ([`build_weld_preview_saving`]).
