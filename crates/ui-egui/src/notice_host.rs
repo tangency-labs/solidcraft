@@ -32,7 +32,7 @@ pub(crate) fn prepare(app: &mut SolveApp, ctx: &Context) {
     app.notice_frame.wheel = crate::wheel_hint::due(app, ctx).is_some();
     app.notice_frame.now_ms = crate::now_ms();
     if let Some((_, at, error)) = &app.status
-        && (*error || !app.status_is_tool_hint || crate::workspace::tool_receives_input(app))
+        && (*error || !app.status_is_tool_hint || (app.preferences.sketch_tool_hints && crate::workspace::tool_receives_input(app)))
         && app.status_sticky_at != Some(*at)
     {
         app.notice_frame.status_left = notices::status_remaining(ctx, app.status_now_ms() - at);
