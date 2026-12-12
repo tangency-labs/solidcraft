@@ -531,9 +531,9 @@ fn a_block_shells_to_its_closed_forms() {
 /// t = (10 + 10 - 18) / 2 = 1. Below it the shell builds: every face moved in by t, the
 /// cavity the block's (100 - 2t)^2 (50 - 2t) and, above it, the two inset discs' union U(10 - t)
 /// run 20 up into the bosses. The solid is the body, 100 * 100 * 50 + 20 U(10), less the
-/// cavity, with U(p) = 2 pi p^2 - (2 p^2 acos(9 / p) - 9 sqrt(p^2 - 81)) the area of two discs
+/// cavity, with U(p) = 2 pi p^2 - (2 p^2 acos(9 / p) - 18 sqrt(p^2 - 81)) the area of two discs
 /// of radius p 18 apart (the lens between them counted once; U(9) = 2 pi 81, the discs
-/// touching). U(10) = 616.5733493424383, so the body is 512331.4669868488. At t = 0.5:
+/// touching). U(10) = 616.5733493424383, so the body is 512331.4669868487. At t = 0.5:
 /// U(9.5) = 562.9804629672441 and 99^2 * 49 = 480249, so 20822.85772750386; at t = 0.999:
 /// U(9.001) = 509.05075571547144 and 98.002^2 * 48.002, so 41120.426896531324. From t = 1 (the
 /// insets touch along a line) the edge where the sides cross has no offset and the shell is

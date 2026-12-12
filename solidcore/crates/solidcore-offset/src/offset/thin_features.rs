@@ -196,11 +196,14 @@ const AXIS_PARALLEL: f64 = 1e-12;
 /// and the cylinders cross (`|r_a - r_b| < d < r_a + r_b`). The edge is a line where the two
 /// sides cross, and its offset is where the two inset cylinders, of radii `r_a - wall` and
 /// `r_b - wall` on the same axes, meet. With `(r_a - wall) + (r_b - wall) <= d` they miss each
-/// other, or touch along one line only: the edge has no offset to mate, the mitred offset this
-/// kernel makes cannot be built, and the hollow it should give changes topology there (the
-/// void splits under the bosses' shared top), which the offset does not do. Insets that cross
-/// (`wall < (r_a + r_b - d) / 2`) are left to the offset; so is a pair with an inset of no
-/// radius, which is the inset's collapse.
+/// other, or touch along one line only, read within the body's tolerance for a touch as
+/// [`dome_void`] reads one (`d` is a computed length: at the limit itself it can come out a
+/// rounding under the exact distance, which would leave the insets crossing by that rounding
+/// alone): the edge has no offset to mate, the mitred offset this kernel makes cannot be built,
+/// and the hollow it should give changes topology there (the void splits under the bosses'
+/// shared top), which the offset does not do. Insets that cross by more than the tolerance
+/// (`wall < (r_a + r_b - d - tolerance) / 2`) are left to the offset; so is a pair with an
+/// inset of no radius, which is the inset's collapse.
 ///
 /// Read only after a closed shell has been refused ([`shell_brep`]): it names the cause of a
 /// refusal, it never refuses a shell that builds. A query that fails counts as no such pair.
@@ -226,6 +229,7 @@ fn crossing_bosses_of(k: &Kernel, b: &Brep, wall: f64) -> Result<Option<(FaceId,
     if bosses.len() < 2 {
         return Ok(None);
     }
+    let tol = b.tolerance();
     // the convexity queries step off the edge on the faces, so they read a private copy
     let mut probe = b.clone_standing_for_self()?;
     let mut found: Option<(FaceId, f64)> = None;
@@ -251,7 +255,8 @@ fn crossing_bosses_of(k: &Kernel, b: &Brep, wall: f64) -> Result<Option<(FaceId,
             let d = (apart - za * za.dot(apart)).length();
             let (ia, ib) = (ra - wall, rb - wall);
             let cross = d > (ra - rb).abs() && d < ra + rb;
-            if !(cross && ia > 0.0 && ib > 0.0) || ia + ib > d {
+            // insets that cross by no more than the tolerance only touch
+            if !(cross && ia > 0.0 && ib > 0.0) || ia + ib > d + tol {
                 continue;
             }
             let mut on_a = None;
