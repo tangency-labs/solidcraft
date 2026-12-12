@@ -1487,58 +1487,143 @@ fn a_sliver_between_two_lines_on_the_same_vertices_meshes_closed() {
 #[test]
 fn a_line_run_out_of_a_face_and_back_bounds_nothing() {
     for patch in [false, true] {
-        let what = if patch { "a rational spline face" } else { "a plane face" };
-        let mut b = record(&make_box([0.0; 3], [10.0, 20.0, 30.0]).expect("box"));
-        let (spur, tip) = (b.edges.len() as u32, b.vertices.len() as u32);
-        let face = &mut b.faces[0];
-        let (plane, _) = super::surface::eval_surface(&face.surface, face.domain).expect("a plane");
-        let [[u0, u1], [v0, v1]] = face.domain;
-        let brep::Loop::Edges { edges } = &mut face.loops[0] else { panic!("edges") };
-        let (next, last) = (&edges[0], edges.last().expect("four edges"));
-        // Each use's ends in (u, v), in the loop's order.
-        let ends = |oe: &brep::OrientedEdge| {
-            let brep::Curve2::Spline { points, .. } = &oe.pcurve else { panic!("a line's pcurve") };
-            let (a, b) = (points[0], *points.last().expect("points"));
-            if oe.forward { (a, b) } else { (b, a) }
+        let what = if patch {
+            "a rational spline face"
+        } else {
+            "a plane face"
         };
-        let ((corner, after), (before, _)) = (ends(next), ends(last));
-        let corner_vertex = b.edges[next.edge as usize].vertices[usize::from(!next.forward)];
-        let out = [0, 1].map(|d| corner[d] + 0.1 * (2.0 * corner[d] - before[d] - after[d]));
-        let at = |q: [f64; 2]| {
-            let p = plane.derivs(q[0], q[1]).expect("evaluates").0;
-            [p.x, p.y, p.z]
-        };
-        let run = |forward| brep::OrientedEdge { edge: spur, forward, pcurve: straight([0.0, 1.0], corner, out) };
-        edges.splice(0..0, [run(true), run(false)]);
-        let used = |position, upper| brep::EdgeUseRef { face: 0, r#loop: 0, position, upper };
-        b.edges.push(brep::Edge {
-            curve: brep::Curve::Line { start: at(corner), end: at(out) },
-            nurbs: None,
-            interval: [0.0, 1.0],
-            vertices: [corner_vertex, tip],
-            uses: vec![used(0, false), used(1, true)],
-            ..b.edges[0].clone()
-        });
-        b.vertices.push(brep::Vertex { point: at(out), ..b.vertices[0].clone() });
-        let (du, dv) = (u1 - u0, v1 - v0);
-        let wide = [[u0 - du, u1 + du], [v0 - dv, v1 + dv]];
-        b.faces[0].domain = wide;
-        if patch {
-            on_a_patch(&mut b.faces[0], wide);
-        }
+        let (b, _, _) = box_with_retraced_line([0.1; 2], patch);
         let _ = meshes_as_the_box(&b, what);
     }
+}
+
+fn box_with_retraced_line(fraction: [f64; 2], patch: bool) -> (brep::Brep, [f64; 3], [f64; 3]) {
+    let mut b = record(&make_box([0.0; 3], [10.0, 20.0, 30.0]).expect("box"));
+    let (spur, tip) = (b.edges.len() as u32, b.vertices.len() as u32);
+    let face = &mut b.faces[0];
+    let (plane, _) = super::surface::eval_surface(&face.surface, face.domain).expect("a plane");
+    let [[u0, u1], [v0, v1]] = face.domain;
+    let brep::Loop::Edges { edges } = &mut face.loops[0] else {
+        panic!("edges")
+    };
+    let (next, last) = (&edges[0], edges.last().expect("four edges"));
+    // Each use's ends in (u, v), in the loop's order.
+    let ends = |oe: &brep::OrientedEdge| {
+        let brep::Curve2::Spline { points, .. } = &oe.pcurve else {
+            panic!("a line's pcurve")
+        };
+        let (a, b) = (points[0], *points.last().expect("points"));
+        if oe.forward { (a, b) } else { (b, a) }
+    };
+    let ((corner, after), (before, _)) = (ends(next), ends(last));
+    let corner_vertex = b.edges[next.edge as usize].vertices[usize::from(!next.forward)];
+    let out = [0, 1].map(|d| corner[d] + fraction[d] * (2.0 * corner[d] - before[d] - after[d]));
+    let at = |q: [f64; 2]| {
+        let p = plane.derivs(q[0], q[1]).expect("evaluates").0;
+        [p.x, p.y, p.z]
+    };
+    let run = |forward| brep::OrientedEdge {
+        edge: spur,
+        forward,
+        pcurve: straight([0.0, 1.0], corner, out),
+    };
+    edges.splice(0..0, [run(true), run(false)]);
+    let used = |position, upper| brep::EdgeUseRef {
+        face: 0,
+        r#loop: 0,
+        position,
+        upper,
+    };
+    b.edges.push(brep::Edge {
+        curve: brep::Curve::Line {
+            start: at(corner),
+            end: at(out),
+        },
+        nurbs: None,
+        interval: [0.0, 1.0],
+        vertices: [corner_vertex, tip],
+        uses: vec![used(0, false), used(1, true)],
+        ..b.edges[0].clone()
+    });
+    b.vertices.push(brep::Vertex {
+        point: at(out),
+        ..b.vertices[0].clone()
+    });
+    let start = at(corner);
+    let tip = at(out);
+    let (du, dv) = (u1 - u0, v1 - v0);
+    let wide = [[u0 - du, u1 + du], [v0 - dv, v1 + dv]];
+    b.faces[0].domain = wide;
+    if patch {
+        on_a_patch(&mut b.faces[0], wide);
+    }
+    (b, start, tip)
 }
 
 /// A slit inside the face that no triangle follows is missing, not outside it.
 #[test]
 fn a_slit_inside_a_face_needs_its_triangles() {
-    let fixed = |uvs: &[[f64; 2]]| uvs.iter().map(|q| Vec3::new(q[0], q[1], 0.0)).collect::<Vec<_>>();
+    let fixed = |uvs: &[[f64; 2]]| {
+        uvs.iter()
+            .map(|q| Vec3::new(q[0], q[1], 0.0))
+            .collect::<Vec<_>>()
+    };
     let square = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]];
     for (tip, follows) in [([1.0, 1.5], false), ([-1.0, -1.5], true)] {
         // The square's loop from its corner, run out to `tip` and back first.
         let uvs: Vec<[f64; 2]> = [square[0], tip].into_iter().chain(square).collect();
-        let ranges = [std::ops::Range { start: 0, end: uvs.len() }];
-        assert_eq!(super::closed_boundary(&ranges, &fixed(&uvs), &uvs, &[[0, 3, 4], [0, 4, 5]]), follows, "a slit to {tip:?}");
+        let ranges = [std::ops::Range {
+            start: 0,
+            end: uvs.len(),
+        }];
+        assert_eq!(
+            super::closed_boundary(&ranges, &fixed(&uvs), &uvs, &[[0, 3, 4], [0, 4, 5]]),
+            follows,
+            "a slit to {tip:?}"
+        );
+    }
+}
+
+/// The same run into the face is a slit, so the mesh keeps two triangles along its tip.
+#[test]
+fn an_interior_retraced_line_has_two_sides() {
+    for patch in [false, true] {
+        let what = if patch {
+            "a rational spline face"
+        } else {
+            "a plane face"
+        };
+        let (b, corner, tip) = box_with_retraced_line([-0.1, -0.17], patch);
+        let w = meshes_as_the_box(&b, what);
+        let [x, y, z] = corner;
+        let corner = P::new(x, y, z);
+        let [x, y, z] = tip;
+        let tip = P::new(x, y, z);
+        let backwards = sub(corner, tip);
+        let mut uses = 0;
+        for (tri, face) in w.triangles.iter().zip(&w.tri_face) {
+            if *face != 0 {
+                continue;
+            }
+            for at in 0..3 {
+                let a = w.positions[tri[at] as usize];
+                let b = w.positions[tri[(at + 1) % 3] as usize];
+                let other = if length(sub(a, tip)) < 1e-9 {
+                    b
+                } else if length(sub(b, tip)) < 1e-9 {
+                    a
+                } else {
+                    continue;
+                };
+                let direction = sub(other, tip);
+                if length(cross(direction, backwards)) < 1e-9 && dot(direction, backwards) > 0.0 {
+                    uses += 1;
+                }
+            }
+        }
+        assert_eq!(
+            uses, 2,
+            "{what}: both sides of the interior edge end at its tip"
+        );
     }
 }

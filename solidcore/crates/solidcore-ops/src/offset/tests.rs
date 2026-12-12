@@ -13102,3 +13102,168 @@ fn large_tray_with_small_inner_corner_round_shells() {
     let report = final_body.check(crate::CheckLevel::All).unwrap();
     assert_eq!(report.failures, 0, "{}", report.text);
 }
+
+/// Regression for #30453: offsetting a non-uniformly scaled sphere (ellipsoid) must keep it
+/// a closed, valid manifold solid so Combine -> Cut with a non-zero offset succeeds.
+#[test]
+fn offset_non_uniformly_scaled_sphere_stays_closed_solid() {
+    all_fixes();
+    let scales = [(1.0, 1.0, 2.0), (1.0, 1.5, 2.0), (2.0, 2.0, 0.5)];
+    for (sx, sy, sz) in scales {
+        let scale = [
+            [sx, 0.0, 0.0, 0.0],
+            [0.0, sy, 0.0, 0.0],
+            [0.0, 0.0, sz, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        // Analytic ellipsoid volume: (4/3) pi a b c with a = 10 sx, b = 10 sy, c = 10 sz.
+        let r = 10.0;
+        let expected_base_vol = (4.0 / 3.0) * PI * (r * sx) * (r * sy) * (r * sz);
+        for (d, round) in [(1.0, true), (1.0, false), (-1.0, true), (-1.0, false)] {
+            let s = make_sphere([0.0; 3], r).unwrap();
+            s.transform(&scale).unwrap();
+            assert!(s.is_manifold_solid().unwrap());
+            let base_vol = s.volume(1e-4).unwrap();
+            assert!(
+                (base_vol - expected_base_vol).abs() < 1e-1,
+                "scale=({sx},{sy},{sz}): base vol {base_vol} vs {expected_base_vol}"
+            );
+            let res = offset_solid(&s, d, round);
+            assert!(
+                res.is_ok(),
+                "offset_solid(scale=({sx},{sy},{sz}), d={d}, round={round}) failed: {res:?}"
+            );
+            assert!(s.is_manifold_solid().unwrap());
+            let chk = s.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(
+                chk.failures, 0,
+                "scale=({sx},{sy},{sz}), d={d}, round={round}:\n{}",
+                chk.text
+            );
+            let off_vol = s.volume(1e-4).unwrap();
+            if d > 0.0 {
+                assert!(
+                    off_vol > base_vol,
+                    "outward offset should grow volume: {off_vol} vs {base_vol}"
+                );
+            } else {
+                assert!(
+                    off_vol < base_vol && off_vol > 0.0,
+                    "inward offset should shrink volume: {off_vol} vs {base_vol}"
+                );
+            }
+        }
+    }
+
+    // End-to-end #30453 scenario: Combine -> Cut a disc with an offset non-uniformly scaled sphere.
+    let scale_z2 = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 2.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let disc = make_cylinder([0.0, 0.0, -5.0], 25.0, 10.0).unwrap();
+    let disc_vol = disc.volume(1e-4).unwrap();
+    let tool = make_sphere([0.0; 3], 10.0).unwrap();
+    tool.transform(&scale_z2).unwrap();
+    offset_solid(&tool, 1.0, true).unwrap();
+    let cut = crate::boolean::boolean(disc, tool, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    assert!(cut.is_manifold_solid().unwrap());
+    let chk = cut.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(chk.failures, 0, "Combine Cut check:\n{}", chk.text);
+    let cut_vol = cut.volume(1e-4).unwrap();
+    assert!(
+        cut_vol > 0.0 && cut_vol < disc_vol,
+        "cut volume {cut_vol} should be strictly between 0 and disc volume {disc_vol}"
+    );
+}
+
+/// #30902: a planar rectangle sheet built with `Line::from_points` edges (whose lazy NURB is
+/// unmaterialised) must thicken into a valid 10 x 20 x 2 closed manifold solid (400 mm³) on both
+/// one-sided (`+2`, `-2`) and symmetric (`2`) calls, matching `Line::create_line_segment`.
+#[test]
+fn one_sided_thicken_of_planar_rectangle_with_from_points_edges() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::curve::line::Line;
+    use solidcore::geom::vector3d::Point3;
+    use solidcore::primitive::api_trim_ops::create_planar_faces_with_edges;
+
+    let rectangle = |line: fn(Point3, Point3) -> Line| -> Body {
+        let corners = [[0.0, 0.0], [10.0, 0.0], [10.0, 20.0], [0.0, 20.0]];
+        let point = |i: usize| Point3::new(corners[i % 4][0], corners[i % 4][1], 0.0);
+        let edges: Vec<Curve> = (0..4)
+            .map(|i| Curve::from(line(point(i), point(i + 1))))
+            .collect();
+        let (mut brep, _) = run("rectangle", |k| {
+            create_planar_faces_with_edges(k, &edges).map(Some)
+        })
+        .unwrap()
+        .unwrap();
+        brep.refresh_cached_topology();
+        Body::new(brep)
+    };
+
+    let from_points: fn(Point3, Point3) -> Line = |a, b| Line::from_points(a, b, 3);
+    let line_segment: fn(Point3, Point3) -> Line =
+        |a, b| Line::create_line_segment(3, a, b, None).unwrap();
+
+    for fixes_on in [false, true] {
+        if fixes_on {
+            all_fixes();
+        } else {
+            session::set_thread_fixes(std::iter::empty::<&str>()).unwrap();
+        }
+        for (name, ctor) in [
+            ("Line::from_points", from_points),
+            ("Line::create_line_segment", line_segment),
+        ] {
+            let sheet = rectangle(ctor);
+            assert!(
+                sheet.check(crate::CheckLevel::All).unwrap().is_valid(),
+                "{name} (fixes={fixes_on}): input sheet must be valid"
+            );
+            for (thickness, symmetric, expected_z) in [
+                (2.0, false, (0.0, 2.0)),
+                (-2.0, false, (-2.0, 0.0)),
+                (2.0, true, (-1.0, 1.0)),
+            ] {
+                let body = rectangle(ctor);
+                thicken(&body, thickness, symmetric).unwrap_or_else(|e| {
+                    panic!("{name} (fixes={fixes_on}): thicken({thickness}, {symmetric}) failed: {e:?}")
+                });
+                assert!(
+                    body.is_manifold_solid().unwrap(),
+                    "{name}: thicken({thickness}, {symmetric}) not manifold solid"
+                );
+                let chk = body.check(crate::CheckLevel::All).unwrap();
+                assert_eq!(
+                    chk.failures, 0,
+                    "{name}: thicken({thickness}, {symmetric}) check failed:\n{}",
+                    chk.text
+                );
+                assert_eq!(
+                    body.counts().unwrap(),
+                    [6, 12, 8],
+                    "{name}: thicken({thickness}, {symmetric}) slab topology counts"
+                );
+                let vol = body.volume(1e-9).unwrap();
+                assert!(
+                    rel(vol, 400.0) < 1e-9,
+                    "{name}: thicken({thickness}, {symmetric}) volume {vol} vs 400.0"
+                );
+                let (lo, hi) = body.bounds().unwrap();
+                assert!(
+                    (lo[0] - 0.0).abs() < 1e-9
+                        && (hi[0] - 10.0).abs() < 1e-9
+                        && (lo[1] - 0.0).abs() < 1e-9
+                        && (hi[1] - 20.0).abs() < 1e-9
+                        && (lo[2] - expected_z.0).abs() < 1e-9
+                        && (hi[2] - expected_z.1).abs() < 1e-9,
+                    "{name}: thicken({thickness}, {symmetric}) bounds ({lo:?}, {hi:?}) vs z={expected_z:?}"
+                );
+            }
+        }
+    }
+}

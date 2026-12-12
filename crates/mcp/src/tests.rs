@@ -5993,6 +5993,14 @@ fn compact_output_follows_the_apps_preference() {
     assert!(inspect_design_is_compact(&mut s));
 }
 
+/// #30774: `--compact` holds for a call made before anything is listed.
+#[test]
+fn command_line_options_hold_before_the_first_listing() {
+    let compact = crate::Options { compact: true, ..Default::default() };
+    let mut s = server().with_options(compact);
+    assert!(s.listed_options().compact);
+}
+
 /// #3704: a fake desktop app that records the app-management methods it is asked.
 struct AppTools {
     calls: Vec<(String, Value)>,

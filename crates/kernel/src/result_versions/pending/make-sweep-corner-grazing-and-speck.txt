@@ -1,0 +1,1 @@
+make: mitred 3D sweep corners after arcs keep building across diameters via boolean spur/speck/split-vertex fixes (#30355)
