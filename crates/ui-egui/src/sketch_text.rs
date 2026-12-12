@@ -125,6 +125,13 @@ pub(crate) fn one_letter() -> bool {
     ONE_LETTER.with(std::cell::Cell::get)
 }
 
+/// The profiles a pointer on profile `index` of `sketch` stands for as one text: [`text_profiles`],
+/// unless Shift is held (it picks one letter). A click picks them and the hover lights them, so
+/// the two cannot drift apart.
+pub(crate) fn whole_text(s: &solidcraft_engine::Session, sketch: u64, index: usize) -> Option<Vec<usize>> {
+    if one_letter() { None } else { text_profiles(s, sketch, index) }
+}
+
 /// A text is picked whole: the profiles of its letters when profile `index` of `sketch` is a
 /// letter of one text (none when it is bounded by other geometry alone, or by two texts). A
 /// letter that other geometry crosses (a face's projected edge the text runs over) is cut into
@@ -1632,6 +1639,54 @@ mod tests {
         h.step(&json!({"click":{"sketch":[at.x,at.y]}})).unwrap();
         h.frames(2);
         assert_eq!(h.app.session.selection.len(), 2);
+    }
+
+    /// The start of every line the hover highlight draws in the profile-outline colour.
+    fn hover_points(h: &Harness) -> Vec<(f64, f64)> {
+        let scene = crate::viewport::build_highlight(&h.app).merged();
+        let hover = crate::viewport::c4(solidcraft_theme::Tokens::get().hover_profile_edge);
+        let float = |line: &[u8], at: usize| line.get(at..at + 4).and_then(|b| b.try_into().ok()).map_or(0.0, |b| f64::from(f32::from_le_bytes(b)));
+        [&scene.overlay, &scene.lines]
+            .into_iter()
+            .flat_map(|bytes| bytes.as_chunks::<{ crate::gpu::LINE_SIZE }>().0.iter())
+            .filter(|line| {
+                let index = line.get(24..28).and_then(|b| b.try_into().ok()).map_or(0, u32::from_le_bytes);
+                scene.palette.get(crate::gpu::PaletteIndex(index)) == Some(hover)
+            })
+            .map(|line| (float(line, 0), float(line, 4)))
+            .collect()
+    }
+
+    /// Hovering a letter of a sketch text lights the whole text, as a click picks it, and no other
+    /// text: the second "IO", 20 mm above, lights alone when it is hovered.
+    #[test]
+    fn hovering_a_letter_lights_the_whole_text_and_no_other() {
+        let (mut h, sid, i, ring, _) = letters();
+        // The first text's I and O ring, read before the second text changes the profile list.
+        let state = h.app.session.world_state().unwrap();
+        let profiles = &state.sketch(sid).unwrap().profiles;
+        let (ring_at, i_at) = (profiles[ring].centroid, profiles[i].centroid);
+        h.app.run("sketch.text", json!({"text":"IO","at":[0,20],"height":10})).unwrap();
+        h.app.session.selection.clear();
+        h.app.cam.distance = 90.0;
+        h.frames(3);
+        // A point of the lit outlines near `x`, in the first text (y under 15) or the second.
+        let lit = |points: &[(f64, f64)], x: f64, second: bool| points.iter().any(|&(px, py)| (px - x).abs() < 3.0 && (py > 15.0) == second);
+        // Hover the I of the first text: its O's ring lights too, the second text stays dark.
+        let [px, py] = h.at(&json!({"sketch":[i_at.x, i_at.y]})).unwrap();
+        h.step(&json!({"move":[px, py]})).unwrap();
+        h.frames(2);
+        let points = hover_points(&h);
+        assert!(lit(&points, i_at.x, false), "the hovered letter is lit: {points:?}");
+        assert!(lit(&points, ring_at.x, false), "the other letter of the hovered text is lit: {points:?}");
+        assert!(!points.iter().any(|&(_, y)| y > 15.0), "the other text stays dark: {points:?}");
+        // Hover the second text's I: only that text lights.
+        let [px, py] = h.at(&json!({"sketch":[i_at.x, i_at.y + 20.0]})).unwrap();
+        h.step(&json!({"move":[px, py]})).unwrap();
+        h.frames(2);
+        let points = hover_points(&h);
+        assert!(lit(&points, i_at.x, true) && lit(&points, ring_at.x, true), "the second text lights whole: {points:?}");
+        assert!(!points.iter().any(|&(_, y)| y < 15.0), "the first text stays dark: {points:?}");
     }
 
     /// The style of text `link` in the active sketch.
