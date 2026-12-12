@@ -366,11 +366,34 @@ fn tangent(a: &Analytic, b: &Analytic) -> bool {
 /// Whether planes `a` and `b` are one plane within `tol` (mm) everywhere inside `region` (the
 /// body's box), either normal's sense: [`same_surface`]'s plane test, which measures every corner
 /// of the box against both planes and counts its rounding, so two planes a little tilted are two
-/// over a large body however close they are at one point, and the test doesn't grow with their
-/// distance from the origin. A plane [`same_surface`] refuses (a zero normal, a number not
-/// finite) is one plane with no other.
+/// over a large body however close they are at one point. Each plane's point is first moved to
+/// its point nearest the box's middle ([`at_box`]): the test's rounding grows with the distance
+/// from a plane's point to the box, and a plane may come given by a point far from the body
+/// (the foot of the world origin). A plane [`same_surface`] refuses (a zero normal, a number
+/// not finite) is one plane with no other.
 fn same_plane(a: &Analytic, b: &Analytic, tol: f64, region: &Extent3d) -> bool {
-    matches!(same_surface(a, b, tol, region), Ok(true))
+    matches!(
+        same_surface(&at_box(a, region), &at_box(b, region), tol, region),
+        Ok(true)
+    )
+}
+
+/// Plane `a` given by its point nearest the middle of `region`; any other surface, and a plane
+/// with no direction, as it is.
+fn at_box(a: &Analytic, region: &Extent3d) -> Analytic {
+    match *a {
+        Analytic::Plane { point, normal } => match unit(normal) {
+            Some(n) => {
+                let mid = region.mid();
+                Analytic::Plane {
+                    point: mid - n * (mid - point).dot(n),
+                    normal,
+                }
+            }
+            None => *a,
+        },
+        _ => *a,
+    }
 }
 
 /// Whether surface `k` of `surfaces` is a full-round end: a cylinder tangent to two parallel
@@ -569,7 +592,10 @@ fn across_the_pull(
 ///
 /// [`SolidError::InvalidInput`] for a pull with no direction, a number that is not finite, or
 /// a negative size or distance from the plane; a cancelled call, and those of the kernel's
-/// proved normal-angle interval ([`normal_angle_interval`]) and of the faces' edges.
+/// proved normal-angle interval ([`normal_angle_interval`]), of the body's box
+/// ([`brep_bounding_box`]) and of the faces' edges, other than where the kernel finds no
+/// answer about the geometry (then the fact reads as none: for the box, no face has a plane
+/// id).
 pub fn faces_on_side(
     k: &mut Kernel,
     b: &mut Brep,
@@ -813,16 +839,27 @@ mod tests {
             tol,
             &around([0.0, 0.0, 1e6], 10.0)
         ));
-        // two planes through one point, 5e-7 rad apart: within 1e-4 mm of each other over a box
-        // 20 mm across, but 5e-4 mm apart at the corners of a box 2 m across, so two planes there
+        // two planes through one point, 5e-7 rad apart: 5e-4 mm apart at the corners of a box
+        // 2 m across, so one plane at a tolerance just above that and two just below it; over a
+        // box 20 mm across they are 5e-6 mm apart
         let tilted = plane([5e-7, 0.0, 1.0], [0.0, 0.0, 6.0]);
         let level = plane([0.0, 0.0, 1.0], [0.0, 0.0, 6.0]);
-        assert!(same_plane(&level, &tilted, 1e-4, &small));
+        let wide = around([0.0, 0.0, 6.0], 1000.0);
+        assert!(same_plane(&level, &tilted, 5.1e-4, &wide));
+        assert!(!same_plane(&level, &tilted, 4.9e-4, &wide));
+        assert!(same_plane(&level, &tilted, 5.1e-6, &small));
+        assert!(!same_plane(&level, &tilted, 4.9e-6, &small));
+        // one plane given by two points a billion millimetres from a box 20 mm across, as the
+        // foot of the world origin can be: still one plane at a tolerance of 1e-6 mm, which the
+        // rounding of those far points alone (about 6e-6 mm) would spend; 2e-6 mm apart is two
+        let foot = plane([0.0, 0.0, 1.0], [-1e9, 0.0, 6.0]);
+        let other = plane([0.0, 0.0, 1.0], [0.0, 1e9, 6.0]);
+        assert!(same_plane(&foot, &other, 1e-6, &small));
         assert!(!same_plane(
-            &level,
-            &tilted,
-            1e-4,
-            &around([0.0, 0.0, 6.0], 1000.0)
+            &foot,
+            &plane([0.0, 0.0, 1.0], [0.0, 1e9, 6.000_002]),
+            1e-6,
+            &small
         ));
     }
 
