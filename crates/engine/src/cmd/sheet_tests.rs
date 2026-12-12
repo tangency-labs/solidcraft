@@ -14160,11 +14160,18 @@ fn old_single_flange_panel_attachment_reopens_only_on_its_verified_cap() {
     assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "legacy sketch should rebuild");
     let id = s.doc.find_feature("Legacy").unwrap().id;
     assert_eq!(s.model.state().sketch(id).unwrap().plane, reopened.model.state().sketch(id).unwrap().plane);
+    assert!(matches!(reopened.doc.sketch_face_attachment(id, &reopened.model), solidcraft_doc::FaceAttachmentStatus::Legacy { plane: Some(_) }));
+    // Saving and reopening must keep the recovered frame and attachment status.
+    let saved = Session::new(solidcraft_doc::Document::from_json(&reopened.doc.to_json()).unwrap());
+    assert!(saved.model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(reopened.model.state().sketch(id).unwrap().plane, saved.model.state().sketch(id).unwrap().plane);
+    assert!(matches!(saved.doc.sketch_face_attachment(id, &saved.model), solidcraft_doc::FaceAttachmentStatus::Legacy { plane: Some(_) }));
     // The same feature number is insufficient when the saved point is no longer on its cap.
     let sketch = old["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Legacy").unwrap();
     sketch["plane"]["at"] = json!([500, 500, 500]);
     let lost = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
     assert!(lost.model.results.iter().any(|r| r.error.as_ref().is_some_and(|e| e.to_string().contains("lost face attachment"))));
+    assert!(matches!(lost.doc.sketch_face_attachment(id, &lost.model), solidcraft_doc::FaceAttachmentStatus::Lost { .. }));
 }
 
 /// A Join operation does not bridge empty space between a tab and a sheet panel.
