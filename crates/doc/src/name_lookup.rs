@@ -3450,7 +3450,9 @@ mod tests {
         assert!(!hit.on_point);
         // A face of another feature under the pick is not the numbered feature's face.
         let saved = naming::names(&body);
-        let mut other_names = Names { faces: saved.faces.clone(), info: saved.info.clone() };
+        let mut other_names = Names::default();
+        other_names.faces = saved.faces.clone();
+        other_names.info = saved.info.clone();
         Arc::make_mut(&mut other_names.faces)[plus_x] = "F3:face:50".into();
         let mut other = body.clone();
         other.names = NameCell::saved(Arc::new(other_names), None);
