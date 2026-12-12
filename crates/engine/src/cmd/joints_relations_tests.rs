@@ -1207,24 +1207,105 @@ fn concentric_accepts_semicircular_slot_arc_and_half_cylinder() {
     assert!(s.doc.assembly.joints.is_empty());
 
     // Exact circular arc edge on a standalone torus (no adjacent cylinder/cone): Concentric keeps
-    // a persistent exact-edge Axis origin instead of degrading to a static Point.
-    let mut s = Session::default();
-    run(&mut s, "component.create", json!({"name": "Pegboard"}));
-    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [0, 0, 20]}));
-    run(&mut s, "solid.cylinder", json!({"base": [30, 30, 19], "axis": [0, 0, 1], "radius": 4, "height": 7, "operation": "cut"}));
-    run(&mut s, "component.activate", json!({"component": "root"}));
-    let peg = occ(&s, "Pegboard");
-    run(&mut s, "occurrence.ground", json!({"occurrence": peg, "grounded": true}));
-    run(&mut s, "component.create", json!({"name": "Ring"}));
-    run(&mut s, "solid.torus", json!({"center": [80, 50, 0], "axis": [0, 0, 1], "major": 10, "minor": 3, "operation": "new"}));
-    // Cut the torus in half at z = 0 so it has an exact circular edge on the plane z = 0 bounded
-    // only by the torus and the planar cut face (no cylinder or cone).
-    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [60, 30, -10], "operation": "cut"}));
-    run(&mut s, "component.activate", json!({"component": "root"}));
-    let r = constrain(&mut s, "concentric", peg_hole, json!({"occurrence": "Ring", "circle": [80, 50, 0], "z": [0, 0, -1]}), json!({}));
+    // a persistent exact-edge Axis origin instead of degrading to a static Point, preserves explicit
+    // `x`, and Insert accepts it while still rejecting datum axes.
+    let make_ring_assembly = || {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Pegboard"}));
+        run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [0, 0, 20]}));
+        run(&mut s, "solid.cylinder", json!({"base": [30, 30, 19], "axis": [0, 0, 1], "radius": 4, "height": 7, "operation": "cut"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let peg = occ(&s, "Pegboard");
+        run(&mut s, "occurrence.ground", json!({"occurrence": peg, "grounded": true}));
+        run(&mut s, "component.create", json!({"name": "Ring"}));
+        run(&mut s, "solid.torus", json!({"center": [80, 50, 0], "axis": [0, 0, 1], "major": 10, "minor": 3, "operation": "new"}));
+        // Cut the torus in half at z = 0 so it has an exact circular edge on the plane z = 0
+        // bounded only by the torus and the planar cut face (no cylinder or cone).
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [60, 30, -10], "operation": "cut"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        s
+    };
+
+    let mut s = make_ring_assembly();
+    let r = constrain(
+        &mut s,
+        "concentric",
+        peg_hole.clone(),
+        json!({"occurrence": "Ring", "circle": [80, 50, 0], "z": [0, 0, -1], "x": [0, 1, 0]}),
+        json!({}),
+    );
     assert!(clean(&r), "torus circular edge: {r}");
     assert_eq!(dof_of(&r, &s, "Ring"), Some(2), "{r}");
     let moved = place(&s, "Ring", Vec3::new(80.0, 50.0, 0.0));
     assert!((moved.x - 30.0).abs() < 1e-5 && (moved.y - 30.0).abs() < 1e-5, "torus axis aligned: {moved:?}");
     assert!(matches!(s.doc.assembly.joints[0].b.snap, solidcraft_doc::joints::Snap::Axis { .. }), "{:?}", s.doc.assembly.joints[0].b.snap);
+    let b_frame = solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &s.doc.assembly.joints[0].b).unwrap();
+    let bx = Vec3::new(b_frame[0][0], b_frame[0][1], b_frame[0][2]);
+    assert!(bx.x.abs() < 1e-6 && (bx.y - 1.0).abs() < 1e-6 && bx.z.abs() < 1e-6, "explicit x kept: {bx:?}");
+
+    // Insert accepts the standalone circular edge (carrying its rim centre), and still rejects a datum axis.
+    let mut s = make_ring_assembly();
+    let r = constrain(&mut s, "insert", peg_hole.clone(), json!({"occurrence": "Ring", "circle": [80, 50, 0], "z": [0, 0, -1]}), json!({}));
+    assert!(clean(&r), "insert on torus circular edge: {r}");
+    assert_eq!(dof_of(&r, &s, "Ring"), Some(1), "{r}");
+    let moved = place(&s, "Ring", Vec3::new(80.0, 50.0, 0.0));
+    assert!((moved.x - 30.0).abs() < 1e-5 && (moved.y - 30.0).abs() < 1e-5 && (moved.z - 25.0).abs() < 1e-5, "insert seated: {moved:?}");
+    let e = s
+        .execute("assembly.constraint.create", &json!({"type": "insert", "a": peg_hole, "b": {"occurrence": "Ring", "axis": "Z"}}))
+        .expect_err("datum axis must still be refused by Insert")
+        .to_string();
+    assert!(e.contains("two round edges"), "{e}");
+
+    // Combine placement rejects a rim-derived edge axis on a third body while allowing one on the
+    // tool/target or a body-independent datum axis.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Target"}));
+    run(&mut s, "solid.cylinder", json!({"base": [15, 15, -1], "axis": [0, 0, 1], "radius": 4, "height": 12, "operation": "cut"}));
+    run(&mut s, "solid.torus", json!({"center": [60, 15, 0], "axis": [0, 0, 1], "major": 6, "minor": 2, "operation": "new", "body_name": "Tool"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [50, 5, -5], "operation": "cut"}));
+    run(&mut s, "solid.torus", json!({"center": [120, 15, 0], "axis": [0, 0, 1], "major": 6, "minor": 2, "operation": "new", "body_name": "Third"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [110, 5, -5], "operation": "cut"}));
+    let third_err = s
+        .execute(
+            "solid.combine",
+            &json!({
+                "target": "Target",
+                "tools": ["Tool"],
+                "operation": "join",
+                "placement": [{
+                    "type": "concentric",
+                    "target": {"circle": [15, 15, 10], "z": [0, 0, 1]},
+                    "tool": {"circle": [120, 15, 0], "z": [0, 0, -1]},
+                }],
+            }),
+        )
+        .expect_err("third body edge axis must be rejected")
+        .to_string();
+    assert!(third_err.contains("Third") && third_err.contains("not on the tool body"), "{third_err}");
+    let ok_datum = s.execute(
+        "solid.combine",
+        &json!({
+            "target": "Target",
+            "tools": ["Tool"],
+            "operation": "join",
+            "placement": [{
+                "type": "concentric",
+                "target": {"axis": "Z"},
+                "tool": {"circle": [60, 15, 0], "z": [0, 0, -1]},
+            }],
+        }),
+    );
+    assert!(ok_datum.is_ok(), "datum axis + tool edge axis should succeed: {ok_datum:?}");
+
+    // Stored non-identity body offset: circular edge fallback still maps into component coordinates.
+    let mut s = make_ring_assembly();
+    let ring_comp = s.doc.components.iter().find(|c| c.name == "Ring").unwrap().id;
+    let ring_body = s.model.state().bodies.iter().find(|b| s.doc.model_body_component(b) == ring_comp).unwrap().name.clone();
+    let shift = solidcraft_doc::rigid(Vec3::new(20.0, -10.0, 5.0), Vec3::ZERO, Vec3::Z, 0.0);
+    s.doc_mut().body_offsets.insert(ring_body, shift);
+    s.refresh();
+    let r = constrain(&mut s, "concentric", peg_hole, json!({"occurrence": "Ring", "circle": [100, 40, 5], "z": [0, 0, -1]}), json!({}));
+    assert!(clean(&r), "offset torus circular edge: {r}");
+    let moved = place(&s, "Ring", Vec3::new(100.0, 40.0, 5.0));
+    assert!((moved.x - 30.0).abs() < 1e-5 && (moved.y - 30.0).abs() < 1e-5, "offset torus aligned: {moved:?}");
 }

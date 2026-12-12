@@ -597,4 +597,36 @@ fn concentric_between_blind_slot_arc_and_round_hole_succeeds_in_dialog() {
     let t = joints::occurrence_world(&app.session.doc, lower_occ);
     let aligned = solidcraft_engine::doc::apply_point(&t, Vec3::new(80.0, 50.0, 6.0));
     assert!((aligned.x - 30.0).abs() < 1e-5 && (aligned.y - 30.0).abs() < 1e-5, "{aligned:?}");
+
+    // Straight-edge midpoint offered from a vertical face keeps picked_snap's +Z in Constrain
+    // (face_tied only applies to circle-centre picks).
+    let mut app_mid = plate_and_block();
+    app_mid.start("assembly.constraint.create");
+    let mut d = app_mid.dialog.take().unwrap();
+    let mid_sel = Sel::Vertex { body: "Plate:1".into(), point: Vec3::new(100.0, 20.0, 5.0) };
+    d.inputs[0].items.push(mid_sel.clone());
+    d.inputs[0].from_face.push((
+        mid_sel.clone(),
+        solidcraft_engine::snap::SnapKind::Middle,
+        solidcraft_engine::snap::SnapSource {
+            face: Some(Vec3::new(100.0, 20.0, 5.0)),
+            normal: Some(Vec3::X),
+            edge: Some(Vec3::new(100.0, 20.0, 5.0)),
+        },
+    ));
+    let other_face = face(&app_mid, Vec3::new(10.0, 20.0, 10.0));
+    d.inputs[1].items.push(other_face);
+    let [(s0, snap0), _] = picks(&app_mid, &d.inputs).expect("midpoint pick resolves");
+    assert_eq!(s0, mid_sel);
+    assert!(snap0.z.x.abs() < 1e-6 && snap0.z.y.abs() < 1e-6 && (snap0.z.z - 1.0).abs() < 1e-6, "expected +Z, got {:?}", snap0.z);
+
+    // A pointed cone picked near its apex shows its base rim (matching the engine), never the apex.
+    let mut cone_s = solidcraft_engine_app::session();
+    cone_s.execute("solid.cone", &json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 10, "top_radius": 0, "height": 20})).unwrap();
+    let st = cone_s.model.state();
+    let b = &st.bodies[0];
+    let cone_idx = (0..b.body.face_count()).find(|&f| solidcraft_engine::kernel::cone_face(&b.body, f).is_some()).expect("cone face");
+    let near_tip = Sel::Face { body: b.name.clone(), index: cone_idx, point: Vec3::new(1.0, 0.0, 18.0) };
+    let snap = crate::dialogs_assembly::snap_of(&cone_s, &near_tip).expect("cone snap");
+    assert!(snap.at.z.abs() < 1e-5, "pointed cone snap must lie on base rim z=0, got {:?}", snap.at);
 }

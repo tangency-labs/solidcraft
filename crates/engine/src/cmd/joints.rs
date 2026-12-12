@@ -1600,6 +1600,10 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
             return Ok(kept);
         }
         // The turn the point gave, kept.
+        let explicit_x = match &o.snap {
+            Snap::CircleCenter { x, .. } => x.clone(),
+            _ => None,
+        };
         let point = Snap::Point { point: at, z: Some(z), x: None };
         let px = joints::resolve_origin(&s.doc, &st, &JointOrigin::new(occurrence, point.clone())).ok().map(|m| Vec3::new(m[0][0], m[0][1], m[0][2]));
         let turn = |snap: Snap| match (snap, px) {
@@ -1624,7 +1628,8 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
                 .filter(|o| same_frame(s, o, at, z, true))
                 .or_else(|| by_centres.into_iter().find(|o| same_frame(s, o, at, z, true)))
                 .or_else(|| {
-                    let snap = joints::round_edge_axis_at(&s.doc, &st, component, at, Some(z))?;
+                    let Snap::Axis { axis, pick, .. } = joints::round_edge_axis_at(&s.doc, &st, component, at, Some(z))? else { return None };
+                    let snap = Snap::Axis { axis, pick, x: explicit_x.clone().or_else(|| px.map(XRef::Dir)) };
                     settle(s, JointOrigin::new(occurrence, snap), v, cmd).ok().filter(|o| same_frame(s, o, at, z, true))
                 });
             if let Some(found) = coaxial {
@@ -1651,8 +1656,8 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
                 return Err(e);
             }
             if allow_opposite_circle_axis
-                && let Some(snap) = joints::round_edge_axis_at(&s.doc, &st, component, local(world), None)
-                && let Ok(settled) = settle(s, JointOrigin::new(occurrence, snap), v, cmd)
+                && let Some(Snap::Axis { axis, pick, .. }) = joints::round_edge_axis_at(&s.doc, &st, component, local(world), None)
+                && let Ok(settled) = settle(s, JointOrigin::new(occurrence, Snap::Axis { axis, pick, x: x.clone() }), v, cmd)
             {
                 return Ok(settled);
             }
