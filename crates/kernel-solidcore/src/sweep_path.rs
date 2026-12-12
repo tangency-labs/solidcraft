@@ -21,11 +21,9 @@ const SEG_SAMPLES: usize = 12;
 
 pub use solidcraft_kernel_api::{RailFit, SweepOrientation};
 
-/// Sweep options beyond following the path. `twist` turns the profile about the path by that
-/// many radians over the path's length (right hand about the direction of travel, in proportion
-/// to the length run); `scale` is the profile's size at the end, reached linearly along the
-/// path's length, about the path's start point. The default (perpendicular, no twist, scale 1,
-/// no rails) is a plain sweep.
+/// The sweep options (orientation, twist, end scale, guide rails): kernel-api's
+/// [`solidcraft_kernel_api::SweepOptions`], with its limits and [`SweepControl::check`], under the
+/// name the adapter's sweeps have always taken.
 ///
 /// `rails` are guide rails, as polylines from the end nearest the profile. Each station of the
 /// path is square to it; a rail meets the station's plane at one point. With one rail, the
@@ -35,69 +33,7 @@ pub use solidcraft_kernel_api::{RailFit, SweepOrientation};
 /// with the first rail, turns with the line between them and scales (stretches) with their
 /// distance apart. Rails decide the profile's turn and size, so they take the default
 /// orientation, no twist and scale 1, and a path without sharp corners.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SweepControl {
-    pub orientation: SweepOrientation,
-    pub twist: f64,
-    pub scale: f64,
-    pub rails: Vec<Vec<Vec3>>,
-    pub rail_fit: RailFit,
-}
-
-impl Default for SweepControl {
-    fn default() -> Self {
-        SweepControl { orientation: SweepOrientation::Perpendicular, twist: 0.0, scale: 1.0, rails: Vec::new(), rail_fit: RailFit::Scale }
-    }
-}
-
-impl SweepControl {
-    /// The most twist accepted: four turns (radians).
-    pub const MAX_TWIST: f64 = 4.0 * std::f64::consts::TAU;
-    /// The smallest end scale accepted.
-    pub const MIN_SCALE: f64 = 0.01;
-    /// The largest end scale accepted.
-    pub const MAX_SCALE: f64 = 100.0;
-
-    /// A plain sweep: the options change nothing.
-    pub fn is_default(&self) -> bool {
-        *self == SweepControl::default()
-    }
-
-    /// Whether the profile changes along the path (it twists, scales or follows rails).
-    pub(crate) fn varies(&self) -> bool {
-        self.twist != 0.0 || self.scale != 1.0 || !self.rails.is_empty()
-    }
-
-    /// Refuses options out of range: a twist beyond [`Self::MAX_TWIST`], a scale outside
-    /// [`Self::MIN_SCALE`]…[`Self::MAX_SCALE`], a direction that is not finite or has no length,
-    /// more than two rails, a rail that is not 2…100000 finite points, and rails with any other
-    /// orientation, a twist or an end scale.
-    pub fn check(&self) -> Result<()> {
-        if !(self.twist.is_finite() && self.twist.abs() <= Self::MAX_TWIST) {
-            return Err(KernelError::Invalid("the sweep twist must be within four turns (1440 deg)".into()));
-        }
-        if !(self.scale.is_finite() && (Self::MIN_SCALE..=Self::MAX_SCALE).contains(&self.scale)) {
-            return Err(KernelError::Invalid("the sweep end scale must be between 0.01 and 100".into()));
-        }
-        if let SweepOrientation::Direction(d) = self.orientation
-            && !(d.is_finite() && d.len() > 1e-9 && d.len() < 1e9)
-        {
-            return Err(KernelError::Invalid("the sweep orientation direction must be a finite, non-zero vector".into()));
-        }
-        if self.rails.len() > 2 {
-            return Err(KernelError::Invalid("a sweep takes one or two guide rails".into()));
-        }
-        for rail in &self.rails {
-            clean(rail).map_err(|_| KernelError::Invalid("a guide rail needs 2…100000 finite points along its length".into()))?;
-        }
-        if !self.rails.is_empty() && (self.orientation != SweepOrientation::Perpendicular || self.twist != 0.0 || self.scale != 1.0) {
-            return Err(KernelError::Invalid(
-                "guide rails set the profile's turn and size along the path: leave the orientation, twist and end scale at their defaults".into(),
-            ));
-        }
-        Ok(())
-    }
-}
+pub use solidcraft_kernel_api::SweepOptions as SweepControl;
 
 /// A linear map of world vectors (columns) plus the station it is centred at.
 #[derive(Clone, Copy)]
@@ -427,7 +363,7 @@ pub fn sweep_path_with(plane: &Plane, region: &Region2, path: &[Vec3], ctl: &Swe
 /// the corners. A polyline is the path its points make, however smooth they run: a curve that
 /// reaches the kernel only as points is followed as those points.
 pub(crate) fn smlib_sweep_points(plane: &Plane, region: &Region2, path: &crate::PointPath, ctl: &SweepControl) -> Result<Body> {
-    let segs = path.segs()?;
+    let segs = crate::point_path::path_segs(path)?;
     if segs.is_empty() || segs.len() > 1000 {
         return Err(KernelError::Invalid("the path needs 1…1000 segments".into()));
     }

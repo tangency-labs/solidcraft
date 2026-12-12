@@ -842,7 +842,8 @@ impl Joint {
             .iter()
             .filter_map(|p| {
                 p.part
-                    .record()
+                    .try_record()
+                    .ok()?
                     .vertices
                     .iter()
                     .map(|v| affine::distance_along(o, self.d, v.point) - self.start)
