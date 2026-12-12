@@ -1461,6 +1461,26 @@ fn an_intermittent_fillet_all_around_is_laid_over_the_corners() {
         .collect();
     let want = [[0.0, 10.0], [30.0, 40.0]];
     assert!(along.len() == 2 && along.iter().zip(want).all(|(a, w)| (a[0] - w[0]).abs() < 1e-6 && (a[1] - w[1]).abs() < 1e-6), "{along:?}");
+
+    // a closed path has no end to start from (Weld Bead Geometry p60): the first build saves a
+    // start on the foot, built again the record keeps it; a start saved half way along the web's
+    // x = 4 side lays the first length from there
+    let parts = [("web", &web), ("base", &base)];
+    let mut here = WeldRecord { id: 1, number: 1, label: None, settings: s.clone(), symbol: None, symbol_place: None };
+    super::build_record(&mut here, &parts).unwrap_or_else(|e| panic!("{e}"));
+    let start = here.settings.picks.get("start").cloned().unwrap_or_else(|| panic!("no start saved: {:?}", here.settings.picks));
+    assert!(matches!(start.as_slice(), [one] if one.face.is_some_and(|p| (p[2] - 8.0).abs() < 1e-6)), "on the foot: {start:?}");
+    super::build_record(&mut here, &parts).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(here.settings.picks.get("start"), Some(&start), "built again");
+    let p = [4.0, 0.0, 8.0];
+    let mut mid = s.clone();
+    mid.picks.insert("start".into(), vec![face("web", face_at(&web, [1.0, 0.0, 0.0], p), p)]);
+    let built = build_weld(&mid, &parts).unwrap_or_else(|e| panic!("{e}"));
+    let first = built.notices.iter().find_map(|n| match n {
+        WeldNotice::Sections { sections, .. } => sections.first().map(|f| f.ends[0]),
+        _ => None,
+    });
+    assert!(first.is_some_and(|q| (0..3).all(|i| (q[i] - p[i]).abs() < 1e-6)), "first length from {p:?}: {first:?}");
 }
 
 /// The settings of a fillet with legs of 5 between the left face of `web` (x = -4) and the top of

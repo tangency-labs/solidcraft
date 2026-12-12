@@ -742,27 +742,95 @@ pub fn chain_stretches(
     out
 }
 
-/// The point `at` (a fraction of `chain`'s path from its start) on the path, `ends` and
-/// `lengths` as [`chain`]'s (shortcut: on the chord between the ends of the joint it falls on,
-/// curved or not; upgrade when the Weld panel shows lengths on curved joints).
-pub fn chain_point(chain: &Chain, ends: &[[[f64; 3]; 2]], lengths: &[f64], at: f64) -> [f64; 3] {
+/// Joint `i`'s points from where `chain`'s path enters it (`paths`: each joint's points from its
+/// own start, [`MeetRead::points`]) with each point's share of the way along them (0 to 1).
+fn chain_piece(paths: &[Vec<[f64; 3]>], i: usize, back: bool) -> Vec<([f64; 3], f64)> {
+    let mut points = paths.get(i).cloned().unwrap_or_default();
+    if back {
+        points.reverse();
+    }
+    let mut run = vec![0.0];
+    for w in points.windows(2) {
+        let last = run.last().copied().unwrap_or(0.0);
+        run.push(last + distance(w[0], w[1]));
+    }
+    let total = run.last().copied().unwrap_or(0.0);
+    points
+        .into_iter()
+        .zip(run)
+        .map(|(p, r)| (p, if total > 0.0 { r / total } else { 0.0 }))
+        .collect()
+}
+
+fn distance(p: [f64; 3], q: [f64; 3]) -> f64 {
+    ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
+}
+
+fn lerp(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+/// The point `at` (a fraction of `chain`'s path from its start) on the path, `paths` each
+/// joint's points from its own start ([`MeetRead::points`]; its two ends at least) and `lengths`
+/// as [`chain`]'s: on the line through the points of the joint it falls on, each joint's share
+/// of the path its exact length.
+pub fn chain_point(chain: &Chain, paths: &[Vec<[f64; 3]>], lengths: &[f64], at: f64) -> [f64; 3] {
     let mut left = at * chain.length;
     for &(i, back) in &chain.order {
-        let (Some(e), Some(&l)) = (ends.get(i), lengths.get(i)) else {
+        let Some(&l) = lengths.get(i) else {
             continue;
         };
-        let [a, b] = if back { [e[1], e[0]] } else { *e };
         if left <= l {
             let t = (left / l).clamp(0.0, 1.0);
-            return [
-                a[0] + (b[0] - a[0]) * t,
-                a[1] + (b[1] - a[1]) * t,
-                a[2] + (b[2] - a[2]) * t,
-            ];
+            let piece = chain_piece(paths, i, back);
+            for w in piece.windows(2) {
+                let ((a, ta), (b, tb)) = (w[0], w[1]);
+                if t <= tb && tb > ta {
+                    return lerp(a, b, ((t - ta) / (tb - ta)).clamp(0.0, 1.0));
+                }
+            }
+            return piece.last().map_or(chain.ends[1], |&(p, _)| p);
         }
         left -= l;
     }
     chain.ends[1]
+}
+
+/// Where on `chain`'s path the point nearest `p` lies, as a fraction of the path from its start
+/// (`paths` and `lengths` as [`chain_point`]'s): a saved point a closed path's lengths start
+/// from (#24180 W10; a closed path has no end to start from).
+pub fn chain_place(chain: &Chain, paths: &[Vec<[f64; 3]>], lengths: &[f64], p: [f64; 3]) -> f64 {
+    let (mut best, mut place, mut from) = (f64::INFINITY, 0.0, 0.0);
+    for &(i, back) in &chain.order {
+        let Some(&l) = lengths.get(i) else {
+            continue;
+        };
+        for w in chain_piece(paths, i, back).windows(2) {
+            let ((a, ta), (b, tb)) = (w[0], w[1]);
+            let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let dd = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            let s = if dd > 0.0 {
+                (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1] + (p[2] - a[2]) * d[2]) / dd)
+                    .clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let gap = distance(lerp(a, b, s), p);
+            if gap < best {
+                (best, place) = (gap, from + (ta + (tb - ta) * s) * l);
+            }
+        }
+        from += l;
+    }
+    if chain.length > 0.0 {
+        (place / chain.length).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 /// The kernel's beads for `joints` among `copies` (`refs`, their B-reps), as [`weld_among`] builds
@@ -1013,6 +1081,9 @@ pub struct MeetRead {
     /// The first joint's length along its own curve, between [`MeetRead::ends`]: where a part
     /// ends first, only the stretch the faces meet along.
     pub length: f64,
+    /// The first joint's points from its start to its end, at [`JOINT_STEPS`] equal steps of
+    /// its parameter, for placing along it ([`chain_point`], [`chain_place`]).
+    pub points: Vec<[f64; 3]>,
     /// How many joints the faces meet along: more than one where an edge meets the other face
     /// along several stretches (an opening in a plate under a web), or along several edges.
     pub joints: usize,
@@ -1109,7 +1180,8 @@ pub fn meet_read(parts: &[(&Body, &Order)], meet: &Meet) -> Result<Option<MeetRe
             .map(|(joint, _)| joint_ends(k, joint).map(|(ends, length)| JointRead { ends, length }))
             .collect();
         let read = each.and_then(|each| {
-            angle_and_middle(k, &refs, first).map(|(angle, middle)| (angle, middle, each))
+            let points = joint_points(k, first)?;
+            angle_and_middle(k, &refs, first).map(|(angle, middle)| (angle, middle, each, points))
         });
         // each joint's range where it is read at every station; one that is not adds nothing
         // (the build reads those places itself), the first joint's middle angle the range's
@@ -1128,7 +1200,7 @@ pub fn meet_read(parts: &[(&Body, &Order)], meet: &Meet) -> Result<Option<MeetRe
             Ok((r, range))
         });
         match read {
-            Ok(((angle, middle, each), range)) => {
+            Ok(((angle, middle, each, points), range)) => {
                 let Some(&JointRead { ends, length }) = each.first() else {
                     return Ok(Ok(None));
                 };
@@ -1138,6 +1210,7 @@ pub fn meet_read(parts: &[(&Body, &Order)], meet: &Meet) -> Result<Option<MeetRe
                     cut_short,
                     ends,
                     length,
+                    points,
                     joints: found.len(),
                     each,
                     range,
@@ -1165,6 +1238,28 @@ fn joint_ends(k: &Kernel, joint: &BeadJoint) -> solidcore::Result<([[f64; 3]; 2]
     let b = joint.evaluate_point(k, interval.max())?;
     let length = joint.length(k, &interval, JOINT_LENGTH_ACCURACY)?;
     Ok(([[a.x, a.y, a.z], [b.x, b.y, b.z]], length))
+}
+
+/// How many equal steps of its parameter a joint's points take ([`MeetRead::points`]).
+pub const JOINT_STEPS: usize = 64;
+
+/// The points of the kernel's joint `joint` (a [`BeadJoint::Faces`]) from its start to its end,
+/// at [`JOINT_STEPS`] equal steps of its parameter, as [`joint_ends`] reads its ends.
+fn joint_points(k: &Kernel, joint: &BeadJoint) -> solidcore::Result<Vec<[f64; 3]>> {
+    let BeadJoint::Faces { joint, .. } = joint else {
+        return Err(SolidError::invalid_input(
+            "meet_read",
+            "a joint between two parts",
+        ));
+    };
+    let interval = joint.natural_interval();
+    let (a, b) = (interval.min(), interval.max());
+    (0..=JOINT_STEPS)
+        .map(|i| {
+            let p = joint.evaluate_point(k, a + (b - a) * i as f64 / JOINT_STEPS as f64)?;
+            Ok([p.x, p.y, p.z])
+        })
+        .collect()
 }
 
 /// How far the T check's probe points stand off the joint's faces at least (mm): well inside any

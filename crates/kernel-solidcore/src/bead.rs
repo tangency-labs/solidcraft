@@ -7,7 +7,7 @@
 
 pub use solidcore_ops::bead::{
     AngleRange, BeadStop, BeadStretch, Between, Chain, CutShort, End, HoleUnder, JointRead, Meet, MeetRead, Placed, PlacedStop, Run, Size, StopCause,
-    chain, chain_point, chain_stretches, legs_and_throat, stretches,
+    chain, chain_place, chain_point, chain_stretches, legs_and_throat, stretches,
 };
 use solidcore_record::Vec3;
 

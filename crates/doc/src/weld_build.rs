@@ -1310,10 +1310,12 @@ fn fillet_side(
     // intermittent lengths, from the end of the joint the saved start's face touches (T345)
     // a From/To alone: one length at its start (the row's machinery lays it from the saved start)
     let row = row_of(s, shift, second);
-    let start = match row {
-        Some(_) => picked(s, "start", parts)?.first().map(|p| (parts[p.part].1, p.index)),
+    let saved = match row {
+        Some(_) => picked(s, "start", parts)?.into_iter().next(),
         None => None,
     };
+    // its point: where round a ring the row starts (#24180 W10)
+    let (start, start_at) = (saved.as_ref().map(|p| (parts[p.part].1, p.index)), saved.and_then(|p| p.at));
     let line = picked(s, "line", parts)?;
     // the joints picked; `as_faces`: an edge where two separate parts meet (a tube's foot on a
     // plate) as the pair of faces meeting there, which is how a joint between parts is named
@@ -1441,6 +1443,7 @@ fn fillet_side(
             spans: Vec::new(),
             row: row.clone(),
             start,
+            start_at,
             ends,
             family: Family::of_weld(&s.symbol_standard, s.quality.as_deref()),
             level,
