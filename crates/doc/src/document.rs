@@ -6349,11 +6349,12 @@ impl Feature {
     /// [`Self::body_name_slots`], given the slots this feature's evaluation left empty
     /// (`ModelState::pattern_left_out`): an Endplate Connector keeps slot `2·i` for end `i`'s
     /// plate and `2·i + 1` for its face plate, and a skipped end or a missing face plate leaves
-    /// its slots empty, so the later ends keep their names.
+    /// its slots empty, so the later ends keep their names. A Mirror of bodies keeps slot `i` for
+    /// body `i`'s copy, and a body it leaves out (its feature suppressed) leaves its slot empty.
     pub fn body_name_slots_left_out(&self, count: usize, left_out: &[usize]) -> Vec<usize> {
         let skip: std::collections::HashSet<u64> = match &self.kind {
             FeatureKind::Import { skip, .. } => skip.iter().copied().collect(),
-            FeatureKind::FrameEndPlate { .. } => left_out.iter().map(|s| *s as u64).collect(),
+            FeatureKind::FrameEndPlate { .. } | FeatureKind::Mirror { combine: false, .. } => left_out.iter().map(|s| *s as u64).collect(),
             _ => Default::default(),
         };
         (0..count.saturating_add(skip.len())).filter(|k| !skip.contains(&(*k as u64))).take(count).collect()
@@ -6380,8 +6381,9 @@ impl Feature {
         let len = slots.last().map_or(0, |s| s + 1);
         // An Endplate Connector keeps the names of trailing ends it skips for now; its redefine
         // drops removed ends' names.
-        let len =
-            if matches!(self.kind, FeatureKind::Import { .. } | FeatureKind::FrameEndPlate { .. }) { len.max(self.body_names.len()) } else { len };
+        let keeps_all = matches!(self.kind, FeatureKind::Import { .. } | FeatureKind::FrameEndPlate { .. })
+            || (matches!(self.kind, FeatureKind::Mirror { .. }) && !left_out.is_empty());
+        let len = if keeps_all { len.max(self.body_names.len()) } else { len };
         self.body_names.resize(len, String::new());
         for (slot, name) in slots.iter().zip(made) {
             if let Some(stored) = self.body_names.get_mut(*slot) {

@@ -42,6 +42,53 @@ fn a_mirrored_copy_keeps_the_material_and_appearance_of_its_body() {
     assert_eq!(s.doc.appearances.bodies.get(&copy), look);
 }
 
+/// A Mirror of two bodies still mirrors one when the feature that makes the other is suppressed,
+/// as a pattern of them does, and says which body it left out. Before, the whole Mirror failed
+/// with "unknown body". Each copy keeps its name while the other is left out, after a save and
+/// reopen, and once the feature is back. With every body's feature suppressed nothing is mirrored.
+#[test]
+fn a_mirror_of_bodies_leaves_out_a_body_whose_feature_is_suppressed() {
+    fn copies(s: &Session, mirror: u64) -> Vec<(String, i64)> {
+        let mut found: Vec<_> = s
+            .model
+            .state()
+            .bodies
+            .iter()
+            .filter(|b| b.feature == mirror)
+            .map(|b| (b.name.clone(), b.body.exact_bounds().map_or(i64::MIN, |bounds| bounds.center().y.round() as i64)))
+            .collect();
+        found.sort();
+        found
+    }
+    let both = [("A (2)".to_string(), 2), ("B (2)".to_string(), 22)];
+    for (suppressed, body, kept) in [("BoxA", "A", &both[1..]), ("BoxB", "B", &both[..1])] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [0, 0, 0], "name": "BoxA", "body_name": "A"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 4, "width": 4, "height": 4, "corner": [0, 20, 0], "operation": "new_body", "name": "BoxB", "body_name": "B"}),
+        );
+        let id = run(&mut s, "solid.mirror", json!({"bodies": ["A", "B"], "plane": "YZ", "name": "Mirror"}))["feature"].as_u64().unwrap();
+        assert_eq!(copies(&s, id), both);
+        run(&mut s, "timeline.suppress", json!({"feature": suppressed, "suppressed": true}));
+        let result = s.model.result(id).unwrap();
+        assert!(result.error.is_none(), "{suppressed}: {:?}", result.error);
+        let note = format!("`{body}` is left out: the feature that makes it is suppressed");
+        assert_eq!(result.warning.as_deref(), Some(note.as_str()));
+        assert_eq!(copies(&s, id), kept, "{suppressed} suppressed");
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(copies(&reopened, id), kept, "{suppressed} suppressed, reopened");
+        run(&mut s, "timeline.suppress", json!({"feature": suppressed, "suppressed": false}));
+        assert_eq!(copies(&s, id), both, "{suppressed} back");
+        for feature in ["BoxA", "BoxB"] {
+            run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": true}));
+        }
+        let error = s.model.result(id).unwrap().error.clone().unwrap_or_default();
+        assert!(error.contains("unknown body `A`"), "{error}");
+    }
+}
+
 /// Face paint follows the copied face identity, including another mirror and a rebuild.
 #[test]
 fn mirrored_bodies_keep_face_appearances_after_rebuild_and_reopen() {
