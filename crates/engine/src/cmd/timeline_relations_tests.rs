@@ -112,3 +112,65 @@ fn bad_features_and_depths_are_refused_by_name() {
     }
     assert!(s.execute("timeline.relations", &json!({"feature": "A", "parents": 1000, "children": 1000})).is_ok());
 }
+
+/// `order` takes true or false: anything else is refused, not read as false.
+#[test]
+fn a_non_boolean_order_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "A"}));
+    for order in [json!("true"), json!(1)] {
+        let e = s.execute("timeline.relations", &json!({"feature": "A", "order": order})).expect_err(&order.to_string()).to_string();
+        assert!(e.contains("order"), "{order}: {e}");
+    }
+    for order in [json!(true), json!(false), Value::Null] {
+        assert!(s.execute("timeline.relations", &json!({"feature": "A", "order": order})).is_ok(), "{order}");
+    }
+}
+
+/// Two sketches on XY, the second projecting a curve of the first: XY is the second's origin one
+/// level up, and stays there when two levels are asked for and the first sketch reaches it too.
+#[test]
+fn an_origin_reached_two_ways_stays_at_its_nearest_level() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "First"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let first = id(&s, "First");
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Second"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": first, "curve": "l1"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let second = id(&s, "Second");
+    for parents in [1, 2] {
+        let r = run(&mut s, "timeline.relations", json!({"feature": "Second", "parents": parents}));
+        assert_eq!(at(&r, -1), ["First"], "{r}");
+        let xy = r["origins"].as_array().and_then(|o| o.iter().find(|o| o["name"] == "XY")).unwrap_or_else(|| panic!("XY: {r}"));
+        assert_eq!(xy["level"], json!(-1), "parents {parents}: {r}");
+        assert!(xy["children"].as_array().is_some_and(|c| c.contains(&json!(second))), "{r}");
+    }
+}
+
+/// A plane on a certified face keeps its parent through the face's anchor, also without the
+/// persistent name older references carry.
+#[test]
+fn a_plane_on_an_anchored_face_without_a_name_keeps_its_parent() {
+    use solidcraft_doc::{FeatureKind, PlaneRef};
+    fn face(p: &mut PlaneRef) -> Option<&mut PlaneRef> {
+        match p {
+            PlaneRef::Face { .. } => Some(p),
+            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => face(base),
+            _ => None,
+        }
+    }
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "name": "Block"}));
+    run(&mut s, "construct.plane.offset", json!({"base": {"face": [10, 10, 20]}, "offset": 5, "name": "Shelf"}));
+    let shelf = id(&s, "Shelf");
+    let doc = std::sync::Arc::make_mut(&mut s.doc);
+    let f = doc.features.iter_mut().find(|f| f.id == shelf).expect("Shelf");
+    let FeatureKind::ConstructionPlane { plane } = &mut f.kind else { panic!("Shelf is a plane: {:?}", f.kind) };
+    let Some(PlaneRef::Face { name, anchor, .. }) = face(plane) else { panic!("on a face: {plane:?}") };
+    assert!(anchor.is_some(), "Offset Plane certifies the face it is on");
+    *name = None;
+    let r = run(&mut s, "timeline.relations", json!({"feature": "Shelf"}));
+    assert_eq!(at(&r, -1), ["Block"], "{r}");
+}

@@ -1861,7 +1861,7 @@ fn plane_items(app: &SolveApp, id: u64) -> Vec<Item> {
         Item::sep(),
         zoom_item(vec![Sel::Feature { id }], true),
         act("ui.findTimeline", "Find in Timeline", "rollback").with(json!({ "feature": id })),
-        crate::relations_view::menu_item(app, id),
+        crate::timeline::menu_rule(app, id).one(crate::relations_view::menu_item(app, id)),
     ]);
     items
 }

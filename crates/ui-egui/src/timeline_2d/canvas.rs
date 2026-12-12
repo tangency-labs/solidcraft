@@ -2149,7 +2149,8 @@ fn chip_menu_items(feature: u64, is_suppressed: bool, is_adjacent: bool, sel_cou
         Item::action("suppress", solidcraft_ui_text::tr_by_id(suppress_key), suppress_icon),
         Item::action("rollback", solidcraft_ui_text::tr_label("Roll History Marker Here"), "rollback"),
         Item::action("ui.findBrowser", solidcraft_ui_text::tr_label("Find in Browser"), "list").with(serde_json::json!({ "features": targets })),
-        crate::relations_view::menu_item_for(feature),
+        // It opens on one feature: off with the reason while the menu acts on several (#18626).
+        crate::relations_view::menu_item_for(feature).off_because((targets.len() > 1).then(|| tr!("timeline.select_one_feature").to_string())),
         Item::sep(),
         Item::action("delete", &delete_label, "delete"),
     ]);

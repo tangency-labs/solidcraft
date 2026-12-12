@@ -132,6 +132,12 @@ impl Found<'_> {
         match plane {
             PlaneRef::Origin { name } => self.origin(name),
             PlaneRef::Construction { feature, .. } => self.feature(feature.0),
+            // A certified face's anchor names the feature that made it, and may come without a
+            // persistent name; older references have only the name.
+            PlaneRef::Face { anchor: Some(anchor), name, .. } => match self.kinds.contains_key(&anchor.target.origin_feature) {
+                true => self.add(anchor.target.origin_feature, RelationKind::Face),
+                false => self.face(name.as_deref().unwrap_or(&anchor.target.name), RelationKind::Face),
+            },
             PlaneRef::Face { name: Some(name), .. } => self.face(name, RelationKind::Face),
             PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => self.plane(base, d),
             PlaneRef::ThroughPoint { base, point } => {
@@ -165,7 +171,7 @@ impl Found<'_> {
             }
             PlaneRef::AlongPath { path, .. } => self.geo(path, d),
             PlaneRef::Sketch { sketch } => self.add(sketch.0, RelationKind::Sketch),
-            PlaneRef::Face { name: None, .. } | PlaneRef::Custom { .. } | PlaneRef::Datum { .. } | PlaneRef::Placed { .. } => {}
+            PlaneRef::Face { name: None, anchor: None, .. } | PlaneRef::Custom { .. } | PlaneRef::Datum { .. } | PlaneRef::Placed { .. } => {}
         }
     }
 
@@ -216,8 +222,10 @@ impl Found<'_> {
             LinkSource::ConstructionPoint { feature } | LinkSource::ConstructionAxis { feature } | LinkSource::ConstructionPlane { feature } => {
                 self.add(*feature, RelationKind::Projection)
             }
-            // An origin plane or axis, or a component origin's, by its datum key.
-            LinkSource::Plane { name } | LinkSource::Axis { name } => match self.names.get(name.as_str()) {
+            // An origin axis, or a component origin's, by its datum key: never a feature's name.
+            LinkSource::Axis { name } => self.origin(name),
+            // An origin plane or a component origin's, by its datum key.
+            LinkSource::Plane { name } => match self.names.get(name.as_str()) {
                 Some(&id) => self.add(id, RelationKind::Projection),
                 None => self.origin(name),
             },

@@ -75,6 +75,9 @@ pub(crate) struct Graph {
 pub struct RelationsView {
     /// The feature in the centre.
     pub centre: u64,
+    /// The design it was opened on (`Session::uid`): another design's features have the same ids,
+    /// so the window closes when another design takes the window (#26058 review).
+    design: u64,
     /// The session revision the graph was read at, and when.
     read: (u64, Instant),
     pub(crate) graph: Result<Graph, String>,
@@ -161,6 +164,7 @@ impl RelationsView {
     fn new(app: &mut SolveApp, centre: u64) -> RelationsView {
         RelationsView {
             centre,
+            design: app.session.uid,
             read: (app.session.revision, Instant::now()),
             graph: read(app, centre),
             cam: None,
@@ -395,9 +399,9 @@ fn selected_features(app: &SolveApp) -> Vec<u64> {
     app.session.selection.iter().filter_map(|s| if let Sel::Feature { id } = s { Some(*id) } else { None }).collect()
 }
 
-/// How a node shows and hides in the model view: the `browser.visibility` item (a sketch by id,
-/// a construction feature or origin item by name, a feature's bodies by name), and whether it is
-/// shown now. `None` for a feature that made no bodies (a fillet changes its body's).
+/// How a node shows and hides in the model view: the `browser.visibility` item (a sketch or a
+/// construction feature by id, so a body of the same name is not taken for it; an origin item by
+/// name; a feature's bodies by name), and whether it is shown now. `None` for a feature that made no bodies (a fillet changes its body's).
 fn visibility(app: &SolveApp, key: &NodeKey) -> Option<(Vec<Value>, bool)> {
     let v = &app.session.visibility;
     match key {
@@ -406,7 +410,7 @@ fn visibility(app: &SolveApp, key: &NodeKey) -> Option<(Vec<Value>, bool)> {
             let f = app.session.doc.feature(*id)?;
             match &f.kind {
                 FeatureKind::Sketch { .. } => Some((vec![json!(id)], crate::browser::sketch_visible(app, *id))),
-                k if k.is_construction() => Some((vec![json!(f.name)], !v.hidden_origin.contains(&f.name))),
+                k if k.is_construction() => Some((vec![json!(id)], !v.hidden_origin.contains(&f.name))),
                 _ => {
                     let bodies = app.session.feature_bodies(&[*id], None);
                     if bodies.is_empty() {
@@ -437,15 +441,30 @@ fn visibility_item(app: &SolveApp, key: &NodeKey) -> Item {
             keys = g.nodes.iter().filter(|n| matches!(n.key, NodeKey::Feature(f) if selected.contains(&f))).map(|n| n.key.clone()).collect();
         }
     }
-    let items: Vec<Value> = keys.iter().filter_map(|k| visibility(app, k)).flat_map(|(items, _)| items).collect();
-    item.with(json!({ "items": items, "visible": !shown }))
+    match toggle(app, &keys) {
+        Some(params) => item.with(params),
+        None => item.with(json!({ "items": [], "visible": !shown })),
+    }
+}
+
+/// The `browser.visibility` parameters that toggle these nodes, the same for their menu and the
+/// V key: when some are shown, all are hidden; else all are shown. `None` when none of them has
+/// anything to show or hide.
+fn toggle(app: &SolveApp, keys: &[NodeKey]) -> Option<Value> {
+    let found: Vec<(Vec<Value>, bool)> = keys.iter().filter_map(|k| visibility(app, k)).collect();
+    if found.is_empty() {
+        return None;
+    }
+    let hide = found.iter().any(|(_, shown)| *shown);
+    let items: Vec<Value> = found.into_iter().flat_map(|(items, _)| items).collect();
+    Some(json!({ "items": items, "visible": !hide }))
 }
 
 /// Show/Hide (the V key) while the pointer is over the graph: the selected nodes, as their menu's
 /// Show/Hide does. When some are shown, all are hidden. `false` when the graph is not under the
 /// pointer or none of its nodes is selected: the key then acts as it does elsewhere.
 pub(crate) fn toggle_visibility(app: &mut SolveApp) -> bool {
-    let Some(view) = app.relations_view.as_ref().filter(|v| v.hovered) else { return false };
+    let Some(view) = app.relations_view.as_ref().filter(|v| v.hovered && v.design == app.session.uid) else { return false };
     let Ok(g) = &view.graph else { return false };
     let selected = selected_features(app);
     let keys: Vec<NodeKey> =
@@ -453,14 +472,11 @@ pub(crate) fn toggle_visibility(app: &mut SolveApp) -> bool {
     if keys.is_empty() {
         return false;
     }
-    let found: Vec<(Vec<Value>, bool)> = keys.iter().filter_map(|k| visibility(app, k)).collect();
-    if found.is_empty() {
+    let Some(params) = toggle(app, &keys) else {
         app.set_status(tr!(app, "ui.relations_no_bodies").to_string(), false);
         return true;
-    }
-    let hide = found.iter().any(|(_, shown)| *shown);
-    let items: Vec<Value> = found.into_iter().flat_map(|(items, _)| items).collect();
-    let _ = app.run("browser.visibility", json!({ "items": items, "visible": !hide }));
+    };
+    let _ = app.run("browser.visibility", params);
     true
 }
 
@@ -773,9 +789,20 @@ fn free_area(app: &SolveApp, ctx: &egui::Context) -> Rect {
     if free.is_positive() { free } else { content }
 }
 
+/// The window is not drawn on this frame (the Clean layout): the model view behind it takes the
+/// pointer again where it was.
+pub(crate) fn not_drawn(app: &mut SolveApp) {
+    if let Some(view) = app.relations_view.as_mut() {
+        view.window = None;
+    }
+}
+
 /// Draw the window when it is open. Called once per frame.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut view) = app.relations_view.take() else { return };
+    if view.design != app.session.uid {
+        return;
+    }
     if view.read.0 != app.session.revision {
         let since = view.read.1.elapsed();
         if since >= REFRESH {

@@ -387,3 +387,15 @@ fn catia_pan_and_zoom_on_the_model_view_leave_the_graph() {
     let after = graph(&h);
     assert_eq!((after.target, after.distance), (before.target, before.distance), "the graph stayed where it was");
 }
+
+/// Another design in the window (a tab switch swaps the session): the graph was read for the
+/// first, whose feature ids the other reuses, so it closes rather than act there (#26058 review).
+#[test]
+fn the_window_closes_when_another_design_takes_its_place() {
+    let (mut h, plate, _, _) = plate();
+    pick(&mut h, &Target::Timeline { feature: plate }, "ui.relations");
+    assert!(h.app.relations_view.is_some());
+    h.app.session.uid = h.app.session.uid.wrapping_add(1);
+    h.frames(2);
+    assert!(h.app.relations_view.is_none(), "closed on another design");
+}

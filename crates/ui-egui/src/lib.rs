@@ -6384,6 +6384,8 @@ impl SolveApp {
                 dialogs::show(self, ui.ctx());
             }
             insert_design_options::show(self, ui.ctx());
+            // The graph is not drawn here: it shuts no model input out where it was.
+            relations_view::not_drawn(self);
             return;
         }
         if !self.embedded && !self.embed_editor {

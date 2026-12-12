@@ -71,7 +71,11 @@ fn relations(s: &mut Session, p: &Value) -> Result<Value> {
     let centre = feature_id(s, p.get("feature"), cmd)?;
     let up = depth(p, "parents", cmd)?;
     let down = depth(p, "children", cmd)?;
-    let order = p.get("order").and_then(Value::as_bool).unwrap_or(false);
+    let order = match p.get("order") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(other) => return Err(bad(cmd, format!("`order` must be true or false, not {other}"))),
+    };
     let r = Relations::of(&s.doc);
     let counts = |kinds: &BTreeSet<RelationKind>| order || kinds.iter().any(|k| *k != RelationKind::Order);
     let parents_of = |id: u64| r.parents(id).filter(|(_, k)| counts(k)).map(|(p, _)| p).collect::<Vec<_>>();
@@ -124,7 +128,8 @@ fn relations(s: &mut Session, p: &Value) -> Result<Value> {
                 level: node.level - 1,
                 children: Vec::new(),
             });
-            o.level = o.level.min(node.level - 1);
+            // Reached by several paths, it stays at the nearest.
+            o.level = o.level.max(node.level - 1);
             o.children.push(node.id);
         }
     }
