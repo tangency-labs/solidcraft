@@ -1,0 +1,82 @@
+{
+  "en": {
+    "cmd.sketch.brush_shape": "Brush Shape",
+    "sketch.brush_3d.arrow": "Arrow",
+    "sketch.brush_3d.ellipse": "Ellipse",
+    "sketch.brush_3d.freehand": "Freehand",
+    "sketch.brush_3d.line": "Line",
+    "sketch.brush_3d.rectangle": "Rectangle",
+    "sketch.brush_3d.shape": "Shape",
+    "sketch.hint.brush_3d_shape": "Drag to draw the shape. Hold Shift for a square, a circle or 15° steps. Esc to finish."
+  },
+  "ar": {
+    "cmd.sketch.brush_shape": "شكل الفرشاة",
+    "sketch.brush_3d.arrow": "سهم",
+    "sketch.brush_3d.ellipse": "قطع ناقص",
+    "sketch.brush_3d.freehand": "رسم حر",
+    "sketch.brush_3d.line": "خط",
+    "sketch.brush_3d.rectangle": "مستطيل",
+    "sketch.brush_3d.shape": "الشكل",
+    "sketch.hint.brush_3d_shape": "اسحب لرسم الشكل. اضغط مع الاستمرار على Shift للحصول على مربع أو دائرة أو خطوات بزاوية 15°. اضغط Esc للإنهاء."
+  },
+  "de": {
+    "cmd.sketch.brush_shape": "Pinselform",
+    "sketch.brush_3d.arrow": "Pfeil",
+    "sketch.brush_3d.ellipse": "Ellipse",
+    "sketch.brush_3d.freehand": "Freihand",
+    "sketch.brush_3d.line": "Linie",
+    "sketch.brush_3d.rectangle": "Rechteck",
+    "sketch.brush_3d.shape": "Form",
+    "sketch.hint.brush_3d_shape": "Ziehen Sie, um die Form zu zeichnen. Halten Sie Umschalt für ein Quadrat, einen Kreis oder 15°-Schritte. Esc zum Beenden."
+  },
+  "he": {
+    "cmd.sketch.brush_shape": "צורת מברשת",
+    "sketch.brush_3d.arrow": "חץ",
+    "sketch.brush_3d.ellipse": "אליפסה",
+    "sketch.brush_3d.freehand": "ציור חופשי",
+    "sketch.brush_3d.line": "קו",
+    "sketch.brush_3d.rectangle": "מלבן",
+    "sketch.brush_3d.shape": "צורה",
+    "sketch.hint.brush_3d_shape": "גררו כדי לצייר את הצורה. החזיקו Shift לריבוע, לעיגול או לצעדים של 15°. Esc לסיום."
+  },
+  "ja": {
+    "cmd.sketch.brush_shape": "ブラシ図形",
+    "sketch.brush_3d.arrow": "矢印",
+    "sketch.brush_3d.ellipse": "楕円",
+    "sketch.brush_3d.freehand": "フリーハンド",
+    "sketch.brush_3d.line": "線",
+    "sketch.brush_3d.rectangle": "長方形",
+    "sketch.brush_3d.shape": "図形",
+    "sketch.hint.brush_3d_shape": "ドラッグして図形を描きます。Shift を押したままにすると、正方形、円、または 15° 刻みになります。Esc で終了します。"
+  },
+  "ko": {
+    "cmd.sketch.brush_shape": "브러시 도형",
+    "sketch.brush_3d.arrow": "화살표",
+    "sketch.brush_3d.ellipse": "타원",
+    "sketch.brush_3d.freehand": "자유 곡선",
+    "sketch.brush_3d.line": "선",
+    "sketch.brush_3d.rectangle": "직사각형",
+    "sketch.brush_3d.shape": "도형",
+    "sketch.hint.brush_3d_shape": "드래그하여 도형을 그립니다. Shift를 누르고 있으면 정사각형, 원 또는 15° 단위가 됩니다. Esc로 마칩니다."
+  },
+  "vi": {
+    "cmd.sketch.brush_shape": "Hình cọ",
+    "sketch.brush_3d.arrow": "Mũi tên",
+    "sketch.brush_3d.ellipse": "Hình elip",
+    "sketch.brush_3d.freehand": "Vẽ tự do",
+    "sketch.brush_3d.line": "Đường thẳng",
+    "sketch.brush_3d.rectangle": "Hình chữ nhật",
+    "sketch.brush_3d.shape": "Hình",
+    "sketch.hint.brush_3d_shape": "Kéo để vẽ hình. Giữ Shift để có hình vuông, hình tròn hoặc các bước 15°. Nhấn Esc để kết thúc."
+  },
+  "zh": {
+    "cmd.sketch.brush_shape": "画笔形状",
+    "sketch.brush_3d.arrow": "箭头",
+    "sketch.brush_3d.ellipse": "椭圆",
+    "sketch.brush_3d.freehand": "手绘",
+    "sketch.brush_3d.line": "直线",
+    "sketch.brush_3d.rectangle": "矩形",
+    "sketch.brush_3d.shape": "形状",
+    "sketch.hint.brush_3d_shape": "拖动以绘制形状。按住 Shift 可绘制正方形、圆或以 15° 为步长。按 Esc 结束。"
+  }
+}

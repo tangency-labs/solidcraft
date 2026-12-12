@@ -1041,6 +1041,9 @@ pub struct SolveApp {
     pub tool: Option<tools::Tool>,
     pub(crate) ink_color: Option<[u8; 3]>,
     pub(crate) ink_diameter: f64,
+    /// The shape the 3D Brush draws: `None` for freehand strokes. Kept while the app runs, as the
+    /// brush's colour and width are.
+    pub(crate) ink_shape: Option<solidcraft_engine::brush_shapes::BrushShape>,
     pub(crate) ink_sketches: std::collections::BTreeMap<u64, u64>,
     pub dialog: Option<dialogs::Dialog>,
     /// The joint dialogs' picked and hovered snaps ([`dialogs_assembly::picked_snap`]).
@@ -1588,6 +1591,7 @@ impl SolveApp {
             tool: None,
             ink_color: None,
             ink_diameter: solidcraft_engine::sketch::DEFAULT_INK_DIAMETER,
+            ink_shape: None,
             ink_sketches: Default::default(),
             dialog: None,
             snaps: Default::default(),
@@ -4182,6 +4186,9 @@ impl SolveApp {
             return;
         }
         if let Some(mut t) = tools::Tool::for_command(id) {
+            // Opening the brush's sketch may clear the selection: a picked face is read first.
+            let kept_face = t.kind == tools::Kind::Brush3d && t.brush.keep_face(&self.session.selection);
+            let picked = if kept_face { self.session.selection.clone() } else { Vec::new() };
             if id == brush_3d::COMMAND && self.session.active_sketch.is_none() {
                 let name = self.session.doc.unique_name("Brush");
                 if let Err(error) = self.run("sketch.create3d", json!({"name": name})) {
@@ -4273,7 +4280,12 @@ impl SolveApp {
             } else if tools::is_constraint_pick_tool(&t) && !self.session.selection.is_empty() {
                 let _ = self.session.execute("select.clear", &json!({}));
             }
+            // A face picked before the brush stays picked: the brush draws on it.
+            if kept_face && self.session.selection.is_empty() {
+                self.session.selection = picked;
+            }
             if self.session.has_selection()
+                && !kept_face
                 && (matches!(t.kind, tools::Kind::Draw(_) | tools::Kind::Brush3d) || crate::sketch_tools::is_drawing_tool(id))
             {
                 let _ = self.session.execute("select.clear", &json!({}));
@@ -4285,7 +4297,14 @@ impl SolveApp {
             sketch_tools::clear_snap();
             t.spline_degree = sketch_palette::spline_degree(self);
             self.tool = Some(t);
-            self.set_tool_hint(tools::hint(id));
+            // A shape's hint first: it names Shift, and a shape lies on a kept face anyway.
+            if id == brush_3d::COMMAND && self.ink_shape.is_some() {
+                self.set_tool_hint(tr!(self, "sketch.hint.brush_3d_shape").to_owned());
+            } else if kept_face {
+                self.set_tool_hint(tr!(self, "sketch.hint.brush_3d_face").to_owned());
+            } else {
+                self.set_tool_hint(tools::hint(id));
+            }
             return;
         }
         if let Some(mut d) = dialogs::Dialog::for_command(self, id) {
