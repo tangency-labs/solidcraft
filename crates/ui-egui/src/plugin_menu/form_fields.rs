@@ -42,19 +42,28 @@ fn show<'a>(host: &mut impl ToolBody, target: &'a str, field: &'a Field, row: Ro
 }
 
 pub(super) fn field_row(app: &SolveApp, ui: &mut egui::Ui, plugin: &Listed, field: &Field, input: &mut Input) -> (bool, bool) {
-    if let (Some((lo, hi)), Input::Number(value)) = (field.slider, &mut *input) {
-        let (_, changed) = number_slider(ui, &field.key, &field.label, &field.kind, value, lo, hi);
-        return (false, changed);
+    if !field.visible {
+        return (false, false);
     }
-    if let (Some((lo, hi)), Input::Typed(text)) = (field.slider, &mut *input)
-        && text.trim().is_empty()
-    {
-        let mut value = lo;
-        let (_, changed) = number_slider(ui, &field.key, &field.label, &field.kind, &mut value, lo, hi);
-        if changed {
-            *input = Input::Number(value);
+    if let Some((lo, hi)) = field.slider {
+        let label = if field.required { format!("{} *", field.label) } else { field.label.clone() };
+        let changed = ui
+            .add_enabled_ui(field.enabled, |ui| match &mut *input {
+                Input::Number(value) => Some(number_slider(ui, &field.key, &label, &field.kind, value, lo, hi).1),
+                Input::Typed(text) if text.trim().is_empty() => {
+                    let mut value = lo;
+                    let (_, changed) = number_slider(ui, &field.key, &label, &field.kind, &mut value, lo, hi);
+                    if changed {
+                        *input = Input::Number(value);
+                    }
+                    Some(changed)
+                }
+                _ => None,
+            })
+            .inner;
+        if let Some(changed) = changed {
+            return (false, changed);
         }
-        return (false, changed);
     }
     let images = if matches!(input, Input::Choice(_)) { images(ui, plugin, field) } else { Vec::new() };
     desktop_fields(ui, |host| describe_field(app, host, plugin, field, input, images))

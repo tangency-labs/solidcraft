@@ -5650,3 +5650,19 @@ fn entry_number_slider_commits_only_on_release() {
     let (_, typed, _) = frame(vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
     assert_eq!(typed, 37.0, "the slider's adjacent value remains editable by typing");
 }
+
+#[test]
+fn entry_number_slider_hides_conditionally_hidden_fields() {
+    let ctx = crate::fonts::test_context();
+    let app = SolveApp::new(Default::default(), Default::default());
+    let plugin = listed("slider", Vec::new());
+    let (mut field, mut input) =
+        field("randomness", &json!({"type":"number","minimum":0,"maximum":100,"default":20,"x-solidcraft-widget":"slider"}), true).unwrap();
+    field.visible = false;
+    form_frame(&ctx, |ui| {
+        let before = ui.min_rect();
+        assert_eq!(form_fields::field_row(&app, ui, &plugin, &field, &mut input), (false, false));
+        assert_eq!(ui.min_rect(), before, "a hidden slider must not allocate a row");
+    });
+    assert_eq!(input, Input::Number(20.0));
+}
