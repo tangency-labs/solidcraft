@@ -815,8 +815,10 @@ impl ContactGeometry {
     /// exact distance ([`solidcraft_kernel::body_distance`]), less the meshes' chord tolerances
     /// where it could only be measured on the meshes, so the gap is never more than the bodies'.
     /// Between bodies that pass into each other it means nothing (a distance does not tell them
-    /// from touching ones): it is asked only of placements known to be clear.
-    pub(super) fn gap(&self, frames: &[Mat], pairs: &[Overlap]) -> Result<f64> {
+    /// from touching ones): it is asked only of placements known to be clear. With `levels_kept`, of
+    /// moves that keep the levels flat parts share ([`ContactGeometry::keeps_levels`]): a gap no move
+    /// of those comes nearer than, which another may ([`FlatPair::gap`]).
+    pub(super) fn gap(&self, frames: &[Mat], pairs: &[Overlap], levels_kept: bool) -> Result<f64> {
         let mut placed: Vec<Option<solidcraft_kernel::Body>> = vec![None; self.bodies.len()];
         let mut least = f64::INFINITY;
         for pair in pairs {
@@ -826,7 +828,7 @@ impl ContactGeometry {
             };
             if let Some(met) = &pair.met
                 && let Some(flat) = self.flat_pair(pair.bodies, frames)
-                && let Some(gap) = flat.gap(met)
+                && let Some(gap) = flat.gap(met, levels_kept)
             {
                 least = least.min(gap);
                 continue;
@@ -846,6 +848,16 @@ impl ContactGeometry {
             least = least.min(gap.max(0.0));
         }
         Ok(least)
+    }
+
+    /// Whether the flat parts of `pairs` whose gap where `from` has them is taken between the levels
+    /// they share ([`FlatPair::is_narrowed`]) stand between the same levels where `to` has them
+    /// ([`FlatPair::keeps_levels`]).
+    fn keeps_levels(&self, from: &[Mat], to: &[Mat], pairs: &[Overlap]) -> bool {
+        pairs.iter().filter(|pair| pair.met.is_some()).all(|pair| match self.flat_pair(pair.bodies, from) {
+            Some(here) if here.is_narrowed() => self.flat_pair(pair.bodies, to).is_some_and(|there| here.keeps_levels(&there)),
+            _ => true,
+        })
     }
 
     /// The furthest a point of the bodies of `pairs` moves toward the other body of its pair
@@ -1231,7 +1243,10 @@ impl ContactGeometry {
         let (stand_off, near) = if hits.iter().all(Overlap::is_flat) { (1.5 * touch, 0.5 * touch) } else { (0.0, 1e-9 * self.scale()) };
         while *advances > 0 {
             *advances -= 1;
-            let gap = self.gap(&at.frames, hits)? - stand_off;
+            // A gap taken between the levels flat parts share holds for moves that keep them, so for a
+            // step only where both its ends do (a drive can curve: `hi` keeping them does not tell).
+            let mut kept = self.keeps_levels(&at.frames, &hi.frames, hits);
+            let mut gap = self.gap(&at.frames, hits, kept)? - stand_off;
             if gap <= near {
                 break;
             }
@@ -1242,6 +1257,13 @@ impl ContactGeometry {
             let mut next = None;
             for _ in 0..64 {
                 let there = stand(at.t + step)?;
+                if kept && !self.keeps_levels(&at.frames, &there.frames, hits) {
+                    kept = false;
+                    gap = self.gap(&at.frames, hits, false)? - stand_off;
+                    if gap <= near {
+                        break;
+                    }
+                }
                 if self.pair_travel(&at.frames, &there.frames, hits)? < gap {
                     next = Some(there);
                     break;

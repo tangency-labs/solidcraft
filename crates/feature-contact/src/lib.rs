@@ -4,7 +4,10 @@
 //! along it, flat or cylindrical, its outlines lines and arcs: a plate, a pin, a counterbored hole,
 //! a boss. Between two levels its section is the same, so it is a stack of layers, each a straight
 //! prism. A hole drilled across the direction (a cylinder or a cone, its axis square to it) leaves it
-//! one too: where the hole passes, a layer keeps the most there can be and the least there is. Two such parts along one direction share volume where two of their layers do: where their
+//! one too: where the hole passes, a layer keeps the most there can be and the least there is, and
+//! against a part that is one prism, what it has between the levels the two share where the hole is a
+//! round one with rims square to its axis (a pin going into a hole drilled into an edge). Two such
+//! parts along one direction share volume where two of their layers do: where their
 //! thicknesses overlap and their outlines share area. So what a contact sweep asks (do they overlap,
 //! how far apart are they) is answered in one plane, without a mesh or an intersection of solids.
 //!
@@ -13,7 +16,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
-use cad_geom::axis_geom::{cone_radius_within, direction_in_plane, is_square_to, points_to_axis, winding_turn};
+use cad_geom::axis_geom::{cone_radius_within, direction_in_plane, is_square_to, points_to_axis, span_along_axis, winding_turn};
 use cad_geom::det::DetMath;
 
 mod pair;
@@ -22,6 +25,7 @@ mod segments;
 pub use pair::{FlatPair, MetLayers};
 
 use std::f64::consts::TAU;
+use std::sync::{Arc, Mutex};
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface, planar_regions_boolean, plane_section_regions};
@@ -43,6 +47,12 @@ const MAX_LEVELS: usize = 64;
 /// Furthest coordinate, and largest radius, of an outline (mm): past it a double has too few digits
 /// left to tell where two segments meet ([`segments::MEET`]).
 const MAX_REACH: f64 = 1e6;
+/// How finely the levels a layer is narrowed between are taken (mm): a part moved in its plane meets
+/// another between the same levels, but for the last digits. Parts this near the same levels keep them
+/// ([`FlatPair::keeps_levels`]).
+const NARROW_LEVELS: f64 = 1e-9;
+/// Most narrowings of one outline kept.
+const MAX_NARROWED: usize = 64;
 
 /// A flat part's outline in the body's own frame: its layers along the normal of `plane`, which is
 /// through the origin, from the bottom up. A straight prism is one layer.
@@ -52,9 +62,45 @@ pub struct Outline {
     /// How far its outlines reach from the origin in the plane, and its levels from the plane, put
     /// together: turning the plane by an angle moves no point of the part further than this times it.
     reach: f64,
+    /// Its layers narrowed ([`Outline::narrowed`]): the layer, the levels in steps of
+    /// [`NARROW_LEVELS`], and the layer narrowed between them (none where it is not).
+    narrowed: Mutex<Vec<(usize, (i64, i64), Option<Arc<Layer>>)>>,
+}
+
+impl Outline {
+    /// Layer `i` as a part the same all through from `lo` to `hi` (levels of this outline) meets it,
+    /// where holes across it are known exactly ([`Layer::narrowed`]). Worked out once for each. It
+    /// tells whether a part between those levels shares volume with the layer, and how far it is from
+    /// it in the plane, which is no distance in space: nearer the top and bottom of a hole, over the
+    /// part's corners, the hole is narrower, so a part moved to other levels can meet the layer sooner
+    /// than that ([`FlatPair::gap`]).
+    fn narrowed(&self, i: usize, lo: f64, hi: f64) -> Option<Arc<Layer>> {
+        let layer = self.layers.get(i)?;
+        layer.across.as_ref()?;
+        let step = |x: f64| (x / NARROW_LEVELS).round();
+        let (lo, hi) = (step(lo.max(layer.lo)), step(hi.min(layer.hi)));
+        if !(lo.abs() < 1e15 && hi.abs() < 1e15 && hi > lo) {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let key = (i, (lo as i64, hi as i64));
+        if let Ok(kept) = self.narrowed.lock()
+            && let Some((.., found)) = kept.iter().find(|(k, levels, _)| (*k, *levels) == key)
+        {
+            return found.clone();
+        }
+        let found = layer.narrowed(lo * NARROW_LEVELS, hi * NARROW_LEVELS).map(Arc::new);
+        if let Ok(mut kept) = self.narrowed.lock()
+            && kept.len() < MAX_NARROWED
+        {
+            kept.push((key.0, key.1, found.clone()));
+        }
+        found
+    }
 }
 
 /// The part between two levels, the same section from one to the other.
+#[derive(Clone)]
 struct Layer {
     lo: f64,
     hi: f64,
@@ -66,12 +112,70 @@ struct Layer {
     /// if they were not there) and this the least there is: the section less each hole's whole band,
     /// from side to side. `None`: the section is the same all the way through.
     least: Option<Box<Layer>>,
+    /// The holes that pass across it, where each is known exactly ([`Across`]); `None` where one is
+    /// not, or none passes.
+    across: Option<Vec<Across>>,
+}
+
+/// A round hole across a layer, its cut known: about the axis at `level`, through `centre` along
+/// `run` (a unit direction of the plane), of `radius`, its wall from `from` to `to` along `run`
+/// (from `centre`) between two rims square to the axis.
+#[derive(Clone, Copy, Debug)]
+struct Across {
+    level: f64,
+    centre: Vec2,
+    run: Vec2,
+    radius: f64,
+    from: f64,
+    to: f64,
+}
+
+impl Across {
+    /// What the hole takes away of every section from `lo` to `hi`: a slot as long as its wall, as
+    /// wide as the hole is at the level of those furthest from its axis. `None` where that is nothing.
+    fn slot(&self, lo: f64, hi: f64) -> Option<Region2> {
+        let off = (lo - self.level).abs().max((hi - self.level).abs());
+        let wide = (self.radius * self.radius - off * off).max(0.0).sqrt();
+        (wide > READ).then(|| self.strip(wide))
+    }
+
+    /// The strip of the plane `wide` either side of the axis, along the wall.
+    fn strip(&self, wide: f64) -> Region2 {
+        let at = |along: f64, side: f64| self.centre + self.run * along + self.run.perp() * side;
+        let outer = Loop2::polygon(&[at(self.from, -wide), at(self.to, -wide), at(self.to, wide), at(self.from, wide)]);
+        Region2 { outer, holes: Vec::new() }
+    }
 }
 
 impl Layer {
     fn new(lo: f64, hi: f64, regions: Vec<Region2>) -> Self {
         let segs = regions.iter().flat_map(Region2::loops).flat_map(|l| &l.segs).map(|s| (*s, s.bounds())).collect();
-        Self { lo, hi, regions, segs, least: None }
+        Self { lo, hi, regions, segs, least: None, across: None }
+    }
+
+    /// The layer as a part the same all through from `lo` to `hi` meets it: what any of its sections
+    /// between those levels has. A part like that shares volume with the layer where it shares area
+    /// with one of them, and every hole across takes away of each of them a slot no narrower than it
+    /// takes away where it is narrowest ([`Across::slot`]). Where no two of the holes come near each
+    /// other that is what the layer has between those levels, the least there is too; else it is the
+    /// most there can be, the least as before. `None` where the holes are not known ([`Layer::across`]).
+    fn narrowed(&self, lo: f64, hi: f64) -> Option<Layer> {
+        let across = self.across.as_ref()?;
+        let mut regions = self.regions.clone();
+        for slot in across.iter().filter_map(|a| a.slot(lo, hi)) {
+            regions = planar_regions_boolean(&regions, std::slice::from_ref(&slot), BoolOp::Cut, READ).ok()?;
+        }
+        // Holes whose whole strips' boxes do not meet: the slots of one take nothing of another's.
+        let boxes: Vec<_> = across.iter().map(|a| a.strip(a.radius).outer.segs.iter().map(Seg2::bounds).reduce(|x, y| x.union(&y))).collect();
+        let apart = boxes.iter().enumerate().all(|(i, x)| {
+            boxes.iter().skip(i + 1).all(|y| match (x, y) {
+                (Some(x), Some(y)) => x.max.x < y.min.x || y.max.x < x.min.x || x.max.y < y.min.y || y.max.y < x.min.y,
+                _ => false,
+            })
+        });
+        let least = if apart { None } else { self.least.clone() };
+        let layer = Layer { least, ..Layer::new(self.lo, self.hi, regions) };
+        layer.is_usable().then_some(layer)
     }
 
     /// The least there is of the layer ([`Layer::least`]): the layer itself where no hole passes.
@@ -251,7 +355,7 @@ fn outline_along(body: &Body, surfaces: &[FaceSurface], n: Vec3) -> Option<Outli
     let far = |x: f64, y: f64| x.abs().max(y.abs());
     let across = layers.iter().flat_map(|l| &l.segs).map(|(_, b)| far(b.min.x, b.max.x).det_hypot(far(b.min.y, b.max.y)));
     let reach = across.fold(0.0, f64::max) + levels.iter().fold(0.0, |most: f64, h| most.max(h.abs()));
-    (!layers.is_empty() && layers.len() <= MAX_LEVELS).then_some(Outline { plane, layers, reach })
+    (!layers.is_empty() && layers.len() <= MAX_LEVELS).then_some(Outline { plane, layers, reach, narrowed: Mutex::default() })
 }
 
 /// The band of a hole across a part: the levels it is between, and its strip in the plane, as wide as
@@ -260,6 +364,8 @@ struct Band {
     lo: f64,
     hi: f64,
     strip: Region2,
+    /// The hole's cut, where it is known.
+    exact: Option<Across>,
 }
 
 /// The bands of the holes whose walls are faces `across`, square to the normal of `plane`. `None`
@@ -277,7 +383,7 @@ fn hole_bands(body: &Body, surfaces: &[FaceSurface], across: &[usize], plane: &P
             FaceSurface::Cone { apex, axis, .. } => (*apex, axis.vec()),
             _ => return None,
         };
-        let wall = whole_hole(body, *f, on_axis, axis, plane.normal())?;
+        let (wall, along) = whole_hole(body, *f, on_axis, axis, plane.normal())?;
         let reach = match surfaces.get(*f)? {
             FaceSurface::Cone { half_angle, .. } => {
                 // As wide as the cone is where the part ends, on the side of the apex the wall is on.
@@ -294,7 +400,12 @@ fn hole_bands(body: &Body, surfaces: &[FaceSurface], across: &[usize], plane: &P
         let long = run * (corners.iter().map(|c| c.dist(on_axis)).fold(0.0, f64::max) + reach + 1.0);
         let wide = run.perp() * reach;
         let strip = Loop2::polygon(&[centre - long - wide, centre + long - wide, centre + long + wide, centre - long + wide]);
-        out.push(Band { lo: level - reach, hi: level + reach, strip: Region2 { outer: strip, holes: Vec::new() } });
+        // A round hole whose rims are square to its axis: its cut is known.
+        let exact = match (surfaces.get(*f)?, along) {
+            (FaceSurface::Cylinder { radius, .. }, Some((from, to))) => Some(Across { level, centre, run, radius: *radius, from, to }),
+            _ => None,
+        };
+        out.push(Band { lo: level - reach, hi: level + reach, strip: Region2 { outer: strip, holes: Vec::new() }, exact });
     }
     Some(out)
 }
@@ -303,8 +414,9 @@ fn hole_bands(body: &Body, surfaces: &[FaceSurface], across: &[usize], plane: &P
 /// `n`, is the whole wall of a hole: its boundary two rims that each go once round the axis (a seam of
 /// its surface between them is no boundary), the material outside it. Such a face takes away what is
 /// inside it and nothing else. A slotted hole, half a hole, a rounded edge, a boss or the outside of a
-/// pipe is not one. A point of the wall, when it is.
-fn whole_hole(body: &Body, f: usize, on_axis: Vec3, axis: Vec3, n: Vec3) -> Option<Vec3> {
+/// pipe is not one. A point of the wall, when it is, and where each rim is square to the axis, how far
+/// along it from `on_axis` the wall runs between them.
+fn whole_hole(body: &Body, f: usize, on_axis: Vec3, axis: Vec3, n: Vec3) -> Option<(Vec3, Option<(f64, f64)>)> {
     const STEPS: u32 = 16;
     let loops = body.topology().face_edge_loops(f)?;
     // An edge the face has twice is a seam of its surface.
@@ -339,14 +451,16 @@ fn whole_hole(body: &Body, f: usize, on_axis: Vec3, axis: Vec3, n: Vec3) -> Opti
         (Some(first), Some(last)) => first.dist(*last) <= closes && (winding_turn(rim, on_axis, axis, n).abs() / TAU - 1.0).abs() <= 0.01,
         _ => false,
     };
-    let [first, _] = &rims[..] else { return None };
+    let [first, second] = &rims[..] else { return None };
     if !rims.iter().all(once_round) {
         return None;
     }
     let wall = *first.first()?;
     // The normal out of the material points to the axis: the material is outside the wall.
     let out = body.face_normal_at(f, wall).ok().flatten()?;
-    points_to_axis(out, wall, on_axis, axis, 1e-6).then_some(wall)
+    let ([lo0, hi0], [lo1, hi1]) = (span_along_axis(first, on_axis, axis)?, span_along_axis(second, on_axis, axis)?);
+    let along = (hi0 - lo0 <= READ && hi1 - lo1 <= READ).then(|| (lo0.min(lo1), hi0.max(hi1)));
+    points_to_axis(out, wall, on_axis, axis, 1e-6).then_some((wall, along))
 }
 
 /// The middle of the widest stretch from `lo` to `hi` that none of `bands` passes, where the section
@@ -383,7 +497,9 @@ fn holed(layer: &Layer, bands: &[&Band], same: f64) -> Option<Vec<Layer>> {
             let from = least.as_deref().unwrap_or(&layer.regions);
             least = Some(planar_regions_boolean(from, std::slice::from_ref(&band.strip), BoolOp::Cut, READ).ok()?);
         }
-        let piece = Layer { least: least.map(|r| Box::new(Layer::new(lo, hi, r))), ..Layer::new(lo, hi, layer.regions.clone()) };
+        // Where every hole passing is known, what the piece has between any two levels is known too.
+        let across = least.as_ref().and_then(|_| bands.iter().filter(|b| b.lo < hi - same && b.hi > lo + same).map(|b| b.exact).collect());
+        let piece = Layer { least: least.map(|r| Box::new(Layer::new(lo, hi, r))), across, ..Layer::new(lo, hi, layer.regions.clone()) };
         if !piece.is_usable() {
             return None;
         }

@@ -418,6 +418,41 @@ fn a_stepped_part_is_read_as_layers() {
     assert!(outlines(&less(&block(), &cone[0])).is_empty());
 }
 
+/// A pin of radius 5 from z = 5.5 to 10.5 against the edge of a block 16 high, with blind holes of
+/// radius 2 and 7 drilled 10 deep into that edge, their axes at z = 8. Where the pin's caps are, 2.5
+/// from the axes, the small hole is not there and the large one is 2 sqrt(42.75) wide, wider than the
+/// pin: the pin goes into it as far as that, and the outlines tell how far it is from the rim, the
+/// walls and the bottom, for a move that keeps its levels.
+#[test]
+fn a_pin_goes_into_a_hole_across_an_edge_as_far_as_the_hole_is_wide_at_its_caps() {
+    let drill = |x: f64, r: f64| solidcraft_kernel::cylinder(Vec3::new(x, 64.0, 8.0), Vec3::Y, r, 11.0).unwrap();
+    let block = less(&less(&plate(rect(0.0, 65.0, 80.0, 20.0), Vec::new(), 0.0, 16.0), &drill(25.0, 2.0)), &drill(55.0, 7.0));
+    let pin = round(0.0, 0.0, 5.0, 5.5, 10.5);
+    let rim = 55.0 - 42.75_f64.sqrt();
+    let (ob, op) = (outlines(&block), outlines(&pin));
+    for (x, y, want) in [
+        // Beside the rim on the edge, and beside the small hole.
+        (48.0, 59.9, Some(0.1)),
+        (25.0, 59.9, Some(0.1)),
+        (25.0, 60.2, None),
+        // Into the large hole, clear of its rim, then into it.
+        (53.4, 62.0, Some((53.4 - rim).det_hypot(3.0) - 5.0)),
+        (52.0, 62.0, None),
+        // Down to its bottom, between its walls.
+        (55.0, 69.5, Some(0.5)),
+        (55.0, 70.2, None),
+    ] {
+        let at = shift(x, y, 0.0);
+        assert_eq!(both_say(&block, &pin, &at), want.is_none(), "{x} {y}");
+        let Some(want) = want else { continue };
+        for gap in
+            [FlatPair::new(&ob, &IDENTITY, &op, &at), FlatPair::new(&op, &at, &ob, &IDENTITY)].map(|p| p.unwrap().gap(&MetLayers::default(), true))
+        {
+            assert!(gap.is_some_and(|g| (g - want).abs() < 1e-9), "{x} {y}: {gap:?} {want}");
+        }
+    }
+}
+
 /// A pin with a head in a counterbored hole: 0.1 mm of room round the shank and 0.2 mm round the
 /// head, which rests on the shoulder at z = 12.
 #[test]
@@ -456,13 +491,13 @@ fn a_shouldered_pin_in_a_counterbored_hole() {
     assert!(both_say(&plate, &fits, &over(12.01)));
     // How far it is from the shoulder, from the wall, and from the layer the move leads into.
     let (op, of) = (outlines(&plate), outlines(&fits));
-    let pair = |at: &Mat| FlatPair::new(&op, &IDENTITY, &of, at).unwrap().gap(&MetLayers::default()).unwrap();
+    let pair = |at: &Mat| FlatPair::new(&op, &IDENTITY, &of, at).unwrap().gap(&MetLayers::default(), false).unwrap();
     assert!((pair(&shift(0.0, 0.0, 0.03)) - 0.03).abs() < 1e-9);
     assert!((pair(&shift(0.0, 0.0, 2.0)) - 0.1).abs() < 1e-9);
     let resting = FlatPair::new(&op, &IDENTITY, &of, &IDENTITY).unwrap();
-    assert!(resting.gap(&MetLayers::default()).unwrap() < 1e-9);
+    assert!(resting.gap(&MetLayers::default(), false).unwrap() < 1e-9);
     let aside = FlatPair::new(&op, &IDENTITY, &of, &shift(0.15, 0.0, 0.0)).unwrap().overlap(TOUCH).unwrap();
-    assert!(!aside.is_empty() && (resting.gap(&aside).unwrap() - 0.1).abs() < 1e-9, "{aside:?}");
+    assert!(!aside.is_empty() && (resting.gap(&aside, false).unwrap() - 0.1).abs() < 1e-9, "{aside:?}");
 }
 
 /// A square boss, 10 wide, in a square pocket with 0.1 mm of room each side, turning: its corners
@@ -491,10 +526,10 @@ fn parts_resting_on_each_other_have_no_gap() {
         outlines(&plate(rect(40.0, 40.0, 20.0, 20.0), Vec::new(), 0.0, 10.0)),
     );
     for off in [-1e-9, -1e-13, 0.0, 1e-13, 1e-9] {
-        let gap = FlatPair::new(&a, &IDENTITY, &b, &shift(0.0, 0.0, 10.0 + off)).unwrap().gap(&MetLayers::default()).unwrap();
+        let gap = FlatPair::new(&a, &IDENTITY, &b, &shift(0.0, 0.0, 10.0 + off)).unwrap().gap(&MetLayers::default(), false).unwrap();
         assert!(gap <= 2e-9, "{off}: {gap}");
     }
-    let gap = |x: f64, z: f64| FlatPair::new(&a, &IDENTITY, &b, &shift(x, 0.0, z)).unwrap().gap(&MetLayers::default()).unwrap();
+    let gap = |x: f64, z: f64| FlatPair::new(&a, &IDENTITY, &b, &shift(x, 0.0, z)).unwrap().gap(&MetLayers::default(), false).unwrap();
     assert!((gap(0.0, 12.0) - 2.0).abs() < 1e-12);
     assert!((gap(63.0, 4.0) - 3.0).abs() < 1e-12);
     assert!((gap(63.0, 14.0) - 5.0).abs() < 1e-12);
@@ -813,19 +848,32 @@ fn a_part_against_a_hole_across_is_undecided_where_the_most_and_the_least_differ
     }
 }
 
-/// The gap from a pin to the drilled plate is told where the most there can be and the least there is
-/// are as far: beside the plate, and over it. In the hole the most is round it and the least 1.1 off,
-/// so the gap is left to the solids; and no move is known clear there, however short.
+/// The gap from a pin to the drilled plate is told beside the plate and over it, where the most there
+/// can be and the least there is are as far, and in the hole for a move that keeps its levels: from
+/// z = 4 to 6, 1 from the axis, the hole is sqrt 3 either side of it all through, so the pin is that
+/// less 0.9 off its walls in the plane, and a short move along the hole is known clear. In space its top
+/// corner is 2 - sqrt(0.9^2 + 1), about 0.655, from the wall, where the hole is narrower: for a move
+/// that changes its levels the gap in the hole is not told, and a short move up is not known clear.
 #[test]
-fn a_gap_to_a_part_with_a_hole_across_is_told_where_the_most_and_the_least_agree() {
+fn a_gap_to_a_part_with_a_hole_across_is_told_beside_it_over_it_and_in_it() {
     let (plate, pin) = (outlines(&cross_drilled()), outlines(&round(0.0, 0.0, 0.9, -1.0, 1.0)));
     let pair = |x: f64, y: f64, z: f64| FlatPair::new(&plate, &IDENTITY, &pin, &shift(x, y, z)).unwrap();
-    let gap = |x: f64, z: f64| pair(x, 15.0, z).gap(&MetLayers::default());
-    assert!((gap(50.0, 5.0).unwrap() - 9.1).abs() < 1e-9);
-    assert!((gap(20.0, 12.0).unwrap() - 1.0).abs() < 1e-9);
-    assert_eq!(gap(20.0, 5.0), None);
+    for kept in [true, false] {
+        let gap = |x: f64, z: f64| pair(x, 15.0, z).gap(&MetLayers::default(), kept);
+        assert!((gap(50.0, 5.0).unwrap() - 9.1).abs() < 1e-9);
+        assert!((gap(20.0, 12.0).unwrap() - 1.0).abs() < 1e-9);
+        let inside = gap(20.0, 5.0);
+        if kept {
+            assert!((inside.unwrap() - (3_f64.sqrt() - 0.9)).abs() < 1e-9);
+        } else {
+            assert_eq!(inside, None);
+        }
+    }
     let none = MetLayers::default();
-    assert!(!pair(20.0, 15.0, 5.0).apart_until(&pair(20.0, 15.1, 5.0), &none, 0.1));
+    let (here, along, up) = (pair(20.0, 15.0, 5.0), pair(20.0, 15.1, 5.0), pair(20.0, 15.0, 5.1));
+    assert!(here.is_narrowed() && here.keeps_levels(&along) && !here.keeps_levels(&up));
+    assert!(here.apart_until(&along, &none, 0.1));
+    assert!(!here.apart_until(&up, &none, 0.1));
     assert!(pair(20.0, 15.0, 12.0).apart_until(&pair(25.0, 15.0, 12.0), &none, 5.0));
 }
 
