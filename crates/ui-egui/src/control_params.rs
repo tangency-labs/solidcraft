@@ -313,8 +313,8 @@ pub(crate) struct Shortcut {
     pub replace: bool,
 }
 
-/// `ui.workspace {workspace?}`: built-in name (`design`, `drawing`, `render`, `fieldcraft`) or
-/// `plugin:<package>/<workspace>`.
+/// `ui.workspace {workspace?}`: built-in name (`design`, `drawing`, `render`, `fieldcraft`,
+/// `fieldcraft:<FieldCraft workspace>`) or `plugin:<package>/<workspace>`.
 #[derive(Deserialize)]
 pub(crate) struct WorkspaceParams {
     pub workspace: Option<String>,

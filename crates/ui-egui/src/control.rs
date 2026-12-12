@@ -1630,17 +1630,17 @@ fn ui_workspace(app: &mut SolveApp, q: params::WorkspaceParams) -> Outcome {
 }
 
 /// The workspace shown, including namespaced plugin workspaces.
-fn current_workspace(app: &SolveApp) -> &str {
+fn current_workspace(app: &SolveApp) -> String {
     if let Some(id) = crate::plugin_workspaces::active_id(app) {
+        id.to_owned()
+    } else if let Some(id) = crate::embed_workspace::current_id(app) {
         id
-    } else if crate::embed_workspace::active(app) {
-        "fieldcraft"
     } else if crate::drawing_workspace::active(app) {
-        "drawing"
+        "drawing".to_owned()
     } else if crate::render_workspace::active(app) {
-        "render"
+        "render".to_owned()
     } else {
-        "design"
+        "design".to_owned()
     }
 }
 

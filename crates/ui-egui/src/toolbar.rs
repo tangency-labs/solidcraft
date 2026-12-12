@@ -2214,11 +2214,12 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
         let drawing = crate::drawing_workspace::active(app) || crate::workspace::sheet_scope(app);
         let plugin_workspace = app.plugin_workspaces.active_label();
         let fieldcraft = crate::embed_workspace::active(app);
+        let fieldcraft_name = crate::embed_workspace::switcher_name(app);
         let switcher = app_bar::Switcher {
             name: if let Some((name, _)) = plugin_workspace.as_ref() {
                 name
             } else if fieldcraft {
-                crate::embed_workspace::LABEL
+                fieldcraft_name.as_str()
             } else if render {
                 tr!(app, "ui.render")
             } else if drawing {

@@ -16,6 +16,7 @@ use egui_wgpu::wgpu;
 use crate::Result;
 use crate::guest::Guest;
 use crate::host::Host;
+use crate::protocol::{Role, Surface};
 use crate::surface;
 
 // ---------------------------------------------------------------------------------------------
@@ -28,10 +29,11 @@ pub struct OffscreenUi {
     /// resources in it as they would in a window's.
     renderer: Arc<RwLock<egui_wgpu::Renderer>>,
     options: egui_wgpu::RendererOptions,
-    /// The multisampled colour and the depth targets, sized like the guest's textures.
-    targets: Option<Targets>,
+    /// Each surface's multisampled colour and depth targets, sized like its textures.
+    targets: HashMap<Surface, Targets>,
     started: Instant,
-    events: Vec<egui::Event>,
+    /// Input the host forwarded, by the surface it is for.
+    events: Vec<(Surface, egui::Event)>,
     focused: bool,
 }
 
@@ -64,8 +66,17 @@ impl OffscreenUi {
     pub fn with_options(guest: &Guest, options: egui_wgpu::RendererOptions) -> Self {
         let ctx = egui::Context::default();
         ctx.set_theme(if guest.dark_mode { egui::Theme::Dark } else { egui::Theme::Light });
+        crate::surfaces::install();
         let renderer = egui_wgpu::Renderer::new(&guest.device, surface::FORMAT, options);
-        Self { ctx, renderer: Arc::new(RwLock::new(renderer)), options, targets: None, started: Instant::now(), events: Vec::new(), focused: false }
+        Self {
+            ctx,
+            renderer: Arc::new(RwLock::new(renderer)),
+            options,
+            targets: HashMap::new(),
+            started: Instant::now(),
+            events: Vec::new(),
+            focused: false,
+        }
     }
 
     /// What eframe hands an app as `CreationContext::wgpu_render_state` and
@@ -82,9 +93,14 @@ impl OffscreenUi {
         }
     }
 
-    /// Queue input the host forwarded; it is consumed by the next frame.
+    /// Queue input the host forwarded for the panel; it is consumed by the next frame.
     pub fn push_input(&mut self, events: Vec<egui::Event>, focused: bool) {
-        self.events.extend(events);
+        self.push_input_on(Surface::Panel, events, focused);
+    }
+
+    /// Queue input the host forwarded for `surface`; it is consumed by the next frame.
+    pub fn push_input_on(&mut self, surface: Surface, events: Vec<egui::Event>, focused: bool) {
+        self.events.extend(events.into_iter().map(|event| (surface, event)));
         self.focused = focused;
     }
 
@@ -101,6 +117,9 @@ impl OffscreenUi {
     /// `ui` all go there). The frame is cleared to `clear` (linear RGBA, as `App::clear_color`).
     /// With no `index` the pass runs and egui's texture changes are applied, but nothing is drawn
     /// or handed to the host.
+    ///
+    /// The parts the host placed on their own (feature `surfaces`) are drawn in the same pass, as
+    /// the app shows them ([`crate::surfaces::show`]), each into a free texture of its own.
     pub fn frame_with(
         &mut self,
         guest: &mut Guest,
@@ -108,59 +127,121 @@ impl OffscreenUi {
         clear: [f32; 4],
         run: impl FnOnce(&egui::Context, egui::RawInput) -> egui::FullOutput,
     ) -> Result<FrameOutput> {
-        let pixels_per_point = guest.pixels_per_point.max(0.1);
-        let size_points = egui::vec2(guest.width as f32 / pixels_per_point, guest.height as f32 / pixels_per_point);
+        let (width, height, pixels_per_point) = guest.size();
+        let input = self.input_for(guest, Surface::Panel, egui::ViewportId::ROOT, (width, height, pixels_per_point));
+        let parts: Vec<(Role, egui::RawInput)> = guest
+            .placed_parts()
+            .into_iter()
+            .filter_map(|role| {
+                let surface = Surface::Part(role);
+                let size = guest.size_of(surface)?;
+                Some((role, self.input_for(guest, surface, crate::surfaces::viewport_id(role), size)))
+            })
+            .collect();
+        crate::surfaces::begin_pass(&self.ctx, parts);
+        let mut output = run(&self.ctx, input);
+        let mut parts = crate::surfaces::end_pass(&self.ctx);
 
+        let commands = output.viewport_output.remove(&egui::ViewportId::ROOT).map(|root| (root.repaint_delay, root.commands));
+        let (mut repaint_delay, commands) = commands.unwrap_or((Duration::MAX, Vec::new()));
+        for (role, part) in &parts {
+            if let Some(viewport) = role.and_then(|role| part.viewport_output.get(&crate::surfaces::viewport_id(role))) {
+                repaint_delay = repaint_delay.min(viewport.repaint_delay);
+            }
+        }
+        let copied = std::iter::once(&output).chain(parts.iter().map(|(_, part)| part)).find_map(|output| {
+            output.platform_output.commands.iter().find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+        });
+
+        // Both lists of every pass must be drained: this egui's `TexturesDelta` asserts on drop
+        // that nothing in it was left unapplied. Every texture is set before anything is drawn, and
+        // freed after.
+        {
+            let mut renderer = self.renderer.write();
+            for delta in std::iter::once(&mut output.textures_delta).chain(parts.iter_mut().map(|(_, part)| &mut part.textures_delta)) {
+                for (id, deltas) in delta.set.drain() {
+                    for delta in deltas {
+                        renderer.update_texture(&guest.device, &guest.queue, id, &delta);
+                    }
+                }
+            }
+        }
+        let mut freed: Vec<egui::TextureId> = output.textures_delta.free.drain().collect();
+        for (_, part) in &mut parts {
+            freed.extend(part.textures_delta.free.drain());
+        }
+
+        let drawn = match index {
+            Some(index) => {
+                let shapes = std::mem::take(&mut output.shapes);
+                self.draw(guest, Surface::Panel, index, shapes, output.pixels_per_point, clear).map(|()| true)
+            }
+            None => Ok(false),
+        };
+        if drawn.as_ref().is_ok_and(|drawn| *drawn) {
+            // A part without a free texture keeps its last frame on show this time.
+            for (role, part) in &mut parts {
+                let Some(role) = *role else { continue };
+                let surface = Surface::Part(role);
+                if let Some(index) = guest.acquire_on(surface) {
+                    let shapes = std::mem::take(&mut part.shapes);
+                    if let Err(e) = self.draw(guest, surface, index, shapes, part.pixels_per_point, clear) {
+                        log::warn!("could not draw part {role:?}: {e}");
+                    }
+                }
+            }
+        }
+        let mut renderer = self.renderer.write();
+        for id in freed {
+            renderer.free_texture(&id);
+        }
+        drop(renderer);
+        drawn?;
+        Ok(FrameOutput { repaint_delay, commands, copied })
+    }
+
+    /// The input of one pass of `surface`, drawn as `viewport` at `size` (physical pixels and
+    /// pixels per point): the host's input for it, and, as far as the app can tell, a visible
+    /// window that has the keyboard while the guest does.
+    fn input_for(&mut self, guest: &Guest, surface: Surface, viewport: egui::ViewportId, size: (u32, u32, f32)) -> egui::RawInput {
+        let (width, height, pixels_per_point) = size;
+        let pixels_per_point = pixels_per_point.max(0.1);
+        let size_points = egui::vec2(width as f32 / pixels_per_point, height as f32 / pixels_per_point);
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.events).into_iter().partition(|(of, _)| *of == surface);
+        self.events = rest;
         let mut input = egui::RawInput {
+            viewport_id: viewport,
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size_points)),
             time: Some(self.started.elapsed().as_secs_f64()),
-            events: std::mem::take(&mut self.events),
+            events: mine.into_iter().map(|(_, event)| event).collect(),
             focused: self.focused,
             max_texture_side: Some(guest.device.limits().max_texture_dimension_2d as usize),
             ..Default::default()
         };
-        let root = input.viewports.entry(egui::ViewportId::ROOT).or_default();
-        root.native_pixels_per_point = Some(pixels_per_point);
-        // Shown in the host's panel: as far as the app can tell, its window is visible and has
-        // the keyboard while the panel does.
-        root.minimized = Some(false);
-        root.occluded = Some(false);
-        root.focused = Some(self.focused);
+        let info = input.viewports.entry(viewport).or_default();
+        info.native_pixels_per_point = Some(pixels_per_point);
+        info.minimized = Some(false);
+        info.occluded = Some(false);
+        info.focused = Some(self.focused);
+        input
+    }
 
-        let mut output = run(&self.ctx, input);
-        let commands = output.viewport_output.remove(&egui::ViewportId::ROOT).map(|root| (root.repaint_delay, root.commands));
-        let (repaint_delay, commands) = commands.unwrap_or((Duration::MAX, Vec::new()));
-        let copied = output.platform_output.commands.iter().find_map(|command| match command {
-            egui::OutputCommand::CopyText(text) => Some(text.clone()),
-            _ => None,
-        });
-
+    /// Draw `shapes` into texture `index` of `surface` and hand it to the host.
+    fn draw(&mut self, guest: &mut Guest, surface: Surface, index: usize, shapes: Vec<egui::epaint::ClippedShape>, pixels_per_point: f32, clear: [f32; 4]) -> Result<()> {
+        let Some(texture_size) = guest.texture_size_of(surface) else { return Ok(()) };
+        let Some((width, height, _)) = guest.size_of(surface) else { return Ok(()) };
+        self.ensure_targets(guest, surface, texture_size);
+        let primitives = self.ctx.tessellate(shapes, pixels_per_point);
+        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [width, height], pixels_per_point };
         let mut renderer = self.renderer.write();
-        // Both lists must be drained: this egui's `TexturesDelta` asserts on drop that nothing
-        // in it was left unapplied.
-        for (id, deltas) in output.textures_delta.set.drain() {
-            for delta in deltas {
-                renderer.update_texture(&guest.device, &guest.queue, id, &delta);
-            }
-        }
-        let Some(index) = index else {
-            for id in output.textures_delta.free.drain() {
-                renderer.free_texture(&id);
-            }
-            return Ok(FrameOutput { repaint_delay, commands, copied });
-        };
-        drop(renderer);
-        let texture_size = guest.texture_size();
-        self.ensure_targets(guest, texture_size);
-        let mut renderer = self.renderer.write();
-        let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
-        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [guest.width, guest.height], pixels_per_point: output.pixels_per_point };
-
         let mut encoder = guest.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("craft-embed guest frame") });
         let callbacks = renderer.update_buffers(&guest.device, &guest.queue, &mut encoder, &primitives, &screen);
         {
-            let targets = self.targets.as_ref();
-            let shared = guest.view(index);
+            let targets = self.targets.get(&surface);
+            let Some(shared) = guest.view_on(surface, index) else { return Ok(()) };
             let (view, resolve_target) = match targets.and_then(|targets| targets.msaa.as_ref()) {
                 Some(msaa) => (msaa, Some(shared)),
                 None => (shared, None),
@@ -192,19 +273,13 @@ impl OffscreenUi {
             renderer.render(&mut pass.forget_lifetime(), &primitives, &screen);
         }
         let submission = guest.queue.submit(callbacks.into_iter().chain(std::iter::once(encoder.finish())));
-
-        for id in output.textures_delta.free.drain() {
-            renderer.free_texture(&id);
-        }
         drop(renderer);
-
-        guest.present(index, submission)?;
-        Ok(FrameOutput { repaint_delay, commands, copied })
+        guest.present_on(surface, index, submission)
     }
 
-    /// Make the MSAA and depth targets match the guest's textures (they change on a large resize).
-    fn ensure_targets(&mut self, guest: &Guest, size: (u32, u32)) {
-        if self.targets.as_ref().is_some_and(|targets| targets.size == size) {
+    /// Make `surface`'s MSAA and depth targets match its textures (they change on a large resize).
+    fn ensure_targets(&mut self, guest: &Guest, of: Surface, size: (u32, u32)) {
+        if self.targets.get(&of).is_some_and(|targets| targets.size == size) {
             return;
         }
         let samples = self.options.msaa_samples.max(1);
@@ -225,7 +300,7 @@ impl OffscreenUi {
         };
         let msaa = (samples > 1).then(|| target("craft-embed guest msaa", surface::FORMAT));
         let depth = self.options.depth_stencil_format.map(|format| target("craft-embed guest depth", format));
-        self.targets = Some(Targets { size, msaa, depth });
+        self.targets.insert(of, Targets { size, msaa, depth });
     }
 }
 
@@ -233,8 +308,11 @@ impl OffscreenUi {
 // Host side
 // ---------------------------------------------------------------------------------------------
 
+/// Shows one of a guest's surfaces in the host's interface: its panel (the default), or a part the
+/// host placed on its own ([`GuestPanel::part`]).
 #[derive(Default)]
 pub struct GuestPanel {
+    surface: Surface,
     /// egui texture ids for the guest textures we have shown, for one pool generation.
     registered: HashMap<(u32, u32), egui::TextureId>,
     focused: bool,
@@ -242,20 +320,26 @@ pub struct GuestPanel {
 }
 
 impl GuestPanel {
-    /// Fill the rest of `ui` with the guest. Call every frame, after [`Host::poll`].
+    /// Shows part `role` of the guest, which [`GuestPanel::show`] places at the rectangle it fills
+    /// (feature `surfaces`); the guest then draws it there instead of inside its panel.
+    pub fn part(role: Role) -> Self {
+        Self { surface: Surface::Part(role), ..Self::default() }
+    }
+
+    /// Fill the rest of `ui` with the guest's surface. Call every frame, after [`Host::poll`].
     pub fn show(&mut self, ui: &mut egui::Ui, host: &mut Host, render_state: &egui_wgpu::RenderState) -> egui::Response {
         let rect = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         let pixels_per_point = ui.ctx().pixels_per_point();
 
-        Self::track_size(host, rect, pixels_per_point);
+        self.track_size(host, rect, pixels_per_point);
         // A minimized or covered window is not painted (eframe still runs the app's passes, as
         // fast as they are asked for), so the guest has nothing to draw for.
         if ui.ctx().input(|input| input.viewport().visible()) != Some(false) {
             host.begin_frame();
         }
 
-        match host.frame() {
+        match host.frame_of(self.surface) {
             Some(frame) => {
                 let id = self.texture_id(render_state, frame.key, &frame.view);
                 // Only the part of the texture the frame fills, at one texture pixel per screen
@@ -272,6 +356,8 @@ impl GuestPanel {
                 }
                 painter.image(id, shown, uv, egui::Color32::WHITE);
             }
+            // A part shows nothing until its first frame; the panel says it is starting.
+            None if self.surface != Surface::Panel => {}
             None => {
                 ui.painter().rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
                 ui.painter().text(
@@ -288,11 +374,15 @@ impl GuestPanel {
         response
     }
 
-    /// Tell the guest the panel's size as soon as it changes. A resize inside the guest's
-    /// textures costs the guest nothing but the redraw, so there is no reason to wait.
-    fn track_size(host: &mut Host, rect: egui::Rect, pixels_per_point: f32) {
+    /// Tell the guest the surface's size as soon as it changes (a part's first size places it). A
+    /// resize inside the guest's textures costs the guest nothing but the redraw, so there is no
+    /// reason to wait.
+    fn track_size(&self, host: &mut Host, rect: egui::Rect, pixels_per_point: f32) {
         let wanted = (((rect.width() * pixels_per_point).round() as u32).max(1), ((rect.height() * pixels_per_point).round() as u32).max(1));
-        host.resize(wanted.0, wanted.1, pixels_per_point);
+        match self.surface {
+            Surface::Panel => host.resize(wanted.0, wanted.1, pixels_per_point),
+            Surface::Part(role) => host.place_part(role, wanted.0, wanted.1, pixels_per_point),
+        }
     }
 
     /// The egui texture for a guest texture, registered with the host's renderer on first use.
@@ -349,7 +439,7 @@ impl GuestPanel {
         self.hovered_last_frame = over;
 
         if !events.is_empty() {
-            host.send_input(events, focused);
+            host.send_input_to(self.surface, events, focused);
         }
     }
 
@@ -359,6 +449,6 @@ impl GuestPanel {
         for (_, id) in self.registered.drain() {
             renderer.free_texture(&id);
         }
-        *self = Self::default();
+        *self = Self { surface: self.surface, ..Self::default() };
     }
 }

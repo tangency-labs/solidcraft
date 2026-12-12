@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::Result;
 use crate::channel::{self, Fd, Sender};
-use crate::protocol::{AdapterId, DOCUMENT, GuestToHost, HostToGuest, PROTOCOL_VERSION, SaveOutcome, ToolSet};
+use crate::protocol::{AdapterId, COMMANDS, DOCUMENT, GuestToHost, HostToGuest, PROTOCOL_VERSION, Part, Role, SURFACES, SaveOutcome, Surface, ToolSet};
 use crate::surface::{self, ImportSource, SharedTexture};
 
 /// What the host tells a guest at `Welcome`.
@@ -45,6 +45,11 @@ pub enum HostEvent {
         serial: u32,
         outcome: SaveOutcome,
     },
+    /// The guest's answer to [`Host::run`] number `serial`.
+    Ran {
+        serial: u32,
+        result: std::result::Result<serde_json::Value, String>,
+    },
 }
 
 /// The frame currently on show.
@@ -60,23 +65,33 @@ pub struct Frame {
     pub texture_height: u32,
 }
 
+/// One of the guest's surfaces as the host holds it: its textures and the frame on show.
+#[derive(Default)]
+struct View {
+    pool: Vec<SharedTexture>,
+    pool_size: (u32, u32),
+    generation: u32,
+    frame: Option<Frame>,
+}
+
 pub struct Host {
     child: Child,
     tx: Sender,
     rx: mpsc::Receiver<Option<(GuestToHost, Vec<Fd>)>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    /// Textures no longer on show, as their keys, sent here by the queue once every GPU command
-    /// submitted when they were replaced has finished: only then can the guest draw into them.
-    released_tx: mpsc::Sender<(u32, u32)>,
-    released_rx: mpsc::Receiver<(u32, u32)>,
+    /// Textures no longer on show, as their surface and key, sent here by the queue once every GPU
+    /// command submitted when they were replaced has finished: only then can the guest draw into them.
+    released_tx: mpsc::Sender<(Surface, (u32, u32))>,
+    released_rx: mpsc::Receiver<(Surface, (u32, u32))>,
     adapter: AdapterId,
     config: HostConfig,
-    pool: Vec<SharedTexture>,
-    pool_size: (u32, u32),
-    generation: u32,
+    panel: View,
+    /// The parts placed on their own (feature `surfaces`), with the size they were placed at.
+    parts: Vec<(Role, (u32, u32, f32), View)>,
+    /// The parts the guest offered in `Hello`.
+    offered: Vec<Part>,
     frame_rate: crate::stats::FrameRate,
-    frame: Option<Frame>,
     connected: bool,
     /// The guest asked for a `DrawNext` that has not been sent yet.
     frame_requested: bool,
@@ -84,7 +99,7 @@ pub struct Host {
     exited: bool,
     /// The features the guest listed in `Hello`, with their versions.
     features: Vec<(String, u32)>,
-    /// The serial of the last `Save` sent.
+    /// The serial of the last `Save` or `Run` sent.
     save_serial: u32,
 }
 
@@ -133,11 +148,10 @@ impl Host {
             released_rx,
             adapter: AdapterId::of(adapter),
             config,
-            pool: Vec::new(),
-            pool_size: (0, 0),
-            generation: 0,
+            panel: View::default(),
+            parts: Vec::new(),
+            offered: Vec::new(),
             frame_rate: crate::stats::FrameRate::new("host: guest frames received"),
-            frame: None,
             connected: false,
             frame_requested: false,
             started: Instant::now(),
@@ -158,7 +172,7 @@ impl Host {
                 break;
             };
             match message {
-                GuestToHost::Hello { protocol, app, tool_sets, features } => {
+                GuestToHost::Hello { protocol, app, tool_sets, features, parts } => {
                     if protocol != PROTOCOL_VERSION {
                         self.exit(&mut events, &format!("the guest speaks protocol {protocol}, this host {PROTOCOL_VERSION}"));
                         break;
@@ -175,30 +189,42 @@ impl Host {
                     self.send(&mut events, &welcome);
                     self.connected = true;
                     self.features = features;
+                    self.offered = if self.speaks(SURFACES) { parts } else { Vec::new() };
+                    // Parts placed before the guest said hello: the ones it offered.
+                    let offered = &self.offered;
+                    self.parts.retain(|(role, _, _)| offered.iter().any(|part| part.role == *role));
+                    let early: Vec<(Role, (u32, u32, f32))> = self.parts.iter().map(|(role, size, _)| (*role, *size)).collect();
+                    for (role, (width, height, pixels_per_point)) in early {
+                        self.send(&mut events, &HostToGuest::PartPlaced { role, width, height, pixels_per_point });
+                    }
                     events.push(HostEvent::Connected { app, tool_sets });
                 }
-                GuestToHost::SurfaceSet { generation, width, height, textures } => {
+                GuestToHost::SurfaceSet { surface, generation, width, height, textures } => {
                     let source = ImportSource { guest: &self.child };
-                    match surface::import_pool(&self.device, width, height, &textures, fds, &source) {
-                        Ok(pool) => {
+                    let imported = surface::import_pool(&self.device, width, height, &textures, fds, &source);
+                    match (imported, self.view_mut(surface)) {
+                        (Ok(pool), Some(view)) => {
                             // The frame on show keeps its own reference to its texture, so the
                             // old pool can go.
-                            self.pool = pool;
-                            self.pool_size = (width, height);
-                            self.generation = generation;
+                            view.pool = pool;
+                            view.pool_size = (width, height);
+                            view.generation = generation;
                         }
-                        Err(e) => events.push(HostEvent::Warning(format!("could not open the guest's textures: {e}"))),
+                        // A part removed since the guest made its textures.
+                        (Ok(_), None) => {}
+                        (Err(e), _) => events.push(HostEvent::Warning(format!("could not open the guest's textures: {e}"))),
                     }
                 }
-                GuestToHost::FrameReady { generation, index, width, height } => {
-                    if generation != self.generation {
+                GuestToHost::FrameReady { surface, generation, index, width, height } => {
+                    let Some(view) = self.view_mut(surface) else { continue };
+                    if generation != view.generation {
                         continue; // A frame of a pool we never opened or have replaced.
                     }
-                    let Some(texture) = self.pool.get(index as usize) else {
+                    let Some(texture) = view.pool.get(index as usize) else {
                         self.exit(&mut events, "the guest named a texture it never announced");
                         break;
                     };
-                    if width == 0 || height == 0 || width > self.pool_size.0 || height > self.pool_size.1 {
+                    if width == 0 || height == 0 || width > view.pool_size.0 || height > view.pool_size.1 {
                         self.exit(&mut events, "the guest sent a frame larger than its texture");
                         break;
                     }
@@ -207,12 +233,15 @@ impl Host {
                         view: texture.view.clone(),
                         width,
                         height,
-                        texture_width: self.pool_size.0,
-                        texture_height: self.pool_size.1,
+                        texture_width: view.pool_size.0,
+                        texture_height: view.pool_size.1,
                     };
-                    self.frame_rate.frame(&[]);
-                    if let Some(previous) = self.frame.replace(shown) {
-                        self.release_when_done(previous.key);
+                    let previous = view.frame.replace(shown);
+                    if surface == Surface::Panel {
+                        self.frame_rate.frame(&[]);
+                    }
+                    if let Some(previous) = previous {
+                        self.release_when_done(surface, previous.key);
                     }
                     events.push(HostEvent::Frame);
                 }
@@ -223,6 +252,7 @@ impl Host {
                 }
                 GuestToHost::RequestFrame => self.frame_requested = true,
                 GuestToHost::Saved { serial, outcome } => events.push(HostEvent::Saved { serial, outcome }),
+                GuestToHost::Ran { serial, result } => events.push(HostEvent::Ran { serial, result }),
             }
         }
         events
@@ -254,11 +284,25 @@ impl Host {
     /// Give a texture back to the guest once the host's GPU is done with it. The frames that drew
     /// it have all been submitted by now (it is replaced while the host reads the guest's
     /// messages, before it draws again), so the queue's next "work done" covers the last of them.
-    fn release_when_done(&self, key: (u32, u32)) {
+    fn release_when_done(&self, surface: Surface, key: (u32, u32)) {
         let released = self.released_tx.clone();
         self.queue.on_submitted_work_done(move || {
-            let _ = released.send(key);
+            let _ = released.send((surface, key));
         });
+    }
+
+    fn view(&self, surface: Surface) -> Option<&View> {
+        match surface {
+            Surface::Panel => Some(&self.panel),
+            Surface::Part(role) => self.parts.iter().find(|(placed, _, _)| *placed == role).map(|(_, _, view)| view),
+        }
+    }
+
+    fn view_mut(&mut self, surface: Surface) -> Option<&mut View> {
+        match surface {
+            Surface::Panel => Some(&mut self.panel),
+            Surface::Part(role) => self.parts.iter_mut().find(|(placed, _, _)| *placed == role).map(|(_, _, view)| view),
+        }
     }
 
     /// Send `FrameRelease` for every texture the GPU has finished with. Checks the device without
@@ -267,14 +311,55 @@ impl Host {
         if let Err(e) = self.device.poll(wgpu::PollType::Poll) {
             events.push(HostEvent::Warning(format!("checking the GPU for finished work failed: {e}")));
         }
-        while let Ok((generation, index)) = self.released_rx.try_recv() {
-            self.send(events, &HostToGuest::FrameRelease { generation, index });
+        while let Ok((surface, (generation, index))) = self.released_rx.try_recv() {
+            self.send(events, &HostToGuest::FrameRelease { surface, generation, index });
         }
     }
 
-    /// The latest finished frame, if the guest has produced one.
+    /// The panel's latest finished frame, if the guest has produced one.
     pub fn frame(&self) -> Option<&Frame> {
-        self.frame.as_ref()
+        self.panel.frame.as_ref()
+    }
+
+    /// `surface`'s latest finished frame, if it is shown and the guest has drawn it.
+    pub fn frame_of(&self, surface: Surface) -> Option<&Frame> {
+        self.view(surface)?.frame.as_ref()
+    }
+
+    /// The parts of its interface the guest offered to be drawn on their own (feature `surfaces`).
+    pub fn offered_parts(&self) -> &[Part] {
+        &self.offered
+    }
+
+    /// Show part `role` on its own, at this size (physical pixels) and scale: from its next frame on
+    /// the guest draws it into its own textures ([`Host::frame_of`]) and no longer inside the panel.
+    /// Cheap to call every frame: it only sends when something changed. Ignored for a part the
+    /// guest did not offer, once it has said hello.
+    pub fn place_part(&mut self, role: Role, width: u32, height: u32, pixels_per_point: f32) {
+        if self.connected && !self.offered.iter().any(|part| part.role == role) {
+            return;
+        }
+        let size = (width.max(1), height.max(1), pixels_per_point);
+        match self.parts.iter_mut().find(|(placed, _, _)| *placed == role) {
+            Some((_, placed, _)) if *placed == size => return,
+            Some((_, placed, _)) => *placed = size,
+            None => self.parts.push((role, size, View::default())),
+        }
+        self.send_quietly(&HostToGuest::PartPlaced { role, width: size.0, height: size.1, pixels_per_point });
+    }
+
+    /// Stop showing part `role` on its own: the guest draws it inside the panel again.
+    pub fn remove_part(&mut self, role: Role) {
+        let before = self.parts.len();
+        self.parts.retain(|(placed, _, _)| *placed != role);
+        if self.parts.len() != before {
+            self.send_quietly(&HostToGuest::PartRemoved { role });
+        }
+    }
+
+    /// Forward input for `surface`, already translated into its coordinates.
+    pub fn send_input_to(&mut self, surface: Surface, events: Vec<egui::Event>, focused: bool) {
+        self.send_quietly(&HostToGuest::Input { events, focused, surface });
     }
 
     pub fn is_connected(&self) -> bool {
@@ -316,7 +401,7 @@ impl Host {
 
     /// Forward input, already translated into the panel's coordinates.
     pub fn send_input(&mut self, events: Vec<egui::Event>, focused: bool) {
-        self.send_quietly(&HostToGuest::Input { events, focused });
+        self.send_input_to(Surface::Panel, events, focused);
     }
 
     pub fn set_tool_sets(&mut self, enabled: Vec<String>) {
@@ -342,6 +427,23 @@ impl Host {
         self.save_serial = self.save_serial.wrapping_add(1);
         let serial = self.save_serial;
         self.tx.send(&HostToGuest::Save { serial }).map_err(|e| crate::Error(format!("the guest stopped listening ({e})")))?;
+        Ok(serial)
+    }
+
+    /// Run the guest's command `command` with `params`, as its own control channel would. Returns
+    /// the serial its [`HostEvent::Ran`] answer will carry. Refused when the guest is not connected
+    /// or does not speak feature [`COMMANDS`].
+    pub fn run(&mut self, command: &str, params: serde_json::Value) -> Result<u32> {
+        if !self.is_connected() {
+            return Err(crate::Error("the guest is not running".into()));
+        }
+        if !self.speaks(COMMANDS) {
+            return Err(crate::Error("this version of the guest cannot run commands from the host".into()));
+        }
+        self.save_serial = self.save_serial.wrapping_add(1);
+        let serial = self.save_serial;
+        let message = HostToGuest::Run { serial, command: command.to_owned(), params };
+        self.tx.send(&message).map_err(|e| crate::Error(format!("the guest stopped listening ({e})")))?;
         Ok(serial)
     }
 

@@ -16,6 +16,11 @@
 //!   save refused to a guest that does not ([`save_reaches_the_guest_and_its_answer_the_host`],
 //!   [`save_is_refused_to_a_guest_that_cannot`]), and an eframe app answering it through
 //!   `craft_embed::document` while its panel is hidden ([`eframe_app_saves_while_hidden`]);
+//! - a part of an eframe app's interface placed by the host on its own: drawn into its own textures
+//!   and left out of the panel, clicked there, and taken back into the panel
+//!   ([`a_placed_part_is_drawn_on_its_own`]);
+//! - the host running an eframe app's command while its panel is hidden, and the reply coming back
+//!   ([`eframe_app_runs_the_hosts_command`]);
 //! - the host's `GuestPanel` drawing the guest in a host egui pass and forwarding the host's own
 //!   pointer and keyboard ([`guest_panel_shows_and_forwards`]);
 //! - a guest that dies, a host that closes, and a guest of another protocol version
@@ -31,7 +36,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use craft_embed::app::{AppEnv, EmbeddableApp};
-use craft_embed::protocol::{DOCUMENT, GuestToHost, HostToGuest, SaveOutcome};
+use craft_embed::protocol::{DOCUMENT, GuestToHost, HostToGuest, Part, Role, SaveOutcome, Surface};
 use craft_embed::ui::GuestPanel;
 use craft_embed::{Guest, GuestEvent, Host, HostConfig, HostEvent, ToolSet};
 
@@ -341,7 +346,7 @@ fn saved_path(serial: u32) -> String {
 fn save_reaches_the_guest_and_its_answer_the_host() {
     if craft_embed::is_embedded() {
         let device = |_: &wgpu::Adapter| wgpu::DeviceDescriptor::default();
-        let mut guest = Guest::connect_with("saver", Vec::new(), &[DOCUMENT], &device).expect("guest handshake");
+        let mut guest = Guest::connect_with("saver", Vec::new(), &[DOCUMENT], Vec::new(), &device).expect("guest handshake");
         loop {
             for event in guest.wait(Duration::from_secs(1)) {
                 match event {
@@ -426,6 +431,161 @@ fn eframe_app_saves_while_hidden() {
         })
     });
     assert_eq!(outcome, SaveOutcome::Saved { path: saved_path(serial) });
+    close(&mut host);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Feature `surfaces`: a part the host places on its own
+// ---------------------------------------------------------------------------------------------
+
+/// The height in points of the strip the part takes inside the panel when the host does not place it.
+const STRIP: f32 = 16.0;
+/// The part's size when placed.
+const PART: (u32, u32) = (48, 16);
+
+/// An eframe app whose ribbon is a part: `BLUE_SET` (`CLICKED` once clicked), drawn on its own when
+/// the host places it, else as a strip across the top of its panel, which is otherwise `BASE`. The
+/// click is the app's state, so the strip shows it too once the part is back in the panel.
+#[derive(Default)]
+struct PartApp {
+    clicked: bool,
+}
+
+impl eframe::App for PartApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let clicked = &mut self.clicked;
+        let on_its_own = craft_embed::surfaces::show(&ctx, Role::Ribbon, |ui| {
+            let rect = ui.max_rect();
+            if ui.allocate_rect(rect, egui::Sense::click()).clicked() {
+                *clicked = true;
+            }
+            ui.painter().rect_filled(rect, 0.0, if *clicked { CLICKED } else { BLUE_SET });
+        });
+        let rect = ui.max_rect();
+        ui.painter().rect_filled(rect, 0.0, BASE);
+        if !on_its_own {
+            let colour = if self.clicked { CLICKED } else { BLUE_SET };
+            ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), STRIP)), 0.0, colour);
+        }
+    }
+}
+
+/// Wait until `surface`'s frame on show satisfies `ok` (its pixels and size).
+fn until_surface(gpu: &Gpu, host: &mut Host, surface: Surface, what: &str, ok: impl Fn(&[u8], u32, u32) -> bool) {
+    let mut seen = Vec::new();
+    until(what, || {
+        poll(host, &mut seen);
+        let frame = host.frame_of(surface)?;
+        let pixels = read_back(gpu, frame.view.texture(), frame.width, frame.height);
+        ok(&pixels, frame.width, frame.height).then_some(())
+    });
+}
+
+/// The host places the app's ribbon part on its own: it arrives on its own textures and leaves the
+/// panel; a click sent to it reaches it; taken back, it is drawn inside the panel again.
+#[test]
+fn a_placed_part_is_drawn_on_its_own() {
+    if craft_embed::is_embedded() {
+        let parts = vec![Part { role: Role::Ribbon, name: "The app's tools".into() }];
+        let options = craft_embed::eframe_guest::Options { parts, ..Default::default() };
+        craft_embed::eframe_guest::run("PartApp", Vec::new(), options, Box::new(|_| Ok(Box::new(PartApp::default())))).expect("eframe guest");
+        return;
+    }
+
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "a_placed_part_is_drawn_on_its_own", config(SIZE.0, SIZE.1, Vec::new()));
+    let strip_in_panel = |pixels: &[u8], width: u32, height: u32| {
+        close_to(pixel(pixels, width, width / 2, 4), bgra(BLUE_SET)) && close_to(pixel(pixels, width, width / 2, height - 4), bgra(BASE))
+    };
+    until_surface(&gpu, &mut host, Surface::Panel, "the strip inside the panel", strip_in_panel);
+    assert_eq!(host.offered_parts().iter().map(|part| part.role).collect::<Vec<_>>(), vec![Role::Ribbon]);
+
+    host.place_part(Role::Ribbon, PART.0, PART.1, 1.0);
+    until_surface(&gpu, &mut host, Surface::Part(Role::Ribbon), "the part on its own", |pixels, width, height| {
+        (width, height) == PART && inner_pixels(pixels, width, height).all(|p| close_to(p, bgra(BLUE_SET)))
+    });
+    until_surface(&gpu, &mut host, Surface::Panel, "the panel without the strip", |pixels, width, height| {
+        inner_pixels(pixels, width, height).all(|p| close_to(p, bgra(BASE)))
+    });
+
+    let at = egui::pos2(10.0, 8.0);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    host.send_input_to(Surface::Part(Role::Ribbon), vec![egui::Event::PointerMoved(at), button(true)], true);
+    // egui reports a click on the release, in a later pass than the press.
+    let mut seen = Vec::new();
+    let pressed_at = Instant::now();
+    while pressed_at.elapsed() < Duration::from_millis(100) {
+        poll(&mut host, &mut seen);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    host.send_input_to(Surface::Part(Role::Ribbon), vec![button(false)], true);
+    until_surface(&gpu, &mut host, Surface::Part(Role::Ribbon), "the part after the click", |pixels, width, height| {
+        inner_pixels(pixels, width, height).all(|p| close_to(p, bgra(CLICKED)))
+    });
+
+    host.remove_part(Role::Ribbon);
+    until_surface(&gpu, &mut host, Surface::Panel, "the strip back inside the panel", |pixels, width, height| {
+        close_to(pixel(pixels, width, width / 2, 4), bgra(CLICKED)) && close_to(pixel(pixels, width, width / 2, height - 4), bgra(BASE))
+    });
+    close(&mut host);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Feature `commands`: the host runs the guest's commands
+// ---------------------------------------------------------------------------------------------
+
+/// An eframe app that runs one command, `echo`, answering with its parameters.
+struct CommandApp;
+
+impl eframe::App for CommandApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        for run in craft_embed::commands::take_runs(ui.ctx()) {
+            let result = if run.command == "echo" { Ok(run.params) } else { Err(format!("unknown method `{}`", run.command)) };
+            craft_embed::commands::answer(ui.ctx(), run.serial, result);
+        }
+    }
+}
+
+/// The host runs an eframe app's commands while the panel is hidden: the reply, and an unknown
+/// command's error, come back with their serials.
+#[test]
+fn eframe_app_runs_the_hosts_command() {
+    if craft_embed::is_embedded() {
+        let options = craft_embed::eframe_guest::Options { commands: true, ..Default::default() };
+        craft_embed::eframe_guest::run("CommandApp", Vec::new(), options, Box::new(|_| Ok(Box::new(CommandApp)))).expect("eframe guest");
+        return;
+    }
+
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "eframe_app_runs_the_hosts_command", config(SIZE.0, SIZE.1, Vec::new()));
+    let mut seen = Vec::new();
+    let hidden = |host: &mut Host, seen: &mut Vec<HostEvent>| {
+        for event in host.poll() {
+            if let HostEvent::Exited(reason) = &event {
+                panic!("guest exited: {reason}");
+            }
+            seen.push(event);
+        }
+    };
+    until("the guest's hello", || {
+        hidden(&mut host, &mut seen);
+        host.is_connected().then_some(())
+    });
+    let echo = host.run("echo", serde_json::json!({"mesh": 3})).expect("run");
+    let unknown = host.run("nothing", serde_json::json!({})).expect("run");
+    let answer = |seen: &[HostEvent], serial: u32| {
+        seen.iter().find_map(|event| match event {
+            HostEvent::Ran { serial: answered, result } if *answered == serial => Some(result.clone()),
+            _ => None,
+        })
+    };
+    let (echoed, refused) = until("both answers", || {
+        hidden(&mut host, &mut seen);
+        Some((answer(&seen, echo)?, answer(&seen, unknown)?))
+    });
+    assert_eq!(echoed, Ok(serde_json::json!({"mesh": 3})));
+    assert_eq!(refused, Err("unknown method `nothing`".to_owned()));
     close(&mut host);
 }
 
@@ -749,6 +909,8 @@ fn eframe_app_draws_with_msaa_and_depth() {
             renderer: egui_wgpu::RendererOptions { msaa_samples: MSAA, depth_stencil_format: Some(DEPTH), ..Default::default() },
             device: None,
             document: false,
+            parts: Vec::new(),
+            commands: false,
         };
         craft_embed::eframe_guest::run("DepthApp", Vec::new(), options, Box::new(make_depth_app)).expect("eframe guest");
         return;
@@ -992,7 +1154,7 @@ fn host_close_ends_guest_cleanly() {
 fn protocol_mismatch_is_refused() {
     if craft_embed::is_embedded() {
         let (mut tx, mut rx) = craft_embed::channel::connect_to_host().expect("channel");
-        tx.send(&GuestToHost::Hello { protocol: 999, app: "future".into(), tool_sets: Vec::new(), features: Vec::new() }).expect("send Hello");
+        tx.send(&GuestToHost::Hello { protocol: 999, app: "future".into(), tool_sets: Vec::new(), features: Vec::new(), parts: Vec::new() }).expect("send Hello");
         // The host never welcomes it: what arrives, if anything, is `Close` from the host's `Drop`,
         // then the end of the channel.
         while let Ok((message, _)) = rx.recv_with_fds::<HostToGuest>() {

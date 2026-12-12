@@ -879,13 +879,15 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                     },
                 ),
             ];
-            // FieldCraft, when it is on this computer: another app, opened inside SolidCraft.
-            if crate::embed_workspace::available(app) {
-                items.push(
-                    act("ui.workspace.fieldcraft", crate::embed_workspace::LABEL, crate::embed_workspace::ICON)
-                        .with(json!({"workspace":"fieldcraft"}))
-                        .key(if fieldcraft { "current" } else { "" }),
-                );
+            // FieldCraft, when it is on this computer: another app, opened inside SolidCraft. Once it
+            // runs, a row for each of its workspaces.
+            let shown = crate::embed_workspace::current_id(app);
+            for (id, label, line) in crate::embed_workspace::menu_rows(app) {
+                let mut item = act(&format!("ui.workspace.{id}"), &label, crate::embed_workspace::ICON)
+                    .with(json!({ "workspace": id }))
+                    .key(if shown.as_deref() == Some(id.as_str()) || (id == "fieldcraft" && fieldcraft) { "current" } else { "" });
+                item.tip = (!line.is_empty()).then_some(line);
+                items.push(item);
             }
             items.extend(crate::plugin_workspaces::switcher_items(app));
             items
@@ -2990,7 +2992,8 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 app.preferences.library_sort = sort;
             }
         }
-        id if matches!(id, "ui.workspace" | "ui.workspace.design" | "ui.workspace.render" | "ui.workspace.drawing" | "ui.workspace.fieldcraft")
+        id if matches!(id, "ui.workspace" | "ui.workspace.design" | "ui.workspace.render" | "ui.workspace.drawing")
+            || id.starts_with("ui.workspace.fieldcraft")
             || id.starts_with("ui.workspace.plugin:") =>
         {
             let result = p.get("workspace").and_then(Value::as_str).map_or(Ok(()), |workspace| crate::workspace::enter(app, workspace));
@@ -3960,6 +3963,9 @@ struct WorkspaceStyle {
 }
 
 fn workspace_style(item: &Item) -> Option<WorkspaceStyle> {
+    if item.params.as_ref().and_then(|params| params.get("workspace")).and_then(Value::as_str).is_some_and(|id| id.starts_with("fieldcraft")) {
+        return Some(WorkspaceStyle { slug: "fieldcraft", description: "ui.workspace_fieldcraft_description", tabs: "ui.workspace_fieldcraft_tabs", ramp: None });
+    }
     if item.params.as_ref().and_then(|params| params.get("workspace")).and_then(Value::as_str).is_some_and(|id| id.starts_with("plugin:")) {
         return Some(WorkspaceStyle {
             slug: "plugin",
@@ -3972,7 +3978,6 @@ fn workspace_style(item: &Item) -> Option<WorkspaceStyle> {
         "Design" => ("design", "ui.workspace_design_description", "ui.workspace_design_tabs", None),
         "Render" => ("render", "ui.workspace_render_description", "ui.workspace_render_tabs", Some(solidcraft_theme::AccentRamp::Render)),
         "Drawing" => ("drawing", "ui.workspace_drawing_description", "ui.workspace_drawing_tabs", None),
-        crate::embed_workspace::LABEL => ("fieldcraft", "ui.workspace_fieldcraft_description", "ui.workspace_fieldcraft_tabs", None),
         _ => return None,
     };
     Some(WorkspaceStyle { slug, description, tabs, ramp })
@@ -3985,6 +3990,13 @@ fn workspace_rows(list: Vec<Item>) -> Vec<Item> {
     rows.extend(list.into_iter().map(|mut item| {
         let Some(style) = workspace_style(&item) else { return item };
         item.aliases.push(format!("workspace:menu:{}", style.slug));
+        // A FieldCraft workspace's row: its own line, which FieldCraft gives, under "FieldCraft".
+        if style.slug == "fieldcraft"
+            && let Some(line) = item.tip.take()
+        {
+            let badge = (item.shortcut == "current").then(|| tr!("ui.workspace_current").to_string());
+            return item.detail(crate::ui_kit::ItemDetail { lines: vec![line, crate::embed_workspace::LABEL.to_owned()], badge, ramp: None });
+        }
         // Translate each tab even when this composed message falls back to English.
         let tabs = solidcraft_ui_text::tr_by_id(style.tabs)
             .split('·')

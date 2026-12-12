@@ -2826,6 +2826,9 @@ fn main() -> eframe::Result {
             // Saving from a host (FieldCraft's File › Save) comes with SolidCraft's side of the
             // `document` feature; until then a host is told SolidCraft cannot save from it.
             document: false,
+            // SolidCraft offers no parts of its own yet: a host shows its whole window.
+            parts: Vec::new(),
+            commands: false,
         };
         craft_embed::eframe_guest::run(
             "SolidCraft",
