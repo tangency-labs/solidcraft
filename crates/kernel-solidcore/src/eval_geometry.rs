@@ -170,8 +170,8 @@ fn shape(source: &Curve, interval: [f64; 2]) -> Result<(EvalCurve, [f64; 2])> {
             if let Curve::SurfaceIntersection { leader, .. } = source {
                 return shape(leader, interval);
             }
-            let (form, shape_range) = solidcraft_kernel_services::brep::form::curve(source, interval)
-                .ok_or_else(|| invalid("edge has no exact rational shape representation"))?;
+            let (form, shape_range) =
+                solidcraft_kernel_api::forms::curve(source, interval).ok_or_else(|| invalid("edge has no exact rational shape representation"))?;
             let CurveEval::Spline(curve) = CurveEval::new(&form).map_err(invalid)? else {
                 return Err(invalid("invalid rational edge form"));
             };

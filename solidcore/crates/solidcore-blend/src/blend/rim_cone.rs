@@ -31,7 +31,8 @@
 //! A rim that runs into a slot, a face of the part beside it or another hole gets no plan. The
 //! chamfer then is of the whole rim, whichever of its edges were picked, and its distance runs
 //! from the crest's circle. The plan takes one rim: a request that also picks other edges (a
-//! second rim, an outer edge of the part) gets none.
+//! second rim, an outer edge of the part) gets none. The thread's own edges are no others: a
+//! tangent chain from the rim runs on into its crest's edges ([`threaded_rim`]).
 //!
 //! The section is the chamfer's triangle, carried on past the crest's cylinder and above the
 //! flat face by an eighth of the distance into the air there, so that the cut has no face on
@@ -80,11 +81,15 @@ pub struct RimCone {
     pub radial: Vec3,
     /// The crest's radius: the circle the chamfer's distance runs from.
     pub radius: f64,
-    /// The chamfer's distance along the flat face and along the crest's cylinder.
+    /// The chamfer's distance along the flat face, from the crest's circle.
     pub distance: f64,
+    /// The chamfer's distance down the crest's cylinder, from the flat face: [`Self::distance`]
+    /// for an equal chamfer (at 45° to the axis), `distance / tan(angle)` for one at `angle` to
+    /// the axis (a thread's chamfered end, [`RimCone::at_end`]).
+    pub depth: f64,
     /// Whether the cylinder is a bore (the material outside it), not a boss.
     pub bore: bool,
-    /// The section `(ρ, h)`: [`section`] of the radius, the distance and the side.
+    /// The section `(ρ, h)`: [`section_of`] of the radius, the distances and the side.
     pub section: [[f64; 2]; 3],
     /// The tolerance the points are found within: a billionth of the part's size.
     pub tolerance: f64,
@@ -101,18 +106,116 @@ impl RimCone {
     }
 
     /// The volume of the ring the chamfer takes off the bore (or boss) as it was before it was
-    /// threaded: the triangle of the crest's circle and the chamfer's feet, `d² / 2`, turned
-    /// about the axis at its centroid's radius `r ± d / 3` (Pappus). The cut takes off the
-    /// part's material within it, so no more than this.
+    /// threaded: the triangle of the crest's circle and the chamfer's feet, `d h / 2` (`d` along
+    /// the face, `h` down the wall), turned about the axis at its centroid's radius `r ± d / 3`
+    /// (Pappus). The cut takes off the part's material within it, so no more than this.
     #[must_use]
     pub fn ring_volume(&self) -> f64 {
-        let d = self.distance;
+        let (d, h) = (self.distance, self.depth);
         let centroid = if self.bore {
             self.radius + d / 3.0
         } else {
             self.radius - d / 3.0
         };
-        std::f64::consts::PI * d * d * centroid
+        std::f64::consts::PI * d * h * centroid
+    }
+
+    /// The cone of the chamfer of a thread's end, where the application knows the crest and the
+    /// chamfer from the thread rather than from the rim's edges: `centre` the crest's circle's
+    /// centre on the end's flat face, `axis` that face's outward normal, `radius` the crest's
+    /// radius there, `distance` the chamfer's foot in from the crest along the face (out from
+    /// it in a bore) and `depth` its foot down the crest's wall, `bore` whether the material is
+    /// outside the crest, `wall` how far the crest's wall runs on from the end face (the section
+    /// reaches no more than half way from the chamfer's foot to its far end, so its cut stays
+    /// clear of a shallow hole's bottom; `f64::INFINITY` where nothing is there). The
+    /// tolerances are `b`'s as [`plan`] takes them. The cut and its checks are the same as a
+    /// planned rim's. `None` where the numbers make no section: a centre or axis not finite, an
+    /// axis of no length, a radius, distance or depth not positive and finite, or a boss's
+    /// section that reaches its axis.
+    ///
+    /// # Errors
+    /// The kernel's errors from the bounding box and the zone tolerance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn at_end(
+        k: &Kernel,
+        b: &mut Brep,
+        centre: Point3,
+        axis: Vec3,
+        radius: f64,
+        distance: f64,
+        depth: f64,
+        bore: bool,
+        wall: f64,
+    ) -> Result<Option<RimCone>> {
+        let positive = |x: f64| x > 0.0 && x.is_finite();
+        if !(positive(radius) && positive(distance) && positive(depth)) || wall.is_nan() {
+            return Ok(None);
+        }
+        let finite = |v: [f64; 3]| v.iter().all(|x| x.is_finite());
+        if !(finite([centre.x, centre.y, centre.z]) && finite([axis.x, axis.y, axis.z])) {
+            return Ok(None);
+        }
+        let Ok(axis) = axis.unitize() else {
+            return Ok(None);
+        };
+        // any direction square to the axis: the section is turned a whole turn
+        let across = if axis.x.abs() < 0.9 {
+            Vec3::new(1.0, 0.0, 0.0)
+        } else {
+            Vec3::new(0.0, 1.0, 0.0)
+        };
+        let Ok(radial) = (across - axis * across.dot(axis)).unitize() else {
+            return Ok(None);
+        };
+        let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+            .size()
+            .length();
+        if !(size > 0.0 && size.is_finite()) {
+            return Ok(None);
+        }
+        let tolerance = (size * 1e-9).max(1e-9);
+        let zone = brep_zone_tol_3d(k, b, SmallTopoType::default()).max(tolerance);
+        // the end's flat face: the plane square to the axis nearest the centre, within half the
+        // chamfer, on which the crest's circle lies (the thread's end as the application
+        // measured it may stand off the face by its own rounding)
+        let mut centre = centre;
+        let mut nearest = 0.5 * distance.min(depth);
+        let mut offset = None;
+        for &f in b.face_list() {
+            if let Some(Support::Plane(p, n)) = support_of(b, f)? {
+                let along = (p - centre).dot(axis);
+                if n.cross(axis).length() <= SAME_AXIS && along.abs() <= nearest {
+                    nearest = along.abs();
+                    offset = Some(along);
+                }
+            }
+        }
+        if let Some(along) = offset {
+            centre += axis * along;
+        }
+        // the margin, short of half the wall left past the chamfer's foot on it
+        let left = 0.5 * (wall - depth);
+        let margin = if left > zone {
+            MARGIN.min(left / depth)
+        } else {
+            MARGIN
+        };
+        let section = section_with(radius, distance, depth, bore, margin);
+        if section.iter().any(|&[rho, _]| rho <= zone) {
+            return Ok(None);
+        }
+        Ok(Some(RimCone {
+            centre,
+            axis,
+            radial,
+            radius,
+            distance,
+            depth,
+            bore,
+            section,
+            tolerance,
+            zone,
+        }))
     }
 
     /// Whether `taken`, the volume of the part's material within the section turned about the
@@ -131,7 +234,7 @@ impl RimCone {
     }
 
     /// Whether face `f` of `b` lies on the chamfer's cone: a cone about the axis whose radius is
-    /// the chamfer's foot `r ± d` on the flat face's plane and the crest's `r` the distance down
+    /// the chamfer's foot `r ± d` on the flat face's plane and the crest's `r` the depth down
     /// its wall.
     ///
     /// # Errors
@@ -153,7 +256,7 @@ impl RimCone {
         }
         let s = if self.bore { 1.0 } else { -1.0 };
         let on_face = (self.centre - o).dot(z);
-        let down_wall = (self.centre - self.axis * self.distance - o).dot(z);
+        let down_wall = (self.centre - self.axis * self.depth - o).dot(z);
         Ok(
             (c.radius(on_face).abs() - (self.radius + s * self.distance)).abs() <= self.zone
                 && (c.radius(down_wall).abs() - self.radius).abs() <= self.zone,
@@ -162,16 +265,20 @@ impl RimCone {
 
     /// Whether face `f` of `b` is one of the faces a threaded rim's ring is bounded by: the
     /// flat face's plane, a cylinder about the axis on the material's side of the crest's (the
-    /// crest's own, a flat root's), or a screw-swept wall about the axis (a thread's flank, or
-    /// its root where it runs out).
+    /// crest's own, a flat root's), a screw-swept wall about the axis (a thread's flank, or
+    /// its root where it runs out), or a plane through the axis (a groove's square end).
     ///
     /// # Errors
     /// The kernel's errors reading the face.
     pub fn bounds_the_ring(&self, b: &Brep, f: FaceId) -> Result<bool> {
         Ok(match support_of(b, f)? {
+            // the flat face's plane, or a plane through the axis: where a thread's groove stops
+            // square, ending in its own profile (short of a blind hole's bottom or a shoulder)
             Some(Support::Plane(p, n)) => {
-                n.cross(self.axis).length() <= SAME_AXIS
-                    && (p - self.centre).dot(self.axis).abs() <= self.zone
+                (n.cross(self.axis).length() <= SAME_AXIS
+                    && (p - self.centre).dot(self.axis).abs() <= self.zone)
+                    || (n.dot(self.axis).abs() <= SAME_AXIS
+                        && (p - self.centre).dot(n).abs() <= self.zone)
             }
             Some(Support::Cylinder(o, a, rho)) => {
                 self.about_axis(o, a)
@@ -226,17 +333,35 @@ impl RimCone {
 /// share of the ring: the volume's own accuracy.
 pub const RING_SLACK: f64 = 1e-6;
 
-/// The section `(ρ, h)` of the chamfer of distance `d` of a crest of radius `r`, of a bore or
-/// a boss: the chamfer's triangle (the crest's circle, its foot `r ± d` on the flat face and
-/// its foot `d` down the crest's cylinder) carried on by `MARGIN d` past the cylinder and
-/// above the face. Its corners are the corner past the cylinder below the foot on it, the
-/// corner above the face past the foot on it, and the corner above the face past the cylinder;
-/// the first two lie on the cone, at 45° to the axis through both feet.
+/// The section `(ρ, h)` of the equal chamfer of distance `d` of a crest of radius `r`, of a
+/// bore or a boss: [`section_of`] with `d` along the face and down the wall, the cone at 45° to
+/// the axis.
 #[must_use]
 pub fn section(r: f64, d: f64, bore: bool) -> [[f64; 2]; 3] {
-    let m = MARGIN * d;
+    section_of(r, d, d, bore)
+}
+
+/// The section `(ρ, h)` of the chamfer of a crest of radius `r`, of a bore or a boss, `d` along
+/// the flat face and `depth` down the crest's cylinder: the chamfer's triangle (the crest's
+/// circle, its foot `r ± d` on the flat face and its foot `depth` down the crest's cylinder)
+/// carried on along its cone by `MARGIN d` past the cylinder, and `MARGIN depth` above the
+/// face. Its corners are the corner past the cylinder below the foot on it, the corner above
+/// the face past the foot on it, and the corner above the face past the cylinder; the first two
+/// lie on the cone through both feet.
+#[must_use]
+pub fn section_of(r: f64, d: f64, depth: f64, bore: bool) -> [[f64; 2]; 3] {
+    section_with(r, d, depth, bore, MARGIN)
+}
+
+/// [`section_of`] carried on by `margin` (a share of `d` and `depth`) in place of `MARGIN`.
+fn section_with(r: f64, d: f64, depth: f64, bore: bool, margin: f64) -> [[f64; 2]; 3] {
+    let (m, up) = (margin * d, margin * depth);
     let s = if bore { 1.0 } else { -1.0 };
-    [[r - s * m, -(d + m)], [r + s * (d + m), m], [r - s * m, m]]
+    [
+        [r - s * m, -(depth + up)],
+        [r + s * (d + m), up],
+        [r - s * m, up],
+    ]
 }
 
 /// An arc of a circle between a planar face square to its axis and a cylinder about the axis.
@@ -287,6 +412,91 @@ pub fn plan(k: &Kernel, b: &mut Brep, edges: &[EdgeId], d: f64) -> Result<Option
         }
     }
     Ok(None)
+}
+
+/// Whether `edges` lie in one loop of a planar face beside the first of them, and an edge of
+/// that loop borders a screw-swept wall (a modelled thread's flank): the event [`plan`] reads
+/// in full, read from the topology and the faces' kinds alone, with no evaluation and no
+/// bounding box, so a caller can ask it of every chamfer before it decides which construction
+/// builds one. `false` for no edges.
+///
+/// # Errors
+/// The kernel's errors from the topology walks.
+pub fn crosses_a_screw_wall(b: &Brep, edges: &[EdgeId]) -> Result<bool> {
+    let Some(&first) = edges.first() else {
+        return Ok(false);
+    };
+    for face in faces_of(b, first)? {
+        if !matches!(support_of(b, face)?, Some(Support::Plane(..))) {
+            continue;
+        }
+        let Some((_, rim)) = rim_loop(b, face, edges)? else {
+            continue;
+        };
+        if borders_a_screw_wall(b, face, &rim)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The edges of `edges` that make up a threaded rim's pick, where the rest are the thread's own:
+/// some of them lie in one loop of a planar face that borders a screw-swept wall
+/// ([`crosses_a_screw_wall`] of those), and every other one lies on a screw-swept wall (a
+/// thread's flank or crest edge). A chamfer's tangent chain from a threaded rim runs on into the
+/// thread's crest edges, which leave the crest's arc almost tangentially, a turn at a time down
+/// the whole thread; the rim's chamfer trims the thread's first teeth whichever of them are
+/// picked, so it is the chamfer of the rim alone. `None` where no such rim is picked, or an edge
+/// picked is neither the rim's nor the thread's (a second rim, an edge of the part beside it).
+///
+/// # Errors
+/// The kernel's errors from the topology walks.
+pub fn threaded_rim(b: &Brep, edges: &[EdgeId]) -> Result<Option<Vec<EdgeId>>> {
+    for &start in edges {
+        for face in faces_of(b, start)? {
+            if !matches!(support_of(b, face)?, Some(Support::Plane(..))) {
+                continue;
+            }
+            let Some((_, rim)) = rim_loop(b, face, &[start])? else {
+                continue;
+            };
+            if !borders_a_screw_wall(b, face, &rim)? {
+                continue;
+            }
+            let mut on_rim = Vec::new();
+            for &e in edges {
+                if rim.contains(&e) {
+                    on_rim.push(e);
+                } else if !on_a_screw_wall(b, e)? {
+                    return Ok(None);
+                }
+            }
+            return Ok(Some(on_rim));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether an edge of `rim`, a loop of the planar face `face`, borders a screw-swept wall.
+fn borders_a_screw_wall(b: &Brep, face: FaceId, rim: &[EdgeId]) -> Result<bool> {
+    for &e in rim {
+        for wall in faces_of(b, e)? {
+            if wall != face && screw_wall(b, wall)?.is_some() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether edge `e` lies on a screw-swept wall: a face beside it is one.
+fn on_a_screw_wall(b: &Brep, e: EdgeId) -> Result<bool> {
+    for face in faces_of(b, e)? {
+        if screw_wall(b, face)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// [`plan`] on the planar face `plane`.
@@ -346,6 +556,7 @@ fn plan_on(
         radial: crest.radial,
         radius: r,
         distance: d,
+        depth: d,
         bore,
         section,
         tolerance,
@@ -530,6 +741,7 @@ mod tests {
             radial: Vec3::new(1.0, 0.0, 0.0),
             radius: 5.0,
             distance: d,
+            depth: d,
             bore,
             section: section(5.0, d, bore),
             tolerance: 1e-9,
@@ -559,6 +771,32 @@ mod tests {
         }
     }
 
+    /// A chamfer 2 along the face and 4 down the wall (a thread's end at 26.57° to the axis):
+    /// the margins are an eighth of each, 0.25 out and 0.5 up, and the first two corners lie on
+    /// the cone through the feet (7, 0) and (5, -4) of a bore, (3, 0) and (5, -4) of a boss:
+    /// h = 2 (ρ - 7) and h = 2 (3 - ρ). Its ring is π 2 4 (5 ± 2/3).
+    #[test]
+    fn an_unequal_section_runs_on_the_cone_through_both_feet() {
+        assert_eq!(
+            section_of(5.0, 2.0, 4.0, true),
+            [[4.75, -4.5], [7.25, 0.5], [4.75, 0.5]]
+        );
+        assert_eq!(
+            section_of(5.0, 2.0, 4.0, false),
+            [[5.25, -4.5], [2.75, 0.5], [5.25, 0.5]]
+        );
+        for [rho, h] in &section_of(5.0, 2.0, 4.0, true)[..2] {
+            assert_eq!(*h, 2.0 * (rho - 7.0));
+        }
+        for [rho, h] in &section_of(5.0, 2.0, 4.0, false)[..2] {
+            assert_eq!(*h, 2.0 * (3.0 - rho));
+        }
+        let mut c = cone(2.0, true);
+        c.depth = 4.0;
+        let pi = std::f64::consts::PI;
+        assert!((c.ring_volume() - pi * 8.0 * (5.0 + 2.0 / 3.0)).abs() < 1e-12);
+    }
+
     /// The ring off a bore of r = 5 at d = 3: π 9 (5 + 1) = 54π; off a boss: π 9 (5 - 1) = 36π.
     /// Some material and up to the ring (and its accuracy) is the ring's; none, or a millionth
     /// more than the slack allows, is not.
@@ -580,6 +818,27 @@ mod tests {
     /// A plain hole's rim and a plain shaft's are each one whole circle: no thread crosses
     /// them, so they get no plan at any size, and no size that is not a positive number gets
     /// one either.
+    /// A thread's end on a d10 shaft 20 long: the end's cone where the numbers make a section,
+    /// none where the centre or the axis is not finite (or the axis has no length).
+    #[test]
+    fn a_threads_end_needs_a_finite_centre_and_axis() -> Result<()> {
+        let mut k = Kernel::default();
+        let mut shaft = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 5.0, 20.0)?;
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let top = Point3::new(0.0, 0.0, 20.0);
+        let end = |k: &Kernel, b: &mut Brep, c: Point3, a: Vec3| {
+            RimCone::at_end(k, b, c, a, 5.0, 1.0, 1.0, false, f64::INFINITY)
+        };
+        let cone = end(&k, &mut shaft, top, up)?.expect("the end's cone");
+        assert_eq!(cone.section, section(5.0, 1.0, false));
+        for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(end(&k, &mut shaft, Point3::new(x, 0.0, 20.0), up)?, None);
+            assert_eq!(end(&k, &mut shaft, top, Vec3::new(0.0, x, 1.0))?, None);
+        }
+        assert_eq!(end(&k, &mut shaft, top, Vec3::new(0.0, 0.0, 0.0))?, None);
+        Ok(())
+    }
+
     #[test]
     fn a_plain_rim_gets_no_plan() -> Result<()> {
         let mut k = Kernel::default();
@@ -606,6 +865,8 @@ mod tests {
                 }
             }
             assert_eq!(rims.len(), 1, "the top rim at z = {z}");
+            assert!(!crosses_a_screw_wall(b, &rims)?, "z = {z}");
+            assert!(!crosses_a_screw_wall(b, &[])?);
             for d in [0.5, 1.0, 2.0, 0.0, -1.0, f64::NAN, f64::INFINITY] {
                 assert_eq!(plan(&k, b, &rims, d)?, None, "z = {z}, d = {d}");
             }
@@ -662,6 +923,7 @@ mod tests {
         walls.dedup();
         assert_eq!(walls.len(), 2, "the wall's two faces");
         for picked in [&arcs[..1], &arcs[1..], &arcs[..]] {
+            assert!(!crosses_a_screw_wall(&holed, picked)?);
             for d in [0.5, 1.0, 2.0] {
                 assert_eq!(plan(&k, &mut holed, picked, d)?, None, "d = {d}");
             }

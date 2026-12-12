@@ -80,9 +80,9 @@ fn operand(k: &mut Kernel) -> Brep {
 
 /// The shell of the operand (`SmApiShellBrepFull(b, -0.5, TRUE, TRUE, TRUE, [start
 /// cap])`), with its run time.
-fn shell(fixes: &UpstreamFixes) -> (Kernel, solidcore::Result<Brep>) {
+fn shell(fixes: UpstreamFixes) -> (Kernel, solidcore::Result<Brep>) {
     let mut k = Kernel::default();
-    k.fixes.clone_from(fixes);
+    k.fixes.clone_from(&fixes);
     let mut part = operand(&mut k);
     assert_eq!(part.face_list().len(), 14);
     let start = planar_faces_at(&k, &part, 2, 0.0);
@@ -110,13 +110,13 @@ fn shell(fixes: &UpstreamFixes) -> (Kernel, solidcore::Result<Brep>) {
 }
 
 /// Checks the shell and returns its number of line edges.
-fn check(fixes: &UpstreamFixes, want: Option<f64>) -> usize {
+fn check(fixes: UpstreamFixes, want: Option<f64>) -> usize {
     check_validated(fixes, want, false)
 }
 
 /// [`check`]; with `validate`, the shell also passes `check_brep` at every level
 /// (`Level2` runs every test, SolidCraft's `CheckLevel::All`).
-fn check_validated(fixes: &UpstreamFixes, want: Option<f64>, validate: bool) -> usize {
+fn check_validated(fixes: UpstreamFixes, want: Option<f64>, validate: bool) -> usize {
     let (mut k, result) = shell(fixes);
     let mut b = result.unwrap();
     b.refresh_cached_topology();
@@ -162,7 +162,7 @@ fn check_validated(fixes: &UpstreamFixes, want: Option<f64>, validate: bool) -> 
 #[test]
 #[ignore = "slow in debug builds (two 38 000-sample curve offsets)"]
 fn issue_1476_swept_bar_shells_with_solidcraft_fixes_validates() {
-    assert_eq!(check_validated(&solidcraft_fixes(), None, true), 16);
+    assert_eq!(check_validated(solidcraft_fixes(), None, true), 16);
 }
 
 /// About 6 s at opt-level 3 but over 4 min in a debug build (the two 38 000-sample
@@ -181,7 +181,7 @@ fn issue_1476_swept_bar_shells_with_solidcraft_fixes_validates() {
 #[test]
 #[ignore = "slow in debug builds (two 38 000-sample curve offsets)"]
 fn issue_1476_swept_bar_shells_with_solidcraft_fixes() {
-    assert_eq!(check(&solidcraft_fixes(), Some(1299.4830955384534)), 16);
+    assert_eq!(check(solidcraft_fixes(), Some(1299.4830955384534)), 16);
 }
 
 /// The default kernel, which keeps an inset's cavity regions (WR-667). The merge leaves one
@@ -203,7 +203,7 @@ fn issue_1476_swept_bar_shells_with_solidcraft_fixes() {
 /// to the closed form, as before.
 #[test]
 fn issue_1476_swept_bar_shells_with_edges_on_analytics_exact() {
-    assert_eq!(check(&UpstreamFixes::default(), None), 16);
+    assert_eq!(check(UpstreamFixes::default(), None), 16);
 }
 
 /// The shell's volume is the closed B-rep's, origin-independent (#16735; adapted from
@@ -221,7 +221,7 @@ fn issue_1476_volume_is_origin_independent() {
     use solidcore::query::brep::{calculate_bounding_box, BoundingBoxOptions};
     use solidcore::topology::proto_topology::p1::api_transform::{api_translate, TransformObject};
     const ACCURACY: f64 = 1e-9;
-    let (mut k, result) = shell(&UpstreamFixes::default());
+    let (mut k, result) = shell(UpstreamFixes::default());
     let mut b = result.unwrap();
     b.refresh_cached_topology();
     let store = AttributeStore::default();

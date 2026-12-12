@@ -1,6 +1,7 @@
 use super::{Tool, polygon_outline, preview_curve};
 use crate::scenario::Harness;
 use crate::viewport::Proj;
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_engine::geom::prelude::*;
@@ -134,12 +135,13 @@ fn pixel_preview_fully_offscreen_circle_is_clipped_without_false_connections() {
     let curve = preview_curve(&tool("sketch.circle.center", &[[0., 0.]]), Vec2::X, None, None, None).unwrap();
     let proj = projection(1000.0);
     // The viewport half diagonal is about 832px: a 1000px circle never enters it.
-    assert!((proj.rect.width() * 0.5).hypot(proj.rect.height() * 0.5) < 1000.0);
+    assert!((proj.rect.width() * 0.5).det_hypot(proj.rect.height() * 0.5) < 1000.0);
     assert!(crate::sketch_display::curve_parts(&curve, 0, &Plane::XY, &proj, 1.0).is_empty());
 }
 
 #[test]
 fn pixel_preview_rejects_degenerate_and_unbounded_input_without_changing_document() {
+    solidcraft_engine_app::install();
     assert!(preview_curve(&tool("sketch.circle.center", &[[0., 0.]]), Vec2::new(f64::NAN, 0.), None, None, None).is_none());
     assert!(preview_curve(&tool("sketch.arc.three_point", &[[0., 0.], [1., 0.]]), Vec2::new(2., 0.), None, None, None).is_none());
     let points = vec![[0., 0.]; 500];
@@ -292,6 +294,7 @@ fn typed_small_slot_width_preview_matches_the_final_click() {
 
 #[test]
 fn slot_preview_rejects_invalid_extents() {
+    solidcraft_engine_app::install();
     let cases = [
         ("sketch.slot.center_to_center", vec![[0., 0.], [0., 0.]], [0., 8.]),
         ("sketch.slot.overall", vec![[0., 0.], [10., 0.]], [5., 5.]),

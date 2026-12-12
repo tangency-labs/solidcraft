@@ -1,14 +1,15 @@
-use solidcraft_geom::tess::EvaluateMesh as _;
+use crate::services::tess::EvaluateMesh as _;
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::Mesh;
 
+use crate::services::tess::from_kernel;
 use solidcore_record::brep::Curve;
 use solidcore_tess::PlanStats;
 use solidcore_tess::TessPlan;
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::tess::from_kernel;
 use solidcraft_kernel_api::DisplayPlan as _;
 
 use crate::history::BodyHistory;
@@ -253,7 +254,7 @@ fn render_wireframes() {
 
 /// Isometric, painter-sorted, flat-shaded triangles with their edges, in an 800×800 panel.
 fn draw(m: &Mesh, x0: f64) -> String {
-    let (c30, s30) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+    let (c30, s30) = (30f64.to_radians().det_cos(), 30f64.to_radians().det_sin());
     let proj = |p: Vec3| -> (f64, f64, f64) {
         // Turn 45° about Z, tilt 30° about X; depth along the view.
         let (x, y) = ((p.x - p.y) * std::f64::consts::FRAC_1_SQRT_2, (p.x + p.y) * std::f64::consts::FRAC_1_SQRT_2);
@@ -307,7 +308,7 @@ fn a_drill_point_apex_leaves_no_zero_area_triangles() {
         [(Vec3::new(40.0, 30.0, 15.0), Vec3::new(20.0, 15.0, 15.0), 3.4, 8.0), (Vec3::new(60.0, 40.0, 15.0), Vec3::new(50.0, 20.0, 15.0), 3.0, 10.0)];
     for (size, at, r, depth) in cases {
         let bx = ok(crate::box_solid(Vec3::ZERO, size));
-        let tip = r / (118f64 / 2.0).to_radians().tan();
+        let tip = r / (118f64 / 2.0).to_radians().det_tan();
         let Some(rp) = Plane::new(at, Vec3::X, Vec3::Z) else { panic!("plane") };
         let pts = [Vec2::new(0.0, 0.6), Vec2::new(r, 0.6), Vec2::new(r, -depth), Vec2::new(0.0, -depth - tip)];
         let region = Region2 { outer: Loop2::polygon(&pts), holes: vec![] };
@@ -344,13 +345,13 @@ fn off_surface(fs: &crate::FaceSurface, p: Vec3) -> f64 {
         F::Cone { apex, axis, half_angle } => {
             let v = p - apex;
             let h = v.dot(axis.vec());
-            ((v - axis.vec() * h).len() * half_angle.cos() - h * half_angle.sin()).abs()
+            ((v - axis.vec() * h).len() * half_angle.det_cos() - h * half_angle.det_sin()).abs()
         }
         F::Sphere { center, radius } => ((p - center).len() - radius).abs(),
         F::Torus { center, axis, major, minor } => {
             let v = p - center;
             let h = v.dot(axis.vec());
-            (((v - axis.vec() * h).len() - major.abs()).hypot(h) - minor).abs()
+            (((v - axis.vec() * h).len() - major.abs()).det_hypot(h) - minor).abs()
         }
     }
 }
@@ -466,7 +467,7 @@ fn smlib_cut(a: &solidcraft_smlib::Brep, b: &solidcraft_smlib::Brep) -> solidcra
 /// past the shaft's surface (radius `wall`).
 fn iso_groove(p: f64, d: f64, wall: f64, internal: bool) -> [(f64, f64); 4] {
     let h = p * 3f64.sqrt() / 2.0;
-    let slope = (PI / 6.0).tan();
+    let slope = (PI / 6.0).det_tan();
     let (r0, w0, r1, w1) = if internal {
         let r_in = wall.min(d / 2.0 - 5.0 * h / 8.0) - 0.1 * p;
         (r_in, (p / 8.0 + 2.0 * (d / 2.0 - r_in) * slope) / 2.0, d / 2.0, p / 16.0)
@@ -492,7 +493,7 @@ fn assert_faces_lie_flat(name: &str, plan: &TessPlan, tol: f64) {
         let at = |i: u32| {
             fp.fixed.get(i as usize).copied().unwrap_or_else(|| {
                 let q = fp.uv[i as usize];
-                solidcraft_geom::tess::from_kernel(s.eval(q[0], q[1]).0)
+                crate::services::tess::from_kernel(s.eval(q[0], q[1]).0)
             })
         };
         let (mut flat, mut surface) = (0.0, 0.0);
@@ -509,7 +510,7 @@ fn assert_faces_lie_flat(name: &str, plan: &TessPlan, tol: f64) {
                     for &(di, dj) in pieces {
                         let (x, y) = ((i as f64 + di) / N as f64, (j as f64 + dj) / N as f64);
                         let q = [a[0] + (b[0] - a[0]) * x + (c[0] - a[0]) * y, a[1] + (b[1] - a[1]) * x + (c[1] - a[1]) * y];
-                        if let Some((_, su, sv)) = s.derivs(q[0], q[1]).map(solidcraft_geom::tess::from_kernel3) {
+                        if let Some((_, su, sv)) = s.derivs(q[0], q[1]).map(crate::services::tess::from_kernel3) {
                             surface += su.cross(sv).len() * area / (N * N) as f64;
                         }
                     }
@@ -665,7 +666,7 @@ fn a_thin_lune_whose_chords_cross_meshes() {
     // The inner circle: centre (−d, 0) and radius r + d·…, through (0, ±r), its middle at r − gap.
     let d = (r * r - (r - gap) * (r - gap)) / (2.0 * (r - gap));
     let (centre, r2) = (Vec2::new(-d, 0.0), r - gap + d);
-    let top = r.atan2(d);
+    let top = r.det_atan2(d);
     let split = 11.25f64.to_radians();
     let segs = vec![
         Seg2::Arc { center: Vec2::ZERO, radius: r, start: -0.5 * PI, sweep: PI },
@@ -697,7 +698,7 @@ fn a_face_bounded_by_two_short_arcs_keeps_an_area_to_mesh() {
     let (r, half) = (1000.0f64, 10.0f64);
     let c = (r * r - half * half).sqrt();
     let circle = |cy: f64| Curve::Circle { frame: Frame { origin: [0.0, cy, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: r };
-    let top = c.atan2(half);
+    let top = c.det_atan2(half);
     let line = |a: [f64; 3], z: [f64; 3]| Curve::Line { start: a, end: z };
     let sq = [[3000.0, 0.0, 0.0], [5000.0, 0.0, 0.0], [5000.0, 2000.0, 0.0], [3000.0, 2000.0, 0.0]];
     let plane = Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
@@ -1135,5 +1136,50 @@ fn an_oblique_clevis_meshes_after_a_step_round_trip() {
         assert!(!export.triangles.is_empty(), "{name}");
         assert!(stats.lenient.is_empty(), "{name}: {:?}", stats.lenient);
         assert_watertight(&export, name);
+    }
+}
+
+/// #14915: a sphere of radius 20 sunk 0.1 mm into a 60 x 60 x 10 plate meets the plate's top at
+/// about 5.7° round a circle of radius about 2 mm. The export mesh (solidcore-tess's `mesh`, which
+/// aims for 25° angles, and these faces have no boundary corner sharper than 90°) used to put
+/// needles under 1° into the top face along that circle and folded facets at a chord of 0.098 mm.
+/// At each reported chord every triangle keeps an angle near the aim, faces its own side, and the
+/// mesh is closed with the body's volume (60·60·10 + 4/3·π·20³ − the 0.1 mm cap, π·0.1²·(60 − 0.1)/3).
+#[test]
+fn a_sphere_meeting_a_plate_at_a_shallow_angle_exports_without_needles_or_folds() {
+    let plate = ok(crate::box_solid(Vec3::new(-30.0, -30.0, -10.0), Vec3::new(30.0, 30.0, 0.0)));
+    let center = Vec3::new(0.0, 0.0, 19.9);
+    let ball = ok(crate::sphere(center, 20.0));
+    let Some(part) = ok(crate::boolean(&plate, &ball, BoolOp::Union)) else { panic!("join") };
+    let volume = 36_000.0 + 4.0 / 3.0 * PI * 8000.0 - PI * 0.01 * 59.9 / 3.0;
+    assert!((ok(crate::measure(&part)).volume - volume).abs() < 0.01);
+    for chord in [0.085, 0.098, 0.110] {
+        let name = format!("chord {chord}");
+        let (m, stats) = ok(part.export_mesh(&crate::MeshSpec::chord(chord)));
+        assert!(stats.lenient.is_empty(), "{name}: {:?}", stats.lenient);
+        assert_watertight(&m, &name);
+        let measured = m.measure();
+        assert!((measured.volume - volume).abs() <= measured.area * chord, "{name}: volume {} vs {volume}", measured.volume);
+        let mut smallest = 180f64;
+        for t in &m.triangles {
+            let [a, b, c] = t.map(|i| m.positions[i as usize]);
+            let corner = |p: Vec3, q: Vec3, r: Vec3| ((q - p).dot(r - p) / ((q - p).len() * (r - p).len())).clamp(-1.0, 1.0).det_acos().to_degrees();
+            smallest = smallest.min(corner(a, b, c)).min(corner(b, c, a)).min(corner(c, a, b));
+            let n = (b - a).cross(c - a);
+            let mid = (a + b + c) * (1.0 / 3.0);
+            // The side each triangle must face: up on the plate's top, down on its bottom, out
+            // of the sphere above the plate and out of the box on its sides.
+            let out = if [a, b, c].iter().all(|p| p.z.abs() < 1e-6) {
+                Vec3::Z
+            } else if [a, b, c].iter().all(|p| (p.z + 10.0).abs() < 1e-6) {
+                -Vec3::Z
+            } else if mid.z > 0.05 {
+                mid - center
+            } else {
+                Vec3::new(mid.x, mid.y, 0.0)
+            };
+            assert!(n.dot(out) > 0.0, "{name}: folded facet {a:?} {b:?} {c:?}");
+        }
+        assert!(smallest > 20.0, "{name}: a needle of {smallest:.3}°");
     }
 }

@@ -241,3 +241,30 @@ pub fn edge_on<'a>(
     };
     Some((label, iv, form))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cad_geom::det::DetMath;
+
+    /// An arc from inside a quarter to past the fourth quarter line on from it needs five quarters
+    /// of its frame's grid; its form is cut to the arc, as solidcore's is (one implementation,
+    /// `cad_geom::forms::conic`): its knots run from the arc's start to its end and no further
+    /// (at most one turn, four form parameters), and its end control points are the arc's ends,
+    /// `origin + r·(cos t, sin t)` on the frame.
+    #[test]
+    fn a_five_quarter_arcs_form_ends_where_the_arc_does() {
+        let frame = Frame { origin: [1.0, 2.0, 3.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+        let (r, [t0, t1]) = (7.0, [1.0, 6.5]);
+        let (form, on) = curve(&Curve::Circle { frame, radius: r }, [t0, t1]).unwrap();
+        let Curve::RationalSpline { knots, homogeneous } = form else { panic!("a circle's form is rational: {form:?}") };
+        assert_eq!(on, [param(t0), param(t1)]);
+        assert_eq!((knots[0], knots[knots.len() - 1]), (on[0], on[1]));
+        assert!(on[1] - on[0] <= 4.0, "more than one turn: {on:?}");
+        let point = |h: &[f64; 4]| [h[0] / h[3], h[1] / h[3], h[2] / h[3]];
+        for (h, t) in [(&homogeneous[0], t0), (&homogeneous[homogeneous.len() - 1], t1)] {
+            let (p, want) = (point(h), [1.0 + r * t.det_cos(), 2.0 + r * t.det_sin(), 3.0]);
+            assert!((0..3).all(|i| (p[i] - want[i]).abs() <= 1e-13 * r), "{p:?} vs {want:?}");
+        }
+    }
+}

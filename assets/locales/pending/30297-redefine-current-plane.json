@@ -1,0 +1,42 @@
+{
+  "en": {
+    "sketch_panel.offset_from_new": "The offset from the new plane, not from where the sketch is now.",
+    "sketch_panel.plane_face": "A face of {body}",
+    "sketch_panel.plane_face_in": "A face of {body} in {path}"
+  },
+  "ar": {
+    "sketch_panel.offset_from_new": "الإزاحة من المستوى الجديد، لا من موضع الرسم الحالي.",
+    "sketch_panel.plane_face": "وجه من {body}",
+    "sketch_panel.plane_face_in": "وجه من {body} في {path}"
+  },
+  "de": {
+    "sketch_panel.offset_from_new": "Der Versatz von der neuen Ebene, nicht von der jetzigen Lage der Skizze.",
+    "sketch_panel.plane_face": "Eine Fläche von {body}",
+    "sketch_panel.plane_face_in": "Eine Fläche von {body} in {path}"
+  },
+  "he": {
+    "sketch_panel.offset_from_new": "ההיסט מהמישור החדש, לא מהמיקום הנוכחי של הסקיצה.",
+    "sketch_panel.plane_face": "פאה של {body}",
+    "sketch_panel.plane_face_in": "פאה של {body} בתוך {path}"
+  },
+  "ja": {
+    "sketch_panel.offset_from_new": "スケッチの現在の位置からではなく、新しい平面からのオフセットです。",
+    "sketch_panel.plane_face": "{body} の面",
+    "sketch_panel.plane_face_in": "{path} 内の {body} の面"
+  },
+  "ko": {
+    "sketch_panel.offset_from_new": "스케치의 현재 위치가 아니라 새 평면으로부터의 간격입니다.",
+    "sketch_panel.plane_face": "{body}의 면",
+    "sketch_panel.plane_face_in": "{path}에 있는 {body}의 면"
+  },
+  "vi": {
+    "sketch_panel.offset_from_new": "Độ lệch tính từ mặt phẳng mới, không phải từ vị trí hiện tại của bản phác thảo.",
+    "sketch_panel.plane_face": "Một mặt của {body}",
+    "sketch_panel.plane_face_in": "Một mặt của {body} trong {path}"
+  },
+  "zh": {
+    "sketch_panel.offset_from_new": "相对于新平面的偏移，而不是相对于草图当前的位置。",
+    "sketch_panel.plane_face": "{body} 的一个面",
+    "sketch_panel.plane_face_in": "{path} 中 {body} 的一个面"
+  }
+}

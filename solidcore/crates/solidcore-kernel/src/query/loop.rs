@@ -193,60 +193,10 @@ fn curve_box_reaches(
     point: Point3,
     reach: f64,
 ) -> bool {
-    use crate::curve::curve::CurveKind;
-    use crate::nurbs::math::NOW;
-    let mut lo = Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-    let mut hi = Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    let mut add = |e: Point3| {
-        lo = Point3::new(lo.x.min(e.x), lo.y.min(e.y), lo.z.min(e.z));
-        hi = Point3::new(hi.x.max(e.x), hi.y.max(e.y), hi.z.max(e.z));
-    };
-    match curve.kind() {
-        CurveKind::Line(_) => {
-            for t in [interval.min(), interval.max()] {
-                let Ok(e) = curve.evaluate_point(k, t) else {
-                    return true;
-                };
-                add(e);
-            }
-        }
-        CurveKind::BSpline(c) => {
-            let Some(nurb) = c.nurb.as_ref() else {
-                return true;
-            };
-            let p = nurb.degree();
-            let cpts = nurb.cpts();
-            let well_made = p >= 1
-                && cpts.len() > p
-                && nurb.knots().len() == cpts.len() + p + 1
-                && nurb
-                    .knots()
-                    .windows(2)
-                    .all(|w| matches!(w, [a, b] if a <= b));
-            let domain = c.natural_interval();
-            if !(well_made && interval.min() >= domain.min() && interval.max() <= domain.max()) {
-                return true;
-            }
-            for c in cpts {
-                if !(c.w == NOW || (c.w > 0.0 && c.w.is_finite())) {
-                    return true;
-                }
-                add(c.to_euclid());
-            }
-        }
-        _ => return true,
-    }
-    if ![lo.x, lo.y, lo.z, hi.x, hi.y, hi.z]
-        .iter()
-        .all(|v| v.is_finite())
-    {
+    let Some((lo, hi)) = curve.interval_hull_box(k, interval) else {
         return true;
-    }
-    let apart = |lo: f64, hi: f64, x: f64| {
-        let m = reach + 1e-6 * (1.0 + (hi - lo) + lo.abs().max(hi.abs()) + x.abs());
-        x < lo - m || x > hi + m
     };
-    !(apart(lo.x, hi.x, point.x) || apart(lo.y, hi.y, point.y) || apart(lo.z, hi.z, point.z))
+    !crate::curve::curve::p6::boxes_apart(lo, hi, point, point, reach)
 }
 
 /// `LocalPointSolve(SM_SO_MINIMIZE)` of the test point on a UV trim curve: whether it

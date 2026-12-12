@@ -1,5 +1,6 @@
 //! Shared body-level optical editing: transient request overlays and explicit
 //! stable saved bindings. Engineering geometry/materials never change here.
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use std::sync::{Arc, Weak};
 
@@ -87,7 +88,7 @@ impl Glass {
             subsurface: None,
             recipe: Some(preset.id),
             ior: recipe.dielectric_ior,
-            absorption: recipe.transmission_linear_rgb.map(|t| -t.ln() / recipe.reference_path_mm),
+            absorption: recipe.transmission_linear_rgb.map(|t| -t.det_ln() / recipe.reference_path_mm),
             boundary,
             thickness,
             shadows: boundary == Boundary::Thin,

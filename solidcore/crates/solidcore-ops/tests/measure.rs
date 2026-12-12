@@ -1567,9 +1567,11 @@ fn a_body_of_unknown_naming_is_refused_by_the_check() {
 /// - a cap of a radius-5 sphere (`|y|, |z| <= 1`): from `+x` its normals turn up to
 ///   `acos(sqrt(23) / 5)` at its corners, the end within 0.06 of it (whole, or split in two
 ///   at the sphere's seam, each half bounded over its own wider ball);
-/// - a whole tube and a whole sphere prove nothing; a bad index or direction is refused.
+/// - a whole tube and a whole sphere prove nothing across the axis; along it, a whole
+///   cylinder, frustum or pointed tip's side proves its one angle; a bad index or direction is refused.
 #[test]
 fn a_face_normal_angle_interval_holds_every_normal_s_angle() {
+    use solidcore_ops::sweep::{revolve, Curve};
     all_fixes();
     let b = make_box([0.0, 0.0, 0.0], [1.0, 2.0, 3.0]).unwrap();
     let (_, order) = b.to_record().unwrap();
@@ -1679,6 +1681,60 @@ fn a_face_normal_angle_interval_holds_every_normal_s_angle() {
             }
         }
     }
+    // Along the axis a whole turn's normals all make one angle with it: a quarter turn on a
+    // cylinder; on a frustum of radius 10 at z = 0 to 5 at z = 10, atan(1 / 2) from square
+    // to the axis, up, so a quarter turn less that from up and a quarter turn more from down.
+    let tilt = 0.463_647_609_000_806_1;
+    for (whole, want) in [
+        (make_cylinder([0.0; 3], 5.0, 20.0).unwrap(), PI / 2.0),
+        (
+            solidcore_ops::make_cone([0.0; 3], 10.0, 5.0, 10.0).unwrap(),
+            PI / 2.0 - tilt,
+        ),
+    ] {
+        let (_, order) = whole.to_record().unwrap();
+        let side = (0..order.faces.len())
+            .find(|&f| whole.face_plane_normal(&order, f).unwrap().is_none())
+            .unwrap();
+        for (d, want) in [([0.0, 0.0, 1.0], want), ([0.0, 0.0, -1.0], PI - want)] {
+            let [lo, hi] = whole
+                .face_normal_angle_interval(&order, side, d)
+                .unwrap()
+                .unwrap();
+            assert!(
+                lo <= want && want <= hi && hi - lo < 1e-9,
+                "{lo} {hi} {want}"
+            );
+        }
+    }
+    // A pointed tip, (r, z) from (10, 10) to the apex (0, 20): from down its normals are
+    // all three eighths of a turn.
+    let pts = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 0.0, 10.0],
+        [0.0, 0.0, 20.0],
+    ];
+    let lines: Vec<Curve> = (0..pts.len())
+        .map(|i| Curve::Line {
+            start: pts[i],
+            end: pts[(i + 1) % pts.len()],
+        })
+        .collect();
+    let tip = revolve(&lines, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+    let (_, order) = tip.to_record().unwrap();
+    let got: Vec<_> = (0..order.faces.len())
+        .filter_map(|f| {
+            tip.face_normal_angle_interval(&order, f, [0.0, 0.0, -1.0])
+                .unwrap()
+        })
+        .collect();
+    let want = 0.75 * PI;
+    assert!(
+        got.iter()
+            .any(|&[lo, hi]| lo <= want && want <= hi && hi - lo < 1e-9),
+        "{got:?}"
+    );
 }
 
 /// `Body::curve_face_gap_bound` bounds a spline and a conic on a face near 0, bounds a lifted
@@ -1972,4 +2028,59 @@ fn face_internal_points_lie_inside_each_face_and_honour_cancel() {
         assert!(plate_faces.insert(tag), "duplicate plate face {tag}: {p:?}");
     }
     assert_eq!(plate_faces.len(), 7);
+}
+
+/// #30901: the closest points of a circle of radius `r` about the z axis (a cylinder's rim)
+/// and a square planar sheet in the plane x = -r - 1, centred on (-r - 1, 0, 0), with sides of
+/// `2 * half`. The circle's point (-r, 0, 0) is 1 mm in front of the sheet's middle and every
+/// other point of the circle is farther from the plane, so the distance is 1 for every `r` and
+/// `half`, from (-r, 0, 0) to (-r - 1, 0, 0). A 10 m circle and a 40 m sheet together gave a
+/// point of the sheet's far edge, 12.37 m away.
+#[test]
+fn closest_points_of_a_large_circle_and_a_large_sheet_are_the_closest() {
+    all_fixes();
+    for (r, half) in [
+        (10_000.0, 100.0),
+        (10_000.0, 16_010.0),
+        (10_000.0, 17_000.0),
+        (10_000.0, 18_000.0),
+        (10_000.0, 20_010.0),
+        (8_000.0, 20_010.0),
+        (100_000.0, 200_010.0),
+    ] {
+        let cylinder = make_cylinder([0.0, 0.0, 0.0], r, 1_000.0).unwrap();
+        let (record, order) = cylinder.to_record().unwrap();
+        let rim = record
+            .edges
+            .iter()
+            .position(|e| matches!(e.curve, Curve::Circle { .. }))
+            .unwrap();
+        let rim_curve = cylinder.edge_curve(&order, rim).unwrap();
+        let x = -r - 1.0;
+        let corners = [
+            [x, -half, -half],
+            [x, half, -half],
+            [x, half, half],
+            [x, -half, half],
+        ];
+        let sides: Vec<SweepCurve> = (0..4)
+            .map(|i| SweepCurve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let sheet = planar_faces(&sides).unwrap();
+        let closest = sheet
+            .closest_to_curve(&sheet.own_order(), &[0], &[], &rim_curve)
+            .unwrap()
+            .unwrap();
+        let at = format!("r {r}, half side {half}: {closest:?}");
+        assert!(near(closest.distance, 1.0, 1e-9), "{at}");
+        for (got, want) in closest.from.iter().zip([-r, 0.0, 0.0]) {
+            assert!((got - want).abs() < 1e-6, "{at}");
+        }
+        for (got, want) in closest.to.iter().zip([x, 0.0, 0.0]) {
+            assert!((got - want).abs() < 1e-6, "{at}");
+        }
+    }
 }

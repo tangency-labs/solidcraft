@@ -293,6 +293,11 @@ fn check_commands(cmds: &[(String, Value)], revision: u64, shown: Option<Vec<Str
         {
             was_new = op.as_str() == Some("new");
             *op = Value::from("join");
+            // Only a cut keeps the material it removes (#29393): the Join the check runs keeps none,
+            // and is refused with it.
+            if let Some(map) = p.as_object_mut() {
+                map.remove("keep_removed");
+            }
         }
         let Some(map) = p.as_object_mut() else { continue };
         // Extrude's New Body checks as the Join its window sends with Target Bodies at All, To

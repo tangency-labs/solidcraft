@@ -21,9 +21,9 @@
       }
     },
     "field": ".chamfer_depth",
-    "note": "modelled thread with a chamfered tip; reads the apex z of the 45 deg cone (model.faces index 9): 60 + (radius - chamfer_depth)",
+    "note": "modelled thread with a chamfered tip; reads the apex z of the 45 deg cone (model.faces index 1, the first piece of the end's cone): 60 + (radius - chamfer_depth)",
     "read": {
-      "path": "faces.9.cone.apex.2",
+      "path": "faces.1.cone.apex.2",
       "query": {
         "command": "model.faces",
         "params": {

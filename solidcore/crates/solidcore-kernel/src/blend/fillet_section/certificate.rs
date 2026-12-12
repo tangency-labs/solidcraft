@@ -192,7 +192,8 @@ pub use crate::geom::nurbs_enclosure::{
     at1, below_continuity, knot_cuts, partials_hull, partials_over_piece, pw_at, Shift, IZ,
 };
 pub use crate::geom::nurbs_enclosure::{
-    nurbs_partials_over_box, nurbs_partials_over_piece, nurbs_partials_over_piece_about,
+    nurbs_partials_over_box, nurbs_partials_over_box_about, nurbs_partials_over_box_centred,
+    nurbs_partials_over_piece, nurbs_partials_over_piece_about,
 };
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -206,7 +207,7 @@ const OP: &str = "blend::fillet_section::certificate";
 const TIGHTEN_STEPS: usize = 2;
 /// The finest level [`gn_certify_span`] cuts a span to: `2^SPAN_MAX_LEVEL` equal pieces
 /// (the fork's).
-pub(crate) const SPAN_MAX_LEVEL: u32 = 6;
+pub const SPAN_MAX_LEVEL: u32 = 6;
 const OP_CERTIFY_SPAN: &str = "blend::fillet_section::certificate::gn_certify_span";
 
 /// `SM_GN_TRY(a)`: a failed evaluation proves nothing, the enclosing function returns
@@ -1116,7 +1117,10 @@ pub(crate) fn gn_enclose_over_using(
 /// where the continued piece is the face: the definition box's net piece, between two of
 /// its stations (`partials_on` in [`super::definition_box`] states why). `None` where no
 /// face's first box crosses such a line (not this case), where Krawczyk's test fails, or
-/// where the root it proves does not meet the piece's closed span (not on the face).
+/// where the root it proves does not meet the piece's closed span (not on the face). With
+/// the enclosure, which faces were taken on their held piece (the others hulled): a hulled
+/// face's part of the box may still cross a knot line of `C^2` or more by count, where the
+/// part is only as smooth as that line ([`every_crossing_face_held`]).
 ///
 /// # Errors
 ///
@@ -1133,7 +1137,7 @@ pub(crate) fn gn_enclose_on_held_pieces(
     order_s: usize,
     ends: [EndContinuation; 2],
     held: [[f64; 2]; 2],
-) -> Result<Option<Enclosure>> {
+) -> Result<Option<(Enclosure, [bool; 2])>> {
     let (_, x0) = guess_box(at);
     let low = low_lines_in(faces_n, &x0);
     if !low.iter().any(|&l| l) {
@@ -1157,10 +1161,41 @@ pub(crate) fn gn_enclose_on_held_pieces(
             let (enc, b) = *e;
             let [c0, c1] = cells;
             let on = meets_own_cell(n0, c0, &b, 0) && meets_own_cell(n1, c1, &b, 1);
-            Ok(on.then_some(enc))
+            Ok(on.then_some((enc, low)))
         }
         Inner::Excluded | Inner::Straddles(_) | Inner::Crosses(_) | Inner::Unproved => Ok(None),
     }
+}
+
+/// Per face, whether its part of the enclosed feet's box `e.x` crosses any knot line of
+/// its net (strictly inside the part, at any continuity).
+pub(crate) fn feet_cross_a_knot(faces_n: [&Nurbs; 2], e: &Enclosure) -> [bool; 2] {
+    let [n0, n1] = faces_n;
+    let one = |n: &Nurbs, f: usize| {
+        let xu = e.x.get(2 * f).map_or_else(Ivl::whole, |x| x.at(0, 0));
+        let xv = e.x.get(2 * f + 1).map_or_else(Ivl::whole, |x| x.at(0, 0));
+        crosses_a_knot(&n.u, n.p, n.nu, xu.lo, xu.hi)
+            || crosses_a_knot(&n.v, n.q, n.nv, xv.lo, xv.hi)
+    };
+    [one(n0, 0), one(n1, 1)]
+}
+
+/// Whether feet enclosed by [`gn_enclose_on_held_pieces`] (`on_piece`: the faces it took on
+/// their held piece) are smooth to every order over the box: every face whose part of the
+/// box crosses a knot line was taken on its held piece (one polynomial piece continued).
+/// A hulled face's part across a line (`C^2` or more by count, as only lines below `C^2`
+/// are held) is only as smooth as that line: past it the face's higher partials jump, so
+/// a Taylor expansion over the box past the line's continuity has no valid remainder
+/// there (T-4812, kernel review of #28338).
+pub(crate) fn every_crossing_face_held(
+    faces_n: [&Nurbs; 2],
+    e: &Enclosure,
+    on_piece: [bool; 2],
+) -> bool {
+    feet_cross_a_knot(faces_n, e)
+        .iter()
+        .zip(on_piece)
+        .all(|(&crossed, held)| !crossed || held)
 }
 
 /// Whether each face's part of the box `x` crosses one of its knot lines below
@@ -2173,11 +2208,7 @@ fn piece_enclosures(
     always: bool,
 ) -> Result<PieceEnclosures> {
     let mut defs = defs;
-    let mut out = PieceEnclosures {
-        e5: None,
-        mid: None,
-    };
-    out.e5 = gn_enclose(
+    let e5 = gn_enclose(
         k,
         faces_n,
         leader_n,
@@ -2190,6 +2221,32 @@ fn piece_enclosures(
         law,
         defs.as_deref_mut(),
     )?;
+    piece_middle(
+        k, faces_n, leader_n, faces, center, a, b, r, side, n, law, extra, defs, always, e5,
+    )
+}
+
+/// [`piece_enclosures`] after the piece's own enclosure `e5`: the middle's station and its
+/// point enclosure, where `e5` is proved or `always`.
+#[allow(clippy::too_many_arguments)]
+fn piece_middle(
+    k: &Kernel,
+    faces_n: [&Nurbs; 2],
+    leader_n: &NurbsCurve,
+    faces: [&Surface; 2],
+    center: &BSplineCurve,
+    a: &GnStation,
+    b: &GnStation,
+    r: [f64; 2],
+    side: [f64; 2],
+    n: usize,
+    law: Option<&GnLaw<'_>>,
+    extra: usize,
+    defs: Option<&mut GnDefs<'_>>,
+    always: bool,
+    e5: Option<Enclosure>,
+) -> Result<PieceEnclosures> {
+    let mut out = PieceEnclosures { e5, mid: None };
     if out.e5.is_none() && !always {
         return Ok(out);
     }
@@ -2240,6 +2297,131 @@ fn piece_enclosures(
     )?;
     out.mid = e4.map(|e| (mid, e));
     Ok(out)
+}
+
+/// A piece's enclosures as [`PiecesAhead`] works them out on a worker: those of
+/// [`piece_enclosures`] where the piece's own is proved (the middle's then taken whatever
+/// `always` says), else only that it is not (the middle's is left to the level, which takes
+/// it where it asks for it).
+enum AheadPiece {
+    /// The piece's enclosure is not proved; its middle's not taken.
+    Unproved,
+    /// The piece's enclosure and its middle's, as [`piece_enclosures`] gives them.
+    Both(Box<PieceEnclosures>),
+}
+
+/// [`piece_enclosures`] of the piece from `a` to `b` without definitions, its middle's taken
+/// only where the piece's is proved ([`AheadPiece`]).
+#[allow(clippy::too_many_arguments)]
+fn piece_ahead(
+    k: &Kernel,
+    faces_n: [&Nurbs; 2],
+    leader_n: &NurbsCurve,
+    faces: [&Surface; 2],
+    center: &BSplineCurve,
+    a: &GnStation,
+    b: &GnStation,
+    r: [f64; 2],
+    side: [f64; 2],
+    n: usize,
+    law: Option<&GnLaw<'_>>,
+    extra: usize,
+) -> Result<AheadPiece> {
+    let e5 = gn_enclose(
+        k,
+        faces_n,
+        leader_n,
+        a,
+        b,
+        r,
+        side,
+        n,
+        4 + TAYLOR + extra,
+        law,
+        None,
+    )?;
+    if e5.is_none() {
+        return Ok(AheadPiece::Unproved);
+    }
+    piece_middle(
+        k, faces_n, leader_n, faces, center, a, b, r, side, n, law, extra, None, false, e5,
+    )
+    .map(|pe| AheadPiece::Both(Box::new(pe)))
+}
+
+/// The fewest pieces a level has for [`PiecesAhead`] to work them out beside each other.
+const PIECES_AHEAD_FROM: usize = 2;
+
+/// The most pieces [`PiecesAhead`] works out together: about one round of the side-by-side
+/// workers, so a level that stops early (a piece not proved, or its least values over the
+/// target) throws away at most one round of pieces it never reaches.
+const PIECES_AHEAD_BATCH: usize = 8;
+
+/// A piece's enclosures worked out ahead, with the work it counted.
+type AheadMade = (Result<AheadPiece>, crate::kernel::Counted);
+
+/// Not upstream: the enclosures of a level's pieces ([`gn_certify_span_reusing`]) worked out
+/// ahead on worker threads beside each other ([`crate::beside::work_beside`]), a batch of up
+/// to [`PIECES_AHEAD_BATCH`] from the piece the level needs next. A piece's enclosures read
+/// the faces, the leader, the law and its two end stations alone, so a worker works out
+/// the ones the level would, bit for bit: the level takes them in its own order, adds the
+/// work each counted as it takes it, and decides every piece as before. The pieces of a
+/// batch past the one where the level stops are dropped, their work not counted.
+struct PiecesAhead<'a> {
+    k: &'a Kernel,
+    /// A piece's enclosures on a worker's kernel.
+    work: &'a (dyn Fn(&Kernel, usize) -> Result<AheadPiece> + Sync + 'a),
+    /// The level's pieces.
+    pieces: usize,
+    /// Whether pieces are worked out ahead (off once a batch is not).
+    on: bool,
+    /// The batch held, from piece `from`.
+    from: usize,
+    held: Vec<Option<AheadMade>>,
+}
+
+impl<'a> PiecesAhead<'a> {
+    /// The ahead of a level of `pieces` pieces; working nothing out ahead where `allowed` is
+    /// not, for fewer than [`PIECES_AHEAD_FROM`] pieces, or where the helper declines
+    /// ([`crate::beside::declines`]).
+    fn new(
+        k: &'a Kernel,
+        pieces: usize,
+        allowed: bool,
+        work: &'a (dyn Fn(&Kernel, usize) -> Result<AheadPiece> + Sync + 'a),
+    ) -> Self {
+        let on = allowed && pieces >= PIECES_AHEAD_FROM && !crate::beside::declines(k);
+        Self {
+            k,
+            work,
+            pieces,
+            on,
+            from: 0,
+            held: Vec::new(),
+        }
+    }
+
+    /// Piece `i`'s enclosures worked out ahead, its work added to the kernel's counts; `None`
+    /// where they were not (the level works them out itself).
+    fn take(&mut self, i: usize) -> Option<Result<AheadPiece>> {
+        if !self.on {
+            return None;
+        }
+        if i < self.from || i >= self.from + self.held.len() {
+            let count = self.pieces.saturating_sub(i).min(PIECES_AHEAD_BATCH);
+            let work = self.work;
+            let Some(made) = crate::beside::work_beside(self.k, count, |wk, j| work(wk, i + j))
+            else {
+                self.on = false;
+                return None;
+            };
+            self.from = i;
+            self.held = made.into_iter().map(Some).collect();
+        }
+        let (made, counted) = self.held.get_mut(i - self.from)?.take()?;
+        self.k.work_counters.add_counted(&counted);
+        Some(made)
+    }
 }
 
 /// [`gn_fourth_over_series`]'s terms from a piece's enclosure `e5` (over it, length h) and
@@ -3118,23 +3300,62 @@ fn meet_rows(a: &GnRowTerms, b: &GnRowTerms) -> GnRowTerms {
 /// cannot be for the same feet), the piece keeps its interval terms; either way there is
 /// nothing more to take.
 fn take_tight(p: &mut CertifiedPiece, fc: &FeetCtx<'_, '_>) -> Result<()> {
+    take_tight_with(p, fc, |inp| feet_tm(fc.k, &FeetTm::of(fc), inp))
+}
+
+/// What [`feet_tm`] reads of a span's [`FeetCtx`] (all of it but the kernel).
+#[derive(Clone, Copy)]
+struct FeetTm<'a, 'l> {
+    faces_n: [&'a Nurbs; 2],
+    leader_n: &'a NurbsCurve,
+    r: [f64; 2],
+    side: [f64; 2],
+    n: usize,
+    order: usize,
+    law: Option<&'a GnLaw<'l>>,
+}
+
+impl<'a, 'l> FeetTm<'a, 'l> {
+    fn of(fc: &FeetCtx<'a, 'l>) -> Self {
+        Self {
+            faces_n: fc.faces_n,
+            leader_n: fc.leader_n,
+            r: fc.r,
+            side: fc.side,
+            n: fc.n,
+            order: fc.order,
+            law: fc.law,
+        }
+    }
+}
+
+/// A piece's feet Taylor models over its inputs ([`super::feet_tm::gn_enclose_tm`]), on `k`.
+fn feet_tm(k: &Kernel, ft: &FeetTm<'_, '_>, inp: &PieceInputs) -> Result<Option<Enclosure>> {
+    super::feet_tm::gn_enclose_tm(
+        k,
+        ft.faces_n,
+        ft.leader_n,
+        &inp.at,
+        ft.r,
+        ft.side,
+        ft.n,
+        ft.order,
+        ft.law,
+        inp.mid,
+        &inp.e4.x,
+    )
+}
+
+/// [`take_tight`] with the feet Taylor models of the piece's inputs from `tm`.
+fn take_tight_with(
+    p: &mut CertifiedPiece,
+    fc: &FeetCtx<'_, '_>,
+    tm: impl FnOnce(&PieceInputs) -> Result<Option<Enclosure>>,
+) -> Result<()> {
     let Some(inp) = p.inputs.take() else {
         return Ok(());
     };
-    let Some(e5) = super::feet_tm::gn_enclose_tm(
-        fc.k,
-        fc.faces_n,
-        fc.leader_n,
-        &inp.at,
-        fc.r,
-        fc.side,
-        fc.n,
-        fc.order,
-        fc.law,
-        inp.mid,
-        &inp.e4.x,
-    )?
-    else {
+    let Some(e5) = tm(&inp)? else {
         return Ok(());
     };
     let [s0, s1] = p.s;
@@ -3160,6 +3381,88 @@ fn take_tight(p: &mut CertifiedPiece, fc: &FeetCtx<'_, '_>) -> Result<()> {
         series,
     }));
     Ok(())
+}
+
+/// The feet's Taylor models of a piece worked out ahead, with the work they counted.
+type FeetMade = (Result<Option<Enclosure>>, crate::kernel::Counted);
+
+/// Not upstream: the feet's Taylor models of a level's pieces ([`take_tight`], each from the
+/// piece's inputs alone) worked out ahead on worker threads beside each other
+/// ([`crate::beside::work_beside`]), a batch of up to [`PIECES_AHEAD_BATCH`] of the pieces
+/// `which` lists from the one the level needs next. A worker's are the ones the level would
+/// take, bit for bit: the level takes them in its own order, adds the work each counted as
+/// it takes it, and decides every piece as before; those past a piece where it stops are
+/// dropped, their work not counted. Nothing is worked out ahead for fewer than
+/// [`PIECES_AHEAD_FROM`] pieces or where the helper declines ([`crate::beside::declines`]).
+struct FeetAhead<'a, 'l> {
+    k: &'a Kernel,
+    ft: FeetTm<'a, 'l>,
+    which: Vec<usize>,
+    on: bool,
+    /// The batch held, by piece.
+    held: Vec<(usize, Option<FeetMade>)>,
+}
+
+impl<'a, 'l> FeetAhead<'a, 'l> {
+    fn new(k: &'a Kernel, fc: &FeetCtx<'a, 'l>, which: Vec<usize>) -> Self {
+        let on = which.len() >= PIECES_AHEAD_FROM && !crate::beside::declines(k);
+        Self {
+            k,
+            ft: FeetTm::of(fc),
+            which,
+            on,
+            held: Vec::new(),
+        }
+    }
+
+    /// Works out the batch from piece `i` where `i` is listed and not held.
+    fn ready(&mut self, i: usize, pieces: &[CertifiedPiece]) {
+        if !self.on || self.held.iter().any(|&(j, _)| j == i) {
+            return;
+        }
+        let Some(from) = self.which.iter().position(|&j| j == i) else {
+            return;
+        };
+        let batch: Vec<usize> = self
+            .which
+            .iter()
+            .skip(from)
+            .take(PIECES_AHEAD_BATCH)
+            .copied()
+            .collect();
+        let ft = self.ft;
+        let made = crate::beside::work_beside(self.k, batch.len(), |wk, b| {
+            let inp = pieces.get(*batch.get(b)?)?.inputs.as_deref()?;
+            Some(feet_tm(wk, &ft, inp))
+        });
+        let Some(made) = made else {
+            self.on = false;
+            self.held.clear();
+            return;
+        };
+        self.held = batch
+            .iter()
+            .zip(made)
+            .map(|(&j, (tm, counted))| (j, tm.map(|tm| (tm, counted))))
+            .collect();
+    }
+
+    /// [`take_tight`] of piece `i`, its feet's Taylor models taken from the batch where they
+    /// were worked out ahead (their work added to the kernel's counts).
+    fn take_tight(&mut self, i: usize, p: &mut CertifiedPiece, fc: &FeetCtx<'_, '_>) -> Result<()> {
+        let made = self
+            .held
+            .iter_mut()
+            .find(|(j, _)| *j == i)
+            .and_then(|(_, made)| made.take());
+        match made {
+            Some((tm, counted)) => {
+                self.k.work_counters.add_counted(&counted);
+                take_tight_with(p, fc, |_| tm)
+            }
+            None => take_tight(p, fc),
+        }
+    }
 }
 
 /// A span's finest level [`gn_certify_span_reusing`] proved: its pieces, in order, cover
@@ -3757,12 +4060,20 @@ fn resolve_pending(
     }
     let mut vary = vary;
     let ld = acc.rows.x.len();
-    for (held, p) in acc.pieces.iter_mut().zip(pieces.iter_mut()) {
-        if !held.pending {
+    let which: Vec<usize> = (0..pieces.len())
+        .filter(|&i| acc.pieces.get(i).is_some_and(|h| h.pending))
+        .collect();
+    let mut ahead = FeetAhead::new(k, sc.feet, which);
+    for i in 0..pieces.len() {
+        if !acc.pieces.get(i).is_some_and(|h| h.pending) {
             continue;
         }
         k.check_cancelled(OP_CERTIFY_SPAN)?;
-        take_tight(p, sc.feet)?;
+        ahead.ready(i, pieces);
+        let (Some(held), Some(p)) = (acc.pieces.get_mut(i), pieces.get_mut(i)) else {
+            break;
+        };
+        ahead.take_tight(i, p, sc.feet)?;
         let Some(pr) = held_tight(k, vary.as_deref_mut(), sc, p, ld, Some(held)) else {
             acc.proved = false;
             acc.proved_old = false;
@@ -3847,12 +4158,27 @@ fn tighten_feet(
 ) -> Result<()> {
     let mut vary = vary;
     let ld = acc.rows.x.len();
-    for (held, p) in acc.pieces.iter_mut().zip(pieces.iter_mut()) {
-        if p.tight.is_some() || p.inputs.is_none() {
+    let which: Vec<usize> = (0..pieces.len())
+        .filter(|&i| {
+            pieces
+                .get(i)
+                .is_some_and(|p| p.tight.is_none() && p.inputs.is_some())
+        })
+        .collect();
+    let mut ahead = FeetAhead::new(k, sc.feet, which);
+    for i in 0..pieces.len().min(acc.pieces.len()) {
+        if pieces
+            .get(i)
+            .is_none_or(|p| p.tight.is_some() || p.inputs.is_none())
+        {
             continue;
         }
         k.check_cancelled(OP_CERTIFY_SPAN)?;
-        take_tight(p, sc.feet)?;
+        ahead.ready(i, pieces);
+        let (Some(held), Some(p)) = (acc.pieces.get_mut(i), pieces.get_mut(i)) else {
+            break;
+        };
+        ahead.take_tight(i, p, sc.feet)?;
         if let Some(ps) = p.tight.as_deref().and_then(|t| t.series.as_ref()) {
             if let Some(pr) = tight_rows(k, vary.as_deref_mut(), sc, p.s, ps, ld, Some(held)) {
                 *held = pr;
@@ -4406,15 +4732,36 @@ pub fn gn_certify_span_reusing(
         solved_ends = Some((level, ends.clone()));
         let mut acc = LevelAcc::new(bar.w.len());
         let mut level_pieces = Vec::new();
-        for (ea, eb) in ends.iter().zip(ends.iter().skip(1)) {
+        // (the pieces' enclosures worked out ahead, beside each other, a batch at a time:
+        // only without definitions to enclose, whose faces keep what they solved)
+        let ahead_piece = |wk: &Kernel, i: usize| {
+            let (Some(ea), Some(eb)) = (ends.get(i), ends.get(i + 1)) else {
+                return Err(SolidError::invalid_input(
+                    OP_CERTIFY_SPAN,
+                    "a piece past the level's ends",
+                ));
+            };
+            piece_ahead(
+                wk, faces_n, leader_n, faces, center, ea, eb, r, side, l_jets, law, extra,
+            )
+        };
+        let mut ahead = PiecesAhead::new(k, pieces, defs.is_none(), &ahead_piece);
+        for (i, (ea, eb)) in ends.iter().zip(ends.iter().skip(1)).enumerate() {
             if !acc.proved {
                 break;
             }
             k.check_cancelled(OP_CERTIFY_SPAN)?;
             // the piece's enclosures ([`gn_fourth_over_series`]'s); the middle's also where
             // the piece's is not proved, for its feet's Taylor models (#14405)
-            let pe = gn_try!(
-                piece_enclosures(
+            let always = tm_faces && gate(&acc, &ctx, lb) <= target;
+            let pe = match ahead.take(i) {
+                Some(Ok(AheadPiece::Both(pe))) => Ok(*pe),
+                Some(Ok(AheadPiece::Unproved)) => piece_middle(
+                    k, faces_n, leader_n, faces, center, ea, eb, r, side, l_jets, law, extra, None,
+                    always, None,
+                ),
+                Some(Err(e)) => Err(e),
+                None => piece_enclosures(
                     k,
                     faces_n,
                     leader_n,
@@ -4428,10 +4775,10 @@ pub fn gn_certify_span_reusing(
                     law,
                     extra,
                     defs.as_deref_mut(),
-                    tm_faces && gate(&acc, &ctx, lb) <= target,
+                    always,
                 ),
-                bound_out
-            );
+            };
+            let pe = gn_try!(pe, bound_out);
             let (fourth, series) = match (&pe.e5, &pe.mid) {
                 (Some(e5), Some((mid, e4))) => fourth_of(e5, e4, eb.s - ea.s, l_jets, *mid),
                 _ => (UNPROVED_FOURTH, None),
@@ -5227,6 +5574,40 @@ mod tests {
             long.is_finite() && long < target && long >= jl,
             "{long} {jl}"
         );
+
+        // the pieces worked out beside each other ([`PiecesAhead`]) give the bound, bit for
+        // bit, and the work a kernel that works every piece itself counts (one whose cancel
+        // token counts its polls declines the workers, [`crate::beside::declines`])
+        let certify = |k: &Kernel| {
+            let _ = k.work_counters.take_counted();
+            let bound = gn_certify_span(
+                k,
+                [&np, &nc],
+                &ln,
+                faces,
+                &leader,
+                &a,
+                &lb,
+                rr,
+                side,
+                n,
+                target,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            (
+                bound.to_bits(),
+                format!("{:?}", k.work_counters.take_counted()),
+            )
+        };
+        let mut alone = Kernel::default();
+        alone.set_cancel_token(crate::kernel::CancelToken::after_polls(u64::MAX));
+        assert!(crate::beside::declines(&alone));
+        let one_by_one = certify(&alone);
+        assert_eq!(one_by_one.0, long.to_bits());
+        assert_eq!(certify(&k), one_by_one);
     }
 
     use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
@@ -7270,7 +7651,12 @@ mod tests {
             )
         };
         // on the flat piece, the feet at the span's middle there
-        let e = held(x(0.5)).unwrap().expect("proved on the held piece");
+        let (e, on_piece) = held(x(0.5)).unwrap().expect("proved on the held piece");
+        // the floor (across its fold) on its held piece, the wall hulled; only the floor's
+        // feet cross a line, so the part is smooth over the box
+        assert_eq!(on_piece, [false, true]);
+        assert_eq!(feet_cross_a_knot([&wall, &floor], &e), [false, true]);
+        assert!(every_crossing_face_held([&wall, &floor], &e, on_piece));
         for s in [0.0, 1.0] {
             let want = [Vec3::new(x(s), -r, r), Vec3::new(x(s), 0.0, 0.0)];
             for (f, w) in want.into_iter().enumerate() {
@@ -7300,6 +7686,99 @@ mod tests {
             [[x(0.1), r], [x(0.1), 0.0]],
         );
         assert!(matches!(away, Ok(None)));
+    }
+
+    /// T-4812 kernel review of #28338: a box held on one face's piece across a low line while
+    /// the other face, hulled, crosses a `C^2` seam is not smooth over the box. The floor
+    /// folded at x = 0 (`C^0`) and the ball's run of
+    /// [`feet_ending_on_a_low_knot_line_are_proved_on_the_held_piece`], with the wall y = -r
+    /// now cubic in x with a simple knot at x = -0.002 (`C^2` by count, so not held: the
+    /// enclosure hulls it), its control points at the Greville abscissae so u = x exactly.
+    /// The feet are still proved on the held pieces, and the floor is on its piece; but the
+    /// wall's feet cross its knot, past which its third partials may jump, so the part is
+    /// refused as smooth (`partials_on` reports it not held and
+    /// `definition_partials_tm` keeps the interval enclosure).
+    #[test]
+    fn a_held_box_whose_hulled_face_crosses_a_c2_seam_is_not_smooth() {
+        let k = Kernel::default();
+        let r = 1.0;
+        let kn = -0.002;
+        let wall_u = vec![-3.0, -3.0, -3.0, -3.0, kn, 3.0, 3.0, 3.0, 3.0];
+        let mut pw = Vec::new();
+        // the Greville abscissae: the means of each control point's three inner knots
+        for w in wall_u.windows(3).skip(1).take(5) {
+            let g = w.iter().sum::<f64>() / 3.0;
+            for z in [-3.0, 3.0] {
+                pw.extend([g, -r, z, 1.0]);
+            }
+        }
+        let wall = Nurbs {
+            p: 3,
+            q: 1,
+            nu: 5,
+            nv: 2,
+            u: wall_u,
+            v: vec![-3.0, -3.0, 3.0, 3.0],
+            pw,
+        };
+        let mut fpw = Vec::new();
+        for row in [
+            [-1.0, -3.0, 0.0],
+            [-1.0, 3.0, 0.0],
+            [0.0, -3.0, 0.0],
+            [0.0, 3.0, 0.0],
+            [1.0, -3.0, -0.5],
+            [1.0, 3.0, -0.5],
+        ] {
+            fpw.extend([row[0], row[1], row[2], 1.0]);
+        }
+        let floor = Nurbs {
+            p: 1,
+            q: 1,
+            nu: 3,
+            nv: 2,
+            u: vec![-1.0, -1.0, 0.0, 1.0, 1.0],
+            v: vec![-3.0, -3.0, 3.0, 3.0],
+            pw: fpw,
+        };
+        let (x0, x1) = (-0.004, 0.0);
+        let ln = NurbsCurve {
+            p: 1,
+            n: 2,
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            pw: vec![x0, 0.0, r, 1.0, x1, 0.0, r, 1.0],
+        };
+        let x = |s: f64| x0 + (x1 - x0) * s;
+        let at = SpanAt {
+            s: Ivl::new(0.0, 1.0),
+            xa: [x(0.0), r, x(0.0), 0.0],
+            xb: [x(1.0), r, x(1.0), 0.0],
+            ku: [0; 2],
+            kv: [0; 2],
+            leader: None,
+            piecewise: true,
+        };
+        let (_, b) = guess_box(&at);
+        // only the floor's fold is a low line: the wall's C^2 knot is hulled
+        assert_eq!(low_lines_in([&wall, &floor], &b), [false, true]);
+        let (e, on_piece) = gn_enclose_on_held_pieces(
+            &k,
+            [&wall, &floor],
+            &ln,
+            &at,
+            [r, r],
+            [-1.0, 1.0],
+            2,
+            [EndContinuation::default(); 2],
+            [[x(0.5), r], [x(0.5), 0.0]],
+        )
+        .unwrap()
+        .expect("proved on the held pieces");
+        assert_eq!(on_piece, [false, true]);
+        let wu = e.x[0].at(0, 0);
+        assert!(wu.lo < kn && kn < wu.hi, "wall u {wu:?} crosses its knot");
+        assert_eq!(feet_cross_a_knot([&wall, &floor], &e), [true, true]);
+        assert!(!every_crossing_face_held([&wall, &floor], &e, on_piece));
     }
 
     /// #15183: a root on the circle's quarter knot just outside the guesses' box. The ball and

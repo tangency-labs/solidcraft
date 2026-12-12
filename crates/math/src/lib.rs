@@ -10,14 +10,17 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
-pub mod numbered;
-mod plane;
-mod profile;
-pub mod rigid;
-
 /// The unit vector is the neutral placement maths' (`cad-geom`), so a kernel's interface names
 /// the same type.
 pub use cad_geom::UnitVec3;
+/// The profile and sketch-plane maths and the profile numbering are `cad-geom`'s, named here
+/// until this crate's callers name them there.
+pub use cad_geom::numbered;
+pub use cad_geom::plane_geom::PlaneGeom;
+pub use cad_geom::profile::{
+    ArcMap, Loop2Geom, MAX_DERIVATIVE_ORDER, Region2Geom, Seg2Geom, Similarity2, bezier, binom, coordinates, cubic_cleanup_chord, regions_apart,
+};
+pub use cad_geom::rigid::{Rigid2, Rigid3};
 /// The boxes and chains are `cad-geom`'s too, named here until this crate's callers name them
 /// there.
 pub use cad_geom::ring::*;
@@ -26,24 +29,9 @@ pub use cad_geom::ring::*;
 pub use cad_geom::vec_geom::{EPS, UNIT_ZERO_SQ, Vec2Geom, Vec3Geom, line_point_distance, span_along};
 pub use cad_geom::{Aabb2, Box2};
 pub use cad_values::{Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Plane, Region2, Seg2, Vec2, Vec3};
-pub use plane::PlaneGeom;
-pub use profile::ArcMap;
-pub use profile::Loop2Geom;
-pub use profile::MAX_DERIVATIVE_ORDER;
-pub use profile::Region2Geom;
-pub use profile::Seg2Geom;
-pub use profile::Similarity2;
-pub use profile::bezier;
-pub use profile::binom;
-pub use profile::coordinates;
-pub use profile::regions_apart;
-pub use rigid::{Rigid2, Rigid3};
 
 /// The maths traits, for a glob import.
 pub mod prelude {
-    pub use crate::Loop2Geom as _;
-    pub use crate::PlaneGeom as _;
-    pub use crate::Region2Geom as _;
-    pub use crate::Seg2Geom as _;
+    pub use cad_geom::det::DetMath as _;
     pub use cad_geom::prelude::*;
 }

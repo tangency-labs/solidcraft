@@ -2,8 +2,9 @@
 
 `solid.thread` puts a thread on a cylindrical face: cosmetic (an annotation, `model.threads`
 lists it) or modelled (the groove between the teeth cut into the body along a helix, SMLib's exact
-screw sweep). A tapped `solid.hole` carries the same thread in its wall. This page says what a
-thread is, where its numbers come from, and how its extent, runout and tip are decided.
+screw sweep). A tapped `solid.hole` carries the same thread in its wall, and `model.threads` lists
+a modelled tapped hole's thread as it lists a Thread's. This page says what a thread is, where its
+numbers come from, and how its extent, runout and tip are decided.
 
 Scaling a threaded body with `solid.scale` drops the thread records of the bodies it scales and
 warns whenever the scale moves or resizes the thread beyond the identity tolerance (a factor of 1,
@@ -15,7 +16,7 @@ Scale features, as it did when it was saved.
 ## One model: the thread service
 
 Every thread in a design is read by one service: the kernel's thread catalogue (solidcore's
-`threads` module, `solidcore/crates/solidcore-kernel/src/threads/`, which the app reaches as
+`threads` module, `solidcore/crates/solidcore-threads/src/threads/`, which the app reaches as
 `solidcraft_kernel::threads`). A thread is its **series** and its **designation** as the service
 reads it. There is no other table of sizes, drills, classes or profiles in the app, and no rule of
 its own: every size, drill, tolerance class, limit of size and groove is the service's, worked out
@@ -36,14 +37,14 @@ existed is read into them as it opens: its `form` names the series it meant
 
 ## Series
 
-The series are the catalogue's 30 items, in its five groups:
+The series are the catalogue's 31 items, in its five groups:
 
 | Group | Series |
 |---|---|
 | Metric and unified fastener threads | ISO metric coarse (M), ISO metric fine (M), MJ, UNC, UNF, UNEF, UN constant pitch, UNS special sizes, UNJ |
 | Pipe and sealing threads | NPT, NPTF, NPSM, NPSL, NPSH, BSPP (G), BSPT (R, Rp, Rc), Pg |
 | Power transmission and motion threads | Acme, Stub Acme, Trapezoidal (Tr), Square, Buttress, metric (DIN 513), Buttress, inch (ANSI B1.9) |
-| Speciality and legacy threads | Whitworth BSW, Whitworth BSF, BA, Knuckle (Rd, DIN 405), STI, inch, STI, metric |
+| Speciality and legacy threads | Whitworth BSW, Whitworth BSF, BA, Knuckle (Rd, DIN 405), STI, inch, STI, metric, Camera filter (ISO 1948) |
 | Custom threads | Custom: a thread off the standards' lists ([Custom threads](#custom-threads)) |
 
 A series' **sizes** are the catalogue's threads of it, by major diameter and then from the
@@ -200,6 +201,11 @@ drawn, with the basic groove (a hole as wide as the thread filled in to its mino
 saying so; a tapped hole cut from its drill). Editing such a thread drops the mark, and it is made
 at the thread's size; a thread made now never has it.
 
+A tapped hole's modelled thread is cut with continuous flanks, as a Thread's is: each flank is one
+face along the thread, not one per half turn. A hole saved before opens with its half-turn faces
+(`half_turn_flanks`, `crates/doc/src/format/pending/tapped-continuous-flanks.rs`), and an edit
+keeps them.
+
 With no class it cuts the service's **basic groove** of its side: the standard's basic profile
 of that side's member between its crest and its root, in an axial half-plane, with straight
 flanks at the form's angles and flat crests and roots, each tooth half a pitch wide at the pitch
@@ -349,7 +355,7 @@ end: the material outside the cone reaching d_f = d − 2 `chamfer_depth` at the
 last teeth tapering into it. In a hole each is a countersink (at the start, the hole's entry):
 the material inside the cone that opens to the minor diameter plus 2 `chamfer_depth` at the face
 is cut, the first teeth tapering out of it. ISO 4753 bounds a shaft's d_f by the minor diameter; for
-the series whose catalogue entry names ISO 4753 for its tip (ISO metric coarse and fine) a shaft's
+the series whose catalogue entry names ISO 4753 for its tip (ISO metric coarse, ISO metric fine and Camera filter) a shaft's
 default is that bound, the external thread's root diameter d3 = d − 17H/12 of ISO 724's design
 profile (H = √3/2 P, 8.160 for M10), built from the exact profile as the groove is (ISO 724 prints
 it rounded, d − 1.226869 P), which lies below the modelled basic root d1 = d − 5H/4.
@@ -367,7 +373,7 @@ has no groove to measure the depth on, is refused a tip.
 
 - The thread service: solidcore's `threads` module and its family modules, from the federal
   handbooks H28 (1944, 1957, 1969) and FED-STD-H28, the military specifications, the free sample
-  pages of the ISO standards (ISO 68-1, 261, 724, 965, 2306, 2902 to 2904, 7-1, 228-1) and DIN 513;
+  pages of the ISO standards (ISO 68-1, 261, 724, 965, 1948 / JIS B 7111, 2306, 2902 to 2904, 7-1, 228-1) and DIN 513;
   each module names its sources and rules, and its tests regenerate the reference database's
   files.
 - ISO 3508 (thread runouts) and ISO 4753 (ends of parts with external threads) for the runout and
