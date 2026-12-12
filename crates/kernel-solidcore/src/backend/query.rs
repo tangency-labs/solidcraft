@@ -77,6 +77,10 @@ impl Queries for Solidcore {
         query.edge_distance(e, p, sag)
     }
 
+    fn query_edge_distance_from(&self, query: &Query<'_>, e: usize, points: &[(f64, Vec3)], p: Vec3) -> Option<f64> {
+        query.edge_distance_from(e, points, p)
+    }
+
     fn query_face_uv(&self, query: &Query<'_>, f: usize, p: Vec3, accept: f64) -> Option<[f64; 2]> {
         query.face_uv(f, p, accept)
     }

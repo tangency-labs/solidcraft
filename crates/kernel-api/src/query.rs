@@ -124,6 +124,9 @@ pub trait Queries: Backend {
     fn query_outline_stretches(&self, query: &Self::Query<'_>, view: Vec3, size: f64) -> Result<Vec<OutlineStretch>, QueryRefused>;
     /// How far `p` is from edge `e`.
     fn query_edge_distance(&self, query: &Self::Query<'_>, e: usize, p: Vec3, sag: f64) -> Option<f64>;
+    /// As [`Queries::query_edge_distance`], from `points`, the edge's own
+    /// [`Queries::query_edge_points`] taken once by a caller measuring many points from one edge.
+    fn query_edge_distance_from(&self, query: &Self::Query<'_>, e: usize, points: &[(f64, Vec3)], p: Vec3) -> Option<f64>;
     /// The parameters on face `f` of `p`, a point within `accept` mm of its surface.
     fn query_face_uv(&self, query: &Self::Query<'_>, f: usize, p: Vec3, accept: f64) -> Option<[f64; 2]>;
     /// Face `f`'s unit normal at its parameters `uv`, out of the material.
