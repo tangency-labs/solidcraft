@@ -955,15 +955,19 @@ fn native_host_time_does_not_consume_guest_deadline() {
     let mut deadline = GuestDeadline::new(5000);
     deadline.transition(CallHook::CallingWasm, at(0));
     deadline.transition(CallHook::CallingHost, at(1000));
+    assert_eq!(deadline.running_ms(), 1000);
     assert!(!deadline.expired(at(81000)), "80 seconds of native work must not consume guest time");
+    assert_eq!(deadline.running_ms(), 1000, "usage must exclude native work too");
     // A native host can invoke a guest callback; count that guest interval too.
     deadline.transition(CallHook::CallingWasm, at(81000));
     deadline.transition(CallHook::ReturningFromWasm, at(82000));
+    assert_eq!(deadline.running_ms(), 2000, "guest callbacks contribute to usage");
     assert!(!deadline.expired(at(162000)));
     deadline.transition(CallHook::ReturningFromHost, at(162000));
     assert!(!deadline.expired(at(164999)));
     assert!(deadline.expired(at(165000)));
     deadline.transition(CallHook::ReturningFromWasm, at(165000));
+    assert_eq!(deadline.running_ms(), 5000);
     assert!(deadline.expired(at(165000)), "completion and post-return are charged");
     let mut maximum = GuestDeadline::new(u64::MAX);
     maximum.transition(CallHook::CallingWasm, start);
