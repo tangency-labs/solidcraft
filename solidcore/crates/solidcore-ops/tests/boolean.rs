@@ -966,6 +966,60 @@ fn a_cylinder_sunk_a_hair_into_a_flat_face_joins_it() {
     }
 }
 
+/// #30012: a boss (a circle swept with its seam at 0.6131 rad, as SolidCraft builds a
+/// cylinder) joined onto a block's top face, its axis `r - h` from the block's edge at x = 0,
+/// so that it overhangs the edge by `h`. Past the tolerance sum (2e-5) the union keeps the
+/// sliver of the boss's bottom face beyond the edge, bounded by the boss's arc and the block's
+/// edge, `h` apart at the arc's apex. The check's coincident-edge test sampled that gap beside
+/// the apex and read it within the tolerance: `h` = 2.0000000000131e-5 (the issue's 4.99998)
+/// up to 1e-13 past 2e-5 was refused ("Face has Coincident Edges"). Each is now one valid
+/// solid with the sliver, as 1e-12 past was; at 1.5e-5 the union drops the sliver. The volume
+/// is the block's and the boss's, the boss lying wholly above the top face; the same at a
+/// hundredth of the size.
+#[test]
+fn a_boss_overhanging_a_block_edge_by_the_tolerance_sum_is_valid() {
+    all_fixes();
+    for scale in [1.0_f64, 0.01] {
+        let (r, hb) = (5.0 * scale, 10.0 * scale);
+        let want = 60.0 * 40.0 * 25.0 * (scale * scale * scale) + PI * r * r * hb;
+        for (h, faces) in [
+            (1.5e-5, 8),
+            (2e-5, 9),
+            (2e-5 + 1e-14, 9),
+            (2e-5 + 1e-13, 9),
+            (2e-5 + 1e-12, 9),
+        ] {
+            let block = make_box([0.0; 3], [60.0 * scale, 40.0 * scale, 25.0 * scale]).unwrap();
+            let boss = [Curve::Arc {
+                center: [r - h, 20.0 * scale, 25.0 * scale],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r,
+                start: 0.6131,
+                end: 0.6131 + TAU,
+            }];
+            let boss = extrude(
+                &boss,
+                [0.0, 0.0, 1.0],
+                hb,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap();
+            let u = boolean(block, boss, BooleanOp::Union)
+                .unwrap_or_else(|e| panic!("{scale} {h:e}: {e:?}"))
+                .unwrap();
+            let report = u.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{scale} {h:e}: {}", report.text);
+            assert_eq!(u.solid_count().unwrap(), 1, "{scale} {h:e}");
+            assert_eq!(u.counts().unwrap()[0], faces, "{scale} {h:e}");
+            let v = volume(&u);
+            assert!((v - want).abs() <= 1e-9 * want, "{scale} {h:e}: {v} {want}");
+        }
+    }
+}
+
 /// A 0.68 mm sphere and a box whose edge runs 1.5e-4 inside it, 4.2e-6 deep, across the
 /// sphere's seam, with a corner 9.8e-6 outside the sphere (`ub175` of the kernel's golden unit
 /// `boolean.api_brep`). The vertex on the seam stands for three points up to 2.17e-5 apart and
@@ -11036,6 +11090,23 @@ fn cylinder_cut_tangent_to_shelled_spline_wall_across_seams() {
             (v_thin - v_exact) < 0.2 && (v_exact - v_thick) < 0.2,
             "{name} tangent cut must sit continuously between non-grazing neighbours: 1.899={v_thin}, 1.9={v_exact}, 1.901={v_thick}"
         );
+    }
+}
+
+/// The boss touches the block only at z = 25: their volumes add exactly.
+#[test]
+fn a_boss_overhanging_a_block_edge_resolves_its_bottom_sliver() {
+    all_fixes();
+    for overhang in [0.00002, -0.00002, 0.0, 0.00001, 0.00003, 0.00005, 0.0001] {
+        let block = make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap();
+        let boss = solidcore_ops::make_cylinder([5.0 - overhang, 20.0, 25.0], 5.0, 10.0).unwrap();
+        let joined = boolean(block, boss, BooleanOp::Union).unwrap().unwrap();
+        assert!(joined.is_manifold_solid().unwrap());
+        assert!(joined.check(CheckLevel::All).unwrap().is_valid());
+        let expected = 60000.0 + 250.0 * PI;
+        let measured = volume(&joined);
+        eprintln!("overhang={overhang:e} volume={measured:.15} expected={expected:.15}");
+        assert!((measured - expected).abs() <= expected * 1e-9);
     }
 }
 

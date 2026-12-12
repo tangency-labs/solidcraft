@@ -47,6 +47,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
 use crate::geom::tol::xsect_tol_3d_from_zones;
+use crate::intersect::curve_class::p3::curve_runs_along;
 use crate::kernel::Kernel;
 use crate::math::{EFF_ZERO, EFF_ZERO_SQ};
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
@@ -322,9 +323,15 @@ pub fn has_coincident_edges(
 
                 // check for coincidence
                 let range = |i: usize| types.get(i) == Some(&SolutionType::RangeOfValues);
-                if !additional_work_needed
+                if (!additional_work_needed
                     || (types.len() == 1 && range(0))
-                    || (types.len() == 2 && range(0) && range(1))
+                    || (types.len() == 2 && range(0) && range(1)))
+                    && !enclosures_part(
+                        k,
+                        (survive_curve, &survive_ivl),
+                        (delete_curve, &delete_ivl),
+                        xsect_tol,
+                    )?
                 {
                     out.found = true;
                     done = quit_early;
@@ -335,6 +342,37 @@ pub fn has_coincident_edges(
         }
     }
     Ok(out)
+}
+
+/// Not upstream (#30012): whether two edge curves the sampled coincidence check read as one
+/// place are not one by the enclosures the boolean decides it with. Both curves have certified
+/// hulls over their intervals ([`Curve::piece_hull_points`]: lines, B-splines and the conics
+/// on them), and [`curve_runs_along`] does not prove them within `tol` of each other as wholes.
+///
+/// The check samples the gap between the curves at a few points
+/// ([`Curve::curve_max_distance_between`]) and finds the curves coincident when no sample is
+/// past `tol`; a sample beside the largest gap reads it short. The boolean merges an
+/// intersection curve into an edge only when [`curve_runs_along`] proves it (the run along an
+/// edge of `classify_edge_interval`), so the edges it keeps apart are the ones that proof
+/// refuses. A boss overhanging a block's edge by 2e-5 at a tolerance sum of 2e-5 left the
+/// sliver of its bottom face (the arc 2.0000000000131e-5 from the block's edge at its apex),
+/// and the check, whose samples missed the apex by 1.7e-6 along the edge, read the gap as
+/// 1.99999997e-5 and refused the face (`SmFace` test 33). A pair either curve has no hull
+/// for keeps the sampled answer.
+///
+/// # Errors
+///
+/// Those of the evaluations and of the drops of [`curve_runs_along`].
+fn enclosures_part(
+    k: &Kernel,
+    (a, a_ivl): (&Curve, &Extent1d),
+    (b, b_ivl): (&Curve, &Extent1d),
+    tol: f64,
+) -> Result<bool> {
+    if a.piece_hull_points(a_ivl).is_none() || b.piece_hull_points(b_ivl).is_none() {
+        return Ok(false);
+    }
+    Ok(!curve_runs_along(k, a, a_ivl, b, b_ivl, tol)?)
 }
 
 /// `sm_AssertTestFace32` (no output lists): `true` when the face has no coincident
