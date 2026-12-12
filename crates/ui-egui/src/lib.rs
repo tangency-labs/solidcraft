@@ -4060,8 +4060,13 @@ impl SolveApp {
             pending.then_start(id);
             return;
         }
-        // Cancel before finishing a sketch or waiting for its history marker.
-        if interactive && (self.editing_state.is_some() || self.applying.is_some()) {
+        // Cancel before finishing a sketch or waiting for its history marker, or when replacing an
+        // open Appearance dialog whose live preview would otherwise stay in the document.
+        if interactive
+            && (self.editing_state.is_some()
+                || self.applying.is_some()
+                || self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::Appearance(_))))
+        {
             dialogs::cancel(self);
         }
         // The Annotate tab's tools enter Annotate mode first, as a sketch tool opens its sketch;
@@ -4852,10 +4857,6 @@ impl SolveApp {
 
     /// Everything shown as selected, including the Assistant's temporary highlights.
     pub fn highlighted(&self) -> Vec<solidcraft_engine::Sel> {
-        // A colour previewed on the picked objects shows as it is, not under the selection's blue.
-        if matches!(self.dialog.as_ref().map(|d| &d.kind), Some(dialogs::Kind::Appearance(k)) if k.live) {
-            return Vec::new();
-        }
         let mut v = self.session.selection.clone();
         if joint_handles::began_on(self).is_some() {
             // While dragging a Move handle on the GPU motion table, sub-body highlights
