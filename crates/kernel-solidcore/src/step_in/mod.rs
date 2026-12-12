@@ -61,8 +61,8 @@ fn declared_open(ex: &Exchange, item: u64) -> bool {
 
 /// Deepest assembly nesting followed.
 pub const MAX_ASSEMBLY_DEPTH: usize = 32;
-/// Most body instances in one import.
-pub const MAX_BODIES: usize = 10_000;
+/// Most body instances in one import (kernel-api's, which bounds records as they are read).
+pub use solidcraft_kernel_api::import_records::MAX_BODIES;
 /// Most product occurrences and mapped representations visited (a shared sub-assembly used
 /// twice at every level would otherwise grow exponentially).
 pub const MAX_VISITS: usize = 100_000;

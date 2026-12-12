@@ -63,10 +63,12 @@ pub mod fit;
 pub mod foot_blend;
 pub mod forms;
 pub mod hatch;
+pub mod heal_preference;
 pub mod held;
 pub mod history;
 pub mod hlr;
 pub mod import;
+pub mod import_records;
 pub mod lines;
 pub mod look;
 pub mod measure;
@@ -114,6 +116,7 @@ pub use import::{
     HealedBody, ImportCheckProgress, ImportCheckRun, ImportCheckStage, ImportHeals, ImportIssue, ImportReport, ImportedBody, IssueKind, LeftOut,
     StepImport, StepMetadata, StepNode,
 };
+pub use import_records::{ImportRecords, NativeRecordBody, RecordBody, RecordMesh, RecordsDigest, SharedRecords};
 pub use lines::Lines;
 pub use measure::{BodyMeasure, MassMeasure, Measures, TopoCounts};
 pub use mesh_fit::{MeshFit, MeshFitError};
