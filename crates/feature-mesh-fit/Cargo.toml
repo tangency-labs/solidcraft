@@ -13,8 +13,6 @@ workspace = true
 [dependencies]
 # det: the transcendental functions, the same bits on every platform (#13866).
 cad-geom = { workspace = true }
-solidcore-ops = { workspace = true, optional = true }
-solidcore-record = { workspace = true, optional = true }
 thiserror = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-kernel-api = { workspace = true }
@@ -32,7 +30,7 @@ default = ["parallel", "mesh-convert", "solidcore"]
 solidcore = ["solidcraft-kernel/solidcore"]
 parallel = ["dep:rayon"]
 # Convert Mesh's Standard method and its Repair option (`ops::mesh`): the kernel's mesh fitting
-# and repair, called through solidcore-ops, so it needs solidcore. Off in the kernel stub build
-# (docs/design/kernel-layer.md §3, the acceptance test), where Convert Mesh refuses it; the
-# Reconstruct method (`untessellator`) and scan alignment stay.
-mesh-convert = ["dep:solidcore-ops", "dep:solidcore-record"]
+# and repair, through the router (`solidcraft_kernel::mesh_fit`), offered with solidcore. Off in
+# the kernel stub build (docs/design/kernel-layer.md §3, the acceptance test), where Convert Mesh
+# refuses it; the Reconstruct method (`untessellator`) and scan alignment stay.
+mesh-convert = ["solidcore"]

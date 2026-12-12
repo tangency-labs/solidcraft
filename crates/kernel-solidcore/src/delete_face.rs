@@ -796,6 +796,7 @@ fn crossing_loop(body: &Body, faces: &[usize]) -> Option<crate::validation::Chec
             name: "a face's loop crosses itself".into(),
             number: None,
             owners: vec!["SmLoop".into()],
+            edges: Vec::new(),
             times,
         }],
     })
