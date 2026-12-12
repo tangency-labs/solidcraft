@@ -297,6 +297,37 @@ fn executed(params: &Value) -> Option<(&str, Value)> {
     Some((command, params.get("params").cloned().filter(|v| !v.is_null()).unwrap_or(json!({}))))
 }
 
+/// Whether `id` (normalized or registered command id) is a read-only command.
+pub(crate) fn is_read_only_command(command: &str) -> bool {
+    let Some(id) = crate::agent_chat::gate::resolve(command) else { return false };
+    READ_ON_A_COPY.contains(&id)
+        || crate::agent_chat::gate::is_read_only_command(id)
+        || matches!(
+            id,
+            "document.list"
+                | "document.revision"
+                | "document.selection"
+                | "document.inspect"
+                | "component.links"
+                | "form.prototype.validate"
+                | "view.pick"
+        )
+}
+
+/// Whether a control request only reads design/app state without mutating the target document.
+pub(crate) fn is_read_only_call(method: &str, params: &Value) -> bool {
+    match method {
+        "document.inspect" | "document.revision" | "document.selection" | "document.list" | "document.export" | "engine.commands" | "mcp.options"
+        | "ui.help" | "ui.inspect" | "ui.selection" | "ui.browser" | "ui.render" | "ui.screenshot" => true,
+        "engine.execute" | "command" => executed(params).is_some_and(|(cmd, _)| is_read_only_command(cmd)),
+        "engine.batch" => params
+            .get("commands")
+            .and_then(Value::as_array)
+            .is_some_and(|steps| steps.iter().all(|step| executed(step).is_some_and(|(cmd, _)| is_read_only_command(cmd)))),
+        _ => false,
+    }
+}
+
 /// A request that only reads design data or an inert package and can take long ([`READ_ON_A_COPY`]): an
 /// `engine.execute` of such a command, or the `document.inspect` method. The command and its
 /// parameters.
@@ -587,6 +618,11 @@ impl ControlJob {
             json!({"ok": false, "error": "the design tab was closed"})
         };
         let _ = self.req.reply.send(reply);
+    }
+
+    /// Whether this job's originating request belongs to `turn`.
+    pub(crate) fn belongs_to_turn(&self, turn: &Arc<std::sync::atomic::AtomicBool>) -> bool {
+        self.req.chat_turn.as_ref().is_some_and(|t| Arc::ptr_eq(t, turn))
     }
 
     /// The owning tab's revision moved from `before` to `after` only because the view refreshed on
@@ -1129,7 +1165,7 @@ fn batch_runs(p: &Value) -> Vec<Option<(String, Value)>> {
 
 /// Wait the app's wait for a worker: `Some(result)` when it finished within it.
 fn within_wait(app: &SolveApp, rx: &Receiver<Option<Value>>) -> Option<Option<Value>> {
-    within_wait_duration(app.apply_off_thread, rx)
+    within_wait_duration(app.offload_wait_for(None), rx)
 }
 
 fn within_wait_duration(wait: Option<std::time::Duration>, rx: &Receiver<Option<Value>>) -> Option<Option<Value>> {
@@ -1253,6 +1289,25 @@ impl SolveApp {
                 },
             }));
         }
+    }
+
+    /// Effective synchronous wait before offloading a job: returns `Duration::ZERO` when another
+    /// tab already has active or queued assistant/control work so concurrent assistants launch all
+    /// their OS worker threads on the same frame without serial `apply_off_thread` UI stalls.
+    fn offload_wait_for(&self, bg_tab: Option<u64>) -> Option<std::time::Duration> {
+        let wait = self.apply_off_thread?;
+        if wait.is_zero() {
+            return Some(wait);
+        }
+        let other_tab_busy = match bg_tab {
+            None => self.docs.background_slots().any(|s| s.jobs.chat_jobs.is_busy()),
+            Some(tab_id) => {
+                self.control_job.is_some()
+                    || self.chat_jobs.is_busy()
+                    || self.docs.background_slots().any(|s| s.tab != tab_id && s.jobs.chat_jobs.is_busy())
+            }
+        };
+        Some(if other_tab_busy { std::time::Duration::ZERO } else { wait })
     }
 
     /// Take a control request off the window thread when it computes long (see the module
@@ -1805,10 +1860,18 @@ impl SolveApp {
         let start_page = self.home.open;
         let mut need_repaint = false;
         let mut need_poll_repaint = false;
+        let lock_info = crate::agent_chat::background_lock_info(self);
         let mut check_idle_release = false;
         let (saved_events, saved_recent_paths, revoked_plugins) = {
             let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, .. } = self;
-            let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
+            let active_dedicated = docs.active_dedicated_chat;
+            let viewing_dedicated = docs.viewing_dedicated;
+            let (background_slots, parked_main) = docs.background_and_shared_mut();
+            let mut shared_chat = if preferences.agent_shared_session {
+                if active_dedicated && viewing_dedicated { parked_main } else { Some(agent_chat) }
+            } else {
+                None
+            };
             let mut bg = crate::control::BackgroundContext {
                 preferences,
                 policy,
@@ -1825,11 +1888,12 @@ impl SolveApp {
                 start_page,
                 open_paths,
                 inspection_versions: &mut plugins.inspection_versions,
+                lock_info,
                 saved_events: Vec::new(),
                 saved_recent_paths: Vec::new(),
                 revoked_plugins: Vec::new(),
             };
-            for slot in docs.background_mut() {
+            for slot in background_slots {
                 if !slot.jobs.chat_jobs.answering.is_empty() {
                     let mut i = 0;
                     while i < slot.jobs.chat_jobs.answering.len() {
@@ -1902,7 +1966,11 @@ impl SolveApp {
                                 let before = slot.session.doc.clone();
                                 let redo = std::mem::take(&mut slot.session.redo);
                                 let chat_turn = job.req.chat_turn.as_ref();
-                                let chat = shared_chat.as_deref_mut().filter(|_| chat_turn.is_some()).unwrap_or(&mut slot.agent_chat);
+                                let from_main = shared_chat
+                                    .as_ref()
+                                    .and_then(|c| c.active_turn())
+                                    .is_some_and(|t| chat_turn.is_some_and(|rt| Arc::ptr_eq(&t, rt)));
+                                let chat = if from_main { shared_chat.as_deref_mut().unwrap_or(&mut slot.agent_chat) } else { &mut slot.agent_chat };
                                 let replies = crate::agent_chat::with_tool_request_on(chat, &mut slot.session, chat_turn, |session| {
                                     session.accept_commands(prepared)
                                 });
@@ -1976,14 +2044,20 @@ impl SolveApp {
                     need_poll_repaint = true;
                     continue;
                 }
+                let from_main = shared_chat
+                    .as_ref()
+                    .and_then(|c| c.active_turn())
+                    .is_some_and(|t| job.req.chat_turn.as_ref().is_some_and(|rt| Arc::ptr_eq(&t, rt)));
+                if !is_read_only_call(&job.req.method, &job.req.params)
+                    && let Some(error) = crate::agent_chat::check_background_slot_lock(&bg.lock_info, slot, from_main)
+                {
+                    let _ = job.req.reply.send(json!({"ok": false, "error": error}));
+                    continue;
+                }
                 slot.big_operation |= crate::now_ms() - job.started >= crate::recovery_ui::BIG_OPERATION_MS;
                 slot.session.model.keep(Some(kept));
-                let reply = crate::control::handle_background_slot(
-                    slot,
-                    &mut bg,
-                    shared_chat.as_deref_mut().filter(|_| job.req.chat_turn.is_some()),
-                    &job.req,
-                );
+                let slot_chat = if from_main { shared_chat.as_deref_mut() } else { None };
+                let reply = crate::control::handle_background_slot(slot, &mut bg, slot_chat, &job.req);
                 slot.session.model.keep(None);
                 let _ = job.req.reply.send(reply);
             }
@@ -2044,10 +2118,20 @@ impl SolveApp {
         #[cfg(test)]
         let apply_gate = self.apply_gate.clone();
         let mut need_repaint = false;
+        let lock_info = crate::agent_chat::background_lock_info(self);
+        let active_busy = self.control_job.is_some() || self.chat_jobs.is_busy();
+        let bg_busy_tabs: Vec<u64> = self.docs.background_slots().filter(|s| s.jobs.chat_jobs.is_busy()).map(|s| s.tab).collect();
         let mut check_idle_release = false;
         let (saved_events, saved_recent_paths, revoked_plugins) = {
             let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, .. } = self;
-            let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
+            let active_dedicated = docs.active_dedicated_chat;
+            let viewing_dedicated = docs.viewing_dedicated;
+            let (background_slots, parked_main) = docs.background_and_shared_mut();
+            let mut shared_chat = if preferences.agent_shared_session {
+                if active_dedicated && viewing_dedicated { parked_main } else { Some(agent_chat) }
+            } else {
+                None
+            };
             let mut bg = crate::control::BackgroundContext {
                 preferences,
                 policy,
@@ -2064,11 +2148,12 @@ impl SolveApp {
                 start_page,
                 open_paths,
                 inspection_versions: &mut plugins.inspection_versions,
+                lock_info,
                 saved_events: Vec::new(),
                 saved_recent_paths: Vec::new(),
                 revoked_plugins: Vec::new(),
             };
-            for slot in docs.background_mut() {
+            for slot in background_slots {
                 if held_tabs.contains(&slot.tab) {
                     continue;
                 }
@@ -2107,27 +2192,39 @@ impl SolveApp {
                         let _ = req.reply.send(json!({"ok": false, "error": error}));
                         continue;
                     }
+                    let from_main = shared_chat
+                        .as_ref()
+                        .and_then(|c| c.active_turn())
+                        .is_some_and(|t| req.chat_turn.as_ref().is_some_and(|rt| Arc::ptr_eq(&t, rt)));
+                    if !is_read_only_call(&req.method, &req.params)
+                        && let Some(error) = crate::agent_chat::check_background_slot_lock(&bg.lock_info, slot, from_main)
+                    {
+                        let _ = req.reply.send(json!({"ok": false, "error": error}));
+                        continue;
+                    }
                     if !req.ticket.take() {
                         let _ = req.reply.send(cancelled_reply(&req.method));
                         continue;
                     }
                     req.started.store(true, Ordering::Relaxed);
                     need_repaint = true;
-                    let req_shared = shared_chat.as_deref_mut().filter(|_| req.chat_turn.is_some());
+                    let slot_chat = if from_main { shared_chat.as_deref_mut() } else { None };
+                    let other_tab_busy = active_busy || bg_busy_tabs.iter().any(|&t| t != slot.tab);
+                    let slot_wait = apply_off_thread.map(|w| if other_tab_busy { std::time::Duration::ZERO } else { w });
                     let Some(req) = offload_background_chat_control(
                         slot,
                         &mut bg,
-                        req_shared,
+                        slot_chat,
                         req,
-                        apply_off_thread,
+                        slot_wait,
                         quality,
                         #[cfg(test)]
                         &apply_gate,
                     ) else {
                         continue;
                     };
-                    let req_shared = shared_chat.as_deref_mut().filter(|_| req.chat_turn.is_some());
-                    let reply = crate::control::handle_background_slot(slot, &mut bg, req_shared, &req);
+                    let slot_chat = if from_main { shared_chat.as_deref_mut() } else { None };
+                    let reply = crate::control::handle_background_slot(slot, &mut bg, slot_chat, &req);
                     let _ = req.reply.send(reply);
                 }
             }
@@ -2157,9 +2254,10 @@ impl SolveApp {
         let persist_design_present = self.services.persist_design.is_some();
         let start_page = self.home.open;
         let quality = crate::prefs::drawn_quality(self);
-        let apply_off_thread = self.apply_off_thread;
+        let apply_off_thread = self.offload_wait_for(Some(tab_id));
         #[cfg(test)]
         let apply_gate = self.apply_gate.clone();
+        let lock_info = crate::agent_chat::background_lock_info(self);
         let (saved_events, saved_recent_paths, revoked_plugins) = {
             let SolveApp { docs, preferences, policy, keymap, help, plugins, .. } = self;
             let Some(slot) = docs.slot_for_tab_mut(tab_id) else {
@@ -2194,6 +2292,7 @@ impl SolveApp {
                 start_page,
                 open_paths,
                 inspection_versions: &mut plugins.inspection_versions,
+                lock_info,
                 saved_events: Vec::new(),
                 saved_recent_paths: Vec::new(),
                 revoked_plugins: Vec::new(),

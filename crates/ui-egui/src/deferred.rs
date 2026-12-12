@@ -165,6 +165,35 @@ impl ChatJobs {
             job.cancel_for_close();
         }
     }
+
+    /// Cancel and refuse only requests/jobs belonging to `turn` (when closing a dedicated
+    /// assistant without disturbing other assistants).
+    pub(crate) fn cancel_turn(&mut self, turn: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let mut kept = std::collections::VecDeque::with_capacity(self.held.len());
+        while let Some(req) = self.held.pop_front() {
+            if req.chat_turn.as_ref().is_some_and(|t| std::sync::Arc::ptr_eq(t, turn)) {
+                req.ticket.cancel();
+                let _ = req.reply.send(crate::control::cancelled_chat_response());
+            } else {
+                kept.push_back(req);
+            }
+        }
+        self.held = kept;
+        if self.job.as_ref().is_some_and(|job| job.belongs_to_turn(turn))
+            && let Some(job) = self.job.take()
+        {
+            job.cancel_for_close();
+        }
+        let mut kept_answering = Vec::with_capacity(self.answering.len());
+        for job in self.answering.drain(..) {
+            if job.belongs_to_turn(turn) {
+                job.cancel_for_close();
+            } else {
+                kept_answering.push(job);
+            }
+        }
+        self.answering = kept_answering;
+    }
 }
 
 /// What one design has computing off the window thread or waiting its turn. It belongs to that

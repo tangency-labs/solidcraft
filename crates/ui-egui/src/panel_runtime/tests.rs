@@ -17508,6 +17508,86 @@ fn assistant_header_follow_opened_tabs_toggles_pref_and_pressed_state() {
 }
 
 #[test]
+fn assistant_header_dedicated_assistant_opens_and_toggles_view() {
+    let mut h = production_content_harness(false, true);
+    let action_id = ControlId::new("dedicated-assistant").unwrap();
+    let follow_id = ControlId::new("follow-opened-tabs").unwrap();
+    let new_chat_id = ControlId::new("new-chat").unwrap();
+
+    // Hidden while shared-session mode is off.
+    assert!(!h.app.preferences.agent_shared_session);
+    assert!(
+        !production::Product::Assistant.presentation(&h.app).actions.iter().any(|a| a.id == action_id),
+        "dedicated-assistant action is omitted when shared session is off"
+    );
+    assert!(
+        !h.app
+            .universal_panel_frame()
+            .unwrap()
+            .controls
+            .iter()
+            .any(|c| c.target == HostControlTarget::Pointer(HostPointerTarget::HeaderAction { instance: id("assistant"), action: action_id.clone() })),
+        "dedicated-assistant button is hidden in header when shared session is off"
+    );
+
+    // Enable shared-session mode: button appears right next to follow-opened-tabs and left of new-chat,
+    // with zero extra switcher row in the panel body before a dedicated assistant is active.
+    h.app.preferences.agent_shared_session = true;
+    h.frames(3);
+    let pres = production::Product::Assistant.presentation(&h.app);
+    let order: Vec<&str> = pres.actions.iter().map(|a| a.id.0.as_str()).collect();
+    let follow_pos = order.iter().position(|id| *id == follow_id.0.as_str()).unwrap();
+    let ded_pos = order.iter().position(|id| *id == action_id.0.as_str()).expect("dedicated-assistant in Assistant header");
+    let new_pos = order.iter().position(|id| *id == new_chat_id.0.as_str()).unwrap();
+    assert_eq!(ded_pos, follow_pos + 1);
+    assert_eq!(new_pos, ded_pos + 1);
+    let binding = pres.actions.iter().find(|a| a.id == action_id).unwrap();
+    assert_eq!(binding.pressed, Some(false));
+    assert_eq!(binding.label, solidcraft_ui_text::tr_by_id("ui.agent_chat_open_dedicated_tip"));
+    assert!(solidcraft_ui_registry::rect_of("agent_chat:open_dedicated").is_none());
+    assert!(solidcraft_ui_registry::rect_of("agent_chat:view_main").is_none());
+
+    let control = h
+        .app
+        .universal_panel_frame()
+        .unwrap()
+        .controls
+        .iter()
+        .find(|c| c.target == HostControlTarget::Pointer(HostPointerTarget::HeaderAction { instance: id("assistant"), action: action_id.clone() }))
+        .expect("dedicated-assistant header button is rendered in Assistant panel")
+        .clone();
+    let at = egui::pos2(control.bounds.origin.x + control.bounds.size.width / 2.0, control.bounds.origin.y + control.bounds.size.height / 2.0);
+
+    // First click opens a dedicated assistant for the active tab and highlights the header button.
+    h.step(&serde_json::json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(3);
+    assert!(h.app.docs.active_dedicated_chat, "clicking header icon opens dedicated assistant");
+    assert!(h.app.docs.viewing_dedicated, "opening dedicated assistant switches to dedicated view");
+    assert!(h.app.agent_chat.dedicated);
+    let pres = production::Product::Assistant.presentation(&h.app);
+    let binding = pres.actions.iter().find(|a| a.id == action_id).unwrap();
+    assert_eq!(binding.pressed, Some(true));
+    assert_eq!(binding.label, solidcraft_ui_text::tr_by_id("ui.agent_chat_view_dedicated_tip"));
+
+    // Second click toggles view to Main while keeping the dedicated assistant active & highlighted.
+    h.step(&serde_json::json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(3);
+    assert!(h.app.docs.active_dedicated_chat);
+    assert!(!h.app.docs.viewing_dedicated, "clicking header icon again switches view to Main");
+    assert!(!h.app.agent_chat.dedicated);
+    let pres = production::Product::Assistant.presentation(&h.app);
+    let binding = pres.actions.iter().find(|a| a.id == action_id).unwrap();
+    assert_eq!(binding.pressed, Some(true));
+
+    // Third click toggles back to Dedicated view.
+    h.step(&serde_json::json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(3);
+    assert!(h.app.docs.active_dedicated_chat);
+    assert!(h.app.docs.viewing_dedicated, "clicking header icon again switches back to Dedicated");
+    assert!(h.app.agent_chat.dedicated);
+}
+
+#[test]
 fn design_tab_switch_after_tick_keeps_docked_assistant_presented_on_same_frame() {
     let mut h = production_content_harness(false, true);
     crate::documents::new_tab(&mut h.app);

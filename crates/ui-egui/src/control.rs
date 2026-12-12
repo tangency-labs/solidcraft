@@ -147,7 +147,8 @@ pub(crate) fn post_design_saved(app: &mut SolveApp, document_id: &str, previous:
     post_design_saved_for(app, document_id, path, disk, previous);
 }
 
-/// [`post_design_saved`] for a specific tab's saved `path` and `disk` stamp (active or background).
+/// [`post_design_saved`] for a specific tab's saved `path` and `disk` stamp (active or background),
+/// and refreshes open parent assembly link stamps for a saved design file (#25499).
 pub(crate) fn post_design_saved_for(
     app: &mut SolveApp,
     document_id: &str,
@@ -156,19 +157,21 @@ pub(crate) fn post_design_saved_for(
     previous: Option<String>,
 ) {
     let watch = app.design_watch;
-    if !watch.subscribed() {
-        return;
+    if watch.subscribed() {
+        // A design opened since the last comparison is reported first, so its save never comes before
+        // its `design.opened` (a script that starts a design and saves it, a save held behind a load).
+        post_open_close(app, watch);
+        // The old file is named only when the design moved to another path.
+        let previous_path = previous.filter(|old| match path.as_deref() {
+            Some(new) => !crate::documents::same_path(old, new),
+            None => true,
+        });
+        let disk = disk.map(|d| json!({"len": d.len, "modified_ns": d.modified_ns.map(|n| n.to_string())}));
+        watch.post("design.saved", json!({"document_id": document_id, "path": path, "previous_path": previous_path, "disk": disk}));
     }
-    // A design opened since the last comparison is reported first, so its save never comes before
-    // its `design.opened` (a script that starts a design and saves it, a save held behind a load).
-    post_open_close(app, watch);
-    // The old file is named only when the design moved to another path.
-    let previous_path = previous.filter(|old| match path.as_deref() {
-        Some(new) => !crate::documents::same_path(old, new),
-        None => true,
-    });
-    let disk = disk.map(|d| json!({"len": d.len, "modified_ns": d.modified_ns.map(|n| n.to_string())}));
-    watch.post("design.saved", json!({"document_id": document_id, "path": path, "previous_path": previous_path, "disk": disk}));
+    if let Some(saved) = path.as_deref() {
+        crate::linked_source::notify_saved_path(app, saved);
+    }
 }
 
 pub enum Outcome {
@@ -2406,7 +2409,7 @@ pub(crate) struct BackgroundSavedEvent {
     pub(crate) document_id: String,
     pub(crate) path: Option<String>,
     pub(crate) previous_path: Option<String>,
-    pub(crate) disk: Option<Value>,
+    pub(crate) disk: Option<solidcraft_engine::io::design_lock::FileStamp>,
 }
 
 /// Window-wide read-only configuration and shared collectors passed to background-tab tool
@@ -2428,6 +2431,7 @@ pub(crate) struct BackgroundContext<'a> {
     pub(crate) start_page: bool,
     pub(crate) open_paths: Vec<String>,
     pub(crate) inspection_versions: &'a mut std::collections::BTreeMap<(u64, String), usize>,
+    pub(crate) lock_info: crate::agent_chat::BackgroundLockInfo,
     pub(crate) saved_events: Vec<BackgroundSavedEvent>,
     pub(crate) saved_recent_paths: Vec<String>,
     pub(crate) revoked_plugins: Vec<String>,
@@ -2435,19 +2439,8 @@ pub(crate) struct BackgroundContext<'a> {
 
 /// Publish save notifications and recent-file entries collected from background tabs.
 pub(crate) fn post_background_saved(app: &mut SolveApp, events: Vec<BackgroundSavedEvent>, recent_paths: Vec<String>) {
-    let watch = app.design_watch;
-    if watch.subscribed() && !events.is_empty() {
-        post_open_close(app, watch);
-        for event in events {
-            let previous_path = event.previous_path.filter(|old| match event.path.as_deref() {
-                Some(new) => !crate::documents::same_path(old, new),
-                None => true,
-            });
-            watch.post(
-                "design.saved",
-                json!({"document_id": event.document_id, "path": event.path, "previous_path": previous_path, "disk": event.disk}),
-            );
-        }
+    for event in events {
+        post_design_saved_for(app, &event.document_id, event.path, event.disk, event.previous_path);
     }
     for path in recent_paths {
         app.home.add_recent(&path);
@@ -2800,12 +2793,11 @@ fn execute_background(
                 bg.revoked_plugins.push(pid.to_owned());
             }
             if matches!(id, "file.save" | "file.save_as") {
-                let disk = session.disk.as_ref().map(|d| json!({"len": d.len, "modified_ns": d.modified_ns.map(|n| n.to_string())}));
                 bg.saved_events.push(BackgroundSavedEvent {
                     document_id: session.document_id.clone(),
                     path: session.path.clone(),
                     previous_path: saved_from,
-                    disk,
+                    disk: session.disk,
                 });
                 if let Some(path) = session.path.clone() {
                     bg.saved_recent_paths.push(path);

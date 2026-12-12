@@ -2356,6 +2356,28 @@ impl SolveApp {
         if id == "document.close" {
             return documents::close_clean(self, &params);
         }
+        let caller_following = agent_chat::active_tool_caller_following(self) || agent_chat::dispatching_turn(self).is_some();
+        let caller_dedicated = agent_chat::active_tool_caller_dedicated_owner(self);
+        if matches!(id, "view.next_tab" | "view.previous_tab")
+            && caller_following
+            && (!self.preferences.agent_shared_session || caller_dedicated.is_some())
+        {
+            return Err(if caller_dedicated.is_some() {
+                agent_chat::dedicated_confinement_refusal(id)
+            } else {
+                documents::per_tab_cycle_refusal(id)
+            });
+        }
+        if caller_following && let Some(owner_tab) = caller_dedicated {
+            if matches!(id, "file.new" | "doc.recover" | "file.save_all") {
+                return Err(agent_chat::dedicated_confinement_refusal(id));
+            }
+            if id == "doc.open"
+                && let Some(reason) = agent_chat::check_dedicated_doc_open(self, owner_tab, &params)
+            {
+                return Err(reason);
+            }
+        }
         if id == "file.save_all" {
             return save_job::run_save_all(self, &params);
         }
@@ -2363,12 +2385,6 @@ impl SolveApp {
         // it waits for the rebuild and runs then, in the order asked, instead of being refused.
         if self.session.provisional && solidcraft_engine::waits_for_rebuild(id) {
             return file_load::wait_for_rebuild(self, id, params);
-        }
-        if matches!(id, "view.next_tab" | "view.previous_tab")
-            && (self.agent_chat.following_document || agent_chat::dispatching_turn(self).is_some())
-            && !self.preferences.agent_shared_session
-        {
-            return Err(documents::per_tab_cycle_refusal(id));
         }
         // `new_tab`: the design opens in a tab of its own and the active one stays as it was.
         if matches!(id, "file.new" | "doc.open") && documents::take_new_tab(&mut params) {
@@ -2744,7 +2760,7 @@ impl SolveApp {
                 }
                 "view.review" => review_pins::set_open(self, v.get("visible").and_then(Value::as_bool)),
                 "view.next_tab" | "view.previous_tab" => {
-                    let from_assistant = self.agent_chat.following_document || agent_chat::dispatching_turn(self).is_some();
+                    let from_assistant = agent_chat::active_tool_caller_following(self) || agent_chat::dispatching_turn(self).is_some();
                     if from_assistant && !self.preferences.agent_follow_opened_tabs {
                         documents::cycle_background(self, id == "view.next_tab");
                     } else {
@@ -6621,7 +6637,9 @@ impl SolveApp {
             || (control_job::reads_design_contents(req)
                 && self.file_load.updating_tab(self.docs.current_tab(), self.session.path.as_deref()))
             || self.copy_read_answering_full(req, target)
-            || (req.chat_turn.is_some() && agent_chat::is_busy_in_background(self))
+            || (req.chat_turn.is_some()
+                && !agent_chat::turn_is_dedicated(self, req.chat_turn.as_ref())
+                && agent_chat::is_busy_in_background(self))
             || (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
             // A screenshot shows the whole design: it waits until an opened one is meshed.
             || (open_meshing::active(self) && req.method == "ui.screenshot")
@@ -6666,6 +6684,10 @@ impl SolveApp {
         }
         if let Err(error) = plugins::normalize_request(&self.session, &req.method, &mut req.params) {
             let _ = req.reply.send(json!({"ok":false,"error":error}));
+            return;
+        }
+        if let Some(error) = agent_chat::refuse_dedicated_locked_request(self, &req) {
+            let _ = req.reply.send(json!({"ok": false, "error": error}));
             return;
         }
         // Its client cancelled it while it waited (`control.cancel`): it does not run.
@@ -6796,6 +6818,10 @@ impl SolveApp {
             }
             let Some(mut req) = rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { break };
             if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
+                continue;
+            }
+            if let Some(error) = agent_chat::refuse_dedicated_locked_request(self, &req) {
+                let _ = req.reply.send(json!({"ok": false, "error": error}));
                 continue;
             }
             let target_tab = match documents::resolve_request_tab(self, &req) {

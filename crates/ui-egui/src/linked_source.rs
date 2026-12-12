@@ -306,6 +306,44 @@ pub(crate) fn record(stamps: &mut Vec<(u64, Stamp)>, component: u64, stamp: Stam
     }
 }
 
+/// Mark any open design's cached link stamp matching `saved_path` as stale so parent assemblies
+/// know the linked file updated on disk (#25499).
+pub(crate) fn notify_saved_path(app: &mut SolveApp, saved_path: &str) {
+    if !app.session.doc.links.is_empty() {
+        let matches: Vec<u64> = read_files(&mut app.session)
+            .into_iter()
+            .filter(|(_, file)| crate::documents::same_path(&file.to_string_lossy(), saved_path))
+            .map(|(c, _)| c)
+            .collect();
+        if !matches.is_empty() {
+            for c in matches {
+                record(&mut app.docs.link_stamps, c, None);
+            }
+            update_changed(app);
+        }
+    }
+    for slot in app.docs.background_mut() {
+        if slot.session.doc.links.is_empty() {
+            continue;
+        }
+        let matches: Vec<u64> = read_files(&mut slot.session)
+            .into_iter()
+            .filter(|(_, file)| crate::documents::same_path(&file.to_string_lossy(), saved_path))
+            .map(|(c, _)| c)
+            .collect();
+        for c in matches {
+            record(&mut slot.link_stamps, c, None);
+        }
+    }
+}
+
+/// The shown design's linked components with the files they read, as the engine resolves them
+/// (`component.links` `file`).
+fn read_files(session: &mut solidcraft_engine::Session) -> Vec<(u64, PathBuf)> {
+    let Ok(links) = session.execute("component.links", &json!({})) else { return Vec::new() };
+    links["links"].as_array().into_iter().flatten().filter_map(|l| Some((l["component"].as_u64()?, PathBuf::from(l["file"].as_str()?)))).collect()
+}
+
 /// The links of the shown design it holds no record of yet (it was just opened, a link was just
 /// made) are taken as their files are now, except a file that changed since the design last read
 /// it (#9739): that one counts as not read yet, so [`update_changed`] reads it.

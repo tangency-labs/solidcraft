@@ -1476,7 +1476,7 @@ pub(crate) fn tick_app(app: &mut crate::SolveApp, ctx: &egui::Context) {
     }
     crate::plugin_workspaces::tick(app, ctx);
     let plugin_error = super::plugin::sync(app).err();
-    let production_error = super::production::drain_production_actions(app)
+    let production_error = super::production::drain_production_actions_with_ctx(app, Some(ctx))
         .and_then(|()| super::production::sync_production_visibility(app))
         .and_then(|()| super::production::sync_timeline_view(app))
         .and_then(|()| super::production::refresh_production(app))
@@ -1500,6 +1500,11 @@ pub(crate) fn tick_app(app: &mut crate::SolveApp, ctx: &egui::Context) {
             && let Some(host) = &mut integration.host
         {
             host.set_header_action_visible(InstanceId("history".into()), ControlId("play".into()), app.preferences.history_play_button);
+            host.set_header_action_visible(
+                InstanceId("assistant".into()),
+                ControlId("dedicated-assistant".into()),
+                app.preferences.agent_shared_session,
+            );
             // The chevron raises the bottom row to the 2D Timeline and lowers it again; a History in a side column has neither.
             let history = InstanceId("history".into());
             for (action, shown) in [
@@ -1748,7 +1753,7 @@ pub(crate) fn finish_app_host(app: &mut crate::SolveApp, ui: &mut egui::Ui) {
     {
         integration.last_error = Some(reason);
     }
-    if let Err(reason) = super::production::drain_production_actions(app)
+    if let Err(reason) = super::production::drain_production_actions_with_ctx(app, Some(ui.ctx()))
         .and_then(|()| super::production::sync_production_visibility(app))
         .and_then(|()| super::production::refresh_production(app))
         && let Some(integration) = &mut app.panel_runtime
