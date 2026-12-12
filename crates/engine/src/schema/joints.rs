@@ -3088,6 +3088,13 @@ pub struct ReachParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointKeyList")]
     pub joints: Option<JointKeyList>,
+    /// Which joints of its chain may move: `chain` (every one, the default), `subassembly` (only
+    /// those with both ends inside the subassembly that places it; at the top of the assembly,
+    /// the whole chain) or `joint` (only its own: the nearest one up its chain that moves). With
+    /// `joints`, only those given of these.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<ReachScopeName>")]
+    pub scope: Option<ReachScopeName>,
     /// The values some joints start from instead of the design's (at most 1000): the pose the last
     /// frame of a drag showed, so the one reach that applies the drag ends where the view showed
     /// it. With contact sets on, refused unless every value is already the design's, as the move
@@ -3127,9 +3134,22 @@ impl<'de> Deserialize<'de> for ReachParams {
         let z = reach_vector(&m, "z", true)?;
         let axis = reach_vector(&m, "axis", true)?;
         let joints = given(&m, "joints", JointKeyList::read)?;
+        let scope = match m.get("scope").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => Some(ReachScopeName::deserialize(v).map_err(|_| D::Error::custom(whole("`scope` must be chain, subassembly or joint")))?),
+        };
         let from = given(&m, "from", ReachStarts::read)?;
-        Ok(ReachParams { occurrence, path, point, at, z, axis, joints, from, quiet: flag(&m, "quiet")?, continuous: flag(&m, "continuous")? })
+        Ok(ReachParams { occurrence, path, point, at, z, axis, joints, scope, from, quiet: flag(&m, "quiet")?, continuous: flag(&m, "continuous")? })
     }
+}
+
+/// `joint.reach`'s `scope`: which joints of the occurrence's chain may move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReachScopeName {
+    Chain,
+    Subassembly,
+    Joint,
 }
 
 /// Which limit of a value a reach rests on.

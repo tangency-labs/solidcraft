@@ -119,7 +119,7 @@ fn view_axis(proj: &Proj, at: Vec3) -> Option<Vec3> {
 /// Begin turning the part under `a`, about its grabbed face's axis when `about_face`. True when
 /// the press is on a part that turns; a part that can't is left to `occurrence_drag::refuse`.
 pub fn start(app: &mut SolveApp, proj: &Proj, a: Pos2, about_face: bool) -> bool {
-    if !app.session.assembling() || holds(app) {
+    if !app.session.assembling() || holds(app) || !crate::drag_scope::moves_parts(app) {
         return false;
     }
     let Some((body, face, at)) = crate::occurrence_drag::grabbed(app, proj, a) else { return false };

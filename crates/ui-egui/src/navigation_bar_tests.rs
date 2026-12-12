@@ -16,11 +16,13 @@ fn loading_the_old_stock_bar_adds_selection_once_and_preserves_custom_bars() {
     h.app.load_prefs(&old.to_string());
     assert_eq!(
         h.app.preferences.navigation_bar.slots,
-        ["orbit", "pan", "zoom", "separator", "fit", "look_at", "home", "separator", "selection_mode", "visual_style", "display"]
+        ["orbit", "pan", "zoom", "separator", "fit", "look_at", "home", "separator", "selection_mode", "drag_scope", "visual_style", "display"]
     );
     assert_eq!(h.app.preferences.navigation_bar.edge, NavigationEdge::Top);
     assert_eq!(h.app.ui.pick_mode, solidcraft_engine::PickMode::Bodies);
 
+    // Both menus taken off stay off: the save says the bar has been offered each.
+    h.app.preferences.navigation_bar.remove(9).unwrap();
     h.app.preferences.navigation_bar.remove(8).unwrap();
     let saved = h.app.prefs();
     h.app.load_prefs(&saved);
@@ -30,6 +32,46 @@ fn loading_the_old_stock_bar_adds_selection_once_and_preserves_custom_bars() {
     custom["preferences"]["navigation_bar"]["slots"] = json!(["home", "fit"]);
     h.app.load_prefs(&custom.to_string());
     assert_eq!(h.app.preferences.navigation_bar.slots, ["home", "fit"]);
+}
+
+/// The Drag menu joins a stock bar saved before it existed, once: a bar the user arranged keeps
+/// its slots.
+#[test]
+fn loading_the_stock_bar_from_before_drag_adds_drag_once() {
+    let mut h = crate::scenario::Harness::new();
+    let stock = ["orbit", "pan", "zoom", "separator", "fit", "look_at", "home", "separator", "selection_mode", "visual_style", "display"];
+    let saved = json!({"pick_mode": "faces", "preferences": {"navigation_bar": {"slots": stock}}});
+    h.app.load_prefs(&saved.to_string());
+    assert_eq!(h.app.preferences.navigation_bar.slots[8..10], ["selection_mode", "drag_scope"]);
+    h.app.preferences.navigation_bar.remove(9).unwrap();
+    let resaved = h.app.prefs();
+    h.app.load_prefs(&resaved);
+    assert_eq!(h.app.preferences.navigation_bar.slots, stock, "taken off, Drag stays off");
+    let mut custom = saved;
+    custom["preferences"]["navigation_bar"]["slots"] = json!(["home", "fit"]);
+    h.app.load_prefs(&custom.to_string());
+    assert_eq!(h.app.preferences.navigation_bar.slots, ["home", "fit"]);
+}
+
+/// The Drag slot shows the robot arm of the choice it holds, and its icons are real masters.
+#[test]
+fn the_drag_scope_slot_shows_each_choices_icon() {
+    use solidcraft_engine::schema::drag_scope::DragScope;
+    crate::navigation_slots::install();
+    let slot = find(crate::navigation_slots::DRAG_SCOPE).unwrap();
+    for scope in DragScope::ALL {
+        let icon = crate::drag_scope::icon(scope);
+        let resolved = crate::icon_svg::resolve(icon);
+        assert!(!resolved.placeholder, "{scope:?}: {icon}");
+        let ui = crate::UiState { drag_scope: scope, ..Default::default() };
+        assert_eq!(slot.current_icon(crate::navigation_slots::value(&ui, slot)), icon);
+    }
+    assert!(slot.available(false, true) && !slot.available(true, false), "where a click picks from the model, flat canvases too");
+    let caps = crate::navigation::NavCaps::MODEL;
+    assert!(
+        crate::navigation_bar_view::shows(slot, caps, false) && !crate::navigation_bar_view::shows(slot, caps, true),
+        "not in a sketch or Render"
+    );
 }
 
 #[test]
@@ -132,8 +174,9 @@ fn measured_bar_drops_labels_then_overflows_in_order_without_compass_overlap() {
     }
     let wide = Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 720.0));
     assert!(measure(wide, &prefs, |slot| NavCaps::MODEL.shows(slot), |_| 50.0).labels);
-    // The default row without labels or menu values is 382 wide, with 12 at each edge: 406.
-    let middle = Rect::from_min_size(pos2(0.0, 0.0), vec2(430.0, 720.0));
+    // The default row without labels or menu values is 432 wide (382 before the 50 of the Drag
+    // slot), with 12 at each edge: 456.
+    let middle = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 720.0));
     let bar = measure(middle, &prefs, |slot| NavCaps::MODEL.shows(slot), |_| 50.0);
     assert!(!bar.labels && bar.overflow.is_empty(), "text disappears before slots fold");
 }

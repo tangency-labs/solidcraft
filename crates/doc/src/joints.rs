@@ -4921,7 +4921,7 @@ mod relations;
 
 #[path = "joints_combine.rs"]
 pub mod combine;
-pub use reach::{FrameCarry, REACH_TOL, Reach, Reached, reach, reach_frame};
+pub use reach::{FrameCarry, REACH_TOL, Reach, ReachScope, Reached, reach, reach_frame};
 pub use relations::relation_values;
 
 #[path = "joints_rigid_groups.rs"]

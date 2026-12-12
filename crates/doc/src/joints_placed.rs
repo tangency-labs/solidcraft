@@ -783,6 +783,12 @@ pub(crate) struct Expanded {
 pub(crate) const WOULD_PLACE: &str = "it would place occurrence ";
 
 impl Expanded {
+    /// The design's occurrence that copy `id` stands for (its inner occurrence); `None` for an id
+    /// that is no copy.
+    pub(crate) fn copied(&self, id: u64) -> Option<u64> {
+        self.bodies.iter().find(|body| body.id == id).map(|body| body.inner)
+    }
+
     /// What the solve starts from, as the design's own joints say it.
     pub(crate) fn start(&self) -> Start {
         self.start

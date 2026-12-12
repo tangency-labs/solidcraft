@@ -512,7 +512,7 @@ fn main_design_part() -> BTreeMap<String, bool> {
     assistant(&mut h, &mut requested);
 
     let navigation = h.app.preferences.navigation_bar.clone();
-    h.call("ui.prefs", json!({"navigation_bar":{"slots":["orbit","pan","zoom","spin","fit","look_at","home","selection_mode","visual_style","projection","display","grid","ground_shadow","ambient_occlusion"]}}));
+    h.call("ui.prefs", json!({"navigation_bar":{"slots":["orbit","pan","zoom","spin","fit","look_at","home","selection_mode","drag_scope","visual_style","projection","display","grid","ground_shadow","ambient_occlusion"]}}));
     collect(&mut h, "navigation catalogue", &mut requested);
     let size = h.ctx.content_rect().size();
     h.call("ui.resize", json!({"width":500,"height":800}));
@@ -527,6 +527,7 @@ fn main_design_part() -> BTreeMap<String, bool> {
 
     for (handle, surface) in [
         ("nav:slot:selection_mode", "navigation selection modes"),
+        ("nav:slot:drag_scope", "navigation drag scopes"),
         ("nav:slot:visual_style", "navigation visual styles"),
         ("nav:view", "navigation display"),
     ] {

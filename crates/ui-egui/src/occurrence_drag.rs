@@ -155,6 +155,10 @@ pub(crate) fn ghosted(app: &SolveApp) -> Option<&[String]> {
 /// such a part. Parts move loosely only in Assemble mode (#28099): outside it the press starts no
 /// drag, and the part stays where it is (Move, Align and Joints still place it).
 pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
+    // Drag set to Nothing (the Navigation Bar): no part moves, the drag draws a selection box.
+    if !crate::drag_scope::moves_parts(app) {
+        return false;
+    }
     let Some((body, face, at)) = grabbed(app, proj, p) else { return false };
     if !app.session.assembling() {
         return placement_of(app, &body).is_some_and(|path| app.session.drag_group(&path).is_ok());
@@ -176,8 +180,15 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
 /// In Assemble mode, a press on a part that neither drag took: the status line says why it stays,
 /// and the press draws no selection box (`Viewport::refused_press`). False outside the mode or
 /// off the parts.
+/// With Drag set to Nothing, whether the press at `p` is on a part, jointed or free: its drag is
+/// a selection box, so nothing else that takes a press on a face (a face pull) may take it. A
+/// body that sits in no component still pulls.
+pub fn left_to_the_box(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
+    !crate::drag_scope::moves_parts(app) && grabbed(app, proj, p).is_some_and(|(body, ..)| placement_of(app, &body).is_some())
+}
+
 pub fn refuse(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
-    if !app.session.assembling() {
+    if !app.session.assembling() || !crate::drag_scope::moves_parts(app) {
         return false;
     }
     let Some((body, ..)) = grabbed(app, proj, p) else { return false };

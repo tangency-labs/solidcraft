@@ -89,6 +89,9 @@ pub enum Target {
     },
     /// View › Visual style: the four styles, the current one marked (#8868).
     VisualStyle,
+    /// Drag scope started from command search: what a drag on a part moves, the current choice
+    /// marked (the Navigation Bar's Drag menu has the same rows).
+    DragScope,
     /// Restore Named View started from the toolbar: the views to choose from (#28025).
     RestoreView,
     /// Set View Orientation started from the command search or a shortcut: Set as Front or Top,
@@ -929,6 +932,16 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                 let current = crate::navigation_slots::VISUAL_STYLES.get(usize::from(app.ui.visual_style)).map(|(id, _)| id);
                 let mut item = choice(app, "view.visual_style", label, json!({"style": style}), &json!(current));
                 item.icon = crate::navigation_slots::visual_style_icon(u8::try_from(index).unwrap_or_default()).into();
+                item
+            })
+            .collect(),
+        Target::DragScope => solidcraft_engine::schema::drag_scope::DragScope::ALL
+            .into_iter()
+            .map(|scope| {
+                let current = json!(app.ui.drag_scope.name());
+                let label = app.tr_by_id(crate::drag_scope::label_id(scope));
+                let mut item = choice(app, crate::drag_scope::COMMAND, label, json!({"scope": scope.name()}), &current);
+                item.icon = crate::drag_scope::icon(scope).into();
                 item
             })
             .collect(),
@@ -3624,6 +3637,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         | Target::InsertDesign
         | Target::EditSketch
         | Target::VisualStyle
+        | Target::DragScope
         | Target::RestoreView
         | Target::SetViewOrientation
         | Target::ViewTool

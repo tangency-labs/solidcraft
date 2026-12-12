@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Drag Nothing</title>
+  <path d="M11.6 41.78A9.76 5.64 0 0 1 31.12 41.78L31.12 46.57A9.76 5.64 0 0 1 11.6 46.57Z" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M11.6 41.78A9.76 5.64 0 1 0 31.12 41.78A9.76 5.64 0 1 0 11.6 41.78Z" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32.29 15.94A5.08 4.14 0 0 0 22.34 14.8L16.48 31.54A5.08 4.14 0 0 0 16.29 32.68L16.29 36.62A5.08 4.14 0 0 0 26.24 37.76L32.1 21.03A5.08 4.14 0 0 0 32.29 19.89Z" fill="#ffffff"/>
+  <path d="M32.29 15.94A5.08 4.14 0 0 0 22.34 14.8L16.48 31.54A5.08 4.14 0 0 0 16.29 32.68L16.29 36.62A5.08 4.14 0 0 0 26.24 37.76L32.1 21.03A5.08 4.14 0 0 0 32.29 19.89Z" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M52.4 19.89A4.69 3.83 0 0 0 47.71 16.06L27.22 16.06A4.69 3.83 0 0 0 22.53 19.89L22.53 23.83A4.69 3.83 0 0 0 27.22 27.66L47.71 27.66A4.69 3.83 0 0 0 52.4 23.83Z" fill="#ffffff"/>
+  <path d="M52.4 19.89A4.69 3.83 0 0 0 47.71 16.06L27.22 16.06A4.69 3.83 0 0 0 22.53 19.89L22.53 23.83A4.69 3.83 0 0 0 27.22 27.66L47.71 27.66A4.69 3.83 0 0 0 52.4 23.83Z" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M52.2 23.83A4.49 3.67 0 0 0 43.22 23.83L43.22 39.73A4.49 3.67 0 0 0 52.2 39.73Z" fill="#ffffff"/>
+  <path d="M52.2 23.83A4.49 3.67 0 0 0 43.22 23.83L43.22 39.73A4.49 3.67 0 0 0 52.2 39.73Z" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M4.5 4.5L59.5 4.5M59.5 4.5L59.5 59.5M59.5 59.5L4.5 59.5M4.5 59.5L4.5 4.5" fill="none" stroke="#6f879c" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="5.5 4.4"/>
+</svg>

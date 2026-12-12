@@ -49,10 +49,11 @@ fn own_pick(app: &SolveApp) -> bool {
     app.session.active_sketch.is_some() || crate::render_workspace::active(app)
 }
 
-/// Whether the bar shows `slot` on a page with `caps`: the selection mode only where a click
-/// picks by it (not where the page picks by a rule of its own, `own_pick`).
+/// Whether the bar shows `slot` on a page with `caps`: the selection mode and Drag only where a
+/// click picks by it and a drag moves parts (not where the page picks by a rule of its own,
+/// `own_pick`: a sketch's drags edit its geometry).
 pub(crate) fn shows(slot: &Slot, caps: NavCaps, own_pick: bool) -> bool {
-    caps.shows(slot) && !(own_pick && slot.id == SELECTION_MODE)
+    caps.shows(slot) && !(own_pick && (slot.id == SELECTION_MODE || slot.id == crate::navigation_slots::DRAG_SCOPE))
 }
 
 fn live_preferences(app: &SolveApp) -> std::borrow::Cow<'_, NavigationBar> {
@@ -377,6 +378,11 @@ fn run(app: &mut SolveApp, ctx: &egui::Context, action: NavAction) {
         NavAction::Context(ContextItem::Remove(index)) => {
             let _ = app.preferences.navigation_bar.remove(index);
         }
+        NavAction::Item { menu, item } if menu == crate::navigation_slots::DRAG_SCOPE => {
+            if let Err(error) = app.run(crate::drag_scope::COMMAND, json!({ "scope": item })) {
+                app.set_status(error, true);
+            }
+        }
         NavAction::Item { menu, item } if menu == "visual_style" => {
             let _ = app.run("view.visual_style", json!({"style":item}));
         }
@@ -428,6 +434,7 @@ fn current_value<'a>(app: &'a SolveApp, slot: &Slot) -> Option<&'a str> {
     match slot.id {
         "visual_style" => Some(current_style(app)),
         "selection_mode" => Some(app.tr_by_id(crate::selection_mode::label_id(app.ui.pick_mode))),
+        crate::navigation_slots::DRAG_SCOPE => Some(app.tr_by_id(crate::drag_scope::label_id(app.ui.drag_scope))),
         _ => None,
     }
 }
@@ -483,6 +490,7 @@ fn menu(app: &SolveApp, id: &str, zoom: f32) -> Menu {
             close_on_pick: true,
         },
         SELECTION_MODE => selection_menu(app),
+        crate::navigation_slots::DRAG_SCOPE => drag_scope_menu(app),
         "visual_style" => style_menu(app),
         "display" => display_menu(app),
         _ => Menu::default(),
@@ -548,6 +556,25 @@ fn pick_filters_row(app: &SolveApp) -> ui_kit::Item {
     row.children = entries;
     row.keep_open = true;
     row
+}
+
+/// "What a drag on a part moves": the whole assembly, its subassembly, its own joint, or nothing
+/// (the drag selects). A pick runs `assembly.drag_scope` and closes the menu.
+fn drag_scope_menu(app: &SolveApp) -> Menu {
+    use solidcraft_engine::schema::drag_scope::DragScope;
+    let mut entries = vec![ui_kit::Item::heading(tr!(app, "navbar.drag_scope.heading"))];
+    for scope in DragScope::ALL {
+        if scope == DragScope::Nothing {
+            entries.push(ui_kit::Item::sep());
+        }
+        let name = scope.name();
+        let mut row = menu_row(name, app.tr_by_id(crate::drag_scope::label_id(scope)), crate::drag_scope::icon(scope), format!("nav:drag:{name}"));
+        row.selected = app.ui.drag_scope == scope;
+        row.checked = Some(row.selected);
+        row.radio = true;
+        entries.push(row);
+    }
+    Menu { entries, close_on_pick: true }
 }
 
 /// Visual style: the four styles, then Translucent (later); a pick closes the menu.
@@ -730,7 +757,7 @@ mod tests {
         let bar = NavigationBar::default();
         assert_eq!(
             bar.slots,
-            ["orbit", "pan", "zoom", "separator", "fit", "look_at", "home", "separator", "selection_mode", "visual_style", "display"]
+            ["orbit", "pan", "zoom", "separator", "fit", "look_at", "home", "separator", "selection_mode", "drag_scope", "visual_style", "display"]
         );
         let flat = NavCaps { orbit: false, pick: false };
         for caps in [NavCaps::MODEL, NavCaps::RENDER, flat] {

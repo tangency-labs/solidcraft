@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Drag Local Joint</title>
+  <path d="M5.6 44.66A12.63 7.29 0 0 1 30.86 44.66L30.86 50.85A12.63 7.29 0 0 1 5.6 50.85Z" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M5.6 44.66A12.63 7.29 0 1 0 30.86 44.66A12.63 7.29 0 1 0 5.6 44.66Z" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32.38 11.22A6.57 5.36 0 0 0 19.49 9.75L11.92 31.41A6.57 5.36 0 0 0 11.66 32.88L11.66 37.98A6.57 5.36 0 0 0 24.55 39.46L32.13 17.8A6.57 5.36 0 0 0 32.38 16.33Z" fill="#ffffff"/>
+  <path d="M32.38 11.22A6.57 5.36 0 0 0 19.49 9.75L11.92 31.41A6.57 5.36 0 0 0 11.66 32.88L11.66 37.98A6.57 5.36 0 0 0 24.55 39.46L32.13 17.8A6.57 5.36 0 0 0 32.38 16.33Z" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M58.4 16.33A6.06 4.95 0 0 0 52.34 11.37L25.81 11.37A6.06 4.95 0 0 0 19.75 16.33L19.75 21.43A6.06 4.95 0 0 0 25.81 26.38L52.34 26.38A6.06 4.95 0 0 0 58.4 21.43Z" fill="#ffffff"/>
+  <path d="M58.4 16.33A6.06 4.95 0 0 0 52.34 11.37L25.81 11.37A6.06 4.95 0 0 0 19.75 16.33L19.75 21.43A6.06 4.95 0 0 0 25.81 26.38L52.34 26.38A6.06 4.95 0 0 0 58.4 21.43Z" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M58.15 21.43A5.81 4.74 0 0 0 46.53 21.43L46.53 42.01A5.81 4.74 0 0 0 58.15 42.01Z" fill="#b9ddf8"/>
+  <path d="M46.53 42.01A5.81 4.74 0 0 0 58.15 42.01L58.15 26.54A5.81 4.74 0 0 0 46.53 26.54Z" fill="#328bd3"/>
+  <path d="M58.15 21.43A5.81 4.74 0 0 0 46.53 21.43L46.53 42.01A5.81 4.74 0 0 0 58.15 42.01Z" fill="none" stroke="#34465b" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>
