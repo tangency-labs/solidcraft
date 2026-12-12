@@ -3177,7 +3177,12 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
             } else if let Some(draft) = &e.draft {
                 if draft.valid(app) {
                     let mut params = draft.params(&submitted);
-                    apply_auto_spot(&e.param, &mut params, |k| unsolved_frame(app, k));
+                    // Only a spot kept for the dimension as the preview now holds it, the same
+                    // test the preview uses to draw it: a value typed since (the pointer over a
+                    // panel) changes it, and the preview then shows the manual spot (#29997 review).
+                    if draft.kind(&e.param).is_some_and(|kind| auto_spot_is_for(&e.param, &kind, |_| true)) {
+                        apply_auto_spot(&e.param, &mut params, |k| unsolved_frame(app, k));
+                    }
                     draft
                         .evaluate(app, &submitted)
                         .and_then(|_| app.run("sketch.dimension", params).map_err(|err| shown_error("sketch.dimension", &err)))
