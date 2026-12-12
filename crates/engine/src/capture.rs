@@ -5,10 +5,17 @@
 //! resort the host chooses, the CPU rasterizer). Every picture names the renderer that drew it.
 //! Without a renderer, a picture is an error and a save simply has no thumbnail.
 
+mod body_labels;
+
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use serde_json::{Value, json};
 use solidcraft_viewport::{Camera, Rgb, Scene};
+
+pub use self::body_labels::BodyLabels;
+use self::body_labels::BodyRef;
+use crate::{Session, view};
 
 /// A picture: straight RGBA, rows top to bottom, and the renderer that drew it (`gpu`,
 /// `gpu-software` or `cpu`).
@@ -185,6 +192,55 @@ pub fn rgba(scene: &Scene, cam: &Camera, width: u32, height: u32) -> Result<Pict
 /// `scene` drawn by the installed renderer, as PNG.
 pub fn png(scene: &Scene, cam: &Camera, width: u32, height: u32) -> Result<Png, String> {
     png_with(installed().as_deref(), scene, cam, width, height)
+}
+
+/// Draw a model scene and identify the shown bodies in its image. The scene must come from
+/// the model scene helpers in [`view`] for this session and camera.
+pub fn png_with_body_labels(
+    session: &Session,
+    scene: &mut Scene,
+    cam: &Camera,
+    width: u32,
+    height: u32,
+    transparent: bool,
+) -> Result<(Png, BodyLabels), String> {
+    let world = session.world_state().map_err(|e| e.to_string())?;
+    let placements = view::occurrence_map(session);
+    let bodies: Vec<_> = view::visible_body_meshes(session, &world)
+        .map(|(_, body)| {
+            let placement = placements.get(&body.name);
+            BodyRef {
+                body: body.name.clone(),
+                occurrence: placement.map(|(path, _, _)| path.clone()),
+                occurrence_name: placement.map(|(_, name, _)| name.clone()),
+            }
+        })
+        .collect();
+    if bodies.len() != scene.meshes.len() {
+        return Err("the scene meshes do not match the design's shown bodies".into());
+    }
+    let visibility = solidcraft_viewport::mesh_visibility(scene, cam, width as usize, height as usize)?;
+    let renderer = installed();
+    let Picture { mut rgba, renderer } = if transparent {
+        rgba_transparent_with(renderer.as_deref(), scene, cam, width, height)?
+    } else {
+        rgba_with(renderer.as_deref(), scene, cam, width, height)?
+    };
+    let labels = body_labels::overlay(&mut rgba, width, height, bodies, &visibility)?;
+    let bytes = solidcraft_viewport::png(width as usize, height as usize, rgba).ok_or_else(|| "PNG encoding failed".to_string())?;
+    Ok((Png { bytes, renderer }, labels))
+}
+
+impl BodyLabels {
+    /// Add the body-label metadata to a model render's JSON reply.
+    pub fn write_to(&self, reply: &mut Value) {
+        if let Some(fields) = reply.as_object_mut() {
+            fields.insert("labels".into(), json!("bodies"));
+            fields.insert("labelled".into(), json!(self.labelled));
+            fields.insert("unlabelled".into(), json!(self.unlabelled));
+            fields.insert("hidden".into(), json!(self.hidden));
+        }
+    }
 }
 
 /// [`rgba`] with `renderer` instead of the installed one.

@@ -4,6 +4,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use cad_values::{Plane, Vec2, Vec3};
@@ -1290,6 +1291,36 @@ pub fn scene_with_motion_slots(
     Ok((scene, tracked))
 }
 
+/// The design's shown bodies in the order they become meshes in a model render.
+pub(crate) fn visible_body_meshes<'a>(
+    s: &'a Session,
+    state: &'a solidcraft_doc::ModelState,
+) -> impl Iterator<Item = (usize, &'a solidcraft_doc::ModelBody)> {
+    state.bodies.iter().enumerate().filter(|(_, b)| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0)
+}
+
+/// Body world name → its outermost placement (path, name) and the component it places,
+/// shallower placements first, bounded as the app's pick bounds it.
+pub(crate) fn occurrence_map(s: &Session) -> BTreeMap<String, (Vec<u64>, String, u64)> {
+    let mut out = BTreeMap::new();
+    let mut queue: VecDeque<Vec<u64>> = VecDeque::from([vec![]]);
+    let mut budget = 10_000usize;
+    while let Some(path) = queue.pop_front() {
+        let Ok(children) = s.occurrence_children(&path) else { continue };
+        for placement in children {
+            if budget == 0 {
+                return out;
+            }
+            budget -= 1;
+            for b in &placement.bodies {
+                out.entry(b.world.clone()).or_insert_with(|| (placement.path.clone(), placement.name.clone(), placement.component));
+            }
+            queue.push_back(placement.path.clone());
+        }
+    }
+    out
+}
+
 fn build_scene(
     s: &Session,
     cam: &Camera,
@@ -1400,8 +1431,7 @@ fn build_scene(
         && body_paths.as_ref().is_some_and(|bp| bp.len() == st.bodies.len());
     let mut slot_by_path: std::collections::HashMap<Vec<u64>, u32> = std::collections::HashMap::new();
     let mut tracked: Vec<TrackedOccurrence> = Vec::new();
-    let visible_with_idx: Vec<(usize, &solidcraft_doc::ModelBody)> =
-        st.bodies.iter().enumerate().filter(|(_, b)| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0).collect();
+    let visible_with_idx: Vec<_> = visible_body_meshes(s, &st).collect();
     let visible: Vec<&solidcraft_doc::ModelBody> = visible_with_idx.iter().map(|(_, b)| *b).collect();
     warm_visible_meshes(&visible);
     for (body_idx, body) in visible_with_idx {

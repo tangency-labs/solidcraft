@@ -108,13 +108,13 @@ impl Protocol for SolidCraft {
         jobs
     }
 
-    /// Advertise the app's version, parameter checks, installed plugin tools and interactive
-    /// desktop joint drive.
+    /// Advertise the app's version and extensions to the control protocol.
     fn capabilities(&self) -> Value {
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "param_check": solidcraft_engine::schema::ParamCheck::ALL.map(|l| l.name()),
             "plugin_tools": true,
+            "screenshot_labels": ["bodies"],
             "joint_drive": true,
             "joint_pose": true,
             "assistant_bridge": true,
@@ -355,6 +355,7 @@ mod tests {
         // What the app's control channel does beyond the methods every version has (#9184).
         let r = watcher(json!({"id": 0, "method": "control.capabilities", "token": token}));
         assert_eq!((&r["ok"], &r["result"]["param_check"]), (&json!(true), &json!(["off", "warn", "strict"])), "{r}");
+        assert_eq!(r["result"]["screenshot_labels"], json!(["bodies"]), "{r}");
         // The Assistant bridge's methods (#23624) are advertised, so a client need not probe them.
         assert_eq!(r["result"]["assistant_bridge"], true, "{r}");
         // The app's version (#25220), so a client can check it before it changes anything.

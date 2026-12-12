@@ -103,6 +103,32 @@ fn a_call_is_one_round_trip_with_the_token() {
 }
 
 #[test]
+fn a_capability_checked_exchange_does_not_reconnect() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let answer = |method| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(&mut stream).read_line(&mut request).unwrap();
+            let v: Value = serde_json::from_str(&request).unwrap();
+            assert_eq!(v["method"], method, "{v}");
+            writeln!(stream, "{}", json!({"id":v["id"], "ok":true, "result":method})).unwrap();
+        };
+        answer("control.capabilities");
+        // The first socket closed. Only the following ordinary request may connect again.
+        answer("ui.view");
+    });
+    let mut c = Connection::new(APP, &addr(port), Some(TOKEN));
+    c.ask("control.capabilities", json!({})).unwrap();
+    let render = Request::new("ui.render", json!({"labels":"bodies"}));
+    assert!(matches!(c.exchange_on_current(render, true), Err(CallError::Lost(_))));
+    let view = c.call(Request::new("ui.view", json!({}))).unwrap();
+    assert_eq!(view, "ui.view");
+    server.join().unwrap();
+}
+
+#[test]
 fn a_wrong_token_or_none_is_refused() {
     let app = serve(0, Duration::ZERO, Duration::from_secs(10));
     for token in [Some("fedcba9876543210fedcba9876543210"), None] {
