@@ -654,5 +654,5 @@ fn approve_program(s: &mut Session, p: &Value) -> Result<Value> {
     plugin::grant_store::write(&root, &package.manifest.id, &grants).map_err(|e| bad("plugin.approve_program", e))?;
     let id = package.manifest.id;
     s.plugin_state.grants.insert(id.clone(), grants);
-    Ok(json!({"approved":true,"id":id}))
+    Ok(serde_json::json!({"approved":true,"id":id}))
 }
