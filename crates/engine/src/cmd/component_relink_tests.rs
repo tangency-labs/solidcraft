@@ -4801,3 +4801,54 @@ fn relink_sync_names_batch_updates_placed_combine_tool_after_freeing_label() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A linked part whose block is made again (a new feature, the same box) names its faces
+/// otherwise. A relink finds the face a joint was on where it was, so the joint keeps working and
+/// nothing moves; the reply says the joint's face was found again.
+#[test]
+fn relink_finds_again_a_joint_face_whose_feature_was_made_again() {
+    let dir = folder("remade-block-joint-face");
+    let (before, after, cap_file) = (dir.join("block-v1.sc"), dir.join("block-v2.sc"), dir.join("cap.sc"));
+    let block = json!({"length": 100, "width": 40, "height": 20, "corner": [0, 0, 0], "body_name": "Block"});
+    let mut part_doc = Session::default();
+    run(&mut part_doc, "solid.box", block.clone());
+    run(&mut part_doc, "file.save", json!({"path": before}));
+    let box_id = part_doc.doc.features.first().unwrap().id;
+    run(&mut part_doc, "timeline.delete", json!({"feature": box_id}));
+    run(&mut part_doc, "solid.box", block);
+    run(&mut part_doc, "file.save", json!({"path": after}));
+    part(&cap_file, 10);
+
+    let mut asm = Session::default();
+    let inserted = run(&mut asm, "component.insert_design", json!({"path": before, "name": "Block"}));
+    let comp = inserted["component"].as_u64().unwrap();
+    let occurrence = inserted["occurrence"].as_u64().unwrap();
+    run(&mut asm, "occurrence.ground", json!({"occurrence": occurrence, "grounded": true}));
+    let cap = run(&mut asm, "component.insert_design", json!({"path": cap_file, "name": "Cap", "translate": [45, 10, 20]}));
+    let cap_occurrence = cap["occurrence"].as_u64().unwrap();
+    run(&mut asm, "occurrence.ground", json!({"occurrence": cap_occurrence, "grounded": false}));
+    let created = run(
+        &mut asm,
+        "joint.create",
+        json!({"name": "TopSeat", "type": "rigid",
+            "a": {"occurrence": occurrence, "face": [50, 20, 20]},
+            "b": {"occurrence": cap_occurrence, "face": [5, 10, 0]}}),
+    );
+    assert_eq!(created["errors"], json!([]), "{created}");
+    let faces = |s: &Session| -> Vec<String> {
+        s.doc.assembly.joints.iter().find(|j| j.name == "TopSeat").map(|j| j.a.snap.face_names().into_iter().cloned().collect()).unwrap_or_default()
+    };
+    let picked = faces(&asm);
+    assert!(picked.iter().any(|f| f.contains(":link:")), "{picked:?}");
+
+    let relinked = run(&mut asm, "component.relink", json!({"component": comp, "path": after}));
+    assert_eq!(relinked["joint_errors"], json!([]), "{relinked}");
+    assert_eq!(relinked["moved_occurrences"], json!([]), "{relinked}");
+    let listed = run(&mut asm, "joint.list", json!({}));
+    assert_eq!(listed["errors"], json!([]), "{listed}");
+    // The face was named otherwise: the joint names it as it is called now.
+    assert_ne!(faces(&asm), picked, "{relinked}");
+    let warnings: Vec<&str> = relinked["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(warnings.iter().any(|w| w.starts_with("joint TopSeat named a face the new design calls otherwise")), "{warnings:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}

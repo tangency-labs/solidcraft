@@ -7594,6 +7594,17 @@ fn take_design(
     let (_, kept_metadata) = inherit_metadata(s, comp, &metadata);
     warnings.extend(kept_metadata);
     s.refresh();
+    // A face the new design names otherwise (its feature made again, a STEP imported again) is
+    // found again where it was, so a joint on it is not lost; a face that still has its name, or
+    // one with no face where it was, stays as it is.
+    let own: std::collections::BTreeSet<u64> = s.doc.occurrences.iter().filter(|o| s.doc.component_within(o.component, comp)).map(|o| o.id).collect();
+    let found_again = extract::recover_lost_joint_faces(s, &as_it_was, link.feature, &own);
+    if !found_again.is_empty() {
+        warnings.push(format!(
+            "{} named a face the new design calls otherwise: it is on the face at the same place now; check it",
+            found_again.join(", ")
+        ));
+    }
     Ok((path, geometry_changed, warnings, kept))
 }
 
