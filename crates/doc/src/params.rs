@@ -1280,6 +1280,24 @@ impl UserParameterGroups {
         self.members.get(name).copied()
     }
 
+    /// Keep only the folders needed by a subset of parameters when a component
+    /// becomes a separate design. A nested member also needs every ancestor.
+    pub fn retain_members(&mut self, names: &BTreeSet<String>) {
+        self.members.retain(|name, _| names.contains(name));
+        let parents: BTreeMap<_, _> = self.groups.iter().map(|g| (g.id, g.parent)).collect();
+        let mut keep = HashSet::new();
+        for &id in self.members.values() {
+            let mut current = Some(id);
+            while let Some(group) = current {
+                if !keep.insert(group) {
+                    break;
+                }
+                current = parents.get(&group).copied().flatten();
+            }
+        }
+        self.groups.retain(|g| keep.contains(&g.id));
+    }
+
     pub(crate) fn remove_member(&mut self, name: &str) {
         self.members.remove(name);
     }
