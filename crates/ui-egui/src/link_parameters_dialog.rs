@@ -545,10 +545,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 /// The table of the linked design's parameters.
 fn table(app: &mut SolveApp, ui: &mut egui::Ui, form: &mut Form) {
     let t = solidcraft_theme::Tokens::get();
-    let (parameter, in_design, from_here, keep) = (
+    let (parameter, in_design, from_here, expression, keep) = (
         solidcraft_ui_text::tr("ui.link_parameters.parameter"),
         solidcraft_ui_text::tr("ui.link_parameters.in_design"),
         solidcraft_ui_text::tr("ui.link_parameters.from_here"),
+        crate::tr!("ui.link_parameters.expression"),
         solidcraft_ui_text::tr("ui.link_parameters.keep"),
     );
     let names: Vec<&str> = form.rows.iter().map(|r| r.name.as_str()).collect();
@@ -557,7 +558,7 @@ fn table(app: &mut SolveApp, ui: &mut egui::Ui, form: &mut Form) {
         ui_kit::Column::new(parameter, 1.0).min_content_width(name_width),
         ui_kit::Column::new(in_design, 0.8),
         ui_kit::Column::new(from_here, 0.8),
-        ui_kit::Column::new("Expression", 2.4).flex(),
+        ui_kit::Column::new(expression, 2.4).flex(),
         ui_kit::Column::new(keep, 0.7),
     ];
     let right = ui.max_rect().right().min(ui.clip_rect().right());
