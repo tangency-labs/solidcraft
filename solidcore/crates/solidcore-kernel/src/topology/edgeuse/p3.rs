@@ -7111,9 +7111,6 @@ mod tests {
         );
     }
 
-    /// A 1 x 2 x 3 box, one of its line edges with a trim moved `d` off it in UV, square to
-    /// the trim and toward the middle of its plane's parameter box (a trim off the box is
-    /// not bounded): the box, the edge and the edge use whose trim moved.
     /// A stitch's face bounds worked out ahead are the bounds the cover works out itself, bit for
     /// bit, taken only at the tolerance and fit they were worked out at.
     #[test]
@@ -7145,6 +7142,9 @@ mod tests {
         assert!(ahead.take(&k, e, faces[1], tol, fit).is_none());
     }
 
+    /// A 1 x 2 x 3 box, one of its line edges with a trim moved `d` off it in UV, square to
+    /// the trim and toward the middle of its plane's parameter box (a trim off the box is
+    /// not bounded): the box, the edge and the edge use whose trim moved.
     fn box_with_moved_trim(d: f64) -> (Kernel, Brep, EdgeId, EdgeuseId) {
         moved_trim_box([1.0, 2.0, 3.0], d, 0).unwrap()
     }
