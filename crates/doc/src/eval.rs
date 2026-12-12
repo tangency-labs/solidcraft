@@ -12405,6 +12405,16 @@ fn pattern_copy_name(names: &mut BodyNames, f: &Feature, slot: Option<usize>, so
     }
 }
 
+/// Whether one of `f`'s stored copy names numbers a copy after `base` (`base (n)`): the copies
+/// this feature names were numbered after `base`, so renaming one copy leaves later copies
+/// counting on from it (#30356).
+fn stored_copy_numbers(f: &Feature, base: &str) -> bool {
+    let prefix = format!("{base} (");
+    f.body_names
+        .iter()
+        .any(|n| n.trim().strip_prefix(prefix.as_str()).and_then(|rest| rest.strip_suffix(')')).is_some_and(|number| number.parse::<u32>().is_ok()))
+}
+
 /// Collect seed body names referenced by any body pattern in `features` (recursively across
 /// chained patterns, bounded by `MAX_NESTING`).
 fn collect_pattern_seed_bodies<'a>(doc: &'a Document, features: &[FeatureId]) -> std::collections::BTreeSet<&'a str> {
@@ -13496,21 +13506,24 @@ fn apply_traced_with(
         }
         // A feature pattern's copies of a feature that made a new body are named after that body,
         // as a body pattern names its copies (#30356): the name stored for the copy, else the
-        // seed's next free `seed (n)`. A pattern given its own body name keeps numbering its
-        // copies after it, as it did. Other features, and copies whose source body is gone, keep
-        // `BodyN`.
+        // seed's next free `seed (n)`. A seed whose only name is a counted `BodyN` keeps counted
+        // copies, as before. A pattern given its own body name numbers its copies after it, and a
+        // rename of one copy keeps its place without changing how later copies are numbered. Other
+        // features, and copies whose source body is gone, keep `BodyN`.
         let requested = f.requested_body_names.iter().any(|n| !n.trim().is_empty());
-        let mut copy_names = (!requested && seed_names.iter().any(|n| !n.trim().is_empty())).then(|| BodyNames::new(state));
+        let mut copy_names = BodyNames::new(state);
         for (k, t) in tools.into_iter().enumerate() {
             let slot = name_slots.get(k).copied().unwrap_or(k);
-            let seed = seed_names.get(k).map(|n| n.trim()).filter(|n| !n.is_empty());
-            let name = match (copy_names.as_mut(), seed) {
-                (Some(names), Some(seed)) => pattern_copy_name(names, f, Some(slot), seed),
+            let seed = seed_names.get(k).map(|n| n.trim()).filter(|n| !n.is_empty() && !crate::is_counted_body_name(n));
+            // A copy with a stored name keeps it. Once stored names number copies after the seed,
+            // they keep counting on from it: a renamed copy leaves that numbering alone (#30356).
+            let seed_numbers = seed.filter(|seed| stored_copy_numbers(f, seed));
+            let name = match (seed_numbers, requested, seed) {
+                (Some(base), _, _) | (None, false, Some(base)) => pattern_copy_name(&mut copy_names, f, Some(slot), base),
+                // A pattern given its own body name, and copies counted by the name counter.
                 _ => {
                     let name = new_name(state, f, slot);
-                    if let Some(names) = copy_names.as_mut() {
-                        names.taken.insert(name.clone());
-                    }
+                    copy_names.taken.insert(name.clone());
                     name
                 }
             };
@@ -26123,9 +26136,16 @@ fn replay_planned(
         // as the source's own tools do (#3383).
         let _frames = ToolFrames::install(doc, src, st);
         // A feature pattern names its copies of new bodies after the bodies the source made, in the
-        // order it builds them (#30356). A mirror and the source's own feature keep `BodyN`.
+        // order it builds them (#30356): the bodies of the source's own result, so one a later
+        // feature removed or joined does not shift the others' names; a copy whose source body is
+        // gone keeps `BodyN`. A mirror and the source's own feature keep `BodyN`.
         let seed_bodies: Vec<String> = if matches!(f.kind, FeatureKind::Pattern { .. }) {
-            st.bodies.iter().filter(|b| b.feature == src.id).map(|b| b.name.clone()).collect()
+            let made = inputs.history.results.iter().find(|r| r.id == src.id).map_or(st, |r| r.state.as_ref());
+            made.bodies
+                .iter()
+                .filter(|b| b.feature == src.id)
+                .map(|b| if st.body(&b.name).is_some() { b.name.clone() } else { String::new() })
+                .collect()
         } else {
             Vec::new()
         };
