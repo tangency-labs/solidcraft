@@ -9380,9 +9380,10 @@ impl Model {
     }
 
     /// What weld `id`'s builder said of it when its beads were last laid
-    /// ([`Model::lay_weld_beads`]); `None` when they are not laid or it did not build.
+    /// ([`Model::lay_weld_beads`]); `None` when they are not laid on the model's final state (a
+    /// state replaced since, as a rename replaces it, gives none) or it did not build.
     pub fn weld_notices(&self, id: u64) -> Option<&[crate::weld_build::WeldNotice]> {
-        self.beads.notices(id)
+        self.beads.notices_on(&self.state_without_beads(), id)
     }
 
     /// The final model state without the weld beads: what the welds are built on.
@@ -11656,6 +11657,8 @@ impl Model {
         }
         self.name_body(doc, at, old, new);
         self.refingerprint(doc);
+        // the welds on the renamed state, so their beads and notices name the body anew
+        self.lay_weld_beads(doc);
         self.last_recomputed = 0;
         self.last_restored = 0;
         true

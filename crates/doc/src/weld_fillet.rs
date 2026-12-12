@@ -485,10 +485,10 @@ fn hole_notices(
 }
 
 /// [`FilletNotice::StopsAtGap`] for each joint of `pieces` (a face pick's joint and its pieces) in
-/// more than one stretch ([`bead::stretches`]), when `weld` is whole (no spans, no intermittent
-/// lengths).
+/// more than one stretch ([`bead::stretches`]), when `weld` is whole (its spans, if any, cover
+/// the whole joint; no intermittent lengths).
 fn gap_notices(weld: &FilletWeld, pieces: &[(usize, Vec<JointRead>)], notices: &mut Vec<FilletNotice>) -> Result<()> {
-    if !weld.spans.is_empty() || weld.row.is_some() {
+    if !covers_whole(&weld.spans) || weld.row.is_some() {
         return Ok(());
     }
     let reach = profiles::zone_tolerance()?;
@@ -499,6 +499,21 @@ fn gap_notices(weld: &FilletWeld, pieces: &[(usize, Vec<JointRead>)], notices: &
         }
     }
     Ok(())
+}
+
+/// Whether `spans` (fractions of a joint) cover all of it: none, or spans that leave no stretch
+/// of it out, in any order.
+fn covers_whole(spans: &[[f64; 2]]) -> bool {
+    let mut sorted = spans.to_vec();
+    sorted.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let mut reach = 0.0_f64;
+    for [from, to] in sorted {
+        if from > reach {
+            return false;
+        }
+        reach = reach.max(to);
+    }
+    spans.is_empty() || reach >= 1.0
 }
 
 /// The joint between faces `f` and `g` of one body `part`: the edges `f` shares with `g`, with
@@ -1197,8 +1212,9 @@ mod tests {
     /// the web's foot (y from 30 to 50) or a cope in the web's foot over the same stretch, the
     /// web's side and the base's top picked. The bead stops at the gap and restarts past it (the
     /// triangle of legs 6 along 30 and 50) and says so: two stretches, 80 in all, and not that a
-    /// part ends there. The same on one body (the two welded into one). A weld of spans is not
-    /// whole: its spans say where it runs, and no gap is told.
+    /// part ends there. The same on one body (the two welded into one), and with spans that cover
+    /// the whole joint. A weld of spans short of it is not whole: its spans say where it runs, and
+    /// no gap is told.
     #[test]
     fn a_fillet_weld_over_a_gap_in_the_joint_says_it_stops_there() {
         let cut = |a: Body, lo: [f64; 3], hi: [f64; 3]| {
@@ -1228,6 +1244,11 @@ mod tests {
             told(name, &fillet_weld(&two).unwrap());
             let one = solidcraft_kernel::boolean(web, base, BoolOp::Union).unwrap().unwrap();
             told(&format!("{name}, one body"), &fillet_weld(&weld(&one, picks.clone(), legs, FilletFace::Flat)).unwrap());
+            // spans that cover the whole joint are the whole weld
+            for spans in [vec![[0.0, 1.0]], vec![[0.0, 0.5], [0.5, 1.0]]] {
+                two.spans = spans.clone();
+                told(&format!("{name}, spans {spans:?}"), &fillet_weld(&two).unwrap());
+            }
             two.spans = vec![[0.2, 0.8]];
             let got = fillet_weld(&two).unwrap();
             assert!(!got.notices.iter().any(|n| matches!(n, FilletNotice::StopsAtGap { .. })), "{name}: {:?}", got.notices);
