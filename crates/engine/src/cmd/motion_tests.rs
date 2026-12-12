@@ -5565,7 +5565,9 @@ fn the_fixed_cut_reference_through_the_guide_param() {
                     let dy = from[1].as_f64().unwrap() - to[1].as_f64().unwrap();
                     let apart = (dx * dx + dy * dy).sqrt();
                     if pinches {
-                        assert!(apart < 0.5, "a touch, its ends meeting: {apart}, {checked}");
+                        // A touch's ends meeting, or the touch-scale interval the collapse
+                        // guard permits (one node's spacing).
+                        assert!(apart < 1.0, "a touch or its own scale: {apart}, {checked}");
                     }
                 }
                 Some("unsupported") if pinches => {

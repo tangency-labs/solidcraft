@@ -283,10 +283,14 @@ impl Shape {
             for (i, &t) in span.tangents.iter().enumerate() {
                 if let Some((before, h_before)) = previous {
                     let turn = before.cross(t).len().det_atan2(before.dot(t));
-                    let half = (0.5 * turn).det_sin();
-                    if half > 0.0
+                    // A turn below this is the solve's own noise, not a bend: a near-straight
+                    // stretch read as a bend of radius 4e14 mm (the guide's tiny interval
+                    // taught this). Two orders above the solve's residual scale.
+                    const NOISE: f64 = 1e-7;
+                    if turn > NOISE
                         && let Some(&at) = span.points.get(i)
                     {
+                        let half = (0.5 * turn).det_sin();
                         out.push(Bend { span: s, node: i, at, radius_mm: 0.25 * (h + h_before) / half });
                     }
                 }
