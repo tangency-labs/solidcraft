@@ -426,7 +426,7 @@ fn reach(
     };
     if p.straight && is_plane(b, p.face)? {
         let d = through_distance(k, b, p.face, p.edge, target)?;
-        if !(d <= STRETCH * distance) {
+        if d.is_nan() || d > STRETCH * distance {
             return Err(unsupported(SHALLOW));
         }
         let made = grow(k, b, p.face, p.edge, d, how)?;
