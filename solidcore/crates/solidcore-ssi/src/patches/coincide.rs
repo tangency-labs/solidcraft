@@ -15,7 +15,7 @@ use crate::patches::field::{relate_field, Field, Relation};
 use crate::patches::intersect::{Arc, CurveKind, CurvePoint, Param};
 use crate::patches::invert::Side;
 use crate::patches::patch::Patch;
-use crate::patches::piece::{dot, norm, sub, Piece, V3};
+use crate::patches::piece::{dot, norm, sub, HIvl, Piece, H, V3};
 use crate::patches::Error;
 
 /// Sampling of an edge: the longest chord and the largest sag between chord and curve.
@@ -38,10 +38,12 @@ pub(crate) fn boundary(
     ia: usize,
     fa: Option<Field>,
     pa: &[Piece],
+    hom_a: Option<(&[H], &[HIvl])>,
     b: &Patch,
     ib: usize,
     fb: Option<Field>,
     pb: &[Piece],
+    hom_b: Option<(&[H], &[HIvl])>,
     spacing: &Spacing,
 ) -> Result<Option<Vec<Arc>>, Error> {
     // A piece's corners and middle off the surface prove it not on it, before
@@ -68,8 +70,8 @@ pub(crate) fn boundary(
         return Ok(None);
     }
     let (sa, sb) = (
-        Side::with_pieces(a, ia, pa.to_vec())?,
-        Side::with_pieces(b, ib, pb.to_vec())?,
+        Side::with_hom_pieces(a, ia, pa.to_vec(), hom_a)?,
+        Side::with_hom_pieces(b, ib, pb.to_vec(), hom_b)?,
     );
     let mut arcs = Vec::new();
     // The first patch's edges where they lie inside the second or on its

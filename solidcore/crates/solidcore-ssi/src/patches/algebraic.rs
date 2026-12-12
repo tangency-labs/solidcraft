@@ -18,7 +18,7 @@
 
 use crate::patches::field::Bern;
 use crate::patches::patch::Patch;
-use crate::patches::piece::{norm, sub, Piece, V3};
+use crate::patches::piece::{add_up, div_up, mul_up, norm, sub, sub_dn, Piece, V3};
 use solidcore::math::det;
 
 /// An implicit polynomial of total degree `degree` in coordinates centered on
@@ -30,6 +30,10 @@ pub struct Algebraic {
     /// The largest |F| the proof met on the patch's pieces, over the scale of
     /// the terms there: how exact F is, at most `PROOF`.
     pub residual: f64,
+    /// Global upper bound `max_piece (max |W^d F(P)| / w_min^d)` on `|F(P(u, v))|`
+    /// across every Bézier piece of the fitted patch (independent of evaluation
+    /// point `p`, so near-center `term_size` shrinkage never underestimates `|F|`).
+    pub(crate) max_f_on_patch: f64,
     center: V3,
     length: f64,
     monomials: Vec<[usize; 3]>,
@@ -179,6 +183,72 @@ impl Algebraic {
 
 /// The search for a patch's implicit form a degree at a time, lowest first
 /// (`Algebraic::of`; several patches in step, `intersect_bodies`).
+impl Algebraic {
+    /// Rigorous upper bound on `|W_true^d F(P_true) - W_piece^d F(P_piece)|`
+    /// caused by `piece.hom_err` relative to the authoritative `Patch`.
+    pub(crate) fn hom_compose_err(&self, piece: &Piece) -> Option<f64> {
+        algebraic_hom_err(
+            self.degree,
+            self.center,
+            self.length,
+            &self.monomials,
+            &self.coef,
+            piece,
+        )
+    }
+}
+
+fn algebraic_hom_err(
+    degree: usize,
+    center: V3,
+    length: f64,
+    monomials: &[[usize; 3]],
+    coef: &[f64],
+    piece: &Piece,
+) -> Option<f64> {
+    if piece.is_exact_from_patch() || degree == 0 {
+        return Some(0.0);
+    }
+    if !(length > 0.0
+        && length.is_finite()
+        && piece.hom_err.iter().all(|e| e.is_finite() && *e >= 0.0))
+    {
+        return None;
+    }
+    let eh = piece.hom_err;
+    let ex = [
+        div_up(add_up(eh[0], mul_up(center[0].abs(), eh[3])), length),
+        div_up(add_up(eh[1], mul_up(center[1].abs(), eh[3])), length),
+        div_up(add_up(eh[2], mul_up(center[2].abs(), eh[3])), length),
+    ];
+    let ew = eh[3];
+    let mut m_all = 0.0_f64;
+    for h in &piece.c {
+        if !h.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        for ((&hk, &ck), &ek) in h.iter().take(3).zip(&center).zip(&ex) {
+            let xk = div_up(add_up(hk.abs(), mul_up(ck.abs(), h[3].abs())), length);
+            m_all = m_all.max(add_up(xk, ek));
+        }
+        m_all = m_all.max(add_up(h[3].abs(), ew));
+    }
+    let mut m_pow = 1.0_f64;
+    for _ in 0..degree.saturating_sub(1) {
+        m_pow = mul_up(m_pow, m_all);
+    }
+    let mut tot = 0.0_f64;
+    for (&[a, b, c], &ck) in monomials.iter().zip(coef) {
+        let e = degree.saturating_sub(a + b + c);
+        let d_term = add_up(
+            add_up(mul_up(a as f64, ex[0]), mul_up(b as f64, ex[1])),
+            add_up(mul_up(c as f64, ex[2]), mul_up(e as f64, ew)),
+        );
+        tot = add_up(tot, mul_up(ck.abs(), mul_up(d_term, m_pow)));
+    }
+    tot.is_finite().then_some(tot)
+}
+
 pub(crate) struct Fitter {
     pieces: Vec<Piece>,
     center: V3,
@@ -192,6 +262,10 @@ pub(crate) struct Fitter {
 impl Fitter {
     pub fn new(patch: &Patch, index: usize) -> Option<Fitter> {
         let pieces = patch.bezier_pieces(index).ok()?;
+        Self::from_pieces(pieces)
+    }
+
+    pub(crate) fn from_pieces(pieces: Vec<Piece>) -> Option<Fitter> {
         let points: Vec<V3> = pieces
             .iter()
             .flat_map(|piece| piece.points().to_vec())
@@ -255,6 +329,7 @@ impl Fitter {
             // the columns), not composed again.
             let mut start = 0;
             let mut residual = 0.0_f64;
+            let mut max_f_on_patch = 0.0_f64;
             for (piece, p) in self.pieces.iter().zip(&self.powers) {
                 let n = (degree * piece.du + 1) * (degree * piece.dv + 1);
                 let scale = det::powi(
@@ -276,12 +351,34 @@ impl Fitter {
                 if largest > PROOF * scale {
                     return Err(true);
                 }
+                let w_min = piece.c.iter().fold(f64::INFINITY, |w, h| w.min(h[3]));
+                let w_min_true = sub_dn(w_min, piece.hom_err[3]);
+                let hom_g_err =
+                    algebraic_hom_err(degree, self.center, self.length, &monomials, &coef, piece)
+                        .unwrap_or(f64::INFINITY);
+                let largest_true = add_up(largest, hom_g_err);
+                let w_pow = if w_min_true > 0.0 && w_min_true.is_finite() {
+                    let mut p = 1.0_f64;
+                    for _ in 0..degree {
+                        p = crate::patches::piece::mul_dn(p, w_min_true);
+                    }
+                    p
+                } else {
+                    0.0
+                };
+                let f_bnd = if w_pow > 0.0 && w_pow.is_finite() && largest_true.is_finite() {
+                    div_up(largest_true, w_pow)
+                } else {
+                    f64::INFINITY
+                };
                 residual = residual.max(largest / scale);
+                max_f_on_patch = max_f_on_patch.max(f_bnd);
                 start += n;
             }
             Ok(Algebraic {
                 degree,
                 residual,
+                max_f_on_patch,
                 center: self.center,
                 length: self.length,
                 monomials: monomials.clone(),

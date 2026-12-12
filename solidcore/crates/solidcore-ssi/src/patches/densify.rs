@@ -144,13 +144,24 @@ pub fn densify(
     max_turn: f64,
 ) -> Result<(), Error> {
     let (a, b) = (Pieces::new(body_a)?, Pieces::new(body_b)?);
+    densify_with_pieces(result, a.0, b.0, max_turn);
+    Ok(())
+}
+
+/// `densify` using precomputed exact rational Bézier pieces (avoiding `c / w` roundtrip).
+pub(crate) fn densify_with_pieces(
+    result: &mut Intersection,
+    pieces_a: Vec<Vec<Piece>>,
+    pieces_b: Vec<Vec<Piece>>,
+    max_turn: f64,
+) {
+    let (a, b) = (Pieces(pieces_a), Pieces(pieces_b));
     for curve in &mut result.curves {
         if curve.exact_certified {
             continue;
         }
         *curve = densify_curve(curve, &a, &b, max_turn);
     }
-    Ok(())
 }
 
 fn densify_curve(curve: &Curve, a: &Pieces, b: &Pieces, max_turn: f64) -> Curve {
