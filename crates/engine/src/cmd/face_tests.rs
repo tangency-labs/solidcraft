@@ -853,6 +853,45 @@ fn a_named_body_takes_a_pick_on_coincident_faces_even_when_hidden() {
     assert!((body_volume(&mut s, "Small") - 600.0).abs() < 1e-6);
 }
 
+/// The two halves of a split hold the cut face under one name, so a pick on it is on both bodies
+/// and a feature cannot tell which to change. The refusal says that and names the bodies (it said
+/// the reference "no longer exists as it was picked", though it was picked a moment before), and
+/// `body` takes either half.
+#[test]
+fn a_face_pick_on_the_cut_face_of_a_split_asks_for_the_body() {
+    for (command, params) in [
+        ("solid.draft", json!({"faces": [[10, 17.5, 5.5]], "angle": 3, "neutral": "XY"})),
+        ("solid.shell", json!({"faces": [[10, 17.5, 5.5]], "thickness": 1})),
+        ("solid.offset_face", json!({"faces": [[10, 17.5, 5.5]], "distance": 1})),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 27, "width": 35, "height": 11, "operation": "new"}));
+        run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+        let before = s.doc.features.len();
+        let refused = s.execute(command, &params).unwrap_err().to_string();
+        assert!(!refused.contains("no longer exists"), "{command}: {refused}");
+        assert!(refused.contains("Body1 and Body1 (1)") && refused.contains("`body`"), "{command}: {refused}");
+        assert_eq!(s.doc.features.len(), before, "{command}: the refused feature is not kept");
+        let mut named = params.clone();
+        named["body"] = json!("Body1 (1)");
+        run(&mut s, command, named);
+    }
+}
+
+/// With two picks, the tie is recorded for the first only. When the pick that is lost is another
+/// (here the cut face of a split part), the refusal must not blame the first pick's bodies.
+#[test]
+fn a_lost_second_pick_is_not_explained_by_the_first_picks_flush_bodies() {
+    let mut s = Session::default();
+    flush_boxes(&mut s);
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [100, 0, 0], "operation": "new", "body_name": "Part"}));
+    run(&mut s, "solid.split_body", json!({"body": "Part", "plane": {"origin": [110, 0, 0], "normal": [1, 0, 0]}}));
+    let before = s.doc.features.len();
+    let refused = s.execute("solid.offset_face", &json!({"faces": [[15, 0, 7.5], [110, 10, 5]], "distance": 1})).unwrap_err().to_string();
+    assert!(!refused.contains("Big and Small"), "{refused}");
+    assert_eq!(s.doc.features.len(), before);
+}
+
 /// A pick on one body's own face, with several bodies in the design, saves that body in the
 /// feature, so rebuilds don't depend on which body is nearest.
 #[test]

@@ -374,6 +374,8 @@ opt-level = 3
 opt-level = 3
 [profile.web-release.package.solidcore-forms]
 opt-level = 3
+[profile.web-release.package.solidcore-faceted]
+opt-level = 3
 [profile.web-release.package.solidcore-hlr]
 opt-level = 3
 [profile.web-release.package.solidcore-develop]

@@ -913,6 +913,12 @@ pub(crate) fn read_leaving_out(
             rels.push((p, q, r));
         }
     };
+    // Two points `d` apart, along `axis` when it is not aligned.
+    let along = |axis: crate::dims::LinearAxis, d: f64| match axis {
+        crate::dims::LinearAxis::Aligned => Rel::Dist(d),
+        crate::dims::LinearAxis::Horizontal => Rel::OffsetX(d),
+        crate::dims::LinearAxis::Vertical => Rel::OffsetY(d),
+    };
     for k in &cons {
         match **k {
             Coincident { p, q } => rel(p, q, Rel::Same),
@@ -959,12 +965,12 @@ pub(crate) fn read_leaving_out(
                     ties.push(Tie::Offset { p: rd.c, l, len: Len::Value(d) });
                 }
             }
-            // The point lies radius ± the gap from the centre.
-            PointCircleDistance { p, c, value, inside } => {
+            // The point lies radius ± the gap from the centre, along x or y when it measures so.
+            PointCircleDistance { p, c, value, inside, far, axis } => {
                 if let (Some(rd), Some(r)) = (round(c), r_of(c))
-                    && let Some(d) = dim(if inside { r - value } else { r + value })
+                    && let Some(d) = dim(cad_geom::sketch::apart_for_circle_edge_gap(value, r, inside, far))
                 {
-                    rel(rd.c, p, Rel::Dist(d));
+                    rel(rd.c, p, along(axis, d));
                 }
             }
             // The centres lie the radii and the gap apart, as the circles lie.
@@ -974,12 +980,7 @@ pub(crate) fn read_leaving_out(
                     && let (Some(r_a), Some(r_b)) = (r_of(a), r_of(b))
                     && let Some(d) = dim(circles.centres_apart(value, r_a, r_b))
                 {
-                    let r = match axis {
-                        crate::dims::LinearAxis::Aligned => Rel::Dist(d),
-                        crate::dims::LinearAxis::Horizontal => Rel::OffsetX(d),
-                        crate::dims::LinearAxis::Vertical => Rel::OffsetY(d),
-                    };
-                    rel(ra.c, rb.c, r);
+                    rel(ra.c, rb.c, along(axis, d));
                 }
             }
             Tangent { a, b } => {
