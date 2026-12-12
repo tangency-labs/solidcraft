@@ -20,6 +20,8 @@
 #   - the PR is open and its head is exactly the run's head SHA.
 # Nothing from the PR goes into the comment unchecked: the version must match a strict pattern
 # (else 0.0.0), the SHA is hex, artifact ids are digits, and platform names are this file's own.
+# The comment it edits must be github-actions[bot]'s own, and its body is rebuilt from scratch from
+# this run's results; no old text is carried forward.
 name: Test build comment
 
 on:
@@ -119,12 +121,11 @@ jobs:
 
           marker='<!-- solidcraft-test-build -->'
           declare -A line
-          id="$(gh api "repos/$GITHUB_REPOSITORY/issues/$pr/comments" --paginate --jq ".[] | select(.body | startswith(\"$marker\")) | .id" | head -n1)"
-          if [ -n "$id" ]; then
-            while IFS= read -r l; do
-              case "$l" in "- **"*) name="${l#- \*\*}"; name="${name%%\*\**}"; line[$name]="$l" ;; esac
-            done < <(gh api "repos/$GITHUB_REPOSITORY/issues/comments/$id" --jq .body)
-          fi
+          # Our own comment only: written by github-actions[bot], which nobody else can edit. Its old text is
+          # never carried forward; the body is rebuilt from this run's results alone.
+          id="$(gh api "repos/$GITHUB_REPOSITORY/issues/$pr/comments" --paginate \
+            --jq ".[] | select(.user.type == \"Bot\" and .user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | head -n1)"
+          [[ -z "$id" || "$id" =~ ^[0-9]+$ ]] || id=""
           expires="$(date -u -d '+7 days' '+%Y-%m-%d')"
           add() { # platform result
             local u
@@ -143,7 +144,7 @@ jobs:
           add windows-portable "$r_windows"
           add linux-appimage "$r_linux"
           add macos-dmg "$r_macos"
-          body="$marker"$'\n'"Test builds of this PR (unsigned; not releases). Each line is the last build of that platform."$'\n\n'
+          body="$marker"$'\n'"Test builds of this PR from its last build request (unsigned; not releases)."$'\n\n'
           for k in $(printf '%s\n' "${!line[@]}" | sort); do body+="${line[$k]}"$'\n'; done
           body+=$'\n'"Add the \`build:windows\`, \`build:linux\`, \`build:macos\` or \`build:all\` label to build again."
           if [ -n "$id" ]; then

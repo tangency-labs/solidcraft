@@ -95,6 +95,7 @@ jobs:
           if [ "$EVENT" = workflow_dispatch ]; then
             repo="$GITHUB_REPOSITORY"
             ref="${INPUT_REF:-main}"
+            case "$ref" in -* | *..*) echo "::error::Bad ref $ref"; exit 1 ;; esac
             enc="$(jq -rn --arg r "$ref" '$r|@uri')"
             sha="$(gh api "repos/$repo/commits/$enc" --jq .sha)"
             # Trusted code only (threat model above): a branch or tag of this repository, or a commit
