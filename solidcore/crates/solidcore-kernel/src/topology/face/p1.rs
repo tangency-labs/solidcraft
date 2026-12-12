@@ -3274,7 +3274,7 @@ fn end_trim_on_seam(k: &Kernel, b: &mut Brep, face: FaceId, eu: EdgeuseId) -> Re
         // The proof below covers the edge's interval, which need not have bit-identical
         // endpoints to the imported trim's. Mapping back onto the trim's interval can
         // leave an ulp-sized hole at the edge end and make that proof unavailable.
-        cut.edit_parameterization(k, &b.edge(e)?.interval)?;
+        cut.edit_parameterization_exactly(k, &b.edge(e)?.interval)?;
         if on_edge_within(k, b, face, eu, &cut, tolerance)? {
             (keep_min, keep_max) = (lo, hi);
             kept = Some(cut);
