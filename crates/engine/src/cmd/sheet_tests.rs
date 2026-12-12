@@ -14002,3 +14002,22 @@ fn redefining_a_rolled_back_unfold_does_not_move_its_fixed_point_to_another_shee
     run(&mut s, "timeline.roll_to", json!({"position": second}));
     run(&mut s, "timeline.redefine", json!({"feature": "Flat", "command": "sheet.unfold", "params": {"body": "Hat"}}));
 }
+
+/// A rule's bare lengths are in the design's unit, as the Sheet Metal Rules dialog saves them: in
+/// an inch design a thickness of 0.05 makes a 0.05 in (1.27 mm) sheet, not a 0.05 mm one. The
+/// K-factor has no unit and stays as typed.
+#[test]
+fn a_rules_bare_lengths_are_in_the_designs_unit() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let reply = run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": 0.05, "bend_radius": "0.06", "k_factor": 0.4, "active": true}));
+    assert_eq!(
+        (&reply["rule"]["thickness"], &reply["rule"]["bend_radius"], &reply["rule"]["k_factor"]),
+        (&json!("0.05 in"), &json!("0.06 in"), &json!("0.4"))
+    );
+    assert!((reply["values"]["thickness"].as_f64().unwrap_or(f64::NAN) - 1.27).abs() < 1e-9, "{reply}");
+    assert!((reply["values"]["bend_radius"].as_f64().unwrap_or(f64::NAN) - 1.524).abs() < 1e-9, "{reply}");
+    base(&mut s, 100.0, 60.0);
+    let v = volume(&mut s);
+    assert!((v - 100.0 * 60.0 * 1.27).abs() < 1e-3, "a 100 x 60 mm sheet 1.27 mm thick, not {v} mm³");
+}
