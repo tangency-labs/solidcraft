@@ -152,6 +152,7 @@ fn a_callout_on_a_view_of_the_model_reads_the_record() {
         at: [10.0, 10.0],
         content: solidcraft_geom::cell::Content(vec![solidcraft_geom::cell::Part::Text("old".into())]),
         cap_mm: None,
+        wrap_mm: None,
         align: None,
         branches: Vec::new(),
         hardware: Some(solidcraft_doc::drawing::hardware_callout::HardwareRef { feature: first, copy: 0 }),

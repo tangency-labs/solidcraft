@@ -99,6 +99,7 @@ fn body(app: &SolveApp) -> String {
 #[test]
 fn empty_space_offers_view_items_and_greys_out_undo() {
     let mut app = sample_app();
+    app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
     app.session.undo.clear();
     let items = context_menu::items(&app, &Target::Viewport);
     assert!(!find(&items, "Undo").enabled, "nothing to undo");
@@ -912,6 +913,40 @@ fn browser_hide_applies_to_selected_components_and_occurrences() {
     assert_eq!(crate::browser::selected_occurrence_paths(&app, &[u64::MAX]), vec![vec![u64::MAX]]);
 }
 
+/// #30679: A component's Show/Hide reaches every instance of it, the way its Delete does; only
+/// a placement's own row keeps the per-instance eye.
+#[test]
+fn component_hide_reaches_every_instance() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.box", json!({"length":10,"width":10,"height":10,"operation":"new_body","body_name":"Box"})).unwrap();
+    app.run("component.from_bodies", json!({"bodies":["Box"]})).unwrap();
+    let crate_id = app.session.doc.components.iter().map(|c| c.id).max().unwrap();
+    let crate_name = app.session.doc.components.iter().find(|c| c.id == crate_id).unwrap().name.clone();
+    for x in [30, 60] {
+        app.run("occurrence.copy", json!({"component":crate_name,"translate":[x,0,0]})).unwrap();
+    }
+    let paths: Vec<Vec<u64>> = app.session.doc.occurrences.iter().filter(|o| o.component == crate_id).map(|o| vec![o.id]).collect();
+    assert_eq!(paths.len(), 3, "the component sits in three placements");
+
+    // The component menu's Show/Hide hides all three, not just the first placement.
+    let menu = Target::Component { id: crate_id };
+    let hide = find(&context_menu::items(&app, &menu), "Show/Hide");
+    context_menu::run_item(&mut app, &hide, pos2(0.0, 0.0));
+    for path in &paths {
+        let bodies = app.session.occurrence_bodies(path, false).unwrap();
+        assert!(!bodies.is_empty(), "the placement {:?} holds bodies", path);
+        assert!(bodies.iter().all(|b| !app.session.body_visible(b)), "the instance at {:?} stays visible: {bodies:?}", path);
+    }
+
+    // And the same menu's Show brings all three back.
+    let show = find(&context_menu::items(&app, &menu), "Show/Hide");
+    context_menu::run_item(&mut app, &show, pos2(0.0, 0.0));
+    for path in &paths {
+        let bodies = app.session.occurrence_bodies(path, false).unwrap();
+        assert!(bodies.iter().all(|b| app.session.body_visible(b)), "the instance at {:?} stays hidden: {bodies:?}", path);
+    }
+}
+
 /// Export and Save As Mesh on a selected placement row take the bodies of every selected
 /// placement, as a selected body row does; a row outside the selection takes its own.
 #[test]
@@ -1042,6 +1077,7 @@ fn component_and_occurrence_menus_cycle_shared_identification_color() {
 #[test]
 fn pick_runs_an_item_of_the_open_menu() {
     let mut app = sample_app();
+    app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
     assert!(context_menu::pick(&mut app, "Fit").is_err(), "no menu open");
     context_menu::open_for(&mut app, pos2(500.0, 400.0), Target::Viewport);
     assert!(context_menu::pick(&mut app, "Nope").is_err());
@@ -4506,4 +4542,25 @@ fn viewport_menu_builds_the_placement_table_once() {
     };
     assert_eq!(select(&mut h, &placed), 1);
     assert_eq!(select(&mut h, std::slice::from_ref(&root)), 0, "a root body has no table");
+}
+
+/// Two components can each hold a plane of one name. Show/Hide on the row of one that is not
+/// selected acts on that row alone, not on what is selected beside its namesake.
+#[test]
+fn show_hide_on_a_plane_row_tells_a_selected_namesake_apart() {
+    let mut app = sample_app();
+    app.run("component.create", json!({"name": "L", "activate": true})).unwrap();
+    app.run("construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Mid"})).unwrap();
+    app.run("component.create", json!({"name": "R", "parent": 0, "activate": true})).unwrap();
+    app.run("construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Mid"})).unwrap();
+    app.run("construct.plane.offset", json!({"base": "XY", "offset": 15, "name": "Upper"})).unwrap();
+    let mids: Vec<u64> = app.session.doc.features.iter().filter(|f| f.name == "Mid").map(|f| f.id).collect();
+    let upper = app.session.doc.find_feature("Upper").unwrap().id;
+    app.run("select.set", json!({"items": [{"type": "feature", "id": mids[1]}, {"type": "feature", "id": upper}]})).unwrap();
+    act(&mut app, &Target::Plane { id: mids[0] }, "Show/Hide");
+    assert!(!app.session.visibility.hidden_origin.iter().any(|n| n == "Upper"), "{:?}", app.session.visibility.hidden_origin);
+    // The same with the namesake picked as a plane, which carries its feature id.
+    app.run("select.set", json!({"items": [{"type": "plane", "name": "Mid", "feature": mids[1]}, {"type": "feature", "id": upper}]})).unwrap();
+    act(&mut app, &Target::Plane { id: mids[0] }, "Show/Hide");
+    assert!(!app.session.visibility.hidden_origin.iter().any(|n| n == "Upper"), "{:?}", app.session.visibility.hidden_origin);
 }

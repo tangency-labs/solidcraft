@@ -1265,18 +1265,8 @@ impl Cone {
     /// allows for it.
     #[must_use]
     pub fn distance_lower_bound(&self, point: Point3) -> Option<f64> {
-        if !self.rev.planar_generator {
-            return None;
-        }
-        let frame = &self.rev.position;
-        let (x, y, z) = (frame.x_axis(), frame.y_axis(), frame.z_axis());
-        let unit = |v: Vec3| (v.length() - 1.0).abs() <= 1.0e-12;
-        let square =
-            x.dot(y).abs() <= 1.0e-12 && x.dot(z).abs() <= 1.0e-12 && y.dot(z).abs() <= 1.0e-12;
-        if !(unit(x) && unit(y) && unit(z) && square) {
-            return None;
-        }
-        let d = point - frame.origin();
+        let (x, y, z) = self.orthonormal_axes()?;
+        let d = point - self.rev.position.origin();
         let h = d.dot(z);
         let rho = det::hypot(d.dot(x), d.dot(y));
         let slope = self.tan_semi_angle();
@@ -1293,6 +1283,65 @@ impl Cone {
         let size = 1.0 + (point - self.rev.position.origin()).length() + self.base_radius.abs();
         self.distance_lower_bound(point)
             .is_some_and(|bound| bound > tolerance + 1.0e-9 * size)
+    }
+
+    /// Not upstream: whether every point of the segment from `a` to `b` lies farther than
+    /// `tolerance` from the cylinder carried on past its domain both ways along the axis, past
+    /// the margin [`Self::misses_by`] allows for rounding. `false` for a cone that is not a
+    /// cylinder ([`Self::is_cylinder`]) and where the frame is not known in closed form
+    /// ([`Self::distance_lower_bound`]). Across the axis the segment is a 2D segment and the
+    /// cylinder a circle between the radii at the segment's ends' heights: the distance from
+    /// the axis is convex along a segment, so the segment lies inside by more than `tolerance`
+    /// when both its ends do, and outside when its point nearest the axis does. A ray along a
+    /// bore's axis (a hole's, square to the face it is drilled in) is answered here without a
+    /// solve.
+    #[must_use]
+    pub fn segment_misses_by(&self, a: Point3, b: Point3, tolerance: f64) -> bool {
+        if !self.is_cylinder() {
+            return false;
+        }
+        let Some((x, y, z)) = self.orthonormal_axes() else {
+            return false;
+        };
+        let origin = self.rev.position.origin();
+        let (da, db) = (a - origin, b - origin);
+        let (ra, rb) = (self.radius(da.dot(z)), self.radius(db.dot(z)));
+        // (the radius is linear along the axis: between the ends' radii when both have one sign)
+        if (ra * rb).partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+            return false;
+        }
+        let (ra, rb) = (ra.abs(), rb.abs());
+        let size = 1.0 + da.length().max(db.length()) + self.base_radius.abs();
+        let margin = tolerance + 1.0e-9 * size;
+        let (pa, pb) = (
+            Point2::new(da.dot(x), da.dot(y)),
+            Point2::new(db.dot(x), db.dot(y)),
+        );
+        let inside = det::hypot(pa.x, pa.y).max(det::hypot(pb.x, pb.y)) < ra.min(rb) - margin;
+        let (ex, ey) = (pb.x - pa.x, pb.y - pa.y);
+        let span = ex * ex + ey * ey;
+        let t = if span > 0.0 {
+            (-(pa.x * ex + pa.y * ey) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let nearest = det::hypot(pa.x + t * ex, pa.y + t * ey);
+        let outside = nearest > ra.max(rb) + margin;
+        (inside || outside) && margin.is_finite()
+    }
+
+    /// The axes of the cone's frame, when its generator is planar and the frame orthonormal to
+    /// `1e-12` ([`Self::distance_lower_bound`]).
+    fn orthonormal_axes(&self) -> Option<(Vec3, Vec3, Vec3)> {
+        if !self.rev.planar_generator {
+            return None;
+        }
+        let frame = &self.rev.position;
+        let (x, y, z) = (frame.x_axis(), frame.y_axis(), frame.z_axis());
+        let unit = |v: Vec3| (v.length() - 1.0).abs() <= 1.0e-12;
+        let square =
+            x.dot(y).abs() <= 1.0e-12 && x.dot(z).abs() <= 1.0e-12 && y.dot(z).abs() <= 1.0e-12;
+        (unit(x) && unit(y) && unit(z) && square).then_some((x, y, z))
     }
 
     /// The canonical data (`GetCanonical`).

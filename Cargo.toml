@@ -6,7 +6,7 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.61.0"
+version = "0.62.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -113,6 +113,8 @@ solidcore-kernel = { path = "solidcore/crates/solidcore-kernel" }
 # subtree so its mirror builds on its own (docs/design/kernel-layer.md §3, "The neutral crate").
 cad-values = { path = "solidcore/crates/cad-values" }
 cad-refusals = { path = "solidcore/crates/cad-refusals" }
+# A failure's plain data (its kinds, code and class), the same for every kernel (RFC 0024 §14.2): neutral, no kernel.
+solidcore-failure = { path = "solidcore/crates/solidcore-failure" }
 cad-mesh = { path = "solidcore/crates/cad-mesh" }
 # The placement maths kernels and the app share (docs/design/kernel-layer.md §3): neutral, no kernel.
 cad-geom = { path = "solidcore/crates/cad-geom" }
@@ -371,6 +373,8 @@ opt-level = 3
 [profile.web-release.package.solidcore-deform]
 opt-level = 3
 [profile.web-release.package.solidcore-forms]
+opt-level = 3
+[profile.web-release.package.solidcore-faceted]
 opt-level = 3
 [profile.web-release.package.solidcore-hlr]
 opt-level = 3

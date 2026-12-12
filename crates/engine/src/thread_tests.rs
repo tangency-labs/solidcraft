@@ -5979,6 +5979,33 @@ fn the_end_face_of_a_tube_with_a_modeled_internal_thread_extrudes_both_ways() {
     }
 }
 
+/// #29912: an M6 modelled thread in a sleeve 5.8 mm across with a 4.92 mm bore (M6's minor) was
+/// built with no warning, its groove (out to the 6 mm major) cutting through the wall on every turn
+/// and leaving a 38 mm³ coil of the 74.09 mm³ sleeve. The Thread command now refuses it, naming the
+/// wall and the M5 its bore takes, and leaves the sleeve as it was.
+#[test]
+fn a_modelled_thread_through_a_sleeves_wall_is_refused_and_leaves_the_sleeve() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 2.9, "height": 10, "body_name": "Nut"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2.46, "height": 10, "body_name": "Core"}));
+    run(&mut s, "solid.combine", json!({"target": "Nut", "tools": ["Core"], "operation": "cut"}));
+    let sleeve = PI * (2.9_f64 * 2.9 - 2.46 * 2.46) * 10.0;
+    assert!((exact_volume(&s, "Nut") - sleeve).abs() < 1e-6 * sleeve);
+    let e = s.execute("solid.thread", &json!({"face": [2.46, 0, 5], "designation": "M6", "modeled": true})).err().map(|e| e.to_string());
+    let e = e.unwrap_or_default();
+    assert!(e.contains("past this body's outer surface at 5.8 mm") && e.contains("or thread the hole M5"), "{e}");
+    assert!((exact_volume(&s, "Nut") - sleeve).abs() < 1e-6 * sleeve, "the refused thread left the sleeve as it was");
+    // The same hole in a sleeve 8 mm across takes the thread: its groove cuts into the wall (the
+    // hole set to M6's 4.917 mm minor first adds under 0.2 mm³, the groove takes far more).
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 10, "body_name": "Nut"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2.46, "height": 10, "operation": "cut", "targets": ["Nut"]}));
+    let before = exact_volume(&s, "Nut");
+    let made = run(&mut s, "solid.thread", json!({"face": [2.46, 0, 5], "designation": "M6", "modeled": true}));
+    assert!(made["warning"].is_null(), "{made}");
+    assert!(exact_volume(&s, "Nut") < before - 1.0, "the groove is cut into the 8 mm sleeve");
+}
+
 /// #8448: a bushing (Ø20, 15 mm long, Ø8.5 bore) with a modeled M10 internal thread, and a sketch
 /// on its end face with the face's edges projected. The thread came out as 3419 flat facets, and
 /// the end face projected as 443 short lines (an "array of points") instead of a circle. The
@@ -6332,5 +6359,35 @@ fn m8_thread_below_a_screw_head_keeps_the_head_whole() {
         assert!(s.model.state().body("Screw").unwrap().body.validity().is_empty());
         let want = PI * 6.5 * 6.5 * 8.0;
         assert!((exact_volume(&s, "Screw") - want).abs() < 1e-6, "the head must remain whole: {length:?}");
+    }
+}
+
+/// #3130: an M5 tapped hole (its Ø4.2 drill) in the middle of the top of a 1 or 2 mm cube, whose
+/// corners lie 0.71 and 1.41 from the hole's axis, inside the drill's radius 2.1, would remove the
+/// whole block and leave no wall to thread. It is
+/// refused with that, not with "no cylindrical face there to thread" at a point nobody picked,
+/// for a modelled and a cosmetic thread alike, and the block is left as it was. In a block wide
+/// enough for the drill the same hole is threaded.
+#[test]
+fn a_tapped_hole_wider_than_the_part_is_refused_for_leaving_no_wall() {
+    for modeled in [true, false] {
+        for (side, fits) in [(1.0_f64, false), (2.0, false), (10.0, true)] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": side, "width": side, "height": side, "base": [0, 0, 0], "body_name": "Body1"}));
+            let hole =
+                json!({"diameter": "4.2 mm", "position": [side / 2.0, side / 2.0, side], "thread": "M5", "type": "drilled", "modeled": modeled});
+            let result = s.execute("solid.hole", &hole);
+            let what = format!("a {side} mm block, modelled {modeled}");
+            if fits {
+                assert!(result.is_ok(), "{what}: {result:?}");
+                continue;
+            }
+            let error = result.expect_err(&what).to_string();
+            assert!(error.contains("the hole leaves no wall to thread: no Ø4.2 mm cylindrical wall is left around it"), "{what}: {error}");
+            let block = s.model.state().body("Body1").map(|b| b.body.validity().is_empty());
+            assert_eq!(block, Some(true), "{what}: the block is kept");
+            let cube = side * side * side;
+            assert!((volume(&mut s, "Body1") - cube).abs() < 1e-6 * cube, "{what}");
+        }
     }
 }

@@ -99,3 +99,28 @@ pub(super) fn add_up<'a>(amounts: impl IntoIterator<Item = Option<&'a Option<Amo
         (n, None) => Quantity::Pieces(n.unwrap_or_default()),
     }
 }
+
+/// What the placements in one parent add up to, read as the row's `total` is: `parents` holds each
+/// parent's amounts. A placement without a quantity is one piece beside ones that have them. Parents
+/// that hold different amounts have no one quantity.
+pub(super) fn in_one<'a>(total: Quantity, parents: impl IntoIterator<Item = Vec<Option<&'a Option<Amount>>>>) -> Quantity {
+    if matches!(total, Quantity::Count | Quantity::Unknown(_)) {
+        return total;
+    }
+    // Amounts added up in another order differ in their last bits.
+    let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(b.abs());
+    let mut first = None;
+    for amounts in parents {
+        let count = amounts.len();
+        let one = match (total, add_up(amounts)) {
+            (Quantity::Pieces(_), Quantity::Count) => Quantity::Pieces(count as f64),
+            (_, one) => one,
+        };
+        match (first, one) {
+            (None, _) => first = Some(one),
+            (Some(Quantity::Pieces(a)), Quantity::Pieces(b)) | (Some(Quantity::Length(a)), Quantity::Length(b)) if same(a, b) => {}
+            _ => return Quantity::Unknown(Uncounted::Mixed),
+        }
+    }
+    first.unwrap_or(total)
+}

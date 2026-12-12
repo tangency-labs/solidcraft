@@ -486,6 +486,26 @@ local segment. Preview does not change the design; OK creates one editable timel
 The plane follows later path edits. Curved paths use their sampled polyline; absolute distance,
 reference-object placement and multi-curve chains are not yet available in this dialog.
 
+## Splitting a body with a surface
+
+**Split Body** (Model › Modify, or Surface › Edit) can cut a body with an open surface body of any
+shape. You don't pick the surface body as a whole at first: you pick one of its faces, then say
+that all of it cuts.
+
+1. Start **Split Body**.
+2. For **Body to split**, pick the body you want to cut.
+3. For **Splitting tool**, click a face of the surface body.
+4. A **Cut with** choice appears. Pick **Whole surface body**.
+5. Press OK.
+
+The surface cuts as it is, without being extended, so it must reach all the way through the body.
+To cut with several surface bodies at once, add the rest under **Other surface bodies**; each of
+them must cut something.
+
+The other two choices under **Cut with** are **Face, extended** (the default: the one face you
+clicked, carried on past its edges) and **Picked faces** (that face and any you add under
+**Other tool faces**, as they are).
+
 ## Plane at an angle
 
 **Construct › Plane at Angle** makes a construction plane that is turned from another plane about
