@@ -722,3 +722,61 @@ fn a_curve_pick_in_a_mixed_list_is_not_grown_to_the_drawn_profile() {
     let mixed = volume_of(json!([{"curves": piece}, {"point": [65, 5]}]));
     assert!((mixed - 200.0 * 5.0).abs() < 1e-3, "{mixed}");
 }
+
+/// A 40 × 30 block with a 20 × 20 notch, its six lines dimensioned to dof 0, the notch wall `l4`
+/// driven by the parameter `D` (20 mm), extruded 10 mm with every profile.
+fn notched_block() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "D", "expression": "20 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30], [20, 30], [20, 10], [0, 10]], "closed": true, "infer": true}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "40 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": "30 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l3"], "value": "20 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l4"], "value": "D"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "name": "Block"}));
+    s
+}
+
+/// A parameter that runs the notch wall past the bottom line makes the one loop cross itself, so
+/// it bounds two regions and the extrude of every profile makes two bodies. That stays as it was;
+/// the extrude now says why (#29849), and says nothing again once the loop is simple.
+#[test]
+fn an_extrude_of_every_profile_says_when_its_loop_comes_to_cross_itself() {
+    let mut s = notched_block();
+    let block = s.doc.features.last().map(|f| f.id).unwrap_or_default();
+    let warning = |s: &Session| s.model.result(block).and_then(|r| r.warning.clone());
+    assert_eq!(volumes(&s).len(), 1);
+    assert_eq!(warning(&s), None);
+    let reply = run(&mut s, "parameters.change", json!({"name": "D", "expression": "35 mm"}));
+    assert_eq!(reply["errors"], json!([]), "{reply}");
+    assert_eq!(volumes(&s).len(), 2, "every profile is still taken");
+    assert_eq!(
+        warning(&s).as_deref(),
+        Some("the outline of `Profile` crosses itself (`l1` and `l4` cross), so it bounds 2 regions and `Block` extrudes each of them")
+    );
+    run(&mut s, "parameters.change", json!({"name": "D", "expression": "20 mm"}));
+    assert_eq!(volumes(&s).len(), 1);
+    assert_eq!(warning(&s), None);
+}
+
+/// A loop that only touches itself says nothing: one whose corner lies on another of its sides,
+/// and a bow tie whose two middle corners are at one point. Each bounds two regions where they
+/// touch, but no two of its curves cross.
+#[test]
+fn an_extrude_of_every_profile_is_quiet_about_a_loop_that_only_touches_itself() {
+    let corner_on_a_side = json!([[0, 0], [40, 0], [40, 20], [20, 0], [0, 20]]);
+    let bow_tie = json!([[0, 0], [20, 10], [40, 0], [40, 20], [20, 10], [0, 20]]);
+    for points in [corner_on_a_side, bow_tie] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Touching"}));
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5, "name": "Pieces"}));
+        let id = s.doc.features.last().map(|f| f.id).unwrap_or_default();
+        assert_eq!(last_error(&s), None, "{points}");
+        assert!(!volumes(&s).is_empty(), "{points}");
+        assert_eq!(s.model.result(id).and_then(|r| r.warning.clone()), None, "{points}");
+    }
+}
