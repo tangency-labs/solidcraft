@@ -84,7 +84,8 @@ fn two_circles_apart_are_placed_their_gap_from_each_other() {
     // Centres 20 apart, radii 5 and 3: a gap of 12.
     let (mut sk, a, b, cb) = two_circles(5.0, 20.0, 3.0);
     let k = sk.constraints.len();
-    sk.add_constraint(ConstraintKind::CircleCircleDistance { a, b, value: 12.0, circles: TwoCircles::Apart }, None).unwrap();
+    sk.add_constraint(ConstraintKind::CircleCircleDistance { a, b, value: 12.0, circles: TwoCircles::Apart, axis: crate::LinearAxis::Aligned }, None)
+        .unwrap();
     assert!((measured(&sk, k) - 12.0).abs() < 1e-9);
     assert!(solve(&mut sk).ok());
     sk.constraints[k].kind.set_value(4.0);
@@ -102,7 +103,11 @@ fn crossing_circles_measure_how_far_they_overlap() {
     // Centres 6 apart, radii 5 and 3: they overlap by 5 + 3 − 6 = 2.
     let (mut sk, a, b, cb) = two_circles(5.0, 6.0, 3.0);
     let k = sk.constraints.len();
-    sk.add_constraint(ConstraintKind::CircleCircleDistance { a, b, value: 2.0, circles: TwoCircles::Crossing }, None).unwrap();
+    sk.add_constraint(
+        ConstraintKind::CircleCircleDistance { a, b, value: 2.0, circles: TwoCircles::Crossing, axis: crate::LinearAxis::Aligned },
+        None,
+    )
+    .unwrap();
     assert!((measured(&sk, k) - 2.0).abs() < 1e-9);
     sk.constraints[k].kind.set_value(1.0);
     let rep = solve(&mut sk);
@@ -118,7 +123,11 @@ fn nested_circles_measure_the_narrowest_gap_between_them() {
         let (mut sk, a, b, cb) = two_circles(10.0, 4.0, 3.0);
         let (a, b) = if swap { (b, a) } else { (a, b) };
         let k = sk.constraints.len();
-        sk.add_constraint(ConstraintKind::CircleCircleDistance { a, b, value: 3.0, circles: TwoCircles::Nested }, None).unwrap();
+        sk.add_constraint(
+            ConstraintKind::CircleCircleDistance { a, b, value: 3.0, circles: TwoCircles::Nested, axis: crate::LinearAxis::Aligned },
+            None,
+        )
+        .unwrap();
         assert!((measured(&sk, k) - 3.0).abs() < 1e-9);
         sk.constraints[k].kind.set_value(1.0);
         let rep = solve(&mut sk);
@@ -154,7 +163,7 @@ fn nested_circles_keep_their_radius_order_after_diameter_edits() {
                 let outer = sk.add_circle(Vec2::ZERO, 20.0, Some(0), None).unwrap();
                 let inner = sk.add_circle(Vec2::ZERO, 10.0, Some(0), None).unwrap();
                 let (a, b) = if swap { (inner, outer) } else { (outer, inner) };
-                let wall = ConstraintKind::CircleCircleDistance { a, b, value: 10.0, circles: TwoCircles::Nested };
+                let wall = ConstraintKind::CircleCircleDistance { a, b, value: 10.0, circles: TwoCircles::Nested, axis: crate::LinearAxis::Aligned };
                 let diameter = ConstraintKind::Diameter { c: if drive_inner { inner } else { outer }, value: if drive_inner { 20.0 } else { 40.0 } };
                 let kinds = if dimension_first { [diameter, wall] } else { [wall, diameter] };
                 for kind in kinds {
@@ -186,7 +195,11 @@ fn arcs_are_measured_to_their_circles() {
     let c = sk.add_circle(v(40.0, 20.0), 4.0, None, None).unwrap();
     let k = sk.constraints.len();
     sk.add_constraint(ConstraintKind::PointCircleDistance { p, c: arc, value: 14.0, inside: false }, None).unwrap();
-    sk.add_constraint(ConstraintKind::CircleCircleDistance { a: arc, b: c, value: 10.0, circles: TwoCircles::Apart }, None).unwrap();
+    sk.add_constraint(
+        ConstraintKind::CircleCircleDistance { a: arc, b: c, value: 10.0, circles: TwoCircles::Apart, axis: crate::LinearAxis::Aligned },
+        None,
+    )
+    .unwrap();
     assert!((measured(&sk, k) - 14.0).abs() < 1e-9);
     // Centres 20 apart, radii 6 and 4.
     assert!((measured(&sk, k + 1) - 10.0).abs() < 1e-9);
@@ -204,7 +217,7 @@ fn the_dimensions_need_circles_or_arcs() {
         assert!(sk.add_constraint(ConstraintKind::PointCircleDistance { p, c, value: 1.0, inside: false }, None).is_err(), "{c}");
     }
     for (a, b) in [(c, c), (c, l), (l, c), (c, e)] {
-        let k = ConstraintKind::CircleCircleDistance { a, b, value: 1.0, circles: TwoCircles::Apart };
+        let k = ConstraintKind::CircleCircleDistance { a, b, value: 1.0, circles: TwoCircles::Apart, axis: crate::LinearAxis::Aligned };
         assert!(sk.add_constraint(k, None).is_err(), "{a} {b}");
     }
     for value in [-1.0, f64::NAN, f64::INFINITY] {
@@ -217,7 +230,8 @@ fn the_dimensions_survive_a_round_trip_and_a_renumbering() {
     let (mut sk, a, b, _) = two_circles(10.0, 4.0, 3.0);
     let p = sk.add_point(v(30.0, 0.0), None).unwrap();
     sk.add_constraint(ConstraintKind::PointCircleDistance { p, c: a, value: 1.0, inside: true }, None).unwrap();
-    sk.add_constraint(ConstraintKind::CircleCircleDistance { a, b, value: 3.0, circles: TwoCircles::Nested }, None).unwrap();
+    sk.add_constraint(ConstraintKind::CircleCircleDistance { a, b, value: 3.0, circles: TwoCircles::Nested, axis: crate::LinearAxis::Aligned }, None)
+        .unwrap();
     let json = serde_json::to_value(&sk).unwrap();
     let saved = json["constraints"].as_array().unwrap();
     let (point, circles) = (&saved[saved.len() - 2], &saved[saved.len() - 1]);
@@ -230,7 +244,7 @@ fn the_dimensions_survive_a_round_trip_and_a_renumbering() {
     // The defaults (a point outside, circles apart) are left out.
     let outside = ConstraintKind::PointCircleDistance { p, c: a, value: 1.0, inside: false };
     assert!(serde_json::to_value(&outside).unwrap().get("inside").is_none());
-    let apart = ConstraintKind::CircleCircleDistance { a, b, value: 1.0, circles: TwoCircles::Apart };
+    let apart = ConstraintKind::CircleCircleDistance { a, b, value: 1.0, circles: TwoCircles::Apart, axis: crate::LinearAxis::Aligned };
     assert!(serde_json::to_value(&apart).unwrap().get("circles").is_none());
     let mut k = outside;
     assert!(k.remap(&|q| Some(q + 1), &|i| Some(i + 10)));
@@ -260,7 +274,8 @@ fn the_seed_places_them_by_construction() {
     assert!(sk.points[p].pos.dist(v(25.0, 27.0)) < 1e-9, "{:?}", sk.points[p].pos);
     // Circles apart by 4, radii 5 and 3: the free centre 12 along the level line.
     let (mut sk, a, b, cb) = two_circles(5.0, 20.0, 3.0);
-    sk.add_constraint(ConstraintKind::CircleCircleDistance { a, b, value: 4.0, circles: TwoCircles::Apart }, None).unwrap();
+    sk.add_constraint(ConstraintKind::CircleCircleDistance { a, b, value: 4.0, circles: TwoCircles::Apart, axis: crate::LinearAxis::Aligned }, None)
+        .unwrap();
     let out = crate::tests::seed_of(&sk);
     assert!(out.placed_by[cb].is_some_and(crate::construct::Placement::anchors), "{out:?}");
     assert!(out.pos[cb].unwrap().dist(v(12.0, 0.0)) < 1e-9, "{out:?}");
@@ -279,12 +294,14 @@ fn the_dimensions_are_drawn_between_the_facing_edge_points() {
     assert!(p0.dist(v(25.0, 15.0)) < 1e-12 && p1.dist(v(32.0, 15.0)) < 1e-12 && dir.dist(Vec2::X) < 1e-12, "{p0:?} {p1:?} {dir:?}");
     // Apart: from a's edge towards b to b's edge towards a.
     let (sk, a, b, _) = two_circles(5.0, 20.0, 3.0);
-    let (p0, p1, _) = linear(&sk, &ConstraintKind::CircleCircleDistance { a, b, value: 12.0, circles: TwoCircles::Apart });
+    let (p0, p1, _) =
+        linear(&sk, &ConstraintKind::CircleCircleDistance { a, b, value: 12.0, circles: TwoCircles::Apart, axis: crate::LinearAxis::Aligned });
     assert!(p0.dist(v(5.0, 0.0)) < 1e-12 && p1.dist(v(17.0, 0.0)) < 1e-12, "{p0:?} {p1:?}");
     // Nested, either way round: across the narrowest part of the wall, from 7 to 10.
     let (sk, a, b, _) = two_circles(10.0, 4.0, 3.0);
     for (a, b) in [(a, b), (b, a)] {
-        let (p0, p1, _) = linear(&sk, &ConstraintKind::CircleCircleDistance { a, b, value: 3.0, circles: TwoCircles::Nested });
+        let (p0, p1, _) =
+            linear(&sk, &ConstraintKind::CircleCircleDistance { a, b, value: 3.0, circles: TwoCircles::Nested, axis: crate::LinearAxis::Aligned });
         let (lo, hi) = if p0.x < p1.x { (p0, p1) } else { (p1, p0) };
         assert!(lo.dist(v(7.0, 0.0)) < 1e-12 && hi.dist(v(10.0, 0.0)) < 1e-12, "{p0:?} {p1:?}");
     }
@@ -307,7 +324,7 @@ fn far_edges_of_two_circles_measure_past_their_centres() {
     // Driven, an overall extent of 30 puts the free circle's centre 30 − 5 − 3 = 22 away.
     let (mut sk, a, b, cb) = two_circles(5.0, 20.0, 3.0);
     let k = sk.constraints.len();
-    sk.add_constraint(ConstraintKind::CircleCircleDistance { a, b, value: 28.0, circles: Overall }, None).unwrap();
+    sk.add_constraint(ConstraintKind::CircleCircleDistance { a, b, value: 28.0, circles: Overall, axis: crate::LinearAxis::Aligned }, None).unwrap();
     assert!((measured(&sk, k) - 28.0).abs() < 1e-9);
     sk.constraints[k].kind.set_value(30.0);
     let rep = solve(&mut sk);
@@ -331,9 +348,9 @@ fn a_far_edge_dimension_reads_a_distance_after_the_circles_nest() {
         let (mut sk, a, b, cb) = two_circles(1.0, 12.0, 10.0);
         let k = sk.constraints.len();
         let kind = if small_first {
-            ConstraintKind::CircleCircleDistance { a, b, value: 3.0, circles: TwoCircles::FarA }
+            ConstraintKind::CircleCircleDistance { a, b, value: 3.0, circles: TwoCircles::FarA, axis: crate::LinearAxis::Aligned }
         } else {
-            ConstraintKind::CircleCircleDistance { a: b, b: a, value: 3.0, circles: TwoCircles::FarB }
+            ConstraintKind::CircleCircleDistance { a: b, b: a, value: 3.0, circles: TwoCircles::FarB, axis: crate::LinearAxis::Aligned }
         };
         sk.add_constraint(kind, None).unwrap();
         assert!((measured(&sk, k) - 3.0).abs() < 1e-9, "{small_first}");
@@ -362,4 +379,141 @@ fn a_click_on_the_half_facing_away_is_the_far_side() {
     let l = sk.add_line(v(-20.0, -10.0), v(20.0, -10.0), None, None, None).unwrap();
     assert!(picked_far_side(&sk, a, l, v(0.0, 5.0)));
     assert!(!picked_far_side(&sk, a, l, v(0.0, -5.0)));
+}
+
+/// A fixed circle of radius 5 at the origin and a free one of radius 3 at (20, 12), its centre
+/// held 12 above the first. The sketch, both circles and the free circle's centre.
+fn two_circles_off_level() -> (Sketch, usize, usize, usize) {
+    let mut sk = Sketch::new();
+    let (a, ca) = circle(&mut sk, v(0.0, 0.0), 5.0, true);
+    let (b, cb) = circle(&mut sk, v(20.0, 12.0), 3.0, false);
+    sk.add_constraint(ConstraintKind::DistanceY { p: ca, q: cb, value: 12.0 }, None).unwrap();
+    (sk, a, b, cb)
+}
+
+/// A dimension between two circles can measure along x or y: between the circles' leftmost
+/// and rightmost points, or their lowest and highest, with the edges `circles` takes. Centres
+/// 20 apart along x and 12 along y, radii 5 and 3: the near edges are 12 apart along x and 4
+/// along y, the far edges 28 along x.
+#[test]
+fn a_dimension_between_two_circles_measures_along_x_or_y() {
+    use LinearAxis::{Horizontal, Vertical};
+    let (sk, a, b, _) = two_circles_off_level();
+    for (circles, axis, value, p0, p1) in [
+        (TwoCircles::Apart, Horizontal, 12.0, v(5.0, 0.0), v(17.0, 12.0)),
+        (TwoCircles::Overall, Horizontal, 28.0, v(-5.0, 0.0), v(23.0, 12.0)),
+        (TwoCircles::FarA, Horizontal, 22.0, v(-5.0, 0.0), v(17.0, 12.0)),
+        (TwoCircles::Apart, Vertical, 4.0, v(0.0, 5.0), v(20.0, 9.0)),
+    ] {
+        let k = ConstraintKind::CircleCircleDistance { a, b, value, circles, axis };
+        assert!((solver::measure_dimension(&sk, &k).unwrap() - value).abs() < 1e-9, "{circles:?} {axis:?}");
+        let Some(DimFrame::Linear { p0: q0, p1: q1, dir }) = dim_frame(&sk, &k) else { panic!("no frame") };
+        assert!(q0.dist(p0) < 1e-12 && q1.dist(p1) < 1e-12, "{circles:?} {axis:?}: {q0:?} {q1:?}");
+        assert!(dir.dist(axis.dir().unwrap()) < 1e-12, "{dir:?}");
+    }
+    // Measured from the second circle, the dimension runs the other way along x.
+    let k = ConstraintKind::CircleCircleDistance { a: b, b: a, value: 12.0, circles: TwoCircles::Apart, axis: Horizontal };
+    assert!((solver::measure_dimension(&sk, &k).unwrap() - 12.0).abs() < 1e-9);
+    let Some(DimFrame::Linear { dir, .. }) = dim_frame(&sk, &k) else { panic!("no frame") };
+    assert!(dir.dist(-Vec2::X) < 1e-12, "{dir:?}");
+}
+
+/// Driven along x, a gap of 10 moves the free circle's centre to x = 5 + 10 + 3 = 18 and leaves
+/// its height alone; a gap past the first circle's other side would need the free circle to
+/// change sides, which it keeps: it stays to the right.
+#[test]
+fn a_horizontal_gap_between_circles_moves_one_along_x_and_keeps_its_side() {
+    let (mut sk, a, b, cb) = two_circles_off_level();
+    let k = sk.constraints.len();
+    sk.add_constraint(ConstraintKind::CircleCircleDistance { a, b, value: 12.0, circles: TwoCircles::Apart, axis: LinearAxis::Horizontal }, None)
+        .unwrap();
+    assert!(solve(&mut sk).ok());
+    sk.constraints[k].kind.set_value(10.0);
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.dof == 0, "{rep:?}");
+    assert!(sk.points[cb].pos.dist(v(18.0, 12.0)) < 1e-7, "{:?}", sk.points[cb].pos);
+    sk.constraints[k].kind.set_value(2.0);
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    assert!(sk.points[cb].pos.dist(v(10.0, 12.0)) < 1e-7, "{:?}", sk.points[cb].pos);
+    // Saved with its axis; an aligned one saves none, as before.
+    let saved = serde_json::to_string(&sk.constraints[k].kind).unwrap();
+    assert!(saved.contains("\"axis\":\"horizontal\""), "{saved}");
+    let aligned = ConstraintKind::CircleCircleDistance { a, b, value: 12.0, circles: TwoCircles::Apart, axis: LinearAxis::Aligned };
+    assert!(!serde_json::to_string(&aligned).unwrap().contains("axis"));
+    let back: ConstraintKind = serde_json::from_str(&saved).unwrap();
+    assert_eq!(back, sk.constraints[k].kind);
+}
+
+/// A dimension along x between two circles whose centres line up across it still moves them:
+/// the solver opens the centres along x, as for two points, the second centre past the first.
+/// Radii 5 and 3, the first fixed at (0, 0), the second 12 above it: along x the second lies
+/// within the first, 5 − 3 − 0 = 2 from its edge, and the two cross by 5 + 3 − 0 = 8. A nested
+/// value of 1 or a crossing one of 7 moves the second centre to x = 1, past the first (both
+/// gaps shrink as the centres move apart). Started 0.5 along x, it keeps that side.
+#[test]
+fn a_dimension_along_x_opens_circles_whose_centres_line_up() {
+    for (circles, from, to) in [(TwoCircles::Nested, 2.0, 1.0), (TwoCircles::Crossing, 8.0, 7.0)] {
+        for start in [0.0, 0.5] {
+            let mut sk = Sketch::new();
+            let (a, ca) = circle(&mut sk, v(0.0, 0.0), 5.0, true);
+            let (b, cb) = circle(&mut sk, v(start, 12.0), 3.0, false);
+            sk.add_constraint(ConstraintKind::DistanceY { p: ca, q: cb, value: 12.0 }, None).unwrap();
+            let k = sk.constraints.len();
+            let kind = ConstraintKind::CircleCircleDistance { a, b, value: from - start, circles, axis: LinearAxis::Horizontal };
+            sk.add_constraint(kind, None).unwrap();
+            assert!(solve(&mut sk).ok());
+            sk.constraints[k].kind.set_value(to);
+            let rep = solve(&mut sk);
+            assert!(rep.ok() && rep.dof == 0, "{circles:?} {start}: {rep:?}");
+            assert!((sk.points[cb].pos.x - 1.0).abs() < 1e-7, "{circles:?} {start}: {:?}", sk.points[cb].pos);
+            assert!((sk.points[cb].pos.y - 12.0).abs() < 1e-7);
+        }
+    }
+}
+
+/// With both centres fixed and lined up across the axis, a dimension along x between the
+/// circles changes the free radius instead: radii 5 and 3 at (0, 0) and (0, 12), nested 2 apart
+/// along x; a value of 1 makes the second radius 4.
+#[test]
+fn a_dimension_along_x_between_fixed_centres_changes_the_free_radius() {
+    let mut sk = Sketch::new();
+    let (a, _) = circle(&mut sk, v(0.0, 0.0), 5.0, true);
+    let b = sk.add_circle(v(0.0, 12.0), 3.0, None, None).unwrap();
+    let CurveKind::Circle { c: cb, .. } = sk.curves[b].kind else { panic!("not a circle") };
+    sk.add_constraint(ConstraintKind::Fix { p: cb }, None).unwrap();
+    let k = sk.constraints.len();
+    let kind = ConstraintKind::CircleCircleDistance { a, b, value: 2.0, circles: TwoCircles::Nested, axis: LinearAxis::Horizontal };
+    sk.add_constraint(kind, None).unwrap();
+    assert!(solve(&mut sk).ok());
+    sk.constraints[k].kind.set_value(1.0);
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    let CurveKind::Circle { r, .. } = sk.curves[b].kind else { panic!("not a circle") };
+    assert!((r - 4.0).abs() < 1e-7, "{r}");
+    assert!(sk.points[cb].pos.dist(v(0.0, 12.0)) < 1e-9);
+}
+
+/// The text of a dimension between two circles chooses its axis as for two points, with the
+/// circles' reach along the line through their centres (the centres and the measured edges)
+/// for the points: across from it aligned, pulled past an end up or down horizontal, sideways
+/// vertical. Centres (0, 0) and (20, 12), radii 5 and 3.
+#[test]
+fn where_the_text_is_chooses_the_axis_of_a_dimension_between_circles() {
+    use LinearAxis::{Aligned, Horizontal, Vertical};
+    let (sk, a, b, _) = two_circles_off_level();
+    let gap = ConstraintKind::CircleCircleDistance { a, b, value: 0.0, circles: TwoCircles::Apart, axis: Aligned };
+    let overall = ConstraintKind::CircleCircleDistance { a, b, value: 0.0, circles: TwoCircles::Overall, axis: Aligned };
+    for (at, near, far) in [
+        (v(4.0, 16.0), Aligned, Aligned),
+        (v(30.0, 30.0), Horizontal, Horizontal),
+        (v(40.0, 10.0), Vertical, Vertical),
+        (v(-10.0, -12.0), Horizontal, Horizontal),
+        (v(-12.0, -1.0), Vertical, Vertical),
+        // Past the second centre but across from its far edge: only the overall extent reaches.
+        (v(22.0, 16.0), Horizontal, Aligned),
+    ] {
+        assert_eq!(circles_axis(&sk, &gap, at), near, "{at:?}");
+        assert_eq!(circles_axis(&sk, &overall, at), far, "{at:?}");
+    }
 }

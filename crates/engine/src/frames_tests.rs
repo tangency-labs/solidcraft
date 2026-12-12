@@ -2314,23 +2314,141 @@ fn split_face_picks_map_into_a_moved_and_turned_part() {
     }
 }
 
-/// Split Face cuts with its tool face's surface as the tool body has it, so a tool face on a part
-/// placed apart from the faces it splits is refused (its point, read in the frame of those faces,
-/// is on no face of the tool) rather than cutting where that part was made.
+/// The areas of `body`'s faces.
+fn face_areas(s: &mut Session, body: &str) -> Vec<f64> {
+    let faces = run(s, "model.faces", json!({"body": body}));
+    faces["faces"].as_array().unwrap().iter().map(|f| f["area"].as_f64().unwrap()).collect()
+}
+
+/// Split Face with a tool face on a part placed apart from the faces it splits cuts where the
+/// tool is shown, not where its part was made (#30986 refused it; a tool placed less than its pick
+/// tolerance away was found where it was made and cut there, with no word). The 20 x 10 block is
+/// in a part moved by `offset` along X, its cutter's x = 15 + offset face in the root, so the block's
+/// top splits 15 mm along from its shown left end: into 150 and 50 mm2. Moved by 0.3 mm, under the
+/// cutter's pick tolerance, the cut used to land 0.3 mm off, splitting the top into 153 and 47.
+/// With the cutter in the moved part and the block in the root, the cut lands where it is shown too.
 #[test]
-fn split_face_refuses_a_tool_face_on_a_part_placed_apart() {
-    let build = |s: &mut Session| {
-        run(s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Block"}));
-    };
-    let (mut s, frame) = turned_part(build, true, (Active::Root, true));
+fn split_face_cuts_where_a_tool_on_a_part_placed_apart_is_shown() {
+    for offset in [0.3, 40.0] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Block"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [offset, 0, 0]}));
+        run(&mut s, "solid.box", json!({"corner": [15.0 + offset, 12, 0], "length": 5, "width": 5, "height": 5, "body_name": "Cutter"}));
+        let p = json!({"faces": [[5.0 + offset, 5, 10]], "body": "Block", "tool": {"body": "Cutter", "point": [15.0 + offset, 14.5, 2.5]}});
+        run(&mut s, "solid.split_face", p);
+        let areas = face_areas(&mut s, "Block");
+        let has = |a: f64| areas.iter().any(|x| (x - a).abs() < 1e-6);
+        assert!(areas.len() == 7 && has(150.0) && has(50.0), "moved {offset}: {areas:?}");
+    }
+    // The other way round: the block in the root, the cutter in a part moved 40 mm back along X.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Block"}));
     run(&mut s, "component.create", json!({"name": "Tools", "grounded": false}));
-    run(&mut s, "solid.box", json!({"corner": [0, 30, 0], "length": 5, "width": 5, "height": 5, "body_name": "Cutter"}));
+    run(&mut s, "solid.box", json!({"corner": [55, 12, 0], "length": 5, "width": 5, "height": 5, "body_name": "Cutter"}));
     run(&mut s, "component.activate", json!({"component": "root"}));
-    let faces = run(&mut s, "model.faces", json!({"body": "Block"}))["faces"].as_array().map_or(0, Vec::len);
-    let p = json!({"faces": [shown(&frame, 5.0, 5.0, 10.0)], "body": "Block", "tool": {"body": "Cutter", "point": [5, 32.5, 2.5]}});
-    let error = s.execute("solid.split_face", &p).unwrap_err().to_string();
-    assert!(error.contains("no face of `Cutter` at the tool point"), "{error}");
-    assert_eq!(run(&mut s, "model.faces", json!({"body": "Block"}))["faces"].as_array().map_or(0, Vec::len), faces);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Tools:1", "translate": [-40, 0, 0]}));
+    run(&mut s, "solid.split_face", json!({"faces": [[5, 5, 10]], "body": "Block", "tool": {"body": "Cutter", "point": [15, 14.5, 2.5]}}));
+    let areas = face_areas(&mut s, "Block");
+    let has = |a: f64| areas.iter().any(|x| (x - a).abs() < 1e-6);
+    assert!(areas.len() == 7 && has(150.0) && has(50.0), "{areas:?}");
+    // A point on no face of the tool where it is shown is still refused.
+    let error = s.execute("solid.split_face", &json!({"faces": [[2, 5, 10]], "body": "Block", "tool": {"body": "Cutter", "point": [55, 14.5, 2.5]}}));
+    assert!(error.unwrap_err().to_string().contains("no face of `Cutter` at the tool point"));
+}
+
+/// Split Face with its tool on a part nested two deep, the inner placement turned and the outer
+/// one moved, so the order of the placements matters. `Sub` is moved 40 along X; `Inner`, inside
+/// it, is turned 90 degrees about Z (local (x, y) shows at (-y, x)); the cutter is the box at
+/// x 42..47, y 20..25 in `Inner`, so it shows at x 15..20, y 42..47. The 20 x 10 block is in
+/// `Base`, moved 30 along Y, so it shows at x 0..20, y 30..40. The cutter's face at local
+/// y = 25 shows at x = 15, so the block's top splits into 150 and 50 mm2.
+///
+/// Each wrong frame puts the cutter away from the tool point, so the split is refused and the
+/// test fails. The block's frame is not the root's, so a swapped multiply
+/// (`source * inverse(target)`: the block's -30 Y applied before the turn and the move) shows
+/// the cutter at x 45..50, y 42..47 in the block's frame instead of x 15..20, y 12..17; the inner
+/// placement alone at x -25..-20; the outer one alone at x 82..87; the cutter where it was made
+/// at x 42..47, y 20..25.
+#[test]
+fn split_face_cuts_where_a_tool_nested_two_deep_and_turned_is_shown() {
+    let mut s = Session::default();
+    let base = run(&mut s, "component.create", json!({"name": "Base", "parent": "root", "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Block"}));
+    let sub = run(&mut s, "component.create", json!({"name": "Sub", "parent": "root", "grounded": false}))["occurrence"].as_u64().unwrap();
+    let inner = run(&mut s, "component.create", json!({"name": "Inner", "parent": "Sub", "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"corner": [42, 20, 0], "length": 5, "width": 5, "height": 5, "body_name": "Cutter"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": inner, "axis": [0, 0, 1], "angle": "90 deg", "origin": [0, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": sub, "translate": [40, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": base, "translate": [0, 30, 0]}));
+    let (lo, hi) = world_bbox(&s, "Cutter");
+    assert!(near(lo, Vec3::new(15.0, 42.0, 0.0)) && near(hi, Vec3::new(20.0, 47.0, 5.0)), "the cutter shows at {lo:?} {hi:?}");
+    let (lo, hi) = world_bbox(&s, "Block");
+    assert!(near(lo, Vec3::new(0.0, 30.0, 0.0)) && near(hi, Vec3::new(20.0, 40.0, 10.0)), "the block shows at {lo:?} {hi:?}");
+    run(&mut s, "solid.split_face", json!({"faces": [[5, 35, 10]], "body": "Block", "tool": {"body": "Cutter", "point": [15, 44.5, 2.5]}}));
+    let areas = face_areas(&mut s, "Block");
+    let has = |a: f64| areas.iter().any(|x| (x - a).abs() < 1e-6);
+    assert!(areas.len() == 7 && has(150.0) && has(50.0), "{areas:?}");
+}
+
+/// The reverse: the faces' body on a part nested two deep, turned and moved, and the tool on a
+/// part moved in the root. `Sub` is moved 40 along X and `Inner`, inside it, turned 90 degrees
+/// about Z, so the 20 x 10 block made in `Inner` shows at x 30..40, y 0..20. The cutter, the box
+/// at x 45..50, y 45..50 in `Tools`, moved -30 along Y, shows at y 15..20; its face at y = 15
+/// splits the block's top across its length into 10 x 15 = 150 and 10 x 5 = 50 mm2.
+///
+/// In the block's frame the cutter belongs at x 15..20, y -10..-5 (moved back 40, turned back),
+/// where the tool point (15, -7.5, 2.5) is on its face. A swapped multiply
+/// (`source * inverse(target)`) puts it at y -40..-35, since the -30 Y move is then not turned
+/// back; the inner placement alone at y -50..-45. Either way the split is refused and the test
+/// fails.
+#[test]
+fn split_face_cuts_on_faces_nested_two_deep_and_turned_with_a_tool_in_the_root() {
+    let mut s = Session::default();
+    let sub = run(&mut s, "component.create", json!({"name": "Sub", "parent": "root", "grounded": false}))["occurrence"].as_u64().unwrap();
+    let inner = run(&mut s, "component.create", json!({"name": "Inner", "parent": "Sub", "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Block"}));
+    let tools = run(&mut s, "component.create", json!({"name": "Tools", "parent": "root", "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"corner": [45, 45, 0], "length": 5, "width": 5, "height": 5, "body_name": "Cutter"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": inner, "axis": [0, 0, 1], "angle": "90 deg", "origin": [0, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": sub, "translate": [40, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": tools, "translate": [0, -30, 0]}));
+    let (lo, hi) = world_bbox(&s, "Block");
+    assert!(near(lo, Vec3::new(30.0, 0.0, 0.0)) && near(hi, Vec3::new(40.0, 20.0, 10.0)), "the block shows at {lo:?} {hi:?}");
+    let (lo, hi) = world_bbox(&s, "Cutter");
+    assert!(near(lo, Vec3::new(45.0, 15.0, 0.0)) && near(hi, Vec3::new(50.0, 20.0, 5.0)), "the cutter shows at {lo:?} {hi:?}");
+    run(&mut s, "solid.split_face", json!({"faces": [[35, 5, 10]], "body": "Block", "tool": {"body": "Cutter", "point": [47.5, 15, 2.5]}}));
+    let areas = face_areas(&mut s, "Block");
+    let has = |a: f64| areas.iter().any(|x| (x - a).abs() < 1e-6);
+    assert!(areas.len() == 7 && has(150.0) && has(50.0), "{areas:?}");
+}
+
+/// Moving the tool's part after the split cuts again where the tool now shows: the result read
+/// before the move must not be reused. The block is in the root and the cutter in `Tools`, moved
+/// -40 along X, so its face at x = 15 splits the block's top into 150 and 50 mm2. Then `Tools` is
+/// turned about the line through the tool point (15, 14.5, 2.5) along Y, which lies in the
+/// cutter's face, so the point stays on it: by atan(2 / 7.5) about +Y (right hand, so up turns
+/// toward +X) the face leans to cross the top (z = 10, 7.5 above the point) at x = 15 + 2 = 17,
+/// splitting it into 170 and 30 mm2.
+#[test]
+fn split_face_cuts_again_when_the_tool_part_moves_later() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Block"}));
+    let tools = run(&mut s, "component.create", json!({"name": "Tools", "parent": "root", "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"corner": [55, 12, 0], "length": 5, "width": 5, "height": 5, "body_name": "Cutter"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": tools, "translate": [-40, 0, 0]}));
+    run(&mut s, "solid.split_face", json!({"faces": [[5, 5, 10]], "body": "Block", "tool": {"body": "Cutter", "point": [15, 14.5, 2.5]}}));
+    let areas = face_areas(&mut s, "Block");
+    let has = |areas: &[f64], a: f64| areas.iter().any(|x| (x - a).abs() < 1e-6);
+    assert!(areas.len() == 7 && has(&areas, 150.0) && has(&areas, 50.0), "{areas:?}");
+    let lean = cad_geom::det::atan(2.0 / 7.5).to_degrees();
+    run(&mut s, "occurrence.move", json!({"occurrence": tools, "axis": [0, 1, 0], "angle": format!("{lean} deg"), "origin": [15, 14.5, 2.5]}));
+    let areas = face_areas(&mut s, "Block");
+    assert!(areas.len() == 7 && has(&areas, 170.0) && has(&areas, 30.0), "the cut follows the tool: {areas:?}");
 }
 
 /// Split Face on a further placement of a part, its tool face on the same placement, both named

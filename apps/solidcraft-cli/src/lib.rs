@@ -314,19 +314,31 @@ pub const SHORT_COMMIT: &str = env!("SOLIDCRAFT_SHORT_COMMIT");
 /// The UTC build date, `YYYY-MM-DD` (build_stamp.rs).
 pub const BUILD_DATE: &str = env!("SOLIDCRAFT_BUILD_DATE");
 
-/// A program's arguments as text. One that is not valid Unicode (a file name in an older encoding on
-/// Linux, a lone UTF-16 surrogate on Windows) has its bad parts replaced by `�`, where
-/// `std::env::args` would stop the program: a file of that name is then reported missing like any
-/// other.
-pub fn text_arguments(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<String> {
-    args.into_iter().map(|arg| arg.to_string_lossy().into_owned()).collect()
+/// A program's arguments as text, or why one can't be: an argument that is not valid Unicode (a
+/// file name in an older encoding on Linux, a lone UTF-16 surrogate on Windows) is refused, where
+/// `std::env::args` would stop the program. It is not read with `�` in its bad part: as a file
+/// name, that is another file, which a write would overwrite. The refusal shows it that way.
+pub fn text_arguments(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Vec<String>, String> {
+    args.into_iter()
+        .map(|arg| {
+            arg.into_string().map_err(|bad| {
+                format!("the argument `{}` is not valid Unicode, so it can't be used (`\u{FFFD}` marks the part that isn't)", bad.to_string_lossy())
+            })
+        })
+        .collect()
 }
 
 pub fn run() -> ExitCode {
     // The command families that live in crates of their own, before the first command lookup.
     solidcraft_engine_app::install();
     solidcraft_engine::io::set_source_commit(COMMIT);
-    let mut args: Vec<String> = text_arguments(std::env::args_os().skip(1));
+    let mut args: Vec<String> = match text_arguments(std::env::args_os().skip(1)) {
+        Ok(args) => args,
+        Err(e) => {
+            solidcraft_engine::note!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     // The app bundle's `solidcraft-cli` starts the app's own executable with `--cli`, so one
     // binary serves both the window and the CLI.
     if args.first().is_some_and(|arg| arg == "--cli") {
@@ -2595,23 +2607,26 @@ mod tests {
         read_session, skipped_body_lines,
     };
 
-    /// An argument that is not valid Unicode is read with `�` in place of its bad part, never a
-    /// crash (`std::env::args` panics on it); the others are read as given.
+    /// An argument that is not valid Unicode is refused, by name, never a crash (`std::env::args`
+    /// panics on it) and never read with `�` in its bad part, which as a file to write would be
+    /// another file. Arguments that are all Unicode are read as given.
     #[test]
-    fn an_argument_that_is_not_unicode_is_read_with_a_replacement_character() {
+    fn an_argument_that_is_not_unicode_is_refused_not_read_as_another_name() {
         #[cfg(unix)]
         let bad = {
             use std::os::unix::ffi::OsStringExt;
-            std::ffi::OsString::from_vec(b"caf\xe9.sc".to_vec())
+            std::ffi::OsString::from_vec(b"caf\xe9.json".to_vec())
         };
         #[cfg(windows)]
         let bad = {
             use std::os::windows::ffi::OsStringExt;
-            std::ffi::OsString::from_wide(&[0x63, 0x61, 0x66, 0xD800, 0x2E, 0x73, 0x63])
+            std::ffi::OsString::from_wide(&[0x63, 0x61, 0x66, 0xD800, 0x2E, 0x6A, 0x73, 0x6F, 0x6E])
         };
         assert!(bad.to_str().is_none(), "the argument must not be Unicode");
-        let read = super::text_arguments(["info".into(), bad, "--json".into()]);
-        assert_eq!(read, ["info", "caf\u{FFFD}.sc", "--json"]);
+        let refused = super::text_arguments(["eval".into(), "valid.sc".into(), "--json-out".into(), bad]).unwrap_err();
+        assert!(refused.contains("`caf\u{FFFD}.json` is not valid Unicode"), "{refused}");
+        let read = super::text_arguments(["eval".into(), "café.sc".into(), "--json-out".into(), "out.json".into()]);
+        assert_eq!(read.unwrap(), ["eval", "café.sc", "--json-out", "out.json"]);
     }
 
     /// The leading `--kernel`, `--kernel-route` and `--kernel-fallback` are the CLI's; a

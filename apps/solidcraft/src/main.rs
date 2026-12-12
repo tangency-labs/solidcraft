@@ -1355,7 +1355,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
             std::env::var_os("APPDIR").as_deref(),
             std::path::Path::is_file,
         )
-        .map(|program| (program, graphics_restart_args(solidcraft_cli::text_arguments(std::env::args_os().skip(1))))),
+        .map(|program| (program, graphics_restart_args(solidcraft_cli::text_arguments(std::env::args_os().skip(1)).unwrap_or_default()))),
         graphics_path: graphics_path().map(|p| p.to_string_lossy().to_string()),
         browser_safari: false,
         window_system: window_system_now(),
@@ -1983,10 +1983,20 @@ fn main() -> eframe::Result {
     // crafted link may have split into more arguments) is ignored, never taken as options or files.
     let open_url = startup::open_url_argument(std::env::args_os().skip(1));
     let mut links: Vec<String> = open_url.clone().flatten().into_iter().collect();
+    // A command line with an argument that isn't valid Unicode is ignored, as a plain launch: read
+    // another way, a file name in it would be another file, opened and then saved over. Why is
+    // logged once the log is open, below.
+    let mut ignored_command_line = None;
     let mut args: Box<dyn Iterator<Item = String>> = if open_url.is_some() {
         Box::new(std::iter::empty())
     } else {
-        Box::new(solidcraft_cli::text_arguments(std::env::args_os().skip(1)).into_iter())
+        match solidcraft_cli::text_arguments(std::env::args_os().skip(1)) {
+            Ok(args) => Box::new(args.into_iter()),
+            Err(why) => {
+                ignored_command_line = Some(why);
+                Box::new(std::iter::empty())
+            }
+        }
     };
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -2108,6 +2118,9 @@ fn main() -> eframe::Result {
         }
     }
     log::info!("SolidCraft {} ({}) started", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::commit());
+    if let Some(why) = ignored_command_line {
+        log::warn!("startup: {why}; the command line is ignored");
+    }
     // `--max-file-size 2GB`: the largest files this run reads, over Preferences, never saved (#4086).
     if let Some(value) = max_file_size {
         let applied = startup::max_file_size(value.as_deref()).and_then(|bytes| solidcraft_engine::io::limits::set_override(Some(bytes)));

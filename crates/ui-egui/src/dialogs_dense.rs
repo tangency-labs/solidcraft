@@ -746,7 +746,8 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         _ => None,
     };
     if let Some(hint) = manager_hint {
-        let mut host = super::tool_body::DesktopToolBody::new(ui, app.preferences.origin_plane_names, app.issue_report.draft.is_none());
+        let mut host =
+            super::tool_body::DesktopToolBody::new(ui, app.preferences.origin_plane_names.facing(&app.cam), app.issue_report.draft.is_none());
         host.show([Field::hint("manage", solidcraft_ui_text::tr_by_id(hint))]);
         let range = 0..d.inputs.len();
         if !range.is_empty() {
@@ -776,7 +777,8 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
     let mut enter = false;
     let weld = matches!(d.kind, Kind::Weld(_));
     let mut body = |ui: &mut egui::Ui| {
-        let mut host = super::tool_body::DesktopToolBody::new(ui, app.preferences.origin_plane_names, app.issue_report.draft.is_none());
+        let mut host =
+            super::tool_body::DesktopToolBody::new(ui, app.preferences.origin_plane_names.facing(&app.cam), app.issue_report.draft.is_none());
         enter = super::tool_body::describe(app, d, &mut host) | host.enter;
     };
     if weld {
@@ -909,7 +911,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     host.advance_focus(d);
     d.sync_material(&app.session);
     // The pick boxes a control shows, each presented right under the field that reveals it.
-    let picks = crate::dialogs::PickSlots::new(d, &app.session, app.preferences.origin_plane_names, host.keyboard_elsewhere());
+    let picks = crate::dialogs::PickSlots::new(d, &app.session, app.preferences.origin_plane_names.facing(&app.cam), host.keyboard_elsewhere());
     let mut picks = host.hold_picks(picks);
     // The Hole dialog's dropdowns preview each choice on a copy of the form as it stands.
     let hole_form = matches!(d.kind, Kind::Hole { .. }).then(|| (d.kind.clone(), to_object_on(&d.inputs)));
