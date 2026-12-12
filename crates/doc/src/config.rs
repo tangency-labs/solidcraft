@@ -70,6 +70,15 @@ pub struct ConfigTable {
     pub rules: Vec<ConfigRule>,
 }
 
+/// The configuration of features about to be built again ([`Document::hold_feature_configuration`]):
+/// each suppression column naming one, with its place and each row's cell by row id, and each rule
+/// naming one, with its place.
+#[derive(Clone, Debug, Default)]
+pub struct HeldFeatureConfiguration {
+    columns: Vec<(usize, u64, BTreeMap<u64, String>)>,
+    rules: Vec<(usize, ConfigRule)>,
+}
+
 /// The seed of a new row's creation identity: FNV-1a over the row's id and the name it is made
 /// with. The same design built again by the same steps gives its rows the same identities, so a
 /// link to one of them still finds it (#24267), while a row made under another name on a reused
@@ -641,6 +650,75 @@ impl Document {
                     feature.body_names = names;
                 }
             }
+        }
+    }
+
+    /// The suppression columns and rules naming features `ids`, held before a command deletes those
+    /// features to build them again (a standard part's new size, a gear's new values), so that
+    /// [`Document::restore_feature_configuration`] can give them to the features made in their place.
+    pub fn hold_feature_configuration(&self, ids: &[u64]) -> HeldFeatureConfiguration {
+        let columns = self
+            .configs
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(index, column)| match column {
+                Column::Suppress(id) if ids.contains(id) => {
+                    Some((index, *id, self.configs.rows.iter().map(|row| (row.id, row.cells.get(index).cloned().unwrap_or_default())).collect()))
+                }
+                _ => None,
+            })
+            .collect();
+        let rules = self
+            .configs
+            .rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule.references_features(ids))
+            .map(|(index, rule)| (index, rule.clone()))
+            .collect();
+        HeldFeatureConfiguration { columns, rules }
+    }
+
+    /// Put back what [`Document::hold_feature_configuration`] held, on the features `map` gives
+    /// in place of the deleted ones: each column and rule where it was, with each row's cell. A
+    /// column or rule naming a feature `map` has no replacement for stays deleted.
+    pub fn restore_feature_configuration(&mut self, held: HeldFeatureConfiguration, map: &BTreeMap<u64, u64>) {
+        let present = |id: &u64| self.feature(*id).is_some();
+        let columns: Vec<_> = held
+            .columns
+            .into_iter()
+            .filter_map(|(index, old, cells)| map.get(&old).copied().filter(|id| present(id)).map(|id| (index, id, cells)))
+            .collect();
+        let rules: Vec<_> = held
+            .rules
+            .into_iter()
+            .filter_map(|(index, mut rule)| {
+                let mapped = rule.map_features(map);
+                (mapped && rule.feature_references().iter().all(present)).then_some((index, rule))
+            })
+            .collect();
+        let table = &mut self.configs;
+        for (index, id, cells) in columns {
+            let column = Column::Suppress(id);
+            if table.columns.contains(&column) || table.columns.len() >= MAX_COLUMNS {
+                continue;
+            }
+            let index = index.min(table.columns.len());
+            table.columns.insert(index, column);
+            for row in &mut table.rows {
+                let cell = cells.get(&row.id).cloned().unwrap_or_else(|| false.to_string());
+                let row = std::sync::Arc::make_mut(row);
+                let at = index.min(row.cells.len());
+                row.cells.insert(at, cell);
+            }
+        }
+        for (index, rule) in rules {
+            if table.rules.len() >= MAX_RULES || table.rules.iter().any(|kept| kept.id == rule.id) {
+                continue;
+            }
+            let index = index.min(table.rules.len());
+            table.rules.insert(index, rule);
         }
     }
 

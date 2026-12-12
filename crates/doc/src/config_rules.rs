@@ -508,25 +508,44 @@ impl ConfigRule {
                 maps.parameters.get(text).cloned().unwrap_or_else(|| text.clone())
             };
         });
-        fn remap(condition: &mut RuleCondition, maps: &super::ConfigCloneMaps) {
+        copy.map_features(&maps.features);
+        Some(copy)
+    }
+    /// Name each feature `map` has an id for by that id instead. Whether `map` had one for every
+    /// feature the rule names.
+    pub fn map_features(&mut self, map: &BTreeMap<u64, u64>) -> bool {
+        fn remap(condition: &mut RuleCondition, map: &BTreeMap<u64, u64>, all: &mut bool) {
             match condition {
-                RuleCondition::Suppression { feature, .. } => {
-                    *feature = maps.features.get(feature).copied().unwrap_or(*feature);
-                }
+                RuleCondition::Suppression { feature, .. } => match map.get(feature) {
+                    Some(id) => *feature = *id,
+                    None => *all = false,
+                },
                 RuleCondition::All { conditions } | RuleCondition::Any { conditions } => {
                     for condition in conditions {
-                        remap(condition, maps);
+                        remap(condition, map, all);
                     }
                 }
-                RuleCondition::Not { condition } => remap(condition, maps),
+                RuleCondition::Not { condition } => remap(condition, map, all),
                 _ => {}
             }
         }
-        remap(&mut copy.condition, maps);
-        if let RuleEffect::DriveSuppression { feature, .. } = &mut copy.effect {
-            *feature = maps.features.get(feature).copied().unwrap_or(*feature);
+        let mut all = true;
+        remap(&mut self.condition, map, &mut all);
+        if let RuleEffect::DriveSuppression { feature, .. } = &mut self.effect {
+            match map.get(feature) {
+                Some(id) => *feature = *id,
+                None => all = false,
+            }
         }
-        Some(copy)
+        all
+    }
+    /// The features the rule names: those its condition reads and the one it drives.
+    pub fn feature_references(&self) -> Vec<u64> {
+        let mut ids = suppression_reads(&self.condition);
+        if let RuleEffect::DriveSuppression { feature, .. } = self.effect {
+            ids.push(feature);
+        }
+        ids
     }
     fn visit_parameters(&mut self, visit: &mut impl FnMut(&mut String, bool)) {
         fn walk(c: &mut RuleCondition, visit: &mut impl FnMut(&mut String, bool)) {
