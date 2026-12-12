@@ -1233,20 +1233,30 @@ pub fn shows(shown: &ShownSet, basis: &Plane, extents: &Extents, percent: f64) -
 
 /// The view through `basis` at `scale` on paper, with the middle of the model's box (model mm on its
 /// plane) at `centre`, however far reference parts grow what it shows, so it stays lined up with its
-/// projected views: the one rule the snapshot and saved views are placed by.
+/// projected views ([`frame_at`]).
 pub fn frame(basis: Plane, scale: Scale, model: &Aabb2, centre: Vec2, cmd: &str) -> Result<ViewFrame> {
-    ViewFrame::new(basis, scale, model.center(), centre).map_err(|e| bad(cmd, e.to_string()))
+    frame_at(basis, scale, model.center(), centre, cmd)
 }
 
-/// The frame saved view `view` draws through, its middle at `centre` on paper: [`frame`]'s, the
-/// model's middle there, except a detail view's, whose boundary's centre is there, so the region
-/// it shows sits on its place whatever else the model holds. Through its basis turned
-/// ([`ResolvedView::drawn`]); a detail view is never turned, nor drawn from a turned view.
+/// The view through `basis` at `scale` on paper, with the point `at` of its plane (model mm) at
+/// `centre`: the one rule the snapshot and saved views are placed by ([`frame`], [`view_frame`]),
+/// and lines kept in the design's file are placed again by.
+pub fn frame_at(basis: Plane, scale: Scale, at: Vec2, centre: Vec2, cmd: &str) -> Result<ViewFrame> {
+    ViewFrame::new(basis, scale, at, centre).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// The point of saved view `view`'s plane its frame puts at its middle ([`view_frame`]): the middle
+/// of the model's box `model`, except a detail view's, whose boundary's centre it is, so the region
+/// it shows sits on its place whatever else the model holds.
+pub fn frame_centre(view: &ResolvedView, model: &Aabb2) -> Vec2 {
+    view.detail.map_or_else(|| model.center(), |boundary| boundary.centre())
+}
+
+/// The frame saved view `view` draws through, its [`frame_centre`] at `centre` on paper. Through its
+/// basis turned ([`ResolvedView::drawn`]); a detail view is never turned, nor drawn from a turned
+/// view, so its turned basis is its basis.
 pub fn view_frame(view: &ResolvedView, model: &Aabb2, centre: Vec2, cmd: &str) -> Result<ViewFrame> {
-    match view.detail {
-        Some(boundary) => ViewFrame::new(view.basis, view.scale.value, boundary.centre(), centre).map_err(|e| bad(cmd, e.to_string())),
-        None => frame(view.drawn(), view.scale.value, model, centre, cmd),
-    }
+    frame_at(view.drawn(), view.scale.value, frame_centre(view, model), centre, cmd)
 }
 
 /// A detail view's boundary as `frame` draws it: the window its lines are cut to, on paper.

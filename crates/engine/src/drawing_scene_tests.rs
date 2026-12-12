@@ -1145,6 +1145,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
         plane_box: None,
         unbroken: None,
         frame: None,
+        centre: Vec2::ZERO,
         owners: Some(Arc::new(owners)),
         why: None,
         chord_mm: None,
@@ -1632,6 +1633,322 @@ fn closing_the_drawing_keeps_its_lines_for_when_it_opens_again() {
     assert_eq!(reopened.stale_dimensions.len(), 1);
     let after = settled(&mut s, sheet);
     assert_eq!((bytes(&after.scene), s.drawing_scenes.projections), (bytes(&before.scene), 0));
+}
+
+/// What a view shows is the same in the design saved and opened in another session, evaluated again or
+/// taken from the file's model cache: its bodies' geometry keys come from what made them and where
+/// they stand, never from the session (a hash map's seed differs in every one), so lines kept in the
+/// file can be checked against the model that opens with them.
+#[test]
+fn a_views_source_key_is_the_same_in_the_design_opened_again() {
+    let folder = crate::tests::Folder::new("source-key-opened");
+    let key = |s: &Session| SourceKey::of(&crate::drawing_view::shown(s));
+    // A block, and a sheet metal plate: a sketch, its base flange and a flange bent from it.
+    for (name, mut s) in [("block", front_and_top().0), ("plate", plate())] {
+        let saved = key(&s).expect("its bodies have geometry keys");
+        for (file, cache) in [("evaluated.sc", false), ("cached.sc", true)] {
+            let path = folder.path(&format!("{name}-{file}"));
+            run(&mut s, "file.save", json!({"path": path, "cache": cache}));
+            let mut opened = Session::default();
+            run(&mut opened, "doc.open", json!({"path": path}));
+            assert_eq!(key(&opened).as_deref(), Some(&*saved), "{name} {file}");
+        }
+    }
+}
+
+/// The block's drawing saved with its lines (the front view with a dimension, as
+/// [`closing_the_drawing_keeps_its_lines_for_when_it_opens_again`] has it), and the design opened
+/// from that file in another session: the scene before the save, the opened session, the sheet and
+/// the drawing.
+fn saved_and_opened(folder: &crate::tests::Folder) -> (SheetView, Session, u64, Value) {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    top_edge(&mut s, front);
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    let before = settled(&mut s, sheet);
+    run(&mut s, "file.save", json!({"path": folder.path("block.sc")}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": folder.path("block.sc")}));
+    (before, opened, sheet, drawing)
+}
+
+/// A drawing opened from its design's file shows the lines the file kept, up to date when its model
+/// shows the same, and draws no view: only its dimensions are read again.
+#[test]
+fn a_drawing_opened_from_its_file_draws_no_view_when_its_model_shows_the_same() {
+    let folder = crate::tests::Folder::new("sheet-lines-opened");
+    let (before, mut s, sheet, drawing) = saved_and_opened(&folder);
+    run(&mut s, "drawing.open", drawing);
+    let opened = extract(&mut s, sheet).unwrap();
+    assert!(opened.stale.is_empty(), "{:?}", opened.stale);
+    assert_eq!(opened.stale_dimensions.len(), 1);
+    let after = settled(&mut s, sheet);
+    assert_eq!((bytes(&after.scene), s.drawing_scenes.projections), (bytes(&before.scene), 0));
+}
+
+/// A model changed since the save shows the file's lines out of date, and each view is drawn once.
+/// So is a view drawn otherwise since (its scale, and so its top view's): the file's lines are not
+/// its lines.
+#[test]
+fn a_drawing_opened_from_its_file_draws_what_changed_since() {
+    let folder = crate::tests::Folder::new("sheet-lines-changed");
+    let (_, mut s, sheet, drawing) = saved_and_opened(&folder);
+    let block = s.doc.features[0].id;
+    run(&mut s, "timeline.edit", json!({"feature": block.to_string(), "set": {"height": 40}}));
+    run(&mut s, "drawing.open", drawing.clone());
+    let opened = extract(&mut s, sheet).unwrap();
+    assert_eq!(opened.stale.len(), 2, "40 tall shows otherwise");
+    assert!(opened.scene.groups.iter().any(|g| g.kind == ObjectKind::View), "the file's lines show meanwhile");
+    settled(&mut s, sheet);
+    assert_eq!(s.drawing_scenes.projections, 2);
+
+    let (_, mut s, sheet, drawing) = saved_and_opened(&crate::tests::Folder::new("sheet-lines-rescaled"));
+    run(&mut s, "drawing.open", drawing);
+    let views = s.drawing("test").unwrap().views.clone();
+    let front = views.iter().find(|v| matches!(v.kind, ViewKind::Base { .. })).unwrap().id;
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": "1:4"}}));
+    settled(&mut s, sheet);
+    assert_eq!(s.drawing_scenes.projections, 2);
+}
+
+/// A view that shows only what the design shows (#22107) opens from its file as it was saved: the
+/// design's eyes are saved with it, so the file's lines (the hidden door left out) show at once, and
+/// the view drawn again with the design's eyes, as the file can't say what they hid, is the same.
+#[test]
+fn a_view_that_shows_the_design_opens_from_its_file_as_it_was_saved() {
+    let folder = crate::tests::Folder::new("sheet-lines-shows-design");
+    let mut s = carcass_and_door();
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let made = run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "scale": "1:1", "position_mm": [200, 150]}));
+    let view = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"shows": "design"}}));
+    run(&mut s, "browser.visibility", json!({"items": ["Door"], "visible": false}));
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    let group = |scene: &Scene| scene.groups.iter().find(|g| g.object == view && g.kind == ObjectKind::View).cloned().unwrap();
+    let lines = |scene: &Scene| bytes_of(&group(scene));
+    let saved = settled(&mut s, sheet).scene;
+    let (before, (_, _, across)) = (lines(&saved), reach(&group(&saved)));
+    assert!((across - 240.0).abs() < 1e-6, "the carcass alone: {across}");
+    run(&mut s, "file.save", json!({"path": folder.path("cabinet.sc")}));
+
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": folder.path("cabinet.sc")}));
+    run(&mut opened, "drawing.open", drawing);
+    assert_eq!(lines(&extract(&mut opened, sheet).unwrap().scene), before, "the file's lines show at once");
+    assert_eq!(lines(&settled(&mut opened, sheet).scene), before, "drawn again, the door still hidden");
+    assert_eq!(opened.drawing_scenes.projections, 1, "only the view that shows the design is drawn again");
+}
+
+/// A view of a position, or of a position and an exploded view, keeps its lines in the design's file
+/// as a view of the design's placement does: each is current by what it draws ([`shows_now`]), so
+/// the drawing opened from the file draws no view.
+#[test]
+fn a_drawing_opened_from_its_file_draws_no_posed_or_exploded_view() {
+    let folder = crate::tests::Folder::new("sheet-lines-posed");
+    let (mut s, _, _) = hinge_pair();
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    run(&mut s, "drawing.close", json!({}));
+    add_a_pin(&mut s);
+    let leaf = s.doc.occurrences.iter().find(|o| o.name.starts_with("Leaf")).map(|o| o.id).unwrap();
+    run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": leaf, "translate": [0, 30, 0]}]}));
+    run(&mut s, "drawing.open", drawing.clone());
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    for (at, exploded) in [([60.0, 250.0], "assembled"), ([250.0, 250.0], "Apart")] {
+        let p = json!({"sheet": ids::encode(sheet), "view": "top", "scale": "1:1", "position_mm": at, "exploded": exploded,
+                       "pose": [{"joint": "Hinge", "values": [90]}]});
+        run(&mut s, "drawing.view.base", p);
+    }
+    let before = settled(&mut s, sheet);
+    run(&mut s, "file.save", json!({"path": folder.path("hinge.sc")}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": folder.path("hinge.sc")}));
+    run(&mut opened, "drawing.open", drawing);
+    let after = settled(&mut opened, sheet);
+    assert_eq!((bytes(&after.scene), opened.drawing_scenes.projections), (bytes(&before.scene), 0));
+}
+
+/// A drawing not opened since its design was keeps its file's lines through a save: the copy saved
+/// opens with them, drawing nothing. The save runs on a copy of the session, as the window's does.
+#[test]
+fn a_drawing_not_opened_keeps_its_files_lines_through_a_save() {
+    let folder = crate::tests::Folder::new("sheet-lines-kept");
+    let (before, s, sheet, drawing) = saved_and_opened(&folder);
+    let mut copy = s.scratch_for_save();
+    run(&mut copy, "file.save_as", json!({"path": folder.path("again.sc")}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": folder.path("again.sc")}));
+    run(&mut opened, "drawing.open", drawing);
+    let after = settled(&mut opened, sheet);
+    assert_eq!((bytes(&after.scene), opened.drawing_scenes.projections), (bytes(&before.scene), 0));
+}
+
+/// The design opened a feature at a time, as the web app opens it ([`crate::OpenSteps`]), takes up
+/// the lines its file keeps as `doc.open` does: the drawing draws no view.
+#[test]
+fn a_drawing_opened_a_feature_at_a_time_draws_no_view_when_its_model_shows_the_same() {
+    let folder = crate::tests::Folder::new("sheet-lines-steps");
+    let (before, _, sheet, drawing) = saved_and_opened(&folder);
+    let mut s = Session::default();
+    let mut steps = crate::OpenSteps::start(&json!({"path": folder.path("block.sc")}), Default::default()).unwrap().expect("opened in steps");
+    while steps.step() {}
+    steps.finish(&mut s).unwrap();
+    run(&mut s, "drawing.open", drawing);
+    let after = settled(&mut s, sheet);
+    assert_eq!((bytes(&after.scene), s.drawing_scenes.projections), (bytes(&before.scene), 0));
+}
+
+/// A detail view's lines come back from the file through the frame it was drawn through, centred on
+/// its region, not on the model's middle: so the drawing opened from the file draws nothing, and each
+/// view's frame, which places its dimensions and centre marks, is the frame it had.
+#[test]
+fn a_detail_view_opened_from_its_file_keeps_its_frame() {
+    let folder = crate::tests::Folder::new("sheet-lines-detail");
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let region = json!({"circle": {"centre": [100.0, 20.0], "radius": 10.0}});
+    run(&mut s, "drawing.view.detail", json!({"parent": ids::encode(front), "boundary": region, "place": {"at": [300.0, 100.0]}}));
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    let frames = |s: &Session| s.drawing_scenes.views.iter().map(|(id, e)| (*id, e.drawn.frame)).collect::<Vec<_>>();
+    let before = settled(&mut s, sheet);
+    let drawn = frames(&s);
+    assert_eq!(drawn.len(), 3, "the front, top and detail views");
+    run(&mut s, "file.save", json!({"path": folder.path("detail.sc")}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": folder.path("detail.sc")}));
+    run(&mut opened, "drawing.open", drawing);
+    let after = settled(&mut opened, sheet);
+    assert_eq!((bytes(&after.scene), opened.drawing_scenes.projections), (bytes(&before.scene), 0));
+    assert_eq!(frames(&opened), drawn);
+}
+
+/// A turned view's lines come back from the file through the frame it was drawn through, its basis
+/// turned ([`solidcraft_doc::drawing::view::View::drawn`]): so the drawing opened from the file draws
+/// nothing, and the turned view's frame, which places its dimensions and centre marks, is the one it had.
+#[test]
+fn a_turned_view_opened_from_its_file_keeps_its_frame() {
+    let folder = crate::tests::Folder::new("sheet-lines-turned");
+    let (mut s, sheet, [front, _]) = front_and_top();
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"rotation": 30}}));
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    let frames = |s: &Session| s.drawing_scenes.views.iter().map(|(id, e)| (*id, e.drawn.frame)).collect::<Vec<_>>();
+    let before = settled(&mut s, sheet);
+    let drawn = frames(&s);
+    run(&mut s, "file.save", json!({"path": folder.path("turned.sc")}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": folder.path("turned.sc")}));
+    run(&mut opened, "drawing.open", drawing);
+    let after = settled(&mut opened, sheet);
+    assert_eq!((bytes(&after.scene), opened.drawing_scenes.projections), (bytes(&before.scene), 0));
+    assert_eq!(frames(&opened), drawn);
+}
+
+/// [`front_and_top`]'s drawing of the block with a hole 12 across through it along Y: the front view
+/// shows the hole's circle, and the top view, drawing hidden lines, its two sides dashed. The session,
+/// the sheet, the two views and the index of the hole's front circle among the block's mesh edges.
+fn holed_block_with_hidden_lines() -> (Session, u64, [u64; 2], usize) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    let hole = json!({"radius": 6, "height": 52, "base": [40, -1, 10], "axis": "Y", "operation": "cut", "targets": ["Block"], "name": "Hole"});
+    run(&mut s, "solid.cylinder", hole);
+    let state = s.model.state();
+    let mesh = state.body("Block").unwrap().mesh();
+    let centre = solidcraft_kernel::api::Vec3::new(40.0, 0.0, 10.0);
+    let edge = mesh.edges.iter().position(|line| !line.is_empty() && line.iter().all(|p| (p.dist(centre) - 6.0).abs() < 1e-6)).unwrap();
+    let (mut s, sheet, [front, top]) = front_and_top_of(s);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(top), "set": {"visual_style": "visible_hidden"}}));
+    (s, sheet, [front, top], edge)
+}
+
+/// A drawing opened from its file shows at once what its views showed: the hidden lines the kernel
+/// adapter works out are in the lines the file keeps, and a centre mark on a view whose lines are
+/// current is placed through the frame they came back with, before anything is drawn.
+#[test]
+fn a_drawing_opened_from_its_file_shows_its_hidden_lines_and_centre_marks_at_once() {
+    let folder = crate::tests::Folder::new("sheet-lines-hidden-marks");
+    let (mut s, sheet, [front, top], edge) = holed_block_with_hidden_lines();
+    let added =
+        run(&mut s, "drawing.center_mark.add", json!({"view": ids::encode(front), "edge": {"body": "Block", "index": edge}, "overshoot_mm": 2.0}));
+    let mark = ids::decode(added["mark"].as_str().unwrap()).unwrap();
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    let before = settled(&mut s, sheet);
+    let dashed = before.scene.groups.iter().filter(|g| g.object == top && g.kind == ObjectKind::View).flat_map(|g| &g.items);
+    assert!(dashed.into_iter().any(|item| matches!(item, Item::Stroke { pattern: Some(_), .. })), "the top view draws the hole's hidden sides");
+    let mark_of = |scene: &Scene| scene.groups.iter().find(|g| g.kind == ObjectKind::CentreMark && g.object == mark).cloned();
+    assert!(mark_of(&before.scene).is_some());
+    run(&mut s, "file.save", json!({"path": folder.path("holed.sc")}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": folder.path("holed.sc")}));
+    run(&mut opened, "drawing.open", drawing);
+    let first = extract(&mut opened, sheet).unwrap();
+    assert!(first.stale.is_empty(), "{:?}", first.stale);
+    assert_eq!(mark_of(&first.scene), mark_of(&before.scene));
+    let after = settled(&mut opened, sheet);
+    assert_eq!((bytes(&after.scene), opened.drawing_scenes.projections), (bytes(&before.scene), 0));
+}
+
+/// A drawing another Sheet tile shows keeps its current lines in the design's file, as the drawing
+/// open does: a save reads the lines of every drawing the session holds.
+#[test]
+fn a_drawing_shown_in_another_sheet_tile_keeps_its_lines_in_the_file() {
+    let folder = crate::tests::Folder::new("sheet-lines-tiles");
+    let (mut s, [(first, first_sheet), (second, second_sheet)]) = two_live_drawing_pages();
+    let mut before = Vec::new();
+    for (drawing, sheet) in [(first, first_sheet), (second, second_sheet)] {
+        s.open_drawing = Some(drawing);
+        before.push(bytes(&settled(&mut s, sheet).scene));
+    }
+    s.open_drawing = Some(first);
+    extract(&mut s, first_sheet).unwrap();
+    assert!(s.drawing_scenes.parked.contains_key(&second), "the second drawing's lines are its tile's");
+    run(&mut s, "file.save", json!({"path": folder.path("tiles.sc")}));
+    for ((drawing, sheet), before) in [(first, first_sheet), (second, second_sheet)].into_iter().zip(before) {
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": folder.path("tiles.sc")}));
+        run(&mut opened, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+        let after = settled(&mut opened, sheet);
+        assert_eq!((bytes(&after.scene), opened.drawing_scenes.projections), (before, 0), "drawing {drawing}");
+    }
+}
+
+/// A sheet cache entry edited by hand, or made to mislead, is refused, never taken as current: each
+/// view it names is drawn again, and the sheet ends as the model draws it. What a view says it showed
+/// is compared with the model, and the view as it drew with the view now; the view must be the
+/// drawing's, the build this one, its lines within the paper's bounds and its frame one a view can
+/// have. An entry that doesn't read, or holds a field it doesn't know, is no entry at all.
+#[test]
+fn a_hand_edited_sheet_cache_entry_is_refused_not_trusted() {
+    let folder = crate::tests::Folder::new("sheet-lines-edited");
+    let (before, opened, sheet, drawing) = saved_and_opened(&folder);
+    let id = ids::decode(drawing["drawing"].as_str().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&opened.drawing_scenes.filed[&id]).unwrap();
+    let each_view = |edit: &dyn Fn(&mut Value)| {
+        let mut entry = entry.clone();
+        entry["views"].as_array_mut().unwrap().iter_mut().for_each(edit);
+        serde_json::to_vec(&entry).unwrap()
+    };
+    let far = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(1e6, 0.0) }], closed: false, width_mm: 0.35, pattern: None };
+    let far = serde_json::to_value(Group { object: 1, kind: ObjectKind::View, items: vec![far] }).unwrap();
+    let flip = |value: &mut Value| *value = json!(value.as_u64().unwrap() ^ 1);
+    let mut another_build = entry.clone();
+    another_build["build"] = json!("another/x86_64-linux");
+    let whole = serde_json::to_vec(&entry).unwrap();
+    let cases = [
+        ("a body's geometry key", each_view(&|view| flip(&mut view["shows"][0]["geometry"]))),
+        ("the view as it drew", each_view(&|view| flip(&mut view["resolved"]))),
+        ("a view the drawing doesn't have", each_view(&|view| view["view"] = json!(u64::MAX))),
+        ("lines past the paper", each_view(&|view| view["group"] = far.clone())),
+        ("a frame no view can have", each_view(&|view| view["frame_centre"] = serde_json::to_value(Vec2::new(1e300, 0.0)).unwrap())),
+        ("a field it doesn't know", each_view(&|view| view["trusted"] = json!(true))),
+        ("another build", serde_json::to_vec(&another_build).unwrap()),
+        ("cut short", whole.get(..whole.len() / 2).unwrap().to_vec()),
+    ];
+    for (case, edited) in cases {
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": folder.path("block.sc")}));
+        s.drawing_scenes.filed.insert(id, Arc::from(edited));
+        run(&mut s, "drawing.open", drawing.clone());
+        let after = settled(&mut s, sheet);
+        assert_eq!((bytes(&after.scene), s.drawing_scenes.projections), (bytes(&before.scene), 2), "{case}");
+    }
 }
 
 /// The lines kept at a close come back numbered from the reopened cache's serial, which starts over:
@@ -2889,6 +3206,7 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
             plane_box: None,
             unbroken: None,
             frame: None,
+            centre: Vec2::ZERO,
             owners: None,
             why: None,
             chord_mm: None,
@@ -3286,6 +3604,7 @@ fn a_views_box_is_what_it_draws() {
             plane_box: None,
             unbroken: None,
             frame: None,
+            centre: Vec2::ZERO,
             owners: None,
             why: None,
             chord_mm: None,
@@ -3539,6 +3858,7 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
             plane_box: None,
             unbroken: None,
             frame: None,
+            centre: Vec2::ZERO,
             owners: None,
             why: None,
             hatches: Vec::new(),
@@ -3883,6 +4203,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
         plane_box: None,
         unbroken: None,
         frame: Some(ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap()),
+        centre: Vec2::ZERO,
         owners: None,
         why: None,
         chord_mm: None,
@@ -3937,6 +4258,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
+        centre: Vec2::ZERO,
         owners: None,
         why: None,
         hatches: Vec::new(),
@@ -4056,6 +4378,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
+        centre: Vec2::ZERO,
         owners: None,
         why: None,
         chord_mm: None,
@@ -7723,6 +8046,7 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
+        centre: Vec2::ZERO,
         owners: None,
         why: None,
         hatches: Vec::new(),
@@ -7901,6 +8225,7 @@ fn sheet_sketch_assembly_budget_names_only_the_excluded_sketch_and_can_recover()
         plane_box: None,
         unbroken: None,
         frame: None,
+        centre: Vec2::ZERO,
         owners: None,
         why: None,
         chord_mm: None,
@@ -11026,6 +11351,7 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
             plane_box: None,
             unbroken: None,
             frame: None,
+            centre: Vec2::ZERO,
             owners: None,
             why: None,
             hatches: Vec::new(),

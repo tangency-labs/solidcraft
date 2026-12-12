@@ -12,6 +12,7 @@ mod drawing;
 mod import_cache;
 mod native_cache;
 mod provenance;
+mod sheet_cache;
 mod text;
 mod thumbnail;
 pub use drawing::{FileKind, file_kind, read_drawing, read_drawing_file, write_drawing_container};
@@ -21,6 +22,7 @@ pub use provenance::{
     OpenPgpSignature, OpenPgpSigner, ProvenanceChain, ProvenanceRecord, ProvenanceReport, ProvenanceSave, ProvenanceSigner, ProvenanceStatus,
     ProvenanceSummary, SignatureSource, Signer,
 };
+pub use sheet_cache::{SheetLines, SheetView, ShownBody, sheet_views};
 pub use text::{design_text, large_file_text};
 pub use thumbnail::{THUMBNAIL_SIZE, read_design_thumbnail, read_design_thumbnail_file};
 
@@ -304,14 +306,14 @@ pub fn write_design_container_with_thumbnail(
     // level the save was asked for still wins (#19988).
     let own = if ASKED_SAVED_MODEL_LEVEL.with(|asked| asked.get()).is_none() { doc.metadata.cache_level() } else { None };
     with_saved_model_level(own, || {
-        reopens(write_container(doc, compression, preview, geometry, thumbnail, max_design(), ContainerContents::Design, None)?)
+        reopens(write_container(doc, compression, preview, geometry, thumbnail, &[], max_design(), ContainerContents::Design, None)?)
     })
 }
 
 /// The design as it is, for a report (a crash, a bug report): written even when this build would
 /// not open it again, since that may be the fault being reported. Saving uses the writers above.
 pub fn write_design_container_as_is(doc: &Document) -> Result<Vec<u8>> {
-    write_container(doc, DesignCompression::Fast, None, None, None, max_design(), ContainerContents::Design, None)
+    write_container(doc, DesignCompression::Fast, None, None, None, &[], max_design(), ContainerContents::Design, None)
 }
 
 /// Design file bytes, refused when this build would not open them again (a value a command let
@@ -327,7 +329,7 @@ pub(crate) fn reopens(bytes: Vec<u8>) -> Result<Vec<u8>> {
 /// Write an autosave. The recovery-only editor data and base design are in the
 /// same package so a single atomic replacement can never mix their revisions.
 pub fn write_recovery_container(doc: &Document, draft: Option<&[u8]>) -> Result<Vec<u8>> {
-    write_container(doc, DesignCompression::Fast, None, None, None, max_design(), ContainerContents::Recovery(draft), None)
+    write_container(doc, DesignCompression::Fast, None, None, None, &[], max_design(), ContainerContents::Recovery(draft), None)
 }
 
 /// [`write_recovery_container`] copying an import's blob from `previous`, the copy this one
@@ -357,12 +359,28 @@ pub fn write_design_container_reusing(
     thumbnail: Option<&[u8]>,
     reuse: &[u8],
 ) -> Result<Vec<u8>> {
+    write_design_container_with_sheets(doc, compression, preview, geometry, thumbnail, &[], Some(reuse))
+}
+
+/// [`write_design_container_with_thumbnail`] with each drawing's last lines (the sheet cache,
+/// #3890) where the file has room for them; with `reuse`, copying what it holds as
+/// [`write_design_container_reusing`] does.
+#[allow(clippy::too_many_arguments)]
+pub fn write_design_container_with_sheets(
+    doc: &Document,
+    compression: DesignCompression,
+    preview: Option<&DesignPreview>,
+    geometry: Option<&solidcraft_doc::SavedModel>,
+    thumbnail: Option<&[u8]>,
+    sheets: &[(u64, SheetLines)],
+    reuse: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     let _span = solidcraft_profile::span("io", "write_design_container_with_thumbnail");
     // Reusing is only ever a shortcut: a source that cannot be copied from (damaged or cut short
     // on disk) never fails a save the document alone would make.
-    reopens(match write_container(doc, compression, preview, geometry, thumbnail, max_design(), ContainerContents::Design, Some(reuse)) {
-        Err(_) if !crate::safe_write::cancelled() => {
-            write_container(doc, compression, preview, geometry, thumbnail, max_design(), ContainerContents::Design, None)
+    reopens(match write_container(doc, compression, preview, geometry, thumbnail, sheets, max_design(), ContainerContents::Design, reuse) {
+        Err(_) if reuse.is_some() && !crate::safe_write::cancelled() => {
+            write_container(doc, compression, preview, geometry, thumbnail, sheets, max_design(), ContainerContents::Design, None)
         }
         result => result,
     }?)
@@ -380,7 +398,8 @@ pub fn write_design_container_with_provenance(
     save: &ProvenanceSave<'_>,
 ) -> Result<Vec<u8>> {
     let _span = solidcraft_profile::span("io", "write_design_container_with_provenance");
-    reopens(write_container(doc, compression, preview, geometry, thumbnail, max_design(), ContainerContents::Signed(save), None)?)
+    // A signed design never takes up its caches' lines as current, so it keeps none.
+    reopens(write_container(doc, compression, preview, geometry, thumbnail, &[], max_design(), ContainerContents::Signed(save), None)?)
 }
 
 enum ContainerContents<'a> {
@@ -397,6 +416,7 @@ fn write_container(
     preview: Option<&DesignPreview>,
     geometry: Option<&solidcraft_doc::SavedModel>,
     thumbnail: Option<&[u8]>,
+    sheets: &[(u64, SheetLines)],
     budget: usize,
     contents: ContainerContents<'_>,
     reuse: Option<&[u8]>,
@@ -608,6 +628,9 @@ fn write_container(
         // well, so a design grows by much less than the meshes' raw size.
         writer.part("cache/preview.bin", &data, true)?;
     }
+    // After the model cache, which saves a whole evaluation: each drawing's lines save its views'
+    // projections.
+    sheet_cache::write(&mut writer, sheets, budget)?;
     if let Some(png) = thumbnail {
         thumbnail::write(&mut writer, png, &metadata)?;
     }
@@ -1480,6 +1503,9 @@ pub struct DesignFile {
     pub chain: Option<ProvenanceChain>,
     /// The signature check, when asked for; `None` for a file without an entry.
     pub report: Option<ProvenanceReport>,
+    /// Each drawing's last lines the file keeps, unread ([`sheet_views`] reads one); none for a
+    /// signed file, as for its model.
+    pub sheets: BTreeMap<u64, Arc<[u8]>>,
     /// The model cache another build wrote for exactly this document (another version, or the
     /// same one on another platform: [`CacheStanding::Stale`]), when the file keeps no current
     /// one. Its bodies may be shown while this build evaluates the design; it is never the
@@ -1639,6 +1665,7 @@ fn read_design_file_for(
             signed: false,
             chain: None,
             report: None,
+            sheets: BTreeMap::new(),
             stale: None,
             shown: None,
             content,
@@ -1673,6 +1700,7 @@ fn read_design_file_for(
     }
     let chain = reader.provenance_chain();
     let report = if verify { reader.provenance() } else { None };
+    let sheets = if signed { BTreeMap::new() } else { sheet_cache::read(&mut reader.reader) };
     // Only when an open looks for a model kept for the design ([`DesignFile::content`]).
     let read = if model.is_none() && !signed { reader.content_digest().ok() } else { None };
     let doc = reader.read_document()?;
@@ -1681,7 +1709,7 @@ fn read_design_file_for(
     // reader seeks between entries, so the bytes it visits need not cover the whole file.
     #[cfg(not(target_arch = "wasm32"))]
     let disk = disk.map(|stamp| stamp.with_file_digest(&mut source));
-    Ok(DesignFile { doc, disk, model, signed, chain, report, stale, shown, content })
+    Ok(DesignFile { doc, disk, model, signed, chain, report, sheets, stale, shown, content })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -4078,7 +4106,8 @@ mod tests {
     fn a_model_cache_too_big_for_the_file_is_left_out_not_a_failed_save() {
         let doc = document();
         let bytes =
-            write_container(&doc, DesignCompression::Fast, None, Some(&native_geometry()), None, 70_000, ContainerContents::Design, None).unwrap();
+            write_container(&doc, DesignCompression::Fast, None, Some(&native_geometry()), None, &[], 70_000, ContainerContents::Design, None)
+                .unwrap();
         assert!(!parts(&bytes).contains_key("cache/model.json") && !parts(&bytes).contains_key("cache/bodies.bin"));
         assert!(!DesignContainerReader::new(Cursor::new(&bytes)).unwrap().has_model_cache(), "the omitted cache is observable without decoding");
         assert!(read_design_geometry(&bytes).is_none());
@@ -4090,6 +4119,7 @@ mod tests {
             None,
             Some(&native_geometry()),
             None,
+            &[],
             crate::MAX_DESIGN_BYTES,
             ContainerContents::Design,
             None,
@@ -4293,13 +4323,13 @@ mod tests {
         let doc = document();
         // At the default limit: left out, as before.
         assert!(native_cache::encode_model(&model, b"{}", usize::MAX).is_err());
-        let bytes = write_container(&doc, DesignCompression::Fast, None, Some(&model), None, 2 << 30, ContainerContents::Design, None).unwrap();
+        let bytes = write_container(&doc, DesignCompression::Fast, None, Some(&model), None, &[], 2 << 30, ContainerContents::Design, None).unwrap();
         assert!(!DesignContainerReader::new(Cursor::new(&bytes)).unwrap().has_model_cache());
         // With a limit that allows it: kept, and read back from the cache.
         crate::limits::test_cap::set(Some(1 << 30));
         let (manifest, _) = native_cache::encode_model(&model, b"{}", usize::MAX).unwrap();
         assert!(manifest.len() > 32 << 20, "{} bytes is not past the default cap", manifest.len());
-        let bytes = write_container(&doc, DesignCompression::Fast, None, Some(&model), None, 2 << 30, ContainerContents::Design, None).unwrap();
+        let bytes = write_container(&doc, DesignCompression::Fast, None, Some(&model), None, &[], 2 << 30, ContainerContents::Design, None).unwrap();
         assert!(DesignContainerReader::new(Cursor::new(&bytes)).unwrap().has_model_cache());
         // Read back under the larger cap. The 40 MiB body name is only padding for the manifest, so
         // the check is that the cache reads, not a model built from that name.
@@ -4650,7 +4680,8 @@ mod tests {
         // budget for a 1.5 MiB container budget — far below the ~2 MiB raw cache, well above its
         // ~10 KiB compressed size.
         let budget = 1_500_000;
-        let bytes = write_container(&doc, DesignCompression::Fast, None, Some(&compressible), None, budget, ContainerContents::Design, None).unwrap();
+        let bytes =
+            write_container(&doc, DesignCompression::Fast, None, Some(&compressible), None, &[], budget, ContainerContents::Design, None).unwrap();
         assert!(bytes.len() <= budget, "written container ({} bytes) fits within budget ({budget})", bytes.len());
         assert!(DesignContainerReader::new(Cursor::new(&bytes)).unwrap().has_model_cache());
         let (opened, cached) = read_design_with_model(&bytes).unwrap();
@@ -4660,7 +4691,7 @@ mod tests {
         // Truly over budget even compressed: omitted with a clear refusal reason.
         take_last_cache_refusal();
         let dropped =
-            write_container(&doc, DesignCompression::Fast, None, Some(&compressible), None, 70_000, ContainerContents::Design, None).unwrap();
+            write_container(&doc, DesignCompression::Fast, None, Some(&compressible), None, &[], 70_000, ContainerContents::Design, None).unwrap();
         assert!(!DesignContainerReader::new(Cursor::new(&dropped)).unwrap().has_model_cache());
         assert!(take_last_cache_refusal().is_some());
     }
@@ -5115,6 +5146,100 @@ mod tests {
                 })
                 .is_ok()
             );
+        }
+    }
+
+    /// One view's lines as the sheet cache keeps them: a 40 mm line.
+    fn sheet_view(view: u64) -> SheetView {
+        use solidcraft_geom::paper::{Group, Item, ObjectKind};
+        use solidcraft_kernel::api::{Seg2, Vec2};
+        let line = Seg2::Line { a: Vec2::new(-20.0, 0.0), b: Vec2::new(20.0, 0.0) };
+        let stroke = Item::Stroke { path: vec![line], closed: false, width_mm: 0.35, pattern: None };
+        SheetView {
+            view,
+            resolved: 7,
+            shows: vec![ShownBody { path: vec![1], body: "Block".into(), reference: false, geometry: u64::MAX, threads: Vec::new() }],
+            group: Arc::new(Group { object: view, kind: ObjectKind::View, items: vec![stroke] }),
+            boundary: None,
+            frame_centre: Vec2::new(50.0, 25.0),
+            why: None,
+        }
+    }
+
+    /// Each drawing's sheet cache entry as the file keeps it.
+    fn sheet_entries(bytes: &[u8]) -> BTreeMap<u64, Arc<[u8]>> {
+        sheet_cache::read(&mut PackageReader::new(Cursor::new(bytes)).unwrap())
+    }
+
+    /// A drawing's lines come back as saved; lines kept unread are saved again byte for byte; a
+    /// drawing with no current view has no entry; the document is the same with them or without.
+    #[test]
+    fn a_drawings_lines_come_back_from_the_file() {
+        let doc = document();
+        let lines = [(3, SheetLines::Views(vec![sheet_view(30), sheet_view(31)])), (4, SheetLines::Views(Vec::new()))];
+        let bytes = write_design_container_with_sheets(&doc, DesignCompression::Fast, None, None, None, &lines, None).unwrap();
+        let entries = sheet_entries(&bytes);
+        assert_eq!(entries.keys().copied().collect::<Vec<_>>(), [3]);
+        assert_eq!(sheet_views(&entries[&3]), [sheet_view(30), sheet_view(31)]);
+        assert_eq!(crate::read_design(&bytes).unwrap().to_json(), doc.to_json());
+        let kept = [(3, SheetLines::Kept(entries[&3].clone()))];
+        let again = write_design_container_with_sheets(&doc, DesignCompression::Fast, None, None, None, &kept, None).unwrap();
+        assert_eq!(sheet_entries(&again)[&3], entries[&3]);
+    }
+
+    /// Lines too big for the file are left out, never a failed save.
+    #[test]
+    fn a_sheet_cache_too_big_for_the_file_is_left_out_not_a_failed_save() {
+        let doc = document();
+        let lines = [(3, SheetLines::Views((0..400).map(sheet_view).collect()))];
+        let bytes = write_container(&doc, DesignCompression::Fast, None, None, None, &lines, 70_000, ContainerContents::Design, None).unwrap();
+        assert!(sheet_entries(&bytes).is_empty());
+        assert_eq!(crate::read_design(&bytes).unwrap().to_json(), doc.to_json());
+    }
+
+    /// An entry of another build or format, one that doesn't read, or a view whose lines fail a
+    /// paper scene's checks is a miss: none of its views, or that view alone.
+    #[test]
+    fn a_sheet_cache_mismatch_is_only_a_miss() {
+        let lines = [(3, SheetLines::Views(vec![sheet_view(30)]))];
+        let bytes = write_design_container_with_sheets(&document(), DesignCompression::Fast, None, None, None, &lines, None).unwrap();
+        let entry: Value = serde_json::from_slice(&sheet_entries(&bytes)[&3]).unwrap();
+        for (key, value) in [("build", json!("another/x86_64-linux")), ("format", json!("solidcraft-sheet-cache/0")), ("more", json!(1))] {
+            let mut changed = entry.clone();
+            changed[key] = value;
+            assert!(sheet_views(&serde_json::to_vec(&changed).unwrap()).is_empty(), "{key}");
+        }
+        assert!(sheet_views(b"{").is_empty());
+        // A line reaching past the paper scene's coordinate bound.
+        let mut far = sheet_view(31);
+        let line =
+            solidcraft_kernel::api::Seg2::Line { a: solidcraft_kernel::api::Vec2::new(0.0, 0.0), b: solidcraft_kernel::api::Vec2::new(1e6, 0.0) };
+        let stroke = solidcraft_geom::paper::Item::Stroke { path: vec![line], closed: false, width_mm: 0.35, pattern: None };
+        Arc::make_mut(&mut far.group).items = vec![stroke];
+        let mut two = entry.clone();
+        two["views"].as_array_mut().unwrap().push(serde_json::to_value(&far).unwrap());
+        assert_eq!(sheet_views(&serde_json::to_vec(&two).unwrap()), [sheet_view(30)]);
+    }
+
+    #[test]
+    fn sheet_cache_prefixes_and_mutations_never_panic() {
+        let lines = [(3, SheetLines::Views(vec![sheet_view(30)]))];
+        let bytes = write_design_container_with_sheets(&document(), DesignCompression::Fast, None, None, None, &lines, None).unwrap();
+        let entry = sheet_entries(&bytes)[&3].to_vec();
+        for n in 0..entry.len() {
+            let mut changed = entry.clone();
+            changed[n] ^= 0xff;
+            assert!(std::panic::catch_unwind(|| (sheet_views(&entry[..n]), sheet_views(&changed))).is_ok());
+        }
+        for n in (0..bytes.len()).step_by((bytes.len() / 128).max(1)) {
+            let mut changed = bytes.clone();
+            changed[n] ^= 0xff;
+            for bytes in [&bytes[..n], &changed[..]] {
+                if let Ok(mut reader) = PackageReader::new(Cursor::new(bytes)) {
+                    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sheet_cache::read(&mut reader)));
+                    assert!(read.is_ok_and(|entries| entries.values().all(|entry| std::panic::catch_unwind(|| sheet_views(entry)).is_ok())));
+                }
+            }
         }
     }
 
