@@ -373,8 +373,9 @@ mod desktop {
     const RUN_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
     /// Run `command` inside the app open in this window and wait for its reply (feature `commands`).
-    /// The window waits, as it does for its own commands; the inside app answers in a pass of its
-    /// own, drawn or not, and a long job answers when started with `params.wait` false.
+    /// The window waits, as it does for its own commands, granting the app the frames it asks for;
+    /// the app answers in a pass of its own, drawn or not. A long job answers at once when started
+    /// with `params.wait` false.
     fn run_inside(app: &mut SolveApp, command: &str, params: Value) -> Result<Value, String> {
         let Some(hosted) = &mut app.embed_workspace.desktop.hosted else {
             return Err("app.embed.run: no app is open inside SolidCraft (app.embed.open first)".to_owned());
@@ -384,6 +385,9 @@ mod desktop {
         let started = std::time::Instant::now();
         let mut said = Vec::new();
         let result = loop {
+            // The app answers in a pass of its own: while it is shown it waits for the frame it asked
+            // for, and this window draws none while it waits here, so grant it.
+            hosted.host.begin_frame();
             if let Some(result) = take_events_until(hosted, &mut said, serial) {
                 break result;
             }
