@@ -1,0 +1,38 @@
+{
+  "en": {
+    "help.occurrence.align": "Moves component placements so that a point, edge, face or plane on them meets one elsewhere, without changing the components themselves. With two flat faces, the faces end flush and facing; Flip puts them back to back. On the Assemble Mode tab, pick a face on the part to move, then the face it should meet: the part is found from the first pick. Use it to line parts up exactly before joining them.",
+    "ui.align_faces_not_a_part": "That face is on no part that can move: it is grounded, or in no component",
+    "ui.align_faces_same_part": "Pick the second face on another part: both faces are on the part that moves",
+    "ui.assemble_snap_faces": "Faces"
+  },
+  "ar": {
+    "help.occurrence.align": "يحرّك مواضع المكوّنات بحيث تلتقي نقطة أو حافة أو وجه أو مستوى عليها بآخر في مكان آخر، دون تغيير المكوّنات نفسها. مع وجهين مستويين، ينتهي الوجهان متلاصقين ومتقابلين؛ ويجعلهما خيار «قلب» ظهرًا لظهر. في تبويب وضع التجميع، اختر وجهًا على الجزء المراد تحريكه، ثم الوجه الذي يجب أن يلتقي به: يُستنتج الجزء من الاختيار الأول. استخدمه لمحاذاة الأجزاء بدقة قبل ربطها.",
+    "ui.align_faces_not_a_part": "هذا الوجه ليس على جزء يمكن تحريكه: إنه مثبّت، أو ليس في أي مكوّن",
+    "ui.align_faces_same_part": "اختر الوجه الثاني على جزء آخر: كلا الوجهين على الجزء الذي يتحرك",
+    "ui.assemble_snap_faces": "الوجوه"
+  },
+  "he": {
+    "help.occurrence.align": "מזיז מיקומי רכיבים כך שנקודה, קצה, פאה או מישור עליהם יפגשו אחרים במקום אחר, בלי לשנות את הרכיבים עצמם. עם שתי פאות שטוחות, הפאות נצמדות זו לזו פנים אל פנים; 'היפוך' מציב אותן גב אל גב. בלשונית מצב הרכבה, בחר פאה על החלק שיש להזיז, ואז את הפאה שהיא צריכה לפגוש: החלק נקבע לפי הבחירה הראשונה. השתמש בזה כדי ליישר חלקים בדיוק לפני חיבורם.",
+    "ui.align_faces_not_a_part": "הפאה הזו אינה על חלק שאפשר להזיז: הוא מקובע, או שאינו בשום רכיב",
+    "ui.align_faces_same_part": "בחר את הפאה השנייה על חלק אחר: שתי הפאות על החלק שזז",
+    "ui.assemble_snap_faces": "פאות"
+  },
+  "ja": {
+    "help.occurrence.align": "コンポーネントの配置を動かし、その上の点・エッジ・面・平面を別の場所のものに合わせます。コンポーネント自体の形状は変わりません。平面どうしでは、面が向かい合わせでぴったり重なります。「反転」では背中合わせにします。アセンブルモードのタブでは、動かす部品の面を選び、次に合わせ先の面を選びます。部品は最初の選択から決まります。ジョイントで結ぶ前に部品を正確に揃えるのに使います。",
+    "ui.align_faces_not_a_part": "この面は動かせる部品の面ではありません。固定されているか、どのコンポーネントにも属していません",
+    "ui.align_faces_same_part": "2つ目の面は別の部品で選んでください。両方の面が動く部品にあります",
+    "ui.assemble_snap_faces": "面"
+  },
+  "vi": {
+    "help.occurrence.align": "Di chuyển vị trí các thành phần để một điểm, cạnh, mặt hoặc mặt phẳng trên chúng gặp một điểm, cạnh, mặt hoặc mặt phẳng khác, mà không thay đổi bản thân các thành phần. Với hai mặt phẳng, hai mặt áp sát và đối diện nhau; Lật sẽ đặt chúng lưng tựa lưng. Trên thẻ Chế độ lắp ráp, chọn một mặt trên chi tiết cần di chuyển, rồi chọn mặt mà nó cần gặp: chi tiết được xác định từ lần chọn đầu tiên. Dùng nó để căn chính xác các chi tiết trước khi nối chúng.",
+    "ui.align_faces_not_a_part": "Mặt này không thuộc chi tiết nào có thể di chuyển: chi tiết được cố định, hoặc không thuộc thành phần nào",
+    "ui.align_faces_same_part": "Chọn mặt thứ hai trên chi tiết khác: cả hai mặt đều thuộc chi tiết đang di chuyển",
+    "ui.assemble_snap_faces": "Mặt"
+  },
+  "zh": {
+    "help.occurrence.align": "移动组件的放置位置，使其上的点、边、面或平面与别处的对象重合，而不改变组件本身。两个平面时，两面贴合并相对；“翻转”则使其背靠背。在装配模式选项卡中，先选要移动零件上的面，再选要贴合的面：零件由第一次选择确定。用于在添加关节之前精确对齐零件。",
+    "ui.align_faces_not_a_part": "该面不在可移动的零件上：零件已固定，或不属于任何组件",
+    "ui.align_faces_same_part": "请在另一个零件上选择第二个面：两个面都在要移动的零件上",
+    "ui.assemble_snap_faces": "面"
+  }
+}

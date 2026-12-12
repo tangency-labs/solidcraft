@@ -375,7 +375,7 @@ fn put_acc(o: &mut Vec<f64>, a: &TraceOutput) {
 /// The start list value when a start point is also on the curve list (the shim's
 /// `SHARED_START_LIST`): upstream's intrusive start list then walks the curve ring
 /// (`DoTrace`'s `TraceCurve2` appends the start node it traces to `m_vCurvePoints`,
-/// `plan/upstream-issues.md` WR-182), which the port's id lists do not model.
+/// WR-182), which the port's id lists do not model.
 const SHARED_START_LIST: f64 = -3.0;
 
 fn put_start_points(o: &mut Vec<f64>, t: &SurfaceDropCurve<'_>) -> Result<(), Fail> {

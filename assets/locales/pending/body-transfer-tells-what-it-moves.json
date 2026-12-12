@@ -1,0 +1,56 @@
+{
+  "en": {
+    "timeline.body_transfer_design": "the design",
+    "timeline.body_transfer_moves": "Moves {bodies} from {from} to {to}",
+    "ui.find_body_transfer_features": "Find Body Features in Timeline",
+    "ui.find_body_transfer_source": "Find Source Component in Browser"
+  },
+  "ar": {
+    "timeline.body_transfer_design": "التصميم",
+    "timeline.body_transfer_moves": "ينقل {bodies} من {from} إلى {to}",
+    "ui.find_body_transfer_features": "البحث عن ميزات الجسم في الخط الزمني",
+    "ui.find_body_transfer_source": "البحث عن المكوّن المصدر في المستعرض"
+  },
+  "de": {
+    "timeline.body_transfer_design": "die Konstruktion",
+    "timeline.body_transfer_moves": "Verschiebt {bodies} von {from} nach {to}",
+    "ui.find_body_transfer_features": "Körper-Features in der Zeitleiste suchen",
+    "ui.find_body_transfer_source": "Quellkomponente im Browser suchen"
+  },
+  "he": {
+    "timeline.body_transfer_design": "התכן",
+    "timeline.body_transfer_moves": "מעביר את {bodies} מ-{from} אל {to}",
+    "ui.find_body_transfer_features": "איתור תכונות הגוף בציר הזמן",
+    "ui.find_body_transfer_source": "איתור רכיב המקור בעץ התכן"
+  },
+  "it": {
+    "timeline.body_transfer_design": "il design",
+    "timeline.body_transfer_moves": "Sposta {bodies} da {from} a {to}",
+    "ui.find_body_transfer_features": "Trova le feature dei corpi nella sequenza temporale",
+    "ui.find_body_transfer_source": "Trova il componente di partenza nella struttura"
+  },
+  "ja": {
+    "timeline.body_transfer_design": "デザイン",
+    "timeline.body_transfer_moves": "{bodies} を {from} から {to} へ移動",
+    "ui.find_body_transfer_features": "ボディのフィーチャをタイムラインで検索",
+    "ui.find_body_transfer_source": "移動元コンポーネントをブラウザで検索"
+  },
+  "ko": {
+    "timeline.body_transfer_design": "디자인",
+    "timeline.body_transfer_moves": "{bodies}을(를) {from}에서 {to}(으)로 이동",
+    "ui.find_body_transfer_features": "타임라인에서 바디 피처 찾기",
+    "ui.find_body_transfer_source": "브라우저에서 원본 구성 요소 찾기"
+  },
+  "vi": {
+    "timeline.body_transfer_design": "thiết kế",
+    "timeline.body_transfer_moves": "Chuyển {bodies} từ {from} sang {to}",
+    "ui.find_body_transfer_features": "Tìm các tính năng của thân khối trong lịch sử thiết kế",
+    "ui.find_body_transfer_source": "Tìm thành phần nguồn trong cây đối tượng"
+  },
+  "zh": {
+    "timeline.body_transfer_design": "设计",
+    "timeline.body_transfer_moves": "将 {bodies} 从 {from} 移到 {to}",
+    "ui.find_body_transfer_features": "在时间线中查找实体的特征",
+    "ui.find_body_transfer_source": "在浏览器中查找来源组件"
+  }
+}

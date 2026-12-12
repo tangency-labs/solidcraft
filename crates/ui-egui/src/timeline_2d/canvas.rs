@@ -313,12 +313,18 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
     // A mouse wheel reports lines and a touchpad points: both pan by points, as egui's scroll
     // areas do.
     let line_speed = ui.ctx().options(|o| o.input_options.line_scroll_speed);
-    let scroll_delta = ui.input(|i| {
-        i.events.iter().fold(egui::Vec2::ZERO, |sum, e| match e {
-            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, .. } => sum + *delta,
-            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta, .. } => sum + *delta * line_speed,
-            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Page, delta, .. } => sum + *delta * total_rect.height(),
-            _ => sum,
+    let (scroll_delta, wheel_scroll_y) = ui.input(|i| {
+        i.events.iter().fold((egui::Vec2::ZERO, false), |(sum, wheel), e| match e {
+            egui::Event::MouseWheel { unit, delta, source, .. } => {
+                let points = match unit {
+                    egui::MouseWheelUnit::Point => *delta,
+                    egui::MouseWheelUnit::Line => *delta * line_speed,
+                    egui::MouseWheelUnit::Page => *delta * total_rect.height(),
+                };
+                let discrete = super::state::discrete_wheel(*unit, *source);
+                (sum + points, wheel || (discrete && delta.y != 0.0))
+            }
+            _ => (sum, wheel),
         })
     });
     let pointer_in_asm = ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| assembly_rect.is_some_and(|r| r.contains(pos))));
@@ -368,24 +374,12 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
     let content_height = HEADER_TOTAL_HEIGHT + num_tracks as f32 * ROW_HEIGHT + SCROLLBAR_RESERVE_HEIGHT;
     let max_scroll_y = (content_height - total_rect.height()).max(0.0);
     state.scroll_y = state.scroll_y.clamp(0.0, max_scroll_y);
-    if over_timeline {
-        if scroll_delta.y.abs() > 0.0 {
-            if !shift {
-                let target_y = state.scroll_y - scroll_delta.y;
-                if target_y < 0.0 {
-                    state.overscroll_y = target_y * 0.35;
-                    state.scroll_y = 0.0;
-                } else if target_y > max_scroll_y {
-                    state.overscroll_y = (target_y - max_scroll_y) * 0.35;
-                    state.scroll_y = max_scroll_y;
-                } else {
-                    state.scroll_y = target_y;
-                    state.overscroll_y *= 0.85;
-                }
-            }
-        } else {
-            state.overscroll_y *= 0.85;
-        }
+    if over_timeline && !shift && scroll_delta.y != 0.0 {
+        state.scroll_wheel_y(scroll_delta.y, max_scroll_y, wheel_scroll_y);
+    } else {
+        // Decay any continuous-input overscroll even when the pointer leaves
+        // the panel or Shift turns the wheel into horizontal scrolling.
+        state.overscroll_y *= 0.85;
     }
 
     // 5b. Middle-button grab-and-drag pan gesture across entire timeline
@@ -519,6 +513,8 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
     // 8. Paint Multi-Component Dotted Connectors & Action Chips
     let mut action_to_edit: Option<u64> = None;
     let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+    // The suppressed features as the design has them now; rebuilt after a chip's command runs.
+    let mut suppressed_ids = DependencyGraph::suppressed_ids(&app.session.doc);
 
     for (col_idx, col) in visual_columns.iter().enumerate() {
         if !m_is_open {
@@ -632,7 +628,7 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                             }
                         }
 
-                        let is_suppressed = dep_graph.is_suppressed(&app.session.doc, fid);
+                        let is_suppressed = dep_graph.is_suppressed_in(&suppressed_ids, fid);
 
                         // Attach rich hover tooltip showing action name, kind, status
                         let resp = if state.drag.is_none() {
@@ -765,6 +761,8 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                                     }
                                     _ => {}
                                 }
+                                // The command may have changed the design already: the next chips read it as it is.
+                                suppressed_ids = DependencyGraph::suppressed_ids(&app.session.doc);
                             }
                         }
                     }
@@ -1152,7 +1150,7 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
             keep_other_selection = true;
             state.toggle_selection(fid);
         } else if !modifiers.any() && crate::browser::pick_sketch_into_dialog(app, fid) {
-            // Extrude, Revolve or Emboss took every profile of the sketch (#6106).
+            // The open form took every profile of the sketch (#6106, #7381).
         } else {
             // A plain click selects the feature alone, as in the 1D timeline.
             app.tree.picked_joints.clear();

@@ -10,10 +10,10 @@
 use std::f64::consts::{PI, TAU};
 
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::joints::JointKind;
 use solidcraft_dynamics as dyn_;
 use solidcraft_dynamics::{Anchor, Coord, Drive, Force, Model, Profile};
+use solidcraft_kernel::api::record::Vec3;
 
 use super::{CMD, Mapping, Placed, arr};
 use crate::cmd::joints::{joint_id, occurrence_id};

@@ -1,8 +1,8 @@
 //! A tightly framed, view-aligned union of the projected body meshes.
 
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 use super::CommandSpec;
 use crate::params::bad;

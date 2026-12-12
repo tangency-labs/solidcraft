@@ -71,10 +71,6 @@ macro_rules! sketch_preferences {
             /// sketches have always had, up to 200000, so a dense SVG or DXF drawing fits in one sketch.
             max_sketch_points: usize = solidcraft_engine::sketch::limits::DEFAULT_POINTS, PAGE_SKETCH,
                 accept(solidcraft_engine::sketch::limits::DEFAULT_POINTS..=solidcraft_engine::sketch::limits::CEILING_POINTS);
-            /// Web app Pencil mode: pen taps toggle items and a pen double-tap takes the whole body or
-            /// sketch; finger touches in the view only navigate, and a finger double-tap on a flat face
-            /// starts a sketch on it. Off (the default): pens and fingers act as the mouse does.
-            pencil_mode: bool = false, PAGE_SKETCH;
             /// Prefer movable sketch points on exact selection ties; off keeps point insertion order.
             prefer_free_sketch_points: bool = true, PAGE_SKETCH;
             /// Open Project's options before picking; off restores its previous direct-pick workflow.
@@ -152,6 +148,10 @@ macro_rules! sketch_preferences {
             /// A sketch's icon in History and the browser takes the colour of its solve state, and its
             /// tooltip names the state (#7245). Off: every sketch has the same icon, as before.
             sketch_state_icons: bool = true, PAGE_SKETCH;
+            /// A sketch's name in the Browser and History follows a mark of its solve state: `(-)`
+            /// while it is under constrained, `(+)` while its constraints conflict. Off (the
+            /// default): names alone.
+            sketch_state_marks: bool = false, PAGE_SKETCH;
             /// Temporary horizontal/vertical guides from hovered centres and edge midpoints.
             sketch_tracking_guides: bool = true, PAGE_SKETCH;
             /// While a drawing tool waits for a point, hovered sketch points (ends, corners, free

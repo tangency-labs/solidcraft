@@ -117,22 +117,6 @@ pub(crate) fn check_open(app: &mut SolveApp, request: Request) -> Option<Request
     }
 }
 
-/// Save to the design's own file, unless it was opened read-only (Save As instead) or something
-/// else changed the file since it was opened or saved (ask first). `false`: Save As or the
-/// question is under way instead.
-pub(crate) fn check_save(app: &mut SolveApp) -> bool {
-    if app.session.read_only {
-        app.set_status(tr!("document.read_only_save"), false);
-        crate::toolbar::save_copy(app);
-        return false;
-    }
-    if app.session.disk_changed() {
-        app.disk_prompt = true;
-        return false;
-    }
-    true
-}
-
 /// The file name a prompt names.
 fn file_name(path: &str) -> String {
     std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string())

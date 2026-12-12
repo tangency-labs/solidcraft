@@ -5,11 +5,11 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)] // test
 
 use goldens::flat;
-use step_export::{import, Limits};
+use solidcore_step_export::{import, Limits};
 
 #[test]
 fn flat_encoding_of_the_hand_written_file() {
-    let text = include_str!("../../step-export/src/tetra_disk.stp");
+    let text = include_str!("../../solidcore-step-export/src/tetra_disk.stp");
     let m = import(text.as_bytes(), &Limits::default()).unwrap();
     let t = &m.bodies[0];
     // The flat encoding starts with its header and covers every vertex.

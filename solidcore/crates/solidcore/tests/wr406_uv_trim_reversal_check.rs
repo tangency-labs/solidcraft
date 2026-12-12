@@ -11,7 +11,7 @@
 //! the turn on the face's surface is square.
 //!
 //! Measured outcomes are recorded in
-//! `plan/upstream-issues/WR-406--addendum-2026-11-02-public-check-measured.md`.
+//! `WR-406`.
 
 #![allow(
     clippy::unwrap_used,

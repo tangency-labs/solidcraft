@@ -644,9 +644,14 @@ mod native {
         }
         impl Source {
             fn context(s: &solidcraft_engine::Session) -> Value {
+                let cam = |c: solidcraft_viewport::Camera| {
+                    let solidcraft_viewport::Camera { target, yaw, pitch, roll, distance, fov, up, frame } = c;
+                    (up, frame, [target.x, target.y, target.z, yaw, pitch, roll, distance, fov].map(f64::to_bits))
+                };
                 json!({"visibility":s.visibility,"sketch":s.active_sketch,"feature_sketch":s.feature_edit_sketch,
                     "component":s.active_component,"occurrence":s.active_occurrence_path,
-                    "camera":s.camera.map(|c|(c.up,[c.target.x,c.target.y,c.target.z,c.yaw,c.pitch,c.roll,c.distance,c.fov].map(f64::to_bits)))})
+                    "camera":s.camera.map(cam),
+                    "render_camera":s.render_camera.map(cam)})
             }
             fn new(s: &solidcraft_engine::Session) -> Self {
                 Self {
@@ -1262,7 +1267,7 @@ mod native {
             }
         };
         let result = (|| -> Result<Option<Value>, String> {
-            let scope = crate::control::request_scope(app, &req.params)?.or_else(solidcraft_engine::io::vfs::current_scope);
+            let scope = crate::control::request_scope_for_control(&app.session, &req)?.or_else(solidcraft_engine::io::vfs::current_scope);
             let level = echo.unwrap_or(app.session.param_check);
             let warnings: Vec<_> = solidcraft_engine::schema::issues("render.cancel", &params).into_iter().map(|i| i.message).collect();
             if level == ParamCheck::Strict
@@ -1322,11 +1327,19 @@ mod native {
                         return None;
                     }
                 };
-                if let Err(error) = crate::control::request_scope(app, &req.params) {
+                if let Err(error) = crate::control::request_scope_for_control(&app.session, &req) {
                     let _ = req.reply.send(json!({"ok":false,"error":error}));
                     return None;
                 }
-                let mut value = json!({"ok":false,"error":"native render preparation must be sent as an individual engine.execute request"});
+                // `not run:` is how an app reply says it ran nothing for the request, and a caller
+                // that reads it must not report the call as one that may have run
+                // (solidcraft_control::NOT_RUN, #23754). Without it the MCP server answered "it may
+                // have run: inspect the design before sending it again" for a batch whose render
+                // step never reached the render host at all, and whose design is unchanged.
+                let mut value = json!({
+                    "ok": false,
+                    "error": format!("{} native render preparation must be sent as an individual engine.execute request", solidcraft_control::NOT_RUN)
+                });
                 if let Some(level) = echo {
                     value["param_check"] = json!(level.name());
                 }
@@ -1363,7 +1376,7 @@ mod native {
                 return None;
             }
         };
-        let scope = match crate::control::request_scope(app, &req.params) {
+        let scope = match crate::control::request_scope_for_control(&app.session, &req) {
             Ok(scope) => scope.or_else(solidcraft_engine::io::vfs::current_scope),
             Err(error) => {
                 let _ = req.reply.send(json!({"ok":false,"error":error}));

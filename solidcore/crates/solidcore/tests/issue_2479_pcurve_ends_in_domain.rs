@@ -6,7 +6,7 @@
 //! loops; the cases are the operations whose out-of-domain ends were all made there.
 //! The filleted box bottom is surveyed, not asserted: one of its round's trims ends an ulp
 //! past `u = 1` from the fillet's own trim
-//! (`plan/findings/blend.fillet_executive--box-bottom-round-trim-ends-an-ulp-past-its-domain.md`).
+//! (finding `blend.fillet_executive--box-bottom-round-trim-ends-an-ulp-past-its-domain`).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -132,7 +132,7 @@ const CASES: &[Case] = &[
 /// box bottom's rounds (cross-section 1) at `u = 1`, which the face shrink keeps since it
 /// keeps a trim that keeps the surface's map (WR-700; it removed and projected
 /// them again before; recorded in
-/// `plan/findings/blend.fillet_executive--box-bottom-round-trim-ends-an-ulp-past-its-domain.md`).
+/// finding `blend.fillet_executive--box-bottom-round-trim-ends-an-ulp-past-its-domain`).
 /// That code is being replaced by the generic blend (AGENTS.md §4b), so they are surveyed,
 /// not asserted.
 const SURVEY_ONLY: &[Case] = &[

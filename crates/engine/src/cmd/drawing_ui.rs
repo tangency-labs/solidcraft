@@ -7,8 +7,8 @@
 
 use super::CommandSpec;
 
-/// Original Drawing artwork, tracked for owner review.
-pub const PENDING_ICONS: &[(&str, &str)] = &[
+/// Original Drawing artwork, tracked for owner review independently of command implementation.
+pub const ICONS: &[(&str, &str)] = &[
     ("drawing.annotations.align", "drawing_align_annotations"),
     ("drawing.annotations.space", "drawing_space_annotations"),
     ("drawing.balloon", "drawing_balloon"),
@@ -55,8 +55,15 @@ pub const PENDING_ICONS: &[(&str, &str)] = &[
     ("drawing.weld", "drawing_weld"),
 ];
 
+/// The Drawing artwork remains discoverable when a command becomes implemented.
+pub fn icon(id: &str) -> Option<&'static str> {
+    ICONS.iter().find(|(command, _)| *command == id).map(|(_, icon)| *icon)
+}
+
+/// Artwork for an entry in this metadata-only command table. Such entries must stay planned;
+/// executable commands own their specification elsewhere.
 pub fn pending_icon(id: &str) -> Option<&'static str> {
-    PENDING_ICONS.iter().find(|(command, _)| *command == id).map(|(_, icon)| *icon)
+    if COMMANDS.iter().any(|command| command.id == id) { icon(id) } else { None }
 }
 
 pub static COMMANDS: &[CommandSpec] = &[
@@ -72,7 +79,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     planned!("drawing.hole_callout.planned", "Hole Callout", "4896").at("DRAWING ANNOTATE", "MEASURE").icon("drawing_hole_callout"),
     planned!("drawing.note", "Drawing Note", "4896").at("DRAWING ANNOTATE", "NOTES").icon("drawing_note"),
     planned!("drawing.leader", "Leader Note", "4896").at("DRAWING ANNOTATE", "NOTES").icon("drawing_leader"),
-    planned!("drawing.datum", "Datum", "4896").icon("drawing_datum"),
+    planned!("drawing.datum", "Datum Feature", "26059").at("DRAWING ANNOTATE", "GD&T").icon("drawing_datum"),
     planned!("drawing.centre_mark", "Center Mark", "4896").at("DRAWING ANNOTATE", "SYMBOLS").icon("drawing_centre_mark"),
     planned!("drawing.annotations.align", "Align Annotations", "4896").at("DRAWING ANNOTATE", "ARRANGE").icon("drawing_align_annotations"),
     planned!("drawing.annotations.space", "Space Annotations", "4896").at("DRAWING ANNOTATE", "ARRANGE").icon("drawing_space_annotations"),
@@ -82,7 +89,6 @@ pub static COMMANDS: &[CommandSpec] = &[
     planned!("drawing.update.planned", "Update Drawing", "4892").at("DRAWING REVIEW", "CHANGES").icon("drawing_update"),
     planned!("drawing.check.planned", "Check Drawing", "4894").at("DRAWING REVIEW", "CHANGES").icon("drawing_check"),
     planned!("drawing.revision", "Add Drawing Revision", "4894").at("DRAWING REVIEW", "REVISION").icon("drawing_revision"),
-    planned!("drawing.view.break", "Break View", "7578").at("DRAWING LAYOUT", "VIEWS").icon("drawing_view_break"),
     planned!("drawing.view.auxiliary.planned", "Auxiliary View", "13044").at("DRAWING LAYOUT", "VIEWS").icon("drawing_view_auxiliary"),
     planned!("drawing.view.pictorial", "Pictorial View", "13044").at("DRAWING LAYOUT", "VIEWS").icon("drawing_view_pictorial"),
     planned!("drawing.view.draft", "Draft View", "4894").at("DRAWING LAYOUT", "VIEWS").icon("drawing_view_draft"),
@@ -95,7 +101,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     planned!("drawing.dimension.chain", "Chain", "4896").at("DRAWING ANNOTATE", "MEASURE").icon("drawing_dimension_chain"),
     planned!("drawing.dimension.suggest", "Suggest", "4896").at("DRAWING ANNOTATE", "MEASURE").icon("drawing_dimension_suggest"),
     planned!("drawing.note.chamfer", "Chamfer Note", "13028").at("DRAWING ANNOTATE", "NOTES").icon("drawing_chamfer_note"),
-    planned!("drawing.gdt", "GD&T", "7257").at("DRAWING ANNOTATE", "SYMBOLS").icon("drawing_gdt"),
+    planned!("drawing.gdt", "Feature Control Frame", "26059").at("DRAWING ANNOTATE", "GD&T").icon("drawing_gdt"),
     planned!("drawing.surface_texture", "Surface Texture", "7258").at("DRAWING ANNOTATE", "SYMBOLS").icon("drawing_surface_texture"),
     planned!("drawing.weld", "Weld", "7259").at("DRAWING ANNOTATE", "SYMBOLS").icon("drawing_weld"),
     planned!("drawing.dimension.tidy", "Tidy", "4896").at("DRAWING ANNOTATE", "ARRANGE").icon("drawing_dimension_tidy"),

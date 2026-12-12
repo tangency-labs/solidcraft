@@ -1,0 +1,160 @@
+[
+  {
+    "call": {
+      "command": "sketch.constraint.tangent",
+      "params": {
+        "a": {
+          "edge": [
+            "$V",
+            0,
+            0
+          ]
+        },
+        "b": "c1"
+      }
+    },
+    "field": ".a<SketchOperand>.edge",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 2.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.constraint.tangent): invalid parameters for `sketch.constraint.tangent`: cannot project {\"edge\":[\"0.25 in\",0,0]}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "base": [
+            "8 in",
+            0,
+            0
+          ],
+          "height": "4 in",
+          "radius": "1 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.circle.center",
+        "params": {
+          "center": [
+            "1 in",
+            "1 in"
+          ],
+          "id": "c1",
+          "radius": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.constraint.tangent",
+      "params": {
+        "a": {
+          "vertex": [
+            "$V",
+            0,
+            0
+          ]
+        },
+        "b": "c1"
+      }
+    },
+    "field": ".a<SketchOperand>.vertex",
+    "note": "the projected vertex is a point (p1), and this constraint wants a curve (or a curve end); a vertex operand cannot be exercised in a valid call",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (sketch.constraint.tangent): invalid parameters for `sketch.constraint.tangent`: cannot project {\"vertex\":[\"0.25 in\",0,0]}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "base": [
+            "8 in",
+            0,
+            0
+          ],
+          "height": "4 in",
+          "radius": "1 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.circle.center",
+        "params": {
+          "center": [
+            "1 in",
+            "1 in"
+          ],
+          "id": "c1",
+          "radius": "0.5 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcore_record::{Seg2, Vec3};
+use cad_values::{Seg2, Vec3};
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{Document, FeatureKind as DocKind, ModelState, Operation as DocOperation, SolvedSketch, plain};
 use solidcraft_geom::prelude::*;
@@ -59,6 +59,11 @@ fn point(v: Vec3) -> Point {
     Point([v.x + 0.0, v.y + 0.0, v.z + 0.0])
 }
 
+/// A sketch point, -0 written as 0 as every snapshot number is.
+fn point2(v: cad_values::Vec2) -> Point2 {
+    Point2([v.x + 0.0, v.y + 0.0])
+}
+
 fn direction(v: Vec3) -> Option<Direction> {
     Direction::new([v.x, v.y, v.z])
 }
@@ -69,7 +74,7 @@ fn names(bodies: &[String]) -> Vec<BodyName> {
 
 fn curves(segs: &[Seg2]) -> Vec<SketchCurve> {
     // A loop of arcs about one centre and radius that turns a full circle is a circle.
-    let arcs: Vec<(solidcore_record::Vec2, f64, f64)> =
+    let arcs: Vec<(cad_values::Vec2, f64, f64)> =
         segs.iter().filter_map(|s| if let Seg2::Arc { center, radius, sweep, .. } = s { Some((*center, *radius, *sweep)) } else { None }).collect();
     if let Some(&(c0, r0, _)) = arcs.first()
         && arcs.len() == segs.len()
@@ -77,14 +82,14 @@ fn curves(segs: &[Seg2]) -> Vec<SketchCurve> {
         let same = arcs.iter().all(|(c, r, _)| (c.x - c0.x).abs() < SAME_ARC && (c.y - c0.y).abs() < SAME_ARC && (r - r0).abs() < SAME_ARC);
         let turn: f64 = arcs.iter().map(|a| a.2).sum();
         if same && (turn.abs() - std::f64::consts::TAU).abs() < FULL_TURN {
-            return vec![SketchCurve::Circle { center: Point2([c0.x, c0.y]), radius: Mm(r0) }];
+            return vec![SketchCurve::Circle { center: point2(c0), radius: Mm(r0) }];
         }
     }
     segs.iter()
         .map(|s| match s {
-            Seg2::Line { a, b } => SketchCurve::Line { a: Point2([a.x, a.y]), b: Point2([b.x, b.y]) },
+            Seg2::Line { a, b } => SketchCurve::Line { a: point2(*a), b: point2(*b) },
             Seg2::Arc { center, radius, start, sweep } => {
-                SketchCurve::Arc { center: Point2([center.x, center.y]), radius: Mm(*radius), start: Radians(*start), sweep: Radians(*sweep) }
+                SketchCurve::Arc { center: point2(*center), radius: Mm(*radius), start: Radians(*start + 0.0), sweep: Radians(*sweep + 0.0) }
             }
             _ => SketchCurve::Other,
         })
@@ -220,10 +225,10 @@ pub(crate) fn features(doc: &Document, state: &ModelState, bodies: &[Body]) -> V
                     FeatureKind::Shell { bodies: body.iter().map(|b| BodyName(b.to_string())).collect(), thickness: length("Thickness") }
                 }
                 DocKind::Split { body, .. } => FeatureKind::Split { body: BodyName(body.to_string()) },
-                DocKind::Pattern { pattern, bodies: copied, .. } => FeatureKind::Pattern {
+                DocKind::Pattern { bodies: copied, .. } => FeatureKind::Pattern {
                     bodies: names(&plain(copied)),
                     // SolidCraft's matrices are column-major (`m[3]` the translation).
-                    transforms: solidcraft_doc::pattern_matrices(doc, state, pattern)
+                    transforms: solidcraft_doc::feature_pattern_matrices(doc, state, f)
                         .map(|ms| ms.into_iter().filter(|m| *m != solidcraft_doc::IDENTITY).map(|m| Transform(transpose(m))).collect())
                         .unwrap_or_default(),
                 },
@@ -261,7 +266,7 @@ pub(crate) fn features(doc: &Document, state: &ModelState, bodies: &[Body]) -> V
 }
 
 fn transpose(m: [[f64; 4]; 4]) -> [[f64; 4]; 4] {
-    std::array::from_fn(|i| std::array::from_fn(|j| m[j][i]))
+    std::array::from_fn(|i| std::array::from_fn(|j| m[j][i] + 0.0))
 }
 
 /// The reflection in the plane through `o` with normal `n`: x' = x − 2 ((x − o)·n) n.
@@ -276,7 +281,8 @@ fn mirror(o: Vec3, n: Vec3) -> Option<Transform> {
         }
         row[3] = d * n[i];
     }
-    Some(Transform(m))
+    // A plane through the origin with a negative normal component gives a translation of -0.
+    Some(Transform(m.map(|row| row.map(|c| c + 0.0))))
 }
 
 #[cfg(test)]

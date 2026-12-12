@@ -1,0 +1,20 @@
+{
+  "en": {
+    "ui.model_gdt.edit": "Edit"
+  },
+  "ar": {
+    "ui.model_gdt.edit": "تحرير"
+  },
+  "he": {
+    "ui.model_gdt.edit": "עריכה"
+  },
+  "ja": {
+    "ui.model_gdt.edit": "編集"
+  },
+  "vi": {
+    "ui.model_gdt.edit": "Chỉnh sửa"
+  },
+  "zh": {
+    "ui.model_gdt.edit": "编辑"
+  }
+}

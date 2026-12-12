@@ -829,7 +829,7 @@ fn d_prism_corner_room_is_measured_along_its_edges() {
 /// its radii alone: before, from about 4e3 out, it was refused as "where the rails ... cross
 /// on its curved faces cannot be found". At 1e3 and 2e3 it builds. Farther out the fillet
 /// fails later, as it does without the curved Setback
-/// (`plan/findings/blend.fillet_executive--d-prism-rounds-fail-far-from-the-origin.md`).
+/// (finding `blend.fillet_executive--d-prism-rounds-fail-far-from-the-origin`).
 #[test]
 fn d_prism_corner_far_from_the_origin_is_a_setback() {
     for o in [1.0e3, 2.0e3, 4.0e3, -4.0e3, 1.0e4] {

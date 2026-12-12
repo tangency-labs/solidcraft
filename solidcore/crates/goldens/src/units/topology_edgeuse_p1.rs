@@ -37,7 +37,7 @@ use solidcore::nurbs::crv_basic::Curve;
 use solidcore::nurbs::math::{CPoint, NOW, NOZ};
 use solidcore::nurbs::srf_basic::Surface as NlSurface;
 use solidcore::surface::plane::Plane;
-use solidcore::surface::surface::p2::DropCurveFail;
+use solidcore::surface::surface::p2::{DropCurveFail, DropOutcome};
 use solidcore::surface::surface::Surface;
 use solidcore::topology::edgeuse::p1 as eu1;
 use solidcore::topology::{
@@ -827,7 +827,7 @@ fn eu_state(k: &Kernel, b: &Brep, eu: Option<EdgeuseId>, out: &mut Vec<f64>) -> 
     // the curve's owner, as the shim's `g.find(6, uv->GetOwner())`
     out.push(crate::own_builder::uv_owner_index(b, eu, None));
     match r.drop_curve_fail.as_deref() {
-        Some(f) => out.extend([1.0, f64::from(f.fail_status), flag(f.brep.is_some())]),
+        Some(f) => out.extend([1.0, f64::from(f.outcome.status()), flag(f.brep.is_some())]),
         None => out.extend([0.0, 0.0, 0.0]),
     }
     match r.vertexuse {
@@ -1007,7 +1007,7 @@ fn run_rust_brep(k: &Kernel, b: &mut Brep, op: &OpIn) -> Result<Output, Fail> {
                 Err(x) => return Err(x.into()),
             };
             let mut arg_fail = fail.map(|s| DropCurveFail::<ObjectHandle> {
-                fail_status: s as i32,
+                outcome: DropOutcome::from_status(s as i32),
                 ..DropCurveFail::default()
             });
             let new_curve = match curve {
@@ -1276,8 +1276,7 @@ fn run_rust_geom(k: &Kernel, op: &OpIn) -> Result<Output, Fail> {
 // ---- generation -------------------------------------------------------------------------
 
 /// The upstream `.smb` files used (all B-spline geometry).
-/// (`SmallBox.smp` and `Platform.smp` crash upstream's `SmBrep::ReadFromFile`; see
-/// `plan/findings.md`.)
+/// (`SmallBox.smp` and `Platform.smp` crash upstream's `SmBrep::ReadFromFile`.)
 pub(crate) const FILES: [&str; 15] = [
     "Mouse.smb",
     "Endcap.smb",

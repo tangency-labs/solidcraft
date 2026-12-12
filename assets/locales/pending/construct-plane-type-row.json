@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "ui.construct_auto.asked": "مختار في النوع. الاختيارات تملأ صفوفه، والنوع يغيّره.",
+    "ui.construct_auto.automatic": "تلقائي"
+  },
+  "en": {
+    "ui.construct_auto.asked": "Chosen in Type. Picks fill its rows; Type changes it.",
+    "ui.construct_auto.automatic": "Automatic"
+  },
+  "he": {
+    "ui.construct_auto.asked": "נבחר בסוג. הבחירות ממלאות את השורות שלו; הסוג משנה אותו.",
+    "ui.construct_auto.automatic": "אוטומטי"
+  },
+  "ja": {
+    "ui.construct_auto.asked": "タイプで選択済み。選択した参照がその行に入り、タイプで変更できます。",
+    "ui.construct_auto.automatic": "自動"
+  },
+  "vi": {
+    "ui.construct_auto.asked": "Đã chọn ở Kiểu. Các lựa chọn điền vào các hàng của nó; Kiểu sẽ đổi phương pháp.",
+    "ui.construct_auto.automatic": "Tự động"
+  },
+  "zh": {
+    "ui.construct_auto.asked": "已在类型中选定。所选对象填入其各行；在类型中可更改。",
+    "ui.construct_auto.automatic": "自动"
+  }
+}

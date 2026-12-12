@@ -1,0 +1,413 @@
+[
+  {
+    "call": {
+      "command": "solid.split_body",
+      "params": {
+        "body": "A",
+        "plane": {
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "origin": [
+            "$V",
+            0,
+            0
+          ]
+        }
+      }
+    },
+    "field": ".plane<Plane>.origin",
+    "note": "reads the min along the axis of the first piece in inspect.measure (the upper piece) = the plane's position",
+    "read": {
+      "path": "bodies.0.bbox.min.0",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.split_body",
+      "params": {
+        "body": "A",
+        "plane": {
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "origin": {
+            "x": "$V",
+            "y": 0,
+            "z": 0
+          }
+        }
+      }
+    },
+    "field": ".plane<Plane>.origin<PointExpr3>.x",
+    "note": "reads the min along the axis of the first piece in inspect.measure (the upper piece) = the plane's position",
+    "read": {
+      "path": "bodies.0.bbox.min.0",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.split_body",
+      "params": {
+        "body": "A",
+        "plane": {
+          "normal": [
+            0,
+            1,
+            0
+          ],
+          "origin": {
+            "x": 0,
+            "y": "$V",
+            "z": 0
+          }
+        }
+      }
+    },
+    "field": ".plane<Plane>.origin<PointExpr3>.y",
+    "note": "reads the min along the axis of the first piece in inspect.measure (the upper piece) = the plane's position",
+    "read": {
+      "path": "bodies.0.bbox.min.1",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.split_body",
+      "params": {
+        "body": "A",
+        "plane": {
+          "normal": [
+            0,
+            0,
+            1
+          ],
+          "origin": {
+            "x": 0,
+            "y": 0,
+            "z": "$V"
+          }
+        }
+      }
+    },
+    "field": ".plane<Plane>.origin<PointExpr3>.z",
+    "note": "reads the min along the axis of the first piece in inspect.measure (the upper piece) = the plane's position",
+    "read": {
+      "path": "bodies.0.bbox.min.2",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.split_body",
+      "params": {
+        "body": "A",
+        "plane": {
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "origin": [
+            "$V",
+            0,
+            0
+          ]
+        }
+      }
+    },
+    "field": ".plane<Plane>.origin<PointExpr3>[]",
+    "note": "reads the min along the axis of the first piece in inspect.measure (the upper piece) = the plane's position",
+    "read": {
+      "path": "bodies.0.bbox.min.0",
+      "query": {
+        "command": "inspect.measure",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.split_body",
+      "params": {
+        "body": "A",
+        "tool": {
+          "body": "T",
+          "point": [
+            12.7,
+            25,
+            "$V"
+          ]
+        }
+      }
+    },
+    "field": ".tool<ToolFace>.point",
+    "note": "a pick on the tool body's x = 12.7 mm face; reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 45.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.split_body): invalid parameters for `solid.split_body`: `tool.point` must be [x, y, z] on the tool face"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "T",
+          "corner": [
+            12.7,
+            -10,
+            -10
+          ],
+          "height": "45 mm",
+          "length": "1 in",
+          "width": "80 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.split_body",
+      "params": {
+        "body": "A",
+        "tool": {
+          "body": "T",
+          "point": [
+            12.7,
+            25,
+            12
+          ]
+        },
+        "tool_faces": [
+          [
+            25,
+            -10,
+            "$V"
+          ]
+        ],
+        "tool_sheet": "faces"
+      }
+    },
+    "field": ".tool_faces[]",
+    "note": "a pick on the tool body's y = -10 mm face (joined to the cutting x face); reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 45.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.split_body): invalid parameters for `solid.split_body`: `tool_faces` must be a list of points [x, y, z]"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "T",
+          "corner": [
+            12.7,
+            -10,
+            -10
+          ],
+          "height": "45 mm",
+          "length": "1 in",
+          "width": "80 mm"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

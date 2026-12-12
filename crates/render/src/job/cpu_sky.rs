@@ -3,8 +3,8 @@
 //! same row centre directly: no generated image, HDR quantization or hidden cache.
 use super::{ErrorCode, JobError, Result};
 use crate::lighting::environment::SkyGradient;
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

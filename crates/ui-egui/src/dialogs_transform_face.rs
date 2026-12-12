@@ -234,8 +234,7 @@ impl DragStart {
                         *custom_axis = dir.map(|v| v.to_string());
                     }
                 }
-                let degrees = result.to_degrees();
-                *angle = if degrees.is_finite() { format!("{degrees} deg") } else { format!("{result} rad") };
+                *angle = if result.to_degrees().is_finite() { crate::dialogs_move::deg(result) } else { format!("{result} rad") };
             }
             _ => {}
         }

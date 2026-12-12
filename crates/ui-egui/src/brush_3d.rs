@@ -4,9 +4,9 @@ use std::{
     sync::Arc,
 };
 
+use cad_values::{Plane, Vec3};
 use egui::{Color32, Event, PointerButton, Pos2, Response, Shape, Stroke, Ui};
 use serde_json::{Value, json};
-use solidcore_record::{Plane, Vec3};
 use solidcraft_engine::schema::sketch_3d::CopiedInk;
 use solidcraft_engine::sketch::MAX_FIT_POINTS;
 use solidcraft_engine::{
@@ -182,6 +182,15 @@ pub(crate) fn palette(app: &mut SolveApp, ui: &mut Ui) {
     }
 }
 
+const INK_SWATCHES: [(&str, [u8; 3]); 6] = [
+    ("sketch.brush_3d.white", [255, 255, 255]),
+    ("sketch.brush_3d.black", [0, 0, 0]),
+    ("color.red", [235, 64, 65]),
+    ("sketch.brush_3d.yellow", [245, 203, 45]),
+    ("color.green", [47, 175, 92]),
+    ("color.blue", [59, 130, 246]),
+];
+
 fn color_picker(ui: &mut Ui, shown: Option<[u8; 3]>, mode: Mode, show_eraser: bool) -> Option<PaletteChoice> {
     let mut choice = None;
     ui.label(solidcraft_ui_text::tr_by_id("Colour"));
@@ -194,14 +203,7 @@ fn color_picker(ui: &mut Ui, shown: Option<[u8; 3]>, mode: Mode, show_eraser: bo
     let mut rgb = [color.r(), color.g(), color.b()];
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = spacing;
-        for (id, swatch) in [
-            ("sketch.brush_3d.white", [255, 255, 255]),
-            ("sketch.brush_3d.black", [0, 0, 0]),
-            ("color.red", [235, 64, 65]),
-            ("sketch.brush_3d.yellow", [245, 203, 45]),
-            ("color.green", [47, 175, 92]),
-            ("color.blue", [59, 130, 246]),
-        ] {
+        for (id, swatch) in INK_SWATCHES {
             let name = solidcraft_ui_text::tr_by_id(id);
             let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
             let selected = mode == Mode::Draw && rgb == swatch;
@@ -999,22 +1001,55 @@ impl EditStroke {
         })
     }
 
-    pub(crate) fn show(&mut self, app: &SolveApp, ui: &mut Ui) {
+    pub(crate) fn fields(&mut self, app: &SolveApp, host: &mut impl crate::dialogs::tool_body::ToolBody) {
+        use crate::tool_form::{Accessory, Content, Control, Field, Swatch};
         let mut width = self.diameter.unwrap_or(self.initial_width);
         let range = width_range(app);
         let range = range.start().min(*self.width_range.start())..=range.end().max(*self.width_range.end());
-        if width_slider(ui, &mut width, range) {
+        let mut width_changed = false;
+        host.show([Field::control(
+            "ink_width",
+            Control::Slider { label: "ui.width", value: &mut width, range, logarithmic: true, format: width_label, changed: &mut width_changed },
+        )]);
+        if width_changed {
             self.diameter = Some(width);
         }
-        let mode = if self.picking_color { Mode::PickColor } else { Mode::Draw };
-        match color_picker(ui, self.color.or(self.initial_color), mode, false) {
-            Some(PaletteChoice::Color(color)) => {
-                self.color = Some(color);
-                self.picking_color = false;
-            }
-            Some(PaletteChoice::Mode(mode)) => self.picking_color = mode == Mode::PickColor,
-            None => {}
+        let color = ink_color(self.color.or(self.initial_color));
+        let mut rgb = [color.r(), color.g(), color.b()];
+        let before = rgb;
+        let mut chosen = None;
+        let mut dragged = None;
+        let mut picking = self.picking_color;
+        let mut custom_color = false;
+        let items = INK_SWATCHES
+            .iter()
+            .map(|(key, [r, g, b])| Swatch {
+                key: (*key).into(),
+                rgba: [*r, *g, *b, 255],
+                tip: solidcraft_ui_text::tr_by_id(key).into(),
+                enabled: true,
+                selected: !picking && [*r, *g, *b] == before,
+                target: None,
+            })
+            .collect();
+        host.show([
+            Field::content("ink_colour", Content::Caption(solidcraft_ui_text::tr_by_id("Colour"))),
+            Field::accessory("ink_swatches", Accessory::Swatches { items, chosen: &mut chosen, dragged: &mut dragged }),
+            Field::toggle("ink_eyedropper", "sketch.brush_3d.eyedropper", &mut picking),
+            Field::accessory(
+                "ink_custom_colour",
+                Accessory::ColorWheel { rgb: &mut rgb, label: "sketch.brush_3d.custom_color", activated: &mut custom_color },
+            ),
+        ]);
+        if let Some((_, swatch)) = INK_SWATCHES.iter().find(|(key, _)| chosen.as_deref() == Some(*key)) {
+            rgb = *swatch;
+            self.color = Some(rgb);
+            picking = false;
+        } else if before != rgb {
+            self.color = Some(rgb);
+            picking = false;
         }
+        self.picking_color = picking && !custom_color;
     }
 
     pub(crate) fn preview(&self, sketch: u64, wire: &Wire) -> Option<(f64, Option<[u8; 3]>)> {
@@ -1175,9 +1210,10 @@ mod tests {
 
     fn brush_frame(h: &mut Harness, proj: &Proj, events: Vec<Event>) {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(proj.rect), events, ..Default::default() }, |ui| {
+        ctx.run_ui(egui::RawInput { screen_rect: Some(proj.rect), events, ..Default::default() }, |ui| {
             input(&mut h.app, ui, proj, true, false);
-        });
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]

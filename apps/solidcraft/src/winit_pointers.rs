@@ -105,7 +105,9 @@ impl WinitPointers {
                 if matches!(phase, Phase::Up | Phase::Cancel) {
                     self.touches.retain(|t| *t != touch.id);
                 }
-                let mut e = PointerEvent::new(Source::Touch, i64::try_from(touch.id).unwrap_or(i64::MAX), phase, pos, time);
+                // The same bits, so every winit id stays its own (ids past i64::MAX turn negative).
+                let id = i64::from_ne_bytes(touch.id.to_ne_bytes());
+                let mut e = PointerEvent::new(Source::Touch, id, phase, pos, time);
                 e.is_primary = is_primary;
                 e.buttons = u16::from(matches!(phase, Phase::Down | Phase::Move));
                 e.button = matches!(phase, Phase::Down | Phase::Up).then_some(0);
@@ -184,7 +186,7 @@ mod tests {
         p.note(&WindowEvent::Focused(false), 1.0);
         let f = p.take();
         assert_eq!(f.events.len(), 1);
-        assert_eq!(f.events[0].id, i64::MAX);
+        assert_eq!(f.events[0].id, -1, "the id keeps its bits");
         assert_eq!(f.events[0].sample.pressure, None);
         assert!(f.lost);
     }

@@ -2,11 +2,12 @@
 //! face, pick two edges (each distance is measured from the pick), type the distances (one in
 //! the dialog, one in its box on the canvas), OK. The hole sits at those distances; Edit Feature
 //! picks the edges again with their distances, and moving the hole's place measures them again.
-//! A Cylinder standing on a picked face takes reference edges the same way (#6380). A round edge
+//! A Cylinder standing on a picked face takes reference edges the same way (#6380), and so does a
+//! Cone (#24230). A round edge
 //! picked as Reference 1 puts the hole on its centre, moved by Offset X and Y (#18047).
 
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::geom::prelude::*;
@@ -306,7 +307,7 @@ fn a_cylinder_is_placed_by_its_distances_from_two_edges() {
     h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
     h.frames(4);
     let labels: Vec<&str> = h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect();
-    assert_eq!(labels, ["Face", "Reference 1", "Reference 2"]);
+    assert_eq!(labels, ["Face", "Reference 1", "Reference 2", "Target Bodies"]);
     assert!(picked_edge(&h, "Reference 1").is_some_and(|p| p.x.abs() < 1e-6), "{:?}", picked_edge(&h, "Reference 1"));
     assert!(picked_edge(&h, "Reference 2").is_some_and(|p| p.y.abs() < 1e-6), "{:?}", picked_edge(&h, "Reference 2"));
     assert_eq!(cylinder_dialog(&h).0, measured);
@@ -326,7 +327,10 @@ fn a_cylinder_started_first_takes_its_face_then_its_edges() {
     h.step(&json!({"start": "solid.cylinder"})).unwrap();
     h.frames(2);
     let d = h.app.dialog.as_ref().unwrap();
-    let labels: Vec<&str> = d.inputs.iter().map(|i| i.label).collect();
+    // Target Bodies come with the Join the window's operation check chooses for a cylinder over
+    // the plate (#6901). The check runs off the window thread and its answer lands on whichever
+    // frame it is ready, within these two on a loaded machine: they are not what this test is about.
+    let labels: Vec<&str> = d.inputs.iter().map(|i| i.label).filter(|l| *l != "Target Bodies").collect();
     assert_eq!(labels, ["Face", "Reference 1", "Reference 2"]);
     assert!(matches!(d.kind, Kind::Primitive { at: None, .. }), "nothing picked: at the origin");
     let at = screen(&mut h, Vec3::new(30.0, 25.0, 10.0));
@@ -345,6 +349,63 @@ fn a_cylinder_started_first_takes_its_face_then_its_edges() {
     let f = h.app.session.doc.features.last().unwrap();
     let FeatureKind::Cylinder { references, .. } = &f.kind else { panic!("the last feature is a cylinder") };
     assert_eq!(references.len(), 2);
+}
+
+/// The open Cone dialog's reference distances and where it stands.
+fn cone_dialog(h: &Harness) -> ([String; 2], Vec3) {
+    match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Primitive { cmd: "solid.cone", refs, at: Some((p, _)), .. }) => (refs.distance.clone(), *p),
+        other => panic!("the cone dialog is open on a face: {other:?}"),
+    }
+}
+
+/// The Cone as the Cylinder (#24230), with the mouse alone: started with nothing selected, click
+/// the top face, then two edges (each distance measured from the click), OK. Edit Feature picks
+/// the edges again, and a typed distance moves the base.
+#[test]
+fn a_cone_is_placed_by_its_distances_from_two_edges() {
+    let mut h = plate();
+    h.step(&json!({"start": "solid.cone"})).unwrap();
+    h.frames(2);
+    let labels: Vec<&str> = h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect();
+    assert_eq!(labels, ["Face", "Reference 1", "Reference 2", "Target Bodies"]);
+    let at = screen(&mut h, Vec3::new(30.0, 25.0, 10.0));
+    h.step(&json!({"click": at})).unwrap();
+    h.frames(2);
+    let (_, picked) = cone_dialog(&h);
+    assert!(picked.dist(Vec3::new(30.0, 25.0, 10.0)) < 0.5, "it stands where the face was clicked: {picked:?}");
+    let left = screen(&mut h, Vec3::new(0.0, 20.0, 10.0));
+    h.step(&json!({"click": left})).unwrap();
+    let front = screen(&mut h, Vec3::new(25.0, 0.0, 10.0));
+    h.step(&json!({"click": front})).unwrap();
+    h.frames(2);
+    assert!(picked_edge(&h, "Reference 1").is_some_and(|p| p.x.abs() < 1e-6), "{:?}", picked_edge(&h, "Reference 1"));
+    assert!(picked_edge(&h, "Reference 2").is_some_and(|p| p.y.abs() < 1e-6), "{:?}", picked_edge(&h, "Reference 2"));
+    let (measured, _) = cone_dialog(&h);
+    let value = |s: &str| h.app.session.doc.eval(s, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+    assert!((value(&measured[0]) - picked.x).abs() < 1e-3 && (value(&measured[1]) - picked.y).abs() < 1e-3, "{measured:?} from {picked:?}");
+    assert!(h.at(&json!({"handle": "canvas:Distance 1"})).is_ok() && h.at(&json!({"handle": "canvas:Distance 2"})).is_ok());
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    let FeatureKind::Cone { references, .. } = &f.kind else { panic!("the last feature is a cone: {}", f.kind.type_name()) };
+    assert_eq!(references.len(), 2);
+    assert_eq!(f.edge_names.len(), 2);
+    assert!(h.app.session.model.result(f.id).is_some_and(|r| r.error.is_none()));
+
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
+    h.frames(4);
+    let labels: Vec<&str> = h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect();
+    assert_eq!(labels, ["Face", "Reference 1", "Reference 2", "Target Bodies"]);
+    assert!(picked_edge(&h, "Reference 1").is_some_and(|p| p.x.abs() < 1e-6), "{:?}", picked_edge(&h, "Reference 1"));
+    assert!(picked_edge(&h, "Reference 2").is_some_and(|p| p.y.abs() < 1e-6), "{:?}", picked_edge(&h, "Reference 2"));
+    assert_eq!(cone_dialog(&h).0, measured);
+    type_into(&mut h, "dialog:Distance 1", "10 mm");
+    type_into(&mut h, "canvas:Distance 2", "12 mm");
+    assert!(cone_dialog(&h).1.dist(Vec3::new(10.0, 12.0, 10.0)) < 1e-6, "{:?}", cone_dialog(&h).1);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert!(solid_at(&h, Vec3::new(10.0, 12.0, 11.0)) && !solid_at(&h, Vec3::new(picked.x, picked.y, 11.0)), "the edit moved it to (10, 12)");
 }
 
 /// Clicked into, a pick field keeps the keyboard until a click picks something (#10428): a click
@@ -374,13 +435,15 @@ fn a_pick_field_clicked_into_waits_for_its_pick_and_says_what_it_takes() {
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!((d.awaiting_pick, d.pick_refused), (false, None));
 
-    let tips: Vec<_> = crate::hole_refs::cylinder_inputs().iter().map(|i| i.tip).collect();
-    assert_eq!(tips, [Some("dialog.cylinder_face_tip"), Some("dialog.reference_edge_tip"), Some("dialog.reference_edge_tip")]);
+    for (cmd, face) in [("solid.cylinder", "dialog.cylinder_face_tip"), ("solid.cone", "dialog.cone_face_tip")] {
+        let tips: Vec<_> = crate::hole_refs::cylinder_inputs(cmd).iter().map(|i| i.tip).collect();
+        assert_eq!(tips, [Some(face), Some("dialog.reference_edge_tip"), Some("dialog.reference_edge_tip")], "{cmd}");
+    }
     for cmd in ["solid.box", "solid.sphere", "solid.torus"] {
         let tips: Vec<_> = crate::primitive_placement::inputs(cmd).iter().map(|i| i.tip).collect();
         assert_eq!(tips, [Some("dialog.primitive_point_tip")], "{cmd}");
     }
-    for id in ["dialog.cylinder_face_tip", "dialog.reference_edge_tip", "dialog.primitive_point_tip"] {
+    for id in ["dialog.cylinder_face_tip", "dialog.cone_face_tip", "dialog.reference_edge_tip", "dialog.primitive_point_tip"] {
         assert_ne!(solidcraft_ui_text::tr_by_id(id), id, "{id} is in the catalog");
     }
 }
@@ -517,12 +580,16 @@ fn a_round_edge_puts_the_hole_on_its_centre() {
     assert!(picked_edge(&h, "Reference 1").is_some());
     assert_eq!(offsets(&h)[0], "3.00 mm");
     assert!(place(&h).dist(Vec3::new(23.0, 15.0, 15.0)) < 1e-6, "{:?}", place(&h));
-    // The hole moved on its face: the offsets are measured again.
-    if let Some(Sel::Face { point, .. }) = h.app.dialog.as_mut().and_then(|d| d.inputs.first_mut()).and_then(|i| i.items.first_mut()) {
-        *point = Vec3::new(18.0, 19.0, 15.0);
+    // A click on the face moves the hole and measures the offsets again, and so does the next
+    // one: the Face pick stays active, as Reference 2 is hidden.
+    for (p, want) in [(Vec3::new(18.0, 19.0, 15.0), ["-2.00 mm", "4.00 mm"]), (Vec3::new(22.0, 12.0, 15.0), ["2.00 mm", "-3.00 mm"])] {
+        let at = screen(&mut h, p);
+        h.step(&json!({"click": at})).unwrap();
+        h.frames(3);
+        assert_eq!(offsets(&h), want, "a click at {p:?} moves the hole there");
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[d.active].label, "Face", "the next face click moves it again");
     }
-    h.frames(2);
-    assert_eq!(offsets(&h), ["-2.00 mm", "4.00 mm"]);
 }
 
 #[test]

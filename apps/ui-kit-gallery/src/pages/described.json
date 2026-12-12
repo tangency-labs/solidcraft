@@ -1,0 +1,765 @@
+{
+  "module": "demo",
+  "role": "inspector",
+  "instance": {"module": "demo", "instance": 1},
+  "root": {
+    "id": "demo",
+    "kind": {
+      "group": {
+        "purpose": "section",
+        "children": [
+          {"id": "demo/heading", "kind": {"text": {"role": "heading", "text": {"user": "Bracket A"}}}},
+          {
+            "id": "demo/dimensions",
+            "kind": {"readout": {"label": {"msg": {"id": "ui.design_properties.material", "args": {}}}, "value": {"user": "Al 6061"}}}
+          },
+          {
+            "id": "demo/feedback",
+            "kind": {
+              "group": {
+                "purpose": "section",
+                "label": {"msg": {"id": "gallery.described.feedback", "args": {}}},
+                "children": [
+                  {
+                    "id": "demo/feed",
+                    "kind": {
+                      "feed": {
+                        "entries": [
+                          {
+                            "id": "demo/feed/status",
+                            "kind": {
+                              "status_item": {
+                                "label": {"msg": {"id": "ui.sketch_report.status", "args": {}}},
+                                "value": {"msg": {"id": "operations.waiting", "args": {}}},
+                                "severity": "info"
+                              }
+                            }
+                          },
+                          {
+                            "id": "demo/feed/notice",
+                            "kind": {
+                              "notice": {
+                                "severity": "info",
+                                "text": {"msg": {"id": "gallery.described.notice", "args": {}}},
+                                "actions": [],
+                                "lifetime": "persistent"
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  {"id": "demo/progress", "kind": {"progress": {"label": {"msg": {"id": "render.size_preview", "args": {}}}, "fraction": 0.6}}},
+                  {"id": "demo/attention", "kind": {"attention": {"target": "demo/progress", "kind": "pulse"}}},
+                  {
+                    "id": "demo/replay",
+                    "kind": {
+                      "action": {
+                        "label": {"msg": {"id": "gallery.described.replay", "args": {}}},
+                        "action": {"command": {"id": "demo.replay"}},
+                        "availability": "enabled",
+                        "pressed": false
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "demo/navigation",
+            "kind": {
+              "group": {
+                "purpose": "section",
+                "label": {"msg": {"id": "gallery.described.navigation", "args": {}}},
+                "children": [
+                  {
+                    "id": "demo/tabs",
+                    "kind": {
+                      "group": {
+                        "purpose": "tabs",
+                        "label": null,
+                        "children": [
+                          {
+                            "id": "demo/tabs/part",
+                            "kind": {
+                              "group": {
+                                "purpose": "section",
+                                "label": {"msg": {"id": "render.frame_name", "args": {}}},
+                                "children": [{"id": "demo/tabs/part/content", "kind": {"text": {"role": "note", "text": {"user": "Bracket A"}}}}]
+                              }
+                            }
+                          },
+                          {
+                            "id": "demo/tabs/material",
+                            "kind": {
+                              "group": {
+                                "purpose": "section",
+                                "label": {"msg": {"id": "ui.design_properties.material", "args": {}}},
+                                "children": [{"id": "demo/tabs/material/content", "kind": {"text": {"role": "note", "text": {"user": "Al 6061"}}}}]
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "id": "demo/stages",
+                    "kind": {
+                      "group": {
+                        "purpose": "steps",
+                        "label": null,
+                        "children": [
+                          {
+                            "id": "demo/stages/inspect",
+                            "kind": {
+                              "group": {
+                                "purpose": "section",
+                                "label": {"msg": {"id": "ui.inspect", "args": {}}},
+                                "children": [
+                                  {
+                                    "id": "demo/stages/inspect/content",
+                                    "kind": {"text": {"role": "note", "text": {"msg": {"id": "ui.sketch_report.status", "args": {}}}}}
+                                  }
+                                ]
+                              }
+                            }
+                          },
+                          {
+                            "id": "demo/stages/preview",
+                            "kind": {
+                              "group": {
+                                "purpose": "section",
+                                "label": {"msg": {"id": "render.size_preview", "args": {}}},
+                                "children": [
+                                  {
+                                    "id": "demo/stages/preview/content",
+                                    "kind": {"text": {"role": "note", "text": {"msg": {"id": "gallery.described.notice", "args": {}}}}}
+                                  }
+                                ]
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "demo/command_section",
+            "kind": {
+              "group": {
+                "purpose": "section",
+                "label": {"msg": {"id": "gallery.described.command_section", "args": {}}},
+                "children": [
+                  {
+                    "id": "demo/scope",
+                    "kind": {
+                      "focus_scope": {
+                        "children": [
+                          {
+                            "id": "demo/commands",
+                            "kind": {
+                              "action_set": {
+                                "purpose": "plain",
+                                "children": [
+                                  {
+                                    "id": "demo/commands/apply",
+                                    "kind": {
+                                      "action": {
+                                        "label": {"msg": {"id": "ui.apply", "args": {}}},
+                                        "action": {"ui": {"show_help": {"topic": "commands/apply"}}},
+                                        "availability": "enabled",
+                                        "pressed": false,
+                                        "icon": null
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "id": "demo/commands/inspect",
+                                    "kind": {
+                                      "action": {
+                                        "label": {"msg": {"id": "ui.inspect", "args": {}}},
+                                        "action": {"ui": {"show_help": {"topic": "commands/inspect"}}},
+                                        "availability": "enabled",
+                                        "pressed": false,
+                                        "icon": "inspect"
+                                      }
+                                    },
+                                    "hints": {"priority": "overflow"}
+                                  }
+                                ]
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "id": "demo/toolbar",
+                    "kind": {
+                      "group": {
+                        "purpose": "toolbar",
+                        "children": [
+                          {
+                            "id": "demo/menu",
+                            "kind": {
+                              "menu": {
+                                "label": {"msg": {"id": "ui.options", "args": {}}},
+                                "children": [
+                                  {
+                                    "id": "demo/menu/edit",
+                                    "kind": {
+                                      "action": {
+                                        "label": {"msg": {"id": "ui.edit", "args": {}}},
+                                        "action": {"ui": {"show_help": {"topic": "menu/edit"}}},
+                                        "availability": "enabled",
+                                        "pressed": false,
+                                        "icon": null
+                                      }
+                                    }
+                                  }
+                                ]
+                              }
+                            }
+                          },
+                          {
+                            "id": "demo/toolbar/inspect",
+                            "kind": {"action": {
+                              "label": {"msg": {"id": "ui.inspect", "args": {}}}, "icon": "inspect",
+                              "action": {"command": {"id": "demo.inspect"}}, "availability": "enabled", "pressed": false
+                            }}
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "id": "demo/split",
+                    "kind": {
+                      "action_set": {
+                        "purpose": {"split": {"default": "demo/split/apply"}},
+                        "label": {"msg": {"id": "ui.options", "args": {}}},
+                        "children": [
+                          {
+                            "id": "demo/split/apply",
+                            "kind": {
+                              "action": {
+                                "label": {"msg": {"id": "ui.apply", "args": {}}},
+                                "action": {"command": {"id": "demo.apply"}},
+                                "availability": "enabled",
+                                "pressed": false
+                              }
+                            }
+                          },
+                          {
+                            "id": "demo/split/edit",
+                            "kind": {
+                              "action": {
+                                "label": {"msg": {"id": "ui.edit", "args": {}}},
+                                "action": {"command": {"id": "demo.edit"}},
+                                "availability": "enabled",
+                                "pressed": false
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "id": "demo/gallery",
+                    "kind": {
+                      "action_set": {
+                        "purpose": "gallery",
+                        "label": {"msg": {"id": "gallery.described.gallery", "args": {}}},
+                        "children": [
+                          {
+                            "id": "demo/gallery/inspect",
+                            "kind": {
+                              "action": {
+                                "label": {"msg": {"id": "ui.inspect", "args": {}}},
+                                "action": {"command": {"id": "demo.inspect"}},
+                                "availability": "enabled",
+                                "pressed": false,
+                                "icon": "inspect"
+                              }
+                            }
+                          },
+                          {
+                            "id": "demo/gallery/edit",
+                            "kind": {
+                              "action": {
+                                "label": {"msg": {"id": "ui.edit", "args": {}}},
+                                "action": {"command": {"id": "demo.edit"}},
+                                "availability": "enabled",
+                                "pressed": false,
+                                "icon": "edit"
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "id": "demo/exit",
+                    "kind": {
+                      "action_set": {
+                        "purpose": "exit",
+                        "label": null,
+                        "children": [
+                          {
+                            "id": "demo/exit/cancel",
+                            "kind": {
+                              "action": {
+                                "label": {"msg": {"id": "ui.cancel", "args": {}}},
+                                "action": {"command": {"id": "demo.cancel"}},
+                                "availability": "enabled",
+                                "pressed": false
+                              }
+                            }
+                          },
+                          {
+                            "id": "demo/exit/apply",
+                            "kind": {
+                              "action": {
+                                "label": {"msg": {"id": "ui.apply", "args": {}}},
+                                "action": {"command": {"id": "demo.apply"}},
+                                "availability": "enabled",
+                                "pressed": false
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          {"id": "demo/separator", "kind": "separator"},
+          {
+            "id": "demo/fields",
+            "kind": {
+              "group": {
+                "purpose": "section",
+                "label": {"msg": {"id": "gallery.described.fields", "args": {}}},
+                "children": [
+                  {
+                    "id": "demo/preview",
+                    "kind": {
+                      "value": {
+                        "label": {"msg": {"id": "render.size_preview", "args": {}}},
+                        "ty": "bool",
+                        "value": {"bool": true},
+                        "revision": 1,
+                        "availability": "enabled",
+                        "commit": "on_change"
+                      }
+                    }
+                  },
+                  {
+                    "id": "demo/width",
+                    "kind": {
+                      "value": {
+                        "label": {"msg": {"id": "ui.width", "args": {}}},
+                        "ty": {"number": {"unit": "mm", "min": 0, "max": 100, "step": 0.1}},
+                        "value": {"number": 12},
+                        "revision": 1,
+                        "availability": "enabled",
+                        "commit": "on_change"
+                      }
+                    }
+                  },
+                  {
+                    "id": "demo/count",
+                    "kind": {
+                      "value": {
+                        "label": {"msg": {"id": "ui.weld.count", "args": {}}},
+                        "ty": {"integer": {"min": 1, "max": 32}},
+                        "value": {"integer": 3},
+                        "revision": 1,
+                        "availability": "enabled",
+                        "commit": "on_change"
+                      }
+                    }
+                  },
+                  {
+                    "id": "demo/length",
+                    "kind": {
+                      "value": {
+                        "label": {"msg": {"id": "ui.length", "args": {}}},
+                        "ty": "length",
+                        "value": {"length": 24},
+                        "revision": 1,
+                        "availability": "enabled",
+                        "commit": "on_change"
+                      }
+                    }
+                  },
+                  {
+                    "id": "demo/angle",
+                    "kind": {
+                      "value": {
+                        "label": {"msg": {"id": "ui.angle", "args": {}}},
+                        "ty": "angle",
+                        "value": {"angle": 0.5},
+                        "revision": 1,
+                        "availability": "enabled",
+                        "commit": "on_change"
+                      }
+                    }
+                  },
+                  {
+                    "id": "demo/formula",
+                    "kind": {
+                      "value": {
+                        "label": {"msg": {"id": "gallery.described.expression", "args": {}}},
+                        "ty": "expression",
+                        "value": {"expression": "width / 2"},
+                        "revision": 1,
+                        "availability": "enabled",
+                        "commit": "on_change"
+                      }
+                    }
+                  },
+                  {
+                    "id": "demo/name",
+                    "kind": {
+                      "value": {
+                        "label": {"msg": {"id": "render.frame_name", "args": {}}},
+                        "ty": "text",
+                        "value": {"text": "Bracket A"},
+                        "revision": 1,
+                        "availability": "enabled",
+                        "commit": "on_change"
+                      }
+                    }
+                  },
+                  {
+                    "id": "demo/search",
+                    "kind": {
+                      "value": {
+                        "label": {"msg": {"id": "parts_library.search", "args": {}}},
+                        "ty": "search",
+                        "value": {"search": "Bracket"},
+                        "revision": 1,
+                        "availability": "enabled",
+                        "commit": "on_change"
+                      }
+                    }
+                  },
+                  {
+                    "id": "demo/tint",
+                    "kind": {
+                      "value": {
+                        "label": {"msg": {"id": "prefs.appearance.colour", "args": {}}},
+                        "ty": "color",
+                        "value": {"color": [86, 135, 174, 255]},
+                        "revision": 1,
+                        "availability": "enabled",
+                        "commit": "on_change"
+                      }
+                    }
+                  },
+                  {
+                    "id": "demo/mode",
+                    "kind": {
+                      "value": {
+                        "label": {"msg": {"id": "ui.options", "args": {}}},
+                        "ty": {
+                          "choice": {
+                            "cardinality": "one",
+                            "options": [
+                              {"id": "solid", "label": {"msg": {"id": "forms.diagnostics.solid", "args": {}}}, "availability": "enabled"},
+                              {"id": "surface", "label": {"msg": {"id": "forms.diagnostics.surface", "args": {}}}, "availability": "enabled"}
+                            ]
+                          }
+                        },
+                        "value": {"choice": ["solid"]},
+                        "revision": 1,
+                        "availability": "enabled",
+                        "commit": "on_change"
+                      }
+                    }
+                  },
+                  {
+                    "id": "demo/filters",
+                    "kind": {
+                      "value": {
+                        "label": {"msg": {"id": "gallery.described.filters", "args": {}}},
+                        "ty": {
+                          "choice": {
+                            "cardinality": "many",
+                            "options": [
+                              {"id": "solid", "label": {"msg": {"id": "forms.diagnostics.solid", "args": {}}}, "availability": "enabled"},
+                              {"id": "surface", "label": {"msg": {"id": "forms.diagnostics.surface", "args": {}}}, "availability": "enabled"}
+                            ]
+                          }
+                        },
+                        "value": {"choice": ["surface"]},
+                        "revision": 1,
+                        "availability": "enabled",
+                        "commit": "on_change"
+                      }
+                    }
+                  },
+                  {
+                    "id": "demo/refs",
+                    "kind": {
+                      "value": {
+                        "label": {"msg": {"id": "render.lighting_reference", "args": {}}},
+                        "ty": {"reference": {"filter": ["face"], "multiplicity": "many"}},
+                        "value": {"reference": ["Face:2"]},
+                        "revision": 1,
+                        "availability": "enabled",
+                        "commit": "on_change"
+                      }
+                    }
+                  },
+                  {
+                    "id": "demo/opacity",
+                    "kind": {
+                      "value": {
+                        "label": {"msg": {"id": "render.inspector_opacity", "args": {}}},
+                        "ty": {"number": {"min": 0, "max": 1, "step": 0.05}},
+                        "value": {"number": 0.6},
+                        "revision": 1,
+                        "availability": "enabled",
+                        "commit": "on_change"
+                      }
+                    },
+                    "hints": {"continuous": true}
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "demo/collections",
+            "kind": {
+              "group": {
+                "purpose": "section",
+                "label": {"msg": {"id": "gallery.described.collections", "args": {}}},
+                "children": [
+                  {
+                    "id": "demo/parts",
+                    "kind": {
+                      "collection": {
+                        "shape": "list",
+                        "columns": [],
+                        "total_rows": 2,
+                        "window": {
+                          "start": 0,
+                          "rows": [
+                            {
+                              "id": "demo/parts/0",
+                              "depth": 0,
+                              "label": {"user": "Bracket A"},
+                              "selected": false,
+                              "cells": [],
+                              "badges": [],
+                              "availability": "enabled"
+                            },
+                            {
+                              "id": "demo/parts/1",
+                              "depth": 0,
+                              "label": {"user": "Bracket B"},
+                              "selected": false,
+                              "cells": [],
+                              "badges": [],
+                              "availability": "enabled"
+                            }
+                          ]
+                        },
+                        "selection_actions": []
+                      }
+                    }
+                  },
+                  {
+                    "id": "demo/features",
+                    "kind": {
+                      "collection": {
+                        "shape": "tree",
+                        "columns": [],
+                        "total_rows": 2,
+                        "window": {
+                          "start": 0,
+                          "rows": [
+                            {
+                              "id": "demo/features/0",
+                              "depth": 0,
+                              "label": {"user": "Body:1"},
+                              "expanded": true,
+                              "selected": false,
+                              "cells": [],
+                              "badges": [],
+                              "actions": [
+                                {
+                                  "id": "demo/features/0/inspect",
+                                  "kind": {
+                                    "action": {
+                                      "label": {"msg": {"id": "ui.inspect", "args": {}}},
+                                      "action": {"ui": {"show_help": {"topic": "features/0/inspect"}}},
+                                      "availability": "enabled",
+                                      "pressed": false,
+                                      "icon": "inspect"
+                                    }
+                                  }
+                                }
+                              ],
+                              "availability": "enabled"
+                            },
+                            {
+                              "id": "demo/features/1",
+                              "depth": 1,
+                              "label": {"user": "Sketch:1"},
+                              "expanded": null,
+                              "selected": false,
+                              "cells": [],
+                              "badges": [],
+                              "actions": [
+                                {
+                                  "id": "demo/features/1/inspect",
+                                  "kind": {
+                                    "action": {
+                                      "label": {"msg": {"id": "ui.inspect", "args": {}}},
+                                      "action": {"ui": {"show_help": {"topic": "features/1/inspect"}}},
+                                      "availability": "enabled",
+                                      "pressed": false,
+                                      "icon": "inspect"
+                                    }
+                                  }
+                                }
+                              ],
+                              "availability": "enabled"
+                            }
+                          ]
+                        },
+                        "selection_actions": [
+                          {
+                            "id": "demo/features/inspect",
+                            "kind": {
+                              "action": {
+                                "label": {"msg": {"id": "ui.inspect", "args": {}}},
+                                "action": {"ui": {"show_help": {"topic": "features/inspect"}}},
+                                "availability": "enabled",
+                                "pressed": false,
+                                "icon": "inspect"
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "id": "demo/table",
+                    "kind": {
+                      "collection": {
+                        "shape": "table",
+                        "columns": [
+                          {"id": "name", "label": {"msg": {"id": "render.frame_name", "args": {}}}},
+                          {"id": "material", "label": {"msg": {"id": "ui.design_properties.material", "args": {}}}}
+                        ],
+                        "total_rows": 2,
+                        "window": {
+                          "start": 0,
+                          "rows": [
+                            {
+                              "id": "demo/table/0",
+                              "depth": 0,
+                              "label": {"user": "Bracket A"},
+                              "selected": false,
+                              "cells": [{"user": "Bracket A"}, {"user": "Al 6061"}],
+                              "badges": [],
+                              "availability": "enabled"
+                            },
+                            {
+                              "id": "demo/table/1",
+                              "depth": 0,
+                              "label": {"user": "Bracket B"},
+                              "selected": false,
+                              "cells": [{"user": "Bracket B"}, {"user": "Al 7075"}],
+                              "badges": [],
+                              "availability": "enabled"
+                            }
+                          ]
+                        },
+                        "selection_actions": []
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "demo/surfaces",
+            "kind": {
+              "group": {
+                "purpose": "section",
+                "label": {"msg": {"id": "gallery.described.surfaces", "args": {}}},
+                "children": [
+                  {"id": "demo/open-preview", "kind": {"action": {"label": {"msg": {"id": "render.size_preview", "args": {}}}, "action": {"ui": {"open_panel": {"panel": "demo/modal"}}}, "availability": "enabled", "pressed": false}}},
+                  {
+                    "id": "demo/details",
+                    "kind": {
+                      "group": {
+                        "purpose": "disclosure",
+                        "label": {"msg": {"id": "ui.panel_layout.details", "args": {}}},
+                        "children": [{"id": "demo/details/material", "kind": {"text": {"role": "note", "text": {"user": "Al 6061"}}}}]
+                      }
+                    }
+                  },
+                  {
+                    "id": "demo/deferred",
+                    "kind": {"deferred": {"key": "properties", "placeholder": {"msg": {"id": "gallery.described.deferred", "args": {}}}}}
+                  },
+                  {
+                    "id": "demo/canvas",
+                    "kind": {
+                      "canvas": {
+                        "kind": "chart",
+                        "data": {},
+                        "fallback": {
+                          "id": "demo/canvas/summary",
+                          "kind": {"readout": {"label": {"msg": {"id": "ui.length", "args": {}}}, "value": {"user": "24 mm"}}}
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "demo/modal",
+            "kind": {
+              "modal": {
+                "title": {"msg": {"id": "render.size_preview", "args": {}}},
+                "children": [
+                  {
+                    "id": "demo/modal/summary",
+                    "kind": {"group": {"purpose": "inline", "children": [
+                      {"id": "demo/modal/part", "kind": {"text": {"role": "body", "text": {"user": "Bracket A"}}}},
+                      {"id": "demo/modal/size", "kind": {"text": {"role": "body", "text": {"user": "24 mm"}}}}
+                    ]}}
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

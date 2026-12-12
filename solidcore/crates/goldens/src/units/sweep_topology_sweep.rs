@@ -488,7 +488,7 @@ impl solidcore::sweep::topology_sweep::store::SweepIdentities for WholeIdentitie
 
 /// The whole-B-rep record from the native layout, in a canonical order. Upstream
 /// takes the silhouette edges from a pointer hash (`SmHCR::GetSilhouetteEdges`,
-/// `plan/upstream-issues` ND-2), so the creation order of the swept topology is not
+/// ND-2), so the creation order of the swept topology is not
 /// reproducible; the record therefore compares, in `whole`, the status, the six
 /// counts and the number of edges without two vertices, and in `points` the vertex
 /// points sorted, then each edge's two end points (lesser first) sorted.
@@ -608,6 +608,7 @@ fn whole_rust(input: [f64; 11]) -> Result<Output> {
         Err(e @ SolidError::Unported { .. }) => return Err(e),
         Err(e) => record.push(status(&e) as f64),
         Ok(()) => {
+            crate::soundness::measure_copy(&b);
             record.push(0.);
             let vertices = p1::vertices(&b, None)?;
             let edges = p1::edges(&b, None)?;
@@ -957,6 +958,7 @@ fn body_rust(input: [f64; 16], lists: Option<[f64; 7]>) -> Result<Output> {
         Err(e @ SolidError::Unported { .. }) => return Err(e),
         Err(e) => record.push(status(&e) as f64),
         Ok(()) => {
+            crate::soundness::measure_copy(&b);
             record.push(0.);
             let vertices = p1::vertices(&b, None)?;
             let edges = p1::edges(&b, None)?;

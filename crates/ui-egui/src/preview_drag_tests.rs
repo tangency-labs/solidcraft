@@ -22,7 +22,7 @@ fn colors() -> Colors {
 }
 
 fn fixture() -> Session {
-    let mut s = Session::new(solidcraft_engine::doc::Document::new("Preview drag"));
+    let mut s = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::new("Preview drag"));
     s.execute("sketch.create", &json!({"plane":"XY", "name":"Profile"})).unwrap();
     s.execute("sketch.rectangle.two_point", &json!({"p0":[0,0], "p1":[10,10]})).unwrap();
     s.execute("sketch.finish", &json!({})).unwrap();
@@ -77,7 +77,7 @@ fn edited_new_body_extrude_keeps_moving_during_a_drag() {
 
 #[test]
 fn face_offset_keeps_moving_during_a_drag() {
-    let mut s = Session::new(solidcraft_engine::doc::Document::new("Face offset drag"));
+    let mut s = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::new("Face offset drag"));
     s.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
     check_drag(&s, |distance| vec![("solid.offset_face".into(), json!({"faces":[[5,5,10]],"distance":distance}))], 10.0);
 }
@@ -136,6 +136,26 @@ fn distance_stream_keeps_feature_selection_and_extent_context() {
     let other_edge = vec![("solid.fillet".into(), json!({"edges":[[0,5,10]],"radius":1}))];
     assert_ne!(stream_key(&fillet(1), 7, colors()), stream_key(&other_edge, 7, colors()), "other edges are another setup");
     assert!(stream_key(&[("solid.shell".into(), json!({"thickness":1}))], 7, colors()).is_none());
+    let draft = |angle| vec![("solid.draft".into(), json!({"faces":[[5,0,5]],"neutral":"XY","angle":angle}))];
+    assert!(stream_key(&draft(1), 7, colors()).is_some(), "a Draft angle streams");
+    assert_eq!(stream_key(&draft(1), 7, colors()), stream_key(&draft(15), 7, colors()), "a typed-over angle is dropped, not waited for");
+    for (field, value) in [("faces", json!([[0, 5, 5]])), ("neutral", json!("XZ")), ("pull", json!([0, 0, -1]))] {
+        let mut changed = draft(1);
+        changed[0].1[field] = value;
+        assert_ne!(stream_key(&draft(1), 7, colors()), stream_key(&changed, 7, colors()), "changed {field} is another setup");
+    }
+    // Renamed in Edit Feature, the redefine is followed by a rename: the angle still streams,
+    // and another name is another setup.
+    let renamed = |angle, name| {
+        vec![
+            ("timeline.redefine".into(), json!({"feature": 4, "command": "solid.draft", "params": {"faces":[[5,0,5]],"neutral":"XY","angle":angle}})),
+            ("timeline.rename".into(), json!({"feature": 4, "name": name})),
+        ]
+    };
+    assert!(stream_key(&renamed(1, "Taper"), 7, colors()).is_some(), "a renamed Draft's angle streams");
+    assert_eq!(stream_key(&renamed(1, "Taper"), 7, colors()), stream_key(&renamed(15, "Taper"), 7, colors()));
+    assert_ne!(stream_key(&renamed(1, "Taper"), 7, colors()), stream_key(&renamed(1, "Taper2"), 7, colors()), "another name is another setup");
+    assert!(stream_key(&renamed(1, "Taper")[1..], 7, colors()).is_none(), "a rename on its own doesn't stream");
     let mut mixed = old;
     mixed.push(("select.clear".into(), json!({})));
     assert!(stream_key(&mixed, 7, colors()).is_none());
@@ -171,7 +191,7 @@ fn distance_results_reject_other_setups_and_obsolete_errors() {
 /// computes, as a distance does; before, every one was dropped until the radius held still.
 #[test]
 fn fillet_preview_keeps_moving_while_its_radius_changes() {
-    let mut s = Session::new(solidcraft_engine::doc::Document::new("Fillet drag"));
+    let mut s = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::new("Fillet drag"));
     s.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
     let fillet = |radius: i32| vec![("solid.fillet".into(), json!({"edges":[[5,0,10]],"radius":f64::from(radius) / 4.0}))];
     let mut pv = PreviewState::default();
@@ -197,7 +217,7 @@ fn fillet_preview_keeps_moving_while_its_radius_changes() {
 /// waited for. A radius changing on the same edges still streams (above).
 #[test]
 fn a_new_selection_does_not_wait_for_the_previous_selections_preview() {
-    let s = Session::default();
+    let s = solidcraft_engine_app::session();
     let picks: Vec<Vec<(String, Value)>> = (1..=DETACHED + 2)
         .map(|n| {
             let edges: Vec<Value> = (0..n).map(|i| json!([5, i, 10])).collect();
@@ -280,7 +300,7 @@ fn a_new_selection_does_not_wait_for_the_previous_selections_preview() {
 /// feature, it is left behind, skips it once cancelled and ends; its result is never shown.
 #[test]
 fn a_preview_left_behind_stops_before_its_next_feature() {
-    let mut s = Session::new(solidcraft_engine::doc::Document::new("Left behind"));
+    let mut s = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::new("Left behind"));
     s.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
     let fillet = s.execute("solid.fillet", &json!({"edges":[[5,0,10]],"radius":1.0})).unwrap()["feature"].as_u64().unwrap();
     let redefine = |edges: Value| {
@@ -330,4 +350,50 @@ fn a_rectangular_pattern_preview_leaves_runs_for_old_values_behind() {
     pv.poll(job_key(&pattern("15 mm"), s.revision, colors()), stream_key(&pattern("15 mm"), s.revision, colors()));
     assert!(pv.running.is_none(), "the run for the old spacing is left behind");
     drop(tx);
+}
+
+/// A loft preview left behind by a dragged end arrow stops inside the kernel's check that its
+/// walls do not fold (#28187). Both ends turned in by 60 degrees at strength 2.9 fold, and the
+/// kernel takes about 6 seconds (on an M1 Pro) to refuse that. Cancelled once the loft is being
+/// built, the job ends within moments, so the drag's latest value need not wait for it: the
+/// check stops at its next patch, not after it ran out its budget.
+#[test]
+fn a_folding_loft_preview_left_behind_stops_inside_its_check() {
+    let mut s = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::new("Folding loft"));
+    for step in [
+        ("sketch.create", json!({"name":"Base", "plane":"XY"})),
+        ("sketch.rectangle.two_point", json!({"p0":[-10,-10], "p1":[10,10]})),
+        ("sketch.finish", json!({})),
+        ("sketch.create", json!({"name":"Top", "plane":{"origin":[0,0,40], "x_dir":[1,0,0], "y_dir":[0,1,0]}})),
+        ("sketch.circle.center", json!({"center":[0,0], "radius":6})),
+        ("sketch.finish", json!({})),
+    ] {
+        s.execute(step.0, &step.1).unwrap();
+    }
+    let turned = json!({"angle":-60, "strength":2.9});
+    let cmds = vec![("solid.loft".to_string(), json!({"sections":[{"sketch":"Base"}, {"sketch":"Top"}], "leave":[turned, turned]}))];
+    let (key, stream) = (job_key(&cmds, s.revision, colors()), stream_key(&cmds, s.revision, colors()));
+    assert!(stream.is_some() && shapes_loft(&cmds), "a loft's end arrows stream");
+    let mut pv = PreviewState::default();
+    let progress = Arc::new(Progress::default());
+    spawn(&mut pv, key, s.scratch(), cmds, colors(), false, PreviewWork { progress: progress.clone(), ..PreviewWork::default() });
+    let Some((_, rx)) = pv.running.take() else { panic!("the preview did not start") };
+    // Into the loft, the last feature, then a little into its kernel work.
+    let t0 = std::time::Instant::now();
+    while !matches!(progress.features(), (done, total) if total > 0 && done + 1 >= total) {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the preview never reached the loft");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    progress.cancel();
+    let cancelled = std::time::Instant::now();
+    let job = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the cancelled preview ends");
+    let stopped = cancelled.elapsed();
+    let error = match &job {
+        Ok(built) => built.error.clone(),
+        Err(e) => Some(e.clone()),
+    };
+    let error = error.expect("a cancelled loft builds nothing");
+    assert!(error.contains("cancelled"), "the loft ends cancelled: {error}");
+    assert!(stopped < std::time::Duration::from_secs(2), "the check ran on for {stopped:?} after the cancel");
 }

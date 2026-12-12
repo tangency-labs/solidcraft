@@ -120,7 +120,7 @@ jobs:
     name: Windows portable
     needs: plan
     if: needs.plan.outputs.windows == 'true'
-    runs-on: blacksmith-8vcpu-windows-2025
+    runs-on: blacksmith-16vcpu-windows-2025
     permissions:
       contents: read
     concurrency:
@@ -162,7 +162,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.linux == 'true'
     # The release's runner: the oldest image, so the binaries only need glibc >= 2.35.
-    runs-on: blacksmith-8vcpu-ubuntu-2204
+    runs-on: blacksmith-16vcpu-ubuntu-2204
     permissions:
       contents: read
     concurrency:
@@ -199,12 +199,11 @@ jobs:
           if-no-files-found: error
 
   macos:
-    # Apple Silicon only (the release's universal build compiles both architectures, which doubles
-    # the time). Ad-hoc signed, not notarized: the first launch needs right-click > Open.
+    # Apple Silicon only, the architecture most Macs have. Ad-hoc signed, not notarized: the first launch needs right-click > Open.
     name: macOS dmg (Apple Silicon)
     needs: plan
     if: needs.plan.outputs.macos == 'true'
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: blacksmith-12vcpu-macos-15
     permissions:
       contents: read
     concurrency:

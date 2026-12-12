@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 use super::*;
 use crate::find_profiles;
+use cad_geom::det::DetMath;
 
 fn rounded(radius: f64) -> (Sketch, Vec<(String, bool)>) {
     let mut sk = Sketch::new();
@@ -205,7 +206,7 @@ fn convex_rotated_translated_support_is_independent_of_world_origin() {
     let (mut sk, sources) = rounded(1.);
     let angle: f64 = 0.317;
     let offset = Vec2::new(1e6, -2e6);
-    let map = |p: Vec2| Vec2::new(p.x * angle.cos() - p.y * angle.sin(), p.x * angle.sin() + p.y * angle.cos()) + offset;
+    let map = |p: Vec2| Vec2::new(p.x * angle.det_cos() - p.y * angle.det_sin(), p.x * angle.det_sin() + p.y * angle.det_cos()) + offset;
     for p in &mut sk.points {
         p.pos = map(p.pos);
     }
@@ -217,8 +218,134 @@ fn convex_rotated_translated_support_is_independent_of_world_origin() {
         for i in 0..=10 {
             let world = sk.points[a].pos * (1. - i as f64 / 10.) + sk.points[b].pos * (i as f64 / 10.);
             let q = world - offset;
-            let local = Vec2::new(q.x * angle.cos() + q.y * angle.sin(), -q.x * angle.sin() + q.y * angle.cos());
+            let local = Vec2::new(q.x * angle.det_cos() + q.y * angle.det_sin(), -q.x * angle.det_sin() + q.y * angle.det_cos());
             assert!(local.x.abs() <= 36.6 + 1e-8 && local.y.abs() <= 31.6 + 1e-8);
         }
+    }
+}
+
+/// #28889: offsets of two polygons refreshed either side of a rounded convex one, which drops and
+/// brings back its arcs and so moves the second polygon's curves along the list.
+mod analytic_lookup {
+    use super::*;
+    use crate::tests::ID_SEARCHES;
+    use std::cell::Cell;
+
+    /// A closed polygon of `n` sides round (`x`, 0) and its offset by 2 inside, drawn on the
+    /// sources: a refresh places it. Returns the outputs' ids.
+    fn polygon_offset(sk: &mut Sketch, name: &str, n: usize, x: f64) -> Vec<String> {
+        let at = |i: usize| {
+            let t = i as f64 / n as f64 * TAU;
+            Vec2::new(x + 30. * t.det_cos(), 30. * t.det_sin())
+        };
+        let nodes: Vec<_> = (0..n).map(|i| sk.add_point(at(i), Some(&format!("{name}-p{i}"))).unwrap()).collect();
+        let sources: Vec<_> = (0..n).map(|i| (format!("{name}-edge{i}"), true)).collect();
+        let outputs: Vec<_> = (0..n).map(|i| format!("{name}-out{i}")).collect();
+        for i in 0..n {
+            sk.add_line_pts(nodes[i], nodes[(i + 1) % n], Some(&sources[i].0)).unwrap();
+        }
+        for (i, output) in outputs.iter().enumerate() {
+            let (p, q) = (sk.add_point(at(i), None).unwrap(), sk.add_point(at(i + 1), None).unwrap());
+            sk.add_line_pts(p, q, Some(output)).unwrap();
+        }
+        sk.offsets.push(OffsetChain { sources, outputs: outputs.clone(), distance: 2., closed: true, topology: None });
+        outputs
+    }
+
+    /// The rounded outline's sketch with polygon `a`'s offset before its convex offset and
+    /// polygon `b`'s after it.
+    fn around(n: usize) -> (Sketch, Vec<String>, Vec<String>) {
+        let (mut sk, sources) = rounded(2.);
+        let a = polygon_offset(&mut sk, "a", n, 120.);
+        sk.add_convex_offset(sources, 1.4).unwrap();
+        let b = polygon_offset(&mut sk, "b", n, 200.);
+        (sk, a, b)
+    }
+
+    /// Where each curve starts and ends (`None` for a curve that is not there).
+    fn ends(sk: &Sketch, ids: &[String]) -> Vec<Option<(Vec2, Vec2)>> {
+        let at = |id: &String| match sk.curves.get(sk.curve_index(id)?)?.kind {
+            CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } => Some((sk.points[a].pos, sk.points[b].pos)),
+            _ => None,
+        };
+        ids.iter().map(at).collect()
+    }
+
+    /// The outputs of convex offset `i`, retired ones included.
+    fn roles(sk: &Sketch, i: usize) -> Vec<String> {
+        sk.offsets[i].topology.as_ref().unwrap().roles.iter().map(|r| r.output.clone()).collect()
+    }
+
+    #[test]
+    fn polygon_offsets_beside_a_rounded_one_come_out_as_alone() {
+        let (mut sk, a, b) = around(40);
+        let (mut rounded_alone, sources) = rounded(2.);
+        rounded_alone.add_convex_offset(sources, 1.4).unwrap();
+        let mut polygons_alone = Sketch::new();
+        polygon_offset(&mut polygons_alone, "a", 40, 120.);
+        polygon_offset(&mut polygons_alone, "b", 40, 200.);
+        polygons_alone.refresh_offsets().unwrap();
+        let polygons = [a, b].concat();
+        assert!(ends(&polygons_alone, &polygons).iter().all(Option::is_some));
+        // The rounded offset drops four arcs at radius 1 and brings them back at the end of the
+        // list at 2, after polygon b's curves.
+        let mut counts = Vec::new();
+        for r in [2., 1., 2.] {
+            resize(&mut sk, r);
+            resize(&mut rounded_alone, r);
+            sk.refresh_offsets().unwrap();
+            rounded_alone.refresh_offsets().unwrap();
+            counts.push(sk.curves.len());
+            assert_eq!(ends(&sk, &polygons), ends(&polygons_alone, &polygons), "radius {r}");
+            assert_eq!(ends(&sk, &roles(&sk, 1)), ends(&rounded_alone, &roles(&rounded_alone, 0)), "radius {r}");
+        }
+        assert_eq!(counts, [176, 172, 176]);
+        // A later curve of the same id is never the one read.
+        let mut twins = sk.clone();
+        for id in ["b-edge7", "b-out7"] {
+            let mut twin = twins.curves[twins.curve_index(id).unwrap()].clone();
+            twin.kind = CurveKind::Circle { c: twins.point_index("b-p7").unwrap(), r: 1. };
+            twins.curves.push(twin);
+        }
+        twins.refresh_offsets().unwrap();
+        assert_eq!(ends(&twins, &polygons), ends(&polygons_alone, &polygons));
+        // An output gone is refused as before, and the sketch is left as it was.
+        let mut gone = sk.clone();
+        gone.curves.retain(|c| c.id != "b-out7");
+        let before = json(&gone);
+        assert!(gone.refresh_offsets().unwrap_err().to_string().contains("an offset source vanished or changed shape"));
+        assert_eq!(json(&gone), before);
+    }
+
+    /// The refresh and the driven offset's reading find the polygons' curves without a search of
+    /// the list (the old code made two per side): the searches left are the rounded offset's own,
+    /// as many for 520 sides as for 700. Past `MAX_ROLES` sides the convex check, which searches
+    /// once per side, passes a polygon by.
+    #[test]
+    fn polygon_offsets_search_for_no_curve() {
+        let searches = |n: usize| {
+            let (mut sk, _, b) = around(n);
+            resize(&mut sk, 1.);
+            ID_SEARCHES.with(|c| c.set(0));
+            sk.refresh_offsets().unwrap();
+            let refresh = ID_SEARCHES.with(Cell::get);
+            sk.add_constraint(crate::ConstraintKind::OffsetDistance { output: b[0].clone(), value: 2., reverse: false }, None).unwrap();
+            sk.constraints.last_mut().unwrap().driven = true;
+            let expected: Vec<_> = (0..n).map(|i| sk.curve_index(&format!("b-edge{i}")).unwrap()).collect();
+            ID_SEARCHES.with(|c| c.set(0));
+            let driven = sk.driven_offsets();
+            let reading = ID_SEARCHES.with(Cell::get);
+            assert_eq!(driven.len(), 1);
+            assert_eq!(driven[0].1.reads().1, expected, "the sources curve_index finds");
+            ID_SEARCHES.with(|c| c.set(0));
+            sk.refresh_offsets().unwrap();
+            let driven_refresh = ID_SEARCHES.with(Cell::get);
+            println!("{n} sides: searches in a refresh {refresh}, in the driven reading {reading}, in a refresh with it {driven_refresh}");
+            (refresh, reading, driven_refresh)
+        };
+        let (small, large) = (searches(520), searches(700));
+        assert_eq!(small, large, "searches for 520 and 700 sides");
+        assert_eq!(large.1, 0);
+        assert!(large.0 < 100 && large.2 < 100, "{large:?} searches");
     }
 }

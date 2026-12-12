@@ -169,7 +169,3 @@ pub struct OutputSize {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub custom: bool,
 }
-
-#[cfg(test)]
-#[path = "render_ui_tests.rs"]
-mod tests;

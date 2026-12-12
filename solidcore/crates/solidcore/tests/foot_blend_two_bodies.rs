@@ -15,7 +15,11 @@
 //! the corner, meet in no corner; a joint off one of the faces, or over a hole in it, the same
 //! face twice, and a face on a region the kernel is unsure of are refused. Two parts made by
 //! booleans (some edge uses without their uv curves, which a classification on the part would
-//! make in it) keep their file whether the bead is built or refused.
+//! make in it) keep their file whether the bead is built or refused. A web too low for the leg
+//! with a hole in it is refused with the leg its strip holds, not the one its feet are found
+//! at; a hole past the weld's span refuses nothing; a cancelled strip proof stops at its next
+//! pair. A web longer than the base it stands on is joined to it where its foot lies on the base,
+//! the joint said to be cut short there.
 //!
 //! The tolerances: a bead's edges lie within [`WELD_FIT_TOLERANCE`] of the exact toes and
 //! root (its section face is fitted to it); the plates' beads are planes, on which the
@@ -540,9 +544,10 @@ fn a_face_on_a_region_the_kernel_is_unsure_of_is_refused() {
 
 /// A web only 3 high on the base, legs 6: up the web's face the foot runs off its surface at
 /// every station, so no toe is found there. Refused as the build refuses it (`toes_on_bodies`
-/// takes `body`'s refusal for a station with no toe), with the largest leg whose foot is
-/// found, 3 (the web's top), less the halving's bracket. Both faces are planes: no strip is
-/// enclosed here (`FootBlend::strip_cover`).
+/// takes `body`'s refusal for a station with no toe), with the largest leg whose toes and
+/// strip hold on the faces, searched down from 3 (the web's top, where its feet are found):
+/// 3 less the halving's bracket and the face's tolerance; that leg passes. Both faces are
+/// planes: no strip is enclosed here (`FootBlend::strip_cover`).
 #[test]
 fn a_station_with_no_toe_is_refused_with_the_leg_that_fits() {
     let mut k = kernel();
@@ -555,13 +560,17 @@ fn a_station_with_no_toe_is_refused_with_the_leg_that_fits() {
     let err = blend
         .toes_on_bodies(&k, [&web, &base], [LEG, LEG], &[])
         .unwrap_err();
+    assert!(format!("{err:?}").contains("NoToeAtLeg"), "{err:?}");
     let fit = err.fit().unwrap_or_else(|| panic!("no fit: {err:?}"));
     assert_eq!(fit.measure, FitMeasure::Leg, "{err}");
     assert!(
-        fit.size >= 3.0 - bracket(3.0) && fit.size <= 3.0 + ZONE,
+        fit.size >= 3.0 - bracket(3.0) - ZONE && fit.size <= 3.0 + ZONE,
         "{}",
         fit.size
     );
+    blend
+        .toes_on_bodies(&k, [&web, &base], [fit.size, LEG], &[])
+        .unwrap();
 }
 
 /// A rod sunk 2 into the plate (its foot at z = 8, below the plate's top): the rod's face goes
@@ -700,4 +709,341 @@ fn parts_made_by_booleans_are_only_read_whether_the_bead_is_built_or_refused() {
         state(&k, &walls, &floor) == before,
         "a part changed in a refused of_faces: {got:?}"
     );
+}
+
+/// A fault reading a face's edge is `joints_between`'s error in either order, not fewer joints or
+/// none (#26408): the tee's web foot given a B-spline line and a zero-length interval, which the
+/// curve does not trim to. Both orders give the trim's own error.
+#[test]
+fn a_fault_trimming_a_face_s_edge_is_the_joints_error_in_either_order() {
+    use solidcore::blend::weld_bead::joints_between;
+    use solidcore::error::EntityRef;
+    use solidcore::geom::extent1d::Extent1d;
+    use solidcore::geom::object::ObjectRef;
+    use solidcore::nurbs::b_spline_curve::BSplineCurve;
+    use solidcore::nurbs::b_spline_curve_n_lib::TrimMode;
+    use solidcore::topology::edge::NotifyEnv;
+
+    let mut k = kernel();
+    let (mut web, side, base, top) = tee(&mut k);
+    let foot = edge_at(&k, &web, [45.0, 50.0, 10.0]);
+    let curve = Curve::from(
+        BSplineCurve::create_line_segment(
+            3,
+            Point3::new(45.0, 0.0, 10.0),
+            Point3::new(45.0, 100.0, 10.0),
+        )
+        .unwrap(),
+    );
+    let middle = curve.natural_interval().evaluate(0.5);
+    let point = Extent1d::from_min_max(middle, middle);
+    let mut records = NotifyRecords::new();
+    let mut attributes = AttributeStore::default();
+    let key_of = |_: EntityRef| ObjectRef {
+        type_code: 0,
+        key: ObjectKey(1),
+    };
+    let mut env = NotifyEnv {
+        records: &mut records,
+        attributes: &mut attributes,
+        context: None,
+        key_of: &key_of,
+    };
+    edge::replace_3d_curve(&mut web, foot, Some(curve.clone()), &mut env).unwrap();
+    edge::set_interval(&mut web, foot, &point).unwrap();
+    let (mut trimmed, mut asked) = (curve, point);
+    let want = trimmed.trim(&k, &mut asked, TrimMode::Silent).unwrap_err();
+    assert_eq!(
+        joints_between(&k, &web, side, &base, top).unwrap_err(),
+        want
+    );
+    assert_eq!(
+        joints_between(&k, &base, top, &web, side).unwrap_err(),
+        want
+    );
+}
+
+/// A web only 3 high with a hole through it from 1 to 2 above the base (y from 41 to 49),
+/// legs 6: no toe up the web at 6, and the leg its feet are found at, 3, puts the web's strip
+/// over the hole. Refused as a station with no toe, with a leg a retry passes: the strip's, 1
+/// (to the hole's lower side), not the feet's; both bodies unchanged.
+#[test]
+fn a_station_with_no_toe_names_a_leg_the_faces_hold() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    let mut k = kernel();
+    let base = block(&mut k, [0.0; 3], [100.0, 100.0, 10.0]);
+    let web = block(&mut k, [45.0, 0.0, 10.0], [10.0, 100.0, 3.0]);
+    let hole = block(&mut k, [44.0, 41.0, 11.0], [12.0, 8.0, 1.0]);
+    let web = boolean_difference(&mut k, web, hole).unwrap();
+    let side = face_at(&k, &web, [45.0, 50.0, 10.0], [45.0, 0.0, 11.5]);
+    let top = face_at(&k, &base, [50.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
+    let joint = line([45.0, 0.0, 10.0], [45.0, 100.0, 10.0]);
+    let before = state(&k, &web, &base);
+    let blend = FootBlend::of_faces(&k, &web, side, &base, top, &joint).unwrap();
+    let err = blend
+        .toes_on_bodies(&k, [&web, &base], [LEG, LEG], &[])
+        .unwrap_err();
+    assert!(format!("{err:?}").contains("NoToeAtLeg"), "{err:?}");
+    let fit = err.fit().unwrap_or_else(|| panic!("no fit: {err:?}"));
+    assert_eq!(fit.measure, FitMeasure::Leg, "{err}");
+    assert!(
+        fit.size >= 1.0 - bracket(1.0) - ZONE && fit.size <= 1.0 + ZONE + SLACK,
+        "{}",
+        fit.size
+    );
+    blend
+        .toes_on_bodies(&k, [&web, &base], [fit.size, LEG], &[])
+        .unwrap();
+    assert!(state(&k, &web, &base) == before, "a part changed");
+}
+
+/// A hole through the base under the strip's middle (x from 40 to 44, y from 45 to 55) and a
+/// weld over the first 30 of the joint only: the strip is proved over that span, its point on
+/// the face at the span's middle, so the hole past the span refuses nothing. Over the whole
+/// joint the hole is under the strip: refused.
+#[test]
+fn a_hole_past_the_weld_s_span_does_not_refuse_it() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    let mut k = kernel();
+    let (web, side, base, _) = tee(&mut k);
+    let hole = block(&mut k, [40.0, 45.0, -1.0], [4.0, 10.0, 12.0]);
+    let base = boolean_difference(&mut k, base, hole).unwrap();
+    let top = face_at(&k, &base, [50.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
+    let joint = line([45.0, 0.0, 10.0], [45.0, 100.0, 10.0]);
+    let before = state(&k, &web, &base);
+    let blend = FootBlend::of_faces(&k, &web, side, &base, top, &joint).unwrap();
+    let (lo, hi) = (blend.interval().min(), blend.interval().max());
+    let span = [lo, lo + 0.3 * (hi - lo)];
+    blend
+        .toes_on_bodies(&k, [&web, &base], [LEG, LEG], &[span])
+        .unwrap();
+    let err = blend
+        .toes_on_bodies(&k, [&web, &base], [LEG, LEG], &[])
+        .unwrap_err();
+    assert!(format!("{err:?}").contains("LegPastFace"), "{err:?}");
+    assert!(state(&k, &web, &base) == before, "a part changed");
+}
+
+/// A cancelled strip proof stops at its next pair: on the tee (two planes: no strip is
+/// enclosed, and nothing else of the foot blend polls the kernel's token) the call's last
+/// poll is the strip proof's own, and cancelled there the call returns the foot blend's
+/// cancellation.
+#[test]
+fn a_cancelled_strip_proof_stops_at_its_next_pair() {
+    use solidcore::kernel::CancelToken;
+    let mut k = kernel();
+    let (web, side, base, top) = tee(&mut k);
+    let joint = line([45.0, 0.0, 10.0], [45.0, 100.0, 10.0]);
+    let blend = FootBlend::of_faces(&k, &web, side, &base, top, &joint).unwrap();
+    let counting = CancelToken::after_polls(u64::MAX);
+    k.set_cancel_token(counting.clone());
+    blend
+        .toes_on_bodies(&k, [&web, &base], [LEG, LEG], &[])
+        .unwrap();
+    let total = counting.polls().unwrap();
+    assert!(total > 0, "the call polls nothing");
+    k.set_cancel_token(CancelToken::after_polls(total));
+    let got = blend.toes_on_bodies(&k, [&web, &base], [LEG, LEG], &[]);
+    assert!(
+        matches!(
+            got,
+            Err(SolidError::Cancelled {
+                operation: "blend::foot_blend"
+            })
+        ),
+        "{got:?}"
+    );
+}
+
+/// A part that ends before the edge welded along it does (T208): a web 140 long, y from -20 to
+/// 120, standing on a base 100 long. Its foot lies on the base's top from y = 0 to 100 only; that
+/// stretch is the one joint, in either order of the faces, said to be cut short: 100 of the edge's
+/// 140, its ends at y = 0 and y = 100 (inside the base by up to three times the zone tolerance: a
+/// point that near the base's end is on its top, and a cut end is pulled back by twice it). A web overhanging one end only
+/// (y from 30 to 130) gives its stretch from 30 to 100. A web on the base whole is not cut short;
+/// neither part changes.
+#[test]
+fn a_joint_past_a_part_s_end_is_cut_short_at_that_end() {
+    use solidcore::blend::weld_bead::joints_found_between;
+    let mut k = kernel();
+    let base = block(&mut k, [0.0; 3], [100.0, 100.0, 10.0]);
+    let top = face_at(&k, &base, [50.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
+    for (from, to, cut) in [
+        (-20.0, 120.0, true),
+        (30.0, 130.0, true),
+        (0.0, 100.0, false),
+    ] {
+        let web = block(&mut k, [45.0, from, 10.0], [10.0, to - from, 50.0]);
+        let side = face_at(
+            &k,
+            &web,
+            [45.0, 0.5 * (from + to), 10.0],
+            [45.0, from, 35.0],
+        );
+        let before = state(&k, &web, &base);
+        let (lo, hi) = (from.max(0.0), to.min(100.0));
+        for (name, found) in [
+            (
+                "web first",
+                joints_found_between(&k, &web, side, &base, top).unwrap(),
+            ),
+            (
+                "base first",
+                joints_found_between(&k, &base, top, &web, side).unwrap(),
+            ),
+        ] {
+            assert_eq!(found.len(), 1, "{from} {name}: {found:?}");
+            let joint = found.first().unwrap();
+            let interval = joint.curve.natural_interval();
+            let at = [
+                joint.curve.evaluate_point(&k, interval.min()).unwrap(),
+                joint.curve.evaluate_point(&k, interval.max()).unwrap(),
+            ]
+            .map(|p| {
+                assert!(
+                    (p.x - 45.0).abs() <= 1e-9 && (p.z - 10.0).abs() <= 1e-9,
+                    "{from} {name}: {p:?}"
+                );
+                p.y
+            });
+            // an end is where the base ends when it is not one of the web's own ends
+            if let Some(c) = joint.cut_short {
+                let base_ends = at.map(|y| (y - from).abs() > 1.0 && (y - to).abs() > 1.0);
+                assert_eq!(c.ends, base_ends, "{from} {name}: {at:?}");
+            }
+            // a cut end lies inside the base, by up to twice the zone tolerance (a point within it
+            // past the boundary counts as on the face, and the end is pulled back by twice that)
+            let mut ys = at;
+            ys.sort_by(f64::total_cmp);
+            let [y0, y1] = ys;
+            assert!(
+                (y0 - lo).abs() <= 3.0 * ZONE && (y1 - hi).abs() <= 3.0 * ZONE,
+                "{from} {name}: {ys:?}"
+            );
+            match joint.cut_short {
+                Some(c) => {
+                    assert!(cut, "{from} {name}: cut short {c:?}");
+                    assert!(
+                        (c.length - (hi - lo)).abs() <= 6.0 * ZONE
+                            && (c.edge_length - (to - from)).abs() <= 1e-9,
+                        "{from} {name}: {c:?}"
+                    );
+                }
+                None => assert!(!cut, "{from} {name}: not cut short"),
+            }
+        }
+        assert!(state(&k, &web, &base) == before, "{from}: a part changed");
+    }
+}
+
+/// Two more parts ending mid-weld (T208, #27265 review), in either order of the faces. A base ending
+/// at x = 45 under a web standing past both its ends (y from -20 to 120): the base's top edge lies
+/// on the web's side whole, and the web's foot on the base's top from y = 0 to 100. That is one
+/// joint, the base's edge, not cut short. A web from y = 0 to 140 on a base from y = 138: only the
+/// web's last station lies on the base, and the joint from y = 138 to 140 is still found, cut short
+/// at the base's end only (2 of 140).
+#[test]
+fn a_joint_found_from_both_faces_or_at_one_station_is_found_once() {
+    use solidcore::blend::weld_bead::joints_found_between;
+    let mut k = kernel();
+    let base = block(&mut k, [0.0; 3], [45.0, 100.0, 10.0]);
+    let top = face_at(&k, &base, [20.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
+    let web = block(&mut k, [45.0, -20.0, 10.0], [10.0, 140.0, 50.0]);
+    let side = face_at(&k, &web, [45.0, 50.0, 10.0], [45.0, -20.0, 35.0]);
+    for found in [
+        joints_found_between(&k, &web, side, &base, top).unwrap(),
+        joints_found_between(&k, &base, top, &web, side).unwrap(),
+    ] {
+        let [joint] = found.as_slice() else {
+            panic!("one joint: {found:?}");
+        };
+        assert!(joint.cut_short.is_none(), "{joint:?}");
+        let interval = joint.curve.natural_interval();
+        let mut ys =
+            [interval.min(), interval.max()].map(|t| joint.curve.evaluate_point(&k, t).unwrap().y);
+        ys.sort_by(f64::total_cmp);
+        assert!(
+            ys[0].abs() <= 1e-9 && (ys[1] - 100.0).abs() <= 1e-9,
+            "{ys:?}"
+        );
+    }
+
+    let base = block(&mut k, [0.0, 138.0, 0.0], [100.0, 100.0, 10.0]);
+    let top = face_at(&k, &base, [50.0, 138.0, 10.0], [0.0, 188.0, 10.0]);
+    let web = block(&mut k, [45.0, 0.0, 10.0], [10.0, 140.0, 50.0]);
+    let side = face_at(&k, &web, [45.0, 70.0, 10.0], [45.0, 0.0, 35.0]);
+    for found in [
+        joints_found_between(&k, &web, side, &base, top).unwrap(),
+        joints_found_between(&k, &base, top, &web, side).unwrap(),
+    ] {
+        let [joint] = found.as_slice() else {
+            panic!("one joint: {found:?}");
+        };
+        let Some(cut) = joint.cut_short else {
+            panic!("cut short: {joint:?}");
+        };
+        let interval = joint.curve.natural_interval();
+        let ys =
+            [interval.min(), interval.max()].map(|t| joint.curve.evaluate_point(&k, t).unwrap().y);
+        assert_eq!(cut.ends, ys.map(|y| y < 139.0), "{ys:?}");
+        let mut sorted = ys;
+        sorted.sort_by(f64::total_cmp);
+        assert!(
+            (sorted[0] - 138.0).abs() <= 3.0 * ZONE && (sorted[1] - 140.0).abs() <= 1e-9,
+            "{ys:?}"
+        );
+        assert!(
+            (cut.length - 2.0).abs() <= 6.0 * ZONE && (cut.edge_length - 140.0).abs() <= 1e-9,
+            "{cut:?}"
+        );
+    }
+}
+
+/// Joints of the two faces that overlap only in part are refused by `joints_between` in either
+/// order (#26408). A base ending at x = 45 and a web standing beyond it at x = 45, touching it
+/// along the line x = 45, z = 10: the base's top edge and the web's foot both lie on that line
+/// along y from 0 to 100, found from both faces as one joint. The web's foot shortened to y from
+/// 0 to 60 (its interval set over that stretch) overlaps the base's edge in part.
+#[test]
+fn joints_overlapping_only_in_part_are_refused_in_either_order() {
+    use solidcore::blend::weld_bead::joints_between;
+    use solidcore::geom::extent1d::Extent1d;
+    let mut k = kernel();
+    let base = block(&mut k, [0.0; 3], [45.0, 100.0, 10.0]);
+    let mut web = block(&mut k, [45.0, 0.0, 10.0], [10.0, 100.0, 50.0]);
+    let side = face_at(&k, &web, [45.0, 50.0, 10.0], [45.0, 0.0, 35.0]);
+    let top = face_at(&k, &base, [20.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
+    for joints in [
+        joints_between(&k, &web, side, &base, top).unwrap(),
+        joints_between(&k, &base, top, &web, side).unwrap(),
+    ] {
+        assert_eq!(joints.len(), 1, "one joint found from both faces");
+    }
+    let foot = edge_at(&k, &web, [45.0, 50.0, 10.0]);
+    let whole = edge::interval(&web, foot).unwrap();
+    let curve = edge::curve(&web, foot).unwrap().unwrap().clone();
+    let at_y0 = curve.evaluate_point(&k, whole.min()).unwrap().y.abs() < 1e-9;
+    let (t0, t1) = (whole.min(), whole.max());
+    let cut = 0.6 * (t1 - t0);
+    let part = if at_y0 {
+        Extent1d::from_min_max(t0, t0 + cut)
+    } else {
+        Extent1d::from_min_max(t1 - cut, t1)
+    };
+    edge::set_interval(&mut web, foot, &part).unwrap();
+    for got in [
+        joints_between(&k, &web, side, &base, top),
+        joints_between(&k, &base, top, &web, side),
+    ] {
+        assert!(
+            matches!(
+                &got,
+                Err(SolidError::InvalidInput {
+                    reason: "joints of the two faces that overlap only in part",
+                    ..
+                })
+            ),
+            "{got:?}"
+        );
+    }
 }

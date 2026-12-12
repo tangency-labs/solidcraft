@@ -1,0 +1,504 @@
+//! [`OccurrenceBatch`] against [`Document::add_occurrence`] called one by one, the way it was
+//! called for each placement of an import: both must give the same ids, names, errors and design.
+
+use super::{MAX_OCCURRENCES, OccurrenceBatch, VISITED};
+use crate::*;
+
+/// A small seeded generator, so a failure replays.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n.max(1) as u64) as usize
+    }
+}
+
+fn shifted(x: f64) -> Mat {
+    let mut m = IDENTITY;
+    m[3][0] = x;
+    m
+}
+
+fn occurrence(id: u64, component: u64, parent: u64, name: &str) -> Occurrence {
+    Occurrence {
+        id,
+        component,
+        parent,
+        name: name.into(),
+        transform: IDENTITY,
+        base_transform: None,
+        grounded: false,
+        expressed_moves: Vec::new(),
+        bom_type: None,
+    }
+}
+
+const NAMES: [&str; 4] = ["A", "B", "Bolt", "A:1"];
+const RENAMES: [&str; 8] = ["A:1", "A:2", "A:3", "B:1", "Bolt:2", "Bolt:1", "R1", "A:03"];
+
+/// A design with names that are already taken the way an older design leaves them, and two
+/// components with one id (the first one counts).
+fn seeded_doc() -> Document {
+    let mut doc = Document::new("batch");
+    let add = |doc: &mut Document, name: &str, parent: u64| doc.add_component(Some(name), parent).unwrap_or_else(|e| panic!("{e}"));
+    let a = add(&mut doc, "A", 0);
+    let b = add(&mut doc, "B", 0);
+    let bolt = add(&mut doc, "Bolt", a);
+    add(&mut doc, "A", b);
+    let twin = Component { id: a, name: "Twin".into(), ..Default::default() };
+    doc.components.push(twin);
+    let next = doc.next_id;
+    let taken = [(a, 0, "A:2"), (b, a, "A:1"), (b, 0, "B:2"), (bolt, 0, "Bolt:1"), (bolt, b, "Bolt:3")];
+    for (k, (component, parent, name)) in taken.into_iter().enumerate() {
+        doc.occurrences.push(occurrence(next + k as u64, component, parent, name));
+    }
+    doc.next_id = next + 5;
+    doc
+}
+
+fn last_name(doc: &Document) -> String {
+    doc.occurrences.last().map(|o| o.name.clone()).unwrap_or_default()
+}
+
+/// Run `steps` random operations on a design, once with a batch and once calling `add_occurrence`
+/// and nothing else, and compare every answer and the designs.
+fn parity(seed: u64, steps: usize) {
+    let mut rng = Rng(seed);
+    let mut batched = seeded_doc();
+    let mut plain = batched.clone();
+    let mut batch = OccurrenceBatch::new(&batched);
+    for step in 0..steps {
+        let comps: Vec<u64> = batched.components.iter().map(|c| c.id).collect();
+        let pick = |rng: &mut Rng| comps.get(rng.next(comps.len() + 1)).copied().unwrap_or(0);
+        let shown = format!("seed {seed} step {step}");
+        if rng.next(10) < 2 {
+            let (name, parent) = (NAMES[rng.next(NAMES.len())], pick(&mut rng));
+            let (a, b) = (batched.add_component(Some(name), parent), plain.add_component(Some(name), parent));
+            assert_eq!(format!("{a:?}"), format!("{b:?}"), "{shown}");
+        } else {
+            let component = if rng.next(20) == 0 { 99_999 } else { pick(&mut rng) };
+            let parent = pick(&mut rng);
+            let transform = if rng.next(15) == 0 { [[2.0; 4]; 4] } else { shifted(step as f64) };
+            let a = batch.add(&mut batched, component, parent, transform);
+            let b = plain.add_occurrence(component, parent, transform);
+            assert_eq!(format!("{a:?}"), format!("{b:?}"), "{shown}");
+        }
+        batch.sync(&batched);
+        // A name the file gives, as the import does after each placement.
+        if rng.next(2) == 0 && !batched.occurrences.is_empty() && batched.occurrences.len() == plain.occurrences.len() {
+            let name = RENAMES[rng.next(RENAMES.len())];
+            batch.rename(&last_name(&batched), name);
+            for doc in [&mut batched, &mut plain] {
+                if let Some(o) = doc.occurrences.last_mut() {
+                    o.name = name.into();
+                }
+            }
+        }
+        assert_eq!(batched.occurrences, plain.occurrences, "{shown}");
+        assert_eq!(batched.next_id, plain.next_id, "{shown}");
+    }
+    assert_eq!(batched.to_json(), plain.to_json(), "seed {seed}");
+}
+
+#[test]
+fn batch_matches_add_occurrence_on_random_designs() {
+    for seed in 1..=40u64 {
+        parity(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), 150);
+    }
+}
+
+#[test]
+fn a_component_can_not_be_put_inside_itself() {
+    let mut doc = Document::new("cycle");
+    let a = doc.add_component(Some("A"), 0).unwrap_or_default();
+    let b = doc.add_component(Some("B"), a).unwrap_or_default();
+    let c = doc.add_component(Some("C"), 0).unwrap_or_default();
+    // C inside B, then A inside C closes the loop A > B > C > A.
+    let mut plain = doc.clone();
+    let mut batch = OccurrenceBatch::new(&doc);
+    for (component, parent) in [(c, b), (a, c), (a, a), (b, b), (c, 0), (0, a), (77, 0)] {
+        let x = batch.add(&mut doc, component, parent, IDENTITY);
+        let y = plain.add_occurrence(component, parent, IDENTITY);
+        assert_eq!(format!("{x:?}"), format!("{y:?}"), "{component} in {parent}");
+    }
+    assert_eq!(doc.occurrences, plain.occurrences);
+}
+
+#[test]
+fn the_occurrence_cap_stops_both_at_the_same_one() {
+    let mut doc = Document::new("cap");
+    let a = doc.add_component(Some("A"), 0).unwrap_or_default();
+    let next = doc.next_id;
+    for k in 0..(MAX_OCCURRENCES - 3) {
+        doc.occurrences.push(occurrence(next + k as u64, a, 0, &format!("F:{k}")));
+    }
+    doc.next_id = next + MAX_OCCURRENCES as u64;
+    let mut plain = doc.clone();
+    let mut batch = OccurrenceBatch::new(&doc);
+    for _ in 0..4 {
+        let x = batch.add(&mut doc, a, 0, IDENTITY);
+        let y = plain.add_occurrence(a, 0, IDENTITY);
+        assert_eq!(format!("{x:?}"), format!("{y:?}"));
+    }
+    assert_eq!(doc.occurrences.len(), MAX_OCCURRENCES);
+    assert_eq!(doc.occurrences, plain.occurrences);
+}
+
+#[test]
+fn a_placement_exactly_at_the_limit_and_beyond_it_is_judged_alike() {
+    let mut doc = Document::new("limits");
+    let a = doc.add_component(Some("A"), 0).unwrap_or_default();
+    let mut plain = doc.clone();
+    let mut batch = OccurrenceBatch::new(&doc);
+    for x in [1e9, -1e9, 1e9 + 1.0, f64::NAN, f64::INFINITY, 1e300, 0.0] {
+        let p = batch.add(&mut doc, a, 0, shifted(x));
+        let q = plain.add_occurrence(a, 0, shifted(x));
+        assert_eq!(format!("{p:?}"), format!("{q:?}"), "{x}");
+    }
+    assert_eq!(doc.occurrences, plain.occurrences);
+}
+
+/// The import's loop over a file's placements: the first placement of each of its components makes
+/// the component (and its occurrence), the others are further occurrences, each placed in a
+/// component the file made or in `top`, and the file may name the occurrence just placed. With a
+/// batch or calling `add_occurrence`: what each placement answered.
+fn import(doc: &mut Document, top: u64, batched: bool) -> Vec<String> {
+    let slots = ["Sub", "Bolt", "Washer", "Empty"];
+    // (component, the component placed in, the name the file gives). The sub-assembly is placed
+    // twice in `top`, its bolt three times inside it, a washer twice in the bolt; `Empty` holds
+    // nothing. The second bolt takes `Bolt:4` (`Bolt:1`, `Bolt:2` and `Bolt:3` are taken) and the
+    // file renames it, so the third one takes `Bolt:4` again.
+    let places = [
+        (0, None, Some("left")),
+        (1, Some(0), None),
+        (1, Some(0), Some("front")),
+        (1, Some(0), None),
+        (2, Some(1), None),
+        (2, Some(1), Some("Bolt:1")),
+        (0, None, Some("right")),
+        (3, None, None),
+        (2, Some(1), None),
+    ];
+    let mut comps: Vec<u64> = Vec::new();
+    let mut batch = batched.then(|| OccurrenceBatch::new(doc));
+    let mut answers = Vec::new();
+    for (k, (slot, parent, wanted)) in places.into_iter().enumerate() {
+        let parent = parent.and_then(|p| comps.get(p).copied()).unwrap_or(top);
+        let transform = shifted(k as f64 + 0.5);
+        let occ = if let Some(&comp) = comps.get(slot) {
+            match &mut batch {
+                Some(batch) => batch.add(doc, comp, parent, transform),
+                None => doc.add_occurrence(comp, parent, transform),
+            }
+        } else {
+            let comp = doc.add_component(Some(slots[slot]), parent).unwrap_or_else(|e| panic!("{e}"));
+            comps.push(comp);
+            let o = doc.occurrences.iter_mut().find(|o| o.component == comp).unwrap_or_else(|| panic!("{comp}"));
+            o.transform = transform;
+            Ok(o.id)
+        };
+        if let Some(batch) = &mut batch {
+            batch.sync(doc);
+        }
+        answers.push(format!("{occ:?}"));
+        if let (Ok(occ), Some(wanted)) = (&occ, wanted)
+            && let Some(o) = doc.occurrences.iter_mut().rev().find(|o| o.id == *occ)
+        {
+            if let Some(batch) = &mut batch {
+                batch.rename(&o.name, wanted);
+            }
+            o.name = wanted.into();
+        }
+    }
+    answers
+}
+
+#[test]
+fn an_import_of_nested_repeated_and_empty_components_places_alike() {
+    let mut doc = Document::new("import");
+    // A part of the design already named `Bolt`, with a `Bolt:3` among its occurrences.
+    let bolt = doc.add_component(Some("Bolt"), 0).unwrap_or_else(|e| panic!("{e}"));
+    let next = doc.next_id;
+    doc.occurrences.push(occurrence(next, bolt, 0, "Bolt:3"));
+    doc.next_id = next + 1;
+    let top = doc.add_component(Some("Import"), 0).unwrap_or_else(|e| panic!("{e}"));
+    let mut plain = doc.clone();
+    assert_eq!(import(&mut doc, top, true), import(&mut plain, top, false));
+    assert_eq!(doc.to_json(), plain.to_json());
+    let names: Vec<&str> = doc.occurrences.iter().map(|o| o.name.as_str()).collect();
+    assert_eq!(names, ["Bolt:1", "Bolt:3", "Import:1", "left", "Bolt:2", "front", "Bolt:4", "Washer:1", "Bolt:1", "right", "Empty:1", "Washer:3"]);
+}
+
+/// A design of `comps` components in the root and a Pattern placing each `count` times along X.
+fn component_pattern(comps: usize, count: usize) -> Document {
+    let mut doc = Document::new("pattern");
+    let ids: Vec<u64> = (0..comps).map(|k| doc.add_component(Some(&format!("C{k}")), 0).unwrap_or_else(|e| panic!("{e}"))).collect();
+    let kind = FeatureKind::Pattern {
+        body_name_template: None,
+        body_name_start: None,
+        features: Vec::new(),
+        pattern: PatternKind::Rectangular {
+            dir1: Dir(cad_values::Vec3::X),
+            count1: count.to_string().as_str().into(),
+            spacing1: "10".into(),
+            dir2: None,
+            count2: None,
+            spacing2: None,
+            reference1: None,
+            reference2: None,
+            skip: Vec::new(),
+            skip_members: Vec::new(),
+            alignment: solidcraft_sketch::PatternAlignment::Right,
+            alignment2: Default::default(),
+            reversed: false,
+            reversed2: false,
+            distance1: Default::default(),
+            distance2: Default::default(),
+            extent1: None,
+            extent2: None,
+            copy_at_end1: false,
+            copy_at_end2: false,
+            spacing_list1: Vec::new(),
+            spacing_list2: Vec::new(),
+        },
+        bodies: Vec::new(),
+        placements: Vec::new(),
+        components: ids,
+        occurrences: Vec::new(),
+        join: false,
+        blend_copies_together: false,
+    };
+    doc.add_feature(kind, Some("Copies")).unwrap_or_else(|e| panic!("{e}"));
+    doc
+}
+
+/// A pattern of eleven components, each placed 10,000 times, asks for more placements than a
+/// design holds (110,000 against [`MAX_OCCURRENCES`]): it is refused before any is placed, not
+/// after placing a hundred thousand, each a look through the whole design.
+#[test]
+fn a_pattern_of_components_past_the_most_placements_is_refused_before_placing() {
+    let (mut doc, st) = (component_pattern(11, 10_000), ModelState::default());
+    VISITED.with(|v| v.set(0));
+    let r = crate::reconcile_component_patterns(&mut doc, &st);
+    assert!(matches!(&r, Err(DocError::Invalid(why)) if why == "too many occurrences"), "{r:?}");
+    assert_eq!(VISITED.with(std::cell::Cell::get), 0, "no placement was made");
+    assert_eq!(doc.occurrences.len(), 11);
+    // A pattern within the most is placed.
+    let mut doc = component_pattern(2, 3);
+    assert!(crate::reconcile_component_patterns(&mut doc, &st).is_ok());
+    assert_eq!(doc.occurrences.len(), 2 * 3);
+}
+
+/// The first placing of a pattern of nine components, each 10,000 times, looks through the design
+/// once, not once for each of its 89,991 new copies (60 s on the code before, on an M-series Mac).
+/// The copies get the ids, names and places that placing them one by one gave.
+#[test]
+fn the_first_placing_of_a_large_pattern_of_components_looks_through_the_design_once() {
+    let (mut doc, st) = (component_pattern(9, 10_000), ModelState::default());
+    let first_id = doc.next_id;
+    VISITED.with(|v| v.set(0));
+    crate::reconcile_component_patterns(&mut doc, &st).unwrap_or_else(|e| panic!("{e}"));
+    let visited = VISITED.with(std::cell::Cell::get);
+    assert_eq!(doc.occurrences.len(), 90_000);
+    for (k, o) in doc.occurrences.iter().skip(9).enumerate() {
+        let (component, n) = (k / 9_999, k % 9_999 + 2);
+        assert_eq!(o.id, first_id + k as u64);
+        assert_eq!(o.name, format!("C{component}:{n}"));
+        assert!((o.transform[3][0] - 10.0 * (n - 1) as f64).abs() < 1e-9, "{}: {:?}", o.name, o.transform[3]);
+    }
+    // Each new copy was a look through every occurrence placed before it: about four billion.
+    assert!(visited < 1_000_000, "{visited} occurrences looked at");
+}
+
+/// An occurrence of a suppressed pattern of components places nothing: A placed in B by one keeps
+/// B out of A only while the pattern is active.
+#[test]
+fn an_inactive_pattern_placement_does_not_count() {
+    for suppressed in [false, true] {
+        let mut doc = Document::new("pattern");
+        let a = doc.add_component(Some("A"), 0).unwrap_or_else(|e| panic!("{e}"));
+        let b = doc.add_component(Some("B"), 0).unwrap_or_else(|e| panic!("{e}"));
+        let copy = doc.next_id;
+        doc.occurrences.push(occurrence(copy, a, b, "A:2"));
+        doc.next_id = copy + 1;
+        let kind = FeatureKind::Pattern {
+            body_name_template: None,
+            body_name_start: None,
+            features: Vec::new(),
+            pattern: PatternKind::Rectangular {
+                dir1: Dir(cad_values::Vec3::X),
+                count1: "2".into(),
+                spacing1: "10".into(),
+                dir2: None,
+                count2: None,
+                spacing2: None,
+                reference1: None,
+                reference2: None,
+                skip: Vec::new(),
+                skip_members: Vec::new(),
+                alignment: solidcraft_sketch::PatternAlignment::Right,
+                alignment2: Default::default(),
+                reversed: false,
+                reversed2: false,
+                distance1: Default::default(),
+                distance2: Default::default(),
+                extent1: None,
+                extent2: None,
+                copy_at_end1: false,
+                copy_at_end2: false,
+                spacing_list1: Vec::new(),
+                spacing_list2: Vec::new(),
+            },
+            bodies: Vec::new(),
+            placements: Vec::new(),
+            components: vec![a],
+            occurrences: vec![copy],
+            join: false,
+            blend_copies_together: false,
+        };
+        let pattern = doc.add_feature(kind, Some("Copies")).unwrap_or_else(|e| panic!("{e}"));
+        if let Some(f) = doc.feature_mut(pattern) {
+            f.suppressed = suppressed;
+        }
+        let mut plain = doc.clone();
+        let mut batch = OccurrenceBatch::new(&doc);
+        let x = batch.add(&mut doc, b, a, IDENTITY);
+        let y = plain.add_occurrence(b, a, IDENTITY);
+        assert_eq!(format!("{x:?}"), format!("{y:?}"), "suppressed {suppressed}");
+        assert_eq!(x.is_ok(), suppressed, "{x:?}");
+        assert_eq!(doc.occurrences, plain.occurrences);
+    }
+}
+
+/// A design of `components` components in the root, and the whole-design look-ups the placing of
+/// `placements` more occurrences makes, with and without a batch: (before, after).
+fn visits(components: usize, placements: usize, measure_before: bool) -> (usize, usize) {
+    let mut doc = Document::new("bench");
+    let ids: Vec<u64> = (0..components).map(|k| doc.add_component(Some(&format!("P{}", k % 7)), 0).unwrap_or_default()).collect();
+    let mut plain = doc.clone();
+    let before = if measure_before {
+        VISITED.with(|v| v.set(0));
+        for k in 0..placements {
+            plain.add_occurrence(ids[k % components], 0, shifted(k as f64)).unwrap_or_else(|e| panic!("{e}"));
+        }
+        VISITED.with(|v| v.get())
+    } else {
+        // `add_occurrence` goes through every occurrence once for each placement.
+        (0..placements).map(|k| doc.occurrences.len() + k).sum()
+    };
+    VISITED.with(|v| v.set(0));
+    let mut batch = OccurrenceBatch::new(&doc);
+    for k in 0..placements {
+        batch.add(&mut doc, ids[k % components], 0, shifted(k as f64)).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let after = VISITED.with(|v| v.get());
+    if measure_before {
+        assert_eq!(doc.occurrences, plain.occurrences);
+    }
+    (before, after)
+}
+
+#[test]
+fn placing_many_looks_through_the_design_once() {
+    let (before, after) = visits(40, 1500, true);
+    assert!(before > 50 * after, "{before} against {after}");
+}
+
+/// `cargo test -p solidcraft-doc --lib occurrence_batch -- --ignored --nocapture`. The old path is
+/// run up to 20 000 placements; its count for more is the sum it makes (one pass over the design
+/// for each placement).
+#[test]
+#[ignore = "bench: prints the counts"]
+fn bench_occurrences_visited() {
+    println!("| Scenario | Before | After | Speedup |");
+    println!("|---|---|---|---|");
+    for p in [5_000, 20_000, 50_000] {
+        let (before, after) = visits(100, p, p <= 20_000);
+        println!("| {p} placements, 100 components | {before} | {after} | x{} |", before / after.max(1));
+    }
+}
+
+/// A design of `comps` components in the root, each with a Pattern placing it `count` times along
+/// X whose copies are already placed (at the origin, to be moved), as a design saved with them is.
+fn placed_pattern(comps: usize, count: usize) -> Document {
+    let mut doc = Document::new("pattern");
+    let ids: Vec<u64> = (0..comps).map(|k| doc.add_component(Some(&format!("C{k}")), 0).unwrap_or_else(|e| panic!("{e}"))).collect();
+    let mut made = Vec::new();
+    let mut next = doc.next_id.max(1);
+    for (k, c) in ids.iter().enumerate() {
+        for n in 2..=count {
+            doc.occurrences.push(occurrence(next, *c, 0, &format!("C{k}:{n}")));
+            made.push(next);
+            next += 1;
+        }
+    }
+    doc.next_id = next;
+    let pattern = PatternKind::Rectangular {
+        dir1: Dir(cad_values::Vec3::X),
+        count1: count.to_string().as_str().into(),
+        spacing1: "10".into(),
+        dir2: None,
+        count2: None,
+        spacing2: None,
+        reference1: None,
+        reference2: None,
+        skip: Vec::new(),
+        skip_members: Vec::new(),
+        alignment: solidcraft_sketch::PatternAlignment::Right,
+        alignment2: Default::default(),
+        reversed: false,
+        reversed2: false,
+        distance1: Default::default(),
+        distance2: Default::default(),
+        extent1: None,
+        extent2: None,
+        copy_at_end1: false,
+        copy_at_end2: false,
+        spacing_list1: Vec::new(),
+        spacing_list2: Vec::new(),
+    };
+    let kind = FeatureKind::Pattern {
+        body_name_template: None,
+        body_name_start: None,
+        features: Vec::new(),
+        pattern,
+        bodies: Vec::new(),
+        placements: Vec::new(),
+        components: ids,
+        occurrences: made,
+        join: false,
+        blend_copies_together: false,
+    };
+    doc.add_feature(kind, Some("Copies")).unwrap_or_else(|e| panic!("{e}"));
+    doc
+}
+
+/// Ten patterns of components, 10,000 placements each, already placed: every refresh places them
+/// again, and finds each placement kept from before by its id instead of searching the 100,000
+/// placements for it (13.8 s a refresh on the code before, on an M-series Mac). The placements
+/// keep their ids and names and go where the pattern puts them.
+#[test]
+fn placements_a_component_pattern_keeps_are_found_by_id_on_every_refresh() {
+    let mut doc = placed_pattern(10, 10_000);
+    let before: Vec<(u64, String)> = doc.occurrences.iter().map(|o| (o.id, o.name.clone())).collect();
+    let started = std::time::Instant::now();
+    for _ in 0..2 {
+        crate::reconcile_component_patterns(&mut doc, &ModelState::default()).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let took = started.elapsed();
+    let after: Vec<(u64, String)> = doc.occurrences.iter().map(|o| (o.id, o.name.clone())).collect();
+    assert_eq!(after, before, "the same placements");
+    for (k, o) in doc.occurrences.iter().filter(|o| o.component == doc.occurrences[0].component).enumerate() {
+        assert!((o.transform[3][0] - 10.0 * k as f64).abs() < 1e-9, "{}: {:?}", o.name, o.transform[3]);
+    }
+    let made = match doc.features.iter().map(|f| &f.kind).find(|k| matches!(k, FeatureKind::Pattern { .. })) {
+        Some(FeatureKind::Pattern { occurrences, .. }) => occurrences.len(),
+        _ => 0,
+    };
+    assert_eq!(made, 10 * 9_999);
+    // Seconds before; a small part of one now. The bound leaves room for a slow machine.
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+}

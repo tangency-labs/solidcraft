@@ -520,10 +520,10 @@ fn sdf_with_kinematics_has_every_link_and_joint_with_limits_relative_to_the_pose
     assert_eq!(sdf.matches("<joint ").count() as u64, r["joints"].as_u64().unwrap_or(u64::MAX), "{r}");
     assert_eq!(sdf.matches("<link ").count() as u64, r["links"].as_u64().unwrap_or(u64::MAX), "{r}");
     assert!(r["joints"].as_u64().unwrap_or(0) >= 3 && r["report"]["expanded"].as_array().map(Vec::len) == Some(3), "{r}");
-    // Every mesh a link names is a file of the folder.
+    // Every mesh a link names is a file of the folder's `meshes/`.
     for line in sdf.lines().filter(|l| l.contains("<uri>")) {
         let file = line.split("<uri>").nth(1).and_then(|x| x.split('<').next()).unwrap_or_default();
-        assert!(model.join(file).is_file(), "{file}");
+        assert!(file.starts_with("meshes/") && model.join(file).is_file(), "{file}");
     }
     // The shoulder's limits are +-90 degrees, written from the pose it is in (30 degrees).
     let shoulder = sdf_joint(&sdf, &format!("{arm_c}_Shoulder"));
@@ -576,7 +576,9 @@ fn sdf_kinematics_without_expanding_welds_each_linked_design_and_refuses_what_it
     let model = d.dir.join("Plain");
     let r = run(&mut d.top, "file.export_sdf", json!({"path": model, "kinematics": true}));
     let sdf = std::fs::read_to_string(model.join("model.sdf")).unwrap_or_else(|e| panic!("{e}"));
-    assert!(sdf.contains("<joint name=\"Hinge\" type=\"continuous\">") || sdf.contains("<joint name=\"Hinge\" type=\"revolute\">"), "{sdf}");
+    // A hinge with or without limits is a `revolute`: Gazebo Sim's DART physics builds a
+    // `continuous` joint as a fixed one.
+    assert!(sdf.contains("<joint name=\"Hinge\" type=\"revolute\">") && !sdf.contains("type=\"continuous\""), "{sdf}");
     assert!(!sdf.contains("Shoulder"), "{sdf}");
     assert_eq!(welded(&r["report"], "Arm", "expand_linked is off").len(), 1, "{r}");
     // A pose is for a model with joints; a list of bodies for the one link.
