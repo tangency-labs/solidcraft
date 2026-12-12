@@ -87,6 +87,9 @@ pub(crate) const CATALOGUE: &[Slot] = &[
     slot!("fit", Action, "fit", Some("view.fit")),
     slot!("look_at", Action, "lookat", Some("view.normal_to"), orbit: true, pick: true),
     slot!("home", Action, "home", Some("view.home")),
+    // On a drawing sheet the bar view places this beside Home and shows the mode's name. One click
+    // switches paper width and true-size width. Hidden off a sheet.
+    slot!("line_width", Toggle, "line", None),
     slot!("selection_mode", Menu, "select_faces_edges", Some("select.mode"), orbit: false, pick: true, icons: &SELECTION_MODE_ICONS),
     slot!("visual_style", Menu, "style_shaded_edges", Some("view.visual_style"), orbit: true, pick: true, icons: &VISUAL_STYLE_ICONS),
     slot!("projection", Toggle, "perspective", None, orbit: true, pick: false),

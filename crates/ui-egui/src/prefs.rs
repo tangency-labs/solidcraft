@@ -5320,6 +5320,12 @@ fn prepare_preferences(
     if !accepted::drawing_calibration(&new) || crate::drawing_sheet_page::SheetColour::parse(&new.drawing_sheet_colour).is_none() {
         return Err("`drawing_calibration` must be 0.5…2 and `drawing_sheet_colour` white, white_one_ink, theme, blueprint or prussian_blue".into());
     }
+    if crate::drawing_sheet_page::LineWidthDisplay::parse(&new.drawing_line_width).is_none() {
+        return Err("`drawing_line_width` must be paper or ideal".into());
+    }
+    if !accepted::drawing_line_width_scale(&new) {
+        return Err("`drawing_line_width_scale` must be 0.25…4".into());
+    }
     if !accepted::drawing_panel_width(&new)
         || !["top", "bottom", "under_browser"].contains(&new.drawing_sheet_dock.as_str())
         || !["left", "right"].contains(&new.drawing_panel_side.as_str())

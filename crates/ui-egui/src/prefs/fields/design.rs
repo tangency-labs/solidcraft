@@ -44,6 +44,13 @@ macro_rules! design_preferences {
             drawing_dimension_text_colour: Option<[u8; 3]> = None, PAGE_DESIGN;
             /// Your colour for a drawing's hidden lines, or `None` for the theme's.
             drawing_hidden_line_colour: Option<[u8; 3]> = None, PAGE_DESIGN;
+            /// How a drawing sheet draws line width on screen: `paper` (the line's millimetres grow
+            /// and shrink with the zoom) or `ideal` (the width of 100 % true size, at least one
+            /// pixel, the same at every zoom). Screen only: print and export keep the paper widths.
+            drawing_line_width: String = "paper".into(), PAGE_DESIGN;
+            /// Ideal line width as a share of the paper width at 100 % true size. 1 is that width.
+            /// The view zoom does not multiply it. 0.25…4.
+            drawing_line_width_scale: f64 = 1.0, PAGE_DESIGN, accept(0.25..=4.0);
             /// The on-screen drawing canvas pattern: datum_cloud, grid or none (default none, a plain background).
             drawing_sheet_backdrop: String = "none".into(), PAGE_DESIGN;
             /// The drawing sheet's colour on screen: `auto` (follows the theme: White in a light theme, the

@@ -5,7 +5,9 @@
 //!
 //! - **What it draws is the scene**, nothing of its own: the border, images, views, dimensions and
 //!   title block. Strokes are flattened within a fifth of a pixel and stroked at their paper width
-//!   (never under a pixel); fills, and text as its glyphs' outlines, are triangulated, a glyph at a
+//!   (never under a pixel), unless the line-width switch beside Home is on ideal width: then each
+//!   stroke is its paper width at 100 % true size, still never under a pixel, and the zoom no longer
+//!   thickens it. Fills, and text as its glyphs' outlines, are triangulated, a glyph at a
 //!   time. The page keeps each group's marks for a zoom octave ([`Marks`]) and reuses them while
 //!   the group's inputs stay the same. A frame moves and scales the marks and skips what lies off
 //!   the canvas. A picture (a shaded view's) shows the pixels the provider drew for it, uploaded
@@ -51,6 +53,72 @@ use solidcraft_viewport::Camera;
 use crate::SolveApp;
 use crate::ui_kit;
 use solidcraft_theme::Tokens;
+
+/// How the sheet draws stroke width on screen (`drawing_line_width`). Print and export ignore it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineWidthDisplay {
+    /// Paper millimetres times the current zoom.
+    Paper,
+    /// Paper millimetres times true size (100 %), at least one physical pixel, at every zoom.
+    Ideal,
+}
+
+impl LineWidthDisplay {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "paper" => Some(Self::Paper),
+            "ideal" => Some(Self::Ideal),
+            _ => None,
+        }
+    }
+
+    pub fn is_ideal(text: &str) -> bool {
+        Self::parse(text) == Some(Self::Ideal)
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Paper => "paper",
+            Self::Ideal => "ideal",
+        }
+    }
+}
+
+/// Switch the on-screen line width between paper width and ideal width.
+pub(crate) fn toggle_line_width(app: &mut SolveApp) {
+    let next = if LineWidthDisplay::is_ideal(&app.preferences.drawing_line_width) { LineWidthDisplay::Paper } else { LineWidthDisplay::Ideal };
+    app.preferences.drawing_line_width = next.id().to_owned();
+}
+
+// Points per paper millimetre used for stroke width while ideal width is on. Zero follows the zoom.
+std::thread_local! {
+    static IDEAL_PEN_PER_MM: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+fn set_ideal_pen(per_mm: Option<f64>) {
+    IDEAL_PEN_PER_MM.with(|cell| cell.set(per_mm.unwrap_or(0.0)));
+}
+
+fn ideal_pen() -> Option<f64> {
+    IDEAL_PEN_PER_MM.with(|cell| {
+        let per_mm = cell.get();
+        (per_mm.is_finite() && per_mm > 0.0).then_some(per_mm)
+    })
+}
+
+/// Share of the paper width used while ideal width is on: 1 is the width at 100 % true size.
+/// Values outside 25 %…400 % are 100 %.
+pub(crate) fn line_width_scale(value: f64) -> f64 {
+    if value.is_finite() && (0.25..=4.0).contains(&value) { value } else { 1.0 }
+}
+
+/// Screen points of a stroke `width_mm` wide at `zoom_per_mm` points per paper millimetre, or at the
+/// ideal pen when that is set. Never thinner than `hair` (one physical pixel, in points).
+pub(crate) fn stroke_width_points(width_mm: f64, zoom_per_mm: f64, hair: f32) -> f32 {
+    let per_mm = ideal_pen().unwrap_or(zoom_per_mm);
+    let width = (width_mm * per_mm) as f32;
+    if width.is_finite() { width.max(hair) } else { hair }
+}
 
 /// The least and most the page zooms, as a share of true size.
 pub const ZOOM: std::ops::RangeInclusive<f64> = 0.05..=32.0;
@@ -733,6 +801,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     painter.rect_stroke(sheet_rect, PAPER_CORNER, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
     let visible = at.visible(canvas);
     let page = &app.drawing_workspace.page;
+    let ideal = LineWidthDisplay::is_ideal(&app.preferences.drawing_line_width);
+    set_ideal_pen(ideal.then(|| true_size_now(app, ui.ctx()) * line_width_scale(app.preferences.drawing_line_width_scale)));
     if let Some(marks) = &page.marks {
         marks.paint(&painter, &at, visible, colours, ppp as f32, &page.pictures);
     }
@@ -1224,6 +1294,19 @@ pub(crate) fn line_colour_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 
+/// Preferences' default for the line-width switch on an open drawing.
+pub(crate) fn line_width_choice(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let modes = [LineWidthDisplay::Paper, LineWidthDisplay::Ideal];
+    let labels = [app.tr_by_id("navbar.line_width.paper"), app.tr_by_id("navbar.line_width.ideal")];
+    let current = LineWidthDisplay::parse(&app.preferences.drawing_line_width).unwrap_or(LineWidthDisplay::Paper);
+    let mut selected = modes.iter().position(|mode| *mode == current).unwrap_or(0);
+    let response = ui_kit::dropdown(ui, "pref_drawing_line_width", &mut selected, &labels);
+    crate::scenario::publish_target("prefs:drawing_line_width", response.rect);
+    if let Some(mode) = modes.get(selected) {
+        app.preferences.drawing_line_width = mode.id().to_owned();
+    }
+}
+
 /// A 100 mm bar at true size, with a tick each 10 mm, to set the calibration against a ruler.
 pub(crate) fn calibration_bar(app: &SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
@@ -1281,6 +1364,8 @@ struct InkKey {
     ppp: u32,
     clip: Rect,
     options: egui::epaint::TessellationOptions,
+    /// Bits of the ideal pen's points per millimetre, or 0 while strokes follow the zoom.
+    pen: u64,
 }
 
 struct GroupMarks {
@@ -1396,6 +1481,7 @@ impl Marks {
             ppp: ppp.to_bits(),
             clip: painter.clip_rect(),
             options: painter.ctx().tessellation_options(|options| *options),
+            pen: ideal_pen().map(|per_mm| per_mm.to_bits()).unwrap_or(0),
         };
         let Ok(mut kept) = self.ink.lock() else {
             self.paint_some(painter, at, visible, colours, ppp, pictures, &[], None, false);
@@ -1566,7 +1652,7 @@ fn ink_mark(shapes: &mut Vec<egui::Shape>, mesh: &mut egui::Mesh, mark: &Mark, a
             if !bounds.inflated(*width_mm).meets(&visible) {
                 return;
             }
-            let width = ((width_mm * at.scale) as f32).max(hair);
+            let width = stroke_width_points(*width_mm, at.scale, hair);
             let points: Vec<Pos2> = points.iter().map(|p| at.screen(*p)).collect();
             round_line(shapes, &points, *closed, Stroke::new(width, ink));
         }

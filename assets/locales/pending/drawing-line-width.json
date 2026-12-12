@@ -1,0 +1,392 @@
+{
+  "ar": {
+    "navbar.description.line_width": "يبدّل خطوط الرسم بين عرض الورق وعرض يبقى بالحجم الحقيقي عند التكبير.",
+    "navbar.line_width.ideal": "العرض المثالي",
+    "navbar.line_width.paper": "العرض الحقيقي",
+    "navbar.line_width.scale": "العرض نسبة إلى الورق",
+    "navbar.line_width.scale_help": "العرض المثالي هو هذه النسبة من عرض الخط على الورق عند 100%. التكبير لا يغيّره.",
+    "navbar.line_width.to_ideal": "استخدم العرض المثالي، الثابت عند الحجم الحقيقي أثناء التكبير.",
+    "navbar.line_width.to_paper": "استخدم العرض الحقيقي، عرض الورق عند هذا التكبير.",
+    "ui.drawing_line_width": "عرض الخط"
+  },
+  "bg": {
+    "navbar.description.line_width": "Превключва линиите на чертежа между широчината на хартията и широчина, която при увеличение остава като в истински размер.",
+    "navbar.line_width.ideal": "Идеална широчина",
+    "navbar.line_width.paper": "Действителна широчина",
+    "navbar.line_width.scale": "Широчина спрямо хартията",
+    "navbar.line_width.scale_help": "Идеалната широчина е този дял от широчината на линията върху хартията при 100%. Увеличението не я променя.",
+    "navbar.line_width.to_ideal": "Използвай идеалната широчина, постоянна като при истински размер при увеличение.",
+    "navbar.line_width.to_paper": "Използвай действителната широчина, широчината на хартията при това увеличение.",
+    "ui.drawing_line_width": "Широчина на линията"
+  },
+  "bs": {
+    "navbar.description.line_width": "Prebacuje linije crteža između širine na papiru i širine koja pri uvećanju ostaje kao u stvarnoj veličini.",
+    "navbar.line_width.ideal": "Idealna širina",
+    "navbar.line_width.paper": "Stvarna širina",
+    "navbar.line_width.scale": "Širina u odnosu na papir",
+    "navbar.line_width.scale_help": "Idealna širina je ovaj udio širine linije na papiru pri 100%. Uvećanje je ne mijenja.",
+    "navbar.line_width.to_ideal": "Koristi idealnu širinu, stalnu kao pri 100% tokom uvećanja.",
+    "navbar.line_width.to_paper": "Koristi stvarnu širinu, širinu na papiru pri ovom uvećanju.",
+    "ui.drawing_line_width": "Širina linije"
+  },
+  "ca": {
+    "navbar.description.line_width": "Commuta les línies del dibuix entre l'amplada del paper i una amplada que es manté a mida real en apropar.",
+    "navbar.line_width.ideal": "Amplada ideal",
+    "navbar.line_width.paper": "Amplada real",
+    "navbar.line_width.scale": "Amplada respecte al paper",
+    "navbar.line_width.scale_help": "L'amplada ideal és aquesta part de l'amplada de la línia al paper al 100%. El zoom no la canvia.",
+    "navbar.line_width.to_ideal": "Usa l'amplada ideal, constant a mida real en apropar.",
+    "navbar.line_width.to_paper": "Usa l'amplada real, l'amplada del paper amb aquest zoom.",
+    "ui.drawing_line_width": "Amplada de línia"
+  },
+  "cs": {
+    "navbar.description.line_width": "Přepíná čáry výkresu mezi šířkou na papíře a šířkou, která při přiblížení zůstává jako ve skutečné velikosti.",
+    "navbar.line_width.ideal": "Ideální šířka",
+    "navbar.line_width.paper": "Skutečná šířka",
+    "navbar.line_width.scale": "Šířka vůči papíru",
+    "navbar.line_width.scale_help": "Ideální šířka je tento podíl šířky čáry na papíře při 100 %. Přiblížení ji nemění.",
+    "navbar.line_width.to_ideal": "Použít ideální šířku, stálou jako při skutečné velikosti při přiblížení.",
+    "navbar.line_width.to_paper": "Použít skutečnou šířku, šířku na papíře při tomto přiblížení.",
+    "ui.drawing_line_width": "Šířka čáry"
+  },
+  "da": {
+    "navbar.description.line_width": "Skifter tegningens streger mellem papirbredde og en bredde, der bliver ved den sande størrelse, når du zoomer.",
+    "navbar.line_width.ideal": "Ideal bredde",
+    "navbar.line_width.paper": "Virkelig bredde",
+    "navbar.line_width.scale": "Bredde i forhold til papir",
+    "navbar.line_width.scale_help": "Den ideelle bredde er denne andel af stregens papirbredde ved 100 %. Zoom ændrer den ikke.",
+    "navbar.line_width.to_ideal": "Brug ideal bredde, som holdes ved sand størrelse under zoom.",
+    "navbar.line_width.to_paper": "Brug virkelig bredde, papirbredden ved denne zoom.",
+    "ui.drawing_line_width": "Stregbredde"
+  },
+  "de": {
+    "navbar.description.line_width": "Schaltet Zeichenlinien zwischen der Papierbreite und einer Breite um, die beim Zoomen in wahrer Größe bleibt.",
+    "navbar.line_width.ideal": "Ideale Breite",
+    "navbar.line_width.paper": "Tatsächliche Breite",
+    "navbar.line_width.scale": "Breite gegenüber Papier",
+    "navbar.line_width.scale_help": "Die ideale Breite ist dieser Anteil der Papierbreite jeder Linie bei 100 %. Zoomen ändert sie nicht.",
+    "navbar.line_width.to_ideal": "Ideale Breite verwenden, die beim Zoomen in wahrer Größe bleibt.",
+    "navbar.line_width.to_paper": "Tatsächliche Breite verwenden, die Papierbreite bei diesem Zoom.",
+    "ui.drawing_line_width": "Linienbreite"
+  },
+  "en": {
+    "navbar.description.line_width": "Switches drawing lines between paper width and a width that stays at true size while zooming.",
+    "navbar.line_width.ideal": "Ideal width",
+    "navbar.line_width.paper": "Real width",
+    "navbar.line_width.scale": "Width against paper",
+    "navbar.line_width.scale_help": "Ideal width is this share of each line's paper width at 100%. Zoom does not change it.",
+    "navbar.line_width.to_ideal": "Use ideal width, kept at true size while zooming.",
+    "navbar.line_width.to_paper": "Use real width, the paper width at this zoom.",
+    "ui.drawing_line_width": "Line width"
+  },
+  "en-GB": {
+    "navbar.description.line_width": "Switches drawing lines between paper width and a width that stays at true size while zooming.",
+    "navbar.line_width.ideal": "Ideal width",
+    "navbar.line_width.paper": "Real width",
+    "navbar.line_width.scale": "Width against paper",
+    "navbar.line_width.scale_help": "Ideal width is this share of each line's paper width at 100%. Zoom does not change it.",
+    "navbar.line_width.to_ideal": "Use ideal width, kept at true size while zooming.",
+    "navbar.line_width.to_paper": "Use real width, the paper width at this zoom.",
+    "ui.drawing_line_width": "Line width"
+  },
+  "es": {
+    "navbar.description.line_width": "Cambia las líneas del dibujo entre el ancho del papel y un ancho que se mantiene a tamaño real al acercar.",
+    "navbar.line_width.ideal": "Ancho ideal",
+    "navbar.line_width.paper": "Ancho real",
+    "navbar.line_width.scale": "Ancho respecto al papel",
+    "navbar.line_width.scale_help": "El ancho ideal es esta parte del ancho de la línea en el papel al 100 %. El zoom no lo cambia.",
+    "navbar.line_width.to_ideal": "Usar el ancho ideal, constante a tamaño real al acercar.",
+    "navbar.line_width.to_paper": "Usar el ancho real, el ancho del papel con este zoom.",
+    "ui.drawing_line_width": "Ancho de línea"
+  },
+  "eu": {
+    "navbar.description.line_width": "Marrazkiko lerroak paper-zabaleraren eta zooma egitean benetako neurrian geratzen den zabaleraren artean aldatzen du.",
+    "navbar.line_width.ideal": "Zabalera ideala",
+    "navbar.line_width.paper": "Benetako zabalera",
+    "navbar.line_width.scale": "Zabalera paperarekiko",
+    "navbar.line_width.scale_help": "Zabalera ideala lerroaren paper-zabaleraren ehuneko hau da 100ean. Zoomak ez du aldatzen.",
+    "navbar.line_width.to_ideal": "Erabili zabalera ideala, zooma egitean benetako neurrian.",
+    "navbar.line_width.to_paper": "Erabili benetako zabalera, paper-zabalera zoom honetan.",
+    "ui.drawing_line_width": "Lerro-zabalera"
+  },
+  "fi": {
+    "navbar.description.line_width": "Vaihtaa piirustuksen viivat paperileveyden ja leveyden välillä, joka pysyy oikeassa koossa lähennettäessä.",
+    "navbar.line_width.ideal": "Ihanneleveys",
+    "navbar.line_width.paper": "Todellinen leveys",
+    "navbar.line_width.scale": "Leveys paperiin nähden",
+    "navbar.line_width.scale_help": "Ihanneleveys on tämä osuus viivan paperileveydestä 100 %:ssa. Zoomaus ei muuta sitä.",
+    "navbar.line_width.to_ideal": "Käytä ihanneleveyttä, joka pysyy oikeassa koossa lähennettäessä.",
+    "navbar.line_width.to_paper": "Käytä todellista leveyttä, paperileveyttä tällä zoomauksella.",
+    "ui.drawing_line_width": "Viivan leveys"
+  },
+  "fr": {
+    "navbar.description.line_width": "Bascule les traits du dessin entre la largeur sur le papier et une largeur qui reste à taille réelle lors du zoom.",
+    "navbar.line_width.ideal": "Largeur idéale",
+    "navbar.line_width.paper": "Largeur réelle",
+    "navbar.line_width.scale": "Largeur par rapport au papier",
+    "navbar.line_width.scale_help": "La largeur idéale est cette part de la largeur du trait sur le papier à 100 %. Le zoom ne la change pas.",
+    "navbar.line_width.to_ideal": "Utiliser la largeur idéale, constante à taille réelle pendant le zoom.",
+    "navbar.line_width.to_paper": "Utiliser la largeur réelle, la largeur sur le papier à ce zoom.",
+    "ui.drawing_line_width": "Largeur de trait"
+  },
+  "gl": {
+    "navbar.description.line_width": "Cambia as liñas do debuxo entre a largura do papel e unha largura que se mantén a tamaño real ao achegar.",
+    "navbar.line_width.ideal": "Largura ideal",
+    "navbar.line_width.paper": "Largura real",
+    "navbar.line_width.scale": "Largura respecto ao papel",
+    "navbar.line_width.scale_help": "A largura ideal é esta parte da largura da liña no papel ao 100 %. O zoom non a cambia.",
+    "navbar.line_width.to_ideal": "Usar a largura ideal, constante a tamaño real ao achegar.",
+    "navbar.line_width.to_paper": "Usar a largura real, a largura do papel con este zoom.",
+    "ui.drawing_line_width": "Largura de liña"
+  },
+  "he": {
+    "navbar.description.line_width": "מחליף את קווי השרטוט בין רוחב הנייר לרוחב שנשאר בגודל אמיתי בהגדלה.",
+    "navbar.line_width.ideal": "רוחב אידאלי",
+    "navbar.line_width.paper": "רוחב אמיתי",
+    "navbar.line_width.scale": "רוחב ביחס לנייר",
+    "navbar.line_width.scale_help": "הרוחב האידאלי הוא חלק זה מרוחב הקו על הנייר ב־100%. ההגדלה אינה משנה אותו.",
+    "navbar.line_width.to_ideal": "השתמש ברוחב האידאלי, הקבוע בגודל אמיתי בעת הגדלה.",
+    "navbar.line_width.to_paper": "השתמש ברוחב האמיתי, רוחב הנייר בהגדלה זו.",
+    "ui.drawing_line_width": "רוחב קו"
+  },
+  "hr": {
+    "navbar.description.line_width": "Prebacuje crte crteža između širine na papiru i širine koja pri povećanju ostaje kao u stvarnoj veličini.",
+    "navbar.line_width.ideal": "Idealna širina",
+    "navbar.line_width.paper": "Stvarna širina",
+    "navbar.line_width.scale": "Širina u odnosu na papir",
+    "navbar.line_width.scale_help": "Idealna širina je taj udio širine crte na papiru pri 100 %. Povećanje je ne mijenja.",
+    "navbar.line_width.to_ideal": "Upotrijebi idealnu širinu, stalnu kao pri stvarnoj veličini tijekom povećanja.",
+    "navbar.line_width.to_paper": "Upotrijebi stvarnu širinu, širinu na papiru pri ovom povećanju.",
+    "ui.drawing_line_width": "Širina crte"
+  },
+  "hu": {
+    "navbar.description.line_width": "A rajz vonalait a papírszélesség és egy olyan szélesség között váltja, amely nagyításkor valós méretben marad.",
+    "navbar.line_width.ideal": "Ideális szélesség",
+    "navbar.line_width.paper": "Valódi szélesség",
+    "navbar.line_width.scale": "Szélesség a papírhoz képest",
+    "navbar.line_width.scale_help": "Az ideális szélesség a vonal papírszélességének ez a része 100%-nál. A nagyítás nem változtatja.",
+    "navbar.line_width.to_ideal": "Ideális szélesség használata, amely nagyításkor valós méretben marad.",
+    "navbar.line_width.to_paper": "Valódi szélesség használata, a papírszélesség ennél a nagyításnál.",
+    "ui.drawing_line_width": "Vonalvastagság"
+  },
+  "id": {
+    "navbar.description.line_width": "Mengalihkan garis gambar antara lebar kertas dan lebar yang tetap pada ukuran sebenarnya saat diperbesar.",
+    "navbar.line_width.ideal": "Lebar ideal",
+    "navbar.line_width.paper": "Lebar nyata",
+    "navbar.line_width.scale": "Lebar terhadap kertas",
+    "navbar.line_width.scale_help": "Lebar ideal adalah bagian ini dari lebar garis di kertas pada 100%. Zoom tidak mengubahnya.",
+    "navbar.line_width.to_ideal": "Gunakan lebar ideal, tetap pada ukuran sebenarnya saat diperbesar.",
+    "navbar.line_width.to_paper": "Gunakan lebar nyata, lebar kertas pada zoom ini.",
+    "ui.drawing_line_width": "Lebar garis"
+  },
+  "it": {
+    "navbar.description.line_width": "Passa le linee del disegno tra la larghezza sulla carta e una larghezza che resta a dimensione reale nello zoom.",
+    "navbar.line_width.ideal": "Larghezza ideale",
+    "navbar.line_width.paper": "Larghezza reale",
+    "navbar.line_width.scale": "Larghezza rispetto alla carta",
+    "navbar.line_width.scale_help": "La larghezza ideale è questa quota della larghezza della linea sulla carta al 100%. Lo zoom non la cambia.",
+    "navbar.line_width.to_ideal": "Usa la larghezza ideale, costante a dimensione reale durante lo zoom.",
+    "navbar.line_width.to_paper": "Usa la larghezza reale, la larghezza sulla carta a questo zoom.",
+    "ui.drawing_line_width": "Larghezza della linea"
+  },
+  "ja": {
+    "navbar.description.line_width": "図面の線を、用紙上の幅と、拡大しても実寸のままの幅との間で切り替えます。",
+    "navbar.line_width.ideal": "理想幅",
+    "navbar.line_width.paper": "実際の幅",
+    "navbar.line_width.scale": "用紙に対する幅",
+    "navbar.line_width.scale_help": "理想幅は、100%のときの線の用紙幅に対するこの割合です。ズームでは変わりません。",
+    "navbar.line_width.to_ideal": "拡大しても実寸のままの理想幅を使います。",
+    "navbar.line_width.to_paper": "このズームでの用紙幅である実際の幅を使います。",
+    "ui.drawing_line_width": "線の幅"
+  },
+  "ka": {
+    "navbar.description.line_width": "ნახაზის ხაზებს რთავს ქაღალდის სიგანესა და სიგანეს შორის, რომელიც გადიდებისას რჩება ნამდვილ ზომაში.",
+    "navbar.line_width.ideal": "იდეალური სიგანე",
+    "navbar.line_width.paper": "ნამდვილი სიგანე",
+    "navbar.line_width.scale": "სიგანე ქაღალდის მიმართ",
+    "navbar.line_width.scale_help": "იდეალური სიგანე არის ხაზის ქაღალდის სიგანის ეს წილი 100%-ზე. გადიდება მას არ ცვლის.",
+    "navbar.line_width.to_ideal": "გამოიყენე იდეალური სიგანე, რომელიც გადიდებისას ნამდვილ ზომაში რჩება.",
+    "navbar.line_width.to_paper": "გამოიყენე ნამდვილი სიგანე, ქაღალდის სიგანე ამ გადიდებაზე.",
+    "ui.drawing_line_width": "ხაზის სიგანე"
+  },
+  "ko": {
+    "navbar.description.line_width": "도면 선을 용지 폭과, 확대해도 실제 크기로 남는 폭 사이에서 전환합니다.",
+    "navbar.line_width.ideal": "이상적인 폭",
+    "navbar.line_width.paper": "실제 폭",
+    "navbar.line_width.scale": "용지 대비 폭",
+    "navbar.line_width.scale_help": "이상적인 폭은 100%일 때 선 용지 폭의 이 비율입니다. 확대해도 바뀌지 않습니다.",
+    "navbar.line_width.to_ideal": "확대해도 실제 크기로 남는 이상적인 폭을 사용합니다.",
+    "navbar.line_width.to_paper": "이 확대 배율의 용지 폭인 실제 폭을 사용합니다.",
+    "ui.drawing_line_width": "선 폭"
+  },
+  "lo": {
+    "navbar.description.line_width": "ສະຫຼັບເສັ້ນແບບລະຫວ່າງຄວາມກວ້າງເທິງເຈ້ຍກັບຄວາມກວ້າງທີ່ຄົງຢູ່ຂະໜາດຈິງເມື່ອຊູມ.",
+    "navbar.line_width.ideal": "ຄວາມກວ້າງເໝາະ",
+    "navbar.line_width.paper": "ຄວາມກວ້າງຈິງ",
+    "navbar.line_width.scale": "ຄວາມກວ້າງທຽບເຈ້ຍ",
+    "navbar.line_width.scale_help": "ຄວາມກວ້າງເໝາະແມ່ນສ່ວນນີ້ຂອງຄວາມກວ້າງເສັ້ນເທິງເຈ້ຍທີ່ 100%. ການຊູມບໍ່ປ່ຽນມັນ.",
+    "navbar.line_width.to_ideal": "ໃຊ້ຄວາມກວ້າງເໝາະ ທີ່ຄົງຢູ່ຂະໜາດຈິງເມື່ອຊູມ.",
+    "navbar.line_width.to_paper": "ໃຊ້ຄວາມກວ້າງຈິງ ຄວາມກວ້າງເທິງເຈ້ຍທີ່ການຊູມນີ້.",
+    "ui.drawing_line_width": "ຄວາມກວ້າງເສັ້ນ"
+  },
+  "lv": {
+    "navbar.description.line_width": "Pārslēdz rasējuma līnijas starp platumu uz papīra un platumu, kas pietuvinot paliek patiesajā izmērā.",
+    "navbar.line_width.ideal": "Ideālais platums",
+    "navbar.line_width.paper": "Patiesais platums",
+    "navbar.line_width.scale": "Platums pret papīru",
+    "navbar.line_width.scale_help": "Ideālais platums ir šī daļa no līnijas papīra platuma pie 100%. Tālummaiņa to nemaina.",
+    "navbar.line_width.to_ideal": "Lietot ideālo platumu, kas pietuvinot paliek patiesajā izmērā.",
+    "navbar.line_width.to_paper": "Lietot patieso platumu, papīra platumu šajā tālummaiņā.",
+    "ui.drawing_line_width": "Līnijas platums"
+  },
+  "ms": {
+    "navbar.description.line_width": "Menukar garisan lukisan antara lebar kertas dan lebar yang kekal pada saiz sebenar semasa zum.",
+    "navbar.line_width.ideal": "Lebar unggul",
+    "navbar.line_width.paper": "Lebar sebenar",
+    "navbar.line_width.scale": "Lebar berbanding kertas",
+    "navbar.line_width.scale_help": "Lebar unggul ialah bahagian ini daripada lebar garisan pada kertas pada 100%. Zum tidak mengubahnya.",
+    "navbar.line_width.to_ideal": "Guna lebar unggul, kekal pada saiz sebenar semasa zum.",
+    "navbar.line_width.to_paper": "Guna lebar sebenar, lebar kertas pada zum ini.",
+    "ui.drawing_line_width": "Lebar garisan"
+  },
+  "nb": {
+    "navbar.description.line_width": "Bytter tegningens streker mellom papirbredde og en bredde som blir værende i sann størrelse når du zoomer.",
+    "navbar.line_width.ideal": "Ideell bredde",
+    "navbar.line_width.paper": "Virkelig bredde",
+    "navbar.line_width.scale": "Bredde mot papir",
+    "navbar.line_width.scale_help": "Ideell bredde er denne andelen av strekens papirbredde ved 100 %. Zoom endrer den ikke.",
+    "navbar.line_width.to_ideal": "Bruk ideell bredde, som holdes i sann størrelse under zoom.",
+    "navbar.line_width.to_paper": "Bruk virkelig bredde, papirbredden ved denne zoomen.",
+    "ui.drawing_line_width": "Strekbredde"
+  },
+  "nl": {
+    "navbar.description.line_width": "Schakelt tekeninglijnen tussen de papierbreedte en een breedte die bij zoomen op ware grootte blijft.",
+    "navbar.line_width.ideal": "Ideale breedte",
+    "navbar.line_width.paper": "Werkelijke breedte",
+    "navbar.line_width.scale": "Breedte ten opzichte van papier",
+    "navbar.line_width.scale_help": "De ideale breedte is dit deel van de papierbreedte van elke lijn bij 100%. Zoomen verandert hem niet.",
+    "navbar.line_width.to_ideal": "Gebruik de ideale breedte, die bij zoomen op ware grootte blijft.",
+    "navbar.line_width.to_paper": "Gebruik de werkelijke breedte, de papierbreedte bij deze zoom.",
+    "ui.drawing_line_width": "Lijnbreedte"
+  },
+  "pl": {
+    "navbar.description.line_width": "Przełącza kreski rysunku między szerokością papierową a szerokością, która przy powiększaniu zostaje jak w prawdziwej wielkości.",
+    "navbar.line_width.ideal": "Szerokość idealna",
+    "navbar.line_width.paper": "Szerokość rzeczywista",
+    "navbar.line_width.scale": "Skala względem papieru",
+    "navbar.line_width.scale_help": "Szerokość idealna to ten udział szerokości papierowej przy 100 %. Powiększenie jej nie zmienia.",
+    "navbar.line_width.to_ideal": "Włącz szerokość idealną, stałą jak przy 100 %.",
+    "navbar.line_width.to_paper": "Włącz szerokość rzeczywistą, papierową przy tym powiększeniu.",
+    "ui.drawing_line_width": "Grubość linii"
+  },
+  "pt-BR": {
+    "navbar.description.line_width": "Alterna as linhas do desenho entre a largura no papel e uma largura que permanece no tamanho real ao ampliar.",
+    "navbar.line_width.ideal": "Largura ideal",
+    "navbar.line_width.paper": "Largura real",
+    "navbar.line_width.scale": "Largura em relação ao papel",
+    "navbar.line_width.scale_help": "A largura ideal é esta parte da largura da linha no papel a 100%. O zoom não a altera.",
+    "navbar.line_width.to_ideal": "Usar a largura ideal, constante no tamanho real ao ampliar.",
+    "navbar.line_width.to_paper": "Usar a largura real, a largura no papel neste zoom.",
+    "ui.drawing_line_width": "Largura da linha"
+  },
+  "pt-PT": {
+    "navbar.description.line_width": "Alterna as linhas do desenho entre a largura no papel e uma largura que se mantém no tamanho real ao ampliar.",
+    "navbar.line_width.ideal": "Largura ideal",
+    "navbar.line_width.paper": "Largura real",
+    "navbar.line_width.scale": "Largura em relação ao papel",
+    "navbar.line_width.scale_help": "A largura ideal é esta parte da largura da linha no papel a 100%. A ampliação não a altera.",
+    "navbar.line_width.to_ideal": "Usar a largura ideal, constante no tamanho real ao ampliar.",
+    "navbar.line_width.to_paper": "Usar a largura real, a largura no papel nesta ampliação.",
+    "ui.drawing_line_width": "Largura da linha"
+  },
+  "ro": {
+    "navbar.description.line_width": "Comută liniile desenului între lățimea de pe hârtie și o lățime care rămâne la mărimea reală la mărire.",
+    "navbar.line_width.ideal": "Lățime ideală",
+    "navbar.line_width.paper": "Lățime reală",
+    "navbar.line_width.scale": "Lățime față de hârtie",
+    "navbar.line_width.scale_help": "Lățimea ideală este această parte din lățimea liniei pe hârtie la 100%. Mărirea nu o schimbă.",
+    "navbar.line_width.to_ideal": "Folosește lățimea ideală, constantă la mărimea reală în timpul măririi.",
+    "navbar.line_width.to_paper": "Folosește lățimea reală, lățimea de pe hârtie la această mărire.",
+    "ui.drawing_line_width": "Lățimea liniei"
+  },
+  "ru": {
+    "navbar.description.line_width": "Переключает линии чертежа между шириной на бумаге и шириной, которая при увеличении остаётся как в натуральную величину.",
+    "navbar.line_width.ideal": "Идеальная ширина",
+    "navbar.line_width.paper": "Действительная ширина",
+    "navbar.line_width.scale": "Ширина относительно бумаги",
+    "navbar.line_width.scale_help": "Идеальная ширина — эта доля ширины линии на бумаге при 100 %. Масштаб её не меняет.",
+    "navbar.line_width.to_ideal": "Использовать идеальную ширину, постоянную при увеличении как в натуральную величину.",
+    "navbar.line_width.to_paper": "Использовать действительную ширину, ширину на бумаге при этом масштабе.",
+    "ui.drawing_line_width": "Ширина линии"
+  },
+  "sr": {
+    "navbar.description.line_width": "Пребацује линије цртежа између ширине на папиру и ширине која при увеличању остаје као у правој величини.",
+    "navbar.line_width.ideal": "Идеална ширина",
+    "navbar.line_width.paper": "Стварна ширина",
+    "navbar.line_width.scale": "Ширина у односу на папир",
+    "navbar.line_width.scale_help": "Идеална ширина је тај удео ширине линије на папиру при 100%. Увеличање је не мења.",
+    "navbar.line_width.to_ideal": "Користи идеалну ширину, сталну као при правој величини током увеличања.",
+    "navbar.line_width.to_paper": "Користи стварну ширину, ширину на папиру при овом увеличању.",
+    "ui.drawing_line_width": "Ширина линије"
+  },
+  "sv": {
+    "navbar.description.line_width": "Växlar ritningens linjer mellan pappersbredd och en bredd som stannar i verklig storlek vid zoom.",
+    "navbar.line_width.ideal": "Ideal bredd",
+    "navbar.line_width.paper": "Verklig bredd",
+    "navbar.line_width.scale": "Bredd mot papper",
+    "navbar.line_width.scale_help": "Den ideala bredden är den här andelen av linjens pappersbredd vid 100 %. Zoom ändrar den inte.",
+    "navbar.line_width.to_ideal": "Använd ideal bredd, som hålls i verklig storlek vid zoom.",
+    "navbar.line_width.to_paper": "Använd verklig bredd, pappersbredden vid den här zoomen.",
+    "ui.drawing_line_width": "Linjebredd"
+  },
+  "tr": {
+    "navbar.description.line_width": "Çizim çizgilerini kâğıt genişliği ile yakınlaştırınca gerçek boyutta kalan genişlik arasında değiştirir.",
+    "navbar.line_width.ideal": "İdeal genişlik",
+    "navbar.line_width.paper": "Gerçek genişlik",
+    "navbar.line_width.scale": "Kâğıda göre genişlik",
+    "navbar.line_width.scale_help": "İdeal genişlik, yüzde 100 iken çizginin kâğıt genişliğinin bu payıdır. Yakınlaştırma onu değiştirmez.",
+    "navbar.line_width.to_ideal": "Yakınlaştırınca gerçek boyutta kalan ideal genişliği kullan.",
+    "navbar.line_width.to_paper": "Bu yakınlaştırmadaki kâğıt genişliği olan gerçek genişliği kullan.",
+    "ui.drawing_line_width": "Çizgi genişliği"
+  },
+  "uk": {
+    "navbar.description.line_width": "Перемикає лінії креслення між шириною на папері та шириною, яка при збільшенні лишається як у натуральну величину.",
+    "navbar.line_width.ideal": "Ідеальна ширина",
+    "navbar.line_width.paper": "Дійсна ширина",
+    "navbar.line_width.scale": "Ширина відносно паперу",
+    "navbar.line_width.scale_help": "Ідеальна ширина — ця частка ширини лінії на папері при 100 %. Масштаб її не змінює.",
+    "navbar.line_width.to_ideal": "Використати ідеальну ширину, сталу при збільшенні як у натуральну величину.",
+    "navbar.line_width.to_paper": "Використати дійсну ширину, ширину на папері за цього масштабу.",
+    "ui.drawing_line_width": "Ширина лінії"
+  },
+  "vi": {
+    "navbar.description.line_width": "Chuyển nét bản vẽ giữa bề rộng trên giấy và bề rộng giữ nguyên kích thước thật khi phóng to.",
+    "navbar.line_width.ideal": "Bề rộng lý tưởng",
+    "navbar.line_width.paper": "Bề rộng thực",
+    "navbar.line_width.scale": "Bề rộng so với giấy",
+    "navbar.line_width.scale_help": "Bề rộng lý tưởng là phần này của bề rộng nét trên giấy ở 100%. Phóng to không đổi nó.",
+    "navbar.line_width.to_ideal": "Dùng bề rộng lý tưởng, giữ ở kích thước thật khi phóng to.",
+    "navbar.line_width.to_paper": "Dùng bề rộng thực, bề rộng trên giấy ở mức phóng này.",
+    "ui.drawing_line_width": "Bề rộng nét"
+  },
+  "zh": {
+    "navbar.description.line_width": "在图纸线的纸面宽度与放大时仍保持真实尺寸的宽度之间切换。",
+    "navbar.line_width.ideal": "理想宽度",
+    "navbar.line_width.paper": "实际宽度",
+    "navbar.line_width.scale": "相对纸面的宽度",
+    "navbar.line_width.scale_help": "理想宽度是每条线在 100% 时纸面宽度的这一比例。缩放不会改变它。",
+    "navbar.line_width.to_ideal": "使用放大时仍保持真实尺寸的理想宽度。",
+    "navbar.line_width.to_paper": "使用实际宽度，即此缩放下的纸面宽度。",
+    "ui.drawing_line_width": "线宽"
+  },
+  "zh-TW": {
+    "navbar.description.line_width": "在圖面線的紙上寬度與放大時仍保持實際尺寸的寬度之間切換。",
+    "navbar.line_width.ideal": "理想寬度",
+    "navbar.line_width.paper": "實際寬度",
+    "navbar.line_width.scale": "相對於紙面的寬度",
+    "navbar.line_width.scale_help": "理想寬度是每條線在 100% 時紙上寬度的這個比例。縮放不會改變它。",
+    "navbar.line_width.to_ideal": "使用放大時仍保持實際尺寸的理想寬度。",
+    "navbar.line_width.to_paper": "使用實際寬度，即此縮放下的紙上寬度。",
+    "ui.drawing_line_width": "線寬"
+  }
+}
