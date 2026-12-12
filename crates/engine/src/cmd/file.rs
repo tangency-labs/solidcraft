@@ -5106,12 +5106,22 @@ fn export_with_threads_modelled(s: &mut Session, p: &Value, which: &crate::schem
                     })
                     .unwrap_or_default();
                 if broken.is_empty() {
-                    // The edit can build and still model nothing: a tapped hole moved off the
-                    // material has no wall to thread, and a wall that cannot take the thread leaves
-                    // the hole unthreaded. Both leave a warning on the feature; such a feature is
-                    // not counted as modelled, and the warning says why (#24613 review).
+                    // The edit can build and still warn: a tapped hole moved off the material has no
+                    // wall to thread, and a wall that cannot take the thread leaves the hole
+                    // unthreaded, but a hole that removes no material over an existing bore can
+                    // still thread it. A warned attempt is put back as a cosmetic thread, so the
+                    // file never holds a thread the reply does not count, and the warning says why
+                    // (#30145 review).
                     match copy.model.result(*id).and_then(|r| r.warning.clone()) {
-                        Some(why) => warnings.push(Value::String(format!("{name} has no modelled thread in the file: {why}"))),
+                        Some(why) => {
+                            if let Err(e) = copy.execute("timeline.edit", &json!({"feature": id, "set": {"modeled": false}})) {
+                                return Err(bad(
+                                    cmd,
+                                    format!("{name} could not be put back as a cosmetic thread after modelling it warned ({why}): {e}; no file was written"),
+                                ));
+                            }
+                            warnings.push(Value::String(format!("{name} stays a cosmetic thread in the file: {why}")));
+                        }
                         None => modelled += 1,
                     }
                 } else {
@@ -7320,6 +7330,36 @@ Shape { geometry Box { size 2 2 2 } }",
         let both = export(json!(["Thread", "Tap"])).expect("the built tapped hole is modelled");
         assert_eq!(both["modelled_threads"], json!(1), "{both}");
         assert!(export(json!(["Nothing"])).is_err(), "a name no feature has is still refused");
+    }
+
+    /// #30145 review: a tapped hole moved off the material models nothing: its modelling edit
+    /// builds (the hole only warns that it removes no material), but there is no wall to thread.
+    /// It is not counted in `modelled_threads`, and a warning names it and says why; the stud's
+    /// thread beside it is still modelled and counted. Before, both were counted (2).
+    #[test]
+    fn model_threads_does_not_count_a_tapped_hole_off_the_material() {
+        let mut s = Session::default();
+        let run = |s: &mut Session, c: &str, p: Value| s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 12, "body_name": "Block"}));
+        run(
+            &mut s,
+            "solid.hole",
+            json!({"position": [20, 15, 12], "direction": [0, 0, -1], "diameter": 3.3, "depth": 10, "thread": "M4", "thread_depth": 8, "name": "Tap"}),
+        );
+        // `solid.hole` refuses a point off every face, so the hole is made on the block and then
+        // moved off the material, as a user would move it.
+        run(&mut s, "timeline.edit", json!({"feature": "Tap", "set": {"position": [100, 15, 12]}}));
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 16, "body_name": "Stud"}));
+        run(&mut s, "solid.move", json!({"bodies": ["Stud"], "translate": [-20, 0, 0]}));
+        run(&mut s, "solid.thread", json!({"face": [-17, 0, 8], "designation": "M6", "length": 10, "from": [-17, 0, 0], "name": "Thread"}));
+        let path = std::env::temp_dir().join(format!("solidcraft-model-threads-off-{}.stl", std::process::id()));
+        let reply = s.execute("file.export", &json!({"path": path, "model_threads": "all"})).expect("the export is written");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(reply["modelled_threads"], json!(1), "only the stud's thread is modelled: {reply}");
+        let warned = reply["warnings"].as_array().is_some_and(|w| {
+            w.iter().any(|m| m.as_str().is_some_and(|m| m.starts_with("Tap stays a cosmetic thread in the file")))
+        });
+        assert!(warned, "the warning names the hole: {reply}");
     }
 
     /// #24613: `model_threads` writes cosmetic threads modelled into the exported file only. Each
