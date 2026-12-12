@@ -25,6 +25,10 @@ use std::mem::size_of;
 fn invalid(message: &str) -> job::JobError {
     job::JobError::new(job::ErrorCode::InvalidScene, message)
 }
+/// A refusal of one body's glass, naming the body, as the overlap refusals do (#30319).
+fn refused(message: &str, input: &job::DielectricOptions) -> job::JobError {
+    invalid(&format!("{message}: {}", input.body_name))
+}
 fn memory() -> job::JobError {
     job::JobError::new(job::ErrorCode::LimitExceeded, "CPU glass certification memory exceeds admission")
 }
@@ -229,7 +233,7 @@ impl Task {
                                 DielectricBoundary::ThinSheet => {}
                                 DielectricBoundary::ClosedBox => {
                                     if !(12..=crate::raytrace::dielectric::MAX_BOX_TRIANGLES).contains(&body.mesh.triangles.len()) {
-                                        return Err(invalid("unsupported dielectric boundary tessellation"));
+                                        return Err(refused("unsupported dielectric boundary tessellation", input));
                                     }
                                 }
                                 DielectricBoundary::ClosedMesh => {}
@@ -263,7 +267,7 @@ impl Task {
                 let Some(indices) = body.mesh.triangles.get(self.triangle) else {
                     region.end = self.faces.len();
                     if region.end == region.begin {
-                        return Err(invalid("CPU glass boundary has no triangles"));
+                        return Err(refused("CPU glass boundary has no triangles", input));
                     }
                     self.medium += 1;
                     self.triangle = 0;
@@ -275,21 +279,21 @@ impl Task {
                 }
                 crate::optical_boundary::predicate_domain(&p)?;
                 if super::Triangle::new(p).map_err(super::image::error)?.geometric_normal().is_none() {
-                    return Err(invalid("CPU glass boundary contains a degenerate triangle"));
+                    return Err(refused("CPU glass boundary contains a degenerate triangle", input));
                 }
                 region.bounds = region.bounds.include(super::Triangle::new(p).map_err(super::image::error)?.bounds());
                 if input.boundary == DielectricBoundary::ThinSheet
                     && let Some(first) = self.faces.get(region.begin)
                 {
                     if !same_plane(first.p, p) {
-                        return Err(invalid("CPU thin sheet must have one exact planar boundary"));
+                        return Err(refused("CPU thin sheet must have one exact planar boundary", input));
                     }
                     let drop = crate::optical_boundary::projection(first.p);
                     let a = first.p.map(|p| crate::optical_boundary::project(p, drop));
                     let b = p.map(|p| crate::optical_boundary::project(p, drop));
                     let winding = robust::orient2d(b[0], b[1], b[2]);
                     if winding == 0.0 || crate::optical_boundary::opposite(robust::orient2d(a[0], a[1], a[2]), winding) {
-                        return Err(invalid("CPU thin sheet triangles must have consistent winding"));
+                        return Err(refused("CPU thin sheet triangles must have consistent winding", input));
                     }
                 }
                 if self.faces.len() == self.faces.capacity() {
