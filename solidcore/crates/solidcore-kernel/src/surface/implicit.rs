@@ -342,6 +342,24 @@ impl ConicSection {
 /// `|F| / |grad F|` of `t_1^2 - 4 w^2 t_0 t_2` from the barycentric coordinates `t` and their
 /// gradients `g` ([`ConicSection::distance`]).
 fn first_order(t: [f64; 3], g: [Vec3; 3], weight: f64) -> f64 {
+    if let Some(d) = first_order_at(t, g, weight) {
+        return d;
+    }
+    // A product past f64::MAX (forms of 1e154 and more): `F` and its gradient both scale with
+    // the square of a common factor of `t` and `g`, so their quotient does not. They are scaled
+    // by a power of two near the largest term, exactly, and only here, so every input the
+    // unscaled form represents keeps its value, small terms included (#30695 review).
+    let largest = t
+        .iter()
+        .map(|x| x.abs())
+        .chain(g.iter().map(|v| v.x.abs().max(v.y.abs()).max(v.z.abs())))
+        .fold(0.0_f64, f64::max);
+    let s = power_of_two_near(1.0 / largest);
+    first_order_at(t.map(|x| x * s), g.map(|v| v * s), weight).unwrap_or(f64::INFINITY)
+}
+
+/// [`first_order`] unscaled; `None` where `F` or its gradient's length overflows.
+fn first_order_at(t: [f64; 3], g: [Vec3; 3], weight: f64) -> Option<f64> {
     let k = 4.0 * weight * weight;
     let ([t0, t1, t2], [g0, g1, g2]) = (t, g);
     let f = t1 * t1 - k * t0 * t2;
@@ -349,11 +367,10 @@ fn first_order(t: [f64; 3], g: [Vec3; 3], weight: f64) -> f64 {
     let grad = (g1 * (2.0 * t1) - (g0 * t2 + g2 * t0) * k)
         .length_and_unit()
         .map_or(0.0, |(length, _)| length);
-    if grad > 0.0 {
-        f.abs() / grad
-    } else {
-        f.abs()
+    if !(f.is_finite() && grad.is_finite()) {
+        return None;
     }
+    Some(if grad > 0.0 { f.abs() / grad } else { f.abs() })
 }
 
 impl PatchEquation for ConicSection {
@@ -5173,6 +5190,35 @@ mod tests {
             let d = sweep.distance(Vec3::new(1.0, 1.0, 0.0));
             assert!(
                 (d - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6,
+                "forms of {a:e}: {d}"
+            );
+        }
+    }
+
+    /// #30695 review: the same sweep with forms of 1e154 and 1e200, where `t1 * t1` and
+    /// `k t0 t2` both pass f64::MAX, so `F` was `inf - inf` and the estimate NaN. Scaled by a
+    /// common power of two, the estimate is about sqrt(1/2) again, as at ordinary sizes.
+    #[test]
+    fn a_sweep_s_distance_holds_past_the_largest_double() {
+        for a in [1.0, 1e154, 1e200] {
+            let sweep = ConicSection::Sweep {
+                origin: Vec3::ZERO,
+                forms: [
+                    Vec3::new(a, 0.0, 0.0),
+                    Vec3::new(-a, -a, 0.0),
+                    Vec3::new(0.0, a, 0.0),
+                ],
+                offsets: [0.0, 1.0, 0.0],
+                weight: std::f64::consts::FRAC_1_SQRT_2,
+            };
+            let d = sweep.distance(Vec3::new(1.0, 1.0, 0.0));
+            let want = if a == 1.0 {
+                d
+            } else {
+                std::f64::consts::FRAC_1_SQRT_2
+            };
+            assert!(
+                d.is_finite() && (d - want).abs() < 1e-6,
                 "forms of {a:e}: {d}"
             );
         }
