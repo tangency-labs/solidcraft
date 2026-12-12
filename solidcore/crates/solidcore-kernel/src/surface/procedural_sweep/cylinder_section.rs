@@ -25,8 +25,11 @@
 use super::section_order::{Affine, Flank};
 use super::{Motion, ProceduralSweep};
 use crate::blend::fillet_section::interval::Ivl;
-use crate::curve::curve::Curve;
-use crate::error::Result;
+use crate::curve::curve::{Curve, CurveKind};
+use crate::curve::line::{BoundedLineOptions, Line};
+use crate::error::surface::SurfaceFailure;
+use crate::error::{ignored, Result, SolidError};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
@@ -36,9 +39,14 @@ use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface::{IsoCurveOptions, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::surface::cone::Cone;
+use crate::surface::implicit::AnalyticSupport;
+use crate::surface::surface::exact_pieces::certified_lift;
 use crate::surface::surface::p2::{SurfaceIntersection, TsectCurveType};
-use crate::surface::surface::Surface;
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::trim_row_gap::affine_row_trim_gap_bound;
+use crate::surface::surface::{Surface, SurfaceKind};
 
 /// Samples along a helix to check that its height runs one way.
 const SAMPLES: usize = 256;
@@ -52,6 +60,310 @@ const ARC_SLACK: f64 = 1e-11;
 
 /// The most crossings taken; a profile that crosses the radius more often goes the general way.
 const MAX_ROOTS: usize = 8;
+
+impl Surface {
+    /// Intersects this offset screw with a parameter-preserving cylinder extension.
+    ///
+    /// The cylinder definition is used for the section and the drop only after the
+    /// extension net is certified on it. Each dropped trim is then certified against
+    /// the original extension over the whole interval of its section curve.
+    ///
+    /// Returns `None` if the surfaces or their trims do not qualify for the section
+    /// construction. The caller can then use the general surface intersection.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cancellation, unmet kernel dependencies and domain query errors.
+    #[allow(clippy::too_many_arguments)] // The two surface domains and their order belong to the intersection.
+    pub fn offset_screw_cylinder_section(
+        &self,
+        k: &Kernel,
+        wall_domain: &Extent2d,
+        cylinder_source: &Surface,
+        cylinder_extension: &Surface,
+        cylinder_domain: &Extent2d,
+        tolerance: f64,
+        wall_first: bool,
+    ) -> Result<Option<SurfaceIntersection>> {
+        const OP: &str = "surface::procedural_sweep::cylinder_section";
+        let (Some(sweep), SurfaceKind::BSpline(wall_net)) = (self.kept_sweep(), self.kind()) else {
+            return Ok(None);
+        };
+        if !(tolerance.is_finite() && tolerance > 0.0)
+            || sweep.is_label()
+            || sweep.normal_offset_source().is_none()
+            || self.owner().is_some()
+            || cylinder_extension.owner().is_some()
+        {
+            return Ok(None);
+        }
+        let Some(support @ AnalyticSupport::Cylinder { .. }) = AnalyticSupport::of(cylinder_source)
+        else {
+            return Ok(None);
+        };
+        let SurfaceKind::BSpline(cylinder_net) = cylinder_extension.kind() else {
+            return Ok(None);
+        };
+        k.check_cancelled(OP)?;
+        let Some(labelled) = ignored(support.build(k, cylinder_net.copy()))? else {
+            return Ok(None);
+        };
+        let SurfaceKind::Cone(cylinder) = labelled.kind() else {
+            return Ok(None);
+        };
+        if labelled.natural_uv_domain_with_nurb(k)?
+            != cylinder_extension.natural_uv_domain_with_nurb(k)?
+        {
+            return Ok(None);
+        }
+
+        let Some(mut section) = ignored(intersect(
+            k,
+            (sweep, wall_net),
+            wall_domain,
+            (cylinder, &labelled),
+            cylinder_domain,
+            tolerance,
+            wall_first,
+        ))?
+        .flatten() else {
+            return Ok(None);
+        };
+        for ((curve, cylinder_trim), deviation) in section
+            .curves_3d
+            .iter()
+            .zip(&mut section.surface2_uv_curves)
+            .zip(&mut section.deviations)
+        {
+            k.check_cancelled(OP)?;
+            let interval = curve.natural_interval();
+            // Leave room for rounding and the lift proof by dropping more tightly
+            // than the intersection tolerance. The lift, not the drop, decides.
+            let Some(drop) = ignored(labelled.drop_and_trim_curve::<NoObject>(
+                k,
+                cylinder_domain,
+                curve,
+                &interval,
+                tolerance / 16.0,
+                true,
+                true,
+                None,
+            ))?
+            else {
+                return Ok(None);
+            };
+            let mut pieces = drop.uv_curves.into_iter();
+            let (Some(trim), None) = (pieces.next(), pieces.next()) else {
+                return Ok(None);
+            };
+            if trim.natural_interval() != interval {
+                return Ok(None);
+            }
+            let Some(lift) = ignored(certified_lift(
+                k,
+                cylinder_extension,
+                &trim,
+                curve,
+                interval,
+                tolerance,
+            ))?
+            else {
+                return Ok(None);
+            };
+            *deviation = deviation.max(lift);
+            *cylinder_trim = Some(trim);
+        }
+        if !wall_first {
+            std::mem::swap(
+                &mut section.surface1_uv_curves,
+                &mut section.surface2_uv_curves,
+            );
+        }
+        Ok(Some(section))
+    }
+}
+
+/// A straight iso trim keeps its profile coordinate along its entire interval.
+fn wall_profile_coordinate(sweep: &ProceduralSweep, trim: &Curve) -> Option<f64> {
+    let CurveKind::Line(line) = trim.kind() else {
+        return None;
+    };
+    let (_, _, swapped) = sweep.definition_map();
+    let component = |p: Vec3| if swapped { p.y } else { p.x };
+    let coordinate = component(line.line_point());
+    (coordinate.is_finite() && component(line.line_vector()) == 0.0).then_some(coordinate)
+}
+
+/// Bound B(uv) to S(uv) at the trim's actual fixed profile parameter. The
+/// perpendicular rotation preserves the seed difference and the refined net
+/// bound includes its axial lift, axis normalization and evaluation rounding.
+fn wall_chart_error(sweep: &ProceduralSweep, trim: &Curve) -> Result<f64> {
+    let Some(normal) = &sweep.normal else {
+        return Ok(sweep.bound());
+    };
+    let (Some(net_error), Some(profile_coordinate)) = (
+        normal.fitted_net_bound,
+        wall_profile_coordinate(sweep, trim),
+    ) else {
+        return Ok(sweep.bound());
+    };
+    let (origin, rate, _) = sweep.definition_map();
+    let w = Ivl::from(origin[0]) + Ivl::from(rate[0]) * Ivl::from(profile_coordinate);
+    let Some(local) =
+        normal
+            .exact
+            .profile_error_at(normal.source.parameters, sweep.profile(), w)?
+    else {
+        return Ok(sweep.bound());
+    };
+    Ok(sweep
+        .bound()
+        .min((Ivl::from(net_error) + Ivl::from(local)).hi))
+}
+
+/// Check the lift on the written chart with the error still available after
+/// the chart is compared to the definition at this very UV. These distances
+/// must be added; proximity to a different point on the screw cannot replace it.
+fn prove_wall_trim(
+    k: &Kernel,
+    sweep: &ProceduralSweep,
+    chart: &Surface,
+    trim: &Curve,
+    curve: &Curve,
+    tolerance: f64,
+) -> Result<Option<f64>> {
+    let interval = curve.natural_interval();
+    let CurveKind::Line(line) = trim.kind() else {
+        return Ok(None);
+    };
+    let domain = chart.natural_uv_domain_with_nurb(k)?;
+    // A straight line lies in the rectangle when its exact endpoints do.
+    // The written chart's certificate does not cover end-span extrapolation.
+    let range = [interval.min(), interval.max()];
+    let [Some(a), Some(b)] = range.map(|t| line.exact_point_at_parameter(t)) else {
+        return Ok(None);
+    };
+    let ends = [a, b].map(|p| Point2::new(p.x, p.y));
+    if trim.natural_interval() != interval || !ends.iter().all(|&p| domain.contains_point(p, 0.0)) {
+        return Ok(None);
+    }
+    let wall_error = wall_chart_error(sweep, trim)?;
+    let remaining = (Ivl::from(tolerance) - Ivl::from(wall_error)).lo;
+    if !(wall_error.is_finite() && wall_error >= 0.0 && remaining > 0.0) {
+        return Ok(None);
+    }
+    // A nondegenerate bounded line is affine on its entire natural interval.
+    // The row enclosure compares the same parameters and spends the same tolerance.
+    let row_bound = match chart.kind() {
+        SurfaceKind::BSpline(net)
+            if line.is_bounded() && !crate::geom::tol::is_zero(interval.length()) =>
+        {
+            ignored(affine_row_trim_gap_bound(k, net, curve, ends, range))?.flatten()
+        }
+        _ => None,
+    };
+    let lift = if let Some(bound) = row_bound.filter(|&bound| bound <= remaining) {
+        bound
+    } else if let Some(bound) = ignored(certified_lift(k, chart, trim, curve, interval, remaining))?
+    {
+        bound
+    } else {
+        return Ok(None);
+    };
+    let physical = Ivl::from(wall_error) + Ivl::from(lift);
+    Ok((physical.hi <= tolerance).then_some(physical.hi))
+}
+
+/// Keep the angular ends as STEP parameters of an axis line and put its
+/// two knots on the space curve's interval. Its UV endpoints are then exact
+/// in either orientation, even when adding a rounded difference to one end
+/// would put the other just outside the chart.
+fn wall_iso_trim(
+    swapped: bool,
+    profile: f64,
+    turn: Extent1d,
+    reversed: bool,
+    interval: Extent1d,
+    matching: Option<&BSplineCurve>,
+) -> Result<Curve> {
+    use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
+
+    let (origin, direction) = if swapped {
+        (Point3::new(0.0, profile, 0.0), Vec3::X)
+    } else {
+        (Point3::new(profile, 0.0, 0.0), Vec3::Y)
+    };
+    let ends = if reversed {
+        [turn.max(), turn.min()]
+    } else {
+        [turn.min(), turn.max()]
+    };
+    let points = ends.map(|angle| origin + direction * angle);
+    let net = if let Some(curve) = matching {
+        let invalid = || {
+            SolidError::surface(
+                "surface::cylinder_section::wall_iso_trim",
+                SurfaceFailure::WallTrimRailKnotsIncompatible,
+            )
+        };
+        let original = curve.gw_nurb().ok_or_else(invalid)?;
+        let degree = original.degree();
+        let knots = original.knots();
+        let length = interval.length();
+        if degree == 0 || !length.is_finite() || length <= 0.0 {
+            return Err(invalid());
+        }
+        let (first, last) = (interval.min(), interval.max());
+        if knots.get(degree) != Some(&first) || knots.get(original.n() + 1) != Some(&last) {
+            return Err(invalid());
+        }
+        // A B-spline represents an affine function with its values at the
+        // Greville abscissae as controls. Keep the 3D rail's degree, knots and
+        // parameter direction. Set the two endpoints directly.
+        let mut shape = original.clone();
+        let end = original.n();
+        let width = f64::from(u32::try_from(degree).map_err(|_| invalid())?);
+        for (i, control) in shape.cpts_mut().iter_mut().enumerate() {
+            let point = if i == 0 {
+                points[0]
+            } else if i == end {
+                points[1]
+            } else {
+                let support = knots.get(i + 1..=i + degree).ok_or_else(invalid)?;
+                let fraction = support.iter().map(|t| (*t - first) / length).sum::<f64>() / width;
+                if !(0.0..=1.0).contains(&fraction) {
+                    return Err(invalid());
+                }
+                (1.0 - fraction) * points[0] + fraction * points[1]
+            };
+            *control = CPoint::new(point.x, point.y, NOZ, NOW);
+        }
+        BSplineCurve::from_nurb(shape, 2, true)
+    } else {
+        BSplineCurve::create_canonical(&CanonicalData {
+            dim: 2,
+            degree: 1,
+            control_points: &points,
+            form: BSplineCurveForm::PolylineForm,
+            knot_multiplicities: &[2, 2],
+            knots: &[interval.min(), interval.max()],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })?
+    };
+    Ok(Curve::from(Line::bounded(
+        origin,
+        direction,
+        &turn,
+        &BoundedLineOptions {
+            dim: 2,
+            nurb: Some(&net),
+            inside_out: reversed,
+            ..Default::default()
+        },
+    )))
+}
 
 /// The wall `wall` (its face's parameters `domain`) cut by the cylinder `cylinder` (the surface
 /// `other`, its face's parameters `other_domain`), when the module's cases hold; `None` otherwise.
@@ -179,6 +491,7 @@ pub(crate) fn intersect(
         }
         side.signum()
     };
+    let wall_chart = normal.then(|| Surface::from(net.clone_exact_shared()));
     let mut result = SurfaceIntersection::default();
     for p0 in roots {
         let residual = gap(p0)?.abs();
@@ -277,7 +590,7 @@ pub(crate) fn intersect(
                 p0,
                 IsoCurveOptions {
                     domain: Some(iso_domain),
-                    uv_iso_curve: true,
+                    uv_iso_curve: !normal,
                 },
             )?;
             // The net's iso curve is on the net exactly. That it is on the cylinder is checked
@@ -321,7 +634,8 @@ pub(crate) fn intersect(
                 }
                 None => None,
             };
-            if tangent.dot(along) < 0.0 {
+            let reversed = tangent.dot(along) < 0.0;
+            if reversed {
                 let stretch = curve_3d.natural_interval();
                 curve_3d.reverse_parameterization(k, &stretch)?;
                 if let Some(line) = uv.as_mut() {
@@ -329,14 +643,42 @@ pub(crate) fn intersect(
                     line.reverse_parameterization(k, &stretch)?;
                 }
             }
-            result.curves_3d.push(curve_3d);
-            result.curve_types.push(TsectCurveType::Crossing);
             let deviation =
                 residual.max(off_radius) + 2.0 * ARC_SLACK * radius + misaligned + rounding;
-            if normal && deviation + source_error > tolerance {
-                return Ok(None);
+            let mut deviation = if normal {
+                (Ivl::from(deviation) + Ivl::from(source_error)).hi
+            } else {
+                deviation
+            };
+            if let Some(chart) = &wall_chart {
+                if !(deviation <= tolerance) {
+                    return Ok(None);
+                }
+                let turn = Extent1d::from_min_max(qa, qb);
+                let CurveKind::BSpline(rail) = curve_3d.kind() else {
+                    return Ok(None);
+                };
+                let Some(trim) = ignored(wall_iso_trim(
+                    swapped,
+                    p0,
+                    turn,
+                    reversed,
+                    curve_3d.natural_interval(),
+                    Some(rail),
+                ))?
+                else {
+                    return Ok(None);
+                };
+                let Some(physical) = prove_wall_trim(k, sweep, chart, &trim, &curve_3d, tolerance)?
+                else {
+                    return Ok(None);
+                };
+                uv = Some(trim);
+                deviation = deviation.max(physical);
             }
-            result.deviations.push(deviation + source_error);
+            result.curves_3d.push(curve_3d);
+            result.curve_types.push(TsectCurveType::Crossing);
+            result.deviations.push(deviation);
             result.surface1_uv_curves.push(uv);
             result.surface2_uv_curves.push(None);
         }
@@ -521,9 +863,16 @@ fn exact_section_rail_error(
         z - Ivl::from(net.z),
     ]
     .map(|v| Ivl::from(v.mag()));
-    // The seed point difference is invariant under a unit-axis screw. The
-    // sweep certificate adds the fit, lift and surface-evaluation allowance.
-    let gap = (dx * dx + dy * dy + dz * dz).sqrt() + Ivl::from(sweep.bound());
+    // The seed point difference is invariant under the screw's rotation and
+    // common axial translation. It already includes the fitted profile's error
+    // at this section. The separate net bound covers the lift and evaluation
+    // error without also covering the fit of the entire profile.
+    let net_bound = sweep
+        .normal
+        .as_ref()
+        .and_then(|normal| normal.fitted_net_bound)
+        .unwrap_or_else(|| sweep.bound());
+    let gap = (dx * dx + dy * dy + dz * dz).sqrt() + Ivl::from(net_bound);
     Ok(gap.is_finite().then_some(gap.hi))
 }
 
@@ -1088,4 +1437,233 @@ fn net_strictly_off_cylinder(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::axis2_placement::Axis2Placement;
+    use crate::surface::plane::Plane;
+
+    #[test]
+    fn reparameterized_wall_trim_is_certified_on_the_whole_section() {
+        let k = Kernel::default();
+        let wall = Surface::from(Plane::create_canonical(&Axis2Placement::IDENTITY).unwrap());
+        let trim = Curve::from(
+            Line::create_line_segment(
+                2,
+                Point3::new(1.0, 0.5, 0.0),
+                Point3::new(0.0, 0.5, 0.0),
+                None,
+            )
+            .unwrap(),
+        );
+        let interval = Extent1d::from_min_max(2.0, 3.0);
+        assert_ne!(trim.natural_interval(), interval);
+        let section = |height| {
+            Curve::from(
+                Line::create_line_segment(
+                    3,
+                    Point3::new(1.0, 0.5, height),
+                    Point3::new(0.0, 0.5, height),
+                    Some(&interval),
+                )
+                .unwrap(),
+            )
+        };
+        let tolerance = 1e-6;
+        let aligned = wall_iso_trim(
+            true,
+            0.5,
+            Extent1d::from_min_max(0.0, 1.0),
+            true,
+            interval,
+            None,
+        )
+        .unwrap();
+        assert_eq!(aligned.natural_interval(), interval);
+        let lift = |height| {
+            ignored(certified_lift(
+                &k,
+                &wall,
+                &aligned,
+                &section(height),
+                interval,
+                tolerance,
+            ))
+            .unwrap()
+        };
+        assert!((0.5 * tolerance..=tolerance).contains(&lift(0.5 * tolerance).unwrap()));
+        assert!(lift(2.0 * tolerance).is_none());
+    }
+
+    #[test]
+    fn clipped_screw_section_keeps_both_trims_on_the_space_curves_interval() {
+        use crate::error::SolidError;
+        use crate::surface::extend::Continuity;
+        use crate::surface::procedural_sweep::{NormalOffsetSource, ScrewMotion};
+        use crate::surface::side::BoxSide;
+        use crate::surface::surface::exact_pieces::APPROXIMATE_NET_REASON;
+
+        let k = Kernel::default();
+        let tolerance = 2.5e-6;
+        let source = NormalOffsetSource {
+            points: [Point3::new(4.0, 0.0, -0.5), Point3::new(6.0, 0.0, 0.5)],
+            parameters: [0.0, 1.0],
+            distance: -0.2,
+        };
+        let motion = ScrewMotion::new(Point3::ZERO, Vec3::Z, 2.5, None).unwrap();
+        let (profile, _) = source
+            .section(&motion)
+            .unwrap()
+            .approximate_profile(source.parameters, source.parameters, tolerance * 0.25)
+            .unwrap();
+        let start = 0.1;
+        let span = 0.7;
+        let mut sweep = ProceduralSweep::create_normal_offset(
+            &profile,
+            motion,
+            &[start, start + span],
+            &[span / 2.0],
+            source,
+        )
+        .unwrap();
+        let net = sweep
+            .refined_normal_support(&k, None, tolerance, 128, 8192)
+            .unwrap();
+        // Clipping the high end of this non-zero turn interval rounds the standalone
+        // UV line's end and the rational space curve's end one float apart.
+        let mut domain = net.natural_uv_domain();
+        domain.max.y -= 0.3;
+        let mut wall = Surface::from(net);
+        wall.set_sweep_definition(sweep);
+        let cylinder = Surface::from(Cone::new_cylinder_bounded(
+            Point3::new(0.0, 0.0, -0.1),
+            -Vec3::X,
+            -Vec3::Y,
+            5.0,
+            0.0,
+            360.0,
+            2.0,
+            false,
+            false,
+            false,
+        ));
+        let extension = cylinder
+            .extended_sides_keeping_parameters(&k, &BoxSide::ALL, Continuity::Natural, 0.5)
+            .unwrap()
+            .surface;
+        let cylinder_domain = extension.natural_uv_domain_with_nurb(&k).unwrap();
+        for wall_first in [true, false] {
+            let section = wall
+                .offset_screw_cylinder_section(
+                    &k,
+                    &domain,
+                    &cylinder,
+                    &extension,
+                    &cylinder_domain,
+                    tolerance,
+                    wall_first,
+                )
+                .unwrap()
+                .unwrap();
+            let [curve] = section.curves_3d.as_slice() else {
+                panic!("expected one rail");
+            };
+            let [deviation] = section.deviations.as_slice() else {
+                panic!("expected one certified bound");
+            };
+            assert!(*deviation <= tolerance);
+            let ([Some(first)], [Some(second)]) = (
+                section.surface1_uv_curves.as_slice(),
+                section.surface2_uv_curves.as_slice(),
+            ) else {
+                panic!("expected one UV trim on each surface");
+            };
+            let (on_wall, on_cylinder) = if wall_first {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            let interval = curve.natural_interval();
+            assert_eq!(on_wall.natural_interval(), interval);
+            assert_eq!(on_cylinder.natural_interval(), interval);
+            let (CurveKind::BSpline(rail), CurveKind::Line(trim)) = (curve.kind(), on_wall.kind())
+            else {
+                panic!("expected a spline rail and its bounded linear wall trim");
+            };
+            assert_eq!(
+                rail.gw_nurb().unwrap().knots(),
+                trim.base().gw_nurb().unwrap().knots(),
+            );
+            let mismatched_interval =
+                Extent1d::from_min_max(interval.min(), interval.evaluate(0.5));
+            let error = wall_iso_trim(false, 0.0, interval, false, mismatched_interval, Some(rail))
+                .unwrap_err();
+            assert_eq!(
+                error.surface_failure(),
+                Some(&SurfaceFailure::WallTrimRailKnotsIncompatible)
+            );
+            for fraction in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let t = interval.evaluate(fraction);
+                let p = curve.evaluate_point(&k, t).unwrap();
+                let uv = on_wall.evaluate_point(&k, t).unwrap();
+                let mathematical = wall
+                    .kept_sweep()
+                    .unwrap()
+                    .evaluate_definition_point(Point2::new(uv.x, uv.y))
+                    .unwrap();
+                assert!(p.distance(mathematical) <= *deviation);
+                let uv = on_cylinder.evaluate_point(&k, t).unwrap();
+                let q = extension
+                    .evaluate_point(&k, Point2::new(uv.x, uv.y))
+                    .unwrap();
+                assert!(p.distance(q) <= *deviation);
+            }
+            // The net can certify this displaced rail by itself. Reserving the
+            // exact wall's share leaves too little room for the same displacement.
+            let sweep = wall.kept_sweep().unwrap();
+            let SurfaceKind::BSpline(net) = wall.kind() else {
+                panic!("expected fitted chart");
+            };
+            let chart = Surface::from(net.clone_exact_shared());
+            let wall_error = wall_chart_error(sweep, on_wall).unwrap();
+            let mut displaced = curve.copy(&k).unwrap();
+            let mut translation = Axis2Placement::IDENTITY;
+            translation.translate(Vec3::Z * (tolerance - 0.5 * wall_error));
+            displaced.transform(&k, &translation, None).unwrap();
+            assert!(certified_lift(&k, &chart, on_wall, &displaced, interval, tolerance).is_ok());
+            assert!(
+                prove_wall_trim(&k, sweep, &chart, on_wall, &displaced, tolerance)
+                    .unwrap()
+                    .is_none()
+            );
+            // The analytic trim itself must remain on the certified chart, including
+            // an end just one float off it even if the space curve still fits.
+            let reversed = on_wall.evaluate_point(&k, interval.min()).unwrap().y
+                > on_wall.evaluate_point(&k, interval.max()).unwrap().y;
+            let outside = wall_iso_trim(
+                false,
+                wall_profile_coordinate(sweep, on_wall).unwrap(),
+                Extent1d::from_min_max(domain.min.y.next_down(), domain.max.y),
+                reversed,
+                interval,
+                None,
+            )
+            .unwrap();
+            assert!(certified_lift(&k, &chart, &outside, curve, interval, tolerance).is_ok());
+            assert!(
+                prove_wall_trim(&k, sweep, &chart, &outside, curve, tolerance)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(matches!(
+                certified_lift(&k, &wall, on_wall, curve, interval, tolerance),
+                Err(SolidError::Unsupported {
+                    reason: APPROXIMATE_NET_REASON,
+                    ..
+                })
+            ));
+        }
+    }
 }

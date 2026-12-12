@@ -453,6 +453,52 @@ pinned to the ribbon keeps its button.
 Pair a label with an [icon](#icons-and-pictures), and put several entries behind one button with
 [`ribbon_groups`](#grouping-ribbon-buttons).
 
+### Entries for agents and scripts
+
+Some commands are made for MCP agents and scripts, not for clicking: a scripting entry that takes a
+`code` string, or one that returns a text summary. Set `"host_ui": false` on the entry to keep it
+out of the Model tab's **Plugins** group and the **Plugins** menu:
+
+```json
+{"name": "run", "effect": "edit", "host_ui": false,
+ "input_schema": {"type": "object", "properties": {"code": {"type": "string"}}}}
+```
+
+The entry stays an ordinary `<plugin>.<entry>` command: MCP lists it as a tool, and scripts,
+`find_commands`, `call_command` and the plugin's own panels run it. **Preferences › Plugins** still
+lists it on the plugin's card, and `plugin.check` reports the entry with `host_ui` as declared.
+Because the entry has no host item, it declares no `slots` and is not in a
+[`ribbon_groups`](#grouping-ribbon-buttons); the manifest is invalid otherwise. A saved ribbon pin
+for it brings no button. A [workspace](#plugin-workspaces)'s own ribbon group still places an entry it
+names. Leaving `host_ui` out, or `true`, changes nothing, and `"slots": []` still means "no slots",
+not "hidden".
+
+Releases before this field existed refuse a manifest that sets it, like any unknown entry field,
+so the plugin does not load there; set `min_host_version` to match. The field is meant for
+command entries: an importer or exporter keeps its File › Open or Export row.
+
+### Buttons that run without a dialog
+
+Pressing an entry's button or menu item opens its dialog, and Run runs it. A command entry with no
+settings, such as one that only fills a [docked panel](#docked-panels), can skip that dialog: set
+`"x-solidcraft-dialog": false` on its root `input_schema`, beside `x-solidcraft-field-order`.
+
+```json
+"entries": [{"name": "toolpaths", "effect": "read",
+  "input_schema": {"type": "object", "properties": {}, "x-solidcraft-dialog": false}}]
+```
+
+- Its button then runs it straight away, as a panel's button runs its entry: through the same
+  queue and permission checks as Run, and an edit that changes the design is one undo step. A
+  successful edit says so in the status bar; a read's result shows where the entry puts it, such
+  as its panel. A refusal or failure is said in the status bar.
+- It applies only to a command entry whose `input_schema` has no properties (and nothing the
+  dialog cannot draw) and no dialog hook.
+  On an entry with fields, an importer or an exporter, the key changes nothing and the dialog
+  opens as usual. Only `false` skips the dialog.
+- A form the plugin asks for with `forms.open`, and a script's `ui.start`, still open the dialog.
+  Scripts and agents that run the entry directly are unaffected.
+
 ### Grouping ribbon buttons
 
 By default, every entry has its own button in the Model tab's **Plugins** group, including a
@@ -506,7 +552,8 @@ entry names within a group and entries included in more than one group are refus
 `invalid_manifest` error naming the field and the problem. Unknown fields in a group are also
 refused. Group icons are optional and do not need a new capability.
 
-Clicking a File, Help or ribbon item opens the same input-schema dialog as the Plugins menu.
+Clicking a File, Help or ribbon item opens the same input-schema dialog as the Plugins menu (or,
+for an entry that [skips its dialog](#buttons-that-run-without-a-dialog), runs it as the menu does).
 The host finds the entry by its namespaced `<plugin-id>.<entry>` command. The dialog uses the same
 enabled state and grant checks from every placement. Missing command-group grants leave Run off
 with an explanation. Opening a command dialog executes no plugin code; Run submits the
@@ -710,7 +757,8 @@ then call `plugin_menu::open_entry(app, p, e)`, as the Plugins menu does. Unknow
 fallback rows because the Plugins menu already lists every entry.
 
 The shared dialog draws the entry's input schema and supplies the package's content approval hash when invoking
-`plugin.run`. An entry without fields receives `{}`. Slot clicks alone do not execute a plugin.
+`plugin.run`. An entry without fields receives `{}`. Slot clicks alone do not execute a plugin,
+except an entry that [skips its dialog](#buttons-that-run-without-a-dialog), which runs on the click.
 Installing, enabling or discovering a plugin never runs an entry. Installation grants do not replace
 execution consent or the manifest-and-component identity checked by `plugin.run`.
 
@@ -775,6 +823,13 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
 The manifest is refused when a heading is not text or is longer than 80 characters, when
 `x-solidcraft-sections` is anything but `"collapsible"`, when `x-solidcraft-unit-from` is not on a
 number field naming another field that is a string choice, or when a help link is not an https URL with a domain name.
+
+### Command button label
+
+A command entry can set `"x-solidcraft-submit-label": "Create Sign"` on the root
+`input_schema` object to label its dialog's Run button. Use a single line of
+1 to 60 characters. Omit the annotation to use the translated **Run** label.
+Specialised file and Apply buttons keep their own labels.
 
 ### Font fields
 
@@ -1573,6 +1628,14 @@ Lists and tables scroll virtually. A list or table leaves room for the controls 
 in its group or vertical split and scrolls in the height that is left, so a button below a long
 table stays in the panel. It keeps at least four rows, so a panel too short for four rows and the
 controls after it can still hide them.
+
+When a run of the plugin fails, or the host stops it (a fuel, memory or time limit, a refused
+permission, a trap), each of the plugin's panels shows the reason in a banner at the top, with
+**Copy** and a close (×). The banner goes when the user closes it or when a run of the plugin
+succeeds. On its next run the plugin can read that failure itself: the command
+`plugin.last_failure` answers `{"failure": {"entry", "at_ms", "message"}}`, or
+`{"failure": null}` when there is none. List it in `runtime.commands`; it needs no command group.
+The host keeps one failure per plugin, in memory only, and forgets it when the app closes.
 
 ### Panels from the UI kit's own controls (preview)
 

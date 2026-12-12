@@ -302,6 +302,13 @@ pub struct ViewportState {
     section_index: std::sync::Mutex<
         std::collections::HashMap<usize, (std::sync::Arc<solidcraft_engine::geom::Mesh>, std::sync::Arc<solidcraft_engine::view::SectionIndex>)>,
     >,
+    /// The section the open Section Analysis dialog would leave, with what it was worked out from
+    /// ([`section_preview_state`]). The model's key, picking, the clip, the dialog's arrow, rings
+    /// and panel all read it every frame: it is worked out once for each change (#28122).
+    section_preview: std::sync::Mutex<Option<SectionPreview>>,
+    /// How many times [`section_preview_state`] worked a preview out.
+    #[cfg(test)]
+    pub(crate) section_previews: std::sync::atomic::AtomicUsize,
     /// The feature that made the face under the pointer (body, face, design revision), for the
     /// Features selection mode, which asks every frame (`selection_mode::feature_of`).
     pub(crate) face_feature: std::sync::Mutex<Option<((String, usize, u64), Option<u64>)>>,
@@ -1025,7 +1032,8 @@ pub(crate) fn scene_pick_slack(app: &SolveApp) -> f64 {
 /// including its saved/custom FOV.
 pub(crate) fn drawn_camera(app: &SolveApp) -> Camera {
     let mut cam = app.cam;
-    if !crate::render_workspace::active(app) {
+    // The flat pattern's own camera is drawn flat: the model view's perspective is not its.
+    if !crate::render_workspace::active(app) && !crate::dialogs_sheet::flat_active(app) {
         cam.fov = app.view_fov();
     }
     cam
@@ -4166,7 +4174,13 @@ fn thin_edges(
         cache.world = Some(world.clone());
         cache.view = None;
     }
-    if cache.view != Some(key) {
+    // A moving camera keeps the mask it had: a body crossing the thin-edge size changes the scene
+    // key, and the whole model scene is built again for it, which in a large assembly costs a
+    // hundred milliseconds or more on every frame of an orbit or a zoom. The mask follows once
+    // the camera has stood still for [`REFINE_STILL_MS`], as the display refinement does (the
+    // refinement asks for that frame).
+    let moving = cache.view.is_some() && crate::now_ms() - app.viewport.lod_rest.moved_at < REFINE_STILL_MS;
+    if cache.view != Some(key) && !moving {
         let limit = f64::from(THIN_BODY_PX / pixels_per_point);
         let screen = Vec2::new(f64::from(rect.width()), f64::from(rect.height()));
         let bodies: std::collections::BTreeSet<String> = cache
@@ -5742,9 +5756,13 @@ pub fn origin_axes(app: &SolveApp) -> Vec<(&'static str, Vec3)> {
     if !app.origin_visible() {
         return Vec::new();
     }
+    // While the Origin is hidden, a dialog picking an axis brings every axis back, as one picking
+    // a plane brings the planes (#28555); otherwise only those not hidden one by one. Project and
+    // Measure leave a hidden Origin's items as they were (#10778, #25368).
+    let reveal = !app.origin_shown() && app.picking_axis() && !app.keeps_hidden_origin_planes();
     [("X", Vec3::X), ("Y", Vec3::Y), ("Z", Vec3::Z)]
         .into_iter()
-        .filter(|(n, _)| !app.session.visibility.hidden_origin.iter().any(|h| h == n))
+        .filter(|(n, _)| reveal || !app.session.visibility.hidden_origin.iter().any(|h| h == n))
         .collect()
 }
 
@@ -6419,6 +6437,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
         app.session.visibility.hidden_profiles.hash(&mut h);
     }
     crate::snap_wake::pivot_face(app).is_some().hash(&mut h);
+    crate::dialogs_align::faces_over_snaps(app).hash(&mut h);
     crate::hole_place::snapping(app).hash(&mut h);
     crate::drag_snap::suppressed().hash(&mut h);
     app.session.visibility.hidden_bodies.hash(&mut h);
@@ -6453,6 +6472,8 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
         }
     }
     origin_point_shown(app).hash(&mut h);
+    // The origin axes a click can pick: a hidden Origin brings them back while an axis is wanted.
+    origin_axes(app).iter().for_each(|(name, _)| name.hash(&mut h));
     crate::dialogs_frame::hash_picks(app, &mut h);
     // Where each woken point shows (a Move preview moves them), on which body and of what kind:
     // a hit of the same place on another body is another hit.
@@ -7343,7 +7364,14 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         // on a line's middle stays the sketch point.
         .partition(|(dd, ..)| *dd + 1.0 < point_near);
     hits.splice(after_points..after_points, behind_points.into_iter().map(|x| x.1));
-    hits.splice(0..0, woken.into_iter().map(|x| x.1));
+    // Align's From and To mean the face under the pointer when that face's centre, or the
+    // middle of one of its edges, snaps there (`dialogs_align::snap_as_face`).
+    let face_under = bestf.as_ref().map(|(_, h)| h);
+    let woken = woken.into_iter().map(|(_, h, kind)| match (face_under, &h) {
+        (Some(face), Hit::Vertex { point, .. }) if crate::dialogs_align::snap_as_face(app, *point, kind, face) => face.clone(),
+        _ => h,
+    });
+    hits.splice(0..0, woken);
     // Selecting in the model view: a finished sketch is drawn depth-tested (`build_sketch_scene`),
     // so a point or a curve of one that a body hides is not there to select: the click is the
     // face's in front of it. A tool or dialog keeps the whole pick (Hole places a hole by the
@@ -7424,10 +7452,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // and handles and bodies keep their picks. Where a face hides it (it runs behind the bodies
     // it passes, unless reference geometry is drawn through them) a click there is the face's.
     let mut far_axes = Near::new(all).keeping(scope);
-    let axis_wanted = crate::sketch_view::active_sketch(app).is_some()
-        || app.dialog.as_ref().and_then(|dl| dl.active_input()).is_some_and(|i| i.accept & crate::selection::AXES != 0);
+    let axis_wanted = crate::sketch_view::active_sketch(app).is_some() || app.picking_axis();
     if app.preferences.origin_axes_across_view && axis_wanted {
-        let axes_through = through || wireframe || app.picking_plane() || app.preferences.reference_geometry_through_bodies;
+        let axes_through = through || wireframe || app.picking_plane() || app.picking_axis() || app.preferences.reference_geometry_through_bodies;
         for (name, dir) in origin_axes(app) {
             let Some((t0, t1)) = line_in_view(&proj.vp, Vec3::ZERO, dir) else { continue };
             if !axes_through && hidden_from.is_some_and(|t| (axis_point_nearest_ray(dir, o, d) - o).dot(d) > t + slack) {
@@ -7549,10 +7576,20 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // The sort is stable, so planes moved ahead of the face keep their order.
     surf.extend(planes.into_iter().map(|(t, h)| (through.unwrap_or(t + slack), h)));
     surf.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // While a dialog waits for an axis the axes are drawn over the bodies (#28555), so one drawn
+    // across a face is picked ahead of it, as planes drawn over the bodies are (#5431); elsewhere
+    // the rest of an axis is the last thing a click picks.
+    let far: Vec<Hit> = far_axes.hits().collect();
+    let far_first = app.picking_axis();
+    if far_first {
+        hits.extend(far.iter().filter(|h| !hits.contains(h)).cloned().collect::<Vec<_>>());
+    }
     hits.extend(surf.into_iter().map(|x| x.1));
-    for far in far_axes.hits() {
-        if !hits.contains(&far) {
-            hits.push(far);
+    if !far_first {
+        for h in far {
+            if !hits.contains(&h) {
+                hits.push(h);
+            }
         }
     }
     Some(hits)
@@ -7587,14 +7624,91 @@ pub fn section_preview(app: &SolveApp, d: &crate::dialogs::Dialog) -> Vec<Sectio
 fn section_preview_state(app: &SolveApp, d: &crate::dialogs::Dialog) -> solidcraft_engine::SectionState {
     // A section joins those on show, or moves the one opened: until its plane is picked (or
     // while it cannot be made) the planes on show stay as they are.
-    let Some((_, p)) = crate::dialogs::apply_commands(app, d).ok().and_then(|cmds| cmds.into_iter().next()) else {
+    let Some((_, mut p)) = crate::dialogs::apply_commands(app, d).ok().and_then(|cmds| cmds.into_iter().next()) else {
         return app.session.section_state();
     };
+    // Save also keeps the cut as a saved section of the design, which copies the whole design
+    // (`doc_mut`) in the scratch session. The preview is the cut alone: Save runs the dialog's
+    // own command, with `save`, on the real session.
+    if let Some(p) = p.as_object_mut() {
+        p.remove("save");
+    }
+    let on_show = app.session.section_state();
+    // Every reader of a frame, and every frame until something it depends on changes, takes the
+    // preview worked out once: worked out for each of them, with Save's copy of the design each
+    // time, it took seconds a frame on a large assembly (#28122).
+    if let Ok(kept) = app.viewport.section_preview.lock()
+        && let Some(kept) = kept.as_ref().filter(|kept| kept.is_for(app, &p, &on_show))
+    {
+        return kept.state.clone();
+    }
+    #[cfg(test)]
+    app.viewport.section_previews.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut scratch = app.session.scratch();
-    scratch.set_section_state(app.session.section_state());
-    match scratch.execute("inspect.section", &p) {
+    scratch.set_section_state(on_show.clone());
+    let state = match scratch.execute("inspect.section", &p) {
         Ok(_) => scratch.section_state(),
-        Err(_) => app.session.section_state(),
+        Err(_) => on_show.clone(),
+    };
+    if let Ok(mut kept) = app.viewport.section_preview.lock() {
+        *kept = Some(SectionPreview::new(app, p, on_show, state.clone()));
+    }
+    state
+}
+
+/// A Section Analysis dialog's preview ([`section_preview_state`]) and what it was worked out
+/// from: the dialog's command, the section on show, and what `inspect.section` reads of the
+/// session, which places a construction plane in the world as the viewport draws it: the design
+/// and its model, the revision, and the world's placement (the active component, and the moves,
+/// poses and drag on show, as the engine's own world state is kept). The design and the model are
+/// held weakly: while held, neither address can come back as another's, and neither is kept
+/// alive by it.
+struct SectionPreview {
+    params: serde_json::Value,
+    on_show: solidcraft_engine::SectionState,
+    doc: std::sync::Weak<solidcraft_engine::doc::Document>,
+    model: std::sync::Weak<solidcraft_engine::doc::ModelState>,
+    revision: u64,
+    active_component: u64,
+    active_occurrence_path: Option<Vec<u64>>,
+    pending_moves: std::collections::BTreeMap<u64, Mat>,
+    pending_poses: Option<Vec<solidcraft_engine::doc::joints::PlacedPose>>,
+    drag_moves: std::collections::BTreeMap<u64, Mat>,
+    state: solidcraft_engine::SectionState,
+}
+
+impl SectionPreview {
+    fn new(app: &SolveApp, params: serde_json::Value, on_show: solidcraft_engine::SectionState, state: solidcraft_engine::SectionState) -> Self {
+        let s = &app.session;
+        SectionPreview {
+            params,
+            on_show,
+            doc: Arc::downgrade(&s.doc),
+            model: Arc::downgrade(&s.model.state()),
+            revision: s.revision,
+            active_component: s.active_component,
+            active_occurrence_path: s.active_occurrence_path.clone(),
+            pending_moves: s.pending_moves.clone(),
+            pending_poses: s.pending_poses.clone(),
+            drag_moves: s.drag_moves().clone(),
+            state,
+        }
+    }
+
+    /// Whether `app`'s session would work out this preview for the command `params` from the
+    /// section `on_show`.
+    fn is_for(&self, app: &SolveApp, params: &serde_json::Value, on_show: &solidcraft_engine::SectionState) -> bool {
+        let s = &app.session;
+        self.params == *params
+            && self.on_show == *on_show
+            && self.revision == s.revision
+            && std::ptr::eq(self.doc.as_ptr(), Arc::as_ptr(&s.doc))
+            && std::ptr::eq(self.model.as_ptr(), Arc::as_ptr(&s.model.state()))
+            && self.active_component == s.active_component
+            && self.active_occurrence_path == s.active_occurrence_path
+            && self.pending_moves == s.pending_moves
+            && self.pending_poses == s.pending_poses
+            && self.drag_moves == *s.drag_moves()
     }
 }
 
@@ -8166,20 +8280,6 @@ fn analysis_uniform(app: &SolveApp) -> [f32; 8] {
     solidcraft_viewport_gpu::view::analysis_uniform(app.session.analysis_mode(), crate::access::map(app).as_ref())
 }
 
-/// Why the model cannot be placed, across the bottom of the viewport, while it cannot: the
-/// viewport then shows no placed bodies (see `open_meshing::session_world`). Not asked while a
-/// joint drag is drawn by moving its bodies: the world shown is the one the drag began on, and
-/// asking would place the drag's frame in every frame (#6325).
-fn placement_note(app: &SolveApp, painter: &egui::Painter, rect: Rect) {
-    if joint_motions::world(app).is_some() {
-        return;
-    }
-    let Some(why) = crate::open_meshing::placement_error(&app.session) else { return };
-    let t = Tokens::get();
-    let text = format!("The model cannot be placed: {why}");
-    painter.text(pos2(rect.center().x, rect.bottom() - 24.0), Align2::CENTER_BOTTOM, text, FontId::proportional(t.font_button), t.error);
-}
-
 /// While a surface analysis has a colour key, what each of its colours means and
 /// the values it stands for, at the bottom left of the viewport (#973). The colours alone don't
 /// say, and with colour vision loss they can be hard to tell apart.
@@ -8745,6 +8845,8 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
         return;
     }
     let sel = crate::dialogs_move::from_shown(app, sel);
+    // To / From Object on the end of another sketch's curve: that sketch's point (#29553).
+    let sel = crate::dialogs::followed_pick(app, sel);
     // A plane picked into a feature's empty profiles starts a sketch on it (New Sketch).
     if matches!(sel, Sel::Plane { .. })
         && app.dialog.as_ref().is_some_and(crate::command_sketch::plane_starts_sketch)
@@ -9361,6 +9463,10 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     } else {
         false.hash(&mut h);
     }
+    for (item, colour) in crate::dialogs_align::coloured_picks(app) {
+        hash_sel(&item, &mut h);
+        colour.to_array().hash(&mut h);
+    }
     lights_hovered_edge(app).hash(&mut h);
     app.preferences.hover_feature_outline.hash(&mut h);
     // Which mesh lights a face follows how the model draws its body (see `shown_mesh`), and at
@@ -9412,6 +9518,8 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     crate::dialogs_move::drawn_as_layer(app).hash(&mut h);
     app.origin_visible().hash(&mut h);
     app.picking_plane().hash(&mut h);
+    app.picking_axis().hash(&mut h);
+    app.origin_shown().hash(&mut h);
     app.preferences.reference_geometry_through_bodies.hash(&mut h);
     app.session.visibility.hidden_origin.hash(&mut h);
     app.session.visibility.hidden_bodies.hash(&mut h);
@@ -10033,6 +10141,12 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
         }
     }
+    // Align's From and To faces and edges, each in its own colour (drawn after the rest).
+    let mut align_picks = crate::dialogs_align::coloured_picks(app);
+    if let Some((_, item)) = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()) {
+        align_picks.retain(|(x, _)| !crate::selection::same_item(x, item));
+    }
+    sel.retain(|x| !align_picks.iter().any(|(y, _)| crate::selection::same_item(x, y)));
     // A picked item whose dialog row is under the pointer shows as hovered, not as picked.
     let list_hover = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()).map(|(_, item)| item);
     if let Some(item) = list_hover {
@@ -10104,7 +10218,10 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             Some((_, HoveredOrigin::Point(_))) | None => {}
         }
         // Origin axes: solid near the origin, then either one thinner line on both sides to the
-        // edges of the view (#11123), or dashed a little beyond (the preference off).
+        // edges of the view (#11123), or dashed a little beyond (the preference off). Drawn
+        // through the model while a dialog waits for an axis, as the planes are for a plane: an
+        // axis inside a body stays visible to pick (#28555).
+        let axes_through = through || app.picking_axis();
         let axes: Vec<_> = origin_axes(app).into_iter().chain(hidden_axis).collect();
         let across = (app.preferences.origin_axes_across_view && !axes.is_empty()).then(projection);
         for (name, dir) in axes {
@@ -10117,12 +10234,12 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 || matches!(hover, Some(Hit::Axis { name: n, .. }) if n == name)
                 || browser_lit == Some(name);
             let w = if on { 4.0 } else { 2.0 };
-            reference_line(&mut sc, [0.0; 3], (dir * size).to_f32(), c4(col), w, through);
+            reference_line(&mut sc, [0.0; 3], (dir * size).to_f32(), c4(col), w, axes_through);
             if let Some(proj) = &across {
                 if let Some((t0, t1)) = line_in_view(&proj.vp, Vec3::ZERO, dir) {
                     for (start, end) in [(t0, t1.min(0.0)), (t0.max(size), t1)] {
                         if start < end {
-                            reference_line(&mut sc, (dir * start).to_f32(), (dir * end).to_f32(), c4(col), w * 0.75, through);
+                            reference_line(&mut sc, (dir * start).to_f32(), (dir * end).to_f32(), c4(col), w * 0.75, axes_through);
                         }
                     }
                 }
@@ -10131,7 +10248,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             let dash = size * 0.08;
             let mut a = size + dash;
             while a < size * AXIS_LEN {
-                reference_line(&mut sc, (dir * a).to_f32(), (dir * (a + dash)).to_f32(), c4(col), w * 0.75, through);
+                reference_line(&mut sc, (dir * a).to_f32(), (dir * (a + dash)).to_f32(), c4(col), w * 0.75, axes_through);
                 a += dash * 2.0;
             }
         }
@@ -10635,6 +10752,27 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                                 feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
                             }
                         }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let align_lit = if crate::dialogs_align::picked_both(app) { &[][..] } else { &align_picks[..] };
+    for (x, colour) in align_lit {
+        match x {
+            Sel::Face { body, index, .. } => {
+                if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body) && !replaced(body)) {
+                    face_tris(&mut feedback, &shown(b), *index, c4(*colour), true);
+                    hidden_face_outline(&mut feedback, &drawn(b), *index, *colour);
+                }
+            }
+            Sel::Edge { body, index, point } => {
+                if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body) && !moving(body)) {
+                    let m = drawn(b);
+                    if let Some(e) = edge_of(&m, *index, *point) {
+                        let cols = EdgeColours::new(&mut feedback, *colour, *colour);
+                        edge_lines(&mut feedback, e, cols, 3.5, &edge_normals(&m, e));
                     }
                 }
             }
@@ -11280,21 +11418,6 @@ pub(crate) fn preview_should_roll_back(
         && crate::tool_modifiers::preview_reselect(app.preferences.preview_reselect_modifier, held, platform, manipulator_dragging)
 }
 
-/// The view has no GPU pipelines (their compile failed at start, #1210): it says so in its middle,
-/// in the theme's text colour, rather than showing an empty view.
-fn unavailable_note(app: &SolveApp, painter: &egui::Painter, rect: Rect) {
-    let t = Tokens::get();
-    let galley =
-        painter.layout(tr!(app, "starting.view_unavailable").to_owned(), FontId::proportional(t.font_body), t.text, (rect.width() * 0.6).max(200.0));
-    painter.galley(rect.center() - galley.size() / 2.0, galley, t.text);
-}
-
-/// The view's pipelines are still compiling: a quiet line where the model will be drawn.
-fn preparing_note(app: &SolveApp, painter: &egui::Painter, rect: Rect) {
-    let t = Tokens::get();
-    painter.text(rect.center(), Align2::CENTER_CENTER, tr!(app, "starting.view"), FontId::proportional(t.font_body), t.text_dim);
-}
-
 impl ViewportState {
     #[cfg(test)]
     pub(crate) fn upload_slots_for_test(&self) -> [SceneSlot; 4] {
@@ -11825,10 +11948,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             app.viewport.lowered_noted = true;
             app.set_status(tr!(app, "ui.gpu_memory_lowered"), false);
         }
-    } else if app.viewport.gpu_unavailable {
-        unavailable_note(app, &painter, rect);
-    } else if app.viewport.gpu_preparing {
-        preparing_note(app, &painter, rect);
+    } else if let Some(node) = crate::modules::viewport_overlay::gpu_note(app) {
+        crate::ui_kit::present::viewport_overlay::note(&painter, rect, &node);
     }
     app.viewport.backdrop = app.viewport.tile.map(|_| backdrop_from..ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0));
     // The notices and legends belong to the window, not to a view: a card leaves them to the focused one.
@@ -11838,7 +11959,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut legends = Vec::new();
     if !card {
         legends.extend(crate::viewport_details::legacy_legends(app, ui, overlay_rect));
-        placement_note(app, &painter, overlay_rect);
+        if let Some(node) = crate::modules::viewport_overlay::placement_note(app) {
+            crate::ui_kit::present::viewport_overlay::note(&painter, overlay_rect, &node);
+        }
         crate::frame_rate::paint(app, ui, &painter, overlay_rect);
     }
 
@@ -13084,6 +13207,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::sketch_dims::show(app, ui, &proj);
     if !card {
         crate::select_other::show(app, ui.ctx());
+        app.record_viewport_module(ui.ctx(), "viewport_overlay");
         crate::viewport_status::show(app, ui.ctx(), notice);
         crate::viewport_status_fixture::show(app, ui.ctx(), notice);
     }
@@ -13248,7 +13372,8 @@ fn agent_chip(app: &mut SolveApp, ui: &egui::Ui, view: Rect, taken: &[Rect]) -> 
 }
 
 /// How long a status message stays in the view (milliseconds).
-const STATUS_TOAST_MS: f64 = 6000.0;
+#[cfg(test)]
+const STATUS_TOAST_MS: f64 = crate::notice_host::STATUS_MS as f64;
 
 /// The selection's measurement in the view's bottom right corner (`quick_measure`), clear of the
 /// panels and cards over the view and its navigation bar.
@@ -13290,8 +13415,15 @@ fn usage_notice_pending(_app: &SolveApp) -> bool {
 }
 
 pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Rect, readout: Option<Rect>) -> Vec<Rect> {
-    let placement_hint =
-        app.tool.as_ref().filter(|tool| matches!(tool.cmd, "canvas.insert" | "canvas.decal")).map(|tool| crate::tools::hint(tool.cmd));
+    app.record_viewport_module(ui.ctx(), "notices");
+
+    if app.computing_since().is_none() {
+        app.notice_frame.dismissed_computing = None;
+    }
+    let placement_hint = app.tool.as_ref().is_some_and(|tool| matches!(tool.cmd, "canvas.insert" | "canvas.decal"));
+    if !placement_hint {
+        app.notice_frame.dismissed_placement = None;
+    }
     // The operations panel shows the work computing, with its Cancel, instead of the computing
     // toast and the agent's chip — where it has rows and room to draw them. A panel that cannot
     // fit must not take away the only control the toast and the chip still give.
@@ -13300,7 +13432,7 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
     let agent_computing = app.agent_computing().is_some() && !panel;
     // Nothing to show or time: an idle window skips the layout. The offer is checked too, as its clock
     // runs from the frames `due` sees.
-    if placement_hint.is_none()
+    if !placement_hint
         && app.status.is_none()
         && computing_since.is_none()
         && !agent_computing
@@ -13326,262 +13458,9 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
     if ToastPlace::current(ui.ctx()) == ToastPlace::Corner {
         free = corner_free(view, &obstacles);
     }
-    // Safe graphics mode (`safe_graphics`): one line with its one button, until closed.
-    if let Some(line) = crate::safe_graphics::line(app) {
-        let (text, button) = crate::safe_graphics::line_text(app, line);
-        let actions: Vec<(&str, ToastKind)> = button.into_iter().map(|label| (label, ToastKind::Secondary)).collect();
-        let extras = ToastExtras { close: Some("toast:safe_graphics:close"), ..Default::default() };
-        if let Some(toast) = paint_toast_ext(ui, free, text.to_string(), ToastLead::Dot(false), &actions, extras) {
-            let r = toast.rect;
-            crate::scenario::publish_rect("toast:safe_graphics", r);
-            if let Some(button) = toast.buttons.first() {
-                crate::scenario::publish_target("toast:safe_graphics:button", *button);
-            }
-            obstacles.push(r);
-            free.max.y = r.top() - t.space_8;
-            shown.push(r);
-            if toast.clicked == Some(0) {
-                crate::safe_graphics::act(app, line);
-            } else if toast.closed {
-                app.safe_graphics_dismissed = true;
-            }
-        }
-    }
-    // The note offering to stand up a file just opened from a program not known to save Y up
-    // (#7717): the shared toast with its buttons, which go by themselves and never block input.
-    if let Some(text) = crate::stand_up::note_due(app, ui.ctx()) {
-        let labels = crate::stand_up::note_labels();
-        let actions = [(labels[0].as_str(), ToastKind::Primary), (labels[1].as_str(), ToastKind::Secondary)];
-        let [close, dismiss] = crate::stand_up::NOTE_CLOSE_HANDLES;
-        let extras = ToastExtras {
-            close: Some(close),
-            countdown: Some((crate::stand_up::note_left(app, ui.ctx()), crate::stand_up::NOTE_SECONDS)),
-            ..Default::default()
-        };
-        if let Some(toast) = paint_toast_ext(ui, free, text, ToastLead::Dot(false), &actions, extras) {
-            let r = toast.rect;
-            crate::scenario::publish_rect("toast:stand_up", r);
-            for (handle, button) in crate::stand_up::NOTE_HANDLES.iter().zip(&toast.buttons) {
-                crate::scenario::publish_handle(handle, button.center());
-            }
-            if let Some(at) = toast.close {
-                crate::scenario::publish_handle(dismiss, at.center());
-            }
-            obstacles.push(r);
-            free.max.y = r.top() - t.space_8;
-            shown.push(r);
-            crate::stand_up::note_keep(app, ui.ctx(), r);
-            if let Some(index) = toast.clicked {
-                crate::stand_up::note_act(app, index);
-            } else if toast.closed {
-                crate::stand_up::leave(app);
-            }
-        }
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-    }
-    // The one-time notice that usage statistics are on (`usage_stats`).
-    #[cfg(feature = "usage-stats")]
-    if let Some(r) = crate::usage_stats::notice_toast(app, ui, free) {
-        obstacles.push(r);
-        free.max.y = r.top() - t.space_8;
-        shown.push(r);
-    }
-    // The 3D mouse calibration offer: text and actions from its module, drawn by the shared toast.
-    if let Some(offer) = crate::space_mouse_offer::due(app, ui.ctx()) {
-        let labels: Vec<String> = offer.actions.iter().map(|action| solidcraft_ui_text::tr_by_id(action.label()).to_string()).collect();
-        let labels: Vec<(&str, ToastKind)> = labels.iter().map(String::as_str).zip(offer.actions.iter().map(|action| action.kind())).collect();
-        let tips: Vec<&str> = offer.actions.iter().map(|action| action.tip().map_or("", solidcraft_ui_text::tr_by_id)).collect();
-        let extras = ToastExtras {
-            close: Some("toast:space_mouse_offer:close"),
-            countdown: Some((crate::space_mouse_offer::left(app, ui.ctx()), crate::space_mouse_offer::SHOW_SECONDS)),
-            tips: &tips,
-            ..Default::default()
-        };
-        if let Some(toast) = paint_toast_ext(ui, free, tr!("ui.3d_mouse_offer").to_string(), ToastLead::Dot(false), &labels, extras) {
-            let r = toast.rect;
-            crate::scenario::publish_rect("toast:space_mouse_offer", r);
-            for (index, button) in toast.buttons.iter().enumerate() {
-                crate::scenario::publish_rect(&format!("toast:space_mouse_offer:button:{index}"), *button);
-            }
-            obstacles.push(r);
-            free.max.y = r.top() - t.space_8;
-            shown.push(r);
-            crate::space_mouse_offer::keep(app, ui.ctx(), r);
-            // The close (×) does what the Close button did (#7971).
-            let action =
-                if toast.closed { Some(crate::space_mouse_offer::Action::Close) } else { toast.clicked.and_then(|i| offer.actions.get(i).copied()) };
-            if let Some(action) = action {
-                crate::space_mouse_offer::act(app, ui.ctx(), &offer, action);
-            }
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-        }
-    }
-    // The first-pen offer of Pencil mode: drawn like the 3D mouse offer above.
-    if crate::pen_offer::due(app, ui.ctx()) {
-        use crate::pen_offer::Action;
-        let label = solidcraft_ui_text::tr_by_id(Action::TurnOn.label()).to_string();
-        let extras = ToastExtras {
-            close: Some("toast:pen_offer:close"),
-            countdown: Some((crate::pen_offer::left(app, ui.ctx()), crate::space_mouse_offer::SHOW_SECONDS)),
-            ..Default::default()
-        };
-        if let Some(toast) = paint_toast_ext(
-            ui,
-            free,
-            tr!("ui.pen_navigation_offer").to_string(),
-            ToastLead::Dot(false),
-            &[(label.as_str(), ToastKind::Primary)],
-            extras,
-        ) {
-            let r = toast.rect;
-            crate::scenario::publish_rect("toast:pen_offer", r);
-            for (index, button) in toast.buttons.iter().enumerate() {
-                crate::scenario::publish_rect(&format!("toast:pen_offer:button:{index}"), *button);
-            }
-            obstacles.push(r);
-            free.max.y = r.top() - t.space_8;
-            shown.push(r);
-            crate::pen_offer::keep(app, ui.ctx(), r);
-            let action = if toast.closed { Some(Action::Close) } else { toast.clicked.map(|_| Action::TurnOn) };
-            if let Some(action) = action {
-                crate::pen_offer::act(app, ui.ctx(), action);
-            }
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-        }
-    }
-    // The one-time question to make a smooth-scrolling mouse wheel zoom (browser only).
-    if let Some(text) = crate::wheel_hint::due(app, ui.ctx()) {
-        use crate::wheel_hint::Action;
-        let actions = [Action::Zoom, Action::Dismiss];
-        let labels: Vec<String> = actions.iter().map(|action| solidcraft_ui_text::tr_by_id(action.label()).to_string()).collect();
-        let labels: Vec<(&str, ToastKind)> = labels.iter().map(String::as_str).zip(actions.iter().map(|action| action.kind())).collect();
-        let extras = ToastExtras {
-            close: Some("toast:wheel_hint:close"),
-            countdown: Some((crate::wheel_hint::left(app, ui.ctx()), crate::wheel_hint::SHOW_SECONDS)),
-            ..Default::default()
-        };
-        if let Some(toast) = paint_toast_ext(ui, free, text, ToastLead::Dot(false), &labels, extras) {
-            let r = toast.rect;
-            crate::scenario::publish_rect(crate::wheel_hint::HANDLES[0], r);
-            for (handle, button) in crate::wheel_hint::HANDLES[1..].iter().zip(&toast.buttons) {
-                crate::scenario::publish_rect(handle, *button);
-            }
-            obstacles.push(r);
-            free.max.y = r.top() - t.space_8;
-            shown.push(r);
-            crate::wheel_hint::keep(app, ui.ctx(), r);
-            // The close (x) never asks again, as the second button.
-            let action = if toast.closed { Some(Action::Dismiss) } else { toast.clicked.and_then(|i| actions.get(i).copied()) };
-            if let Some(action) = action {
-                crate::wheel_hint::act(app, action);
-            }
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-        }
-    }
-    if let Some(hint) = placement_hint
-        && let Some(r) = paint_toast(ui, free, hint, false, false)
-    {
-        crate::scenario::publish_rect("toast:placement", r);
-        obstacles.push(r);
-        shown.push(r);
-        free.max.y = r.top() - t.space_8;
-    }
-    if let Some((msg, at, error)) =
-        app.status.clone().filter(|(_, _, error)| *error || !app.status_is_tool_hint || crate::workspace::tool_receives_input(app))
-    {
-        let shown_ms = app.status_now_ms() - at;
-        let sticky = app.status_sticky_at == Some(at);
-        if sticky || shown_ms < STATUS_TOAST_MS {
-            let undo = app.status_undo;
-            // A JSON save refused for its binary data offers to save the design as a container.
-            let save_sc = app.status_save_sc && !undo;
-            // An error offers Report…: the report dialog, filled in with it (when tickets work here
-            // and the organization's policy allows problem reports).
-            let report = error && !undo && !save_sc && crate::issue_report::toast_offers_report(app);
-            let actions = if undo {
-                vec![(solidcraft_ui_text::tr_label("Undo"), ToastKind::Secondary)]
-            } else if save_sc {
-                vec![(tr!("document.save_as_sc"), ToastKind::Primary)]
-            } else if report {
-                vec![(tr!("report.report_action"), ToastKind::Secondary)]
-            } else {
-                Vec::new()
-            };
-            let extras = ToastExtras {
-                close: Some("toast:status:close"),
-                countdown: (!sticky).then(|| (countdown_left(0.0, shown_ms / 1000.0, STATUS_TOAST_MS / 1000.0), STATUS_TOAST_MS / 1000.0)),
-                // Without Undo, a click anywhere else on it opens the run's messages.
-                card_hint: (!undo).then(|| tr!("messages.chip_hint")),
-                ..Default::default()
-            };
-            let reported = report.then(|| msg.clone());
-            if let Some(toast) = paint_toast_ext(ui, free, msg, ToastLead::Dot(error), &actions, extras) {
-                let r = toast.rect;
-                if undo && toast.clicked == Some(0) {
-                    app.status = None;
-                    app.status_undo = false;
-                    let _ = app.run("edit.undo", json!({}));
-                }
-                if save_sc && toast.clicked == Some(0) {
-                    app.status = None;
-                    app.status_save_sc = false;
-                    let name = app.session.save_as_name();
-                    crate::toolbar::save_as_named(app, &name, solidcraft_engine::io::DESIGN_EXT);
-                }
-                if report && toast.clicked == Some(0) {
-                    app.status = None;
-                    let dialog = app.dialog.clone();
-                    crate::issue_report::begin(app, ui.ctx(), dialog.as_ref(), reported.as_deref());
-                }
-                obstacles.push(r);
-                crate::scenario::publish_rect("toast", r);
-                free.max.y = r.top() - t.space_8;
-                shown.push(r);
-                // Open the run's messages from the tokenised status toast.
-                crate::scenario::publish_handle("status:chip", r.center());
-                if toast.card_clicked {
-                    app.messages.open = true;
-                }
-                if toast.closed {
-                    app.status = None;
-                    app.status_undo = false;
-                    app.status_save_sc = false;
-                    app.status_sticky_at = None;
-                }
-            }
-            // One frame when it is due to go, not a frame every half second while it shows.
-            if !sticky {
-                let left_ms = STATUS_TOAST_MS - shown_ms;
-                let left_ms = if (0.0..=STATUS_TOAST_MS).contains(&left_ms) { left_ms } else { STATUS_TOAST_MS };
-                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left_ms / 1000.0 + 0.01));
-            }
-        } else {
-            app.status = None;
-        }
-    }
-    if let Some(since) = computing_since {
-        let seconds = ((crate::now_ms() - since) / 1000.0).floor().max(0.0);
-        let text = tr!("dialog.computing", seconds = &format!("{seconds:.0}"));
-        // A history command or a delete's check can be given up on (#8266); a feature edit
-        // applying has the dialog's Cancel instead.
-        let cancel = app.tr_label("Cancel").to_string();
-        let actions: Vec<(&str, ToastKind)> = if app.can_cancel_computing() { vec![(cancel.as_str(), ToastKind::Secondary)] } else { Vec::new() };
-        if let Some((r, clicked, buttons)) = paint_toast_with(ui, free, text, ToastLead::Spinner, &actions) {
-            if let Some(button) = buttons.first() {
-                crate::scenario::publish_handle("toast:computing:cancel", button.center());
-            }
-            if clicked == Some(0) {
-                app.cancel_computing();
-            }
-            obstacles.push(r);
-            crate::scenario::publish_rect("toast:computing", r);
-            if app.status.is_none() {
-                crate::scenario::publish_rect("toast", r);
-            }
-            shown.push(r);
-        }
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-    }
+    crate::notice_host::prepare(app, ui.ctx());
+    shown.extend(crate::notice_host::paint(app, ui, free, None));
+    obstacles.extend_from_slice(&shown);
     // The navigation bar is the chip's anchor, so it doesn't count as something to move past.
     let nav = app.viewport.layout.as_ref().map(|l| l.navigation);
     obstacles.retain(|o| Some(*o) != nav);
@@ -13617,11 +13496,7 @@ impl ToastPlace {
 // The view toast is the kit's (`ui_kit::toast`): its card, buttons, × and countdown ring. Every
 // toast's width in the corner stack (`TOAST_WIDTH`) leaves room for three buttons on one row (the 3D
 // mouse offer's Calibrate…, Use Direct Driver and Never show again, #7971); longer text wraps.
-pub(crate) use crate::ui_kit::toast::{
-    Action as ToastKind, Extras as ToastExtras, Lead as ToastLead, Shown as ToastShown, WIDTH as TOAST_WIDTH, countdown_left,
-};
-#[cfg(test)]
-use crate::ui_kit::toast::{action_spots as toast_action_spots, action_spots_trailing as toast_action_spots_trailing, countdown_arc};
+pub(crate) use crate::ui_kit::toast::{WIDTH as TOAST_WIDTH, countdown_left};
 
 /// Where the corner stack may go: the largest free rect in a `TOAST_WIDTH` column at the right of
 /// `view`, clear of `obstacles` (the axis view at the top, the view toolbar when a narrow
@@ -13660,42 +13535,6 @@ pub(crate) fn corner_free(view: Rect, obstacles: &[Rect]) -> Rect {
         }
     }
     best
-}
-
-fn paint_toast(ui: &egui::Ui, free: Rect, text: String, error: bool, computing: bool) -> Option<Rect> {
-    let lead = if computing { ToastLead::Spinner } else { ToastLead::Dot(error) };
-    paint_toast_with(ui, free, text, lead, &[]).map(|(rect, _, _)| rect)
-}
-
-/// [`paint_toast_ext`] with no close (×), countdown, hover texts or card click: the card, which
-/// button was clicked, if any, and where each button is.
-fn paint_toast_with(
-    ui: &egui::Ui,
-    free: Rect,
-    text: String,
-    lead: ToastLead,
-    actions: &[(&str, ToastKind)],
-) -> Option<(Rect, Option<usize>, Vec<Rect>)> {
-    paint_toast_ext(ui, free, text, lead, actions, ToastExtras::default()).map(|toast| (toast.rect, toast.clicked, toast.buttons))
-}
-
-/// The one toast painter: the kit's toast ([`crate::ui_kit::toast::show`]) in `free`, where
-/// Preferences › Interface › Notices places it ([`ToastPlace`]). With no actions and no extras the
-/// card is exactly the status and computing toast it always was. The buttons and the × are not
-/// live while an issue report holds CAD input.
-pub(crate) fn paint_toast_ext(
-    ui: &egui::Ui,
-    free: Rect,
-    text: String,
-    lead: ToastLead,
-    actions: &[(&str, ToastKind)],
-    extras: ToastExtras<'_>,
-) -> Option<ToastShown> {
-    let place = match ToastPlace::current(ui.ctx()) {
-        ToastPlace::Corner => crate::ui_kit::toast::Place::Corner,
-        ToastPlace::Centre => crate::ui_kit::toast::Place::Centre,
-    };
-    crate::ui_kit::toast::show(ui, free, place, text, lead, actions, extras)
 }
 
 /// A click on a joint's glyph: the joint becomes the pick, as its Browser row would (Ctrl/Cmd
@@ -15660,13 +15499,13 @@ fn signed_axis_view(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, focused_v
             // The tip the view already looks from turns it round. The view itself comes from
             // `view.navigate`, as for the custom navigator's faces, so both pick a view one way (#21480).
             let d = Vec3::from(direction);
-            let from = app.cam_anim.map_or(app.cam, |a| a.to);
+            let from = app.cam_anim.map_or(app.cam, |a| a.end());
             let dir = if from.back().dot(d) > 0.9999 { -d } else { d };
             navigator_controls::navigate(app, None, Some(from.to_frame(dir)), None, None);
         }
         Some(crate::view_compass::ViewAction::Home) => app.animate_view("home"),
         Some(crate::view_compass::ViewAction::TurnAround) => {
-            let camera = app.cam_anim.as_ref().map_or(app.cam, |animation| animation.to);
+            let camera = app.cam_anim.as_ref().map_or(app.cam, |animation| animation.end());
             let _ = app.run("view.navigate", json!({"camera":camera,"action":"turn_around","fit":app.preferences.navigator_fit}));
         }
         None => {}
@@ -17811,6 +17650,7 @@ mod tests {
         let mut s = solidcraft_engine_app::session();
         s.execute("solid.cylinder", &json!({"radius": 20, "height": 40})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
+        app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
         app.fit_view();
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
         let proj = projection(&app, rect);
@@ -28294,6 +28134,53 @@ mod grid_plane_tests {
         assert!(origin_planes(&app).is_empty());
     }
 
+    /// #28555: a dialog waiting for an axis (here Circular Pattern's) shows the origin axes in the
+    /// view while the Origin is hidden, as #2581 shows the planes for a plane: every axis, one
+    /// hidden on its own too, drawn through the box around the origin, and a click on one picks
+    /// it. The origin planes stay hidden, and while the dialog waits for its objects, or once it
+    /// is closed, nothing comes back.
+    #[test]
+    fn a_dialog_picking_an_axis_shows_the_origin_axes() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.run("solid.box", json!({"length":200,"width":200,"height":40,"corner":[-100,-100,-20]})).unwrap();
+        app.ui.perspective = false;
+        app.cam = top_view(Vec3::ZERO, 200.0, 0.0);
+        app.set_origin_shown(false);
+        app.session.visibility.hidden_origin.push("Z".into());
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
+        let proj = projection(&app, rect);
+        let at = proj.to_screen(Vec3::X * (origin_axis_size_at(&app, Vec3::ZERO) * 0.5)).unwrap();
+        let x_axis = |app: &SolveApp| pick(app, &proj, at).iter().any(|h| matches!(h, Hit::Axis { name, .. } if name == "X"));
+        app.start("solid.pattern.circular");
+        let d = app.dialog.as_ref().expect("the Circular Pattern dialog");
+        assert_eq!(d.active, 0, "it starts on its objects");
+        assert!(!app.picking_axis() && origin_axes(&app).is_empty(), "no axes while picking objects");
+        assert!(!x_axis(&app), "nor a pick of one");
+        app.dialog.as_mut().unwrap().active = 1;
+        assert!(app.picking_axis());
+        let names: Vec<_> = origin_axes(&app).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["X", "Y", "Z"], "every origin axis is offered for the pattern's axis");
+        assert!(origin_planes(&app).is_empty(), "the origin planes stay hidden");
+        let scene = build_highlight(&app);
+        assert!(!scene.overlay.is_empty() && scene.guide_lines.is_empty(), "drawn through the model");
+        assert!(x_axis(&app), "a click on the X axis picks it");
+        let picked = candidate(&app, &pick(&app, &proj, at)).map(|(_, sel)| sel);
+        assert_eq!(picked, Some(Sel::Axis { name: "X".into(), feature: None }), "the axis wins over the face behind it");
+        // Drawn across the view, the rest of the X axis, under the box's top face, is picked
+        // ahead of that face too: it is drawn over it.
+        app.preferences.origin_axes_across_view = true;
+        let far_x = origin_axis_size_at(&app, Vec3::ZERO) * AXIS_LEN * 1.5;
+        assert!(far_x < 100.0, "the far point is over the box: {far_x}");
+        let far = proj.to_screen(Vec3::X * far_x).unwrap();
+        assert!(
+            matches!(pick(&app, &proj, far).first(), Some(Hit::Axis { name, .. }) if name == "X"),
+            "the far stretch of the X axis is picked ahead of the face it is drawn over"
+        );
+        app.preferences.origin_axes_across_view = false;
+        app.dialog = None;
+        assert!(origin_axes(&app).is_empty() && !x_axis(&app), "closed, the Origin is hidden again");
+    }
+
     /// #10778: Project's pick takes origin planes, but it must not bring hidden origin planes
     /// back: every line a plane projects, an origin axis already gives. The axes and point stay
     /// as today; other dialogs that pick a plane keep the reveal (#2581).
@@ -28333,6 +28220,7 @@ mod grid_plane_tests {
         assert!(app.session.active_sketch.is_some(), "the sketch stays open");
         assert!(app.picking_plane(), "Measure's pick still takes planes");
         assert!(origin_planes(&app).is_empty(), "hidden origin planes stay hidden");
+        assert!(origin_axes(&app).is_empty() && !origin_point_shown(&app), "#31093: hidden origin axes and point stay hidden");
         app.dialog = None;
         assert!(app.session.active_sketch.is_some(), "closing Measure leaves the user in the sketch");
     }
@@ -28417,6 +28305,7 @@ mod grid_plane_tests {
         let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 40, "corner": [180, -20, -20], "operation": "new"})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
+        app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
         app.ui.perspective = false;
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
         let axis = |hits: &[Hit]| hits.iter().position(|h| matches!(h, Hit::Axis { name, .. } if name == "X"));

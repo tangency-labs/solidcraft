@@ -7324,6 +7324,40 @@ fn a_pattern_count_below_one_is_refused() {
     assert!(failed, "a count of 0 must be refused");
 }
 
+/// A body pattern redefined to a component's first, root-level placement, or to the component by
+/// name, becomes a pattern of that component: the same timeline feature, still editable (#22942).
+#[test]
+fn a_body_pattern_redefined_to_components_stays_in_the_timeline() {
+    for by_name in [false, true] {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part"}));
+        let (component, occurrence) = (part["component"].as_u64().unwrap(), part["occurrence"].as_u64().unwrap());
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,0,0],"body_name":"PartBox"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[30,0,0],"body_name":"Block"}));
+        run(&mut s, "solid.pattern.rectangular", json!({"bodies":["Block"],"dir1":[0,0,1],"count1":3,"spacing1":20,"name":"Row"}));
+        let id = s.doc.features.iter().find(|f| f.name == "Row").unwrap().id;
+        let mut params = json!({"dir1":[0,0,1],"count1":3,"spacing1":20});
+        if by_name {
+            params["components"] = json!(["Part"]);
+        } else {
+            params["occurrences"] = json!([[occurrence]]);
+        }
+        run(&mut s, "timeline.redefine", json!({"feature":"Row","command":"solid.pattern.rectangular","params":params}));
+        let placed = |s: &Session| s.doc.occurrences.iter().filter(|o| o.component == component).count();
+        assert!(s.doc.is_component_pattern(id), "the same feature, now of components");
+        assert_eq!(placed(&s), 3, "the seed and two copies");
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        run(
+            &mut reopened,
+            "timeline.redefine",
+            json!({"feature":"Row","command":"solid.pattern.rectangular",
+            "params":{"components":["Part"],"dir1":[0,0,1],"count1":4,"spacing1":20}}),
+        );
+        assert_eq!(placed(&reopened), 4, "it can still be edited after reload");
+    }
+}
+
 /// A pattern of picked placements adds them again once and keeps no timeline feature, so a body
 /// pattern redefined into one says so instead of "did not make a feature" (#22942).
 #[test]
@@ -7335,6 +7369,9 @@ fn a_body_pattern_redefined_to_picked_placements_says_why_it_is_refused() {
     run(&mut s, "component.activate", json!({"component": 0}));
     run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[30,0,0],"body_name":"Block"}));
     run(&mut s, "solid.pattern.rectangular", json!({"bodies":["Block"],"dir1":[0,0,1],"count1":3,"spacing1":20,"name":"Pattern"}));
+    // A later placement of the component is not what a pattern of components repeats.
+    let component = s.doc.occurrences.iter().find(|o| o.id == occurrence).unwrap().component;
+    let occurrence = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [0, 50, 0]}))["occurrence"].as_u64().unwrap();
     let (doc, occurrences) = (s.doc.clone(), s.doc.occurrences.len());
     let err = s
         .execute(
@@ -8347,6 +8384,90 @@ fn feature_body_name_templates_start_and_round_trip() {
     s.doc = serde_json::from_value(saved).unwrap();
     s.refresh();
     assert_eq!(body_names(&s), ["Block 1", "Block 2", "Block 3"]);
+}
+
+/// #30356: copies of a feature that made a new body are named after that body, as body-pattern
+/// copies are, and stay so through a count change and reopening.
+#[test]
+fn feature_pattern_copies_are_named_after_the_body_they_copy() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "mounts", "expression": "3", "unit": ""}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0, 0, 0], "axis": "Z", "radius": 10, "height": 5, "operation": "new", "body_name": "mount", "name": "Mount"}),
+    );
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Mount"], "dir1": [1, 0, 0], "count1": "mounts", "spacing1": 40}));
+    assert_eq!(body_names(&s), ["mount", "mount (2)", "mount (3)"]);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(body_names(&reopened), ["mount", "mount (2)", "mount (3)"]);
+    run(&mut s, "parameters.change", json!({"name": "mounts", "expression": "4"}));
+    assert_eq!(body_names(&s), ["mount", "mount (2)", "mount (3)", "mount (4)"]);
+}
+
+/// A feature pattern of a body that only has a counted name names its copies counted too, as
+/// before: the body gives no name of its own to copy (#30356).
+#[test]
+fn feature_pattern_copies_of_an_unnamed_body_stay_counted() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": "Z", "radius": 10, "height": 5, "operation": "new", "name": "Mount"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Mount"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 40}));
+    assert_eq!(body_names(&s), ["Body1", "Body2", "Body3"]);
+}
+
+/// A rename of one copy of a feature pattern keeps its place and leaves how later copies are
+/// numbered alone: a copy added by raising the quantity counts on from the highest stored
+/// `mount (n)` (#30356).
+#[test]
+fn renaming_a_feature_pattern_copy_keeps_the_seed_numbering() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "mounts", "expression": "4", "unit": ""}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0, 0, 0], "axis": "Z", "radius": 10, "height": 5, "operation": "new", "body_name": "mount", "name": "Mount"}),
+    );
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Mount"], "dir1": [1, 0, 0], "count1": "mounts", "spacing1": 40}));
+    assert_eq!(body_names(&s), ["mount", "mount (2)", "mount (3)", "mount (4)"]);
+    run(&mut s, "body.rename", json!({"body": "mount (3)", "name": "Custom"}));
+    run(&mut s, "parameters.change", json!({"name": "mounts", "expression": "5"}));
+    assert_eq!(body_names(&s), ["mount", "mount (2)", "Custom", "mount (4)", "mount (5)"]);
+}
+
+/// A pattern names each copy after the body its tool built: a body a later Remove took away
+/// leaves its copy `BodyN` instead of taking the surviving body's name (#30356).
+#[test]
+fn feature_pattern_copies_name_the_body_each_tool_built_after_a_removal() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profiles"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 4}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 0], "radius": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Profiles", "profiles": [0, 1], "distance": 5, "operation": "new", "body_name": "A", "name": "Posts"}),
+    );
+    assert_eq!(body_names(&s), ["A", "A (2)"]);
+    run(&mut s, "solid.remove", json!({"bodies": ["A"]}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Posts"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 40}));
+    assert_eq!(body_names(&s), ["A (2)", "Body1", "A (2) (2)", "Body2", "A (2) (3)"]);
+}
+
+/// A name already in use is skipped, and a feature made without a name still gets `BodyN`.
+#[test]
+fn feature_pattern_copies_skip_taken_names_and_leave_other_naming_alone() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0, 0, 0], "axis": "Z", "radius": 10, "height": 5, "operation": "new", "body_name": "mount", "name": "Mount"}),
+    );
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [60, 0, 0], "operation": "new", "body_name": "mount (2)"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Mount"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 40}));
+    assert_eq!(body_names(&s), ["mount", "mount (2)", "mount (3)", "mount (4)"]);
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [120, 0, 0]}));
+    assert_eq!(body_names(&s).last().map(String::as_str), Some("Body1"));
 }
 
 #[test]

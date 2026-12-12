@@ -119,6 +119,7 @@ use crate::query::curve_surface_gap::curve_uv_gap_bound;
 use crate::surface::implicit::{off_surface_bound, AnalyticSupport, Implicit};
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
+use crate::topology::brep::p1::uv_copy_3d;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, vertex, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 use crate::EntityRef;
@@ -392,32 +393,60 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
                 XOn::Vertex(x) => {
                     for e in vertex::edges(a.b, x, Some(a.fa))? {
                         k.check_cancelled(OP)?;
-                        if let Some(v) = self.beside(brep, a, e, x, far)? {
+                        if let Some((chain, v)) = self.beside(k, brep, a, e, x, far)? {
                             out.push(Candidate {
-                                e,
+                                chain,
+                                x,
                                 v,
                                 far,
                                 t: [tx, tn],
                                 e_at_x: None,
+                                near: None,
                             });
                         }
                     }
                 }
                 XOn::Edge(e, te) => {
-                    // (V is either end of E, read as the end away from the other one)
+                    // (V is either end of E, read as the end away from the other one); or,
+                    // when the curve's end lies on an edge N0 of A without B's coincident
+                    // piece across it, the chain starts at an end X of N0 along another
+                    // edge of A there and N0's piece from X to the curve closes the strip
+                    let imprinted = self.imprinted(brep, a, e)?;
                     for x in [edge::start_vertex(a.b, e)?, edge::end_vertex(a.b, e)?]
                         .into_iter()
                         .flatten()
                     {
                         k.check_cancelled(OP)?;
-                        if let Some(v) = self.beside(brep, a, e, x, far)? {
-                            out.push(Candidate {
-                                e,
-                                v,
-                                far,
-                                t: [tx, tn],
-                                e_at_x: Some(te),
-                            });
+                        if imprinted {
+                            if let Some((chain, v)) = self.beside(k, brep, a, e, x, far)? {
+                                out.push(Candidate {
+                                    chain,
+                                    x,
+                                    v,
+                                    far,
+                                    t: [tx, tn],
+                                    e_at_x: Some(te),
+                                    near: None,
+                                });
+                            }
+                            continue;
+                        }
+                        for g in vertex::edges(a.b, x, Some(a.fa))? {
+                            k.check_cancelled(OP)?;
+                            if g == e || matches!(far, Far::Edge(n, _) if n == e) {
+                                continue;
+                            }
+                            if let Some((chain, v)) = self.beside(k, brep, a, g, x, far)? {
+                                out.push(Candidate {
+                                    chain,
+                                    x,
+                                    v,
+                                    far,
+                                    t: [tx, tn],
+                                    e_at_x: None,
+                                    near: Some((e, te)),
+                                });
+                            }
                         }
                     }
                 }
@@ -426,25 +455,88 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
         Ok(out)
     }
 
-    /// E's other end V when `e` may bound the strip ([`Strip::candidates`]).
+    /// The chain E of A's edges from `x` along `e` that the strip may lie beside, and its
+    /// end V, when it may bound the strip ([`Strip::candidates`]): each edge of the chain
+    /// has B's coincident piece across it ([`Strip::imprinted`]), the chain goes on at each
+    /// of its vertices along the one other such edge of A there, and it ends at the first
+    /// vertex V the curve's far end reaches (V itself, or an end of the edge N it lies on,
+    /// N not in the chain). At most [`MAX_CHAIN`] edges; a chain that comes back to a
+    /// vertex it passed, or forks, is none.
     fn beside(
         &self,
+        k: &Kernel,
         brep: &impl IntersectorBrepP2<O>,
         a: &FaceA<'_>,
         e: EdgeId,
         x: VertexId,
         far: Far,
-    ) -> Result<Option<VertexId>> {
+    ) -> Result<Option<(Vec<EdgeId>, VertexId)>> {
         let b = a.b;
-        // E's neighbour across it is a face coincident with B in this intersection
+        let mut chain: Vec<EdgeId> = Vec::new();
+        let mut passed: Vec<VertexId> = vec![x];
+        let (mut e, mut at) = (e, x);
+        loop {
+            k.check_cancelled(OP)?;
+            if !self.imprinted(brep, a, e)? {
+                return Ok(None);
+            }
+            let Some(v) = edge::other_vertex(b, e, Some(at))? else {
+                return Ok(None);
+            };
+            if passed.contains(&v) || chain.contains(&e) {
+                return Ok(None);
+            }
+            chain.push(e);
+            passed.push(v);
+            let reaches_v = match far {
+                Far::Vertex(w) => w == v,
+                Far::Edge(n, _) => {
+                    !chain.contains(&n)
+                        && (edge::start_vertex(b, n)? == Some(v)
+                            || edge::end_vertex(b, n)? == Some(v))
+                }
+            };
+            if reaches_v {
+                return Ok(Some((chain, v)));
+            }
+            if chain.len() >= MAX_CHAIN {
+                return Ok(None);
+            }
+            // the chain goes on along the one other edge of A at V with B's coincident
+            // piece across it
+            let mut next = None;
+            for g in vertex::edges(b, v, Some(a.fa))? {
+                if g == e || !self.imprinted(brep, a, g)? {
+                    continue;
+                }
+                if next.replace(g).is_some_and(|h| h != g) {
+                    return Ok(None);
+                }
+            }
+            let Some(g) = next else {
+                return Ok(None);
+            };
+            (e, at) = (g, v);
+        }
+    }
+
+    /// Whether edge `e` of A meets A once and its neighbour across it is a face coincident
+    /// with B in this intersection (E's coincident pair imprints it on B).
+    fn imprinted(
+        &self,
+        brep: &impl IntersectorBrepP2<O>,
+        a: &FaceA<'_>,
+        e: EdgeId,
+    ) -> Result<bool> {
+        let b = a.b;
         let faces = edge::faces(b, e, None)?;
         let Some(&neighbour) = faces.iter().find(|&&f| f != a.fa) else {
-            return Ok(None);
+            return Ok(false);
         };
         if faces.iter().filter(|&&f| f == a.fa).count() != 1 {
-            return Ok(None);
+            return Ok(false);
         }
-        let neighbour_is_coincident = self.coincident.iter().any(|&(g1, g2)| {
+        Ok(self.coincident.iter().any(|&(g1, g2)| {
             let other = if g1 == self.fb {
                 g2
             } else if g2 == self.fb {
@@ -456,24 +548,7 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
                 ClassGeometry::topology_entity(brep, other),
                 Some((ob, EntityRef::Face(f))) if core::ptr::eq(ob, b) && f == neighbour
             )
-        });
-        if !neighbour_is_coincident {
-            return Ok(None);
-        }
-        let Some(v) = edge::other_vertex(b, e, Some(x))? else {
-            return Ok(None);
-        };
-        if v == x {
-            return Ok(None);
-        }
-        let reaches_v = match far {
-            Far::Vertex(w) => w == v,
-            Far::Edge(n, _) => {
-                n != e
-                    && (edge::start_vertex(b, n)? == Some(v) || edge::end_vertex(b, n)? == Some(v))
-            }
-        };
-        Ok(reaches_v.then_some(v))
+        }))
     }
 
     /// Whether the strip beside the candidate's edge E is certified (module docs): the
@@ -490,11 +565,13 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
         cand: Candidate,
     ) -> Result<bool> {
         let Candidate {
-            e,
+            chain,
+            x,
             v,
             far,
             t: [tx, tn],
             e_at_x: x_inside_e,
+            near,
         } = cand;
         let b = a.b;
         let domain = a.net.natural_uv_domain();
@@ -508,7 +585,11 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
                 return Ok(false);
             }
         }
-        let Some(c_boxes) = piece_boxes(self.uv, Extent1d::from_min_max(c_range[0], c_range[1]))
+        let Some(c_boxes) = piece_boxes(
+            self.uv,
+            Extent1d::from_min_max(c_range[0], c_range[1]),
+            &domain,
+        )?
         else {
             return Ok(false);
         };
@@ -517,49 +598,101 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
         let c_x_uv = uv_at(k, self.uv, tx)?;
         let c_far_uv = uv_at(k, self.uv, tn)?;
 
-        // E's trim on A between V and the curve's end at E (A's own boundary there): the
-        // whole edge when that end is E's end X, else the piece from V to the curve's
-        // point on E; checked at the piece's ends (against E's vertex at an end of E,
-        // against E's curve inside it)
-        let e_ivl = b.edge(e)?.interval;
-        let Some(e_trim) = trim_on(b, e, a.fa)? else {
-            return Ok(false);
-        };
-        // (V's end of E by identity: E is not closed, `beside` refuses V = X)
-        let Some(e_v_at_start) = end_at(edge::start_vertex(b, e)?, edge::end_vertex(b, e)?, v)
-        else {
-            return Ok(false);
-        };
-        let (e_v_param, e_end_param) = if e_v_at_start {
-            (e_ivl.min(), e_ivl.max())
-        } else {
-            (e_ivl.max(), e_ivl.min())
-        };
-        let e_x_param = x_inside_e.unwrap_or(e_end_param);
-        if !(e_ivl.min() <= e_x_param && e_x_param <= e_ivl.max()) {
-            return Ok(false);
-        }
-        for t in [e_v_param, e_x_param] {
-            if !trim_meets(k, b, e, a.surface, e_trim, t, self.tol)? {
+        // E's trims on A between the curve's end at E and V (A's own boundary there), edge
+        // by edge along the chain from X: each whole edge, but the first from the curve's
+        // point on it when that end lies on E rather than at X; each piece checked at its
+        // ends (against the edge's vertex at an end, against its curve inside it), and
+        // the junction where two edges of the chain meet (one vertex) closed by a box
+        let mut e_boxes: Vec<Extent2d> = Vec::new();
+        // (the box and UV point at X, and at the end of the chain so far)
+        let mut at_x: Option<(Extent2d, Point2)> = None;
+        let mut at_end: Option<(Extent2d, Point2)> = None;
+        let mut at = x;
+        for (i, &e) in chain.iter().enumerate() {
+            let e_ivl = b.edge(e)?.interval;
+            let Some(e_trim) = trim_on(b, e, a.fa)? else {
+                return Ok(false);
+            };
+            // (the edge's end at the chain so far by identity: `beside` refuses a closed
+            // edge, as it comes back to the vertex it left)
+            let (start, end) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?);
+            let Some(at_start) = end_at(start, end, at) else {
+                return Ok(false);
+            };
+            let (at_param, next_param, next) = if at_start {
+                (e_ivl.min(), e_ivl.max(), end)
+            } else {
+                (e_ivl.max(), e_ivl.min(), start)
+            };
+            let from_param = match (i, x_inside_e) {
+                (0, Some(te)) => te,
+                _ => at_param,
+            };
+            if !(e_ivl.min() <= from_param && from_param <= e_ivl.max()) {
                 return Ok(false);
             }
+            for t in [next_param, from_param] {
+                if !trim_meets(k, b, e, a.surface, e_trim, t, self.tol)? {
+                    return Ok(false);
+                }
+            }
+            let piece =
+                Extent1d::from_min_max(from_param.min(next_param), from_param.max(next_param));
+            let Some(pieces) = piece_boxes(e_trim, piece, &domain)? else {
+                return Ok(false);
+            };
+            let (at_from, at_next) = ends(&pieces, from_param <= next_param);
+            let from_uv = uv_at(k, e_trim, from_param)?;
+            match at_end {
+                None => at_x = Some((at_from, from_uv)),
+                Some((end_box, end_uv)) => {
+                    let Some(j) = junction(end_box, at_from, end_uv, from_uv, &domain) else {
+                        return Ok(false);
+                    };
+                    e_boxes.push(j);
+                }
+            }
+            e_boxes.extend(pieces);
+            at_end = Some((at_next, uv_at(k, e_trim, next_param)?));
+            let Some(next) = next else {
+                return Ok(false);
+            };
+            at = next;
         }
-        let e_piece = Extent1d::from_min_max(e_v_param.min(e_x_param), e_v_param.max(e_x_param));
-        let Some(e_boxes) = piece_boxes(e_trim, e_piece) else {
+        // (the chain ends at V, as `beside` found it)
+        let (Some((e_at_x, e_x_uv)), Some((e_at_v, e_v_uv)), true) = (at_x, at_end, at == v) else {
             return Ok(false);
         };
-        let (e_at_v, e_at_x) = ends(&e_boxes, e_v_param <= e_x_param);
-        let e_v_uv = uv_at(k, e_trim, e_v_param)?;
-        let e_x_uv = uv_at(k, e_trim, e_x_param)?;
 
         let mut boxes: Vec<Extent2d> = Vec::new();
-        // the junction where the curve meets E at X
-        let Some(jx) = junction(c_at_x, e_at_x, c_x_uv, e_x_uv, &domain) else {
-            return Ok(false);
-        };
-        boxes.push(jx);
-        // the piece of N's trim between V and the curve's far end
-        let mut n_piece: Option<(&Curve, &Curve, [f64; 2], f64)> = None;
+        // the pieces of N's trim between V and the curve's far end, and of N0's between X
+        // and the curve's end on N0 (their 3D curves, trims, ranges and tolerances, for the
+        // gaps below)
+        let mut n_pieces: Vec<(&Curve, &Curve, [f64; 2], f64)> = Vec::new();
+        // the junction where the curve meets E at X, or N0's piece between them
+        match near {
+            None => {
+                let Some(jx) = junction(c_at_x, e_at_x, c_x_uv, e_x_uv, &domain) else {
+                    return Ok(false);
+                };
+                boxes.push(jx);
+            }
+            Some((n0, t0)) => {
+                let Some(side) = self.side_piece(k, brep, a, n0, x, t0, &domain)? else {
+                    return Ok(false);
+                };
+                let (Some(jx), Some(jc)) = (
+                    junction(side.at_end.0, e_at_x, side.at_end.1, e_x_uv, &domain),
+                    junction(side.at_curve.0, c_at_x, side.at_curve.1, c_x_uv, &domain),
+                ) else {
+                    return Ok(false);
+                };
+                boxes.extend([jx, jc]);
+                boxes.extend(side.boxes);
+                n_pieces.push(side.gap);
+            }
+        }
+        // the junction where the curve meets E at V, or N's piece between them
         match far {
             Far::Vertex(_) => {
                 let Some(jv) = junction(c_far, e_at_v, c_far_uv, e_v_uv, &domain) else {
@@ -568,62 +701,18 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
                 boxes.push(jv);
             }
             Far::Edge(n, tc) => {
-                let rec = b.edge(n)?;
-                let (Some(n_curve), n_ivl, n_tol) =
-                    (rec.curve.as_ref(), rec.interval, rec.tolerance)
-                else {
+                let Some(side) = self.side_piece(k, brep, a, n, v, tc, &domain)? else {
                     return Ok(false);
                 };
-                let Some(n_trim) = trim_on(b, n, a.fa)? else {
+                let (Some(jv), Some(jc)) = (
+                    junction(side.at_end.0, e_at_v, side.at_end.1, e_v_uv, &domain),
+                    junction(side.at_curve.0, c_far, side.at_curve.1, c_far_uv, &domain),
+                ) else {
                     return Ok(false);
                 };
-                // V's parameter on N, by identity: an N that starts and ends at V (closed)
-                // has two, and either piece may be the strip's: refused
-                let Some(v_at_start) =
-                    end_at(edge::start_vertex(b, n)?, edge::end_vertex(b, n)?, v)
-                else {
-                    return Ok(false);
-                };
-                let (tv, tw) = if v_at_start {
-                    (n_ivl.min(), n_ivl.max())
-                } else {
-                    (n_ivl.max(), n_ivl.min())
-                };
-                if !(n_ivl.min() <= tc && tc <= n_ivl.max()) {
-                    return Ok(false);
-                }
-                for t in [tv, tc] {
-                    if !trim_meets(k, b, n, a.surface, n_trim, t, self.tol)? {
-                        return Ok(false);
-                    }
-                }
-                let piece = Extent1d::from_min_max(tv.min(tc), tv.max(tc));
-                // no other event on N's piece (module docs)
-                let w = if v_at_start {
-                    edge::end_vertex(b, n)?
-                } else {
-                    edge::start_vertex(b, n)?
-                };
-                if self.other_event_on(k, brep, b, n, v, w, tw, piece)? {
-                    return Ok(false);
-                }
-                let Some(n_boxes) = piece_boxes(n_trim, piece) else {
-                    return Ok(false);
-                };
-                let (n_at_v, n_far) = ends(&n_boxes, tv <= tc);
-                // the junctions where N's piece meets E at V and the curve at its far end
-                let Some(jv) = junction(n_at_v, e_at_v, uv_at(k, n_trim, tv)?, e_v_uv, &domain)
-                else {
-                    return Ok(false);
-                };
-                let Some(jc) = junction(n_far, c_far, uv_at(k, n_trim, tc)?, c_far_uv, &domain)
-                else {
-                    return Ok(false);
-                };
-                boxes.push(jv);
-                boxes.push(jc);
-                boxes.extend(n_boxes);
-                n_piece = Some((n_curve, n_trim, [piece.min(), piece.max()], n_tol));
+                boxes.extend([jv, jc]);
+                boxes.extend(side.boxes);
+                n_pieces.push(side.gap);
             }
         }
         boxes.extend(c_boxes);
@@ -658,7 +747,7 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
         )? {
             return Ok(false);
         }
-        if let Some((n_curve, n_trim, range, n_tol)) = n_piece {
+        for (n_curve, n_trim, range, n_tol) in n_pieces {
             if !gap_within(
                 k,
                 a,
@@ -672,6 +761,65 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
             }
         }
         Ok(true)
+    }
+
+    /// The piece of A's edge `n` (a side of the strip, not in the chain) between its end
+    /// `v` at the chain and the curve's end on it at parameter `tc`: `n`'s trim checked at
+    /// the piece's two ends, no other event on the piece, and its boxes; none when any of
+    /// those fails. `v`'s parameter on `n` is read by identity: an `n` that starts and ends
+    /// at `v` (closed) has two, and either piece may be the strip's: none.
+    #[allow(clippy::too_many_arguments)]
+    fn side_piece<'b>(
+        &self,
+        k: &Kernel,
+        brep: &impl IntersectorBrepP2<O>,
+        a: &FaceA<'b>,
+        n: EdgeId,
+        v: VertexId,
+        tc: f64,
+        domain: &Extent2d,
+    ) -> Result<Option<Side<'b>>> {
+        let b = a.b;
+        let rec = b.edge(n)?;
+        let (Some(n_curve), n_ivl, n_tol) = (rec.curve.as_ref(), rec.interval, rec.tolerance)
+        else {
+            return Ok(None);
+        };
+        let Some(n_trim) = trim_on(b, n, a.fa)? else {
+            return Ok(None);
+        };
+        let (start, end) = (edge::start_vertex(b, n)?, edge::end_vertex(b, n)?);
+        let Some(v_at_start) = end_at(start, end, v) else {
+            return Ok(None);
+        };
+        let (tv, tw, w) = if v_at_start {
+            (n_ivl.min(), n_ivl.max(), end)
+        } else {
+            (n_ivl.max(), n_ivl.min(), start)
+        };
+        if !(n_ivl.min() <= tc && tc <= n_ivl.max()) {
+            return Ok(None);
+        }
+        for t in [tv, tc] {
+            if !trim_meets(k, b, n, a.surface, n_trim, t, self.tol)? {
+                return Ok(None);
+            }
+        }
+        let piece = Extent1d::from_min_max(tv.min(tc), tv.max(tc));
+        // no other event on the piece (module docs)
+        if self.other_event_on(k, brep, b, n, v, w, tw, piece)? {
+            return Ok(None);
+        }
+        let Some(boxes) = piece_boxes(n_trim, piece, domain)? else {
+            return Ok(None);
+        };
+        let (at_v, at_c) = ends(&boxes, tv <= tc);
+        Ok(Some(Side {
+            at_end: (at_v, uv_at(k, n_trim, tv)?),
+            at_curve: (at_c, uv_at(k, n_trim, tc)?),
+            boxes,
+            gap: (n_curve, n_trim, [piece.min(), piece.max()], n_tol),
+        }))
     }
 
     /// Whether any interval of the intersection other than this one ends on edge `n` of
@@ -829,15 +977,38 @@ fn gap_within(
 /// equal slabs in u the strip is enclosed over.
 const PIECES: u32 = 32;
 
+/// The most pieces [`piece_boxes`] halves, over all of one curve's pieces.
+const MAX_SPLITS: u32 = 64;
+
 /// The boxes of the hulls of `uv` over [`PIECES`] equal pieces of `ivl` in parameter
 /// order, each widened by its points' errors: every point of `uv` over `ivl` lies in one.
-/// `None` when a hull cannot be taken or is not finite.
-fn piece_boxes(uv: &Curve, ivl: Extent1d) -> Option<Vec<Extent2d>> {
+/// The hulls are those of a 3D copy of `uv` ([`uv_copy_3d`]: its `u` and `v` at the same
+/// parameters), so a UV curve kept 2D has them too. A piece whose box reaches past the
+/// net's `domain` ([`inside_domain`]) is halved, and its halves' boxes taken in its place,
+/// at most [`MAX_SPLITS`] times: the hull of a shorter piece lies closer to the curve, so a
+/// curve inside the domain whose control polygon reaches past it (a UV curve bending
+/// sharply at its end on the domain's edge) gets boxes inside it. The boxes still hold
+/// every point of `uv` over `ivl` and stay in parameter order. `None` when a hull cannot be
+/// taken or is not finite.
+///
+/// # Errors
+///
+/// Those of the copy.
+fn piece_boxes(uv: &Curve, ivl: Extent1d, domain: &Extent2d) -> Result<Option<Vec<Extent2d>>> {
     let (lo, hi) = (ivl.min(), ivl.max());
     if !(lo <= hi && lo.is_finite() && hi.is_finite()) {
-        return None;
+        return Ok(None);
     }
+    let Some(uv) = uv_copy_3d(uv)? else {
+        return Ok(None);
+    };
+    Ok(hull_boxes(&uv, lo, hi, domain))
+}
+
+/// [`piece_boxes`] of the 3D copy `uv` over `[lo, hi]`.
+fn hull_boxes(uv: &Curve, lo: f64, hi: f64, domain: &Extent2d) -> Option<Vec<Extent2d>> {
     let mut boxes = Vec::new();
+    let mut splits = MAX_SPLITS;
     let mut a = lo;
     for i in 1..=PIECES {
         // (the last piece ends at `hi` exactly: the pieces cover the interval)
@@ -847,22 +1018,48 @@ fn piece_boxes(uv: &Curve, ivl: Extent1d) -> Option<Vec<Extent2d>> {
             lo + (hi - lo) * (f64::from(i) / f64::from(PIECES))
         };
         let b = b.max(a);
-        let mut piece = Extent2d::new();
-        for (q, err) in uv.piece_hull_points(&Extent1d::from_min_max(a, b))? {
-            if !(q.x.is_finite() && q.y.is_finite() && err.is_finite()) {
-                return None;
+        // (the pieces still to box, the next one last: the boxes keep parameter order)
+        let mut pending = vec![(a, b)];
+        while let Some((p, q)) = pending.pop() {
+            let piece = hull_box(uv, p, q)?;
+            let m = 0.5 * (p + q);
+            if splits > 0 && !inside_domain(&piece, domain) && p < m && m < q {
+                splits -= 1;
+                pending.push((m, q));
+                pending.push((p, m));
+            } else {
+                boxes.push(piece);
             }
-            piece.add_point(Point2::new(q.x - err, q.y - err));
-            piece.add_point(Point2::new(q.x + err, q.y + err));
         }
-        let held = piece.min().x <= piece.max().x;
-        if !held {
-            return None;
-        }
-        boxes.push(piece);
         a = b;
     }
     Some(boxes)
+}
+
+/// The box of the hull of the 3D copy `uv` over `[a, b]`, widened by its points' errors;
+/// `None` when the hull cannot be taken or is not finite.
+fn hull_box(uv: &Curve, a: f64, b: f64) -> Option<Extent2d> {
+    let mut piece = Extent2d::new();
+    for (q, err) in uv.piece_hull_points(&Extent1d::from_min_max(a, b))? {
+        if !(q.x.is_finite() && q.y.is_finite() && err.is_finite()) {
+            return None;
+        }
+        piece.add_point(Point2::new(q.x - err, q.y - err));
+        piece.add_point(Point2::new(q.x + err, q.y + err));
+    }
+    (piece.min().x <= piece.max().x).then_some(piece)
+}
+
+/// Whether `box_uv` lies in the net's natural `domain` within the extraction's snapping (it
+/// snaps a bound to a knot within 1e-8: [`net_cut`] widens past it).
+fn inside_domain(box_uv: &Extent2d, domain: &Extent2d) -> bool {
+    let widen = |a: f64| 2.0e-8 * (1.0 + a.abs());
+    let (n_lo, n_hi) = (domain.min(), domain.max());
+    let (lo, hi) = (box_uv.min(), box_uv.max());
+    n_lo.x - widen(n_lo.x) <= lo.x
+        && n_lo.y - widen(n_lo.y) <= lo.y
+        && hi.x <= n_hi.x + widen(n_hi.x)
+        && hi.y <= n_hi.y + widen(n_hi.y)
 }
 
 /// The boxes at a piece's two ends: (at its parameter's start, at its end) when
@@ -952,16 +1149,34 @@ fn strip_within(
     Ok(true)
 }
 
-/// An edge E the strip may lie beside: E, its end V away from the curve's end at E,
-/// the curve's far end, the curve's parameters at its two ends (at E first), and E's
-/// parameter at the curve's end on E when that end lies on E rather than at E's end X.
-#[derive(Clone, Copy)]
+/// The most edges a chain E ([`Strip::beside`]) runs along.
+const MAX_CHAIN: usize = 8;
+
+/// A chain of edges E the strip may lie beside: its edges from the curve's end at E,
+/// the vertex X it starts at (on the first edge's side away from the chain), its end V
+/// away from the curve's end at E, the curve's far end, the curve's parameters at its
+/// two ends (at E first), and the first edge's parameter at the curve's end on it when
+/// that end lies on it rather than at X, or the edge N0 of A at X (not in the chain) and
+/// its parameter when that end lies on N0 instead.
+#[derive(Clone)]
 struct Candidate {
-    e: EdgeId,
+    chain: Vec<EdgeId>,
+    x: VertexId,
     v: VertexId,
     far: Far,
     t: [f64; 2],
     e_at_x: Option<f64>,
+    near: Option<(EdgeId, f64)>,
+}
+
+/// The piece of a side edge N of A ([`Strip::side_piece`]) from its end at the chain to
+/// the curve's end on it: the box and UV point at each of its two ends, the boxes of the
+/// piece, and its 3D curve, trim, range and tolerance (for its gap).
+struct Side<'b> {
+    at_end: (Extent2d, Point2),
+    at_curve: (Extent2d, Point2),
+    boxes: Vec<Extent2d>,
+    gap: (&'b Curve, &'b Curve, [f64; 2], f64),
 }
 
 /// Where the curve's end at E lies: at a vertex X (an end of the candidate E), or on the
@@ -1046,11 +1261,7 @@ pub fn net_cut(net: &BSplineSurface, box_uv: &Extent2d) -> Option<NurbSurface> {
     // (the extraction snaps a bound to a knot within 1e-8: widen past it, and check)
     let widen = |a: f64| 2.0e-8 * (1.0 + a.abs());
     let (lo, hi) = (box_uv.min(), box_uv.max());
-    let inside = n_lo.x - widen(n_lo.x) <= lo.x
-        && n_lo.y - widen(n_lo.y) <= lo.y
-        && hi.x <= n_hi.x + widen(n_hi.x)
-        && hi.y <= n_hi.y + widen(n_hi.y);
-    if !inside {
+    if !inside_domain(box_uv, &natural) {
         return None;
     }
     // (A's points are its surface's over its domain: the box is cut to the domain, the
@@ -2001,5 +2212,89 @@ mod tests {
         boolean_union(&mut k, body, kept).unwrap();
         let dropped = core::mem::take(&mut k.strip_probe.lock().unwrap().dropped);
         assert_eq!(dropped, [1, 1, 0, 0, 0, 0, 0]);
+    }
+
+    /// A body read from its `.smb` bytes with every fix on, as [`curved_strip_join`]'s.
+    fn read_fixture(k: &mut Kernel, bytes: &[u8]) -> Brep {
+        use crate::geom::attribute::AttributeStore;
+        use crate::topology::api_files::read_brep_from_file;
+        use crate::topology::brep::p10::TopologyEnv;
+        use crate::topology::topology::NotifyRecords;
+        let fresh = Brep::new();
+        let mut store = AttributeStore::new();
+        let mut records = NotifyRecords::new();
+        let key_of = |e| fresh.owner_identity(e);
+        let mut env = TopologyEnv {
+            all_attributes: &[],
+            attributes: &mut store,
+            key_of: &key_of,
+            records: &mut records,
+            next_key: 1 << 50,
+        };
+        let mut b = read_brep_from_file(k, Some(bytes.to_vec()), false, false, &mut env).unwrap();
+        b.refresh_cached_topology();
+        b
+    }
+
+    /// tangency-labs/solidcraft#15417: the drop on the joins of the added material of a G2
+    /// round to the body at the boss's foot (the fixtures of
+    /// `tests/wr_614_coincident_strip_crossing.rs`, `g2_band_join_union_is_one_valid_solid`),
+    /// decided on each join's real intersection list (the kernel's test seam). The round A
+    /// leaves the boss's cylinder B at third order along its contact edge, and the
+    /// surface/surface curve of A and B runs inside the band where A lies within the
+    /// tolerance of B.
+    /// - G2 6: the curve runs from A's corner X at one end of the round (z = −24), which an
+    ///   earlier boolean of the same build left 4.9e-3 off the contact line, on a 0.116 long
+    ///   edge between X and the contact line, to A's edge N at the other end (z = 0),
+    ///   1.3e-3 from the contact edge's end V there. E is two edges (that short edge and the contact edge), each with the
+    ///   cylinder's coincident piece across it: the strip beside both is certified and the
+    ///   curve (one interval) dropped. With 1 added to the strip's enclosure, none.
+    /// - G2 7.5: E is one edge, whose trim on A is kept 2D: its hulls are those of a 3D copy,
+    ///   and the curve's two intervals in A are dropped. With 1 added, none.
+    #[test]
+    fn a_strip_beside_a_chain_of_edges_or_a_2d_trim_is_dropped() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::kernel::{StripProbeRun, UpstreamFixes};
+        let joins: [(&[u8], &[u8], usize); 2] = [
+            (
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/data/g2_band_join_body_6.smb"
+                )),
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/data/g2_band_join_kept_6.smb"
+                )),
+                1,
+            ),
+            (
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/data/g2_band_join_body_7_5.smb"
+                )),
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/data/g2_band_join_kept_7_5.smb"
+                )),
+                2,
+            ),
+        ];
+        for (body, kept, want) in joins {
+            let mut k = Kernel {
+                fixes: UpstreamFixes::all(),
+                ..Kernel::default()
+            };
+            let body = read_fixture(&mut k, body);
+            let kept = read_fixture(&mut k, kept);
+            let run = |extra: [f64; 3]| StripProbeRun {
+                tol: 5e-6,
+                extra,
+                event_on_n: false,
+            };
+            k.strip_probe.lock().unwrap().runs = vec![run([0.0; 3]), run([1.0, 0.0, 0.0])];
+            boolean_union(&mut k, body, kept).unwrap();
+            let dropped = core::mem::take(&mut k.strip_probe.lock().unwrap().dropped);
+            assert_eq!(dropped, [want, 0]);
+        }
     }
 }

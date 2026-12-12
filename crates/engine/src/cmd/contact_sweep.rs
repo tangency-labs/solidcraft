@@ -535,6 +535,13 @@ impl ContactGeometry {
         self.pairs.get(i).map(|(a, b, _, _)| (*a, *b))
     }
 
+    /// The size of the smaller body of pair `i`, which bounds where the two can meet (at least 1,
+    /// as [`ContactGeometry::scale`]).
+    pub(super) fn pair_size(&self, i: usize) -> f64 {
+        let size = |b: usize| self.bodies.get(b).map_or(0.0, |b| b.size);
+        self.pairs.get(i).map_or(1.0, |(a, b, _, _)| size(*a).min(size(*b)).max(1.0))
+    }
+
     /// Move the pairs of set members `take` picks into a geometry of their own (with the same
     /// bodies), leaving the rest here.
     pub(super) fn take_pairs(&mut self, take: impl Fn(&MemberKey, &MemberKey) -> bool) -> ContactGeometry {
@@ -567,6 +574,21 @@ impl ContactGeometry {
     /// takes a design and not the session because `travel` compares two.
     fn frame_in(body: &CachedBody, doc: &Document) -> Result<Mat> {
         path_frame(doc, &body.path, &body.offset)
+    }
+
+    /// Whether the two bodies of pair `i` sit otherwise relative to each other in `to` than in
+    /// `from`, read from their placements (no mesh): a pair that kept its relative placement
+    /// (parts fixed to each other, or both still) cannot have gone further into each other.
+    /// `true` when it can't be told.
+    pub(super) fn pair_moved(&self, i: usize, from: &Document, to: &Document) -> bool {
+        let Some((a, b)) = self.pair_bodies(i) else { return true };
+        let (Some(a), Some(b)) = (self.bodies.get(a), self.bodies.get(b)) else { return true };
+        let relative = |doc: &Document| Some(mat_mul(&solidcraft_doc::mat_inverse(&Self::frame_in(a, doc).ok()?)?, &Self::frame_in(b, doc).ok()?));
+        let (Some(p), Some(q)) = (relative(from), relative(to)) else { return true };
+        // The same placement gives the same frames to rounding. An absolute tolerance (unitless for
+        // the axes, mm for the offset), so rounding far from the origin errs towards checking a
+        // pair (an intersection more), never towards skipping one.
+        p.iter().flatten().zip(q.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9)
     }
 
     fn bounds(&self, s: &Session) -> Result<Aabb3> {

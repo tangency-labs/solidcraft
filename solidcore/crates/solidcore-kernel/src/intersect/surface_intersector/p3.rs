@@ -1602,12 +1602,14 @@ impl SurfaceIntersector<'_> {
         Ok(res)
     }
 
-    /// Corrects a crossing step on the arch of a ring torus and a cylinder
+    /// Corrects a crossing step on the arch of a torus and a cylinder
     /// with perpendicular axes, axis separation R and the same minor radius r. In the
     /// cylinder frame centred on the rim, x^2 + y^2 = r^2 and the torus equation gives
     /// (sqrt((R + x)^2 + z^2) - R)^2 = x^2. The two factors are z = 0 (the rim) and
-    /// x = -z^2 / (4 R) (the arch). The normals agree on the whole rim, so a nearby
-    /// parallel-normal solve can move an arch point onto the rim away from the junction.
+    /// x = -z^2 / (4 R) (the arch, which has sqrt((R + x)^2 + z^2) = R - x >= R > 0 for
+    /// every R > 0, including horn and spindle tori with R <= r). The normals agree on
+    /// the whole rim, so a nearby parallel-normal solve can move an arch point onto the
+    /// rim away from the junction.
     /// Use the predicted height near the rim and the torus axial coordinate at the arch's
     /// apex, where height is stationary. Differentiate the factored equation instead of
     /// crossing the normals at the junction. The regular marcher checks the resulting span.
@@ -1646,8 +1648,8 @@ impl SurfaceIntersector<'_> {
         let centres = t.origin() - c.origin();
         let from_torus = axial * centres.dot(axial) - centres;
         let separation = from_torus.length();
-        let rounding = gamma(64) * (1.0 + major + c.origin().length() + t.origin().length());
-        if !(major > r
+        let rounding = gamma(64) * (1.0 + major + r + c.origin().length() + t.origin().length());
+        if !(major > rounding
             && r > rounding
             && rounding < self.this_approx_tol_3d
             && separation > rounding
@@ -3142,6 +3144,28 @@ mod tests {
         assert_eq!(si.test_point(&Kernel::default(), next).expect("test"), None);
         assert!(si.through_points().is_empty());
         assert!(si.clipped_by_through_point);
+    }
+
+    /// A trace is on its extension once it has no given point left to reach (#30537): past
+    /// its last through point with no end point, or running back from its start.
+    #[test]
+    fn a_trace_is_on_its_extension_past_its_last_given_point() {
+        let k = &Kernel::default();
+        let (a, b) = two_planes();
+        let mut si = intersector(k, &a, &b);
+        let p0 = si.alloc_point(crossing(&si, 0.2, 0.0));
+        let th = si.alloc_point(crossing(&si, 0.4, -1.0));
+        let end = si.alloc_point(crossing(&si, 0.9, -1.0));
+        let next = si.alloc_point(crossing(&si, 0.6, 0.4));
+        si.add_point_to_curve(p0).expect("curve");
+        si.add_through_point(th).expect("through");
+        assert!(!si.on_extension(), "a through point ahead");
+        assert_eq!(si.test_point(&Kernel::default(), next).expect("test"), None);
+        assert!(si.on_extension(), "past the last through point");
+        si.end_point = Some(end);
+        assert!(!si.on_extension(), "an end point ahead");
+        si.extending_back = true;
+        assert!(si.on_extension(), "back from the start");
     }
 
     /// A through point at v 0.03 against a span at v 0.98..1.08: (matched, next v, stored v).
