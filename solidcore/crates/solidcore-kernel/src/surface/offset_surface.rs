@@ -4765,6 +4765,199 @@ mod tests {
         );
     }
 
+    type Net13610 = Vec<Vec<[f64; 3]>>;
+
+    fn offset_of_net_13610(net: &Net13610, degree: usize, distance: f64) -> OffsetSurface {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let w = -f64::MAX;
+        let points = net
+            .iter()
+            .map(|r| r.iter().map(|&[x, y, z]| CPoint::new(x, y, z, w)).collect())
+            .collect();
+        let inner = net.len() - degree - 1;
+        let mut knots = vec![0.0; degree + 1];
+        knots.extend((1..=inner).map(|i| i as f64 / (inner + 1) as f64));
+        knots.extend(vec![1.0; degree + 1]);
+        let nl = NlSurface::new(points, degree, degree, knots.clone(), knots).unwrap();
+        let base = Surface::from(BSplineSurface::from_nurb(nl, false));
+        OffsetSurface::new(
+            &Kernel::default(),
+            distance,
+            base,
+            true,
+            crate::geom::extent2d::SS_NONE,
+        )
+        .unwrap()
+    }
+
+    /// A 5 x 5 net whose last row in v is one apex, the rows' other ends on a curve that is
+    /// neither a circle nor planar.
+    fn cone_net_13610() -> Net13610 {
+        let apex = [0.1, -0.2, 0.3];
+        (0..5)
+            .map(|i| {
+                let a = 0.5 * f64::from(i);
+                let c = [
+                    1.2 * a.cos() * (1.0 + 0.25 * (2.0 * a).sin()),
+                    0.8 * a.sin(),
+                    0.6 + 0.4 * (1.7 * a + 0.3).sin(),
+                ];
+                (0..5)
+                    .map(|j| {
+                        let t = 1.0 - f64::from(j) / 4.0;
+                        std::array::from_fn(|x| apex[x] + t * (c[x] - apex[x]))
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// A 5 x 5 net whose first row in u is one point and that curves in both directions
+    /// and is not a surface of revolution.
+    fn general_pole_net_13610() -> Net13610 {
+        (0..5)
+            .map(|i| {
+                let r = f64::from(i);
+                (0..5)
+                    .map(|j| {
+                        let a = 0.9 * f64::from(j);
+                        [
+                            0.5 * r * a.cos() + 0.05 * r * r * f64::from(j),
+                            0.4 * r * a.sin() + 0.1 * r * r * (0.7 * a).cos(),
+                            0.3 * r + 0.15 * r * r * (2.0 * a).sin() + 0.1 * r * a.cos(),
+                        ]
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The net with its pole carried to each of the four sides.
+    fn net_variants_13610(net: &Net13610) -> Vec<Net13610> {
+        let transposed: Net13610 = (0..net[0].len())
+            .map(|j| net.iter().map(|row| row[j]).collect())
+            .collect();
+        let mut out = Vec::new();
+        for n in [net, &transposed] {
+            let mut reversed = n.clone();
+            reversed.reverse();
+            out.push(n.clone());
+            out.push(reversed);
+        }
+        out
+    }
+
+    /// Past the domain at a pole the offset's normal is the base's at the point the offset
+    /// evaluates, as inside the domain. At 178b594fd3d4 the generic body read the limit's
+    /// derivatives: a cone-like pole came out reversed on one side, a general pole off by
+    /// about `d (n_uv . n) / |B_uv|`.
+    #[test]
+    fn issue_13610_normal_past_a_clamped_pole_is_the_bases() {
+        let k = &Kernel::default();
+        let l = Side::Left;
+        let mut failures = Vec::new();
+        for (name, degree, net) in [
+            ("cone", 2, cone_net_13610()),
+            ("general", 3, general_pole_net_13610()),
+        ] {
+            for (v, variant) in net_variants_13610(&net).iter().enumerate() {
+                for distance in [0.1, -0.1] {
+                    for swap in [false, true] {
+                        let mut off = offset_of_net_13610(variant, degree, distance);
+                        if swap {
+                            off.swap_uv(k).unwrap();
+                        }
+                        let record = base_singularities(k, &off.surface).unwrap();
+                        let dom = off.surface.natural_uv_domain_with_nurb(k).unwrap();
+                        let (su, sv) = (dom.x_length(), dom.y_length());
+                        let (u0, u1) = (dom.x_min(), dom.x_max());
+                        let (v0, v1) = (dom.y_min(), dom.y_max());
+                        let mut asked = Vec::new();
+                        let across_u = [
+                            (u0 - 0.5 * su, record & SS_UMIN),
+                            (u1 + 0.5 * su, record & SS_UMAX),
+                        ];
+                        for (u, bit) in across_u {
+                            if bit != 0 {
+                                for pv in [0.5 * (v0 + v1), v0 - 0.5 * sv, v1 + 0.5 * sv] {
+                                    asked.push(Point2::new(u, pv));
+                                }
+                            }
+                        }
+                        let across_v = [
+                            (v0 - 0.5 * sv, record & SS_VMIN),
+                            (v1 + 0.5 * sv, record & SS_VMAX),
+                        ];
+                        for (pv, bit) in across_v {
+                            if bit != 0 {
+                                for u in [0.5 * (u0 + u1), u0 - 0.5 * su, u1 + 0.5 * su] {
+                                    asked.push(Point2::new(u, pv));
+                                }
+                            }
+                        }
+                        if asked.is_empty() {
+                            failures.push(format!(
+                                "{name} variant {v} d {distance} swap {swap}: no pole recorded"
+                            ));
+                        }
+                        for uv in asked {
+                            let eu = off.evaluated_uv(k, uv).unwrap();
+                            let want = off.evaluate_normal(k, eu, l, l).unwrap();
+                            let inward = Point2::new(
+                                eu.x + if eu.x - u0 < u1 - eu.x {
+                                    1e-7 * su
+                                } else {
+                                    -1e-7 * su
+                                },
+                                eu.y + if eu.y - v0 < v1 - eu.y {
+                                    1e-7 * sv
+                                } else {
+                                    -1e-7 * sv
+                                },
+                            );
+                            let inside = off.evaluate_normal(k, inward, l, l).unwrap();
+                            let mut ext = off.copy(k).unwrap();
+                            let got = [
+                                off.evaluate_normal(k, uv, l, l).unwrap(),
+                                ext.evaluate_normal_extending(k, uv, l, l).unwrap(),
+                                OffsetEval::new(&off).evaluate_normal(k, uv, l, l).unwrap(),
+                            ];
+                            for (which, n) in got.into_iter().enumerate() {
+                                if (n - want).length() > 1e-12 || (n - inside).length() > 1e-5 {
+                                    failures.push(format!(
+                                        "{name} variant {v} d {distance} swap {swap} at ({:.3}, {:.3}) path {which}: {n:?} want {want:?}",
+                                        uv.x, uv.y
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} failures:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// Past the domain at a regular boundary point nothing is taken from a limit: the
+    /// generic body answers, as before.
+    #[test]
+    fn issue_13610_normal_past_a_regular_boundary_is_the_generic_bodys() {
+        let k = &Kernel::default();
+        let off = dome_13610();
+        let uv = Point2::new(1.5, 0.5);
+        let want =
+            base_evaluate_normal(k, &OffsetEval::new(&off), uv, Side::Left, Side::Left).unwrap();
+        let got = off.evaluate_normal(k, uv, Side::Left, Side::Left).unwrap();
+        assert!((got - want).length() < 1e-15, "{got:?} want {want:?}");
+    }
+
     /// A third-order limit needs base derivatives of order 5, past the evaluator's largest
     /// order: the request keeps main's path and values (not the limits, #13610 stays open
     /// for them), recorded on main cc04a168c4e.
