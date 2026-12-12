@@ -5237,6 +5237,9 @@ impl Session {
             }
             _ => None,
         };
+        // With the history rolled back the features after the marker are not built: a suppress
+        // checks them on the whole history, as a delete does (#3471).
+        let rolled_back_before = (spec.id == "timeline.suppress" && self.doc.marker.is_some()).then(|| (self.doc.clone(), self.model.clone()));
         // Before anything changes: a refusal leaves the session exactly as it was.
         let form_before = (spec.id.starts_with("form.")
             && !matches!(spec.id, "form.prototype.inspect" | "form.prototype.validate" | "form.blend.export"))
@@ -5567,7 +5570,12 @@ impl Session {
                     self.trim_undo_history();
                     self.redo.retain(|step| step.part != part);
                 }
-                if let Some(worked) = working_before.filter(|worked| !worked.is_empty()) {
+                if let Some((before_doc, before)) = &rolled_back_before {
+                    let failing = cmd::newly_failing_in_history(self, before_doc, before);
+                    if !failing.is_empty() {
+                        v["failing"] = serde_json::json!(failing);
+                    }
+                } else if let Some(worked) = working_before.filter(|worked| !worked.is_empty()) {
                     let failing = cmd::newly_failing_features(self, &worked);
                     if !failing.is_empty() {
                         v["failing"] = serde_json::json!(failing);
