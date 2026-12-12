@@ -193,6 +193,13 @@ impl Placement {
         self.target(drawing, cursor).map(|(_, _, request)| request)
     }
 
+    /// Base View's placement looking isometric from the front right: the ribbon's Pictorial View (#18995).
+    pub(super) fn pictorial(app: &SolveApp) -> Option<Self> {
+        let mut placement = Self::new(app)?;
+        placement.orientation = NamedView::IsoFrontRight;
+        Some(placement)
+    }
+
     fn direction(&self) -> Option<ViewDirection> {
         let degrees = parse_angle_deg(&self.angle)?;
         Some(ViewDirection::rotated(self.orientation, degrees))

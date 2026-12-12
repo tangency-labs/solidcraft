@@ -31,9 +31,10 @@ fn shape_field(selected: &mut usize) -> Field<'_> {
 /// The tool's card while it is in hand: the shape (0 Circle, 1 Rectangle) and what the next click
 /// does (`step`, a message id). It ends with Finish, which, like Cancel, puts the tool away.
 pub(crate) fn placing(app: &mut SolveApp, ctx: &egui::Context, shape: &mut usize, step: &'static str) -> Option<Action> {
-    let actions = ToolActions { accept: None, cancel: "ui.drawing_panel.finish", secondary: None, valid: true, applying: false };
-    let card = Card { key: CARD, command: "drawing.view.detail", title: tr!("ui.drawing_detail.title"), actions };
-    drawing_tool_panel::show(app, ctx, card, |_, body| body.fields(vec![shape_field(shape), Field::hint(step, tr(step))]))
+    let title = tr!("ui.drawing_detail.title");
+    drawing_tool_panel::placing(app, ctx, CARD, "drawing.view.detail", title, None, |_, body| {
+        body.fields(vec![shape_field(shape), Field::hint(step, tr(step))])
+    })
 }
 
 /// A detail view's rows as its card edits them, borrowed from the region being edited.

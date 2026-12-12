@@ -36,6 +36,11 @@ pub(super) enum Tool {
     /// A datum feature: the tool, or the editor of a placed one.
     Datum(Option<u64>),
     PartsList(Option<u64>),
+    Balloon(Option<u64>),
+    RevisionTag(Option<u64>),
+    CentreMark,
+    CentreLine,
+    Image,
     Export,
     /// The Detail View tool, or the card of a placed detail view.
     Detail(Option<u64>),
@@ -46,26 +51,32 @@ impl Tool {
     /// Drawn as its own tool card ([`crate::drawing_tool_panel`]), not in the drawing's docked panel. Each
     /// tool moved to a card is listed here.
     pub(super) fn carded(self) -> bool {
-        matches!(self, Self::PartsList(_) | Self::Detail(_))
+        matches!(
+            self,
+            Self::PartsList(_) | Self::Detail(_) | Self::Balloon(_) | Self::RevisionTag(_) | Self::CentreMark | Self::CentreLine | Self::Image
+        )
     }
 
     /// The placed object whose options these are, if they are one's.
     pub(super) fn object(self) -> Option<u64> {
         match self {
-            Self::Base | Self::Projected | Self::Export | Self::Break => None,
+            Self::Base | Self::Projected | Self::CentreMark | Self::CentreLine | Self::Image | Self::Export | Self::Break => None,
             Self::Edit(object)
             | Self::Dimension(object)
             | Self::Note(object)
             | Self::Gdt(object)
             | Self::Datum(object)
             | Self::PartsList(object)
+            | Self::Balloon(object)
+            | Self::RevisionTag(object)
             | Self::Detail(object) => object,
         }
     }
 
     pub(super) fn for_command(id: &str) -> Option<Self> {
         match id {
-            "drawing.view.base" | "drawing.view.base.planned" => Some(Self::Base),
+            // Pictorial View is Base View's placement, looking isometric (#18995).
+            "drawing.view.base" | "drawing.view.base.planned" | "drawing.view.pictorial" => Some(Self::Base),
             "drawing.view.projected" | "drawing.view.projected.planned" => Some(Self::Projected),
             "drawing.view.edit" => Some(Self::Edit(None)),
             "drawing.dimension" => Some(Self::Dimension(None)),
@@ -73,6 +84,11 @@ impl Tool {
             "drawing.gdt" => Some(Self::Gdt(None)),
             "drawing.datum" => Some(Self::Datum(None)),
             "drawing.parts_list" => Some(Self::PartsList(None)),
+            "drawing.balloon" => Some(Self::Balloon(None)),
+            "drawing.revision.tag.add.planned" => Some(Self::RevisionTag(None)),
+            "drawing.centre_mark" => Some(Self::CentreMark),
+            "drawing.centre_line" => Some(Self::CentreLine),
+            "drawing.image" => Some(Self::Image),
             "drawing.export" => Some(Self::Export),
             "drawing.view.detail" | "drawing.view.detail.planned" => Some(Self::Detail(None)),
             "drawing.view.break" => Some(Self::Break),
@@ -90,6 +106,11 @@ impl Tool {
             Self::Gdt(_) => tr!("ui.drawing_gdt.frame_title"),
             Self::Datum(_) => tr!("ui.drawing_gdt.datum_title"),
             Self::PartsList(_) => tr!("ui.drawing_panel.parts_list"),
+            Self::Balloon(_) => tr!("ui.drawing_panel.balloon"),
+            Self::RevisionTag(_) => tr!("ui.drawing_panel.revision_tag"),
+            Self::CentreMark => tr!("ui.drawing_panel.center_mark"),
+            Self::CentreLine => tr!("ui.drawing_panel.center_line"),
+            Self::Image => tr!("ui.drawing_panel.image"),
             Self::Export => tr!("ui.drawing_export.title"),
             Self::Detail(None) => tr!("ui.drawing_detail.title"),
             Self::Detail(Some(_)) => tr!("ui.drawing_detail.edit_title"),
@@ -163,7 +184,18 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) {
         Tool::Base | Tool::Projected => base_view(ui, &app.session.doc.name, tool == Tool::Projected),
         Tool::Edit(_) => {}
         Tool::Dimension(selected) => dimension(ui, drawing, sheet, selected),
-        Tool::Note(_) | Tool::Gdt(_) | Tool::Datum(_) | Tool::PartsList(_) | Tool::Export | Tool::Detail(_) | Tool::Break => {}
+        Tool::Note(_)
+        | Tool::Gdt(_)
+        | Tool::Datum(_)
+        | Tool::Balloon(_)
+        | Tool::RevisionTag(_)
+        | Tool::CentreMark
+        | Tool::CentreLine
+        | Tool::Image
+        | Tool::PartsList(_)
+        | Tool::Export
+        | Tool::Detail(_)
+        | Tool::Break => {}
     }
 }
 
