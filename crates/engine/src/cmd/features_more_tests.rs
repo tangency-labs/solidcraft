@@ -8174,6 +8174,53 @@ fn a_loft_given_last_section_first_builds_the_same_shaped_body() {
     assert_eq!(body.face_count(), a.1);
 }
 
+fn dome_with_a_mark_sketch(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Profile"}));
+    run(s, "sketch.spline.control_point", json!({"points": [[24, 0], [24, 18], [12, 28], [0, 28]]}));
+    run(s, "sketch.line", json!({"points": [[0, 28], [0, 0], [24, 0]]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.revolve", json!({"sketch": "Profile", "axis": "y", "operation": "new", "body_name": "Dome"}));
+    run(s, "sketch.create", json!({"plane": {"origin": [0, -60, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Mark"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [-3, 6], "p1": [3, 10]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+#[test]
+fn emboss_takes_a_point_exactly_on_a_revolved_dome_high_up() {
+    // Points on the dome's profile (the control-point spline of `dome_with_a_mark_sketch`) at
+    // t = 0.2, 0.5, 0.65 and 0.85, worked out by hand: (radius, height), so no curve is evaluated here.
+    for (r, z) in [(22.656, 9.824), (16.5, 20.75), (12.0855, 24.41075), (5.3595, 27.33175)] {
+        // A fresh dome each time. The kernel may still refuse to offset this dome afterwards, which
+        // is not the pick's business; no refusal may be about the face, whichever way it is worded.
+        let mut s = Session::default();
+        dome_with_a_mark_sketch(&mut s);
+        let e = s.execute("solid.emboss", &json!({"sketch": "Mark", "depth": 1, "face": [-r, 0, z], "targets": ["Dome"]}));
+        let e = e.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(!e.contains("face"), "point [{}, 0, {z}]: {e}", -r);
+    }
+}
+
+/// A mesh body has no faces, so a point on it picks none: said so, with no triangle measured.
+#[test]
+fn emboss_refuses_a_face_point_on_a_mesh_body() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-emboss-mesh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("cube.stl");
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 6, "width": 6, "height": 6, "corner": [60, 0, 0], "body_name": "Cube"}));
+    run(&mut part, "file.export", json!({"path": path.to_string_lossy()}));
+    let mut s = Session::default();
+    dome_with_a_mark_sketch(&mut s);
+    run(&mut s, "file.insert_mesh", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mesh: Vec<String> = s.world_state().unwrap().bodies.iter().filter(|b| b.body.is_mesh()).map(|b| b.name.clone()).collect();
+    assert_eq!(mesh.len(), 1, "the cube is a mesh body");
+    let e = s.execute("solid.emboss", &json!({"sketch": "Mark", "depth": 1, "face": [63, 3, 6], "targets": [mesh[0]]}));
+    let e = e.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("lies on no face of the target bodies"), "{e}");
+}
+
 // #28212: `snap_point`'s `edge_mid` samples a body's edges only while the box that holds them is
 // no farther from the point than the nearest edge found so far. The midpoint it snaps to is the
 // one the full scan found, bit for bit, at every point.
