@@ -2426,6 +2426,31 @@ fn split_face_cuts_on_faces_nested_two_deep_and_turned_with_a_tool_in_the_root()
     assert!(areas.len() == 7 && has(150.0) && has(50.0), "{areas:?}");
 }
 
+/// Moving the tool's part after the split cuts again where the tool now shows: the result read
+/// before the move must not be reused. The block is in the root and the cutter in `Tools`, moved
+/// -40 along X, so its face at x = 15 splits the block's top into 150 and 50 mm2. Then `Tools` is
+/// turned about the line through the tool point (15, 14.5, 2.5) along Y, which lies in the
+/// cutter's face, so the point stays on it: by atan(2 / 7.5) about +Y (right hand, so up turns
+/// toward +X) the face leans to cross the top (z = 10, 7.5 above the point) at x = 15 + 2 = 17,
+/// splitting it into 170 and 30 mm2.
+#[test]
+fn split_face_cuts_again_when_the_tool_part_moves_later() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Block"}));
+    let tools = run(&mut s, "component.create", json!({"name": "Tools", "parent": "root", "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"corner": [55, 12, 0], "length": 5, "width": 5, "height": 5, "body_name": "Cutter"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": tools, "translate": [-40, 0, 0]}));
+    run(&mut s, "solid.split_face", json!({"faces": [[5, 5, 10]], "body": "Block", "tool": {"body": "Cutter", "point": [15, 14.5, 2.5]}}));
+    let areas = face_areas(&mut s, "Block");
+    let has = |areas: &[f64], a: f64| areas.iter().any(|x| (x - a).abs() < 1e-6);
+    assert!(areas.len() == 7 && has(&areas, 150.0) && has(&areas, 50.0), "{areas:?}");
+    let lean = cad_geom::det::atan(2.0 / 7.5).to_degrees();
+    run(&mut s, "occurrence.move", json!({"occurrence": tools, "axis": [0, 1, 0], "angle": format!("{lean} deg"), "origin": [15, 14.5, 2.5]}));
+    let areas = face_areas(&mut s, "Block");
+    assert!(areas.len() == 7 && has(&areas, 170.0) && has(&areas, 30.0), "the cut follows the tool: {areas:?}");
+}
+
 /// Split Face on a further placement of a part, its tool face on the same placement, both named
 /// as that placement shows them (`Cutter (Part:2)`): the tool is found where it is shown and the
 /// split cuts the part's 20 x 10 top 15 mm along, into 150 and 50 mm2, in every placement.
