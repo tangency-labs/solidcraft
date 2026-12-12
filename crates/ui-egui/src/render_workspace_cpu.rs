@@ -1,18 +1,25 @@
 //! Transient CPU image controls; engine commands own file capture and admission.
 use serde_json::{Value, json};
-use solidcraft_engine::render::job::{CpuBudget, RaytraceEnvironmentOptions, ReflectionBody, ReflectionMode};
+use solidcraft_engine::doc::render_settings::CpuJob;
+use solidcraft_engine::render::job::{CpuBudget, RaytraceEnvironmentOptions, RaytraceOptions, ReflectionBody, ReflectionMode};
 
 use super::hdr;
 use crate::{SolveApp, ui_kit};
 
 pub(super) fn validate_progressive_image(app: &SolveApp) -> Result<(), String> {
+    let draft = &app.render_workspace.view.draft;
+    validate_image_size(app, draft.width, draft.height)
+}
+
+/// Whether the workspace's chosen method renders a `width` × `height` image of the draft, as
+/// the Render button checks it; an aspect button sizes the shot with it (#28842).
+pub(super) fn validate_image_size(app: &SolveApp, width: u32, height: u32) -> Result<(), String> {
     let view = &app.render_workspace.view;
     if view.method == super::ImageMethod::GpuRaytrace {
         return Ok(());
     }
     // A size refusal is shown translated, naming the profile that can render it (#8941). Both CPU
     // methods stop here, before the English refusals of the render and document crates.
-    let (width, height) = (view.draft.width, view.draft.height);
     let size = (u64::from(width), u64::from(height));
     let camera_sampling = if view.method == super::ImageMethod::CpuRaytrace {
         solidcraft_engine::render::job::cpu_camera_sampling(view.raytrace.progressive, view.studio.adaptive, view.raytrace.budget)
@@ -26,6 +33,10 @@ pub(super) fn validate_progressive_image(app: &SolveApp) -> Result<(), String> {
     if view.method == super::ImageMethod::CpuRaytrace {
         let (trace_width, trace_height) = trace_dimensions(view, width, height)?;
         view.raytrace.budget.validate_image(trace_width, trace_height, camera_sampling).map_err(|error| error.to_string())?;
+        // The profile's envelope on the whole job's camera samples (#23754). It is shown in the
+        // render crate's own words, which are the words the engine refuses with: the workspace
+        // and the job never say different things about the same draft.
+        view.raytrace.budget.validate_camera_samples(trace_width, trace_height, &view.raytrace).map_err(|error| error.to_string())?;
         if view.studio.denoise || view.studio.denoise_diagnostics {
             solidcraft_engine::render::job::validate_cpu_denoise_image(trace_width, trace_height).map_err(|error| error.to_string())?;
         }
@@ -34,6 +45,25 @@ pub(super) fn validate_progressive_image(app: &SolveApp) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Whether a saved shot's CPU job takes a `width` × `height` image once the shot is the
+/// workspace's: the profile's envelope on the job's camera samples (#23754) over its traced
+/// size, as `validate_image_size` checks it then. Saving a shot checks only the image size.
+pub(super) fn saved_job_takes_size(job: &CpuJob, width: u32, height: u32) -> bool {
+    let trace = if job.supersampling == 1 {
+        Ok((width, height))
+    } else {
+        solidcraft_engine::render::job::supersampled_dimensions(width, height, job.supersampling)
+    };
+    let sampling = RaytraceOptions {
+        budget: job.budget,
+        progressive: job.progressive,
+        adaptive: job.adaptive.map(Box::new),
+        primary_samples: job.primary_samples,
+        ..Default::default()
+    };
+    trace.is_ok_and(|(width, height)| job.budget.validate_camera_samples(width, height, &sampling).is_ok())
 }
 
 /// Match captured CPU output admission. A saved identity output object still uses
@@ -97,27 +127,34 @@ pub(super) fn size_selection_limits(app: &SolveApp) -> solidcraft_engine::render
 /// For a size a CPU method refuses, the smallest CPU ray tracing profile that can render it, to
 /// name in a hint. `None` for GPU path tracing, for sizes that fit, and past every profile. CPU
 /// raster has no profiles of its own, so its hint also names CPU ray tracing. Neither the method
-/// nor the profile is switched here: they and the resolution change only when chosen.
+/// nor the profile is switched here: they and the resolution change only when chosen. The draft's
+/// own samples travel with the size: a fixed request over its profile's camera-sample envelope is
+/// refused at the job, so a size those samples cannot render is not a fit either (#23754).
 pub(super) fn profile_for_size(app: &SolveApp, width: u64, height: u64) -> Option<CpuBudget> {
     if app.render_workspace.view.method == super::ImageMethod::GpuRaytrace {
         return None;
     }
     let view = &app.render_workspace.view;
+    let (raw_width, raw_height) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
+    let (trace_width, trace_height) =
+        if view.method == super::ImageMethod::CpuRaytrace { trace_dimensions(view, raw_width, raw_height).ok()? } else { (raw_width, raw_height) };
+    let fixed = (view.method == super::ImageMethod::CpuRaytrace).then_some(view.raytrace.primary_samples);
+    let visits_fit = |budget: CpuBudget, sampling: Option<solidcraft_engine::render::job::CpuProgressiveOptions>| {
+        sampling.is_some() || fixed.is_none_or(|samples| budget.validate_camera_sample_total(trace_width, trace_height, samples).is_ok())
+    };
     if image_limits(app).fit(width, height, None) == Some((width, height))
-        && solidcraft_engine::render::job::cpu_camera_sampling(view.raytrace.progressive, view.studio.adaptive, view.raytrace.budget).is_ok()
+        && solidcraft_engine::render::job::cpu_camera_sampling(view.raytrace.progressive, view.studio.adaptive, view.raytrace.budget)
+            .is_ok_and(|sampling| visits_fit(view.raytrace.budget, sampling))
     {
         return None;
     }
-    let width = u32::try_from(width).ok()?;
-    let height = u32::try_from(height).ok()?;
-    let (width, height) = if view.method == super::ImageMethod::CpuRaytrace { trace_dimensions(view, width, height).ok()? } else { (width, height) };
     CpuBudget::ALL.into_iter().find(|budget| {
         solidcraft_engine::render::job::cpu_camera_sampling(
             app.render_workspace.view.raytrace.progressive,
             app.render_workspace.view.studio.adaptive,
             *budget,
         )
-        .is_ok_and(|sampling| budget.validate_image(width, height, sampling).is_ok())
+        .is_ok_and(|sampling| budget.validate_image(trace_width, trace_height, sampling).is_ok() && visits_fit(*budget, sampling))
     })
 }
 

@@ -90,6 +90,25 @@ pub struct Evidence {
     pub design_from: Option<&'static str>,
     /// A crash report: its id and JSON.
     pub crash: Option<(String, String)>,
+    /// Pictures the person attached themselves (an annotated screenshot, a photo): each file's
+    /// name and PNG or JPEG bytes, sent as they are, as screenshots.
+    pub images: Vec<(String, Vec<u8>)>,
+}
+
+/// The most pictures a report takes from the person.
+pub const MAX_IMAGES: usize = 5;
+/// The largest picture a report takes from the person: the same as the design it attaches.
+pub const MAX_IMAGE_BYTES: usize = solidcraft_engine::crash::MAX_DESIGN_BYTES;
+
+/// The type of a picture a report takes, by its bytes rather than its name: PNG or JPEG only.
+pub fn image_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else {
+        None
+    }
 }
 
 /// One file to upload.
@@ -210,7 +229,8 @@ pub fn build_via(form: &Form, ticks: Ticks, evidence: &Evidence, client: &str, v
         (ticks.system, "system"),
         (ticks.repro, "repro"),
         (ticks.log, "log"),
-        (ticks.screenshot, "screenshot"),
+        // The person's own pictures go as screenshots: they chose each one.
+        (ticks.screenshot || !evidence.images.is_empty(), "screenshot"),
         (ticks.design, "design"),
         (ticks.crash, "crash"),
     ]
@@ -260,6 +280,13 @@ pub fn build_via(form: &Form, ticks: Ticks, evidence: &Evidence, client: &str, v
         && let Some(png) = &evidence.screenshot
     {
         add("screenshot.png".into(), "image/png", "screenshot", png.clone());
+    }
+    for (name, bytes) in evidence.images.iter().take(MAX_IMAGES) {
+        if bytes.len() <= MAX_IMAGE_BYTES
+            && let Some(content_type) = image_type(bytes)
+        {
+            add(cut(name, 200), content_type, "screenshot", bytes.clone());
+        }
     }
     if ticks.design
         && let Some((name, bytes)) = &evidence.design

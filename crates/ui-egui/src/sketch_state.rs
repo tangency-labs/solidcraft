@@ -56,6 +56,23 @@ impl SketchState {
         }
     }
 
+    /// The mark a sketch's name follows in the Browser and History with `sketch_state_marks` on:
+    /// `(-)` while degrees of freedom remain, `(+)` while its constraints conflict. None when it is
+    /// fully constrained or has nothing drawn yet.
+    pub(crate) fn mark(self) -> Option<&'static str> {
+        match self {
+            SketchState::Under(_) => Some("(-)"),
+            SketchState::Conflict => Some("(+)"),
+            SketchState::Empty | SketchState::Full => None,
+        }
+    }
+
+    /// `name` as a tree row shows it with `sketch_state_marks` on: after this state's mark, if it
+    /// has one. None when the name is shown as it is.
+    pub(crate) fn marked(state: Option<SketchState>, on: bool, name: &str) -> Option<String> {
+        state.filter(|_| on).and_then(SketchState::mark).map(|mark| format!("{mark} {name}"))
+    }
+
     /// The state in words, for the row's tooltip.
     pub(crate) fn text(self) -> String {
         match self {
@@ -70,22 +87,75 @@ impl SketchState {
     }
 }
 
-/// Every solved sketch's state, by its feature id: one pass over the model's solved sketches.
+/// The colour sketch `id`'s icon is drawn in, with `state` its solve state when shown: the
+/// sketch's own colour (#18115) while it is not being edited, as its finished curves take it in
+/// the view, unless its constraints conflict; otherwise its state's ([`SketchState::ink`]). The
+/// own colour is read from the design and is drawn whether or not `sketch_state_icons` is on.
+pub(crate) fn icon_ink(app: &SolveApp, id: u64, state: Option<SketchState>, t: &Tokens) -> Option<Color32> {
+    ink_with(app, id, app.session.doc.sketch_color(id), state, t)
+}
+
+/// [`icon_ink`] with the sketch's own colour `own` already looked up. A conflict takes the place of
+/// the own colour in red even when `state` is not shown (the preference is off): it is read from
+/// the model then. A sketch without its own colour shows no state while the preference is off.
+fn ink_with(app: &SolveApp, id: u64, own: Option<[u8; 3]>, state: Option<SketchState>, t: &Tokens) -> Option<Color32> {
+    let editing = app.session.active_sketch == Some(id);
+    let conflict = || {
+        state == Some(SketchState::Conflict) || app.session.model.state().sketch(id).is_some_and(|ss| SketchState::of(ss) == SketchState::Conflict)
+    };
+    match own.filter(|_| !editing) {
+        Some(_) if conflict() => Some(t.error),
+        Some([r, g, b]) => Some(Color32::from_rgb(r, g, b)),
+        None => state.and_then(|state| state.ink(t)),
+    }
+}
+
+/// Every solved sketch's state, by its feature id: one pass over the model's solved sketches;
+/// and the sketches' own colours (#18115), one pass over the design's features.
 #[derive(Default)]
-pub(crate) struct SketchStates(HashMap<u64, SketchState>);
+pub(crate) struct SketchStates {
+    states: HashMap<u64, SketchState>,
+    colors: HashMap<u64, [u8; 3]>,
+    /// `sketch_state_icons`: the states colour the icons and name themselves in tooltips.
+    icons: bool,
+    /// `sketch_state_marks`: the states mark the names ([`SketchState::mark`]).
+    marks: bool,
+}
 
 impl SketchStates {
-    /// Nothing while the preference is off.
+    /// No states while both preferences are off; the colours always.
     pub(crate) fn of(app: &SolveApp) -> SketchStates {
-        if !app.preferences.sketch_state_icons {
-            return SketchStates::default();
+        let colors = app
+            .session
+            .doc
+            .features
+            .iter()
+            .filter_map(|f| match &f.kind {
+                solidcraft_engine::doc::FeatureKind::Sketch { sketch, .. } => sketch.view.color.map(|c| (f.id, c)),
+                _ => None,
+            })
+            .collect();
+        let (icons, marks) = (app.preferences.sketch_state_icons, app.preferences.sketch_state_marks);
+        if !icons && !marks {
+            return SketchStates { states: HashMap::new(), colors, icons, marks };
         }
         let st = app.session.model.state();
-        SketchStates(st.sketches.iter().map(|ss| (ss.feature, SketchState::of(ss))).collect())
+        SketchStates { states: st.sketches.iter().map(|ss| (ss.feature, SketchState::of(ss))).collect(), colors, icons, marks }
     }
 
+    /// The state the icon and tooltip show: none while `sketch_state_icons` is off.
     pub(crate) fn get(&self, sketch: u64) -> Option<SketchState> {
-        self.0.get(&sketch).copied()
+        self.states.get(&sketch).copied().filter(|_| self.icons)
+    }
+
+    /// `name` after its state's mark, while `sketch_state_marks` is on ([`SketchState::marked`]).
+    pub(crate) fn marked(&self, sketch: u64, name: &str) -> Option<String> {
+        SketchState::marked(self.states.get(&sketch).copied(), self.marks, name)
+    }
+
+    /// [`icon_ink`] for `sketch`, from the tables instead of a search of the design.
+    pub(crate) fn ink(&self, app: &SolveApp, sketch: u64, t: &Tokens) -> Option<Color32> {
+        ink_with(app, sketch, self.colors.get(&sketch).copied(), self.get(sketch), t)
     }
 }
 

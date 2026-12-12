@@ -13,7 +13,15 @@ use crate::ui_kit::BackingTooltipExt as _;
 
 /// The commands that have help text. Each one needs a `help.<id>` message in the catalogs.
 pub const DOCUMENTED: &[&str] = &[
+    "annotation.cancel",
+    "annotation.datum.add",
+    "annotation.finish",
+    "annotation.frame.add",
+    "annotation.plane.add",
     "appearance.assign",
+    "assemble.begin",
+    "assemble.cancel",
+    "assemble.finish",
     "assembly.bom",
     "assembly.constraint.create",
     "canvas.decal",
@@ -71,6 +79,7 @@ pub const DOCUMENTED: &[&str] = &[
     "drawing.print",
     "drawing.sketch.create",
     "drawing.table.edit",
+    "drawing.view.break",
     "drawing.view.detail",
     "edit.checkpoint",
     "edit.restore_checkpoint",
@@ -80,6 +89,7 @@ pub const DOCUMENTED: &[&str] = &[
     "file.insert_mesh",
     "file.insert_step",
     "file.save_mesh",
+    "file.send_to_app",
     "file.send_to_slicer",
     "form.blend.export",
     "form.blend.import",
@@ -90,16 +100,21 @@ pub const DOCUMENTED: &[&str] = &[
     "form.repair",
     "form.surface",
     "frame.end_cap",
+    "frame.end_plate",
     "frame.gusset",
     "frame.member",
     "frame.plate",
     "frame.rotate_member",
     "frame.trim",
+    "gear.edit",
+    "gear.insert",
+    "generator.insert",
     "inspect.accessibility",
     "inspect.center_of_mass",
     "inspect.colored_components",
     "inspect.compare",
     "inspect.continuity",
+    "inspect.control_net",
     "inspect.curvature_comb",
     "inspect.curvature_map",
     "inspect.draft",
@@ -108,7 +123,11 @@ pub const DOCUMENTED: &[&str] = &[
     "inspect.isocurve",
     "inspect.measure",
     "inspect.minimum_radius",
+    "inspect.overhang",
     "inspect.section",
+    "inspect.socket_reach",
+    "inspect.surface_types",
+    "inspect.thickness",
     "inspect.zebra",
     "joint.as_built",
     "joint.cam",
@@ -138,6 +157,8 @@ pub const DOCUMENTED: &[&str] = &[
     "mesh.section_stack",
     "motion.study",
     "motion.trace",
+    "note.add",
+    "occurrence.align",
     "occurrence.ground",
     "occurrence.move",
     "panel.activate",
@@ -183,6 +204,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sheet.fold",
     "sheet.hardware",
     "sheet.hem",
+    "sheet.jog",
     "sheet.manage_rules",
     "sheet.path_flange",
     "sheet.perforate",
@@ -197,6 +219,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.auto_constrain",
     "sketch.auto_constrain_from_datum",
     "sketch.blend_curve",
+    "sketch.blend_curve3d",
     "sketch.break",
     "sketch.brush_3d",
     "sketch.cancel",
@@ -222,6 +245,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.constraint.midpoint",
     "sketch.constraint.parallel",
     "sketch.constraint.perpendicular",
+    "sketch.constraint.pierce",
     "sketch.constraint.polygon",
     "sketch.constraint.symmetry",
     "sketch.constraint.tangent",
@@ -251,6 +275,11 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.finish",
     "sketch.finish_auto_constrain",
     "sketch.fit_curves_to_section",
+    "sketch.group.close",
+    "sketch.group.make",
+    "sketch.group.open",
+    "sketch.group.properties",
+    "sketch.group.ungroup",
     "sketch.include_3d",
     "sketch.infinite",
     "sketch.insert_airfoil",
@@ -342,7 +371,9 @@ pub const DOCUMENTED: &[&str] = &[
     "solid.thread",
     "solid.torus",
     "solid.transform_face",
+    "solid.vertex_chamfer",
     "solid.web",
+    "solid.wedge",
     "surface.blend",
     "surface.boundary",
     "surface.chamfer",
@@ -383,9 +414,11 @@ pub const DOCUMENTED: &[&str] = &[
     "view.navigation_bar",
     "view.parts_library",
     "view.rename",
+    "view.review",
     "view.ribbon_tabs_only",
     "view.save",
     "view.spin",
+    "view.timeline",
     "view.tool",
     "view.visual_style",
     "weld.create",
@@ -395,12 +428,15 @@ pub const DOCUMENTED: &[&str] = &[
 /// `assets/icons/ui/design/svg/help`, drawn by [`icon_svg`] in the palette of the current theme. A
 /// documented command without an entry shows its text only. Nothing is saved in a design.
 const ILLUSTRATIONS: &[(&str, &str)] = &[
-    ("solid.combine", include_str!("../../../assets/icons/ui/design/svg/help/help_combine.svg")),
-    ("solid.loft", include_str!("../../../assets/icons/ui/design/svg/help/help_loft.svg")),
-    ("solid.mirror", include_str!("../../../assets/icons/ui/design/svg/help/help_mirror.svg")),
-    ("solid.pattern.circular", include_str!("../../../assets/icons/ui/design/svg/help/help_pattern_circular.svg")),
-    ("solid.pattern.rectangular", include_str!("../../../assets/icons/ui/design/svg/help/help_pattern_rectangular.svg")),
-    ("solid.sweep", include_str!("../../../assets/icons/ui/design/svg/help/help_sweep.svg")),
+    ("solid.combine", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/icons/ui/design/svg/help/help_combine.svg"))),
+    ("solid.loft", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/icons/ui/design/svg/help/help_loft.svg"))),
+    ("solid.mirror", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/icons/ui/design/svg/help/help_mirror.svg"))),
+    ("solid.pattern.circular", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/icons/ui/design/svg/help/help_pattern_circular.svg"))),
+    (
+        "solid.pattern.rectangular",
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/icons/ui/design/svg/help/help_pattern_rectangular.svg")),
+    ),
+    ("solid.sweep", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/icons/ui/design/svg/help/help_sweep.svg"))),
 ];
 
 /// The picture is shown 240 x 180 points: the band y 8 to 56 (4:3) of the 64 x 64 grid.
@@ -502,7 +538,7 @@ mod tests {
     /// Every command the ribbon offers people, gathered the way the toolbar lays out its panels. A
     /// planned command only says "not supported yet"; it gets its help when it is built.
     fn toolbar_commands() -> BTreeSet<&'static str> {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let mut ids = BTreeSet::new();
         for section in crate::workspace::SECTIONS {
             if let Some((commands, _)) = crate::workspace::layout(section.tab, section.panel, &specs) {
@@ -533,7 +569,7 @@ mod tests {
     #[test]
     fn every_documented_id_is_a_real_command() {
         for id in DOCUMENTED {
-            assert!(solidcraft_engine::find_command(id).is_some(), "{id} is not a command");
+            assert!(solidcraft_engine_app::find_command(id).is_some(), "{id} is not a command");
         }
         assert!(DOCUMENTED.is_sorted());
     }
@@ -545,7 +581,7 @@ mod tests {
         assert_eq!(english, wanted);
         for key in &english {
             let id = key.trim_start_matches("help.");
-            assert!(solidcraft_engine::find_command(id).is_some(), "{key} names no command");
+            assert!(solidcraft_engine_app::find_command(id).is_some(), "{key} names no command");
         }
     }
 

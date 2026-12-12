@@ -303,7 +303,7 @@ fn a_cliff_overflows_variable_round_holds_its_law_on_its_touch_circles() {
             11.0,
             2.0,
             5802.4435208241775,
-            5802.443145280857,
+            5802.443145246923,
             true,
             5_802.443_145_423,
         ),

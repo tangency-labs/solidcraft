@@ -49,7 +49,8 @@ pub(crate) fn move_to_window_menu() -> Item {
 }
 
 pub(crate) fn tab_menu_item(id: &str, label: &str, key: &str, icon: &str) -> Item {
-    Item::action(id, label, icon).key(key)
+    // The key as the platform names it (Cmd on macOS); an empty key stays empty.
+    Item::action(id, label, icon).key(&crate::ui_kit::chord_label(key))
 }
 
 pub(crate) fn tab_menu_rules(mut item: Item, rules: &[&str]) -> Item {
@@ -445,13 +446,13 @@ fn open_new_window(app: &mut SolveApp, view: Option<&str>) {
     let name = crate::i18n::tr_name(&documents::tab_name(app, &app.session));
     let path = app.session.path.clone().filter(|_| !new_window::needs_save_first(app.session.path.as_deref(), app.session.is_dirty()));
     let Some(path) = path else {
-        app.set_status(tr!("ui.new_window.save_first", name = &name), false);
+        app.set_localized_status(tr!("ui.new_window.save_first", name = &name), false);
         return;
     };
     match new_window::open_in_new_window(Path::new(&path), view) {
         Ok(()) => {
             documents::close(app, app.docs.active, true);
-            app.set_status(tr!("ui.new_window.opened", name = &name), false);
+            app.set_localized_status(tr!("ui.new_window.opened", name = &name), false);
         }
         Err(error) => {
             let reason = if error == "ui.new_window.unsupported" { solidcraft_ui_text::tr_by_id(&error).to_string() } else { error };
@@ -574,6 +575,14 @@ mod tests {
     }
 
     #[test]
+    fn tab_and_view_menu_rows_name_their_keys_as_the_platform_names_them() {
+        let close = view_menu_definition().into_iter().find(|item| item.id == VIEW_CLOSE).expect("the view menu closes a view");
+        assert_eq!(close.shortcut, crate::ui_kit::chord_label("Ctrl+W"), "the row names its key for the platform");
+        let reopen = plus_menu(false).into_iter().find(|item| item.id == PLUS_REOPEN).expect("the plus menu reopens a view");
+        assert_eq!(reopen.shortcut, crate::ui_kit::chord_label("Ctrl+Shift+T"), "and so does that one");
+    }
+
+    #[test]
     fn close_design_detail_only_for_several_views() {
         assert_eq!(closing_detail(1), "");
         assert!(!closing_detail(4).is_empty());
@@ -585,5 +594,26 @@ mod tests {
             assert!(!n.title.is_empty());
             assert!(!n.primary.is_empty() && !n.secondary.is_empty() && n.primary != n.secondary);
         }
+    }
+
+    /// Moving a design to a new window names the design as it is in German: a name that reads
+    /// like an engine sentence is not translated.
+    #[test]
+    fn german_new_window_status_keeps_a_stitch_diagnostic_design_name() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("de");
+        let sentence = "Stitch result `A` remains open (boundary edges: 2).";
+        let stitch = crate::i18n::tr_diagnostic(sentence);
+        assert_ne!(stitch, sentence, "the sample is a known engine sentence");
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        std::sync::Arc::make_mut(&mut h.app.session.doc).name = sentence.to_string();
+        open_new_window(&mut h.app, None);
+        let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        let language = solidcraft_ui_text::Locale::for_language("de");
+        let name = crate::i18n::tr_name(&documents::tab_name(&h.app, &h.app.session));
+        assert!(name.contains(sentence), "{name}");
+        assert_eq!(said, tr!(language, "ui.new_window.save_first", name = &name));
+        assert!(!said.contains(&stitch), "{said}");
     }
 }

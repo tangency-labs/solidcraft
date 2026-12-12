@@ -45,6 +45,65 @@ fn a_tab_slot_without_its_optional_fields_gets_the_defaults() {
     assert_eq!(serde_json::to_value(&k).unwrap(), want);
 }
 
+/// Relief design 7 (D1): the four relief fields save and load unchanged, `tbone` read from
+/// Dogbone's `t_bone` too.
+#[test]
+fn a_tab_slot_with_router_reliefs_saves_unchanged() {
+    let v = json!({
+        "type": "tab_slot",
+        "tab_plates": [{"key": 1, "body": "Wall"}],
+        "slot_plates": [{"key": 2, "body": "Bottom"}],
+        "next_plate_key": 3,
+        "clearance": "0.1",
+        "relief": "tbone",
+        "bit_diameter": "3 mm",
+        "relief_side": "shorter",
+        "relief_tab_roots": false
+    });
+    let k = kind(v.clone());
+    let FeatureKind::TabSlot { relief, bit_diameter, relief_side, relief_tab_roots, .. } = &k else {
+        panic!("not a tab and slot: {k:?}");
+    };
+    assert_eq!(*relief, Some(crate::TabSlotRelief::TBone));
+    assert_eq!(bit_diameter.as_ref().map(|e| e.as_str()), Some("3 mm"));
+    assert_eq!(*relief_side, Some(crate::dogbone::DogboneSide::Shorter));
+    assert_eq!(*relief_tab_roots, Some(false));
+    assert_eq!(serde_json::to_value(&k).unwrap(), v);
+    let mut dog = v.clone();
+    dog["relief"] = json!("dogbone");
+    assert_eq!(serde_json::to_value(kind(dog.clone())).unwrap(), dog);
+    let mut alias = v.clone();
+    alias["relief"] = json!("t_bone");
+    assert_eq!(serde_json::to_value(kind(alias)).unwrap(), v);
+    for id in ["dogbone", "tbone"] {
+        assert_eq!(crate::TabSlotRelief::parse(id).map(crate::TabSlotRelief::id), Some(id));
+    }
+    assert!(crate::TabSlotRelief::parse("none").is_none());
+}
+
+/// Relief design 7 (D1): a design saved before reliefs (no relief keys) loads with none and
+/// saves back without them.
+#[test]
+fn a_tab_slot_without_reliefs_loads_and_saves_unchanged() {
+    let v = json!({
+        "type": "tab_slot",
+        "tab_plates": [{"key": 1, "body": "Wall"}],
+        "slot_plates": [{"key": 2, "body": "Bottom"}],
+        "next_plate_key": 3,
+        "clearance": "0.1",
+        "tip_chamfer": "1"
+    });
+    let mut d = crate::Document::new("Old");
+    d.add_feature(kind(v.clone()), None).unwrap();
+    let back = crate::format::read(&d.to_json()).unwrap();
+    let k = &back.features[0].kind;
+    let FeatureKind::TabSlot { relief, bit_diameter, relief_side, relief_tab_roots, .. } = k else {
+        panic!("not a tab and slot: {k:?}");
+    };
+    assert!(relief.is_none() && bit_diameter.is_none() && relief_side.is_none() && relief_tab_roots.is_none());
+    assert_eq!(serde_json::to_value(k).unwrap(), v);
+}
+
 #[test]
 fn a_tab_slot_has_its_tags() {
     let k = kind(json!({

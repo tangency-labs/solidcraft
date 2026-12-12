@@ -1,6 +1,7 @@
 //! Native routing for view-tab drags. The strips report client coordinates and the
 //! source translates its captured pointer to desktop pixels before hit testing.
 
+use cad_geom::det::DetMath;
 use egui::{Align2, Context, Id, LayerId, Order, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use solidcraft_theme::Tokens;
 use solidcraft_views::{DesignView, WindowId};
@@ -970,8 +971,8 @@ fn paint_flight(ctx: &Context, flight: &Flight) -> bool {
     if linear >= 1.0 {
         return false;
     }
-    let phase = 1.0 - (1.0 - linear).powi(3);
-    let rect = lerp_rect(flight.from, flight.origin, phase).translate(vec2(0.0, -42.0 * (phase * std::f32::consts::PI).sin()));
+    let phase = 1.0 - (1.0 - linear).det_powi(3);
+    let rect = lerp_rect(flight.from, flight.origin, phase).translate(vec2(0.0, -42.0 * (phase * std::f32::consts::PI).det_sin()));
     let painter = painter(ctx).with_clip_rect(ctx.viewport_rect());
     let style = GhostStyle { form: Form::Card, tilt: 0.0, detail: 1.0 - phase, ink: Tokens::get().border, shadow: true };
     draw_shape(ctx, &painter, &flight.view, rect, style);
@@ -1182,7 +1183,8 @@ fn morph(ctx: &Context, view: u64, origin: Rect, goal: Rect, form: Form, pointer
         Form::Window => 0.2,
     };
     let progress = if move_enabled { ((now - state.began) / duration).clamp(0.0, 1.0) as f32 } else { 1.0 };
-    let spring = if progress >= 1.0 { 1.0 } else { (1.0 - (1.0 + 7.0 * progress) * (-7.0 * progress).exp()) / (1.0 - 8.0 * (-7.0_f32).exp()) };
+    let spring =
+        if progress >= 1.0 { 1.0 } else { (1.0 - (1.0 + 7.0 * progress) * (-7.0 * progress).det_exp()) / (1.0 - 8.0 * (-7.0_f32).det_exp()) };
     state.rect = lerp_rect(state.from, goal, spring);
     state.detail = egui::lerp(state.from_detail..=if form == Form::Tab { 0.0 } else { 1.0 }, spring);
     state.tilt = if move_enabled && form == Form::Window {
@@ -1301,12 +1303,13 @@ mod tests {
         let ctx = Context::default();
         ctx.set_embed_viewports(true);
         let title = Rect::from_min_size(pos2(8.0, 44.0), vec2(80.0, 24.0));
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             start_header(&mut app, ui.ctx(), view, title);
             record(&mut app, ui.ctx(), vec![], false);
             assert!(unanchored(&app, ui.ctx(), view));
             assert_eq!(app.docs.views.active().id, view);
-        });
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]
@@ -1323,7 +1326,7 @@ mod tests {
         ctx.set_embed_viewports(true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 740.0));
         let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-        let _ = ctx.run_ui(raw, |ui| {
+        ctx.run_ui(raw, |ui| {
             let ctx = ui.ctx();
             app.shell.content = Some(Rect::from_min_max(pos2(0.0, 40.0), screen.max));
             let origin = Rect::from_min_size(pos2(160.0, 4.0), vec2(90.0, 24.0));
@@ -1348,7 +1351,8 @@ mod tests {
             let committed = app.docs.views.tiles().unwrap().rects(bounds, 12.0);
             let actual = committed.iter().find(|(id, _)| *id == view).unwrap().1;
             assert_eq!(Rect::from_min_size(pos2(actual.x, actual.y), vec2(actual.w, actual.h)), expected);
-        });
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]
@@ -1359,10 +1363,11 @@ mod tests {
         let tile = Rect::from_min_max(pos2(400.0, 44.0), pos2(795.0, 540.0));
         let ctx = Context::default();
         ctx.global_style_mut(|style| style.animation_time = 0.0);
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             assert_eq!(morph(ui.ctx(), 2, held, tile, Form::Card, tile.center()).rect, tile);
             assert_eq!(morph(ui.ctx(), 2, held, held, Form::Tab, held.center()).rect, held);
-        });
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]
@@ -1377,7 +1382,7 @@ mod tests {
                 .into_iter()
                 .map(|key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE })
                 .collect();
-            let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                 record(
                     &mut app,
                     ui.ctx(),
@@ -1401,7 +1406,8 @@ mod tests {
                     lift(&mut app, ui.ctx(), first, origin);
                 }
                 keyboard(&mut app, ui.ctx());
-            });
+            })
+            .drop_without_applying_deltas();
         };
         frame(None, true);
         frame(Some(egui::Key::ArrowRight), false);
@@ -1438,7 +1444,7 @@ mod tests {
         let source = Screen { origin: pos2(40.0, 60.0), pixels_per_point: 1.0 };
         let origin = Rect::from_min_size(pos2(200.0, 4.0), vec2(70.0, 24.0));
         let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
-        let _ = ctx.run_ui(raw, |ui| {
+        ctx.run_ui(raw, |ui| {
             let ctx = ui.ctx();
             let mut drag = begin(&app, ctx, view, origin, false).unwrap();
             drag.screen = Some(source);
@@ -1447,7 +1453,8 @@ mod tests {
             let target = take_target(&app, ctx, &drag, pointer).unwrap();
             assert_eq!(target.viewport(drag.viewport), viewport);
             assert!(matches!(target, Target::Strip { slot: Slot { window: 1, index: 1, .. }, blocked: false, .. }));
-        });
+        })
+        .drop_without_applying_deltas();
     }
 
     #[test]
@@ -1473,10 +1480,10 @@ mod tests {
             count: 2,
         });
         let ctx = Context::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             let drag = begin(&app, ui.ctx(), dragged, Rect::from_min_size(pos2(170.0, 4.0), vec2(70.0, 26.0)), false).unwrap();
             assert!(matches!(take_target(&app, ui.ctx(), &drag, badge.center()), Some(Target::Elsewhere { window: target, blocked: false, .. }) if target == window));
-        });
+        }).drop_without_applying_deltas();
     }
 
     #[test]

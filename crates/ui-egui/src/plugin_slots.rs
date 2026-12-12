@@ -545,6 +545,9 @@ mod tests {
             swatches: Default::default(),
             updates: None,
             themes: Vec::new(),
+            screen: None,
+            screen_shader: None,
+            screen_frames: false,
             entries: serde_json::from_value(json!([
                 {"name":"sheets","kind":"exporter","extensions":["dxf"],"output":"files","label":"Cut sheets"},
                 {"name":"list","kind":"exporter","extensions":["csv"]}
@@ -571,6 +574,7 @@ mod tests {
 
     #[test]
     fn plugin_unknown_menus_and_ribbons_have_no_second_placement_beside_the_model_plugins_group() {
+        solidcraft_engine_app::install();
         let plugin = plugins::Plugin {
             id: "helper".into(),
             name: "Helper".into(),
@@ -587,6 +591,9 @@ mod tests {
             swatches: Default::default(),
             updates: None,
             themes: Vec::new(),
+            screen: None,
+            screen_shader: None,
+            screen_frames: false,
             entries: serde_json::from_value(json!([
                 {"name":"report","effect":"read","slots":[
                     {"kind":"menu","name":"Manufacturing"}, {"kind":"menu","name":"Plugins"},

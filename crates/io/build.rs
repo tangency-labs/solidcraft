@@ -6,7 +6,15 @@
 //! interface, the commands or the other file formats, or the version number) computes the same
 //! model. Without `.git` (Docker, Nix or a source archive), the same inputs are hashed from disk;
 //! `"unknown"` only when part of that source cannot be read, which never trusts a cache.
-//! `SOLIDCRAFT_SOURCE_COMMIT`: the commit, recorded with the cache (`"unknown"` without `git`).
+//!
+//! The commit is not stamped here: each program stamps its own and hands it to
+//! `set_source_commit` when it starts, so a new commit rebuilds the program and not this crate
+//! and every crate above it. Nor does a commit rerun this script: the digest is of content (the
+//! committed trees plus the working tree's changes), and every file it reads is [`watched`], so a
+//! commit that changes what computes models reruns it through those files. A commit of changes
+//! already in the working tree keeps the digest the build had (the commit's trees plus those
+//! changes) where a clean build of that commit has the commit's own; the two hold the same
+//! source, so the result is a cache one of them does not take, never a cache from other source.
 //!
 //! A git working tree with uncommitted changes has a digest of its own, of those changes: the
 //! trees hashed are the *committed* ones, so without them a build from a changed tree would carry
@@ -31,8 +39,35 @@ use std::process::{Command, Stdio};
 /// bodies, so a change to either crate cannot change a cached model. Keying them made every
 /// interface change rebuild every design (25 s on grid100) for nothing;
 /// `a_model_is_computed_without_the_display_crates` keeps doc's model computation from naming them.
-pub(crate) const EVALUATION_CRATES: &[&str] =
-    &["color", "geom", "profile", "smlib", "sketch", "kernel", "kernel/services", "kernel-api", "derive", "develop", "doc", "format"];
+pub(crate) const EVALUATION_CRATES: &[&str] = &[
+    "color",
+    "geom",
+    "math",
+    "profile",
+    "smlib",
+    "sketch",
+    "kernel",
+    "kernel/services",
+    "kernel-solidcore",
+    "kernel-api",
+    "derive",
+    "doc",
+    "format",
+    "image-orientation",
+    "feature-cam",
+    "feature-cell-grid",
+    "feature-drawing",
+    "feature-fabrication",
+    "feature-forms",
+    "feature-frames",
+    "feature-holes",
+    "feature-mesh-fit",
+    "feature-plastic",
+    "feature-route",
+    "feature-shaft-spline",
+    "feature-sheet-metal",
+    "feature-weld",
+];
 /// The other files the saved model depends on, relative to the workspace root.
 pub(crate) const EVALUATION_FILES: &[&str] = &["crates/io/build.rs", "crates/io/src/design/native_cache.rs", ".cargo/config.toml"];
 /// The committed trees whose every file computes models, hashed as one tree id each: the vendored
@@ -388,7 +423,7 @@ fn hex_digest(digest: Sha256) -> String {
 /// The digest of the committed source of the saved model (see the module notes), or `None` when
 /// `.git` is absent, `git` is unavailable, or a part of the source is not in the commit.
 pub(crate) fn evaluation_source(root: &Path) -> Option<String> {
-    if !root.join(".git").exists() {
+    if !evaluation_inputs_present(root) || !root.join(".git").exists() {
         return None;
     }
     let paths = evaluation_paths();
@@ -506,6 +541,9 @@ fn hash_disk_path(root: &Path, path: &Path, digest: &mut Sha256, watch: bool) ->
 
 /// Fallback when `.git` or `git` is unavailable: hash the same evaluation inputs from `root`.
 pub(crate) fn evaluation_source_from_disk(root: &Path, watch: bool) -> Option<String> {
+    if !evaluation_inputs_present(root) {
+        return None;
+    }
     let mut digest = Sha256::new();
     digest.update("disk-v2\n");
     for rel in evaluation_paths() {
@@ -531,19 +569,28 @@ pub(crate) fn evaluation_source_from_disk(root: &Path, watch: bool) -> Option<St
     Some(hex_digest(digest))
 }
 
+// A packaged IO crate has no evaluation workspace beside it. Never key its cache
+// with a partial source tree (or with an unrelated enclosing repository's HEAD).
+fn evaluation_inputs_present(root: &Path) -> bool {
+    evaluation_paths().iter().all(|path| root.join(path).exists())
+        && ["Cargo.toml", "Cargo.lock", "vendor"].iter().all(|path| root.join(path).exists())
+}
+
+mod package_inputs;
+
 fn main() {
+    if let Err(error) = package_inputs::prepare() {
+        println!("cargo::warning=package inputs: {error}");
+        std::process::exit(1);
+    }
     let crate_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let root = crate_dir.join("../..");
     let has_git = root.join(".git").exists();
-    let commit = has_git.then(|| git(&crate_dir, &["rev-parse", "HEAD"])).flatten().map(|s| s.trim().to_string()).unwrap_or_else(|| "unknown".into());
-    println!("cargo:rustc-env=SOLIDCRAFT_SOURCE_COMMIT={commit}");
     let source = evaluation_source(&root).or_else(|| evaluation_source_from_disk(&root, true)).unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=SOLIDCRAFT_EVALUATION_SOURCE={source}");
     println!("cargo:rustc-env=SOLIDCRAFT_EVALUATION_CRATES={}", EVALUATION_CRATES.join(","));
-    // A new commit in this checkout (or worktree) restamps the build.
-    if let Some(dir) = has_git.then(|| git(&crate_dir, &["rev-parse", "--git-dir"])).flatten() {
-        println!("cargo:rerun-if-changed={}/logs/HEAD", dir.trim());
-        // An edit to what computes models restamps it too: the digest carries uncommitted changes.
+    // An edit to what computes models restamps the digest: it carries uncommitted changes.
+    if has_git {
         for path in watched(&root) {
             println!("cargo:rerun-if-changed={}", root.join(path).display());
         }

@@ -3,7 +3,7 @@
 //! exact-solid-angle importance table prepared and admitted by its owner.
 
 use super::{DecodedHdr, HdrError, HdrErrorCode, MAX_HDR_HEIGHT, MAX_HDR_PIXELS, MAX_HDR_WIDTH, Result};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{PI, TAU};
 

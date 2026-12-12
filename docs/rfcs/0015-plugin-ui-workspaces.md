@@ -682,3 +682,83 @@ plugin names a kit control and its props, and the host draws that exact control.
 authoring forms (JSON, with a generated `panel!` macro and types), versioning and the migration of `ui_version` 1 panels are in
 [`docs/design/plugin-ui.md`](../design/plugin-ui.md). Data binding, keys, `repeat`,
 `update-layout`, docking and the data limits above are unchanged; the note gives the caps for version 2 trees.
+
+## Amendment 3: live screens
+
+| | |
+|---|---|
+| Status | Asked for by the owner, 2026-11-30 |
+| Started | 2026-12-01 |
+| Implements | `screen@0.1` |
+
+Everything above is "data in, commands out": the host draws what a plugin describes. Some plugins
+need to draw pictures themselves, frame by frame: a game on the screen of a modelled arcade
+cabinet, a live gauge on a control panel, a simulation's output on the face it belongs to. This
+amendment adds that as one new capability, `screen@0.1`. Like amendment 1 it is additive: nothing
+that loads today changes, and a host without it refuses it with the existing message.
+
+### The contract
+
+A screen plugin targets its own small world. It ships no UI and calls no app command:
+
+```wit
+interface screen-provider {
+    use types.{plugin-error};
+    use source.{file-info};
+    record frame { width: u32, height: u32, rgba: list<u8> }
+    record pointer-motion { x: f32, y: f32, dx: f32, dy: f32 }
+    variant input {
+        key-down(string), key-up(string),
+        pointer-move(pointer-motion), pointer-down(u8), pointer-up(u8),
+        focus(bool),
+    }
+    start: func(file: option<file-info>) -> result<_, plugin-error>;
+    tick: func(now-ms: u64, input: list<input>) -> result<option<frame>, plugin-error>;
+}
+
+world screen-plugin {
+    import log;
+    import source;
+    export screen-provider;
+}
+```
+
+The manifest declares the screen, with no entries and no commands:
+
+```json
+"capabilities": ["screen@0.1"],
+"runtime": {
+  "module": "arcade.wasm", "entries": [], "commands": [],
+  "screen": {"title": "Play Arcade", "width": 320, "height": 200, "aspect": [4, 3], "rate_hz": 35,
+             "file": {"label": "Level file", "extensions": ["lvl"]}}
+}
+```
+
+| | |
+|---|---|
+| Frames | RGBA bytes, rows top to bottom, at most the declared size (1024 a side): WIT `list<u8>`, never text or base64. The host checks the size of every frame. |
+| Instance | Unlike an entry, which gets a fresh instance per run, a screen keeps one instance while it runs. `start` once, then `tick` at the declared rate, 60 a second at most. |
+| Thread | The instance runs on a worker thread of its own. The window shows the last frame the worker finished and never waits for a tick. |
+| Pause | A screen ticks only while its face is drawn and it has the keys. Time it spends paused does not count in `now-ms`. |
+| Input | Keys are named as the web's `KeyboardEvent.code` names them, so the vocabulary is data and grows without a WIT change. Escape is the host's and is never sent: it takes the keys back. |
+| File | The one file the user picks for the screen, read through the existing `source` interface (path `""` only). No folders, no writes, no other paths. |
+| Budgets | The manifest's fuel per call, its deadline for `start`, at most 250 ms per tick, its memory for the whole run. A screen that traps or runs out stops and the status bar says why; it is not called again. Its component may be as large as an importer's (64 MiB), so it can carry its own data. |
+| Not in 0.1 | Sound, network, the clock beyond `now-ms`, app commands, panels. |
+
+### Where it shows
+
+The user selects a face and chooses *title* on Face from the Plugins menu. The face is part of the
+design, kept by its persistent name like a face's look (`plugin.screen`, one undo step, and a new
+`plugin_screens` field in the design file), so it is found again after edits and when the design
+opens. `plugin.screens` says whether each screen's face is still there, and the app says so when
+it is gone instead of guessing another face. The picture is drawn upright and letterboxed in its
+own shape on the face's bounds, a hair in front of it, in the 3D view and the Render workspace.
+Flat faces come first; curved faces, mapped over the face's own parameters, are the next step.
+
+Why pixels and not data: a game or a gauge is pixels by nature, and the alternative (a host widget
+per kind of picture) would need a host change for every one. A screen cannot pass as host UI or
+take over the app: it draws only on the face the user chose, sees nothing of the design, gets keys
+only after the user starts it, and always gives them back on Escape.
+
+A docked panel showing a screen (the same frames in a plugin panel, with the pointer) builds on the
+same worker and contract, as its own small step.

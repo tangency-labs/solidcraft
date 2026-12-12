@@ -77,9 +77,6 @@ pub(super) fn weights(
 }
 fn capture(app: &SolveApp) -> Result<Targets, String> {
     let form = app.session.forms_prototype.as_ref().ok_or_else(|| message("forms.soft.invalid_source"))?;
-    if form.hierarchy.as_ref().is_some_and(|h| h.has_trim_wall()) {
-        return Err(message("forms.soft.trim_wall"));
-    }
     let radius = controls::number(app, &app.forms_prototype.soft.radius, solidcraft_engine::doc::expr::Kind::Length)
         .ok_or_else(|| message("forms.soft.invalid_radius"))?;
     let editable =
@@ -117,6 +114,14 @@ fn capture(app: &SolveApp) -> Result<Targets, String> {
                 drivers.remove(&if keep == id { partner } else { id });
                 drivers.insert(keep, weight);
             }
+        }
+    }
+    if form.hierarchy.as_ref().is_some_and(|h| h.has_trim_wall()) {
+        // The two rim handles follow the authored skin with one shared translation.
+        // Never send them independent weighted targets or silently drop them.
+        let rim_start = form.cage.points.len();
+        if app.forms_prototype.selected.range(rim_start..).next().is_some() || influence.range(rim_start..).next().is_some() {
+            return Err(message("forms.soft.trim_wall"));
         }
     }
     if influence.len() > MAX_TARGETS {

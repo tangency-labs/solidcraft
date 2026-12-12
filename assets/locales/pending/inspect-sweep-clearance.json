@@ -1,0 +1,20 @@
+{
+  "en": {
+    "cmd.inspect.sweep_clearance": "Sweep Clearance"
+  },
+  "ar": {
+    "cmd.inspect.sweep_clearance": "خلوص الحركة بالمسح"
+  },
+  "he": {
+    "cmd.inspect.sweep_clearance": "מרווח לאורך תנועה"
+  },
+  "ja": {
+    "cmd.inspect.sweep_clearance": "スイープクリアランス"
+  },
+  "vi": {
+    "cmd.inspect.sweep_clearance": "Khoảng hở khi quét"
+  },
+  "zh": {
+    "cmd.inspect.sweep_clearance": "扫掠间隙"
+  }
+}

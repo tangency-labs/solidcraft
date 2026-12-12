@@ -1,0 +1,83 @@
+{
+  "area": "shell",
+  "bodies": {
+    "b12": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b12"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b14"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b14"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b15"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b15"
+      ],
+      "op": "shell",
+      "outputs": [
+        "b16"
+      ],
+      "params": {
+        "open_faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "at": [],
+              "index": 1
+            }
+          ]
+        },
+        "thickness": -0.05
+      }
+    }
+  ],
+  "case": "25115-shell-half-torus-notched-at-its-seam",
+  "expected": {
+    "body_count": 1,
+    "method": "The undrilled half-torus wall has volume pi^2 * 500 * (0.5^2 - 0.45^2). Subtract the notch overlap for the outer tube and add it for the cavity. At radial offset t from 500, the half-tube height is sqrt(a^2 - t^2) and the notch subtends 4 asin(sqrt((b^2 - (t - 0.5)^2) / (4 * 500.5 * (500 + t)))). Integrate their product times (500 + t) from 0.5 - b to a, with (a,b) = (0.5,0.06) outside and (0.45,0.11) inside. Both overlap heights stay below the notch top. Bounding the factors on 2^18 equal radial intervals gives [234.40342077459, 234.40342080273] mm^3. The absolute tolerance includes this enclosure and the kernel integration's 1e-9 relative accuracy.",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#25115"
+    ],
+    "tolerance": {
+      "abs_mm": 2.5e-07
+    },
+    "volume_mm3": 234.40342078866186,
+    "what": "The upper half of a torus (major radius 500, tube radius 0.5) has a vertical cylindrical notch (radius 0.06, height 0.25) at its outer rim on the +X seam. Shell it inward by 0.05 with the flat annular face open. Rotating the notch around Z does not change the volume."
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "25115-shell-half-torus-notched-at-its-seam.bodies.json.gz",
+  "result": [
+    {
+      "body": "Part",
+      "made": "b16"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#25115"
+  ],
+  "ungraded": [],
+  "what": "The upper half of a torus (major radius 500, tube radius 0.5) has a vertical cylindrical notch (radius 0.06, height 0.25) at its outer rim on the +X seam. Shell it inward by 0.05 with the flat annular face open. Rotating the notch around Z does not change the volume.",
+  "why_not": []
+}

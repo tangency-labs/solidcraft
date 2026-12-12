@@ -37,6 +37,18 @@ impl<'a> PageSwitch<'a> {
         *selected = index;
         ui.push_id(self.id, |ui| super::segmented(ui, selected, self.labels, self.segments)).inner || before != *selected
     }
+
+    pub(crate) fn show_controls(self, ui: &mut Ui, selected: &mut usize, mut observe: impl FnMut(&egui::Response)) -> bool {
+        let scope = ui.make_persistent_id(self.id);
+        let count = self.labels.len();
+        let changed = self.show(ui, selected);
+        for index in 0..count {
+            if let Some(r) = ui.ctx().read_response(scope.with(("segment", index))) {
+                observe(&r);
+            }
+        }
+        changed
+    }
 }
 
 pub(super) fn selected_index(index: usize, count: usize) -> Option<usize> {
@@ -92,8 +104,13 @@ pub(super) fn highlight(ui: &Ui, track: egui::Rect, target: egui::Rect, reduced:
         .shrink2(vec2(0.0, t.space_2));
     solidcraft_ui_registry::publish_rect("page_switch:highlight", pill);
     egui::Shape::Vec(vec![
-        egui::Shape::rect_filled(pill, t.control_radius, if solidcraft_theme::is_dark() { t.nav_hover } else { t.control_fill }),
-        egui::Shape::rect_stroke(pill, t.control_radius, t.container_border(t.dialog_border), egui::StrokeKind::Inside),
+        egui::Shape::rect_filled(pill, t.control_radius, t.selected_bg),
+        egui::Shape::rect_stroke(
+            pill,
+            t.control_radius,
+            egui::Stroke::new(t.control_border_stroke(t.form_primary).width, t.form_primary),
+            egui::StrokeKind::Inside,
+        ),
     ])
 }
 

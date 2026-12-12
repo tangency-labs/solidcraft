@@ -2,8 +2,7 @@
   "order": 160,
   "provenance": "Original SolidCraft mapping of Nord (MIT palette)",
   "base": "dark",
-  "accepts_accent": true,
-  "colors": {
+    "colors": {
     "accent": "#88c0d0",
     "accent_soft": "#35495b",
     "agent_busy": "#88c0d0",
@@ -164,6 +163,7 @@
     "sheet_soft": "#3a444f",
     "sketch": "#5e81ac",
     "sketch_accent": "#a5c08e",
+    "sketch_group": "#d3f0bc",
     "sketch_centerline": "#ebcb8b",
     "sketch_construction": "#ebcb8b",
     "sketch_fixed": "#eceff4",

@@ -9,17 +9,18 @@
 //! camera takes (`navigation::device_camera`), so calibration, reassigned axes, invert, speed and
 //! the zoom direction all show. Pan and zoom are held so the boat never leaves its box.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::sync::OnceLock;
 
+use cad_values::Vec3;
 use egui::{Pos2, Rect, pos2};
-use solidcore_record::Vec3;
 use solidcraft_viewport::Camera;
 
 use crate::space_mouse::DeviceMotion;
 use solidcraft_theme::Tokens;
 
-const DATA: &[u8] = include_bytes!("../../../assets/models/test_boat.bin");
+const DATA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/models/test_boat.bin"));
 
 /// The model: triangles in millimetres about its centre. Each vertex has its own normal (smooth
 /// where the surface is, split at creases); each triangle has the face normal and centre that the
@@ -126,7 +127,7 @@ pub(crate) fn step(
     let shorter = aspect.min(1.0);
     cam.distance = cam.distance.clamp(radius * NEAREST / shorter.max(0.2), radius * FARTHEST);
     // Pan so the boat's centre stays where the whole boat is still inside: within the box less its radius.
-    let half = cam.distance * (FOV / 2.0).tan();
+    let half = cam.distance * (FOV / 2.0).det_tan();
     let room = (half * aspect.min(1.0) - radius).max(0.0);
     let off = cam.target.len();
     if off > room && off > 0.0 {
