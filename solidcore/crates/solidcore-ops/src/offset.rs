@@ -1301,7 +1301,7 @@ pub fn draft_with(
         // the tangent blends on the drafted faces follow them: taken off, the faces drafted,
         // put back (the kernel's face move whose blends follow; with none, the local operation)
         let mut exec = OffsetFacesExecutive::new();
-        if let Err(e) = exec.move_onto(k, b, &picked, surfaces) {
+        if let Err(e) = exec.move_draft_onto(k, b, &picked, surfaces) {
             if let Some(refused) = faces_move_refused(&exec) {
                 return Ok(Err(refused));
             }
