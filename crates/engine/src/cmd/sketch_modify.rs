@@ -3937,8 +3937,6 @@ fn spent_line_support(sk: &mut Sketch, line: usize, cmd: &str) -> Result<usize> 
     Ok(support)
 }
 
-/// Round one corner (`point` or `a`, `b`) with an arc of radius `r` tangent to both curves:
-/// the arc, the tangent constraints and what became of the corner point.
 /// Open a closed side at the chosen crossing, retaining its id and centre.
 /// Separate end points let the rounder move just the end at the corner.
 fn open_circle_corner(sk: &mut Sketch, p: &Value, far_end: bool, cmd: &str) -> Result<Option<(usize, bool)>> {
@@ -3976,6 +3974,8 @@ fn open_circle_corner(sk: &mut Sketch, p: &Value, far_end: bool, cmd: &str) -> R
     Ok(Some((circle, ccw)))
 }
 
+/// Round one corner (`point` or `a`, `b`) with an arc of radius `r` tangent to both curves:
+/// the arc, the tangent constraints and what became of the corner point.
 fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, far_end: bool, cmd: &str) -> Result<(usize, Vec<String>, CornerKept)> {
     // Nested so this direction test stays on `fillet_corner`'s existing geometry site.
     fn end_direction(sk: &Sketch, curve: usize, at: usize) -> Option<Vec2> {
