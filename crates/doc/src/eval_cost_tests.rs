@@ -4098,6 +4098,7 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
         ease_out: None,
         face_as_drawn: false,
         half_turn_flanks: false,
+        drilled_then_sized: false,
         to: None,
         to_ref: None,
         references: Vec::new(),
@@ -4716,6 +4717,7 @@ fn a_tap_marking_searches_only_the_bodies_near_it() {
         ease_out: None,
         face_as_drawn: false,
         half_turn_flanks: false,
+        drilled_then_sized: false,
         to: None,
         to_ref: None,
         references: Vec::new(),
@@ -4872,6 +4874,7 @@ fn a_tapped_hole_reads_the_bodies_along_its_drill_line() {
         ease_out: None,
         face_as_drawn: false,
         half_turn_flanks: false,
+        drilled_then_sized: false,
         to: None,
         to_ref: None,
         references: Vec::new(),
@@ -5975,7 +5978,7 @@ fn a_shortened_run_on_checks_its_first_piece() {
     assert!((reach.top - 0.125).abs() < 1e-6);
     assert_eq!(reach.above.len(), 1);
     let work = counted(|| {
-        let tools = super::hole_tools_reaching(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, &reach).unwrap();
+        let tools = super::hole_tools_reaching(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, &reach, None).unwrap();
         let volume = kernel::measure(&tools[0].0.body).unwrap().volume;
         let expected = std::f64::consts::PI * 1.5_f64.det_powi(2) * (2.0 + reach.top);
         assert!((volume - expected).abs() < 1e-6, "{volume}");
@@ -10979,6 +10982,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 position_in_component: false,
                 face_as_drawn: false,
                 half_turn_flanks: false,
+                drilled_then_sized: false,
                 far: None,
             },
             Some("ArmHole"),
@@ -13004,6 +13008,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     position_in_component: false,
                     face_as_drawn: false,
                     half_turn_flanks: false,
+                    drilled_then_sized: false,
                     far: None,
                 },
                 Some("Hole1"),

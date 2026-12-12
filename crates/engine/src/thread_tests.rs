@@ -639,6 +639,87 @@ fn a_modelled_tapped_hole_sets_its_wall_to_the_threads_minor_diameter() {
     }
 }
 
+/// #28931: tapped holes whose axes cross, each with a modelled M4 thread, are all threaded, a
+/// pattern copy among them. A modelled tapped hole is drilled at the size its thread sets its wall
+/// to, M4's basic minor diameter D1 = 4 - 1.082532 x 0.7 mm (ISO 724), with its drill point left
+/// where the 3.3 mm tap drill's is: the hole drilled at 3.3 mm with its wall then moved to D1. That
+/// move was refused where the wall came to the radius of the hole it crosses. So each hole is the
+/// one drilled at D1 with its shoulder lower by the length over which the 118° point narrows from
+/// 1.65 mm to D1 / 2, (1.65 - D1 / 2) / tan 59°: the block is the same design drilled at D1 less a
+/// cylinder of radius D1 / 2 that long at each of the three holes' bottoms, all in the material.
+#[test]
+fn tapped_holes_whose_axes_cross_are_all_threaded() {
+    let minor = 4.0 - 1.082532 * 0.7;
+    let build = |diameter: Option<f64>| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 20, "body_name": "Block"}));
+        let hole = |position: [f64; 3], direction: [f64; 3], depth: f64, thread_depth: f64, name: &str| {
+            let mut h = json!({"position": position, "direction": direction, "thread": "M4", "depth": depth, "thread_depth": thread_depth,
+                "modeled": true, "type": "drilled", "name": name});
+            if let Some(d) = diameter {
+                h["diameter"] = json!(d);
+            }
+            h
+        };
+        // Along x at z = 11.5, from x = 40 to 15; down at x = 30 from z = 20 to 8.5, and its copy at
+        // x = 20: both cross the first, their axes meeting it.
+        run(&mut s, "solid.hole", hole([40.0, 10.0, 11.5], [-1.0, 0.0, 0.0], 25.0, 22.0, "Across"));
+        run(&mut s, "solid.hole", hole([30.0, 10.0, 20.0], [0.0, 0.0, -1.0], 11.5, 8.0, "Down"));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Down"], "dir1": [-1, 0, 0], "count1": 2, "spacing1": 10, "name": "Row"}));
+        let problems: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().or(r.warning.as_ref()).cloned()).collect();
+        assert!(problems.is_empty(), "drilled at {diameter:?}: {problems:?}");
+        let state = s.model.state();
+        assert!(state.body("Block").unwrap().body.validity().is_empty(), "drilled at {diameter:?}");
+        // The two holes' threads, and the copy's.
+        let threaded: Vec<usize> = state.modelled_threads.values().map(Vec::len).collect();
+        assert!(threaded.len() == 3 && threaded.iter().all(|&n| n > 0), "drilled at {diameter:?}: {threaded:?}");
+        drop(state);
+        exact_volume(&s, "Block")
+    };
+    let (tapped, at_minor) = (build(None), build(Some(minor)));
+    let shoulder = (1.65 - minor / 2.0) / (59.0_f64).to_radians().det_tan();
+    let want = at_minor - 3.0 * PI * (minor / 2.0) * (minor / 2.0) * shoulder;
+    assert!((tapped - want).abs() <= 1e-7 * want, "{tapped} mm3, not {want} ({at_minor} less three hole bottoms)");
+}
+
+/// A modelled tapped hole of a design saved before such holes were drilled at their thread's size
+/// is marked `drilled_then_sized` by the format note: it is drilled at its tap drill and its wall
+/// then set to size, as it was made, and an edit keeps the mark. An M6 drilled 12 mm deep and
+/// threaded its full length: its thread, planned on the drilled wall, ends where that wall meets
+/// the drill point, higher than the wall at size meets it, so the older hole removes a little less
+/// material than one made now. Threaded 8 mm of the 12, neither reaches the point, and the two are
+/// the same solid.
+#[test]
+fn a_tapped_hole_of_an_older_design_is_drilled_as_it_was_made_through_an_edit() {
+    let block = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    };
+    let params = json!({"position": [20, 15, 20], "direction": [0, 0, -1], "thread": "M6", "depth": 12, "type": "drilled", "modeled": true});
+    let mut s = Session::default();
+    block(&mut s);
+    let hole = run(&mut s, "solid.hole", params.clone())["feature"].as_u64().unwrap();
+    let new = exact_volume(&s, "Block");
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    assert!(saved["features"].as_array().unwrap().iter().all(|f| f.get("drilled_then_sized").is_none()), "a hole made now has no mark");
+    crate::format_test_util::saved_without(&mut saved, "hole-tapped-drilled-at-size");
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let marked = |s: &Session| matches!(s.doc.feature(hole).unwrap().kind, solidcraft_doc::FeatureKind::Hole { drilled_then_sized: true, .. });
+    assert!(marked(&old));
+    let older = exact_volume(&old, "Block");
+    assert!(older > new && older - new < 0.5, "{older} mm3 as it was made, {new} mm3 made now");
+    run(&mut old, "timeline.edit", json!({"feature": hole, "set": {"thread_depth": "10"}}));
+    assert!(marked(&old), "timeline.edit keeps the mark");
+    let mut short = params;
+    short["thread_depth"] = json!(8);
+    run(&mut old, "timeline.redefine", json!({"feature": hole, "command": "solid.hole", "params": short.clone()}));
+    assert!(marked(&old), "timeline.redefine keeps the mark");
+    let mut now = Session::default();
+    block(&mut now);
+    run(&mut now, "solid.hole", short);
+    let (older, new) = (exact_volume(&old, "Block"), exact_volume(&now, "Block"));
+    assert!((older - new).abs() <= 1e-9 * new, "threaded 8 mm: {older} mm3 as it was made, {new} mm3 made now");
+}
+
 /// A modelled tapped hole's groove is cut with continuous flanks, as a Thread feature cuts one:
 /// the flank is one face along the whole thread, not one per half turn. An M8 tapped through a
 /// 20 mm plate has the faces, and the volume, of the same thread cut by the Thread command in a
