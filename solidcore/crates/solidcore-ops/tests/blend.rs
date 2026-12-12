@@ -14517,6 +14517,77 @@ fn tight_corner_filleted_parts_shell_in_both_directions() {
     );
 }
 
+/// A 70 x 50 x 30 box with its four upright edges rounded curvature-continuous (G2, 11) and
+/// shelled inward 1, 2 and 3, open at the top, is the wall each time (solidcore#3589: at 2 the
+/// shell gave the inner offset block, 83057, with no error). The two sides of each round's
+/// section were extended one after the other for the offset, and the second side's bound grew
+/// from the first's, not from the round's own, so the offset's box was 1.4e10 wide and the
+/// region test's ray, fired from past it, found no edge to aim at and left the offset solid
+/// inside out.
+///
+/// The wall is closed form in the inward distance d below the rounds' least radius of
+/// curvature: the faces but the top, area A, swept inward d, less half of d² per unit of mean
+/// curvature on the rounds (each turns a quarter over the height 30: 30 pi in all), less the
+/// d by d overlap along the bottom face's rim (its perimeter P, square edges), plus the d³ pi
+/// that overlap counts twice where the rim follows the rounds (a quarter turn each):
+/// `W = d A - 30 pi d² - P d² + pi d³`.
+#[test]
+fn a_box_with_curvature_continuous_upright_edges_shells_to_its_wall() {
+    all_fixes();
+    let make = || {
+        let part = make_box([0.0; 3], [70.0, 50.0, 30.0]).unwrap();
+        let uprights: Vec<usize> = [
+            [70.0, 0.0, 15.0],
+            [70.0, 50.0, 15.0],
+            [0.0, 50.0, 15.0],
+            [0.0, 0.0, 15.0],
+        ]
+        .iter()
+        .map(|&p| edge_at(&part, p))
+        .collect();
+        blend(
+            &part,
+            Blend::Curvature,
+            &uprights,
+            &[11.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        part
+    };
+    let part = make();
+    let (_, order) = part.to_record().unwrap();
+    let top = part
+        .face_at(&order, [35.0, 25.0, 30.0], 1e-6)
+        .unwrap()
+        .unwrap();
+    let open_area = part.area(1e-12).unwrap() - part.face_area(&order, top, 1e-12).unwrap();
+    let rim: f64 = (0..order.edges.len())
+        .filter(|&e| part.edge_middle(&order, e).unwrap()[2].abs() < 1e-9)
+        .map(|e| part.edge_length(&order, e, 1e-12).unwrap())
+        .sum();
+    for d in [1.0_f64, 2.0, 3.0] {
+        let part = make();
+        let (_, order) = part.to_record().unwrap();
+        let top = part
+            .face_at(&order, [35.0, 25.0, 30.0], 1e-6)
+            .unwrap()
+            .unwrap();
+        solidcore_ops::shell(&part, &order, &[top], -d)
+            .unwrap_or_else(|e| panic!("wall {d}: shell failed: {e}"));
+        part.check_solid().unwrap();
+        let report = part.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "wall {d}: {report}");
+        let wall = part.volume(1e-10).unwrap();
+        let expected = d * open_area - 30.0 * PI * d * d - rim * d * d + PI * d * d * d;
+        assert!(
+            rel(wall, expected) < 1e-7,
+            "wall {d}: volume {wall}, the closed form {expected}"
+        );
+    }
+}
+
 /// #17346 (`TestFillet01` at `R = 4` and `R = 5`) and convex rounded box (`R = 5`): verifies
 /// closed-form volumes to `1e-9` and G1 seam continuity across every edge bordering a
 /// `TightCorner` face using `continuity_report`.
@@ -18836,6 +18907,133 @@ fn two_distance_fillet_of_a_cylinder_rim_revolves_the_conic() {
     edge_at(&body, [0.0, radius, height - b]);
 }
 
+/// #15243: the base rim of a cone takes a two-distance fillet, as a cylinder's rim does, for a
+/// narrowing cone (an acute wedge of 71.6°) and a widening one (108.4°). Before the change the
+/// exact path refused every cone ("the selected edge does not admit an exact conic blend").
+///
+/// The expected volume comes from the section alone. A cone is straight in the meridian, so the
+/// removed region lies in a wedge of angle `w` between the base and the cone's side. With equal
+/// setbacks `d` the blend is the circular fillet of radius `d tan(w/2)` (the command's volumes
+/// agree to 1e-12); with setbacks `a` and `b` it is that arc's image under the affine map that
+/// stretches the two sides by `a` and `b`. The region is integrated by Green's theorem over a
+/// finely sampled arc, and Pappus turns its first moment about the axis into the removed volume.
+#[test]
+fn two_distance_fillet_of_a_cone_rim_revolves_the_conic() {
+    all_fixes();
+    let (radius, height, a, b) = (10.0, 15.0, 2.0, 1.0);
+    for top in [5.0, 15.0] {
+        let body = make_cone([0.0; 3], radius, top, height).unwrap();
+        let edge = edge_at(&body, [0.0, radius, 0.0]);
+        fillet_two_distances(&body, &[edge], [a, b], false).unwrap();
+        let side = (top - radius, height);
+        let length = side.0.hypot(side.1);
+        let (u1, u2) = ((-1.0, 0.0), (side.0 / length, side.1 / length));
+        let wedge = (u1.0 * u2.0 + u1.1 * u2.1).acos();
+        // The unit-setback arc: tangent to both sides at distance 1, centre inside the wedge.
+        let r = (wedge / 2.0).tan();
+        let centre = (radius + u1.0, r);
+        let start = (radius + u1.0 - centre.0, -centre.1);
+        let end = (radius + u2.0 - centre.0, u2.1 - centre.1);
+        let (t0, mut t1) = (start.1.atan2(start.0), end.1.atan2(end.0));
+        while t1 < t0 {
+            t1 += 2.0 * PI;
+        }
+        if t1 - t0 > PI {
+            t1 -= 2.0 * PI;
+        }
+        let det_basis = u1.0 * u2.1 - u1.1 * u2.0;
+        // The first distance runs along the cone's side and the second along the base (the
+        // order of the edge's faces); the new edges' positions below confirm it.
+        let (on_base, on_side) = (b, a);
+        let mut boundary = vec![(radius, 0.0), (radius - on_base, 0.0)];
+        let samples = 20_000;
+        for i in 0..=samples {
+            let t = t0 + (t1 - t0) * f64::from(i) / f64::from(samples);
+            let (x, z) = (centre.0 + r * t.cos() - radius, centre.1 + r * t.sin());
+            // In the basis of the sides, then stretched by the two setbacks.
+            let s1 = (x * u2.1 - z * u2.0) / det_basis;
+            let s2 = (u1.0 * z - u1.1 * x) / det_basis;
+            boundary.push((
+                radius + on_base * s1 * u1.0 + on_side * s2 * u2.0,
+                on_base * s1 * u1.1 + on_side * s2 * u2.1,
+            ));
+        }
+        let mut moment = 0.0;
+        for (i, p) in boundary.iter().enumerate() {
+            let q = boundary[(i + 1) % boundary.len()];
+            // ∮ x²/2 dz over the boundary is the first moment ∫ x dA about the axis.
+            moment += (p.0 * p.0 + p.0 * q.0 + q.0 * q.0) / 6.0 * (q.1 - p.1);
+        }
+        let cone = PI * height / 3.0 * (radius * radius + radius * top + top * top);
+        let volume = cone - 2.0 * PI * moment.abs();
+        let got = body.volume(1e-10).unwrap();
+        eprintln!("cone rim, top {top}: volume {got:.9} mm³, expected {volume:.9}");
+        assert!((got - volume).abs() < 1e-4, "top {top}: {got} vs {volume}");
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        edge_at(&body, [0.0, radius - on_base, 0.0]);
+        edge_at(&body, [0.0, radius + on_side * u2.0, on_side * u2.1]);
+    }
+}
+
+/// #15243 review: a two-distance (conic) fillet's face carries no stored blend definition yet,
+/// on a cylinder's rim (as on `main`) and on a cone's (new here): the kernel's exact rounds
+/// (`ExactRound`) hold a circular section or a chamfer's chord, and none holds a conic's weight.
+/// This records that omission for its follow-up, #30689, so the face is known to be a bare
+/// exact surface rather than an accident: each rim's fillet adds exactly one face that is none
+/// of the supports' kinds, and that face has no definition. The blend definition ledger lists
+/// the kind (`exact-round`) with #30689, as the blend rule asks of a face without one. A conic
+/// class of `ExactRound` would make this test fail, and then it changes to assert the definition
+/// and the ledger entry goes.
+#[test]
+fn two_distance_fillet_faces_are_exact_without_a_stored_definition_yet() {
+    all_fixes();
+    let rims: [(&str, Body, f64); 3] = [
+        (
+            "cylinder rim",
+            make_cylinder([0.0; 3], 11.0, 17.0).unwrap(),
+            11.0,
+        ),
+        (
+            "narrowing cone rim",
+            make_cone([0.0; 3], 10.0, 5.0, 15.0).unwrap(),
+            10.0,
+        ),
+        (
+            "widening cone rim",
+            make_cone([0.0; 3], 10.0, 15.0, 15.0).unwrap(),
+            10.0,
+        ),
+    ];
+    for (name, body, radius) in rims {
+        let edge = edge_at(&body, [0.0, radius, 0.0]);
+        fillet_two_distances(&body, &[edge], [2.0, 1.0], false)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let (_, made) = kernel_copy(&body);
+        let blends: Vec<(&'static str, bool)> = made
+            .face_list()
+            .iter()
+            .map(|&f| made.face(f).unwrap().surface.as_ref().unwrap())
+            .filter(|s| !matches!(s.kind(), SurfaceKind::Plane(_) | SurfaceKind::Cone(_)))
+            .map(|s| (surface_kind_name(s), s.procedural_blend().is_some()))
+            .collect();
+        eprintln!("{name}: blend faces {blends:?}");
+        assert_eq!(blends.len(), 1, "{name}: one fillet face, {blends:?}");
+        assert!(
+            blends.iter().all(|(_, defined)| !defined),
+            "{name}: the conic face has no stored definition yet, {blends:?}"
+        );
+    }
+    let ledger = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore/tests/data/blend_definition_ledger/exact-round.md"
+    );
+    let entry = std::fs::read_to_string(ledger).unwrap();
+    assert!(
+        entry.contains("#30689") && entry.contains("conic"),
+        "the ledger names the omission and its follow-up: {entry}"
+    );
+}
+
 /// Direct sequential filleting of `[vertical edge, convex mitre seam]` at radius `R <= r` on a
 /// right-kite prism whose apex `(0, 0)` has interior wedge angle `2 * theta` (`30°`, `45°`,
 /// `60°`, `90°`, `120°`, legs of length `L = 40` ending square at `B` and `C`, height `H = 10`,
@@ -21879,6 +22077,116 @@ fn chamfer_rim_crossing_flat_face_and_rounds_keeps_full_width() {
         assert!(
             (3.7..4.2).contains(&ratio_1) && (3.7..4.2).contains(&ratio_2),
             "all_on={all_on}: unexpected quadratic ratios {ratio_1:.4}, {ratio_2:.4} from {removed_by_d:?}"
+        );
+    }
+}
+
+/// #30530: a mirror-symmetric plate + triangular web rounded on every straight edge at 0.9
+/// must produce mirror-symmetric corner patches and slanted rounds regardless of an 8e-15 mm
+/// closing gap in the web's sketch profile (both with all opt-in fixes on and with none).
+#[test]
+fn mirror_symmetric_web_corner_patches_stay_symmetric() {
+    use solidcore_ops::blend::{blend_ordered, BlendOptions};
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::datum::edge_line;
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+
+    let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+    let mut volumes = Vec::new();
+    for all_on in [true, false] {
+        if all_on {
+            solidcore_ops::session::set_thread_fixes(
+                solidcore::kernel::UpstreamFixes::NAMES.iter().copied(),
+            )
+            .unwrap();
+        } else {
+            solidcore_ops::session::set_thread_fixes(std::iter::empty::<&str>()).unwrap();
+        }
+        for nudged in [false, true] {
+            let plate = make_box([-44.0, -15.0, 0.0], [88.0, 30.0, 6.0]).unwrap();
+            let (a, b, c) = ([-4.0, -12.0, 6.0], [-4.0, 12.0, 6.0], [-4.0, 12.0, 54.0]);
+            let end = if nudged {
+                [-4.0, -12.000000000000004, 5.999999999999993]
+            } else {
+                a
+            };
+            let profile = [line(c, end), line(a, b), line(b, c)];
+            let web = extrude(
+                &profile,
+                [1.0, 0.0, 0.0],
+                8.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap();
+            let body = boolean(plate, web, BooleanOp::Union).unwrap().unwrap();
+            let (record, order) = body.to_record().unwrap();
+            let lines: Vec<usize> = (0..record.edges.len())
+                .filter(|&i| edge_line(&record, i).is_ok())
+                .collect();
+            blend_ordered(
+                &body,
+                &order,
+                Blend::Round,
+                &lines,
+                &[0.9],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            )
+            .unwrap();
+            let check = body.check(CheckLevel::All).unwrap();
+            assert!(
+                check.is_valid(),
+                "all_on={all_on} nudged={nudged}: {}",
+                check.text
+            );
+            let vol = body.volume(1e-9).unwrap();
+            volumes.push((all_on, nudged, vol));
+            let (record, order) = body.to_record().unwrap();
+            let mut patches = Vec::new();
+            let mut rounds = Vec::new();
+            for i in 0..record.faces.len() {
+                let f = body.face_centroid(&order, i, 1e-9).unwrap();
+                let [x, y, z] = f.centroid;
+                if x.abs() > 3.0 && x.abs() < 6.0 && y < 0.0 && z > 5.9 && z < 30.0 {
+                    if z < 10.0 {
+                        patches.push((f.centroid, f.area));
+                    } else {
+                        rounds.push((f.centroid, f.area));
+                    }
+                }
+            }
+            assert_eq!(patches.len(), 2, "expected 2 corner patches");
+            assert_eq!(rounds.len(), 2, "expected 2 slanted rounds");
+            assert!(
+                (patches[0].1 - patches[1].1).abs() < 1e-4,
+                "all_on={all_on} nudged={nudged}: asymmetric corner patches {patches:?}"
+            );
+            assert!(
+                (patches[0].0[0] + patches[1].0[0]).abs() < 1e-4
+                    && (patches[0].0[1] - patches[1].0[1]).abs() < 1e-4
+                    && (patches[0].0[2] - patches[1].0[2]).abs() < 1e-4,
+                "all_on={all_on} nudged={nudged}: asymmetric patch centroids {patches:?}"
+            );
+            assert!(
+                (rounds[0].1 - rounds[1].1).abs() < 1e-4,
+                "all_on={all_on} nudged={nudged}: asymmetric slanted rounds {rounds:?}"
+            );
+            assert!(
+                (rounds[0].0[0] + rounds[1].0[0]).abs() < 1e-4
+                    && (rounds[0].0[1] - rounds[1].0[1]).abs() < 1e-4
+                    && (rounds[0].0[2] - rounds[1].0[2]).abs() < 1e-4,
+                "all_on={all_on} nudged={nudged}: asymmetric round centroids {rounds:?}"
+            );
+        }
+    }
+    let v0 = volumes[0].2;
+    for &(all_on, nudged, v) in &volumes {
+        assert!(
+            (v - v0).abs() < 1e-4,
+            "volume mismatch all_on={all_on} nudged={nudged}: {v} vs {v0}"
         );
     }
 }
