@@ -1078,13 +1078,14 @@ fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn complete(s: &mut Session, p: &Value) -> Result<Value> {
-    reply("parameters.complete", completions(&completion_rows(s), str_(p, "prefix").unwrap_or("")))
+    let prefix = str_(p, "prefix").unwrap_or("");
+    let rows = completion_rows(s);
+    let result =
+        if bool_(p, "include_groups") == Some(true) { matching(&rows, prefix, &namespace_prefixes(s), false) } else { completions(&rows, prefix) };
+    reply("parameters.complete", result)
 }
 
-/// What `parameters.complete` answers for each of `prefixes`, with the design's parameters listed
-/// once for them all. The expression boxes ask for every name and then for each unit's first
-/// letter: listing the parameters for each of those fourteen prefixes took 140 ms on a design of
-/// thousands of features, on the frame a feature window opened.
+/// Batch equivalent of the legacy command, listing the parameters only once.
 pub fn parameter_completions(s: &Session, prefixes: &[String]) -> Vec<Value> {
     let rows = completion_rows(s);
     prefixes.iter().filter_map(|prefix| reply("parameters.complete", completions(&rows, prefix)).ok()).collect()
@@ -1098,22 +1099,71 @@ fn completion_rows(s: &Session) -> Vec<solidcraft_doc::ParamRow> {
 
 /// What `parameters.complete` answers for `text` (the text before the cursor).
 fn completions(all: &[solidcraft_doc::ParamRow], text: &str) -> ExprCompletions {
-    // The identifier being typed: trailing letters, digits and underscores.
-    let word: String = text.chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<Vec<_>>().into_iter().rev().collect();
+    matching(all, text, &[], false)
+}
+
+/// Only expression namespaces have insertable prefixes. Each includes its final dot.
+fn namespace_prefixes(s: &Session) -> Vec<String> {
+    s.doc
+        .user_parameter_groups
+        .tree()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(group, ..)| group.namespace)
+        .map(|(_, path, _)| format!("{path}."))
+        .collect()
+}
+
+/// Cache the full catalogue once per document revision. The public command's
+/// 200-row limit must not prevent typing a more specific prefix in a large design.
+pub fn completion_catalog(s: &Session) -> Vec<Completion> {
+    matching(&completion_rows(s), "", &namespace_prefixes(s), true).suggestions
+}
+
+/// Trailing expression token before the caret, measured in the original text.
+pub fn completion_word(text: &str) -> &str {
+    text.rsplit(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.')).next().unwrap_or_default()
+}
+
+/// A scoped query only visits immediate children. At the root a partial
+/// name also searches across namespaces. Prefer prefixes, then substrings,
+/// then the starts of successive words (#11978).
+pub fn completion_rank(name: &str, word: &str) -> Option<u8> {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    let (candidate, query) = if let Some((parent, query)) = word.rsplit_once('.') {
+        let (scope, leaf) = name.rsplit_once('.')?;
+        if scope != parent || parent.is_empty() {
+            return None;
+        }
+        (leaf, query)
+    } else {
+        (name, word)
+    };
+    if query.is_empty() {
+        return Some(0);
+    }
+    let lower = query.to_ascii_lowercase();
+    let candidate_lower = candidate.to_ascii_lowercase();
+    if candidate_lower.starts_with(&lower) {
+        Some(0)
+    } else if candidate_lower.contains(&lower) {
+        Some(1)
+    } else {
+        solidcraft_doc::name_words_match(candidate, query).then_some(2)
+    }
+}
+
+fn matching(all: &[solidcraft_doc::ParamRow], text: &str, groups: &[String], catalog: bool) -> ExprCompletions {
+    let word = completion_word(text).to_owned();
     let lower = word.to_ascii_lowercase();
     let starts = |n: &str| word.is_empty() || n.to_ascii_lowercase().starts_with(&lower);
-    // A parameter matches wherever the word appears in its name (`side` finds
-    // `cab_side_thickness`, #2757) or by the starts of its words in order (`toodia` finds
-    // `tooth_outward_flange_diameter`, #11978); functions, constants and units match from the
-    // start.
-    let contains = |n: &str| word.is_empty() || n.to_ascii_lowercase().contains(&lower);
-    let within = |n: &str| contains(n) || solidcraft_doc::name_words_match(n, &word);
-    let mut out: Vec<Completion> = Vec::new();
-    let mut rows: Vec<&solidcraft_doc::ParamRow> = all.iter().filter(|r| within(&r.name)).collect();
-    // Names that start with the word, then names that contain it, then names matched only by
-    // the starts of their words; within each, favourites, then user parameters, then the others.
-    rows.sort_by_key(|r| (!starts(&r.name), !contains(&r.name), !r.favorite, r.source != "user"));
-    for r in rows.into_iter().take(200) {
+    let mut out = Vec::new();
+    for path in groups.iter().filter(|p| completion_rank(p, &word).is_some()) {
+        out.push(Completion { text: path.clone(), kind: CompletionKind::Group, detail: String::new() });
+    }
+    let mut rows: Vec<_> = all.iter().filter_map(|r| completion_rank(&r.name, &word).map(|rank| (rank, r))).collect();
+    rows.sort_by_key(|(rank, r)| (*rank, !r.favorite, r.source != "user"));
+    for (_, r) in rows.into_iter().take(if catalog { usize::MAX } else { 200 }) {
         // The completion shows the parameter's own unit, so it reads `display_value`; a text
         // parameter shows its words, quoted (#29737), not a number it has none of.
         let v = match &r.text {
@@ -1139,7 +1189,7 @@ fn completions(all: &[solidcraft_doc::ParamRow], text: &str) -> ExprCompletions 
         out.push(Completion { text: "pi".into(), kind: CompletionKind::Constant, detail: "3.14159…".into() });
     }
     for (u, k, _) in expr::UNITS {
-        if !word.is_empty() && starts(u) {
+        if (catalog || !word.is_empty()) && starts(u) {
             out.push(Completion { text: u.to_string(), kind: CompletionKind::Unit, detail: EvalKind::from(*k).word().to_string() });
         }
     }

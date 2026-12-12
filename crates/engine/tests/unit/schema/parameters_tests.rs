@@ -28,7 +28,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ParamExportParams>(), &["format", "include_model", "path"]);
     assert_keys(input_schema_for::<ParamImportParams>(), &["path", "text"]);
     assert_keys(input_schema_for::<ExprEvaluateParams>(), &["expression", "kind", "unit"]);
-    assert_keys(input_schema_for::<ExprCompleteParams>(), &["prefix"]);
+    assert_keys(input_schema_for::<ExprCompleteParams>(), &["include_groups", "prefix"]);
 }
 
 /// The calls fail on a design without parameters, with the handlers' messages or the
@@ -336,7 +336,16 @@ fn the_new_schemas_take_what_the_handlers_read() {
             (json!({"path": 1}), false),
         ],
     );
-    takes(input_schema_for::<ExprCompleteParams>(), &[(json!({}), true), (json!({"prefix": "si"}), true), (json!({"prefix": 1}), false)]);
+    takes(
+        input_schema_for::<ExprCompleteParams>(),
+        &[
+            (json!({}), true),
+            (json!({"prefix": "si"}), true),
+            (json!({"prefix": 1}), false),
+            (json!({"include_groups":true}), true),
+            (json!({"include_groups":1}), false),
+        ],
+    );
     // `conforms` doesn't read nested `anyOf` inside a branch's `properties`; the forms are pinned.
     let change = input_schema_for::<ParamChangeParams>();
     assert_eq!(
@@ -540,6 +549,31 @@ fn a_switched_feature_serializes_as_the_schema_says() {
         json!({"changed": {"W": 1.0}, "recomputed": 2, "restored": 0, "errors": [], "switched": [{"feature": 3, "name": "Hole", "suppressed": true}]})
     );
     matches(output_schema_for::<ParamChanged>(), "parameters.change", &reply);
+}
+
+#[test]
+fn parameter_group_completion_is_opt_in_and_scoped() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|why| panic!("{id} {p}: {why}"));
+    let root = run("parameters.group.create", json!({"name":"servo","namespace":true}));
+    run("parameters.group.create", json!({"name":"mount","parent":root["group"]["id"]}));
+    run("parameters.add", json!({"name":"servo.mount.tooth_outward_diameter","expression":"5 mm"}));
+    run("parameters.add", json!({"name":"servo.width","expression":"25 mm"}));
+    let legacy = run("parameters.complete", json!({"prefix":"ser"}));
+    assert!(legacy["suggestions"].as_array().unwrap().iter().all(|s| s["kind"] != "group"));
+    let list = run("parameters.complete", json!({"prefix":"5 + servo.", "include_groups":true}));
+    matches(output_schema_for::<super::ExprCompletions>(), "parameters.complete", &list);
+    assert_eq!(list["word"], "servo.");
+    assert_eq!(list["suggestions"].as_array().unwrap().len(), 2);
+    assert_eq!(list["suggestions"][0]["kind"], "group");
+    assert_eq!(list["suggestions"][0]["text"], "servo.mount.");
+    assert_eq!(list["suggestions"][1]["text"], "servo.width");
+    let deep = run("parameters.complete", json!({"prefix":"servo.mount.toodia","include_groups":true}));
+    assert_eq!(deep["suggestions"][0]["text"], "servo.mount.tooth_outward_diameter");
+    for bad in ["servo..", "Servo.", "2.5", "missing."] {
+        let v = run("parameters.complete", json!({"prefix":bad,"include_groups":true}));
+        assert_eq!(v["suggestions"], json!([]));
+    }
 }
 
 #[test]

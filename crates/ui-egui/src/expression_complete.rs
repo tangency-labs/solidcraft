@@ -307,6 +307,7 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
         .map(|suggestion| ui_kit::PopupOption {
             text: &suggestion.text,
             kind: match suggestion.kind.as_str() {
+                "group" => tr!("ui.send_copy_folder"),
                 "parameter" => solidcraft_ui_text::tr_label("Parameter"),
                 "function" => tr!("ui.function"),
                 "unit" => solidcraft_ui_text::tr_label("Unit"),
@@ -322,7 +323,15 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
         })
         .collect();
     let list_id = resp.id.with("completions");
-    if let Some(index) = ui_kit::popup_list(
+    let icons: Vec<_> = list
+        .iter()
+        .map(|s| match s.kind.as_str() {
+            "group" => "folder",
+            "parameter" => "params",
+            _ => "",
+        })
+        .collect();
+    if let Some(index) = ui_kit::popup_list_with_icons(
         &ctx,
         list_id,
         resp.rect,
@@ -337,6 +346,7 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
         } else {
             "↑ ↓ choose · Enter applies this value"
         }),
+        &icons,
     ) && pick.is_none()
         && !released_after_press
     {
@@ -347,7 +357,15 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
     let Some(pick) = pick else { return false };
     let chars: Vec<char> = text.chars().collect();
     let before: String = chars.get(..start).map(|s| s.iter().collect()).unwrap_or_default();
-    let after: String = chars.get(cursor.min(chars.len())..).map(|s| s.iter().collect()).unwrap_or_default();
+    // Replace the rest of this same token too, including a stale path
+    // suffix. Never consume the next operator, unit or expression.
+    let mut end = cursor.min(chars.len());
+    if start < end {
+        while chars.get(end).is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.')) {
+            end += 1;
+        }
+    }
+    let after: String = chars.get(end..).map(|s| s.iter().collect()).unwrap_or_default();
     *text = format!("{before}{pick}{after}");
     let mut state = state.unwrap_or_default();
     state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(start + pick.chars().count()))));
@@ -539,6 +557,54 @@ mod tests {
         assert!(e.leaked.is_empty());
         assert_eq!(e.cursor(), e.text.chars().count());
         assert!(e.ctx.memory(|m| m.has_focus(e.id)));
+    }
+
+    #[test]
+    fn namespaces_navigate_and_replace_only_the_token_at_the_caret() {
+        let mut e = Editor::new("width + serOld.width * 2");
+        let root = e.app.run("parameters.group.create", json!({"name":"servo","namespace":true})).unwrap();
+        e.app.run("parameters.group.create", json!({"name":"mounting","parent":root["group"]["id"]})).unwrap();
+        e.app.run("parameters.add", json!({"name":"servo.mounting.hole","expression":"2 mm"})).unwrap();
+        e.app.run("parameters.add", json!({"name":"servo.width","expression":"20 mm"})).unwrap();
+        let mut state = egui::TextEdit::load_state(&e.ctx, e.id).unwrap();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(11))));
+        state.store(&e.ctx, e.id);
+        e.frames(3);
+        assert_eq!(suggestions(&e.ctx, "ser")[0].text, "servo.");
+        e.key(Key::Tab);
+        assert_eq!(e.text, "width + servo. * 2");
+        e.frames(3);
+        assert_eq!(suggestions(&e.ctx, "servo.").iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["servo.mounting.", "servo.width"]);
+        let at = e.ctx.data(|d| d.get_temp::<Popup>(popup_id())).unwrap().rows[0].center();
+        e.frame(vec![egui::Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            e.frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+        }
+        assert_eq!(e.text, "width + servo.mounting. * 2");
+        e.frames(3);
+        e.key(Key::Enter);
+        assert_eq!(e.text, "width + servo.mounting.hole * 2");
+        assert_eq!(e.cursor(), "width + servo.mounting.hole".len());
+        assert!(e.ctx.memory(|m| m.has_focus(e.id)));
+        assert!(suggestions(&e.ctx, "servo..").is_empty());
+        assert!(suggestions(&e.ctx, "missing.").is_empty());
+    }
+
+    #[test]
+    fn completion_search_reaches_beyond_the_first_command_page() {
+        let mut e = Editor::new("zzz");
+        e.app.run("parameters.group.create", json!({"name":"servo","namespace":true})).unwrap();
+        let mut csv = "name,expression\n".to_string();
+        for i in 0..300 {
+            csv.push_str(&format!("part_{i},1 mm\n"));
+        }
+        csv.push_str("servo.zzz_width,20 mm\n");
+        e.app.run("parameters.import", json!({"text":csv})).unwrap();
+        e.frames(3);
+        assert_eq!(suggestions(&e.ctx, "zzz")[0].text, "servo.zzz_width");
+        assert!(suggestions(&e.ctx, "servo.")[0].detail.contains("20"));
+        e.key(Key::Escape);
+        assert!(e.popup().is_none());
     }
 
     /// #3257: a click on a suggestion inserts it, though the press takes the focus from the

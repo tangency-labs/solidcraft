@@ -2045,30 +2045,22 @@ pub fn publish(app: &mut SolveApp, ctx: &egui::Context) {
         usize::from(app.preferences.parameter_list_rows.clamp(*crate::prefs::PARAMETER_LIST_ROWS.start(), *crate::prefs::PARAMETER_LIST_ROWS.end()));
     #[cfg(test)]
     publish_count::record();
-    let mut all: Vec<Suggestion> = Vec::new();
-    // Every name (no prefix), then the units, which are offered only after a letter is typed:
-    // once for each letter a unit starts with.
-    let mut prefixes = vec![String::new()];
-    for (unit, _, _) in expr::UNITS {
-        let first: String = unit.chars().take(1).collect();
-        if !prefixes.contains(&first) {
-            prefixes.push(first);
-        }
-    }
-    // The first of each text is kept: a set, as the list holds up to 200 names a prefix.
+    use solidcraft_engine::schema::parameters::CompletionKind;
     let mut seen = std::collections::HashSet::new();
-    for v in solidcraft_engine::parameter_completions(&app.session, &prefixes) {
-        for s in v["suggestions"].as_array().into_iter().flatten() {
-            let text = s["text"].as_str().unwrap_or_default().to_string();
-            if !text.is_empty() && seen.insert(text.clone()) {
-                all.push(Suggestion {
-                    text,
-                    kind: s["kind"].as_str().unwrap_or_default().into(),
-                    detail: s["detail"].as_str().unwrap_or_default().into(),
-                });
-            }
-        }
-    }
+    let all = solidcraft_engine::cmd::completion_catalog(&app.session)
+        .into_iter()
+        .filter(|s| seen.insert(s.text.clone()))
+        .map(|s| {
+            let kind = match s.kind {
+                CompletionKind::Group => "group",
+                CompletionKind::Parameter => "parameter",
+                CompletionKind::Function => "function",
+                CompletionKind::Constant => "constant",
+                CompletionKind::Unit => "unit",
+            };
+            Suggestion { text: s.text, kind: kind.into(), detail: s.detail }
+        })
+        .collect();
     ctx.data_mut(|d| {
         d.insert_temp(cache_id(), Cache { doc: doc_weak, doc_revision, state: state_weak, all: Arc::new(all), every });
     });
@@ -2076,13 +2068,9 @@ pub fn publish(app: &mut SolveApp, ctx: &egui::Context) {
 
 /// The identifier being typed before `cursor` (chars) and where it starts.
 pub(crate) fn word_before(text: &str, cursor: usize) -> (usize, String) {
-    let chars: Vec<char> = text.chars().collect();
-    let end = cursor.min(chars.len());
-    let mut start = end;
-    while start > 0 && chars.get(start - 1).is_some_and(|c| c.is_alphanumeric() || *c == '_') {
-        start -= 1;
-    }
-    (start, chars.get(start..end).map(|s| s.iter().collect()).unwrap_or_default())
+    let prefix = text.char_indices().nth(cursor).and_then(|(end, _)| text.get(..end)).unwrap_or(text);
+    let word = solidcraft_engine::cmd::completion_word(prefix);
+    (prefix.chars().count() - word.chars().count(), word.to_owned())
 }
 
 /// Suggestions for the word being typed.
@@ -2100,24 +2088,29 @@ pub(crate) fn suggestions_for(ctx: &egui::Context, word: &str, explicit: bool) -
     // offered (passively: see `expression_complete`, #3663), but only those: `in` lists `inner`,
     // not every name with `in` somewhere in it. A typed unit is complete in every sense, so only
     // parameters, functions and constants extend it: `in` does not offer `inch`.
-    let exact = !explicit && all.iter().any(|s| s.text == word);
-    let w = word.to_ascii_lowercase();
-    let offered = |s: &&Suggestion| (explicit || s.text.trim_end_matches('(') != word) && !(exact && s.kind == "unit");
-    let starts = |s: &&Suggestion| s.text.to_ascii_lowercase().starts_with(&w);
-    // A parameter is also offered for a word anywhere in its name (`side` finds
-    // `cab_side_thickness`, #2757), after the names that start with it, and then by the starts
-    // of its words in order (`toodia` finds `tooth_outward_flange_diameter`, #11978). That last
-    // group comes after the others, so it never pushes an earlier match out of the eight.
-    let parameter = |s: &&Suggestion| !exact && s.kind == "parameter" && !starts(s);
-    let within = |s: &&Suggestion| parameter(s) && s.text.to_ascii_lowercase().contains(&w);
-    let words = |s: &&Suggestion| parameter(s) && !within(s) && solidcraft_engine::doc::name_words_match(&s.text, word);
-    all.iter()
-        .filter(|s| starts(s) && offered(s))
-        .chain(all.iter().filter(|s| within(s) && offered(s)))
-        .chain(all.iter().filter(|s| words(s) && offered(s)))
-        .take(8)
-        .cloned()
-        .collect()
+    let exact = !explicit && all.iter().any(|s| s.kind != "group" && s.text == word);
+    let mut buckets: [Vec<&Suggestion>; 3] = Default::default();
+    for s in all.iter() {
+        if (!explicit && s.text.trim_end_matches('(') == word) || (exact && s.kind == "unit") {
+            continue;
+        }
+        let rank = if matches!(s.kind.as_str(), "parameter" | "group") {
+            solidcraft_engine::cmd::completion_rank(&s.text, word)
+        } else {
+            s.text.get(..word.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(word)).then_some(0)
+        };
+        if let Some(rank) = rank
+            && (!exact || rank == 0)
+            && let Some(bucket) = buckets.get_mut(usize::from(rank))
+            && bucket.len() < 8
+        {
+            bucket.push(s);
+            if rank == 0 && bucket.len() == 8 {
+                break;
+            }
+        }
+    }
+    buckets.into_iter().flatten().take(8).cloned().collect()
 }
 
 /// The named parameters, in the order the list offers them (favourites and the design's own
@@ -2125,14 +2118,14 @@ pub(crate) fn suggestions_for(ctx: &egui::Context, word: &str, explicit: bool) -
 /// empty expression box shows (#9246).
 pub(crate) fn every_parameter(ctx: &egui::Context) -> Vec<Suggestion> {
     let Some(cache) = ctx.data(|d| d.get_temp::<Cache>(cache_id())) else { return Vec::new() };
-    cache.all.iter().filter(|s| s.kind == "parameter").take(cache.every).cloned().collect()
+    cache.all.iter().filter(|s| matches!(s.kind.as_str(), "parameter" | "group")).take(cache.every).cloned().collect()
 }
 
 /// Is `word` itself one of the known tokens (a parameter or dimension name, a constant or a
 /// unit)? Such a word is ready to submit as typed; the popup then only offers longer names.
 pub(crate) fn exact_token(ctx: &egui::Context, word: &str) -> bool {
     let all = ctx.data(|d| d.get_temp::<Cache>(cache_id())).map(|c| c.all).unwrap_or_default();
-    all.iter().any(|s| s.text == word)
+    all.iter().any(|s| s.kind != "group" && s.text == word)
 }
 
 /// Is `word` a unit (`mm`, `in`, `deg`, ...)? Checked directly against the static unit table so

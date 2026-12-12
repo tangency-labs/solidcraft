@@ -1283,8 +1283,9 @@ pub enum ExprEvaluatedBody {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExprCompleteParams {
-    /// The text before the cursor; the word being typed is its trailing letters, digits and
-    /// underscores. Default: empty, which lists every parameter, function and constant.
+    /// Include navigable namespace prefixes with a trailing dot. Off by default.
+    pub include_groups: Option<bool>,
+    /// Text before the cursor, including a partial qualified parameter name.
     #[serde(default, deserialize_with = "complete_prefix")]
     pub prefix: Option<String>,
 }
@@ -1297,6 +1298,7 @@ fn complete_prefix<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D:
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CompletionKind {
+    Group,
     Parameter,
     Function,
     Unit,
@@ -1306,7 +1308,7 @@ pub enum CompletionKind {
 /// One suggestion.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct Completion {
-    /// The text to insert: a parameter's name, a function's name and `(`, a constant or a unit.
+    /// A full name, a namespace prefix ending in a dot, a function and `(`, a constant or a unit.
     pub text: String,
     pub kind: CompletionKind,
     /// A parameter's expression and value, a function's signature, or a unit's kind.
