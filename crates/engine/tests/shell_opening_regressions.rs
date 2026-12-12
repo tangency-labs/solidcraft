@@ -56,3 +56,62 @@ fn open_face_flush_with_the_back_keeps_the_wall_past_its_concave_edge() {
 fn open_face_inside_the_footprint_keeps_the_wall_past_its_concave_edge() {
     check(&shelled(15.0, 1.5), shell_volume(15.0, 1.5));
 }
+
+// XZ sketch y points toward -Z. A quarter circle closed along its two radii,
+// revolved through 360 degrees, makes the upper hemisphere (not a full sphere).
+fn revolved_hemisphere() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Section"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [50, 0], "end": [0, -50], "through": [30, -40]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -50], [0, 0], [50, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Section", "axis": "Z"}));
+    assert_eq!(s.model.state().bodies[0].body.face_count(), 2, "one spherical dome and one flat disc, without a split at the seam");
+    s
+}
+
+#[test]
+fn hemisphere_shell_opening_flat_face_leaves_a_bowl() {
+    for tangent_chain in [false, true] {
+        let mut s = revolved_hemisphere();
+        run(&mut s, "solid.shell", json!({"faces": [[10, 0, 0]], "thickness": 10, "tangent_chain": tangent_chain}));
+        // Difference of concentric hemispheres, radii 50 and 40.
+        check(&s, 2.0 / 3.0 * std::f64::consts::PI * (50.0 * 50.0 * 50.0 - 40.0 * 40.0 * 40.0));
+    }
+}
+
+#[test]
+fn hemisphere_shell_opening_dome_leaves_a_spherical_sided_plate() {
+    for tangent_chain in [false, true] {
+        let mut s = revolved_hemisphere();
+        run(&mut s, "solid.shell", json!({"faces": [[30, 0, 40]], "thickness": 10, "tangent_chain": tangent_chain}));
+        // Only the retained plane is offset, from z=0 to z=10. The rim stays on
+        // the original R50 sphere: integrate pi*(50^2-z^2) from 0 to 10.
+        check(&s, std::f64::consts::PI * (50.0 * 50.0 * 10.0 - 10.0 * 10.0 * 10.0 / 3.0));
+    }
+}
+
+#[test]
+fn revolved_semicircle_is_a_full_sphere_whose_only_face_cannot_be_opened() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Section"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [0, -50], "end": [0, 50], "through": [50, 0]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 50], [0, -50]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Section", "axis": "Z"}));
+    assert_eq!(s.model.state().bodies[0].body.face_count(), 1);
+    let before = s.doc.to_json();
+    let error = s.execute("solid.shell", &json!({"faces": [[50, 0, 0]], "thickness": 10})).unwrap_err().to_string();
+    assert!(error.contains("Removing every face leaves no walls"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+
+    // What the message suggests, and what #5848 wanted: the body with no faces
+    // removed gives a closed hollow sphere, radii 50 and 40, as two shells.
+    run(&mut s, "solid.shell", json!({"body": "Body1", "faces": [], "thickness": "10 mm"}));
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let body = &measured["bodies"][0];
+    assert_eq!(body["closed"], true, "{body}");
+    assert_eq!(body["kernel"]["shells"], 2, "{body}");
+    let want = 4.0 / 3.0 * std::f64::consts::PI * (50.0 * 50.0 * 50.0 - 40.0 * 40.0 * 40.0);
+    assert!((body["volume_mm3"].as_f64().unwrap() - want).abs() < 1e-6 * want, "{body}");
+}
