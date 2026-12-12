@@ -4351,6 +4351,10 @@ pub enum ExtendMode {
     /// A ruled run-off in the surface's tangent plane (G1).
     Tangent,
     /// A run-off that keeps the surface's curvature across the edge (G2).
+    ///
+    /// Natural, Tangent and Curvature extend a trimmed edge of a curved face too: its trim grows
+    /// across the surface (the edge moved by its offset along the surface, its neighbours always
+    /// carried on to meet it), the surface continued where the new trim passes its bounds.
     Curvature,
     /// A ruled strip built from the edges themselves, leaving them at the feature's angle to the
     /// surface (trimmed edges too).

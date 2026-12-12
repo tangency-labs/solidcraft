@@ -75,7 +75,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_extend")
         .contract(&SURFACE_EXTEND_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("body: surface name; edges: [[x,y,z]] (points on boundary edges to push out); distance: expr (unless up_to); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued tangent to its surface across the edge, G1) | curvature (continued keeping the surface's curvature across the edge too, G2) | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; strictly between -90 and 90 deg); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface first runs into any of its faces; natural or law: a law strip stops there) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
+        .params("body: surface name; edges: [[x,y,z]] (points on boundary edges to push out); distance: expr (unless up_to); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued tangent to its surface across the edge, G1) | curvature (continued keeping the surface's curvature across the edge too, G2); natural, tangent and curvature extend a trimmed edge of a curved face too: the edge moved across the surface, its neighbours carried on along the surface to meet it (always, whatever neighbours says), the surface continued where the new edge passes its bounds (a cone, sphere or torus as itself in every mode), refused where the moved edge would fold over itself (a distance past its radius of curvature on the surface) or a neighbour meets it at less than 30 deg | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; strictly between -90 and 90 deg); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface first runs into any of its faces; natural or law: a law strip stops there) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
     CommandSpec::new("surface.trim", "Trim", crate::checked!("surface.trim", trim)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_trim")
@@ -4524,6 +4524,78 @@ mod tests {
         let e = s.execute("surface.extend", &twice).unwrap_err().to_string();
         assert!(e.contains("no edge at"), "{e}");
         assert_eq!(s.doc.features.len(), before);
+    }
+
+    /// The issue's slanted sheet (the half cylinder r 10 cut by the plane through (0, 0, 15) with
+    /// normal (0, 0.5, 1)), its top extended up to the plane z = 25, to the block face there and
+    /// to the whole block: the top's offset folds past 20 (its radius of curvature on the
+    /// cylinder, unrolled), far short of the long extension an up-to builds first, so a shorter
+    /// one is built; at most 15 is needed (z 10 to 25 at its middle). Each is the half cylinder
+    /// 25 high, π · 10 · 25 = 250π, one face. Extended 25 (past the fold) it is refused with the
+    /// kernel's reason, not as a failure, and the design is as it was.
+    #[test]
+    fn extend_a_slanted_trimmed_edge_up_to_a_target_and_past_its_fold() {
+        let want = 250.0 * std::f64::consts::PI;
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arc"}));
+        let arc = run(&mut s, "sketch.arc.three_point", json!({"start": [10, 0], "end": [-10, 0], "through": [0, 10]}))["created"]["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Arc", "curves": [arc], "distance": 20, "body_name": "Half"}));
+        run(&mut s, "surface.trim", json!({"body": "Half", "plane": {"origin": [0, 0, 15], "normal": [0, 0.5, 1]}, "keep": [0, 10, 1]}));
+        run(&mut s, "solid.box", json!({"corner": [-20, -20, 25], "length": 40, "width": 40, "height": 5, "body_name": "Lid"}));
+        let top = [0.0, 10.0, 10.0];
+        let asks = [
+            json!({"body": "Half", "edges": [top], "up_to": {"origin": [0, 0, 25], "normal": [0, 0, 1]}}),
+            json!({"body": "Half", "edges": [top], "up_to": {"body": "Lid", "point": [0, 0, 25]}}),
+            json!({"body": "Half", "edges": [top], "up_to": {"body": "Lid"}}),
+        ];
+        for ask in asks {
+            run(&mut s, "surface.extend", ask.clone());
+            let a = area(&s, "Half");
+            assert!((a - want).abs() < want * 1e-6, "{ask}: {a} vs {want}");
+            assert_eq!(s.world_state().unwrap().body("Half").unwrap().body.face_count(), 1, "{ask}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+        let before = s.doc.features.len();
+        let was = area(&s, "Half");
+        let far = json!({"body": "Half", "edges": [top], "distance": 25});
+        let e = s.execute("surface.extend", &far).unwrap_err().to_string();
+        assert!(e.contains("cannot be extended 25 mm") && e.contains("folds over itself"), "{e}");
+        assert!(!e.contains("failed"), "{e}");
+        assert_eq!(s.doc.features.len(), before);
+        assert_eq!(area(&s, "Half"), was);
+    }
+
+    /// #30989 on a sheet of two faces: an S of two half circles r 10 meeting tangent at the
+    /// origin, extruded 20 (two walls sharing the ruling there), cut flat at z = 15, both tops
+    /// extended 5. Each wall's trim grows up its own cylinder and the shared ruling is lengthened
+    /// the same in both, so the walls are sewn back: 2 · 10π · 20 = 400π, still two faces.
+    #[test]
+    fn extend_the_trimmed_tops_of_a_two_face_wall() {
+        let want = 400.0 * std::f64::consts::PI;
+        for mode in ["natural", "tangent", "curvature"] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            let a = run(&mut s, "sketch.arc.three_point", json!({"start": [-20, 0], "end": [0, 0], "through": [-10, 10]}))["created"]["curves"][0]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let b = run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "end": [20, 0], "through": [10, -10]}))["created"]["curves"][0]
+                .as_str()
+                .unwrap()
+                .to_string();
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": [a, b], "distance": 20, "body_name": "Wall"}));
+            assert_eq!(s.world_state().unwrap().body("Wall").unwrap().body.face_count(), 2);
+            run(&mut s, "surface.trim", json!({"body": "Wall", "plane": {"origin": [0, 0, 15], "normal": [0, 0, 1]}, "keep": [-10, 10, 1]}));
+            run(&mut s, "surface.extend", json!({"body": "Wall", "edges": [[-10, 10, 15], [10, -10, 15]], "distance": 5, "mode": mode}));
+            let got = area(&s, "Wall");
+            assert!((got - want).abs() < want * 1e-6, "{mode}: {got} vs {want}");
+            assert_eq!(s.world_state().unwrap().body("Wall").unwrap().body.face_count(), 2, "{mode}");
+        }
     }
 
     /// Requests Extend can't take are refused and leave the design as it was.

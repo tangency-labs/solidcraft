@@ -449,6 +449,15 @@ fn one_face(body: &Body, at: &[Vec3], distance: f64, mode: ExtendMode) -> Result
                 "the surface cannot be extended exactly {distance} mm there: the extension would run past a pole of its surface, wrap round it, or not reach that length"
             )),
             solidcraft_smlib::Error::NoMatch { .. } => KernelError::Invalid(format!("no edge at {p}")),
+            solidcraft_smlib::Error::NoEffect => KernelError::Invalid(format!(
+                "the extension distance {distance} mm is too short to move the edge: within the body's tolerance or below what the surface's side can carry"
+            )),
+            // the kernel's refusal of this edge at this distance, in its words (the edge's
+            // offset folds over itself or leaves the surface, the surface is singular there)
+            solidcraft_smlib::Error::Rejected { reason, .. } => KernelError::Invalid(format!("the edge at {p} cannot be extended {distance} mm: {reason}")),
+            solidcraft_smlib::Error::Argument => {
+                KernelError::Invalid(format!("the edge at {p} cannot be extended: it is not an edge of its face's outer boundary"))
+            }
             e => failed("extend", e),
         })?;
     }
@@ -468,13 +477,59 @@ fn one_face(body: &Body, at: &[Vec3], distance: f64, mode: ExtendMode) -> Result
     Ok(out.with_checked_history(history, &crate::record::counts(&[body])))
 }
 
+/// Whether `e` refuses an extension for running too far: the picked edge's offset folds over
+/// itself (past its radius of curvature on the surface), leaves the surface, or the grown trim
+/// runs past the surface's continuation. A shorter extension does not.
+fn too_long(e: &KernelError) -> bool {
+    matches!(e, KernelError::Invalid(m) if m.contains("folds over itself") || m.contains("leaves the surface") || m.contains("runs past the surface's continuation"))
+}
+
 /// The faces extended past the target and trimmed back where the target meets them, keeping the
-/// pieces the faces themselves lie in.
+/// pieces the faces themselves lie in. The extension is built [`REACH`] body sizes long; where
+/// that is too long ([`too_long`]: a trimmed edge of a curved face whose offset folds past its
+/// radius of curvature, or leaves the surface), a shorter one is built
+/// ([`solidcore_ops::ruled_strip::up_to_target`] picks the lengths, as a law extension's): only
+/// a target the extension reaches before it is too long is accepted, the target cutting it all
+/// along (no point of its far edge kept). Where the first length builds, the result is that
+/// length's cut, as it always was.
 fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, mode: ExtendMode) -> Result<Body> {
-    let (long, faces) = continued(body, at, picked, body.size().max(1e-6) * REACH, mode)?;
-    let inside = faces.iter().map(|f| crate::surface_untrim::face_point(body, *f)).collect::<Result<Vec<_>>>()?;
-    let cut = crate::trim_keep(&long, tool, TrimKeep::Regions(&inside))?;
-    Ok(crate::record::after(cut, &long, &crate::record::counts(&[body])))
+    let reach = body.size().max(1e-6) * REACH;
+    // the cut's first refusal (the target misses the extension), said where no length reaches it
+    let mut missed = None;
+    // a length was too long: from then on a cut that keeps part of the far edge has not reached
+    // the target, and a longer length is tried
+    let mut shortened = false;
+    let attempt = |length: f64| -> Result<Option<Body>> {
+        let (long, faces) = match continued(body, at, picked, length, mode) {
+            Ok(made) => made,
+            Err(e) => {
+                shortened |= too_long(&e);
+                return Err(e);
+            }
+        };
+        let inside = faces.iter().map(|f| crate::surface_untrim::face_point(body, *f)).collect::<Result<Vec<_>>>()?;
+        let cut = match crate::trim_keep(&long, tool, TrimKeep::Regions(&inside)) {
+            Ok(cut) => cut,
+            Err(e @ KernelError::Invalid(_)) => {
+                missed.get_or_insert(e);
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        if shortened && keeps_far_edge(body, &long, &cut, far_tolerance(body.size(), length))? {
+            return Ok(None);
+        }
+        Ok(Some(crate::record::after(cut, &long, &crate::record::counts(&[body]))))
+    };
+    match solidcore_ops::ruled_strip::up_to_target(reach, attempt, too_long)? {
+        Reach::Cut(cut) => Ok(cut),
+        Reach::Missed => {
+            Err(missed.unwrap_or_else(|| KernelError::Invalid("the extension never reaches the face it extends up to (all along the edges)".into())))
+        }
+        Reach::Folded => {
+            Err(KernelError::Invalid("the extension folds over itself or leaves its surface before it reaches the face it extends up to".into()))
+        }
+    }
 }
 
 /// How far past its edges (picked at `at`) `body` extends to reach past all of `target`: its own
@@ -492,12 +547,42 @@ fn reach_of(body: &Body, at: &[Vec3], target: &Body) -> Result<f64> {
 }
 
 /// The faces extended past the target body and cut where they first run into it, keeping the
-/// pieces the surface's own faces lie in.
+/// pieces the surface's own faces lie in. Where the extension long enough to pass the whole
+/// body ([`reach_of`]) is too long ([`too_long`]), a shorter one is built, as [`up_to`] does:
+/// only a body the extension reaches before it is too long is accepted (the stop says where part
+/// of it never meets the body).
 fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body, mode: ExtendMode) -> Result<Body> {
-    let (long, _) = continued(body, at, picked, reach_of(body, at, target)?, mode)?;
     let inside = (0..body.face_count()).map(|f| crate::surface_untrim::face_point(body, f)).collect::<Result<Vec<_>>>()?;
-    let cut = crate::surface_trim::stop_extension(&long, body, &inside, target)?;
-    Ok(crate::record::after(cut, &long, &crate::record::counts(&[body])))
+    let missed_by = |e: &KernelError| matches!(e, KernelError::Invalid(m) if m.contains("never meets the body"));
+    let mut missed = None;
+    let mut shortened = false;
+    let attempt = |length: f64| -> Result<Option<Body>> {
+        let (long, _) = match continued(body, at, picked, length, mode) {
+            Ok(made) => made,
+            Err(e) => {
+                shortened |= too_long(&e);
+                return Err(e);
+            }
+        };
+        match crate::surface_trim::stop_extension(&long, body, &inside, target) {
+            Ok(cut) => Ok(Some(crate::record::after(cut, &long, &crate::record::counts(&[body])))),
+            // before any length was too long, the stop's refusal is the answer, as it was
+            Err(e) if shortened && missed_by(&e) => {
+                missed.get_or_insert(e);
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    };
+    match solidcore_ops::ruled_strip::up_to_target(reach_of(body, at, target)?, attempt, too_long)? {
+        Reach::Cut(cut) => Ok(cut),
+        Reach::Missed => {
+            Err(missed.unwrap_or_else(|| KernelError::Invalid("part of the extension never meets the body it would extend up to".into())))
+        }
+        Reach::Folded => {
+            Err(KernelError::Invalid("the extension folds over itself or leaves its surface before it reaches the body it extends up to".into()))
+        }
+    }
 }
 
 /// The faces of the picked edges back on their surfaces' bounds: each untrimmed in place, its

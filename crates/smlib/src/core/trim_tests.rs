@@ -301,7 +301,7 @@ fn a_sub_resolution_extension_is_not_reported_as_a_changed_sheet() {
     let sheet = Sheet::Square.core();
     let was = native(&to_arrays(&sheet).unwrap()).unwrap().0;
     for how in [Continuation::Natural, Continuation::Tangent, Continuation::Curvature] {
-        assert_eq!(extend_sheet(&sheet, [10.0, 5.0, 0.0], TOL, 1e-14, how).err(), Some(Error::NotExact));
+        assert_eq!(extend_sheet(&sheet, [10.0, 5.0, 0.0], TOL, 1e-14, how).err(), Some(Error::NoEffect));
         assert_eq!(native(&to_arrays(&sheet).unwrap()).unwrap().0, was);
     }
 }

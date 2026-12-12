@@ -139,15 +139,17 @@ pub(crate) fn extend_sheet(sheet: &Body, point: [f64; 3], tol: f64, distance: f6
 
 /// solidcore-ops' refusal of an Extend as the capi words it: a sheet it cannot extend is
 /// [`Error::Unported`] with ops' reason (a trimmed edge whose trim cannot grow, a sheet no route
-/// takes), kept for the application to show; a distance it cannot meet exactly, or one too short
-/// for the side to carry, is [`Error::NotExact`]; the rest as solidcore-ops' calls are worded
+/// takes), kept for the application to show; a distance it cannot meet exactly is
+/// [`Error::NotExact`]; one too short to move the edge (within the body's tolerance, or below
+/// the side's resolution) is [`Error::NoEffect`]; the rest as solidcore-ops' calls are worded
 /// ([`refused`]).
 fn extend_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
     use solidcore_ops::Error as Ops;
     match e {
         Ops::Argument => Error::Argument,
         Ops::Unsupported(why) => Error::Unported(why),
-        Ops::NotExact | Ops::TooFar { .. } | Ops::NoEffect => Error::NotExact,
+        Ops::NoEffect => Error::NoEffect,
+        Ops::NotExact | Ops::TooFar { .. } => Error::NotExact,
         e => refused(call, e, detail),
     }
 }
