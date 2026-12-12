@@ -38,8 +38,9 @@ use crate::blend::fillet_geom::p1::{
 use crate::blend::fillet_solver::p1::FilletSolver;
 use crate::blend::fillet_standard_solver::p1::VariableRadiusFs;
 use crate::blend::fillet_tangent_rollover::planar_section;
-use crate::error::blend::CornerShape;
-use crate::error::{EntityRef, Result, SolidError};
+use crate::error::blend::{BlendFailure, CornerInput, CornerShape, CornerStep};
+
+use crate::error::{EntityRef, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO};
@@ -55,6 +56,35 @@ const OP: &str = "blend::fillet_corner::topology::make_nx1_corner_topology";
 
 fn invalid(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
+}
+
+/// Where a chamfer that runs on into its end face cannot end there, at `step`
+/// ([`BlendFailure::CornerUnbuildable`]).
+#[track_caller]
+fn run_into(step: CornerStep) -> SolidError {
+    SolidError::blend(OP, BlendFailure::CornerUnbuildable(step))
+}
+
+/// The edge `edge` has no vertex at an end ([`CornerInput::EdgeWithoutVertex`]).
+#[track_caller]
+fn without_vertex(edge: EdgeId) -> SolidError {
+    super::corner_input(
+        OP,
+        CornerInput::EdgeWithoutVertex,
+        Some(EntityRef::Edge(edge)),
+        SM_ERR_NULL_POINTER,
+    )
+}
+
+/// The edge of the edge use `edgeuse` ([`BlendFailure::EdgeUseWithoutEdge`] where it has none).
+fn edge_of(b: &Brep, edgeuse: EdgeuseId) -> Result<EdgeId> {
+    eu1::edge(b, edgeuse)?.ok_or_else(|| {
+        SolidError::blend_at(
+            OP,
+            BlendFailure::EdgeUseWithoutEdge,
+            EntityRef::Edgeuse(edgeuse),
+        )
+    })
 }
 
 fn need<T>(value: Option<T>, reason: &'static str) -> Result<T> {
@@ -1375,14 +1405,8 @@ fn square_end_past_seam(
         return Ok(None);
     }
     // the fourth edge is E's edge on W
-    let blended = need(
-        eu1::edge(target, filleted)?,
-        "filleted edge use without edge",
-    )?;
-    let side_edges = [
-        need(eu1::edge(target, first)?, "side edge use without edge")?,
-        need(eu1::edge(target, second)?, "side edge use without edge")?,
-    ];
+    let blended = edge_of(target, filleted)?;
+    let side_edges = [edge_of(target, first)?, edge_of(target, second)?];
     let at_vertex = crate::topology::vertex::edges(target, vertex, None)?;
     let mut rest = at_vertex
         .iter()
@@ -1445,22 +1469,21 @@ impl FilletCorner {
             return Ok(());
         };
         let from = pseudo.vertex_point(run.wall_end)?;
-        let surface = need(
-            target.face(run.end_face)?.surface.as_ref(),
-            "end face without surface",
-        )?;
+        let surface = target.face(run.end_face)?.surface.as_ref().ok_or_else(|| {
+            SolidError::blend(OP, BlendFailure::FaceWithoutSurface { face: run.end_face })
+        })?;
         let crate::surface::surface::p2::SurfaceKind::Plane(plane) = surface.kind() else {
-            return Err(invalid("the chamfer's end face is not a plane"));
+            return Err(run_into(CornerStep::EndFaceRunIntoNotPlane));
         };
         let origin = plane.evaluate_point(crate::math::Point2::new(0.0, 0.0));
         let normal = plane.evaluate_normal();
         let along = normal.dot(run.outward);
         if along.abs() <= EFF_ZERO {
-            return Err(invalid("the chamfer runs on parallel to its end face"));
+            return Err(run_into(CornerStep::EndFaceRunIntoParallel));
         }
         let reach = normal.dot(origin - from) / along;
         if reach.is_nan() || reach <= EFF_ZERO {
-            return Err(invalid("the chamfer never runs into its end face"));
+            return Err(run_into(CornerStep::EndFaceRunIntoNeverMeets));
         }
         let corner_point = from + run.outward * reach;
         // on E's edge on W, between its ends
@@ -1468,16 +1491,22 @@ impl FilletCorner {
             edge::start_vertex(target, run.middle)?,
             edge::end_vertex(target, run.middle)?,
         ) else {
-            return Err(invalid("the end face's edge on the wall without vertices"));
+            return Err(without_vertex(run.middle));
         };
         let (a, b) = (target.vertex(a)?.point, target.vertex(b)?.point);
         let span = b - a;
         let t = (corner_point - a).dot(span) / span.dot(span);
         let off = (a + span * t).distance(corner_point);
-        if t.is_nan() || !(0.0..=1.0).contains(&t) || off > 1e-6 * span.length().max(1.0) {
-            return Err(invalid(
-                "the chamfer runs into its end face off that face's edge on the wall",
-            ));
+        // within the body's tolerance of the edge, plus the rounding of the projection: the
+        // corner, the quotient and the foot each carry a few units in the last place of the
+        // largest coordinate involved
+        let size = [a, b, corner_point]
+            .iter()
+            .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
+            .fold(0.0_f64, f64::max);
+        let reach = target.tolerance() + crate::nurbs::math::gamma(16) * size;
+        if t.is_nan() || !(0.0..=1.0).contains(&t) || off > reach {
+            return Err(run_into(CornerStep::EndFaceRunIntoMeetsOffEdge));
         }
         pseudo.set_vertex_point(run.on_edge, corner_point)?;
         pseudo
@@ -1488,7 +1517,7 @@ impl FilletCorner {
                 edge::start_vertex(pseudo.brep(), e)?,
                 edge::end_vertex(pseudo.brep(), e)?,
             ) else {
-                return Err(invalid("the cap's edge without vertices"));
+                return Err(without_vertex(e));
             };
             let line = crate::curve::line::Line::create_line_segment(
                 3,
@@ -2088,10 +2117,7 @@ impl FilletCorner {
                         matches!(s.kind(), crate::surface::surface::p2::SurfaceKind::Plane(_))
                     }))
                 };
-                let blended = need(
-                    eu1::edge(target, filleted)?,
-                    "filleted edge use without edge",
-                )?;
+                let blended = edge_of(target, filleted)?;
                 let into = tangent_leaving_vertex(k, target, blended, vertex)?;
                 if linear && planar(se.end_face)? && planar(se.wall)? {
                     if let Ok(outward) = (-into).unitize() {

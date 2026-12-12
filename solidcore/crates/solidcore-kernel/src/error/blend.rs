@@ -4571,6 +4571,13 @@ mod tests {
                 CornerStep::EndFaceMitreSideEdgeOtherConvexity,
                 ErrorKind::Unsupported,
             ),
+            (
+                CornerStep::EndFaceRunIntoMeetsOffEdge,
+                ErrorKind::Unsupported,
+            ),
+            (CornerStep::EndFaceRunIntoNeverMeets, ErrorKind::Unsupported),
+            (CornerStep::EndFaceRunIntoNotPlane, ErrorKind::Unsupported),
+            (CornerStep::EndFaceRunIntoParallel, ErrorKind::Unsupported),
             (CornerStep::OpenSetbackRailsParallel, ErrorKind::Degenerate),
             (CornerStep::RailSquareToEdge, ErrorKind::Degenerate),
             (CornerStep::RoundEndSpanNotBezier, ErrorKind::Unsupported),
