@@ -9,8 +9,29 @@ pub(super) struct Entry {
     pub color: Option<[f32; 3]>,
     pub exact: Option<doc::kernel::Body>,
     pub detached_companion: bool,
+    pub mesh_reference: bool,
 }
 impl Entry {
+    /// Smooth scans may have no sharp outline. In that case their facet edges
+    /// still give the sculptor a reference without filling the interior.
+    pub(super) fn lines(&self, mut line: impl FnMut(Vec3, Vec3)) {
+        if self.mesh_reference && self.mesh.edges.is_empty() {
+            for &[a, b, c] in self.mesh.triangle_indices() {
+                for (i, j) in [(a, b), (b, c), (c, a)] {
+                    if let (Some(a), Some(b)) = (self.mesh.positions.get(i as usize), self.mesh.positions.get(j as usize)) {
+                        line(*a, *b);
+                    }
+                }
+            }
+        } else {
+            for (_, curve) in self.mesh.edges.iter().enumerate().filter(|(i, _)| self.mesh.edge_visible(*i)) {
+                for pair in curve.windows(2) {
+                    line(pair[0], pair[1]);
+                }
+            }
+        }
+    }
+
     pub(super) fn display_color(&self, tokens: &Tokens) -> egui::Color32 {
         if self.detached_companion {
             return tokens.body_selected.to_opaque();
@@ -151,9 +172,10 @@ fn build(session: Session, other: Option<u64>, tolerance: f64, matching: bool) -
                 return Err("context preview geometry budget exceeded".into());
             }
             // Shared display/picking occlusion uses this worker-built index as well as source settings.
-            let index = Some(Arc::new(solidcraft_engine::geom::MeshIndex::new(&mesh)));
-            let exact = (!body.is_mesh()).then_some(body);
-            entries.push(Entry { mesh, color, name, index, exact, detached_companion });
+            let mesh_reference = body.is_mesh();
+            let index = (!mesh_reference).then(|| Arc::new(solidcraft_engine::geom::MeshIndex::new(&mesh)));
+            let exact = (!mesh_reference).then_some(body);
+            entries.push(Entry { mesh, color, name, index, exact, detached_companion, mesh_reference });
             Ok(())
         };
     let mut visible = std::collections::BTreeSet::new();
@@ -348,7 +370,9 @@ pub(super) fn render_entries(app: &SolveApp) -> impl Iterator<Item = &Entry> {
 /// handles retain their existing overlay semantics, rather than guessing triangle ownership.
 pub(super) fn occludes(app: &SolveApp, origin: Vec3, direction: Vec3, depth: f64) -> bool {
     retained_entries(app).any(|entry| {
-        let Some((hit, _)) = entry.index.as_ref().and_then(|index| index.face_hit(&entry.mesh, origin, direction)) else { return false };
+        let Some((hit, _)) = entry.index.as_ref().and_then(|index| surface::visible_hit(app, &entry.mesh, index, origin, direction)) else {
+            return false;
+        };
         // Only arithmetic roundoff at a coincident hit is allowed, independent of fit
         // tolerance, camera pixel size or a world-space geometry/display lift.
         solidcraft_kernel::services::forms_view_queries::occludes(origin, depth, hit)
@@ -360,21 +384,16 @@ pub(super) fn append(app: &SolveApp, scene: &mut GpuScene) {
     let edge = scene.color(tokens.body_edge.to_array());
     for entry in render_entries(app) {
         let color = scene.color(entry.display_color(&tokens).to_array());
-        for triangle in entry.mesh.triangle_indices() {
-            for &id in triangle {
-                if let (Some(p), Some(n)) = (entry.mesh.positions.get(id as usize), entry.mesh.normals.get(id as usize)) {
-                    scene.tri(p.to_f32(), n.to_f32(), color);
+        if !entry.mesh_reference {
+            for triangle in entry.mesh.triangle_indices() {
+                for &id in triangle {
+                    if let (Some(p), Some(n)) = (entry.mesh.positions.get(id as usize), entry.mesh.normals.get(id as usize)) {
+                        scene.tri(p.to_f32(), n.to_f32(), color);
+                    }
                 }
             }
         }
-        for (i, curve) in entry.mesh.edges.iter().enumerate() {
-            if !entry.mesh.edge_visible(i) {
-                continue;
-            }
-            for pair in curve.windows(2) {
-                scene.line(pair[0].to_f32(), pair[1].to_f32(), edge, 1.0, false);
-            }
-        }
+        entry.lines(|a, b| scene.line(a.to_f32(), b.to_f32(), if entry.mesh_reference { color } else { edge }, 1.0, false));
     }
 }
 pub(super) fn inspect(app: &SolveApp) -> serde_json::Value {
@@ -384,6 +403,25 @@ pub(super) fn inspect(app: &SolveApp) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imported_mesh_context_has_visible_edges_without_an_occluding_skin() {
+        let mut h = crate::scenario::Harness::new();
+        let path = h.dir.join("reference.3mf");
+        h.app.run("solid.box", json!({"length":12,"width":8,"height":6})).unwrap();
+        h.app.run("file.save_mesh", json!({"path":path})).unwrap();
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.run("file.insert_mesh", json!({"path":path})).unwrap();
+        h.app.run("form.prototype.create", json!({})).unwrap();
+        h.app.forms_prototype.context.entries = build(h.app.session.scratch(), None, 0.05, false).unwrap();
+        assert_eq!(h.app.forms_prototype.context.entries.len(), 1);
+        let entry = &h.app.forms_prototype.context.entries[0];
+        assert!(entry.mesh_reference && entry.index.is_none());
+        let mut scene = GpuScene::default();
+        append(&h.app, &mut scene);
+        assert!(!scene.lines.is_empty() && scene.tris.is_empty());
+        assert!(!occludes(&h.app, Vec3::new(4.0, 4.0, 12.0), -Vec3::Z, 20.0));
+    }
 
     #[test]
     fn context_draws_protected_sharp_seams_and_hides_unprotected_seams() {
@@ -401,6 +439,7 @@ mod tests {
             color: None,
             exact: None,
             detached_companion: false,
+            mesh_reference: false,
         });
         let mut protected = GpuScene::default();
         append(&app, &mut protected);

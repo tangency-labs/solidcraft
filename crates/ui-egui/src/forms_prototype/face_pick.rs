@@ -39,6 +39,7 @@ pub struct Query {
 struct RetainedContext {
     version: u64,
     records: Vec<Arc<Brep>>,
+    section: Vec<solidcraft_engine::SectionPlane>,
 }
 
 impl RetainedContext {
@@ -47,7 +48,7 @@ impl RetainedContext {
             return Err(CaptureError::ContextNotReady);
         }
         let mut records = Vec::new();
-        for entry in context::retained_entries(app) {
+        for entry in context::retained_entries(app).filter(|entry| !entry.mesh_reference) {
             if records.len() >= ray::MAX_CONTEXT {
                 return Err(CaptureError::GeometryBudget);
             }
@@ -55,15 +56,15 @@ impl RetainedContext {
             records.try_reserve(1).map_err(|_| CaptureError::Allocation)?;
             records.push(body.shared_record());
         }
-        Ok(Self { version: app.forms_prototype.context.version, records })
+        Ok(Self { version: app.forms_prototype.context.version, records, section: app.forms_prototype.section.clone() })
     }
 
     fn is_current(&self, app: &SolveApp) -> bool {
-        if self.version != app.forms_prototype.context.version || !context::complete(app) {
+        if self.version != app.forms_prototype.context.version || self.section != app.forms_prototype.section || !context::complete(app) {
             return false;
         }
         let mut before = self.records.iter();
-        for entry in context::retained_entries(app) {
+        for entry in context::retained_entries(app).filter(|entry| !entry.mesh_reference) {
             let (Some(old), Some(new)) = (before.next(), &entry.exact) else { return false };
             if !std::ptr::eq(old.as_ref(), new.record()) {
                 return false;
@@ -109,7 +110,7 @@ impl Query {
             _ => None,
         }));
         let scene = ray::Scene::prepare(self.exact.body.shared_record(), &owners, &self.context.records, &mut { PREPARE_WORK })?;
-        Ok(self.prepared.get_or_init(|| Prepared { scene }))
+        Ok(self.prepared.get_or_init(|| Prepared { scene, section: self.context.section.clone() }))
     }
 }
 
@@ -120,10 +121,21 @@ fn usable_form(app: &SolveApp) -> bool {
 /// Prepared bounds can be used for repeated rays on the same snapshot.
 pub struct Prepared {
     scene: ray::Scene<Arc<Brep>, Owner>,
+    section: Vec<solidcraft_engine::SectionPlane>,
 }
 
 impl Prepared {
     pub fn front(&self, origin: Vec3, direction: Vec3, range: [f64; 2]) -> Result<Answer, ray::FrontError> {
+        let range = if self.section.is_empty() {
+            range
+        } else {
+            let Some(([lo, hi], _)) = crate::view_pick::section_ray(&self.section, origin, direction) else { return Ok(Answer::Miss) };
+            let range = [range[0].max(lo), range[1].min(hi)];
+            if range[1] <= range[0] {
+                return Ok(Answer::Miss);
+            }
+            range
+        };
         self.scene.front([origin.x, origin.y, origin.z], [direction.x, direction.y, direction.z], range, &mut { RAY_WORK })
     }
 }

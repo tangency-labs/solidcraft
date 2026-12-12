@@ -1,0 +1,19 @@
+[
+  {"call":"ui.resize","params":{"width":1280,"height":720}},
+  {"call":"engine.execute","params":{"command":"solid.box","params":{"body_name":"Reference","corner":[-22,-10,-6],"length":16,"width":20,"height":12}}},
+  {"call":"engine.execute","params":{"command":"sketch.create","params":{"plane":"XY"}}},
+  {"call":"engine.execute","params":{"command":"sketch.line","params":{"points":[[-25,12],[25,12]],"infer":false}}},
+  {"call":"engine.execute","params":{"command":"sketch.finish","params":{}}},
+  {"call":"engine.execute","params":{"command":"form.prototype.create","params":{"primitive":"box","levels":1}}},
+  {"click":{"handle":"eye:Reference"}},
+  {"click":{"handle":"eye:Reference"}},
+  {"note":"Capture the 1280 × 720 window here. The design browser and editing controls flank the sculpting viewport."},
+  {"click":{"handle":"forms_section_analysis"}},
+  {"key":"Escape"},
+  {"call":"ui.resize","params":{"width":800,"height":600}},
+  {"click":{"handle":"forms_browser_toggle"}},
+  {"note":"Capture the 800 × 600 window here. The browser shares the editor column and the visible Form keeps its viewport."},
+  {"click":{"handle":"forms_browser_back"}},
+  {"click":{"handle":"forms_pick_edge"}},
+  {"expect":{"errors":0}}
+]

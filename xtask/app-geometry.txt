@@ -2589,7 +2589,6 @@ crates/ui-egui/src/view_pick.rs:cloud_candidates distance=1
 crates/ui-egui/src/view_pick.rs:near_edges distance=1,dot=1
 crates/ui-egui/src/view_pick.rs:pick_command normalized=1
 crates/ui-egui/src/view_pick.rs:refine components=6,cross=1,dot=2,normalized=4,triangles=1
-crates/ui-egui/src/view_pick.rs:section_entry dot=2
 crates/ui-egui/src/view_pick.rs:seg_param dot=1
 crates/ui-egui/src/view_tiles.rs:splitter_handle components=2
 crates/ui-egui/src/view_window_drag.rs:morph distance=2
@@ -2798,7 +2797,7 @@ crates/viewport/src/raster.rs:Light::shade dot=4,powi=1
 crates/viewport/src/raster.rs:cap_plane cross=1,dot=1
 crates/viewport/src/raster.rs:clip_segment dot=2
 crates/viewport/src/raster.rs:hidden dot=1
-crates/viewport/src/raster.rs:kept_span dot=2
+crates/viewport/src/raster.rs:kept_span dot=1
 crates/viewport/src/raster.rs:render_over cross=1,dot=2,hypot=2,normalized=1,triangles=1
 crates/viewport/src/scene.rs:section_hatch hypot=1
 crates/viewport/src/scene.rs:section_plane_frame cross=2,normalized=2
