@@ -1053,9 +1053,13 @@ fn release_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, mut affected
             let source = sk.curve_index(source).ok_or_else(|| bad(cmd, "missing offset source"))?;
             let target = sk.curve_index(output).ok_or_else(|| bad(cmd, "missing offset line"))?;
             let kind = match sk.curves.get(target).map(|c| &c.kind) {
-                Some(CurveKind::Arc { .. } | CurveKind::Circle { .. }) => {
-                    ConstraintKind::CircleCircleDistance { a: source, b: target, value, circles: TwoCircles::Nested }
-                }
+                Some(CurveKind::Arc { .. } | CurveKind::Circle { .. }) => ConstraintKind::CircleCircleDistance {
+                    a: source,
+                    b: target,
+                    value,
+                    circles: TwoCircles::Nested,
+                    axis: solidcraft_sketch::LinearAxis::Aligned,
+                },
                 Some(CurveKind::Line { a: p, .. }) => {
                     let p = *p;
                     if !sk.constraints.iter().any(|c| {
