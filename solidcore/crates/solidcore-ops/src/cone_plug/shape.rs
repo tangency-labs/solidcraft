@@ -14,74 +14,74 @@
 //! the axis, a wall running away from the apex) or a number that is not finite; nothing here
 //! panics on input.
 
-use crate::eval::vec::VecExt as _;
-use crate::math::det::tan;
-use crate::math::Vec3;
+use solidcore::eval::vec::VecExt as _;
+use solidcore::math::det::tan;
+use solidcore::Vec3;
 
 /// A cone: its apex, its unit axis (into the cone, away from the apex), its half-angle, and
 /// whether its face bulges outward (a chamfer on a pin) rather than in (a chamfer on a hole).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Cone {
+pub(super) struct Cone {
     /// The apex.
-    pub v: Vec3,
+    pub(super) v: Vec3,
     /// The unit axis, away from the apex.
-    pub a: Vec3,
+    pub(super) a: Vec3,
     /// The half-angle, in radians.
-    pub half: f64,
+    pub(super) half: f64,
     /// Whether the face is convex: its outward normal points away from the axis.
-    pub convex: bool,
+    pub(super) convex: bool,
 }
 
 /// A cylinder: a point on its axis, the axis's unit direction and its radius.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Cylinder {
+pub(super) struct Cylinder {
     /// A point on the axis.
-    pub o: Vec3,
+    pub(super) o: Vec3,
     /// The axis's unit direction.
-    pub a: Vec3,
+    pub(super) a: Vec3,
     /// The radius.
-    pub r: f64,
+    pub(super) r: f64,
 }
 
 /// A plane `n · p = d` of a face beside the deleted ones, or of a deleted face, and whether that
 /// face stays.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct EndPlane {
+pub(super) struct EndPlane {
     /// The unit normal.
-    pub n: Vec3,
+    pub(super) n: Vec3,
     /// The offset along `n`.
-    pub d: f64,
+    pub(super) d: f64,
     /// Whether the face on this plane stays (the underside a through hole's wall ends on) rather
     /// than being deleted with the wall (a blind hole's floor).
-    pub kept: bool,
+    pub(super) kept: bool,
 }
 
 /// The plug of a cone run on to its apex ([`plug`]).
 #[derive(Clone, Debug, PartialEq)]
-pub struct Plug {
+pub(super) struct Plug {
     /// The profile, a closed polygon of `(radius, height)` counter-clockwise, turned about the
     /// axis through [`Plug::origin`] along [`Plug::axis`]: the point `(ρ, h)` is
     /// `origin + x · ρ + axis · h`.
-    pub profile: Vec<[f64; 2]>,
+    pub(super) profile: Vec<[f64; 2]>,
     /// The profile's origin: the cone's apex.
-    pub origin: Vec3,
+    pub(super) origin: Vec3,
     /// The unit direction the profile's radius runs along, square to the axis.
-    pub x: Vec3,
+    pub(super) x: Vec3,
     /// The cone's unit axis, along which the profile's height runs.
-    pub axis: Vec3,
+    pub(super) axis: Vec3,
     /// A point inside the plug, off its faces: the caller confirms the body holds it as air,
     /// since the plug is added.
-    pub inside: Vec3,
+    pub(super) inside: Vec3,
     /// A point on the deleted faces: the caller confirms it lies on the body's boundary.
-    pub middle: Vec3,
+    pub(super) middle: Vec3,
     /// Points just past the end plane, at the inner and outer edge of the footprint the plug's
     /// end closes: the caller confirms the body holds each as air past a kept underside, or as
     /// material past a deleted floor ([`Plug::beyond_air`]). A hole that steps down to a
     /// narrower bore there (a counterbore) holds one as air and one as material, and is no
     /// plain hole: the plug's end would close the bore.
-    pub beyond: Vec<Vec3>,
+    pub(super) beyond: Vec<Vec3>,
     /// Whether the points [`Plug::beyond`] are air (a kept underside), not material.
-    pub beyond_air: bool,
+    pub(super) beyond_air: bool,
 }
 
 /// The plug that runs the cone `cones` lie on (one surface: the faces beside the rim) on to its
@@ -97,7 +97,7 @@ pub struct Plug {
 /// `None` when the faces are not that shape, the cone is not a hole's (convex), or the apex lies
 /// past a deleted floor (the cone would run on into the material under it).
 #[must_use]
-pub fn plug(
+pub(super) fn plug(
     cones: &[Cone],
     rims: &[Vec3],
     walls: &[Cylinder],

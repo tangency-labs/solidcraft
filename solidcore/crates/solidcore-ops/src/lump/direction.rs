@@ -12,12 +12,12 @@
 //! way the normals point as long as they all point the same way (out of the material or out of
 //! the air), since flipping every normal flips the cone.
 
-use crate::eval::vec::VecExt as _;
-use crate::math::Vec3;
+use solidcore::eval::vec::VecExt as _;
+use solidcore::Vec3;
 
 /// How one face of the lump bounds it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Bound {
+pub(super) enum Bound {
     /// A plane, with its outward normal.
     Plane {
         /// The outward normal.
@@ -32,15 +32,30 @@ pub enum Bound {
     Closed,
 }
 
+/// How many different plane normals a lump may have for [`open_direction`] to try its edges: it
+/// tries the pairs of them, each against all, so the work grows with the cube of the count. Past
+/// it the lump is not called open.
+const MAX_NORMALS: usize = 128;
+
 /// A unit direction leaving a lump bounded by `bounds` without crossing any of them, or `None`
 /// where the lump closes round. `tol` bounds the sine of an angle: a direction within it of a
-/// plane runs along the plane, which does not close it. No bounds at all are open.
-pub fn open_direction(bounds: &[Bound], tol: f64) -> Option<Vec3> {
-    let mut normals = Vec::new();
+/// plane runs along the plane, which does not close it. No bounds at all are open. Planes with
+/// the same normal (within `tol`) count once; a lump with more than [`MAX_NORMALS`] different
+/// ones gives `None`, as one that closes round.
+pub(super) fn open_direction(bounds: &[Bound], tol: f64) -> Option<Vec3> {
+    let mut normals: Vec<Vec3> = Vec::new();
     let mut axes = Vec::new();
     for b in bounds {
         match *b {
-            Bound::Plane { n } => normals.push(n.normalized()?),
+            Bound::Plane { n } => {
+                let n = n.normalized()?;
+                if !normals.iter().any(|m| (n - *m).len() <= tol) {
+                    if normals.len() == MAX_NORMALS {
+                        return None;
+                    }
+                    normals.push(n);
+                }
+            }
             Bound::Axis { a } => axes.push(a.normalized()?),
             Bound::Closed => return None,
         }
@@ -75,7 +90,7 @@ pub fn open_direction(bounds: &[Bound], tol: f64) -> Option<Vec3> {
 #[cfg(test)]
 mod tests {
     use super::{open_direction, Bound};
-    use crate::math::Vec3;
+    use solidcore::Vec3;
 
     fn plane(x: f64, y: f64, z: f64) -> Bound {
         Bound::Plane {

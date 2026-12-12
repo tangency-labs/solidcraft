@@ -1,10 +1,12 @@
-//! [`solidcore::open_direction`] on plain numbers: whether a boss or pocket short of some faces
+//! The open direction (`direction`) on plain numbers: whether a boss or pocket short of some faces
 //! still closes round.
 
-use solidcore::geom::vector3d::Vec3;
-use solidcore::open_direction as k;
+mod direction;
 
-/// How one face of the lump bounds it ([`k::Bound`]).
+use direction as k;
+use solidcore::geom::vector3d::Vec3;
+
+/// How one face of the lump bounds it (`k::Bound`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Bound {
     /// A plane, with its outward normal.
@@ -29,7 +31,7 @@ pub enum Bound {
 
 /// Whether a boss or pocket bounded by `bounds` (its faces left, each with the body's outward
 /// normal, and its bases) still closes round: no direction leaves it without crossing one
-/// ([`k::open_direction`]; `tol` bounds a sine).
+/// (`k::open_direction`; `tol` bounds a sine).
 pub fn stands(bounds: &[Bound], tol: f64) -> bool {
     let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
     let bounds: Vec<k::Bound> = bounds

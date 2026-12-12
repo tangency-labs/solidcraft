@@ -1100,7 +1100,8 @@ fn on_neighbours(body: &Body, result: Body, neighbour: impl Fn(usize) -> Option<
 /// ([`solidcore_ops::cone_plug::plug`], which checks the shape and gives the profile) is turned
 /// about the cone's axis and added to the body, which trims it against every other face of the
 /// part. Asked only once the plain heal has refused, so no selection the plain heal takes
-/// changes. `None` where the selection is not that shape, or the boolean or its check fails.
+/// changes. `None` where the selection is not that shape, or the boolean fails, or its check
+/// fails or cannot run. A stopped revolve, boolean or check is passed on as the stop.
 fn heal_by_cone(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
     use solidcore_ops::cone_plug::{Cone, Cylinder, EndPlane, plug};
     use solidcore_record::{Loop2, Plane, Region2, Vec2};
@@ -1168,10 +1169,16 @@ fn heal_by_cone(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
     let Some(plane) = Plane::new(Vec3::from(p.origin), Vec3::from(p.x), Vec3::from(p.axis)) else { return Ok(None) };
     let outline: Vec<Vec2> = p.profile.iter().map(|&[rho, h]| Vec2::new(rho, h)).collect();
     let region = Region2 { outer: Loop2::polygon(&outline), holes: vec![] };
-    let Ok(Some(tool)) = crate::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).map(|mut b| b.pop()) else {
-        return Ok(None);
+    let tool = match crate::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).map(|mut b| b.pop()) {
+        Ok(Some(tool)) => tool,
+        Err(e) if stopped() => return Err(e),
+        Ok(None) | Err(_) => return Ok(None),
     };
-    let Ok(Some(result)) = crate::boolean(body, &tool, crate::BoolOp::Union) else { return Ok(None) };
+    let result = match crate::boolean(body, &tool, crate::BoolOp::Union) {
+        Ok(Some(result)) => result,
+        Err(e) if stopped() => return Err(e),
+        Ok(None) | Err(_) => return Ok(None),
+    };
     // The plug must be all air: where it reaches other material of the part (a pin's tip under
     // an overhang), the union would join them.
     let (Some(before), Some(after), Some(plug_volume)) = (body.volume_at(0.0), result.volume_at(0.0), tool.volume_at(0.0)) else {
@@ -1180,8 +1187,10 @@ fn heal_by_cone(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
     if ((after - before) - plug_volume).abs() > 1e-6 * plug_volume + 1e-9 * before {
         return Ok(None);
     }
-    if !matches!(checked_locally(body, &result), Ok(None)) {
-        return Ok(None);
+    match checked_locally(body, &result) {
+        Ok(None) => {}
+        Err(e) if stopped() => return Err(e),
+        Ok(Some(_)) | Err(_) => return Ok(None),
     }
     // The plug's cone lies on the chamfer's, its end on the face the wall ended on.
     let tool_rec = crate::native::brep_record(&tool)?;

@@ -1,12 +1,14 @@
-//! The plug that runs a chamfer's cone on to its apex once the face it ran into is deleted, from
-//! the kernel's [`solidcore::cone_plug`] primitive (which computes every point and height): the
+//! The plug that runs a chamfer's cone on to its apex once the face it ran into is deleted, with
+//! every point and height worked out in `shape`: the
 //! application turns the profile about the axis and adds the plug to the body with a boolean.
 //! This module only takes and gives coordinates as plain arrays.
 
-use solidcore::cone_plug as k;
+mod shape;
+
+use shape as k;
 use solidcore::Vec3;
 
-/// A cone ([`k::Cone`]): apex, unit axis away from the apex, half-angle, and whether its face is
+/// A cone (`k::Cone`): apex, unit axis away from the apex, half-angle, and whether its face is
 /// convex.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cone {
@@ -20,7 +22,7 @@ pub struct Cone {
     pub convex: bool,
 }
 
-/// A cylinder ([`k::Cylinder`]): a point on its axis, the axis's unit direction, its radius.
+/// A cylinder (`k::Cylinder`): a point on its axis, the axis's unit direction, its radius.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cylinder {
     /// A point on the axis.
@@ -31,7 +33,7 @@ pub struct Cylinder {
     pub r: f64,
 }
 
-/// A face's plane `n · p = d` and whether the face stays ([`k::EndPlane`]).
+/// A face's plane `n · p = d` and whether the face stays (`k::EndPlane`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EndPlane {
     /// The unit normal.
@@ -42,7 +44,7 @@ pub struct EndPlane {
     pub kept: bool,
 }
 
-/// The plug ([`k::Plug`]), in plain coordinates.
+/// The plug (`k::Plug`), in plain coordinates.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plug {
     /// The profile, `(radius, height)` counter-clockwise: the point `(ρ, h)` is
@@ -73,7 +75,7 @@ fn a(p: Vec3) -> [f64; 3] {
     [p.x, p.y, p.z]
 }
 
-/// [`k::plug`]: the plug that runs the cone `cones` lie on to its apex where the deleted walls
+/// `k::plug`: the plug that runs the cone `cones` lie on to its apex where the deleted walls
 /// `walls` met it at the points `rims`, down to the planes `ends`, whose faces' other edges pass
 /// through `reach`; `tol` the distance under which two points are one. `None` when the faces are not that shape.
 #[must_use]
