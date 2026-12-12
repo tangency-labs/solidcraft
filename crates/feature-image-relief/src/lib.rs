@@ -18,24 +18,24 @@
 //! through another side of the body (sunk deeper than a plate is thick), is refused with the
 //! height that fits.
 
-mod align;
 mod border;
 mod grey;
 mod map;
 mod on_mesh;
 mod picture;
-mod thin;
 mod tones;
 
 pub use grey::{Grey, MAX_PIXELS, Smoothed, image_info};
 pub use map::Mapping;
 pub use tones::Tones;
 
+use cad_geom::det::DetMath;
+use cad_geom::relief::fold::{self, Way};
+use cad_geom::relief::{align, image_map, thin};
 use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::body::Body;
-use solidcraft_kernel::{FaceSurface, MESH_MIN_ANGLE, MeshSpec, ShapeLimit, face_surface, probe, watch};
-use solidcraft_math::Vec3Geom;
+use solidcraft_kernel::{FaceSurface, MESH_MIN_ANGLE, MeshSpec, ShapeLimit, WeldedMesh, face_surface, probe, watch};
 
 use border::Border;
 use map::FaceMap;
@@ -176,7 +176,7 @@ impl Relief {
     /// (19 %) of the side its own height asks, and a relief never depends on the one made before
     /// it.
     pub fn laid_for(&self) -> Relief {
-        let step = |v: f64| if positive(v) { ((v.log2() * 2.0).round() / 2.0).exp2() } else { v };
+        let step = |v: f64| if positive(v) { ((v.det_log2() * 2.0).round() / 2.0).det_exp2() } else { v };
         Relief { height: step(self.height), base: step(self.base.abs()), engrave: false, invert: self.invert || self.base != 0.0, ..*self }
     }
 }
@@ -205,7 +205,7 @@ pub struct Laid {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Under {
     /// The surface's outward unit normal, or the way a projected image is raised; at a tip, the
-    /// way it moves for each millimetre its sides do ([`tip_way`]).
+    /// way it moves for each millimetre its sides do ([`fold::tip_direction`]).
     way: Vec3,
     level: Level,
 }
@@ -261,7 +261,7 @@ fn lay_on_face(body: &Body, image: &Grey, r: &Relief, finer: f64) -> Result<Laid
     let (w, h) = (image.width() as f64, image.height() as f64);
     let (mut iw, mut ih) = (r.width, r.width * h / w);
     if r.tile {
-        let fit = fit_round(map.turn(), iw, ih);
+        let fit = image_map::tiles_round(map.turn(), iw, ih);
         (iw, ih) = (iw * fit, ih * fit);
     }
     let picture = Picture::new(image, r, iw, ih, finer);
@@ -294,34 +294,27 @@ fn lay_on_face(body: &Body, image: &Grey, r: &Relief, finer: f64) -> Result<Laid
     let chord = if flat { face_chord.max(body.size() * EXPORT_CHORD).max(MIN_CHORD) } else { face_chord };
     let spec = MeshSpec { chord, size: None, min_angle: MESH_MIN_ANGLE };
     let field: Option<&(dyn Fn(Vec3) -> f64 + Sync)> = if picture.has_detail() || !border.is_level() { Some(&size_at) } else { None };
-    let (mesh, stats) = body.welded_mesh(&spec, field).map_err(|e| ReliefError::Kernel(e.to_string()))?;
+    let (WeldedMesh { positions, triangles, tri_face, .. }, stats) =
+        body.welded_mesh(&spec, field).map_err(|e| ReliefError::Kernel(e.to_string()))?;
     go_on()?;
     // The mesher stopped at the most points it gives a face, with triangles longer than asked left:
     // the image would come out coarse there, and nothing would say so.
     if stats.unshaped.iter().any(|u| u.face == r.face && u.limits.contains(&ShapeLimit::Points)) {
         return Err(ReliefError::TooFine);
     }
-    within(mesh.triangles.len(), 0, r, true)?;
+    within(triangles.len(), 0, r, true)?;
     // The points inside the face: on its triangles and on no other face's.
-    let n = mesh.positions.len();
-    let (mut on_face, mut elsewhere) = (vec![false; n], vec![false; n]);
-    for (t, &f) in mesh.triangles.iter().zip(&mesh.tri_face) {
-        let marks = if f as usize == r.face { &mut on_face } else { &mut elsewhere };
-        for &i in t {
-            if let Some(m) = marks.get_mut(i as usize) {
-                *m = true;
-            }
-        }
-    }
+    let n = positions.len();
+    let on_face = |t: usize| tri_face.get(t).is_some_and(|&f| f as usize == r.face);
+    let inside = fold::inner_points(n, &triangles, on_face);
     let face = map.face();
     let normals = probe::probe(map.body(), "image relief: normals", |pr| {
         (0..n)
             .map(|i| {
-                let inside = on_face.get(i).copied().unwrap_or(false) && !elsewhere.get(i).copied().unwrap_or(true);
-                if !inside {
+                if !inside.get(i).copied().unwrap_or(false) {
                     return Ok(None);
                 }
-                let p = mesh.positions.get(i).copied().unwrap_or(Vec3::new(0.0, 0.0, 0.0));
+                let p = positions.get(i).copied().unwrap_or(Vec3::new(0.0, 0.0, 0.0));
                 pr.outward_normal(face, [p.x, p.y, p.z]).map(|n| Some(Vec3::new(n[0], n[1], n[2]))).ok_or(i)
             })
             .collect::<Vec<Result<Option<Vec3>, usize>>>()
@@ -330,54 +323,31 @@ fn lay_on_face(body: &Body, image: &Grey, r: &Relief, finer: f64) -> Result<Laid
     let mut under = vec![None; n];
     for (i, normal) in normals.into_iter().enumerate() {
         let normal = match normal {
-            Ok(Some(v)) => v.normalized(),
+            Ok(Some(v)) => v,
             Ok(None) => continue,
-            Err(_) => None,
+            // No normal from the kernel: as a tip.
+            Err(_) => Vec3::new(0.0, 0.0, 0.0),
         };
         // A point the image does not reach (off the flat, or facing away from a projection)
         // stays.
-        let Some(level) = mesh.positions.get(i).and_then(|p| map.image_xy(*p)).map(|xy| picture.level(xy)) else { continue };
-        let way = match normal {
-            Some(way) => way,
+        let Some(level) = positions.get(i).and_then(|p| map.image_xy(*p)).map(|xy| picture.level(xy)) else { continue };
+        let way = match fold::point_way(normal, || fold::tip_direction(&positions, &triangles, on_face, i, TIP_MOST)) {
+            Way::Normal(way) => way,
             // A tip (a cone's) has no normal of its own: it stays too where the image has nothing.
-            None if level.nothing() => continue,
-            None => tip_way(&mesh.positions, &mesh.triangles, &mesh.tri_face, r.face, i)
-                .ok_or_else(|| ReliefError::Kernel(format!("no normal at point {i} of the face")))?,
+            Way::Tip(_) if level.nothing() => continue,
+            Way::Tip(way) => way.ok_or_else(|| ReliefError::Kernel(format!("no normal at point {i} of the face")))?,
         };
         if let Some(u) = under.get_mut(i) {
             *u = Some(Under { way, level });
         }
     }
-    let part = mesh.tri_face.iter().map(|&f| u32::from(f as usize != r.face)).collect();
-    Ok(Laid { positions: mesh.positions, triangles: mesh.triangles, part, under, bodys_own: 0, bodys_triangles: 0, along: None })
+    let part = tri_face.iter().map(|&f| u32::from(f as usize != r.face)).collect();
+    Ok(Laid { positions, triangles, part, under, bodys_own: 0, bodys_triangles: 0, along: None })
 }
 
-/// How far a tip moves at most, in heights of the relief ([`tip_way`]): a needle's would shoot off.
+/// How far a tip moves at most, in heights of the relief ([`fold::tip_direction`]): a needle's would
+/// shoot off.
 const TIP_MOST: f64 = 4.0;
-
-/// The way the point `tip` of the face moves where the face has no normal (a cone's tip): along
-/// the middle of its triangles' normals, so much farther than the relief's height that the tip
-/// stays a tip of the raised sides round it (each moved by the height along its own normal).
-/// `None` where those normals have no middle.
-fn tip_way(positions: &[Vec3], triangles: &[[u32; 3]], tri_face: &[u32], face: usize, tip: usize) -> Option<Vec3> {
-    let round: Vec<(Vec3, f64)> = triangles
-        .iter()
-        .zip(tri_face)
-        .filter(|(_, f)| **f as usize == face)
-        .filter_map(|(t, _)| {
-            let k = t.iter().position(|&i| i as usize == tip)?;
-            let at = |j: usize| positions.get(t[(k + j) % 3] as usize).copied();
-            let (p, a, b) = (at(0)?, at(1)?, at(2)?);
-            let normal = (a - p).cross(b - p);
-            let angle = normal.len().atan2((a - p).dot(b - p));
-            Some((normal.normalized()?, angle))
-        })
-        .collect();
-    let middle = (round.iter().fold(Vec3::new(0.0, 0.0, 0.0), |s, (n, w)| s + *n * *w)).normalized()?;
-    let (lean, all) = round.iter().fold((0.0, 0.0), |(s, all), (n, w)| (s + (*n).dot(middle) * w, all + w));
-    let lean = lean / all;
-    (lean > 0.0).then(|| middle * (1.0 / lean).min(TIP_MOST))
-}
 
 /// The relief `r` raised from `laid`, which must be [`lay`]'s for the same [`Relief::laid_for`].
 ///
@@ -391,11 +361,11 @@ pub fn raise(laid: &Laid, r: &Relief) -> Result<ReliefMesh, ReliefError> {
 /// the points its shape does not need taken out ([`thin::thin`]) or not.
 pub(crate) fn raise_with(laid: &Laid, r: &Relief, align: bool, thin: bool) -> Result<ReliefMesh, ReliefError> {
     check(r)?;
-    let from = &laid.positions;
+    let Laid { positions: from, triangles: laid_triangles, part, under, bodys_own, bodys_triangles, along } = laid;
     let sign = if r.engrave { -1.0 } else { 1.0 };
     let mut positions = from.clone();
     let mut moved = 0usize;
-    for (p, under) in positions.iter_mut().zip(&laid.under) {
+    for (p, under) in positions.iter_mut().zip(under) {
         let Some(u) = under else { continue };
         let by = sign * r.height * u.level.raised(r.invert) + r.base * u.level.covered();
         if by != 0.0 {
@@ -408,44 +378,46 @@ pub(crate) fn raise_with(laid: &Laid, r: &Relief, align: bool, thin: bool) -> Re
     // patch (which faces that way all over) still does, and cannot fold, however steeply an
     // earlier relief's walls under it are lifted into new ones. Otherwise a point moves along its
     // own normal, and a triangle that turns over on the way is a fold.
-    let faces = |[a, b, c]: [Vec3; 3], n: Vec3| (b - a).cross(c - a).dot(n) > 0.0;
-    let corners = |t: &[u32; 3]| Some([*positions.get(t[0] as usize)?, *positions.get(t[1] as usize)?, *positions.get(t[2] as usize)?]);
+    let on = |t: usize| part.get(t).is_some_and(|&f| f == 0);
     let unfolded = |tris: &[[u32; 3]]| -> f64 {
-        match laid.along {
+        match along {
             Some(n) => {
-                let facing = tris.iter().zip(&laid.part).filter(|(_, f)| **f == 0).all(|(t, _)| corners(t).is_some_and(|t| faces(t, n)));
-                if facing { 1.0 } else { 0.0 }
+                if fold::all_face_along(&positions, tris, on, *n) {
+                    1.0
+                } else {
+                    0.0
+                }
             }
-            None => fold_limit(from, &positions, tris, &laid.part, 0),
+            None => fold::fold_limit(from, &positions, tris, on),
         }
     };
-    let fits = unfolded(&laid.triangles);
+    let fits = unfolded(laid_triangles);
     if fits < 1.0 {
         return Err(ReliefError::Folds { max_height: r.height * fits * 0.99, base: r.base * fits * 0.99 });
     }
     go_on()?;
     // Sides turned along the walls; kept only if no triangle turns over on the way up.
-    let mut triangles = laid.triangles.clone();
+    let mut triangles = laid_triangles.clone();
     if align {
         let mut turned = triangles.clone();
-        if align::align_edges(from, &positions, &mut turned, &laid.part, 0) > 0 && unfolded(&turned) >= 1.0 {
+        if align::align_edges(from, &positions, &mut turned, on, watch::cancelled) > 0 && unfolded(&turned) >= 1.0 {
             triangles = turned;
         }
         go_on()?;
     }
     if thin {
-        let on: Vec<bool> = laid.part.iter().map(|&f| f == 0).collect();
+        let flags: Vec<bool> = part.iter().map(|&f| f == 0).collect();
         // A mesh body's own points stay where the image does not raise them: it is not the
         // relief's to change there.
-        let may_go = |i: usize| i >= laid.bodys_own || positions.get(i) != from.get(i);
-        let unfolded = |flat: [Vec3; 3], up: [Vec3; 3]| match laid.along {
-            Some(n) => faces(flat, n) && faces(up, n),
-            None => folds_at(flat, up) > 1.0,
+        let may_go = |i: usize| i >= *bodys_own || positions.get(i) != from.get(i);
+        let unfolded = |flat: [Vec3; 3], up: [Vec3; 3]| match along {
+            Some(n) => fold::faces_along(flat, *n) && fold::faces_along(up, *n),
+            None => fold::folds_at(flat, up) > 1.0,
         };
-        triangles = thin::thin(from, &positions, &triangles, &on, r.resolution, may_go, unfolded);
+        triangles = thin::thin(from, &positions, &triangles, &flags, r.resolution, may_go, unfolded, watch::cancelled);
         go_on()?;
     }
-    within(triangles.len(), laid.bodys_triangles, r, false)?;
+    within(triangles.len(), *bodys_triangles, r, false)?;
     let fits = passes(from, &positions, &triangles, r.resolution);
     if fits < 1.0 {
         return Err(ReliefError::Crosses { max_height: r.height * fits, base: r.base * fits });
@@ -537,84 +509,13 @@ pub fn image_frame(
     Ok(ImageFrame { centre, normal, x })
 }
 
-/// The scale that makes a whole number of `iw` × `ih` tiles go once round a face, given the
-/// image step of one turn round it (`turn`, from [`FaceMap::turn`]): 1 when the face does not
-/// close round, or the turn runs aslant the image (no whole number of tiles meets itself there).
-fn fit_round(turn: Option<[f64; 2]>, iw: f64, ih: f64) -> f64 {
-    let Some([tx, ty]) = turn else { return 1.0 };
-    let len = tx.hypot(ty);
-    // Square to the image within a millionth of a radian.
-    let tile = if ty.abs() <= 1e-6 * len {
-        iw
-    } else if tx.abs() <= 1e-6 * len {
-        ih
-    } else {
-        return 1.0;
-    };
-    if !(positive(len) && positive(tile)) {
-        return 1.0;
-    }
-    len / ((len / tile).round().max(1.0) * tile)
-}
-
 /// A relief as a mesh body (coincident points merged, a closed mesh wound outward).
 ///
 /// # Errors
 /// [`ReliefError::Kernel`] for a mesh the kernel refuses as a body.
 pub fn as_body(made: &ReliefMesh) -> Result<Body, ReliefError> {
-    solidcraft_kernel::mesh_body(&made.positions, &made.triangles).map_err(|e| ReliefError::Kernel(e.to_string()))
-}
-
-/// The largest share `t` in [0, 1] of the move from `from` to `to` for which no triangle of
-/// `face` turns over (its normal stays on the side of its normal before the move).
-fn fold_limit(from: &[Vec3], to: &[Vec3], triangles: &[[u32; 3]], tri_face: &[u32], face: usize) -> f64 {
-    let mut limit = 1.0f64;
-    let get = |ps: &[Vec3], i: u32| ps.get(i as usize).copied();
-    for (t, &f) in triangles.iter().zip(tri_face) {
-        if f as usize != face {
-            continue;
-        }
-        let (Some(a), Some(b), Some(c), Some(a1), Some(b1), Some(c1)) =
-            (get(from, t[0]), get(from, t[1]), get(from, t[2]), get(to, t[0]), get(to, t[1]), get(to, t[2]))
-        else {
-            continue;
-        };
-        let s = folds_at([a, b, c], [a1, b1, c1]);
-        if s <= 1.0 {
-            limit = limit.min(s.max(0.0));
-        }
-    }
-    limit
-}
-
-/// The share of the move from `from` to `to` at which a triangle turns over; infinite when it does
-/// not (or has no area to turn).
-fn folds_at([a, b, c]: [Vec3; 3], [a1, b1, c1]: [Vec3; 3]) -> f64 {
-    // Sides at share s: e(s) = e0 + s de; the normal (e1 × e2)(s) is quadratic in s, and so is
-    // its dot with the normal before the move: q(s) = k0 + k1 s + k2 s².
-    let (e1, e2) = (b - a, c - a);
-    let (d1, d2) = ((b1 - a1) - e1, (c1 - a1) - e2);
-    let n0 = e1.cross(e2);
-    let k0 = n0.dot(n0);
-    if !(k0 > 0.0) {
-        return f64::INFINITY;
-    }
-    let k1 = (e1.cross(d2) + d1.cross(e2)).dot(n0);
-    let k2 = d1.cross(d2).dot(n0);
-    first_root(k0, k1, k2)
-}
-
-/// The smallest root above 0 of k0 + k1 s + k2 s² (k0 > 0); infinite when there is none.
-fn first_root(k0: f64, k1: f64, k2: f64) -> f64 {
-    if k2.abs() <= 1e-12 * (k0.abs() + k1.abs()) {
-        return if k1 < 0.0 { -k0 / k1 } else { f64::INFINITY };
-    }
-    let disc = k1 * k1 - 4.0 * k2 * k0;
-    if disc < 0.0 {
-        return f64::INFINITY;
-    }
-    let r = disc.sqrt();
-    [(-k1 - r) / (2.0 * k2), (-k1 + r) / (2.0 * k2)].into_iter().filter(|s| *s > 0.0).fold(f64::INFINITY, f64::min)
+    let ReliefMesh { positions, triangles, .. } = made;
+    solidcraft_kernel::mesh_body(positions, triangles).map_err(|e| ReliefError::Kernel(e.to_string()))
 }
 
 #[cfg(test)]

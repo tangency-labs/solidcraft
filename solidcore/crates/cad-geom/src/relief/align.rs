@@ -6,8 +6,8 @@
 
 use std::collections::HashMap;
 
+use crate::vec_geom::Vec3Geom as _;
 use cad_values::Vec3;
-use solidcraft_math::Vec3Geom;
 
 /// The most passes over the face's sides: each pass turns a side at most once per triangle.
 const PASSES: usize = 12;
@@ -15,15 +15,22 @@ const PASSES: usize = 12;
 /// A turn must flatten the pair by at least this much (cosine of the angle between normals).
 const GAIN: f64 = 1e-6;
 
-/// Turns sides of `face`'s triangles (as in [`fold_limit`](crate)) whose pair meets flatter
-/// across the other diagonal at the moved points `to`, keeping every triangle facing as it did
-/// at the points before the move, `from`, and after it. Returns how many sides were turned.
-pub(crate) fn align_edges(from: &[Vec3], to: &[Vec3], triangles: &mut [[u32; 3]], tri_face: &[u32], face: usize) -> usize {
-    let on_face = |t: usize| tri_face.get(t).is_some_and(|&f| f as usize == face);
+/// Turns sides between triangles that `on` takes (by their place in `triangles`) whose pair meets
+/// flatter across the other diagonal at the moved points `to`, keeping every triangle facing as it
+/// did at the points before the move, `from`, and after it. Stops between passes once `stop` says
+/// so. Returns how many sides were turned.
+pub fn align_edges(
+    from: &[Vec3],
+    to: &[Vec3],
+    triangles: &mut [[u32; 3]],
+    on: impl Fn(usize) -> bool,
+    stop: impl Fn() -> bool,
+) -> usize {
+    let on_face = &on;
     let mut sides: HashMap<(u32, u32), usize> = HashMap::with_capacity(triangles.len() * 3);
     for (i, t) in triangles.iter().enumerate() {
-        for k in 0..3 {
-            sides.insert((t[k], t[(k + 1) % 3]), i);
+        for (a, b, _) in super::turns(*t) {
+            sides.insert((a, b), i);
         }
     }
     let at = |ps: &[Vec3], i: u32| ps.get(i as usize).copied();
@@ -33,24 +40,29 @@ pub(crate) fn align_edges(from: &[Vec3], to: &[Vec3], triangles: &mut [[u32; 3]]
     };
     let mut turned = 0;
     for _ in 0..PASSES {
-        if solidcraft_kernel::watch::cancelled() {
+        if stop() {
             break;
         }
         let mut touched = vec![false; triangles.len()];
         let mut this_pass = 0;
         for i in 0..triangles.len() {
-            for k in 0..3 {
-                let Some(&t1) = triangles.get(i) else { break };
-                if touched.get(i).copied().unwrap_or(true) || !on_face(i) {
-                    break;
-                }
-                let (a, b, c) = (t1[k], t1[(k + 1) % 3], t1[(k + 2) % 3]);
-                let Some(&j) = sides.get(&(b, a)) else { continue };
+            let Some(&t1) = triangles.get(i) else { break };
+            if touched.get(i).copied().unwrap_or(true) || !on_face(i) {
+                continue;
+            }
+            for (a, b, c) in super::turns(t1) {
+                let Some(&j) = sides.get(&(b, a)) else {
+                    continue;
+                };
                 if j == i || touched.get(j).copied().unwrap_or(true) || !on_face(j) {
                     continue;
                 }
-                let Some(&t2) = triangles.get(j) else { continue };
-                let Some(d) = t2.iter().copied().find(|&v| v != a && v != b) else { continue };
+                let Some(&t2) = triangles.get(j) else {
+                    continue;
+                };
+                let Some(d) = t2.iter().copied().find(|&v| v != a && v != b) else {
+                    continue;
+                };
                 if d == c || sides.contains_key(&(c, d)) || sides.contains_key(&(d, c)) {
                     continue;
                 }
@@ -68,7 +80,11 @@ pub(crate) fn align_edges(from: &[Vec3], to: &[Vec3], triangles: &mut [[u32; 3]]
                     let (m1, m2) = (normal(to, a, d, c)?, normal(to, d, b, c)?);
                     let n = n1 + n2;
                     let tiny = 1e-9 * n.dot(n);
-                    if !(m1.dot(o) > tiny && m2.dot(o) > tiny && m1.dot(n) > tiny && m2.dot(n) > tiny) {
+                    if !(m1.dot(o) > tiny
+                        && m2.dot(o) > tiny
+                        && m1.dot(n) > tiny
+                        && m2.dot(n) > tiny)
+                    {
                         return Some(false);
                     }
                     let before = (n1.normalized()?).dot(n2.normalized()?);
@@ -87,7 +103,14 @@ pub(crate) fn align_edges(from: &[Vec3], to: &[Vec3], triangles: &mut [[u32; 3]]
                 }
                 sides.remove(&(a, b));
                 sides.remove(&(b, a));
-                for (side, t) in [((a, d), i), ((d, c), i), ((c, a), i), ((d, b), j), ((b, c), j), ((c, d), j)] {
+                for (side, t) in [
+                    ((a, d), i),
+                    ((d, c), i),
+                    ((c, a), i),
+                    ((d, b), j),
+                    ((b, c), j),
+                    ((c, d), j),
+                ] {
                     sides.insert(side, t);
                 }
                 for t in [i, j] {

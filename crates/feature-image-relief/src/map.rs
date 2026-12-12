@@ -1,10 +1,13 @@
 //! Where a point of a face lies in the image: the face's points carried into a flat (Wrap or
 //! Project), then into the image's own millimetres, centred on the anchor and turned by the angle.
 
+use cad_geom::UnitVec3;
+use cad_geom::det;
+use cad_geom::relief::image_map::{ClearSpheres, PlaneImage, Projector, parameter_facing, upright_angle, within, x_direction};
+use cad_geom::vec_geom::Vec3Geom as _;
 use cad_values::Vec3;
 use solidcraft_kernel::body::Body;
 use solidcraft_kernel::{FaceSurface, developables, face_surface, probe};
-use solidcraft_math::Vec3Geom;
 
 use crate::ReliefError;
 
@@ -30,10 +33,9 @@ enum Flat {
     Chart,
     /// The parameters scaled by the lengths of the surface's derivatives at the anchor.
     Scaled { su: f64, sv: f64 },
-    /// Along the anchor's normal: the anchor, two unit directions square to the normal, the
-    /// normal, and the sign that turns the surface's own normal (u × v) outward. Only the part of
-    /// the face that faces the projector takes the image; a point facing away has none.
-    Project { origin: Vec3, x: Vec3, y: Vec3, normal: Vec3, outward: f64 },
+    /// Along the anchor's normal. Only the part of the face that faces the projector takes the
+    /// image; a point facing away has none.
+    Project(Projector),
 }
 
 /// A face's map into the image.
@@ -52,10 +54,14 @@ pub(crate) struct FaceMap<'a> {
     ey: [f64; 2],
     /// How far a point may be from the surface and still be on it (mm).
     pub(crate) accept: f64,
-    /// On a plane, the map as an affine one, worked out once ([`Affine`]).
-    affine: Option<Affine>,
-    /// Where the surface is known not to be.
-    clear: Clear,
+    /// On a plane, the map as an affine one, worked out once: the mesher asks the size at a point
+    /// millions of times, and through the surface each asks the kernel for the nearest point.
+    affine: Option<PlaneImage>,
+    /// Where the surface is known not to be. The mesher asks the size at points of the body's
+    /// other faces too, and on a turned spline each of those is looked for from every start of the
+    /// kernel's search before it is known to be off the surface; a point well inside a sphere
+    /// already found is off it at once.
+    clear: ClearSpheres,
     /// The flat is the kernel's chart of a cylinder, which lays a turn round it straight.
     cylinder_chart: bool,
     /// The image's centre on the face, and the face's outward normal there.
@@ -63,64 +69,8 @@ pub(crate) struct FaceMap<'a> {
     normal: Vec3,
 }
 
-/// The most spheres [`Clear`] keeps.
-const MOST_CLEAR: usize = 1024;
-
-/// Spheres the face's surface does not enter: round a point found off it, as wide as it is far
-/// from it. The mesher asks the size at points of the body's other faces too, and on a turned
-/// spline each of those is looked for from every start of the kernel's search before it is known to
-/// be off the surface; a point well inside a sphere already found is off it at once.
-#[derive(Default)]
-struct Clear(std::sync::RwLock<Vec<(Vec3, f64)>>);
-
-impl Clear {
-    /// Whether `p` is in a sphere found before, farther than `reach` from the surface.
-    fn holds(&self, p: Vec3, reach: f64) -> bool {
-        self.0.read().is_ok_and(|found| found.iter().any(|(c, r)| *r > reach && (p - *c).dot(p - *c) < (r - reach) * (r - reach)))
-    }
-
-    /// Keeps the sphere round `p`, `far` from the surface.
-    fn add(&self, p: Vec3, far: f64) {
-        if let Ok(mut found) = self.0.write()
-            && found.len() < MOST_CLEAR
-        {
-            found.push((p, far));
-        }
-    }
-}
-
-/// A plane's map into the image, which is affine (a chart that keeps lengths, or a projection
-/// along a fixed direction): a point on the plane, its unit normal, two unit directions along
-/// it, and the image points of the point and of a millimetre along each direction from it. The
-/// mesher asks the size at a point millions of times; through the surface, each asks the kernel
-/// for the nearest point of the plane.
-struct Affine {
-    origin: Vec3,
-    normal: Vec3,
-    e1: Vec3,
-    e2: Vec3,
-    xy: [f64; 2],
-    d1: [f64; 2],
-    d2: [f64; 2],
-}
-
 fn v3(a: [f64; 3]) -> Vec3 {
     Vec3::new(a[0], a[1], a[2])
-}
-
-/// The way an unturned image's width runs on a face whose outward normal is `n`, so that it reads
-/// upright seen from outside: on a face nearer level than upright (a top or a bottom), along
-/// world X as the face lies, so a top seen from above reads as a page on the desk; on a steeper
-/// one, level (square to world Z) and to the right, so its height runs up the face. The two meet
-/// at 45°. `None` for a normal of no length.
-pub(crate) fn upright(n: Vec3) -> Option<Vec3> {
-    let z = Vec3::new(0.0, 0.0, 1.0);
-    if n.dot(z).abs() > std::f64::consts::FRAC_1_SQRT_2 {
-        let x = Vec3::new(1.0, 0.0, 0.0);
-        (x - n * x.dot(n)).normalized()
-    } else {
-        z.cross(n).normalized()
-    }
 }
 
 /// `d` taken into (-p/2, p/2] by whole periods.
@@ -148,13 +98,12 @@ impl<'a> FaceMap<'a> {
         let (p0, su, sv) = probe::surface_derivs(&eval, uv0[0], uv0[1])
             .ok_or_else(|| ReliefError::Kernel(format!("face {face}'s surface does not evaluate at the centre")))?;
         let (p0, su, sv) = (v3(p0), v3(su), v3(sv));
-        let off = anchor - p0;
-        if !(off.len() <= reach) {
+        if !within(anchor, p0, reach) {
             return Err(ReliefError::Input("the image's centre is not on the face".into()));
         }
         let normal = probe::probe(body, "image relief: normal at the centre", |pr| pr.outward_normal(face, [p0.x, p0.y, p0.z]))
             .map_err(|e| ReliefError::Kernel(e.to_string()))?
-            .and_then(|n| v3(n).normalized())
+            .and_then(|n| UnitVec3::new(v3(n)).map(Vec3::from))
             .ok_or_else(|| ReliefError::Input("the image's centre is not on the face".into()))?;
         let kind = face_surface(body, face);
         let periods = match kind {
@@ -165,16 +114,12 @@ impl<'a> FaceMap<'a> {
         let developable = matches!(kind, Some(FaceSurface::Plane { .. } | FaceSurface::Cylinder { .. } | FaceSurface::Cone { .. }));
         // The flat, and whether it reads the right way round seen from outside (`mirror`: it reads
         // as in a mirror, so the image's x runs the other way).
-        let up = su.cross(sv).dot(normal);
+        let up = parameter_facing(su, sv, normal);
         let (flat, origin, mirror) = match mapping {
             Mapping::Project => {
-                let x = (su - normal * su.dot(normal))
-                    .normalized()
-                    .or_else(|| sv.cross(normal).normalized())
-                    .ok_or_else(|| ReliefError::Kernel("no direction along the face at the centre".into()))?;
-                let y = normal.cross(x);
-                let outward = if up < 0.0 { -1.0 } else { 1.0 };
-                (Flat::Project { origin: p0, x, y, normal, outward }, [0.0, 0.0], false)
+                let projector =
+                    Projector::new(p0, su, sv, normal).ok_or_else(|| ReliefError::Kernel("no direction along the face at the centre".into()))?;
+                (Flat::Project(projector), [0.0, 0.0], false)
             }
             Mapping::Wrap => {
                 let chart = if developable {
@@ -200,7 +145,7 @@ impl<'a> FaceMap<'a> {
             }
         };
         let s = if mirror { -1.0 } else { 1.0 };
-        let (c, sn) = (angle.cos(), angle.sin());
+        let (c, sn) = (det::cos(angle), det::sin(angle));
         let mut map = FaceMap {
             body,
             face,
@@ -213,37 +158,26 @@ impl<'a> FaceMap<'a> {
             ey: [-s * sn, c],
             accept,
             affine: None,
-            clear: Clear::default(),
+            clear: ClearSpheres::default(),
             cylinder_chart: false,
             centre: p0,
             normal,
         };
         map.cylinder_chart = matches!(map.flat, Flat::Chart) && matches!(kind, Some(FaceSurface::Cylinder { .. }));
         // On a flat face, and wherever the image is projected, Angle 0 lays the image upright
-        // ([`upright`]); the flat's own x is the surface's first parameter, which runs whichever
-        // way the face was made. The turn that brings it there is added to the angle.
+        // ([`cad_geom::relief::image_map::upright`]); the flat's own x is the surface's first
+        // parameter, which runs whichever way the face was made. The turn that brings it there is
+        // added to the angle.
         let level = matches!(kind, Some(FaceSurface::Plane { .. })) || matches!(mapping, Mapping::Project);
         if level
             && let Some((_, n, x)) = map.frame()
-            && let Some(want) = upright(n)
+            && let Some(turned) = upright_angle(n, x, angle)
         {
-            let want = want * angle.cos() + n.cross(want) * angle.sin();
-            let turned = angle + n.dot(x.cross(want)).atan2(x.dot(want));
-            let (c, sn) = (turned.cos(), turned.sin());
+            let (c, sn) = (det::cos(turned), det::sin(turned));
             (map.ex, map.ey) = ([s * c, sn], [-s * sn, c]);
         }
         if let Some(FaceSurface::Plane { normal: n, point }) = kind {
-            let n = n.vec();
-            let e1 = n.cross(if n.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) }).normalized();
-            if let Some(e1) = e1 {
-                let e2 = n.cross(e1);
-                let at = |q: Vec3| map.image_xy_on_surface(q, accept);
-                let o = point + e1 * (p0 - point).dot(e1) + e2 * (p0 - point).dot(e2);
-                if let (Some(xy), Some(x1), Some(x2)) = (at(o), at(o + e1), at(o + e2)) {
-                    map.affine =
-                        Some(Affine { origin: o, normal: n, e1, e2, xy, d1: [x1[0] - xy[0], x1[1] - xy[1]], d2: [x2[0] - xy[0], x2[1] - xy[1]] });
-                }
-            }
+            map.affine = PlaneImage::new(point, n.vec(), p0, |q| map.image_xy_on_surface(q, accept));
         }
         Ok(map)
     }
@@ -255,24 +189,13 @@ impl<'a> FaceMap<'a> {
     /// the image does not move with the face there.
     pub(crate) fn frame(&self) -> Option<(Vec3, Vec3, Vec3)> {
         let (c, n) = (self.centre, self.normal);
-        let t1 = n.cross(if n.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) }).normalized()?;
-        let t2 = n.cross(t1);
         // A step small beside the face, and far above rounding; the sag of a curved face over it
         // is within the step itself, which is how far off the face a point may be asked.
         let h = (self.body.size() * 1e-4).max(1e-4);
-        let at = |p: Vec3| self.image_xy_within(p, h);
-        let (o, a, b) = (at(c)?, at(c + t1 * h)?, at(c + t2 * h)?);
-        let (j1, j2) = ([(a[0] - o[0]) / h, (a[1] - o[1]) / h], [(b[0] - o[0]) / h, (b[1] - o[1]) / h]);
-        let det = j1[0] * j2[1] - j2[0] * j1[1];
-        if !(det.abs() > 1e-12) {
-            return None;
-        }
-        // The step (s, t) along (t1, t2) whose image step is along x alone: j1 s + j2 t = (1, 0).
-        let (s, t) = (j2[1] / det, -j1[1] / det);
-        Some((c, n, (t1 * s + t2 * t).normalized()?))
+        Some((c, n, x_direction(c, n, h, |p| self.image_xy_within(p, h))?))
     }
 
-    /// Whether the map takes the plane's shortcut ([`Affine`]).
+    /// Whether the map takes the plane's shortcut ([`PlaneImage`]).
     #[cfg(test)]
     pub(crate) fn is_affine(&self) -> bool {
         self.affine.is_some()
@@ -327,19 +250,13 @@ impl<'a> FaceMap<'a> {
     pub(crate) fn image_xy_within(&self, p: Vec3, reach: f64) -> Option<[f64; 2]> {
         let reach = reach.max(self.accept);
         if let Some(a) = &self.affine {
-            let d = p - a.origin;
-            if !(d.dot(a.normal).abs() <= reach) {
-                return None;
-            }
-            let (s, t) = (d.dot(a.e1), d.dot(a.e2));
-            let xy = [a.xy[0] + s * a.d1[0] + t * a.d2[0], a.xy[1] + s * a.d1[1] + t * a.d2[1]];
-            return (xy[0].is_finite() && xy[1].is_finite()).then_some(xy);
+            return a.image_xy(p, reach);
         }
         self.image_xy_on_surface(p, reach)
     }
 
     /// [`FaceMap::image_xy_within`] through the surface itself (its nearest point to `p`), as on
-    /// any face; on a plane, what [`Affine`] gives in a few products.
+    /// any face; on a plane, what [`PlaneImage`] gives in a few products.
     pub(crate) fn image_xy_on_surface(&self, p: Vec3, reach: f64) -> Option<[f64; 2]> {
         let reach = reach.max(self.accept);
         if self.clear.holds(p, reach) {
@@ -348,14 +265,14 @@ impl<'a> FaceMap<'a> {
         let Some(uv) = probe::surface_project(&self.eval, [p.x, p.y, p.z], reach) else {
             let nearest = probe::surface_project(&self.eval, [p.x, p.y, p.z], f64::INFINITY);
             if let Some((q, _, _)) = nearest.and_then(|uv| probe::surface_derivs(&self.eval, uv[0], uv[1])) {
-                self.clear.add(p, (p - v3(q)).dot(p - v3(q)).sqrt());
+                self.clear.add(p, v3(q));
             }
             return None;
         };
         // The projection finds the nearest point of the surface however far off `p` is (the
         // bottom of a plate under an image on its top): only a point on the surface is the face's.
         let (q, _, _) = probe::surface_derivs(&self.eval, uv[0], uv[1])?;
-        if !((p - v3(q)).dot(p - v3(q)).sqrt() <= reach) {
+        if !within(p, v3(q), reach) {
             return None;
         }
         let uv = [self.uv0[0] + near(uv[0] - self.uv0[0], self.periods[0]), self.uv0[1] + near(uv[1] - self.uv0[1], self.periods[1])];
@@ -365,13 +282,9 @@ impl<'a> FaceMap<'a> {
                 developables::chart_point(&f.surface, 0.0, uv).ok()?
             }
             Flat::Scaled { su, sv } => [(uv[0] - self.uv0[0]) * su, (uv[1] - self.uv0[1]) * sv],
-            Flat::Project { origin, x, y, normal, outward } => {
+            Flat::Project(projector) => {
                 let (_, su, sv) = probe::surface_derivs(&self.eval, uv[0], uv[1])?;
-                if outward * (v3(su).cross(v3(sv))).dot(*normal) <= 0.0 {
-                    return None;
-                }
-                let d = p - *origin;
-                [d.dot(*x), d.dot(*y)]
+                projector.image_xy(p, v3(su), v3(sv))?
             }
         };
         let d = [flat[0] - self.origin[0], flat[1] - self.origin[1]];

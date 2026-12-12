@@ -13,10 +13,10 @@ workspace = true
 [dependencies]
 thiserror = { workspace = true }
 image = { workspace = true, features = ["jpeg"] }
+cad-geom = { workspace = true }
 cad-values = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-kernel = { workspace = true }
-solidcraft-math = { workspace = true }
 
 [features]
 default = ["solidcore"]

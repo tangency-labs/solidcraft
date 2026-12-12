@@ -38,6 +38,7 @@ pub mod plane_geom;
 pub mod plate_samples;
 pub mod profile;
 pub mod ray_frame;
+pub mod relief;
 pub mod retained_triangle;
 pub mod rigid;
 pub mod ring;

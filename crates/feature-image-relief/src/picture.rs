@@ -4,6 +4,8 @@
 
 use std::borrow::Cow;
 
+use cad_geom::det;
+
 use crate::{GRADE, Grey, Relief};
 
 /// The image laid `iw` × `ih` mm, smoothed and measured once.
@@ -69,7 +71,7 @@ impl<'a> Picture<'a> {
                     (covered(&cover, x + 1.0, y) - covered(&cover, x - 1.0, y)) / 2.0,
                     (covered(&cover, x, y + 1.0) - covered(&cover, x, y - 1.0)) / 2.0,
                 );
-                let rise = |x: f64, y: f64| ((x / mm_x).powi(2) + (y / mm_y).powi(2)).sqrt();
+                let rise = |x: f64, y: f64| det::hypot(x / mm_x, y / mm_y);
                 let wall = if edge { (r.height + r.base.abs()) * rise(cx, cy) } else { 0.0 };
                 (r.height * rise(gx, gy)).max(wall)
             })
@@ -118,7 +120,7 @@ impl<'a> Picture<'a> {
         // Past the image's edge: the distance to the edge, plus the nearest slope's from there.
         let cx = px.clamp(0.0, sw - 1e-9);
         let cy = py.clamp(0.0, sh - 1e-9);
-        let outside = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+        let outside = det::hypot(px - cx, py - cy);
         let k = cy as usize * self.image.width() + cx as usize;
         let at = distances.get(k).copied().map_or(f64::INFINITY, f64::from);
         let steep = self.steepness.get(k).copied().unwrap_or(0.0);

@@ -3,6 +3,8 @@
 
 use std::borrow::Cow;
 
+use cad_geom::det;
+
 use crate::Grey;
 
 /// A blur narrower than this many pixels changes no level by as much as an eight-bit step.
@@ -86,7 +88,7 @@ fn first_sum(line: &[f64], l: i64, tiled: bool) -> f64 {
 fn blurred(values: &[f32], w: usize, h: usize, sigma: f64, tiled: bool) -> Vec<f32> {
     let third = sigma * sigma / 3.0;
     let l = (((1.0 + 12.0 * third).sqrt() - 1.0) / 2.0).floor().max(0.0);
-    let a = (2.0 * l + 1.0) * (3.0 * third - l * (l + 1.0)) / (6.0 * ((l + 1.0).powi(2) - third));
+    let a = (2.0 * l + 1.0) * (3.0 * third - l * (l + 1.0)) / (6.0 * ((l + 1.0) * (l + 1.0) - third));
     let whole = 2.0 * l + 1.0 + 2.0 * a;
     let l = l as i64;
     let mut values = values.to_vec();
@@ -122,7 +124,7 @@ fn cut(values: &[f32], w: usize, h: usize, at: f32, tiled: bool) -> Vec<f32> {
         for x in 0..w as i64 {
             let above = get(x, y) - at;
             // How much the level changes over this pixel, the way it changes most.
-            let over = ((get(x + 1, y) - get(x - 1, y)) / 2.0).hypot((get(x, y + 1) - get(x, y - 1)) / 2.0);
+            let over = det::hypot(f64::from(get(x + 1, y) - get(x - 1, y)) / 2.0, f64::from(get(x, y + 1) - get(x, y - 1)) / 2.0) as f32;
             out.push(if above.abs() < over / 2.0 { above / over + 0.5 } else { f32::from(u8::from(above >= 0.0)) });
         }
     }
@@ -132,6 +134,7 @@ fn cut(values: &[f32], w: usize, h: usize, at: f32, tiled: bool) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// One light pixel blurred: its levels keep their sum, and their variance about it is sigma
     /// squared each way (the box averages are made to have exactly that). Tiled, a pixel at the
@@ -146,7 +149,7 @@ mod tests {
             let sum: f64 = b.iter().map(|v| f64::from(*v)).sum();
             assert!((sum - 1.0).abs() < 1e-4, "{sigma}: {sum}");
             for axis in 0..2 {
-                let var: f64 = b.iter().enumerate().map(|(k, v)| f64::from(*v) * ([k % n, k / n][axis] as f64 - 40.0).powi(2)).sum();
+                let var: f64 = b.iter().enumerate().map(|(k, v)| f64::from(*v) * ([k % n, k / n][axis] as f64 - 40.0).det_powi(2)).sum();
                 assert!((var - sigma * sigma).abs() < 1e-3 * sigma * sigma + 1e-4, "{sigma}: variance {var}");
             }
         }

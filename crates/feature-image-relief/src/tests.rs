@@ -135,7 +135,7 @@ fn raised_angles(m: &ReliefMesh, radius: f64) -> (f64, f64) {
     for p in &m.positions {
         let r = (p.x * p.x + p.y * p.y).sqrt();
         if r > radius + 1e-6 {
-            let a = p.y.atan2(p.x);
+            let a = p.y.det_atan2(p.x);
             lo = lo.min(a);
             hi = hi.max(a);
         }
@@ -186,7 +186,7 @@ fn a_wrapped_image_keeps_its_width_round_a_cylinder_and_a_projected_one_does_not
     assert!((0.8 - 0.0375..=0.85).contains(&hi), "{hi}");
     let projected = relief(&body, &image, &Relief { mapping: Mapping::Project, ..r }).unwrap();
     assert!(closed(&projected));
-    let (half, past) = (0.8f64.asin(), 0.85f64.asin());
+    let (half, past) = (0.8f64.det_asin(), 0.85f64.det_asin());
     let (lo, hi) = turn(&projected);
     assert!((-past..=-half + 0.0375).contains(&lo), "{lo}");
     assert!((half - 0.0375..=past).contains(&hi), "{hi}");
@@ -347,7 +347,7 @@ fn a_wrapped_image_on_a_sphere_stands_round_its_centre() {
         let radius = (p.x * p.x + p.y * p.y + p.z * p.z).sqrt();
         highest = highest.max(radius);
         if radius > 10.0 + 1e-6 {
-            let arc = 10.0 * (-p.x / radius).clamp(-1.0, 1.0).acos();
+            let arc = 10.0 * (-p.x / radius).clamp(-1.0, 1.0).det_acos();
             assert!(arc <= 8.0 * 2f64.sqrt() * 1.05, "a raised point {arc} mm of arc from the centre");
         }
     }
@@ -388,7 +388,8 @@ fn a_steep_wall_takes_finer_triangles_turned_along_it() {
     let body = box_solid(v(0.0, 0.0, 0.0), v(40.0, 40.0, 8.0)).unwrap();
     let n = 64;
     let image =
-        Grey::new(n, n, (0..n * n).map(|k| if ((k % n) as f64 - 31.5).hypot((k / n) as f64 - 31.5) < 20.0 { 1.0 } else { 0.0 }).collect()).unwrap();
+        Grey::new(n, n, (0..n * n).map(|k| if ((k % n) as f64 - 31.5).det_hypot((k / n) as f64 - 31.5) < 20.0 { 1.0 } else { 0.0 }).collect())
+            .unwrap();
     let r =
         Relief { face: face_at(&body, v(20.0, 20.0, 8.0)), anchor: v(20.0, 20.0, 8.0), width: 32.0, height: 2.0, resolution: 0.5, ..top_relief() };
     let (turned, kept) = (relief_with(&body, &image, &r, true, FINER, false).unwrap(), relief_with(&body, &image, &r, false, FINER, false).unwrap());
@@ -409,7 +410,7 @@ fn a_steep_wall_takes_finer_triangles_turned_along_it() {
         pairs
             .iter()
             .filter(|((a, b), ts)| p(*a).z > 8.0 + 1e-9 && p(*b).z > 8.0 + 1e-9 && ts.len() == 2)
-            .filter(|(_, ts)| normal(&m.triangles[ts[0]]).dot(normal(&m.triangles[ts[1]])) < deg.to_radians().cos())
+            .filter(|(_, ts)| normal(&m.triangles[ts[0]]).dot(normal(&m.triangles[ts[1]])) < deg.to_radians().det_cos())
             .count()
     };
     let (sharp_turned, sharp_kept) = (sharp(&turned, 15.0), sharp(&kept, 15.0));
@@ -429,10 +430,10 @@ fn a_steep_wall_takes_finer_triangles_turned_along_it() {
             .filter(|t| t.iter().all(|&i| p(i).z > 8.0 - 1e-9) && t.iter().any(|&i| p(i).z > 8.0 + 1e-9))
             .filter(|t| {
                 let c = (p(t[1]) - p(t[0])).cross(p(t[2]) - p(t[0]));
-                c.z.abs() < 45f64.to_radians().cos() * c.len()
+                c.z.abs() < 45f64.to_radians().det_cos() * c.len()
             })
             .flat_map(|t| (0..3).map(move |k| (t[k], t[(k + 1) % 3])))
-            .map(|(a, b)| (p(a).x - p(b).x).hypot(p(a).y - p(b).y))
+            .map(|(a, b)| (p(a).x - p(b).x).det_hypot(p(a).y - p(b).y))
             .collect();
         (sides.len(), sides.iter().sum::<f64>() / sides.len().max(1) as f64, sides.iter().copied().fold(0.0, f64::max))
     };
@@ -460,7 +461,8 @@ fn the_other_faces_are_meshed_as_an_export_meshes_them() {
     let at = v(35.0, 35.0, 10.0);
     let n = 32;
     let image =
-        Grey::new(n, n, (0..n * n).map(|k| if ((k % n) as f64 - 15.5).hypot((k / n) as f64 - 15.5) < 10.0 { 1.0 } else { 0.0 }).collect()).unwrap();
+        Grey::new(n, n, (0..n * n).map(|k| if ((k % n) as f64 - 15.5).det_hypot((k / n) as f64 - 15.5) < 10.0 { 1.0 } else { 0.0 }).collect())
+            .unwrap();
     let r = Relief { face: face_at(&body, at), anchor: at, width: 20.0, resolution: 0.1, ..top_relief() };
     let m = relief(&body, &image, &r).unwrap();
     assert!(closed(&m));
@@ -480,7 +482,7 @@ fn the_other_faces_are_meshed_as_an_export_meshes_them() {
 #[test]
 fn a_plane_maps_into_the_image_as_through_its_surface() {
     // A turn by 0.7 rad about (1, 2, 3) / |(1, 2, 3)| (Rodrigues).
-    let (c, s) = (0.7f64.cos(), 0.7f64.sin());
+    let (c, s) = (0.7f64.det_cos(), 0.7f64.det_sin());
     let k = 14f64.sqrt();
     let (x, y, z) = (1.0 / k, 2.0 / k, 3.0 / k);
     let r = [
@@ -507,7 +509,7 @@ fn a_plane_maps_into_the_image_as_through_its_surface() {
                 let p = centre + e1 * a + e2 * b + normal * off;
                 let (fast, slow) = (map.image_xy_within(p, 1.0), map.image_xy_on_surface(p, 1.0));
                 match (fast, slow) {
-                    (Some(f), Some(s)) => assert!((f[0] - s[0]).hypot(f[1] - s[1]) < 1e-9, "{k}: {f:?} against {s:?}"),
+                    (Some(f), Some(s)) => assert!((f[0] - s[0]).det_hypot(f[1] - s[1]) < 1e-9, "{k}: {f:?} against {s:?}"),
                     (f, s) => assert_eq!(f.is_some(), s.is_some(), "{k}"),
                 }
                 assert_eq!(fast.is_some(), off.abs() <= 1.0, "{k}");
@@ -551,7 +553,7 @@ fn a_tiled_image_runs_on_round_its_edges() {
 #[test]
 fn a_tiled_image_repeats_over_the_whole_face() {
     let body = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
-    let values: Vec<f32> = (0..50 * 50).map(|i| if ((i % 50) as f64 - 24.5).hypot((i / 50) as f64 - 24.5) < 10.0 { 1.0 } else { 0.0 }).collect();
+    let values: Vec<f32> = (0..50 * 50).map(|i| if ((i % 50) as f64 - 24.5).det_hypot((i / 50) as f64 - 24.5) < 10.0 { 1.0 } else { 0.0 }).collect();
     let image = Grey::new(50, 50, values).unwrap();
     let r = Relief { face: face_at(&body, v(10.0, 10.0, 10.0)), width: 5.0, resolution: 0.25, ..top_relief() };
     let one = relief(&body, &image, &r).unwrap();
@@ -577,12 +579,12 @@ fn tiles_round_a_whole_cylinder_fit_a_whole_number_of_times() {
     let face = face_at(&body, anchor);
     let turn = map::FaceMap::new(&body, face, anchor, 0.0, Mapping::Wrap).unwrap().turn().unwrap();
     let round = std::f64::consts::TAU * 10.0;
-    assert!((turn[0].hypot(turn[1]) - round).abs() < 1e-9 && turn[1].abs() < 1e-9, "{turn:?}");
-    let fit = fit_round(Some(turn), 15.0, 7.5);
+    assert!((turn[0].det_hypot(turn[1]) - round).abs() < 1e-9 && turn[1].abs() < 1e-9, "{turn:?}");
+    let fit = image_map::tiles_round(Some(turn), 15.0, 7.5);
     assert!((15.0 * fit - round / 4.0).abs() < 1e-9, "{fit}");
     let quarter = map::FaceMap::new(&body, face, anchor, std::f64::consts::FRAC_PI_2, Mapping::Wrap).unwrap().turn().unwrap();
-    assert!((fit_round(Some(quarter), 15.0, 7.5) * 7.5 - round / 8.0).abs() < 1e-9);
-    assert_eq!(fit_round(Some([3.0, 4.0]), 15.0, 7.5), 1.0, "aslant: no fit");
+    assert!((image_map::tiles_round(Some(quarter), 15.0, 7.5) * 7.5 - round / 8.0).abs() < 1e-9);
+    assert_eq!(image_map::tiles_round(Some([3.0, 4.0]), 15.0, 7.5), 1.0, "aslant: no fit");
     assert!(map::FaceMap::new(&body, face, anchor, 0.0, Mapping::Project).unwrap().turn().is_none());
 
     let half = boolean(&body, &box_solid(v(0.0, -20.0, -1.0), v(20.0, 20.0, 21.0)).unwrap(), BoolOp::Cut).unwrap().unwrap();
@@ -722,7 +724,7 @@ fn a_relief_takes_another_relief_on_its_own_mesh() {
 fn points_the_shape_does_not_need_go_and_the_surface_stays() {
     let body = box_solid(v(0.0, 0.0, 0.0), v(40.0, 30.0, 5.0)).unwrap();
     let (w, h) = (128, 64);
-    let level = |x: f64, y: f64| if x < 64.0 { f64::from((x - 32.0).hypot(y - 32.0) < 20.0) } else { ((x - 70.0) / 50.0).clamp(0.0, 1.0) };
+    let level = |x: f64, y: f64| if x < 64.0 { f64::from((x - 32.0).det_hypot(y - 32.0) < 20.0) } else { ((x - 70.0) / 50.0).clamp(0.0, 1.0) };
     let image = Grey::new(w, h, (0..w * h).map(|i| level((i % w) as f64 + 0.5, (i / w) as f64 + 0.5) as f32).collect()).unwrap();
     let at = v(20.0, 15.0, 5.0);
     let r = Relief { face: face_at(&body, at), anchor: at, width: 32.0, height: 1.5, resolution: 0.4, ..top_relief() };
@@ -757,7 +759,7 @@ fn points_the_shape_does_not_need_go_and_the_surface_stays() {
 fn a_soft_hill_keeps_its_softness() {
     let body = box_solid(v(0.0, 0.0, 0.0), v(40.0, 40.0, 5.0)).unwrap();
     let n = 240;
-    let rise = |i: usize| 0.5 - 0.5 * (std::f64::consts::TAU * (i as f64 + 0.5) / n as f64).cos();
+    let rise = |i: usize| 0.5 - 0.5 * (std::f64::consts::TAU * (i as f64 + 0.5) / n as f64).det_cos();
     let image = Grey::new(n, n, (0..n * n).map(|i| (rise(i % n) * rise(i / n)) as f32).collect()).unwrap();
     let at = v(20.0, 20.0, 5.0);
     let r = Relief { face: face_at(&body, at), anchor: at, ..top_relief() };
@@ -775,7 +777,7 @@ fn a_soft_hill_keeps_its_softness() {
         let (p, q) = (m.positions[a as usize], m.positions[b as usize]);
         // On the hill: not the plate's own edges.
         if p.z > 5.0 + 1e-9 || q.z > 5.0 + 1e-9 {
-            widest = widest.max(normal(&m.triangles[i]).dot(normal(&m.triangles[sides[&(b, a)]])).clamp(-1.0, 1.0).acos().to_degrees());
+            widest = widest.max(normal(&m.triangles[i]).dot(normal(&m.triangles[sides[&(b, a)]])).clamp(-1.0, 1.0).det_acos().to_degrees());
         }
     }
     assert!(widest <= 2.0 + 1e-6, "two triangles meet at {widest}°");
@@ -803,7 +805,7 @@ fn a_mesh_bodys_own_points_stay_outside_the_image() {
 fn disc_relief() -> (Body, Grey, Relief) {
     let body = box_solid(v(0.0, 0.0, 0.0), v(40.0, 30.0, 4.0)).unwrap();
     let n = 64;
-    let disc = (0..n * n).map(|i| if ((i % n) as f64 - 31.5).hypot((i / n) as f64 - 31.5) < 20.0 { 1.0 } else { 0.0 }).collect();
+    let disc = (0..n * n).map(|i| if ((i % n) as f64 - 31.5).det_hypot((i / n) as f64 - 31.5) < 20.0 { 1.0 } else { 0.0 }).collect();
     let r =
         Relief { face: face_at(&body, v(20.0, 15.0, 4.0)), anchor: v(20.0, 15.0, 4.0), width: 20.0, height: 1.5, resolution: 0.5, ..top_relief() };
     (body, Grey::new(n, n, disc).unwrap(), r)
@@ -845,7 +847,7 @@ fn the_height_an_image_is_laid_for_is_near_the_reliefs_own() {
     for i in 1..400 {
         let height = 0.01 * f64::from(i);
         let off = Relief { height, ..r }.laid_for().height / height;
-        assert!(off.max(1.0 / off) <= 2f64.powf(0.25) + 1e-12, "{height}: {off}");
+        assert!(off.max(1.0 / off) <= 2f64.det_powf(0.25) + 1e-12, "{height}: {off}");
     }
 }
 
@@ -1008,8 +1010,8 @@ fn a_pointed_cone_takes_an_image_beside_its_tip_and_over_it() {
     let m = relief(&body, &flat(10, 10, 1.0), &Relief { tile: true, ..beside }).unwrap();
     assert!(closed(&m));
     let up = top(&m) - v(0.0, 0.0, 10.0);
-    let most = 0.5 * (1.0 + 1.0 / (std::f64::consts::PI / 12.0).cos().powi(2)).sqrt();
-    assert!(up.x.hypot(up.y) < 1e-9 && (0.5 * 2f64.sqrt() - 1e-9..=most + 1e-9).contains(&up.z), "{up:?}");
+    let most = 0.5 * (1.0 + 1.0 / (std::f64::consts::PI / 12.0).det_cos().det_powi(2)).sqrt();
+    assert!(up.x.det_hypot(up.y) < 1e-9 && (0.5 * 2f64.sqrt() - 1e-9..=most + 1e-9).contains(&up.z), "{up:?}");
 }
 
 /// An image centred on the top of a 10 mm high block, as a mesh body, then found again on one 40 mm
@@ -1048,7 +1050,7 @@ fn a_wrapped_image_stands_the_height_off_a_turned_spline() {
     let curve: Vec<[f64; 2]> = (0..=20_000)
         .map(|i| {
             let t = f64::from(i) / 20_000.0;
-            let w = [(1.0 - t).powi(3), 3.0 * t * (1.0 - t).powi(2), 3.0 * t * t * (1.0 - t), t.powi(3)];
+            let w = [(1.0 - t).det_powi(3), 3.0 * t * (1.0 - t).det_powi(2), 3.0 * t * t * (1.0 - t), t.det_powi(3)];
             [0, 1].map(|k| c.iter().zip(w).map(|(q, w)| w * if k == 0 { q.x } else { q.y }).sum())
         })
         .collect();
@@ -1058,7 +1060,7 @@ fn a_wrapped_image_stands_the_height_off_a_turned_spline() {
     let m = relief(&body, &flat(24, 24, 1.0), &r).unwrap();
     println!("VASE {} triangles in {:?}", m.triangles.len(), started.elapsed());
     assert!(closed(&m));
-    let off = |q: &Vec3| curve.iter().map(|o| (q.x.hypot(q.y) - o[0]).hypot(q.z - o[1])).fold(f64::MAX, f64::min);
+    let off = |q: &Vec3| curve.iter().map(|o| (q.x.det_hypot(q.y) - o[0]).det_hypot(q.z - o[1])).fold(f64::MAX, f64::min);
     let most = m.positions.iter().filter(|q| q.z > 1.0 && q.z < 44.0).map(off).fold(0.0, f64::max);
     assert!((most - 0.5).abs() < 2e-3, "{most}");
     let full = m.positions.iter().filter(|q| (**q - at).x.abs() < 3.0 && q.y.abs() < 3.0 && (q.z - at.z).abs() < 3.0);
