@@ -6373,6 +6373,27 @@ fn appearances_by_face_body_and_component() {
     assert!(stored(&s).is_empty(), "cleared at the point it is stored at");
 }
 
+/// A face picked on a moved and turned part is painted on that part, even where the point, read
+/// in the part's own frame, also lies on a face of a body in the root.
+#[test]
+fn a_face_look_picked_on_a_moved_part_goes_on_that_part() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 5, "body_name": "Plate"}));
+    let c = run(&mut s, "component.create", json!({"name": "Pin", "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [10, 0, 0], "length": 20, "width": 4, "height": 6, "body_name": "PinBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    // A quarter turn about X, then 30 along X and 50 along Y: the pin's bottom (z = 0 in its
+    // frame) now faces +Y at y = 50, and (50, 50, 2) on it is (20, 2, 0) in the pin's frame,
+    // which is also a point of the plate's bottom.
+    run(&mut s, "occurrence.move", json!({"occurrence": c["occurrence"], "axis": [1, 0, 0], "angle": "90 deg", "translate": [30, 50, 0]}));
+    let reply = run(&mut s, "appearance.assign", json!({"faces": [[50, 50, 2]], "color": "#00ff00"}));
+    assert_eq!(reply["faces"][0]["body"], "PinBody", "{reply}");
+    let painted: Vec<(String, Option<String>)> = s.doc.appearances.faces.iter().map(|f| (f.body.clone(), f.name.clone())).collect();
+    assert_eq!(painted.len(), 1, "{painted:?}");
+    assert_eq!(painted[0].0, "PinBody", "the pin's bottom, not the plate's: {painted:?}");
+    assert!(painted[0].1.as_deref().is_some_and(|n| n.ends_with(":-z")), "its bottom face: {painted:?}");
+}
+
 /// `appearance.list`'s `in_design` lists every look the design shows, not only assigned ones
 /// (#14856): a physical material's look on a body with no look of its own, and the body and face
 /// colours a STEP file gave, each with its source and the items that show it. A look hidden by a
