@@ -149,7 +149,9 @@ use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
-use crate::math::{max3, BIG_DOUBLE, EFF_ZERO, INFINITE_PARAMETER, PI, UNDEF_DOUBLE};
+use crate::math::{
+    max3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT, INFINITE_PARAMETER, PI, UNDEF_DOUBLE,
+};
 use crate::nurbs::b_spline_surface::p2::EditNotify;
 use crate::nurbs::b_spline_surface::{
     BSplineSurfaceForm, IsoCurveOptions, LocationType, SurfParamType,
@@ -860,13 +862,25 @@ impl Cone {
             // until the radius there is not negative: the nearest representable angle
             // whose cone does not pass its apex. The bottom radius is `bot` exactly, and a
             // top radius above zero has nothing to step for. A few steps cover the
-            // rounding of `atan2`, the degrees and `tan`; past them the angle is kept.
+            // rounding of `atan2`, the degrees and `tan`. The stepped angle is kept only
+            // where its top radius is the requested one within `EFF_ZERO_SQRT (1 + bot)`,
+            // the tolerance within which this module takes two end radii as one
+            // (`Cone::rebuild_step_from_nurb_parameters`, WR-385): on a cone so flat that
+            // one step of the angle moves the top by more (radius 1e6 falling over 1e-6:
+            // one step about 220), no double angle gives the requested top, and the angle
+            // is kept as `atan2` gave it, refused as before.
             if top_radius >= 0.0 {
+                let rounded = cone.semi_angle_deg;
                 for _ in 0..16 {
                     if cone.radius(height) >= 0.0 {
                         break;
                     }
                     cone.semi_angle_deg = next_up(cone.semi_angle_deg);
+                }
+                let top = cone.radius(height);
+                let near = top - top_radius <= EFF_ZERO_SQRT * (1.0 + bot_radius.abs());
+                if !(top >= 0.0 && near) {
+                    cone.semi_angle_deg = rounded;
                 }
             }
         }
