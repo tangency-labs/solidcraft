@@ -1877,6 +1877,20 @@ pub struct PrefsWindow {
     /// The worker listing GnuPG keys, while one runs.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) signing_keys_rx: Option<std::sync::mpsc::Receiver<Result<Vec<SigningKey>, SigningKeysError>>>,
+    /// Open-design unit changes made during the current Preferences visit (since open or Apply).
+    units_visit: Option<UnitsVisit>,
+}
+
+/// Tracks a non-blank open design's unit changes made during one Preferences visit (since open
+/// or the last Apply), so consecutive unit picks collapse into one undo step without dropping
+/// unrelated edits made in between, and Cancel / Esc / × restores the open design's units
+/// even if `default_units` returned to its starting value.
+#[derive(Clone, Debug)]
+struct UnitsVisit {
+    uid: u64,
+    original_units: String,
+    last_step: Option<(u64, usize)>,
+    can_undo_revert: bool,
 }
 
 /// A GnuPG secret key offered for the signing-key preference.
@@ -2116,8 +2130,23 @@ impl Snapshot {
         // The restored value is where the pen's check starts from, not a change the user made.
         app.touch_nav_seen = Some(app.preferences.touchscreen_navigation);
         app.preferences.update = update;
-        if units_changed {
-            default_units_changed(app);
+        if let Some(visit) = app.prefs_window.units_visit.take() {
+            if app.session.uid == visit.uid {
+                if visit.can_undo_revert
+                    && app.session.forms_prototype.is_none()
+                    && visit.last_step == Some((app.session.revision, app.session.undo.len()))
+                    && app.session.undo.last().is_some_and(|step| step.label == "Change Design Units")
+                {
+                    let redo_before = app.session.redo.len();
+                    if app.run("edit.undo", serde_json::json!({})).is_ok() && app.session.redo.len() == redo_before + 1 {
+                        app.session.redo.pop();
+                    }
+                } else if app.session.doc.units != visit.original_units {
+                    let _ = app.run("document.units", serde_json::json!({ "units": visit.original_units }));
+                }
+            }
+        } else if units_changed && crate::documents::active_is_blank(app) {
+            apply_new_design(app);
         }
         app.ui.dark = self.dark;
         app.ui.layout = self.layout;
@@ -2621,10 +2650,51 @@ pub(crate) fn new_drawing_params_for(doc: &solidcraft_engine::doc::Document, p: 
     params
 }
 
-/// The new-design preference also applies to the blank, unsaved design already open.
+/// Apply `app.preferences.default_units` to the open design:
+/// - Blank, unsaved designs update silently (no undo step, no dirty flag).
+/// - Non-blank or saved designs run `document.units`, coalescing consecutive unit picks made
+///   while Preferences is open into one undo step without discarding unrelated edits in between.
 pub(crate) fn default_units_changed(app: &mut SolveApp) {
     if crate::documents::active_is_blank(app) {
         apply_new_design(app);
+        return;
+    }
+    let units = app.preferences.default_units.clone();
+    if app.session.doc.units == units {
+        return;
+    }
+    let uid = app.session.uid;
+    let before_units = app.session.doc.units.clone();
+    let undo_before = app.session.undo.len();
+    let dialog_open = app.prefs_window.shell.open;
+    let coalesce = dialog_open
+        && app.prefs_window.units_visit.as_ref().is_some_and(|visit| {
+            visit.uid == uid
+                && visit.last_step == Some((app.session.revision, undo_before))
+                && app.session.undo.last().is_some_and(|step| step.label == "Change Design Units")
+        });
+    match app.run("document.units", serde_json::json!({ "units": units })) {
+        Ok(_) => {
+            if !dialog_open {
+                return;
+            }
+            let same_visit = app.prefs_window.units_visit.as_ref().is_some_and(|visit| visit.uid == uid);
+            if !same_visit {
+                app.prefs_window.units_visit = Some(UnitsVisit { uid, original_units: before_units, last_step: None, can_undo_revert: true });
+            } else if !coalesce && let Some(visit) = app.prefs_window.units_visit.as_mut() {
+                visit.can_undo_revert = false;
+            }
+            let pushed = app.session.undo.len() == undo_before + 1 && app.session.undo.last().is_some_and(|step| step.label == "Change Design Units");
+            if coalesce && pushed {
+                // Keep the pre-visit snapshot and drop only the intermediate snapshot we just pushed.
+                app.session.undo.pop();
+            }
+            if let Some(visit) = app.prefs_window.units_visit.as_mut() {
+                let has_step = (pushed || coalesce) && app.session.undo.last().is_some_and(|step| step.label == "Change Design Units");
+                visit.last_step = has_step.then_some((app.session.revision, app.session.undo.len()));
+            }
+        }
+        Err(error) => app.set_status(error, true),
     }
 }
 
@@ -3182,7 +3252,17 @@ impl prefs_window::Host for SolveApp {
         Snapshot::take(self)
     }
     fn matches(&self, snapshot: &Snapshot) -> bool {
-        snapshot.matches(self) && !crate::plugins::resource_pending(self)
+        snapshot.matches(self)
+            && !crate::plugins::resource_pending(self)
+            && !self
+                .prefs_window
+                .units_visit
+                .as_ref()
+                .is_some_and(|visit| self.session.uid == visit.uid && self.session.doc.units != visit.original_units)
+    }
+    fn apply(&mut self) -> Result<(), String> {
+        self.prefs_window.units_visit = None;
+        Ok(())
     }
     /// The panel layout goes back first, through the same transaction as its commands; only when
     /// that succeeds do the other settings.
@@ -3220,6 +3300,7 @@ impl prefs_window::Host for SolveApp {
         self.prefs_window.plugin_remove = None;
         self.prefs_window.panel_restore_details = false;
         self.prefs_window.panel_popup_reset = true;
+        self.prefs_window.units_visit = None;
         crate::keymap::stop_capture(self);
     }
 }
@@ -6819,7 +6900,7 @@ mod tests {
     }
 
     #[test]
-    fn preferred_units_update_only_a_blank_unsaved_design() {
+    fn preferred_units_update_new_and_open_designs() {
         for design in ["new", "saved", "content"] {
             let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
             match design {
@@ -6830,14 +6911,13 @@ mod tests {
                 }
                 _ => {}
             }
-            let dirty = app.session.is_dirty();
             let undo = app.session.undo.len();
             super::set(&mut app, &serde_json::json!({"default_units": "in"})).unwrap();
             assert_eq!(app.preferences.default_units, "in");
-            assert_eq!(app.session.doc.units, if design == "new" { "in" } else { "mm" }, "{design}");
-            assert_eq!(app.session.is_dirty(), dirty, "{design}");
-            assert_eq!(app.session.undo.len(), undo, "{design}");
+            assert_eq!(app.session.doc.units, "in", "{design}");
             if design == "new" {
+                assert!(!app.session.is_dirty(), "{design}");
+                assert_eq!(app.session.undo.len(), undo, "{design}");
                 super::control(&mut app, &serde_json::json!({"open": "Design"})).unwrap();
                 super::set(&mut app, &serde_json::json!({"default_units": "ft"})).unwrap();
                 assert_eq!(app.session.doc.units, "ft");
@@ -6847,8 +6927,76 @@ mod tests {
                 assert_eq!(app.session.doc.units, "mm");
                 assert!(!app.session.is_dirty());
                 assert!(app.session.undo.is_empty());
+            } else {
+                assert!(app.session.is_dirty(), "{design}");
+                assert_eq!(app.session.undo.len(), undo + 1, "{design}");
             }
         }
+    }
+
+    #[test]
+    fn settings_unit_changes_restore_open_model_on_cancel_and_preserve_unrelated_edits() {
+        use serde_json::json;
+        // 1. Saved inch design while default_units is mm: pick cm, then mm (back to starting
+        // preference), then Cancel -> open design returns to inches and stays clean.
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.session.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5})).unwrap();
+        app.session.execute("document.units", &json!({"units": "in"})).unwrap();
+        app.session.mark_saved();
+        let undo_base = app.session.undo.len();
+        assert_eq!((app.preferences.default_units.as_str(), app.session.doc.units.as_str()), ("mm", "in"));
+
+        super::control(&mut app, &json!({"open": "Design"})).unwrap();
+        super::set(&mut app, &json!({"default_units": "cm"})).unwrap();
+        assert_eq!(app.session.doc.units, "cm");
+        assert_eq!(app.session.undo.len(), undo_base + 1);
+        super::set(&mut app, &json!({"default_units": "mm"})).unwrap();
+        assert_eq!(app.session.doc.units, "mm");
+        assert_eq!(app.session.undo.len(), undo_base + 1, "consecutive picks coalesce into one undo step");
+        assert!(crate::ui_kit::prefs_window::apply_pending(&app), "Apply stays enabled while design units differ");
+        super::control(&mut app, &json!({"button": "cancel"})).unwrap();
+        assert_eq!((app.preferences.default_units.as_str(), app.session.doc.units.as_str()), ("mm", "in"));
+        assert!(!app.session.is_dirty());
+        assert_eq!(app.session.undo.len(), undo_base);
+        assert!(app.session.redo.is_empty());
+
+        // 2. Saved inch design while default_units is mm: pick cm, then Cancel -> design restores
+        // to inches without being overwritten by default_units ("mm").
+        super::control(&mut app, &json!({"open": "Design"})).unwrap();
+        super::set(&mut app, &json!({"default_units": "cm"})).unwrap();
+        assert_eq!(app.session.doc.units, "cm");
+        super::control(&mut app, &json!({"button": "cancel"})).unwrap();
+        assert_eq!((app.preferences.default_units.as_str(), app.session.doc.units.as_str()), ("mm", "in"));
+        assert!(!app.session.is_dirty());
+        assert_eq!(app.session.undo.len(), undo_base);
+
+        // 3. Apply commits the unit change; a subsequent change + Cancel reverts only to Apply.
+        super::control(&mut app, &json!({"open": "Design"})).unwrap();
+        super::set(&mut app, &json!({"default_units": "cm"})).unwrap();
+        super::control(&mut app, &json!({"button": "apply"})).unwrap();
+        assert_eq!(app.session.doc.units, "cm");
+        assert_eq!(app.session.undo.len(), undo_base + 1);
+        super::set(&mut app, &json!({"default_units": "ft"})).unwrap();
+        assert_eq!(app.session.doc.units, "ft");
+        assert_eq!(app.session.undo.len(), undo_base + 2);
+        super::control(&mut app, &json!({"button": "cancel"})).unwrap();
+        assert_eq!((app.preferences.default_units.as_str(), app.session.doc.units.as_str()), ("cm", "cm"));
+        assert_eq!(app.session.undo.len(), undo_base + 1);
+
+        // 4. An unrelated edit while Preferences is open is never discarded on a second pick or Cancel.
+        super::control(&mut app, &json!({"open": "Design"})).unwrap();
+        super::set(&mut app, &json!({"default_units": "in"})).unwrap();
+        let after_first_pick = app.session.undo.len();
+        app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        let after_box = app.session.undo.len();
+        assert_eq!(after_box, after_first_pick + 1);
+        let features_with_box = app.session.doc.features.len();
+        super::set(&mut app, &json!({"default_units": "mm"})).unwrap();
+        assert_eq!(app.session.doc.units, "mm");
+        assert_eq!(app.session.undo.len(), after_box + 1, "unrelated edit's undo entry stays intact");
+        super::control(&mut app, &json!({"button": "cancel"})).unwrap();
+        assert_eq!((app.preferences.default_units.as_str(), app.session.doc.units.as_str()), ("cm", "cm"));
+        assert_eq!(app.session.doc.features.len(), features_with_box, "unrelated edit stays intact on Cancel");
     }
 
     /// What Preferences says of the 3D mouse before one is confirmed: a reachable reader that has sent
@@ -8130,9 +8278,9 @@ mod tests {
             let mut h = crate::scenario::Harness::new();
             h.app.home.open = false;
             h.call("ui.prefs", json!({"language":"en", "theme":theme}));
-            // A nonblank document keeps its units while the new-design defaults are edited.
+            // Changing units in Settings updates the open model too, coalescing picks into one undo step.
             h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
-            let doc = h.app.session.doc.to_json();
+            let box_undo = h.app.session.undo.len();
             let original = h.app.preferences.clone();
             h.call("ui.prefs", json!({"open":"General"}));
             h.step(&json!({"click":{"handle":"prefs:page:Design"}})).unwrap();
@@ -8145,7 +8293,8 @@ mod tests {
                 let sample = if *unit == "in" { "12.500 in".to_string() } else { format!("12.50 {unit}") };
                 assert_eq!(design::length_decimals_sample(unit, 2), sample);
                 assert!(h.widget(&sample).is_some(), "{theme}: {unit} uses the real unit-aware sample {sample}");
-                assert_eq!(h.app.session.doc.to_json(), doc);
+                assert_eq!(h.app.session.doc.units, *unit);
+                assert_eq!(h.app.session.undo.len(), if *unit == "mm" { box_undo } else { box_undo + 1 });
             }
             for (key, text) in [("length_decimals", "4"), ("angle_decimals", "3"), ("parameter_list_rows", "75")] {
                 let handle = format!("prefs:{key}");
@@ -8162,6 +8311,7 @@ mod tests {
             assert_eq!(saved_prefs(&h.app)["preferences"]["length_decimals"], original.length_decimals);
             h.call("ui.prefs", json!({"button":"apply"}));
             let applied = h.app.preferences.clone();
+            let applied_doc = h.app.session.doc.to_json();
             let mut restarted = SolveApp::new(Default::default(), Default::default());
             restarted.load_prefs(&h.app.prefs());
             assert_eq!(
@@ -8175,9 +8325,10 @@ mod tests {
             );
             h.call("ui.prefs", json!({"button":"defaults"}));
             assert_eq!((h.app.preferences.length_decimals, h.app.preferences.angle_decimals, h.app.preferences.parameter_list_rows), (2, 1, 50));
+            assert_eq!(h.app.session.doc.units, "mm");
             h.call("ui.prefs", json!({"button":"cancel"}));
             assert_eq!(h.app.preferences, applied);
-            assert_eq!(h.app.session.doc.to_json(), doc);
+            assert_eq!(h.app.session.doc.to_json(), applied_doc);
         }
     }
 
