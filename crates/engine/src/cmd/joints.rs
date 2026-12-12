@@ -16,6 +16,7 @@ use solidcraft_doc::{Document, ModelState};
 use solidcraft_geom::Aabb3;
 
 use super::CommandSpec;
+use super::motion::FrameChecks;
 use crate::params::{bad, bool_, direction3, num, str_, unique_reference, vec3};
 use crate::schema::joints::{
     AsBuiltJointParams, BudgetStop, CamLift, CamParams, CamResult, ConflictJoint, ConflictOccurrence, ConflictOrigin, ContactStop, CouplingResult,
@@ -121,7 +122,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&REACH_CONTRACT)
         .output(output_schema_for::<ReachResult>)
         .params(
-        "occurrence: id|name; path?: [occurrence ids from the top of the assembly down to occurrence] (which copy of it, when it is inside a sub-assembly placed more than once: each occurrence of a linked subassembly has its own copy of what is inside it); point: [x,y,z] (where its point goes, world); at?: [x,y,z] (its point, in the world where it is now; default: the centre of          its bodies' box); z?: [x,y,z] (the way its axis then points); axis?: [x,y,z] (that axis, in the world now; default: its own z); joints?: [ids          or names] (only these move toward the point; the other joints of a closed loop they are in follow); quiet?: bool; continuous?: bool (a frame          of a drag: the answer says continuous, and the app's command line doesn't echo it). Moves the values of the joints          on its chain from where they are to the nearest pose, within their limits, through motion links, keeping closed loops closed as joint.drive does;          with contact sets on, they stop where two parts of a set would pass into each other, and the joints of the chain that leave both of those parts where they are go on toward the point (not with z); from?: [{joint, values}] (the values those joints start from instead of the design's, as joint.list gives them: the pose a drag's last frame showed; with contact sets on, refused unless every value is already the design's) → reached; error_mm (and error_deg with z): how close it got; point: where its point is; values: [{joint, name,          values}] of the joints that moved, as joint.list gives them; moved; stopped_by_limit: [{joint, value, limit: min|max}]: the limits it rests on          short of the point; stopped_by_loop: {joint}: the closed loop that stopped it (its chain alone gets closer); stopped_by_contact: the pair of a contact set that stopped it, as joint.drive says; stopped_by_budget: {budget: samples|work|intersections, fraction}: with contact sets on, a step whose checks need more than one drive may make goes as far as they allow (reach again to go on); reason: why nothing can move",
+        "occurrence: id|name; path?: [occurrence ids from the top of the assembly down to occurrence] (which copy of it, when it is inside a sub-assembly placed more than once: each occurrence of a linked subassembly has its own copy of what is inside it); point: [x,y,z] (where its point goes, world); at?: [x,y,z] (its point, in the world where it is now; default: the centre of          its bodies' box); z?: [x,y,z] (the way its axis then points); axis?: [x,y,z] (that axis, in the world now; default: its own z); joints?: [ids          or names] (only these move toward the point; the other joints of a closed loop they are in follow); quiet?: bool; continuous?: bool (a frame          of a drag: the answer says continuous, and the app's command line doesn't echo it); frame_checks?: int >= 1 (with contact sets on, a frame of a drag: the most positions the step's contact drives check, all together; it stops at the last one checked clear where they would check more, stopped_by_budget {budget: frame}). Moves the values of the joints          on its chain from where they are to the nearest pose, within their limits, through motion links, keeping closed loops closed as joint.drive does;          with contact sets on, they stop where two parts of a set would pass into each other, and the joints of the chain that leave both of those parts where they are go on toward the point (not with z); from?: [{joint, values}] (the values those joints start from instead of the design's, as joint.list gives them: the pose a drag's last frame showed; with contact sets on, refused unless every value is already the design's) → reached; error_mm (and error_deg with z): how close it got; point: where its point is; values: [{joint, name,          values}] of the joints that moved, as joint.list gives them; moved; stopped_by_limit: [{joint, value, limit: min|max}]: the limits it rests on          short of the point; stopped_by_loop: {joint}: the closed loop that stopped it (its chain alone gets closer); stopped_by_contact: the pair of a contact set that stopped it, as joint.drive says; stopped_by_budget: {budget: samples|work|intersections|frame, fraction}: with contact sets on, a step whose checks need more than one drive may make, or more than frame_checks, goes as far as they allow (reach again to go on); reason: why nothing can move",
     ),
     CommandSpec::new("joint.motion_link", "Motion Link", crate::checked!("joint.motion_link", motion_link)).begins_edit()
         .at("SOLID", "ASSEMBLE")
@@ -2948,12 +2949,16 @@ fn held_values(s: &Session, j: &Joint, requested: &[f64], driven: &[usize], r: &
 /// Joints `joint.reach` takes at most in `joints`.
 pub const MAX_REACH_JOINTS: usize = 1000;
 
+/// The budget `joint.reach`'s `stopped_by_budget` names where its `frame_checks` stopped it short.
+pub const FRAME_BUDGET: &str = super::motion::FRAME;
+
 /// A reach's values driven to with contact sets on, as joint.drive moves them: where it stopped on a
 /// contact, if it did, and where a contact check ran out of its budget, if one did (the drive then
-/// stops at the last position checked clear, as `joint.drive` with `stop_at_budget` does).
-fn drive_rest(s: &mut Session, x: &joints::Reached, cmd: &str) -> Result<(Option<ContactStop>, Option<BudgetStop>)> {
+/// stops at the last position checked clear, as `joint.drive` with `stop_at_budget` does). `frame`:
+/// what is left of the reach's `frame_checks`.
+fn drive_rest(s: &mut Session, x: &joints::Reached, cmd: &str, frame: &FrameChecks) -> Result<(Option<ContactStop>, Option<BudgetStop>)> {
     let want: Vec<(u64, Vec<f64>)> = x.values.iter().map(|(id, q)| (*id, q.clone())).collect();
-    let (out, _) = super::motion::drive_with_contact_to_budget(s, &want, &BTreeSet::new())?;
+    let (out, _) = super::motion::drive_with_contact_to_budget(s, &want, &BTreeSet::new(), frame)?;
     Ok((stop_in(&out, "stopped_by_contact", cmd)?, stop_in(&out, "stopped_by_budget", cmd)?))
 }
 
@@ -3009,6 +3014,11 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Array(a)) if a.len() <= MAX_REACH_JOINTS => a.iter().map(|v| start_values(s, v, cmd)).collect::<Result<Vec<_>>>()?,
         Some(_) => return Err(bad(cmd, format!("`from` must be a list of {{joint, values}}, at most {MAX_REACH_JOINTS}"))),
     };
+    // A drag's frame: the most positions the step's contact drives check, all together.
+    let frame = FrameChecks::new(match p.get("frame_checks").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(v.as_u64().filter(|n| *n >= 1).ok_or_else(|| bad(cmd, "`frame_checks` must be a whole number, at least 1"))? as usize),
+    });
     let before_vals: Vec<(u64, Vec<f64>, Vec<Option<String>>)> = s
         .doc
         .assembly
@@ -3049,7 +3059,7 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
             // them, stopping where two parts of a set would pass into each other (#14682). No
             // value is held on the way: the loops close from each step, so a loop the values
             // close at both ends doesn't stop the drag in between.
-            (stopped_by_contact, stopped_by_budget) = drive_rest(s, x, cmd)?;
+            (stopped_by_contact, stopped_by_budget) = drive_rest(s, x, cmd, &frame)?;
             x.clone()
         }
         Ok(x) => {
@@ -3067,7 +3077,7 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // (Not while an axis is turned as well: each joint would trade the point against the turn.)
     if let Some(stop) = stopped_by_contact.as_ref().filter(|_| axis.is_none()) {
-        let (went, ran) = reach_on_past_a_contact(s, &asked, stop, &reached, bool_(p, "continuous") == Some(true));
+        let (went, ran) = reach_on_past_a_contact(s, &asked, stop, &reached, bool_(p, "continuous") == Some(true), &frame);
         seeded.extend(went);
         stopped_by_budget = ran.or(stopped_by_budget);
     }
@@ -3156,14 +3166,15 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
 /// that a block stops, a handle on a linkage that has reached its stop. They are driven with contact
 /// as the first reach was, and a move that leaves the point further away, or that cannot be checked
 /// for contact, is not taken; past a contact check's budget they go as far as it allows. `frame`: a
-/// frame of a drag, solved at a frame's effort. Returns the joints that went on, and the budget that
-/// stopped them short, if one did.
+/// frame of a drag, solved at a frame's effort; `checks`: what is left of the reach's `frame_checks`.
+/// Returns the joints that went on, and the budget that stopped them short, if one did.
 fn reach_on_past_a_contact(
     s: &mut Session,
     asked: &joints::Reach,
     stop: &ContactStop,
     reached: &joints::Reached,
     frame: bool,
+    checks: &FrameChecks,
 ) -> (Vec<u64>, Option<BudgetStop>) {
     let miss = |s: &Session| {
         let placed = if asked.path.is_empty() { None } else { s.doc.path_placement(&asked.path).map(|(_, m)| m) };
@@ -3219,7 +3230,7 @@ fn reach_on_past_a_contact(
         return (Vec::new(), None);
     }
     let (from, was) = (miss(s), s.doc.clone());
-    let driven = super::motion::drive_with_contact_to_budget(s, &want, &BTreeSet::new());
+    let driven = super::motion::drive_with_contact_to_budget(s, &want, &BTreeSet::new(), checks);
     resolve_uncaptured(s, joints::Analysis::Placement);
     let ran = driven.as_ref().ok().and_then(|(out, _)| stop_in::<BudgetStop>(out, "stopped_by_budget", "joint.reach").ok().flatten());
     if driven.is_err() || miss(s) > from + joints::REACH_TOL {

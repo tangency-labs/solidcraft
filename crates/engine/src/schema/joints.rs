@@ -2081,7 +2081,7 @@ pub struct LoopStop {
 /// Where a contact check's budget stopped a drive (`stop_at_budget`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BudgetStop {
-    /// Which budget ran out: `samples`, `work` or `intersections`.
+    /// Which budget ran out: `samples`, `work` or `intersections`; or `frame`, a reach's `frame_checks`.
     pub budget: String,
     /// How far from the start to the asked-for values the drive got (0 to 1).
     pub fraction: f64,
@@ -3102,6 +3102,13 @@ pub struct ReachParams {
     /// Default: false.
     #[serde(default)]
     pub continuous: Option<bool>,
+    /// With contact sets on, a frame of a drag: the most positions the step's contact drives check,
+    /// all of them together. Where they would check more, it stops at the last position checked clear,
+    /// once a drive has one past where it started (`stopped_by_budget` {budget: `frame`}), and the next
+    /// frame goes on from there. Default: no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub frame_checks: Option<u64>,
 }
 
 fn reach_required(schema: &mut Schema) {
@@ -3128,7 +3135,25 @@ impl<'de> Deserialize<'de> for ReachParams {
         let axis = reach_vector(&m, "axis", true)?;
         let joints = given(&m, "joints", JointKeyList::read)?;
         let from = given(&m, "from", ReachStarts::read)?;
-        Ok(ReachParams { occurrence, path, point, at, z, axis, joints, from, quiet: flag(&m, "quiet")?, continuous: flag(&m, "continuous")? })
+        let frame_checks = match m.get("frame_checks").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                Some(v.as_u64().filter(|n| *n >= 1).ok_or_else(|| D::Error::custom(whole("`frame_checks` must be a whole number, at least 1")))?)
+            }
+        };
+        Ok(ReachParams {
+            occurrence,
+            path,
+            point,
+            at,
+            z,
+            axis,
+            joints,
+            from,
+            quiet: flag(&m, "quiet")?,
+            continuous: flag(&m, "continuous")?,
+            frame_checks,
+        })
     }
 }
 

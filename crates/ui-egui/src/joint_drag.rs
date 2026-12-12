@@ -11,7 +11,10 @@
 //! not captured (a free move, or an exploded view that leaves the grabbed part in place), whose
 //! shown frames would start from where the design has the parts, one in a design with more joints
 //! than the release's `from` takes, and one with the assembly's Move handles open or a component
-//! active in its place.
+//! active in its place. With contact sets on, a frame checks at most [`FRAME_CHECKS`] positions
+//! for contact: where the pointer is further ahead, the part goes part of the way and trails it, and
+//! the next frames, run at once with the pointer still, go on until it catches up. Letting go leaves
+//! it where the last frame put it.
 //! A part a shown exploded view moves apart still drags where it is drawn: the grabbed point is
 //! taken with the shown placement, and the reach asks for the pointer's point less the shift the
 //! view adds (#25873).
@@ -69,8 +72,9 @@ enum Frames {
     Shown(Box<Shown>),
     /// Each frame runs `joint.reach` on the design, as before #6325 ([`on_the_design`]).
     /// `pushed`: the drag's undo step is on top of the history (it went in with the first frame
-    /// that moved).
-    Applied { pushed: bool },
+    /// that moved). `behind`: the last frame moved the part but ran out of its contact checks short
+    /// of the pointer ([`FRAME_CHECKS`]): the next frame goes on without waiting for the pointer.
+    Applied { pushed: bool, behind: bool },
 }
 
 /// A drag whose frames are shown before the release applies the last.
@@ -201,7 +205,7 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
             normal,
             pivot: None,
             pointer: at,
-            frames: Frames::Applied { pushed: false },
+            frames: Frames::Applied { pushed: false, behind: false },
         });
         return true;
     }
@@ -249,7 +253,7 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let revision = app.session.design_revision();
     let s = &app.session;
     let frames = if on_the_design(app) {
-        Frames::Applied { pushed: false }
+        Frames::Applied { pushed: false, behind: false }
     } else {
         Frames::Shown(Box::new(Shown {
             design: s.doc.clone(),
@@ -325,6 +329,27 @@ fn aim(d: &Drag, world: &Mat, target: Vec3) -> Option<Aim> {
     let k = out.cross(across).normalized().filter(|_| angle.is_finite() && angle > 0.0)?;
     let z = turned(apply_vector(world, Vec3::Z), k, angle).normalized()?;
     Some(Aim { to: pv.at + turned(arm, k, angle), z: Some(z) })
+}
+
+/// The most positions a frame of a drag with contact sets on checks for contact (`joint.reach`'s
+/// `frame_checks`): what keeps a frame short where the pointer is far ahead of the part. A reach
+/// seldom needs as many, so most frames end where they would without it; it bounds the frame of a
+/// move that needs hundreds.
+pub(crate) const FRAME_CHECKS: usize = 32;
+
+#[cfg(test)]
+thread_local! {
+    /// [`FRAME_CHECKS`] for this test's thread, unless a test sets fewer.
+    static CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(FRAME_CHECKS) };
+}
+
+/// [`FRAME_CHECKS`], or what a test set.
+fn frame_checks() -> usize {
+    #[cfg(test)]
+    let checks = CHECKS.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let checks = FRAME_CHECKS;
+    checks
 }
 
 /// `joint.reach`'s parameters for a frame of a drag: the occurrence's point now at `at` (world)
@@ -405,8 +430,12 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         if let Some(aimed) = aimed {
             if let Frames::Shown(sh) = &mut d.frames {
                 show(app, d.occurrence, &d.path, d.local, sh, aimed);
-            } else if let Frames::Applied { pushed } = &mut d.frames {
-                *pushed = apply(app, reach_params(d.occurrence, &d.path, apply_point(&world, d.local), aimed), *pushed);
+            } else if let Frames::Applied { pushed, behind } = &mut d.frames {
+                let mut params = reach_params(d.occurrence, &d.path, apply_point(&world, d.local), aimed);
+                if app.session.doc.assembly.contact_enabled {
+                    params["frame_checks"] = json!(frame_checks());
+                }
+                (*pushed, *behind) = apply(app, params, *pushed);
             }
         }
     }
@@ -443,14 +472,19 @@ fn show(app: &mut SolveApp, occurrence: u64, path: &[u64], local: Vec3, sh: &mut
 /// Run one frame on the design: `joint.reach` with `params`. One undo step for the whole drag:
 /// the first frame's, kept on top while the others run (not truncated by depth, which a full
 /// history would make lose its oldest steps frame by frame). `pushed`: that step is on top
-/// already; returns whether it is now.
-fn apply(app: &mut SolveApp, params: Value, pushed: bool) -> bool {
+/// already; returns whether it is now, and whether the frame moved the part and stopped short on
+/// its `frame_checks`, so that the next goes on from there.
+fn apply(app: &mut SolveApp, params: Value, pushed: bool) -> (bool, bool) {
     let own = if pushed { app.session.undo.pop() } else { None };
     // A frame that changes the design adds an undo step (a full history drops its oldest for it,
     // so its length says nothing).
     let before = app.session.doc.clone();
-    let moved = app.run("joint.reach", params).is_ok() && !Arc::ptr_eq(&before, &app.session.doc);
-    match own {
+    let reply = app.run("joint.reach", params);
+    let moved = reply.is_ok() && !Arc::ptr_eq(&before, &app.session.doc);
+    // A frame that moved nothing would do the same again.
+    let behind =
+        moved && reply.as_ref().is_ok_and(|r| r["moved"] == true && r["stopped_by_budget"]["budget"] == solidcraft_engine::cmd::FRAME_BUDGET);
+    let pushed = match own {
         Some(step) => {
             if moved {
                 app.session.undo.pop();
@@ -459,7 +493,15 @@ fn apply(app: &mut SolveApp, params: Value, pushed: bool) -> bool {
             true
         }
         None => moved,
-    }
+    };
+    (pushed, behind)
+}
+
+/// Whether the drag's part trails the pointer: its last frame stopped short on its contact checks
+/// ([`FRAME_CHECKS`]). The view then draws again at once, and that frame goes on with the pointer
+/// where it is.
+pub fn behind(app: &SolveApp) -> bool {
+    app.viewport.joint_drag.as_ref().is_some_and(|d| matches!(d.frames, Frames::Applied { behind: true, .. }))
 }
 
 /// Let go: one `joint.reach` puts the design where the last frame showed it. It starts `from` the
@@ -1449,6 +1491,55 @@ mod tests {
         let next = first + solidcraft_engine::cmd::MAX_REACH_JOINTS as u64 + 1;
         h.app.session.doc_mut().assembly.joints.extend(copies(joints::JointKind::Revolute, next));
         assert!(super::on_the_design(&h.app), "joints that can move past the limit run the frames on the design");
+    }
+
+    /// With contact sets on, a frame checks a few positions for contact at most ([`super::FRAME_CHECKS`],
+    /// one here): a pointer that jumps far ahead in one move takes the arm on over several frames
+    /// with the pointer still, each asking to be drawn at once, until it stops at the blocker where a
+    /// drag in small moves stops it, in one undo step that undo takes back.
+    #[test]
+    fn a_pointer_far_ahead_brings_the_arm_on_frame_by_frame_with_the_pointer_still() {
+        let (mut g, end, a, b) = blocked_arm();
+        let start = arm_at(&g, end);
+        run(&mut g, "contact.create", json!({"occurrences": ["Arm", "Blocker"]}));
+        run(&mut g, "contact.enable_sets", json!({"enabled": true}));
+        g.frames(2);
+        let stopped = drag_on_the_design(&mut g, end, a, b);
+        let (mut h, ..) = blocked_arm();
+        run(&mut h, "contact.create", json!({"occurrences": ["Arm", "Blocker"]}));
+        run(&mut h, "contact.enable_sets", json!({"enabled": true}));
+        h.frames(2);
+        let undo = h.app.session.undo.len();
+        super::CHECKS.with(|c| c.set(1));
+        h.app.synthetic.push(egui::Event::PointerMoved(a));
+        h.app.synthetic.push(egui::Event::PointerButton {
+            pos: a,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        });
+        h.app.synthetic.push(egui::Event::PointerMoved(b));
+        while !h.app.synthetic.is_empty() {
+            h.frame();
+        }
+        let first = arm_at(&h, end);
+        assert!(super::behind(&h.app), "one check does not take the arm all the way: {first:?}");
+        assert!(first.dist(start) > 1e-3 && first.dist(stopped) > 1.0, "the first frame goes part of the way: {first:?}");
+        let mut frames = 1;
+        while super::behind(&h.app) {
+            h.frame();
+            frames += 1;
+            assert!(frames < 200, "the arm still trails the pointer after {frames} frames: {:?}", arm_at(&h, end));
+        }
+        super::CHECKS.with(|c| c.set(super::FRAME_CHECKS));
+        let there = arm_at(&h, end);
+        assert!(frames >= 3 && there.dist(stopped) < 1e-3, "after {frames} frames at {there:?}, a drag in small moves at {stopped:?}");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for its frames");
+        release(&mut h, b);
+        assert!(arm_at(&h, end).dist(there) < 1e-9, "the release leaves the arm where the last frame put it");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the drag");
+        run(&mut h, "edit.undo", json!({}));
+        assert!(arm_at(&h, end).dist(start) < 1e-9, "undo takes the whole drag back: {:?}", arm_at(&h, end));
     }
 
     /// While the view shows a move not captured yet (`occurrence.move` with `capture: false`, an

@@ -1141,3 +1141,83 @@ fn a_reach_past_the_contact_check_budget_goes_as_far_as_it_allows_and_on_from_th
     let r = reach(&mut s, "Fore", tip, json!({"point": pt(to)}));
     assert!(r["reached"] == true && r.get("stopped_by_budget").is_none(), "{r}");
 }
+
+/// A frame of a drag (`frame_checks`) checks no more positions for contact than it says: a reach far
+/// ahead goes part of the way, clear, and says the frame stopped it; the same reach again goes on from
+/// there and in a few steps ends where one reach without the limit does. A limit the reach does not
+/// come to changes nothing.
+#[test]
+fn a_frame_with_few_contact_checks_goes_part_of_the_way_and_its_steps_end_where_one_reach_does() {
+    use crate::cmd::motion::contact_sweep::counts;
+    let tip = Vec3::new(100.0, 0.0, 6.0);
+    let to = Vec3::new(-80.0, 20.0, 6.0);
+    let mut whole = thin_arm(true);
+    counts::take_checked();
+    let one = reach(&mut whole, "Fore", tip, json!({"point": pt(to)}));
+    let needed = counts::take_checked();
+    assert!(one["reached"] == true && one.get("stopped_by_budget").is_none() && needed > 8, "{needed} checks: {one}");
+    let end = place(&whole, "Fore", tip);
+    let mut s = thin_arm(true);
+    let r = reach(&mut s, "Fore", tip, json!({"point": pt(to), "frame_checks": needed}));
+    assert_eq!(r, one);
+    assert_eq!(place(&s, "Fore", tip), end);
+    let mut s = thin_arm(true);
+    let mut miss = place(&s, "Fore", tip).dist(to);
+    let mut steps = 0;
+    assert_eq!(counts::take_checked(), needed, "the reach limited to what it needs checks as many");
+    loop {
+        let r = reach(&mut s, "Fore", tip, json!({"point": pt(to), "frame_checks": 4}));
+        steps += 1;
+        let checked = counts::take_checked();
+        assert!(checked <= 4, "step {steps}: {checked} checks: {r}");
+        let collisions = run(&mut s, "contact.check", json!({}));
+        assert!(collisions["collisions"].as_array().is_some_and(Vec::is_empty), "{collisions}");
+        assert!(r["stopped_by_contact"].is_null() && r["stopped_by_limit"].is_null() && r["stopped_by_loop"].is_null(), "{r}");
+        if r["reached"] == true {
+            assert!(r.get("stopped_by_budget").is_none(), "{r}");
+            break;
+        }
+        let b = &r["stopped_by_budget"];
+        assert!(b["budget"] == "frame" && b["fraction"].as_f64().is_some_and(|f| f > 0.0 && f < 1.0), "step {steps}: {r}");
+        let now = place(&s, "Fore", tip).dist(to);
+        assert!(r["moved"] == true && now < miss - 1.0, "step {steps}: {miss} to {now}: {r}");
+        assert!(steps < 20, "step {steps}: {r}");
+        miss = now;
+    }
+    assert!(steps >= 3, "{steps} steps of 4 checks for {needed}");
+    assert!(place(&s, "Fore", tip).dist(end) < 1e-6, "{:?} {end:?}", place(&s, "Fore", tip));
+}
+
+/// A frame whose checks are enough for the reach to come to a contact says the contact stopped it, not
+/// the frame; frames of one check each come to the same contact over more steps.
+#[test]
+fn a_frame_a_contact_stops_within_its_checks_says_so_and_fewer_checks_come_to_the_same_contact() {
+    use crate::cmd::motion::contact_sweep::counts;
+    let (grab, near_face) = (Vec3::new(25.0, 5.0, 5.0), Vec3::new(20.0, 5.0, 5.0));
+    let mut whole = blocks_on_a_rail(true);
+    let to = place(&whole, "B", grab) - Vec3::new(25.0, 0.0, 0.0);
+    counts::take_checked();
+    let one = reach(&mut whole, "B", grab, json!({"point": pt(to)}));
+    let needed = counts::take_checked();
+    assert!(one["stopped_by_contact"].is_object() && needed >= 2, "{needed} checks: {one}");
+    let x = place(&whole, "B", near_face).x;
+    let mut s = blocks_on_a_rail(true);
+    let r = reach(&mut s, "B", grab, json!({"point": pt(to), "frame_checks": needed}));
+    assert!(r["stopped_by_contact"].is_object() && r.get("stopped_by_budget").is_none(), "{r}");
+    assert_eq!(place(&s, "B", near_face).x, x);
+    let mut s = blocks_on_a_rail(true);
+    let mut steps = 0;
+    let r = loop {
+        let r = reach(&mut s, "B", grab, json!({"point": pt(to), "frame_checks": 1}));
+        steps += 1;
+        let collisions = run(&mut s, "contact.check", json!({}));
+        assert!(collisions["collisions"].as_array().is_some_and(Vec::is_empty), "{collisions}");
+        if r["stopped_by_budget"]["budget"] != "frame" {
+            break r;
+        }
+        assert!(r["moved"] == true && steps < 50, "step {steps}: {r}");
+    };
+    let at = place(&s, "B", near_face).x;
+    assert!(steps >= 2 && r["stopped_by_contact"].is_object(), "{steps} steps: {r}");
+    assert!((10.0 - 1e-6..10.0 + 1e-3).contains(&at) && (at - x).abs() < 1e-3, "B's face at x = {at}, one reach's at {x}");
+}
