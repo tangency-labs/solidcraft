@@ -451,8 +451,9 @@ pub(crate) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             if let Some(texture) =
                 item.artwork.as_ref().and_then(|a| app.workshop.browser.artwork.get(&a.sha256.to_ascii_lowercase())).and_then(Option::as_ref)
             {
-                // The image keeps its own aspect ratio; it is only capped at the card's width.
-                ui.add(egui::Image::new(texture).max_width(ui.available_width()));
+                // The image keeps its own aspect ratio; it is capped at the card's width and at a
+                // thumbnail height, so the name and Install button stay in view in a short panel.
+                ui.add(egui::Image::new(texture).max_width(ui.available_width()).max_height(ARTWORK_MAX_HEIGHT));
             }
             ui_kit::text(ui, &item.name, ui_kit::Text::Heading("library_name"));
             ui_kit::text(
@@ -475,6 +476,9 @@ pub(crate) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     }
     true
 }
+
+/// Tallest a library card's picture is drawn, in points (2:1 art is then 160 wide).
+const ARTWORK_MAX_HEIGHT: f32 = 80.0;
 
 /// Explicit screenshot fixture: no network, and no installable archive.
 pub(crate) fn fixture(app: &mut SolveApp) -> Result<(), String> {
