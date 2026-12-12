@@ -26,7 +26,9 @@ const SAME_MOVE: f64 = 1e-7;
 pub(crate) struct SceneWorld {
     pub(super) world: Arc<ModelState>,
     pub(super) doc: Arc<Document>,
-    base: u64,
+    /// The model `world` was placed from.
+    pub(super) model: Arc<ModelState>,
+    pub(super) base: u64,
 }
 
 /// A drag drawn as a layer: the model scene without the dragged bodies, and the dragged bodies'
@@ -51,7 +53,9 @@ pub(crate) struct DragLayer {
 pub(super) fn whole_scene_built(app: &mut SolveApp) {
     let world = crate::open_meshing::shown_world(app);
     let base = super::base_scene_key(app, &world);
-    app.viewport.scene_world = Some(SceneWorld { world, doc: app.session.doc.clone(), base });
+    // While a drag is drawn by moving its bodies the world shown is the one it began on.
+    let (doc, model) = super::joint_motions::drawn_from(app).unwrap_or_else(|| (app.session.doc.clone(), app.session.model.state()));
+    app.viewport.scene_world = Some(SceneWorld { world, doc, model, base });
 }
 
 /// Follow a component's drag: whether this frame draws it as a layer.

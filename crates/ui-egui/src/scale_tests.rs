@@ -1230,3 +1230,170 @@ fn viewport_menu_items_cost_by_selected_bodies() {
         }
     }
 }
+
+/// An assembly imported from STEP twice (each four drilled plates, placed twice), the first
+/// import grounded and the second free, in Assemble mode from the top.
+fn imported_assembly() -> (Harness, u64, u64) {
+    let dir = std::env::temp_dir().join("solidcraft-drag-cost");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Stack.step");
+    {
+        let mut h = Harness::new();
+        for k in 0..4usize {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            let o = h.app.run("component.create", json!({"name": format!("Plate{k}")})).unwrap()["occurrence"].as_u64().unwrap();
+            let _ = h.app.run("occurrence.ground", json!({"occurrence": o, "grounded": false}));
+            h.app.run("solid.box", json!({"length": 80, "width": 60, "height": 6, "corner": [0, 0, 0], "body_name": format!("Plate{k}")})).unwrap();
+            h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            for i in 0..12 {
+                for j in 0..9 {
+                    h.app.run("sketch.circle.center", json!({"center": [8 + 6 * i, 8 + 6 * j], "radius": 1.5 + 0.1 * k as f64})).unwrap();
+                }
+            }
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("solid.extrude", json!({"through_all": true, "direction": "symmetric", "operation": "cut"})).unwrap();
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("occurrence.move", json!({"occurrence": o, "translate": [0, 0, 10 * k]})).unwrap();
+            h.app.run("occurrence.copy", json!({"occurrence": o, "translate": [0, 0, 50]})).unwrap();
+        }
+        h.app.run("file.export", json!({"path": path.to_string_lossy()})).unwrap();
+    }
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let mut tops = Vec::new();
+    for x in [0, 130] {
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let r = h.app.run("file.insert_step", json!({"path": path.to_string_lossy(), "translate": [x, 0, 0]})).unwrap();
+        tops.push(r["occurrence"].as_u64().unwrap());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.ground", json!({"occurrence": tops[0], "grounded": true})).unwrap();
+    h.app.run("occurrence.ground", json!({"occurrence": tops[1], "grounded": false})).unwrap();
+    (h, tops[0], tops[1])
+}
+
+/// Dragging an imported subassembly in Assemble mode (#28543): each pointer move's frame, what it
+/// runs, and how many model scenes it built. Run with `--ignored --nocapture`.
+#[test]
+#[ignore = "manual drag measurement"]
+fn drag_frame_cost() {
+    let cases = [
+        ("free", true, false, true),
+        ("free", true, false, false),
+        ("free", false, false, true),
+        ("free", true, true, true),
+        ("third", true, true, true),
+        ("held", true, false, true),
+    ];
+    for (jointed, tess, copy, oit) in cases {
+        let case = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drag_case(jointed, tess, copy, oit)));
+        if case.is_err() {
+            println!("DRAG case={jointed} tess={tess} copy={copy} oit={oit} FAILED");
+        }
+    }
+}
+
+/// One drag of [`drag_frame_cost`]: `jointed` free, held by a slider to the grounded import, or
+/// free with a third part jointed to it; `copy` with a copy of the dragged import beside it; on a
+/// device that evaluates plans (`tess`) and blends see-through surfaces unsorted (`oit`).
+fn drag_case(jointed: &str, tess: bool, copy: bool, oit: bool) {
+    use std::hash::{Hash, Hasher};
+    {
+        let (mut h, fixed, free) = imported_assembly();
+        let at = |o: u64, z: f64| json!({"occurrence": o, "point": [0.0, 0.0, z], "z": [0, 0, 1]});
+        if copy {
+            h.app.run("occurrence.copy", json!({"occurrence": free, "in_place": true})).unwrap_or_else(|e| panic!("copy {e}"));
+            let c = h.app.session.doc.occurrences.last().unwrap().id;
+            h.app.run("occurrence.move", json!({"occurrence": c, "translate": [0, 120, 0]})).unwrap();
+            if jointed == "third" {
+                h.app.run("joint.create", json!({"type": "revolute", "a": at(fixed, 0.0), "b": at(c, 0.0), "flip": true})).unwrap();
+            }
+        }
+        if jointed == "held" {
+            h.app.run("joint.create", json!({"type": "slider", "a": at(fixed, 0.0), "b": at(free, 0.0), "flip": true})).unwrap();
+        }
+        h.app.run("assemble.begin", json!({})).unwrap();
+        let st = h.app.session.world_state().unwrap();
+        st.warm_meshes(|| true);
+        let bodies = st.bodies.len();
+        let triangles: usize = st.bodies.iter().map(|b| b.mesh().triangles.len()).sum();
+        let faces: usize = st.bodies.iter().map(|b| b.body.face_count()).sum();
+        let world = h.app.session.occurrence_placement(&[free]).unwrap().world;
+        drop(st);
+        h.app.viewport.gpu =
+            Some(crate::gpu::GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess, oit, edges: tess });
+        h.call("ui.view", json!({"view": "top"}));
+        h.app.fit_view();
+        h.frames(40);
+        let idle = ms(|| h.frames(10)) / 10.0;
+        // On the plate's rim, past its last holes.
+        let grab = [world[3][0] + 40.0, world[3][1] + 2.0, 86.0];
+        let [x, y] = h.at(&json!({"world": grab})).unwrap();
+        let a = egui::pos2(x as f32, y as f32);
+        let none = egui::Modifiers::NONE;
+        h.frame_with(vec![egui::Event::PointerMoved(a)]);
+        h.frames(2);
+        solidcraft_engine::profile::set_enabled(true);
+        solidcraft_engine::profile::reset();
+        let start = ms(|| {
+            h.frame_with(vec![egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: none }]);
+        });
+        let first: Vec<f64> = (1..=3).map(|k| ms(|| h.frame_with(vec![egui::Event::PointerMoved(a + egui::vec2(6.0 * k as f32, 0.0))]))).collect();
+        println!(
+            "DRAG case={jointed} tess={tess} copy={copy} oit={oit} bodies={bodies} faces={faces} triangles={triangles} free_drag={} joint_drag={} press_ms={start:.1} first_ms={first:.1?} idle_ms={idle:.1}",
+            h.app.viewport.occurrence_drag.is_some(),
+            h.app.viewport.joint_drag.is_some()
+        );
+        println!("{}", solidcraft_engine::profile::report().table(14));
+        solidcraft_engine::profile::reset();
+        let built = h.app.viewport.scenes_built;
+        let mut t = Vec::new();
+        let mut poses = std::collections::hash_map::DefaultHasher::new();
+        let mut steps: std::collections::BTreeMap<&'static str, f64> = Default::default();
+        let n = 30;
+        // Each frame: B a model scene built, m bodies moved on the GPU, s snapped, f flush.
+        let mut marks = String::new();
+        for k in 0..n {
+            let p = a + egui::vec2(18.0 + 4.0 * k as f32, 1.5 * k as f32);
+            let scenes = h.app.viewport.scenes_built;
+            t.push(ms(|| h.frame_with(vec![egui::Event::PointerMoved(p)])));
+            let d = h.app.viewport.occurrence_drag.as_ref();
+            marks.push_str(&format!(
+                "{}{}{}{} ",
+                if h.app.viewport.scenes_built > scenes { "B" } else { "" },
+                if crate::viewport::joint_motions::motions(&h.app).is_empty() { "" } else { "m" },
+                if d.is_some_and(|d| d.snapped.is_some()) { "s" } else { "" },
+                if d.is_some_and(|d| d.flush.is_some()) { "f" } else { "" },
+            ));
+            for (name, s) in h.app.frame_watch.steps() {
+                *steps.entry(name).or_default() += s / f64::from(n);
+            }
+            for o in &h.app.session.doc.occurrences {
+                for v in o.transform.iter().flatten() {
+                    v.to_bits().hash(&mut poses);
+                }
+            }
+        }
+        t.sort_by(f64::total_cmp);
+        println!(
+            "DRAG case={jointed} tess={tess} copy={copy} oit={oit} frame_ms={:.1} ({:.1}-{:.1}) scenes_built={} poses={:016x} frames=[{marks}]",
+            t[t.len() / 2],
+            t[0],
+            t[t.len() - 1],
+            h.app.viewport.scenes_built - built,
+            poses.finish()
+        );
+        println!("steps per frame: {:?}", steps.iter().map(|(n, t)| format!("{n} {t:.1}")).collect::<Vec<_>>());
+        println!("{}", solidcraft_engine::profile::report().table(30));
+        solidcraft_engine::profile::set_enabled(false);
+        let end = a + egui::vec2(200.0, 60.0);
+        let release = ms(|| {
+            h.frame_with(vec![egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: none }]);
+        });
+        h.frames(2);
+        let mut d = std::collections::hash_map::DefaultHasher::new();
+        h.app.session.doc.to_json().hash(&mut d);
+        println!("DRAG case={jointed} oit={oit} release_ms={release:.1} design={:016x} undo={}", d.finish(), h.app.session.undo.len());
+    }
+}

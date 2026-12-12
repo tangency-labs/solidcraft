@@ -17,6 +17,13 @@
 //! Whatever is worked out on the CPU from where the bodies are (a section's outlines, an
 //! analysis, a preview, Wireframe's outlines, a face or an edge lit on a moving part, a sketch or
 //! construction moving with the parts) leaves the frame to the world state, as before.
+//!
+//! A free part dragged in Assemble mode (#28543) runs `occurrence.drag` on the design at each
+//! frame, so its frames are not shown ahead of the design: the design itself moves. It is drawn
+//! the same way, from the last model scene built while the drag runs: as long as the design
+//! differs from that scene's only in where its occurrences are, and the model's bodies are the
+//! same, each body under a moved occurrence is moved on the GPU. Picks and the highlight read the
+//! design's exact places, as they do without the drag.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
@@ -52,9 +59,13 @@ struct Moving {
 /// A joint drag drawn by moving its bodies on the GPU: the world it began on, and the bodies the
 /// drag moves with the occurrence paths that carry them.
 pub(crate) struct DragMotions {
-    /// The design and world the drag began on.
+    /// The design and world the drag began on, and the model the world was placed from.
     doc: Arc<Document>,
     world: Arc<ModelState>,
+    model: Arc<ModelState>,
+    /// A free drag whose frames run on the design ([`applied_on`]): the design this frame was
+    /// checked for, which differs from `doc` only in where its occurrences are.
+    applied: Option<Arc<Document>>,
     /// Each occurrence's transform in its parent when the drag began.
     transforms: HashMap<u64, Mat>,
     /// The occurrence path placing each body of `world`, and each body by name.
@@ -110,6 +121,18 @@ pub(crate) fn moved_bodies(app: &SolveApp) -> Vec<usize> {
     drawn(app).map_or_else(Vec::new, |l| l.carried.iter().enumerate().filter_map(|(i, c)| c.map(|_| i)).collect())
 }
 
+/// The design and model the world shown while a drag is drawn by moving its bodies was placed
+/// from (the model scene built meanwhile is built from them).
+pub(crate) fn drawn_from(app: &SolveApp) -> Option<(Arc<Document>, Arc<ModelState>)> {
+    drawn(app).map(|l| (l.doc.clone(), l.model.clone()))
+}
+
+/// The world shown while a free drag whose frames run on the design is drawn by moving its
+/// bodies ([`applied_on`]): the bodies of the design as it is are placed elsewhere.
+pub(crate) fn applied_world(app: &SolveApp) -> Option<Arc<ModelState>> {
+    drawn(app).filter(|l| l.applied.is_some()).map(|l| l.world.clone())
+}
+
 /// Follow the drag under way: whether this frame draws it by moving its bodies, and each
 /// carrier's move.
 pub(crate) fn follow(app: &mut SolveApp) {
@@ -159,15 +182,92 @@ pub(crate) fn playing_preview(app: &SolveApp) -> bool {
 /// none without a drag whose frames are shown, on another design, with other uncaptured moves, or
 /// without a GPU.
 fn next(app: &SolveApp, motions: Option<DragMotions>) -> Option<DragMotions> {
-    let (doc, world, pending) = began_on(app)?;
+    let Some((doc, world, pending)) = began_on(app) else { return next_applied(app, motions) };
     if !Arc::ptr_eq(doc, &app.session.doc) || *pending != app.session.pending_moves || app.viewport.gpu.is_none() {
         return None;
     }
-    let mut l = match motions {
-        Some(l) if Arc::ptr_eq(&l.world, world) && Arc::ptr_eq(&l.doc, doc) => l,
-        _ => DragMotions::new(app, doc.clone(), world.clone(), pending)?,
+    let l = match motions {
+        Some(l) if l.applied.is_none() && Arc::ptr_eq(&l.world, world) && Arc::ptr_eq(&l.doc, doc) => l,
+        _ => DragMotions::new(doc.clone(), world.clone(), pending, app.session.model.state())?,
     };
-    let moves = app.session.drag_moves();
+    Some(follow_moves(app, l, app.session.drag_moves()))
+}
+
+/// The model scene a free drag whose frames run on the design is drawn from: the last one built,
+/// while the drag runs and for the view as it is now (its see-through bodies, its edges).
+fn applied_on(app: &SolveApp) -> Option<&super::drag_layer::SceneWorld> {
+    if !crate::occurrence_drag::active(app) {
+        return None;
+    }
+    let w = app.viewport.scene_world.as_ref()?;
+    (w.base == super::base_scene_key(app, &w.world)).then_some(w)
+}
+
+/// [`next`] for a free drag whose frames run on the design ([`applied_on`]): the occurrences
+/// moved are those the design places otherwise than the scene's design. None when the design
+/// differs from it in anything else, or the model's bodies do.
+fn next_applied(app: &SolveApp, motions: Option<DragMotions>) -> Option<DragMotions> {
+    let w = applied_on(app)?;
+    let s = &app.session;
+    // A move not captured, or a pose shown, places the world otherwise than the design.
+    if app.viewport.gpu.is_none() || !s.pending_moves.is_empty() || s.pending_poses.is_some() || s.drag_preview.is_some() {
+        return None;
+    }
+    // A component active in its place authors its sketches at the placement it moves.
+    if s.active_component != 0 && s.active_occurrence_path.is_some() {
+        return None;
+    }
+    // Only the drag's own frames changed the design since.
+    let ours = Arc::ptr_eq(&w.doc, &s.doc) || crate::occurrence_drag::left(app).is_some_and(|d| Arc::ptr_eq(d, &s.doc));
+    if !ours || !placed_only(&w.doc, &s.doc) || !same_bodies(&w.model, &s.model.state()) {
+        return None;
+    }
+    let mut l = match motions {
+        Some(l) if l.applied.is_some() && Arc::ptr_eq(&l.world, &w.world) && Arc::ptr_eq(&l.doc, &w.doc) => l,
+        _ => {
+            let mut l = DragMotions::new(w.doc.clone(), w.world.clone(), &BTreeMap::new(), w.model.clone())?;
+            l.applied = Some(w.doc.clone());
+            l
+        }
+    };
+    let moves = placement_moves(&l.doc, &s.doc);
+    l.applied = Some(s.doc.clone());
+    Some(follow_moves(app, l, &moves))
+}
+
+/// Whether `now` differs from `was` only in where its occurrences are.
+fn placed_only(was: &Document, now: &Document) -> bool {
+    if std::ptr::eq(was, now) {
+        return true;
+    }
+    was.assembly.poses == now.assembly.poses
+        && was.occurrences.len() == now.occurrences.len()
+        && was.occurrences.iter().zip(&now.occurrences).all(|(a, b)| {
+            let mut a = a.clone();
+            (a.transform, a.base_transform) = (b.transform, b.base_transform);
+            a == *b
+        })
+}
+
+/// Whether model `now` has `was`'s bodies, sketches and constructions, as they were.
+fn same_bodies(was: &Arc<ModelState>, now: &Arc<ModelState>) -> bool {
+    Arc::ptr_eq(was, now)
+        || (was.bodies.len() == now.bodies.len()
+            && was.bodies.iter().zip(&now.bodies).all(|(a, b)| b.display_moved_from(a) == Some(IDENTITY))
+            && was.sketches.len() == now.sketches.len()
+            && was.sketches.iter().zip(&now.sketches).all(|(a, b)| Arc::ptr_eq(a, b))
+            && was.construct == now.construct
+            && was.threads.len() == now.threads.len())
+}
+
+/// The occurrences `now` places otherwise than `was`, and where (in their parents).
+fn placement_moves(was: &Document, now: &Document) -> BTreeMap<u64, Mat> {
+    was.occurrences.iter().zip(&now.occurrences).filter(|(a, b)| a.transform != b.transform).map(|(_, b)| (b.id, b.transform)).collect()
+}
+
+/// `l` following this frame's `moves`: its bodies sorted again when the drag moves an occurrence
+/// it had not or the view shows other things, and each carrier's move.
+fn follow_moves(app: &SolveApp, mut l: DragMotions, moves: &BTreeMap<u64, Mat>) -> DragMotions {
     // Sorted again too when what is shown changed (a body, sketch or construction hidden or shown
     // mid-drag), and when the scene a moving body waits for its slot in has been built again.
     let waits = l.slotless && l.scene != app.viewport.key;
@@ -184,7 +284,7 @@ fn next(app: &SolveApp, motions: Option<DragMotions>) -> Option<DragMotions> {
             c.delta = delta(&c.path, &c.start, &l.transforms, moves);
         }
     }
-    Some(l)
+    l
 }
 
 /// The move of the bodies occurrence path `path` placed at `start` when the drag began, to where
@@ -204,11 +304,11 @@ fn path_world(path: &[u64], transforms: &HashMap<u64, Mat>, moves: &BTreeMap<u64
 }
 
 impl DragMotions {
-    /// The motions of a drag that began on `doc` and `world` with the uncaptured moves `pending`,
-    /// nothing sorted yet; none when the world's bodies are not the ones the design's placements
-    /// walk gives, one path each.
-    fn new(app: &SolveApp, doc: Arc<Document>, world: Arc<ModelState>, pending: &BTreeMap<u64, Mat>) -> Option<DragMotions> {
-        let paths = solidcraft_engine::doc::world_body_paths(&doc, &app.session.model.state());
+    /// The motions of a drag that began on `doc` and `world` (placed from `model`) with the
+    /// uncaptured moves `pending`, nothing sorted yet; none when the world's bodies are not the
+    /// ones the design's placements walk gives, one path each.
+    fn new(doc: Arc<Document>, world: Arc<ModelState>, pending: &BTreeMap<u64, Mat>, model: Arc<ModelState>) -> Option<DragMotions> {
+        let paths = solidcraft_engine::doc::world_body_paths(&doc, &model);
         // The walk must be the world's own: one path per body, each placing the body's component.
         let placed: HashMap<u64, u64> = doc.occurrences.iter().map(|o| (o.id, o.component)).collect();
         let component = |path: &Vec<u64>| path.last().and_then(|o| placed.get(o)).copied().unwrap_or(0);
@@ -221,6 +321,8 @@ impl DragMotions {
         Some(DragMotions {
             doc,
             world,
+            model,
+            applied: None,
             transforms,
             paths,
             by_name,
@@ -252,6 +354,8 @@ impl DragMotions {
         self.see_through = false;
         self.still_bounds = Aabb3::EMPTY;
         self.still_boxes.clear();
+        let applied = self.applied.is_some();
+        let mut threads_move = false;
         for (i, path) in self.paths.iter().enumerate() {
             let prefix = path.iter().rposition(|o| self.moved.contains(o)).and_then(|k| path.get(..=k));
             let carrier = prefix.and_then(|prefix| {
@@ -280,7 +384,10 @@ impl DragMotions {
                     // A look of its own on a face may be see-through too; a painted face that is
                     // opaque is drawn as the body is.
                     self.see_through |= self.doc.model_body_opacity(body) * app.display_opacity(&body.name) < 0.999
-                        || self.doc.face_colors(body).iter().any(|(_, l)| l.opacity < 0.999);
+                        || self.doc.face_colors(body).iter().any(|(_, l)| l.opacity < 0.999)
+                        || super::assemble_ghosted(app, body);
+                    // A free drag's cosmetic threads are lines of the scene, drawn where they are.
+                    threads_move |= applied && app.preferences.cosmetic_threads && self.world.threads.iter().any(|t| t.body == body.name);
                     self.bodies.push(Moving { carrier, slot, bounds });
                 }
                 None => {
@@ -292,14 +399,21 @@ impl DragMotions {
         drop(arena);
         // Sketches and constructions are drawn from the world where their component's first
         // placement puts them: one that moves with a carrier keeps the frame to the world.
+        // A free drag's design shows a component's sketches at its other placements too.
+        let moved_components: std::collections::HashSet<u64> = if applied {
+            self.doc.placements().into_iter().filter(|(_, path, _)| path.iter().any(|o| self.moved.contains(o))).map(|(c, _, _)| c).collect()
+        } else {
+            Default::default()
+        };
         let moves_with = |feature: u64| {
             let comp = self.doc.feature(feature).map_or(0, |f| f.component);
-            first_path(&self.doc, comp).iter().any(|o| self.moved.contains(o))
+            first_path(&self.doc, comp).iter().any(|o| self.moved.contains(o)) || moved_components.contains(&comp)
         };
         let s = &app.session;
         // So is a moving part's shown Origin: drawn where its placement is.
         let origin_moves = s.visibility.shown_component_origins.iter().any(|path| path.iter().any(|o| self.moved.contains(o)));
         self.stale = origin_moves
+            || threads_move
             || self.world.sketches.iter().any(|sk| solidcraft_engine::view::sketch_shown(s, sk.feature) && moves_with(sk.feature))
             || self.world.construct.iter().any(|c| s.construction_visible(&c.name) && moves_with(c.feature));
         self.carriers = carriers;
@@ -347,6 +461,8 @@ fn first_path(doc: &Document, comp: u64) -> Vec<u64> {
 fn drawable(app: &SolveApp, l: &DragMotions) -> bool {
     // See-through surfaces blended without sorting need nothing from the CPU.
     let sorted_on_the_cpu = !app.viewport.gpu.is_some_and(|g| g.oit);
+    // A free drag's highlight is built where the design has its bodies ([`applied_world`]).
+    let applied = l.applied.is_some();
     !l.stale
         && !(l.see_through && sorted_on_the_cpu)
         && app.ui.visual_style != 2
@@ -366,11 +482,11 @@ fn drawable(app: &SolveApp, l: &DragMotions) -> bool {
         && !crate::open_meshing::active(app)
         && app.edit_in_place.active.is_none()
         && !crate::render_workspace::active(app)
-        && app.viewport.hover.is_none()
+        && (applied || app.viewport.hover.is_none())
         && app.viewport.hover_feature.is_none()
         && app.viewport.hover_bodies.is_empty()
         && app.viewport.hover_plane.is_none()
-        && app.highlighted().iter().all(|s| lit_moves(l, s))
+        && (applied || app.highlighted().iter().all(|s| lit_moves(l, s)))
 }
 
 /// Highlighting `s` draws nothing the motions leave behind. A whole body or occurrence is lit by
@@ -388,6 +504,9 @@ fn lit_moves(l: &DragMotions, s: &Sel) -> bool {
 /// began on (a drag that ended, or another design's tab, has none).
 fn drawn(app: &SolveApp) -> Option<&DragMotions> {
     let l = app.viewport.joint_motions.as_ref().filter(|l| l.on)?;
+    if let Some(now) = &l.applied {
+        return (crate::occurrence_drag::active(app) && Arc::ptr_eq(now, &app.session.doc)).then_some(l);
+    }
     let (doc, _, _) = began_on(app)?;
     (Arc::ptr_eq(doc, &app.session.doc) && Arc::ptr_eq(&l.doc, doc)).then_some(l)
 }

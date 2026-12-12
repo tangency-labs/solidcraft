@@ -39,6 +39,9 @@ pub struct Drag {
     /// The drag's undo step is on top of the history (it went in with the first frame that
     /// moved); the design it holds tells it from a step that replaced it.
     step: Option<Arc<Document>>,
+    /// The design the last frame left: the drag's frames are drawn moved on the GPU only while
+    /// nothing else changed it (`viewport::joint_motions`).
+    left: Option<Arc<Document>>,
     /// In Assemble mode: the points the drag snaps with, read when it began.
     snap: Option<Arc<crate::assemble_snap::Points>>,
     /// The point the part snapped to in the last frame, drawn while the drag lasts.
@@ -169,7 +172,7 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let ghost = Arc::new(moving_bodies(app, &path, &group));
     let checkpoint = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64());
     app.viewport.occurrence_drag =
-        Some(Drag { path, local, origin: at, normal: proj.ray(p).1, checkpoint, step: None, snap, snapped: None, flush: None, ghost });
+        Some(Drag { path, local, origin: at, normal: proj.ray(p).1, checkpoint, step: None, left: None, snap, snapped: None, flush: None, ghost });
     true
 }
 
@@ -237,9 +240,16 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
     }
     let params = json!({"path": d.path, "at": [at.x, at.y, at.z], "point": [target.x, target.y, target.z], "continuous": true});
     let step = run_frame(app, params, d.step);
+    let left = app.session.doc.clone();
     if let Some(d) = app.viewport.occurrence_drag.as_mut() {
         d.step = step;
+        d.left = Some(left);
     }
+}
+
+/// The design the last frame of the drag under way left, if one ran.
+pub(crate) fn left(app: &SolveApp) -> Option<&Arc<Document>> {
+    app.viewport.occurrence_drag.as_ref()?.left.as_ref()
 }
 
 /// One frame of a drag: `occurrence.drag` with `params`, keeping the whole drag to one undo

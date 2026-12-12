@@ -2792,7 +2792,6 @@ crates/viewport/src/hatch.rs:segment_distance cross=1,dot=2
 crates/viewport/src/hatch.rs:touching components=4,cross=1,dot=2,normalized=1
 crates/viewport/src/pick.rs:distance hypot=1
 crates/viewport/src/pick.rs:nearest_drawn_point components=4
-crates/viewport/src/point_snap.rs:snap_points hypot=1
 crates/viewport/src/raster.rs:Light::new normalized=2
 crates/viewport/src/raster.rs:Light::shade dot=4,powi=1
 crates/viewport/src/raster.rs:cap_plane cross=1,dot=1

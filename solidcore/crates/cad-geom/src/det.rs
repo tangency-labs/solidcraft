@@ -212,6 +212,14 @@ pub fn hypot(x: f64, y: f64) -> f64 {
     x.hypot(y)
 }
 
+/// [`hypot`] in `f32`: `std`'s `f32` hypot, whose bits can differ from [`DetMath::det_hypot`]'s
+/// (that one goes through `f64`). For screen distances that must keep the bits they had.
+#[inline]
+#[must_use]
+pub fn hypot_f32(x: f32, y: f32) -> f32 {
+    x.hypot(y)
+}
+
 /// `det`'s functions as methods of `f64` and `f32`, so `a.det_atan2(b)` reads as `a.atan2(b)` did.
 pub trait DetMath: Copy {
     /// [`sin`].

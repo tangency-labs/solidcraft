@@ -122,6 +122,15 @@ pub fn apply_point(m: &Matrix, p: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+/// One row `[a, b, c, d]` of an affine map at `p`: `[a, b, c] · p` ([`vector::dot`]), then `+ d`.
+/// A parallel view's screen x or y is one such row.
+#[must_use]
+#[inline]
+pub fn row_at(row: [f64; 4], p: [f64; 3]) -> f64 {
+    let [a, b, c, d] = row;
+    vector::dot([a, b, c], p) + d
+}
+
 /// How far `point` lies along `direction` from `origin` ([`vector::distance_along`]).
 #[must_use]
 #[inline]
@@ -562,5 +571,21 @@ mod eased_pose_tests {
         for i in 0..3 {
             assert!((at[i] - (a[i] + (b[i] - a[i]) * e)).abs() < 1e-12, "{at:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+
+    /// A row is its linear part dotted with the point, then its translation.
+    #[test]
+    fn a_row_at_a_point_is_its_dot_then_its_translation() {
+        assert_eq!(row_at([4.0, 0.0, 0.0, 500.0], [2.0, 9.0, 7.0]), 508.0);
+        let (row, p) = ([2.9, 2.4, -0.3, 512.3], [1.25, -3.5, 7.75]);
+        assert_eq!(
+            row_at(row, p).to_bits(),
+            (vector::dot([2.9, 2.4, -0.3], p) + 512.3).to_bits()
+        );
     }
 }

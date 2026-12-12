@@ -251,6 +251,14 @@ pub fn line_point_distance(line_point: Vec3, line_dir: Vec3, point: Vec3) -> f64
     foot.distance(point)
 }
 
+/// The distance between two screen points, `(x, y)` in `f32` as a viewport gives them: the
+/// differences in `f32`, then [`det::hypot_f32`].
+#[must_use]
+#[inline]
+pub fn screen_distance(a: (f32, f32), b: (f32, f32)) -> f32 {
+    det::hypot_f32(a.0 - b.0, a.1 - b.1)
+}
+
 /// How far the box `min`..`max` reaches along `direction` from `origin`, as `[low, high]`: on each
 /// axis the bound farther along `direction` adds to `high` and the other to `low`, the products
 /// `(bound - origin) * direction` summed axis by axis. Numbers that are not finite give sums that
@@ -399,5 +407,15 @@ mod tests {
             None,
             "no length, no direction"
         );
+    }
+
+    /// A screen distance is `std`'s `f32` hypot of the `f32` differences, bit for bit.
+    #[test]
+    fn a_screen_distance_is_the_hypot_of_the_differences() {
+        assert_eq!(screen_distance((3.0, 9.0), (0.0, 5.0)), 5.0);
+        let (a, b) = ((512.3_f32, 380.7_f32), (498.06_f32, 391.2_f32));
+        #[allow(clippy::disallowed_methods)] // the bits it must keep
+        let want = (a.0 - b.0).hypot(a.1 - b.1);
+        assert_eq!(screen_distance(a, b).to_bits(), want.to_bits());
     }
 }
