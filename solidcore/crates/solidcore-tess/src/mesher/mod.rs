@@ -506,7 +506,7 @@ fn plan_with_stations(
             }
             let rebuilt = match (faces.get(fi), evals.get(fi), params.get(fi)) {
                 (Some(face), Some(eval), Some(map)) => {
-                    boundary(b, fi, face, eval, map, &nodes, &rules)
+                    boundary(b, fi, face, eval, map, &nodes, &rules, purpose)
                 }
                 _ => Err(unsupported(format!("face {fi}: missing"))),
             };
@@ -563,7 +563,7 @@ fn plan_with_stations(
                 params.get(fi),
             ) {
                 (Some(face), Some(eval), Some(map)) => {
-                    boundary(b, fi, face, eval, map, nodes, &rules)
+                    boundary(b, fi, face, eval, map, nodes, &rules, purpose)
                 }
                 _ => Err(unsupported(format!("face {fi}: missing"))),
             };
@@ -789,7 +789,7 @@ pub(crate) fn prepare(
         .iter()
         .enumerate()
         .map(
-            |(fi, f)| match surface::eval_surface(f.parameters(), f.domain) {
+            |(fi, f)| match surface::eval_face(f) {
                 Ok(e) => e,
                 Err(e) => {
                     if let Some(slot) = why.get_mut(fi) {
@@ -944,7 +944,7 @@ pub(crate) fn prepare(
         else {
             return Err(unsupported(format!("face {fi}: missing")));
         };
-        boundary(b, fi, face, eval, map, nodes, &rules)
+        boundary(b, fi, face, eval, map, nodes, &rules, purpose)
     };
     let skip: Vec<bool> = why.iter().map(Option::is_some).collect();
     let mut boundaries: Vec<Boundary> = Vec::with_capacity(faces.len());
@@ -1024,6 +1024,7 @@ pub(crate) fn prepare(
 /// surface (a seam's two sides, a closed spline's ends). A pcurve that does not cover its edge's
 /// interval, or puts a node farther off the edge than the tolerances allow, is an error naming
 /// the face and edge: the record is wrong there.
+#[allow(clippy::too_many_arguments)] // a boundary's face, geometry and meshing purpose
 fn boundary(
     b: &brep::Brep,
     fi: usize,
@@ -1032,6 +1033,7 @@ fn boundary(
     map: &surface::Params,
     nodes: &[edges::Nodes],
     rules: &size::Rules,
+    purpose: Purpose<'_>,
 ) -> Result<Boundary> {
     let dom = uv::domain(s);
     let fail = |e: u32, why: String| {
@@ -1119,6 +1121,7 @@ fn boundary(
     };
     // Each loop's nodes that are another edge's node (see [`edges::snap`]).
     let mut snapped: Vec<Vec<bool>> = Vec::with_capacity(face.loops.len());
+    let mut retraces = Vec::new();
     for l in &face.loops {
         let Loop::Edges { edges } = l else { continue };
         let (mut pts, mut uvs): (Vec<Vec3>, Vec<[f64; 2]>) = (Vec::new(), Vec::new());
@@ -1126,6 +1129,13 @@ fn boundary(
         let mut shared: Vec<bool> = Vec::new();
         // Where the previous edge ended, and the periods its pcurve was moved by.
         let (mut end, mut shift): (Option<[f64; 2]>, [f64; 2]) = (None, [0.0; 2]);
+        if matches!(purpose, Purpose::Mesh(_)) && reach == 0.0 {
+            retraces.extend(
+                retraced_sides(b, fi, edges)
+                    .into_iter()
+                    .filter_map(|i| edges.get(i).map(|oe| oe.edge)),
+            );
+        }
         for oe in edges {
             let n = nodes
                 .get(oe.edge as usize)
@@ -1319,7 +1329,197 @@ fn boundary(
             }
         }
     }
+    if !retraces.is_empty() {
+        let local_chart = dom.period.into_iter().enumerate().all(|(d, period)| {
+            period.is_none_or(|period| {
+                // In one loop spanning less than half a period, the existing unwrapping
+                // gives all trim chords and the retrace one common chart.
+                out.loops.len() == 1 && {
+                    let (lo, hi) = out
+                        .loops
+                        .iter()
+                        .flat_map(|lp| &lp.uv)
+                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), uv| {
+                            (lo.min(comp(uv, d)), hi.max(comp(uv, d)))
+                        });
+                    hi - lo < 0.5 * period
+                }
+            })
+        });
+        if local_chart
+            && out
+                .loops
+                .iter()
+                .flat_map(|lp| &lp.uv)
+                .all(|&q| (0..2).all(|d| !pole_along(q, d)))
+        {
+            omit_exterior_retraces(b, s, rules.tol, &mut out, &retraces);
+        }
+    }
     Ok(out)
+}
+
+/// Classify the chords the mesher will actually constrain. A retrace through the face is
+/// an interior slit and needs triangles on both sides. A retrace wholly outside the reduced
+/// trim needs no triangles. Keep every chord of an edge if any of them cannot be classified.
+fn omit_exterior_retraces(
+    b: &brep::Brep,
+    surface: &poles::Face,
+    chord_tol: f64,
+    boundary: &mut Boundary,
+    retraces: &[u32],
+) {
+    let mut kept = Vec::new();
+    let mut ranges = Vec::with_capacity(boundary.loops.len());
+    let mut edges = Vec::new();
+    let mut chords = Vec::new();
+    for (lp, segments) in boundary.loops.iter().zip(&boundary.segments) {
+        let start = kept.len();
+        let n = segments.len();
+        if n == 0 || lp.uv.len() != n || lp.pts.len() != n {
+            return;
+        }
+        let mut anchors = HashMap::new();
+        for (i, &(edge, _)) in segments.iter().enumerate() {
+            let next = (i + 1) % n;
+            if retraces.contains(&edge)
+                && let (Some(&(following, _)), Some(&uv), Some(&point)) =
+                    (segments.get(next), lp.uv.get(next), lp.pts.get(next))
+                && following != edge
+            {
+                anchors.insert(edge, (uv, point));
+            }
+        }
+        for (i, (&a, &(edge, _))) in lp.uv.iter().zip(segments).enumerate() {
+            if !retraces.contains(&edge) {
+                kept.push(a);
+                continue;
+            }
+            let (Some(&end), Some(&(previous, _))) =
+                (lp.uv.get((i + 1) % n), segments.get((i + n - 1) % n))
+            else {
+                return;
+            };
+            // Both uses are of the very same edge. At the node where they leave
+            // and rejoin the trim, take the kept trim's UV. The pcurve's endpoint
+            // can be rounded differently even at the same topological vertex.
+            let a = if previous != edge {
+                let Some(&(anchor, point)) = anchors.get(&edge) else {
+                    return;
+                };
+                if lp.pts.get(i) != Some(&point)
+                    || (a != anchor && !same_retrace_corner(b, surface, edge, point, [a, anchor], chord_tol))
+                {
+                    return;
+                }
+                anchor
+            } else {
+                a
+            };
+            edges.push(edge);
+            chords.push([a, end]);
+        }
+        if kept.len() - start < 3 {
+            return;
+        }
+        ranges.push(start..kept.len());
+    }
+    let Some(exterior) = cdt::exterior_chords(&kept, &ranges, &chords) else {
+        return;
+    };
+    let mut omitted: std::collections::BTreeSet<u32> = edges.iter().copied().collect();
+    for (edge, outer) in edges.into_iter().zip(exterior) {
+        if !outer {
+            omitted.remove(&edge);
+        }
+    }
+    if omitted.is_empty() {
+        return;
+    }
+    for (lp, segments) in boundary.loops.iter_mut().zip(&mut boundary.segments) {
+        let keep = || segments.iter().map(|(edge, _)| !omitted.contains(edge));
+        let retain_uv: Vec<_> = lp
+            .uv
+            .iter()
+            .copied()
+            .zip(keep())
+            .filter_map(|(q, yes)| yes.then_some(q))
+            .collect();
+        let retain_pts: Vec<_> = lp
+            .pts
+            .iter()
+            .copied()
+            .zip(keep())
+            .filter_map(|(p, yes)| yes.then_some(p))
+            .collect();
+        lp.uv = retain_uv;
+        lp.pts = retain_pts;
+        segments.retain(|(edge, _)| !omitted.contains(edge));
+    }
+}
+
+/// A rounded UV endpoint can take the retained chart's value only within the tolerance
+/// already stored on the shared vertex. The chord tolerance is an additional upper bound.
+fn same_retrace_corner(
+    b: &brep::Brep,
+    surface: &poles::Face,
+    edge: u32,
+    point: Vec3,
+    uv: [[f64; 2]; 2],
+    chord_tol: f64,
+) -> bool {
+    let Some(edge) = b.edges.get(edge as usize) else {
+        return false;
+    };
+    let Some(vertex) = edge
+        .vertices
+        .iter()
+        .filter_map(|&id| b.vertices.get(id as usize))
+        .find(|vertex| {
+            let [x, y, z] = vertex.point;
+            Vec3::new(x, y, z) == point
+        })
+    else {
+        return false;
+    };
+    if !vertex.tolerance.is_finite() || !(vertex.tolerance >= 0.0) {
+        return false;
+    }
+    let limit = vertex.tolerance.min(chord_tol);
+    let at = |[u, v]: [f64; 2]| surface.derivs(u, v).map(|d| d.0);
+    uv.into_iter().all(|q| at(q).is_some_and(|p| p.dist(point) <= limit))
+}
+
+/// Finds consecutive, exactly reversed uses of an open edge owned only by this face.
+/// Their identical pcurve has zero net contribution to the oriented trim. The mesh
+/// still keeps an interior slit. A seam with different pcurves keeps both sides.
+fn retraced_sides(b: &brep::Brep, fi: usize, edges: &[brep::OrientedEdge]) -> Vec<usize> {
+    if edges.len() < 5 {
+        return Vec::new();
+    }
+    let mut omitted = Vec::new();
+    for (i, (a, c)) in edges.iter().zip(edges.iter().cycle().skip(1)).enumerate() {
+        if a.edge != c.edge || a.forward == c.forward || a.pcurve != c.pcurve {
+            continue;
+        }
+        let Some(edge) = b.edges.get(a.edge as usize) else {
+            continue;
+        };
+        if edge.vertices[0] != edge.vertices[1]
+            && a.pcurve.interval() == Some(edge.interval)
+            && edge.uses.len() == 2
+            && edge.uses.iter().all(|u| u.face as usize == fi)
+        {
+            omitted.push(i);
+            omitted.push((i + 1) % edges.len());
+        }
+    }
+    omitted.sort_unstable();
+    omitted.dedup();
+    if edges.len().saturating_sub(omitted.len()) < 3 {
+        return Vec::new();
+    }
+    omitted
 }
 
 /// A face's boundary loops, and for each loop node the edge segment that starts there: the

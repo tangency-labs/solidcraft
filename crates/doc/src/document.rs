@@ -1453,7 +1453,7 @@ pub enum FeatureKind {
         /// it (`keep_edges`, what a new fillet gets) or roll past it and swallow it
         /// (`roll_past`). Always written, so every saved design states its own choice; a
         /// fillet saved before the option has none and reads as `roll_past`
-        /// ([`FilletOverflow::MISSING`], `format/pending/fillet-overflow.rs`).
+        /// ([`FilletOverflow::MISSING`], `format/v89/fillet-overflow.rs`).
         #[serde(default = "FilletOverflow::missing")]
         overflow: FilletOverflow,
     },
@@ -2124,6 +2124,9 @@ pub enum FeatureKind {
     Split {
         body: BodyName,
         plane: PlaneRef,
+        /// A point in the target body's own frame. The piece at the point keeps the body's name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_name_at: Option<Position>,
         // The tool face is picked (and named), so the split follows it (#11674).
         #[walk(picks_faces)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2374,6 +2377,9 @@ pub enum FeatureKind {
         slot: Expr,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         face: Option<crate::end_plate::FacePlate>,
+        /// Holes through the member face each end plate bolts to; never set with `face`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mating: Option<crate::end_plate::Mating>,
         #[serde(default)]
         direction: crate::end_cap::Direction,
     },
@@ -8144,8 +8150,8 @@ impl Document {
     pub fn material_name(&self, name: &str) -> Option<String> {
         MATERIALS
             .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name.trim()))
-            .map(|(n, _)| n.to_string())
+            .find(|(n, ..)| n.eq_ignore_ascii_case(name.trim()))
+            .map(|(n, ..)| n.to_string())
             .or_else(|| self.user_material(name).map(|m| m.name.clone()))
     }
 
@@ -8169,7 +8175,7 @@ impl Document {
 
     /// Every physical material's name: the built-in library, then the design's own.
     pub fn material_names(&self) -> Vec<String> {
-        MATERIALS.iter().map(|(n, _)| n.to_string()).chain(self.user_materials.iter().map(|m| m.name.clone())).collect()
+        MATERIALS.iter().map(|(n, ..)| n.to_string()).chain(self.user_materials.iter().map(|m| m.name.clone())).collect()
     }
 
     /// The component a body belongs to: where it was moved, else its feature's.
@@ -9775,7 +9781,7 @@ impl<'a> BodyCreators<'a> {
 /// The built-in material library: (name, density), and each material's colour.
 #[path = "../embedded/assets/materials/library.rs"]
 mod materials;
-pub use materials::{DEFAULT_DENSITY, DEFAULT_MATERIAL, MATERIALS, material_color};
+pub use materials::{DEFAULT_DENSITY, DEFAULT_MATERIAL, MATERIALS};
 
 /// A physical material defined in a design (`material.create`): its name, its density and,
 /// optionally, the look it gives bodies without an appearance of their own.
@@ -9804,7 +9810,7 @@ pub fn valid_density(d: f64) -> bool {
 
 /// Density of a built-in physical material (g/cm³).
 pub fn material_density(name: &str) -> Option<f64> {
-    MATERIALS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name.trim())).map(|(_, d)| *d)
+    MATERIALS.iter().find(|(n, ..)| n.eq_ignore_ascii_case(name.trim())).map(|(_, d, _)| *d)
 }
 
 /// How a textual reference matches a feature name: ASCII case does not matter.

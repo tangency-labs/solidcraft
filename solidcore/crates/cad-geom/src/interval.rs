@@ -11,7 +11,8 @@
 //! re-exports it).
 
 pub use rounded::{
-    Ivl, UNIT, cmax, cmin, gamma, round_down, round_up, sin_cos_certified, tan_certified,
+    Ivl, UNIT, cmax, cmin, gamma, norm3_upper, round_down, round_up, sin_cos_certified,
+    tan_certified,
 };
 pub use solidcore_numerics::{next_down, next_up};
 

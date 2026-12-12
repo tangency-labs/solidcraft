@@ -966,3 +966,16 @@ fn mass_properties_of_a_translated_plate_with_an_off_centre_bore() {
         assert!(close(&b["bbox"]["max"][i], hi, 1e-6), "{r}");
     }
 }
+
+/// #30971: a sketch spline isn't measured, and the refusal names it rather than listing "sketch
+/// curves" among what can be measured.
+#[test]
+fn a_sketch_spline_is_refused_by_name() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let spline = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, 0]]}));
+    let id = spline["created"]["curves"][0].as_str().unwrap_or_default().to_string();
+    assert!(!id.is_empty(), "{spline}");
+    let err = s.execute("inspect.measure", &json!({"items": [{"type": "sketch_curve", "id": id}]})).unwrap_err().to_string();
+    assert!(err.contains("a sketch spline can't be measured yet"), "{err}");
+}

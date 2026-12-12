@@ -6,6 +6,7 @@ use solidcraft_derive::json;
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
 use solidcraft_doc::drawing::DEFAULT_DPI;
 use solidcraft_doc::drawing::fold::Axonometry;
+use solidcraft_doc::drawing::length_format::LengthFormat;
 use solidcraft_doc::drawing::projection_symbol::title_block_paper_in_line_group;
 use solidcraft_doc::drawing::view::{Beside, DetailBoundary, Diagonal, View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{Exploded, ViewDirection, ViewOverrides};
@@ -261,6 +262,7 @@ fn labels(record: &Sheet) -> Set {
             language: String::new(),
             font: String::new(),
             text_direction: crate::drawing_dimension_paper::TextDirection::Aligned,
+            text_height: solidcraft_doc::drawing::DEFAULT_TEXT_MM,
         },
         &[],
         true,
@@ -1427,6 +1429,20 @@ fn a_dimensions_text_waits_for_its_font_off_the_windows_thread() {
     assert!(!s.drawing_scenes.dimensions[&added].drawn.pending);
 }
 
+/// A drawing's text height is part of what its dimensions are drawn in: changing it draws the
+/// sheet's dimensions again instead of keeping the text drawn before.
+#[test]
+fn changing_the_text_height_draws_the_dimensions_again() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let p = json!({"view": ids::encode(front), "kind": {"length": {"edge": [50, 0, 20]}}});
+    run(&mut s, "drawing.dimension.add", p);
+    let usual = settled(&mut s, sheet);
+    run(&mut s, "drawing.set", json!({"text_height": 7.0}));
+    let taller = settled(&mut s, sheet);
+    assert_eq!(bytes(&taller.scene), bytes(&built(&s, sheet).scene), "as a fresh sheet draws it");
+    assert_ne!(bytes(&taller.scene), bytes(&usual.scene), "the sheet was drawn again");
+}
+
 /// A drawing's length format is part of what its dimensions are drawn in: changing it draws the
 /// sheet's dimensions again, as a change of units does, instead of keeping the numbers drawn before.
 /// 100 mm is 3.94 in as a decimal and 3 15/16 in as sixteenths.
@@ -1446,6 +1462,77 @@ fn changing_the_length_format_draws_the_dimensions_again() {
     assert_eq!(bytes(&fractional.scene), bytes(&built(&s, sheet).scene), "as a fresh sheet draws it");
     run(&mut s, "drawing.set", json!({"length_format": "decimal"}));
     assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&decimal.scene), "and back");
+}
+
+/// #27833: a dimension can write its length in a format of its own, over the drawing's: on a
+/// drawing in sixteenths, one dimension reads 4-place decimals while another keeps the fraction,
+/// and on a decimal drawing a dimension can read in fractions. The sheet draws what each reads, the
+/// format is saved with the dimension, `null` follows the drawing again, and a format the
+/// dimension can't write is refused with nothing changed. 100 mm is 3.9370 in, 3 15/16 in sixteenths
+/// and 4 in halves.
+#[test]
+fn a_dimension_writes_its_length_in_a_format_of_its_own() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    run(&mut s, "drawing.set", json!({"units": "in", "length_format": "fractional_inch"}));
+    let length = json!({"length": {"edge": [50, 0, 20]}});
+    let add = |s: &mut Session, extra: Value| {
+        let mut p = json!({"view": ids::encode(front), "kind": length.clone()});
+        if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+            p.extend(extra.clone());
+        }
+        run(s, "drawing.dimension.add", p)["dimension"].as_str().and_then(ids::decode).unwrap()
+    };
+    let text =
+        |s: &mut Session, id: u64| run(s, "drawing.dimension.inspect", json!({"dimension": ids::encode(id)}))["text"].as_str().map(str::to_owned);
+    let follows = add(&mut s, json!({"offset_mm": 10}));
+    let own = add(&mut s, json!({"offset_mm": 20, "length_format": "decimal", "decimals": 4}));
+    assert_eq!(text(&mut s, follows).as_deref(), Some("3 15/16"), "the drawing's sixteenths");
+    assert_eq!(text(&mut s, own).as_deref(), Some("3.9370"), "its own decimals");
+    let both = settled(&mut s, sheet);
+    assert_eq!(bytes(&both.scene), bytes(&built(&s, sheet).scene), "as a fresh sheet draws it");
+    let format = |s: &Session, id: u64| s.drawing("test").ok().and_then(|d| d.dimension(id)).map(|d| d.length_format);
+    assert_eq!(format(&s, follows), Some(None), "nothing saved for one that follows the drawing");
+    assert_eq!(format(&s, own), Some(Some(LengthFormat::Decimal)));
+
+    // Saved with the dimension, and read back so.
+    let drawing = s.open_drawing.unwrap();
+    let mut opened = reopened(&mut s, drawing, "dimension-length-format.sc");
+    assert_eq!((text(&mut opened, follows).as_deref(), text(&mut opened, own).as_deref()), (Some("3 15/16"), Some("3.9370")));
+
+    // A fraction alone changes the fraction of a dimension written in one, here the drawing's.
+    let edit = |s: &mut Session, id: u64, set: Value| run(s, "drawing.dimension.edit", json!({"dimension": ids::encode(id), "set": set}));
+    assert_eq!(edit(&mut s, follows, json!({"fraction_denominator": 2}))["changed"], json!(["length_format"]));
+    assert_eq!(format(&s, follows), Some(Some(LengthFormat::FractionalInch { denominator: 2 })));
+    assert_eq!(text(&mut s, follows).as_deref(), Some("4"));
+    edit(&mut s, follows, json!({"length_format": null}));
+    assert_eq!((format(&s, follows), text(&mut s, follows).as_deref()), (Some(None), Some("3 15/16")), "the drawing's again");
+
+    // Refused with nothing changed: a fraction it can't round to, a fraction on a decimal, a
+    // fraction alone on one written as a decimal, a fraction with `null`, and an unknown format.
+    let (steps, before) = (s.undo.len(), s.doc.clone());
+    for (set, why) in [
+        (json!({"length_format": "fractional_inch", "fraction_denominator": 12}), "1/2, 1/4"),
+        (json!({"length_format": "decimal", "fraction_denominator": 8}), "goes with"),
+        (json!({"fraction_denominator": 8}), "needs length_format fractional_inch"),
+        (json!({"length_format": null, "fraction_denominator": 8}), "goes with"),
+        (json!({"length_format": "thirds"}), "decimal or fractional_inch"),
+    ] {
+        let e = s.execute("drawing.dimension.edit", &json!({"dimension": ids::encode(own), "set": set.clone()})).unwrap_err().to_string();
+        assert!(e.contains(why), "{set}: {e}");
+        assert!(Arc::ptr_eq(&s.doc, &before) && s.undo.len() == steps, "{set}: nothing changed");
+    }
+    let e = s
+        .execute("drawing.dimension.add", &json!({"view": ids::encode(front), "kind": length.clone(), "fraction_denominator": 128}))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("1/2, 1/4"), "{e}");
+
+    // On a decimal drawing, a dimension can read in fractions of its own.
+    run(&mut s, "drawing.set", json!({"length_format": "decimal"}));
+    assert_eq!(text(&mut s, follows).as_deref(), Some("3.94"));
+    let fraction = add(&mut s, json!({"offset_mm": 30, "length_format": "fractional_inch"}));
+    assert_eq!(format(&s, fraction), Some(Some(LengthFormat::FractionalInch { denominator: 16 })), "16 unless told");
+    assert_eq!(text(&mut s, fraction).as_deref(), Some("3 15/16"));
 }
 
 /// A view drawn again takes its dimensions with it, through the view's job: that read asks for a
@@ -3889,6 +3976,8 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 tolerance: None,
                 last_good: None,
                 from_model: None,
+                text_height: None,
+                length_format: None,
             };
             let at = |x| Vec3::new(centre(i).x + x, centre(i).y, 0.0);
             let resolved = Resolved {
@@ -3913,6 +4002,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 crate::drawing_dimension_paper::TextDirection::of(drawing),
                 &lettering,
                 Default::default(),
+                crate::drawing_dimension_paper::text_height_mm(drawing, &dimension),
             )
             .unwrap();
             DrawnDimension {
@@ -11422,9 +11512,19 @@ fn ordinate_search_builds_one_leader_per_member() {
         let local = paper::ViewShape { boundary: shape.boundary, lines: shape.lines.as_deref(), neighbours: &shape.neighbours };
 
         LEADERS.with(|count| count.set(0));
-        let laid =
-            paper::paper_group(dimension, &resolved[0], &on.frame, on.rotation, None, on.line_group, paper::TextDirection::of(d), &fonts, local)
-                .unwrap();
+        let laid = paper::paper_group(
+            dimension,
+            &resolved[0],
+            &on.frame,
+            on.rotation,
+            None,
+            on.line_group,
+            paper::TextDirection::of(d),
+            &fonts,
+            local,
+            crate::drawing_dimension_paper::text_height_mm(d, dimension),
+        )
+        .unwrap();
         let built = LEADERS.with(std::cell::Cell::get);
         assert_eq!(laid.layout.lines.len(), target_count + 1);
         assert_eq!(built, target_count + 1, "the paper-edge search rebuilt leaders for {target_count} targets");

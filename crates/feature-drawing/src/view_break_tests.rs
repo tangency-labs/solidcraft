@@ -196,6 +196,35 @@ fn a_cut_stroke_keeps_each_retained_run_together() {
     assert_eq!(end_markers(&frame, &map, &outline).unwrap().len(), 2);
 }
 
+/// #30740 review: an arc that only touches a cut line, at its middle, is no third crossing for the
+/// break marks; a step or curve sample too short to have a direction is left out, not refused.
+#[test]
+fn a_touching_arc_and_too_short_steps_do_not_stop_a_break() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let (frame, map) = (frame(), map());
+    let at = |x: f64, y: f64| frame.paper_map().apply(Vec2::new(x, y));
+    let mut left = MAX_CUT_WORK;
+    let mut outline = Vec::new();
+    for y in [0.0, 20.0] {
+        let edge = [Seg2::Line { a: at(0.0, y), b: at(200.0, y) }];
+        outline.extend(stroke(&frame, &map, &edge, 0.01, &mut left).unwrap().outline);
+    }
+    // Centre x=55, radius 5, the right half: it reaches x=60, the band's first line, at its middle.
+    let bump = [frame.seg_to_paper(&Seg2::Arc { center: Vec2::new(55.0, 10.0), radius: 5.0, start: -FRAC_PI_2, sweep: PI })];
+    let cut = stroke(&frame, &map, &bump, 0.01, &mut left).unwrap();
+    assert_eq!(cut.runs.len(), 1, "{cut:?}");
+    outline.extend(cut.outline);
+    assert_eq!(end_markers(&frame, &map, &outline).unwrap().len(), 2);
+    // A cubic whose first sample is 3.75e-11 mm from its start, and a 5e-10 mm line.
+    let o = at(10.0, 10.0);
+    let tiny = [
+        Seg2::Cubic { p0: o, p1: o + Vec2::new(0.0, 1e-10), p2: o + Vec2::new(-1.0 / 256.0, 0.0), p3: o + Vec2::new(3.0 / 256.0, 0.0) },
+        Seg2::Line { a: o + Vec2::new(3.0 / 256.0, 0.0), b: o + Vec2::new(3.0 / 256.0 + 5e-10, 0.0) },
+    ];
+    let cut = stroke(&frame, &map, &tiny, 0.01, &mut left).unwrap();
+    assert!(cut.runs.iter().flatten().all(|seg| seg.start().dist(seg.end()) > 1e-9), "{cut:?}");
+}
+
 /// A view's breaks work through a bounded number of segments and pieces, so a hostile view of
 /// many long zigzags across many bands is refused before it takes the memory of its pieces.
 #[test]
