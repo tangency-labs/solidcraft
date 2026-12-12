@@ -220,6 +220,8 @@ fn centre_circle_records_round_trip_and_follow_sheet_lifecycle() {
     assert_eq!(reopened.centre_circle(id).unwrap().holes[2].name, "rim-c");
     let sheet = d.sheets[0].id;
     assert_eq!(d.on_sheet(sheet).centre_circles, [id]);
+    // On the sheet as every other kind is, so a selection of it is kept (sheet_views::filter_selection).
+    assert!(d.on_sheet(sheet).contains(id));
     d.remove_sheet(sheet);
     assert!(d.centre_circles.is_empty());
 }
