@@ -229,12 +229,14 @@ impl SourceModel<'_> {
         }
     }
 
-    fn created_body_names(&self, id: u64) -> Option<Vec<String>> {
+    /// The bodies feature `id` made: with `kept`, the material a cut that keeps what it removes
+    /// kept (named in its `kept_names`), else the others (named in its `body_names`).
+    fn created_body_names(&self, id: u64, kept: bool) -> Option<Vec<String>> {
         match self {
-            SourceModel::Live(model) => {
-                model.result(id).map(|result| result.state.bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect())
-            }
-            SourceModel::Copied(copied) => copied.results.get(&id).map(|r| r.created_bodies.clone()),
+            SourceModel::Live(model) => model
+                .result(id)
+                .map(|result| result.state.bodies.iter().filter(|b| b.feature == id && b.kept_removed == kept).map(|b| b.name.clone()).collect()),
+            SourceModel::Copied(copied) => copied.results.get(&id).map(|r| if kept { r.kept_bodies.clone() } else { r.created_bodies.clone() }),
         }
     }
 
@@ -722,8 +724,16 @@ fn build_to(
     let mut outputs: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     // The names the bodies of a feature have in the model, where they are its stored names, numbered.
     let mut shown: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    // The material a cut that keeps what it removes kept, named apart from the bodies it makes.
+    let mut kept: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     for f in &feats {
-        if let Some(created) = origin.model.created_body_names(f.id) {
+        if let Some(made) = origin.model.created_body_names(f.id, true).filter(|made| !made.is_empty()) {
+            for name in &made {
+                bodies.entry(name.clone()).or_insert_with(|| unique(name, &mut used_bodies, origin.other_design));
+            }
+            kept.insert(f.id, made);
+        }
+        if let Some(created) = origin.model.created_body_names(f.id, false) {
             for name in &created {
                 bodies.entry(name.clone()).or_insert_with(|| unique(name, &mut used_bodies, origin.other_design));
             }
@@ -965,6 +975,15 @@ fn build_to(
             *body = Some(BodyName(name));
         }
         f.remap_clone(&features, &names, &bodies, &parameters, Some(&placements))?;
+        // The copy's kept material takes the names the copied features after it use (#29393).
+        if let Some(made) = kept.get(&old.id) {
+            f.kept_names.clone_from(made);
+        }
+        for name in &mut f.kept_names {
+            if let Some(copy) = bodies.get(name.as_str()) {
+                name.clone_from(copy);
+            }
+        }
         if f.profile_frame.is_some()
             && let Some(old_sketch) = old.kind.constructor_profile_sketch()
             && features.contains_key(&old_sketch)

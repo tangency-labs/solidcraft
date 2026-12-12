@@ -516,8 +516,10 @@ impl BodyNameChange {
 pub struct CopiedFeatureResult {
     pub skipped: bool,
     pub has_error: bool,
-    /// Body names created by this feature in the source design.
+    /// Body names created by this feature in the source design, apart from `kept_bodies`.
     pub created_bodies: Vec<String>,
+    /// The material this cut kept of what it removed (`Feature::keep_removed`), by name.
+    pub kept_bodies: Vec<String>,
     /// The single body changed by this feature on the full source model, if uniquely identified.
     pub edited_body: Option<String>,
     /// Slim state just after this feature, keeping only externally-transferred bodies needed when
@@ -606,7 +608,10 @@ impl CopiedModel {
                 continue;
             }
             if let Some(r) = session.model.result(f.id) {
-                let created_bodies = r.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.clone()).collect();
+                let made = |kept: bool| -> Vec<String> {
+                    r.state.bodies.iter().filter(|b| b.feature == f.id && b.kept_removed == kept).map(|b| b.name.clone()).collect()
+                };
+                let (created_bodies, kept_bodies) = (made(false), made(true));
                 let edited_body = cmd::component_clone::edited_body_live(&session.model, f.id);
                 let external_after = Self::filter_bodies(&r.state, &external_body_names);
                 let external_before =
@@ -617,6 +622,7 @@ impl CopiedModel {
                         skipped: r.skipped,
                         has_error: r.error.is_some(),
                         created_bodies,
+                        kept_bodies,
                         edited_body,
                         external_after,
                         external_before,
