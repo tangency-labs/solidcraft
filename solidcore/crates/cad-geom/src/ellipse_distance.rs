@@ -1,25 +1,29 @@
-//! The closest points between a whole ellipse and a point, a segment, a whole circle, an unbounded
-//! plane or another ellipse, on the ellipse itself rather than on a polyline drawn through it
-//! (SolidCraft's Measure used a 97-point polyline, up to about 0.26 mm off on a 500 by 100
-//! ellipse).
+//! The closest points between an ellipse, whole or over a range of its parameter, and a point, a
+//! segment, a circle or circular arc, an unbounded plane or another whole ellipse, on the ellipse
+//! itself rather than on a polyline drawn through it (SolidCraft's Measure used a 97-point
+//! polyline, up to about 0.26 mm off on a 500 by 100 ellipse). solidcore-ops' curve queries call
+//! it for ellipse records, so every caller gets the one method.
 //!
-//! The ellipse is `c + u·cos t + v·sin t`.
+//! The ellipse is `c + u·cos t + v·sin t`, over `t` in `[lo, hi]` (at most one turn).
 //!
 //! - **A point:** Eberly's robust distance to an ellipse, the bracketed root of the quartic in
 //!   the ellipse's own axes (D. Eberly, "Distance from a Point to an Ellipse, an Ellipsoid, or a
 //!   Hyperellipsoid", Geometric Tools, 2013). It is global by construction. A point off the
-//!   ellipse's plane uses its projection onto it; the height adds in quadrature.
+//!   ellipse's plane uses its projection onto it; the height adds in quadrature. Over a range
+//!   that leaves out Eberly's foot, the branch-and-bound below.
 //! - **A plane:** the signed height of the ellipse over it is `h + R·cos(t − φ)`, so the least
-//!   distance is `max(0, |h| − R)`, a closed form.
-//! - **A segment, a circle or another ellipse:** a certified branch-and-bound over `t`. The
+//!   distance is `max(0, |h| − R)`, a closed form. Over a range that leaves out where it is
+//!   reached, the branch-and-bound below.
+//! - **A segment, a circle or arc, or another ellipse:** a certified branch-and-bound over `t`. The
 //!   distance from a moving point to a fixed set is 1-Lipschitz in the point, and on an interval
 //!   of `t` the point moves at most `L` per radian, its greatest speed there (see
 //!   [`Ellipse::speed_bound`]). So on an interval of width `w`, the distance at its middle minus
 //!   `L·w/2` is a lower bound for the whole interval. The search splits the interval with the
 //!   least lower bound until the best distance found is within [`TOLERANCE`] times the
 //!   ellipse's size of the least lower bound, or until [`SPLIT_CAP`] splits. The point of the
-//!   other set nearest a point of the ellipse is a closed form for a segment and a circle, and
-//!   Eberly's for another ellipse. Where the bound closes the answer is certified (up to the
+//!   other set nearest a point of the ellipse is a closed form for a segment, a circle and an arc,
+//!   and Eberly's for another ellipse. The caller's `cancelled` is asked every [`CANCEL_POLL`]
+//!   splits, so a live measurement stays cancellable. Where the bound closes the answer is certified (up to the
 //!   rounding of each distance, a few ulps of the coordinates, far below the tolerance); where
 //!   the cap stops it, [`Closest::certified`] is false and [`Closest::gap`] says how much lower
 //!   the true distance could still be.
@@ -62,6 +66,20 @@ pub enum Target {
         /// Its radius.
         radius: f64,
     },
+    /// A circular arc: from `center + radius·start`, `angle` radians round `axis` by the right
+    /// hand.
+    Arc {
+        /// Its centre.
+        center: Vec3,
+        /// The normal of its plane.
+        axis: UnitVec3,
+        /// The unit direction from the centre to its start, perpendicular to `axis`.
+        start: Vec3,
+        /// Its radius.
+        radius: f64,
+        /// How far round it runs, in radians, in `(0, 2π]`.
+        angle: f64,
+    },
     /// A plane that runs on for ever (a datum plane).
     Plane {
         /// A point on it.
@@ -82,6 +100,8 @@ pub struct Closest {
     pub on_ellipse: Vec3,
     /// The point on the target.
     pub on_target: Vec3,
+    /// The ellipse's parameter `t` at [`Closest::on_ellipse`], within the range asked.
+    pub parameter: f64,
     /// True where a closed form gave the answer or the search's lower bound closed to within
     /// [`TOLERANCE`] of it; false where the search stopped at [`SPLIT_CAP`] first.
     pub certified: bool,
@@ -99,8 +119,14 @@ pub const TOLERANCE: f64 = 1e-9;
 /// what can't close is a distance that is the same all round, such as a round ellipse against a
 /// circle about the same centre, where every interval must shrink to the tolerance.
 pub const SPLIT_CAP: usize = 400_000;
-/// The intervals the search starts from.
+/// The intervals a whole turn's search starts from (a range, its share, at least one).
 const START: usize = 64;
+/// Splits between two asks of the caller's `cancelled`.
+pub const CANCEL_POLL: usize = 1024;
+
+/// The search was stopped by its caller's `cancelled`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cancelled;
 /// Golden-section steps that polish the best parameter once the bound has closed: each keeps
 /// 0.618 of the bracket, so 100 take it far below rounding.
 const POLISH_STEPS: usize = 100;
@@ -122,6 +148,17 @@ impl Ellipse {
         let u = major_end - center;
         let v = normal.vec().cross(u).normalized()? * minor_radius;
         (u.is_finite() && v.is_finite()).then_some(Ellipse { center, u, v })
+    }
+
+    /// The ellipse `origin + a·cos t·x_axis + b·sin t·y_axis`, as an ellipse record has it (the
+    /// same parameter).
+    #[must_use]
+    pub fn from_frame(origin: Vec3, x_axis: Vec3, y_axis: Vec3, a: f64, b: f64) -> Ellipse {
+        Ellipse {
+            center: origin,
+            u: x_axis * a,
+            v: y_axis * b,
+        }
     }
 
     /// The point at parameter `t`: `c + u·cos t + v·sin t`.
@@ -171,6 +208,22 @@ impl Ellipse {
         let y = w.dot(dv);
         let (qx, qy) = nearest_in_quadrant(a, b, x.abs(), y.abs());
         self.center + du * qx.copysign(x) + dv * qy.copysign(y)
+    }
+
+    /// The parameter `t` of a point `q` on the ellipse: `cos t` and `sin t` solve
+    /// `u·cos t + v·sin t = q − c` in the least-squares sense. `None` for an ellipse with no area
+    /// (its axes parallel, or one of no length), where `t` is not fixed by the point.
+    fn param_of(&self, q: Vec3) -> Option<f64> {
+        let w = q - self.center;
+        let (uu, vv, uv) = (self.u.len2(), self.v.len2(), self.u.dot(self.v));
+        let det = uu * vv - uv * uv;
+        if det.is_nan() || det <= 1e-24 * uu * vv {
+            return None;
+        }
+        let (wu, wv) = (w.dot(self.u), w.dot(self.v));
+        let (c, s) = ((vv * wu - uv * wv) / det, (uu * wv - uv * wu) / det);
+        let t = s.det_atan2(c);
+        t.is_finite().then_some(t)
     }
 
     /// The most the point moves per radian while `t` runs over `[lo, hi]`. Its speed squared is
@@ -255,6 +308,33 @@ fn quartic_root(r0: f64, z0: f64, z1: f64, g: f64) -> f64 {
 }
 
 impl Target {
+    /// The arc from `center + radius·start` running `angle` radians round `axis`, `start` taken
+    /// across `axis` (its part along it dropped) and to length 1. `None` for a `start` along
+    /// `axis`, a radius not finite or below 0, or an angle outside `(0, 2π]`.
+    #[must_use]
+    pub fn arc(
+        center: Vec3,
+        axis: UnitVec3,
+        start: Vec3,
+        radius: f64,
+        angle: f64,
+    ) -> Option<Target> {
+        let n = axis.vec();
+        let start = (start - n * start.dot(n)).normalized()?;
+        let ok = center.is_finite()
+            && radius.is_finite()
+            && radius >= 0.0
+            && angle > 0.0
+            && angle <= TAU;
+        ok.then_some(Target::Arc {
+            center,
+            axis,
+            start,
+            radius,
+            angle,
+        })
+    }
+
     /// The point of the target nearest `p`, in closed form or by Eberly's method: always the
     /// global nearest.
     fn nearest(&self, p: Vec3) -> Vec3 {
@@ -278,53 +358,137 @@ impl Target {
                 // A point on the axis is as near every point of the circle: any one will do.
                 center + radial.normalized().unwrap_or_else(|| axis.vec().any_perp()) * radius
             }
+            Target::Arc {
+                center,
+                axis,
+                start,
+                radius,
+                angle,
+            } => {
+                // The distance to the point of the circle at angle θ grows with how far θ is round
+                // from the point's own angle φ (`h² + ρ² + r² − 2ρr·cos(θ − φ)`), so the arc's
+                // nearest point is the circle's where φ is on the arc, and else the end nearer
+                // round. A point on the axis is as near every point: the start will do.
+                let n = axis.vec();
+                let y = n.cross(start);
+                let w = p - center;
+                let radial = w - n * w.dot(n);
+                let at = |a: f64| center + (start * a.det_cos() + y * a.det_sin()) * radius;
+                if radial.normalized().is_none() {
+                    return at(0.0);
+                }
+                let mut phi = radial.dot(y).det_atan2(radial.dot(start));
+                if phi < 0.0 {
+                    phi += TAU;
+                }
+                if phi <= angle {
+                    at(phi)
+                } else if phi - angle <= TAU - phi {
+                    at(angle)
+                } else {
+                    at(0.0)
+                }
+            }
             Target::Plane { point, normal } => p - normal.vec() * (p - point).dot(normal.vec()),
             Target::Ellipse(e) => e.nearest(p),
         }
     }
 }
 
-/// The closest points of ellipse `e` and target `x`, certified where [`Closest::certified`]
-/// says so. `None` for numbers that are not finite.
+/// The closest points of the whole ellipse `e` and target `x`, certified where
+/// [`Closest::certified`] says so. `None` for numbers that are not finite.
 #[must_use]
 pub fn closest(e: &Ellipse, x: &Target) -> Option<Closest> {
-    closest_capped(e, x, SPLIT_CAP)
+    closest_over(e, [0.0, TAU], x, &|| false).unwrap_or(None)
 }
 
-/// [`closest`] with the branch-and-bound stopped after `cap` splits.
-fn closest_capped(e: &Ellipse, x: &Target, cap: usize) -> Option<Closest> {
-    let found = match *x {
+/// The closest points of ellipse `e` over `range` of its parameter (`lo ≤ hi`, at most one turn
+/// counted) and target `x`, certified where [`Closest::certified`] says so. `cancelled` is asked
+/// every [`CANCEL_POLL`] splits of the search. `None` for a range or numbers that are not
+/// finite.
+///
+/// # Errors
+/// [`Cancelled`] once `cancelled` says so.
+pub fn closest_over(
+    e: &Ellipse,
+    range: [f64; 2],
+    x: &Target,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<Closest>, Cancelled> {
+    capped(e, range, x, SPLIT_CAP, cancelled)
+}
+
+/// `t` as a parameter in `[lo, hi]` (by whole turns), if it is one: within rounding of an end
+/// counts.
+fn within(t: f64, lo: f64, hi: f64) -> Option<f64> {
+    let t = lo + (t - lo).rem_euclid(TAU);
+    let slack = 1e-12 * (1.0 + lo.abs().max(hi.abs()));
+    if t <= hi + slack {
+        Some(t.min(hi))
+    } else if t >= lo + TAU - slack {
+        Some(lo)
+    } else {
+        None
+    }
+}
+
+/// [`closest_over`] with the branch-and-bound stopped after `cap` splits.
+fn capped(
+    e: &Ellipse,
+    range: [f64; 2],
+    x: &Target,
+    cap: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<Closest>, Cancelled> {
+    let [lo, hi] = range;
+    if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
+        return Ok(None);
+    }
+    let hi = hi.min(lo + TAU);
+    // A closed form where the range holds where it comes nearest; else the search.
+    let quick = match *x {
         Target::Point(p) => {
             let q = e.nearest(p);
-            Closest {
-                distance: q.dist(p),
-                on_ellipse: q,
-                on_target: p,
-                certified: true,
-                gap: 0.0,
-            }
+            e.param_of(q)
+                .and_then(|t| within(t, lo, hi))
+                .map(|t| Closest {
+                    distance: q.dist(p),
+                    on_ellipse: q,
+                    on_target: p,
+                    parameter: t,
+                    certified: true,
+                    gap: 0.0,
+                })
         }
-        Target::Plane { point, normal } => to_plane(e, point, normal),
-        _ => search(e, x, cap),
+        Target::Plane { point, normal } => {
+            let c = to_plane(e, point, normal, lo);
+            within(c.parameter, lo, hi).map(|t| Closest { parameter: t, ..c })
+        }
+        _ => None,
+    };
+    let found = match quick {
+        Some(c) => c,
+        None => search(e, lo, hi, x, cap, cancelled)?,
     };
     let finite = found.distance.is_finite()
         && found.on_ellipse.is_finite()
         && found.on_target.is_finite()
+        && found.parameter.is_finite()
         && found.gap.is_finite();
-    finite.then_some(found)
+    Ok(finite.then_some(found))
 }
 
 /// The closest points of ellipse `e` and an unbounded plane. The ellipse's signed height over
 /// the plane is `h + (n·u)·cos t + (n·v)·sin t = h + R·cos(t − φ)`. It crosses the plane where
 /// `|h| ≤ R`, at `cos(t − φ) = −h/R`, and otherwise comes nearest at `t = φ` or `φ + π`, at
-/// `|h| − R`.
-fn to_plane(e: &Ellipse, point: Vec3, normal: UnitVec3) -> Closest {
+/// `|h| − R`. An ellipse parallel to the plane (`R = 0`) is as near everywhere: at `t = lo`.
+fn to_plane(e: &Ellipse, point: Vec3, normal: UnitVec3, lo: f64) -> Closest {
     let n = normal.vec();
     let h = (e.center - point).dot(n);
     let (nu, nv) = (e.u.dot(n), e.v.dot(n));
     let r = det::hypot(nu, nv);
     let (cos_t, sin_t) = if r == 0.0 {
-        (1.0, 0.0)
+        (lo.det_cos(), lo.det_sin())
     } else {
         let (cp, sp) = (nu / r, nv / r);
         if h.abs() >= r {
@@ -344,6 +508,7 @@ fn to_plane(e: &Ellipse, point: Vec3, normal: UnitVec3) -> Closest {
         distance: on_ellipse.dist(on_target),
         on_ellipse,
         on_target,
+        parameter: sin_t.det_atan2(cos_t),
         certified: true,
         gap: 0.0,
     }
@@ -374,33 +539,56 @@ impl Ord for Interval {
     }
 }
 
-/// The certified branch-and-bound over `t` (see the module notes).
-fn search(e: &Ellipse, x: &Target, cap: usize) -> Closest {
+/// The certified branch-and-bound over `t` in `[lo, hi]` (see the module notes).
+fn search(
+    e: &Ellipse,
+    lo: f64,
+    hi: f64,
+    x: &Target,
+    cap: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Closest, Cancelled> {
+    if cancelled() {
+        return Err(Cancelled);
+    }
     let f = |t: f64| {
         let p = e.at(t);
         p.dist(x.nearest(p))
     };
     let tol = TOLERANCE * e.speed_bound(0.0, TAU);
-    // The best parameter, its distance and the width of the interval it was the middle of.
-    let mut best = (0.0, f64::INFINITY, TAU);
+    let start = ((START as f64 * (hi - lo) / TAU).ceil() as usize).clamp(1, START);
+    let step = (hi - lo) / start as f64;
+    // The best parameter, its distance and the width of the interval it was the middle of. The
+    // range's ends are looked at too, where an end is nearest.
+    let mut best = (lo, f(lo), step);
+    let at_hi = f(hi);
+    if at_hi < best.1 {
+        best = (hi, at_hi, step);
+    }
     let mut open = BinaryHeap::new();
-    let visit = |lo: f64, hi: f64, best: &mut (f64, f64, f64), open: &mut BinaryHeap<Interval>| {
-        let mid = 0.5 * (lo + hi);
+    let visit = |a: f64, b: f64, best: &mut (f64, f64, f64), open: &mut BinaryHeap<Interval>| {
+        let mid = 0.5 * (a + b);
         let d = f(mid);
         if d < best.1 {
-            *best = (mid, d, hi - lo);
+            *best = (mid, d, b - a);
         }
-        let lower = (d - e.speed_bound(lo, hi) * 0.5 * (hi - lo)).max(0.0);
+        let lower = (d - e.speed_bound(a, b) * 0.5 * (b - a)).max(0.0);
         if lower < best.1 - tol {
-            open.push(Interval { lower, lo, hi });
+            open.push(Interval {
+                lower,
+                lo: a,
+                hi: b,
+            });
         }
     };
-    for i in 0..START {
-        let (lo, hi) = (
-            TAU * i as f64 / START as f64,
-            TAU * (i + 1) as f64 / START as f64,
-        );
-        visit(lo, hi, &mut best, &mut open);
+    for i in 0..start {
+        let a = lo + step * i as f64;
+        let b = if i + 1 == start {
+            hi
+        } else {
+            lo + step * (i + 1) as f64
+        };
+        visit(a, b, &mut best, &mut open);
     }
     let mut splits = 0;
     let certified = loop {
@@ -413,6 +601,9 @@ fn search(e: &Ellipse, x: &Target, cap: usize) -> Closest {
         if splits >= cap {
             break false;
         }
+        if splits % CANCEL_POLL == CANCEL_POLL - 1 && cancelled() {
+            return Err(Cancelled);
+        }
         open.pop();
         let mid = 0.5 * (top.lo + top.hi);
         visit(top.lo, mid, &mut best, &mut open);
@@ -421,19 +612,25 @@ fn search(e: &Ellipse, x: &Target, cap: usize) -> Closest {
     };
     // The least lower bound still open: everything closed off lies above `best − tol`.
     let floor = open.peek().map_or(best.1, |i| i.lower);
-    // Polish the best parameter within the interval it came from: this only lowers the best
-    // distance, so the bound still holds and the gap only shrinks.
-    let (t, _) = polish(&f, best.0 - best.2, best.0 + best.2, (best.0, best.1));
+    // Polish the best parameter within the interval it came from (kept in the range): this only
+    // lowers the best distance, so the bound still holds and the gap only shrinks.
+    let (t, _) = polish(
+        &f,
+        (best.0 - best.2).max(lo),
+        (best.0 + best.2).min(hi),
+        (best.0, best.1),
+    );
     let on_ellipse = e.at(t);
     let on_target = x.nearest(on_ellipse);
     let distance = on_ellipse.dist(on_target);
-    Closest {
+    Ok(Closest {
         distance,
         on_ellipse,
         on_target,
+        parameter: t,
         certified,
         gap: (distance - floor).max(0.0),
-    }
+    })
 }
 
 /// Golden-section search of `f` over `[lo, hi]`, returning `start` unless it finds lower.
@@ -581,7 +778,9 @@ mod tests {
         let along = Vec3::new(-ny, nx, 0.0) * 2000.0;
         let line = Target::Segment(foot - along, foot + along);
         let want = 600.0 - (250_000.0 * nx * nx + 10_000.0 * ny * ny).sqrt();
-        let c = closest_capped(&e, &line, 10).unwrap();
+        let c = capped(&e, [0.0, TAU], &line, 10, &|| false)
+            .unwrap()
+            .unwrap();
         assert!(!c.certified, "{c:?}");
         assert!(c.gap > TOLERANCE * 500.0, "{c:?}");
         assert!(
@@ -692,5 +891,113 @@ mod tests {
         );
         assert!(q.dist(p) <= brute + 1e-12, "{} vs {brute}", q.dist(p));
         assert!(brute - q.dist(p) < 1e-6, "{} vs {brute}", q.dist(p));
+    }
+
+    /// Over a quarter turn that leaves out Eberly's foot the nearest point is found on the range:
+    /// a 5 by 3 ellipse over t in [π/2, π] against (9, 0). The whole ellipse comes nearest at
+    /// (5, 0), t = 0, outside it; on the range the squared distance (5·cos t − 9)² + 9·sin² t
+    /// grows from t = π/2 (its derivative there is 2·9·5 = 90 > 0, and it has no other critical
+    /// point in the range), so the nearest is the end (0, 3), √90 away.
+    #[test]
+    fn a_range_that_leaves_out_the_foot_is_searched() {
+        let e = flat(5.0, 3.0);
+        let c = closest_over(
+            &e,
+            [FRAC_PI_2, PI],
+            &Target::Point(Vec3::new(9.0, 0.0, 0.0)),
+            &|| false,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(c.certified, "{c:?}");
+        assert!((c.distance - 90f64.sqrt()).abs() < 1e-9, "{c:?}");
+        assert!((c.parameter - FRAC_PI_2).abs() < 1e-6, "{c:?}");
+        // A range that holds the foot gives Eberly's answer as the whole ellipse does.
+        let c = closest_over(
+            &e,
+            [-0.5, 0.5],
+            &Target::Point(Vec3::new(9.0, 0.0, 0.0)),
+            &|| false,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            (c.distance - 4.0).abs() < 1e-12 && c.parameter.abs() < 1e-12,
+            "{c:?}"
+        );
+    }
+
+    /// An arc is measured as an arc. The ellipse (semi-axes 10 and 4, centred at (5, 0)) comes
+    /// nearest a whole circle of radius 20 about the origin at (20, 0); the arc leaves out
+    /// 0.05 rad either side of it, so its nearest point is an end, at (20·cos 0.05, ±20·sin 0.05),
+    /// and the distance is that end's to the ellipse, by Eberly's method.
+    #[test]
+    fn an_arc_with_its_nearest_piece_left_out_is_measured_to_its_end() {
+        let e = Ellipse {
+            center: Vec3::new(5.0, 0.0, 0.0),
+            ..flat(10.0, 4.0)
+        };
+        let up = UnitVec3::new(Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        let half: f64 = 0.05;
+        let arc = Target::Arc {
+            center: Vec3::new(0.0, 0.0, 0.0),
+            axis: up,
+            start: Vec3::new(half.det_cos(), half.det_sin(), 0.0),
+            radius: 20.0,
+            angle: TAU - 2.0 * half,
+        };
+        let c = closest(&e, &arc).unwrap();
+        let end = Vec3::new(20.0 * half.det_cos(), 20.0 * half.det_sin(), 0.0);
+        let want = e.nearest(end).dist(end);
+        assert!(c.certified, "{c:?}");
+        assert!((c.distance - want).abs() < 1e-9, "{c:?} want {want}");
+        assert!(c.distance > 5.0 + 1e-3, "{c:?}: not the whole circle's 5");
+        assert!(
+            c.on_target.dist(end) < 1e-6 || c.on_target.dist(Vec3::new(end.x, -end.y, 0.0)) < 1e-6,
+            "{c:?}"
+        );
+        // The whole circle, as an arc of a full turn, is 5 away.
+        let whole = Target::Arc {
+            center: Vec3::new(0.0, 0.0, 0.0),
+            axis: up,
+            start: Vec3::new(1.0, 0.0, 0.0),
+            radius: 20.0,
+            angle: TAU,
+        };
+        assert!((closest(&e, &whole).unwrap().distance - 5.0).abs() < 1e-9);
+    }
+
+    /// The search asks its caller whether to stop: told to at once, it stops before it starts;
+    /// told to after the first ask, it stops at the next.
+    #[test]
+    fn a_cancelled_search_stops() {
+        let e = flat(10.0, 10.0);
+        let up = UnitVec3::new(Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        let ring = Target::Circle {
+            center: Vec3::new(0.0, 0.0, 0.0),
+            axis: up,
+            radius: 20.0,
+        };
+        assert_eq!(
+            closest_over(&e, [0.0, TAU], &ring, &|| true),
+            Err(Cancelled)
+        );
+        let asks = std::cell::Cell::new(0);
+        let later = || {
+            asks.set(asks.get() + 1);
+            asks.get() > 1
+        };
+        assert_eq!(closest_over(&e, [0.0, TAU], &ring, &later), Err(Cancelled));
+        assert_eq!(asks.get(), 2, "stopped at the first ask inside the loop");
+        // A closed form never asks.
+        assert!(
+            closest_over(
+                &e,
+                [0.0, TAU],
+                &Target::Point(Vec3::new(30.0, 0.0, 0.0)),
+                &|| true
+            )
+            .is_ok()
+        );
     }
 }

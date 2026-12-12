@@ -1029,12 +1029,13 @@ fn a_sketch_ellipse_search_that_cannot_close_says_it_is_approximate() {
     assert!(r["closest_note"].as_str().is_some_and(|n| n.starts_with("approximate") && n.contains("mm less")), "{r}");
 }
 
-/// An arc 0.5e-3 rad short of a full turn is an arc, not the whole circle. The ellipse (semi-axes
-/// 10 and 4, centred at (5, 0)) comes nearest a whole circle of radius 20 about the origin at
-/// (20, 0), 5 away; the arc's missing piece is centred there, so the whole circle's 5 is not the
-/// arc's distance, and the reply must not call it exact.
+/// An arc 0.5e-3 rad short of a full turn is measured as an arc, not as the whole circle. The
+/// ellipse (semi-axes 10 and 4, centred at (5, 0)) comes nearest a whole circle of radius 20
+/// about the origin at (20, 0), 5 away; the arc's missing piece is centred there, so the arc
+/// comes nearest at an end, (20·cos 0.25e-3, ±20·sin 0.25e-3), and the distance is that end's
+/// to the ellipse (Eberly's), a little over 5. Exact.
 #[test]
-fn a_sketch_ellipse_against_an_arc_just_short_of_a_full_turn_is_not_exact() {
+fn a_sketch_ellipse_against_an_arc_just_short_of_a_full_turn_measures_the_arc() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     let e = run(&mut s, "sketch.ellipse", json!({"center": [5, 0], "major": [15, 0], "minor_radius": 4}))["curves"][0].as_str().unwrap().to_string();
@@ -1045,9 +1046,43 @@ fn a_sketch_ellipse_against_an_arc_just_short_of_a_full_turn_is_not_exact() {
     let arc = arc["curves"][0].as_str().unwrap_or_else(|| panic!("{arc}")).to_string();
     run(&mut s, "sketch.finish", json!({}));
     let r = measure(&mut s, vec![json!({"type": "sketch_curve", "id": e}), json!({"type": "sketch_curve", "id": arc})]);
-    assert!(close(&r["distance_mm"], 5.0, 0.5), "{r}");
-    assert_eq!(r["closest_exact"], false, "{r}");
-    assert!(r["closest_note"].as_str().is_some_and(|n| n.starts_with("approximate")), "{r}");
+    let ellipse = cad_geom::ellipse_distance::Ellipse {
+        center: cad_values::Vec3::new(5.0, 0.0, 0.0),
+        u: cad_values::Vec3::new(10.0, 0.0, 0.0),
+        v: cad_values::Vec3::new(0.0, 4.0, 0.0),
+    };
+    let tip = cad_values::Vec3::new(start[0], start[1], 0.0);
+    let want = cad_geom::vec_geom::Vec3Geom::dist(ellipse.nearest(tip), tip);
+    assert!(want > 5.0 + 1e-9, "{want}: the end is further than the whole circle's 5");
+    assert!(close(&r["distance_mm"], want, 1e-9), "{r}: want {want}");
+    assert!(r.get("closest_exact").is_none(), "{r}");
+}
+
+/// A measure whose ellipse search is cancelled stops promptly and says so. A round sketch
+/// ellipse against a concentric circle is the same distance all round, the search's slowest case
+/// (it runs to its split limit); with the watch over the work saying stop, the measure is
+/// refused as cancelled, well before the search could finish.
+#[test]
+fn a_cancelled_ellipse_measure_returns_promptly() {
+    struct Stop;
+    impl solidcraft_kernel::watch::Watch for Stop {
+        fn cancelled(&self) -> bool {
+            true
+        }
+        fn progress(&self, _stage: &'static str, _done: usize, _total: usize) {}
+    }
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let e = run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [10, 0], "minor_radius": 10}))["curves"][0].as_str().unwrap().to_string();
+    let c = run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+    let c = c["curves"][0].as_str().unwrap_or_else(|| panic!("{c}")).to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let items = json!({"items": [{"type": "sketch_curve", "id": e}, {"type": "sketch_curve", "id": c}]});
+    let started = std::time::Instant::now();
+    let r = solidcraft_kernel::watch::watching(std::sync::Arc::new(Stop), || s.execute("inspect.measure", &items));
+    let took = started.elapsed();
+    assert!(matches!(r, Err(crate::EngineError::Cancelled(_))), "{r:?}");
+    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
 }
 
 /// #2668: a translated plate with an off-centre bore has a mass centre that moves away
