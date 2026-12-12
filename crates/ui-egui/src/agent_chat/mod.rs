@@ -3831,10 +3831,22 @@ fn requires_foreground_in_shared_session(req: &ControlRequest) -> bool {
     }
 }
 
+/// A request that names its `document` runs on that design, not on the turn's tab.
+fn names_document(req: &ControlRequest) -> bool {
+    req.params.get("document").is_some_and(|v| !v.is_null())
+}
+
 fn approve_with(app: &mut SolveApp, id: u64, allow: bool, why: &str) {
     if let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab()) {
-        let fg = app.agent_chat.held.iter().find(|h| h.id == id).is_some_and(|h| requires_foreground_in_shared_session(&h.req));
-        let SolveApp { agent_chat, docs, control_held, .. } = app;
+        // The same queues `pump_tools_for` gives a request that needs no approval.
+        let req = app.agent_chat.held.iter().find(|h| h.id == id).map(|h| &h.req);
+        let by_document = req.is_some_and(names_document);
+        let fg = req.is_some_and(requires_foreground_in_shared_session);
+        let SolveApp { agent_chat, docs, control_held, chat_jobs, .. } = app;
+        if by_document {
+            approve_with_on(agent_chat, &mut chat_jobs.held, id, allow, why);
+            return;
+        }
         if fg {
             approve_with_on(agent_chat, control_held, id, allow, why);
             return;
@@ -4341,7 +4353,7 @@ fn pump_tools_for(
                     turn.changes += 1;
                 }
                 if let Some(doc_queue) = document_routed_held.as_deref_mut()
-                    && req.params.get("document").is_some_and(|v| !v.is_null())
+                    && names_document(&req)
                 {
                     doc_queue.push_back(req);
                 } else if let Some(fg) = foreground_held.as_deref_mut()
