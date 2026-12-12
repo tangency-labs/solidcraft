@@ -31,7 +31,6 @@ use solidcore::Kernel;
 const SOLIDCRAFT_FIXES: &[&str] = &[
     "fillet_chamfer_cone_on_arc",
     "fillet_patch_keeps_fillet_edges",
-    "fillet_knife_edge_rounds",
     "linear_sweep_arc_is_cylinder",
     "fillet_trace_reaches_rails",
     "fillet_exact_round_classes",
