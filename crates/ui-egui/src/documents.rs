@@ -3019,6 +3019,13 @@ fn read_params<T: serde::de::DeserializeOwned>(command: &str, p: &Value) -> Resu
     serde_json::from_value(p).map_err(|e| format!("{command}: {e}"))
 }
 
+/// The `note` of a `document.activate` the Assistant sent while Follow tabs opened by the Assistant
+/// is off: the design stays behind the one shown, and the turn goes on with it there.
+const ACTIVATED_IN_BACKGROUND: &str = "Not brought to the front: Follow tabs opened by the Assistant is off, so the window keeps \
+     showing the design the person is on. Your next commands act on this design in its background tab, where commands that \
+     need it on screen (component.insert_design, inserting a file, picking in the viewport, ui.screenshot) are refused. Ask the \
+     person to show this tab, or to turn that setting on, before such a command.";
+
 /// `document.list` and `document.activate`: the window answers them for every design tab, as the
 /// engine, with one design, cannot. Ids are the ones `document.revision` gives.
 pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, String> {
@@ -3082,10 +3089,13 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
         }
         let sessions = open_sessions(app);
         let s = &sessions[at];
+        // Not shown: the reply says so, so the next refused command is no surprise.
         return reply(serde_json::to_value(DocumentActivateResult {
             document_id: s.document_id.clone(),
             name: tab_name(app, s),
             path: s.path.clone(),
+            background: true,
+            note: Some(ACTIVATED_IN_BACKGROUND.into()),
             param_warnings: Vec::new(),
         }));
     }
@@ -3107,6 +3117,8 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
         document_id: s.document_id.clone(),
         name: tab_name(app, s),
         path: s.path.clone(),
+        background: false,
+        note: None,
         param_warnings: Vec::new(),
     }))
 }
