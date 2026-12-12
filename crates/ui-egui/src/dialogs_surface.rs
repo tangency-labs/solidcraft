@@ -42,7 +42,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             operation: usize = 0 => op_index(operation),
         } => json!({"thickness": thickness, "symmetric": symmetric, "operation": OPS.get(*operation).copied().unwrap_or("new")});
         // `to_object`: the edges go up to the plane, face or body in the To Object input, not a
-        // distance. An extension back to the surface's own bounds shows as Distance.
+        // distance. An extension back to the surface's own bounds, or of two faces at each other,
+        // shows as Distance (its `up_to` kept as stored).
         // `mode`: how the surface goes on past its edges, as the Continuity row shows it: 0
         // natural (the default, not sent), 1 tangent (G1), 2 curvature (G2); a law extension (3)
         // is kept as stored, with its angle.
@@ -1937,6 +1938,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             match up_to {
                 Some(ExtendTo::Bounds) => {
                     extra.insert("up_to".into(), json!("bounds"));
+                }
+                // Two faces at each other: kept as stored (the window has no input for it).
+                Some(ExtendTo::EachOther) => {
+                    extra.insert("up_to".into(), json!("each_other"));
                 }
                 _ if to_pick.is_some() => {}
                 Some(ExtendTo::Face(t)) => {
