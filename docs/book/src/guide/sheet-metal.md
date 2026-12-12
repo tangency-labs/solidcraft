@@ -330,6 +330,13 @@ empty box takes the value above.
  "height":38.6,"angle":"75 deg"}}
 ```
 
+For edges on different sheet bodies, give each edge's body as well as its point, for example
+`{"point":[60,0,2],"body":"Sheet1"}`. Each sheet uses its own rule. Where the supporting
+panels meet, flanges made in the same operation can be mitred across bodies, including return
+flanges on perpendicular walls. Mitring requires equal sheet thicknesses and uses the larger rule
+gap. If no supported corner is found, the feature warns and leaves the ends untrimmed.
+Explicit corner choices between different bodies are not supported yet.
+
 One edge can also be split into segments: `segments` lists stretches of the picked edge, each
 `{"from": 0, "to": 0.5, "angle": "90 deg", "height": "20 mm", "flip": false}`. `from` and `to`
 are fractions of the stretch the sheet still has there (what cut-outs leave), from the end where

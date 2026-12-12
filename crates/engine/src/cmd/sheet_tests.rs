@@ -65,6 +65,179 @@ fn rectangle_tool(s: &mut Session, name: &str, p0: [f64; 2], p1: [f64; 2]) {
 }
 
 #[test]
+fn flange_feature_keeps_each_picked_edges_body() {
+    for reverse in [false, true] {
+        let mut s = Session::default();
+        for (name, x, thickness, radius) in [("First", 0.0, 2.0, 1.0), ("Second", 150.0, 3.0, 2.0)] {
+            let rule = format!("{name}Rule");
+            run(&mut s, "sheet.manage_rules", json!({"name": rule, "thickness": thickness, "bend_radius": radius}));
+            let sketch = format!("{name}Sketch");
+            rectangle_tool(&mut s, &sketch, [x, 0.0], [x + 100.0, 60.0]);
+            run(&mut s, "sheet.flange", json!({"sketch": sketch, "body_name": name, "rule": rule}));
+        }
+        let mut edges = vec![json!({"body": "First", "point": [50, 0, 0]}), json!({"body": "Second", "point": [200, 0, 0]})];
+        if reverse {
+            edges.reverse();
+        }
+        let before = s.doc.to_json();
+        let mut invalid = edges.clone();
+        invalid.push(json!({"body": "Second", "point": [200, 30, 0]}));
+        assert!(s.execute("sheet.flange", &json!({"edges": invalid, "height": 20})).is_err());
+        assert_eq!(s.doc.to_json(), before, "a failed multi-body operation must not change the design");
+        let error = s.execute("sheet.flange", &json!({"edges": edges, "height": 20, "profile": "FirstSketch"})).unwrap_err();
+        assert!(error.to_string().contains("profile sketch takes one edge"), "{error}");
+        assert_eq!(s.doc.to_json(), before);
+
+        let mut chained = Session::new(solidcraft_doc::Document::from_json(&before).unwrap());
+        run(&mut chained, "sheet.flange", json!({"edges": edges, "height": 20, "then": [{"height": 15}]}));
+        let chained = Session::new(solidcraft_doc::Document::from_json(&chained.doc.to_json()).unwrap());
+        for name in ["First", "Second"] {
+            let sheet = chained.model.state().surface_sheets.iter().find(|sheet| sheet.body == name).unwrap().clone();
+            assert_eq!(sheet.sheet.panels.len(), 3, "{name}, reverse={reverse}");
+        }
+
+        run(&mut s, "sheet.flange", json!({"edges": edges, "height": 20}));
+        let check = |s: &Session| {
+            let state = s.model.state();
+            for (name, thickness, radius) in [("First", 2.0, 1.0), ("Second", 3.0, 2.0)] {
+                let sh = state.surface_sheets.iter().find(|sh| sh.body == name).unwrap();
+                assert_eq!(sh.sheet.panels.len(), 2, "{name}, reverse={reverse}");
+                assert_eq!(sh.thickness, thickness);
+                let solidcraft_feature_sheet_metal::JointKind::Bend(bend) = &sh.sheet.joints[0].kind else { panic!("expected bend") };
+                assert_eq!(bend.radius, radius, "{name} uses its own rule");
+            }
+        };
+        check(&s);
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        check(&reopened);
+        let mut malformed = (*reopened.doc).clone();
+        let profile = malformed
+            .features
+            .iter()
+            .find_map(|feature| match &feature.kind {
+                solidcraft_doc::FeatureKind::SheetBase { sketch, .. } => Some(*sketch),
+                _ => None,
+            })
+            .unwrap();
+        let solidcraft_doc::FeatureKind::SheetFlange { profile: target, .. } = &mut malformed.features.last_mut().unwrap().kind else {
+            panic!("expected edge flange");
+        };
+        *target = Some(profile);
+        let malformed = Session::new(malformed);
+        let error = malformed.model.results.last().unwrap().error.as_deref().unwrap();
+        assert!(error.contains("profile sketch takes one edge"), "{error}");
+    }
+}
+
+#[test]
+fn multi_body_flange_miters_meeting_corners_and_roundtrips_flat_patterns() {
+    for reverse in [false, true] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({"name": "Two", "thickness": "2 mm", "k_factor": "0.5", "bend_radius": "2 mm", "gap": "0.5 mm", "active": true}),
+        );
+        for (name, x) in [("First", 0.0), ("Second", 120.0)] {
+            let sketch = format!("{name}Sketch");
+            rectangle_tool(&mut s, &sketch, [x, 0.0], [x + 120.0, 90.0]);
+            run(&mut s, "sheet.flange", json!({"sketch": sketch, "body_name": name, "rule": "Two", "flip": true}));
+        }
+
+        let edges = if reverse {
+            json!([{"body": "Second", "point": [120, 45, -2]}, {"body": "First", "point": [60, 0, -2]}])
+        } else {
+            json!([{"body": "First", "point": [60, 0, -2]}, {"body": "Second", "point": [120, 45, -2]}])
+        };
+        run(&mut s, "sheet.flange", json!({"edges": edges, "height": 20, "flip": true}));
+        assert!(
+            no_errors_or_warnings(&s),
+            "reverse={reverse}: {:?}",
+            s.model.results.iter().map(|result| (&result.name, &result.error, &result.warning)).collect::<Vec<_>>()
+        );
+        let interference = run(&mut s, "inspect.interference", json!({"bodies": ["First", "Second"]}));
+        assert_eq!(interference["count"], 0, "reverse={reverse}: {interference}");
+        assert_eq!(interference["checked"], 2, "reverse={reverse}: {interference}");
+        assert_eq!(interference["unchecked"], json!([]), "reverse={reverse}: {interference}");
+        assert_eq!(interference["pairs_not_checked"], 0, "reverse={reverse}: {interference}");
+        for body in ["First", "Second"] {
+            run(&mut s, "sheet.flat_pattern", json!({"body": body}));
+            let export = run(&mut s, "sheet.export_dxf", json!({"body": body}));
+            let dxf = export["dxf"].as_str().unwrap_or_default();
+            assert!(dxf.contains("SECTION"));
+        }
+
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(no_errors_or_warnings(&reopened), "reverse={reverse}: {:?}", reopened.model.results);
+        for body in ["First", "Second"] {
+            run(&mut reopened, "sheet.flat_pattern", json!({"body": body}));
+            let export = run(&mut reopened, "sheet.export_dxf", json!({"body": body}));
+            let dxf = export["dxf"].as_str().unwrap_or_default();
+            assert!(dxf.contains("SECTION"));
+        }
+    }
+}
+
+#[test]
+fn multi_body_flange_return_miters_across_perpendicular_walls() {
+    for reverse in [false, true] {
+        let mut s = Session::default();
+        let clearance = 1.0;
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({"name": "Corner", "thickness": "2.5 mm", "k_factor": 0.44, "bend_radius": "2.5 mm", "gap": format!("{clearance} mm"), "active": true}),
+        );
+        rectangle_tool(&mut s, "Base", [0.0, 0.0], [60.0, 40.0]);
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "First"}));
+        run(&mut s, "sheet.flange", json!({"body": "First", "edges": [[0, 20, 2.5]], "height": 20, "position": "inside"}));
+        run(
+            &mut s,
+            "sketch.create",
+            json!({
+                "name": "Wall",
+                "plane": {"origin": [0, 40, 0], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]}
+            }),
+        );
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-60, 0], "p1": [-5, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Wall", "body_name": "Second"}));
+        let mut edges = vec![json!({"body": "First", "point": [2.5, 20, 20]}), json!({"body": "Second", "point": [30, 40, 20]})];
+        if reverse {
+            edges.reverse();
+        }
+        run(&mut s, "sheet.flange", json!({"edges": edges, "height": 10, "position": "inside"}));
+        assert!(
+            no_errors_or_warnings(&s),
+            "reverse={reverse}: {:?}",
+            s.model.results.iter().map(|result| (&result.name, &result.error, &result.warning)).collect::<Vec<_>>()
+        );
+        let interference = run(&mut s, "inspect.interference", json!({"bodies": ["First", "Second"]}));
+        assert_eq!(interference["count"], 0, "reverse={reverse}: {interference}");
+        assert_eq!(interference["checked"], 2, "reverse={reverse}: {interference}");
+        assert_eq!(interference["unchecked"], json!([]), "reverse={reverse}: {interference}");
+        assert_eq!(interference["pairs_not_checked"], 0, "reverse={reverse}: {interference}");
+        for body in ["First", "Second"] {
+            run(&mut s, "sheet.flat_pattern", json!({"body": body}));
+            let export = run(&mut s, "sheet.export_dxf", json!({"body": body}));
+            assert!(export["dxf"].as_str().is_some_and(|dxf| dxf.contains("SECTION")));
+        }
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(no_errors_or_warnings(&reopened), "reverse={reverse}: {:?}", reopened.model.results);
+        let interference = run(&mut reopened, "inspect.interference", json!({"bodies": ["First", "Second"]}));
+        assert_eq!(interference["count"], 0, "reopened, reverse={reverse}: {interference}");
+        assert_eq!(interference["checked"], 2, "reopened, reverse={reverse}: {interference}");
+        assert_eq!(interference["unchecked"], json!([]), "reopened, reverse={reverse}: {interference}");
+        assert_eq!(interference["pairs_not_checked"], 0, "reopened, reverse={reverse}: {interference}");
+        for body in ["First", "Second"] {
+            run(&mut reopened, "sheet.flat_pattern", json!({"body": body}));
+            let export = run(&mut reopened, "sheet.export_dxf", json!({"body": body}));
+            assert!(export["dxf"].as_str().is_some_and(|dxf| dxf.contains("SECTION")));
+        }
+    }
+}
+
+#[test]
 fn plain_solid_sheet_operations_explain_how_to_start_sheet_metal() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 2.5}));

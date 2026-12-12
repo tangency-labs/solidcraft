@@ -1152,12 +1152,14 @@ impl Document {
 }
 
 /// One edge of an edge flange feature: a point on the sheet's edge and, where given, this
-/// edge's own angle and height (expressions) in place of the feature's. In a design file an
-/// edge with neither is the point `[x, y, z]`, as every edge was before; one with its own
-/// values is `{"point": [x, y, z], "angle": "…", "height": "…"}`.
+/// edge's body, angle and height. In a design file an edge without its own body, values or
+/// segments is the point `[x, y, z]`; otherwise it is an object containing `point` and those
+/// optional fields.
 #[derive(Clone, Debug, Default, PartialEq, solidcraft_derive::Walk)]
 pub struct FlangeEdge {
     pub point: Position,
+    /// The sheet this edge belongs to, when edges from different bodies are selected.
+    pub body: Option<BodyName>,
     #[walk(angle = "Edge angle")]
     pub angle: Option<Expr>,
     #[walk(length = "Edge height")]
@@ -1170,7 +1172,7 @@ pub struct FlangeEdge {
 impl FlangeEdge {
     /// An edge that takes the feature's angle and height.
     pub fn at(point: Vec3) -> Self {
-        Self { point: Position(point), angle: None, height: None, segments: Vec::new() }
+        Self { point: Position(point), body: None, angle: None, height: None, segments: Vec::new() }
     }
 }
 
@@ -1198,11 +1200,14 @@ pub struct FlangeSegment {
 impl Serialize for FlangeEdge {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        if self.angle.is_none() && self.height.is_none() && self.segments.is_empty() {
+        if self.body.is_none() && self.angle.is_none() && self.height.is_none() && self.segments.is_empty() {
             return self.point.serialize(s);
         }
         let mut m = s.serialize_map(None)?;
         m.serialize_entry("point", &self.point)?;
+        if let Some(body) = &self.body {
+            m.serialize_entry("body", body)?;
+        }
         if let Some(a) = &self.angle {
             m.serialize_entry("angle", a)?;
         }
@@ -1225,6 +1230,8 @@ impl<'de> Deserialize<'de> for FlangeEdge {
         struct Own {
             point: Vec3,
             #[serde(default)]
+            body: Option<BodyName>,
+            #[serde(default)]
             angle: Option<Expr>,
             #[serde(default)]
             height: Option<Expr>,
@@ -1235,14 +1242,14 @@ impl<'de> Deserialize<'de> for FlangeEdge {
         impl<'de> serde::de::Visitor<'de> for Edge {
             type Value = FlangeEdge;
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a point [x, y, z] or an edge {point, angle?, height?, segments?}")
+                f.write_str("a point [x, y, z] or an edge {point, body?, angle?, height?, segments?}")
             }
             fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> std::result::Result<FlangeEdge, A::Error> {
                 Vec3::deserialize(SeqAccessDeserializer::new(seq)).map(FlangeEdge::at)
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> std::result::Result<FlangeEdge, A::Error> {
                 let o = Own::deserialize(MapAccessDeserializer::new(map))?;
-                Ok(FlangeEdge { point: Position(o.point), angle: o.angle, height: o.height, segments: o.segments })
+                Ok(FlangeEdge { point: Position(o.point), body: o.body, angle: o.angle, height: o.height, segments: o.segments })
             }
         }
         d.deserialize_any(Edge)

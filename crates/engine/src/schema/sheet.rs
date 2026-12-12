@@ -129,8 +129,8 @@ impl JsonSchema for SheetPoints {
 }
 
 /// The `edges` of an edge flange: 1 to 1000 points on sheet edges, each `[x, y, z]` (or
-/// `{x, y, z}`) or `{point, angle?, height?}` for an edge with its own angle and height (read by
-/// `sheet::flange_edge`). Whether the expressions suit the design is checked by the handler.
+/// `{x, y, z}`) or `{point, body?, angle?, height?}` for an edge with its own sheet or values
+/// (read by `sheet::flange_edge`). Whether expressions suit the design is checked by the handler.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlangeEdges(pub Vec<FlangeEdge>);
 
@@ -169,16 +169,17 @@ impl JsonSchema for FlangeEdges {
             "additionalProperties": false
         });
         json_schema!({
-            "description": "Points in mm on the sheet's top or bottom edges, 1 to 1000: each [x, y, z] or {\"x\", \"y\", \"z\"}, or {point: [x, y, z], angle?, height?, segments?} for an edge with its own angle and height (null: the feature's), or split into 1 to 64 segments that tile it.",
+            "description": "Points in mm on sheet edges, 1 to 1000: each [x, y, z] or {\"x\", \"y\", \"z\"}, or {point, body?, angle?, height?, segments?}. Body identifies the sheet for that edge.",
             "type": "array",
             "items": {
                 "anyOf": [
                     // An object with any of the edge's keys is an edge, never a bare point.
-                    {"anyOf": [point], "not": {"type": "object", "anyOf": [{"required": ["point"]}, {"required": ["angle"]}, {"required": ["height"]}, {"required": ["segments"]}]}},
+                    {"anyOf": [point], "not": {"type": "object", "anyOf": [{"required": ["point"]}, {"required": ["body"]}, {"required": ["angle"]}, {"required": ["height"]}, {"required": ["segments"]}]}},
                     {
                         "type": "object",
                         "properties": {
                             "point": point,
+                            "body": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]},
                             "angle": {"anyOf": [angle, {"type": "null"}]},
                             "height": {"anyOf": [height, {"type": "null"}]},
                             "segments": {"anyOf": [{"type": "array", "items": segment, "minItems": 1, "maxItems": 64}, {"type": "null"}]}

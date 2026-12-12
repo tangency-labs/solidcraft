@@ -1824,7 +1824,7 @@ impl SurfaceSheet {
             move |joint: usize, at_end: bool| crate::sheet_surface_convert::butts(&junctions, joint, at_end) || kept.contains(&(joint, at_end));
         let sources = self.panel_origin_seeds();
         let rips = self.rip_origin_seeds();
-        let (open, sources) = close_corners_on(&mut self.sheet, &sources, &places, self.reliefs.gap, j, None, &butt)?;
+        let (open, sources) = close_corners_on(&mut self.sheet, &sources, &places, self.reliefs.gap, j, None, &butt, false)?;
         let mut sources = sources.into_iter();
         for i in 0..self.sheet.panels.len() {
             self.remember_panel_origins(i, sources.next().unwrap_or_default());
@@ -3163,6 +3163,12 @@ impl SurfaceSheet {
                     b.ends = ZoneEnds { near: (l - b.ends.near.1, l - b.ends.near.0), far: (l - b.ends.far.1, l - b.ends.far.0) };
                     b.tails = (b.tails.1, b.tails.0);
                     b.relief = (b.relief.1, b.relief.0);
+                    for relief in [&mut b.relief.0, &mut b.relief.1] {
+                        if let Relief::Tear { normal, offset } = relief {
+                            *offset -= normal.x * l;
+                            normal.x = -normal.x;
+                        }
+                    }
                 }
                 JointKind::Seam => {
                     turn(&mut j.a, 0.0);
@@ -3190,6 +3196,9 @@ impl SurfaceSheet {
             pair.swap(0, 1);
         }
         for (_, end) in &mut self.kept_ends {
+            *end = !*end;
+        }
+        for (_, end) in &mut self.external_miter_ends {
             *end = !*end;
         }
         for c in &mut self.sheet.cuts {
@@ -3889,12 +3898,14 @@ impl SurfaceSheet {
 /// does not depend on the order the bends are met in.) No corner is made at a bend's end that
 /// `butt` says butts the next bend of a split edge (by the bend's joint, and whether the end is at
 /// its anchors' length or their origin; see [`crate::SurfaceSheet::junctions`]).
+/// `opposite_faces` means separate bodies' flange reference faces bound the same material slab.
 ///
 /// Two flanges closed against each other across a bend (side flanges across a bend) that stand
 /// on its outside, so that they part as they rise, would each have to grow past its end to meet
 /// the other over the bend: laid flat, the two growths cover the same material beside the bend
 /// zone. Such a corner is left open, each flange ending square at the bend's tangent line (see
 /// [`OUTSIDE_BEND_OPEN`]), and returned, where the anchors meet in space.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn close_corners_on(
     sheet: &mut Sheet,
     origins: &[RegionOrigins],
@@ -3903,6 +3914,7 @@ pub(crate) fn close_corners_on(
     j: usize,
     open_in: Option<&[Joint]>,
     butt: &dyn Fn(usize, bool) -> bool,
+    opposite_faces: bool,
 ) -> Result<(Vec<Vec3>, Vec<RegionOrigins>)> {
     let mut history_work = crate::sheet::FlatWork::new();
     let mut origins: Vec<_> = if history_work.charge_history(sheet.panels.len().checked_mul(std::mem::size_of::<RegionOrigins>())) {
@@ -4023,11 +4035,12 @@ pub(crate) fn close_corners_on(
         // The line the two flanges' planes meet along, from the corner into the new flange's
         // material (on the right of its anchor), and into the other's too. Flanges in one plane
         // (returns on two walls) meet on the line halving the corner between their bends.
-        let line = match pf.z.cross(pw.z).normalized() {
+        let intersection = if opposite_faces { None } else { pf.z.cross(pw.z).normalized() };
+        let line = match intersection {
             Some(line) => line,
             // Two hems' legs over the same face whose metal overlaps in height (their gaps
             // within a thickness of each other) meet there too, though not quite in one plane.
-            None if pf.z.dot(pw.z) > 0.0 && (pw.shift - pf.shift).dot(pf.z).abs() < if hems { t } else { t * 0.5 } => {
+            None if (pf.z.dot(pw.z) > 0.0 && (pw.shift - pf.shift).dot(pf.z).abs() < if hems { t } else { t * 0.5 }) || opposite_faces => {
                 let away = |place: &Rigid3, an: &Anchor, end: f64| {
                     let d = if end == 0.0 { an.dir } else { -an.dir };
                     place.vector(d.extend(0.0))
@@ -4154,7 +4167,8 @@ pub(crate) fn close_corners_on(
         let (ef, ew) = (ends(cf, mf), ends(cw, mw));
         // How far the sheet turns across the edge, from the new flange to the other (as
         // Convert reads a rip's turn).
-        let (y, into_w) = (pf.z, (-pw.z).cross(way));
+        let other_normal = if opposite_faces { -pw.z } else { pw.z };
+        let (y, into_w) = (pf.z, (-other_normal).cross(way));
         let turn = into_w.dot(y).det_atan2(into_w.dot(way.cross(y)));
         // The flange that reaches past the other keeps the mitre's gap on up its side: set back
         // past the rip's end as far as the rip's lap cuts it below, its side stays one line.
@@ -4253,6 +4267,424 @@ pub(crate) fn close_corners_on(
         });
     }
     Ok((left_open, origins))
+}
+
+/// Mitres flanges from separate bodies whose supports meet at a corner.
+pub(crate) fn miter_external_flange_corner(
+    first: &mut SurfaceSheet,
+    first_joint: usize,
+    second: &mut SurfaceSheet,
+    second_joint: usize,
+) -> Result<bool> {
+    let Some(Joint { a: first_support, b: first_flange, kind: JointKind::Bend(_) }) = first.sheet.joints.get(first_joint).cloned() else {
+        return Ok(false);
+    };
+    let Some(Joint { a: second_support, b: second_flange, kind: JointKind::Bend(_) }) = second.sheet.joints.get(second_joint).cloned() else {
+        return Ok(false);
+    };
+    if first.sheet.thickness <= 0.0 || second.sheet.thickness <= 0.0 {
+        return Ok(false);
+    }
+    let Some(first_support_panel) = first.sheet.panels.get(first_support.panel).cloned() else { return Ok(false) };
+    let Some(first_flange_panel) = first.sheet.panels.get(first_flange.panel).cloned() else { return Ok(false) };
+    let Some(second_support_panel) = second.sheet.panels.get(second_support.panel).cloned() else { return Ok(false) };
+    let Some(second_flange_panel) = second.sheet.panels.get(second_flange.panel).cloned() else { return Ok(false) };
+    if !matches!(first_support_panel.surface, Surface::Plane)
+        || !matches!(second_support_panel.surface, Surface::Plane)
+        || !matches!(first_flange_panel.surface, Surface::Plane)
+        || !matches!(second_flange_panel.surface, Surface::Plane)
+    {
+        return Ok(false);
+    }
+    let first_dev = first.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
+    let second_dev = second.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
+    let first_fold = crate::sheet_surface_convert::fold_onto(&first.sheet, &first_dev, &first.places)?;
+    let second_fold = crate::sheet_surface_convert::fold_onto(&second.sheet, &second_dev, &second.places)?;
+    let (Some(first_support_place), Some(first_flange_place), Some(second_support_place), Some(second_flange_place)) = (
+        first_fold.places.get(first_support.panel).copied().flatten(),
+        first_fold.places.get(first_flange.panel).copied().flatten(),
+        second_fold.places.get(second_support.panel).copied().flatten(),
+        second_fold.places.get(second_flange.panel).copied().flatten(),
+    ) else {
+        return Ok(false);
+    };
+    if first_support.panel == first_flange.panel || second_support.panel == second_flange.panel {
+        return Ok(false);
+    }
+    let first_support_plane = Plane { origin: first_support_place.shift, x: first_support_place.x, y: first_support_place.y };
+    let second_support_plane = Plane { origin: second_support_place.shift, x: second_support_place.x, y: second_support_place.y };
+    let mut opposite_faces = false;
+    let (first_rip_start, first_rip_end, second_rip_start, second_rip_end) =
+        if solidcraft_kernel::planar::same_plane(&first_support_plane, &second_support_plane) {
+            let second_from_world = second_support_place.inverse();
+            let edge_count = |panel: &Panel| {
+                panel
+                    .region
+                    .outer
+                    .segs
+                    .len()
+                    .saturating_add(panel.region.holes.iter().fold(0usize, |count, hole| count.saturating_add(hole.segs.len())))
+            };
+            if edge_count(&first_support_panel).saturating_mul(edge_count(&second_support_panel)) > 1_000_000 {
+                return err("not supported yet: finding a flange corner on sheets with too many boundary segments");
+            }
+            let mut seam = None;
+            for segment in first_support_panel.region.outer.segs.iter().chain(first_support_panel.region.holes.iter().flat_map(|h| &h.segs)) {
+                let Seg2::Line { a, b } = segment else { continue };
+                let start = second_from_world.point(first_support_place.point(a.extend(0.0)));
+                let end = second_from_world.point(first_support_place.point(b.extend(0.0)));
+                if start.z.abs() > 1e-8 || end.z.abs() > 1e-8 {
+                    continue;
+                }
+                let (start2, end2) = (Vec2::new(start.x, start.y), Vec2::new(end.x, end.y));
+                for other in second_support_panel.region.outer.segs.iter().chain(second_support_panel.region.holes.iter().flat_map(|h| &h.segs)) {
+                    let Seg2::Line { a: c, b: d } = other else { continue };
+                    if !((c.dist(start2) <= 1e-7 && d.dist(end2) <= 1e-7) || (c.dist(end2) <= 1e-7 && d.dist(start2) <= 1e-7)) {
+                        continue;
+                    }
+                    let first_dir = first_support_place.vector((*b - *a).extend(0.0));
+                    let second_dir = second_support_place.vector((*d - *c).extend(0.0));
+                    let (Ok([first_side, _]), Ok([second_side, _])) = (
+                        solidcraft_kernel::affine::frame_axes(first_support_place.z.into(), first_dir.into()),
+                        solidcraft_kernel::affine::frame_axes(second_support_place.z.into(), second_dir.into()),
+                    ) else {
+                        continue;
+                    };
+                    if solidcraft_kernel::affine::same_sense(first_side, second_side).is_some_and(|side| side != first_side) {
+                        seam = Some((*a, *b, start2, end2));
+                        break;
+                    }
+                }
+                if seam.is_some() {
+                    break;
+                }
+            }
+            let Some(seam) = seam else { return Ok(false) };
+            seam
+        } else {
+            if solidcraft_kernel::affine::frame_axes(first_support_place.z.into(), second_support_place.z.into()).is_err() {
+                return Ok(false);
+            }
+            let line = |place: Rigid3, anchor: &Anchor| (place.point(anchor.origin.extend(0.0)), place.vector(anchor.dir.extend(0.0)));
+            let Some((first_corner, second_corner)) = nearest(line(first_support_place, &first_support), line(second_support_place, &second_support))
+            else {
+                return Ok(false);
+            };
+            let tolerance = first.sheet.thickness.max(second.sheet.thickness) * 1e-6;
+            if first_corner.dist(second_corner) > tolerance {
+                let offset = second_corner - first_corner;
+                let same_thickness = (first.sheet.thickness - second.sheet.thickness).abs() <= 1e-9;
+                let opposed =
+                    cad_geom::vector::parallel_sense(first_flange_place.z.into(), second_flange_place.z.into(), 5.729_577_951_308_232e-8, 0.0)
+                        == (true, Some(true));
+                // Opposite reference faces can bound the same slab of material.
+                opposite_faces = same_thickness && opposed && (offset - first_flange_place.z * first.sheet.thickness).dist(Vec3::ZERO) <= tolerance;
+                if !opposite_faces {
+                    return Ok(false);
+                }
+            }
+            (first_support.origin, first_support.origin + first_support.dir, second_support.origin, second_support.origin + second_support.dir)
+        };
+
+    let mut first_joint_copy = first.sheet.joints.get(first_joint).cloned().ok_or_else(|| DocError::Invalid("first flange bend".into()))?;
+    first_joint_copy.a.panel = 0;
+    first_joint_copy.b.panel = 1;
+    let mut second_joint_copy = second.sheet.joints.get(second_joint).cloned().ok_or_else(|| DocError::Invalid("second flange bend".into()))?;
+    second_joint_copy.a.panel = 2;
+    second_joint_copy.b.panel = 3;
+    let first_rip_dir = solidcraft_kernel::planar::unit_between(first_rip_start.into(), first_rip_end.into())
+        .map(Vec2::from)
+        .ok_or_else(|| DocError::Invalid("shared support edge".into()))?;
+    let second_rip_dir = solidcraft_kernel::planar::unit_between(second_rip_start.into(), second_rip_end.into())
+        .map(Vec2::from)
+        .ok_or_else(|| DocError::Invalid("shared support edge".into()))?;
+    let support_rip = Joint {
+        a: Anchor { panel: 0, origin: first_rip_start, dir: first_rip_dir },
+        b: Anchor { panel: 2, origin: second_rip_start, dir: second_rip_dir },
+        kind: JointKind::Rip(Rip {
+            edges: (vec![first_rip_start, first_rip_end], vec![second_rip_start, second_rip_end]),
+            curves: (vec![Seg2::Line { a: first_rip_start, b: first_rip_end }], vec![Seg2::Line { a: second_rip_start, b: second_rip_end }]),
+            turns: vec![0.0, 0.0],
+            lap: Lap::Miter { gap: 0.0 },
+        }),
+    };
+    let mut combined = Sheet {
+        thickness: first.sheet.thickness,
+        k_factor: first.sheet.k_factor,
+        panels: vec![first_support_panel, first_flange_panel, second_support_panel, second_flange_panel],
+        joints: vec![first_joint_copy, second_joint_copy, support_rip],
+        ..Sheet::default()
+    };
+    let places = vec![Some(first_support_place), Some(first_flange_place), Some(second_support_place), Some(second_flange_place)];
+    let first_origins = first.panel_origin_seeds();
+    let second_origins = second.panel_origin_seeds();
+    let origins = vec![
+        first_origins.get(first_support.panel).cloned().unwrap_or_default(),
+        first_origins.get(first_flange.panel).cloned().unwrap_or_default(),
+        second_origins.get(second_support.panel).cloned().unwrap_or_default(),
+        second_origins.get(second_flange.panel).cloned().unwrap_or_default(),
+    ];
+    let gap = first.reliefs.gap.max(second.reliefs.gap);
+    let before = combined.joints.len();
+    let (_, origins) = close_corners_on(&mut combined, &origins, &places, gap, 1, None, &|_, _| false, opposite_faces)?;
+    if combined.joints.len() == before {
+        return Ok(false);
+    }
+    if (first.sheet.thickness - second.sheet.thickness).abs() > 1e-9 {
+        return err("not supported yet: mitering flanges from bodies with different sheet thicknesses");
+    }
+    let Some(miter_joint_index) = combined.joints.len().checked_sub(1) else {
+        return Ok(false);
+    };
+    let Some(Joint { a, b, kind: JointKind::Rip(rip) }) = combined.joints.get(miter_joint_index) else {
+        return Ok(false);
+    };
+    // Angular equivalent of the previous unit-vector dot threshold, 1 - 1e-7.
+    const OUTLINE_DIRECTION_TOLERANCE: f64 = 0.000_447_213_6;
+    let follows_outline = |region: &Region2, edge: &[Vec2]| {
+        let (Some(start), Some(end)) = (edge.first().copied(), edge.last().copied()) else {
+            return None;
+        };
+        let direction: [f64; 2] = (end - start).into();
+        let middle = start.lerp(end, 0.5);
+        std::iter::once(&region.outer).chain(&region.holes).flat_map(|outline| &outline.segs).find_map(|segment| {
+            let Seg2::Line { a, b } = segment else { return None };
+            let along: [f64; 2] = (*b - *a).into();
+            let turn = solidcraft_kernel::planar::joint_turn(along, direction).ok()?;
+            let same_direction = turn < OUTLINE_DIRECTION_TOLERANCE;
+            let opposite_direction = turn > std::f64::consts::PI - OUTLINE_DIRECTION_TOLERANCE;
+            (dist_to_segment(middle, *a, *b) <= 1e-7 && (same_direction || opposite_direction)).then_some(same_direction)
+        })
+    };
+    let (Some(first_panel_region), Some(second_panel_region)) =
+        (combined.panels.get(a.panel).map(|panel| &panel.region), combined.panels.get(b.panel).map(|panel| &panel.region))
+    else {
+        return Ok(false);
+    };
+    let (Some(first_follows), Some(second_follows)) =
+        (follows_outline(first_panel_region, &rip.edges.0), follows_outline(second_panel_region, &rip.edges.1))
+    else {
+        return Ok(false);
+    };
+    if let Some(Joint { a, b, kind: JointKind::Rip(rip) }) = combined.joints.get_mut(miter_joint_index) {
+        for turn in &mut rip.turns {
+            *turn = -*turn;
+        }
+        let Lap::Miter { .. } = rip.lap else {
+            return Ok(false);
+        };
+        let unit = Lap::Miter { gap: 1.0 };
+        let zero = Lap::Miter { gap: 0.0 };
+        let gap_scale = rip
+            .turns
+            .iter()
+            .flat_map(|turn| {
+                let (unit_a, unit_b) = unit.cuts(*turn, combined.thickness);
+                let (zero_a, zero_b) = zero.cuts(*turn, combined.thickness);
+                [(unit_a - zero_a), (unit_b - zero_b)]
+            })
+            .filter(|scale| *scale > 1e-9)
+            .fold(f64::INFINITY, f64::min);
+        if !(gap_scale.is_finite() && gap_scale > 1e-9) {
+            return Ok(false);
+        }
+        // Opposite faces bound one slab, so the two half-gap cuts already add up to the gap.
+        rip.lap = Lap::Miter { gap: if opposite_faces { gap } else { gap / gap_scale } };
+        if !first_follows {
+            rip.edges.0.reverse();
+            rip.curves.0 = rip.curves.0.iter().rev().map(Seg2::reversed).collect();
+            let (Some(start), Some(end)) = (rip.edges.0.first().copied(), rip.edges.0.last().copied()) else {
+                return Ok(false);
+            };
+            let Some(dir) = solidcraft_kernel::planar::unit_between(start.into(), end.into()).map(Vec2::from) else { return Ok(false) };
+            a.origin = start;
+            a.dir = dir;
+        }
+        if second_follows {
+            rip.edges.1.reverse();
+            rip.curves.1 = rip.curves.1.iter().rev().map(Seg2::reversed).collect();
+            let (Some(start), Some(end)) = (rip.edges.1.first().copied(), rip.edges.1.last().copied()) else {
+                return Ok(false);
+            };
+            let Some(dir) = solidcraft_kernel::planar::unit_between(start.into(), end.into()).map(Vec2::from) else { return Ok(false) };
+            b.origin = start;
+            b.dir = dir;
+        }
+    } else {
+        return Ok(false);
+    }
+    if !combined.joints.get(2).is_some_and(|joint| matches!(&joint.kind, JointKind::Rip(_))) {
+        return Ok(false);
+    }
+    // The corner solver uses this temporary rip to recognize bends across separate supports; it
+    // is not part of either body's flat pattern.
+    combined.joints.remove(2);
+    let Some(Joint { a: rip_a, b: rip_b, kind: JointKind::Rip(miter_rip) }) = combined.joints.get(2).cloned() else {
+        return Ok(false);
+    };
+    let mark_miter_end = |sheet: &mut Sheet, bend_index: usize, flange_panel: usize, support_place: Rigid3, flange_place: Rigid3| {
+        let edge = if rip_a.panel == flange_panel {
+            &miter_rip.edges.0
+        } else if rip_b.panel == flange_panel {
+            &miter_rip.edges.1
+        } else {
+            return None;
+        };
+        let Some(Joint { a, b, kind: JointKind::Bend(bend) }) = sheet.joints.get_mut(bend_index) else {
+            return None;
+        };
+        let flange_anchor = [&*a, &*b].into_iter().find(|anchor| anchor.panel == flange_panel)?;
+        let (Some(start), Some(end)) = (edge.first().copied(), edge.last().copied()) else {
+            return None;
+        };
+        let near_start = start.dist(flange_anchor.origin).min(end.dist(flange_anchor.origin));
+        let near_end =
+            start.dist(flange_anchor.origin + flange_anchor.dir * bend.length).min(end.dist(flange_anchor.origin + flange_anchor.dir * bend.length));
+        let tol = bend.length.max(1.0) * 1e-7;
+        // The two anchors can run in opposite directions, so map the flange end to the bend's relief order.
+        let angle = solidcraft_kernel::affine::signed_unit_angle(
+            support_place.z.into(),
+            support_place.vector(a.dir.extend(0.0)).into(),
+            flange_place.vector(flange_anchor.dir.extend(0.0)).into(),
+        )
+        .ok()?;
+        let aligned = angle.abs() < std::f64::consts::FRAC_PI_2;
+        let relief_order_reversed = if opposite_faces { !aligned } else { aligned };
+        if near_start <= tol && near_start < near_end {
+            if relief_order_reversed {
+                bend.relief.1 = Relief::Notch
+            } else {
+                bend.relief.0 = Relief::Notch
+            }
+            Some(!relief_order_reversed)
+        } else if near_end <= tol && near_end < near_start {
+            if relief_order_reversed {
+                bend.relief.0 = Relief::Notch
+            } else {
+                bend.relief.1 = Relief::Notch
+            }
+            Some(relief_order_reversed)
+        } else {
+            None
+        }
+    };
+    // The cut now ends each bend: don't carry its former free outline through the miter.
+    let (Some(first_start), Some(second_start)) = (
+        mark_miter_end(&mut combined, 0, 1, first_support_place, first_flange_place),
+        mark_miter_end(&mut combined, 1, 3, second_support_place, second_flange_place),
+    ) else {
+        return Ok(false);
+    };
+    if opposite_faces
+        && (first.external_miter_ends.contains(&(first_joint, !first_start)) || second.external_miter_ends.contains(&(second_joint, !second_start)))
+    {
+        return err("not supported yet: more than one external miter at the same bend end");
+    }
+    let mut combined_surface = first.clone();
+    combined_surface.sheet = combined.clone();
+    combined_surface.places = vec![Some(first_support_place), None, Some(second_support_place), None];
+    let development = combined_surface.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
+    // Apply the rip without baking the bends' tangent-line trims into the panels. The other end
+    // of a bend may still need the panel's original outline to develop its free edge.
+    let mut panel_surface = combined_surface.clone();
+    if opposite_faces {
+        panel_surface.sheet.joints.retain(|joint| matches!(joint.kind, JointKind::Rip(_)));
+    }
+    let panel_development = if opposite_faces { panel_surface.develop().map_err(|e| DocError::Invalid(e.to_string()))? } else { development.clone() };
+    let pieces = crate::sheet_surface::pieces(
+        &panel_development,
+        &origins,
+        &vec![None; panel_surface.sheet.joints.len()],
+        &mut crate::sheet::FlatWork::new(),
+    )?;
+    if opposite_faces {
+        let folded = crate::sheet_surface_convert::fold_onto(&combined_surface.sheet, &development, &combined_surface.places)?;
+        let rip_place = if rip_a.panel == 1 { first_flange_place } else { second_flange_place };
+        let plane_point = rip_place.point(rip_a.origin.extend(0.0));
+        let plane_normal = rip_place.vector(rip_a.dir.perp().extend(0.0));
+        let thickness = combined_surface.sheet.thickness;
+        for (index, start) in [(0, first_start), (1, second_start)] {
+            let Some(bent) = folded.bends.get(index).copied().flatten() else {
+                return err("the external flange miter has no folded bend");
+            };
+            let Some(Joint { kind: JointKind::Bend(bend), .. }) = combined_surface.sheet.joints.get_mut(index) else {
+                return err("the external flange miter has no bend");
+            };
+            let (origin, x) = (bent.at(0.0, 0.0, 0.0), bent.at(1.0, 0.0, 0.0) - bent.at(0.0, 0.0, 0.0));
+            let y = bent.at(0.0, 0.0, 1.0) - origin;
+            let frame = Rigid3::frame(origin, x, y).ok_or_else(|| DocError::Invalid("the external flange miter has no bend frame".into()))?;
+            let local_normal = frame.inverse().vector(plane_normal);
+            let normal = if local_normal.x * if start { 1.0 } else { -1.0 } > 0.0 { plane_normal } else { -plane_normal };
+            let local_normal = frame.inverse().vector(normal);
+            let along = local_normal.x;
+            if along.abs() <= 1e-9 {
+                return err("the external flange miter runs along its bend");
+            }
+            let plane =
+                Plane::from_normal(plane_point, normal).ok_or_else(|| DocError::Invalid("the external flange miter has no cut plane".into()))?;
+            let end_at = |angle| {
+                let nearest = [0.0, thickness].into_iter().map(|depth| plane.height(bent.at(0.0, angle, depth))).fold(f64::INFINITY, f64::min);
+                (gap / 2.0 - nearest) / along
+            };
+            let (near, far) = (end_at(0.0), end_at(bend.angle));
+            if start {
+                bend.ends.near.0 = bend.ends.near.0.max(near);
+                bend.ends.far.0 = bend.ends.far.0.max(far);
+            } else {
+                bend.ends.near.1 = bend.ends.near.1.min(near);
+                bend.ends.far.1 = bend.ends.far.1.min(far);
+            }
+            if bend.ends.near.0 >= bend.ends.near.1 || bend.ends.far.0 >= bend.ends.far.1 {
+                return err("the external flange miter would cut away its bend");
+            }
+            let frame_origin = frame.point(Vec3::new(0.0, 0.0, bend.setback(thickness)));
+            let tear = Relief::Tear { normal: local_normal, offset: -plane.height(frame_origin) };
+            if start {
+                bend.relief.0 = tear;
+            } else {
+                bend.relief.1 = tear;
+            }
+        }
+        combined = combined_surface.sheet.clone();
+    }
+    let panel_piece = |panel: usize| {
+        let mut found = pieces
+            .geometry
+            .iter()
+            .enumerate()
+            .filter(|(_, (piece, _))| matches!(piece, crate::sheet_surface::Piece::Panel(index) if *index == panel));
+        let Some((index, (_, region))) = found.next() else {
+            return err(format!("the external flange miter removed panel {panel}"));
+        };
+        if found.next().is_some() {
+            return err(format!("the external flange miter split panel {panel} into separate pieces"));
+        }
+        let Some(placement) = panel_development.placements.get(panel).copied().flatten() else {
+            return err(format!("the external flange miter has no placement for panel {panel}"));
+        };
+        Ok((placement.inverse().region(region), pieces.origins.get(index).cloned().unwrap_or_default()))
+    };
+    let (first_region, first_origins) = panel_piece(1)?;
+    let (second_region, second_origins) = panel_piece(3)?;
+    let Some(first_panel) = first.sheet.panels.get_mut(first_flange.panel) else { return Ok(false) };
+    first_panel.region = first_region;
+    let Some(second_panel) = second.sheet.panels.get_mut(second_flange.panel) else { return Ok(false) };
+    second_panel.region = second_region;
+    let mut first_bend = combined.joints.first().cloned().ok_or_else(|| DocError::Invalid("first miter bend".into()))?;
+    first_bend.a.panel = first_support.panel;
+    first_bend.b.panel = first_flange.panel;
+    let mut second_bend = combined.joints.get(1).cloned().ok_or_else(|| DocError::Invalid("second miter bend".into()))?;
+    second_bend.a.panel = second_support.panel;
+    second_bend.b.panel = second_flange.panel;
+    first.remember_panel_origins(first_flange.panel, first_origins);
+    second.remember_panel_origins(second_flange.panel, second_origins);
+    *first.sheet.joints.get_mut(first_joint).ok_or_else(|| DocError::Invalid("first miter bend".into()))? = first_bend;
+    *second.sheet.joints.get_mut(second_joint).ok_or_else(|| DocError::Invalid("second miter bend".into()))? = second_bend;
+    if opposite_faces {
+        first.external_miter_ends.push((first_joint, !first_start));
+        second.external_miter_ends.push((second_joint, !second_start));
+    }
+    Ok(true)
 }
 
 /// The least sine of the angle a mitre line may make with a flange's bend, 15 degrees: leaner, and
@@ -5924,18 +6356,200 @@ mod tests {
 
         let gap = 0.5;
         let chord = 1e-3;
-        for (kind, overlap) in [(CornerJoinKind::FullOverlap, None), (CornerJoinKind::PartialOverlap, Some(1.0))] {
-            let (mut sheet, [covering, covered]) = unequal_corner(20.0, 20.0, std::f64::consts::FRAC_PI_4);
-            sheet.set_corner_join([covering, covered], covering, kind, overlap, Some(gap)).unwrap();
-            let solids = sheet.corner_panel_solids(&sheet.develop().unwrap()).unwrap();
-            let first = &solids[sheet.sheet.joints[covering].b.panel][0];
-            let second = &solids[sheet.sheet.joints[covered].b.panel][0];
-            let first_mesh = first.mesh(&MeshTolerance::chord(chord)).unwrap();
-            let second_mesh = second.mesh(&MeshTolerance::chord(chord)).unwrap();
-            let first = DistanceShape::new(first, &first_mesh, chord);
-            let second = DistanceShape::new(second, &second_mesh, chord);
-            let nearest = body_distance(&first, &second, 10.0).unwrap().unwrap();
-            assert!(nearest.exact && (nearest.distance - gap).abs() < 1e-6, "{kind:?}: {nearest:?}");
+        for angle in [std::f64::consts::FRAC_PI_4, std::f64::consts::FRAC_PI_2] {
+            for (kind, overlap) in [(CornerJoinKind::Butt, None), (CornerJoinKind::FullOverlap, None), (CornerJoinKind::PartialOverlap, Some(1.0))] {
+                let (mut sheet, [covering, covered]) = unequal_corner(20.0, 20.0, angle);
+                sheet.set_corner_join([covering, covered], covering, kind, overlap, Some(gap)).unwrap();
+                let solids = sheet.corner_panel_solids(&sheet.develop().unwrap()).unwrap();
+                let first = &solids[sheet.sheet.joints[covering].b.panel][0];
+                let second = &solids[sheet.sheet.joints[covered].b.panel][0];
+                let first_mesh = first.mesh(&MeshTolerance::chord(chord)).unwrap();
+                let second_mesh = second.mesh(&MeshTolerance::chord(chord)).unwrap();
+                let first = DistanceShape::new(first, &first_mesh, chord);
+                let second = DistanceShape::new(second, &second_mesh, chord);
+                let nearest = body_distance(&first, &second, 10.0).unwrap().unwrap();
+                assert!(nearest.exact && (nearest.distance - gap).abs() < 1e-6, "{angle} {kind:?}: {nearest:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn separate_sheets_miter_flange_corners_with_the_rule_gap() {
+        use solidcraft_kernel::{DistanceShape, MeshTolerance, body_distance};
+
+        let rule = crate::ConvertRule {
+            thickness: 2.0,
+            k_factor: 0.5,
+            bend_radius: 2.0,
+            gap: 0.5,
+            corner_relief: crate::sheet::ReliefShape::Notch,
+            corner_relief_size: 8.0,
+            relief_width: 2.0,
+            relief_depth: 1.0,
+            bend_relief: crate::sheet::BendReliefShape::Rectangular,
+        };
+        let base_sheet = |rule: &crate::ConvertRule, name: &str, x0: f64, x1: f64| {
+            let region = Region2 {
+                outer: Loop2::polygon(&[Vec2::new(x0, 0.0), Vec2::new(x1, 0.0), Vec2::new(x1, -90.0), Vec2::new(x0, -90.0)]).ccw(),
+                holes: Vec::new(),
+            };
+            SurfaceSheet::base(name, "Two", rule, Plane { origin: Vec3::ZERO, x: Vec3::X, y: -Vec3::Y }, region, &[], 1).unwrap().0
+        };
+        let mut first = base_sheet(&rule, "first", 0.0, 120.0);
+        let mut second = base_sheet(&rule, "second", 120.0, 240.0);
+        let first_edge = first.free_edge_at(Vec3::new(60.0, 0.0, -2.0)).unwrap().unwrap();
+        let second_edge = second.free_edge_at(Vec3::new(120.0, 45.0, -2.0)).unwrap().unwrap();
+        let first_joint = first.add_flange_on(first_edge, 20.0, PI / 2.0, 2.0, "inside", HeightFrom::Outer, true).unwrap();
+        let second_joint = second.add_flange_on(second_edge, 20.0, PI / 2.0, 2.0, "inside", HeightFrom::Outer, true).unwrap();
+        assert!(first.build().unwrap().face_count() > 0);
+        assert!(second.build().unwrap().face_count() > 0);
+
+        let (mut reverse_first, mut reverse_second) = (first.clone(), second.clone());
+        assert!(miter_external_flange_corner(&mut reverse_second, second_joint, &mut reverse_first, first_joint).unwrap());
+        assert!(reverse_first.build().unwrap().face_count() > 0);
+        assert!(reverse_second.build().unwrap().face_count() > 0);
+
+        assert!(miter_external_flange_corner(&mut first, first_joint, &mut second, second_joint).unwrap());
+        let first_panel = first.sheet.joints[first_joint].b.panel;
+        let second_panel = second.sheet.joints[second_joint].b.panel;
+        let first_dev = first.develop().unwrap();
+        let second_dev = second.develop().unwrap();
+        let first_solid = first.corner_panel_solids(&first_dev).unwrap().remove(first_panel).remove(0);
+        let second_solid = second.corner_panel_solids(&second_dev).unwrap().remove(second_panel).remove(0);
+        let chord = 1e-3;
+        let first_mesh = first_solid.mesh(&MeshTolerance::chord(chord)).unwrap();
+        let second_mesh = second_solid.mesh(&MeshTolerance::chord(chord)).unwrap();
+        let first_shape = DistanceShape::new(&first_solid, &first_mesh, chord);
+        let second_shape = DistanceShape::new(&second_solid, &second_mesh, chord);
+        let nearest = body_distance(&first_shape, &second_shape, 10.0).unwrap().unwrap();
+        assert!(
+            nearest.exact && (nearest.distance - 0.5).abs() < 1e-6,
+            "{nearest:?}; first panel {:?}, bend {:?}; second panel {:?}, bend {:?}",
+            first.sheet.panels.get(first_panel),
+            first.sheet.joints.get(first_joint),
+            second.sheet.panels.get(second_panel),
+            second.sheet.joints.get(second_joint),
+        );
+        assert!(first.build().unwrap().face_count() > 0);
+        assert!(second.build().unwrap().face_count() > 0);
+    }
+
+    #[test]
+    fn separate_sheets_perpendicular_return_flanges_keep_the_rule_gap() {
+        use solidcraft_kernel::{DistanceShape, MeshTolerance, body_distance};
+
+        let rule = crate::ConvertRule {
+            thickness: 2.5,
+            k_factor: 0.44,
+            bend_radius: 2.5,
+            gap: 1.0,
+            corner_relief: crate::sheet::ReliefShape::Notch,
+            corner_relief_size: 8.0,
+            relief_width: 2.0,
+            relief_depth: 1.0,
+            bend_relief: crate::sheet::BendReliefShape::Rectangular,
+        };
+        let rectangle =
+            |a: Vec2, b: Vec2| Region2 { outer: Loop2::polygon(&[a, Vec2::new(b.x, a.y), b, Vec2::new(a.x, b.y)]).ccw(), holes: Vec::new() };
+        for reverse in [false, true] {
+            let mut first = SurfaceSheet::base(
+                "first",
+                "rule",
+                &rule,
+                Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y },
+                rectangle(Vec2::ZERO, Vec2::new(60.0, 40.0)),
+                &[],
+                1,
+            )
+            .unwrap()
+            .0;
+            let edge = first.free_edge_at(Vec3::new(0.0, 20.0, 2.5)).unwrap().unwrap();
+            let wall_joint = first.add_flange_on(edge, 20.0, PI / 2.0, 2.5, "inside", HeightFrom::Outer, false).unwrap();
+            first.clear_of_neighbours(&[wall_joint]).unwrap();
+            first.build().unwrap();
+            let edge = first.free_edge_at(Vec3::new(2.5, 20.0, 20.0)).unwrap().unwrap();
+            let first_joint = first.add_flange_on(edge, 10.0, PI / 2.0, 2.5, "inside", HeightFrom::Outer, false).unwrap();
+            first.clear_of_neighbours(&[first_joint]).unwrap();
+            first.build().unwrap();
+            let mut second = SurfaceSheet::base(
+                "second",
+                "rule",
+                &rule,
+                Plane { origin: Vec3::new(0.0, 40.0, 0.0), x: -Vec3::X, y: Vec3::Z },
+                rectangle(Vec2::new(-60.0, 0.0), Vec2::new(-5.0, 20.0)),
+                &[],
+                2,
+            )
+            .unwrap()
+            .0;
+            let edge = second.free_edge_at(Vec3::new(30.0, 40.0, 20.0)).unwrap().unwrap();
+            let second_joint = second.add_flange_on(edge, 10.0, PI / 2.0, 2.5, "inside", HeightFrom::Outer, false).unwrap();
+            second.clear_of_neighbours(&[second_joint]).unwrap();
+            second.build().unwrap();
+
+            let (mut original, mut displaced) = (first.clone(), second.clone());
+            for place in displaced.places.iter_mut().flatten() {
+                place.shift += Vec3::Z * 0.25;
+            }
+            let before = (original.clone(), displaced.clone());
+            assert!(!miter_external_flange_corner(&mut original, first_joint, &mut displaced, second_joint).unwrap());
+            assert_eq!((original, displaced), before);
+
+            let mitered = if reverse {
+                miter_external_flange_corner(&mut second, second_joint, &mut first, first_joint)
+            } else {
+                miter_external_flange_corner(&mut first, first_joint, &mut second, second_joint)
+            };
+            assert!(mitered.unwrap(), "reverse={reverse}");
+            let first_panel = first.sheet.joints[first_joint].b.panel;
+            let second_panel = second.sheet.joints[second_joint].b.panel;
+            for (sheet, joint, panel) in [(&first, first_joint, first_panel), (&second, second_joint, second_panel)] {
+                let anchor = &sheet.sheet.joints[joint].b;
+                let diagonal = sheet.sheet.panels[panel].region.outer.segs.iter().any(|segment| {
+                    let Seg2::Line { a, b } = segment else { return false };
+                    (*b - *a).normalized().is_some_and(|d| (d.dot(anchor.dir).abs() - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6)
+                });
+                assert!(diagonal, "missing diagonal miter, reverse={reverse}");
+            }
+            let first_dev = first.develop().unwrap_or_else(|e| {
+                panic!(
+                    "reverse={reverse}: {e}; joint={:?}; support={:?}; flange={:?}",
+                    first.sheet.joints[first_joint],
+                    first.sheet.panels[first.sheet.joints[first_joint].a.panel].region,
+                    first.sheet.panels[first_panel].region
+                )
+            });
+            let first_solid = first.corner_panel_solids(&first_dev).unwrap().remove(first_panel).remove(0);
+            let second_solid = second.corner_panel_solids(&second.develop().unwrap()).unwrap().remove(second_panel).remove(0);
+            let chord = 1e-3;
+            let first_mesh = first_solid.mesh(&MeshTolerance::chord(chord)).unwrap();
+            let second_mesh = second_solid.mesh(&MeshTolerance::chord(chord)).unwrap();
+            let first_shape = DistanceShape::new(&first_solid, &first_mesh, chord);
+            let second_shape = DistanceShape::new(&second_solid, &second_mesh, chord);
+            let nearest = body_distance(&first_shape, &second_shape, 10.0).unwrap().unwrap();
+            assert!(nearest.exact && (nearest.distance - rule.gap).abs() < 1e-6, "reverse={reverse}: {nearest:?}");
+            let first_body = first.build().unwrap();
+            let second_body = second.build().unwrap();
+            assert!(first_body.face_count() > 0);
+            assert!(second_body.face_count() > 0);
+            if let Some(overlap) = solidcraft_kernel::boolean(&first_body, &second_body, solidcraft_kernel::BoolOp::Intersect).unwrap() {
+                let mass = solidcraft_kernel::measure_mass(&overlap).unwrap();
+                let bounds = overlap.mesh(&MeshTolerance::chord(1e-3)).unwrap().bounds();
+                assert!(mass.volume < 1e-5, "reverse={reverse}: overlap={} mm³, centroid={:?}, bounds={bounds:?}", mass.volume, mass.centroid);
+            }
+            let mirror = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+            let copy = |sheet: &SurfaceSheet| {
+                let saved = serde_json::to_string(sheet).unwrap();
+                let restored: SurfaceSheet = serde_json::from_str(&saved).unwrap();
+                restored.copied("mirror", &mirror).unwrap()
+            };
+            let (mut mirror_first, mut mirror_second) = (copy(&first), copy(&second));
+            let (mirror_first_body, mirror_second_body) = (mirror_first.build().unwrap(), mirror_second.build().unwrap());
+            if let Some(overlap) = solidcraft_kernel::boolean(&mirror_first_body, &mirror_second_body, solidcraft_kernel::BoolOp::Intersect).unwrap()
+            {
+                let volume = solidcraft_kernel::measure_mass(&overlap).unwrap().volume;
+                assert!(volume < 1e-5, "reverse={reverse}: mirrored overlap={volume} mm³");
+            }
         }
     }
 
