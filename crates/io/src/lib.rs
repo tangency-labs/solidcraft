@@ -56,6 +56,7 @@ pub use design::design_content_sha256;
 pub use design::design_stamp_facts;
 pub use design::design_stamp_facts_file;
 pub use design::design_text;
+pub use design::exceeds_expanded_limits;
 pub use design::file_kind;
 pub use design::has_design_provenance;
 pub use design::has_form_recovery_draft;

@@ -65,7 +65,23 @@ fn max_part() -> usize {
     max_design()
 }
 fn max_expanded() -> usize {
-    max_step_part().saturating_add(max_design())
+    expanded_in(in_force())
+}
+fn in_force() -> crate::limits::FileLimits {
+    crate::limits::FileLimits { step: max_step_part() as u64, design: max_design() as u64 }
+}
+fn expanded_in(limits: crate::limits::FileLimits) -> usize {
+    usize::try_from(limits.step.saturating_add(limits.design)).unwrap_or(usize::MAX)
+}
+fn part_limit_in(name: &str, limits: crate::limits::FileLimits) -> usize {
+    let limit = if name == FORM_DRAFT_ENTRY {
+        MAX_FORM_DRAFT_BYTES as u64
+    } else if name.ends_with(".step") || name.ends_with(".records") || name.ends_with(".mesh") {
+        limits.step
+    } else {
+        limits.design
+    };
+    usize::try_from(limit).unwrap_or(usize::MAX)
 }
 const MESH_MAGIC: &[u8; 8] = b"SCMESH01";
 const SHADED_MESH_MAGIC: &[u8; 8] = b"SCMESH02";
@@ -149,6 +165,33 @@ const LIMITS: Limits = Limits {
 /// is still written in full, never refused (data loss), and the caller says it is over the limit.
 const SAVE_LIMITS: Limits = Limits { max_expanded: || usize::MAX, part_limit: |_| usize::MAX, ..LIMITS };
 
+thread_local! {
+    /// The limits [`exceeds_expanded_limits`] checks against while it reads a directory.
+    static CHECKED_AGAINST: std::cell::Cell<crate::limits::FileLimits> = const { std::cell::Cell::new(crate::limits::FileLimits::DEFAULT) };
+}
+
+fn checked_expanded() -> usize {
+    expanded_in(CHECKED_AGAINST.with(std::cell::Cell::get))
+}
+
+fn checked_part_limit(name: &str) -> usize {
+    part_limit_in(name, CHECKED_AGAINST.with(std::cell::Cell::get))
+}
+
+/// [`WRITTEN_LIMITS`] opening against the limits [`exceeds_expanded_limits`] is given.
+const CHECKED_LIMITS: Limits = Limits { max_expanded: checked_expanded, part_limit: checked_part_limit, ..WRITTEN_LIMITS };
+
+/// Whether the directory of container `bytes` exceeds a part or total opening limit of `limits`,
+/// as [`DesignContainerReader::exceeds_expanded_open_limit`] reports for the limits in force. False
+/// when the bytes can't be read as a container at all.
+pub fn exceeds_expanded_limits(bytes: &[u8], limits: crate::limits::FileLimits) -> bool {
+    let before = CHECKED_AGAINST.with(|checked| checked.replace(limits));
+    let exceeds =
+        Reader::with_open_limits(Cursor::new(bytes), WRITTEN_LIMITS, Some(CHECKED_LIMITS)).is_ok_and(|reader| reader.exceeds_expanded_open_limit);
+    CHECKED_AGAINST.with(|checked| checked.set(before));
+    exceeds
+}
+
 /// [`LIMITS`] for reading back a container this process just wrote: no open-size check, since the
 /// bytes don't come from outside and a save may be over that limit (#18686).
 const WRITTEN_LIMITS: Limits = Limits { check_size: |_| Ok(()), ..SAVE_LIMITS };
@@ -227,15 +270,7 @@ impl std::ops::DerefMut for PackageWriter {
 /// The uncompressed size a part may have. STEP, import record and mesh blobs may be larger than
 /// the design file because they are stored compressed when they would not fit otherwise.
 fn part_limit(name: &str) -> usize {
-    if name == FORM_DRAFT_ENTRY {
-        MAX_FORM_DRAFT_BYTES
-    } else if name.ends_with(".step") || name.ends_with(".records") {
-        max_step_part()
-    } else if name.ends_with(".mesh") {
-        max_mesh_part()
-    } else {
-        max_part()
-    }
+    part_limit_in(name, in_force())
 }
 
 impl PackageWriter {
@@ -7249,6 +7284,13 @@ mod tests {
         let modified = writer.finish().unwrap().into_inner();
         let restored = crate::read_design(&modified).unwrap();
         assert_eq!(restored.to_json(), doc.to_json());
+    }
+
+    #[test]
+    fn a_container_is_checked_against_the_limits_given() {
+        let bytes = write_design_container(&Document::new("Given limits")).unwrap();
+        assert!(exceeds_expanded_limits(&bytes, crate::limits::FileLimits { step: 1, design: 1 }));
+        assert!(!exceeds_expanded_limits(&bytes, crate::limits::FileLimits::from_mb(64, 64)));
     }
 
     #[test]
