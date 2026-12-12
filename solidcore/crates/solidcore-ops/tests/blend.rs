@@ -20768,6 +20768,60 @@ fn corner_rounds_far_from_origin_pass_pole_check_and_build() {
     }
 }
 
+/// SolidCraft #28718: a frustum (radius 9.7 to 9.7 + 2 tan 30°, 2 high, half-angle 30°) cut by
+/// a plane 0.3 in from its side turned `e` off the generator, the cut's edge rounded 0.5. Near
+/// the generator the offsets' section is an ellipse or hyperbola whose centre runs off to
+/// thousands of times the spine's size (`B pn / L`), and its segments, built about that
+/// centre, carried rounding the exact check of the spine refused: e = 1e-10, ±1e-7, 1e-5 and
+/// 1e-4 failed, where e = 0 (a parabola), 3e-4 and ±1e-3 built. Now every e builds a valid
+/// body, and the volume the round removes is smooth in e: within 2e-11 of the quadratic
+/// through what main built at e = -1e-3, 0 and 1e-3 (2.919221423e-4, 2.900958351e-4 and
+/// 2.882961231e-4), whose curvature term is 1.3e-8 at 1e-3 and whose next would be far below.
+#[test]
+fn a_round_where_a_plane_all_but_parallel_to_a_cones_generator_cuts_it_builds() {
+    use solidcore_ops::affine::rotation;
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let (s30, c30) = det::sin_cos(PI / 6.0);
+    let t30 = s30 / c30;
+    let a = 9.7;
+    let p0x = a - 0.3 / c30;
+    // what main removed at e = 0, its slope and curvature from e = ±1e-3
+    let (r0, slope, curve) = (
+        2.900_958_351_119_698e-4,
+        -1.813_009_589_568_537e-3,
+        1.329_760_834_778_426e-2,
+    );
+    for e in [
+        0.0, 1e-10, 1e-7, -1e-7, 1e-5, 1e-4, -1e-4, 3e-4, 1e-3, -1e-3,
+    ] {
+        let cone = make_cone([0.0; 3], a, a + 2.0 * t30, 2.0).unwrap();
+        let cutter = make_box([p0x, -15.0, -15.0], [30.0, 30.0, 30.0]).unwrap();
+        let map = rotation([p0x, 0.0, 0.0], [0.0, 1.0, 0.0], PI / 6.0 + e).unwrap();
+        cutter.transform(&map).unwrap();
+        let body = boolean(cone, cutter, BooleanOp::Subtract).unwrap().unwrap();
+        // the cut's edge at height 1: x = p0x + z tan 30°, on the cone's radius a + z tan 30°
+        let (z, r) = (1.0, a + t30);
+        let x = p0x + z * t30;
+        let edge = nearest_edge(&body, [x, ((r - x) * (r + x)).sqrt(), z]);
+        let before = volume(&body);
+        blend(&body, Blend::Round, &[edge], &[0.5], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("e {e:e}: {err}"));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "e {e:e}: {report}");
+        let removed = before - volume(&body);
+        let expected = r0 + slope * e + curve * e * e;
+        assert!(
+            (removed - expected).abs() < 2e-11,
+            "e {e:e}: removed {removed:e} against {expected:e}"
+        );
+        let (record, _) = body.to_record().unwrap();
+        let (read, _) =
+            Body::from_record(&record, true).unwrap_or_else(|err| panic!("e {e:e}: {err}"));
+        assert!(read.check(CheckLevel::All).unwrap().is_valid(), "e {e:e}");
+    }
+}
+
 /// Regression for #30042: rounding the 8-edge top loop of a 60x40x25 block whose 4 vertical
 /// corners are already rounded to the same radius must build far from the origin just as at
 /// the origin (both solid at `r = 5` and shelled to wall 5 with bottom removed at `r = 4`),
