@@ -1,0 +1,12 @@
+{
+  "es": {
+    "browser.bodies_all_tip": "Alt+clic en el ojo de la carpeta (Opción+clic en macOS) hace lo mismo.",
+    "browser.bodies_hide_all": "Ocultar todos los cuerpos",
+    "browser.bodies_show_all": "Mostrar todos los cuerpos",
+    "file_load.print_faces_left_out": "Abierto sin las caras de impresión de {bodies}: «Conservar caras de impresión» (Preferencias › General) está desactivado.",
+    "prefs.sketch_state_marks": "(-) y (+) delante del nombre de los bocetos",
+    "prefs.sketch_state_marks_note": "En el Historial y el explorador, el nombre de un boceto bajo restricción va precedido de (-) y el de un boceto con conflictos, de (+). Un boceto totalmente restringido muestra su nombre solo.",
+    "ui.print_face_set_not_saved": "{body}: caras de impresión definidas para esta sesión. Al guardar se omiten mientras «Conservar caras de impresión» (Preferencias › General) esté desactivado.",
+    "ui.print_faces_not_saved": "Guardado sin las caras de impresión de {bodies}: «Conservar caras de impresión» (Preferencias › General) está desactivado."
+  }
+}
