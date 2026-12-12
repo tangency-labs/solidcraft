@@ -6950,12 +6950,12 @@ version = "0.62.0"
 dependencies = [
  "cad-geom",
  "cad-mesh",
- "cad-nurbs",
  "cad-refusals",
  "cad-values",
  "serde",
  "serde_json",
  "solidcore-failure",
+ "solidcore-nurbs",
  "solidcore-record",
  "solidcore-weld-values",
  "thiserror 2.0.21",
