@@ -295,6 +295,18 @@ pub struct ImportedBody<B> {
     /// The presentation layer the file puts the body on (`PRESENTATION_LAYER_ASSIGNMENT`), by
     /// its name; `None` when it is on none.
     pub layer: Option<String>,
+    /// The physical material the file states for the body: on its solid's shape aspect, else on
+    /// its part. `None` when it states none.
+    pub material: Option<FileMaterial>,
+}
+
+/// A physical material as a STEP file states it: its name, its density, or both.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FileMaterial {
+    /// The material's name.
+    pub name: Option<String>,
+    /// Its density (g/cm³).
+    pub density: Option<f64>,
 }
 
 /// One body of an import replaced by its part healed (the kernel's heals of the parts its check
