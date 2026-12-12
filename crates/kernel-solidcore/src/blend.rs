@@ -1648,13 +1648,17 @@ fn cylinders_touch(rec: &Brep, e: usize) -> Option<bool> {
 /// [`solidcore_ops::Body::crease_closings`], within [`TANGENT`]). None for a body the kernel
 /// cannot read, or where it cannot answer.
 pub(crate) fn crease_closings(body: &Body) -> Vec<usize> {
+    crease_closings_read(body).unwrap_or_default()
+}
+
+/// [`crease_closings`], with `None` where the query failed (cancelled, or the kernel refused
+/// it) rather than an empty list: a caller that keeps what it reads must not keep a failure as
+/// "no crease closes".
+pub(crate) fn crease_closings_read(body: &Body) -> Option<Vec<usize>> {
     // the form only for this look: the body keeps its record alone (#19629)
-    let Some(form) = body.ops_body_unkept() else { return Vec::new() };
+    let Some(form) = body.ops_body_unkept() else { return Some(Vec::new()) };
     let (ops, order) = &*form;
-    ops.crease_closings(order, TANGENT).unwrap_or_else(|e| {
-        log::debug!("no crease closings: {e}");
-        Vec::new()
-    })
+    ops.crease_closings(order, TANGENT).map_err(|e| log::debug!("no crease closings: {e}")).ok()
 }
 
 /// `body` with each edge cut where its crease turns over ([`solidcore_ops::Body::crease_turns`]):

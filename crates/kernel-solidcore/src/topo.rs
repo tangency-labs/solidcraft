@@ -94,9 +94,9 @@ struct Faces<'a> {
     tol: f64,
     /// The body, for what the kernel is asked of it.
     body: &'a Body,
-    /// The vertices where a crease closes ([`crate::blend::crease_closings`]), asked the first
-    /// time one is.
-    closings: OnceCell<Vec<usize>>,
+    /// The vertices where a crease closes ([`crate::blend::crease_closings_read`]), asked the
+    /// first time one is; `None` where the query failed, which leaves the faces incomplete.
+    closings: OnceCell<Option<Vec<usize>>>,
 }
 
 impl<'a> Faces<'a> {
@@ -130,12 +130,14 @@ impl<'a> Faces<'a> {
     }
 
     /// Whether every item a body another kernel holds was asked for so far was given: false
-    /// once its kernel gave no answer for one. Always true for a record.
+    /// once its kernel gave no answer for one, or once the crease query failed. Otherwise
+    /// always true for a record.
     fn complete(&self) -> bool {
-        match &self.shape {
+        let given = match &self.shape {
             Shape::Record(_) => true,
             Shape::Held(h) => !h.missing.get(),
-        }
+        };
+        given && !matches!(self.closings.get(), Some(None))
     }
 
     fn face_count(&self) -> usize {
@@ -238,9 +240,15 @@ impl<'a> Faces<'a> {
         }
     }
 
-    /// Whether a crease closes at vertex `v` ([`crate::blend::crease_closings`]).
+    /// Whether a crease closes at vertex `v` ([`crate::blend::crease_closings_read`]). Where the
+    /// query failed (cancelled mid-pick, #30729 review) the crease counts as closing, so the
+    /// pieces stay apart, and [`Self::complete`] is false: a table read from these faces is not
+    /// kept, and the next pick asks again.
     fn closes(&self, v: u32) -> bool {
-        self.closings.get_or_init(|| crate::blend::crease_closings(self.body)).binary_search(&(v as usize)).is_ok()
+        match self.closings.get_or_init(|| crate::blend::crease_closings_read(self.body)) {
+            Some(closings) => closings.binary_search(&(v as usize)).is_ok(),
+            None => true,
+        }
     }
 
     fn surf(&self, f: usize) -> Option<&Surf> {
