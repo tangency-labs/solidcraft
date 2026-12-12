@@ -7310,3 +7310,64 @@ fn a_3d_point_is_made_coincident_with_another_sketchs_point() {
     assert_eq!(after, count, "the constraint is kept");
     assert!((point.x - 60.0).abs() < 1e-6 && (end.x - 60.0).abs() < 1e-6, "{point:?} {end:?}");
 }
+
+/// Offset Curve from an imported ellipse rim (#31155). The edge picked, its nearest point (where
+/// the link finds the edge again) and the side come from the curve closest-point query on the
+/// edge's parameter curve, which #31155 answers with the certified ellipse method for an ellipse
+/// record. An imported ELLIPSE edge keeps its ellipse as its curve but is parameterised on its
+/// NURBS form, and that form is what the query gets, so this offset is unchanged by it (checked
+/// bit for bit against main). `elliptic_segment.step`: the part of a 10 x 6 elliptic cylinder
+/// (about the z axis, 5 high) past x = 5. Offset 1 mm into its top from the elliptic rim: on a
+/// plane the offset is the ordinary one, so every point of it lies 1 from the rim (Eberly's
+/// distance) within the fit's tolerance, and the edge point is the rim point picked. The run
+/// prints the result bit for bit (`OFFSET-RESULT`), so main and a branch can be compared.
+#[test]
+fn offset_curve_from_an_imported_ellipse_rim_lies_its_distance_away() {
+    use cad_geom::ellipse_distance::Ellipse;
+    use solidcraft_kernel::curves::{CurveAt, CurveOrder, curve_at};
+    use solidcraft_sketch::LinkSource;
+    let dir = std::env::temp_dir().join(format!("solidcraft-offset-ellipse-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("elliptic_segment.step");
+    std::fs::write(&path, include_str!("../../../../tests/step-regressions/elliptic_segment.step")).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    let st = s.model.state();
+    let body = st.bodies.iter().find(|b| !b.body.is_mesh()).expect("the part");
+    let kind = |c: &solidcraft_kernel::api::record::brep::Curve| serde_json::to_value(c).ok().and_then(|v| v["kind"].as_str().map(str::to_owned));
+    let rims: Vec<_> = body.body.record().edges.iter().filter(|e| kind(&e.curve).as_deref() == Some("ellipse")).collect();
+    let forms: Vec<_> = rims.iter().filter_map(|e| kind(e.parameters())).collect();
+    eprintln!("OFFSET-KINDS rims {} parameterised on {forms:?}", rims.len());
+    assert!(rims.len() == 2 && forms.iter().all(|k| k == "rational_spline"), "two ellipse rims on their NURBS forms: {forms:?}");
+    let rim =
+        Ellipse { center: cad_values::Vec3::new(0.0, 0.0, 5.0), u: cad_values::Vec3::new(10.0, 0.0, 0.0), v: cad_values::Vec3::new(0.0, 6.0, 0.0) };
+    let on_rim = cad_values::Vec3::new(10.0 * 30f64.to_radians().det_cos(), 6.0 * 30f64.to_radians().det_sin(), 5.0);
+    let from = LinkSource::Edge { body: String::new(), at: on_rim };
+    let src = LinkSource::FaceOffset {
+        body: String::new(),
+        at: cad_values::Vec3::new(7.0, 0.0, 5.0),
+        from: Box::new(from),
+        distance: 1.0,
+        tolerance: None,
+    };
+    let (found, _, r) = solidcraft_doc::project::face_offset(&st, &src).unwrap_or_else(|e| panic!("{e}"));
+    let mut far = 0.0f64;
+    for (c, [lo, hi]) in &r.curves {
+        for k in 0..=64 {
+            let t = lo + (hi - lo) * f64::from(k) / 64.0;
+            let p = match curve_at(c, t, CurveOrder::Point).unwrap() {
+                Some(CurveAt::Point(p)) => p,
+                other => panic!("{other:?}"),
+            };
+            far = far.max((rim.nearest(p).dist(p) - 1.0).abs());
+        }
+    }
+    assert!(!r.curves.is_empty() && far <= solidcraft_sketch::FACE_OFFSET_TOLERANCE, "off by {far}: {r:?}");
+    let e = r.edge_at.expect("the edge point");
+    assert!(rim.nearest(e).dist(e) < 1e-9 && e.dist(on_rim) < 1e-9, "the edge point {e:?} is the rim point picked");
+    eprintln!(
+        "OFFSET-RESULT {}",
+        serde_json::json!({"found": found, "curves": r.curves, "edge_at": [e.x, e.y, e.z], "deviation": r.deviation, "clipped": r.clipped})
+    );
+}
