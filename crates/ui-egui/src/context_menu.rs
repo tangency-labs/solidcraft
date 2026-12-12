@@ -2220,6 +2220,7 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
         }
         own.push(cmd(app, "component.break_link", "Break Link").with(json!({ "component": id })));
         own.push(act("ui.relinkSourceNames", "Relink Source and Use Its Names…", "update").with(json!({"component": id})));
+        own.push(act("ui.linkParameters", "Link Parameters…", "chain").with(json!({"component": id})));
         // How the link keeps a design that has components: all in one, or as a subassembly
         // whose occurrences are each rigid or flexible. As Ground does, the component's menu
         // asks its first occurrence.

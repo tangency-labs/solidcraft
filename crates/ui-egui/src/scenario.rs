@@ -401,6 +401,7 @@ impl Harness {
     /// looking up its font's note.
     fn busy(&self) -> bool {
         !self.app.file_load.idle()
+            || self.app.link_parameters_reading.is_some()
             || self.app.saving.is_some()
             || self.app.insert_read.is_some()
             || crate::open_meshing::active(&self.app)

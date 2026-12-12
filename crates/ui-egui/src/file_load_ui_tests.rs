@@ -314,6 +314,14 @@ fn insert_design_reads_the_saved_design_while_the_window_draws() {
         for event in [Event::PointerMoved(at), button(true), button(false)] {
             h.frame_with(vec![event]);
         }
+        // The plate's parameters are read first, beside the window (it has none, so no dialog
+        // asks); the insert itself starts once that read is in, however long its thread takes.
+        let began = std::time::Instant::now();
+        while h.app.link_parameters_reading.is_some() {
+            assert!(began.elapsed() < std::time::Duration::from_secs(120), "the plate's parameters were never read");
+            h.frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         h.frames(2);
     };
 

@@ -29,10 +29,10 @@ use super::design_link::{
 };
 use crate::params::{bad, move3, str_};
 use crate::schema::component_link::{
-    BreakLinkParams, BreakLinkResult, CopiesParams, CopiesResult, DesignInserted, ExtractParams, ExtractResult, InsertDesignParams,
-    InsertDesignResult, JointDeviation, JointDiagnostic, LinkFailure, LinkInfo, LinkModeParams, LinkModeResult, LinkSource, LinksParams, LinksResult,
-    MovedOccurrence, RelinkParams, RelinkResult, ReplaceWithLinkParams, ReplaceWithLinkResult, SetLinkParametersParams, SetLinkParametersResult,
-    UpdateLinksParams, UpdateLinksResult,
+    BreakLinkParams, BreakLinkResult, CopiesParams, CopiesResult, DesignInserted, DesignParametersParams, DesignParametersResult, ExtractParams,
+    ExtractResult, InsertDesignParams, InsertDesignResult, JointDeviation, JointDiagnostic, LinkFailure, LinkInfo, LinkModeParams, LinkModeResult,
+    LinkParametersParams, LinkParametersResult, LinkSource, LinksParams, LinksResult, MovedOccurrence, RelinkParams, RelinkResult,
+    ReplaceWithLinkParams, ReplaceWithLinkResult, SetLinkParametersParams, SetLinkParametersResult, UpdateLinksParams, UpdateLinksResult,
 };
 use crate::schema::{Contract, TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -51,6 +51,10 @@ use link_parameters::{LinkParameters, link_parameters, parameters_json, paramete
 
 #[path = "robot_links.rs"]
 pub(super) mod robot_links;
+
+#[path = "component_link_parameters.rs"]
+mod parameters;
+pub(crate) use parameters::{drive_links, follow_command, forget_kept, mark_links_reconciled, reading_links_in, take_drive_report};
 
 #[cfg(test)]
 #[path = "component_relink_tests.rs"]
@@ -82,6 +86,8 @@ const COPIES_CONTRACT: TypedContract<CopiesParams> = TypedContract::new();
 const REPLACE_WITH_LINK_CONTRACT: TypedContract<ReplaceWithLinkParams> = TypedContract::new();
 const LINKS_CONTRACT: TypedContract<LinksParams> = TypedContract::new();
 const LINK_MODE_CONTRACT: TypedContract<LinkModeParams> = TypedContract::new();
+const LINK_PARAMETERS_CONTRACT: TypedContract<LinkParametersParams> = TypedContract::new();
+const DESIGN_PARAMETERS_CONTRACT: TypedContract<DesignParametersParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("component.insert_design", "Insert Design", crate::checked!("component.insert_design", insert_design)).begins_edit()
@@ -111,7 +117,11 @@ pub static COMMANDS: &[CommandSpec] = &[
          without joints stays rigid) → joints; with reuse and a link to the file there already → occurrence, component, and \
          warnings when `structure` is not how that link keeps the design (component.link_mode changes a link); a design with more \
          components than a link keeps (5000, or 20000 occurrences) is refused with `structure: true`, and with `flexible` alone \
-         comes in as one component, with a warning",
+         comes in as one component, with a warning; \
+         parameters?: {name: expression} — user parameters of the design to set, each an expression over this design's parameters; by_name?: bool \
+         (default false) — also set each of its user parameters named as one of this design's to it; keep?: [names] — ones by_name leaves at the \
+         design's own value (see component.link_parameters); a link that passes values holds its design in one component (not with \
+         `structure` or `flexible`); with reuse, a link there is reused only when it passes the same",
     ),
     CommandSpec::new("component.update_links", "Update Links", crate::checked!("component.update_links", update_links))
         .icon("update")
@@ -202,6 +212,32 @@ pub static COMMANDS: &[CommandSpec] = &[
          (its link here, one that holds the design in one component first, else a new linked component) → each component's history goes \
          and its placements become placements of the linked component; refused when its bodies are not the same as the link's; returns \
          component, name, replaced and warnings",
+    ),
+    CommandSpec::new("component.link_parameters", "Link Parameters", crate::checked!("component.link_parameters", parameters::link_parameters))
+        .icon("chain")
+        .contract(&LINK_PARAMETERS_CONTRACT)
+        .output(output_schema_for::<LinkParametersResult>)
+        .params(
+        "component: id or name of a linked component; set?: {name: expression or null} — sets user parameters of its design, each an \
+         expression over this design's parameters (null gives one back to the design); by_name?: bool — also sets each of its user \
+         parameters named as one of this design's user parameters to it (set wins); keep?: [names] — replaces the list of its parameters \
+         that by_name leaves at their own value ([] keeps none; a name can't be both kept and in set); the linked bodies are worked out \
+         again with them; they are worked out again whenever an expression changes value (a value edit never takes in a newer version of \
+         the file: Update Links does); update?: bool (default false) — a file changed since this design read it is taken in with these \
+         settings, as Update Links does, in the same step (refused without it); without set, by_name or keep, lists them → component, feature, parameters ({name: {expression, \
+         value}}: value in mm or degrees), by_name, keep, geometry_changed, warnings",
+    ),
+    CommandSpec::new("component.design_parameters", "Design Parameters", crate::checked!("component.design_parameters", parameters::design_parameters))
+        .icon("chain")
+        .noundo()
+        .contract(&DESIGN_PARAMETERS_CONTRACT)
+        .output(output_schema_for::<DesignParametersResult>)
+        .params(
+        "path: a .sc design, or component: id or name of a linked component → the design's number user parameters that a link can set \
+         (parameters: [{name, expression, unit, value (mm or degrees), display_value, comment?, here?}]: here is the value this design \
+         would give it by name, absent when this design has no user parameter of that name and kind; values as the design saved them, \
+         before a configuration row); with component, also what the link passes now: by_name, set ({name: expression}), keep, and \
+         changed (true: the file changed since this design read it); reads the file, changes nothing",
     ),
     CommandSpec::new("component.links", "List Links", crate::checked!("component.links", list_links))
         .icon("chain")
@@ -361,6 +397,10 @@ fn link_file_problem(doc: &Document, comp: u64, link: &DesignLink, from: Option<
     // reader, which gives STEP text, not those records.
     if records && link.step_names.is_some() {
         return Some("its STEP file was read into B-rep records, which reading the file again does not give back".into());
+    }
+    // Bodies made with passed values are not the ones the file gives when it is read as it is.
+    if parameters::drives(link) {
+        return Some("this design passes it parameter values, which reading the file again does not apply".into());
     }
     let file = resolve(from, &link.path);
     if let Some(problem) = link_presence(&file, from) {
@@ -1770,7 +1810,15 @@ struct SelectedConfiguration {
 }
 
 fn selected_configuration(link: &DesignLink) -> Option<SelectedConfiguration> {
-    let parameters = LinkParameters::intern(&link.parameters);
+    // The plain values alone: one the link works out is what it last gave, worked out again by
+    // its drive (`parameters::link_bodies`), not a value to open the design with.
+    let parameters = if parameters::drives(link) {
+        let plain =
+            link.parameters.iter().filter(|(name, _)| parameters::works_out(link, name).is_none()).map(|(n, v)| (n.clone(), v.clone())).collect();
+        LinkParameters::intern(&plain)
+    } else {
+        LinkParameters::intern(&link.parameters)
+    };
     (link.configuration.is_some() || parameters.is_some()).then_some(SelectedConfiguration {
         row: link.configuration,
         identity: link.configuration_identity,
@@ -2205,6 +2253,18 @@ impl FileDigests {
             None => DesignLink::file_digest(bytes) == kept,
         }
     }
+}
+
+/// The digest a link that reads these `bytes` of a design now keeps.
+#[cfg(test)]
+fn digest_kept(bytes: &[u8]) -> String {
+    FileDigests::of(bytes, false).current().to_string()
+}
+
+/// Whether `link` last read these `bytes` of its file: by the digest it keeps, of the version it
+/// was saved with. A link with no record of what it read is not known to hold them.
+fn link_holds(link: &DesignLink, bytes: &[u8]) -> bool {
+    link.file_sha256.as_deref().is_some_and(|kept| FileDigests::of(bytes, link.importer.is_some()).matches(kept))
 }
 
 fn is_cancelled() -> bool {
@@ -2731,6 +2791,52 @@ fn linked_evaluation(file: &Path, bytes: &[u8]) -> Option<(solidcraft_io::Import
     Some((cache, key))
 }
 
+/// A linked design kept open after a link built it with values, so the next values build only
+/// the features they change: the design as it was before the values (`base`, with its
+/// configuration row active), and its session.
+struct KeptPart {
+    file: PathBuf,
+    bytes: u64,
+    row: Option<u64>,
+    identity: Option<u64>,
+    validation: solidcraft_kernel::Validation,
+    outside: usize,
+    base: std::sync::Arc<Document>,
+    session: Session,
+    load_warnings: Vec<String>,
+}
+
+static KEPT_PARTS: std::sync::Mutex<Vec<KeptPart>> = std::sync::Mutex::new(Vec::new());
+const KEPT_PARTS_SIZE: usize = 6;
+
+fn take_kept_part(
+    file: &Path,
+    bytes: u64,
+    selected: SelectedConfiguration,
+    validation: solidcraft_kernel::Validation,
+    outside: usize,
+) -> Option<KeptPart> {
+    let mut kept = KEPT_PARTS.lock().ok()?;
+    let at = kept.iter().position(|k| {
+        k.file == file
+            && k.bytes == bytes
+            && k.row == selected.row
+            && k.identity == selected.identity
+            && k.validation == validation
+            && k.outside == outside
+    })?;
+    Some(kept.remove(at))
+}
+
+fn keep_part(part: KeptPart) {
+    if let Ok(mut kept) = KEPT_PARTS.lock() {
+        if kept.len() >= KEPT_PARTS_SIZE {
+            kept.remove(0);
+        }
+        kept.push(part);
+    }
+}
+
 fn parse_design_bytes(source: &Source, bytes: &[u8]) -> Result<(Document, Option<solidcraft_doc::SavedModel>)> {
     let shown = source.shown();
     let fail = |e: solidcraft_io::IoError| EngineError::Other(format!("{shown}: {e}"));
@@ -2863,6 +2969,45 @@ fn evaluate_parsed_design(
         Some((doc, model, _)) => (doc, Some(model)),
         None => (doc, saved),
     };
+    // Whether a link that works its values out is reading the design: its own links then follow.
+    let following = parameters::following();
+    // A design a link built with values before is still open: the new values go on the design as
+    // it was before the old ones, and only the features they change are built.
+    let outside_before = READING.with(|reading| reading.borrow().outside);
+    let keeping = file.zip(configuration.filter(|c| c.parameters.is_some())).map(|(f, c)| (absolute(f), c));
+    if let Some((file, selected)) = &keeping
+        && let Some(values) = selected.parameters
+        && let Some(mut kept) = take_kept_part(file, digest(bytes), *selected, validation, outside_before)
+    {
+        let mut next: Document = (*kept.base).clone();
+        next.set_parameters_within_limits(values.pairs()).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
+        kept.session.share_doc(std::sync::Arc::new(next));
+        kept.session.refresh();
+        if let Some(failed) = kept.session.model.results.iter().find_map(|r| r.error.clone()) {
+            return Err(EngineError::Other(format!("{shown}: with the link's parameters the part fails to build: {failed}")));
+        }
+        if following {
+            parameters::follow_inside(&mut kept.session, &shown)?;
+        }
+        let read = read_part(source, bytes, configuration, &kept.session, &shown, structure, joints, false, kept.load_warnings.clone());
+        keep_part(kept);
+        return read;
+    }
+    // The link's values with no row are set before the design is first built, so it is built
+    // once, with them. The geometry saved with the design is for its own values and is not used.
+    // A design with rules is built first: its rules may change more than the values given.
+    let early = configuration.filter(|c| c.row.is_none() && doc.configs.rules.is_empty()).and_then(|c| c.parameters);
+    // The design's own expression of each value given early, to put back in the design kept open.
+    let own: Option<Vec<(String, String)>> =
+        early.and_then(|values| values.pairs().iter().map(|(name, _)| doc.param(name).map(|p| (name.clone(), p.expr.clone()))).collect());
+    let (doc, saved) = match early {
+        Some(values) => {
+            let mut next = doc;
+            next.set_parameters_within_limits(values.pairs()).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
+            (next, None)
+        }
+        None => (doc, saved),
+    };
     // A design in memory has no file: its own links stay as they are, as they do in the session
     // that holds it.
     let path = file.map(|f| f.display().to_string());
@@ -2887,13 +3032,25 @@ fn evaluate_parsed_design(
     {
         super::file::write_import_cache(&cache, key, &part.doc, model, pending, &json!({}));
     }
+    if early.is_some()
+        && let Some(failed) = part.model.results.iter().find_map(|r| r.error.clone())
+    {
+        return Err(EngineError::Other(format!("{shown}: with the link's parameters the part fails to build: {failed}")));
+    }
+    // The design before the values, for the next values a link gives it.
+    let mut base: Option<std::sync::Arc<Document>> = own.and_then(|own| {
+        let mut before: Document = (*part.doc).clone();
+        before.change_params_atomic(&own).ok()?;
+        Some(std::sync::Arc::new(before))
+    });
     if let Some(selected) = configuration {
         if let Some(row) = selected.row {
             // Use the same rule, rebuild and style validation as an interactive activation.
             // Its scratch evaluation cannot use the saved geometry of another row.
             part.execute("config.activate", &json!({"row": row})).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
         }
-        if let Some(values) = selected.parameters {
+        if let Some(values) = selected.parameters.filter(|_| early.is_none()) {
+            base = Some(part.doc.clone());
             // The link's values on top of the row, within the limits the part declares.
             let mut next: Document = (*part.doc).clone();
             next.set_parameters_within_limits(values.pairs()).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
@@ -2914,6 +3071,9 @@ fn evaluate_parsed_design(
             }
         }
     }
+    if following {
+        parameters::follow_inside(&mut part, &shown)?;
+    }
     settle_pending_import_checks(&mut part);
     if let Some(failed) = part.model.results.iter().find(|r| r.error.is_some())
         && let Some(e) = failed.error.clone()
@@ -2928,14 +3088,54 @@ fn evaluate_parsed_design(
         }
         return Err(reason.to_error(&shown));
     }
+    let read = read_part(source, bytes, configuration, &part, &shown, structure, joints, has_left_out_links, load_warnings.clone());
+    // A design in a configuration whose own links work their values out is not kept open:
+    // activating the row drove those links, reading their files as they were then, and the next
+    // values must meet those files as a new read activating the row would.
+    let activated_links = configuration.is_some_and(|c| c.row.is_some()) && part.doc.links.values().any(parameters::drives);
+    if read.is_ok()
+        && !activated_links
+        && !has_left_out_links
+        && let Some((file, selected)) = keeping
+        && let Some(base) = base.take()
+    {
+        keep_part(KeptPart {
+            file,
+            bytes: digest(bytes),
+            row: selected.row,
+            identity: selected.identity,
+            validation,
+            outside,
+            base,
+            session: part,
+            load_warnings,
+        });
+    }
+    read
+}
+
+/// What a link takes from `part`, its design as evaluated: the bodies, the tree and the images.
+#[allow(clippy::too_many_arguments)]
+fn read_part(
+    source: &Source,
+    bytes: &[u8],
+    configuration: Option<SelectedConfiguration>,
+    part: &Session,
+    shown: &str,
+    structure: bool,
+    joints: bool,
+    has_left_out_links: bool,
+    mut load_warnings: Vec<String>,
+) -> Result<(Linked, tree::SourceTree, LinkedImages)> {
     // These bodies were refused during this evaluation, not merely mentioned in historical
     // reader warnings. Keep their reasons with recurring source notes even for an unchanged
     // file: packaging only the surviving bodies cannot carry the missing ones' import issues.
-    let lost = super::file::lost_imported_bodies(&part, part.doc.features.iter().map(|f| f.id));
+    // Worked out on every read, so a design kept open adds them afresh each time.
+    let lost = super::file::lost_imported_bodies(part, part.doc.features.iter().map(|f| f.id));
     load_warnings.extend(lost.iter().cloned());
     // With every body refused, the link itself fails: its error names the refusals, since no
     // warnings travel with an error.
-    let ((name, feature, faces, metadata, properties, meshes, _), source_tree) = session_bodies(&part, &shown, structure, joints)
+    let ((name, feature, faces, metadata, properties, meshes, _), source_tree) = session_bodies(part, shown, structure, joints)
         .map_err(|e| if lost.is_empty() { e } else { EngineError::Other(format!("{e}; refused: {}", lost.join("; "))) })?;
     // A design saved without its own linked bodies reads nested files on open, so its bodies do
     // not depend on `bytes` alone and must not short-circuit future `update_links` via `READS`.
@@ -2956,7 +3156,7 @@ fn evaluate_parsed_design(
             &load_warnings,
         );
     }
-    let images = design_images(&part, &shown);
+    let images = design_images(part, shown);
     Ok(((name, feature, faces, metadata, properties, meshes, load_warnings), source_tree, images))
 }
 
@@ -3942,6 +4142,12 @@ fn prune_removed_hidden_bodies(
 /// Apply properties after evaluation has resolved body-name collisions. Last inherited
 /// values are kept independently for material and appearance, so overriding one does not
 /// stop updates of the other. Session::execute makes this part of the command's undo step.
+/// The cosmetic thread records of linked bodies, by body, as an Import feature keeps them
+/// (`link_threads`): none at all when no body has one.
+fn linked_threads(sources: &[SourceProperties]) -> Vec<Vec<solidcraft_doc::ThreadInfo>> {
+    if sources.iter().any(|source| !source.threads.is_empty()) { sources.iter().map(|source| source.threads.clone()).collect() } else { Vec::new() }
+}
+
 fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperties]) -> Result<bool> {
     inherit_properties_after(s, component, sources, &mut false)
 }
@@ -3973,11 +4179,7 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
     let body_slots = linked_body_slots(s, link.feature);
     let mut inherited = link.inherited.clone();
     inherited.resize(sources.len(), LinkedBodyProperties::default());
-    let threads = if sources.iter().any(|source| !source.threads.is_empty()) {
-        sources.iter().map(|source| source.threads.clone()).collect()
-    } else {
-        Vec::new()
-    };
+    let threads = linked_threads(sources);
     if s.doc.feature(link.feature).is_some_and(|f| f.link_threads != threads)
         && let Some(feature) = s.doc_mut().feature_mut(link.feature)
     {
@@ -4334,6 +4536,9 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("unknown parameter `{key}`")));
         }
     }
+    // The expressions the new link gives its design, worked out from this design's parameters;
+    // a reused link must give the same.
+    let drive = parameters::requested(cmd, p)?;
     let expected_identity = expected_configuration_identity(p, cmd)?;
     let given_parameters = link_parameters(p, &std::collections::BTreeMap::new(), cmd)?;
     // The design to link: a file, or the design the caller holds in memory (one open in this
@@ -4350,6 +4555,11 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         }
         (None, None) => return Err(bad(cmd, "`path` or `document` is required")),
     };
+    // Values are passed to a design by its file: one held in memory has none to drive.
+    let passes = parameters::drives(&drive) || !drive.parameters_kept.is_empty();
+    if held.is_some() && passes {
+        return Err(bad(cmd, "`parameters`, `by_name` and `keep` need a design saved in a file: give `path`"));
+    }
     let importer = match given {
         Some(given) => insert_importer(s, p, given)?,
         None => None,
@@ -4366,6 +4576,10 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) if importer.is_none() => return Err(bad(cmd, "`options` applies to a file an importer plugin reads")),
         Some(_) => return Err(bad(cmd, "`options` must be an object")),
     };
+    // Only a design has parameters to set: what an importer reads is taken as it is.
+    if importer.is_some() && passes {
+        return Err(bad(cmd, "`parameters`, `by_name` and `keep` apply to a design; a file an importer reads has no parameters"));
+    }
     let (transform, expressed) = placement_transform(s, p, cmd)?;
     let source = match (given, held) {
         (Some(given), None) => {
@@ -4435,6 +4649,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
                     .iter()
                     .find(|(_, link)| {
                         selected_configuration(link) == configuration
+                            && parameters::same_drive(link, &drive)
                             && link_target(&resolve(s.path.as_deref(), &link.path)) == target
                             && link.importer.as_ref().map(|i| (&i.format, linked_options(&i.options)))
                                 == importer.as_ref().map(|i| (&i.id, linked_options(&options)))
@@ -4525,7 +4740,29 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         None => (None, None),
     };
     let design_bytes = produced.as_ref().map_or(bytes.as_slice(), |(design, _)| design.as_slice());
-    let mut taken = design_bodies(&source, design_bytes, configuration, s.validation(), structure, keep.flexible == Some(true))?;
+    // A link that passes values reads its design with them, into one component: the components
+    // a link keeps are the design's as its file has them.
+    if passes && structure {
+        return Err(bad(cmd, "`parameters`, `by_name` and `keep` apply to a design linked as one component: leave out `structure` and `flexible`"));
+    }
+    let (mut taken, applied, units) = match &source {
+        Source::File(file) if passes => {
+            let link = DesignLink {
+                path: file.to_string_lossy().into_owned(),
+                configuration: configuration.and_then(|c| c.row),
+                configuration_identity: configuration.and_then(|c| c.identity),
+                file_sha256: Some(FileDigests::of(&bytes, false).current().to_string()),
+                ..drive.clone()
+            };
+            let (linked, images, applied, units) = parameters::link_bodies_with_images(s, &link, file, &bytes, configuration, true)?;
+            ((linked, tree::SourceTree::default(), images), applied, units)
+        }
+        _ => (
+            design_bodies(&source, design_bytes, configuration, s.validation(), structure, keep.flexible == Some(true))?,
+            Default::default(),
+            Default::default(),
+        ),
+    };
     // A design with more components than a link keeps comes in as one component, as every
     // design did before links kept components, unless the call asks for them by name.
     let mut too_large = false;
@@ -4612,16 +4849,19 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         feature: id,
         configuration: configuration.and_then(|c| c.row),
         configuration_identity: configuration.and_then(|c| c.identity),
-        parameters: parameters_map(configuration),
         inherited: Vec::new(),
         source_names,
         inherited_metadata: metadata,
         file_sha256: Some(read),
-        step_names: None,
         importer: record,
         canvases: None,
         tree: structure.then(solidcraft_doc::LinkTree::default),
+        // A link that works its values out keeps those; any other keeps the values given.
+        parameters: if parameters::drives(&drive) { applied } else { parameters_map(configuration) },
+        parameter_units: units,
+        ..drive
     };
+    let passed = parameters::listed(&link);
     s.doc_mut().links.insert(comp, link);
     s.refresh();
     if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {
@@ -4660,6 +4900,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         created_bodies: bodies.clone(),
         bodies,
         warnings,
+        parameters: passed,
         subcomponents: (kept.components > 0).then_some(kept.components),
         joints: (kept.joints > 0).then_some(kept.joints),
     };
@@ -5318,6 +5559,11 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
         let TargetLink::Native { comp, cname, link, old, file, canonical, step_mode, .. } = target else { continue };
         let read_key = (canonical.clone(), file.extension().map(std::ffi::OsStr::to_os_string));
         let Some(Ok((bytes, sha256, bytes_hash))) = file_reads.get(&read_key) else { continue };
+        // A link that passes values is read with them in its turn (phase 3): a source evaluated
+        // here, or kept from an earlier read, is the file as it is.
+        if parameters::drives(link) {
+            continue;
+        }
         // A link that keeps the design's components follows where the design places them and
         // what it calls them: the bodies say nothing about that, only the file does. A link that
         // has not recorded the properties it inherited (made before they were) is read again too.
@@ -5647,8 +5893,10 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                     continue;
                 }
                 let read_key = (canonical.clone(), file.extension().map(std::ffi::OsStr::to_os_string));
-                let (sha256, bytes_hash) = match file_reads.get(&read_key) {
-                    Some(Ok((_, sha256, bytes_hash))) => (sha256.current().to_string(), *bytes_hash),
+                let (driven_bytes, sha256, bytes_hash) = match file_reads.get(&read_key) {
+                    Some(Ok((bytes, sha256, bytes_hash))) => {
+                        (parameters::drives(&link).then(|| bytes.clone()), sha256.current().to_string(), *bytes_hash)
+                    }
                     Some(Err((e, cycle))) if go_on => {
                         failed.push(LinkFailure { component: comp, name: cname.clone(), error: e.clone(), cycle: cycle.clone() });
                         link_warnings[slot].push(format!("{cname} keeps its bodies: {e}"));
@@ -5668,6 +5916,43 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                 };
                 // A legacy whole-file digest is rewritten as the content fingerprint, even unchanged.
                 let same_bytes = link.file_sha256.as_deref() == Some(sha256.as_str()) && sha256.starts_with(CONTENT_DIGEST_PREFIX);
+                // A design whose link passes values is read with them. A linked STEP file takes
+                // no parameters, nor does a design whose link passes none: those take the source
+                // read ahead.
+                if let Some(bytes) = driven_bytes {
+                    let (linked, applied, units) = match parameters::link_bodies(s, &link, &file, &bytes, selected_configuration(&link), false) {
+                        Ok(read) => read,
+                        Err(e) if go_on => {
+                            let error = e.to_string();
+                            failed.push(LinkFailure { component: comp, name: cname.clone(), error: error.clone(), cycle: None });
+                            link_warnings[slot].push(format!("{cname} keeps its bodies: {error}"));
+                            continue;
+                        }
+                        Err(e) => return Err(bad(cmd, format!("{cname}: {e}"))),
+                    };
+                    if let Some(kept) = s.doc_mut().links.get_mut(&comp) {
+                        if !same_bytes {
+                            kept.file_sha256 = Some(sha256);
+                        }
+                        kept.parameters = applied;
+                        kept.parameter_units = units;
+                    }
+                    let mut ctx = ApplyContext {
+                        s,
+                        link_warnings: &mut link_warnings,
+                        kept_imports: &mut kept_imports,
+                        rebind_queue: &mut rebind_queue,
+                        tie_queue: &mut tie_queue,
+                        realigned_features: &mut realigned_features,
+                        post_entries: &mut post_entries,
+                        read_components: &mut read_components,
+                        needs_first_refresh: &mut needs_first_refresh,
+                        tree_queue: &mut tree_queue,
+                    };
+                    let keep = tree::Keep::of(link.tree.as_ref());
+                    apply_evaluated_link(&mut ctx, slot, comp, cname, &link, &old, &file, before, EvaluatedLink::from_linked(linked), keep)?;
+                    continue;
+                }
                 if let Some((known, properties, metadata, body_names)) = native_cached[slot].take() {
                     let update_source_names = s.doc.links.get(&comp).is_some_and(|kept| kept.source_names != body_names);
                     if (!same_bytes || update_source_names)
@@ -5940,6 +6225,23 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
     }
     crate::plugin::record_link_reads(s, &read_components);
     reply(cmd, UpdateLinksResult { updated, unchanged, warnings, failed, param_warnings: Vec::new() })
+}
+
+/// `comp`'s linked design as it was last read (its bodies) and as its file is now, read before
+/// anything in the design changes: for a command that reads one link with the values it passes.
+fn read_linked(s: &Session, comp: u64, link: &DesignLink) -> std::result::Result<(ImportSource, PathBuf, Vec<u8>), String> {
+    let Some(FeatureKind::Import { step: old, records, .. }) = s.doc.feature(link.feature).filter(|f| f.component == comp).map(|f| &f.kind) else {
+        return Err(format!("its linked bodies (feature {}) are gone; break the link or insert the design again", link.feature));
+    };
+    link_refused(s.path.as_deref(), &link.path).map_err(|e| e.to_string())?;
+    let file = resolve(s.path.as_deref(), &link.path);
+    if link.importer.is_some()
+        && let Some(why) = importer_file_refusal(s, &file)
+    {
+        return Err(why);
+    }
+    let bytes = read_link(&file, s.path.as_deref(), link.importer.is_some()).map_err(|e| e.to_string())?;
+    Ok(((old.clone(), records.clone()), file, bytes))
 }
 
 /// What an Import feature's bodies are made from: its STEP text and its records.
@@ -7105,6 +7407,11 @@ fn relink_placement(
     let old_mesh_feature = link_mesh_feature(s, comp, link.feature).map(|(id, _)| id);
     let old_solid_bodies = linked_body_entries(s, link.feature);
     let old_mesh_bodies = old_mesh_feature.map(|id| linked_body_entries(s, id)).unwrap_or_default();
+    // The placement takes the values its link passed with it: a design that takes them is
+    // driven as before, and one that can't is refused (nothing changes).
+    insert["parameter_expressions"] = json!(link.parameter_expressions);
+    insert["by_name"] = json!(link.parameters_by_name);
+    insert["keep"] = json!(link.parameters_kept);
     let made = insert_design(s, &insert)?;
     let linked = made["component"].as_u64().ok_or_else(|| bad(cmd, "the linked component was not created"))?;
     if s.doc.links.get(&linked).and_then(selected_configuration) != configuration {
@@ -7372,9 +7679,23 @@ fn take_design(
     // Read/evaluate the candidate before changing anything. Session::execute owns the single
     // undo step and restores both the document and evaluated state on any later failure.
     let joints = !keep.flexible_in(&s.doc, comp).is_empty();
-    let ((source_name, sf, faces, metadata, properties, meshes, repair_notes), source, read) =
-        linked_bodies_read(s, file, configuration, structure, joints)
+    // A link that passes values reads its design with them, into one component.
+    let driven = parameters::drives(link);
+    if driven && structure {
+        return Err(bad(
+            cmd,
+            "this link passes parameter values to its design, which it holds in one component: `structure` and `flexible` need a link that passes none (component.link_parameters)",
+        ));
+    }
+    let ((source_name, sf, faces, metadata, properties, meshes, repair_notes), source, read, applied, units) = if driven {
+        let bytes = read_link(file, s.path.as_deref(), false).map_err(|e| bad(cmd, e.to_string()))?;
+        let (linked, applied, units) = parameters::link_bodies(s, link, file, &bytes, configuration, false).map_err(|e| bad(cmd, e.to_string()))?;
+        (linked, tree::SourceTree::default(), FileDigests::of(&bytes, false).current().to_string(), applied, units)
+    } else {
+        let (linked, source, read) = linked_bodies_read(s, file, configuration, structure, joints)
             .map_err(|e| if is_cancelled() { EngineError::Other(format!("{cmd} cancelled")) } else { bad(cmd, e.to_string()) })?;
+        (linked, source, read, Default::default(), Default::default())
+    };
     let source_names = sf.body_names.clone();
     let geometry_changed = !s.doc.feature(link.feature).is_some_and(|f| same_import_source(&f.kind, &sf.kind))
         || link_meshes(s, comp, link.feature) != meshes.as_slice();
@@ -7488,9 +7809,11 @@ fn take_design(
             file_sha256: Some(read),
             configuration: configuration.and_then(|c| c.row),
             configuration_identity: configuration.and_then(|c| c.identity),
-            parameters: parameters_map(configuration),
+            // A link that works its values out keeps those; any other keeps the values given.
+            parameters: if parameters::drives(link) { applied } else { parameters_map(configuration) },
             inherited,
             source_names: source_names.clone(),
+            parameter_units: units,
             ..link.clone()
         },
     );
@@ -7794,6 +8117,11 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
         }
     }
 
+    // What each link passes to its design (`component.link_parameters`).
+    type Passed = (std::collections::BTreeMap<String, crate::schema::component_link::LinkedParameter>, bool, Vec<String>);
+    let mut passed: std::collections::HashMap<u64, Passed> =
+        s.doc.links.iter().map(|(c, l)| (*c, (parameters::listed(l), l.parameters_by_name, l.parameters_kept.iter().cloned().collect()))).collect();
+    let mut passed = |c: u64| passed.remove(&c).unwrap_or_default();
     let mut observations = Vec::new();
     let mut recorded_stamps: std::collections::BTreeMap<u64, Option<(std::time::SystemTime, u64)>> = std::collections::BTreeMap::new();
     // How the link keeps its design: whether it keeps the design's components, and which of its
@@ -7808,9 +8136,13 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
             ListEntry::Empty { c, name, configuration } => {
                 recorded_stamps.insert(c, None);
                 let (structure, flexible) = keeping(c);
+                let (parameters, parameters_by_name, parameters_kept) = passed(c);
                 LinkInfo::Looked {
                     component: c,
                     configuration,
+                    parameters,
+                    parameters_by_name,
+                    parameters_kept,
                     importer: None,
                     name,
                     path: String::new(),
@@ -7826,9 +8158,13 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
             ListEntry::ImporterNotAllowed { c, name, configuration, importer, path, shown, reason } => {
                 recorded_stamps.insert(c, None);
                 let (structure, flexible) = keeping(c);
+                let (parameters, parameters_by_name, parameters_kept) = passed(c);
                 LinkInfo::Looked {
                     component: c,
                     configuration,
+                    parameters,
+                    parameters_by_name,
+                    parameters_kept,
                     importer,
                     name,
                     path,
@@ -7909,10 +8245,14 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
                     Some((state, reason)) => (Some(state), Some(reason)),
                     None => (None, None),
                 };
+                let (parameters, parameters_by_name, parameters_kept) = passed(c);
                 let (structure, flexible) = keeping(c);
                 LinkInfo::Looked {
                     component: c,
                     configuration,
+                    parameters,
+                    parameters_by_name,
+                    parameters_kept,
                     importer,
                     name,
                     path,

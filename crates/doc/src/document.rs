@@ -6652,6 +6652,28 @@ pub struct DesignLink {
     /// Links made before either fingerprint have none and are taken as up to date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_sha256: Option<String>,
+    /// User parameters of the linked design that this design sets, by name: each an expression
+    /// over this design's parameters (`component.link_parameters`). The linked bodies are the
+    /// design's with these values, worked out again when one of the expressions changes value;
+    /// what they last gave is kept in [`Self::parameters`], as plain values with their units.
+    /// Empty: no parameter is worked out.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub parameter_expressions: std::collections::BTreeMap<String, String>,
+    /// Also set every user parameter of the linked design that has the name of one of this
+    /// design's user parameters to that parameter (one of [`Self::parameter_expressions`] wins over it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parameters_by_name: bool,
+    /// User parameters of the linked design that keep their own value although this design has
+    /// one with the same name: [`Self::parameters_by_name`] leaves them out. A name in
+    /// [`Self::parameter_expressions`] is never kept.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub parameters_kept: std::collections::BTreeSet<String>,
+    /// The linked design's number user parameters, by name, with each one's unit, as this design
+    /// last read them with the file it took bodies from: what a link that sets parameters by name
+    /// matches this design's parameters against, so a match is found (and the link keeps its
+    /// bodies, saying why) even when the file is gone or has changed since.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub parameter_units: std::collections::BTreeMap<String, String>,
     /// The importer that read the source, when it is an importer (a plugin's or another built-in
     /// reader) and not Insert Design's own reader or the STEP reader `step_names` marks. Update
     /// Links asks the same importer to read the file again. Absent for designs and STEP sources.
@@ -8968,6 +8990,12 @@ impl Document {
         }
         for p in &self.params {
             used.extend(expr::references(&p.expr));
+        }
+        // What a link passes to its design by expression (`width = d1`).
+        for link in self.links.values() {
+            for e in link.parameter_expressions.values() {
+                used.extend(expr::references(e));
+            }
         }
         // A text parameter built from parameters (`'Size ' + number(w)`) is never pruned, so what it
         // reads stays, whether or not a sketch word uses it.

@@ -41,6 +41,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::linked_source::start_with(app, component, None, true);
             }
         }
+        "ui.linkParameters" => {
+            if let Some(component) = id_of(p, "component") {
+                crate::link_parameters_dialog::open_link(app, component);
+            }
+        }
         "ui.changeConfiguration" => {
             if let (Some(component), Some(occurrence)) = (id_of(p, "component"), id_of(p, "occurrence")) {
                 crate::linked_source::start_configuration(app, component, occurrence);

@@ -118,6 +118,7 @@ fn a_side_on_an_inner_occurrence_names_it_through_its_subassembly() {
             canvases: None,
             importer: None,
             tree: Some(tree),
+            ..Default::default()
         },
     );
     let frame = Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) };
@@ -191,6 +192,7 @@ fn two_flexible() -> Document {
             canvases: None,
             importer: None,
             tree: Some(tree),
+            ..Default::default()
         },
     );
     doc.assembly.joints = vec![
@@ -373,6 +375,7 @@ fn two_hinges_in_a_unit() -> Document {
             canvases: None,
             importer: None,
             tree: Some(tree),
+            ..Default::default()
         },
     );
     doc.assembly.joints = vec![slider(100, 20, 3.0), slider(101, 21, 8.0)];
@@ -498,6 +501,7 @@ fn an_arm_on_a_carriage_that_moves() -> Document {
             canvases: None,
             importer: None,
             tree: Some(tree),
+            ..Default::default()
         },
     );
     doc.assembly.joints = vec![slider(100, side(&[20]), side(&[21]), 5.0), slider(101, side(&[21]), side(&[21, 31]), 4.0)];
