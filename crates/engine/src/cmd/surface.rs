@@ -4257,8 +4257,8 @@ mod tests {
     /// the face it meets first, x = 30, is extended across the whole edge, 20 × 30 = 600, as up
     /// to that face alone; reopened, the same. `extend_target` grows a surface target's face so
     /// the two meet: a wall sheet at x = 30 over y 5…11, z −2…2 grows to y 0…20, 4 × 20 = 80, and
-    /// stays so reopened. A solid target's face, or `extend_target` without a whole body, is
-    /// refused, the design as it was.
+    /// stays so reopened and through Edit Feature. A solid target's face, or `extend_target`
+    /// without a whole body, is refused, the design as it was.
     #[test]
     fn extend_up_to_a_body_smaller_than_the_extension() {
         let mut s = Session::default();
@@ -4297,9 +4297,16 @@ mod tests {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "surface.extrude", json!({"sketch": "W", "curves": ["w"], "distance": 4, "direction": "symmetric", "body_name": "Wall"}));
         assert!((area(&s, "Wall") - 24.0).abs() < 1e-6, "{}", area(&s, "Wall"));
-        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [edge], "up_to": {"body": "Wall"}, "extend_target": true}));
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [edge], "up_to": {"body": "Wall"}, "extend_target": true, "name": "Grow"}));
         assert!((area(&s, "Sheet") - 600.0).abs() < 1e-6, "{}", area(&s, "Sheet"));
         assert!((area(&s, "Wall") - 80.0).abs() < 1e-6, "{}", area(&s, "Wall"));
+        // Edit Feature (the window's parameters, which name no `extend_target`) keeps it.
+        run(
+            &mut s,
+            "timeline.redefine",
+            json!({"feature": "Grow", "command": "surface.extend", "params": {"body": "Sheet", "edges": [edge], "up_to": {"body": "Wall"}}}),
+        );
+        assert!((area(&s, "Wall") - 80.0).abs() < 1e-6, "an edit keeps growing the target: {}", area(&s, "Wall"));
         let wall = bbox(&s, "Wall");
         assert!(wall.min.y.abs() < 1e-9 && (wall.max.y - 20.0).abs() < 1e-9, "{wall:?}");
         let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());

@@ -4438,6 +4438,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("stays_surface").or_insert_with(|| json!(stays));
     }
+    // The Extend window has no box for growing the target (#31077): an edit that names none keeps
+    // it while the extension still goes up to a whole body (a face, a plane or a distance can't
+    // take it).
+    if let FeatureKind::SurfaceExtend { extend_target: true, .. } = &old.kind
+        && cid == "surface.extend"
+        && let Some(parameters) = params.as_object_mut()
+        && parameters.get("up_to").is_some_and(|u| u.get("body").is_some() && u.get("point").is_none_or(Value::is_null))
+    {
+        parameters.entry("extend_target").or_insert_with(|| json!(true));
+    }
     // The Surface Offset window has no box for the tolerance: an edit that names none keeps it.
     if let FeatureKind::SurfaceOffset { tolerance: Some(tolerance), .. } = &old.kind
         && cid == "surface.offset"

@@ -209,12 +209,12 @@ pub(crate) fn stop_extension(long: &Body, original: &Body, inside: &[Vec3], targ
 }
 
 /// The faces of `target` (in its face order, least first) that `long`, the surface body
-/// `original` extended past some of its edges, first meets, as [`stop_extension`] cuts it
-/// ([`solidcore_ops::stop::faces_met_first`]): those the kept extension lies before, not a side
-/// it runs along or a far side it runs on past. `inside` are points inside the original's faces.
-/// None where the target is a mesh body, lies apart from the extension, or is met from in front
-/// nowhere.
-pub(crate) fn faces_met_first(long: &Body, original: &Body, inside: &[Vec3], target: &Body) -> Result<Vec<usize>> {
+/// `original` extended past some of its edges, first meets, each with points along the edges
+/// where it does ([`solidcore_ops::stop::faces_met_first`]): those the kept extension lies
+/// before, not a side it runs along or a far side it runs on past; a sheet that ends inside the
+/// extension too. `inside` are points inside the original's faces. None where the target is a
+/// mesh body, lies apart from the extension, or is met from in front nowhere.
+pub(crate) fn faces_met_first(long: &Body, original: &Body, inside: &[Vec3], target: &Body) -> Result<Vec<(usize, Vec<Vec3>)>> {
     const NAME: &str = "the faces of the body the extension first meets";
     let _span = solidcraft_profile::span("kernel", "faces_met_first");
     if target.is_mesh() || crate::apart(long, target)? {
@@ -224,7 +224,8 @@ pub(crate) fn faces_met_first(long: &Body, original: &Body, inside: &[Vec3], tar
     let (form, before, tool) =
         (long.ops_body().ok_or_else(no_form)?, original.ops_body().ok_or_else(no_form)?, target.ops_body().ok_or_else(no_form)?);
     let inside: Vec<[f64; 3]> = inside.iter().map(|p| [p.x, p.y, p.z]).collect();
-    stopped(NAME, || solidcore_ops::stop::faces_met_first(&form.0, &form.1, &before.0, &inside, &tool.0, &tool.1))
+    let met = stopped(NAME, || solidcore_ops::stop::faces_met_first(&form.0, &form.1, &before.0, &inside, &tool.0, &tool.1))?;
+    Ok(met.into_iter().map(|m| (m.face, m.points.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect())).collect())
 }
 
 /// What an extrude To Next found ([`extrude_to_next`]). Bodies are named by their position in

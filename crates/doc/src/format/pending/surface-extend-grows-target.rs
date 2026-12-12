@@ -5,3 +5,7 @@
 //! The last release opens a design that has it with the newer-file warning and builds the
 //! extension without growing the target, because its typed reading leaves the field out; saving
 //! there keeps the field, as `newer_file` does.
+//!
+//! Not a format change, but a change of what designs build: an unflagged `up_to: {body}` that was
+//! refused because part of the extension never met the body (the body smaller than the
+//! extension) now builds, stopping on the surfaces of the faces it meets first, extended.
