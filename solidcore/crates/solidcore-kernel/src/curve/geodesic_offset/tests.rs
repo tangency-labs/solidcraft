@@ -1,7 +1,8 @@
 //! Geodesic offsets against closed forms: a line on a plane (a parallel line), a circle round a
 //! cylinder (the circles above and below it), the equator of a sphere (the latitudes `d / R`
 //! from it); the parameter box left; the inputs refused. One geodesic from a point (a helix, a ruling
-//! stopped at the box) and one station's end with its carried tangent.
+//! stopped at the box, one along its side) and one station's end with its carried tangent; an
+//! offset whose ends lie on the box's sides.
 
 use super::*;
 use crate::math::det;
@@ -612,4 +613,66 @@ fn a_sliver_of_a_huge_length_still_stops_at_the_side() {
     assert!((ivl.max() - 1e-6).abs() <= 1e-8, "{ivl:?}");
     let end = g.curve.evaluate_point(&k, ivl.max()).unwrap();
     assert!(end.distance(Vec3::new(5.0, 0.0, 10.0)) <= 1e-8, "{end:?}");
+}
+
+/// A line across the plate's whole height (y 0 to 10), tilted a millionth of its height off
+/// square: offset 3 to either side it is the parallel line, its ends on the plate's sides. At
+/// one end the geodesic square to the line runs out across the side at a slope of 1e-7, 3e-7 out
+/// by its end: within the box's tolerance, so the offset's geodesic is not stopped there (only a
+/// geodesic from a point stops at the box, [`geodesic_from`]).
+#[test]
+fn an_offset_whose_ends_lie_on_the_box_sides_is_not_stopped_there() {
+    let mut k = Kernel::default();
+    let b = create_plane(&mut k, Point3::ZERO, 20.0, 10.0).unwrap();
+    let (s, dom) = face_of(&b, |_, _| true);
+    let tilt = 1e-6;
+    let line = through(5, |t| Vec3::new(8.0 + tilt * t, 10.0 * t, 0.0));
+    for side in [Side::Left, Side::Right] {
+        let o = geodesic_offset(
+            &k,
+            &s,
+            &dom,
+            &line,
+            &line.natural_interval(),
+            3.0,
+            side,
+            1e-6,
+        )
+        .unwrap_or_else(|e| panic!("{side:?}: {e:?}"));
+        let pts = along(&k, &o.curve);
+        for p in &pts {
+            assert!(((p.x - 8.0).abs() - 3.0).abs() <= 1e-5, "{side:?}: {p:?}");
+        }
+        assert!(
+            pts[0].y.abs() <= 1e-6 && (pts[200].y - 10.0).abs() <= 1e-6,
+            "{side:?}: {pts:?}"
+        );
+    }
+}
+
+/// From the wall's bottom edge (z = 0, a side of its box) along the circle there, tilted down
+/// 1e-10: 8e-10 out by its end, within the settling (1e-8), so it runs along the side, all its 8
+/// along the bottom circle; it is not refused as leaving the box at its start.
+#[test]
+fn a_geodesic_along_a_side_of_the_box_runs_its_length() {
+    let mut k = Kernel::default();
+    let (s, dom) = wall(&mut k);
+    let g = geodesic_from(
+        &k,
+        &s,
+        &dom,
+        Vec3::new(5.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, -1e-10),
+        8.0,
+        1e-7,
+    )
+    .unwrap();
+    let ivl = g.curve.natural_interval();
+    assert!((ivl.max() - 8.0).abs() <= 1e-12, "{ivl:?}");
+    for i in 0..=64 {
+        let at = 8.0 * f64::from(i) / 64.0;
+        let p = g.curve.evaluate_point(&k, at).unwrap();
+        let want = Vec3::new(5.0 * det::cos(at / 5.0), 5.0 * det::sin(at / 5.0), 0.0);
+        assert!(p.distance(want) <= 1e-6, "{at}: {p:?} vs {want:?}");
+    }
 }
