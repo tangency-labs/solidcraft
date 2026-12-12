@@ -282,6 +282,10 @@ pub enum FilletRefusal {
         "intermittent lengths are built where two faces meet along one stretch for now; these faces meet along {joints} stretches: weld each stretch on its own"
     )]
     RowOnSeveralJoints { joints: usize },
+    /// Every edge of the weld opens past [`MAX_TUBE_FILLET_DEGREES`] all along: no fillet weld runs
+    /// there (#24180 W20).
+    #[error("every picked edge opens past 135°, where a fillet weld ends: this joint needs a groove weld there (AWS D1.1:2025 Table 10.6 detail A)")]
+    PastFilletAngle,
     #[error(transparent)]
     Profile(#[from] profiles::ProfileRefused),
     #[error(transparent)]
@@ -403,6 +407,9 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
         }
     };
     let within = tube_stops(weld.part, &runs, &angles, sagitta, &spans, &mut notices)?;
+    if only_past_fillet_angle(&within, &angles, &spans) {
+        return Err(FilletRefusal::PastFilletAngle);
+    }
     let body = bead::weld(weld.part, &runs, sagitta, &spans, &within, weld.ends)?;
     Ok(Fillet { body, notices, start })
 }
@@ -434,6 +441,18 @@ fn tell_stop(joint: usize, stop: BeadStop, notices: &mut Vec<FilletNotice>) {
     if !seen {
         notices.push(told);
     }
+}
+
+/// Whether none of the weld lies where a fillet runs: every run a tube on a tube opening past
+/// [`MAX_TUBE_FILLET_DEGREES`], and none of the stretches [`tube_stops`] gave it (`within`) meets
+/// the weld's `spans` (none: the whole edge). Built, the bead would hold nothing.
+// ponytail: a run cut short by a leg off its face as well counts as past the angle here; tell
+// the two apart if a weld is found that only the leg stops.
+fn only_past_fillet_angle(within: &[Option<Vec<[f64; 2]>>], angles: &[JointAngle], spans: &[[f64; 2]]) -> bool {
+    let meets = |&[from, to]: &[f64; 2]| spans.is_empty() || spans.iter().any(|&[a, b]| a < to && from < b);
+    !within.is_empty()
+        && angles.iter().all(|a| a.range[1].to_degrees() > MAX_TUBE_FILLET_DEGREES + ANGLE_SLACK)
+        && within.iter().all(|w| w.as_ref().is_some_and(|stretches| !stretches.iter().any(meets)))
 }
 
 /// How near two stops' angles are told as one ([`tube_stops`]): the stops of a symmetric
@@ -1429,6 +1448,46 @@ mod tests {
             kept += stretches.as_ref().map_or(1, Vec::len);
         }
         assert!(kept > 0, "{within:?}");
+    }
+
+    /// A fillet weld none of which lies within the 135 a fillet runs to (AWS D1.1:2025 Table
+    /// A.1): on [`branch_on_main`]'s branch of the main's diameter, an edge of the joint that
+    /// opens past 135 towards where the tubes touch, picked by itself, its span only on the part
+    /// past 135. No fillet weld runs there: refused, naming the groove weld it needs (Table 10.6
+    /// detail A), not built with nothing in it (#24180 W20).
+    #[test]
+    fn a_fillet_weld_only_past_135_degrees_is_refused_naming_a_groove_weld() {
+        let (part, [p, q]) = branch_on_main(20.0, Vec3::new(1.0, 0.0, 0.0));
+        let reach = profiles::zone_tolerance().unwrap();
+        let (f, g) = (part.face_within(p.into(), reach).unwrap().unwrap(), part.face_within(q.into(), reach).unwrap().unwrap());
+        let lines = part.edge_polylines(1e-3).unwrap();
+        let mut refused = 0;
+        for edge in shared_edges(&part, f, g) {
+            let run = Run { edge, faces: Some([f, g]), size: Size::Throat(1.5) };
+            let angle = bead::angle(&part, edge, run.faces).unwrap();
+            let range = run_range(&part, &run, angle);
+            let a = JointAngle { angle, range, joint: 1, tee: false, beta: tube_beta(&part, f, &part, g) };
+            let within = tube_stops(&part, &[run], &[a], 0.0, &[], &mut Vec::new()).unwrap();
+            // the edge's one stretch within 135, and the weld's span on the rest of it
+            let Some(Some([[from, to]])) = within.first().map(|w| w.as_deref().and_then(|w| <&[[f64; 2]; 1]>::try_from(w).ok().copied())) else {
+                continue;
+            };
+            let span = if from > 0.2 {
+                [0.0, from / 2.0]
+            } else if to < 0.8 {
+                [(to + 1.0) / 2.0, 1.0]
+            } else {
+                continue;
+            };
+            let at = lines[edge][lines[edge].len() / 2];
+            let mut w = weld(&part, vec![FilletPick::Edge([at.x, at.y, at.z])], FilletSize::Throat(1.5), FilletFace::Flat);
+            w.spans = vec![span];
+            let e = fillet_weld(&w).unwrap_err();
+            assert!(matches!(e, FilletRefusal::PastFilletAngle), "edge {edge} {range:?} {from}..{to}, span {span:?}: {e}");
+            assert!(e.to_string().contains("groove weld"), "{e}");
+            refused += 1;
+        }
+        assert!(refused > 0, "no edge has a part past 135 to span");
     }
 
     /// [`a_fillet_weld_round_a_branch_of_the_mains_diameter_stops_at_135_degrees`] built: the bead
