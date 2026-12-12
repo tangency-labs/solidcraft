@@ -5,7 +5,7 @@ use solidcraft_kernel_api::Vec3;
 
 use solidcraft_kernel::api::TessPlan;
 use solidcraft_kernel::services::tess::EvalSurface;
-use solidcraft_viewport_gpu::{GpuError, PackedPlans, SHADER, TessGpu, VERTEX_STRIDE, open_headless};
+use solidcraft_viewport_gpu::{GpuError, PackedPlans, SHADER, TessGpu, VERTEX_STRIDE};
 
 /// The adapter policy this crate's GPU tests run under: the host's, from its environment.
 pub(crate) fn policy() -> solidcraft_viewport_gpu::select::Policy {
@@ -28,7 +28,7 @@ fn gpu_form(plan: &GeomPlan) -> TessPlan {
 /// (as D3D12's FXC once did), not a missing GPU. `SOLIDCRAFT_REQUIRE_GPU=1` (the Windows CI job,
 /// on the WARP software adapter) fails without an adapter too.
 fn gpu() -> Option<TessGpu> {
-    match TessGpu::headless(crate::tests::policy()) {
+    match shared_device().and_then(|(adapter, device, queue)| TessGpu::new(adapter.get_info().name, device, queue)) {
         Ok(g) => {
             eprintln!("GPU: {}", g.adapter_name());
             Some(g)
@@ -40,6 +40,65 @@ fn gpu() -> Option<TessGpu> {
             None
         }
     }
+}
+
+/// The device this module's tests share, opened by the first test that asks while none is open.
+/// It closes when the last test thread that asked for it ends.
+///
+/// With a device each, every test closed one as it ended. NVIDIA's Linux driver deadlocks when
+/// one thread ends while another closes a Vulkan device, and libtest ends a thread with every
+/// test, so the test run froze now and then. `solidcraft-viewport-gpu`'s own tests share their
+/// device for the same reason (#10232).
+fn shared_device() -> Result<Opened, GpuError> {
+    shared().map(|opened| (*opened).clone())
+}
+
+/// An adapter, device and queue, as [`solidcraft_viewport_gpu::open_headless`] hands them out.
+type Opened = (wgpu::Adapter, wgpu::Device, wgpu::Queue);
+
+/// [`shared_device`]'s device as its sharers hold it: one allocation for each open device.
+fn shared() -> Result<std::sync::Arc<Opened>, GpuError> {
+    use std::sync::{Arc, Mutex, PoisonError, Weak};
+    static SHARED: Mutex<Weak<Opened>> = Mutex::new(Weak::new());
+    thread_local! {
+        /// The shared device this thread asked for, held until the thread ends.
+        static HELD: std::cell::RefCell<Option<Arc<Opened>>> = const { std::cell::RefCell::new(None) };
+    }
+    // Held while a device opens, so tests that start together open one device, not one each.
+    let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+    let opened = match shared.upgrade() {
+        Some(opened) => opened,
+        None => {
+            let opened = Arc::new(solidcraft_viewport_gpu::open_headless(crate::tests::policy())?);
+            *shared = Arc::downgrade(&opened);
+            opened
+        }
+    };
+    drop(shared);
+    // The last thread to end closes the device from `HELD`'s destructor, and closing it takes
+    // wgpu's snatch lock, which a debug build records in a thread-local of wgpu's. A poll uses
+    // that thread-local before `HELD`, so it outlives `HELD` (thread-locals are destroyed in the
+    // reverse order of their first use).
+    let _ = opened.1.poll(wgpu::PollType::Poll);
+    HELD.with(|held| *held.borrow_mut() = Some(opened.clone()));
+    Ok(opened)
+}
+
+/// A test that asks twice gets one device, not a second one: its first device stays open, and
+/// no test closes a device while another runs (#31228). The allocations are compared, not the
+/// devices: wgpu compares a device by an id that the first device of every instance shares.
+#[test]
+fn a_test_thread_gets_the_same_shared_device_each_time_it_asks() {
+    let first = match shared() {
+        Ok(opened) => opened,
+        Err(e) => {
+            assert!(std::env::var_os("SOLIDCRAFT_REQUIRE_GPU").is_none(), "a GPU is required here: {e}");
+            eprintln!("skipping: {e}");
+            return;
+        }
+    };
+    let second = ok(shared());
+    assert!(std::sync::Arc::ptr_eq(&first, &second), "a second request opened a second device");
 }
 
 /// Native teardown can fail after the test body returns, so verify a fresh process's exit too.
@@ -199,7 +258,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// mesh), not a panic in the device's uncaptured-error handler; and the device stays usable.
 #[test]
 fn a_pipeline_the_device_rejects_is_an_error_not_a_crash() {
-    let (adapter, device, queue) = match open_headless(crate::tests::policy()) {
+    let (adapter, device, queue) = match shared_device() {
         Ok(d) => d,
         Err(e) => {
             assert!(std::env::var_os("SOLIDCRAFT_REQUIRE_GPU").is_none(), "a GPU is required here: {e}");
