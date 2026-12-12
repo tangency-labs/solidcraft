@@ -75,6 +75,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # Off until Blacksmith's sticky-disk Branch Protection is on for this repository. Without it any
+  # job, a fork PR's `pull_request` job included, can commit a sticky disk under any key (the
+  # action's `commit: false` is only a request made from inside the job, and the job's own code can
+  # make the other one). A release build that mounted such a disk would link whatever compiler
+  # objects it held. So release builds mount no sticky disk and compile from scratch: slower, never
+  # poisoned. Flip to 'true' only once commits are limited to trusted runs.
+  USE_STICKY_RELEASE: 'false'
 
 jobs:
   version:
@@ -150,7 +157,9 @@ jobs:
       # main's entries on Blacksmith, and the store dropped this job's own entries within hours,
       # before the next release. Only pushes to `release` and the nightly on main commit the disk;
       # dry runs from other branches mount a clone and never write back.
+      # Not mounted while USE_STICKY_RELEASE is 'false' (see env above); sccache then starts empty.
       - name: Mount the compiler cache
+        if: env.USE_STICKY_RELEASE == 'true'
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
         continue-on-error: true
         with:
