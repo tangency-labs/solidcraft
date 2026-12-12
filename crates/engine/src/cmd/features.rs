@@ -5907,7 +5907,7 @@ impl Session {
 type BodyFrameEntry = (String, String, u64, Vec<u64>, solidcraft_doc::Mat);
 
 /// Attach a command-level warning to a feature reply without overwriting an evaluator warning.
-fn append_reply_warning(reply: &mut Value, note: &str) {
+pub(super) fn append_reply_warning(reply: &mut Value, note: &str) {
     let Some(obj) = reply.as_object_mut() else { return };
     match obj.get("warning").and_then(Value::as_str) {
         Some(existing) if !existing.is_empty() => {
