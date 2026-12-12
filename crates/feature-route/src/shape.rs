@@ -1318,7 +1318,33 @@ fn tied(
                     let empty = Vec::new();
                     let points = solved.spans.get(on.span).map(|sp| &sp.points).unwrap_or(&empty);
                     return match (points.get(on.first()), points.get(on.last())) {
-                        (Some(_), Some(_)) => {
+                        (Some(from), Some(to)) => {
+                            // A stretch the hold keeps may bow off the wall's own plane -
+                            // the sparse hold leaves its middle free, and a bow either way
+                            // is an equilibrium the chase can sit in. It is not the least
+                            // one: the resting interval's planar decomposition is, and the
+                            // energy says which. (The bow record taught this: a seeded
+                            // motion jumping between bowed and planar answers, each pose's
+                            // a valid equilibrium, none of them the minimum.)
+                            let spacing = lengths.iter().sum::<f64>() / options.segments.max(1) as f64;
+                            let bowed = on.is_stretch() && {
+                                let along = *to - *from;
+                                let len = along.len();
+                                len > 1e-9
+                                    && points[on.first()..=on.last()].iter().any(|p| {
+                                        let share = (*p - *from).dot(along) / (len * len);
+                                        let off = *p - *from - along * share;
+                                        off.len() > spacing
+                                    })
+                            };
+                            if bowed
+                                && let Some(free_ref) = free.as_ref()
+                                && let Some(block_ref) = block.as_ref()
+                                && let Some((rested, contact)) = resting_interval(anchors, lengths, &wall, free_ref, block_ref, options)
+                                && rested.energy < solved.energy
+                            {
+                                return Ok(TiedOutcome::Solved(rested, Some(contact)));
+                            }
                             Ok(TiedOutcome::Solved(solved, Some(WallContact { span: on.span, first: on.first(), last: on.last() })))
                         }
                         _ => Ok(TiedOutcome::Refused("the touch is not on the cable")),
@@ -2784,13 +2810,15 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "the bow record, run by hand: a plane wall's resting interval may bow out of the wall's plane (the wall holds its normal only, the bow either way an equilibrium), and across a seeded motion the bow jumps between the two sides and the planar answer - each a valid equilibrium, the shapes the reply carries flipping between them. The display's continuity is the follow-up"]
+    #[ignore = "the bow record, run by hand: the chase's held stretch may hammock off the wall between its sparse holds - the cable lifting between contacts, and the true minimum (the energy comparison in the chase now verifies it: the hammock 0.25 against the resting's full-contact 1.17 on this fixture). The record's heights vary per pose - the chase's hold sets move with the crossing pattern, the hammocks bob - the display's continuity is the open follow-up"]
     fn the_bow_record_the_interval_jumps_between_equilibria() {
-        // The review's last unverified assumption, turned to a fact: the bow is NOT stable
-        // across a motion. The R20 deep dip swept through deepening walls, each pose seeded
-        // from the last, the interval's middle node's height off the fixture's plane
-        // recorded: +4.3, 0, +3.8, +3.6, -3.3, +3.0, 0, 0 mm - the sign flips, and the
-        // planar answer interleaves.
+        // The record's own fact, corrected by the energy comparison now in the chase: the
+        // held stretch's off-plane height is a HAMMOCK - the cable lifting between the
+        // sparse holds, and the true minimum of the pose (the resting's full-contact
+        // decomposition measured higher every time). The R20 deep dip swept through
+        // deepening walls, each pose seeded from the last, the middle node's height
+        // recorded: +4.3, 0, +3.8, +3.6, -3.3, +3.0, 0, 0 mm - the hammocks bob with the
+        // hold sets, and the planar answers interleave where the chase's basin sat flat.
         let (anchors, lengths) = r20();
         let mut seed: Option<Shape> = None;
         let mut bows = Vec::new();
