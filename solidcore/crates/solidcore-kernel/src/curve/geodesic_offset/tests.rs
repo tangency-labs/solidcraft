@@ -590,3 +590,26 @@ fn the_march_polls_cancellation_and_fuel() {
     k.set_cancel_token(stop);
     assert!(matches!(shoot(&k), Err(SolidError::Cancelled { .. })));
 }
+
+/// The same sliver asked 10^12 long: its first steps are 6.25e10 long, so the length left after
+/// the millionth it runs to the top rounds back to 10^12. The length run is added up, not read
+/// as the length asked less what is left: it still stops at the top, a millionth long.
+#[test]
+fn a_sliver_of_a_huge_length_still_stops_at_the_side() {
+    let mut k = Kernel::default();
+    let (s, dom) = wall(&mut k);
+    let g = geodesic_from(
+        &k,
+        &s,
+        &dom,
+        Vec3::new(5.0, 0.0, 10.0 - 1e-6),
+        Vec3::new(0.0, 0.0, 1.0),
+        1e12,
+        1e-7,
+    )
+    .unwrap();
+    let ivl = g.curve.natural_interval();
+    assert!((ivl.max() - 1e-6).abs() <= 1e-8, "{ivl:?}");
+    let end = g.curve.evaluate_point(&k, ivl.max()).unwrap();
+    assert!(end.distance(Vec3::new(5.0, 0.0, 10.0)) <= 1e-8, "{end:?}");
+}

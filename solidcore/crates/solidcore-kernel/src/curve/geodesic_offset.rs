@@ -281,20 +281,25 @@ pub fn geodesic_from(
         .map_err(|_| invalid("a geodesic's direction with no part along the surface"))?;
     let (a, b) = Shoot::parameter_direction(&d, along)?;
     let start = [uv.x, uv.y, a, b];
-    // the point the geodesic reaches `s` along, settled; and how far short of `s` it stopped
-    // at a side of the box
-    let at = |s: f64| -> Result<(Point3, f64)> {
+    // the point the geodesic reaches `s` along, settled; and the length it ran where it
+    // stopped at a side of the box
+    let at = |s: f64| -> Result<(Point3, Option<f64>)> {
         if s <= 0.0 {
-            return Ok((d.p, 0.0));
+            return Ok((d.p, None));
         }
         let mut steps = FIRST_STEPS;
-        let (end, _, short) = shoot.integrate_over(start, steps, s)?;
-        let mut last = (shoot.derivs(end, (0.0, 0.0))?.p, short);
+        let (end, _, stopped) = shoot.integrate_over(start, steps, s)?;
+        let mut last = (shoot.derivs(end, (0.0, 0.0))?.p, stopped);
         while steps < MAX_STEPS {
             steps *= 2;
-            let (end, (a, b), short) = shoot.integrate_over(start, steps, s)?;
-            let next = (shoot.derivs(end, (-a, -b))?.p, short);
-            if next.0.distance(last.0) <= shoot.settle && (next.1 - last.1).abs() <= shoot.settle {
+            let (end, (a, b), stopped) = shoot.integrate_over(start, steps, s)?;
+            let next = (shoot.derivs(end, (-a, -b))?.p, stopped);
+            let same_stop = match (next.1, last.1) {
+                (None, None) => true,
+                (Some(x), Some(y)) => (x - y).abs() <= shoot.settle,
+                _ => false,
+            };
+            if next.0.distance(last.0) <= shoot.settle && same_stop {
                 return Ok(next);
             }
             last = next;
@@ -309,28 +314,28 @@ pub fn geodesic_from(
     // one cut at the side in a single step): it is run again only twice as far as it got, until
     // it runs at least half the length asked (each run halves the length at least)
     let mut ask = length;
-    let (_, mut short) = at(ask)?;
-    let mut run = ask - short;
+    let mut stopped = at(ask)?.1;
+    let mut run = stopped.unwrap_or(ask);
     for _ in 0..EXIT_HALVINGS {
-        if !(short > 0.0 && run < 0.5 * ask) {
+        if !(stopped.is_some() && run < 0.5 * ask) {
             break;
         }
         ask = 2.0 * run;
-        short = at(ask)?.1;
-        run = ask - short;
+        stopped = at(ask)?.1;
+        run = stopped.unwrap_or(ask);
     }
     // stopped at a side within the settling of its start (a geodesic that ran all its length,
     // however short, did not leave)
     #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
-    if !(run > 0.0) || (short > 0.0 && run <= shoot.settle) {
+    if !(run > 0.0) || (stopped.is_some() && run <= shoot.settle) {
         return Err(invalid(
             "a geodesic leaving the parameter box at its start: it starts on a side moving out across it",
         ));
     }
     // a station short of the side by no more than the settling is on the geodesic to it
     let on = |s: f64| -> Result<Point3> {
-        let (p, short) = at(s)?;
-        if short > shoot.settle {
+        let (p, stopped) = at(s)?;
+        if stopped.is_some_and(|ran| s - ran > shoot.settle) {
             return Err(invalid(
                 "the offset leaves the surface: a geodesic runs out of its parameter box",
             ));
@@ -645,22 +650,24 @@ impl Shoot<'_> {
     /// the classical Runge-Kutta rule, and its parameter direction there; refused where it
     /// leaves the box.
     fn integrate(&self, start: [f64; 4], steps: usize) -> Result<(Point2, (f64, f64))> {
-        let (end, along, short) = self.integrate_over(start, steps, self.distance)?;
-        if short > 0.0 {
+        let (end, along, stopped) = self.integrate_over(start, steps, self.distance)?;
+        if stopped.is_some() {
             return Err(leaves());
         }
         Ok((end, along))
     }
 
     /// [`Shoot::integrate`] for a geodesic of length `distance`, stopped where it leaves the box
-    /// across a side that is not a periodic seam: its end there, its direction, and how much of
-    /// `distance` is left (0 where it ran all of it).
+    /// across a side that is not a periodic seam: its end there, its direction, and the length
+    /// it ran where it stopped there (`None` where it ran all of `distance`). The length run is
+    /// added up step by step, not read as `distance` less what is left: a short run of a long
+    /// length would round away.
     fn integrate_over(
         &self,
         start: [f64; 4],
         steps: usize,
         distance: f64,
-    ) -> Result<(Point2, (f64, f64), f64)> {
+    ) -> Result<(Point2, (f64, f64), Option<f64>)> {
         #[allow(clippy::cast_precision_loss)] // at most MAX_STEPS
         let h = distance / steps as f64;
         let add = |s: [f64; 4], r: [f64; 4], f: f64| {
@@ -699,6 +706,7 @@ impl Shoot<'_> {
         // step ends a rounding's width short of a knot and reads the span behind it.
         let mut s = start;
         let mut left = distance;
+        let mut ran = 0.0;
         let most = steps.saturating_mul(MAX_CUTS);
         for _ in 0..most {
             #[allow(clippy::neg_cmp_op_on_partial_ord)] // stops on NaN too
@@ -712,7 +720,7 @@ impl Shoot<'_> {
             if self.leaving(s) {
                 let [u, v, a, b] = s;
                 let end = self.inside(Point2::new(u, v)).ok_or_else(leaves)?;
-                return Ok((end, (a, b), left));
+                return Ok((end, (a, b), Some(ran)));
             }
             let hh = h.min(left);
             // a step one of whose stages runs out of the box is cut where the state's own
@@ -750,18 +758,20 @@ impl Shoot<'_> {
                     *x = at;
                 }
                 left -= cut;
+                ran += cut;
             } else if out {
                 return Err(leaves());
             } else {
                 s = next;
                 left -= hh;
+                ran += hh;
             }
         }
         if left > CUT_MARGIN * h {
             if self.leaving(s) {
                 let [u, v, a, b] = s;
                 let end = self.inside(Point2::new(u, v)).ok_or_else(leaves)?;
-                return Ok((end, (a, b), left));
+                return Ok((end, (a, b), Some(ran)));
             }
             s = step(s, left)?.ok_or_else(leaves)?;
         }
@@ -769,7 +779,7 @@ impl Shoot<'_> {
         Ok((
             self.inside(Point2::new(u, v)).ok_or_else(leaves)?,
             (a, b),
-            0.0,
+            None,
         ))
     }
 
