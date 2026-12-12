@@ -325,22 +325,7 @@ pub fn cyl_tangent(radial: Vec3, side: Vec3, angle: f64) -> Vec3 {
 /// spelled out, the disallowed method's own form.
 pub fn angle_on(radial: Vec3, side: Vec3, origin: Vec3, point: Vec3) -> f64 {
     let d = point - origin;
-    let (x, y) = (d.dot(radial), d.dot(side));
-    if x > 0.0 {
-        (y / x).det_atan()
-    } else if x < 0.0 {
-        if y >= 0.0 {
-            (y / x).det_atan() + std::f64::consts::PI
-        } else {
-            (y / x).det_atan() - std::f64::consts::PI
-        }
-    } else if y > 0.0 {
-        std::f64::consts::FRAC_PI_2
-    } else if y < 0.0 {
-        -std::f64::consts::FRAC_PI_2
-    } else {
-        0.0
-    }
+    crate::det::atan2(d.dot(side), d.dot(radial))
 }
 
 /// A direction's share along `normal`: its component towards the wall's own side.
