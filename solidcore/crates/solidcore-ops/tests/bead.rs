@@ -1573,6 +1573,36 @@ fn a_hole_past_a_split_of_the_toe_s_face_is_told() {
     );
 }
 
+/// A toe landing inside a hole of the piece past a split of its face (#29090 review): the tee's
+/// base top split at x = 42 ([`split_at_42`]), a hole through the next piece at x from 38 to 41
+/// and y from 45 to 55, so the toe at legs 6 (x = 39) runs through it. The station toe check and
+/// the strip leave that piece's holes out as they do the joint face's: the bead is built over the
+/// hole, and the hole is told.
+#[test]
+fn a_toe_inside_a_hole_past_a_split_of_its_face_builds_over_it() {
+    use solidcore_ops::bead::{holes_under, HoleUnder};
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let hole = make_box([38.0, 45.0, -1.0], [3.0, 10.0, 12.0]).unwrap();
+    let holed = boolean(tee(0.0), hole, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let t = split_at_42(holed);
+    let (edge, order) = record_edge_at(&t, [45.0, 50.0, 10.0]);
+    let run = Run {
+        edge,
+        faces: None,
+        size: Size::Legs([LEG, LEG]),
+    };
+    let bead = weld_body(&t, &order, &[run], 0.0, &[], [End::Square; 2])
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let v = bead.volume(1e-12).unwrap();
+    assert!((v - LEG * LEG / 2.0 * LENGTH).abs() <= 1e-5, "{v}");
+    assert_eq!(
+        holes_under(&[(&t, &order)], &[Placed::Run { part: 0, run }], 0.0, &[]).unwrap(),
+        [HoleUnder { joint: 0, part: 0 }]
+    );
+}
+
 /// Parts with no hole (no face of more than one loop) answer [`holes_under`] at once, without
 /// finding their joints, which every fillet weld would pay for (#24180 W19 item 2): the web's
 /// side and the base's bottom, which don't meet, answer none, where building the weld refuses;

@@ -363,12 +363,14 @@ pub fn reach_box(points: &[Point3], grow: f64) -> crate::geom::extent3d::Extent3
 }
 
 /// Whether the point `p` lies on one of `faces` of `target`, boundary included: dropped onto
-/// each face's surface, within that face's tolerance of it, and classified on the face
-/// ([`face_holds`]). `target` is left as it came in.
+/// each face's surface, within that face's tolerance of it, and classified on the face with its
+/// holes left out ([`face_holds_except`], [`hole_loops`]), as the face a toe starts on is read: a
+/// toe over a hole of a face it runs on onto past a split is on that face (#24180 W19 item 2).
+/// `target` is left as it came in.
 ///
 /// # Errors
 ///
-/// Those of the drop, the evaluation and the classification.
+/// Those of the drop, the evaluation, the holes' reading and the classification.
 pub fn held_on_any(k: &Kernel, target: &mut Brep, faces: &[FaceId], p: Point3) -> Result<bool> {
     for &g in faces {
         let Some(surface) = crate::topology::face::p2::surface(target, g)?.cloned() else {
@@ -381,7 +383,8 @@ pub fn held_on_any(k: &Kernel, target: &mut Brep, faces: &[FaceId], p: Point3) -
         if surface.evaluate_point(k, uv)?.distance(p) > target.face(g)?.tolerance {
             continue;
         }
-        if face_holds(k, target, g, uv)? {
+        let holes = hole_loops(k, target, g)?;
+        if face_holds_except(k, target, g, uv, &holes)? {
             return Ok(true);
         }
     }
