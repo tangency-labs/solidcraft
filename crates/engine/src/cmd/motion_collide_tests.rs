@@ -45,7 +45,8 @@ fn same(bodies: &[Body], ids: &[u64]) -> (usize, usize) {
     OLD_MESHED.with(|c| c.set(0));
     MESHED.with(|c| c.set(0));
     let old = old_collide(&tagged);
-    let new = collide_set(&tagged);
+    let (new, unchecked) = collide_set(&tagged);
+    assert!(unchecked.is_empty(), "every cube tessellates and is checked whole: {unchecked:?}");
     assert_eq!(old.len(), new.len());
     for (o, n) in old.iter().zip(&new) {
         assert_eq!((o.0, o.1, o.2.to_bits()), (n.0, n.1, n.2.to_bits()));
