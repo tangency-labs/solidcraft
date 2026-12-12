@@ -10034,6 +10034,18 @@ fn sketch_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
     let square = [("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [90, 90]}))];
     // Each was refused: "radius must be positive", "`width` must be positive", "`height` ...".
     drawn(&[], "sketch.circle.center", json!({"center": [0, 0], "radius": "1 - w"}));
+    // A bare area beside one is in square inches, as the radius's parameter reads it:
+    // sqrt(0.04 in² + 1 in²) - 0.5 in is 13.2 mm, where 1 mm² gave -7.5 mm and a refusal.
+    let s = drawn(&[], "sketch.circle.center", json!({"center": [0, 0], "radius": "sqrt(w*w + 1) - 0.5"}));
+    let radius = (1.04f64.sqrt() - 0.5) * 25.4;
+    let id = s.doc.features.last().map(|f| f.id).expect("the sketch");
+    let state = s.model.state();
+    let curves = &state.sketch(id).expect("evaluated").sketch.curves;
+    assert!(
+        curves.iter().any(|c| matches!(c.kind, CurveKind::Circle { r, .. } if (r - radius).abs() < 1e-6)),
+        "{:?}",
+        curves.iter().map(|c| c.kind.clone()).collect::<Vec<_>>()
+    );
     drawn(&[], "sketch.slot.center_point", json!({"center": [0, 0], "end": [90, 0], "width": "1 - w"}));
     drawn(&[], "sketch.text", json!({"text": "I", "at": [0, 0], "height": "1 - w"}));
     drawn(&[], "sketch.rectangle.rounded", json!({"p0": [0, 0], "p1": [90, 90], "radius": "1 - w"}));
