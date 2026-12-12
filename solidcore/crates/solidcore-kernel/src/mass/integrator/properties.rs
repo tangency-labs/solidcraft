@@ -3743,7 +3743,15 @@ fn estimate(
     )?;
     valid_api_number(properties.mass)?;
     valid_api_number(properties.volume)?;
-    if properties.mass < EFF_ZERO || properties.volume < EFF_ZERO {
+    // The floor under which a mass or volume counts as nonpositive scales with the body below
+    // a millimetre: the cube of its box's diagonal, capped at 1 mm³, times `EFF_ZERO`. A true
+    // solid smaller than a millimetre has a volume far under 1e-12 mm³ (the tip a block leaves
+    // of a cone, 0.00002 mm high: 4.7e-15 mm³, #29866) and is measured; a body of a millimetre
+    // or more keeps the absolute floor, and an inverted or empty one is still refused.
+    let size = bbox.size();
+    let diagonal_sq = size.x * size.x + size.y * size.y + size.z * size.z;
+    let floor = EFF_ZERO * (diagonal_sq * diagonal_sq.sqrt()).min(1.0);
+    if !(properties.mass >= floor && properties.volume >= floor && properties.volume > 0.0) {
         return Err(SolidError::invalid_input(OP, "nonpositive mass or volume"));
     }
     // [4] = static moment S about the midpoint; [7] = moments of inertia
@@ -4623,6 +4631,45 @@ mod tests {
         assert!(near(p.inertia.x, shifted, 1e-6), "{p:?}");
         assert!(near(p.inertia.y, shifted, 1e-6), "{p:?}");
         assert!(near(p.inertia.z, along, 1e-6), "{p:?}");
+    }
+
+    /// #29866: a solid far smaller than a millimetre is measured, not refused as having no
+    /// volume: a cylinder of radius 0.000015 and height 0.00002 (the size of the tip a block
+    /// leaves of a cone) has volume `pi r^2 h` = 1.4e-14, under the 1e-12 a body of a
+    /// millimetre or more must have, at the origin and 0.3 away from it. Its lengths are exact
+    /// to a few rounding units of 0.3 (6e-17, 4e-12 of the radius), so 1e-7 of the volume
+    /// holds with room beside the 1e-8 asked for.
+    #[test]
+    fn a_solid_smaller_than_a_micrometre_is_measured() {
+        let (r, h) = (0.000_015, 0.000_02);
+        for base in [Point3::new(0.0, 0.0, 0.0), Point3::new(0.3, 0.2, 0.19998)] {
+            let mut k = Kernel::default();
+            let mut b =
+                crate::primitive::api_primitives::create_cylinder(&mut k, base, r, h).unwrap();
+            let store = no_attributes();
+            let attrs = PropertyAttributes {
+                store: &store,
+                key_of: &|_| ObjectKey(0),
+            };
+            let c = brep_mass_properties_estimated(
+                &k,
+                &mut b,
+                1e-8,
+                &MassPropertyRequest::centroidal(),
+                &attrs,
+            )
+            .unwrap_or_else(|e| panic!("{base:?}: {e}"));
+            let volume = PI * r * r * h;
+            assert!(
+                (c.volume - volume).abs() <= 1e-7 * volume,
+                "{base:?}: {c:?}"
+            );
+            let centre = base + Vec3::new(0.0, 0.0, h / 2.0);
+            assert!(
+                (c.centroid - centre).length() <= 1e-6 * r,
+                "{base:?}: {c:?}"
+            );
+        }
     }
 
     /// #27205: a body far from the origin holding a curve of a kind with no transform is not

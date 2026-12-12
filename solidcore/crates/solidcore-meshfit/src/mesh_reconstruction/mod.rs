@@ -43,7 +43,7 @@ impl TriMesh {
     /// Signed source volume about a source point, avoiding cancellation from world translation.
     fn volume(&self) -> f64 {
         let origin = self.positions.first().copied().unwrap_or(Vec3::ZERO);
-        let mut volume = solidcore_kernel::mesh_reduce::volume::Volume::new(origin);
+        let mut volume = solidcore_faceted::mesh_reduce::volume::Volume::new(origin);
         for &[a, b, c] in &self.triangles {
             if let (Some(a), Some(b), Some(c)) = (
                 self.positions.get(a as usize),
