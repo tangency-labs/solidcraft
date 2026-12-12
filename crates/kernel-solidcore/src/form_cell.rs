@@ -131,10 +131,14 @@ impl<T, R> FormCell<T, R> {
     /// Lets the kept form go. A caller that holds it keeps it until it is done; one being made
     /// now goes to its caller and is not kept ([`FormCell::keep`]).
     pub(crate) fn release(&self) {
-        self.releases.fetch_add(1, Ordering::AcqRel);
         // Taken under the lock, dropped after it: freeing a large form holds nobody up.
-        let form = self.slot().take();
-        drop(form);
+        drop(self.take());
+    }
+
+    /// [`FormCell::release`], for a caller that frees the form itself.
+    pub(crate) fn take(&self) -> Option<Arc<T>> {
+        self.releases.fetch_add(1, Ordering::AcqRel);
+        self.slot().take()
     }
 
     /// The cell of a record the kernel refused for `why`.
