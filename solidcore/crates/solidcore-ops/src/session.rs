@@ -520,6 +520,44 @@ thread_local! {
     /// The last kernel error the call running on this thread typed into an [`Error`] ([`noted`]):
     /// its kind's code, its operation, its class, and the name of the variant it became.
     static NOTED: Cell<Option<(u16, &'static str, ErrorClass, &'static str)>> = const { Cell::new(None) };
+    /// The kernel's own statement of a kernel error the call running on this thread typed into
+    /// a bare status ([`keep_words`]), with that error's kind's code and operation.
+    static WORDS: std::cell::RefCell<Option<(u16, &'static str, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Keeps the kernel's own statement of `e` for the call running on this thread, where the call
+/// types `e` itself (into a bare status, [`Error::is_generic_kernel_failure`]) and answers with
+/// it as its refusal: such a refusal never reaches the session as the kernel's error, so its
+/// words would be lost ([`take_failure_detail`], solidcraft#29646). They become the call's
+/// failure detail only if the call refuses with a bare status noted from `e` ([`noted`]): a call
+/// that recovers and refuses with something else, or types another kernel error last, leaves
+/// none. Outside a call it does nothing.
+pub(crate) fn keep_words(e: &SolidError) {
+    if in_call() {
+        // (a thread being torn down keeps nothing)
+        let _ =
+            WORDS.try_with(|w| w.replace(Some((e.kind().code(), e.operation(), e.to_string()))));
+    }
+}
+
+/// The words [`keep_words`] kept, for a call that refused with `failed`: only where `failed` is a
+/// bare status and the last kernel error the call noted ([`noted`]) is the one the words are of,
+/// typed into that status.
+fn kept_words(
+    failed: Option<&Error>,
+    noted: Note,
+    words: Option<(u16, &'static str, String)>,
+) -> Option<String> {
+    let (Some(e), Some((kind, operation, _, typed)), Some((of_kind, of_operation, words))) =
+        (failed, noted, words)
+    else {
+        return None;
+    };
+    (e.is_generic_kernel_failure()
+        && typed == e.name()
+        && kind == of_kind
+        && operation == of_operation)
+        .then_some(words)
 }
 
 /// `r`, the kernel's error `e` as ops types it, noted for the call running on this thread: when
@@ -822,8 +860,9 @@ fn run_with<T: Answer>(
     // the operands as they come in, for a call that consumes them, when someone will read them
     let snapshot = (before && hook.is_some()).then(|| written(&k, inputs));
     STOPPED.with(|d| d.set(None));
-    // a kernel error an earlier call typed is not this call's
+    // a kernel error an earlier call typed is not this call's, nor its words
     NOTED.with(|n| n.set(None));
+    WORDS.with(|w| w.replace(None));
     // this thread collects profiles: the call's alone (earlier calls on this kernel left
     // records in it, dropped here)
     #[cfg(feature = "profile")]
@@ -864,6 +903,7 @@ fn run_with<T: Answer>(
         .map_or_else(|| tank.as_ref().and_then(CancelToken::out_of_fuel), |e| e.0);
     TANK.with(|t| t.replace(None));
     let noted = NOTED.with(Cell::take);
+    let words = WORDS.with(std::cell::RefCell::take);
     let mut kernel_code = None;
     let (r, fit) = match caught {
         // Cancelled during the call: no result, even one the kernel finished first, and a
@@ -914,6 +954,13 @@ fn run_with<T: Answer>(
         Ok(v) => v.refusal(),
         Err(e) => Some(e.clone()),
     };
+    // a bare status the call typed from a kernel error itself: the kernel's words it kept, as a
+    // call that failed with the kernel's error leaves them (solidcraft#29646)
+    if kernel_code.is_none() {
+        if let Some(words) = kept_words(failed.as_ref(), noted, words) {
+            DETAIL.with(|d| d.replace(Some(words)));
+        }
+    }
     let why = failed.map(|e| {
         // the kernel's error the call failed with, or the one its refusal is as ops typed it
         let code = kernel_code.unwrap_or_else(|| match noted {
