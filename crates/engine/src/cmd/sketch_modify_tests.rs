@@ -2628,6 +2628,40 @@ fn rotation_turns_a_rounded_square_whole() {
     }
 }
 
+/// A horizontal dimension to the edge of a circle, from a point or from another circle, turns
+/// with what it measures: vertical after a quarter turn, horizontal after a half turn, gone at
+/// any other angle, and nothing moves from where the turn puts it. The circles have radii 5 and 3
+/// and centres 20 apart along x; the point is 30 right of the first centre.
+#[test]
+fn move_rotation_turns_horizontal_dimensions_to_circles() {
+    use solidcraft_sketch::LinearAxis;
+    for (angle, turned) in [(90.0, Some(LinearAxis::Vertical)), (180.0, Some(LinearAxis::Horizontal)), (30.0, None)] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+        run(&mut s, "sketch.circle.center", json!({"center": [20, 12], "radius": 3}));
+        run(&mut s, "sketch.point", json!({"point": [30, 8], "id": "pt"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["c1", "c2"], "type": "horizontal"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["pt", "c1"], "far": ["c1"], "type": "horizontal"}));
+        let out = run(&mut s, "sketch.move", json!({"entities": ["c1", "c2", "pt"], "angle": angle, "center": [0, 0]}));
+        assert_eq!(out["sketch"]["solved"], true, "{angle}: {out}");
+        let after = sketch(&s);
+        let (sin, cos) = f64::to_radians(angle).det_sin_cos();
+        for (id, x, y) in [("c1.center", 0.0, 0.0), ("c2.center", 20.0, 12.0), ("pt", 30.0, 8.0)] {
+            let at = after.resolve_point(id).and_then(|p| after.point(p)).unwrap();
+            assert!(at.dist(Vec2::new(x * cos - y * sin, x * sin + y * cos)) < 1e-6, "{angle}: {id} at {at:?}");
+        }
+        let axes: Vec<LinearAxis> = after
+            .constraints
+            .iter()
+            .filter_map(|c| match c.kind {
+                ConstraintKind::CircleCircleDistance { axis, .. } | ConstraintKind::PointCircleDistance { axis, far: true, .. } => Some(axis),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(axes, turned.map_or(vec![], |axis| vec![axis; 2]), "{angle}");
+    }
+}
+
 /// #4645: rotating a constrained 40 × 10 rectangle turns it at its size. Horizontal and vertical
 /// relations and dimensions swap at odd quarter turns, stay at half turns and go at other angles;
 /// lengths stay. A rotated copy is unconstrained and leaves the original as it was.
