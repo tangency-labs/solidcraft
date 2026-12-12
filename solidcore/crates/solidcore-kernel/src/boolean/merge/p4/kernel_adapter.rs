@@ -293,10 +293,11 @@ pub struct ManifoldKernelAdapter<'a> {
     /// When set, constrain `find_region_of_other_face_with_void` to mated-edge regions and
     /// the operation's kept void/solid side (used on radial-sector recovery paths).
     pub(crate) constrain_mated_regions: bool,
-    /// Set by a difference: a region that cannot take a copied face is looked for again among
-    /// those the face's mated edges share. A union and an intersection leave the failure to the
-    /// radial-sector recovery of their callers.
-    pub(crate) recheck_difference_regions: bool,
+    /// Set by a difference or intersection: a region that cannot take a copied face, or
+    /// that lies on the wrong void/solid side of the operation, is looked for again among
+    /// those the face's mated edges share. A union leaves the failure to the radial-sector
+    /// recovery of its callers.
+    pub(crate) recheck_mated_regions: bool,
     intersector: TopologyIntersector<H>,
     curves: Vec<crate::curve::curve::Curve>,
     extra_curves: Vec<crate::curve::curve::Curve>,
@@ -415,8 +416,8 @@ impl<'keys> ManifoldKernelAdapter<'keys> {
             &mut other.constrain_mated_regions,
         );
         std::mem::swap(
-            &mut self.recheck_difference_regions,
-            &mut other.recheck_difference_regions,
+            &mut self.recheck_mated_regions,
+            &mut other.recheck_mated_regions,
         );
         std::mem::swap(&mut self.intersector, &mut other.intersector);
         std::mem::swap(&mut self.curves, &mut other.curves);
@@ -432,7 +433,7 @@ impl<'keys> ManifoldKernelAdapter<'keys> {
             records: crate::topology::topology::NotifyRecords::new(),
             topology_deleted: false,
             constrain_mated_regions: false,
-            recheck_difference_regions: false,
+            recheck_mated_regions: false,
             keys,
             body_ids: match keys {
                 NotificationKeys::Namespace(n) => {
@@ -1579,11 +1580,11 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
             // the merge cannot get past it (SolidCraft#19326). When a face is placed on the
             // wrong void/solid side of the operation, recheck with clear-angle mated edges
             // and point classification before moving it, so genuine void-space partition faces
-            // stay in void (#30925).
+            // stay in void (#30925, #30927).
             let Some(region) = found else {
                 return Ok(None);
             };
-            if !self.recheck_difference_regions {
+            if !self.recheck_mated_regions {
                 return Ok(found);
             }
             if p1::region_cannot_take_face(
@@ -1603,17 +1604,19 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
                 )?;
                 return Ok(shared.or(found));
             }
-            if let Some(want) = required_void {
-                if let Some(confirmed) = p1::recheck_wrong_void_region(
-                    k,
-                    primary,
-                    other,
-                    faceuse,
-                    &self.merge.intersector,
-                    region,
-                    want,
-                )? {
-                    return Ok(Some(confirmed));
+            if self.merge.intersection_loop_closed != Some(false) {
+                if let Some(want) = required_void {
+                    if let Some(confirmed) = p1::recheck_wrong_void_region(
+                        k,
+                        primary,
+                        other,
+                        faceuse,
+                        &self.merge.intersector,
+                        region,
+                        want,
+                    )? {
+                        return Ok(Some(confirmed));
+                    }
                 }
             }
             return Ok(found);
@@ -1626,6 +1629,9 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
             self.merge.intersector.edges.other_to_primary(),
             required_void,
         )
+    }
+    fn set_intersection_loop_closed(&mut self, closed: bool) {
+        self.merge.intersection_loop_closed = Some(closed);
     }
 
     fn propagate_regions(
