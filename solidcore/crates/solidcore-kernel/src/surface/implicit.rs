@@ -5315,7 +5315,7 @@ mod tests {
             let mid = rho * out * w;
             let x = (b[0] * rho + b[1] * mid / w) / (b[0] + b[1] + b[2]);
             let y = (b[1] * mid / w + b[2] * rho) / (b[0] + b[1] + b[2]);
-            off = off.max((x.hypot(y) - rho).abs());
+            off = off.max((det::hypot(x, y) - rho).abs());
         }
         // far off the cylinder for the rounding of a point at height 1000 (about 1e-12)
         assert!(off > 1e-7, "{off}");
