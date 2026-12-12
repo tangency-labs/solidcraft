@@ -619,7 +619,22 @@ pub(crate) fn intersect(
             // The net's iso curve is on the net exactly. That it is on the cylinder is checked
             // on the curve itself, span by span (`on_cylinder`): a net that is not the
             // definition's construction fails it, and the general intersection runs.
-            let Some(off_radius) = on_cylinder(&iso.curve, o, k_axis, radius)? else {
+            let cubic = normal
+                && net
+                    .gw_nurb()
+                    .is_some_and(|nurb| (if swapped { nurb.p() } else { nurb.q() }) == 3);
+            let off_radius = if cubic {
+                let interval = iso.curve.natural_interval();
+                crate::query::curve_surface_gap::cubic_rail_cylinder_gap(
+                    k,
+                    cylinder,
+                    &iso.curve,
+                    [interval.min(), interval.max()],
+                )?
+            } else {
+                on_cylinder(&iso.curve, o, k_axis, radius)?
+            };
+            let Some(off_radius) = off_radius else {
                 return Ok(None);
             };
             let rounding = 64.0 * f64::EPSILON * (reach + h_hi.abs().max(h_lo.abs()));

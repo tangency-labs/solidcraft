@@ -17,6 +17,7 @@ use crate::surface::procedural_sweep::section_order::{
     cap_axial_motion, cap_box_parameters, cap_disk_parameters, cap_slab, parallel_cylinder_band,
     plane_clears_thread, screw_meridian, slab_cylinder_band, unit_screw_axis, Affine, Band, Flank,
 };
+use crate::surface::procedural_sweep::ScrewAxialLift;
 use crate::surface::procedural_sweep::{
     screw_offset::ScrewOffsetSection, ProceduralSweep, ScrewMotion,
 };
@@ -146,18 +147,55 @@ pub(crate) fn prepare_offset(
     let Some(axis) = common.screw().map(ScrewMotion::axis) else {
         return Ok(None);
     };
-    let mut replacements = sources
-        .into_iter()
-        .map(|(id, definition, signed)| {
-            let fitted = crate::sweep::screw::offset_screw_support(
-                k,
-                definition,
-                signed,
-                body.tolerance() * 0.5,
-            )?;
-            Ok((id, fitted))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    // Restrict the compact representation to flanks adjoining a slanted cylinder.
+    // The usual axis-aligned thread keeps the same stored result net.
+    let mut flank_edges = BTreeSet::new();
+    for (face, _, _) in &sources {
+        flank_edges.extend(face_edges(body, *face)?);
+    }
+    let mut lift = ScrewAxialLift::Quadratic;
+    for &face in &all {
+        let Some(surface) = body.face(face)?.surface.as_ref() else {
+            return Ok(None);
+        };
+        let SurfaceKind::Cone(cone) = surface.kind() else {
+            continue;
+        };
+        if cone.is_cylinder()
+            && cone.canonical().origin.z_axis().cross(axis) != Vec3::ZERO
+            && face_edges(body, face)?
+                .iter()
+                .any(|edge| flank_edges.contains(edge))
+        {
+            lift = ScrewAxialLift::Cubic;
+            break;
+        }
+    }
+    let fit_flanks = |lift| {
+        sources
+            .iter()
+            .map(|&(id, definition, signed)| {
+                let fitted = crate::sweep::screw::offset_screw_support_with_lift(
+                    k,
+                    definition,
+                    signed,
+                    body.tolerance() * 0.5,
+                    lift,
+                )?;
+                Ok((id, fitted))
+            })
+            .collect::<Result<Vec<_>>>()
+    };
+    let mut replacements = match fit_flanks(lift) {
+        Err(err)
+            if lift == ScrewAxialLift::Cubic
+                && !err.is_unported_or_cancelled()
+                && !err.is_defect() =>
+        {
+            fit_flanks(ScrewAxialLift::Quadratic)?
+        }
+        fitted => fitted?,
+    };
     for id in supports {
         let Some(surface) = body.face(id)?.surface.as_ref() else {
             return Ok(None);
