@@ -5119,6 +5119,336 @@ fn pattern_and_mirror_of_a_combine_combine_the_copied_tools() {
     }
 }
 
+/// A 40 x 40 x 5 plate (8000 mm³, body Plate, feature PlateBox), a new-body peg (body Peg, feature
+/// PegCyl) and a Combine PegCut of the plate with the peg. For a cut or an intersect the peg is r 5,
+/// 20 tall through the plate (125 pi of it inside, 500 pi in all); for a join it is r 5, 10 tall
+/// standing on the plate (250 pi).
+fn combined_plate(keep_tools: bool, operation: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "body_name": "Plate", "name": "PlateBox"}));
+    let (z, height) = if operation == "join" { (5, 10) } else { (-5, 20) };
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 5, "height": height, "base": [20, 20, z], "operation": "new_body", "body_name": "Peg", "name": "PegCyl"}),
+    );
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Peg"], "operation": operation, "keep_tools": keep_tools, "name": "PegCut"}));
+    s
+}
+
+/// The bodies by name, with their volumes.
+fn named_volumes(s: &mut Session) -> BTreeMap<String, f64> {
+    let m = run(s, "inspect.measure", json!({}));
+    m["bodies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| (b["name"].as_str().unwrap_or("").to_string(), b["volume_mm3"].as_f64().unwrap_or(f64::NAN)))
+        .collect()
+}
+
+/// The bodies are exactly `want`, by name, each with its volume.
+fn assert_named_volumes(what: &str, s: &mut Session, want: &[(&str, f64)]) {
+    let got = named_volumes(s);
+    let names: Vec<&String> = got.keys().collect();
+    let mut wanted: Vec<&str> = want.iter().map(|(n, _)| *n).collect();
+    wanted.sort_unstable();
+    assert_eq!(names, wanted, "{what}: {got:?}");
+    for (name, volume) in want {
+        assert!(rel(got[*name], *volume) < 1e-6, "{what}: {name} {} vs {volume}", got[*name]);
+    }
+}
+
+/// A pattern of a new-body plate and a Combine that cuts it with a peg, with copies skipped, cuts
+/// each kept copy of the plate. Before, a skip made the pattern fail with "unknown body `Peg`, a
+/// tool of PegCut" when the peg was gone by the pattern (not kept, or removed later), and with the
+/// peg kept every copy of the plate stayed uncut: each copy's cut went to the original plate,
+/// already cut there. Named copies (`body_name_template`) took the same path even with no skip.
+/// The copies are 100 apart along X, or 90 deg apart about a Z axis 50 from the plate, so no two
+/// meet; a cut plate is 8000 - 125 pi. A pattern of the Combine alone, 12 apart with copy 3 of 3
+/// skipped, cuts the one plate twice. Skipping only the plate of copy 2 leaves the Combine's copy
+/// there out, with no warning: it has no plate of its own to cut.
+#[test]
+fn a_pattern_with_skipped_copies_cuts_each_kept_copy_of_a_combine_target() {
+    let cut_plate = 8000.0 - 125.0 * PI;
+    let row = |extra: Value| {
+        let mut p = json!({"features": ["PlateBox", "PegCut"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 100});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        p
+    };
+    let rect = "solid.pattern.rectangular";
+    let round =
+        json!({"features": ["PlateBox", "PegCut"], "axis": {"origin": [-50, 20, 0], "dir": [0, 0, 1]}, "count": 4, "angle": "270 deg", "skip": [3]});
+    // (what, pattern, its parameters, plates, each plate's volume, names that must be there)
+    let cases = [
+        ("skip 2 of 3", rect, row(json!({"skip": [2]})), 2, cut_plate, vec![]),
+        ("skip 2 and 3 of 4", rect, row(json!({"count1": 4, "skip": [2, 3]})), 2, cut_plate, vec![]),
+        ("circular, skip 3 of 4", "solid.pattern.circular", round, 3, cut_plate, vec![]),
+        ("named copies, no skip", rect, row(json!({"join": false, "body_name_template": "Plate {i}"})), 3, cut_plate, vec!["Plate 1", "Plate 2"]),
+        (
+            "named copies, skip 2 of 3",
+            rect,
+            row(json!({"join": false, "skip": [2], "body_name_template": "Plate {i}"})),
+            2,
+            cut_plate,
+            vec!["Plate 2"],
+        ),
+        ("skip only the plate of copy 2", rect, row(json!({"skip_members": [[2, "PlateBox", 0]]})), 2, cut_plate, vec![]),
+        (
+            "the Combine alone, skip 3 of 3",
+            rect,
+            json!({"features": ["PegCut"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 12, "skip": [3]}),
+            1,
+            8000.0 - 2.0 * 125.0 * PI,
+            vec![],
+        ),
+    ];
+    for (what, command, params, plates, plate, names) in &cases {
+        for keep_tools in [false, true] {
+            for join in [false, true] {
+                let mut p = params.clone();
+                if p.get("join").is_some() || p["features"].as_array().is_some_and(|f| f.len() == 1) {
+                    if join {
+                        continue;
+                    }
+                } else {
+                    p["join"] = json!(join);
+                }
+                let what = format!("{what}, keep_tools {keep_tools}, join {join}");
+                let mut s = combined_plate(keep_tools, "cut");
+                let r = s.execute(command, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert!(r["error"].is_null() && r["warning"].is_null(), "{what}: {r}");
+                let bodies = named_volumes(&mut s);
+                let (pegs, made): (Vec<_>, Vec<_>) = bodies.iter().partition(|(name, _)| *name == "Peg");
+                assert_eq!(made.len(), *plates, "{what}: {bodies:?}");
+                assert!(made.iter().all(|(_, v)| rel(**v, *plate) < 1e-6), "{what}: {bodies:?}");
+                assert_eq!(pegs.len(), usize::from(keep_tools), "{what}: {bodies:?}");
+                assert!(pegs.iter().all(|(_, v)| rel(**v, 500.0 * PI) < 1e-6), "{what}: {bodies:?}");
+                for name in names {
+                    assert!(bodies.contains_key(*name), "{what}: no {name} in {bodies:?}");
+                }
+            }
+        }
+    }
+    // Kept, but removed by a later feature before the pattern: gone by the pattern all the same.
+    let mut s = combined_plate(true, "cut");
+    run(&mut s, "solid.remove", json!({"bodies": ["Peg"]}));
+    run(&mut s, rect, row(json!({"skip": [2]})));
+    let bodies = named_volumes(&mut s);
+    assert_eq!(bodies.len(), 2, "tool removed later: {bodies:?}");
+    assert!(bodies.values().all(|v| rel(*v, cut_plate) < 1e-6), "tool removed later: {bodies:?}");
+}
+
+/// A Combine join or intersect patterned with its target and a skipped copy changes each kept
+/// copy of the target, as without the skip: a 250 pi peg joined on top of each plate, or each
+/// plate cut down to the 125 pi of the peg inside it. Before, the skip failed when the peg was
+/// gone, and with it kept the join went to the original plate (in two pieces) and the intersect
+/// found nothing of the original plate at the copy.
+#[test]
+fn a_skipped_pattern_of_a_combine_join_or_intersect_changes_each_kept_copy() {
+    for (operation, plate) in [("join", 8000.0 + 250.0 * PI), ("intersect", 125.0 * PI)] {
+        for keep_tools in [false, true] {
+            let what = format!("{operation}, keep_tools {keep_tools}");
+            let mut skipped = combined_plate(keep_tools, operation);
+            let r = run(
+                &mut skipped,
+                "solid.pattern.rectangular",
+                json!({"features": ["PlateBox", "PegCut"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 100, "skip": [2]}),
+            );
+            assert!(r["warning"].is_null(), "{what}: {r}");
+            let bodies = named_volumes(&mut skipped);
+            let plates: Vec<f64> = bodies.iter().filter(|(n, _)| *n != "Peg").map(|(_, v)| *v).collect();
+            assert_eq!(plates.len(), 2, "{what}: {bodies:?}");
+            assert!(plates.iter().all(|v| rel(*v, plate) < 1e-6), "{what}: {bodies:?}");
+            assert_eq!(bodies.contains_key("Peg"), keep_tools, "{what}: {bodies:?}");
+        }
+    }
+}
+
+/// The skip markers of a pattern of a plate and the Combine that cuts it: the plate's copies are
+/// drawn, the Combine's are counted as members that cannot be picked one by one, as when it keeps
+/// its peg. Before, the markers failed with "unknown body `Peg`" once the Combine had removed the
+/// peg. A Combine whose tool feature is suppressed has no members, so nothing is said about it.
+#[test]
+fn skip_markers_of_a_pattern_count_a_combine_whose_tool_is_gone() {
+    let params = json!({"features": ["PlateBox", "PegCut"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 100, "skip": [2]});
+    for keep_tools in [false, true] {
+        let s = combined_plate(keep_tools, "cut");
+        let info = s.pattern_marker_info("solid.pattern.rectangular", &params).unwrap_or_else(|e| panic!("keep_tools {keep_tools}: {e}"));
+        assert!(!info.markers.is_empty(), "keep_tools {keep_tools}");
+        assert_eq!(info.unavailable_members, info.markers.len(), "keep_tools {keep_tools}: one Combine member per plate copy");
+    }
+    let mut s = combined_plate(false, "cut");
+    run(&mut s, "timeline.suppress", json!({"feature": "PegCyl", "suppressed": true}));
+    let info = s.pattern_marker_info("solid.pattern.rectangular", &params).unwrap();
+    assert_eq!(info.unavailable_members, 0);
+}
+
+/// Patterns around a skipped pattern of a plate and its Combine cut, with the peg kept or not:
+/// every copy of the plate is cut. An outer pattern of an inner one with a skip takes the same
+/// path as a skip of its own; so does an outer pattern with a skip of an inner one without, and a
+/// mirror of the skipped pattern. A new-body tab copied after the Combine keeps the names it has
+/// on main. With no skip anywhere the copies are as before.
+#[test]
+fn patterns_around_a_skipped_combine_pattern_cut_every_plate_and_keep_their_names() {
+    let cut = 8000.0 - 125.0 * PI;
+    let peg = 500.0 * PI;
+    let inner = |skip: bool| {
+        let mut p = json!({"features": ["PlateBox", "PegCut"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 100, "name": "Inner"});
+        if skip {
+            p["skip"] = json!([2]);
+        }
+        p
+    };
+    for keep_tools in [false, true] {
+        let with_peg = |mut want: Vec<(&'static str, f64)>| {
+            if keep_tools {
+                want.push(("Peg", peg));
+            }
+            want
+        };
+        let what = |case: &str| format!("{case}, keep_tools {keep_tools}");
+        // An outer pattern, no skip, of the inner pattern with copy 2 skipped.
+        let mut s = combined_plate(keep_tools, "cut");
+        run(&mut s, "solid.pattern.rectangular", inner(true));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Inner"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 100}));
+        assert_named_volumes(&what("outer of a skipped inner"), &mut s, &with_peg(vec![("Plate", cut), ("Body1", cut), ("Body2", cut)]));
+        // An outer pattern with copy 2 skipped, of the plate, the Combine and an inner pattern.
+        let mut s = combined_plate(keep_tools, "cut");
+        run(&mut s, "solid.pattern.rectangular", inner(false));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"features": ["PlateBox", "PegCut", "Inner"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 100, "skip": [2]}),
+        );
+        let bodies = named_volumes(&mut s);
+        let plates: Vec<f64> = bodies.iter().filter(|(n, _)| *n != "Peg").map(|(_, v)| *v).collect();
+        assert_eq!(plates.len(), 6, "{}: {bodies:?}", what("skipped outer"));
+        assert!(plates.iter().all(|v| rel(*v, cut) < 1e-6), "{}: {bodies:?}", what("skipped outer"));
+        // A mirror of the plate, the Combine and the skipped pattern.
+        let mut s = combined_plate(keep_tools, "cut");
+        run(&mut s, "solid.pattern.rectangular", inner(true));
+        run(&mut s, "solid.mirror", json!({"features": ["PlateBox", "PegCut", "Inner"], "plane": {"origin": [0, 100, 0], "normal": [0, 1, 0]}}));
+        assert_named_volumes(&what("mirror"), &mut s, &with_peg(vec![("Plate", cut), ("Body1", cut), ("Body2", cut), ("Body3", cut)]));
+        // A new-body tab after the Combine, copied too, copy 2 skipped: main's names.
+        let mut s = combined_plate(keep_tools, "cut");
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [0, 50, 0], "length": 10, "width": 10, "height": 5, "operation": "new_body", "body_name": "Tab", "name": "TabBox"}),
+        );
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"features": ["PlateBox", "PegCut", "TabBox"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 100, "join": false, "skip": [2]}),
+        );
+        assert_named_volumes(&what("tab"), &mut s, &with_peg(vec![("Plate", cut), ("Tab", 500.0), ("Body1", cut), ("Body2", 500.0)]));
+    }
+    // No skip: as on main.
+    let mut s = combined_plate(false, "cut");
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["PlateBox", "PegCut"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 100, "join": true}),
+    );
+    assert_named_volumes("no skip, join", &mut s, &[("Plate", cut), ("Plate (2)", cut), ("Plate (3)", cut)]);
+    let mut s = combined_plate(true, "cut");
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["PlateBox", "PegCut"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 100, "join": false}),
+    );
+    assert_named_volumes("no skip, keep_tools", &mut s, &[("Plate", cut), ("Peg", peg), ("Body1", cut), ("Body2", cut)]);
+}
+
+/// A skipped pattern of a plate and its Combine cut made with the peg kept, then the Combine
+/// edited to remove the peg: the pattern still builds, with its copy cut. Undone, the peg is back
+/// and the copy still cut; redone and reopened, the same. Before, the edit left the pattern
+/// failing with "unknown body `Peg`, a tool of PegCut", and a reopened design the same.
+#[test]
+fn a_skipped_combine_pattern_still_builds_when_the_combine_stops_keeping_its_tool() {
+    let cut = 8000.0 - 125.0 * PI;
+    let mut s = combined_plate(true, "cut");
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["PlateBox", "PegCut"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 100, "join": true, "skip": [2]}),
+    );
+    let kept = [("Plate", cut), ("Peg", 500.0 * PI), ("Plate (2)", cut)];
+    assert_named_volumes("kept", &mut s, &kept);
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "PegCut", "command": "solid.combine", "params": {"target": "Plate", "tools": ["Peg"], "operation": "cut", "keep_tools": false}}),
+    );
+    let removed = [("Plate", cut), ("Plate (2)", cut)];
+    assert_named_volumes("edited", &mut s, &removed);
+    run(&mut s, "edit.undo", json!({}));
+    assert_named_volumes("undone", &mut s, &kept);
+    run(&mut s, "edit.redo", json!({}));
+    assert_named_volumes("redone", &mut s, &removed);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_named_volumes("reopened", &mut reopened, &removed);
+}
+
+/// The note's design: a cylinder post, a new-body bar through its top and a Combine that cuts a
+/// slot with the bar, patterned together. A skipped copy gives what a pattern without that copy
+/// gives: three copies 130 apart up Z with copy 2 skipped are two copies 260 apart, and four
+/// copies over 270 deg about the post's axis with copy 4 skipped are three over 180 deg. Before,
+/// the skip failed with "unknown body `Bar`, a tool of SlotCut" without Keep Tools, and with it
+/// each copy of the post stayed uncut.
+#[test]
+fn a_skipped_copy_of_a_slotted_post_pattern_gives_the_pattern_without_that_copy() {
+    let axis = json!({"origin": [0, 0, 0], "dir": [0, 0, 1]});
+    let pairs = [
+        (
+            "up Z, skip 2 of 3",
+            "solid.pattern.rectangular",
+            json!({"dir1": [0, 0, 1], "count1": 3, "spacing1": 130, "skip": [2]}),
+            json!({"dir1": [0, 0, 1], "count1": 2, "spacing1": 260}),
+        ),
+        (
+            "circular, skip 4 of 4",
+            "solid.pattern.circular",
+            json!({"axis": axis, "count": 4, "angle": "270 deg", "skip": [4]}),
+            json!({"axis": axis, "count": 3, "angle": "180 deg"}),
+        ),
+    ];
+    for (what, command, skipped, without) in pairs {
+        for keep_tools in [false, true] {
+            for join in [false, true] {
+                let what = format!("{what}, keep_tools {keep_tools}, join {join}");
+                let built = |params: &Value| {
+                    let mut s = Session::default();
+                    run(&mut s, "solid.cylinder", json!({"radius": 44, "height": 120, "base": [0, 0, 0], "name": "Post"}));
+                    run(
+                        &mut s,
+                        "solid.box",
+                        json!({"corner": [40, -3, 70], "length": 40, "width": 6, "height": 40, "operation": "new_body", "body_name": "Bar", "name": "BarBox"}),
+                    );
+                    run(
+                        &mut s,
+                        "solid.combine",
+                        json!({"target": "Body1", "tools": ["Bar"], "operation": "cut", "keep_tools": keep_tools, "name": "SlotCut"}),
+                    );
+                    let mut p = params.clone();
+                    p["features"] = json!(["Post", "BarBox", "SlotCut"]);
+                    p["join"] = json!(join);
+                    let r = s.execute(command, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert!(r["error"].is_null(), "{what}: {r}");
+                    let m = run(&mut s, "inspect.measure", json!({}));
+                    (volume(&mut s), m["body_count"].clone())
+                };
+                let (got, want) = (built(&skipped), built(&without));
+                assert!(rel(got.0, want.0) < 1e-6, "{what}: {} vs {}", got.0, want.0);
+                assert_eq!(got.1, want.1, "{what}");
+            }
+        }
+    }
+}
+
 /// A circular pattern of a Combine cuts a groove for each copy of its tool round the axis: a
 /// stringer slot repeated round a fuselage. A 4 x 7 x 60 bar at |y| <= 2, z = 18..25, x = 20..80
 /// cuts a slot into a cylinder of radius 20 along X and stays (Keep tools). The slot's section is

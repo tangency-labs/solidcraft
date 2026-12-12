@@ -53,6 +53,7 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
             Ok(st.bodies.iter().filter(|body| body.feature == src.id).map(|body| Some(body_key(&body.name, &[]))).collect())
         }
         FeatureKind::Rib { .. } => Ok(vec![None; more::rib_tools(vals, st, src, None)?.len()]),
+        FeatureKind::Combine { .. } => Ok(combine_keys(doc, src)),
         _ => {
             let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
             let tools = feature_tools_with_constructor(
@@ -69,6 +70,15 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
             Ok(tool_keys(st, src, &tools))
         }
     }
+}
+
+/// One key per tool Combine `src` combines, none of them selectable on its own (as for any
+/// constructor of several tools). They are counted, not built: `st` comes after the Combine,
+/// which has removed the tools it did not keep, and the copies take them from before it ran.
+/// A tool of a suppressed feature is left out, as the Combine and its copies leave it out.
+pub(super) fn combine_keys(doc: &Document, src: &Feature) -> Vec<Option<PatternMemberKey>> {
+    let FeatureKind::Combine { tools, .. } = &src.kind else { return Vec::new() };
+    vec![None; tools.iter().filter(|t| !body_made_by_suppressed_feature(doc, src, &t.0)).count()]
 }
 
 /// Exact constructor roles must match one complete source boundary. Partial intersection

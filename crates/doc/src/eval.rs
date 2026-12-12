@@ -25023,6 +25023,7 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
     Ok(Some((g, notes)))
 }
 
+#[derive(Clone)]
 struct PatternPlacement {
     instance: usize,
     transform: Mat,
@@ -25460,6 +25461,8 @@ fn pattern_tool_positions(
             let tools = more::rib_tools(vals, st, src, None)?;
             tools.iter().map(|tool| Ok((None, pattern_markers::tool_positions(doc, st, src, &tool.body)?))).collect()
         }
+        // No tool of a Combine is selectable on its own, so none is drawn: its keys are counted.
+        FeatureKind::Combine { .. } => Ok(pattern_members::combine_keys(doc, src).into_iter().map(|key| (key, [Vec3::ZERO; 2])).collect()),
         _ => {
             let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
             let tools = feature_tools_with_constructor(
@@ -27289,14 +27292,34 @@ fn replay_planned(
             let slots: Vec<_> = built.output_slots.iter().map(|slot| next_output.saturating_add(*slot)).collect();
             next_output = next_output.saturating_add(placement_count.saturating_mul(built.tools_per_placement));
             made_slots.extend_from_slice(&slots);
+            let per_copy = placements_per_copy * built.tools_per_placement;
             let before = st.bodies.len();
-            if !built.copies.is_empty() {
+            let output_slots = std::mem::take(&mut built.output_slots);
+            if retargeted.is_some() {
+                // A Combine copy whose target this pattern copies too changes that instance's copy
+                // of it, as without a skip (`apply_single_entry`), not the target it was copied
+                // from. Where the instance's copy of the target was skipped, the copy is left out:
+                // it has nothing of its own to change.
+                let has_own: Vec<bool> = instance_targets(st, f.id, &targets, mats)
+                    .map(|per| per.iter().map(|names| names.iter().any(|n| !targets.contains(n))).collect())
+                    .unwrap_or_else(|| vec![true; mats.len()]);
+                if has_own.iter().all(|o| *o) {
+                    if !built.copies.is_empty() {
+                        let prebuilt = Some((op, targets, scoped.into_owned(), built));
+                        apply_single_entry(doc, vals, f, st, &inputs, own, src, mats, prebuilt, &mut missed, &mut total, warning, sources)?;
+                    }
+                } else {
+                    let kept: Vec<PatternPlacement> = mats.iter().zip(&has_own).filter(|(_, o)| **o).map(|(p, _)| p.clone()).collect();
+                    if !kept.is_empty() {
+                        apply_single_entry(doc, vals, f, st, &inputs, own, src, &kept, None, &mut missed, &mut total, warning, sources)?;
+                    }
+                }
+            } else if !built.copies.is_empty() {
                 let _frames = ToolFrames::install(doc, src, st);
                 apply_traced_with(doc, st, &scoped, built.copies, op, &targets, &[], &slots, 1)?;
             }
-            let per_copy = placements_per_copy * built.tools_per_placement;
             if let Some((named, _)) = &mut produced {
-                for (body, slot) in st.bodies.iter().skip(before).zip(built.output_slots) {
+                for (body, slot) in st.bodies.iter().skip(before).zip(output_slots) {
                     record_pattern_output(named, &body.name, slot, per_copy, first_member);
                 }
             }
