@@ -4,6 +4,8 @@
 //! differently is kept as it was saved, the model the user saw when saving: a Remove feature takes
 //! the rebuilt body away and a base feature brings the saved B-rep back, as Remove History does,
 //! in one undo step, so Undo shows the rebuilt body. The open says which body differed and how.
+//! A body a link's Import feature made is shown as rebuilt instead: it is the linked file's, and a
+//! saved copy in front of it would stop its component following the file through Update Links.
 //! A design whose rebuild matches is left exactly as it opened.
 //!
 //! The comparison is on the exact geometry, within the bodies' own tolerances: topology counts
@@ -465,14 +467,11 @@ fn evaluates_an_import_again(doc: &Document, kept: &SavedModel) -> bool {
     doc.features.iter().zip(records).any(|(f, r)| matches!(f.kind, FeatureKind::Import { .. }) && r.get("state").is_none())
 }
 
-/// Whether `body` belongs to a linked component (either produced by a link feature or owned by a
-/// linked component or one of its `LinkTree` subcomponents).
-fn is_linked_body(doc: &Document, body: &ModelBody) -> bool {
-    if doc.links.values().any(|link| link.feature == body.feature) {
-        return true;
-    }
-    let comp = doc.model_body_component(body);
-    doc.links.contains_key(&comp) || doc.link_keeping_component(comp).is_some()
+/// The name of the linked component whose link's Import feature made `body` (it builds every body
+/// of the linked file, those of its own components too), if a link made it.
+fn linked_component(doc: &Document, body: &ModelBody) -> Option<String> {
+    let (comp, _) = doc.links.iter().find(|(_, link)| link.feature == body.feature)?;
+    Some(doc.components.iter().find(|c| c.id == *comp).map_or_else(|| format!("C{comp}"), |c| c.name.clone()))
 }
 
 /// Keep the saved model `saved` of the design `s` just opened and rebuilt, where a body of the
@@ -493,14 +492,16 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
             "{name} came out differently when this version of SolidCraft rebuilt the design ({why}), and its saved shape could not be kept ({how}): it is shown as rebuilt"
         )
     };
-    // Each body as saved, frozen once. Linked components stay linked to their source instead of
-    // being masked behind `Remove` + `Saved Model` features that would block future `update_links`.
+    // Each body as saved, frozen once. A body a link made is its linked file's: a saved copy in
+    // front of it would hide what Update Links brings from the file, so it is shown as rebuilt.
     let mut candidates: Vec<(&ModelBody, String, bool, Frozen)> = Vec::new();
     for (body, why, still_built) in changes {
         let why = why.unwrap_or_default();
-        if is_linked_body(&before.doc, body) || rebuilt.body(&body.name).is_some_and(|b| is_linked_body(&before.doc, b)) {
+        let linked = linked_component(&before.doc, body).or_else(|| rebuilt.body(&body.name).and_then(|b| linked_component(&before.doc, b)));
+        if let Some(component) = linked {
             warnings.push(format!(
-                "{} came out differently when this version of SolidCraft rebuilt the design ({why}), and was not frozen as a Saved Model because it belongs to a linked component: it is shown as rebuilt",
+                "{} came out differently when this version of SolidCraft rebuilt the design ({why}): it is shown as rebuilt, \
+                 not kept as saved, so the linked component {component} still follows its file",
                 body.name
             ));
             continue;

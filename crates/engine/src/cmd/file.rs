@@ -9368,65 +9368,10 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(err.to_string().contains("file.save_as"), "{err}");
     }
 
-    /// A linked component whose rebuild differs from a stale saved model must not be frozen
-    /// behind `Remove` + `Saved Model`: doing so would leave the design dirty and prevent future
-    /// `component.update_links` calls from showing edits to the linked part.
-    #[test]
-    fn linked_component_is_not_frozen_by_saved_model_and_keeps_updating() {
-        let dir = tempfile::tempdir().unwrap();
-        let part_path = dir.path().join("plate.sc");
-        let mut part = Session::default();
-        part.execute("solid.box", &json!({"body_name": "Plate", "length": 10, "width": 20, "height": 30})).unwrap();
-        part.execute("file.save_as", &json!({"path": part_path})).unwrap();
-
-        let mut asm = Session::default();
-        asm.execute("component.insert_design", &json!({"path": part_path})).unwrap();
-        let rebuilt_vol = volumes(&asm)[0].1;
-
-        let alt_part_path = dir.path().join("plate_alt.sc");
-        let mut alt_part = Session::default();
-        alt_part.execute("solid.box", &json!({"body_name": "Plate", "length": 10, "width": 20, "height": 40})).unwrap();
-        alt_part.execute("file.save_as", &json!({"path": alt_part_path})).unwrap();
-        let mut alt_asm = Session::default();
-        alt_asm.execute("component.insert_design", &json!({"path": alt_part_path})).unwrap();
-
-        let mut stale = asm.model.saved(&asm.doc).unwrap();
-        stale.bodies = alt_asm.model.saved(&alt_asm.doc).unwrap().bodies;
-        bump_result_numbers(&mut stale);
-        let asm_path = with_stale_model(dir.path(), "asm_linked_stale.sc", &asm.doc, &stale);
-
-        // Synchronous open: linked body stays live (no Remove / Saved Model), clean, warns clearly.
-        let mut opened = Session::default();
-        let reply = opened.execute("doc.open", &json!({"path": asm_path, "reuse_import": false})).unwrap();
-        assert!(opened.doc.find_feature("Plate Saved Model").is_none(), "linked body must not be frozen: {reply}");
-        assert!(opened.doc.find_feature("Remove Plate").is_none(), "linked body must not be removed: {reply}");
-        assert!(!opened.is_dirty(), "skipping a linked body must not dirty the design");
-        assert!(opened.undo.is_empty());
-        assert!((volumes(&opened)[0].1 - rebuilt_vol).abs() < 1e-6);
-        let warning = reply["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
-        assert!(warning.contains("Plate") && warning.contains("linked component"), "{warning}");
-
-        // Editing the linked part and running `component.update_links` updates the visible body.
-        let mut updated_part = Session::default();
-        updated_part.execute("solid.box", &json!({"body_name": "Plate", "length": 10, "width": 20, "height": 50})).unwrap();
-        updated_part.execute("file.save_as", &json!({"path": part_path})).unwrap();
-        let expected_vol = volumes(&updated_part)[0].1;
-        opened.execute("component.update_links", &json!({})).unwrap();
-        assert!((volumes(&opened)[0].1 - expected_vol).abs() < 1e-6, "linked body must follow update_links");
-
-        // Windowed settle_recheck: also leaves the linked component unfrozen and clean.
-        let mut win = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-        win.execute("doc.open", &json!({"path": asm_path, "reuse_import": false})).unwrap();
-        assert!(win.rechecking());
-        let said = win.settle_recheck(true).join(" ");
-        assert!(win.doc.find_feature("Plate Saved Model").is_none(), "{said}");
-        assert!(!win.is_dirty());
-        assert!(said.contains("Plate") && said.contains("linked component"), "{said}");
-    }
-
-    /// A differing body belonging to a linked component is never frozen behind `Remove` + `Saved Model`
-    /// on open or `settle_recheck`, so `component.update_links` continues updating it while local
-    /// non-linked bodies that differ are still kept as saved.
+    /// A body a link made that differs from another build's saved model is never frozen behind
+    /// `Remove` + `Saved Model` on open or in `settle_recheck`, so `component.update_links` keeps
+    /// updating it; a body this design made that differs, at the root or inside the linked
+    /// component, is still kept as saved.
     #[test]
     fn linked_component_is_not_frozen_behind_saved_model_on_open() {
         let dir = tempfile::tempdir().unwrap();
@@ -9503,6 +9448,29 @@ Shape { geometry Box { size 2 2 2 } }",
         write_part(50.0);
         win.execute("component.update_links", &json!({})).unwrap();
         assert!((vol(&win, "Bracket") - 10_000.0).abs() < 1e-6, "linked component must update after settle_recheck");
+
+        // 4. A body this design made inside the linked component is not the link's: one that
+        // differs is still kept as saved, while the link's own body, which matches, is left alone.
+        let inside = |file: &str, height: f64| {
+            let mut a = Session::default();
+            a.execute("file.save_as", &json!({"path": dir.path().join(file)})).unwrap();
+            let comp = a.execute("component.insert_design", &json!({"path": part_path})).unwrap()["component"].as_u64().unwrap();
+            a.execute("component.activate", &json!({"component": comp})).unwrap();
+            let made = json!({"body_name": "Inside", "length": 10, "width": 10, "height": height, "corner": [50, 0, 0], "operation": "new"});
+            a.execute("solid.box", &made).unwrap();
+            a
+        };
+        let other_inside = inside("other_inside.scasm", 20.0);
+        let mut saved_inside = other_inside.model.saved(&other_inside.doc).unwrap();
+        bump_result_numbers(&mut saved_inside);
+        let asm_inside = inside("inside.scasm", 10.0);
+        let inside_path = with_stale_model(dir.path(), "inside.scasm", &asm_inside.doc, &saved_inside);
+        let mut opened = Session::default();
+        let reply = opened.execute("doc.open", &json!({"path": inside_path, "reuse_import": false})).unwrap();
+        assert!(opened.doc.find_feature("Inside Saved Model").is_some(), "a local body in a linked component is still kept: {reply}");
+        assert!(opened.doc.find_feature("Bracket Saved Model").is_none(), "{reply}");
+        assert!((vol(&opened, "Inside") - 2000.0).abs() < 1e-6);
+        assert!((vol(&opened, "Bracket") - 10_000.0).abs() < 1e-6);
     }
 
     #[test]
