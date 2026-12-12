@@ -705,7 +705,15 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
         parts.clear();
     }
     let implicit_all = grouped.is_some() && !st.bodies.iter().any(|body| !body.envelope && s.doc.model_body_component(body) == s.active_component);
-    let mut bodies: Vec<_> = if !parts.is_empty() {
+    // A part scope (`*component:<id>`, T-6296), which an edited cut gives back, is every body of
+    // that part, as the evaluator reads it.
+    let part_scope = match parts.as_slice() {
+        [one] => one.strip_prefix(solidcraft_doc::PART_SCOPE).and_then(|c| c.parse::<u64>().ok()),
+        _ => None,
+    };
+    let mut bodies: Vec<_> = if let Some(component) = part_scope {
+        st.bodies.iter().filter(|b| !b.envelope && b.component == component).collect()
+    } else if !parts.is_empty() {
         // The Extrude window names every shown body: thousands on a large design.
         let parts: std::collections::HashSet<&str> = parts.iter().map(String::as_str).collect();
         st.bodies.iter().filter(|b| parts.contains(b.name.as_str())).collect()
