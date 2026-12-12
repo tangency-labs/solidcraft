@@ -110,6 +110,7 @@ const AHEAD_AREAS: &[&str] = &[
     "model",
     "occurrence",
     "parameters",
+    "parts",
     "plastic",
     "sheet",
     "sketch",

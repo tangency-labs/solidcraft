@@ -84,6 +84,58 @@ fn the_example_cube_is_a_closed_solid_record_of_its_volume() {
 }
 
 #[test]
+fn cadir_lines_held_from_1_km_are_reanchored_before_pcurves_are_built() {
+    use cadmpeg_ir::geometry::analytic::LineCurve;
+    use cadmpeg_ir::geometry::{CurveGeometry, SolvedCurveGeometry};
+    use cadmpeg_ir::topology::EdgeCarrier;
+    // With the producer's interval on the carrier, and with none (taken from the vertices).
+    for given in [Some([1e6, 1e6 + 10.0]), None] {
+        let mut ir = cube();
+        for i in 0..ir.geometry.edges.len() {
+            let edge = ir.geometry.edges[i].clone();
+            let point = |id: &cadmpeg_ir::ids::VertexId| {
+                let vertex = ir.geometry.vertices.iter().find(|v| &v.id == id).unwrap();
+                ir.geometry
+                    .points
+                    .iter()
+                    .find(|p| p.id == vertex.point)
+                    .unwrap()
+                    .position()
+                    .get()
+            };
+            let (p, q) = (point(edge.start().unwrap()), point(edge.end().unwrap()));
+            let (dx, dy, dz) = (q.x - p.x, q.y - p.y, q.z - p.z);
+            let length = (dx * dx + dy * dy + dz * dz).sqrt();
+            let d = Vector3::new(dx / length, dy / length, dz / length);
+            let far = Point3::new(p.x - 1e6 * d.x, p.y - 1e6 * d.y, p.z - 1e6 * d.z);
+            let id = edge.carrier.curve().unwrap().clone();
+            let curve = ir.geometry.curves.iter_mut().find(|c| c.id == id).unwrap();
+            curve.geometry = CurveGeometry::Solved(SolvedCurveGeometry::Line(
+                LineCurve::try_new(far, d).unwrap(),
+            ));
+            ir.geometry.edges[i].carrier = EdgeCarrier::new(Some(id), given).unwrap();
+        }
+        ir.finalize();
+        let solid = one(&ir);
+        for e in &solid.brep.edges {
+            assert_eq!(
+                e.interval[0], 0.0,
+                "held from its start ({given:?}): {:?}",
+                e.interval
+            );
+            assert!(
+                (e.interval[1] - 10.0).abs() < 1e-9,
+                "{given:?}: {:?}",
+                e.interval
+            );
+        }
+        solidcore_ops::record_check::validate(&solid.brep).unwrap();
+        solidcore_ops::record_check::agreement(&solid.brep).unwrap();
+        assert!((volume(&solid) - 1000.0).abs() < 1e-6);
+    }
+}
+
+#[test]
 fn an_edge_whose_vertices_are_written_the_other_way_round_is_turned_and_noted() {
     let mut ir = cube();
     let ends = ir

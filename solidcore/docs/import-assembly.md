@@ -6,7 +6,7 @@ This page describes the stage that turns the faces, edges and vertices an import
 
 ## What a reader gives
 
-A reader creates an `Assembly` with a tolerance (mm) and, optionally, a `Trims`: the kernel that makes the pcurves which have no closed form. It then adds the pieces of one body:
+A reader creates an `Assembly` with a tolerance (mm) and, optionally, a `Trims`: the kernel that makes the pcurves which have no closed form. The CADIR reader calls `anchoring_lines()` before adding edges: a line held so far from its edge that moving its two stored points would amplify rounding into the edge is held from the point at the interval's start instead, with the same direction and interval `[0, t1 - t0]`, provided a bound on both ends' displacement, with every rounding made in holding it anew, stays within 1% of the tolerance (otherwise the line is kept as given). This happens before any pcurve is made, so the pcurves use the new parameter. (The STEP reader already holds each LINE from its first vertex's projection when it maps the edge.) Callers that give their producer's pcurves keep the original parameters instead; a given pcurve on an edge re-anchored this way is refused, not silently read on the wrong interval. It then adds the pieces of one body:
 
 - **Vertices** (`add_vertex`): a point each.
 - **Edges**, each on a record curve between two vertices:
