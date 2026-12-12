@@ -1359,3 +1359,158 @@ fn a_face_is_divided_only_along_the_directions_its_layout_reads() {
     assert_eq!(case(cylinder(), mitred, [4, 12]), ([1, 0], 1, 0), "four corners");
     assert_eq!(case(plane(), [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]], [1, 1]), ([0, 0], 0, 1), "flat");
 }
+
+/// #20804: `closed_boundary` accepts balanced exterior slits (opposite boundary sides of a thin
+/// face snapped onto one polyline with zero triangles on either side) while rejecting missing
+/// triangles beside interior slits and unbalanced multi-run boundary sides.
+#[test]
+fn closed_boundary_allows_exterior_slits_and_rejects_broken_interior_slits() {
+    // 1. Exterior slit whisker attached to a closed triangulated quad.
+    let uvs = [
+        [0.0, 0.0],
+        [2.0, 0.0],
+        [2.0, 1.0],
+        [3.0, 1.0],
+        [4.0, 1.0],
+        [3.0, 1.0],
+        [2.0, 1.0],
+        [0.0, 2.0],
+    ];
+    let fixed: Vec<Vec3> = uvs.iter().map(|q| Vec3::new(q[0], q[1], 0.0)).collect();
+    let uvs_range = std::slice::from_ref(&(0..8));
+    assert!(
+        closed_boundary(uvs_range, &fixed, &uvs, &[[0, 1, 2], [0, 2, 7]]),
+        "exterior slit whisker with m=0 beside closed interior triangles should pass"
+    );
+    // Missing interior triangle beside an exterior slit leaves interior edge (0, 2) with m=1.
+    assert!(
+        !closed_boundary(uvs_range, &fixed, &uvs, &[[0, 1, 2]]),
+        "missing triangle on non-boundary edge must still fail"
+    );
+
+    // 2. Purely collapsed thin face: loop runs out along a polyline and back to the start.
+    let collapsed = [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [1.0, 0.0]];
+    let collapsed_fixed: Vec<Vec3> = collapsed.iter().map(|q| Vec3::new(q[0], q[1], 0.0)).collect();
+    assert!(
+        closed_boundary(std::slice::from_ref(&(0..4)), &collapsed_fixed, &collapsed, &[]),
+        "purely collapsed exterior slit with zero triangles should pass"
+    );
+
+    // 3. Interior slit valid with both sides covered, rejected if adjacent interior triangles drop out.
+    let slit_uvs = [
+        [0.0, 0.0],
+        [2.0, 0.0],
+        [2.0, 1.0],
+        [2.0, 2.0],
+        [2.0, 1.0],
+        [2.0, 0.0],
+        [4.0, 0.0],
+        [4.0, 4.0],
+        [0.0, 4.0],
+    ];
+    let slit_fixed: Vec<Vec3> = slit_uvs.iter().map(|q| Vec3::new(q[0], q[1], 0.0)).collect();
+    let slit_range = std::slice::from_ref(&(0..9));
+    let full_slit_tris = [
+        [0, 1, 2],
+        [0, 2, 3],
+        [0, 3, 8],
+        [3, 7, 8],
+        [3, 4, 7],
+        [4, 6, 7],
+        [1, 6, 4],
+    ];
+    assert!(
+        closed_boundary(slit_range, &slit_fixed, &slit_uvs, &full_slit_tris),
+        "interior slit flanked by triangles on both sides should pass"
+    );
+    // Drop both triangles beside slit segment (2, 3), leaving non-boundary edges with m=1.
+    let broken_slit_tris = [[0, 1, 2], [0, 2, 8], [3, 7, 8], [4, 6, 7], [1, 6, 4]];
+    assert!(
+        !closed_boundary(slit_range, &slit_fixed, &slit_uvs, &broken_slit_tris),
+        "broken interior slit with m=1 on non-boundary edges must fail"
+    );
+
+    // 4. Unbalanced repeated boundary segment (same direction twice: fwd=2, bwd=0).
+    let fig8 = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [0.0, -1.0]];
+    let fig8_fixed: Vec<Vec3> = fig8.iter().map(|q| Vec3::new(q[0], q[1], 0.0)).collect();
+    assert!(
+        !closed_boundary(std::slice::from_ref(&(0..6)), &fig8_fixed, &fig8, &[[0, 1, 2], [0, 5, 1]]),
+        "same-direction double boundary traversal must fail"
+    );
+}
+
+/// #20804: `inverted_exterior_pinch_cycles` catches non-crossing sub-tolerance pinched sub-cycles
+/// whose winding opposes their own loop area (outer CCW and inner CW), while ignoring valid
+/// figure-8 pinches, zero-area exterior slit whiskers, and slit-connected CW holes (`winding != 0`).
+#[test]
+fn inverted_pinch_cycles_detects_inside_out_lobe_and_ignores_valid_pinches() {
+    let plane = poles::Face::new(EvalSurface::Plane { origin: Vec3::ZERO, du: Vec3::X, dv: Vec3::Y }, 0.0);
+    let make_boundary = |uv: &[[f64; 2]]| Boundary {
+        loops: vec![seam::Loop {
+            uv: uv.to_vec(),
+            pts: uv.iter().map(|q| Vec3::new(q[0], q[1], 0.0)).collect(),
+        }],
+        segments: vec![vec![(0, 0); uv.len()]],
+        reach: 0.0,
+    };
+
+    // 1. Outer CCW loop (+8) pinched at (2, 2) with an inside-out CW 3-node lobe (-2).
+    let ccw_inverted = [[0.0, 0.0], [4.0, 0.0], [2.0, 2.0], [1.0, 3.0], [3.0, 3.0], [2.0, 2.0]];
+    let found = inverted_exterior_pinch_cycles(&plane, &make_boundary(&ccw_inverted), 10.0);
+    assert_eq!(found.len(), 1, "expected one inverted lobe: {found:?}");
+    assert_eq!(found[0].1.len(), 3, "expected 3-node inverted lobe: {found:?}");
+
+    // 2. Valid CCW figure-8 with two CCW lobes (+4 and +4).
+    let ccw_fig8 = [[0.0, 0.0], [2.0, 0.0], [1.0, 2.0], [0.0, 0.0], [-2.0, 0.0], [-1.0, -2.0]];
+    assert!(
+        inverted_exterior_pinch_cycles(&plane, &make_boundary(&ccw_fig8), 10.0).is_empty(),
+        "consistent figure-8 lobes must not be flagged"
+    );
+
+    // 3. Exterior slit whisker (2-node pinched polyline).
+    let whisker = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [2.0, 2.0], [3.0, 2.0], [4.0, 2.0], [3.0, 2.0], [2.0, 2.0], [0.0, 4.0]];
+    assert!(
+        inverted_exterior_pinch_cycles(&plane, &make_boundary(&whisker), 10.0).is_empty(),
+        "2-node exterior slit whisker must not be flagged"
+    );
+
+    // 4. Inner CW hole loop (-8) pinched with a CCW 3-node lobe (+2).
+    let cw_inverted = [[2.0, 2.0], [3.0, 3.0], [1.0, 3.0], [2.0, 2.0], [4.0, 0.0], [0.0, 0.0]];
+    let hole_found = inverted_exterior_pinch_cycles(&plane, &make_boundary(&cw_inverted), 10.0);
+    assert_eq!(hole_found.len(), 1, "expected one inverted hole lobe: {hole_found:?}");
+    assert_eq!(hole_found[0].1.len(), 3, "expected 3-node inverted hole lobe: {hole_found:?}");
+
+    // 5. Annulus ring connected by an interior slit: outer CCW [-5,-5]..[5,5] + slit to inner
+    // CW hole [-2,-2]..[2,2] + slit back must NOT be flagged (winding number wrt outer is 1).
+    let annulus = [
+        [-5.0, -5.0],
+        [5.0, -5.0],
+        [5.0, 5.0],
+        [2.0, 0.0],
+        [2.0, -2.0],
+        [-2.0, -2.0],
+        [-2.0, 2.0],
+        [2.0, 2.0],
+        [2.0, 0.0],
+        [5.0, 5.0],
+        [-5.0, 5.0],
+    ];
+    assert!(
+        inverted_exterior_pinch_cycles(&plane, &make_boundary(&annulus), 10.0).is_empty(),
+        "valid slit-connected CW hole inside outer CCW loop must not be flagged"
+    );
+
+    // 6. Non-convex polygon whose old closest-ear chord fell outside at winding 0 still gets
+    // a strictly interior point.
+    let recess = [
+        [0.0, 0.0],
+        [1.0, -100.0],
+        [0.1, -5.0],
+        [0.1, 5.0],
+        [0.8, 0.0],
+        [2.0, 8.0],
+        [1.0, 100.0],
+    ];
+    let pt = interior_point(&recess).expect("non-convex recess must produce an interior witness");
+    assert_ne!(winding_number(&recess, pt), 0, "witness {pt:?} fell outside polygon");
+}

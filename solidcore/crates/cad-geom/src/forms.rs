@@ -743,19 +743,44 @@ fn affine(matrix: &[[f64; 4]; 4], p: Vec3) -> Vec3 {
     )
 }
 
-/// A revolution's frame: the origin and unit axis, x the radial direction of the profile's
-/// first control point off the axis (angle zero), y = axis × x.
+/// [`revolution_axes`] as arrays: the frame's point, x, y and the unit axis. The kernel's
+/// evaluator builds a placed revolution's frame here too, so the app's forms and the kernel's
+/// start the revolution at the same point and angle.
+#[must_use]
+pub fn revolution_axes_of(
+    h: &[[f64; 4]],
+    origin: [f64; 3],
+    axis: [f64; 3],
+) -> Option<[[f64; 3]; 4]> {
+    let (o, x, y, k) = revolution_axes(h, origin, axis)?;
+    Some([arr(o), arr(x), arr(y), arr(k)])
+}
+
+/// A revolution's frame: a point of the axis and the unit axis, x the radial direction of the
+/// profile's first control point off the axis (angle zero), y = axis × x.
+///
+/// The point is the axis point nearest the profile's first control point, not `origin`, and x
+/// is made square to the axis a second time. A record's origin is the foot of the world origin
+/// on the axis, which for a part placed far out lies far along the axis from the profile
+/// (206 000 mm for a ball moved to (1e5, -2e5, 5e4)): there the radial part of a control
+/// point's offset carries the rounding of the whole offset, x leans along the axis by about
+/// 1e-12, and every ring is pushed off the axis by that lean times the distance along it,
+/// leaving the poles a small circle. Moving the point along the axis changes nothing else: each
+/// control point keeps its height along the axis and its radial part.
 fn revolution_axes(
     h: &[[f64; 4]],
     origin: [f64; 3],
     axis: [f64; 3],
 ) -> Option<(Vec3, Vec3, Vec3, Vec3)> {
     let (o, k) = (v3(origin), v3(axis).normalized()?);
+    let point = |h: &[f64; 4]| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+    let along = h.first().map_or(0.0, |h| (point(h) - o).dot(k));
+    let o = if along.is_finite() { o + k * along } else { o };
     let x = h.iter().find_map(|h| {
-        let d = Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]) - o;
+        let d = point(h) - o;
         let r = d - k * d.dot(k);
         if r.len() > 1e-12 * (1.0 + d.len()) {
-            r.normalized()
+            (r - k * r.dot(k)).normalized()
         } else {
             None
         }
@@ -949,5 +974,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A ball of radius 10 stretched 1.25 times along its axis (1, 2, 2) / 3 and centred at
+    /// (1e5, -2e5, 5e4), as a placed revolution's record holds it: the meridian's five control
+    /// points (south pole, corner, equator, corner, north pole) in the half-plane of
+    /// (2, 1, -2) / 3, and the record's origin the foot of the world origin on the axis,
+    /// 200 000 / 3 mm along it from the centre. The frame starts at the axis point nearest the
+    /// profile's first control point, the south pole, and its x axis, the equator's direction
+    /// (2, 1, -2) / 3, is square to the axis to the rounding of one unit vector. Before, the
+    /// frame's point was the record's origin and x leaned along the axis.
+    #[test]
+    fn a_revolution_far_from_the_origin_starts_its_frame_beside_its_profile() {
+        let k = Vec3::new(1.0, 2.0, 2.0) * (1.0 / 3.0);
+        let e = Vec3::new(2.0, 1.0, -2.0) * (1.0 / 3.0);
+        let c = Vec3::new(1e5, -2e5, 5e4);
+        let w = FRAC_1_SQRT_2;
+        let meridian = [
+            (0.0, -1.0, 1.0),
+            (1.0, -1.0, w),
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, w),
+            (0.0, 1.0, 1.0),
+        ];
+        let profile: Vec<[f64; 4]> = meridian
+            .iter()
+            .map(|&(a, z, wt)| {
+                let p = c + e * (10.0 * a) + k * (12.5 * z);
+                [p.x * wt, p.y * wt, p.z * wt, wt]
+            })
+            .collect();
+        let origin = c - k * c.dot(k);
+        let [o, x, y, axis] = revolution_axes_of(&profile, arr(origin), arr(k)).unwrap();
+        let (o, x, y, axis) = (v3(o), v3(x), v3(y), v3(axis));
+        let south = c - k * 12.5;
+        assert!(
+            (o - south).len() < 1e-9,
+            "frame point {o:?} against the south pole {south:?}"
+        );
+        assert!(
+            x.dot(axis).abs() <= 4.0 * f64::EPSILON,
+            "x leans along the axis by {}",
+            x.dot(axis)
+        );
+        assert!((x - e).len() < 1e-9, "x {x:?} against {e:?}");
+        assert!((y - axis.cross(x)).len() < 1e-15);
+        // The app's frame of the same record, placed by the identity, is this frame.
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let [fo, fx, _] = revolution_frame(&profile, arr(origin), arr(k), &identity).unwrap();
+        assert!((v3(fo) - o).len() < 1e-9 && (v3(fx) - x).len() < 1e-9);
     }
 }

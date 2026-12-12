@@ -22,17 +22,21 @@ pub enum Family {
     Boolean,
     /// Fillets and chamfers.
     Blend,
-    /// Shells, thickening, face offsets and moves, drafts.
+    /// Shells, thickening, face offsets and moves, drafts, Delete Face's heals.
     Offset,
     /// Splits.
     Split,
     /// Reading and writing exchange files (STEP), and bodies built from a record taken apart.
     Exchange,
+    /// What a sketch feature makes of its curves, constraints and links: the solve, offsets and
+    /// profiles. No kernel operation belongs to it: the design's evaluation names it in each
+    /// sketch feature's tag.
+    Sketch,
 }
 
 impl Family {
     /// Every family, in the order of [`RESULT_VERSIONS`].
-    pub const ALL: [Family; 6] = [Family::Make, Family::Boolean, Family::Blend, Family::Offset, Family::Split, Family::Exchange];
+    pub const ALL: [Family; 7] = [Family::Make, Family::Boolean, Family::Blend, Family::Offset, Family::Split, Family::Exchange, Family::Sketch];
 
     /// The family's stable name, as a saved tag writes it.
     #[must_use]
@@ -44,6 +48,7 @@ impl Family {
             Family::Offset => "offset",
             Family::Split => "split",
             Family::Exchange => "exchange",
+            Family::Sketch => "sketch",
         }
     }
 
@@ -103,8 +108,15 @@ impl Family {
 /// family's operations give another result for the same input adds one file to
 /// `result_versions/pending/` (its `README.md`), and the release folds those files into this table
 /// (`scripts/fold-result-versions-pending.sh`, run by `scripts/fold-format-pending.sh`).
-const BASE: [(Family, u32); Family::ALL.len()] =
-    [(Family::Make, 27), (Family::Boolean, 38), (Family::Blend, 48), (Family::Offset, 29), (Family::Split, 12), (Family::Exchange, 17)];
+const BASE: [(Family, u32); Family::ALL.len()] = [
+    (Family::Make, 27),
+    (Family::Boolean, 38),
+    (Family::Blend, 48),
+    (Family::Offset, 29),
+    (Family::Split, 12),
+    (Family::Exchange, 17),
+    (Family::Sketch, 1),
+];
 
 /// The result changes no release has folded yet, one per file in `result_versions/pending/`:
 /// `(family, file name, why)`, by file name (listed by `build.rs`, which refuses a file that names
@@ -198,6 +210,12 @@ pub(crate) fn mark(op: OpKind) {
     }
 }
 
+/// Marks `family` used on this thread, for work no routed operation stands for (an operation
+/// that does not go through [`crate::which`]).
+pub fn mark_family(family: Family) {
+    USED.with(|u| u.set(u.get() | family.bit()));
+}
+
 /// The families used on this thread since the last call, and starts over.
 #[must_use]
 pub fn take_used() -> Used {
@@ -267,6 +285,8 @@ mod tests {
         assert_eq!(used.families().collect::<Vec<_>>(), vec![Family::Boolean, Family::Blend]);
         assert_eq!(tag(used), vec![("boolean", version(Family::Boolean)), ("blend", version(Family::Blend))]);
         assert!(take_used().is_empty());
+        mark_family(Family::Sketch);
+        assert_eq!(tag(take_used()), vec![("sketch", version(Family::Sketch))]);
     }
 
     #[test]
