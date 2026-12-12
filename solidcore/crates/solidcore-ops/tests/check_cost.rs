@@ -235,3 +235,118 @@ fn smooth_polygon_prism_chamfer_avoids_cached_curve_intersections() {
     }
     session::set_thread_fixes([]).unwrap();
 }
+
+/// Regression test for #31026 (round case): rounding all `n` top edges of a regular `n`-gon
+/// prism (apothem 50, height 10, radius 0.5) must scale cached curve-curve intersections
+/// linearly in `n` (<= 16n, at most 2x when `n` doubles from 64 to 128) while producing a
+/// valid solid whose volume matches the exact closed form.
+#[test]
+#[allow(clippy::disallowed_methods)] // independent exact volume oracle, not ops computing geometry
+fn smooth_polygon_prism_round_avoids_cached_curve_intersections() {
+    use solidcore_ops::blend::{blend, Blend, Corners};
+    use solidcore_ops::pick;
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    struct ResetFixes;
+    impl Drop for ResetFixes {
+        fn drop(&mut self) {
+            let _ = session::set_thread_fixes([]);
+        }
+    }
+    let _reset = ResetFixes;
+
+    let apothem = 50.0_f64;
+    let height = 10.0_f64;
+    let radius = 0.5_f64;
+    let all_fixes: Vec<&str> = solidcore::kernel::UpstreamFixes::NAMES.to_vec();
+    for (label, fixes) in [("all-fixes", all_fixes.as_slice()), ("no-fixes", &[][..])] {
+        session::set_thread_fixes(fixes.iter().copied()).unwrap();
+        let mut cci_counts = Vec::new();
+        for n in [64_usize, 128_usize] {
+            let r = apothem / (PI / n as f64).cos();
+            let v = |i: usize| {
+                let a = TAU * (i % n) as f64 / n as f64;
+                [r * a.cos(), r * a.sin(), 0.0]
+            };
+            let lines: Vec<Curve> = (0..n)
+                .map(|i| Curve::Line {
+                    start: v(i),
+                    end: v(i + 1),
+                })
+                .collect();
+            let mids: Vec<[f64; 3]> = (0..n)
+                .map(|i| {
+                    [
+                        (v(i)[0] + v(i + 1)[0]) * 0.5,
+                        (v(i)[1] + v(i + 1)[1]) * 0.5,
+                        height,
+                    ]
+                })
+                .collect();
+
+            // Closed-form rounded regular n-gon prism volume by Cavalieri slices over
+            // z in [H - r, H] where the horizontal cross-section is a regular n-gon of
+            // apothem a(y) = (a - r) + sqrt(r^2 - y^2) (mitred cylindrical rounds):
+            //   V = k * ((H - r) a^2 + (a - r)^2 r + (pi/2)(a - r) r^2 + (2/3) r^3)
+            let k_poly = (n as f64) * (PI / n as f64).tan();
+            let inner = apothem - radius;
+            let exact_volume = k_poly
+                * ((height - radius) * apothem * apothem
+                    + inner * inner * radius
+                    + FRAC_PI_2 * inner * radius * radius
+                    + (2.0 / 3.0) * radius.powi(3));
+
+            let body = extrude(
+                &lines,
+                [0.0, 0.0, 1.0],
+                height,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap();
+            let edges = pick::edges(&body, &mids, 1e-6).unwrap().unwrap();
+            assert_eq!(edges.len(), n, "{label} n={n}: picked top edges");
+
+            let (blended, calls) = session::profiled(|| {
+                blend(&body, Blend::Round, &edges, &[radius], &[], Corners::Filled).unwrap()
+            });
+            assert_eq!(blended.made.len(), n, "{label} n={n}: round face count");
+            assert_eq!(
+                blended.dropped,
+                vec![false; n],
+                "{label} n={n}: dropped edges"
+            );
+            assert!(
+                blended.holes.is_empty(),
+                "{label} n={n}: unexpected blend holes"
+            );
+            assert_eq!(
+                body.counts().unwrap(),
+                [2 * n + 2, 5 * n, 3 * n],
+                "{label} n={n}: topology counts"
+            );
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label} n={n}: {report}");
+
+            let vol = body.volume(1e-7).unwrap();
+            assert!(
+                (vol - exact_volume).abs() < 1e-4,
+                "{label} n={n}: volume={vol:.6} vs exact {exact_volume:.6}"
+            );
+            let cached_cci = runs(&calls, "curve::global_curve_intersect::cached", None);
+            let limit = u64::try_from(16 * n).unwrap();
+            assert!(
+                cached_cci <= limit,
+                "{label} n={n}: expected linear cached CCI solves (<= {limit}), got {cached_cci}"
+            );
+            cci_counts.push(cached_cci);
+        }
+        assert!(
+            cci_counts[1] <= cci_counts[0] * 2 + 64,
+            "{label}: cached CCI grew superlinearly from n=64 ({}) to n=128 ({})",
+            cci_counts[0],
+            cci_counts[1]
+        );
+    }
+}
