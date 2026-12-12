@@ -91,19 +91,19 @@ pub(super) fn candidates(frame: &DimFrame, pointer: Vec2, px: f64, half: Vec2) -
             let degrees = [45.0_f64, 135.0, 315.0, 225.0, 90.0, 0.0, 180.0, 270.0];
             for ring in [0.0, row] {
                 let r = radius + 18.0 * px + ring;
-                out.extend(degrees.iter().map(|d| Vec2::from_angle(d.to_radians()) * r));
+                out.extend(degrees.iter().map(|d| label_place::polar(d.to_radians(), r)));
             }
         }
         DimFrame::Angular { d0, sweep, .. } => {
-            let mid = d0.angle() + sweep * 0.5;
+            let mid = label_place::direction(d0) + sweep * 0.5;
             for r in [48.0, 72.0, 96.0] {
                 for along in [0.0, 0.25, -0.25] {
-                    out.push(Vec2::from_angle(mid + sweep * along) * (r * px));
+                    out.push(label_place::polar(mid + sweep * along, r * px));
                 }
             }
         }
         DimFrame::ArcLength { radius, start, sweep, .. } => {
-            let mid = Vec2::from_angle(start + sweep * 0.5);
+            let mid = label_place::polar(start + sweep * 0.5, 1.0);
             for k in 0..4 {
                 out.push(mid * (radius + (20.0 * px).max(FIRST * height) + row * f64::from(k)));
             }

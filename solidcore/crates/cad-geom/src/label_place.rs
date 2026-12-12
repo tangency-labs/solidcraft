@@ -107,9 +107,49 @@ pub fn on_end_side(centre: Vec2, end: Vec2, at: Vec2) -> bool {
     (at - centre).dot(end - centre) > 0.0
 }
 
+/// The point `distance` from a centre or vertex in the direction `angle` (radians,
+/// counter-clockwise from +x), relative to it: where a value is tried round a circle or in an
+/// angle.
+#[must_use]
+pub fn polar(angle: f64, distance: f64) -> Vec2 {
+    Vec2::from_angle(angle) * distance
+}
+
+/// The direction of `v` in radians, counter-clockwise from +x: the angle a value's spot is
+/// turned from, as [`polar`] takes it.
+#[must_use]
+pub fn direction(v: Vec2) -> f64 {
+    v.angle()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A spot 2 along +x, 3 along +y and 1 at 45 degrees; a direction read back by [`direction`]
+    /// gives the same spot through [`polar`] (#29994: the Dimension tool's candidate spots).
+    #[test]
+    fn polar_spots_and_directions_agree() {
+        let close = |a: Vec2, b: Vec2| (a.x - b.x).abs() < 1e-12 && (a.y - b.y).abs() < 1e-12;
+        assert!(close(polar(0.0, 2.0), Vec2::new(2.0, 0.0)));
+        assert!(close(
+            polar(core::f64::consts::FRAC_PI_2, 3.0),
+            Vec2::new(0.0, 3.0)
+        ));
+        let h = core::f64::consts::FRAC_1_SQRT_2;
+        assert!(close(
+            polar(core::f64::consts::FRAC_PI_4, 1.0),
+            Vec2::new(h, h)
+        ));
+        for d in [
+            Vec2::new(1.0, 2.0),
+            Vec2::new(-3.0, 0.5),
+            Vec2::new(0.0, -1.0),
+        ] {
+            let length = (d.x * d.x + d.y * d.y).sqrt();
+            assert!(close(polar(direction(d), length), d), "{d:?}");
+        }
+    }
 
     fn v(x: f64, y: f64) -> Vec2 {
         Vec2::new(x, y)
