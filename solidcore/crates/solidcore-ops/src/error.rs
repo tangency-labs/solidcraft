@@ -3385,7 +3385,7 @@ mod remedy_tests {
         }
     }
 
-    /// Each variant's remedy, as its doc comment says; the rows name all 72 variants.
+    /// Each variant's remedy, as its doc comment says; the rows name all 74 variants.
     #[test]
     fn every_variant_says_what_to_do_about_it() {
         let rows = rows();
@@ -3396,7 +3396,7 @@ mod remedy_tests {
             .iter()
             .map(|(e, _)| std::mem::discriminant(e))
             .collect();
-        assert_eq!(variants.len(), 72);
+        assert_eq!(variants.len(), 74);
     }
 
     /// A variant that carries the kernel's kind has that kind's remedy, whatever the kind.
