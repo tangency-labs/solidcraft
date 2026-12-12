@@ -19,6 +19,11 @@ solidcore/crates/solidcore-kernel/src/kernel/fixes/*.md text eol=lf
 # A UI kit test compares the generated plugin UI files with what the generator writes (always
 # LF), so a CRLF checkout must not change them.
 /crates/ui-kit/plugin-ui/* text eol=lf
+# Each integration test binary reads its own source with include_str! and looks for every test
+# file's `#[path]` and `mod` lines written as one Rust string (always LF), so a CRLF checkout must
+# not change it (#25939).
+/crates/engine/tests/integration.rs text eol=lf
+/crates/ui-egui/tests/integration.rs text eol=lf
 # SolidCraft designs (.sc): a JSON document or a ZIP container, never Scala source, so they
 # stay out of GitHub's language statistics. Git's own text/binary detection handles both kinds.
 *.sc -linguist-detectable
