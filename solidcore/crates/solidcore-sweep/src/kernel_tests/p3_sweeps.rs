@@ -836,3 +836,92 @@ fn issue_21672_a_revolve_by_almost_nothing_is_refused() {
         "volume {volume}, want {want}"
     );
 }
+
+/// tangency-labs/solidcore#3689: a triangle with two corners on the x axis, (0, 0, 0)
+/// and (50, 0, 0), and its third at (x, 0, 100), turned a whole turn about the x axis.
+/// The side from (50, 0, 0) to the third corner sweeps a cone that ends on its apex;
+/// for x a little below 50 it leaves the axis almost square (49.9: the radius falls
+/// 1000 times faster than the height) and the cone is nearly flat. Before, the cone's
+/// radius at its apex came out about -7e-12, past the cone check's 1e-12
+/// (`Bad Cone Radius`), and the whole revolve was refused. The mirrored triangle
+/// (corners (50, 0, 0), (100, 0, 0), (100 - x, 0, 100)) has its apex at the cone's low
+/// end and built before; it is the control.
+/// Every triangle has area 2500 and its centroid 100 / 3 from the axis, so by Pappus
+/// a turn of t radians sweeps t (100 / 3) 2500. A whole turn is two cones meeting at
+/// the circle of radius 100: two faces, the circle and each cone's seam (three edges),
+/// the two apexes and the third corner (three vertices). A quarter turn, which makes
+/// its cones on the partial sweep's path, adds the two caps: four faces; the side on
+/// the axis, the two other sides at each cap and the third corner's arc (six edges);
+/// the apexes and the third corner at each cap (four vertices).
+#[test]
+fn issue_3689_a_side_leaving_the_axis_almost_square_sweeps_a_valid_cone() {
+    use crate::geom::attribute::{AttributeStore, ObjectKey};
+    use crate::mass::integrator::properties::{brep_volume, PropertyAttributes};
+    use crate::surface::surface::SurfaceKind;
+    use crate::topology::brep::validation::{check_brep, CheckLevel};
+
+    let store = AttributeStore::default();
+    let key_of = |_| ObjectKey(0);
+    let attributes = PropertyAttributes {
+        store: &store,
+        key_of: &key_of,
+    };
+    let (o, x_axis) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+    for (angle, topology) in [(360.0, (2, 3, 3)), (90.0, (4, 6, 4))] {
+        let want = f64::to_radians(angle) * (100.0 / 3.0) * 2500.0;
+        for x in [49.0, 49.5, 49.9, 49.99] {
+            for (name, corners) in [
+                (
+                    "apex high",
+                    [[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [x, 0.0, 100.0]],
+                ),
+                (
+                    "apex low",
+                    [[50.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0 - x, 0.0, 100.0]],
+                ),
+            ] {
+                let [a, b, c] = corners;
+                let profile = [segment(a, b), segment(b, c), segment(c, a)];
+                let curves: Vec<Option<&Curve>> = profile.iter().map(Some).collect();
+                // with the fixes SolidCraft runs
+                let mut k = Kernel {
+                    fixes: crate::kernel::UpstreamFixes::all(),
+                    ..Kernel::default()
+                };
+                let mut body = create_rotational_sweep(&mut k, &curves, o, x_axis, angle, true)
+                    .unwrap_or_else(|e| panic!("{name}, x {x}, {angle} degrees: {e}"));
+                let check = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
+                assert_eq!(
+                    check.failure_count(),
+                    0,
+                    "{name}, x {x}, {angle} degrees: {:?}",
+                    check.lines()
+                );
+                let faces = crate::topology::brep::p1::faces(&body, None).unwrap();
+                let edges = crate::topology::brep::p1::edges(&body, None).unwrap();
+                let vertices = crate::topology::brep::p1::vertices(&body, None).unwrap();
+                assert_eq!(
+                    (faces.len(), edges.len(), vertices.len()),
+                    topology,
+                    "{name}, x {x}, {angle} degrees"
+                );
+                let cones = faces
+                    .into_iter()
+                    .filter(|&f| {
+                        let surface = crate::topology::face::p2::surface(&body, f)
+                            .unwrap()
+                            .expect("a surface");
+                        matches!(surface.kind(), SurfaceKind::Cone(c) if !c.is_cylinder_class())
+                    })
+                    .count();
+                assert_eq!(cones, 2, "{name}, x {x}, {angle} degrees");
+                assert!(crate::topology::brep::p2::is_manifold_solid(&body).unwrap());
+                let volume = brep_volume(&k, &mut body, 1e-8, &attributes).unwrap();
+                assert!(
+                    (volume - want).abs() < 1e-6 * want,
+                    "{name}, x {x}, {angle} degrees: volume {volume}, want {want}"
+                );
+            }
+        }
+    }
+}
