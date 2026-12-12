@@ -2647,6 +2647,60 @@ fn update_links_keeps_each_body_its_name_when_the_design_lists_its_bodies_in_ano
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Two versions of one design with two steel boxes named `Pin` and `Pin (2)`. In the second,
+/// the boxes hold each other's numbered name, so each name is on the other box.
+fn swapped_pin_versions(dir: &Path) -> (PathBuf, PathBuf) {
+    let (v1, v2) = (dir.join("pins_v1.sc"), dir.join("pins_v2.sc"));
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Pin", "corner": [0, 0, 0]}));
+    run(&mut part, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Pin (2)", "corner": [50, 0, 0]}));
+    run(&mut part, "material.assign", json!({"bodies": ["Pin", "Pin (2)"], "material": "Steel"}));
+    run(&mut part, "file.save", json!({"path": v1}));
+    run(&mut part, "body.rename", json!({"body": "Pin", "name": "Spare"}));
+    run(&mut part, "body.rename", json!({"body": "Pin (2)", "name": "Pin"}));
+    run(&mut part, "body.rename", json!({"body": "Spare", "name": "Pin (2)"}));
+    run(&mut part, "file.save", json!({"path": v2}));
+    (v1, v2)
+}
+
+/// The assembly links the first version and makes its small box aluminium.
+fn pin_assembly(v1: &Path) -> (Session, u64) {
+    let mut s = Session::default();
+    let component = run(&mut s, "component.insert_design", json!({"path": v1, "name": "Pins"}))["component"].as_u64().unwrap();
+    run(&mut s, "material.assign", json!({"bodies": ["Pin"], "material": "Aluminum"}));
+    assert_pins(&s, component, "before");
+    (s, component)
+}
+
+/// Each box keeps its assembly name, and the aluminium stays on the small box: a numbered name
+/// passed to the other box in the design, but each box is the same body.
+fn assert_pins(s: &Session, component: u64, what: &str) {
+    let want = [("Pin", (1000, "Aluminum")), ("Pin (2)", (8000, "Steel"))];
+    assert_eq!(linked_bodies(s, component), std::collections::BTreeMap::from(want.map(|(n, (v, m))| (n.to_string(), (v, m.to_string())))), "{what}");
+}
+
+#[test]
+fn update_links_keeps_each_body_its_name_and_material_when_numbered_names_change_bodies() {
+    let dir = folder("swapped-pins-update");
+    let (v1, v2) = swapped_pin_versions(&dir);
+    let (mut s, component) = pin_assembly(&v1);
+    // The design saved over in place.
+    std::fs::copy(&v2, &v1).unwrap();
+    run(&mut s, "component.update_links", json!({}));
+    assert_pins(&s, component, "update links");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn relink_keeps_each_body_its_name_and_material_when_numbered_names_change_bodies() {
+    let dir = folder("swapped-pins-relink");
+    let (v1, v2) = swapped_pin_versions(&dir);
+    let (mut s, component) = pin_assembly(&v1);
+    run(&mut s, "component.relink", json!({"component": component, "path": v2}));
+    assert_pins(&s, component, "relink");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// An assembly of its own 10 x 10 x 10 box and the linked design `part` (a 10 x 20 box), saved
 /// as `assembly` in `dir` without the bodies of linked designs.
 fn saved_without_linked_bodies(dir: &Path, part: &Path, assembly: &str) -> (Session, PathBuf) {
