@@ -184,6 +184,8 @@ pub struct Harness {
     /// The app's request queue, opened by the first queued request.
     queue: Option<std::sync::mpsc::Sender<ControlRequest>>,
     time: f64,
+    /// How long each frame takes, in seconds: 1/60, or more to stand for a slow window.
+    pub frame_seconds: f64,
     size: egui::Vec2,
     /// The pixels per point of the screen the window is on, as the platform reports it for each
     /// screen (none: not reported, and egui takes 1).
@@ -245,6 +247,7 @@ impl Harness {
             next_file: Rc::new(RefCell::new(None)),
             queue: None,
             time: 0.0,
+            frame_seconds: 1.0 / 60.0,
             size: egui::vec2(1600.0, 1000.0),
             screen_scale: None,
             window_unfocused: false,
@@ -294,7 +297,7 @@ impl Harness {
     /// frames can take longer than the message's six seconds, and the message a step posted would
     /// be gone before the next step checks it. On the harness clock it lasts 360 frames.
     fn tick(&mut self) {
-        self.time = self.time.max(self.ctx.input(|i| i.time)) + 1.0 / 60.0;
+        self.time = self.time.max(self.ctx.input(|i| i.time)) + self.frame_seconds;
         self.stamp_status_clock();
     }
 
