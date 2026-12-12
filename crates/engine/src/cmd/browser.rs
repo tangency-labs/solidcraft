@@ -4874,6 +4874,36 @@ mod tests {
         assert_eq!(t.doc.features.iter().take(3).map(|f| f.body_names.clone()).collect::<Vec<_>>(), [["A"], ["B"], ["C"]]);
     }
 
+    /// #30840: release 0.62.0 saved a join's renamed piece in the join's `body_names`. A design
+    /// it saved opens with the piece's name, and a feature after it that cuts the piece by that
+    /// name builds.
+    #[test]
+    fn a_piece_renamed_in_a_design_saved_by_0_62_0_keeps_its_name() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"corner": [10, 10, 0], "length": 10, "width": 10, "height": 10, "operation": "join", "targets": ["A"]}));
+        run(&mut s, "body.rename", json!({"body": "A (1)", "name": "Stopper"}));
+        run(&mut s, "solid.box", json!({"corner": [14, 14, 8], "length": 2, "width": 2, "height": 4, "operation": "cut", "targets": ["Stopper"]}));
+        assert_eq!(names(&s), ["A", "Stopper"]);
+        // The design as 0.62.0 wrote it: format 89, the piece's name in the join's `body_names`.
+        let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        file["format"] = json!("solidcraft/89");
+        file.as_object_mut().unwrap().remove("format_pending");
+        let join = &mut file["features"][1];
+        assert_eq!(join["split_names"], json!(["Stopper"]));
+        join["body_names"] = join["split_names"].take();
+        join.as_object_mut().unwrap().remove("split_names");
+        let doc = solidcraft_doc::Document::from_json(&file.to_string()).unwrap();
+        assert_eq!(doc.features[1].split_names, ["Stopper"]);
+        let mut opened = Session::new(doc);
+        opened.refresh();
+        let errors: Vec<_> = opened.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(names(&opened), ["A", "Stopper"]);
+        let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume(&mut opened) - (2000.0 - 8.0)).abs() < 1e-6);
+    }
+
     /// #1108: a primitive's `targets` are its participants, kept beside its kind; a rename
     /// follows them, as it follows the names inside the kind (a combine's target and tools).
     #[test]
