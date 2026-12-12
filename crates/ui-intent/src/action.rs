@@ -17,6 +17,7 @@ pub enum UiAction {
     Toggle,
     /// Apply the addressed preset to module-owned UI state.
     ApplyPreset,
+    ViewNavigation(NavigationAction),
     OpenMenu {
         target: NodeId,
     },
@@ -50,4 +51,15 @@ pub struct Action {
     pub busy: bool,
     pub help: Option<Text>,
     pub shortcut: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum NavigationAction {
+    LookAtSelection,
+    SetProjection { perspective: bool },
+    SheetActualSize,
+    SheetFit,
+    ResetBar,
+    RemoveSlot { slot: NodeId },
 }
