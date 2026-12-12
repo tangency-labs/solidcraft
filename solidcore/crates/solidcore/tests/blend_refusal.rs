@@ -750,10 +750,12 @@ fn an_n_by_n_setback_that_overlaps_names_the_open_bound_less_the_margin() {
 }
 
 // #21435: the refusals before a round or chamfer is built solve the ball's sections along each
-// blended edge. Where every section along the edge is one section moved along it (a straight
-// edge between planes, a rim between coaxial faces), the regularity check does not search
-// between its 32 stations for a lower margin, and the break-through check reuses the cut
-// check's sections at the same stations. The counts are of `ball_section_at`'s solves.
+// blended edge. Where every section along the edge is one section moved rigidly along it (a
+// straight edge between planes, a rim between coaxial faces) and its rails stay inside both
+// faces' natural domains, the regularity check proves the whole interval from a single midpoint
+// section solve (with convex-hull domain enclosure), the cut check lifts one cached midpoint
+// section across all 32 stations, and the break-through check reuses that cached midpoint
+// section for its band events and stations. The counts are of `ball_section_at`'s solves.
 fn pick_near_edge(k: &Kernel, b: &Brep, q: Point3) -> EdgeId {
     b.edges()
         .ids()
@@ -798,9 +800,9 @@ fn block(k: &mut Kernel) -> Brep {
 }
 
 /// A 40 x 30 x 20 block's top front edge rounded r 2 and chamfered 2: a straight edge between
-/// planes. The ball's regularity is judged at the 32 stations and the cut check solves the same
-/// 32; the search for the least margin between them (84 more) does not run, as every section
-/// is the first moved along the edge. 148 on main.
+/// planes. Translational symmetry solves one midpoint section for `ball_is_regular` (certified
+/// over the full edge interval) and one cached midpoint section for `band_sections`, lifted
+/// rigidly to all 32 cut-check stations (`1 + 1 = 2`; 64 after #21435, 148 before).
 #[test]
 fn a_block_edge_skips_the_search_between_its_stations() {
     for (xsect, lost) in [(1, (1.0 - PI / 4.0) * 4.0), (0, 2.0)] {
@@ -812,12 +814,14 @@ fn a_block_edge_skips_the_search_between_its_stations() {
             (v - want).abs() <= 1e-9 * want,
             "xsect {xsect}: {v} vs {want}"
         );
-        assert_eq!(sections, 2 * 32, "xsect {xsect}");
+        assert_eq!(sections, 1 + 1, "xsect {xsect}");
     }
 }
 
 /// A cylinder r 5, h 10, its top rim rounded r 1: a circle between a plane square to its axis
-/// and a coaxial cylinder, every section the first turned about the axis.
+/// and a coaxial cylinder, every section the first turned about the axis. Rotational symmetry
+/// solves one midpoint section for `ball_is_regular` and one for `band_sections` (`1 + 1 = 2`;
+/// 64 after #21435, 148 before).
 #[test]
 fn a_cylinder_rim_skips_the_search_between_its_stations() {
     let mut k = Kernel::default();
@@ -828,12 +832,13 @@ fn a_cylinder_rim_skips_the_search_between_its_stations() {
     let rho = 5.0 - (10.0 - 3.0 * pi) / (12.0 - 3.0 * pi);
     let want = pi * 250.0 - (1.0 - pi / 4.0) * 2.0 * pi * rho;
     assert!((v - want).abs() <= 1e-7 * want, "{v} vs {want}");
-    assert_eq!(sections, 2 * 32);
+    assert_eq!(sections, 1 + 1);
 }
 
 /// A boss r 5 on a 30 x 30 x 5 plate, its root rounded r 1: a concave circle between the
 /// plate's top and the coaxial boss. No cut or break-through check runs for a concave edge:
-/// the 32 stations and one more section. 117 on main.
+/// rotational symmetry solves one midpoint section for `ball_is_regular`, plus one rollover
+/// probe section at the boss cylinder's smooth seam (`1 + 1 = 2`; 33 after #21435, 117 before).
 #[test]
 fn a_boss_root_skips_the_search_between_its_stations() {
     let mut k = Kernel::default();
@@ -841,13 +846,15 @@ fn a_boss_root_skips_the_search_between_its_stations() {
     let boss = create_cylinder(&mut k, Point3::new(0.0, 0.0, 5.0), 5.0, 5.0).unwrap();
     let b = boolean_union(&mut k, plate, boss).unwrap();
     let (sections, _) = blend(&mut k, b, &[Point3::new(5.0, 0.0, 5.0)], 1.0, 1);
-    assert_eq!(sections, 32 + 1);
+    assert_eq!(sections, 1 + 1);
 }
 
 /// The block over a pocket cut up from below to 5 under its top: the pocket's faces share no
-/// edge with the blended faces, so the break-through check judges the round's sections too. It
-/// reuses the cut check's 32 (the same stations, solved from the same guesses), solving only
-/// its own stations between the band's events.
+/// edge with the blended faces, so the break-through check judges the round's sections too.
+/// Translational symmetry solves one midpoint section for `ball_is_regular` and one cached
+/// midpoint section for `band_sections`; `band_breaks_through` reuses that cached midpoint
+/// section for both `band_with_events` and all 32 + event-interval stations (`1 + 1 + 0 = 2`;
+/// 66 after #21435, 182 before).
 #[test]
 fn the_break_through_check_reuses_the_cut_check_s_sections() {
     let mut k = Kernel::default();
@@ -857,13 +864,14 @@ fn the_break_through_check_reuses_the_cut_check_s_sections() {
     let (sections, v) = blend(&mut k, b, &[Point3::new(20.0, 0.0, 20.0)], 2.0, 1);
     let want = 24000.0 - 30.0 * 20.0 * 15.0 - 40.0 * (1.0 - PI / 4.0) * 4.0;
     assert!((v - want).abs() <= 1e-9 * want, "{v} vs {want}");
-    // the regularity's 32, the cut check's 32 and 2 of the break-through check's own; 182 on
-    // main (116, 32 and 34)
-    assert_eq!(sections, 32 + 32 + 2);
+    // 1 for ball_is_regular, 1 cached midpoint for band_sections reused by band_breaks_through
+    // (0 extra); was 66 (32 + 32 + 2) after #21435 and 182 (116 + 32 + 34) before.
+    assert_eq!(sections, 1 + 1);
 }
 
-/// A 40 x 40 x 10 plate with 3 x 3 holes r 2, every top rim rounded 0.5: 64 sections a rim.
-/// 148 a rim on main.
+/// A 40 x 40 x 10 plate with 3 x 3 holes r 2, every top rim rounded 0.5: 2 section solves a
+/// rim (`1` in `ball_is_regular` + `1` in `band_sections`, `2 * 9 = 18`; 64 a rim after
+/// #21435, 148 a rim before).
 #[test]
 fn hole_rims_skip_the_search_between_their_stations() {
     let n = 3;
@@ -879,7 +887,7 @@ fn hole_rims_skip_the_search_between_their_stations() {
         }
     }
     let (sections, _) = blend(&mut k, b, &rims, 0.5, 1);
-    assert_eq!(sections, 2 * 32 * rims.len() as u64);
+    assert_eq!(sections, 2 * rims.len() as u64);
 }
 
 /// #25320: a sharp notch corner's round crosses the cylinder/boss's G1 seam.
