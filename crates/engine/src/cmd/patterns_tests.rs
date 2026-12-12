@@ -5428,6 +5428,44 @@ fn a_combine_copy_whose_plate_is_skipped_is_left_out_beside_a_cut() {
     }
 }
 
+/// The same member skip with only two copies, 12 apart on a 100 x 40 x 5 plate (20000 mm³) with
+/// an r 3 hole through it at x 10 (45 pi): the one copy of the plate is skipped, so no instance
+/// has a plate of its own, and the Combine's copy is still left out. The plate keeps its one
+/// hole; the kept peg is r 3 by 20 (180 pi). Before, the copy went to the original plate and cut
+/// a second hole at x 22 in it, with no warning.
+#[test]
+fn a_combine_copy_is_left_out_when_the_only_copy_of_its_plate_is_skipped() {
+    for keep_tools in [false, true] {
+        for join in [false, true] {
+            let what = format!("keep_tools {keep_tools}, join {join}");
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 5, "body_name": "Plate", "name": "PlateBox"}));
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"radius": 3, "height": 20, "base": [10, 20, -5], "operation": "new_body", "body_name": "Peg", "name": "PegCyl"}),
+            );
+            run(
+                &mut s,
+                "solid.combine",
+                json!({"target": "Plate", "tools": ["Peg"], "operation": "cut", "keep_tools": keep_tools, "name": "PegCut"}),
+            );
+            let r = s
+                .execute(
+                    "solid.pattern.rectangular",
+                    &json!({"features": ["PlateBox", "PegCut"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 12, "join": join, "skip_members": [[2, "PlateBox", 0]]}),
+                )
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(r["warning"].is_null(), "{what}: {r}");
+            let mut want = vec![("Plate", 20000.0 - 45.0 * PI)];
+            if keep_tools {
+                want.push(("Peg", 180.0 * PI));
+            }
+            assert_named_volumes(&what, &mut s, &want);
+        }
+    }
+}
+
 /// A 4 mm bar across the plate cuts it in two 18 x 40 x 5 halves (3600 mm³ each). Named copies
 /// with the plate of copy 2 skipped: copy 3's plate is named for its slot, Plate 2, as without the
 /// cut, and the half its cut splits off keeps a name of its own, never that of another copy.

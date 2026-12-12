@@ -25493,13 +25493,44 @@ fn instance_targets(st: &ModelState, pattern: u64, targets: &[String], placement
     Some(per_instance)
 }
 
+/// For each of `placements` of Combine `src`, whether this pattern skipped its own copy of a
+/// target there: the target's maker is a source of the pattern (`plan`) in the same scope, and its
+/// placement for that instance is skipped or has a skipped member.
+fn target_maker_skipped(
+    st: &ModelState,
+    plan: &[FeatureCopies<'_>],
+    src: &Feature,
+    targets: &[String],
+    placements: &[PatternPlacement],
+) -> Vec<bool> {
+    if !matches!(src.kind, FeatureKind::Combine { .. }) {
+        return vec![false; placements.len()];
+    }
+    let makers: Vec<u64> = targets.iter().filter_map(|t| st.body(t)).map(|b| b.feature).filter(|id| *id != src.id).collect();
+    placements
+        .iter()
+        .map(|p| {
+            plan.iter()
+                // A maker in another scope (an inner pattern's source) numbers its copies itself.
+                .filter(|(g, copies, _)| {
+                    makers.contains(&g.id)
+                        && copies.first().is_some_and(|c| c.slot.steps.iter().map(|step| step.0).eq(p.slot.steps.iter().map(|step| step.0)))
+                })
+                .any(|(_, copies, _)| copies.iter().find(|c| c.instance == p.instance).is_none_or(|c| !c.skipped.is_empty()))
+        })
+        .collect()
+}
+
 /// For the copies of Combine `src` that change `targets`, which the pattern copies too, keeps
 /// only those whose instance has its own copy of a target (see [`instance_targets`]): where that
 /// copy was skipped, the Combine's copy has nothing of its own to change and is left out, never
-/// applied to the target it was copied from. When no instance has a copy of its own (an outer
-/// pattern whose copies of the target are numbered by an inner one), nothing is left out and the
-/// copies change the target as before. Returns the kept placements when any copy is left out;
-/// `built` then holds the kept copies only, its output slots unchanged.
+/// applied to the target it was copied from. That holds also when no instance has a copy of its
+/// own, for the instances where the pattern skipped the target's maker (`maker_skipped`, from
+/// [`target_maker_skipped`]). Otherwise, when no instance has a copy of its own (an outer pattern
+/// whose copies of the target are numbered by an inner one), nothing is left out and the copies
+/// change the target as before. Returns the kept placements when any copy is left out; `built`
+/// then holds the kept copies only, its output slots unchanged.
+#[allow(clippy::too_many_arguments)]
 fn keep_own_target_copies(
     st: &ModelState,
     pattern: u64,
@@ -25507,16 +25538,22 @@ fn keep_own_target_copies(
     op: Operation,
     targets: &[String],
     placements: &[PatternPlacement],
+    maker_skipped: &[bool],
     built: &mut ReplayBuilt,
 ) -> Option<Vec<PatternPlacement>> {
     if !matches!(src.kind, FeatureKind::Combine { .. }) || op == Operation::NewBody || built.instances.len() != placements.len() {
         return None;
     }
-    let per_instance = instance_targets(st, pattern, targets, placements)?;
-    let has_own: Vec<bool> = per_instance.iter().map(|names| names.iter().any(|n| !targets.contains(n))).collect();
-    if has_own.iter().all(|own| *own) || !has_own.iter().any(|own| *own) {
+    let has_own: Vec<bool> = match instance_targets(st, pattern, targets, placements) {
+        Some(per_instance) => per_instance.iter().map(|names| names.iter().any(|n| !targets.contains(n))).collect(),
+        None => vec![false; placements.len()],
+    };
+    let any_own = has_own.contains(&true);
+    let kept: Vec<bool> = has_own.iter().enumerate().map(|(k, own)| *own || !(any_own || maker_skipped.get(k).copied().unwrap_or(false))).collect();
+    if kept.iter().all(|keep| *keep) {
         return None;
     }
+    let has_own = kept;
     let mut all: Vec<Option<Traced>> = std::mem::take(&mut built.copies).into_iter().map(Some).collect();
     let mut instances = Vec::new();
     let (mut axes, mut reaches) = (Vec::new(), Vec::new());
@@ -27312,7 +27349,11 @@ fn replay_planned(
             (op != Operation::NewBody).then(|| instance_targets(st, f.id, targets, mats)).flatten().map(|per| union_targets(targets, &per))
         };
         let mut retargeted = retarget(st, op, &targets);
-        let mut can_batch = retargeted.is_none() && plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
+        // Instances where this pattern skipped its own copy of a Combine's target: the Combine's
+        // copies there are left out (`keep_own_target_copies`), so they are never batched.
+        let maker_skipped = target_maker_skipped(st, &plan, src, &targets, mats);
+        let leaves_out = maker_skipped.contains(&true);
+        let mut can_batch = !leaves_out && retargeted.is_none() && plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
         let matches_pending = pending.as_ref().is_some_and(|b| {
             can_batch && b.copies.len() < batch_limit && b.tools_comp == tools_comp && b.scoped.component == scoped.component && b.targets == targets
         });
@@ -27322,7 +27363,7 @@ fn replay_planned(
             }
             (op, targets, scoped) = resolve_replay_targets(doc, st, f, src);
             retargeted = retarget(st, op, &targets);
-            can_batch = retargeted.is_none() && plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
+            can_batch = !leaves_out && retargeted.is_none() && plan.len() > 1 && batch_limit > 1 && batchable_cut_source(src, &scoped, op);
         }
         let target_tol = |st: &ModelState, scoped: &Feature, targets: &[String]| {
             2.0 * miss_scope(st, scoped, targets).map(|b| b.body.tolerance()).fold(0.0, f64::max)
@@ -27343,7 +27384,7 @@ fn replay_planned(
             sources,
         )?;
         // The placements whose copies are applied: those of a Combine copy left out are dropped.
-        let kept_placements = keep_own_target_copies(st, f.id, src, op, &targets, mats, &mut built);
+        let kept_placements = keep_own_target_copies(st, f.id, src, op, &targets, mats, &maker_skipped, &mut built);
         let applied: &[PatternPlacement] = kept_placements.as_deref().unwrap_or(mats);
         if op == Operation::Join {
             let frame = tools_frame(doc, src);
@@ -27491,7 +27532,7 @@ fn replay_planned(
             // A Combine copy whose target this pattern copies too changes that instance's copy of
             // it, as without the slots (`apply_single_entry`), not the target it was copied from.
             // Its slots name no body of its own, so a piece its cut splits off keeps its own name.
-            let retargeted_combine = retargeted.is_some();
+            let retargeted_combine = retargeted.is_some() || kept_placements.is_some();
             if retargeted_combine {
                 if !built.copies.is_empty() {
                     let prebuilt = Some((op, targets, scoped.into_owned(), built));
