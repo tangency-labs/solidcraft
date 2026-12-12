@@ -127,7 +127,9 @@ fn a_preview_cancelled_while_the_read_is_held_leaves_no_failure_in_the_shared_ca
     let path = step_file("preview-held", 300);
     let mut s = Session::default();
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "first"})).unwrap();
-    // The check runs on after the import, as a large file's does.
+    // The check runs on after the import, as a large file's does in a window, whose insert does
+    // not wait for it.
+    s.set_answers_import_checks(false);
     let open = solidcraft_kernel::ImportChecks::hold_open_for_tests();
     s.execute("file.insert_step", &json!({"path": path})).unwrap();
     let import = s.doc.features.iter().position(|f| matches!(f.kind, FeatureKind::Import { .. })).unwrap();
