@@ -276,7 +276,7 @@ pub fn item_rect(rect: Rect, control: Control<'_>) -> Rect {
 }
 
 pub fn icon_control(control: Control<'_>) -> bool {
-    matches!(control, Control::Icon { .. } | Control::Command { .. } | Control::Hub { .. } | Control::Documents | Control::Assistant { .. })
+    matches!(control, Control::Icon { .. } | Control::Command { .. } | Control::Hub { .. } | Control::Assistant { .. })
 }
 
 /// One mapping for movable bar controls, tray tiles and draggable document/view tabs.
@@ -539,7 +539,6 @@ pub struct Version<'a> {
 pub enum Control<'a> {
     Separator,
     Space,
-    Documents,
     Icon {
         icon: &'a str,
         size: f32,
@@ -644,12 +643,6 @@ pub fn paint_control(ui: &mut egui::Ui, rect: Rect, control: Control<'_>, respon
                     rect.center().y - 8.0..=rect.center().y + 8.0,
                     Stroke::new(1.0, if editing { t.app_bar_text } else { t.app_bar.lerp_to_gamma(t.app_bar_separator, 0.4) }),
                 );
-            }
-            Control::Documents => {
-                if hot {
-                    p.rect_filled(rect, ITEM_RADIUS, t.app_bar_hover);
-                }
-                crate::icons::paint_app_bar(p, Rect::from_center_size(rect.center(), vec2(ITEM_ICON_SIZE, ITEM_ICON_SIZE)), "document_browser", 1.0);
             }
             Control::Icon { icon, size: _, enabled } => {
                 let enabled = enabled || editing;
@@ -778,7 +771,6 @@ pub fn control_size(ctx: &egui::Context, control: Control<'_>) -> egui::Vec2 {
     let width = match control {
         Control::Separator => crate::app_bar_layout::application::SEPARATOR_WIDTH,
         Control::Space => crate::app_bar_layout::application::SPACE_WIDTH,
-        Control::Documents => ITEM_HEIGHT,
         Control::File { label, .. } => text(label, t.font_button) + 16.0,
         Control::Pill { data, .. } => pill_width(ctx, &data),
         Control::Report { label, labelled: true } => REPORT_TEXT_X + text(label, t.font_button) + crate::app_bar_layout::application::CONTENT_PADDING,
@@ -891,8 +883,6 @@ pub struct AppBar<'a> {
     /// The app's mark, painted centred at the point given, and its name beside it.
     pub mark: &'a dyn Fn(&Painter, Pos2),
     pub name: &'a str,
-    /// Optional space for an app-owned control before Home.
-    pub leading: Option<egui::Vec2>,
     pub home: BarButton<'a>,
     /// The File button's label; it is enabled with `home`, and drawn held while its menu is open.
     pub file: &'a str,
@@ -970,8 +960,6 @@ pub struct BarOut {
     pub edit_items: Vec<crate::app_bar_items::DropItem>,
     /// Each quick button's source-list index and centre x, including reordered/cross-zone ones.
     pub quick_slots: Vec<(usize, f32)>,
-    /// Space reserved for the app-owned control before Home.
-    pub leading: Option<Rect>,
     pub actions: Vec<BarAction>,
     /// Hidden layout ids in bar order.
     pub overflow: Vec<String>,
@@ -1115,7 +1103,6 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
         origin: r.left(),
         name: ui.painter().layout_no_wrap(data.name.to_string(), crate::type_face::semibold(t.font_heading), t.app_bar_text).size().x,
         file: ui.painter().layout_no_wrap(data.file.to_string(), FontId::proportional(t.font_button), t.app_bar_text).size().x + 16.0,
-        leading: data.leading.map(|size| size.x),
         actions: data.actions.iter().map(|b| b.wide_only).collect(),
         quick: data.quick,
         report: label_width,
@@ -1163,7 +1150,6 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
             paint_brand_name(&painter, pos2(r.left() + geometry.name, r.center().y), data.name);
         }
     }
-    let leading = geometry.leading.map(|span| rect(span, ITEM_HEIGHT));
     // Home.
     let home = rect(geometry.home, ITEM_HEIGHT);
     let idle = data.home.enabled;
@@ -1324,7 +1310,6 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
         let group = match id.as_str() {
             "separator:1" => Some("brand"),
             "separator:2" => Some("documents"),
-
             _ => None,
         };
         if let Some(group) = group {
@@ -1369,9 +1354,6 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
     }
     edit_item("file".into(), file, false);
     edit_item("tabs".into(), Rect::from_min_max(pos2(tabs_start, r.top()), pos2(r.left() + geometry.tabs_end, r.bottom())), true);
-    if let Some(br) = leading {
-        edit_item("documents".into(), br, false);
-    }
     if let Some(br) = overflow_button {
         edit_item("more".into(), br, true);
     }
@@ -1402,7 +1384,6 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
         ),
         edit_items,
         quick_slots: geometry.quick_slots.iter().map(|&(i, x)| (i, r.left() + x)).collect(),
-        leading,
         actions,
         file,
         quick,

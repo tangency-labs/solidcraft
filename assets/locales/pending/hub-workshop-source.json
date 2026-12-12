@@ -1,0 +1,7 @@
+{
+  "en": {
+    "hub.workshop_libraries": "Parts libraries",
+    "hub.workshop_models": "Models",
+    "hub.workshop_no_service": "The Workshop can't be reached from this build."
+  }
+}

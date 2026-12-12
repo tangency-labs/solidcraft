@@ -327,7 +327,6 @@ pub(crate) mod open_meshing;
 pub mod operations;
 pub mod panel_runtime;
 pub mod params_dialog;
-pub mod parts_library;
 pub(crate) mod pattern_components;
 mod pattern_skip;
 pub mod pen_buttons;
@@ -1392,8 +1391,6 @@ pub struct SolveApp {
     pub home: home::HomeState,
     /// The Hub panel (a prototype on made-up data).
     pub hub: hub::HubState,
-    /// The parts library panel's folder listing and pictures.
-    pub parts_library: parts_library::LibraryState,
     /// The 3D mouse: which device, its reading, and the calibration window.
     pub space_mouse: space_mouse::Input,
     /// The first-pen offer of Pencil mode, for this run (`pen_offer`).
@@ -1731,7 +1728,6 @@ impl SolveApp {
             embed_editor: false,
             home: home::HomeState::default(),
             hub: hub::HubState::default(),
-            parts_library: parts_library::LibraryState::default(),
             space_mouse: Default::default(),
             pen_offer: Default::default(),
             wheel_hint: Default::default(),
@@ -2670,9 +2666,6 @@ impl SolveApp {
                 "view.navigation_bar" => {
                     self.ui.show_navigation_bar = v.get("visible").and_then(Value::as_bool).unwrap_or(!self.ui.show_navigation_bar)
                 }
-                "view.parts_library" => {
-                    self.preferences.library_open = v.get("visible").and_then(Value::as_bool).unwrap_or(!self.preferences.library_open)
-                }
                 // The Browser tree panel is a panel of the layout: closing it from its host menu
                 // leaves no way back, so this command opens it again (#16058). Closing it here
                 // closes it in the layout too, so a second toggle reads the closed state.
@@ -2686,6 +2679,7 @@ impl SolveApp {
                     }
                 }
                 "view.review" => review_pins::set_open(self, v.get("visible").and_then(Value::as_bool)),
+                "view.hub" => self.hub.open = v.get("visible").and_then(Value::as_bool).unwrap_or(!self.hub.open),
                 "view.next_tab" | "view.previous_tab" => {
                     let from_assistant = self.agent_chat.following_document || agent_chat::dispatching_turn(self).is_some();
                     if from_assistant && !self.preferences.agent_follow_opened_tabs {
@@ -3608,8 +3602,8 @@ impl SolveApp {
                 | "view.navigation_bar"
                 | "view.browser"
                 | "view.timeline"
-                | "view.parts_library"
                 | "view.review"
+                | "view.hub"
                 | "view.next_tab"
                 | "view.previous_tab"
                 | "tab.view.open"
@@ -5712,7 +5706,6 @@ impl SolveApp {
         easyprint_ui::tick(self, ctx);
         render_workspace::sync_backend(self);
         render_workspace::tick(self, ctx);
-        parts_library::tick(self, ctx);
         file_load::tick(self, ctx);
         dialogs_insert_drawing::tick(self);
         save_job::tick(self, false);
@@ -5745,7 +5738,7 @@ impl SolveApp {
             if first_pass || !crate::viewport_status::enabled(self) {
                 self.esc_handled = false;
             }
-            if parts_library::takes_esc(ctx) || hub::takes_esc(&self.hub, ctx) {
+            if hub::takes_esc(&self.hub, ctx) {
                 self.esc_handled = true;
             }
         }

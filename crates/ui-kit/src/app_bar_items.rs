@@ -8,7 +8,6 @@ pub const MAX_ID_CHARS: usize = 100;
 /// Stable ids, independent of the measured layout engine's slot ids.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ItemId {
-    Documents,
     Separator(u64),
     Space(u64),
     File,
@@ -36,7 +35,6 @@ impl ItemId {
             return None;
         }
         Some(match id {
-            "documents" => Self::Documents,
             "file" => Self::File,
             "home" => Self::Home,
             "hub" => Self::Hub,
@@ -60,7 +58,6 @@ impl ItemId {
 
     pub fn id(&self) -> String {
         match self {
-            Self::Documents => "documents".into(),
             Self::Separator(n) => format!("separator:{n}"),
             Self::Space(n) => format!("space:{n}"),
             Self::File => "file".into(),
@@ -361,7 +358,7 @@ impl Layout {
     /// placements. Legacy visibility preferences remain an additional draw-time condition.
     pub fn default_for<'a>(quick: impl IntoIterator<Item = &'a str>) -> Self {
         let mut items = Vec::new();
-        for id in ["documents", "home", "hub", "separator:1", "file", "save", "undo", "redo"] {
+        for id in ["home", "hub", "separator:1", "file", "save", "undo", "redo"] {
             items.push(Placement { id: id.into(), zone: Zone::Start, shown: true });
         }
         for id in quick.into_iter().take(24) {
@@ -530,5 +527,6 @@ fn valid_id(id: &str) -> bool {
 }
 
 fn placement_id(id: &str) -> bool {
-    valid_id(id) && !matches!(id, "logo" | "tabs" | "more" | "overflow" | "update" | "managed" | "leading")
+    // `documents` was the removed parts library's button: a layout saved with it drops it.
+    valid_id(id) && !matches!(id, "logo" | "tabs" | "more" | "overflow" | "update" | "managed" | "leading" | "documents")
 }

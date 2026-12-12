@@ -401,7 +401,7 @@ pub(crate) fn install(h: &mut HomeState, ctx: &egui::Context, key: &str, img: Op
     }
 }
 
-/// A file's picture for the parts library (on a worker thread): the one it already has, or,
+/// A file's picture for the Hub's folder projects (on a worker thread): the one it already has, or,
 /// for a file without one, drawn by opening it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn part_picture(key: &str) -> Option<PreviewImage> {
@@ -411,12 +411,6 @@ pub(crate) fn part_picture(key: &str) -> Option<PreviewImage> {
     let mut s = Session::default();
     s.execute("doc.open", &serde_json::json!({ "path": key })).ok()?;
     remember_file(&s, key)
-}
-
-/// Upload a picture into a texture map (the parts library's).
-pub(crate) fn install_texture(map: &mut HashMap<String, Option<PreviewTextures>>, ctx: &egui::Context, key: &str, img: Option<PreviewImage>) {
-    let tex = img.map(|i| PreviewTextures::load(ctx, &format!("library:{key}"), i));
-    map.insert(key.to_string(), tex);
 }
 
 /// Read a disposable picture without evaluating, importing or meshing a model.
@@ -431,33 +425,6 @@ fn picture(key: &str) -> Option<PreviewImage> {
 /// A sample's shipped picture. Its model is built only when the sample is selected.
 fn sample_picture(i: usize) -> Option<PreviewImage> {
     decode_thumbnail(SAMPLE_PICTURES.get(i)?.to_vec())
-}
-
-/// Sample `i`'s picture, for the Hub panel's made-up designs.
-pub(crate) fn sample_art(app: &mut SolveApp, ctx: &egui::Context, i: usize) -> Option<crate::ui_kit::PreviewArt> {
-    let key = format!("sample:{i}");
-    if !app.home.thumbs.get(&key).is_some_and(Option::is_some) && !app.home.failed.contains(&key) {
-        install(&mut app.home, ctx, &key, sample_picture(i));
-    }
-    texture(app.home.thumbs.get(&key).and_then(Option::as_ref))
-}
-
-/// Build sample `i` off the window thread (on the web, which has no threads, at once): what opening
-/// one of the Hub panel's made-up designs shows.
-pub(crate) fn build_sample(h: &HomeState, i: usize) -> std::sync::mpsc::Receiver<Option<Session>> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let key = format!("sample:{i}");
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let stop = h.stop.clone();
-        // A thread that can't start drops the sender: the panel says the design can't be opened.
-        let _ = std::thread::Builder::new().name("hub-design".into()).spawn(move || tx.send(make_watched(&key, &stop).2).is_ok());
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = (h, tx.send(make(&key).2));
-    }
-    rx
 }
 
 /// Build what a key stands for (on the web, which has no threads; elsewhere [`make_watched`]).

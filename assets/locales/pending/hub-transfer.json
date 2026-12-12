@@ -1,0 +1,26 @@
+{
+  "en": {
+    "hub.transfer_conflict": "Already in the destination: choose what to do",
+    "hub.transfer_copy": "Copy {n} files",
+    "hub.transfer_copy_one": "Copy 1 file",
+    "hub.transfer_copying": "Copying {done} of {total}",
+    "hub.transfer_done": "Copied {n} files into {to}",
+    "hub.transfer_done_one": "Copied 1 file into {to}",
+    "hub.transfer_failed": "Copying stopped at {file}: {why}. {n} files were copied.",
+    "hub.transfer_kept": "kept as it is",
+    "hub.transfer_missing": "Linked files not found, their links stay as they are: {files}",
+    "hub.transfer_nothing": "There is nothing to copy",
+    "hub.transfer_outside": "Files from outside the item's folder go into a “_dependencies” folder, and the links to them are updated.",
+    "hub.transfer_planning": "Looking for what “{name}” needs",
+    "hub.transfer_rename": "Rename",
+    "hub.transfer_replace": "Replace",
+    "hub.transfer_reuse": "Reuse existing",
+    "hub.transfer_summary": "“{name}” and what it needs: {n} files will be copied into {to}.",
+    "hub.transfer_summary_one": "“{name}”: 1 file will be copied into {to}.",
+    "hub.transfer_title": "Copy to {to}",
+    "hub.transfer_too_many": "More than {n} files: copy a smaller part",
+    "hub.transfer_unavailable": "Copying between projects is not available here",
+    "hub.transfer_unsafe": "The path “{name}” can't be used",
+    "hub.transfer_workshop": "Open it from the Workshop first, then add it"
+  }
+}

@@ -1,6 +1,6 @@
 //! Installing a parts library from the Workshop: its release `.zip` (solidcraft-parts
 //! docs/library-format.md, `folder` version 1) unpacks into SolidCraft's data folder, one folder
-//! per library and version, and the Parts Library panel shows it.
+//! per library and version, and the Hub shows it as a folder project.
 //!
 //! The zip is untrusted. It is refused whole, before anything is written, when an entry is a
 //! symbolic link, has an absolute path or `..`, is a program or script, or when there are too many
@@ -27,7 +27,7 @@ pub fn root() -> Option<PathBuf> {
     solidcraft_engine::recovery::data_dir().map(|d| d.join("parts-libraries"))
 }
 
-/// Unpack `zip` as library `id` at `version` under `root`, and give the folder the panel shows:
+/// Unpack `zip` as library `id` at `version` under `root`, and give the folder the Hub shows:
 /// the zip's single top folder when it has one. An installed copy of the same version is kept.
 pub fn install(zip: &Path, root: &Path, id: &str, version: &str) -> Result<PathBuf, Refusal> {
     let file = std::fs::File::open(zip).map_err(|e| Refusal::Download(e.to_string()))?;

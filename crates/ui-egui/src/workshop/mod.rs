@@ -13,7 +13,7 @@
 //! - a plugin goes to Install plugin…'s review, which asks for its permissions as for any `.zip`
 //!   (not in the Mac App Store build, which installs plugins from a file only and refuses a plugin
 //!   link before looking it up: [`crate::plugin_install::from_addresses`]);
-//! - a parts library unpacks into the data folder (`library`) and the Parts Library panel shows it.
+//! - a parts library unpacks into the data folder (`library`) and the Hub shows it as a folder project.
 //!
 //! Lookups and downloads run on worker threads; the window never waits on the network.
 
@@ -129,6 +129,18 @@ pub(crate) fn lookup(
     now: i64,
     app_version: &semver::Version,
 ) -> Result<Resolved, Refusal> {
+    let index = current_index(keys, get, seen, now)?;
+    index::resolve(&index, link, app_version)
+}
+
+/// Fetch the index and trust it only when its signature, freshness and sequence check out; the
+/// highest sequence verified is kept in `seen`.
+pub(crate) fn current_index(
+    keys: &[(&str, &str)],
+    get: &dyn Fn(&str) -> Result<Signed, String>,
+    seen: Option<&Path>,
+    now: i64,
+) -> Result<index::Index, Refusal> {
     let answer = get(index::INDEX_URL).map_err(Refusal::Unreachable)?;
     let index = index::verify_with(keys, &answer.body, answer.signature.as_deref(), answer.key_id.as_deref())?;
     let highest = seen.and_then(|path| std::fs::read_to_string(path).ok()).and_then(|s| s.trim().parse::<u64>().ok());
@@ -139,14 +151,32 @@ pub(crate) fn lookup(
         let _ = path.parent().map(std::fs::create_dir_all);
         let _ = solidcraft_engine::io::safe_write::write_atomic(path, index.sequence.to_string().as_bytes(), false);
     }
-    index::resolve(&index, link, app_version)
+    Ok(index)
 }
 
-fn sequence_file() -> Option<PathBuf> {
+/// Ask the user about an item the hub resolved (a Workshop source's model or parts library): the
+/// same question, download and sha256 checks as a link. Refused while another is in progress.
+pub(crate) fn ask_resolved(app: &mut SolveApp, item: index::Resolved) {
+    if !available(app) {
+        return;
+    }
+    if item.kind == Kind::Plugin && !crate::plugin_install::from_addresses() {
+        file_only(app);
+        return;
+    }
+    if app.workshop.job.is_some() || app.workshop.ask.is_some() {
+        let _language = solidcraft_ui_text::scope(&app.preferences.language);
+        app.set_status(tr!("workshop.busy").to_string(), true);
+        return;
+    }
+    app.workshop.ask = Some(item);
+}
+
+pub(crate) fn sequence_file() -> Option<PathBuf> {
     solidcraft_engine::recovery::data_dir().map(|d| d.join("workshop").join("index-sequence"))
 }
 
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
@@ -430,8 +460,8 @@ fn downloaded(app: &mut SolveApp, item: &Resolved, path: &Path, checked: Option<
         }
         Kind::Plugin => crate::plugin_install::review(app, shown),
         Kind::Part => {
-            crate::parts_library::set_folder(app, &shown);
             let name = std::format!("{} {}", item.name, item.version);
+            crate::hub::add_folder_project(app, &name, &shown);
             app.set_status(tr!("workshop.library_installed", name = &name), false);
         }
     }

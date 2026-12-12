@@ -988,7 +988,7 @@ persistence, thumbnail jobs and recovery decisions.
 ### File previews
 
 `file_preview(ui, id, rect, art, hovered, opacity)` is the only way the app pictures a
-file or a part. Recent rows, sample cards, parts library cards, the parts dialog and the
+file or a part. Recent rows, sample cards, Hub cards, the parts dialog and the
 loading card all use it, and any new browser, picker or panel that shows files must too.
 It draws:
 

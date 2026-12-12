@@ -1,0 +1,8 @@
+{
+  "en": {
+    "hub.folder_bad_name": "“{name}” is not a name a file or folder can have",
+    "hub.folder_into_itself": "A folder can't be put into itself",
+    "hub.folder_not_inside": "“{what}” is not a place inside the project folder",
+    "hub.folder_not_a_folder": "“{what}” is not a folder"
+  }
+}

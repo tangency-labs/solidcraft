@@ -1,0 +1,29 @@
+{
+  "en": {
+    "hub.settings_add": "Add project",
+    "hub.settings_add_tip": "Add a project that reads its files from a source",
+    "hub.settings_automatic": "Automatic",
+    "hub.settings_browse": "Browse…",
+    "hub.settings_browse_tip": "Choose a folder on this computer",
+    "hub.settings_empty": "No projects yet. Add one to see its files in the hub.",
+    "hub.settings_every": "Frequency",
+    "hub.settings_keychain_error": "The keychain could not keep the secret: {error}",
+    "hub.settings_keychain_missing": "This computer has no keychain to keep it in",
+    "hub.settings_manual": "Manual",
+    "hub.settings_name": "Name",
+    "hub.settings_new_project": "New {source} project",
+    "hub.settings_own_sync": "Use the hub's setting",
+    "hub.settings_project_sync": "Synchronize",
+    "hub.settings_projects": "Projects",
+    "hub.settings_remove": "Remove",
+    "hub.settings_remove_question": "Remove “{name}” from the hub? Its files are not deleted: only the hub forgets the project.",
+    "hub.settings_remove_tip": "Remove this project from the hub",
+    "hub.settings_remove_title": "Remove project",
+    "hub.settings_required": "“{project}”: “{field}” is required",
+    "hub.settings_secret_saved": "Saved in the keychain; type to replace it",
+    "hub.settings_sync": "Synchronization",
+    "hub.settings_sync_hint": "How often projects read their source again. A project can choose its own.",
+    "hub.settings_sync_mode": "Mode",
+    "hub.settings_title": "Hub settings"
+  }
+}

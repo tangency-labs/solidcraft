@@ -65,6 +65,12 @@ macro_rules! unpaged_preferences {
             /// Preferences page shows or resets it. Off (the default): a new Hole opens with the usual
             /// defaults (or the session's, with `remember_dialog_values`).
             hole_remember: bool = false;
+            /// The hub's projects (the Hub panel's settings window): each one's data source and that
+            /// source's settings. Secrets are never here: they live in the system keychain.
+            hub_projects: Vec<crate::hub::config::ProjectConfig> = Vec::new();
+            /// How the hub's projects are synchronised unless a project has its own mode: when asked,
+            /// or every so often. Manual by default.
+            hub_sync: crate::hub::config::SyncMode = crate::hub::config::SyncMode::Manual;
             /// Read with Modeled as the custom navigator's default texture. Missing (false) only in
             /// preferences saved before that, which all carry `themed` whether it was chosen or not:
             /// [`migrate`] reads that as Modeled once and sets this, so a later Themed stays.

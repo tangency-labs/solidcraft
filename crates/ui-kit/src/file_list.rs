@@ -145,7 +145,7 @@ pub struct FileRowResponse {
 /// Tokens: `card_fill, hover, border, radius_md, font_button, font_small, text_dim, form_ink, space_4/10/12`.
 pub fn file_row(ui: &mut Ui, id: Id, rect: Rect, row: &FileRow<'_>) -> FileRowResponse {
     let t = Tokens::get();
-    let response = ui.interact(rect, id, Sense::click());
+    let response = ui.interact(rect, id, Sense::click_and_drag());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, row.name));
     let lit = ui.ctx().animate_bool_with_time(id.with("lit"), response.hovered() || response.has_focus(), 0.12);
     if row.selected {

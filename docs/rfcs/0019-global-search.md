@@ -26,7 +26,7 @@ Today (main, cited from the code):
 - "Search commands" (`shortcut_box.rs`) searches commands only, plus the open design's feature and
   parameter names. It never searches settings, help, samples, library parts or plugins. Ranking is
   prefix > word start > substring > letters in order, with a hard-coded keyword table of about 10 ids.
-- The Parts Library matches file names only; Insert Part has no search.
+- The Hub matches names only; Insert Part has no search.
 - Five separate matchers behave differently: commands, the Browser filter, Preferences search, the
   plugins list, and the MCP command filter.
 - A plugin's entries can't reach search at all: they aren't CommandSpecs, and the manifest has no

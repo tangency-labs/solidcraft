@@ -335,7 +335,6 @@ pub mod application {
         pub origin: f32,
         pub name: f32,
         pub file: f32,
-        pub leading: Option<f32>,
         /// Whether each action yields before the primary actions, in source order.
         pub actions: Vec<bool>,
         pub quick: usize,
@@ -394,7 +393,6 @@ pub mod application {
         pub reserved_offers: bool,
         pub mark: f32,
         pub name: f32,
-        pub leading: Option<Span>,
         pub home: Span,
         pub file: Span,
         pub actions: Vec<Option<f32>>,
@@ -425,9 +423,6 @@ pub mod application {
         let pill_count = m.pills.len().min(MAX_ITEMS.saturating_sub(14 + action_count + quick_count));
         let name = clean(m.name);
         let mut slots = Vec::new();
-        if m.leading.is_some() {
-            slots.push(Item::new("leading", Zone::Start, &[ICON_WIDTH], 85));
-        }
         slots.push(Item::new("home", Zone::Start, &[ICON_WIDTH], 85));
         slots.push(Item::new("file", Zone::Start, &[clean(m.file).max(ICON_WIDTH)], 255).never_overflow());
         for (i, wide) in m.actions.iter().take(action_count).enumerate() {
@@ -460,9 +455,6 @@ pub mod application {
             let mut saved = saved.clone();
             saved.sanitize(&defaults);
             let stable = |id: &str| -> String {
-                if id == "leading" {
-                    return "documents".into();
-                }
                 if let Some(i) = id.strip_prefix("action:").and_then(|i| i.parse::<usize>().ok()) {
                     return actions.get(i).copied().unwrap_or("").to_owned();
                 }
@@ -593,7 +585,6 @@ pub mod application {
             visible: spec.items.iter().zip(&p.placements).filter(|(_, p)| p.is_some()).map(|(i, _)| i.id.clone()).collect(),
             mark: logo.map_or(0.0, |p| p.x + ICON_WIDTH / 2.0),
             name: logo.map_or(0.0, |p| p.x + ICON_WIDTH + GAP),
-            leading: span("leading"),
             home: span("home").unwrap_or_default(),
             file: span("file").unwrap_or_default(),
             actions: (0..policy.action_count).map(|i| at(&format!("action:{i}")).map(|p| p.x + p.width / 2.0)).collect(),
@@ -634,7 +625,6 @@ pub mod default_bar {
             origin: 0.0,
             name: 72.0,
             file: 40.0,
-            leading: None,
             actions: vec![false, true, true],
             quick: 0,
             report: 80.0,

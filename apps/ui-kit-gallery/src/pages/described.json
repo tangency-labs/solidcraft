@@ -448,7 +448,7 @@
                     "id": "demo/search",
                     "kind": {
                       "value": {
-                        "label": {"msg": {"id": "parts_library.search", "args": {}}},
+                        "label": {"msg": {"id": "ui.browser_search_hint", "args": {}}},
                         "ty": "search",
                         "value": {"search": "Bracket"},
                         "revision": 1,
