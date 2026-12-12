@@ -14,7 +14,8 @@ fn perforated_plate(side: u32) -> (Sketch, usize) {
     let mut sk = Sketch::new();
     let mut b = sk.batch();
     let w = f64::from(side + 1) * 5.0;
-    let corners: Vec<usize> = [(0.0, 0.0), (w, 0.0), (w, w), (0.0, w)].into_iter().map(|(x, y)| b.add_point(Vec2::new(x, y), None).unwrap()).collect();
+    let corners: Vec<usize> =
+        [(0.0, 0.0), (w, 0.0), (w, w), (0.0, w)].into_iter().map(|(x, y)| b.add_point(Vec2::new(x, y), None).unwrap()).collect();
     for (k, &a) in corners.iter().enumerate() {
         b.add_curve(CurveKind::Line { a, b: corners[(k + 1) % 4] }, None).unwrap();
     }
