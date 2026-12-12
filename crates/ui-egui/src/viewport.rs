@@ -12423,7 +12423,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 let over_handle = crate::sketch_text_handles::over(app, &proj, p) || crate::plane_resize::over(app, &proj, p);
                 // a 3D sketch point's handle the click took: no text under it opens either
                 let took_3d = !over_handle && crate::sketch3d::click(app, &proj, p);
-                annotation_took = annotation.is_some() || group_glyph.is_some() || took_3d;
+                // (only when the annotation owns the click: a selected text's handle over a glyph
+                // wins it, and a double-click there still opens that text, as before)
+                annotation_took = !over_handle && (annotation.is_some() || group_glyph.is_some() || took_3d);
                 handle_took = over_handle;
                 if over_handle {
                     // A text's resize or rotation handle, or a plane's: it stays selected.
