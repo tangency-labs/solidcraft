@@ -46,7 +46,6 @@ use solidcore::nurbs::srf_basic::Surface as NurbSurface;
 use solidcore::query::brep::{BoundingBoxOptions, calculate_bounding_box};
 use solidcore::surface::ball_patch::BallPatch;
 use solidcore::surface::cone::Cone;
-use solidcore::surface::implicit::AnalyticSupport;
 use solidcore::surface::plane::Plane;
 use solidcore::surface::sphere::Sphere;
 use solidcore::surface::surface::{Surface, SurfaceKind};
@@ -2115,7 +2114,8 @@ fn cone_on_its_form(k: &Kernel, nurbs: &BSplineSurface, found: Surface) -> Resul
 }
 
 /// The cone of the arrays' own numbers (cone `j`'s frame, radius and semi-angle) on the face's
-/// NURBS form, where the kernel proves the form on it (`AnalyticSupport::build`), for a cone
+/// NURBS form, where the kernel proves the form on it
+/// (`solidcore_ops::face_surface::cone_on_written_form`), for a cone
 /// SMLib's test found in the form but the form does not prove ([`cone_on_its_form`]). The test
 /// works the cone back out of the form's points: on a band a hundredth of a millimetre wide 14 m
 /// from the axis (a shell just short of closing a rim chamfer, #29944) its axis came back tilted
@@ -2129,8 +2129,7 @@ fn cone_of_arrays(k: &Kernel, f: &In<'_>, j: usize, nurbs: &BSplineSurface) -> R
         Ok((p, get(f.r(FACE_CONE_RADIUS), j)?, rad2deg(get(f.r(FACE_CONE_SEMI_ANGLE), j)?)))
     };
     let Ok((placement, base_radius, semi_angle_deg)) = numbers() else { return Ok(None) };
-    let label = AnalyticSupport::Cone { placement, base_radius, semi_angle_deg };
-    match label.build(k, nurbs.copy()) {
+    match solidcore_ops::face_surface::cone_on_written_form(k, nurbs.copy(), placement, base_radius, semi_angle_deg) {
         Ok(cone) => Ok(Some(cone)),
         Err(e) if e.is_unported_or_cancelled() => Err(sc("AnalyticSupport::build")(e)),
         Err(_) => Ok(None),
