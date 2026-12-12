@@ -62,7 +62,7 @@ impl WeldType {
     }
 }
 
-pub use solidcraft_panel_layout::form::weld::Face;
+pub use solidcraft_ui_intent::form::weld::Face;
 
 #[derive(Clone, Debug, Default)]
 pub struct Picks {
@@ -74,6 +74,10 @@ pub struct Picks {
     pub area: Vec<String>,
 }
 
+/// A half's face height when none is typed, with "Different shape per half" on (design owner,
+/// #29353).
+pub const HALF_HEIGHT: &str = "0.5";
+
 #[derive(Clone, Debug)]
 pub struct SizeValues {
     pub a: String,
@@ -81,6 +85,12 @@ pub struct SizeValues {
     pub z1: String,
     pub z2: String,
     pub h: String,
+    /// The first half's face height (fillet, "Different shape per half"), as typed in this panel:
+    /// empty is [`HALF_HEIGHT`].
+    pub h1: String,
+    /// The second half's face height (fillet, "Different shape per half"), as typed: empty takes
+    /// the first half's.
+    pub h2: String,
     pub s: String,
     pub d: String,
     pub n: String,
@@ -97,6 +107,8 @@ impl Default for SizeValues {
             z1: String::new(),
             z2: String::new(),
             h: "1.0".into(),
+            h1: String::new(),
+            h2: String::new(),
             s: String::new(),
             d: "5.0".into(),
             n: "4".into(),
@@ -185,6 +197,8 @@ pub struct WeldPanelState {
     pub size_by_leg: bool,
     pub side: usize,
     pub face: Face,
+    /// The second half's face, with `different_halves` on a fillet.
+    pub face2: Face,
     pub blend_toes: bool,
     pub sheet_picked: bool,
     pub tangent_chain: bool,
@@ -235,6 +249,7 @@ impl Default for WeldPanelState {
             size_by_leg: false,
             side: 0,
             face: Face::Convex,
+            face2: Face::Convex,
             blend_toes: false,
             sheet_picked: false,
             tangent_chain: false,
@@ -270,6 +285,21 @@ impl Default for WeldPanelState {
 impl WeldPanelState {
     pub fn where_kind(&self) -> WhereKind {
         if self.weld_type == WeldType::Tack && self.tack_mode == 2 { WhereKind::Point } else { self.weld_type.info().kind }
+    }
+    /// The first half's height: the one typed (the last used in this panel), else [`HALF_HEIGHT`].
+    pub fn first_height(&self) -> &str {
+        Some(self.size.h1.trim()).filter(|v| !v.is_empty()).unwrap_or(HALF_HEIGHT)
+    }
+    /// The second half's height: the one typed (the last used in this panel), else
+    /// [`Self::second_height_default`].
+    pub fn second_height(&self) -> &str {
+        Some(self.size.h2.trim()).filter(|v| !v.is_empty()).unwrap_or_else(|| self.second_height_default())
+    }
+    /// The second half's height before one is typed: the first half's where that half has a
+    /// height (not flat), else [`HALF_HEIGHT`], so a flat first half's leftover draft is not
+    /// carried over.
+    pub fn second_height_default(&self) -> &str {
+        if self.face == Face::Flat { HALF_HEIGHT } else { self.first_height() }
     }
     pub fn pick_type(&mut self, weld_type: WeldType) {
         if self.weld_type == weld_type {

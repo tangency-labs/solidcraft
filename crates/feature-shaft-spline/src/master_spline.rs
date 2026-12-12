@@ -36,6 +36,7 @@
 //! An outline with a master spline does not repeat around its axis, so it is an outline of one
 //! tooth that goes all the way round, with a pair cycle of a whole turn. Angles are radians, except
 //! the angle a person gives [`placement`] and [`master_spline`], which is degrees.
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use crate::MAX_TEETH;
@@ -197,7 +198,7 @@ impl Period {
         let joint = tooth
             .iter()
             .enumerate()
-            .filter_map(|(i, p)| p.start().map(|q| (i, q, q[0].hypot(q[1]))))
+            .filter_map(|(i, p)| p.start().map(|q| (i, q, q[0].det_hypot(q[1]))))
             .filter(|(_, _, r)| (r - on).abs() <= near)
             .min_by(|a, b| (a.2 - on).abs().total_cmp(&(b.2 - on).abs()));
         let Some((at, first, radius)) = joint else {
@@ -262,7 +263,7 @@ pub(crate) fn replaced_period_typed(outline: &Outline, material: Material, circl
         .iter()
         .find_map(|p| match p {
             Piece::Arc { centre, radius, role, .. }
-                if centre[0].hypot(centre[1]) < 1e-9 && (radius - period.radius).abs() <= 1e-6 * (1.0 + radius) =>
+                if centre[0].det_hypot(centre[1]) < 1e-9 && (radius - period.radius).abs() <= 1e-6 * (1.0 + radius) =>
             {
                 Some(*role)
             }

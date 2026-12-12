@@ -17,8 +17,9 @@ pub(super) fn frames(definition: &Definition, body: &Body, owners: Option<&[usiz
     if definition.profile.is_none() || definition.placement.validate().is_err() || native.edges.len() > MAX_GUIDES {
         return out;
     }
+    let Ok(native_record) = native.body.try_record() else { return out };
     let mut remaining = WORK;
-    let Some(mut eval) = Eval::new(native.body.record(), &mut remaining) else { return out };
+    let Some(mut eval) = Eval::new(native_record, &mut remaining) else { return out };
     let local = |axes: [Vec3; 3]| axes.map(|axis| definition.placement.local_vector(axis));
     let mut routes = BTreeMap::new();
     for route in &native.edges {
@@ -28,7 +29,7 @@ pub(super) fn frames(definition: &Definition, body: &Body, owners: Option<&[usiz
     }
     let mut points = BTreeMap::<_, PointFrame>::new();
     for (&edge, guide) in &routes {
-        let segments = segments(native.body.record(), guide, &mut remaining);
+        let segments = segments(native_record, guide, &mut remaining);
         if let Some(frame) = segments.as_deref().and_then(|segments| eval.mid_axes(segments, &mut remaining)) {
             out.edges.insert(edge, local(frame));
         }

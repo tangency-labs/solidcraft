@@ -152,7 +152,7 @@ Contents:
 
 | Crate | Holds | Depends on |
 |---|---|---|
-| `crates/kernel-api` (`solidcraft-kernel-api`, new) | the `Backend` trait, `OpKind`, `Route`, `Made`, `ExchangeLoss`, `BackendError`, and the neutral input types (profiles, path segments, extents) | the kernel-neutral value-type crate (§3) and `thiserror`, never a solidcore crate. Until stage 5 of §12 it still uses `solidcore-record`'s data types |
+| `crates/kernel-api` (`solidcraft-kernel-api`, new) | the `Backend` trait, `OpKind`, `Route`, `Made`, `ExchangeLoss`, `BackendError`, and the neutral input types (profiles, path segments, extents) | the kernel-neutral value-type crate (§3), `solidcore-failure` (a failure's plain data: its code and class, which every kernel names alike, RFC 0024 §14.2) and `thiserror`, never a solidcore crate with a body or a kernel in it. Until stage 5 of §12 it still uses `solidcore-record`'s data types |
 | `crates/kernel` (`solidcraft-kernel`, as now) | the **router**: the same public functions as today, each picking its backend from the route; the `Body` type and its caches of backend forms; the record services' public face | `kernel-api`, and each adapter crate (solidcore's always; the others behind features) |
 | `crates/kernel-solidcore` (new; today's solidcore code in `crates/kernel` and `crates/smlib`, moved) | the solidcore adapter: `impl Backend for Solidcore`, plus every call SolidCraft makes into `solidcore-ops`, `-tess` and `-step` | `kernel-api`, the solidcore crates |
 | `crates/kernel-<name>` (only if someone brings another kernel; none is planned) | that kernel's adapter, written and maintained by whoever brings that kernel, not by us | `kernel-api`, that kernel |

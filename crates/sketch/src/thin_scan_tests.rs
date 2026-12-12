@@ -3,6 +3,7 @@
 //! kept here as the reference. Each is held to the same answer bit for bit, and to far less work,
 //! counted (distance comparisons, segments tried, box pairs examined), not timed.
 
+use cad_geom::det::DetMath;
 use std::cell::Cell;
 use std::thread::LocalKey;
 
@@ -335,7 +336,7 @@ fn line(a: [f64; 2], b: [f64; 2]) -> Seg2 {
 
 /// One long open chain of `n` segments, drifting right in a wave.
 fn wave(n: usize, amplitude: f64) -> Vec<Vec<Seg2>> {
-    let at = |k: usize| [k as f64 * 1.3, amplitude * (k as f64 * 0.7).sin()];
+    let at = |k: usize| [k as f64 * 1.3, amplitude * (k as f64 * 0.7).det_sin()];
     vec![(0..n).map(|k| line(at(k), at(k + 1))).collect()]
 }
 

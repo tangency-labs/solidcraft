@@ -58,7 +58,10 @@ command that was running and didn't finish.
 - `SOLIDCRAFT_WATCHDOG=0` turns this off. A launch with the control channel (`--control` or
   `SOLIDCRAFT_CONTROL_PORT`) runs without it, so scripts and agents see the crash;
   `SOLIDCRAFT_WATCHDOG=1` keeps it on there too.
-- The crash still leaves its report, listed in Crash Reports as any other.
+- An unclean-exit report includes the process exit code or signal when available. Windows and
+  Linux get it from the watchdog. On macOS the report can include a signal recorded by the
+  native crash handler. The report text shows the value, and `report.json` stores it in
+  `exit_status` as `{"code": 1}` or `{"signal": 9}`, for example.
 
 ## Where they are
 
@@ -140,6 +143,10 @@ A folder `crashes/<YYYYMMDD-HHMMSS>-<signature>/`:
     A ticket filed from such a report describes this run's GPU, driver and graphics API in its
     system info, not those of the start that sends it (often safe mode on the software renderer),
     which it names under `reported_from`.
+  - `window_stuck`: `{in, ms}` when the window was stuck in one frame as the run ended: what it
+    was doing (the agent request running, or the step of the frame it was in) and how many
+    milliseconds the frame had run when that was written. A window closed while it showed "Not
+    Responding" ends this way; its message says so too.
   - After a graphics failure (`device_lost`, a death in one of the graphics steps above, or a native
     crash in a graphics driver), the Crash Reports window that opens at the next start also offers
     to start with another graphics API (Direct3D 12 on Windows, OpenGL on Linux; nothing on macOS,
@@ -174,6 +181,10 @@ Windows) still gets the startup step. Windows can also keep its own dumps of eve
   A clean exit deletes it. The journal file
   is locked while its app runs, so at the next start, a journal nobody holds belongs to an
   app that died.
+- **A frame that does not end:** a small thread wakes twice a second. When the frame the window
+  is in has run 3 seconds, it writes one line into the journal (`{"stuck": "<what>", "ms": <ms>}`)
+  and the same into the app's log, then a second line when that frame ends (`{"stuck": null,
+  "ms": <ms>}`). A normal frame only stores when it began and the names of its steps.
 - **During work on a copy:** previews and other commands on copies keep a separate record while
   a command runs. The report uses the command on the design on screen first. Otherwise, when
   the journal could still record that command, it looks for the most recently recorded command
@@ -199,7 +210,9 @@ Windows) still gets the startup step. Windows can also keep its own dumps of eve
   commands pay only a check of one atomic flag.
 
 Release builds keep line tables (`debug = "line-tables-only"`), so backtraces name the file
-and line. Stripping a binary (`strip`) removes them, and the function names too.
+and line. Stripping a binary (`strip`) removes them, and the function names too. The macOS, Linux
+and FreeBSD packages ship stripped, so their package scripts build without line tables
+(`CARGO_PROFILE_RELEASE_DEBUG=false`); Windows keeps them for `solidcraft.pdb`.
 
 The shipped app is stripped: on macOS its symbol table was 104 MB of each architecture inside
 SolidCraft.app, and on Linux and FreeBSD the packages strip it too. Those packages carry a symbol

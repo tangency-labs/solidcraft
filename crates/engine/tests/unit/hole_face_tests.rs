@@ -2,6 +2,7 @@
 //! moves the hole moves with it, and when the face no longer reaches the place the hole stays
 //! where it was put and says so instead of sliding to the face's nearest point.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -41,7 +42,7 @@ fn said(s: &Session, feature: &str) -> String {
 #[test]
 fn a_hole_without_its_body_reports_the_missing_body_and_recovers_on_undo() {
     for command in ["timeline.delete", "timeline.suppress"] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 6, "name": "Plate"}));
         run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 6, "name": "HolePts"}));
         run(&mut s, "sketch.point", json!({"point": [10, 10]}));
@@ -68,7 +69,7 @@ fn a_hole_without_its_body_reports_the_missing_body_and_recovers_on_undo() {
 
 #[test]
 fn a_hole_the_face_no_longer_reaches_stays_where_it_was_placed_and_says_so() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "length", "expression": "100 mm"}));
     run(&mut s, "solid.box", json!({"length": "length", "width": 50, "height": 20, "name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [80, 25, 20], "diameter": "6 mm", "name": "Hole"}));
@@ -94,7 +95,7 @@ fn a_hole_the_face_no_longer_reaches_stays_where_it_was_placed_and_says_so() {
 
 #[test]
 fn a_hole_placed_by_expressions_is_checked_where_they_evaluate_now_not_where_it_was_made() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "L", "expression": "100 mm"}));
     run(&mut s, "solid.box", json!({"length": "L", "width": 40, "height": 10, "center": [0, 0, 5], "name": "Plate", "body_name": "Plate"}));
     // A window cut that moves with L: at L = 100 it spans x -5..25, at L = 180 it spans 35..65.
@@ -114,7 +115,7 @@ fn a_hole_placed_by_expressions_is_checked_where_they_evaluate_now_not_where_it_
 
 #[test]
 fn a_slanted_hole_stays_on_its_axis_when_its_face_moves() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "height", "expression": "20 mm"}));
     run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": "height", "name": "Block"}));
     // Entering the top face at x = 20, running on in x as it goes down: 1 across for every 2 down.
@@ -173,18 +174,18 @@ fn a_hole_on_a_curved_face_starts_on_the_exact_surface() {
     };
     let mut cases: Vec<(&str, Make, Vec3, Vec3)> = Vec::new();
     for a in [1.3, 4.0, 7.7, 33.0] {
-        let (c, s) = (deg(a).cos(), deg(a).sin());
+        let (c, s) = (deg(a).det_cos(), deg(a).det_sin());
         // Radial into the Ø40 cylinder at mid-height.
         cases.push(("cylinder", cylinder, Vec3::new(20.0 * c, 20.0 * s, 20.0), Vec3::new(-c, -s, 0.0)));
         // Radial (square to the cone's axis) into the cone at z = 10, where its radius is 10.
         cases.push(("cone", cone, Vec3::new(10.0 * c, 10.0 * s, 10.0), Vec3::new(-c, -s, 0.0)));
         // Towards the centre of the R20 sphere, 25° above its equator.
-        let (ce, se) = (deg(25.0).cos(), deg(25.0).sin());
+        let (ce, se) = (deg(25.0).det_cos(), deg(25.0).det_sin());
         let u = Vec3::new(ce * c, ce * s, se);
         cases.push(("sphere", sphere, u * 20.0, -u));
     }
     for (what, make, start, dir) in cases {
-        let mut s = Session::default();
+        let mut s = crate::session();
         make(&mut s);
         run(
             &mut s,
@@ -207,7 +208,7 @@ fn a_hole_on_a_curved_face_starts_on_the_exact_surface() {
 #[test]
 fn holes_at_sketch_points_start_on_a_curved_faces_exact_surface() {
     let angles = [1.3_f64, 4.0, 7.7, 33.0];
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 40, "body_name": "Part"}));
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -30, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Pts"}));
     // One point a quarter of the height up for each angle, apart so the bores stay clear.
@@ -215,7 +216,7 @@ fn holes_at_sketch_points_start_on_a_curved_faces_exact_surface() {
     let at: Vec<Vec3> = angles
         .iter()
         .enumerate()
-        .map(|(i, a)| Vec3::new(20.0 * a.to_radians().sin() * if i % 2 == 0 { 1.0 } else { -1.0 }, 0.0, 5.0 + 10.0 * i as f64))
+        .map(|(i, a)| Vec3::new(20.0 * a.to_radians().det_sin() * if i % 2 == 0 { 1.0 } else { -1.0 }, 0.0, 5.0 + 10.0 * i as f64))
         .collect();
     for (id, p) in ids.iter().zip(&at) {
         run(&mut s, "sketch.point", json!({"point": [p.x, p.z], "id": id}));
@@ -241,11 +242,11 @@ fn holes_at_sketch_points_start_on_a_curved_faces_exact_surface() {
 fn a_hole_placed_on_a_curved_faces_display_facet_starts_on_the_exact_surface() {
     for inside in [0.023_45, 0.02, 0.001] {
         for a in [1.3_f64, 33.0] {
-            let (c, sn) = (a.to_radians().cos(), a.to_radians().sin());
+            let (c, sn) = (a.to_radians().det_cos(), a.to_radians().det_sin());
             let u = Vec3::new(c, sn, 0.0);
             let placed = Vec3::new(0.0, 0.0, 20.0) + u * (20.0 - inside);
             let dir = u * -1.0;
-            let mut s = Session::default();
+            let mut s = crate::session();
             run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 40, "body_name": "Part"}));
             run(
                 &mut s,
@@ -276,7 +277,7 @@ fn a_hole_placed_on_a_curved_faces_display_facet_starts_on_the_exact_surface() {
 /// 0.02 mm gap the place is inside the surface. The start is still where the axis meets it.
 #[test]
 fn an_oblique_axis_from_a_place_inside_a_curved_face_starts_on_the_exact_surface() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 40, "body_name": "Part"}));
     let (u, w) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
     let placed = Vec3::new(0.0, 0.0, 20.0) + u * 19.98;
@@ -305,11 +306,11 @@ fn an_oblique_axis_from_a_place_inside_a_curved_face_starts_on_the_exact_surface
 /// over its depth and the body is solid 2 mm below its bottom.
 #[test]
 fn a_hole_whose_axis_runs_along_its_face_starts_where_it_was_placed_silently() {
-    let (c, sn) = (33f64.to_radians().cos(), 33f64.to_radians().sin());
+    let (c, sn) = (33f64.to_radians().det_cos(), 33f64.to_radians().det_sin());
     let dir = Vec3::new(0.0, 0.0, -1.0);
     for z in [30.0, 40.0] {
         let placed = Vec3::new(20.0 * c, 20.0 * sn, z);
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 40, "body_name": "Part"}));
         run(
             &mut s,
@@ -366,7 +367,7 @@ const CB: fn() -> Value = || json!({"type": "counterbore", "diameter": 6, "cb_di
 
 #[test]
 fn sketch_under_the_part_drills_up_into_it() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     box_part(&mut s);
     let ids = points_sketch(&mut s, 0.0, &[[20.0, 20.0]]);
     drill(&mut s, &ids, json!({"depth": 8}));
@@ -378,7 +379,7 @@ fn sketch_under_the_part_drills_up_into_it() {
 fn a_hole_on_a_sketch_alone_skips_arc_centres() {
     // A rounded corner's arc centre is the arc's geometry, not a hole site (#18429): only the
     // stand-alone point drills, one Ø10 x 8 hole (628.3 mm³).
-    let mut s = Session::default();
+    let mut s = crate::session();
     box_part(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pts"}));
     run(&mut s, "sketch.arc.center_point", json!({"center": [5, 5], "start": [0, 5], "end": [5, 0]}));
@@ -393,7 +394,7 @@ fn a_hole_on_a_sketch_alone_skips_arc_centres() {
 fn a_hole_on_a_sketch_alone_skips_a_construction_rectangles_centre() {
     // A construction rectangle's centre is reference geometry, not a hole site (#18429): only the
     // stand-alone point drills, one Ø10 x 8 hole (628.3 mm³).
-    let mut s = Session::default();
+    let mut s = crate::session();
     box_part(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pts"}));
     run(&mut s, "sketch.rectangle.center", json!({"center": [8, 8], "corner": [12, 12], "construction": true}));
@@ -408,7 +409,7 @@ fn a_hole_on_a_sketch_alone_skips_a_construction_rectangles_centre() {
 fn a_hole_on_a_sketch_alone_drills_a_point_at_a_lone_construction_lines_midpoint() {
     // Only a whole construction rectangle makes its centre reference geometry: a point held at the
     // midpoint of one construction line is still a hole site, one Ø10 x 8 hole (628.3 mm³).
-    let mut s = Session::default();
+    let mut s = crate::session();
     box_part(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pts"}));
     run(&mut s, "sketch.line", json!({"points": [[15, 20], [25, 20]], "construction": true, "ids": ["guide"]}));
@@ -424,7 +425,7 @@ fn a_hole_on_a_sketch_alone_drills_a_point_at_a_lone_construction_lines_midpoint
 fn a_hole_on_a_sketch_alone_drills_a_rectangle_centre_with_a_regular_diagonal() {
     // A construction rectangle whose second diagonal is regular geometry is not all reference:
     // its centre drills, with the stand-alone point, two Ø10 x 8 holes (1256.6 mm³).
-    let mut s = Session::default();
+    let mut s = crate::session();
     box_part(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pts"}));
     let r = run(&mut s, "sketch.rectangle.center", json!({"center": [8, 8], "corner": [12, 12], "construction": true}));
@@ -473,7 +474,7 @@ fn a_hole_on_a_sketch_alone_skips_circular_pattern_centre_for_points() {
     let diameter = 4.0;
     // Case A: pattern centred at [0, 0] on a symmetric plate.
     {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5], "name": "Plate"}));
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pts"}));
         run(&mut s, "sketch.point", json!({"point": [10, 0], "id": "seed"}));
@@ -488,7 +489,7 @@ fn a_hole_on_a_sketch_alone_skips_circular_pattern_centre_for_points() {
 
     // Case B: pattern centred off-origin at [22, 18] on a [0..60] x [0..40] x [0..10] plate.
     {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pts"}));
         run(&mut s, "sketch.point", json!({"point": [32, 18], "id": "seed"}));
@@ -505,7 +506,7 @@ fn a_hole_on_a_sketch_alone_skips_circular_pattern_centre_for_points() {
 /// circular pattern of a `sketch.circle.center` drills only the `N` circle centres, not the pattern centre.
 #[test]
 fn a_hole_on_a_sketch_alone_skips_circular_pattern_centre_for_circles() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (cx, cy, radius, diameter) = (24.0, 22.0, 10.0, 4.0);
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Circles"}));
@@ -517,7 +518,7 @@ fn a_hole_on_a_sketch_alone_skips_circular_pattern_centre_for_circles() {
     let holes: Vec<[f64; 2]> = (0..3)
         .map(|k| {
             let a = std::f64::consts::TAU * (k as f64) / 3.0;
-            [cx + radius * a.cos(), cy + radius * a.sin()]
+            [cx + radius * a.det_cos(), cy + radius * a.det_sin()]
         })
         .collect();
     assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, "patterned circles");
@@ -528,7 +529,7 @@ fn a_hole_on_a_sketch_alone_skips_circular_pattern_centre_for_circles() {
 /// patterned holes drilled and leaves the pattern's centre point solid.
 #[test]
 fn a_hole_on_a_sketch_alone_skips_pattern_centre_across_parameter_change_and_reopen() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (cx, cy, diameter) = (22.0, 18.0, 4.0);
     run(&mut s, "parameters.add", json!({"name": "R", "expression": "8 mm"}));
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
@@ -553,7 +554,7 @@ fn a_hole_on_a_sketch_alone_skips_pattern_centre_across_parameter_change_and_reo
     assert!(solid_at(&s, cx + 8.0, cy, 5.0), "previous hole site at R=8 must heal");
     check(&mut s, 12.0, "edited R=12");
 
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     check(&mut reopened, 12.0, "reopened R=12");
 
     change(&mut reopened, "R", "6 mm");
@@ -566,7 +567,7 @@ fn a_hole_on_a_sketch_alone_skips_pattern_centre_across_parameter_change_and_reo
 /// drills alongside the `N` patterned holes, while the pattern centre stays solid.
 #[test]
 fn a_hole_on_a_sketch_alone_drills_standalone_point_without_pattern_centre() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (cx, cy, radius, diameter) = (16.0, 18.0, 10.0, 4.0);
     let extra = [50.0, 30.0];
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
@@ -580,7 +581,7 @@ fn a_hole_on_a_sketch_alone_drills_standalone_point_without_pattern_centre() {
     let mut holes: Vec<[f64; 2]> = (0..3)
         .map(|k| {
             let a = std::f64::consts::TAU * (k as f64) / 3.0;
-            [cx + radius * a.cos(), cy + radius * a.sin()]
+            [cx + radius * a.det_cos(), cy + radius * a.det_sin()]
         })
         .collect();
     holes.push(extra);
@@ -591,7 +592,7 @@ fn a_hole_on_a_sketch_alone_drills_standalone_point_without_pattern_centre() {
 /// Explicitly passing `points` on `solid.hole` still drills every named sketch point.
 #[test]
 fn a_hole_on_a_sketch_with_explicit_points_drills_named_points() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let diameter = 4.0;
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pts"}));
@@ -608,7 +609,7 @@ fn a_hole_on_a_sketch_with_explicit_points_drills_named_points() {
 /// centre as pattern reference geometry when `solid.hole` runs with `sketch` alone.
 #[test]
 fn a_hole_on_a_sketch_alone_skips_named_circular_pattern_centre_point() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (cx, cy, radius, diameter) = (20.0, 20.0, 10.0, 4.0);
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pts"}));
@@ -627,7 +628,7 @@ fn a_hole_on_a_sketch_alone_skips_named_circular_pattern_centre_point() {
 /// circles are patterned around `"hub.center"`, `solid.hole` with `sketch` alone drills all `N + 1` circles.
 #[test]
 fn a_hole_on_a_sketch_alone_drills_regular_hub_circle_at_pattern_centre() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (cx, cy, radius, diameter) = (24.0, 22.0, 10.0, 4.0);
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Circles"}));
@@ -640,7 +641,7 @@ fn a_hole_on_a_sketch_alone_drills_regular_hub_circle_at_pattern_centre() {
     let mut holes: Vec<[f64; 2]> = (0..3)
         .map(|k| {
             let a = std::f64::consts::TAU * (k as f64) / 3.0;
-            [cx + radius * a.cos(), cy + radius * a.sin()]
+            [cx + radius * a.det_cos(), cy + radius * a.det_sin()]
         })
         .collect();
     holes.push([cx, cy]);
@@ -652,7 +653,7 @@ fn a_hole_on_a_sketch_alone_drills_regular_hub_circle_at_pattern_centre() {
 /// across undo/redo and JSON save/reopen.
 #[test]
 fn a_hole_on_a_sketch_alone_drills_regular_ellipse_at_pattern_centre() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (cx, cy, radius, diameter) = (20.0, 20.0, 10.0, 4.0);
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hub"}));
@@ -677,7 +678,7 @@ fn a_hole_on_a_sketch_alone_drills_regular_ellipse_at_pattern_centre() {
     assert_eq!(said(&s, "H"), "");
     assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, "regular ellipse after redo");
 
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert_eq!(said(&reopened, "H"), "");
     assert_plate_with_through_holes(&mut reopened, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, "regular ellipse after reopen");
 }
@@ -686,7 +687,7 @@ fn a_hole_on_a_sketch_alone_drills_regular_ellipse_at_pattern_centre() {
 /// `center` is given as coordinates `[cx, cy]` drills all `N + 1` holes without double-drilling.
 #[test]
 fn a_hole_on_a_sketch_alone_drills_regular_ellipse_at_coordinate_pattern_centre() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (cx, cy, radius, diameter) = (24.0, 22.0, 10.0, 4.0);
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hub"}));
@@ -699,7 +700,7 @@ fn a_hole_on_a_sketch_alone_drills_regular_ellipse_at_coordinate_pattern_centre(
     let mut holes: Vec<[f64; 2]> = (0..3)
         .map(|k| {
             let a = std::f64::consts::TAU * (k as f64) / 3.0;
-            [cx + radius * a.cos(), cy + radius * a.sin()]
+            [cx + radius * a.det_cos(), cy + radius * a.det_sin()]
         })
         .collect();
     holes.push([cx, cy]);
@@ -715,7 +716,7 @@ fn a_hole_on_a_sketch_alone_skips_construction_ellipse_pattern_centre() {
     let holes: Vec<[f64; 2]> = (0..3)
         .map(|k| {
             let a = std::f64::consts::TAU * (k as f64) / 3.0;
-            [cx + radius * a.cos(), cy + radius * a.sin()]
+            [cx + radius * a.det_cos(), cy + radius * a.det_sin()]
         })
         .collect();
 
@@ -724,7 +725,7 @@ fn a_hole_on_a_sketch_alone_skips_construction_ellipse_pattern_centre() {
         ("construction:true + [cx, cy]", true, false, false),
         ("sketch.construction + e1.center", false, true, true),
     ] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hub"}));
         let ell = run(&mut s, "sketch.ellipse", json!({"center": [cx, cy], "major": [cx + 4.0, cy], "minor_radius": 3, "construction": ctor_flag}));
@@ -747,7 +748,7 @@ fn a_hole_on_a_sketch_alone_skips_construction_ellipse_pattern_centre() {
 /// circles are patterned around `"bcd.center"`, `solid.hole` with `sketch` alone drills only the `N` outer holes.
 #[test]
 fn a_hole_on_a_sketch_alone_skips_construction_bolt_circle_pattern_centre() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (cx, cy, radius, diameter) = (24.0, 22.0, 10.0, 4.0);
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Circles"}));
@@ -760,7 +761,7 @@ fn a_hole_on_a_sketch_alone_skips_construction_bolt_circle_pattern_centre() {
     let holes: Vec<[f64; 2]> = (0..3)
         .map(|k| {
             let a = std::f64::consts::TAU * (k as f64) / 3.0;
-            [cx + radius * a.cos(), cy + radius * a.sin()]
+            [cx + radius * a.det_cos(), cy + radius * a.det_sin()]
         })
         .collect();
     assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, "construction bcd + bolts");
@@ -771,7 +772,7 @@ fn a_hole_on_a_sketch_alone_skips_construction_bolt_circle_pattern_centre() {
 /// `solid.hole` with `sketch` alone must return an error rather than drilling `[cx, cy]`.
 #[test]
 fn a_hole_on_a_sketch_alone_with_only_patterned_lines_errors() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (cx, cy) = (20.0, 20.0);
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lines"}));
@@ -792,11 +793,11 @@ fn a_hole_on_a_sketch_alone_with_only_patterned_lines_errors() {
 fn a_hole_on_a_sketch_alone_on_circular_cylinder_face_skips_projected_and_pattern_centres() {
     let (cyl_r, height, bolt_r, diameter): (f64, f64, f64, f64) = (30.0, 10.0, 18.0, 4.0);
     let v_cyl = std::f64::consts::PI * cyl_r * cyl_r * height;
-    let v_hole = std::f64::consts::PI * (diameter * 0.5).powi(2) * height;
+    let v_hole = std::f64::consts::PI * (diameter * 0.5).det_powi(2) * height;
 
     // 1. Pattern centred on the auto-projected circular face's rim centre ("c1.center").
     {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.cylinder", json!({"radius": cyl_r, "height": height, "name": "Flange"}));
         run(&mut s, "sketch.create", json!({"plane": {"face": [15, 0, height]}, "name": "Bolts"}));
         run(&mut s, "sketch.circle.center", json!({"center": [bolt_r, 0], "radius": 2, "id": "bolt"}));
@@ -811,7 +812,7 @@ fn a_hole_on_a_sketch_alone_on_circular_cylinder_face_skips_projected_and_patter
 
     // 2. Pattern centred on [0, 0] coordinates over the auto-projected circular face.
     {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.cylinder", json!({"radius": cyl_r, "height": height, "name": "Flange"}));
         run(&mut s, "sketch.create", json!({"plane": {"face": [15, 0, height]}, "name": "Bolts"}));
         run(&mut s, "sketch.circle.center", json!({"center": [bolt_r, 0], "radius": 2, "id": "bolt"}));
@@ -826,7 +827,7 @@ fn a_hole_on_a_sketch_alone_on_circular_cylinder_face_skips_projected_and_patter
 
     // 3. Authored regular hub circle at "c1.center" + outer bolt pattern around "c1.center" drills N + 1 = 5 holes.
     {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.cylinder", json!({"radius": cyl_r, "height": height, "name": "Flange"}));
         run(&mut s, "sketch.create", json!({"plane": {"face": [15, 0, height]}, "name": "Bolts"}));
         run(&mut s, "sketch.circle.center", json!({"center": "c1.center", "radius": 2, "id": "hub"}));
@@ -848,12 +849,12 @@ fn a_hole_on_a_sketch_alone_on_circular_cylinder_face_skips_projected_and_patter
 fn a_hole_on_a_sketch_alone_on_circular_cylinder_face_drills_regular_ellipse_at_rim_centre() {
     let (cyl_r, height, bolt_r, diameter): (f64, f64, f64, f64) = (30.0, 10.0, 18.0, 4.0);
     let v_cyl = std::f64::consts::PI * cyl_r * cyl_r * height;
-    let v_hole = std::f64::consts::PI * (diameter * 0.5).powi(2) * height;
+    let v_hole = std::f64::consts::PI * (diameter * 0.5).det_powi(2) * height;
 
     for (label, construction, expected_holes, centre_must_be_solid) in
         [("authored regular ellipse on c1.center", false, 5.0, false), ("construction ellipse on c1.center", true, 4.0, true)]
     {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.cylinder", json!({"radius": cyl_r, "height": height, "name": "Flange"}));
         run(&mut s, "sketch.create", json!({"plane": {"face": [15, 0, height]}, "name": "Bolts"}));
         let ell = run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [4, 0], "minor_radius": 3, "construction": construction}));
@@ -885,7 +886,7 @@ fn a_hole_on_a_sketch_alone_drills_regular_ellipse_concentric_with_arc() {
 
     // Parity baseline: circle concentric with a construction or regular arc drills its centre.
     for (label, arc_construction) in [("circle + construction arc", true), ("circle + regular arc", false)] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
         run(&mut s, "sketch.circle.center", json!({"center": [cx, cy], "radius": 3, "id": "c1"}));
@@ -897,7 +898,7 @@ fn a_hole_on_a_sketch_alone_drills_regular_ellipse_concentric_with_arc() {
     }
 
     for (label, arc_construction) in [("ellipse + construction arc", true), ("ellipse + regular arc", false)] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
         let ell = run(&mut s, "sketch.ellipse", json!({"center": [cx, cy], "major": [25, 20], "minor_radius": 3}));
@@ -922,7 +923,7 @@ fn a_hole_on_a_sketch_alone_drills_regular_ellipse_concentric_with_arc() {
         assert_eq!(said(&s, "H"), "", "{label} after redo");
         assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, &format!("{label} after redo"));
 
-        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert_eq!(said(&reopened, "H"), "", "{label} after reopen");
         assert_plate_with_through_holes(&mut reopened, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, &format!("{label} after reopen"));
     }
@@ -941,7 +942,7 @@ fn a_hole_on_a_sketch_alone_drills_regular_ellipse_concentric_with_arc_at_patter
         ("regular arc + e1.center pattern", false, true),
         ("construction arc + [cx, cy] pattern", true, false),
     ] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
         let ell = run(&mut s, "sketch.ellipse", json!({"center": [cx, cy], "major": [cx + 4.0, cy], "minor_radius": 3}));
@@ -969,7 +970,7 @@ fn a_hole_on_a_sketch_alone_drills_regular_ellipse_concentric_with_arc_at_patter
         assert_eq!(said(&s, "H"), "", "{label} after redo");
         assert_plate_with_through_holes(&mut s, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, &format!("{label} after redo"));
 
-        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert_eq!(said(&reopened, "H"), "", "{label} after reopen");
         assert_plate_with_through_holes(&mut reopened, [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], diameter, &holes, &format!("{label} after reopen"));
     }
@@ -986,7 +987,7 @@ fn a_hole_on_a_sketch_alone_skips_construction_ellipse_concentric_with_arc_at_pa
     for (label, ctor_flag, toggle_via_cmd) in
         [("construction:true + concentric arc + e1.center", true, false), ("sketch.construction + concentric arc + e1.center", false, true)]
     {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 10, "name": "Plate"}));
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
         let ell = run(&mut s, "sketch.ellipse", json!({"center": [cx, cy], "major": [cx + 4.0, cy], "minor_radius": 3, "construction": ctor_flag}));
@@ -1009,13 +1010,13 @@ fn a_hole_on_a_sketch_alone_skips_construction_ellipse_concentric_with_arc_at_pa
 #[test]
 fn sketch_under_the_part_counterbore_and_four_points() {
     let one = std::f64::consts::PI * 36.0 * 3.0 + std::f64::consts::PI * 9.0 * 7.0;
-    let mut s = Session::default();
+    let mut s = crate::session();
     box_part(&mut s);
     let ids = points_sketch(&mut s, 0.0, &[[20.0, 20.0]]);
     drill(&mut s, &ids, CB());
     near(removed(&mut s), one);
     near(one, 537.2);
-    let mut s = Session::default();
+    let mut s = crate::session();
     box_part(&mut s);
     let ids = points_sketch(&mut s, 0.0, &[[10.0, 10.0], [30.0, 10.0], [10.0, 30.0], [30.0, 30.0]]);
     drill(&mut s, &ids, CB());
@@ -1024,7 +1025,7 @@ fn sketch_under_the_part_counterbore_and_four_points() {
 
 #[test]
 fn sketch_under_the_part_through_all() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     box_part(&mut s);
     let ids = points_sketch(&mut s, 0.0, &[[20.0, 20.0]]);
     drill(&mut s, &ids, json!({}));
@@ -1034,7 +1035,7 @@ fn sketch_under_the_part_through_all() {
 
 #[test]
 fn sketch_in_the_air_below_the_part() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     box_part(&mut s);
     let ids = points_sketch(&mut s, -10.0, &[[20.0, 20.0]]);
     drill(&mut s, &ids, json!({"depth": 8}));
@@ -1044,18 +1045,18 @@ fn sketch_in_the_air_below_the_part() {
 #[test]
 fn sketch_on_top_face_height_is_unchanged() {
     let one = std::f64::consts::PI * 36.0 * 3.0 + std::f64::consts::PI * 9.0 * 7.0;
-    let mut s = Session::default();
+    let mut s = crate::session();
     box_part(&mut s);
     let ids = points_sketch(&mut s, 20.0, &[[20.0, 20.0]]);
     drill(&mut s, &ids, json!({"depth": 8}));
     near(removed(&mut s), 628.3);
     assert!(!solid_at(&s, 20.0, 20.0, 16.0) && solid_at(&s, 20.0, 20.0, 10.0));
-    let mut s = Session::default();
+    let mut s = crate::session();
     box_part(&mut s);
     let ids = points_sketch(&mut s, 20.0, &[[10.0, 10.0], [30.0, 10.0], [10.0, 30.0], [30.0, 30.0]]);
     drill(&mut s, &ids, CB());
     near(removed(&mut s), 4.0 * one);
-    let mut s = Session::default();
+    let mut s = crate::session();
     box_part(&mut s);
     let ids = points_sketch(&mut s, 20.0, &[[20.0, 20.0]]);
     drill(&mut s, &ids, json!({}));
@@ -1064,7 +1065,7 @@ fn sketch_on_top_face_height_is_unchanged() {
 
 #[test]
 fn sketch_inside_the_body_still_drills_down() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     box_part(&mut s);
     let ids = points_sketch(&mut s, 10.0, &[[20.0, 20.0]]);
     drill(&mut s, &ids, json!({"depth": 8}));
@@ -1081,7 +1082,7 @@ fn center_on_an_edge_drills_half_a_hole_from_either_side() {
     let half = std::f64::consts::PI * 25.0 * 8.0 / 2.0;
     near(half, 314.2);
     for (z, cut, kept) in [(20.0, 16.0, 6.0), (0.0, 4.0, 14.0)] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         box_part(&mut s);
         let ids = points_sketch(&mut s, z, &[[0.0, 20.0]]);
         drill(&mut s, &ids, json!({"depth": 8}));
@@ -1095,7 +1096,7 @@ fn center_on_a_corner_drills_a_quarter_of_a_hole_from_either_side() {
     let quarter = std::f64::consts::PI * 25.0 * 8.0 / 4.0;
     near(quarter, 157.1);
     for (z, cut, kept) in [(20.0, 16.0, 6.0), (0.0, 4.0, 14.0)] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         box_part(&mut s);
         let ids = points_sketch(&mut s, z, &[[0.0, 0.0]]);
         drill(&mut s, &ids, json!({"depth": 8}));
@@ -1106,7 +1107,7 @@ fn center_on_a_corner_drills_a_quarter_of_a_hole_from_either_side() {
 
 #[test]
 fn pattern_of_a_flipped_hole_and_round_trip() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     box_part(&mut s);
     let ids = points_sketch(&mut s, 0.0, &[[8.0, 8.0]]);
     drill(&mut s, &ids, json!({"depth": 8}));
@@ -1115,7 +1116,7 @@ fn pattern_of_a_flipped_hole_and_round_trip() {
     near(removed(&mut s), 3.0 * 628.3);
     let before = volume(&mut s);
     let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
-    let mut again = Session::new(doc);
+    let mut again = crate::session_new(doc);
     near(volume(&mut again), before);
 }
 
@@ -1145,7 +1146,7 @@ fn pi() -> f64 {
 
 #[test]
 fn plates_sketch_normal_into_the_gap_drills_the_plate_it_touches() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     slotted_part(&mut s, 6.0, 14.0);
     let base = volume(&mut s);
     down_facing_point(&mut s, 6.0);
@@ -1157,7 +1158,7 @@ fn plates_sketch_normal_into_the_gap_drills_the_plate_it_touches() {
 
 #[test]
 fn plates_sketch_normal_away_from_the_gap_drills_the_plate_it_touches() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     slotted_part(&mut s, 8.0, 14.0);
     let base = volume(&mut s);
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 14], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Pts"}));
@@ -1170,7 +1171,7 @@ fn plates_sketch_normal_away_from_the_gap_drills_the_plate_it_touches() {
 
 #[test]
 fn two_separate_bodies_sketch_touching_one_drills_it_not_the_far_one() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 6, "name": "Low"}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 6, "corner": [0, 0, 14], "name": "High"}));
     let base = volume(&mut s);
@@ -1184,7 +1185,7 @@ fn two_separate_bodies_sketch_touching_one_drills_it_not_the_far_one() {
 
 #[test]
 fn sketch_floating_in_the_gap_touching_neither_still_drills_down() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     slotted_part(&mut s, 6.0, 14.0);
     let base = volume(&mut s);
     // Normal +z (the default direction), material ahead on both sides, touching neither.
@@ -1197,7 +1198,7 @@ fn sketch_floating_in_the_gap_touching_neither_still_drills_down() {
 /// #2387: a drill point crossing the sloping back of a wall must leave a real hole.
 #[test]
 fn drilled_sketch_points_break_through_a_sloping_back_face() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Wall"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [15, 0], [15, 30], [7.5, 30], [0, 0]]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -1216,10 +1217,10 @@ fn drilled_sketch_points_break_through_a_sloping_back_face() {
     assert!(result.error.is_none());
     // The cylindrical bore and cone, less the oblique conical cap outside x = z/4.
     let r = 2.5;
-    let k = 59f64.to_radians().tan();
+    let k = 59f64.to_radians().det_tan();
     let tip = r / k;
     let outside = 4.0 - (5.0 - tip);
-    let cap = pi() * k * k * outside.powi(3) / (3.0 * (1.0 - (k / 4.0).powi(2)).powf(1.5));
+    let cap = pi() * k * k * outside.det_powi(3) / (3.0 * (1.0 - (k / 4.0).det_powi(2)).det_powf(1.5));
     let expected = 2.0 * (pi() * r * r * (10.0 + tip / 3.0) - cap);
     let left = volume(&mut s);
     // The measured curved faces are tessellated; 0.05 mm³ is 0.013% of the removed material.
@@ -1240,7 +1241,7 @@ fn drilled_sketch_points_break_through_a_sloping_back_face() {
     run(&mut s, "edit.redo", json!({}));
     assert_eq!(s.doc.to_json(), saved);
     near(volume(&mut s), left);
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
     assert!(reopened.model.result(id).unwrap().error.is_none());
     near(volume(&mut reopened), left);
 }
@@ -1260,7 +1261,7 @@ fn front_and_back(s: &mut Session) {
 /// #2882: holes at the points of a sketch on a body's face drill that body, never one behind it.
 #[test]
 fn holes_from_a_sketch_on_a_face_drill_that_body_only() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     front_and_back(&mut s);
     let base = volume(&mut s);
     run(&mut s, "solid.hole", json!({"sketch": "Pts", "points": ["in", "out1", "out2"], "diameter": 5, "depth": 4, "name": "H"}));
@@ -1270,14 +1271,14 @@ fn holes_from_a_sketch_on_a_face_drill_that_body_only() {
     for (x, y) in [(5.0, 5.0), (35.0, 35.0), (20.0, 20.0)] {
         assert!(solid_at(&s, x, y, 5.5) && solid_at(&s, x, y, 3.0), "Back is not drilled at ({x}, {y})");
     }
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     near(base - volume(&mut reopened), pi() * 6.25 * 4.0);
 }
 
 /// Through all from Front's face stops at Front; `targets` picks another body to drill instead.
 #[test]
 fn face_sketch_holes_through_all_stay_in_their_body_unless_targets_say_otherwise() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     front_and_back(&mut s);
     run(&mut s, "solid.hole", json!({"sketch": "Pts", "points": ["in"], "diameter": 5, "name": "H"}));
     assert!(!solid_at(&s, 20.0, 20.0, 15.0) && solid_at(&s, 20.0, 20.0, 3.0));
@@ -1290,7 +1291,7 @@ fn face_sketch_holes_through_all_stay_in_their_body_unless_targets_say_otherwise
 /// refused at once, instead of drilling where nobody picked; a point on the face still drills.
 #[test]
 fn a_hole_position_off_every_face_is_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
     let v0 = volume(&mut s);
     let started = std::time::Instant::now();
@@ -1309,7 +1310,7 @@ fn a_hole_position_off_every_face_is_refused() {
 
 #[test]
 fn a_hole_may_start_over_the_mouth_of_an_existing_bore() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
     run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 8, "depth": 10, "type": "drilled", "tip_angle": 118}));
     // A counterbore centred on the bore starts in its mouth, which is in the top face's plane.
@@ -1325,7 +1326,7 @@ fn a_hole_may_start_over_the_mouth_of_an_existing_bore() {
 /// parameter of its position or a sketch point moved away. Back on the part it is silent.
 #[test]
 fn a_hole_moved_off_the_part_says_it_removes_no_material() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "hx", "expression": "10 mm"}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": ["hx", "10 mm", "10 mm"], "diameter": 5, "name": "H1"}));
@@ -1352,7 +1353,7 @@ fn a_hole_moved_off_the_part_says_it_removes_no_material() {
 /// part's width keeps the remaining material silently, even if it is in two pieces.
 #[test]
 fn a_hole_wider_than_the_part_says_it_removes_all_of_it() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "hd", "expression": "40 mm"}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "diameter": "hd", "name": "H1"}));
@@ -1365,7 +1366,7 @@ fn a_hole_wider_than_the_part_says_it_removes_all_of_it() {
     assert!(solid_at(&s, 1.0, 29.0, 5.0));
     // Integrate the right width 30 - sqrt(400 - t²) and the left width
     // 10 - sqrt(400 - t²), with t = y - 10, then multiply by the plate thickness.
-    let circle_integral = |t: f64| 0.5 * (t * (400.0 - t * t).sqrt() + 400.0 * (t / 20.0).asin());
+    let circle_integral = |t: f64| 0.5 * (t * (400.0 - t * t).sqrt() + 400.0 * (t / 20.0).det_asin());
     let left_start = 300.0_f64.sqrt();
     let right_area = 30.0 * 30.0 - (circle_integral(20.0) - circle_integral(-10.0));
     let left_area = 10.0 * (20.0 - left_start) - (circle_integral(20.0) - circle_integral(left_start));
@@ -1384,7 +1385,7 @@ fn a_hole_wider_than_the_part_says_it_removes_all_of_it() {
 /// side along a line is the case above.
 #[test]
 fn a_hole_across_the_part_clear_of_its_sides_keeps_the_rest_silently() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "hd", "expression": "40 mm"}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [10, 15, 10], "diameter": "hd", "name": "H1"}));
@@ -1426,7 +1427,7 @@ fn plate_drilled_through(s: &mut Session) {
 /// the Plate and cut only a shallow pocket into it, without a word.
 #[test]
 fn a_hole_on_a_face_another_part_touches_drills_the_part_it_names() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate_behind_block(&mut s);
     run(&mut s, "solid.hole", json!({"position": [0, 30, 20], "targets": ["Plate"], "diameter": 3.4, "name": "H"}));
     assert!(hole_direction(&s, "H").x < -0.999, "drills along -X: {:?}", hole_direction(&s, "H"));
@@ -1439,7 +1440,7 @@ fn a_hole_on_a_face_another_part_touches_drills_the_part_it_names() {
 /// as a design saved before an explicit direction was kept does for one taken from a thin plate's far side.
 #[test]
 fn a_saved_hole_turned_towards_a_touching_part_drills_its_own_part_when_opened() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate_behind_block(&mut s);
     run(&mut s, "solid.hole", json!({"position": [0, 30, 20], "targets": ["Plate"], "diameter": 3.4, "name": "H"}));
     let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
@@ -1463,7 +1464,7 @@ fn hole_direction(s: &Session, name: &str) -> Vec3 {
 /// now or opened from a design that saved the direction up (as format 18 repairs).
 #[test]
 fn a_hole_placed_on_another_parts_face_drills_its_own_part_behind_it() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "body_name": "Base"}));
     run(&mut s, "solid.box", json!({"corner": [10, 10, 10], "length": 20, "width": 20, "height": 4, "body_name": "Cover", "operation": "new"}));
     run(&mut s, "solid.hole", json!({"position": [20, 20, 14], "targets": ["Base"], "diameter": 5, "name": "H"}));
@@ -1486,7 +1487,7 @@ fn a_hole_placed_on_another_parts_face_drills_its_own_part_behind_it() {
 /// top face above it. A 5 mm blind hole from z 12 removes z 7..12.
 #[test]
 fn hole_from_a_sketch_on_an_offset_plane_inside_the_part_starts_at_the_plane() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     box_part(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "12 mm", "name": "Pts"}));
     run(&mut s, "sketch.point", json!({"point": [20, 20], "id": "p1"}));
@@ -1504,7 +1505,7 @@ fn hole_from_a_sketch_on_an_offset_plane_inside_the_part_starts_at_the_plane() {
 /// inside the part: the tool's reach above a face, wider than the 0.05 mm roof, does not open it.
 #[test]
 fn hole_from_a_sketch_plane_just_under_the_top_face_keeps_the_roof() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     box_part(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "19.95 mm", "name": "Pts"}));
     run(&mut s, "sketch.point", json!({"point": [20, 20], "id": "p1"}));
@@ -1518,7 +1519,7 @@ fn hole_from_a_sketch_plane_just_under_the_top_face_keeps_the_roof() {
 /// surface, as before #11538 limited the new rule to derived planes.
 #[test]
 fn hole_from_a_sketch_on_a_standard_plane_inside_the_part_still_starts_at_the_surface() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "corner": [-20, -20, -10], "name": "Part"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pts"}));
     run(&mut s, "sketch.point", json!({"point": [0, 0], "id": "p1"}));
@@ -1531,7 +1532,7 @@ fn hole_from_a_sketch_on_a_standard_plane_inside_the_part_still_starts_at_the_su
 /// The copies of a hole from a sketch on an offset plane start at the plane too (#11538).
 #[test]
 fn patterned_copy_of_an_offset_plane_hole_starts_at_the_plane_too() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     box_part(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "12 mm", "name": "Pts"}));
     run(&mut s, "sketch.point", json!({"point": [10, 20], "id": "p1"}));
@@ -1547,7 +1548,7 @@ fn patterned_copy_of_an_offset_plane_hole_starts_at_the_plane_too() {
 /// where it was: starting at the top face (z 20) and 5 mm deep, also after an edit.
 #[test]
 fn a_saved_offset_plane_hole_keeps_starting_at_the_surface() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     box_part(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "12 mm", "name": "Pts"}));
     run(&mut s, "sketch.point", json!({"point": [20, 20], "id": "p1"}));
@@ -1557,7 +1558,7 @@ fn a_saved_offset_plane_hole_keeps_starting_at_the_surface() {
     let mut v: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     v["format"] = json!("solidcraft/50");
     v.as_object_mut().unwrap().remove("format_pending");
-    let mut opened = Session::new(solidcraft_doc::Document::from_json(&v.to_string()).unwrap());
+    let mut opened = crate::session_new(solidcraft_doc::Document::from_json(&v.to_string()).unwrap());
     let from_surface = |s: &Session| {
         !solid_at(s, 20.0, 20.0, 19.0) && !solid_at(s, 20.0, 20.0, 15.5) && solid_at(s, 20.0, 20.0, 14.0) && solid_at(s, 20.0, 20.0, 11.5)
     };
@@ -1573,13 +1574,13 @@ fn a_saved_offset_plane_hole_keeps_starting_at_the_surface() {
 fn a_countersink_stops_at_the_depth_of_its_hole() {
     let plate = |s: &mut Session| run(s, "solid.box", json!({"length": 40, "width": 40, "height": 3.2, "center": [0, 0, 1.6], "body_name": "Block"}));
     let hole = |depth: f64| json!({"position": [0, 0, 3.2], "diameter": 6, "depth": depth, "type": "countersink", "cs_diameter": 12, "cs_angle": 90, "name": "CS"});
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     run(&mut s, "solid.hole", hole(3.1));
     assert!(solid_at(&s, 0.0, 0.0, 0.05), "the 0.1 mm floor is still there");
     assert!(!solid_at(&s, 0.0, 0.0, 0.2), "the hole is open above its floor");
     // Depth 2: the cone is cut at 2 mm, a frustum from radius 6 to 4: pi h / 3 (R^2 + R r + r^2).
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     run(&mut s, "solid.hole", hole(2.0));
     let frustum = std::f64::consts::PI * 2.0 / 3.0 * (36.0 + 24.0 + 16.0);
@@ -1608,7 +1609,7 @@ fn a_hole_to_the_far_side_of_a_wall_opens_the_whole_exit() {
         h.as_object_mut().unwrap().extend(kind.as_object().unwrap().clone());
         h
     };
-    let mut s = Session::default();
+    let mut s = crate::session();
     wall(&mut s);
     run(&mut s, "solid.hole", hole(json!({"type": "countersink", "cs_diameter": 10, "cs_angle": 90})));
     assert_eq!(said(&s, "Hole2"), "");
@@ -1620,7 +1621,7 @@ fn a_hole_to_the_far_side_of_a_wall_opens_the_whole_exit() {
     let side: f64 = faces.iter().filter(|f| f["plane_normal"][1].as_f64().is_some_and(|n| n > 0.99)).map(|f| f["area"].as_f64().unwrap()).sum();
     assert!(side < 1200.0 - 45.0, "the far side lost the whole exit: {side} mm² left");
 
-    let mut s = Session::default();
+    let mut s = crate::session();
     wall(&mut s);
     run(&mut s, "solid.box", json!({"length": 40, "width": 3, "height": 30, "center": [20, 10.5, 15], "body_name": "Beyond"}));
     run(&mut s, "solid.hole", hole(json!({"type": "drilled", "tip_angle": 118})));
@@ -1635,7 +1636,7 @@ fn a_hole_to_the_far_side_of_a_wall_opens_the_whole_exit() {
 fn a_construction_point_is_not_a_hole_site_and_the_flag_is_saved() {
     // A point marked construction (#18448) only helps place other geometry: a Hole from the whole
     // sketch skips it. Turned back to a normal point it drills, and the flag is saved.
-    let mut s = Session::default();
+    let mut s = crate::session();
     box_part(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pts"}));
     run(&mut s, "sketch.point", json!({"point": [8, 8], "id": "guide"}));
@@ -1678,8 +1679,8 @@ fn a_construction_point_is_not_a_hole_site_and_the_flag_is_saved() {
 /// linear, so over each tool's disc it averages to its height on the axis.
 #[test]
 fn a_counterbore_into_a_slanted_face_opens_the_whole_face() {
-    let mut s = Session::default();
-    let rise = 60.0 * 40f64.to_radians().tan();
+    let mut s = crate::session();
+    let rise = 60.0 * 40f64.to_radians().det_tan();
     run(&mut s, "sketch.create", json!({"plane": "XZ"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, -rise], [60, -80], [0, -80]], "closed": true}));
     run(&mut s, "sketch.finish", json!({}));
@@ -1692,7 +1693,7 @@ fn a_counterbore_into_a_slanted_face_opens_the_whole_face() {
     // The axis enters the slanted face at z = rise / 2; the counterbore's floor is 20 above that.
     let entry = rise / 2.0;
     let floor = entry + 20.0;
-    let expected = std::f64::consts::PI * (11.0f64.powi(2) * 20.0 + 5.25f64.powi(2) * (80.0 - floor));
+    let expected = std::f64::consts::PI * (11.0f64.det_powi(2) * 20.0 + 5.25f64.det_powi(2) * (80.0 - floor));
     let cut = block - volume(&mut s);
     assert!((cut - expected).abs() < 0.05, "removed {cut} mm³, the two cylinders from the face {expected} mm³");
     // Air on the low side of the counterbore and of the bore, just above the slanted face there.
@@ -1705,7 +1706,7 @@ fn a_counterbore_into_a_slanted_face_opens_the_whole_face() {
 /// #20245: a hole drilled from a sketch point on a plane turned about a ring's axis cuts through.
 #[test]
 fn a_hole_drilled_from_a_sketch_on_a_turned_plane_cuts_through() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring sketch"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 150}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 146}));
@@ -1730,7 +1731,7 @@ fn a_hole_drilled_from_a_sketch_on_a_turned_plane_cuts_through() {
 #[test]
 fn a_position_hole_reports_how_far_it_moved_to_the_first_face() {
     for (height, snapped) in [(16, true), (10, false)] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0]}));
         let hole =
             run(&mut s, "solid.hole", json!({"position": [20, 20, height], "direction": [0, 0, -2], "diameter": 4, "depth": 3, "name": "Hole"}));
@@ -1744,7 +1745,7 @@ fn a_position_hole_reports_how_far_it_moved_to_the_first_face() {
             }
         }
         // Either position cuts a radius-2 bore 3 mm deep from the plate top.
-        exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+        exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.det_powi(2) * 3.0);
     }
 }
 
@@ -1766,10 +1767,10 @@ fn a_hole_from_its_position_cuts_a_stepped_cylinder_and_survives_reopen_and_para
 
     // The wide step intersects only the rib, from z = 16 to z = 13. The wall is 3 mm from the
     // axis, so the radius-5 segment is a sector less a triangle with half-chord 4 mm.
-    let segment = 5.0_f64.powi(2) * (3.0_f64 / 5.0).acos() - 3.0 * 4.0;
+    let segment = 5.0_f64.det_powi(2) * (3.0_f64 / 5.0).det_acos() - 3.0 * 4.0;
     // The narrow bore misses the rib and cuts from z = 10 to z = 5 in the plate.
     let plate_and_rib = 40.0 * 40.0 * 10.0 + 17.0 * 40.0 * 10.0;
-    let expected = 3.0 * segment + pi() * 2.0_f64.powi(2) * 5.0;
+    let expected = 3.0 * segment + pi() * 2.0_f64.det_powi(2) * 5.0;
     let check = |s: &mut Session, removed: f64| {
         let got = plate_and_rib - volume(s);
         assert!((got - removed).abs() < 1e-3, "removed {got} mm³, expected {removed} mm³");
@@ -1779,16 +1780,16 @@ fn a_hole_from_its_position_cuts_a_stepped_cylinder_and_survives_reopen_and_para
     };
     check(&mut s, expected);
 
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     reopened.refresh();
     check(&mut reopened, expected);
     change(&mut reopened, "drill_depth", "13 mm");
-    check(&mut reopened, expected + pi() * 2.0_f64.powi(2) * 2.0);
+    check(&mut reopened, expected + pi() * 2.0_f64.det_powi(2) * 2.0);
 }
 
 #[test]
 fn a_hole_from_its_position_refuses_an_on_face_start_to_extent_and_hostile_values() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0]}));
     let params = |position: Value, direction: Value| json!({"position": position, "direction": direction, "diameter": 4, "from_position": true, "name": "Hole"});
     let down = json!([0, 0, -1]);
@@ -1808,7 +1809,7 @@ fn a_hole_from_its_position_refuses_an_on_face_start_to_extent_and_hostile_value
 
 #[test]
 fn a_position_hole_reports_the_distance_when_its_named_face_moves() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "height", "expression": "16 mm"}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": "height", "corner": [0, 0, 0]}));
     let reply = run(&mut s, "solid.hole", json!({"position": [20, 20, 16], "direction": [0, 0, -1], "diameter": 4, "depth": 3, "name": "Hole"}));
@@ -1819,7 +1820,7 @@ fn a_position_hole_reports_the_distance_when_its_named_face_moves() {
     let note = timeline["note"].as_str().expect("the snap distance is reported after the face moves");
     assert!(note.contains("6 mm") && note.contains("first face"), "{note}");
     // Following the face still places the radius-2 bore between z = 10 and z = 7.
-    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.det_powi(2) * 3.0);
     assert!(!solid_at(&s, 20.0, 20.0, 8.0) && solid_at(&s, 20.0, 20.0, 6.0));
 }
 
@@ -1833,7 +1834,7 @@ fn snap_drill(position: Value, depth: Value) -> Value {
 
 #[test]
 fn editing_a_hole_to_a_start_inside_the_body_stays_and_warns_where_creating_it_is_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     snap_plate(&mut s);
     let inside = s.execute("solid.hole", &snap_drill(json!([20, 20, 5]), json!(11))).unwrap_err().to_string();
     assert!(inside.contains("is not on a face of a body"), "{inside}");
@@ -1841,7 +1842,7 @@ fn editing_a_hole_to_a_start_inside_the_body_stays_and_warns_where_creating_it_i
     // Edited inside the part, the start stays at z = 5 (a 5 mm bore down to the bottom) and the
     // feature says it is inside, as the failed creation above says.
     run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"position": [20, 20, 5]}}));
-    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 5.0);
+    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.det_powi(2) * 5.0);
     assert!(said(&s, "H").contains("the hole's start is inside the body"), "{}", said(&s, "H"));
     // Edited beside the part, where the axis reaches no face, it stays there, cuts nothing and says so.
     run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"position": [60, 20, 16]}}));
@@ -1851,7 +1852,7 @@ fn editing_a_hole_to_a_start_inside_the_body_stays_and_warns_where_creating_it_i
 
 #[test]
 fn a_parameter_change_that_covers_a_hole_placed_in_the_air_never_moves_it_silently() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": "h", "name": "Plate"}));
     run(&mut s, "solid.hole", snap_drill(json!([20, 20, 16]), json!(11)));
@@ -1864,7 +1865,7 @@ fn a_parameter_change_that_covers_a_hole_placed_in_the_air_never_moves_it_silent
 
 #[test]
 fn a_hole_a_hair_past_the_edge_is_not_reported_as_a_move_to_a_face_along_its_axis() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     snap_plate(&mut s);
     // The axis passes 1e-6 mm outside the plate's side: it meets no face, so it is refused, not moved.
     let e = s.execute("solid.hole", &snap_drill(json!([40.000001, 20, 16]), json!(11))).unwrap_err().to_string();
@@ -1873,7 +1874,7 @@ fn a_hole_a_hair_past_the_edge_is_not_reported_as_a_move_to_a_face_along_its_axi
 
 #[test]
 fn a_hole_whose_axis_only_touches_a_cylinder_is_not_a_snap_to_a_face() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "name": "Cyl"}));
     let p = json!({"position": [30, -10, 10], "direction": [-1, 0, 0], "depth": 5, "diameter": 2, "name": "H"});
     // The axis y = -10 touches the radius-10 cylinder along its side line only: no entry, so refused.
@@ -1887,7 +1888,7 @@ fn a_hole_whose_axis_only_touches_a_cylinder_is_not_a_snap_to_a_face() {
 #[test]
 fn a_thin_sheet_beside_a_huge_body_still_takes_a_start_in_the_air() {
     for far in [false, true] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 0.5, "corner": [0, 0, 0], "body_name": "Sheet"}));
         if far {
             run(
@@ -1900,7 +1901,7 @@ fn a_thin_sheet_beside_a_huge_body_still_takes_a_start_in_the_air() {
         let r = run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "depth": 0.3, "diameter": 4, "name": "H"}));
         let note = r["note"].as_str().unwrap_or_default();
         assert!(note.contains("9.5 mm") && note.contains("first face"), "far={far}: {r}");
-        exactly(before - body_volume(&mut s, "Sheet"), pi() * 2.0_f64.powi(2) * 0.3);
+        exactly(before - body_volume(&mut s, "Sheet"), pi() * 2.0_f64.det_powi(2) * 0.3);
         assert!(!said(&s, "H").contains("not on a face"), "far={far}: {}", said(&s, "H"));
     }
 }
@@ -1909,17 +1910,17 @@ fn a_thin_sheet_beside_a_huge_body_still_takes_a_start_in_the_air() {
 /// the words the `position_in_component` path uses, and still cuts pi * 2^2 * 3 = 37.699 mm^3.
 #[test]
 fn a_hole_from_its_position_inside_the_material_warns_of_the_sealed_void() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0]}));
     let r = run(
         &mut s,
         "solid.hole",
         json!({"position": [20, 20, 5], "direction": [0, 0, -1], "depth": 3, "diameter": 4, "from_position": true, "name": "H"}),
     );
-    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.det_powi(2) * 3.0);
     assert!(said(&s, "H").contains("the hole's start is inside the body"), "{}: {r}", said(&s, "H"));
     // From the air it is silent: the start is where it was asked to be.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0]}));
     run(
         &mut s,
@@ -1934,7 +1935,7 @@ fn a_hole_from_its_position_inside_the_material_warns_of_the_sealed_void() {
 /// creation and in the timeline: never a silent move.
 #[test]
 fn a_hole_placed_on_a_display_facet_says_how_far_it_moved_onto_the_face() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 40, "body_name": "Part"}));
     let r = run(&mut s, "solid.hole", json!({"position": [19.98, 0, 20], "direction": [-1, 0, 0], "diameter": 6, "depth": 8, "name": "Hole"}));
     assert!(r["note"].as_str().is_some_and(|n| n.contains("Start moved 0.02 mm")), "{r}");
@@ -1945,7 +1946,7 @@ fn a_hole_placed_on_a_display_facet_says_how_far_it_moved_onto_the_face() {
 
 #[test]
 fn a_snapped_hole_that_removes_nothing_warns() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     snap_plate(&mut s);
     run(&mut s, "solid.hole", snap_drill(json!([20, 20, 16]), json!(1e-12)));
     assert!(said(&s, "H").contains("the hole removes no material"), "{}", said(&s, "H"));
@@ -1956,7 +1957,7 @@ fn a_snapped_hole_that_removes_nothing_warns() {
 /// past the part is refused by the kernel, not drilled.
 #[test]
 fn a_depth_that_cannot_be_read_is_refused_never_taken_as_through_all() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     snap_plate(&mut s);
     for depth in [json!(1e9), json!(1e308), json!(-1e308)] {
         for z in [10, 16] {
@@ -1984,7 +1985,7 @@ fn exactly(a: f64, b: f64) {
 #[test]
 fn a_covered_air_start_in_a_long_plate_stays_and_warns_like_in_a_short_one() {
     for len in [40.0, 2000.0] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
         run(&mut s, "solid.box", json!({"length": len, "width": 40, "height": "h", "corner": [0, 0, 0], "body_name": "Plate"}));
         let r = run(&mut s, "solid.hole", json!({"position": [20, 20, 16], "direction": [0, 0, -1], "depth": 3, "diameter": 4, "name": "H"}));
@@ -1992,17 +1993,17 @@ fn a_covered_air_start_in_a_long_plate_stays_and_warns_like_in_a_short_one() {
         let plate = len * 40.0 * 20.0;
         change(&mut s, "h", "20 mm");
         assert!(said(&s, "H").contains("the hole's start is inside the body"), "len={len}: {}", said(&s, "H"));
-        exactly(plate - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+        exactly(plate - volume(&mut s), pi() * 2.0_f64.det_powi(2) * 3.0);
         assert!(solid_at(&s, 20.0, 20.0, 17.0), "len={len}: material over the start stays");
         assert!(!solid_at(&s, 20.0, 20.0, 15.9) && !solid_at(&s, 20.0, 20.0, 13.1), "len={len}: the bore runs from z = 16");
         assert!(solid_at(&s, 20.0, 20.0, 12.9), "len={len}: the bore ends at z = 13");
     }
     // Half a millimetre over a 40 mm plate is in the air too: the start moves 0.5 mm to the top.
-    let mut s = Session::default();
+    let mut s = crate::session();
     snap_plate(&mut s);
     let r = run(&mut s, "solid.hole", snap_drill(json!([20, 20, 10.5]), json!(3)));
     assert!(r["note"].as_str().is_some_and(|n| n.contains("0.5 mm")), "{r}");
-    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.det_powi(2) * 3.0);
 }
 
 /// The same on a 20 m plate with a radius-1 rod joined along its top: the axis x = 101 only
@@ -2011,7 +2012,7 @@ fn a_covered_air_start_in_a_long_plate_stays_and_warns_like_in_a_short_one() {
 #[test]
 fn an_axis_touching_a_rod_on_a_long_plate_starts_on_the_plate_like_on_a_short_one() {
     for len in [200.0, 20000.0] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": len, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
         run(&mut s, "solid.cylinder", json!({"radius": 1, "height": 40, "base": [100, 0, 10.5], "axis": "Y", "operation": "join"}));
         let before = volume(&mut s);
@@ -2026,12 +2027,12 @@ fn an_axis_touching_a_rod_on_a_long_plate_starts_on_the_plate_like_on_a_short_on
 /// above it cuts the material over it. From z = 5, 3 deep: pi * 2^2 * 3 = 37.699112 mm^3.
 #[test]
 fn a_free_start_inside_the_body_has_no_run_on() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     snap_plate(&mut s);
     run(&mut s, "solid.hole", snap_drill(json!([20, 20, 16]), json!(3)));
     run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"position": [20, 20, 5]}}));
     assert!(said(&s, "H").contains("the hole's start is inside the body"), "{}", said(&s, "H"));
-    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.powi(2) * 3.0);
+    exactly(16_000.0 - volume(&mut s), pi() * 2.0_f64.det_powi(2) * 3.0);
     assert!(solid_at(&s, 20.0, 20.0, 5.000_1), "material just above the start stays");
     assert!(!solid_at(&s, 20.0, 20.0, 4.999_9), "the bore starts at the start");
 }
@@ -2042,7 +2043,7 @@ fn a_free_start_inside_the_body_has_no_run_on() {
 #[test]
 fn a_shallow_hole_in_a_long_plate_does_not_say_it_removes_nothing() {
     for (len, depth) in [(20000.0, 0.01), (200000.0, 0.1)] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": len, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
         let before = volume(&mut s);
         run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "depth": depth, "diameter": 4, "name": "H"}));
@@ -2060,7 +2061,7 @@ fn a_shallow_hole_in_a_long_plate_does_not_say_it_removes_nothing() {
 /// 10 * sqrt(2) = 14.142136 mm to the edge, as a pick on that point starts.
 #[test]
 fn an_axis_crossing_an_edge_is_not_said_to_run_along_it() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     snap_plate(&mut s);
     run(&mut s, "solid.hole", snap_drill(json!([20, 20, 16]), json!(3)));
     let edit = |s: &mut Session, position: Value, direction: Value| {
@@ -2094,8 +2095,8 @@ fn holes_drilled_out_from_a_tubes_axis_start_on_its_bore() {
     let one: f64 = (0..n)
         .map(|i| {
             let t = -std::f64::consts::FRAC_PI_2 + (i as f64 + 0.5) * step;
-            let w = r * t.sin();
-            2.0 * r * t.cos() * ((ro * ro - w * w).sqrt() - (ri * ri - w * w).sqrt()) * r * t.cos() * step
+            let w = r * t.det_sin();
+            2.0 * r * t.det_cos() * ((ro * ro - w * w).sqrt() - (ri * ri - w * w).sqrt()) * r * t.det_cos() * step
         })
         .sum();
     let expected = std::f64::consts::PI * (ro * ro - ri * ri) * len - 2.0 * one;
@@ -2106,7 +2107,7 @@ fn holes_drilled_out_from_a_tubes_axis_start_on_its_bore() {
         run(s, "sketch.finish", json!({}));
     };
     for mirrored in [true, false] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rings"}));
         run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": ri}));
         run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": ro}));
@@ -2133,7 +2134,7 @@ fn holes_drilled_out_from_a_tubes_axis_start_on_its_bore() {
 /// into the material with no warnings.
 #[test]
 fn mirrored_parts_on_opposite_x_faces_drill_into_material_with_same_plane_axes() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let expected_removed = 2.0 * pi() * 16.0 * 16.0;
     let base_vol = 30.0 * 80.0 * 60.0;
     let specs = [("RightFront", 1.0_f64, 1.0_f64), ("LeftFront", -1.0, 1.0), ("RightRear", 1.0, -1.0), ("LeftRear", -1.0, -1.0)];
@@ -2164,7 +2165,7 @@ fn mirrored_parts_on_opposite_x_faces_drill_into_material_with_same_plane_axes()
     // Both `x = 0..100` and `x = -100..0`, with explicit plane normal pointing either `+X` or `-X`.
     for (body, x0, face_x, sx) in [("RightBlock", 0.0, 100.0, 1.0_f64), ("LeftBlock", -100.0, -100.0, -1.0)] {
         for (tag, x_dir, y_dir) in [("pos_n", [0, 1, 0], [0, 0, 1]), ("neg_n", [0, 0, 1], [0, 1, 0])] {
-            let mut s = Session::default();
+            let mut s = crate::session();
             run(
                 &mut s,
                 "solid.box",
@@ -2194,7 +2195,7 @@ fn sketch_holes_on_all_edges_corners_and_small_bodies_drill_symmetrically() {
     let quarter = pi() * 25.0 * 8.0 / 4.0;
     // Edges on both `-X`/`+X` and `-Y`/`+Y` faces from the underside (`z = 0`, normal `+Z`).
     for (pt, probe) in [([0.0, 20.0], [2.0, 20.0]), ([40.0, 20.0], [38.0, 20.0]), ([20.0, 0.0], [20.0, 2.0]), ([20.0, 40.0], [20.0, 38.0])] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         box_part(&mut s);
         let ids = points_sketch(&mut s, 0.0, &[pt]);
         drill(&mut s, &ids, json!({"depth": 8}));
@@ -2204,7 +2205,7 @@ fn sketch_holes_on_all_edges_corners_and_small_bodies_drill_symmetrically() {
     }
     // All four corners from the underside (`z = 0`, normal `+Z`).
     for (pt, probe) in [([0.0, 0.0], [2.0, 2.0]), ([40.0, 0.0], [38.0, 2.0]), ([0.0, 40.0], [2.0, 38.0]), ([40.0, 40.0], [38.0, 38.0])] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         box_part(&mut s);
         let ids = points_sketch(&mut s, 0.0, &[pt]);
         drill(&mut s, &ids, json!({"depth": 8}));
@@ -2214,7 +2215,7 @@ fn sketch_holes_on_all_edges_corners_and_small_bodies_drill_symmetrically() {
     }
     // A small 10 mm cube at `x = -407..-397` (diagonal ~17 mm, where `size * 1e-6` is inside the
     // B-rep boundary zone tolerance): explicit plane with normal `+X` must still drill `+X`.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(
         &mut s,
         "solid.box",
@@ -2236,7 +2237,7 @@ fn sketch_holes_on_all_edges_corners_and_small_bodies_drill_symmetrically() {
 fn sketch_hole_flip_reverses_direction_and_warns_when_removing_no_material() {
     // Material on one side only (`x = -407..-377`): default drills `+X`, `flip: true` drills `-X`
     // into empty air and warns.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(
         &mut s,
         "solid.box",
@@ -2256,7 +2257,7 @@ fn sketch_hole_flip_reverses_direction_and_warns_when_removing_no_material() {
 
     // Material on both sides (offset sketch inside a box at z = 10): default drills down (-Z),
     // `flip: true` drills up (+Z).
-    let mut s = Session::default();
+    let mut s = crate::session();
     box_part(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "10 mm", "name": "Mid"}));
     run(&mut s, "sketch.point", json!({"point": [20, 20], "id": "p1"}));
@@ -2272,7 +2273,7 @@ fn sketch_hole_flip_reverses_direction_and_warns_when_removing_no_material() {
 #[test]
 fn sketch_hole_on_face_with_flange_across_gap_drills_its_own_face() {
     for x_plane in [-407.0_f64, -407.0 - 1e-6] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         // Main wall at x = -407..-380, joined at z = 0..10 to a parallel flange at x = -440..-430.
         run(
             &mut s,
@@ -2308,7 +2309,7 @@ fn sketch_hole_on_face_with_flange_across_gap_drills_its_own_face() {
 fn saved_sketch_holes_keep_legacy_tie_break_and_look_ahead_order() {
     // 1. Mixed-side touching spots: two spots touch `+Z` on `High`, one spot touches `-Z` on
     // `Low`. Legacy rule: any `-n` touch wins, so the hole drills `-Z` into `Low`.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 40, "height": 10, "body_name": "Low", "operation": "new"}));
     run(&mut s, "solid.box", json!({"corner": [20, 0, 10], "length": 20, "width": 40, "height": 10, "body_name": "High", "operation": "new"}));
     let low_base = body_volume(&mut s, "Low");
@@ -2327,7 +2328,7 @@ fn saved_sketch_holes_keep_legacy_tie_break_and_look_ahead_order() {
     // 2. Floating look-ahead: sketch at z = 12 between plates at z = 0..6 and z = 14..20 is
     // closer to the upper plate (+Z, 2 mm) than the lower plate (-Z, 6 mm), touching neither.
     // Legacy rule: `-n` ahead wins over `+n`, so the hole still drills `-Z` into the lower plate.
-    let mut s = Session::default();
+    let mut s = crate::session();
     slotted_part(&mut s, 6.0, 14.0);
     let base = volume(&mut s);
     let ids = points_sketch(&mut s, 12.0, &[[20.0, 20.0]]);
@@ -2339,10 +2340,10 @@ fn saved_sketch_holes_keep_legacy_tie_break_and_look_ahead_order() {
 /// Build a ring sector (r 988..1000+eps, z -85..5, -63°..-45°) and drill two through countersunk
 /// holes (Ø 6.6, cs Ø 12.4, 90°) from a sketch on the plane tangent to r = 1000 at θ = -60.95°.
 fn ring_sector_with_tangent_countersink(eps: f64, inward_plane_normal: bool, flip: bool) -> (Session, f64) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let (a0, a1) = (-63.0_f64.to_radians(), -45.0_f64.to_radians());
     let (r_in, r_out) = (988.0_f64, 1000.0 + eps);
-    let pt = |r: f64, a: f64| [r * a.cos(), r * a.sin()];
+    let pt = |r: f64, a: f64| [r * a.det_cos(), r * a.det_sin()];
 
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": -85.0, "name": "Sector"}));
     run(&mut s, "sketch.arc.center_point", json!({"center": [0.0, 0.0], "start": pt(r_in, a0), "sweep": 18.0, "id": "inner"}));
@@ -2375,7 +2376,7 @@ fn ring_sector_with_tangent_countersink(eps: f64, inward_plane_normal: bool, fli
     let base_vol = body_volume(&mut s, "SectorBody");
 
     let theta = -60.95_f64.to_radians();
-    let (c, sn) = (theta.cos(), theta.sin());
+    let (c, sn) = (theta.det_cos(), theta.det_sin());
     let x_dir = if inward_plane_normal { [sn, -c, 0.0] } else { [-sn, c, 0.0] };
     run(
         &mut s,
@@ -2483,7 +2484,7 @@ fn countersunk_hole_on_plane_tangent_to_cylinder_with_flip_succeeds_across_toler
 #[test]
 fn a_start_in_the_air_beside_a_large_cylinder_moves_to_it_like_beside_a_small_one() {
     for r in [10.0_f64, 1000.0] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "parameters.add", json!({"name": "r", "expression": format!("{r} mm")}));
         run(&mut s, "solid.cylinder", json!({"radius": "r", "height": 2.0 * r, "body_name": "C"}));
         let before = volume(&mut s);
@@ -2496,8 +2497,8 @@ fn a_start_in_the_air_beside_a_large_cylinder_moves_to_it_like_beside_a_small_on
             let expected: f64 = (0..n)
                 .map(|i| {
                     let t = -std::f64::consts::FRAC_PI_2 + (i as f64 + 0.5) * step;
-                    let y = 2.0 * t.sin();
-                    2.0 * 2.0 * t.cos() * ((r * r - y * y).sqrt() - (r - 3.0)) * 2.0 * t.cos() * step
+                    let y = 2.0 * t.det_sin();
+                    2.0 * 2.0 * t.det_cos() * ((r * r - y * y).sqrt() - (r - 3.0)) * 2.0 * t.det_cos() * step
                 })
                 .sum();
             let removed = before - volume(&mut s);
@@ -2516,7 +2517,7 @@ fn a_start_in_the_air_beside_a_large_cylinder_moves_to_it_like_beside_a_small_on
 #[test]
 fn an_axis_entering_a_thin_sheet_at_an_edge_moves_to_it_on_a_long_sheet_too() {
     for (len, t, depth) in [(40.0_f64, 0.1_f64, 0.06), (400.0, 0.1, 0.06), (2000.0, 0.5, 0.3)] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": len, "width": 40, "height": t, "corner": [0, 0, 0], "body_name": "S"}));
         let reply = s.execute(
             "solid.hole",
@@ -2537,9 +2538,9 @@ fn an_axis_entering_a_thin_sheet_at_an_edge_moves_to_it_on_a_long_sheet_too() {
 /// 2 pi / 3 (8000 - 399^1.5) - 18 pi = 6.2439 mm^3.
 #[test]
 fn an_axis_through_a_spheres_pole_moves_to_the_pole() {
-    let expected = 2.0 * pi() / 3.0 * (8000.0 - 399.0_f64.powf(1.5)) - 18.0 * pi();
+    let expected = 2.0 * pi() / 3.0 * (8000.0 - 399.0_f64.det_powf(1.5)) - 18.0 * pi();
     for (x, z, moved) in [(0.0, 25.0, "Start moved 5 mm"), (0.0, 20.5, "Start moved 0.5 mm"), (1e-9, 25.0, "Start moved 5 mm")] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.sphere", json!({"radius": 20, "center": [0, 0, 0], "body_name": "S"}));
         let before = volume(&mut s);
         let reply = s.execute("solid.hole", &json!({"position": [x, 0, z], "direction": [0, 0, -1], "depth": 2, "diameter": 2, "name": "H"}));
@@ -2557,7 +2558,7 @@ fn an_axis_through_a_spheres_pole_moves_to_the_pole() {
 /// and a wider hole there cuts.
 #[test]
 fn a_start_in_the_notch_of_an_l_shaped_face_is_not_on_the_face() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "L"}));
     run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 20, "corner": [20, 20, -5], "operation": "cut"}));
     let v0 = volume(&mut s);
@@ -2585,7 +2586,7 @@ fn a_start_in_the_notch_of_an_l_shaped_face_is_not_on_the_face() {
 #[test]
 fn a_start_is_on_a_face_where_a_moved_components_body_is_placed() {
     for tall in [false, true] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         if tall {
             run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "corner": [0, 0, 0], "body_name": "Tall"}));
         }
@@ -2625,7 +2626,7 @@ fn a_start_is_on_a_face_where_a_moved_components_body_is_placed() {
 /// Every hole that is made starts on the exact surface and its bore ends 3 deep from there.
 #[test]
 fn a_start_is_on_a_face_by_the_same_fixed_lengths_at_every_size() {
-    let (c25, s25) = (25f64.to_radians().cos(), 25f64.to_radians().sin());
+    let (c25, s25) = (25f64.to_radians().det_cos(), 25f64.to_radians().det_sin());
     // (kind, the commands that make the solid, a point on the face, the unit direction square
     // into the material there, whether the face is convex towards the material there)
     let mut cases: Vec<(String, Vec<Value>, Vec3, Vec3, bool)> = Vec::new();
@@ -2683,7 +2684,7 @@ fn a_start_is_on_a_face_by_the_same_fixed_lengths_at_every_size() {
             (-3.0, "moved"),
         ] {
             let what = format!("{kind}, start {off} mm inside");
-            let mut s = Session::default();
+            let mut s = crate::session();
             for solid in solids {
                 let mut solid = solid.clone();
                 let cmd = solid.as_object_mut().and_then(|o| o.remove("cmd")).unwrap();
@@ -2720,7 +2721,7 @@ fn a_start_is_on_a_face_by_the_same_fixed_lengths_at_every_size() {
 /// A pocket 4 x 4 x 2 cut from the top (z = 0) of a 10 x 10 x 10 block (z -10..0), then a drilled
 /// hole d1.5, depth 2.3, tip 118 degrees at (0, 0, z0) pointing down; the volume it removes.
 fn pocket_hole_removed(z0: f64, extra: Value) -> (f64, Value) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, -10], "body_name": "B"}));
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "pk"}));
     run(&mut s, "sketch.line", json!({"points": [[-2, -2], [2, -2], [2, 2], [-2, 2], [-2, -2]], "infer": false}));
@@ -2743,7 +2744,7 @@ fn pocket_hole_removed(z0: f64, extra: Value) -> (f64, Value) {
 #[test]
 fn a_hole_over_a_pockets_mouth_starts_in_the_plane_of_the_face_not_on_the_floor() {
     let r = 0.75_f64;
-    let tip = pi() * r * r * (r / 59.0_f64.to_radians().tan()) / 3.0;
+    let tip = pi() * r * r * (r / 59.0_f64.to_radians().det_tan()) / 3.0;
     let from_position = pi() * r * r * 0.3 + tip;
     let (removed, reply) = pocket_hole_removed(0.0, json!({}));
     assert!((removed - from_position).abs() < 1e-6, "removed {removed}, expected {from_position}");
@@ -2754,7 +2755,7 @@ fn a_hole_over_a_pockets_mouth_starts_in_the_plane_of_the_face_not_on_the_floor(
 #[test]
 fn a_hole_from_its_position_over_a_pockets_mouth_and_one_on_the_floor_are_unchanged() {
     let r = 0.75_f64;
-    let tip = pi() * r * r * (r / 59.0_f64.to_radians().tan()) / 3.0;
+    let tip = pi() * r * r * (r / 59.0_f64.to_radians().det_tan()) / 3.0;
     let (removed, _) = pocket_hole_removed(0.0, json!({"from_position": true}));
     assert!((removed - (pi() * r * r * 0.3 + tip)).abs() < 1e-6, "{removed}");
     let (removed, _) = pocket_hole_removed(-2.0, json!({}));
@@ -2766,7 +2767,7 @@ fn a_hole_from_its_position_over_a_pockets_mouth_and_one_on_the_floor_are_unchan
 #[test]
 fn a_hole_in_the_air_above_a_pockets_mouth_still_snaps_to_the_first_face() {
     let r = 0.75_f64;
-    let tip = pi() * r * r * (r / 59.0_f64.to_radians().tan()) / 3.0;
+    let tip = pi() * r * r * (r / 59.0_f64.to_radians().det_tan()) / 3.0;
     let (removed, reply) = pocket_hole_removed(1.0, json!({}));
     assert!((removed - (pi() * r * r * 2.3 + tip)).abs() < 1e-6, "{removed}");
     let note = reply["note"].as_str().expect("the snap is reported");
@@ -2777,7 +2778,7 @@ fn a_hole_in_the_air_above_a_pockets_mouth_still_snaps_to_the_first_face() {
 /// today's behaviour: it is not on a face, and it is refused.
 #[test]
 fn a_hole_in_the_plane_of_a_face_but_outside_its_outline_is_not_on_the_face() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, -10], "body_name": "B"}));
     let params = json!({"position": [8, 0, 0], "direction": [0, 0, -1], "diameter": 1.5, "type": "drilled", "depth": 2.3, "name": "h"});
     let before = volume(&mut s);
@@ -2791,7 +2792,7 @@ fn a_hole_in_the_plane_of_a_face_but_outside_its_outline_is_not_on_the_face() {
 /// A 20 x 20 x 10 plate (top face at z = 10) with a Ø4 hole at (10, 10) drilled straight down,
 /// `extra` set over its parameters: the plate and the hole's feature (#21556).
 fn plate_with_hole(extra: Value) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Plate"}));
     let mut p = json!({"position": [10, 10, 10], "diameter": 4, "name": "Hole"});
     for (k, v) in extra.as_object().unwrap() {
@@ -2862,7 +2863,7 @@ fn a_counterbore_measured_from_its_position_counts_its_depth_from_there() {
 /// says so; `measure_from` takes two values.
 #[test]
 fn an_air_start_snaps_to_the_entry_face_and_a_position_depth_ending_above_it_is_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Plate"}));
     let high = json!({"position": [10, 10, 15], "direction": [0, 0, -1], "diameter": 4, "depth": 4, "measure_from": "position", "name": "Hole"});
     let text = match s.execute("solid.hole", &high) {
@@ -2870,7 +2871,7 @@ fn an_air_start_snaps_to_the_entry_face_and_a_position_depth_ending_above_it_is_
         Ok(_) => said(&s, "Hole"),
     };
     assert!(text.contains("ends at or above the face it enters"), "{text}");
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Plate"}));
     let off_face = json!({"position": [10, 10, 13], "direction": [0, 0, -1], "diameter": 4, "depth": 5});
     // The start at z = 13 is 3 mm over the plate's top (z = 10): it moves 3 mm to the face, the
@@ -2910,7 +2911,7 @@ fn redefining_a_hole_measured_from_its_position_keeps_its_depth() {
 /// The copies of a hole measured from its position each count from where their own position is.
 #[test]
 fn a_pattern_of_a_hole_measured_from_its_position_copies_its_depth() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "name": "Plate"}));
     run(
         &mut s,
@@ -2940,9 +2941,9 @@ fn an_outward_hole_direction_on_a_revolved_tube_is_mirrored_into_the_face() {
     let v: f64 = (0..n)
         .map(|i| {
             let t = -std::f64::consts::FRAC_PI_2 + (i as f64 + 0.5) * step;
-            let x = r * t.sin();
+            let x = r * t.det_sin();
             let wall = (ro * ro - x * x).sqrt() - (ri * ri - x * x).sqrt();
-            2.0 * r * t.cos() * wall * r * t.cos() * step
+            2.0 * r * t.det_cos() * wall * r * t.det_cos() * step
         })
         .sum();
     // The 118 deg tip cone has height h = 1.5/tan(59 deg) and volume π·1.5²·h/3. That cone
@@ -2956,9 +2957,9 @@ fn an_outward_hole_direction_on_a_revolved_tube_is_mirrored_into_the_face() {
     let remaining = tube - removed;
     let mut bad = String::new();
     for seam in [0.0_f64, 1.0, 30.0, 120.0, 200.0] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let rad = seam.to_radians();
-        let (c, sn) = (rad.cos(), rad.sin());
+        let (c, sn) = (rad.det_cos(), rad.det_sin());
         run(
             &mut s,
             "sketch.create",
@@ -3019,7 +3020,7 @@ fn an_outward_hole_direction_on_a_revolved_tube_is_mirrored_into_the_face() {
 #[test]
 fn a_hole_at_a_cone_apex_beside_another_bodys_face_is_accepted() {
     for dir in [Some([1.0, 0.0, 0.0]), Some([-1.0, 0.0, 0.0]), None, Some([0.0, 0.0, 1.0])] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.cone", json!({"radius": 5, "top_radius": 0, "height": 10, "body_name": "Cone"}));
         run(&mut s, "solid.box", json!({"length": 10, "width": 2, "height": 2, "corner": [-10, -1, 9], "body_name": "Under"}));
         let mut hole = json!({"position": [0, 0, 10], "diameter": 1, "depth": 2, "name": "H"});
@@ -3061,7 +3062,7 @@ const LAST_FORMAT_WITHOUT_THE_CHANGE: u32 = 76;
 const OLD_FORMAT: u32 = 17;
 
 fn box_with_hole_going(direction: [f64; 3]) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part"}));
     run(&mut s, "solid.hole", json!({"position": [10, 10, 10.01], "direction": direction, "diameter": 4, "depth": 5, "name": "Hole"}));
     s
@@ -3074,7 +3075,7 @@ fn saved_as(file: &Value, format: u32) -> Session {
     let mut file = file.clone();
     file["format"] = json!(solidcraft_doc::format::format_string(format));
     file.as_object_mut().unwrap().remove("format_pending");
-    Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap())
+    crate::session_new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap())
 }
 
 fn saved_before_this_change(s: &Session) -> Session {
@@ -3082,7 +3083,7 @@ fn saved_before_this_change(s: &Session) -> Session {
 }
 
 fn reopened(s: &Session) -> Session {
-    Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
+    crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
 }
 
 /// What the drill removes when the away-pointing direction is mirrored into the face: the hole
@@ -3170,7 +3171,7 @@ fn a_direction_into_the_part_drills_the_same_in_every_design() {
 
 /// A tapped hole of the box's top face: M6 with its 5 mm drill, 5 mm deep, from 0.01 above the face.
 fn tapped_hole_going(direction: [f64; 3], modeled: bool) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part"}));
     run(
         &mut s,
@@ -3207,7 +3208,7 @@ fn a_tapped_hole_pointing_away_from_the_face_removes_nothing_like_an_untapped_on
 /// in a 5 mm hole is refused, never skipped.
 #[test]
 fn a_tapped_hole_that_removes_material_still_fails_when_its_thread_does_not_fit() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part"}));
     let refused = s
         .execute(
@@ -3333,7 +3334,7 @@ fn a_direction_given_now_is_a_change_when_the_stored_direction_cannot_be_evaluat
 #[test]
 fn an_away_hole_cuts_another_body_only_when_it_is_not_scoped_to_the_plate() {
     let build = |targets: Option<&str>| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part", "body_name": "Part"}));
         run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "center": [10, 10, 14.5], "operation": "new", "body_name": "Cap"}));
         let mut p = json!({"position": [10, 10, 10.01], "direction": [0, 0, 1], "diameter": 4, "depth": 5, "name": "Hole"});
@@ -3358,10 +3359,10 @@ fn an_away_hole_cuts_another_body_only_when_it_is_not_scoped_to_the_plate() {
 fn oblique_counterbore_and_countersink_into_convex_cylinder_open_high_side() {
     let theta = 35.0_f64.to_radians();
     let (r_cyl, h_cyl) = (20.0_f64, 40.0_f64);
-    let entry = Vec3::new(r_cyl * theta.cos(), r_cyl * theta.sin(), 20.0);
+    let entry = Vec3::new(r_cyl * theta.det_cos(), r_cyl * theta.det_sin(), 20.0);
 
     // 1. Oblique counterbore: exact volume and air on the high (-Y) side of the rim.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": r_cyl, "height": h_cyl, "body_name": "Shaft"}));
     let base = body_volume(&mut s, "Shaft");
     run(
@@ -3387,7 +3388,7 @@ fn oblique_counterbore_and_countersink_into_convex_cylinder_open_high_side() {
         .map(|i| {
             let dy = -7.0 + (i as f64 + 0.5) * dy_step;
             let chord_z = 2.0 * (49.0 - dy * dy).sqrt();
-            let x_surf = (r_cyl * r_cyl - (entry.y + dy).powi(2)).sqrt();
+            let x_surf = (r_cyl * r_cyl - (entry.y + dy).det_powi(2)).sqrt();
             chord_z * (x_surf - floor_x) * dy_step
         })
         .sum();
@@ -3398,7 +3399,7 @@ fn oblique_counterbore_and_countersink_into_convex_cylinder_open_high_side() {
     assert!(!solid_at(&s, 2.0, entry.y, 20.0) && solid_at(&s, -3.0, entry.y, 20.0));
 
     // 2. Oblique countersink: high (-Y) side of the rim opens cleanly as well.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": r_cyl, "height": h_cyl, "body_name": "Shaft"}));
     run(
         &mut s,
@@ -3435,7 +3436,7 @@ fn radial_hole_and_counterbore_from_concave_tube_bore_open_mouth_lips() {
     };
 
     // 1. Exact #10696 tube bore repro: R15 / Ø10 tube, Ø8 radial hole from bore wall.
-    let mut s = Session::default();
+    let mut s = crate::session();
     make_tube(&mut s, 30.0);
     let base = body_volume(&mut s, "Tube");
     run(&mut s, "solid.hole", json!({"position": [5, 0, 15], "direction": [1, 0, 0], "diameter": 8, "name": "H"}));
@@ -3459,7 +3460,7 @@ fn radial_hole_and_counterbore_from_concave_tube_bore_open_mouth_lips() {
     assert!(solid_at(&s, -10.0, 0.0, 15.0), "opposite wall of tube stays solid");
 
     // 2. Concave counterbore from inside the bore: rim lips open cleanly.
-    let mut s = Session::default();
+    let mut s = crate::session();
     make_tube(&mut s, 30.0);
     run(
         &mut s,
@@ -3480,7 +3481,7 @@ fn radial_hole_and_counterbore_from_concave_tube_bore_open_mouth_lips() {
     assert!(solid_at(&s, -10.0, 0.0, 15.0));
 
     // 3. Long tube (size * 0.01 + rise > 2 * R_in): run-on still protects the opposite bore wall.
-    let mut s = Session::default();
+    let mut s = crate::session();
     make_tube(&mut s, 900.0);
     run(&mut s, "solid.hole", json!({"position": [5, 0, 450], "direction": [1, 0, 0], "diameter": 8, "name": "Long"}));
     assert_eq!(said(&s, "Long"), "");
@@ -3499,7 +3500,7 @@ fn holes_into_concave_inside_fillet_open_mouth_lips() {
     };
 
     // 1. Ø6 hole along the 45° fillet normal (center of R5 arc is (20, z=15)).
-    let mut s = Session::default();
+    let mut s = crate::session();
     make_bracket(&mut s);
     let s2 = std::f64::consts::FRAC_1_SQRT_2;
     run(
@@ -3517,19 +3518,19 @@ fn holes_into_concave_inside_fillet_open_mouth_lips() {
     assert!(s.model.state().body("Bracket").unwrap().body.validity().is_empty());
     for deg in [15.0_f64, 75.0] {
         let a = deg.to_radians();
-        assert!(!solid_at(&s, 20.0 - 5.2 * a.sin(), 20.0, 15.0 - 5.2 * a.cos()), "fillet lip at {deg}° remained");
+        assert!(!solid_at(&s, 20.0 - 5.2 * a.det_sin(), 20.0, 15.0 - 5.2 * a.det_cos()), "fillet lip at {deg}° remained");
     }
     assert!(solid_at(&s, 10.0, 20.0, 5.0));
 
     // 2. Ø4 hole straight down into the fillet at 30° from vertical (high lip on -X side).
-    let mut s = Session::default();
+    let mut s = crate::session();
     make_bracket(&mut s);
     let a30 = 30.0_f64.to_radians();
     run(
         &mut s,
         "solid.hole",
         json!({
-            "position": [20.0 - 5.0 * a30.sin(), 20.0, 15.0 - 5.0 * a30.cos()],
+            "position": [20.0 - 5.0 * a30.det_sin(), 20.0, 15.0 - 5.0 * a30.det_cos()],
             "direction": [0, 0, -1],
             "diameter": 4,
             "depth": 8,
@@ -3548,7 +3549,7 @@ fn holes_into_concave_inside_fillet_open_mouth_lips() {
 fn overhanging_flange_above_curved_entry_face_stays_uncut() {
     // 1. Separate flange inside a concave tube bore above the radial hole mouth, within the
     // default run-on column of a tall tube (`low = 2.4 mm > rise = 2.0 mm`).
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rings"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 15}));
@@ -3563,7 +3564,7 @@ fn overhanging_flange_above_curved_entry_face_stays_uncut() {
 
     // 2. Same-body C-bracket: R5 inside fillet on the lower arm, overhanging flange at z = 21..26
     // above it, wide enough that the default run-on column reaches the upper flange.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"corner": [-10, -250, 0], "length": 30, "width": 500, "height": 15, "body_name": "Bracket"}));
     run(
         &mut s,
@@ -3577,7 +3578,7 @@ fn overhanging_flange_above_curved_entry_face_stays_uncut() {
         &mut s,
         "solid.hole",
         json!({
-            "position": [5.0 - 5.0 * a30.sin(), 0.0, 20.0 - 5.0 * a30.cos()],
+            "position": [5.0 - 5.0 * a30.det_sin(), 0.0, 20.0 - 5.0 * a30.det_cos()],
             "direction": [0, 0, -1],
             "diameter": 4,
             "depth": 8,
@@ -3596,7 +3597,7 @@ fn overhanging_flange_above_curved_entry_face_stays_uncut() {
 /// stays uncut and the entry mouth lips open cleanly.
 #[test]
 fn opposite_bore_wall_sharing_entry_region_stays_uncut() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rings"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 15}));
@@ -3614,7 +3615,7 @@ fn opposite_bore_wall_sharing_entry_region_stays_uncut() {
 // that face (the part is 20 x 20 x 10, top at z = 10; a Ø4 hole, radius 2, depth 5, at (10, 10)).
 
 fn plate_with_cap() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part", "body_name": "Part"}));
     // The cap spans z = 12 to 17 over x, y = 5 to 15: a face 2 above the plate, in the axis's way.
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "center": [10, 10, 14.5], "operation": "new", "body_name": "Cap"}));
@@ -3627,7 +3628,7 @@ fn plate_with_cap() -> Session {
 /// the value of a start exactly on the face, so the start did move onto it.
 #[test]
 fn an_air_start_within_the_band_behind_a_face_snaps_onto_it_and_says_so() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part"}));
     let hole = |dir: [f64; 3], name: &str| json!({"position": [10, 10, 10.02], "direction": dir, "diameter": 4, "depth": 5, "name": name});
     let reply = run(&mut s, "solid.hole", hole([0.0, 0.0, 1.0], "Up"));

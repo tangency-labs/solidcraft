@@ -1,0 +1,68 @@
+//! solidcore's face and edge picks ([`FacePicks`]): the calls of this crate's topology,
+//! surface-kind, curvature-comb and split-face modules, unchanged.
+
+use solidcore_record::Vec3;
+use solidcraft_geom::Mesh;
+use solidcraft_kernel_api::picks::{CylinderFace, EdgeCircle, FacePicks, PieceSides};
+
+use super::Solidcore;
+use crate::Result;
+use crate::body::Body;
+
+impl FacePicks for Solidcore {
+    fn face_edge_indices(&self, body: &Body, face: usize) -> Vec<usize> {
+        crate::surface_kind::face_edge_indices(body, face)
+    }
+
+    fn edge_circle(&self, body: &Body, edge: usize) -> Option<EdgeCircle> {
+        crate::surface_kind::edge_circle(body, edge)
+    }
+
+    fn cylinder_between_rims(&self, body: &Body, face: usize) -> Option<CylinderFace> {
+        crate::topo::cylinder_between_rims(body, face)
+    }
+
+    fn cylinder_face_at(&self, body: &Body, p: Vec3) -> Option<CylinderFace> {
+        crate::topo::cylinder_face_at(body, p)
+    }
+
+    fn cylinder_face(&self, body: &Body, mesh: &Mesh, face: usize) -> Option<CylinderFace> {
+        crate::topo::cylinder_face(body, mesh, face)
+    }
+
+    fn cone_face(&self, body: &Body, face: usize) -> Option<(CylinderFace, f64)> {
+        crate::topo::cone_face(body, face)
+    }
+
+    fn cylinder_end_at(&self, body: &Body, p: Vec3) -> Option<CylinderFace> {
+        crate::topo::cylinder_end_at(body, p)
+    }
+
+    fn material_in_ring(&self, body: &Body, c: &CylinderFace, r_in: f64, r_out: f64, along: (f64, f64)) -> Result<bool> {
+        crate::topo::material_in_ring(body, c, r_in, r_out, along)
+    }
+
+    fn comb_edge_near(&self, body: &Body, at: Vec3) -> Result<Option<(f64, usize)>> {
+        crate::curvature_comb::comb_edge_near(body, at)
+    }
+
+    fn edge_closest_point(&self, body: &Body, edge: usize, at: Vec3) -> Result<Option<Vec3>> {
+        crate::curvature_comb::edge_closest_point(body, edge, at)
+    }
+
+    fn edge_distance(&self, body: &Body, edge: usize, at: Vec3) -> Result<Option<f64>> {
+        crate::curvature_comb::edge_distance(body, edge, at)
+    }
+
+    fn edge_middle(&self, body: &Body, edge: usize) -> Result<Option<Vec3>> {
+        crate::curvature_comb::edge_middle(body, edge)
+    }
+
+    fn edge_middle_offset(&self, body: &Body, edge: usize, other: &Body) -> Result<Option<f64>> {
+        crate::curvature_comb::edge_middle_offset(body, edge, other)
+    }
+
+    fn split_piece_sides(&self, split: &Body, faces: &[usize], tool: &crate::SplitTool<'_>) -> Result<PieceSides> {
+        crate::splitface::split_piece_sides(split, faces, tool)
+    }
+}

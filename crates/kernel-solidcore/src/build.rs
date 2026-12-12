@@ -2,6 +2,7 @@
 //! through SMLib ([`crate::smlib_sweeps`]); a profile face as its schema 4 record
 //! ([`planar_face_record`]).
 
+use cad_geom::det::DetMath;
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
@@ -765,7 +766,7 @@ fn offset_curve(s: &Seg2, a: Vec2, b: Vec2, d: f64) -> Option<Seg2> {
                 *dst = *src;
             }
             // The middle weighs the inner points by binomials summing to 2^k − 2.
-            let shift = middle(&Seg2::Bezier { n, p: all })? * (2f64.powi(k as i32) / (2f64.powi(k as i32) - 2.0));
+            let shift = middle(&Seg2::Bezier { n, p: all })? * (2f64.det_powi(k as i32) / (2f64.det_powi(k as i32) - 2.0));
             for point in q.iter_mut().take(k).skip(1) {
                 *point += shift;
             }
@@ -1078,7 +1079,7 @@ fn smlib_tapered(plane: &Plane, region: &Region2, from: f64, to: f64, foot: f64,
         if at == 0.0 || taper == 0.0 {
             return Ok(ccw);
         }
-        let segs: Option<Vec<Seg2>> = offset_loop(&ccw.lp, at * taper.tan())?.into_iter().collect();
+        let segs: Option<Vec<Seg2>> = offset_loop(&ccw.lp, at * taper.det_tan())?.into_iter().collect();
         let segs = segs.ok_or_else(|| crate::smlib_sweeps::refuse("draft extrusion that starts before its profile where the taper closes a side"))?;
         Ok(NumberedLoop { lp: Loop2 { segs }, from: ccw.from })
     };
@@ -1099,7 +1100,7 @@ fn smlib_tapered(plane: &Plane, region: &Region2, from: f64, to: f64, foot: f64,
         if at == 0.0 || taper == 0.0 {
             return Ok(ccw);
         }
-        let segs: Vec<Seg2> = offset_loop(&ccw.lp, at * taper.tan())?.into_iter().flatten().collect();
+        let segs: Vec<Seg2> = offset_loop(&ccw.lp, at * taper.det_tan())?.into_iter().flatten().collect();
         Ok(NumberedLoop { lp: Loop2 { segs }, from: ccw.from })
     };
     // The sections where the walls are farthest moved, the two ends: each hole stays inside the
@@ -1306,8 +1307,8 @@ pub fn loft_with_rails(sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], fit: Ra
 /// `joins` as [`LoftJoins`] says. Without rails, each run of one curve that the sections' matching
 /// keeps (`solidcore_ops::sweep::match_loft_section_runs`) is skinned as one curve, so points pair
 /// by that curve's own parameter and the walls are as smooth as the sections; with one or two
-/// guide rails, the stations are made from those runs too. Along three or more rails the pieces
-/// stay curves of their own, as [`loft_with_rails`] takes them.
+/// guide rails, the stations are made from those runs too, and along three or more rails
+/// solidcore's railed skin takes those runs (#25084).
 pub fn loft_with_rails_joined(sections: &[(Plane, Loop2)], joins: &[bool], rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
     loft_with_rails_by(sections, Some(joins), rails, fit, &LoftShape::default())
 }
@@ -1348,11 +1349,10 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
         if !shape.connectors.is_empty() {
             return Err(loft_shape::refuse_many_rails());
         }
-        // Along three or more rails every piece stays a curve of its own, as before #17014:
-        // solidcore's railed skin fails on a closed section given as one curve ("decompose_to_bez:
-        // index out of range" for the fuselage of `a_fuselage_lofted_along_four_rails_can_be_shelled`).
-        let (_, _, loops, first) = loft_start(sections, None, Pins::default())?;
-        return crate::smlib_sweeps::loft_many_rails(&loft_pieces_of(&loops), first, rails, fit);
+        // Along three or more rails too, each run of one curve goes to solidcore's railed skin as
+        // one curve (#25084).
+        let (_, _, loops, first) = loft_start(sections, joins, Pins::default())?;
+        return crate::smlib_sweeps::loft_many_rails(&loft_pieces_of(&loops), first, rails, fit, joins.is_some());
     }
     // Where each rail meets each section as given, for the matching: the rails turn the pairing of
     // smooth sections (#16528). A rail that misses a section is refused where the stations are
@@ -1927,6 +1927,13 @@ pub fn sweep_whole_sides(
 /// normal ([`solidcore_ops::prism::level_on_plane`]).
 pub fn level_on_plane(sketch: &Plane, point: Vec3, plane: &Plane) -> Result<f64> {
     solidcore_ops::prism::level_on_plane(sketch, point, plane).map_err(|e| KernelError::Invalid(e.to_string()))
+}
+
+/// A point on each half of `plane` either side of the axis through `origin` along `axis`
+/// ([`solidcore_ops::prism::half_planes_about`]): where a revolve To the plane can end. Refused
+/// for a plane that does not hold the axis.
+pub fn half_planes_about(origin: Vec3, axis: Vec3, plane: &Plane) -> Result<[Vec3; 2]> {
+    solidcore_ops::prism::half_planes_about(origin, axis, plane).map_err(|e| KernelError::Invalid(e.to_string()))
 }
 
 /// The least and the most level of `plane` above `sketch` over the profiles' outer loops

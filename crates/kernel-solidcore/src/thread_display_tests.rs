@@ -1,6 +1,7 @@
 //! Issue 1289: the display mesh of a modelled screw thread (helical B-spline flanks).
 
 use crate::services::tess::EvaluateMesh as _;
+use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
 use solidcore_tess::TessPlan;
 use solidcraft_geom::Mesh;
@@ -58,7 +59,7 @@ fn quality(plan: &TessPlan, mesh: &Mesh) -> Quality {
         let n = (b - a).cross(c - a);
         let longest = (b - a).len().max((c - b).len()).max((a - c).len());
         let ang = |p: Vec3, q: Vec3, r: Vec3| {
-            ((q - p).normalized().unwrap_or(Vec3::X)).dot((r - p).normalized().unwrap_or(Vec3::X)).clamp(-1.0, 1.0).acos()
+            ((q - p).normalized().unwrap_or(Vec3::X)).dot((r - p).normalized().unwrap_or(Vec3::X)).clamp(-1.0, 1.0).det_acos()
         };
         let mina = ang(a, b, c).min(ang(b, c, a)).min(ang(c, a, b)).to_degrees();
         if mina < q.min_angle {

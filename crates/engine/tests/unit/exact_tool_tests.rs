@@ -56,7 +56,7 @@ fn at_height(z: f64) -> Value {
 
 /// An open tray, `l` × `w` × `h` outside, with a 2 mm floor and 2 mm walls.
 fn tray(l: f64, w: f64, h: f64) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": l, "width": w, "height": h, "body_name": "Tray"}));
     run(&mut s, "solid.box", json!({"corner": [2, 2, 2], "length": l - 4.0, "width": w - 4.0, "height": h, "operation": "cut", "targets": ["Tray"]}));
     assert!(same(volume(&s, "Tray"), l * w * h - (l - 4.0) * (w - 4.0) * (h - 2.0)));
@@ -91,13 +91,13 @@ fn a_cut_beside_a_wall_takes_only_its_sketch() {
 /// to cut in two).
 #[test]
 fn a_cut_leaves_what_stands_beside_it() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 200, "width": 100, "height": 10, "body_name": "Plate"}));
     rectangle(&mut s, at_height(0.0), [0.2, 20.0], [10.0, 80.0], 10.0, "cut", Value::Null);
     assert!(same(volume(&s, "Plate"), 200.0 * 100.0 * 10.0 - 9.8 * 60.0 * 10.0), "{}", volume(&s, "Plate"));
     assert!(has(&s, "Plate", [0.1, 50.0, 5.0]) && !has(&s, "Plate", [0.3, 50.0, 5.0]));
 
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 1000, "width": 600, "height": 200, "body_name": "A"}));
     run(&mut s, "solid.box", json!({"corner": [1000.8, 0, 0], "length": 1, "width": 600, "height": 200, "operation": "new_body", "body_name": "B"}));
     rectangle(&mut s, at_height(0.0), [900.0, 100.0], [1000.0, 500.0], 200.0, "cut", Value::Null);
@@ -112,7 +112,7 @@ fn a_cut_leaves_what_stands_beside_it() {
 #[test]
 fn a_join_adds_only_its_sketch() {
     let wall = || {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"corner": [0, 10, 0], "length": 2, "width": 40, "height": 30, "body_name": "Wall"}));
         s
     };
@@ -126,7 +126,7 @@ fn a_join_adds_only_its_sketch() {
     assert!(same(volume(&s, "Wall"), 2.0 * 40.0 * 30.0 + 17.9 * 40.0 * 30.0), "{}", volume(&s, "Wall"));
     assert!(!has(&s, "Wall", [2.05, 30.0, 15.0]), "the 0.1 mm gap is filled");
 
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 300, "width": 200, "height": 100, "body_name": "A"}));
     run(
         &mut s,
@@ -142,7 +142,7 @@ fn a_join_adds_only_its_sketch() {
 /// between the points the end used to be checked at: the rib stays whole.
 #[test]
 fn a_cut_ending_on_a_face_leaves_the_rib_beyond_it() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Section"}));
     let tee = [[0, 20], [88, 20], [88, 0], [92, 0], [92, 20], [200, 20], [200, 30], [0, 30]];
     run(&mut s, "sketch.line", json!({"points": tee, "closed": true}));
@@ -161,7 +161,7 @@ fn a_cut_ending_on_a_face_leaves_the_rib_beyond_it() {
 /// thickness over the hole (two discs of its area more surface).
 #[test]
 fn a_hole_from_a_revolved_rings_flat_side_opens_it() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [25, 0], "p1": [75, -16]}));
     run(&mut s, "sketch.finish", json!({}));

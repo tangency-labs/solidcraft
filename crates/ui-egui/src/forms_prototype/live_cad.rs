@@ -888,6 +888,7 @@ pub(super) fn try_install_for_test(app: &mut SolveApp) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcraft_engine::geom::tess::from_kernel;
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -943,7 +944,7 @@ mod tests {
         use super::super::face_pick::{Answer, CaptureError, Owner, Query};
         use solidcraft_engine::doc::forms::Definition;
         use solidcraft_feature_forms::primitives::Parameters;
-        use solidcraft_kernel::services::brep::eval::SurfaceEval;
+        use solidcraft_kernel::api::eval::SurfaceEval as _;
 
         for kind in ["box", "plane", "quadball", "sphere", "cylinder", "torus", "tube", "pipe"] {
             let parameters = Parameters { kind: kind.into(), dimensions: [10.0; 3], segments: [4, 4, 2], radii: [5.0, 2.0], ..Default::default() };
@@ -975,7 +976,7 @@ mod tests {
             let mut found = 0;
             for (native, face) in faces.iter().enumerate().step_by(faces.len().div_ceil(16).max(1)) {
                 let [[u0, u1], [v0, v1]] = face.domain;
-                let chart = SurfaceEval::new(face.parameters()).unwrap();
+                let chart = solidcraft_kernel::record_surface(face.parameters()).unwrap();
                 let Some(p) = chart.partials(u0 + 0.37 * (u1 - u0), v0 + 0.63 * (v1 - v0)) else { continue };
                 let Some(normal) = p[1][0].cross(p[0][1]).normalized() else { continue };
                 // A local ray checks native chart ownership independently of
@@ -1830,7 +1831,7 @@ mod tests {
         for ((edge, curve), cached) in form.surface.boundaries.iter().zip(&app.forms_prototype.live.fixed_perimeter) {
             if let Some(cached) = cached {
                 assert_eq!(curve, cached);
-                assert!(curve.iter().all(|p| (p.x.hypot(p.y) - 3.0).abs() < 1e-7 && (p.z - 2.0).abs() < 1e-7));
+                assert!(curve.iter().all(|p| (p.x.det_hypot(p.y) - 3.0).abs() < 1e-7 && (p.z - 2.0).abs() < 1e-7));
             } else {
                 assert_eq!(*curve.first().unwrap(), form.surface.vertices[edge[0]]);
                 assert_eq!(*curve.last().unwrap(), form.surface.vertices[edge[1]]);
@@ -1891,7 +1892,7 @@ mod tests {
         let boundary = form.profile.as_ref().unwrap().boundary();
         let interior: Vec<_> = (0..form.cage.points.len()).filter(|i| !boundary.contains(i)).collect();
         assert_eq!(interior.len(), 2);
-        assert!(boundary.iter().any(|&i| form.surface.vertices[i].x.hypot(form.surface.vertices[i].y) > 3.1));
+        assert!(boundary.iter().any(|&i| form.surface.vertices[i].x.det_hypot(form.surface.vertices[i].y) > 3.1));
         let source = Source { document: app.session.doc.clone(), before: app.session.model.state(), moves: Default::default() };
         let computed = compute_context(definition.clone(), 0.01, Some(source));
         accept(&mut app, 0.01, definition.clone(), computed);
@@ -1901,7 +1902,7 @@ mod tests {
         assert_eq!(form.inspect(), before);
         for &i in &boundary {
             let p = form.surface.vertices[i];
-            assert!((p.x.hypot(p.y) - 3.0).abs() < 1e-6, "fixed handle {i} must lie on the actual circular rim");
+            assert!((p.x.det_hypot(p.y) - 3.0).abs() < 1e-6, "fixed handle {i} must lie on the actual circular rim");
         }
         for i in interior {
             assert_eq!(form.surface.vertices[i], definition.cage.points[i], "editable guide identity/position must remain authored");
