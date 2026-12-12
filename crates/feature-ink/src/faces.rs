@@ -1,8 +1,8 @@
 //! A 3D Brush stroke on model faces: each sample's hit lifted off its face by half the brush, so
 //! the face does not hide the stroke, and the samples split where the stroke leaves the model.
 
+use cad_geom::plane_geom::{lifted_toward_viewer, line_plane_hit};
 use cad_values::{Plane, Vec3};
-use solidcraft_math::Vec3Geom;
 
 /// The largest coordinate a sketch keeps, in mm.
 const MAX_COORD: f64 = 1e9;
@@ -10,13 +10,7 @@ const MAX_COORD: f64 = 1e9;
 /// Where the line of a sample's ray (`origin`, `direction`) meets a flat face's `plane`, with the
 /// plane's unit normal: `None` for a ray along the plane or a point out of range.
 pub fn plane_hit(plane: &Plane, origin: Vec3, direction: Vec3) -> Option<(Vec3, Vec3)> {
-    let normal = plane.x.cross(plane.y).normalized()?;
-    let along = direction.dot(normal);
-    if !(along.abs() > 1e-12) {
-        return None;
-    }
-    let point = origin + direction * ((plane.origin - origin).dot(normal) / along);
-    in_range(point).then_some((point, normal))
+    line_plane_hit(plane, origin, direction).filter(|(point, _)| in_range(*point))
 }
 
 /// Where a sample's ray meets the model: the point, the face's normal there, and which body
@@ -52,10 +46,7 @@ pub fn lifted_runs(directions: &[Vec3], hits: &[Option<FaceHit>], lift: f64) -> 
 }
 
 fn lifted(point: Vec3, normal: Vec3, direction: Vec3, lift: f64) -> Option<Vec3> {
-    let normal = normal.normalized()?;
-    let toward_eye = if normal.dot(direction) > 0.0 { normal * -1.0 } else { normal };
-    let point = point + toward_eye * lift;
-    in_range(point).then_some(point)
+    lifted_toward_viewer(point, normal, direction, lift).filter(|p| in_range(*p))
 }
 
 fn in_range(p: Vec3) -> bool {
@@ -65,6 +56,7 @@ fn in_range(p: Vec3) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcraft_math::Vec3Geom;
 
     const DOWN: Vec3 = Vec3::new(0.0, 0.0, -1.0);
 

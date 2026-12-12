@@ -1404,6 +1404,7 @@ pub(crate) fn move_input(app: &mut SolveApp, ui: &Ui, proj: &Proj, response: &Re
 mod tests {
     use super::*;
     use crate::scenario::Harness;
+    use cad_geom::det::DetMath;
 
     fn projection(h: &mut Harness, target: [f64; 3]) -> Proj {
         h.step(&json!({"call":"ui.view","params":{"view":"top"}})).unwrap();
@@ -1562,7 +1563,7 @@ mod tests {
     fn a_stroke_that_misses_a_kept_curved_face_says_so_and_keeps_the_depth() {
         let mut h = Harness::new();
         let (proj, facing) = cylinder_view(&mut h);
-        let side = Vec3::new(10.0 * facing.cos(), 10.0 * facing.sin(), 10.0);
+        let side = Vec3::new(10.0 * facing.det_cos(), 10.0 * facing.det_sin(), 10.0);
         let Some(Hit::Face { body, index, point }) = depth_at(&h.app, &proj, proj.to_screen(side).unwrap(), &h.ctx, None) else {
             panic!("the side that faces the view is under the pointer")
         };
@@ -1612,7 +1613,7 @@ mod tests {
         h.step(&json!({"call":"ui.camera","params":{"target":[0, 0, 10],"distance":120}})).unwrap();
         let proj = viewport::projection(&h.app, h.app.viewport.rect.unwrap());
         let (_, toward_scene) = proj.ray(proj.rect.center());
-        (proj, (-toward_scene.y).atan2(-toward_scene.x))
+        (proj, (-toward_scene.y).det_atan2(-toward_scene.x))
     }
 
     /// Drags the brush through `path` (world points) and returns the one stroke's fit points.
@@ -1635,12 +1636,12 @@ mod tests {
         let (proj, facing) = cylinder_view(&mut h);
         h.app.preferences.brush_follow_curvature = true;
         h.app.start(COMMAND);
-        let side = |angle: f64, z: f64| Vec3::new(10.0 * angle.cos(), 10.0 * angle.sin(), z);
-        let path: Vec<_> = (0..=12).map(|i| side(facing - 0.6 + 0.1 * f64::from(i), 10.0 + 4.0 * (f64::from(i) * 0.5).sin())).collect();
+        let side = |angle: f64, z: f64| Vec3::new(10.0 * angle.det_cos(), 10.0 * angle.det_sin(), z);
+        let path: Vec<_> = (0..=12).map(|i| side(facing - 0.6 + 0.1 * f64::from(i), 10.0 + 4.0 * (f64::from(i) * 0.5).det_sin())).collect();
         assert!(matches!(depth_hover(&mut h.app, &proj, proj.to_screen(path[0]), &h.ctx), Some(Hit::Face { .. })));
         let fit = stroke_through(&mut h, &proj, &path);
         // Every point half the 1 mm brush off the curved face, out along its radius.
-        let radius = |p: &Vec3| p.x.hypot(p.y);
+        let radius = |p: &Vec3| p.x.det_hypot(p.y);
         assert!(fit.len() > 2 && fit.iter().all(|p| (radius(p) - 10.5).abs() < 1e-6), "{fit:?}");
     }
 
@@ -1651,7 +1652,7 @@ mod tests {
         let (proj, facing) = cylinder_view(&mut h);
         h.app.preferences.brush_follow_curvature = follow;
         h.app.start(COMMAND);
-        let (c, s) = (facing.cos(), facing.sin());
+        let (c, s) = (facing.det_cos(), facing.det_sin());
         let mut path: Vec<_> = (0..=8).map(|i| Vec3::new(c * f64::from(i), s * f64::from(i), 20.0)).collect();
         path.extend((1..=8).map(|i| Vec3::new(10.0 * c, 10.0 * s, 20.0 - 1.5 * f64::from(i))));
         assert!(matches!(depth_hover(&mut h.app, &proj, proj.to_screen(path[0]), &h.ctx), Some(Hit::Face { .. })));
@@ -1663,8 +1664,8 @@ mod tests {
         let fit = stroke_over_the_rim(true);
         let (first, last) = (fit[0], fit[fit.len() - 1]);
         assert!((first.z - 20.5).abs() < 1e-6, "the stroke starts half the brush above the top: {fit:?}");
-        assert!((last.x.hypot(last.y) - 10.5).abs() < 1e-6, "and ends half the brush off the side: {fit:?}");
-        assert!(fit.iter().all(|p| p.z <= 20.5 + 1e-6 && p.x.hypot(p.y) <= 10.5 + 1e-6), "no point leaves the cylinder: {fit:?}");
+        assert!((last.x.det_hypot(last.y) - 10.5).abs() < 1e-6, "and ends half the brush off the side: {fit:?}");
+        assert!(fit.iter().all(|p| p.z <= 20.5 + 1e-6 && p.x.det_hypot(p.y) <= 10.5 + 1e-6), "no point leaves the cylinder: {fit:?}");
     }
 
     #[test]
@@ -1673,7 +1674,7 @@ mod tests {
         // The flat top's plane, half the brush above it, past the rim too.
         assert!(fit.iter().all(|p| (p.z - 20.5).abs() < 1e-6), "{fit:?}");
         let last = fit[fit.len() - 1];
-        assert!(last.x.hypot(last.y) > 10.5, "the stroke runs on past the rim on the top's plane: {fit:?}");
+        assert!(last.x.det_hypot(last.y) > 10.5, "the stroke runs on past the rim on the top's plane: {fit:?}");
     }
 
     #[test]

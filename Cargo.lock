@@ -6729,8 +6729,9 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-ink"
-version = "0.58.0"
+version = "0.61.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "solidcraft-math",
 ]

@@ -206,6 +206,89 @@ pub fn flush_gap(
     gap.is_finite().then_some((gap, n))
 }
 
+/// Where the line through `origin` along `direction` meets `plane`, with the plane's unit normal
+/// (`x × y`).
+///
+/// `None` when the plane has no normal (parallel or zero axes), when the line runs along the
+/// plane, or when the point is not finite.
+pub fn line_plane_hit(plane: &Plane, origin: Vec3, direction: Vec3) -> Option<(Vec3, Vec3)> {
+    let normal = plane.x.cross(plane.y).normalized()?;
+    let along = direction.dot(normal);
+    if !(along.abs() > 1e-12) {
+        return None;
+    }
+    let point = origin + direction * ((plane.origin - origin).dot(normal) / along);
+    [point.x, point.y, point.z]
+        .iter()
+        .all(|c| c.is_finite())
+        .then_some((point, normal))
+}
+
+/// `point` moved `by` along `normal`, the normal turned to face back against `direction`: toward
+/// whoever looks along `direction` at the surface `normal` belongs to, whichever way the normal
+/// points.
+///
+/// `None` for a normal with no direction (zero or not finite).
+pub fn lifted_toward_viewer(point: Vec3, normal: Vec3, direction: Vec3, by: f64) -> Option<Vec3> {
+    let normal = normal.normalized()?;
+    let toward_eye = if normal.dot(direction) > 0.0 {
+        normal * -1.0
+    } else {
+        normal
+    };
+    Some(point + toward_eye * by)
+}
+
+#[cfg(test)]
+mod hit_tests {
+    use super::*;
+
+    const DOWN: Vec3 = Vec3::new(0.0, 0.0, -1.0);
+
+    /// The plane x = z through the origin, seen straight down from above (1, 0, 10): the line
+    /// meets it at (1, 0, 1), with a unit normal square to y. A line along the plane, and a plane
+    /// with parallel axes, meet nothing.
+    #[test]
+    fn a_line_meets_a_tilted_plane_on_its_line() {
+        let plane = Plane {
+            origin: Vec3::ZERO,
+            x: Vec3::new(1.0, 0.0, 1.0),
+            y: Vec3::new(0.0, 1.0, 0.0),
+        };
+        let (point, normal) = line_plane_hit(&plane, Vec3::new(1.0, 0.0, 10.0), DOWN).expect("hit");
+        assert!(
+            (point - Vec3::new(1.0, 0.0, 1.0)).len() < 1e-12,
+            "{point:?}"
+        );
+        assert!(
+            (normal.len() - 1.0).abs() < 1e-12 && normal.y.abs() < 1e-12,
+            "{normal:?}"
+        );
+        let along = Vec3::new(1.0, 0.0, 1.0);
+        assert!(line_plane_hit(&plane, Vec3::new(0.0, 0.0, 5.0), along).is_none());
+        let flat = Plane {
+            origin: Vec3::ZERO,
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(2.0, 0.0, 0.0),
+        };
+        assert!(line_plane_hit(&flat, Vec3::new(0.0, 0.0, 5.0), DOWN).is_none());
+    }
+
+    /// Seen from above, a point on a face is lifted up whether the face's normal points up or
+    /// down, by the length asked whatever the normal's length; a zero normal lifts nothing.
+    #[test]
+    fn a_point_is_lifted_toward_the_viewer_whichever_way_its_normal_points() {
+        let p = Vec3::new(1.0, 2.0, 0.0);
+        let up = Some(Vec3::new(1.0, 2.0, 0.5));
+        assert_eq!(
+            lifted_toward_viewer(p, Vec3::new(0.0, 0.0, 3.0), DOWN, 0.5),
+            up
+        );
+        assert_eq!(lifted_toward_viewer(p, DOWN, DOWN, 0.5), up);
+        assert_eq!(lifted_toward_viewer(p, Vec3::ZERO, DOWN, 0.5), None);
+    }
+}
+
 #[cfg(test)]
 mod flush_tests {
     use super::*;
