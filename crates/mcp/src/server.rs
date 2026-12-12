@@ -274,7 +274,7 @@ saving, run the full `inspect.interference {}` and fix or declare every overlap:
 resize or combine the bodies), and one that is meant to be there is declared with its reason, \
 `exclude_pairs: [[a, b, \"why\"]]`. Between steps, `inspect.interference {\"bodies\": [...], \"against\": \"*\"}` checks only \
 the bodies a step added or moved against the rest (a call made with `delta: true` names them in its hint), never two \
-others against each other, so it does not replace the full check. A result with entries in `unchecked`, \
+others against each other, so it does not replace the full check. A result with a non-empty `unchecked: [...]`, \
 `budget_exceeded: true` or `truncated: true` is incomplete: `count: 0` does not clear those bodies, so check them \
 another way or say which were not checked.\n\n\
 Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
@@ -326,7 +326,7 @@ saving, run the full `inspect.interference {}` and fix or declare every overlap:
 resize or combine the bodies), and one that is meant to be there is declared with its reason, \
 `exclude_pairs: [[a, b, \"why\"]]`. Between steps, `inspect.interference {\"bodies\": [...], \"against\": \"*\"}` checks only \
 the bodies a step added or moved against the rest (a call made with `delta: true` names them in its hint), never two \
-others against each other, so it does not replace the full check. A result with entries in `unchecked`, \
+others against each other, so it does not replace the full check. A result with a non-empty `unchecked: [...]`, \
 `budget_exceeded: true` or `truncated: true` is incomplete: `count: 0` does not clear those bodies, so check them \
 another way or say which were not checked.\n\n\
 Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
