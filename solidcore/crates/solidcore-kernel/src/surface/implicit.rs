@@ -5196,7 +5196,7 @@ mod tests {
     }
 
     /// #30695 review: the same sweep with forms of 1e154 and 1e200, where `t1 * t1` and
-    /// `k t0 t2` both pass f64::MAX, so `F` was `inf - inf` and the estimate NaN. Scaled by a
+    /// `k t0 t2` both pass `f64::MAX`, so `F` was `inf - inf` and the estimate NaN. Scaled by a
     /// common power of two, the estimate is about sqrt(1/2) again, as at ordinary sizes.
     #[test]
     fn a_sweep_s_distance_holds_past_the_largest_double() {
