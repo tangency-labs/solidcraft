@@ -13276,3 +13276,91 @@ fn a_sharp_outset_names_the_faces_that_separate_at_a_tangent_tip() {
     let expected_trimmed = 65.111_450_601_958_3;
     assert!(rel(volume(&trimmed), expected_trimmed) < 1e-8);
 }
+
+/// #30902: a planar rectangle sheet built with `Line::from_points` edges (whose lazy NURB is
+/// unmaterialised) must thicken into a valid 10 x 20 x 2 closed manifold solid (400 mm³) on both
+/// one-sided (`+2`, `-2`) and symmetric (`2`) calls, matching `Line::create_line_segment`.
+#[test]
+fn one_sided_thicken_of_planar_rectangle_with_from_points_edges() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::curve::line::Line;
+    use solidcore::geom::vector3d::Point3;
+    use solidcore::primitive::api_trim_ops::create_planar_faces_with_edges;
+
+    let rectangle = |line: fn(Point3, Point3) -> Line| -> Body {
+        let corners = [[0.0, 0.0], [10.0, 0.0], [10.0, 20.0], [0.0, 20.0]];
+        let point = |i: usize| Point3::new(corners[i % 4][0], corners[i % 4][1], 0.0);
+        let edges: Vec<Curve> = (0..4)
+            .map(|i| Curve::from(line(point(i), point(i + 1))))
+            .collect();
+        let (mut brep, _) = run("rectangle", |k| {
+            create_planar_faces_with_edges(k, &edges).map(Some)
+        })
+        .unwrap()
+        .unwrap();
+        brep.refresh_cached_topology();
+        Body::new(brep)
+    };
+
+    let from_points: fn(Point3, Point3) -> Line = |a, b| Line::from_points(a, b, 3);
+    let line_segment: fn(Point3, Point3) -> Line =
+        |a, b| Line::create_line_segment(3, a, b, None).unwrap();
+
+    for fixes_on in [false, true] {
+        if fixes_on {
+            all_fixes();
+        } else {
+            session::set_thread_fixes(std::iter::empty::<&str>()).unwrap();
+        }
+        for (name, ctor) in [
+            ("Line::from_points", from_points),
+            ("Line::create_line_segment", line_segment),
+        ] {
+            let sheet = rectangle(ctor);
+            assert!(
+                sheet.check(crate::CheckLevel::All).unwrap().is_valid(),
+                "{name} (fixes={fixes_on}): input sheet must be valid"
+            );
+            for (thickness, symmetric, expected_z) in [
+                (2.0, false, (0.0, 2.0)),
+                (-2.0, false, (-2.0, 0.0)),
+                (2.0, true, (-1.0, 1.0)),
+            ] {
+                let body = rectangle(ctor);
+                thicken(&body, thickness, symmetric).unwrap_or_else(|e| {
+                    panic!("{name} (fixes={fixes_on}): thicken({thickness}, {symmetric}) failed: {e:?}")
+                });
+                assert!(
+                    body.is_manifold_solid().unwrap(),
+                    "{name}: thicken({thickness}, {symmetric}) not manifold solid"
+                );
+                let chk = body.check(crate::CheckLevel::All).unwrap();
+                assert_eq!(
+                    chk.failures, 0,
+                    "{name}: thicken({thickness}, {symmetric}) check failed:\n{}",
+                    chk.text
+                );
+                assert_eq!(
+                    body.counts().unwrap(),
+                    [6, 12, 8],
+                    "{name}: thicken({thickness}, {symmetric}) slab topology counts"
+                );
+                let vol = body.volume(1e-9).unwrap();
+                assert!(
+                    rel(vol, 400.0) < 1e-9,
+                    "{name}: thicken({thickness}, {symmetric}) volume {vol} vs 400.0"
+                );
+                let (lo, hi) = body.bounds().unwrap();
+                assert!(
+                    (lo[0] - 0.0).abs() < 1e-9
+                        && (hi[0] - 10.0).abs() < 1e-9
+                        && (lo[1] - 0.0).abs() < 1e-9
+                        && (hi[1] - 20.0).abs() < 1e-9
+                        && (lo[2] - expected_z.0).abs() < 1e-9
+                        && (hi[2] - expected_z.1).abs() < 1e-9,
+                    "{name}: thicken({thickness}, {symmetric}) bounds ({lo:?}, {hi:?}) vs z={expected_z:?}"
+                );
+            }
+        }
+    }
+}

@@ -1,7 +1,7 @@
 //! The Parts List tool's card ([`drawing_tool_panel`]): the fields of a list through the shared form
 //! renderer. The drawing workspace's Parts List (`drawing_workspace::parts_list`) owns what is typed
 //! and what the buttons do; this module only presents it, as a tool source the UI guard checks.
-use solidcraft_panel_layout::form::Quantity;
+use solidcraft_ui_intent::form::Quantity;
 
 use crate::{
     SolveApp,

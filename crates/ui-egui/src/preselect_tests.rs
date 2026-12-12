@@ -4353,6 +4353,35 @@ fn split_body_edit_keeps_the_side_names_of_saved_planes_and_surface_tools() {
 }
 
 #[test]
+fn split_body_edit_preserves_the_saved_name_point_in_a_placed_component() {
+    let mut app = app_with(json!([
+        {"command":"component.create","params":{"name":"Part","grounded":false}},
+        {"command":"solid.box","params":{"length":20,"width":20,"height":20,"body_name":"Target"}},
+        {"command":"construct.plane.offset","params":{"base":"XY","offset":6,"name":"CutPlane"}},
+        {"command":"occurrence.move","params":{"occurrence":"Part:1","translate":[20,30,40]}}
+    ]));
+    let reply = app.session.execute("solid.split_body", &json!({"body":"Target","plane":"CutPlane","keep_name_at":[22,32,42]})).unwrap();
+    let feature = reply["feature"].as_u64().unwrap();
+    let check = |app: &crate::SolveApp| {
+        let solidcraft_engine::doc::FeatureKind::Split { keep_name_at: Some(at), .. } = &app.session.doc.feature(feature).unwrap().kind else {
+            panic!("the split retains its body-local name selector")
+        };
+        assert_eq!(at.0, Vec3::new(2.0, 2.0, 2.0));
+        let state = app.session.model.state();
+        let named = state.body("Target").unwrap();
+        let volume = solidcraft_engine::kernel::measure(&named.body).unwrap().volume;
+        assert!((volume - 2400.0).abs() < 1e-6, "the selected piece keeps the original name: {volume}");
+    };
+    check(&app);
+    app.session.execute("occurrence.move", &json!({"occurrence":"Part:1","translate":[3,4,5]})).unwrap();
+    app.edit_feature(feature);
+    let d = app.dialog.take().unwrap();
+    crate::dialogs::run_dialog(&mut app, &d).unwrap();
+    assert_eq!(app.session.doc.marker, None);
+    check(&app);
+}
+
+#[test]
 fn split_body_by_a_curved_face_sends_it_as_a_tool() {
     let mut app = app_with(json!([
         {"command": "solid.box", "params": {"length": 40, "width": 30, "height": 20}},
@@ -7014,6 +7043,32 @@ fn extrude_takes_every_profile_of_a_sketch_selected_in_the_browser_before_it_sta
 fn press_pull_takes_every_profile_of_a_sketch_selected_in_the_browser_before_it_starts() {
     let (items, first) = first_input_after_selecting_a_sketch_in_the_browser("solid.press_pull", &two_rectangles());
     assert_eq!(items, [Sel::Profile { sketch: first, index: 0 }, Sel::Profile { sketch: first, index: 1 }]);
+}
+
+/// With Extrude open, Enter after a sketch clicked in the Browser into its Profiles presses OK and
+/// extrudes, instead of opening the clicked sketch and dropping the form.
+#[test]
+fn enter_after_a_sketch_clicked_in_the_browser_into_extrude_presses_ok() {
+    let mut h = crate::scenario::Harness::new();
+    assert!(h.app.preferences.browser_arrow_keys, "the Browser takes Enter after a row click by default");
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.session.selection.clear();
+    h.app.start("solid.extrude");
+    if let Kind::Extrude { distance, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *distance = "5".into();
+    }
+    h.frames(2);
+    h.step(&json!({"click": {"browser": "Sketch1"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.dialog.as_ref().expect("Extrude stays open").inputs[0].items.len(), 1, "the sketch's rectangle is the profile");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.is_none(), "Enter pressed OK: {:?}", h.app.dialog.as_ref().map(|d| &d.kind));
+    assert!(h.app.session.active_sketch.is_none(), "the clicked sketch was not opened");
+    let bodies = h.app.session.model.state().bodies.len();
+    assert_eq!(bodies, 1, "the rectangle was extruded");
 }
 
 /// A selected sketch with one profile gives that one; one with no closed profile gives none, not
