@@ -214,7 +214,7 @@ pub fn flush_gap(
 pub fn line_plane_hit(plane: &Plane, origin: Vec3, direction: Vec3) -> Option<(Vec3, Vec3)> {
     let normal = plane.x.cross(plane.y).normalized()?;
     let along = direction.dot(normal);
-    if !(along.abs() > 1e-12) {
+    if along.is_nan() || along.abs() <= 1e-12 {
         return None;
     }
     let point = origin + direction * ((plane.origin - origin).dot(normal) / along);
