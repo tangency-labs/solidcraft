@@ -1,0 +1,417 @@
+{
+ "area": "fillets",
+ "bodies": {
+  "b3": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b4": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 1.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "nurbs": {
+       "degree": 3,
+       "knots": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        3.6572763815640164,
+        3.6572763815640164,
+        3.6572763815640164,
+        6.314552763128033,
+        6.314552763128033,
+        6.314552763128033,
+        7.314552763128033,
+        7.314552763128033,
+        7.314552763128033,
+        8.598015715677422,
+        8.598015715677422,
+        8.598015715677422,
+        10.923890212020137,
+        10.923890212020137,
+        10.923890212020137,
+        13.249764708362852,
+        13.249764708362852,
+        13.249764708362852,
+        14.53322766091224,
+        14.53322766091224,
+        14.53322766091224,
+        14.53322766091224
+       ],
+       "points": [
+        [
+         500.0,
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         497.5771728655019,
+         24.40874202685532,
+         0.0,
+         1.0
+        ],
+        [
+         435.70305227515485,
+         56.33087341264307,
+         0.0,
+         1.0
+        ],
+        [
+         379.0,
+         75.7,
+         0.0,
+         1.0
+        ],
+        [
+         228.32431842664124,
+         127.1691226121072,
+         0.0,
+         1.0
+        ],
+        [
+         114.1621592133206,
+         90.0,
+         0.0,
+         1.0
+        ],
+        [
+         0.0,
+         90.0,
+         0.0,
+         1.0
+        ],
+        [
+         -114.1621592133206,
+         90.0,
+         0.0,
+         1.0
+        ],
+        [
+         -228.32431842664124,
+         127.1691226121072,
+         0.0,
+         1.0
+        ],
+        [
+         -379.0,
+         75.7,
+         0.0,
+         1.0
+        ],
+        [
+         -435.70305227515485,
+         56.33087341264307,
+         0.0,
+         1.0
+        ],
+        [
+         -497.5771728655019,
+         24.40874202685532,
+         0.0,
+         1.0
+        ],
+        [
+         -500.0,
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         -503.10960886755964,
+         -31.3277161098041,
+         0.0,
+         1.0
+        ],
+        [
+         -408.28646045365804,
+         -50.2787976053271,
+         0.0,
+         1.0
+        ],
+        [
+         -329.0,
+         -65.7,
+         0.0,
+         1.0
+        ],
+        [
+         -185.31813064167727,
+         -93.64609792317219,
+         0.0,
+         1.0
+        ],
+        [
+         -92.65906532083864,
+         -110.0,
+         0.0,
+         1.0
+        ],
+        [
+         0.0,
+         -110.0,
+         0.0,
+         1.0
+        ],
+        [
+         92.65906532083864,
+         -110.0,
+         0.0,
+         1.0
+        ],
+        [
+         185.31813064167727,
+         -93.64609792317219,
+         0.0,
+         1.0
+        ],
+        [
+         329.0,
+         -65.7,
+         0.0,
+         1.0
+        ],
+        [
+         408.28646045365804,
+         -50.2787976053271,
+         0.0,
+         1.0
+        ],
+        [
+         503.10960886755964,
+         -31.3277161098041,
+         0.0,
+         1.0
+        ],
+        [
+         500.0,
+         0.0,
+         0.0,
+         1.0
+        ]
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b2"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 0.5,
+    "draft": 0.0,
+    "profile": [
+     {
+      "arc": {
+       "axis": [
+        0.0,
+        0.0,
+        1.0
+       ],
+       "center": [
+        499.97443718225014,
+        0.23873292279060757,
+        0.5
+       ],
+       "end": 6.896285307179586,
+       "radius": 0.24,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": 0.6131
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b4",
+    "b3"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b5"
+   ],
+   "params": {
+    "op": "subtract"
+   }
+  },
+  {
+   "inputs": [
+    "b5"
+   ],
+   "op": "copy",
+   "outputs": [
+    "b7"
+   ],
+   "params": {}
+  },
+  {
+   "inputs": [
+    "b7"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b8"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b8"
+   ],
+   "op": "chamfer_sides",
+   "outputs": [
+    "b9"
+   ],
+   "params": {
+    "distance": 0.4,
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [
+        [
+         499.94523297471,
+         0.4769494508946574,
+         1.0
+        ],
+        [
+         500.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "index": 5
+      },
+      {
+       "at": [
+        [
+         499.94523297471,
+         0.4769494508946574,
+         1.0
+        ],
+        [
+         499.9999903571842,
+         9.714330476867941e-05,
+         1.0
+        ]
+       ],
+       "index": 7
+      },
+      {
+       "at": [
+        [
+         500.0,
+         0.0,
+         1.0
+        ],
+        [
+         499.9999903571842,
+         9.714330476867941e-05,
+         1.0
+        ]
+       ],
+       "index": 3
+      }
+     ],
+     "points": [
+      [
+       -497.8409818379015,
+       5.325874605451299,
+       0.9999999999999999
+      ],
+      [
+       499.73600460168143,
+       0.21135298658834795,
+       1.0
+      ],
+      [
+       499.9999951785921,
+       4.8571652384339706e-05,
+       1.0
+      ]
+     ],
+     "tolerance": 50.958157516798224
+    },
+    "first": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "second": {
+     "distance": 0.2
+    }
+   }
+  }
+ ],
+ "case": "19691-chamfer-notch-beside-a-spline-s-seam-0-4-by-0-2",
+ "expected": {
+  "body_count": 1,
+  "method": "V0: outline area by Green's theorem over its eight cubic Bezier spans (exact for polynomials) 160562.2437520; the notch takes the outline's area inside the circle R0.24 about (499.9744372, 0.2387329), bounded by the spline from b = (499.9999904, 0.0000971) through to a = (499.9452330, 0.4769495) and the arc from a to b, 179.1226 degrees: 0.0901839, times 0.5 deep. V0 = 160562.1986601. The chamfer's section is the triangle of legs 0.4 (top) and 0.2 (wall), A = 0.04, its centroid d = 0.4/3 in from the wall, its depth at n from the wall 0.2 (1 - n/0.4); every wall is upright, so the section is the same in each edge's normal plane. Swept by Pappus: along the spline edge from a round to b (length 2104.0700506, tangent turning 358.2453 degrees, radius of curvature at least 14.84 > 0.4) A (L - d turn) = 84.1294550; round the notch's arc, the material outside it, A theta (R + d) = 0.0466858. The two chamfers meet at a and b in mitres, both corners convex: the material removed there is the deeper of the two sections, so what both strips count twice, or count over the notch, is taken off by integrating over each strip's normal coordinates near a and b (midpoint rule, 800 by 800 cells: 0.0082538 on the spline's strip, 0.0111856 on the arc's; 400 by 400 gives 0.0082530 and 0.0111856). Removed 84.1567014; V = 160478.0419587.",
+  "outcome": "solid",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#19691"
+  ],
+  "tolerance": {
+   "abs_mm": 0.002
+  },
+  "volume_mm3": 160478.0419587
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "records": "19691-chamfer-notch-beside-a-spline-s-seam-0-4-by-0-2.bodies.json.gz",
+ "result": [
+  {
+   "body": "Part",
+   "made": "b9"
+  }
+ ],
+ "sources": [
+  "tangency-labs/solidcraft#19691"
+ ],
+ "ungraded": [],
+ "what": "an unequal chamfer, 0.4 mm on the top face and 0.2 mm down the walls, of the top rim of a 1 mm extrusion of a closed periodic spline outline (fit through 8 points, its seam at (500, 0)), after a notch R0.24, 0.5 mm deep, is cut down from the top through the seam's line 0.0001 mm clear of it: the rim is the spline edge most of the way round, a 0.0001 mm piece of it past the seam, and the notch's arc. The seam cuts that piece off the chain shorter than the chamfer reaches; the side face's seam is moved into the notch's gap first, so the rim is one spline edge and the arc, both between the same two vertices, and the chamfers mitre at both",
+ "why_not": []
+}

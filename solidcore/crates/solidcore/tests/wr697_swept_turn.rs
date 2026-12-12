@@ -31,6 +31,7 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::global_solver::SolverOperation;
 use solidcore::kernel::UpstreamFixes;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::{Point3, BIG_DOUBLE};
 use solidcore::nurbs::b_spline_surface::SurfParamType;
 use solidcore::primitive::api_primitives::create_box;
@@ -151,6 +152,19 @@ fn round_turning(
     }
     stitch_and_orient(k, b, &StitchAndOrientOptions::default()).unwrap();
     Ok(())
+}
+
+/// Whether the session rounding the edges at `at` with Auto turns built a turn other than as
+/// the Mitre ([`FilletSession::auto_turn_asked`]), whatever its outcome.
+fn auto_turn_asked(k: &mut Kernel, b: &mut Brep, at: &[[f64; 3]], radii: &[f64]) -> bool {
+    let edges: Vec<EdgeId> = at.iter().map(|&p| pick(k, b, p)).collect();
+    let xs = vec![FilletSurfaceGeneratorType::Circular; edges.len()];
+    let mut s = FilletSession::new(k, b).unwrap();
+    s.prepare_per_edge_constant_radius(k, &edges, radii, &xs, 1, 1.0)
+        .unwrap();
+    s.set_turns(TurnChoice::Auto);
+    let _ = s.do_fillet(k);
+    s.auto_turn_asked()
 }
 
 fn volume(k: &Kernel, b: &mut Brep) -> f64 {
@@ -491,8 +505,8 @@ fn mitre_off(k: &Kernel, b: &Brep, side: [f64; 2], inward: [f64; 2], top: f64) -
         let p = c
             .evaluate_point(k, ivl.evaluate(f64::from(i) / 32.0))
             .unwrap();
-        let along_x = ((p.y - ya).hypot(p.z - za) - 1.0).abs();
-        let along_y = ((p.x - xa).hypot(p.z - za) - 1.0).abs();
+        let along_x = (det::hypot(p.y - ya, p.z - za) - 1.0).abs();
+        let along_y = (det::hypot(p.x - xa, p.z - za) - 1.0).abs();
         let bisector = ((p.x - side[0]).abs() - (p.y - side[1]).abs()).abs();
         worst = worst.max(along_x).max(along_y).max(bisector);
     }
@@ -833,4 +847,28 @@ fn a_moved_swept_torus_is_certified_again() {
         s.transform(&k, &place, None).unwrap();
         assert_eq!(s.procedural_blend().unwrap().recertify(&k).unwrap(), 0.0);
     }
+}
+
+/// T-5606: a session reports an Auto turn it built other than as the Mitre, and only then: the
+/// L's inner corner, swept, is one; the box's convex corner, whose swept turn is refused and
+/// which Auto mitres, is not, so the blend with Auto's turns mitred is the same session and is
+/// not built again when it fails.
+#[test]
+fn auto_turns_report_whether_they_were_built_other_than_as_the_mitre() {
+    let mut k = all_fixes();
+    let mut b = l_prism(&mut k);
+    assert!(auto_turn_asked(
+        &mut k,
+        &mut b,
+        &[[15.0, 10.0, 5.0], [10.0, 15.0, 5.0]],
+        &[1.0; 2]
+    ));
+    let mut k = all_fixes();
+    let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+    assert!(!auto_turn_asked(
+        &mut k,
+        &mut b,
+        &[[5.0, 0.0, 10.0], [0.0, 5.0, 10.0]],
+        &[1.0; 2]
+    ));
 }

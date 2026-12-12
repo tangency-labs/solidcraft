@@ -244,3 +244,281 @@ fn small_boxes_at_1e4_answer_as_at_the_origin() {
         assert_eq!(far, near, "{s:e}");
     }
 }
+
+/// Linear sweeps stitch walls and caps from identical profile curves, so pass 1 stitches at
+/// `brep.tolerance()` (1e-5) rather than `2 * brep.tolerance()` (2e-5). Valid profile edges
+/// and distinct parallel segments separated by `(1e-5, 2e-5]` must neither be squeezed out
+/// (leaving an open solid) nor welded across the gap (`SmBrep::Test #2` / `SmFace::Test #33`).
+#[test]
+fn linear_sweep_preserves_edges_and_gaps_between_one_and_two_zone_tolerances() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::curve::line::Line;
+    use solidcore::geom::attribute::{AttributeStore, ObjectKey};
+    use solidcore::mass::integrator::properties::{
+        brep_properties, MassPropertyBehavior, PropertyAttributes,
+    };
+    use solidcore::math::Vec3;
+    use solidcore::query::brep::{calculate_bounding_box, BoundingBoxOptions};
+    use solidcore::sweep::api_brep::create_linear_sweep;
+    use solidcore::topology::brep::p2::is_manifold_solid;
+    use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+    use solidcore::Kernel;
+
+    let assert_solid = |label: &str,
+                        k: &mut Kernel,
+                        b: &mut solidcore::topology::Brep,
+                        counts: [usize; 3],
+                        expected_vol: f64| {
+        let check = check_brep(k, b, CheckLevel::Level2).unwrap();
+        assert!(
+            is_manifold_solid(b).unwrap(),
+            "{label}: not a closed solid (faces={}, edges={}, verts={}, check={:?})",
+            b.face_list().len(),
+            b.edge_list().len(),
+            b.vertex_list().len(),
+            check.lines()
+        );
+        assert!(check.is_valid(), "{label}: {:?}", check.lines());
+        assert_eq!(
+            [
+                b.face_list().len(),
+                b.edge_list().len(),
+                b.vertex_list().len()
+            ],
+            counts,
+            "{label}: unexpected topology counts"
+        );
+        let bbox = calculate_bounding_box(k, &*b, BoundingBoxOptions::default()).unwrap();
+        let store = AttributeStore::default();
+        let key_of = |_| ObjectKey(0);
+        let props = brep_properties(
+            k,
+            b,
+            1e-10,
+            bbox.mid(),
+            MassPropertyBehavior::default(),
+            &PropertyAttributes {
+                store: &store,
+                key_of: &key_of,
+            },
+        )
+        .unwrap();
+        // Tolerance 1e-6 is >200x smaller than the narrow feature volume 20*d >= 2.2e-4.
+        assert!(
+            (props.volume - expected_vol).abs() < 1e-6,
+            "{label}: volume={} expected={expected_vol}",
+            props.volume
+        );
+    };
+
+    let poly = |pts: &[[f64; 2]]| -> Vec<Curve> {
+        pts.windows(2)
+            .map(|w| {
+                Curve::from(
+                    Line::create_line_segment(
+                        3,
+                        Vec3::new(w[0][0], w[0][1], 0.0),
+                        Vec3::new(w[1][0], w[1][1], 0.0),
+                        None,
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect()
+    };
+
+    for d in [1.1e-5, 1.3169768e-5, 1.9e-5] {
+        // (1) Profile with a micro-step of width d in (1e-5, 2e-5]:
+        let step_curves = poly(&[
+            [0.0, 0.0],
+            [30.0, 0.0],
+            [30.0, 30.0],
+            [0.0, 30.0],
+            [0.0, 16.0],
+            [-d, 16.0],
+            [-d, 14.0],
+            [0.0, 14.0],
+            [0.0, 0.0],
+        ]);
+        let refs: Vec<Option<&Curve>> = step_curves.iter().map(Some).collect();
+        let mut k = Kernel::default();
+        let mut b = create_linear_sweep(&mut k, &refs, Vec3::Z, 10.0, true).unwrap();
+        assert_solid(
+            &format!("step d={d:e}"),
+            &mut k,
+            &mut b,
+            [10, 24, 16],
+            9000.0 + 20.0 * d,
+        );
+
+        // (2) Profile with an inner notch stopping d short of the outer wall (parallel edges d apart):
+        let gap_curves = poly(&[
+            [0.0, 0.0],
+            [30.0, 0.0],
+            [30.0, 30.0],
+            [0.0, 30.0],
+            [0.0, 16.0],
+            [30.0 - d, 16.0],
+            [30.0 - d, 14.0],
+            [0.0, 14.0],
+            [0.0, 0.0],
+        ]);
+        let gap_refs: Vec<Option<&Curve>> = gap_curves.iter().map(Some).collect();
+        let mut k = Kernel::default();
+        let mut b = create_linear_sweep(&mut k, &gap_refs, Vec3::Z, 10.0, true).unwrap();
+        assert_solid(
+            &format!("gap d={d:e}"),
+            &mut k,
+            &mut b,
+            [10, 24, 16],
+            8400.0 + 20.0 * d,
+        );
+
+        // (3) Standalone narrow sliver rectangle of width d in (1e-5, 2e-5]:
+        let sliver_curves = poly(&[
+            [-14.625 - d, -1.0],
+            [-14.625, -1.0],
+            [-14.625, 1.0],
+            [-14.625 - d, 1.0],
+            [-14.625 - d, -1.0],
+        ]);
+        let sliver_refs: Vec<Option<&Curve>> = sliver_curves.iter().map(Some).collect();
+        let mut k = Kernel {
+            fixes: solidcore::kernel::UpstreamFixes::all(),
+            ..Default::default()
+        };
+        let mut b = create_linear_sweep(&mut k, &sliver_refs, Vec3::Z, 10.0, true).unwrap();
+        assert_solid(
+            &format!("sliver d={d:e}"),
+            &mut k,
+            &mut b,
+            [6, 12, 8],
+            20.0 * d,
+        );
+
+        // (4) Outer rectangle with a narrow sliver inner hole of width d in (1e-5, 2e-5]:
+        let mut hole_curves = poly(&[
+            [-16.5, -47.5],
+            [16.5, -47.5],
+            [16.5, 47.5],
+            [-16.5, 47.5],
+            [-16.5, -47.5],
+        ]);
+        hole_curves.extend(poly(&[
+            [-14.625 - d, -1.0],
+            [-14.625 - d, 1.0],
+            [-14.625, 1.0],
+            [-14.625, -1.0],
+            [-14.625 - d, -1.0],
+        ]));
+        let hole_refs: Vec<Option<&Curve>> = hole_curves.iter().map(Some).collect();
+        let mut k = Kernel {
+            fixes: solidcore::kernel::UpstreamFixes::all(),
+            ..Default::default()
+        };
+        let mut b = create_linear_sweep(&mut k, &hole_refs, Vec3::Z, 10.0, true).unwrap();
+        assert_solid(
+            &format!("sliver hole d={d:e}"),
+            &mut k,
+            &mut b,
+            [10, 24, 16],
+            31350.0 - 20.0 * d,
+        );
+    }
+}
+
+/// Regression for #30032: spheres of radius 9900 mm or larger whose south pole sits at or within
+/// 0.01 mm of the world origin must pass full Level-2 B-rep validation (`check_brep`) and match
+/// the analytic volume `4/3 pi r^3`.
+#[test]
+fn large_spheres_with_south_pole_at_origin_pass_validation_and_match_volume() {
+    use solidcore::geom::attribute::{AttributeStore, ObjectKey};
+    use solidcore::mass::integrator::properties::{
+        brep_properties, MassPropertyBehavior, PropertyAttributes,
+    };
+    use solidcore::math::Vec3;
+    use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    use solidcore::primitive::api_primitives::create_sphere;
+    use solidcore::query::brep::{calculate_bounding_box, BoundingBoxOptions};
+    use solidcore::topology::brep::p2::is_manifold_solid;
+    use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+    use solidcore::Kernel;
+
+    let cases = [
+        ("r=9500 pole at origin", Vec3::new(0.0, 0.0, 9500.0), 9500.0),
+        ("r=9900 pole at origin", Vec3::new(0.0, 0.0, 9900.0), 9900.0),
+        (
+            "r=10000 pole at origin",
+            Vec3::new(0.0, 0.0, 10000.0),
+            10000.0,
+        ),
+        (
+            "r=40000 pole at origin",
+            Vec3::new(0.0, 0.0, 40000.0),
+            40000.0,
+        ),
+        (
+            "r=10000 pole at z=-0.001",
+            Vec3::new(0.0, 0.0, 9999.999),
+            10000.0,
+        ),
+        (
+            "r=10000 pole at z=+0.01",
+            Vec3::new(0.0, 0.0, 10000.01),
+            10000.0,
+        ),
+        (
+            "r=10000 pole at x=+0.001",
+            Vec3::new(0.001, 0.0, 10000.0),
+            10000.0,
+        ),
+    ];
+
+    for (label, center, radius) in cases {
+        let mut k = Kernel {
+            fixes: solidcore::kernel::UpstreamFixes::all(),
+            ..Default::default()
+        };
+        let mut b = create_sphere(&mut k, center, radius)
+            .unwrap_or_else(|e| panic!("{label}: create_sphere failed: {e:?}"));
+        let f = b.faces().ids().next().unwrap();
+        let loops = solidcore::topology::face::p2::loops(&b, f, false, None).unwrap();
+        assert_eq!(loops.len(), 1, "{label}");
+        let orient = solidcore::topology::face::p3::compute_loop_orientation(
+            &k, &mut b, f, loops[0], None, false,
+        )
+        .unwrap();
+        assert_eq!(orient, OrientType::Same, "{label}: bad loop orientation");
+
+        let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        assert!(
+            check.is_valid(),
+            "{label}: check_brep failed: {:?}",
+            check.lines()
+        );
+        assert!(is_manifold_solid(&b).unwrap(), "{label}: not manifold");
+
+        let bbox = calculate_bounding_box(&k, &b, BoundingBoxOptions::default()).unwrap();
+        let store = AttributeStore::default();
+        let key_of = |_| ObjectKey(0);
+        let props = brep_properties(
+            &k,
+            &mut b,
+            1e-9,
+            bbox.mid(),
+            MassPropertyBehavior::default(),
+            &PropertyAttributes {
+                store: &store,
+                key_of: &key_of,
+            },
+        )
+        .unwrap();
+        let expected_vol = (4.0 / 3.0) * std::f64::consts::PI * radius * radius * radius;
+        assert!(
+            (props.volume - expected_vol).abs() <= 1e-8 * expected_vol,
+            "{label}: volume {} != expected {}",
+            props.volume,
+            expected_vol
+        );
+    }
+}

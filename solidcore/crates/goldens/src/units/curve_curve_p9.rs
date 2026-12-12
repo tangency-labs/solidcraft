@@ -421,7 +421,9 @@ fn build(c: &CurveIn) -> Result<Curve, HarnessError> {
 fn status(e: &SolidError) -> f64 {
     match e {
         SolidError::InvalidInput { .. } | SolidError::PortInvariant { .. } => 1007.0,
-        err if solidcore::error::upstream_status(err).is_some() => f64::from(solidcore::error::upstream_status(err).unwrap_or(-1)),
+        err if solidcore::error::upstream_status(err).is_some() => {
+            f64::from(solidcore::error::upstream_status(err).unwrap_or(-1))
+        }
         _ => -1.0,
     }
 }
@@ -1505,6 +1507,48 @@ mod tests {
         let out = corpus_rust("fuzz01043_rust_hang");
         assert_eq!(out.ints["status"], vec![1007], "{out:?}");
         assert!(out.values["out"].is_empty(), "{out:?}");
+    }
+
+    /// Rejecting a nonstationary leaf candidate must not expose a purported
+    /// global minimum that is worse than a known feasible point.
+    #[test]
+    fn projected_minimum_cannot_exceed_a_feasible_witness() {
+        let case = crate::case::regression_case(&Runner, "gen0529");
+        let input: OpIn = case.parse().unwrap();
+        let OpIn::Gcs {
+            c1,
+            c2: Some(c2),
+            ivl1,
+            ivl2,
+            sop,
+            tol,
+            vecs,
+            ..
+        } = &input
+        else {
+            panic!("projected curve pair");
+        };
+        assert_eq!(*sop, SolverOperation::ProjectedMinimize as i32);
+        let k = Kernel::default();
+        let a = build(c1).unwrap();
+        let b = build(c2).unwrap();
+        let u = 0.6497973201611054;
+        let v = 0.33645418264858923;
+        assert!((ivl1[0]..=ivl1[1]).contains(&u));
+        assert!((ivl2[0]..=ivl2[1]).contains(&v));
+        let n = v3(vecs[0]);
+        let gap = a.evaluate_point(&k, u).unwrap() - b.evaluate_point(&k, v).unwrap();
+        let witness = n.cross(gap).cross(n).length();
+        assert!((witness - 0.975480581327934).abs() < 1e-10);
+        let out = rust(&input).unwrap();
+        assert_eq!(out.ints["status"], [0]);
+        let values = &out.values["out"];
+        if values[0] != 0.0 {
+            assert!(
+                values[6] <= witness + tol,
+                "global answer exceeds feasible witness"
+            );
+        }
     }
 
     /// Generated cases mostly run (pass or defer), not harness errors.

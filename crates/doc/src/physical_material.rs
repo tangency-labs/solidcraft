@@ -1,6 +1,7 @@
 //! Candidate engineering data, separate from assigned density and visual appearance.
 //! Validation establishes numerical consistency, not certification or solver support.
 
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,7 +38,7 @@ impl ValidatedCard {
 
 impl<'de> Deserialize<'de> for ValidatedCard {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
+        let value = crate::json_budget::deserialize_bounded_value(deserializer, crate::json_budget::MAX_SMALL_VALUE_BYTES)?;
         Self::from_value(&value).map_err(serde::de::Error::custom)
     }
 }
@@ -441,7 +442,8 @@ impl MaterialCard {
                 let l33 = (determinant / minor).sqrt();
                 let [u, v, w] = [x * x / e1.sqrt(), y * y / e2.sqrt(), z * z / e3.sqrt()];
                 let terms = [u + a * v + c * w, l22 * v + l32 * w, l33 * w];
-                let compliance = terms.iter().map(|t| t * t).sum::<f64>() + (x * y).powi(2) / g12 + (y * z).powi(2) / g23 + (z * x).powi(2) / g31;
+                let compliance =
+                    terms.iter().map(|t| t * t).sum::<f64>() + (x * y).det_powi(2) / g12 + (y * z).det_powi(2) / g23 + (z * x).det_powi(2) / g31;
                 if !compliance.is_finite() || compliance <= 0. {
                     return Err(invalid("directional compliance is unrepresentable"));
                 }

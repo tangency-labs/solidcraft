@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 
 use crate::ring::Ring;
+use solidcore::math::det;
 
 /// Where a cut segment ends.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -56,7 +57,7 @@ pub(crate) fn cut(
     let metric = |q: [f64; 2]| [q[0] * scale[0], q[1] * scale[1]];
     let dist = |a: [f64; 2], b: [f64; 2]| {
         let (a, b) = (metric(a), metric(b));
-        (a[0] - b[0]).hypot(a[1] - b[1])
+        det::hypot(a[0] - b[0], a[1] - b[1])
     };
     let mut cut_uv: Vec<[f64; 2]> = Vec::new();
     let mut points: HashMap<[u64; 2], u32> = HashMap::new();
@@ -191,7 +192,7 @@ pub(crate) fn cut(
         })?;
         let (a, b) = side(longest)?;
         let (pa, pb) = (pos(a)?, pos(b)?);
-        let len = (pb[0] - pa[0]).hypot(pb[1] - pa[1]);
+        let len = det::hypot(pb[0] - pa[0], pb[1] - pa[1]);
         if !(len > 0.0) {
             return None;
         }
@@ -212,7 +213,7 @@ pub(crate) fn cut(
     // Outgoing half-edges per node, by angle.
     let angle = |a: u32, b: u32| -> Option<f64> {
         let (p, q) = (pos(a)?, pos(b)?);
-        Some((q[1] - p[1]).atan2(q[0] - p[0]))
+        Some(det::atan2(q[1] - p[1], q[0] - p[0]))
     };
     let mut out: HashMap<u32, Vec<(f64, usize)>> = HashMap::new();
     for (h, &(a, b)) in half.iter().enumerate() {
@@ -267,24 +268,40 @@ pub(crate) fn cut(
     }
     // A loop no cut reached is a hole of the patch around it.
     for h in holes {
-        let p = pos(*h.first()?)?;
-        let contains = |ring: &Ring<u32>| {
-            let mut odd = false;
-            for (&a, &b) in ring.edges() {
-                let (Some(a), Some(b)) = (pos(a), pos(b)) else { continue };
-                if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]) {
-                    odd = !odd;
-                }
-            }
-            odd
-        };
-        let host = pieces.iter_mut().filter(|pc| contains(&pc.ring)).min_by(|a, b| {
-            let s = |pc: &Piece| area(&pc.ring).unwrap_or(f64::MAX);
-            s(a).total_cmp(&s(b))
-        })?;
-        host.holes.push(h);
+        let host = enclosing_piece(&pieces, &h, &pos)?;
+        pieces.get_mut(host)?.holes.push(h);
     }
     Some((cut_uv, pieces))
+}
+
+/// Find the smallest patch that can enclose the hole. Testing one boundary point alone can
+/// mistake a patch that meets the hole near that point for one that contains the whole loop.
+fn enclosing_piece(pieces: &[Piece], hole: &Ring<u32>, pos: &impl Fn(u32) -> Option<[f64; 2]>) -> Option<usize> {
+    let p = pos(*hole.first()?)?;
+    let area = |ring: &Ring<u32>| -> Option<f64> { Some(ring.iter().map(|&k| pos(k)).collect::<Option<Ring<_>>>()?.signed_area()) };
+    let hole_area = area(hole)?.abs();
+    let contains = |ring: &Ring<u32>| {
+        let mut odd = false;
+        for (&a, &b) in ring.edges() {
+            let (Some(a), Some(b)) = (pos(a), pos(b)) else { continue };
+            if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]) {
+                odd = !odd;
+            }
+        }
+        odd
+    };
+    pieces
+        .iter()
+        .enumerate()
+        .filter(|(_, pc)| contains(&pc.ring))
+        .filter_map(|(i, pc)| {
+            let outer_area = area(&pc.ring)?;
+            // An enclosing ring must have more area than its hole. If no such patch exists,
+            // fall back to meshing the whole face instead of filling an inverted patch.
+            (outer_area > hole_area).then_some((i, outer_area))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
 }
 
 #[cfg(test)]
@@ -293,6 +310,23 @@ mod tests {
 
     fn area(all: &[[f64; 2]], ring: &Ring<u32>) -> f64 {
         ring.iter().map(|&k| all[k as usize]).collect::<Ring<_>>().signed_area()
+    }
+
+    #[test]
+    fn a_smaller_patch_cannot_host_a_hole() {
+        let points = [
+            [1., 1.], [1., 3.], [3., 3.], [3., 1.], // clockwise hole, area 4
+            [0.5, 0.5], [1.5, 0.5], [1.5, 1.5], [0.5, 1.5], // area 1, contains first point only
+            [0., 0.], [4., 0.], [4., 4.], [0., 4.], // true host, area 16
+        ];
+        let pos = |k: u32| points.get(k as usize).copied();
+        let hole = Ring::new(vec![0, 1, 2, 3]);
+        let pieces = [
+            Piece { ring: Ring::new(vec![4, 5, 6, 7]), holes: vec![] },
+            Piece { ring: Ring::new(vec![8, 9, 10, 11]), holes: vec![] },
+        ];
+        assert_eq!(enclosing_piece(&pieces, &hole, &pos), Some(1));
+        assert_eq!(enclosing_piece(&pieces[..1], &hole, &pos), None);
     }
 
     /// A square cut by four segments meeting at its centre (one point inside the face, shared)

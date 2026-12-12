@@ -1,4 +1,4 @@
-//! A failed feature is marked in the bottom timeline and the Feature History by a shape, not only
+//! A failed feature is marked in the bottom timeline, the Feature History and the History grid by a shape, not only
 //! its colour (#972): the error mark where a warning's mark goes (now an icon image, so these
 //! tests look for the 10-point image at the mark's place).
 
@@ -11,7 +11,7 @@ use crate::test_support::each_shape as each;
 
 /// The sample with Fillet1 failing (the plate made narrower than its fillets).
 fn failing_sample() -> SolveApp {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.run_script(&solidcraft_engine::sample::script()).unwrap();
     s.execute("parameters.change", &json!({"name": "width", "expression": "5 mm"})).unwrap();
     SolveApp::new(s, crate::Services::default())
@@ -45,12 +45,17 @@ fn error_discs(app: &mut SolveApp, draw: fn(&mut SolveApp, &mut egui::Ui)) -> Ve
 
 /// The features that have a disc where their mark goes (`at`: the mark's centre from the item's).
 fn marked(app: &mut SolveApp, draw: fn(&mut SolveApp, &mut egui::Ui), at: impl Fn(Pos2, Pos2) -> bool) -> Vec<(String, bool)> {
+    marked_by(app, draw, "timeline:", at)
+}
+
+/// [`marked`], with the items found by their handles' `prefix`.
+fn marked_by(app: &mut SolveApp, draw: fn(&mut SolveApp, &mut egui::Ui), prefix: &str, at: impl Fn(Pos2, Pos2) -> bool) -> Vec<(String, bool)> {
     let discs = error_discs(app, draw);
-    let handles = crate::scenario::handles("timeline:");
+    let handles = crate::scenario::handles(prefix);
     features(app)
         .into_iter()
         .map(|(name, _)| {
-            let item = handles.iter().find(|(h, _)| *h == format!("timeline:{name}")).map(|(_, p)| *p);
+            let item = handles.iter().find(|(h, _)| *h == format!("{prefix}{name}")).map(|(_, p)| *p);
             let item = item.unwrap_or_else(|| panic!("{name} is not drawn"));
             let has = discs.iter().any(|d| at(item, *d));
             (name, has)
@@ -75,6 +80,18 @@ fn a_failed_feature_is_marked_in_the_feature_history() {
     let want = features(&app);
     // The mark sits at the row's right end, on its centre line.
     let got = marked(&mut app, crate::timeline_left::panel_contents, |item, d| (d.y - item.y).abs() < 1.5 && d.x > item.x);
+    assert_eq!(got, want, "an error mark on each failed feature and on no other");
+}
+
+#[test]
+fn a_failed_feature_is_marked_in_the_history_grid() {
+    // #23390: the grid showed the error only in a chip's tooltip.
+    let mut app = failing_sample();
+    let want = features(&app);
+    // The mark sits in the chip's top-right corner: 10 points square, inside the 38 × 32 chip.
+    let got = marked_by(&mut app, crate::timeline_2d::panel_contents, "timeline_2d:", |chip, d| {
+        (d.x - (chip.x + 14.0)).abs() < 1.5 && (d.y - (chip.y - 11.0)).abs() < 1.5
+    });
     assert_eq!(got, want, "an error mark on each failed feature and on no other");
 }
 
@@ -214,6 +231,23 @@ fn a_sketchs_icon_takes_its_states_colour_in_both_histories_and_the_browser() {
     }
 }
 
+/// A sketch's own colour (#18115) gives way to the conflict red even while the state icons are
+/// off; a sketch whose constraints solve keeps its own colour.
+#[test]
+fn a_conflicting_sketch_in_its_own_colour_shows_red_with_the_state_icons_off() {
+    let mut h = sketch_states_design();
+    h.app.preferences.sketch_state_icons = false;
+    for name in ["Reach", "Guide"] {
+        h.app.run("sketch.set_color", json!({"sketch": name, "color": [12, 34, 56]})).unwrap();
+    }
+    h.settle();
+    let states = crate::sketch_state::SketchStates::of(&h.app);
+    let t = solidcraft_theme::Tokens::get();
+    let ink = |name: &str| states.ink(&h.app, h.app.session.doc.find_feature(name).unwrap().id, &t);
+    assert_eq!(ink("Reach"), Some(t.error));
+    assert_eq!(ink("Guide"), Some(egui::Color32::from_rgb(12, 34, 56)));
+}
+
 /// With the History docked in the browser, a sketch's row in its History folder takes the state's
 /// colour and names the state in its tooltip, as the sketch's Sketches folder row does (#22185).
 #[test]
@@ -351,7 +385,7 @@ fn a_part_the_check_fails_after_the_import_shows_raises_the_chip_and_the_status_
     let dir = std::env::temp_dir().join(format!("solidcraft-17697-ui-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("block.step");
-    std::fs::write(&path, include_str!("../../../tests/step-regressions/block_edge_off_its_face.step")).unwrap();
+    std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap();
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
     app.insert_path_with(&path.to_string_lossy(), &Default::default(), false).unwrap();
     let id = app.session.doc.features.iter().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Import { .. })).expect("the import").id;
@@ -382,7 +416,7 @@ fn a_running_imports_check_asks_for_no_frames_and_its_end_wakes_the_window_once(
     let dir = std::env::temp_dir().join(format!("solidcraft-20633-ui-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("block.step");
-    std::fs::write(&path, include_str!("../../../tests/step-regressions/block_edge_off_its_face.step")).unwrap();
+    std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap();
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
     app.insert_path_with(&path.to_string_lossy(), &Default::default(), false).unwrap();
     let id = app.session.doc.features.iter().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Import { .. })).expect("the import").id;

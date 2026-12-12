@@ -1,6 +1,7 @@
 //! Planar fills ([`Tessellate`]): closed planar loops, or the union of planar regions, filled
-//! with triangles. Points in, points and triangles out. The display plan and its meshes stay
-//! solidcore-tess's own types, which the viewport draws (`docs/design/kernel-layer.md` §2).
+//! with triangles. Points in, points and triangles out. The display mesh and plan a viewport draws
+//! are `cad-mesh`'s neutral types (`docs/design/kernel-layer.md` §3; a held body's plan:
+//! [`crate::held::HeldBody::display_plan`]).
 
 use crate::Backend;
 

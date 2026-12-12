@@ -1,0 +1,26 @@
+{
+  "en": {
+    "keymap.move_key": "Move {key} from {from} to {to}"
+  },
+  "en-GB": {
+    "keymap.move_key": "Move {key} from {from} to {to}"
+  },
+  "de": {
+    "keymap.move_key": "{key} von {from} zu {to} verschieben"
+  },
+  "ar": {
+    "keymap.move_key": "نقل {key} من {from} إلى {to}"
+  },
+  "he": {
+    "keymap.move_key": "העברת {key} מ־{from} אל {to}"
+  },
+  "ja": {
+    "keymap.move_key": "{key}を{from}から{to}に移す"
+  },
+  "vi": {
+    "keymap.move_key": "Chuyển {key} từ {from} sang {to}"
+  },
+  "zh": {
+    "keymap.move_key": "将 {key} 从{from}移到{to}"
+  }
+}

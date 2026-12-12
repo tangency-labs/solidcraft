@@ -1,41 +1,16 @@
-//! Build information for Help › About: the git commit and the build date (UTC). Both fall back to
-//! "unknown" when git is missing (a source tarball). Also one test per UI scenario file
-//! (`tests/scenarios/*.json`), so adding a scenario needs no Rust edit, and the built-in keyboard
-//! profiles (`keyboard-profiles/*.json`).
+//! One test per UI scenario file (`tests/scenarios/*.json`), so adding a scenario needs no Rust
+//! edit, the merged locale catalogs and the built-in keyboard profiles (`keyboard-profiles/*.json`).
+//! The commit and build date Help › About shows are stamped by each program (apps/solidcraft-cli/
+//! build_stamp.rs) and handed to `help::set_build`, so a new commit does not rebuild this crate.
 // A build script reports to cargo on stderr; nothing else reads it (see print_stderr in Cargo.toml).
 #![allow(clippy::print_stderr)]
 
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-fn git(args: &[&str]) -> Option<String> {
-    let out = Command::new("git").args(args).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
-}
-
-/// Days since 1970-01-01 to a civil date (proleptic Gregorian).
-fn civil(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
-}
+mod package_inputs;
 
 fn main() {
-    let commit = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".into());
-    let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).is_some();
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-    let (y, m, d) = civil(secs.div_euclid(86_400));
-    println!("cargo:rustc-env=SOLIDCRAFT_COMMIT={commit}{}", if dirty { "+" } else { "" });
-    println!("cargo:rustc-env=SOLIDCRAFT_BUILD_DATE={y:04}-{m:02}-{d:02}");
-    // A new commit in this checkout (or worktree) restamps the build.
-    if let Some(dir) = git(&["rev-parse", "--git-dir"]) {
-        println!("cargo:rerun-if-changed={dir}/logs/HEAD");
+    if let Err(error) = package_inputs::prepare() {
+        println!("cargo::warning=package inputs: {error}");
+        std::process::exit(1);
     }
     println!("cargo:rerun-if-changed=build.rs");
     scenario_tests();
@@ -77,9 +52,8 @@ fn keyboard_profiles() -> Result<(), String> {
     std::fs::write(dest, out).map_err(|e| e.to_string())
 }
 
-/// `$OUT_DIR/locales/<id>.json.z`, which the app embeds (the JSON deflated: the 38 catalogs are
-/// 17 MB as text and under 5 MB packed, and a run reads one or two of them), and
-/// `$OUT_DIR/locales/<id>.json`, which the tests read: each catalog in `assets/locales` and the shared crates' catalogs
+/// `$OUT_DIR/locales/<id>.json`, which the tests and the English catalog read, and the tables the
+/// app embeds ([`numbered_tables`]): each catalog in `assets/locales` and the shared crates' catalogs
 /// in `crates/ui-text/locales` (the words of the kit's Preferences window and pages), merged per
 /// language, plus the messages of `assets/locales/pending/*.json` (`{"<locale>": {"<id>": "<text>"}}`,
 /// one file per change, folded into the catalogs on main), so a pull request's new strings work
@@ -121,6 +95,7 @@ fn merged_locales() -> Result<(), String> {
         .unwrap_or_default();
     files.sort();
     for file in files {
+        println!("cargo:rerun-if-changed={}", file.display());
         let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         let map: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> =
             serde_json::from_str(&text).map_err(|e| format!("{}: expected {{\"<locale>\": {{\"<id>\": \"<text>\"}}}}: {e}", file.display()))?;
@@ -142,11 +117,9 @@ fn merged_locales() -> Result<(), String> {
     }
     let out = std::path::Path::new(&std::env::var("OUT_DIR").map_err(|e| e.to_string())?).join("locales");
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    numbered_tables(&catalogs, &out)?;
     for (id, catalog) in catalogs {
         let text = serde_json::to_string(&catalog).map_err(|e| e.to_string())?;
-        let mut packer = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
-        std::io::Write::write_all(&mut packer, text.as_bytes()).map_err(|e| e.to_string())?;
-        std::fs::write(out.join(format!("{id}.json.z")), packer.finish().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         std::fs::write(out.join(format!("{id}.json")), text).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -250,4 +223,35 @@ fn scenario_tests() {
     }
     let path = std::path::Path::new(&std::env::var("OUT_DIR").unwrap_or_else(|_| ".".into())).join("scenario_tests.rs");
     let _ = std::fs::write(path, out);
+}
+
+/// `$OUT_DIR/locales/<id>.tbl.z`: each catalog as a table of its texts in the order of the English
+/// catalog's sorted ids (`solidcraft_ui_text::numbered`), for messages named by their place
+/// (`msg!`) and for the catalogs that are embedded without their JSON. A text is stored as it is
+/// shown: a right-to-left catalog's in display order, as `Catalog::shown` gives them.
+fn numbered_tables(
+    catalogs: &std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
+    out: &std::path::Path,
+) -> Result<(), String> {
+    use solidcraft_ui_text::{bidi, numbered};
+    let english = catalogs.get("en").ok_or("no English catalog")?;
+    // In the order of their bytes, as `msg!` counts them.
+    let ids: std::collections::BTreeSet<&str> = english.keys().map(String::as_str).collect();
+    let ids: Vec<&str> = ids.into_iter().collect();
+    for (locale, catalog) in catalogs {
+        let right_to_left = catalog.values().filter_map(|text| text.as_str()).any(bidi::has_rtl);
+        let mut texts = std::collections::BTreeMap::new();
+        for (id, text) in catalog {
+            let Some(text) = text.as_str().filter(|_| english.contains_key(id)) else { continue };
+            texts.insert(id.as_str(), if right_to_left { bidi::visual_template(text).into_owned() } else { text.to_string() });
+        }
+        let bytes =
+            numbered::encode(&ids, |id| texts.get(id).map(String::as_str)).ok_or_else(|| format!("{locale}: the catalog does not fit a table"))?;
+        // Deflated: a run reads one or two of the catalogs, and packed they take a fraction of
+        // the program's size.
+        let mut packer = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        std::io::Write::write_all(&mut packer, &bytes).map_err(|e| e.to_string())?;
+        std::fs::write(out.join(format!("{locale}.tbl.z")), packer.finish().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }

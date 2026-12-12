@@ -140,7 +140,7 @@ material properties. Oak is a uniform preview without grain; PLA has no printed
 layers; satin metals use an isotropic response. A physical material's density and
 engineering axes remain independent of these visual choices.
 
-The source values live in `assets/appearances/opaque_finishes.rs`. Assigning a
+The source values live in `crates/doc/embedded/assets/appearances/opaque_finishes.rs`. Assigning a
 preset saves its values inside the existing look, so a later library update does
 not change a saved assignment. This addition does not change the design format.
 

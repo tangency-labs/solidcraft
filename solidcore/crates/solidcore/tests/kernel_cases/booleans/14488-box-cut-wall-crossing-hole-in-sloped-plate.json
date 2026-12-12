@@ -1,0 +1,313 @@
+{
+  "area": "booleans",
+  "bodies": {
+    "b10": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b2": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b5": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b7": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 20.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                30.0,
+                0.0,
+                -10.0
+              ],
+              "start": [
+                0.0,
+                0.0,
+                -10.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                30.0,
+                2.0,
+                -10.0
+              ],
+              "start": [
+                30.0,
+                0.0,
+                -10.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                1.0,
+                -10.0
+              ],
+              "start": [
+                30.0,
+                2.0,
+                -10.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                0.0,
+                -10.0
+              ],
+              "start": [
+                0.0,
+                1.0,
+                -10.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b3"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b4"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 3.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                5.0,
+                10.0,
+                0.0
+              ],
+              "end": 6.283185307179586,
+              "radius": 0.5,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2",
+        "b5"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b6"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b9"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 3.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                5.0,
+                10.05,
+                1.2
+              ],
+              "start": [
+                -5.0,
+                10.05,
+                1.2
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                5.0,
+                20.05,
+                1.2
+              ],
+              "start": [
+                5.0,
+                10.05,
+                1.2
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -5.0,
+                20.05,
+                1.2
+              ],
+              "start": [
+                5.0,
+                20.05,
+                1.2
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -5.0,
+                10.05,
+                1.2
+              ],
+              "start": [
+                -5.0,
+                20.05,
+                1.2
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b7",
+        "b10"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b11"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    }
+  ],
+  "case": "14488-box-cut-wall-crossing-hole-in-sloped-plate",
+  "expected": {
+    "body_count": 1,
+    "faces": 12,
+    "method": "Top z = 1 + y/30. Plate 20 * 30 * (1 + 2)/2 = 900. Hole pi 0.5^2 (1 + 10/30) = 1.047198 (the top is linear, so its mean over the disc is its value at the centre). Box: the material over x -5..5, y 10.05..20.05 above z 1.2: 10 int (y/30 - 0.2) dy = 10 ((20.05^2 - 10.05^2)/60 - 2) = 30.166667. Already removed by the hole: the half (x <= 5) of the disc's segment beyond y = 10.05 (d = 0.05), int (y/30 - 0.2) dA, with the segment's area r^2 acos(d/r) - d sqrt(r^2 - d^2) and first moment (2/3)(r^2 - d^2)^(3/2) about the centre: 0.024220277. V = 900 - 1.047198 - 30.166667 + 0.024220 = 868.810356. Faces: the plate's 6, the hole's wall, the pocket's floor and 4 walls = 12.",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#14488"
+    ],
+    "tolerance": {
+      "rel": 1e-6
+    },
+    "volume_mm3": 868.8103560592282,
+    "what": "a plate 20 wide whose top slopes from z 1 (y 0) to z 2 (y 30), a r 0.5 hole through it at (5, 10), then a 10 x 10 x 3 box cut from corner (-5, 10.05, 1.2): the box's x = 5 wall passes through the hole's axis and its y = 10.05 wall 0.05 past it. 0.30 failed with 'boolean Cut: no result'"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 30,
+      "faces": 12,
+      "vertices": 20
+    }
+  },
+  "records": "14488-box-cut-wall-crossing-hole-in-sloped-plate.bodies.json.gz",
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b11"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 1364.7244000435173,
+      "body_count": 1,
+      "edges": 30,
+      "faces": 12,
+      "vertices": 20,
+      "volume_mm3": 868.8103560592281
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#14488"
+  ],
+  "traced_ops": [
+    "extrude",
+    "copy",
+    "extrude",
+    "boolean_tagged",
+    "extrude",
+    "boolean_tagged"
+  ],
+  "ungraded": [],
+  "what": "a plate 20 wide whose top slopes from z 1 (y 0) to z 2 (y 30), a r 0.5 hole through it at (5, 10), then a 10 x 10 x 3 box cut from corner (-5, 10.05, 1.2): the box's x = 5 wall passes through the hole's axis and its y = 10.05 wall 0.05 past it. 0.30 failed with 'boolean Cut: no result'",
+  "why_not": []
+}

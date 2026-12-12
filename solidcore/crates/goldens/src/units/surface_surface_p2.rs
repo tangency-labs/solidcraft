@@ -58,8 +58,8 @@ use solidcore::surface::surface::p2::{
     intersect_curve_and_split, is_even, lift_second_derivative, lift_third_derivative, map_uv,
     merge_double_arrays, normal_limit, scale_step_angular_derivatives, set_up_breaks, BlendEndType,
     CreateUvTrimCurvePathType, CrossSectionValues, CurvatureType, DerivSurfDefinition,
-    DropCurveFail, DropCurveFailArgs, LsiGlobalSolver, Surface, SurfaceEval, SurfaceSideType,
-    TangencyType,
+    DropCurveFail, DropCurveFailArgs, DropOutcome, LsiGlobalSolver, Surface, SurfaceEval,
+    SurfaceSideType, TangencyType,
 };
 use solidcore::topology::database_io::{DatabaseReader, FileType};
 use solidcore::topology::Brep;
@@ -1413,7 +1413,7 @@ fn rust_static_op(op: &OpIn) -> Result<Run, HarnessError> {
             let mut f: DropCurveFail<Handle> = DropCurveFail::default();
             let mut o = vec![0.0, flag(f.is_un_init())];
             let args = DropCurveFailArgs {
-                fail_status: *st,
+                outcome: DropOutcome::from_status(*st),
                 from_call: *from,
                 create_path_type: CreateUvTrimCurvePathType::from_code(u64::from(*path))
                     .ok_or_else(|| harness("bad path type"))?,
@@ -1447,7 +1447,7 @@ fn rust_static_op(op: &OpIn) -> Result<Run, HarnessError> {
             f.set(&args);
             let dump = |o: &mut Vec<f64>, g: &DropCurveFail<Handle>| {
                 o.extend([
-                    f64::from(g.fail_status),
+                    f64::from(g.outcome.status()),
                     g.from_call as f64,
                     f64::from(g.create_path_type as i32),
                     flag(g.has_context),

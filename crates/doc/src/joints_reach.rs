@@ -2,17 +2,18 @@
 //! point of it reaches a target (and an axis of it points a given way), every value within its
 //! limits, motion links followed, and the closed loops those values are in kept closed.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_sketch::linalg;
 
 use super::{
-    Assembly, Held, JointKind, MAX_LOOP_VALUES, MAX_LOOP_WORK, MAX_LOOPS, Solution, Tree, Values, apply_links, bounded_step, build, close_within,
-    jacobian, joint_values, largest, limit_bounds, link_chains, loop_groups, loop_scale, loose_gap, unknowns,
+    Assembly, Held, JointKind, MAX_CLOSING, MAX_LOOP_VALUES, MAX_LOOP_WORK, MAX_LOOPS, Solution, Tree, Values, apply_links, bounded_step, build,
+    close_within, jacobian, joint_values, largest, limit_bounds, link_chains, loop_groups, loop_scale, loose_gap, unknowns,
 };
 use crate::{Document, ModelState, apply_point, apply_vector, mat_mul};
 
@@ -33,6 +34,10 @@ pub struct Reach {
     /// The joints whose values move toward the target (`None`: every joint on its chain). The
     /// other joints of a closed loop they are in follow.
     pub joints: Option<BTreeSet<u64>>,
+    /// The occurrences from the root down to `occurrence`, when it is one of several places its
+    /// component shows in: an occurrence inside a linked subassembly is the same in every
+    /// occurrence of that subassembly. Empty: the first occurrence of each component above it.
+    pub path: Vec<u64>,
 }
 
 /// How a reach ended.
@@ -129,16 +134,39 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
     let active = doc.active_assembly();
     let doc = &*active;
     let explain = frame.is_none();
-    let asm = &doc.assembly;
-    let vals = joint_values(asm);
+    // In a design with linked subassemblies the joints as the solver takes them, and what it
+    // moves for an occurrence inside a subassembly: the copy a flexible occurrence's joints
+    // move, or the subassembly's occurrence, with the point carried to that one's frame.
+    let expanded = super::placed::expand(doc, st);
+    let (occurrence, carried) = super::placed::stand_in(doc, expanded.as_ref(), r.occurrence, &r.path);
+    let stood;
+    let r = if occurrence == r.occurrence {
+        r
+    } else {
+        let axis = r.axis.map(|(own, to)| (crate::apply_vector(&carried, own), to));
+        stood = Reach { occurrence, point: crate::apply_point(&carried, r.point), axis, path: Vec::new(), ..r.clone() };
+        &stood
+    };
+    let asm = expanded.as_ref().map_or(&doc.assembly, |x| &x.assembly);
+    let start = expanded.as_ref().map(|x| x.start()).unwrap_or_default();
     let held_contents = doc.rigid_group_joints();
-    let built = build(doc, st, &held_contents, &vals, &mut Solution::default());
+    // As the solve takes them: two occurrences several joints lock together are one rigid joint,
+    // which adds no values to the chain or its loops.
+    let collapsed = super::rigid_pairs::collapse(doc, asm, st, &Held::new(), &held_contents);
+    let asm = collapsed.as_ref().map_or(asm, |c| &c.assembly);
+    let vals = joint_values(asm);
+    let built = build(doc, asm, st, &held_contents, &vals, &mut Solution::default(), start);
     let tree = &built.tree;
     if tree.fixed.contains_key(&r.occurrence) {
         return Err("it is fixed in place (grounded, or the part its joints are placed from)".into());
     }
     if !tree.parent.contains_key(&r.occurrence) {
         return Err("no joint places it: it is not connected to anything grounded (ground a part, or join it to a grounded part)".into());
+    }
+    // The solve places it through a hold of its own joined group, which nothing fixed reaches: a
+    // drive of that group moves nothing (#26373), so a drag that would move it says the same.
+    if built.afloat.contains(&r.occurrence) {
+        return Err("it is not connected to anything grounded (ground a part, or join it to a grounded part)".into());
     }
     let linked: BTreeSet<(u64, usize)> = asm.links.iter().map(|l| (l.b, l.ib)).collect();
     let allowed = |id: &u64| r.joints.as_ref().is_none_or(|js| js.contains(id));
@@ -166,13 +194,13 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
         .into());
     }
     // The loops those values are in, and the values of theirs that follow.
-    if built.closing.len() > MAX_LOOPS {
-        return Err(format!("the design has more than {MAX_LOOPS} closed loops"));
+    if built.closing.len() > MAX_CLOSING {
+        return Err(format!("the design has more than {MAX_CLOSING} closed loops"));
     }
     let groups = loop_groups(tree, &built.closing, asm, &linked);
     let (mut vars, mut closers, mut around) = (drive.clone(), Vec::new(), path.clone());
     let mut taken = BTreeSet::new();
-    while vars.len() <= MAX_LOOP_VALUES {
+    while vars.len() <= MAX_LOOP_VALUES && closers.len() <= MAX_LOOPS {
         let more: Vec<usize> =
             groups.iter().enumerate().filter(|(g, (_, _, t))| !taken.contains(g) && t.iter().any(|v| vars.contains(v))).map(|(g, _)| g).collect();
         if more.is_empty() {
@@ -189,31 +217,15 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
         }
         taken.extend(more);
     }
+    if closers.len() > MAX_LOOPS {
+        return Err(format!("its chain and loops have more than {MAX_LOOPS} closed loops"));
+    }
     if vars.len() > MAX_LOOP_VALUES {
         return Err(format!("its chain and loops have more than {MAX_LOOP_VALUES} values"));
     }
     let scale = loop_scale(tree, &around, &vals);
     let raw_bounds = limit_bounds(tree, &vars);
-    let mut bounds = raw_bounds.clone();
     let start: Vec<f64> = vars.iter().map(|(id, i)| vals.get(id).and_then(|q| q.get(*i)).copied().unwrap_or(0.0)).collect();
-    // A ball joint moves by a turn from where it starts, not by its Euler angles (`BallTurn`).
-    let balls = ball_turns(tree, &vars, &start, &raw_bounds);
-    let mut x0 = start.clone();
-    for k in balls.iter().flat_map(|b| b.at..b.at + 3) {
-        if let (Some(x), Some(b)) = (x0.get_mut(k), bounds.get_mut(k)) {
-            (*x, *b) = (0.0, (f64::NEG_INFINITY, f64::INFINITY));
-        }
-    }
-    // The joints' values for the solve's `x`.
-    let values = |x: &[f64]| -> Vec<f64> {
-        let mut v = x.to_vec();
-        for b in &balls {
-            if let (Some(q), Some(slot)) = (b.values(x), v.get_mut(b.at..b.at + 3)) {
-                slot.copy_from_slice(&q);
-            }
-        }
-        v
-    };
     // A distance steps by a share of the chain's size, of the way to the target or of the point's
     // reach from its joints, whichever is longest (one slider on its own has no size, and a part
     // turning about a joint far from its point moves that far).
@@ -230,47 +242,75 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
         .iter()
         .map(|(id, i)| if tree.joints.get(id).is_some_and(|j| j.kind.is_angle(*i)) { STEP_ANGLE.to_radians() } else { STEP_SHARE * span })
         .collect();
-    // Every value around the chain and its loops, links included, moves at most a step at a time:
-    // a value a link sets can turn far more than the one that drives it, and a loop must stay
-    // closed on the way, as joint.drive steps its loops.
-    let mut paced: Vec<((u64, usize), f64)> = Vec::new();
-    // A ball joint is paced by its turn (`cap`) instead: near pitch 0 a small turn changes its yaw
-    // and roll a lot.
-    for j in around.iter().filter_map(|id| tree.joints.get(id)).filter(|j| !balls.iter().any(|b| b.id == j.id)) {
-        for i in 0..j.kind.dofs().len() {
-            paced.push(((j.id, i), if j.kind.is_angle(i) { STEP_ANGLE.to_radians() } else { STEP_SHARE * span }));
-        }
-    }
+    // A ball joint moves by a turn from where it starts (`BallTurn`) unless it is resting on a
+    // limit away from pitch 0 / ±π: there its Z-Y-Z angles don't lock and `bounded_step` holds
+    // the limit directly without clamping after the step (#25705).
+    let mut balls: Vec<BallTurn> = ball_turns(tree, &vars, &start, &raw_bounds).into_iter().filter(|b| !b.on_a_limit()).collect();
+    let (mut x, mut bounds, paced) = parametrise(tree, &around, &raw_bounds, span, &start, &balls);
     let tol = (1e-10 * scale).min(1e-7);
     let mt = if r.axis.is_some() { 6 } else { 3 };
     let spent = Cell::new(0usize);
     let mut work = vals.clone();
     let mut workspace = super::PlacementWorkspace::new(tree);
-    let mut f = |x: &[f64]| misses(&mut workspace, asm, r, scale, &vars, &closers, &values(x), &mut work, &spent);
-    let mut x = x0.clone();
     let miss = |res: &[f64]| res.iter().take(mt).map(|v| v * v).sum::<f64>().sqrt();
-    let before = f(&x0).map_or(f64::INFINITY, |r| miss(&r));
+    let before =
+        misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(&x, &balls), &mut work, &spent).map_or(f64::INFINITY, |r| miss(&r));
     let effort = if explain { THOROUGH } else { FRAME };
     let mut damping = frame.as_ref().map_or(START_DAMPING, |carry| carry.damping);
-    let res = approach(
-        &mut f,
-        &|a, b| stride(asm, &vals, &vars, &paced, &values(a), &values(b)),
-        mt,
-        &mut x,
-        &bounds,
-        &cap,
-        tol,
-        loose_gap(scale),
-        effort,
-        &mut damping,
-    )
+    let mut res = {
+        let mut f = |x: &[f64]| misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(x, &balls), &mut work, &spent);
+        approach(
+            &mut f,
+            &|a, b| stride(asm, &vals, &vars, &paced, &apply_balls(a, &balls), &apply_balls(b, &balls)),
+            mt,
+            &mut x,
+            &bounds,
+            &cap,
+            tol,
+            loose_gap(scale),
+            effort,
+            &mut damping,
+        )
+    }
     .ok_or("a closed loop on its chain is open and can't close (joint.list shows its conflict)")?;
+    // If a ball joint started inside its limits (solved via `BallTurn`) and ran into a limit away
+    // from pitch 0 / ±π, finish from there in its Z-Y-Z angles so `bounded_step` slides smoothly
+    // along the cone without carrying high clamping damping into the next frame (#25705).
+    if !balls.is_empty() && miss(&res) > tol {
+        let reached = apply_balls(&x, &balls);
+        let next_balls: Vec<BallTurn> = ball_turns(tree, &vars, &reached, &raw_bounds).into_iter().filter(|b| !b.on_a_limit()).collect();
+        if balls.iter().any(|b| next_balls.iter().all(|n| n.id != b.id)) {
+            let (mut x2, bounds2, paced2) = parametrise(tree, &around, &raw_bounds, span, &reached, &next_balls);
+            let mut damping2 = START_DAMPING;
+            let res2 = {
+                let mut f2 = |x: &[f64]| misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(x, &next_balls), &mut work, &spent);
+                approach(
+                    &mut f2,
+                    &|a, b| stride(asm, &vals, &vars, &paced2, &apply_balls(a, &next_balls), &apply_balls(b, &next_balls)),
+                    mt,
+                    &mut x2,
+                    &bounds2,
+                    &cap,
+                    tol,
+                    loose_gap(scale),
+                    effort,
+                    &mut damping2,
+                )
+            };
+            if let Some(res2) = res2
+                && miss(&res2) <= miss(&res)
+            {
+                (x, bounds, balls, res, damping) = (x2, bounds2, next_balls, res2, damping2);
+            }
+        }
+    }
     if let Some(carry) = frame {
         carry.damping = if damping.is_finite() { damping.clamp(1e-9, MOST_CARRIED_DAMPING) } else { START_DAMPING };
     }
     let mut out = Reached::default();
     let point_miss = res.iter().take(3).map(|v| v * v).sum::<f64>().sqrt();
     let turn_miss = (res.iter().skip(3).take(mt - 3).map(|v| v * v).sum::<f64>().sqrt() / scale).to_degrees();
+    let mut f = |x: &[f64]| misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(x, &balls), &mut work, &spent);
     if explain && (point_miss > REACH_TOL || turn_miss > REACH_TOL) {
         // The limits it rests on: the target pulls the value past them (−Jᵀr over the target's
         // rows, ignoring pulls at right angles to the miss: under a millionth of the value's own
@@ -280,7 +320,7 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
             for (k, (((id, i), v), (lo, hi))) in vars.iter().zip(&x).zip(&bounds).enumerate() {
                 let column = |row: usize| jac.get(row * n + k).copied().unwrap_or(0.0);
                 let pull: f64 = -(0..mt).map(|row| column(row) * res.get(row).copied().unwrap_or(0.0)).sum::<f64>();
-                let eps = 1e-6 * (0..mt).map(|row| column(row).powi(2)).sum::<f64>().sqrt() * miss(&res);
+                let eps = 1e-6 * (0..mt).map(|row| column(row).det_powi(2)).sum::<f64>().sqrt() * miss(&res);
                 let at = |b: f64| b.is_finite() && (v - b).abs() <= 1e-9 * b.abs().max(1.0);
                 if at(*hi) && pull > eps {
                     out.limits.push((*id, *i, true));
@@ -321,7 +361,7 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
                 };
                 let (Some(up), Some(down)) = (nudged(1e-6), nudged(-1e-6)) else { continue };
                 let pull: f64 = -up.iter().zip(&down).zip(&res).map(|((a, b), r)| (a - b) / 2e-6 * r).sum::<f64>();
-                let eps = 1e-6 * up.iter().zip(&down).map(|(a, b)| ((a - b) / 2e-6).powi(2)).sum::<f64>().sqrt() * miss(&res);
+                let eps = 1e-6 * up.iter().zip(&down).map(|(a, b)| ((a - b) / 2e-6).det_powi(2)).sum::<f64>().sqrt() * miss(&res);
                 if at(hi) && pull > eps {
                     out.limits.push((*id, *i, true));
                 } else if at(lo) && pull < -eps {
@@ -350,7 +390,7 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
     // The stored values that changed, when that got it closer (by more than the solver's noise:
     // a held part doesn't creep).
     let gained = before - miss(&res) > 1e-7;
-    for ((id, i), v) in vars.iter().zip(&values(&x)).filter(|_| gained) {
+    for ((id, i), v) in vars.iter().zip(&apply_balls(&x, &balls)).filter(|_| gained) {
         let Some(j) = tree.joints.get(id) else { continue };
         if j.values.get(*i) == Some(v) {
             continue;
@@ -391,16 +431,16 @@ impl Quat {
     /// The turn by the rotation vector `w`: |w| radians about its direction.
     fn exp([x, y, z]: [f64; 3]) -> Quat {
         let t = (x * x + y * y + z * z).sqrt();
-        let (s, c) = (t / 2.0).sin_cos();
+        let (s, c) = (t / 2.0).det_sin_cos();
         let k = if t < 1e-12 { 0.5 } else { s / t };
         Quat([c, x * k, y * k, z * k])
     }
 
     /// A ball joint's turn for its (yaw, pitch, roll): about z, then y, then z (`motion`).
     fn zyz([a, b, c]: [f64; 3]) -> Quat {
-        let (sa, ca) = (a / 2.0).sin_cos();
-        let (sb, cb) = (b / 2.0).sin_cos();
-        let (sc, cc) = (c / 2.0).sin_cos();
+        let (sa, ca) = (a / 2.0).det_sin_cos();
+        let (sb, cb) = (b / 2.0).det_sin_cos();
+        let (sc, cc) = (c / 2.0).det_sin_cos();
         Quat([ca, 0.0, 0.0, sa]).mul(Quat([cb, 0.0, sb, 0.0])).mul(Quat([cc, 0.0, 0.0, sc]))
     }
 
@@ -416,20 +456,20 @@ impl Quat {
         let (r00, r10) = (1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z));
         // Not acos(r22): that rounds a turn under about 1e-8 to none, and a finite difference
         // there sees nothing tilt.
-        let sin_b = r02.hypot(r12);
-        let b = sin_b.atan2(r22);
+        let sin_b = r02.det_hypot(r12);
+        let b = sin_b.det_atan2(r22);
         if sin_b > 1e-12 {
-            let (a, c) = (r12.atan2(r02), r21.atan2(-r20));
+            let (a, c) = (r12.det_atan2(r02), r21.det_atan2(-r20));
             let one = [wrap(a, a0), wrap(b, b0), wrap(c, c0)];
             let two = [wrap(a + PI, a0), wrap(-b, b0), wrap(c + PI, c0)];
             let off = |v: &[f64; 3]| (v[0] - a0).abs() + (v[1] - b0).abs() + (v[2] - c0).abs();
             if off(&two) < off(&one) { two } else { one }
         } else if r22 > 0.0 {
             // Pitch 0: only yaw + roll is known; yaw stays.
-            [a0, wrap(0.0, b0), wrap(r10.atan2(r00) - a0, c0)]
+            [a0, wrap(0.0, b0), wrap(r10.det_atan2(r00) - a0, c0)]
         } else {
             // Pitch 180°: only roll − yaw is known; yaw stays.
-            [a0, wrap(PI, b0), wrap(a0 + r10.atan2(-r00), c0)]
+            [a0, wrap(PI, b0), wrap(a0 + r10.det_atan2(-r00), c0)]
         }
     }
 }
@@ -449,7 +489,7 @@ pub fn ball_values_from_rotation_vector(turn: Vec3, near: [f64; 3]) -> Option<[f
 /// small turn changes its yaw and roll a lot.
 pub(super) fn ball_turn_between(a: [f64; 3], b: [f64; 3]) -> f64 {
     let [w, x, y, z] = Quat::zyz(a).conj().mul(Quat::zyz(b)).0;
-    2.0 * (x * x + y * y + z * z).sqrt().atan2(w.abs())
+    2.0 * (x * x + y * y + z * z).sqrt().det_atan2(w.abs())
 }
 
 /// `t` moved by whole turns to lie nearest `near`.
@@ -482,6 +522,60 @@ impl BallTurn {
         }
         Some(out)
     }
+
+    /// Whether this ball starts at a limit, far enough from pitch `0` / `±π` that its Z-Y-Z angles
+    /// don't lock — solving it directly in Z-Y-Z lets `bounded_step` hold active limits instead of
+    /// clamping after a rotation-vector step (#25705).
+    fn on_a_limit(&self) -> bool {
+        let rem = self.start[1].rem_euclid(std::f64::consts::PI);
+        if !(rem > 0.1 && rem < std::f64::consts::PI - 0.1) {
+            return false;
+        }
+        self.start.iter().zip(self.bounds).any(|(v, (lo, hi))| {
+            let at = |l: f64| l.is_finite() && (v - l).abs() <= 1e-9 * l.abs().max(1.0);
+            at(lo) || at(hi)
+        })
+    }
+}
+
+/// Convert solver state `x` into joint values by applying each `BallTurn`.
+fn apply_balls(x: &[f64], balls: &[BallTurn]) -> Vec<f64> {
+    let mut v = x.to_vec();
+    for b in balls {
+        if let (Some(q), Some(slot)) = (b.values(x), v.get_mut(b.at..b.at + 3)) {
+            slot.copy_from_slice(&q);
+        }
+    }
+    v
+}
+
+/// Initial solver state, bounds, and paced scalar values for `base` given `balls`.
+fn parametrise(
+    tree: &Tree,
+    around: &BTreeSet<u64>,
+    raw_bounds: &[(f64, f64)],
+    span: f64,
+    base: &[f64],
+    balls: &[BallTurn],
+) -> (Vec<f64>, Vec<(f64, f64)>, Vec<((u64, usize), f64)>) {
+    let mut x0 = base.to_vec();
+    let mut bounds = raw_bounds.to_vec();
+    for k in balls.iter().flat_map(|b| b.at..b.at + 3) {
+        if let (Some(x), Some(b)) = (x0.get_mut(k), bounds.get_mut(k)) {
+            (*x, *b) = (0.0, (f64::NEG_INFINITY, f64::INFINITY));
+        }
+    }
+    // Every value around the chain and its loops, links included, moves at most a step at a time:
+    // a value a link sets can turn far more than the one that drives it, and a loop must stay
+    // closed on the way, as joint.drive steps its loops. A ball joint in `balls` is paced by its
+    // turn (`cap`) instead: near pitch 0 a small turn changes its yaw and roll a lot.
+    let mut paced = Vec::new();
+    for j in around.iter().filter_map(|id| tree.joints.get(id)).filter(|j| !balls.iter().any(|b| b.id == j.id)) {
+        for i in 0..j.kind.dofs().len() {
+            paced.push(((j.id, i), if j.kind.is_angle(i) { STEP_ANGLE.to_radians() } else { STEP_SHARE * span }));
+        }
+    }
+    (x0, bounds, paced)
 }
 
 /// The ball joints among `vars` with all three values there, in order.
@@ -708,6 +802,7 @@ fn approach(
 mod tests {
     use super::super::tests::{PLACEMENT_INSERTS, PLACEMENT_STEPS, chain, placement_tree};
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// A ball joint's quaternion is the turn `motion` places it by, and its angles come back
     /// from it: the nearer of the two sets, and at pitch 0 the yaw it had.
@@ -757,8 +852,8 @@ mod tests {
                 q = q.map(|v| -v);
             }
             let [w, x, y, z] = q;
-            let sine = x.hypot(y).hypot(z);
-            let scale = if sine < 1e-12 { 2.0 } else { 2.0 * sine.atan2(w) / sine };
+            let sine = x.det_hypot(y).det_hypot(z);
+            let scale = if sine < 1e-12 { 2.0 } else { 2.0 * sine.det_atan2(w) / sine };
             let values = ball_values_from_rotation_vector(Vec3::new(x, y, z) * scale, near).unwrap();
             assert!(values.iter().zip(near).all(|(a, b)| (a - b).abs() < 1e-9), "{degrees:?}: {values:?}");
         }
@@ -780,7 +875,7 @@ mod tests {
         let mut workspace = super::super::PlacementWorkspace::new(&tree);
         let mut cold = true;
         for axis in [None, Some((Vec3::Y, Vec3::Z))] {
-            let r = Reach { occurrence: 3, point: Vec3::new(1.0, 2.0, 3.0), to: Vec3::new(7.0, 11.0, 13.0), axis, joints: None };
+            let r = Reach { occurrence: 3, point: Vec3::new(1.0, 2.0, 3.0), to: Vec3::new(7.0, 11.0, 13.0), axis, joints: None, path: Vec::new() };
             for x in [0.2, 0.2 + 1e-6, 0.2 - 1e-6, 1.3] {
                 let mut reference = base.clone();
                 reference.get_mut(&1).unwrap()[0] = x;

@@ -25,6 +25,9 @@ macro_rules! graphics_preferences {
             /// An idle Escape (nothing else owns it) turns off the newest analysis or the section view,
             /// as before. Off by default: they close only from their status item, toggle or command.
             escape_closes_analyses: bool = false, PAGE_GRAPHICS;
+            /// With a component active, sketches of other components are drawn faded, as their bodies
+            /// are. Off: every sketch is drawn in full colour whatever is active, as before.
+            fade_other_component_sketches: bool = true, PAGE_GRAPHICS => check_id("prefs.fade_other_component_sketches");
             /// With the frame rate: a frame-time graph, a histogram and what the GPU drew (#2548).
             frame_rate_details: bool = false, PAGE_GRAPHICS;
             /// Exact graphics adapter name; empty selects automatically on the next start.
@@ -38,6 +41,10 @@ macro_rules! graphics_preferences {
             /// construction has fully constrained. Off: every joint draws alike. The ring and axis
             /// style draws every joint alike either way.
             highlight_moving_joints: bool = true, PAGE_GRAPHICS => check_id("prefs.highlight_moving_joints");
+            /// With nothing running, the faces of the feature that made the face under the pointer are
+            /// outlined, thin, in `hover_feature_edge` (#10912). Off by default: only the face under
+            /// the pointer lights up, as before.
+            hover_feature_outline: bool = false, PAGE_GRAPHICS => check_id("prefs.hover_feature_outline");
             /// How the view shows what an Isolate hid: not at all (the default), see-through, or as
             /// edges (#8120). Chosen on the Isolation pill or the bar's Isolate slot.
             isolate_others: solidcraft_engine::schema::view_navigation::IsolateShow = Default::default(), PAGE_GRAPHICS;

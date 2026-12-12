@@ -1,0 +1,20 @@
+{
+  "en": {
+    "cmd.inspect.fastener_rationalize": "Rationalize Fasteners"
+  },
+  "ar": {
+    "cmd.inspect.fastener_rationalize": "ترشيد المثبتات"
+  },
+  "he": {
+    "cmd.inspect.fastener_rationalize": "ייעול מחברים"
+  },
+  "ja": {
+    "cmd.inspect.fastener_rationalize": "締結部品の統合"
+  },
+  "vi": {
+    "cmd.inspect.fastener_rationalize": "Hợp lý hóa chi tiết kẹp chặt"
+  },
+  "zh": {
+    "cmd.inspect.fastener_rationalize": "精简紧固件规格"
+  }
+}

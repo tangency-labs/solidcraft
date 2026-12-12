@@ -1,0 +1,23 @@
+{
+  "en": {
+    "browser.canvas_sketch_gone": "The sketch this image follows was deleted. Clear “Follow a frame in the sketch” to place it by hand."
+  },
+  "es": {
+    "browser.canvas_sketch_gone": "El boceto que sigue esta imagen se ha eliminado. Desmarque «Seguir un marco del boceto» para colocarla a mano."
+  },
+  "ar": {
+    "browser.canvas_sketch_gone": "حُذف الرسم الذي تتبعه هذه الصورة. ألغِ تحديد «اتباع إطار في الرسم» لوضعها يدويًا."
+  },
+  "he": {
+    "browser.canvas_sketch_gone": "הסקיצה שהתמונה הזו עוקבת אחריה נמחקה. בטל את הסימון של „לעקוב אחר מסגרת בסקיצה” כדי למקם אותה ידנית."
+  },
+  "ja": {
+    "browser.canvas_sketch_gone": "この画像が従うスケッチは削除されました。手動で配置するには「スケッチ内の枠に従う」のチェックを外してください。"
+  },
+  "vi": {
+    "browser.canvas_sketch_gone": "Bản phác thảo mà ảnh này đi theo đã bị xóa. Bỏ chọn “Đi theo một khung trong bản phác thảo” để đặt ảnh thủ công."
+  },
+  "zh": {
+    "browser.canvas_sketch_gone": "此图像所跟随的草图已被删除。请取消勾选“跟随草图中的边框”以手动放置图像。"
+  }
+}

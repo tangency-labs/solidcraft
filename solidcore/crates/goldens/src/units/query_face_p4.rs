@@ -30,7 +30,7 @@
 //! only (the loop bisector then flipped a loop classification in three cylinder cases,
 //! now the named regressions `cyl_*` in `cases.json`). The gap caches are the Rust
 //! B-rep's own: those the build's `init_gaps` walk fills, and those the props build and
-//! `ClassifyLoops` compute (plan/findings/query.face_p4--gen0360-macos-exact-records.md).
+//! `ClassifyLoops` compute (finding `query.face_p4--gen0360-macos-exact-records`).
 //!
 //! **Rejected** (both sides report `rejected`): the inputs the FFI wrapper documents,
 //! where `ClassifyLoops` would read outside its arrays.
@@ -66,6 +66,7 @@ use super::topology_edgeuse_p1::{domain, gen_surface, SrfIn, FILES};
 use crate::case::CaseContext;
 use crate::runner::default_cases;
 use crate::{Case, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// Generated cases per run, whatever `--seeds` says (it can only raise this).
 pub const MIN_GENERATED: usize = 400;
@@ -1177,7 +1178,7 @@ pub(super) fn gen_seam_face(rng: &mut Rng) -> BrepIn {
                 scale,
                 a,
                 b: semi,
-                c: rng.uniform(0.1, 0.45) * a / semi.to_radians().tan(),
+                c: rng.uniform(0.1, 0.45) * a / det::tan(semi.to_radians()),
                 swap,
             }
         }

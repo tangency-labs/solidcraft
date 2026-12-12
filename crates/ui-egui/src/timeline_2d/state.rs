@@ -86,7 +86,27 @@ impl Default for Timeline2DState {
 
 pub const STATE_ID: &str = "sc_timeline_2d_state";
 
+/// Elasticity requires a positively identified continuous gesture. Some
+/// adapters report both pixel wheel steps and trackpads as Point/Unknown.
+/// Keep point-sized movement for those events, but stop them at the edges.
+pub(super) fn discrete_wheel(unit: egui::MouseWheelUnit, source: egui::MouseWheelSource) -> bool {
+    unit != egui::MouseWheelUnit::Point || !matches!(source, egui::MouseWheelSource::Trackpad | egui::MouseWheelSource::Momentum)
+}
+
 impl Timeline2DState {
+    /// Apply a vertical wheel delta, with elastic overscroll only for continuous input.
+    pub(super) fn scroll_wheel_y(&mut self, delta: f32, max_scroll: f32, discrete: bool) {
+        let target = self.scroll_y - delta;
+        self.scroll_y = target.clamp(0.0, max_scroll);
+        self.overscroll_y = if discrete {
+            0.0
+        } else if target != self.scroll_y {
+            (target - self.scroll_y) * 0.35
+        } else {
+            self.overscroll_y * 0.85
+        };
+    }
+
     /// Computes the storage ID scoped to a specific design UID.
     pub fn state_id(doc_uid: Option<u64>) -> egui::Id {
         match doc_uid {
@@ -250,23 +270,24 @@ impl Timeline2DState {
         features: &[(usize, &str, &str)], // (step_1_based, name, component_name)
         is_active: bool,
     ) -> String {
-        use solidcraft_ui_text::{format, tr};
-        let status = tr(if is_active { "ui.timeline_2d_group_tip_active" } else { "ui.timeline_2d_group_tip_inactive" });
+        let status = if is_active { tr!("ui.timeline_2d_group_tip_active") } else { tr!("ui.timeline_2d_group_tip_inactive") };
         let count = features.len().to_string();
         let step_range = match features {
-            [] => tr("ui.timeline_2d_group_tip_no_steps").to_string(),
-            [(step, ..)] => format("ui.timeline_2d_group_tip_step", &[("step", &format!("{step:02}"))]),
+            [] => tr!("ui.timeline_2d_group_tip_no_steps").to_string(),
+            [(step, ..)] => tr!("ui.timeline_2d_group_tip_step", step = &format!("{step:02}")),
             [(first, ..), .., (last, ..)] => {
-                format("ui.timeline_2d_group_tip_steps", &[("first", &format!("{first:02}")), ("last", &format!("{last:02}"))])
+                tr!("ui.timeline_2d_group_tip_steps", first = &format!("{first:02}"), last = &format!("{last:02}"))
             }
         };
-        let title = format("ui.timeline_2d_group_tip_title", &[("name", group_name), ("count", &count)]);
-        let mut tip = format!("{title}\n{step_range} • {status}\n\n{}\n", tr("ui.timeline_2d_group_tip_features"));
+        let title = tr!("ui.timeline_2d_group_tip_title", name = group_name, count = &count);
+        let mut tip = format!("{title}\n{step_range} • {status}\n\n{}\n", tr!("ui.timeline_2d_group_tip_features"));
         for (step, name, comp) in features {
+            let name = crate::i18n::tr_name(name);
+            let comp = crate::i18n::tr_name(comp);
             tip.push_str(&format!("  • [{step:02}] {name} ({comp})\n"));
         }
         tip.push('\n');
-        tip.push_str(tr("ui.timeline_2d_group_tip_hint"));
+        tip.push_str(tr!("ui.timeline_2d_group_tip_hint"));
         tip
     }
 }

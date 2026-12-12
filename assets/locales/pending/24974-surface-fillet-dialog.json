@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.surface_fillet_first": "First surface",
+    "ui.surface_fillet_second": "Second surface",
+    "ui.surface_fillet_trim_first": "First only"
+  },
+  "ar": {
+    "ui.surface_fillet_first": "السطح الأول",
+    "ui.surface_fillet_second": "السطح الثاني",
+    "ui.surface_fillet_trim_first": "الأول فقط"
+  },
+  "de": {
+    "ui.surface_fillet_first": "Erste Fläche",
+    "ui.surface_fillet_second": "Zweite Fläche",
+    "ui.surface_fillet_trim_first": "Nur die erste"
+  },
+  "he": {
+    "ui.surface_fillet_first": "משטח ראשון",
+    "ui.surface_fillet_second": "משטח שני",
+    "ui.surface_fillet_trim_first": "הראשון בלבד"
+  },
+  "ja": {
+    "ui.surface_fillet_first": "1 つ目のサーフェス",
+    "ui.surface_fillet_second": "2 つ目のサーフェス",
+    "ui.surface_fillet_trim_first": "1 つ目のみ"
+  },
+  "ko": {
+    "ui.surface_fillet_first": "첫 번째 곡면",
+    "ui.surface_fillet_second": "두 번째 곡면",
+    "ui.surface_fillet_trim_first": "첫 번째만"
+  },
+  "vi": {
+    "ui.surface_fillet_first": "Bề mặt thứ nhất",
+    "ui.surface_fillet_second": "Bề mặt thứ hai",
+    "ui.surface_fillet_trim_first": "Chỉ bề mặt thứ nhất"
+  },
+  "zh": {
+    "ui.surface_fillet_first": "第一个曲面",
+    "ui.surface_fillet_second": "第二个曲面",
+    "ui.surface_fillet_trim_first": "仅第一个"
+  }
+}

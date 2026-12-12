@@ -20,7 +20,9 @@
 //! and thickness (starting at the board's own, read from its file) and whether the board is a solid
 //! or a mesh. A board always asks, whatever the preference says: it had its own window before the
 //! preference existed, and turning the preference off must not take its choices away. A board
-//! chosen to insert opens as a design of its own, as it always has (`doc.open` reads boards).
+//! opened, or dropped into a design, opens as a design of its own, as it always has (`doc.open`
+//! reads boards); a board chosen with Insert PCB goes into the design being worked in instead,
+//! beside the window, which is the same board component linked to the same file.
 //!
 //! Only interactive entry points ask ([`crate::file_load::begin`]): a script, the control channel
 //! or MCP calls the commands with their own options and never meets this dialog.
@@ -174,6 +176,16 @@ fn parse(o: &OptionSpec, v: &Value) -> Option<Choice> {
     }
 }
 
+/// Hover text for a row: what the option does. Text fields already hover their hint.
+fn option_hover_help(param: &str) -> Option<&'static str> {
+    Some(match param {
+        "names" => tr!("import_options.names_help"),
+        "split_to_files" => tr!("import_options.split_to_files_help"),
+        "structure" => tr!("import_options.structure_help"),
+        _ => return None,
+    })
+}
+
 /// The command parameter for a row's value.
 fn to_json(o: &OptionSpec, v: &Choice) -> Option<Value> {
     match (&o.kind, v) {
@@ -196,11 +208,16 @@ pub fn option_rows(ui: &mut egui::Ui, values: &mut Values) {
             continue;
         };
         let handle = format!("import_options:{}", field.param);
-        let response = match (&spec.kind, &mut field.value) {
+        let help = option_hover_help(field.param);
+        let mut response = match (&spec.kind, &mut field.value) {
             (OptionKind::Bool { .. }, Choice::Bool(on)) => ui_kit::checkbox(ui, solidcraft_ui_text::tr_label(spec.label), on),
             (OptionKind::Choice { choices, .. }, Choice::Choice(index)) => {
                 let labels: Vec<&str> = choices.iter().map(|(_, label)| *label).collect();
-                ui_kit::choice_row(ui, spec.label, &handle, index, &labels)
+                let mut add = |ui: &mut egui::Ui| ui_kit::choice_row(ui, spec.label, &handle, index, &labels);
+                match help {
+                    Some(help) => ui_kit::with_row_label_tooltip(ui, help, add),
+                    None => add(ui),
+                }
             }
             (OptionKind::Text { hint, .. }, Choice::Text(text)) => {
                 ui_kit::row(ui, spec.label, |ui| ui_kit::text_field_reserving(ui, text, hint, 0.0).1)
@@ -213,6 +230,10 @@ pub fn option_rows(ui: &mut egui::Ui, values: &mut Values) {
             (OptionKind::Color { .. }, Choice::Color(rgb)) => ui_kit::row(ui, spec.label, |ui| ui_kit::color_field(ui, rgb)),
             _ => continue,
         };
+        if let Some(help) = help {
+            use ui_kit::BackingTooltipExt as _;
+            response = response.backing_on_hover_text(help);
+        }
         crate::scenario::publish_handle(&handle, response.rect.center());
     }
 }
@@ -229,12 +250,49 @@ pub struct Ask {
     pub tab: Option<u64>,
 }
 
+/// Both kinds of import dialog share the same queue so a mixed drop asks in file order.
+pub(crate) enum Prompt {
+    Mesh(crate::mesh_units::Ask),
+    Options(Ask),
+}
+
+pub(crate) fn enqueue(app: &mut SolveApp, prompt: Prompt) {
+    app.import_options_waiting.push_back(prompt);
+    next_prompt(app);
+}
+
+/// Show the next file only when neither dialog is active.
+fn next_prompt(app: &mut SolveApp) {
+    if app.import_options.is_some() || app.mesh_units.is_some() {
+        return;
+    }
+    match app.import_options_waiting.pop_front() {
+        Some(Prompt::Mesh(ask)) => app.mesh_units = Some(ask),
+        Some(Prompt::Options(ask)) => app.import_options = Some(ask),
+        None => {}
+    }
+}
+
 /// Ask for the import options of `path` before it is opened or inserted. Returns whether the file
 /// was held for the answer (the caller then stops: the dialog starts the import itself). A file
 /// whose format shows no options here goes on at once, and so does every file but a KiCad board
 /// while the preference is off (see the module docs). A file asked while another waits (several
 /// dropped at once) waits its turn, and is asked once that one is answered.
 pub fn ask(app: &mut SolveApp, path: &str, insert: bool) -> bool {
+    ask_about(app, path, insert, false)
+}
+
+/// Ask a KiCad board's import options before Insert PCB inserts it into the design being worked
+/// in: the same rows File → Open shows for the board, and the board goes in beside the window with
+/// the values chosen, linked to its file as an opened one is. Returns whether the board was held
+/// for the answer.
+pub fn ask_board_insert(app: &mut SolveApp, path: &str) -> bool {
+    ask_about(app, path, true, true)
+}
+
+/// Ask for `path`'s import options: an insert, or an open; `board_inserts`: a KiCad board is
+/// inserted into the design being worked in rather than opened as a design of its own.
+fn ask_about(app: &mut SolveApp, path: &str, insert: bool, board_inserts: bool) -> bool {
     let Some(target) = formats::import_for_path(path).and_then(|f| f.import.as_ref()).map(|i| i.target) else { return false };
     let board = target == ImportTarget::Kicad;
     if !app.preferences.ask_import_options && !board {
@@ -245,15 +303,11 @@ pub fn ask(app: &mut SolveApp, path: &str, insert: bool) -> bool {
     if values.fields.is_empty() {
         return false;
     }
-    // A board chosen to insert opens as a design of its own (see the module docs).
-    let insert = insert && !board;
+    // A board opened, or dropped into a design, opens as a design of its own (see the module
+    // docs): only Insert PCB puts it into the design being worked in.
+    let insert = insert && (board_inserts || !board);
     let tab = insert.then(|| app.docs.active_tab());
-    let ask = Ask { path: path.into(), insert, values, tab };
-    if app.import_options.is_some() {
-        app.import_options_waiting.push_back(ask);
-    } else {
-        app.import_options = Some(ask);
-    }
+    enqueue(app, Prompt::Options(Ask { path: path.into(), insert, values, tab }));
     true
 }
 
@@ -265,18 +319,23 @@ fn request(app: &SolveApp, ask: &Ask) -> file_load::Request {
     let mut request = file_load::Request::new(&ask.path, kind);
     request.options = ask.values.params_now(&ask.path, &file_load::preferred_options(app, &ask.path));
     request.tab = ask.tab;
+    // Insert PCB takes a board as it takes a board's fabrication files: one command, with the
+    // picked file as its `set`.
+    request.pcb = ask.insert && ask.values.format == "kicad";
     request
 }
 
 /// The dialog, while a file waits for its options. Enter imports, Esc cancels.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    // Advance at the start of a frame so the next dialog cannot see this one's answer.
+    next_prompt(app);
     let Some(mut ask) = app.import_options.take() else { return };
     let file = std::path::Path::new(&ask.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| ask.path.clone());
     let format = formats::find(ask.values.format).map_or("", |f| solidcraft_ui_text::tr_label(f.label));
     let (title_id, ok) = if ask.insert { ("import_options.title_insert", "ui.insert") } else { ("import_options.title_open", "ui.open") };
     let title = solidcraft_ui_text::format(title_id, &[("format", format)]);
-    let ok = solidcraft_ui_text::tr(ok);
-    let cancel = solidcraft_ui_text::tr("ui.cancel");
+    let ok = solidcraft_ui_text::tr_by_id(ok);
+    let cancel = tr!("ui.cancel");
     // The window widens so its longest label (a KiCad board's copper) is not cut short: the rows'
     // form publishes the width its label column needs beyond the design's (#10620), within the
     // screen.
@@ -302,7 +361,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     match action {
         ui_kit::Action::Ok => {
             let r = request(app, &ask);
-            let _ = file_load::begin_request(app, r);
+            // A refused insert says why: the browser refuses a board whose design is gone, and the
+            // request has no reply channel to carry it (#26309).
+            if let Err(error) = file_load::begin_request(app, r) {
+                app.set_localized_status(error, true);
+            }
         }
         ui_kit::Action::None if !closed => {
             app.import_options = Some(ask);
@@ -313,8 +376,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         }
     }
-    // The next file of a drop of several is asked now.
-    app.import_options = app.import_options_waiting.pop_front();
+    if !app.import_options_waiting.is_empty() {
+        ctx.request_repaint();
+    }
 }
 
 #[cfg(test)]
@@ -326,7 +390,7 @@ mod tests {
         let none = Map::new();
         let step = Values::for_path("part.STEP", &[], &none).expect("STEP imports");
         let params: Vec<&str> = step.fields.iter().map(|f| f.param).collect();
-        assert_eq!(params, ["names"], "the up axis stays with the stand-up offer");
+        assert_eq!(params, ["names", "split_to_files", "split_folder", "structure"], "the up axis stays with the stand-up offer");
         assert!(step.params().is_empty(), "untouched, the import is as before");
 
         let mut solids = Map::new();
@@ -348,6 +412,8 @@ mod tests {
         for path in ["part.igs", "model.FCStd", "shape.3dm"] {
             let v = Values::for_path(path, &[], &none).expect("imports");
             assert!(v.fields.iter().all(|f| f.param != "up"), "{path}: its up axis is the stand-up offer's");
+            assert!(v.fields.iter().all(|f| f.param != "split_to_files"), "{path}: split is STEP only");
+            assert!(v.fields.iter().all(|f| f.param != "structure"), "{path}: structure is STEP split only");
         }
         let board = Values::for_path("b.kicad_pcb", &["components", "copper", "silkscreen", "holes", "color"], &none).unwrap();
         assert_eq!(board.fields.iter().map(|f| f.param).collect::<Vec<_>>(), ["thickness", "representation"], "`skip` leaves options out");
@@ -374,6 +440,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Hover help on STEP split rows is in the catalogs, so the tooltip is translated.
+    #[test]
+    fn step_import_options_have_translated_hover_help() {
+        crate::i18n::install();
+        let mut english = std::collections::HashSet::new();
+        solidcraft_ui_text::each_english_message(|_, text| {
+            english.insert(text.to_string());
+        });
+        for param in ["names", "split_to_files", "structure"] {
+            let help = super::option_hover_help(param);
+            assert!(help.is_some_and(|h| english.contains(h)), "{param} hover help missing from catalogs: {help:?}");
+        }
+        assert!(super::option_hover_help("split_folder").is_none(), "the folder row already hovers its hint");
     }
 
     #[test]
@@ -422,7 +503,7 @@ mod tests {
         let asked = app.docs.current_tab();
         let held = app.import_options.take().expect("asked");
         assert_eq!(held.tab, Some(asked));
-        crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+        crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
         assert_ne!(app.docs.current_tab(), asked, "another tab is shown");
         assert_eq!(request(&app, &held).tab, Some(asked), "the insert is for the tab that asked");
 
@@ -458,6 +539,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mesh_units_and_step_options_follow_the_drop_order() {
+        #[derive(Debug)]
+        struct Dropped(std::path::PathBuf);
+        impl egui::DroppedFile for Dropped {
+            fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                std::fs::read(&self.0).map_err(|e| e.to_string())
+            }
+        }
+
+        let step = step_file("mixed-drop");
+        let dir = step.parent().unwrap();
+        let stl = dir.join("first.stl");
+        let obj = dir.join("last.obj");
+        std::fs::write(
+            &stl,
+            "solid part\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid part\n",
+        )
+        .unwrap();
+        std::fs::write(&obj, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let files = [&stl, &step, &obj].map(|path| std::sync::Arc::new(Dropped(path.clone())) as egui::DroppedFileHandle);
+        h.drop_files(egui::pos2(800.0, 500.0), files.into());
+        h.frames(3);
+        assert_eq!(h.app.mesh_units.as_ref().map(|ask| ask.path.as_str()), stl.to_str());
+        assert!(crate::scenario::handle_at("import_options:ok").is_none());
+
+        h.step(&json!({"click": {"handle": "mesh_units:ok"}})).unwrap();
+        h.settle();
+        assert_eq!(h.app.import_options.as_ref().map(|ask| ask.path.as_str()), step.to_str());
+        assert!(h.app.mesh_units.is_none());
+        assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 2, "the STL is inserted");
+
+        h.step(&json!({"click": {"handle": "import_options:cancel"}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.mesh_units.as_ref().map(|ask| ask.path.as_str()), obj.to_str());
+        assert!(h.app.file_load.idle(), "Cancel starts no import");
+
+        h.step(&json!({"click": {"handle": "mesh_units:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.mesh_units.is_none() && h.app.import_options.is_none());
+        assert!(h.app.import_options_waiting.is_empty());
+        assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 3, "both meshes are inserted and STEP is skipped");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// On Home, Esc gives the question up and leaves Home open, as the unit question does (#15598).
     #[test]
     fn escape_gives_the_question_up_and_keeps_home_open() {
@@ -481,7 +614,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-import-options-{}-{name}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(format!("{name}.step"));
-        let mut src = solidcraft_engine::Session::default();
+        let mut src = solidcraft_engine_app::session();
         src.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         src.execute("file.export", &json!({"path": path.to_string_lossy()})).unwrap();
         path
@@ -575,13 +708,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-import-options-{}-gltf", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("slab.glb").to_string_lossy().to_string();
-        let mut src = solidcraft_engine::Session::default();
+        let mut src = solidcraft_engine_app::session();
         src.execute("solid.box", &json!({"length": 10, "width": 40, "height": 5})).unwrap();
         src.execute("file.export", &json!({"path": path})).unwrap();
         // What the command makes of the file by itself, and with its axes kept.
-        let mut by_default = solidcraft_engine::Session::default();
+        let mut by_default = solidcraft_engine_app::session();
         by_default.execute("doc.open", &json!({"path": path})).unwrap();
-        let mut kept = solidcraft_engine::Session::default();
+        let mut kept = solidcraft_engine_app::session();
         kept.execute("doc.open", &json!({"path": path, "up": "z"})).unwrap();
         let (stood, axes) = (size(&by_default), size(&kept));
         assert!((stood[1] - axes[1]).abs() > 1.0, "the two imports differ: {stood:?} {axes:?}");
@@ -825,7 +958,7 @@ mod tests {
         h.settle();
         assert!(h.app.import_options.is_none() && !h.app.file_load.busy());
 
-        let mut direct = solidcraft_engine::Session::default();
+        let mut direct = solidcraft_engine_app::session();
         let mut with_path = params.clone();
         with_path.insert("path".into(), json!(p));
         direct.execute("doc.open", &Value::Object(with_path)).unwrap();

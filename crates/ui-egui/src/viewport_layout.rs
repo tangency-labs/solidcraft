@@ -1,6 +1,7 @@
 //! Floating controls reserve drawing space without changing rendering or picking projection.
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use egui::{Pos2, Rect, pos2, vec2};
-use solidcore_record::Vec3;
 use solidcraft_engine::geom::Aabb3;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_viewport::Camera;
@@ -192,17 +193,6 @@ impl Layout {
             obstacles.push(logical_rect(axis_view));
         }
         let region = resolve_usable_region(usable.domain, &obstacles).ok();
-        // Compatibility summaries use an existing safe sweep piece. Searching
-        // all spanning rectangles belongs only to an explicit Fit request.
-        let largest_piece = |region: &crate::panel_runtime::HostUsableRegion| {
-            region
-                .free
-                .iter()
-                .max_by(|a, b| (a.size.width * a.size.height).total_cmp(&(b.size.width * b.size.height)))
-                .copied()
-                .map(egui_rect)
-                .unwrap_or(Rect::NOTHING)
-        };
         let middle = largest_piece(usable);
         let drawable = region.as_ref().map(largest_piece).unwrap_or(Rect::NOTHING);
         Self {
@@ -216,6 +206,60 @@ impl Layout {
             usable: region,
             panel_obstacles: Some(usable.obstacles.clone()),
         }
+    }
+
+    /// Move the axis view to the top of the view, right against the left of `beside` (the
+    /// leftmost of the dialogs that take the view's full height, [`crate::shell::navigator_clears`]),
+    /// instead of the free spot nearest the corner, which can be below a short dialog or right of
+    /// one dragged off the edge. Where nothing fits left of `beside`, it stays where it was placed.
+    /// Only the axis view moves: call [`Self::beneath`] afterwards for the room and region.
+    pub(crate) fn axis_left_of(mut self, beside: Option<Rect>) -> Self {
+        use crate::panel_runtime::{egui_rect, logical_rect, resolve_usable_region};
+        use solidcraft_engine::panels::{Point, Size};
+        let (Some(beside), Some(usable)) = (beside.filter(|b| b.is_finite() && b.is_positive()), self.usable.as_ref()) else {
+            return self;
+        };
+        if !self.axis_view.is_positive() {
+            return self;
+        }
+        let clearance = solidcraft_theme::Tokens::get().space_4;
+        let domain = usable.domain;
+        let old = logical_rect(self.axis_view);
+        let mut left_only: Vec<_> = usable.obstacles.iter().copied().filter(|o| *o != old).collect();
+        // Everything from the dialog's left edge rightwards is out of bounds for this search.
+        let right = Rect::from_min_max(pos2(beside.left(), egui_rect(domain).top()), egui_rect(domain).max);
+        if right.is_positive() {
+            left_only.push(logical_rect(right));
+        }
+        let size = self.axis_view.size();
+        let wanted = Point { x: beside.left() - clearance - size.x / 2.0, y: self.viewport.top() + clearance + size.y / 2.0 };
+        let Some(axis) = resolve_usable_region(domain, &left_only)
+            .ok()
+            .and_then(|left| left.place_footprint(Size { width: size.x, height: size.y }, wanted, clearance))
+        else {
+            return self;
+        };
+        // `beneath`, which always follows, works out the room and the usable region again.
+        self.axis_view = egui_rect(axis);
+        self
+    }
+
+    /// Keep the controls placed without the floating dialogs, and count `full` (the region
+    /// with them) for the room, the fit middle and the usable contour (#24928).
+    pub(crate) fn beneath(mut self, full: &crate::panel_runtime::HostUsableRegion) -> Self {
+        use crate::panel_runtime::{logical_rect, resolve_usable_region};
+        let mut obstacles = full.obstacles.clone();
+        for placed in [self.navigation, self.confirm, self.axis_view].into_iter().filter(|r| r.is_positive() && r.is_finite()).map(logical_rect) {
+            if !obstacles.contains(&placed) {
+                obstacles.push(placed);
+            }
+        }
+        let region = resolve_usable_region(full.domain, &obstacles).ok();
+        self.middle = largest_piece(full);
+        self.drawable = region.as_ref().map(largest_piece).unwrap_or(Rect::NOTHING);
+        self.usable = region;
+        self.panel_obstacles = Some(full.obstacles.clone());
+        self
     }
 
     /// `corner` is the size of the OK and Cancel pair (#6709; zero while it is not shown): it is
@@ -604,7 +648,7 @@ pub(crate) fn fit_bounds_sized(mut cam: Camera, bounds: &Aabb3, layout: &Layout,
     }
     let hh = (hx * h / f64::from(room.width())).max(hy * h / f64::from(room.height())).max(0.5) / share;
     let offset = room.center() - layout.viewport.center();
-    let tangent = if perspective { (fov * 0.5).tan() } else { 0.4 };
+    let tangent = if perspective { (fov * 0.5).det_tan() } else { 0.4 };
     cam.distance = hh / tangent + if perspective { depth } else { 0.0 };
     // Offset the target so the model projects into the free rectangle in the original viewport.
     // Perspective needs a bounded correction because corners have different depths.
@@ -629,6 +673,18 @@ pub(crate) fn fit_bounds_sized(mut cam: Camera, bounds: &Aabb3, layout: &Layout,
     None
 }
 
+/// Compatibility summaries use an existing safe sweep piece. Searching all
+/// spanning rectangles belongs only to an explicit Fit request.
+fn largest_piece(region: &crate::panel_runtime::HostUsableRegion) -> Rect {
+    region
+        .free
+        .iter()
+        .max_by(|a, b| (a.size.width * a.size.height).total_cmp(&(b.size.width * b.size.height)))
+        .copied()
+        .map(crate::panel_runtime::egui_rect)
+        .unwrap_or(Rect::NOTHING)
+}
+
 #[cfg(test)]
 #[path = "viewport_layout_tests.rs"]
-mod tests;
+pub(crate) mod tests;

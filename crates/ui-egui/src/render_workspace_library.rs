@@ -1,5 +1,7 @@
 //! Existing Render-panel library browser. Engine commands own catalog resolution,
 //! assignments and saved resources; this view owns only search and request drafts.
+use cad_geom::det::DetMath;
+
 #[path = "render_workspace_library_review.rs"]
 pub(super) mod review;
 #[path = "render_workspace_surface_import.rs"]
@@ -8,9 +10,12 @@ mod surface_import;
 use super::{ImageMethod, materials, setups};
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::{SolveApp, ui_kit};
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
-use solidcraft_engine::doc::Document;
+use solidcraft_engine::{
+    Sel,
+    doc::{Document, ModelState},
+};
 use solidcraft_theme::Tokens;
 use std::{
     collections::BTreeMap,
@@ -48,8 +53,7 @@ pub(super) struct View {
     navigation: BTreeMap<String, Navigation>,
     category: String,
     layout: usize,
-    revision: Option<u64>,
-    document: Option<Weak<Document>>,
+    looks: DesignLooks,
     labels: BTreeMap<(String, String), String>,
     statuses: BTreeMap<(String, String), String>,
     preview: Option<SourcePreview>,
@@ -59,6 +63,41 @@ pub(super) struct View {
     mapping_angle_deg: f64,
     imported: surface_import::View,
 }
+/// `appearance.list` and `appearance.chain` read both the document and its evaluated bodies.
+/// Weak identities let a closed document and its geometry go; selection affects only the chains.
+#[derive(Clone, Debug, Default)]
+struct DesignLooks {
+    document: Weak<Document>,
+    model: Weak<ModelState>,
+    in_design: Option<Arc<[Value]>>,
+    selection: Option<Vec<Sel>>,
+    selected: Vec<Value>,
+}
+
+impl View {
+    fn follow_design(&mut self, app: &SolveApp) {
+        let model = app.session.model.state();
+        if self.looks.document.as_ptr() != Arc::as_ptr(&app.session.doc) || self.looks.model.as_ptr() != Arc::as_ptr(&model) {
+            self.looks = DesignLooks { document: Arc::downgrade(&app.session.doc), model: Arc::downgrade(&model), ..Default::default() };
+            self.loaded = false;
+        }
+    }
+
+    fn in_design(&mut self, app: &mut SolveApp) -> Result<Arc<[Value]>, String> {
+        self.follow_design(app);
+        if let Some(looks) = &self.looks.in_design {
+            return Ok(looks.clone());
+        }
+        let mut reply = app.run("appearance.list", json!({}))?;
+        let Some(Value::Array(looks)) = reply.as_object_mut().and_then(|fields| fields.remove("in_design")) else {
+            return Err(tr!("render.error_library_reply").into());
+        };
+        // A model-reading command can finish a pending evaluation before it answers.
+        self.follow_design(app);
+        Ok(self.looks.in_design.insert(looks.into()).clone())
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Navigation {
     query: String,
@@ -115,8 +154,7 @@ impl Default for View {
             navigation: Default::default(),
             category: String::new(),
             layout: 0,
-            revision: None,
-            document: None,
+            looks: Default::default(),
             labels: Default::default(),
             statuses: Default::default(),
             preview: None,
@@ -139,7 +177,7 @@ fn refresh(app: &mut SolveApp, view: &mut View) -> Result<(), String> {
         view.entries = keys
             .into_iter()
             .filter_map(|(kind, id)| {
-                let detail = describe(app, &kind, &id).ok()?;
+                let detail = describe(app, view, &kind, &id).ok()?;
                 let mut entry = detail["resource"].clone();
                 entry["resource"] = detail["resource"].clone();
                 entry["projection"] = detail["projection"].clone();
@@ -151,8 +189,11 @@ fn refresh(app: &mut SolveApp, view: &mut View) -> Result<(), String> {
         view.total = view.entries.len();
         view.next = None;
     } else if view.collection == 3 || matches!(view.kind.as_str(), "appearances" | "selene_appearances" | "materials") && view.look_tab == 0 {
-        let reply = app.run(if view.collection == 3 { "appearance.list" } else { "appearance.library" }, json!({}))?;
-        view.entries = reply[if view.collection == 3 { "in_design" } else { "appearances" }].as_array().cloned().unwrap_or_default();
+        view.entries = if view.collection == 3 {
+            view.in_design(app)?.to_vec()
+        } else {
+            app.run("appearance.library", json!({}))?["appearances"].as_array().cloned().unwrap_or_default()
+        };
         for entry in &mut view.entries {
             entry["library_kind"] = json!("appearances");
         }
@@ -183,7 +224,7 @@ fn refresh(app: &mut SolveApp, view: &mut View) -> Result<(), String> {
         view.next = None;
     } else {
         let reply = app.run("render.library.list", json!({"kind":view.kind,"query":view.query,"offset":view.offset,"limit":48,"availability":if view.kind=="physical_profiles" {"all"} else {&view.availability}}))?;
-        view.entries = reply["items"].as_array().cloned().ok_or_else(|| solidcraft_ui_text::tr("render.error_library_reply").to_string())?;
+        view.entries = reply["items"].as_array().cloned().ok_or_else(|| tr!("render.error_library_reply").to_string())?;
         // Capture authored optical parameters once per page; selection remains read-only.
         for entry in &mut view.entries {
             if let Some(id) = entry["id"].as_str() {
@@ -194,12 +235,23 @@ fn refresh(app: &mut SolveApp, view: &mut View) -> Result<(), String> {
         view.total = reply["total"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
         view.next = reply["next_offset"].as_u64().and_then(|n| usize::try_from(n).ok());
     }
-    view.revision = Some(app.session.revision);
-    view.document = Some(Arc::downgrade(&app.session.doc));
     view.loaded = true;
     // Search/page changes preserve the independently inspected resource.
     Ok(())
 }
+
+fn refresh_if_needed(app: &mut SolveApp, view: &mut View) {
+    view.follow_design(app);
+    if !view.loaded
+        && let Err(error) = refresh(app, view)
+    {
+        view.entries.clear();
+        view.total = 0;
+        view.next = None;
+        app.set_status(error, true);
+    }
+}
+
 fn current_target(app: &SolveApp, view: &View) -> bool {
     view.target.is_some()
         && view.target_revision == Some(app.session.revision)
@@ -226,22 +278,22 @@ fn refresh_targets(app: &mut SolveApp, view: &mut View) -> Result<(), String> {
     Ok(())
 }
 fn target_controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View) {
-    ui.label(app.tr("render.library_target"));
+    ui.label(tr!(app, "render.library_target"));
     let search = ui_kit::bounded_cell_editor(
         ui,
         ui.scope_id().with("render_library_target_search"),
         &mut view.target_query,
-        app.tr("render.material_filter"),
+        tr!(app, "render.material_filter"),
         false,
         128,
     );
     crate::panel_runtime::register_content_focus(ui.ctx(), &search);
-    if ui_kit::button(ui, app.tr("render.material_refresh"), ui_kit::Button::Normal).clicked()
+    if ui_kit::button(ui, tr!(app, "render.material_refresh"), ui_kit::Button::Normal).clicked()
         && let Err(e) = refresh_targets(app, view)
     {
         app.set_status(e, true);
     }
-    let label = view.target.as_ref().map_or_else(|| app.tr("render.material_choose_body").to_string(), |t| t.name.clone());
+    let label = view.target.as_ref().map_or_else(|| tr!(app, "render.material_choose_body").to_string(), |t| t.name.clone());
     ui_kit::dropdown_menu(ui, "render_library_target", &label, |ui| {
         egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
             for target in &view.targets {
@@ -255,7 +307,7 @@ fn target_controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View) {
         });
     });
     if view.target.is_some() && !current_target(app, view) {
-        ui_kit::text(ui, app.tr("render.material_revalidate_needed"), ui_kit::Text::Note("render.material_revalidate_needed"));
+        ui_kit::text(ui, tr!(app, "render.material_revalidate_needed"), ui_kit::Text::Note("render.material_revalidate_needed"));
     }
 }
 fn patch(app: &SolveApp) -> Result<Value, String> {
@@ -337,7 +389,7 @@ pub(super) fn open_category(app: &mut SolveApp, kind: &str) {
 }
 pub(super) fn choose(app: &mut SolveApp, view: &mut View, kind: &str, id: &str) -> Result<(), String> {
     switch_kind(view, kind);
-    let detail = describe(app, kind, id)?;
+    let detail = describe(app, view, kind, id)?;
     let display = detail["resource"]["name"].as_str().or_else(|| detail["resource"]["designation"].as_str()).unwrap_or(id).to_string();
     let status = detail["projection"]["status"].as_str().unwrap_or("reference_only").to_string();
     view.details = Some(detail);
@@ -378,17 +430,20 @@ fn look_signature(entry: &Value) -> Value {
 pub(super) fn appearance_id(entry: &Value) -> String {
     entry["id"].as_str().map(str::to_owned).unwrap_or_else(|| look_signature(entry).to_string())
 }
-fn describe(app: &mut SolveApp, kind: &str, id: &str) -> Result<Value, String> {
+fn describe(app: &mut SolveApp, view: &mut View, kind: &str, id: &str) -> Result<Value, String> {
     if kind != "appearances" {
         return app.run("render.library.describe", json!({"kind":kind,"id":id}));
     }
-    for (command, field) in [("appearance.library", "appearances"), ("appearance.list", "in_design")] {
-        let reply = app.run(command, json!({}))?;
-        if let Some(resource) = reply[field].as_array().and_then(|items| items.iter().find(|item| appearance_id(item) == id)) {
-            return Ok(
-                json!({"resource":resource,"projection":{"status":if resource["available"] == false { "blocked" } else { "native_appearance" }}}),
-            );
-        }
+    let detail = |items: &[Value]| {
+        let resource = items.iter().find(|item| appearance_id(item) == id)?;
+        Some(json!({"resource":resource,"projection":{"status":if resource["available"] == false { "blocked" } else { "native_appearance" }}}))
+    };
+    let library = app.run("appearance.library", json!({}))?;
+    if let Some(found) = library["appearances"].as_array().and_then(|items| detail(items)) {
+        return Ok(found);
+    }
+    if let Some(found) = detail(&view.in_design(app)?) {
+        return Ok(found);
     }
     // Custom looks carry their complete scalar definition in their preference key,
     // so a favourite survives closing its originating design.
@@ -414,7 +469,7 @@ fn preview_parameters(entry: &Value) -> Value {
             .take(3)
             .map(|(a, b)| {
                 let linear = ((a.as_f64().unwrap_or(0.0) + b.as_f64().unwrap_or(0.0)) * 0.5).clamp(0.0, 1.0);
-                let encoded = if linear <= 0.0031308 { linear * 12.92 } else { 1.055 * linear.powf(1.0 / 2.4) - 0.055 };
+                let encoded = if linear <= 0.0031308 { linear * 12.92 } else { 1.055 * linear.det_powf(1.0 / 2.4) - 0.055 };
                 (encoded * 255.0).round() as u8
             })
             .collect();
@@ -441,7 +496,55 @@ pub(super) fn tile_sphere(entry: &Value) -> ui_kit::Sphere {
     ui_kit::Sphere { color, kind, opacity: Some(opacity as f32) }
 }
 fn user_count(entry: &Value) -> usize {
-    ["bodies", "faces", "components"].iter().filter_map(|key| entry[*key].as_array()).map(Vec::len).fold(0, usize::saturating_add)
+    crate::dialogs_appearance::IN_DESIGN_USERS.iter().filter_map(|key| entry[*key].as_array()).map(Vec::len).fold(0, usize::saturating_add)
+}
+/// Where a design look comes from (`assigned`, `material`, `imported`), as an `appearance.list`
+/// `in_design` entry gives it; empty for a library entry the design does not use.
+fn usage_sources(usage: &Value) -> Vec<String> {
+    usage["sources"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+}
+/// A library tile's tooltip: the look's name, category, finish, its users in the design and its
+/// availability, and for a look the design uses, where it comes from (#14856).
+fn library_tip(app: &SolveApp, id: &str, entry: &Value, used: &[Value]) -> String {
+    let p = preview_parameters(entry);
+    let usage = usage_for(entry, used).unwrap_or(entry);
+    let users = user_count(usage);
+    let names: Vec<_> = crate::dialogs_appearance::IN_DESIGN_USERS
+        .iter()
+        .filter_map(|key| usage[*key].as_array())
+        .flatten()
+        .take(128)
+        .filter_map(|user| user.as_str().or_else(|| user["body"].as_str()))
+        .collect();
+    let scalar = |value: &Value| value.as_f64().map(|n| format!("{n:.2}")).unwrap_or_else(|| "—".into());
+    // Where the look comes from, as the Appearance dialog's In This Design shows it (#14856).
+    let sources = crate::dialogs_appearance::sources_text(app, &usage_sources(usage));
+    let sources = if sources.is_empty() { String::new() } else { format!("\n{sources}") };
+    let tip = format!(
+        "{}\n{}\n{}: {} · {}: {}\n{}: {} · {}: {}\n{}: {} {}\n{}",
+        entry["name"].as_str().unwrap_or(id),
+        entry["category"].as_str().or_else(|| entry["family"].as_str()).unwrap_or(tr!(app, "render.library_in_design")),
+        tr!(app, "render.library_metallic"),
+        scalar(&p["pbr"]["metallic"]),
+        tr!(app, "render.library_roughness"),
+        scalar(&p["pbr"]["roughness"]),
+        tr!(app, "render.library_ior"),
+        scalar(&p["pbr"]["dielectric_ior"]),
+        tr!(app, "render.library_opacity"),
+        scalar(&p["opacity"]),
+        tr!(app, "render.library_users"),
+        users,
+        names.join(", "),
+        availability_label(
+            app,
+            entry.pointer("/projection/status").and_then(Value::as_str).or(Some(if entry["available"] == false {
+                "blocked"
+            } else {
+                "native_appearance"
+            }))
+        )
+    );
+    format!("{tip}{sources}")
 }
 fn usage_for<'a>(entry: &Value, used: &'a [Value]) -> Option<&'a Value> {
     let source = entry.get("resource").unwrap_or(entry);
@@ -489,7 +592,7 @@ pub(crate) fn library_title(app: &SolveApp) -> String {
     } else {
         stage_title(stage)
     };
-    app.tr(key).to_string()
+    app.tr_by_id(key).to_string()
 }
 
 pub(crate) fn library_mode(app: &SolveApp) -> Option<usize> {
@@ -592,8 +695,8 @@ fn light_panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     let top = ui.cursor().top();
     let mut view = std::mem::take(&mut app.render_workspace.view.library);
     let previous = view.light_scope;
-    let labels: Vec<_> = LIGHT_SCOPES.iter().map(|(_, key)| app.tr(key)).collect();
-    ui_kit::choice_row(ui, app.tr("render.stage_panels.scope"), "render_light_scope", &mut view.light_scope, &labels);
+    let labels: Vec<_> = LIGHT_SCOPES.iter().map(|(_, key)| app.tr_by_id(key)).collect();
+    ui_kit::choice_row(ui, tr!(app, "render.stage_panels.scope"), "render_light_scope", &mut view.light_scope, &labels);
     let compatible = match view.light_scope {
         0 => view.kind == "native_scenes",
         1 => view.kind == "rigs",
@@ -612,17 +715,17 @@ fn light_panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if view.light_scope == 4 {
         ui.add_enabled_ui(false, |ui| {
-            ui_kit::search_field(ui, ui.scope_id().with("render_mine_search"), &mut view.query, app.tr("render.stage_panels.search_studios"));
-            ui_kit::button(ui, app.tr("render.stage_panels.apply"), ui_kit::Button::Normal);
+            ui_kit::search_field(ui, ui.scope_id().with("render_mine_search"), &mut view.query, tr!(app, "render.stage_panels.search_studios"));
+            ui_kit::button(ui, tr!(app, "render.stage_panels.apply"), ui_kit::Button::Normal);
         });
-        ui_kit::text(ui, app.tr("render.stage_panels.mine_pending"), ui_kit::Text::Note("render:mine:reason"));
+        ui_kit::text(ui, tr!(app, "render.stage_panels.mine_pending"), ui_kit::Text::Note("render:mine:reason"));
         crate::panel_runtime::report_content_extent(ui, top, ui.cursor().top() - top, false);
         restore_view(app, view);
         return;
     }
     catalog_search(app, ui, &mut view, "render.stage_panels.search_studios");
     let reason =
-        if view.light_scope == 3 { Some(app.tr("render.library_specification_only").to_string()) } else { selected_light_reason(app, &view) };
+        if view.light_scope == 3 { Some(tr!(app, "render.library_specification_only").to_string()) } else { selected_light_reason(app, &view) };
     let layout = ui_kit::CatalogLayout::new(ui, "render:light:catalog", 0);
     let body_top = ui.cursor().top();
     let body_height = layout.body(ui, |ui| {
@@ -661,7 +764,13 @@ fn light_panel(app: &mut SolveApp, ui: &mut egui::Ui) {
         if let Some(reason) = &reason {
             ui_kit::text(ui, reason, ui_kit::Text::Note("render:light:reason"));
         }
-        let apply = ui_kit::button(ui, app.tr("render.stage_panels.apply"), ui_kit::Button::Enabled(view.selected.is_some() && reason.is_none()));
+        if view.kind == "hdr"
+            && view.details.as_ref().is_some_and(|d| d["projection"]["status"] != "blocked")
+            && let Some(id) = view.selected.clone()
+        {
+            source_preview(app, ui, &mut view, &id);
+        }
+        let apply = ui_kit::button(ui, tr!(app, "render.stage_panels.apply"), ui_kit::Button::Enabled(view.selected.is_some() && reason.is_none()));
         crate::scenario::publish_target("render:light:review", apply.rect);
         if apply.clicked()
             && let Some(id) = view.selected.clone()
@@ -669,7 +778,7 @@ fn light_panel(app: &mut SolveApp, ui: &mut egui::Ui) {
         {
             app.set_status(error, true);
         }
-        ui_kit::catalog_footer_with_tip(ui, app.tr("render.stage_layout.studio_note"), app.tr("render.stage_panels.studio_note"));
+        ui_kit::catalog_footer_with_tip(ui, tr!(app, "render.stage_layout.studio_note"), tr!(app, "render.stage_panels.studio_note"));
     });
     restore_view(app, view);
 }
@@ -687,7 +796,7 @@ fn catalog_footer(layout: &ui_kit::CatalogLayout, ui: &mut egui::Ui, body_top: f
 }
 
 fn catalog_search(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, hint: &str) {
-    let search = ui_kit::search_field(ui, ui.scope_id().with("render_stage_catalog_search"), &mut view.query, app.tr(hint));
+    let search = ui_kit::search_field(ui, ui.scope_id().with("render_stage_catalog_search"), &mut view.query, app.tr_by_id(hint));
     crate::panel_runtime::register_content_focus(ui.ctx(), &search);
     crate::scenario::publish_target("render:library-search", search.rect);
     let end = view.query.char_indices().nth(128).map_or(view.query.len(), |(at, _)| at);
@@ -696,23 +805,16 @@ fn catalog_search(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, hint: 
         view.offset = 0;
         view.loaded = false;
     }
-    let changed =
-        view.revision != Some(app.session.revision) || view.document.as_ref().is_none_or(|doc| !Weak::ptr_eq(doc, &Arc::downgrade(&app.session.doc)));
-    if (!view.loaded || changed)
-        && let Err(error) = refresh(app, view)
-    {
-        view.loaded = true;
-        app.set_status(error, true);
-    }
+    refresh_if_needed(app, view);
 }
 fn catalog_pages(app: &SolveApp, ui: &mut egui::Ui, view: &mut View) {
     if view.offset > 0 || view.next.is_some() {
         ui.horizontal(|ui| {
-            if ui_kit::button(ui, app.tr("render.library_previous"), ui_kit::Button::Enabled(view.offset > 0)).clicked() {
+            if ui_kit::button(ui, tr!(app, "render.library_previous"), ui_kit::Button::Enabled(view.offset > 0)).clicked() {
                 view.offset = view.offset.saturating_sub(48);
                 view.loaded = false;
             }
-            if ui_kit::button(ui, app.tr("render.library_next"), ui_kit::Button::Enabled(view.next.is_some())).clicked() {
+            if ui_kit::button(ui, tr!(app, "render.library_next"), ui_kit::Button::Enabled(view.next.is_some())).clicked() {
                 view.offset = view.next.unwrap_or(view.offset);
                 view.loaded = false;
             }
@@ -726,7 +828,7 @@ fn surface_panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     if ui_kit::segmented(
         ui,
         &mut scope,
-        &[app.tr("render.stage_panels.surfaces"), app.tr("render.stage_panels.references")],
+        &[tr!(app, "render.stage_panels.surfaces"), tr!(app, "render.stage_panels.references")],
         ui_kit::Segments { compact: true, proportional: true, targets: &["render:surfaces", "render:references"], ..Default::default() },
     ) {
         switch_kind(&mut view, if scope == 0 { "surfaces" } else { "physical_profiles" });
@@ -763,11 +865,11 @@ fn surface_panel(app: &mut SolveApp, ui: &mut egui::Ui) {
         if let Some(id) = view.selected.clone() {
             if scope == 0 {
                 ui_kit::divider(ui, "surface:rule");
-                ui_kit::text(ui, app.tr("render.stage_panels.source_note"), ui_kit::Text::Note("surface:note"));
+                ui_kit::text(ui, tr!(app, "render.stage_panels.source_note"), ui_kit::Text::Note("surface:note"));
                 source_preview(app, ui, &mut view, &id);
                 surface_controls(app, ui, &mut view, &id);
                 if let Some(detail) = view.details.clone() {
-                    let title = app.tr("render.library_details").to_string();
+                    let title = tr!(app, "render.library_details").to_string();
                     ui_kit::section(ui, ("surface:inspect", &id), &title, false, |ui| {
                         if let Some(description) = detail["resource"]["description"].as_str() {
                             ui_kit::text(ui, description, ui_kit::Text::Note("surface:description"));
@@ -777,7 +879,7 @@ fn surface_panel(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 ui.hyperlink_to(source["title"].as_str().unwrap_or(url), url);
                             }
                         }
-                        if ui_kit::button(ui, app.tr("render.copy_request"), ui_kit::Button::Normal).clicked() {
+                        if ui_kit::button(ui, tr!(app, "render.copy_request"), ui_kit::Button::Normal).clicked() {
                             ui.ctx().copy_text(serde_json::to_string_pretty(&detail).unwrap_or_default());
                         }
                     });
@@ -791,7 +893,7 @@ fn surface_panel(app: &mut SolveApp, ui: &mut egui::Ui) {
 }
 fn light_reason(app: &SolveApp, _kind: &str) -> Option<String> {
     if app.render_workspace.view.method == ImageMethod::Raster {
-        return Some(app.tr("render.environment_tiles_require_raytrace").into());
+        return Some(tr!(app, "render.environment_tiles_require_raytrace").into());
     }
     patch(app).err()
 }
@@ -814,7 +916,7 @@ fn selected_light_reason(app: &SolveApp, view: &View) -> Option<String> {
             .filter_map(Value::as_f64)
             .fold(0.0, f64::max);
         if maximum > 64.0 {
-            return Some(solidcraft_ui_text::format("render.cpu_studio_radiance_limit", &[("radiance", &maximum.to_string())]));
+            return Some(tr!("render.cpu_studio_radiance_limit", radiance = &maximum.to_string()));
         }
     }
     None
@@ -849,8 +951,8 @@ fn surface_controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id: 
         }
         view.picked_target = picked;
     }
-    let target_row = ui_kit::row(ui, app.tr("render.stage_panels.target"), |ui| {
-        let label = view.target.as_ref().map_or(app.tr("render.material_choose_body"), |target| target.name.as_str());
+    let target_row = ui_kit::row(ui, tr!(app, "render.stage_panels.target"), |ui| {
+        let label = view.target.as_ref().map_or(tr!(app, "render.material_choose_body"), |target| target.name.as_str());
         let label = label.to_string();
         ui_kit::dropdown_menu(ui, "render_surface_target", &label, |ui| {
             for target in &view.targets {
@@ -862,7 +964,7 @@ fn surface_controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id: 
         })
     });
     crate::scenario::publish_target("render:surface:target", target_row.rect);
-    ui_kit::row(ui, app.tr("render.stage_panels.plane"), |ui| {
+    ui_kit::row(ui, tr!(app, "render.stage_panels.plane"), |ui| {
         ui_kit::segmented(
             ui,
             &mut view.mapping_plane,
@@ -870,11 +972,11 @@ fn surface_controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id: 
             ui_kit::Segments { compact: true, targets: &["render:surface:xy", "render:surface:yz", "render:surface:zx"], ..Default::default() },
         );
     });
-    ui_kit::row(ui, app.tr("render.stage_panels.repeat"), |ui| {
+    ui_kit::row(ui, tr!(app, "render.stage_panels.repeat"), |ui| {
         let repeat = ui_kit::number_field(ui, &mut view.mapping_scale, 0.001..=1000.0, 0.01, " ×");
         crate::scenario::publish_target("render:surface:repeat", repeat.rect);
     });
-    ui_kit::row(ui, app.tr("render.stage_panels.grain_angle"), |ui| {
+    ui_kit::row(ui, tr!(app, "render.stage_panels.grain_angle"), |ui| {
         let angle = ui_kit::number_field(ui, &mut view.mapping_angle_deg, -180.0..=180.0, 1.0, "°");
         crate::scenario::publish_target("render:surface:grain-angle", angle.rect);
     });
@@ -888,27 +990,27 @@ fn surface_controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id: 
     let cpu_maps = cpu && cpu_maps_supported(app, view);
     let mut requested = None;
     ui.horizontal(|ui| {
-        if ui_kit::button(ui, app.tr("render.stage_panels.use_uniform"), ui_kit::Button::Enabled(enabled)).clicked() {
+        if ui_kit::button(ui, tr!(app, "render.stage_panels.use_uniform"), ui_kit::Button::Enabled(enabled)).clicked() {
             requested = Some(0);
         }
-        if ui_kit::button(ui, app.tr("render.stage_panels.use_maps"), ui_kit::Button::Enabled(enabled && gpu)).clicked() {
+        if ui_kit::button(ui, tr!(app, "render.stage_panels.use_maps"), ui_kit::Button::Enabled(enabled && gpu)).clicked() {
             requested = Some(1);
         }
     });
     let raytrace = app.render_workspace.view.method != ImageMethod::Raster;
     let save =
-        ui_kit::button(ui, app.tr("render.stage_panels.save_maps"), ui_kit::Button::Enabled(enabled && (gpu || cpu_maps) && patch(app).is_ok()));
+        ui_kit::button(ui, tr!(app, "render.stage_panels.save_maps"), ui_kit::Button::Enabled(enabled && (gpu || cpu_maps) && patch(app).is_ok()));
     crate::scenario::publish_target("render:surface:save-maps", save.rect);
     if save.clicked() {
         requested = Some(2);
     }
     if !raytrace {
-        ui_kit::text(ui, app.tr("render.surface_import.raytrace_required"), ui_kit::Text::Note("surface:gpu:reason"));
+        ui_kit::text(ui, tr!(app, "render.surface_import.raytrace_required"), ui_kit::Text::Note("surface:gpu:reason"));
     } else if cpu {
-        ui_kit::text(ui, app.tr("render.cpu_maps_saved_help"), ui_kit::Text::Note("render.cpu_maps_saved_help"));
+        ui_kit::text(ui, tr!(app, "render.cpu_maps_saved_help"), ui_kit::Text::Note("render.cpu_maps_saved_help"));
     }
     if !supported {
-        ui_kit::text(ui, app.tr("render.library_specification_only"), ui_kit::Text::Note("surface:reference:reason"));
+        ui_kit::text(ui, tr!(app, "render.library_specification_only"), ui_kit::Text::Note("surface:reference:reason"));
     }
     if let (Some(mode), Some(target)) = (requested, view.target.clone()) {
         let result = (|| -> Result<(), String> {
@@ -964,8 +1066,10 @@ fn surface_controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id: 
     }
 }
 
-fn selected_looks(app: &mut SolveApp) -> Vec<Value> {
-    use solidcraft_engine::Sel;
+fn selected_looks<'a>(app: &mut SolveApp, looks: &'a mut DesignLooks) -> &'a [Value] {
+    if looks.selection.as_ref() == Some(&app.session.selection) {
+        return &looks.selected;
+    }
     let targets: Vec<_> = app
         .session
         .selection
@@ -979,13 +1083,27 @@ fn selected_looks(app: &mut SolveApp) -> Vec<Value> {
             _ => None,
         })
         .collect();
-    targets
-        .into_iter()
-        .filter_map(|target| {
-            let chain = app.run("appearance.chain", json!({"target":target})).ok()?;
-            chain["steps"].as_array()?.iter().find(|s| s["step"] == chain["active"]).map(|s| s["look"].clone()).filter(|v| !v.is_null())
-        })
-        .collect()
+    looks.selected.clear();
+    let mut complete = true;
+    for target in targets {
+        if let Ok(chain) = app.run("appearance.chain", json!({"target":target}))
+            && let Some(steps) = chain["steps"].as_array()
+        {
+            if chain.get("active") == Some(&Value::Null) {
+                continue; // An unpainted target is a successful, empty chain.
+            }
+            if let Some(active) = chain["active"].as_str()
+                && let Some(step) = steps.iter().find(|s| s["step"] == active && s["look"].is_object())
+            {
+                looks.selected.push(step["look"].clone());
+                continue;
+            }
+        }
+        complete = false;
+    }
+    // Keep showing the successful targets, but retry a partial result on the next draw.
+    looks.selection = complete.then(|| app.session.selection.clone());
+    &looks.selected
 }
 
 fn category(entry: &Value) -> &'static str {
@@ -1015,20 +1133,13 @@ fn applicable(entry: &Value, selected: &[Value], used: &[Value]) -> bool {
 
 fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
     let mut view = std::mem::take(&mut app.render_workspace.view.library);
-    let document_changed =
-        view.revision != Some(app.session.revision) || view.document.as_ref().is_none_or(|doc| !Weak::ptr_eq(doc, &Arc::downgrade(&app.session.doc)));
-    if (!view.loaded || document_changed)
-        && let Err(error) = refresh(app, &mut view)
-    {
-        view.loaded = true;
-        app.set_status(error, true);
-    }
+    refresh_if_needed(app, &mut view);
     let count = if stage_card && matches!(view.collection, 1 | 2) {
         view.entries.iter().filter(|entry| LOOK_KINDS.contains(&entry["library_kind"].as_str().unwrap_or("appearances"))).count()
     } else {
         view.total
     };
-    let hint = solidcraft_ui_text::format("render.search_appearances", &[("count", &count.to_string())]);
+    let hint = tr!("render.search_appearances", count = &count.to_string());
     let query = if view.collection == 0 { &mut view.query } else { &mut view.collection_query };
     let search = ui_kit::search_field(ui, ui.scope_id().with("render_library_search"), query, &hint);
     crate::panel_runtime::register_content_focus(ui.ctx(), &search);
@@ -1039,9 +1150,9 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
         view.loaded = false;
     }
     let labels = [
-        app.tr("render.library_in_design").to_string(),
-        app.tr("render.browser_library").to_string(),
-        app.tr("render.library_recent").to_string(),
+        tr!(app, "render.library_in_design").to_string(),
+        tr!(app, "render.browser_library").to_string(),
+        tr!(app, "render.library_recent").to_string(),
         "★".to_string(),
     ];
     let mut scope = match view.collection {
@@ -1050,7 +1161,7 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
         2 => 2,
         _ => 3,
     };
-    if ui_kit::segmented(
+    let scope_changed = ui_kit::segmented(
         ui,
         &mut scope,
         &labels.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -1066,19 +1177,15 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
             ],
             ..Default::default()
         },
-    ) {
+    );
+    if scope_changed {
         view.collection = [3, 0, 2, 1].get(scope).copied().unwrap_or(0);
         view.loaded = false;
         view.offset = 0;
         view.category.clear();
     }
-    let document_changed =
-        view.revision != Some(app.session.revision) || view.document.as_ref().is_none_or(|doc| !Weak::ptr_eq(doc, &Arc::downgrade(&app.session.doc)));
-    if (!view.loaded || document_changed)
-        && let Err(error) = refresh(app, &mut view)
-    {
-        view.loaded = true;
-        app.set_status(error, true);
+    if search.changed() || scope_changed {
+        refresh_if_needed(app, &mut view);
     }
     let mut entries: Vec<(String, String, Value)> = view
         .entries
@@ -1108,61 +1215,22 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
                 for (id, label) in
                     [("", "ui.all"), ("metal", "render.category_metal"), ("plastic", "render.category_plastic"), ("paint", "render.category_paint")]
                 {
-                    if ui_kit::choice_chip(ui, &format!("render-library-{id}"), app.tr(label), view.category == id).clicked() {
+                    if ui_kit::choice_chip(ui, &format!("render-library-{id}"), app.tr_by_id(label), view.category == id).clicked() {
                         view.category = id.into();
                     }
                 }
             });
         },
     );
+    let used = view.in_design(app).unwrap_or_default();
+    let selected = selected_looks(app, &mut view.looks);
     let query = if view.collection == 0 { &view.query } else { &view.collection_query };
     entries.retain(|(_, _, entry)| {
         matches_entry(entry, query, "", &view.availability) && (view.category.is_empty() || category(entry) == view.category)
     });
-    let used = app.run("appearance.list", json!({})).ok().and_then(|reply| reply["in_design"].as_array().cloned()).unwrap_or_default();
-    let selected_looks = selected_looks(app);
-    entries.sort_by_key(|(_, _, entry)| !applicable(entry, &selected_looks, &used));
-    let applicable_count = entries.iter().take_while(|(_, _, entry)| applicable(entry, &selected_looks, &used)).count();
-    let tips: Vec<_> = entries
-        .iter()
-        .map(|(_, id, entry)| {
-            let p = preview_parameters(entry);
-            let usage = usage_for(entry, &used).unwrap_or(entry);
-            let users = user_count(usage);
-            let names: Vec<_> = ["bodies", "faces", "components"]
-                .iter()
-                .filter_map(|key| usage[*key].as_array())
-                .flatten()
-                .take(128)
-                .filter_map(|user| user.as_str().or_else(|| user["body"].as_str()))
-                .collect();
-            let scalar = |value: &Value| value.as_f64().map(|n| format!("{n:.2}")).unwrap_or_else(|| "—".into());
-            format!(
-                "{}\n{}\n{}: {} · {}: {}\n{}: {} · {}: {}\n{}: {} {}\n{}",
-                entry["name"].as_str().unwrap_or(id),
-                entry["category"].as_str().or_else(|| entry["family"].as_str()).unwrap_or(app.tr("render.library_in_design")),
-                app.tr("render.library_metallic"),
-                scalar(&p["pbr"]["metallic"]),
-                app.tr("render.library_roughness"),
-                scalar(&p["pbr"]["roughness"]),
-                app.tr("render.library_ior"),
-                scalar(&p["pbr"]["dielectric_ior"]),
-                app.tr("render.library_opacity"),
-                scalar(&p["opacity"]),
-                app.tr("render.library_users"),
-                users,
-                names.join(", "),
-                availability_label(
-                    app,
-                    entry.pointer("/projection/status").and_then(Value::as_str).or(Some(if entry["available"] == false {
-                        "blocked"
-                    } else {
-                        "native_appearance"
-                    }))
-                )
-            )
-        })
-        .collect();
+    entries.sort_by_key(|(_, _, entry)| !applicable(entry, selected, &used));
+    let applicable_count = entries.iter().take_while(|(_, _, entry)| applicable(entry, selected, &used)).count();
+    let tips: Vec<_> = entries.iter().map(|(_, id, entry)| library_tip(app, id, entry, &used)).collect();
     let identities: Vec<_> = entries.iter().map(|(_, id, _)| format!("render:library:{id}")).collect();
     let layout = ui_kit::CatalogLayout::new(ui, "render:library:catalog", 0);
     let mut selected = None;
@@ -1173,7 +1241,7 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
         .push_id((&view.kind, view.collection), |ui| {
             layout.body(ui, |ui| {
                 if entries.is_empty() {
-                    ui_kit::text(ui, app.tr("render.library_empty"), ui_kit::Text::Note("render.library_empty"));
+                    ui_kit::text(ui, tr!(app, "render.library_empty"), ui_kit::Text::Note("render.library_empty"));
                 }
                 if view.layout == 0 {
                     let tiles: Vec<_> = entries
@@ -1191,12 +1259,12 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
                         })
                         .collect();
                     if applicable_count > 0 {
-                        ui_kit::text(ui, app.tr("render.library_applicable"), ui_kit::Text::Inline);
+                        ui_kit::text(ui, tr!(app, "render.library_applicable"), ui_kit::Text::Inline);
                         (selected, dragged) = ui_kit::sphere_grid_drag(ui, tiles.get(..applicable_count).unwrap_or_default());
                     }
                     if applicable_count < tiles.len() {
                         if applicable_count > 0 {
-                            ui_kit::text(ui, app.tr("render.library_other"), ui_kit::Text::Inline);
+                            ui_kit::text(ui, tr!(app, "render.library_other"), ui_kit::Text::Inline);
                         }
                         let (other, other_drag) = ui_kit::sphere_grid_drag(ui, tiles.get(applicable_count..).unwrap_or_default());
                         selected = selected.or(other.map(|i| i + applicable_count));
@@ -1205,9 +1273,9 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
                 } else {
                     for (index, ((kind, id, entry), tip)) in entries.iter().zip(&tips).enumerate() {
                         if index == 0 && applicable_count > 0 {
-                            ui_kit::text(ui, app.tr("render.library_applicable"), ui_kit::Text::Inline);
+                            ui_kit::text(ui, tr!(app, "render.library_applicable"), ui_kit::Text::Inline);
                         } else if index == applicable_count && applicable_count > 0 {
-                            ui_kit::text(ui, app.tr("render.library_other"), ui_kit::Text::Inline);
+                            ui_kit::text(ui, tr!(app, "render.library_other"), ui_kit::Text::Inline);
                         }
                         let mut item = ui_kit::MenuItem::new(id, entry["name"].as_str().unwrap_or(id), "appearance");
                         item.highlighted = view.kind == *kind && view.selected.as_ref() == Some(id);
@@ -1216,7 +1284,7 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
                             query,
                             &format!(
                                 "{} / {}",
-                                if kind == "appearances" { entry["category"].as_str().unwrap_or(app.tr("render.library_in_design")) } else { id },
+                                if kind == "appearances" { entry["category"].as_str().unwrap_or(tr!(app, "render.library_in_design")) } else { id },
                                 short_availability(app, entry.pointer("/projection/status").and_then(Value::as_str))
                             ),
                             None,
@@ -1233,10 +1301,10 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
         .inner;
     catalog_footer(&layout, ui, body_top, body_height, |ui| {
         if !stage_card {
-            let menu = ui_kit::dropdown_menu(ui, "render_library_filters", app.tr("render.library_filters"), |ui| {
+            let menu = ui_kit::dropdown_menu(ui, "render_library_filters", tr!(app, "render.library_filters"), |ui| {
                 if view.collection == 0 {
                     for &(kind, key) in KINDS {
-                        let r = ui_kit::list_picker(ui, kind, app.tr(key), view.kind == kind);
+                        let r = ui_kit::list_picker(ui, kind, app.tr_by_id(key), view.kind == kind);
                         crate::scenario::publish_target(&format!("render:library-kind:{kind}"), r.rect);
                         if r.clicked() {
                             switch_kind(&mut view, kind);
@@ -1251,7 +1319,7 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
                     ("specification", "render.library_specs"),
                     ("blocked", "render.library_blocked"),
                 ] {
-                    if ui_kit::list_picker(ui, id, app.tr(key), view.availability == id).clicked() {
+                    if ui_kit::list_picker(ui, id, app.tr_by_id(key), view.availability == id).clicked() {
                         view.availability = id.into();
                         view.offset = 0;
                         view.loaded = false;
@@ -1262,11 +1330,11 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
             crate::scenario::publish_target("render:library-category", menu.rect);
             if view.collection == 0 && view.kind != "appearances" {
                 ui.horizontal(|ui| {
-                    if ui_kit::button(ui, app.tr("render.library_previous"), ui_kit::Button::Enabled(view.offset > 0)).clicked() {
+                    if ui_kit::button(ui, tr!(app, "render.library_previous"), ui_kit::Button::Enabled(view.offset > 0)).clicked() {
                         view.offset = view.offset.saturating_sub(48);
                         view.loaded = false;
                     }
-                    if ui_kit::button(ui, app.tr("render.library_next"), ui_kit::Button::Enabled(view.next.is_some())).clicked() {
+                    if ui_kit::button(ui, tr!(app, "render.library_next"), ui_kit::Button::Enabled(view.next.is_some())).clicked() {
                         view.offset = view.next.unwrap_or(view.offset);
                         view.loaded = false;
                     }
@@ -1281,7 +1349,7 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
                     }
                     if kind == "appearances" {
                         if entry["available"] == false {
-                            return Err(app.tr("render.library_blocked").to_string());
+                            return Err(tr!(app, "render.library_blocked").to_string());
                         }
                         let params = if let Some(id) = entry["id"].as_str() { json!({"appearance":id}) } else { preview_parameters(entry) };
                         return super::assign::tile(app, params, drag);
@@ -1310,7 +1378,7 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
                             );
                         }
                         if app.session.has_selection() {
-                            return Err(app.tr("render.material_choose_body").to_string());
+                            return Err(tr!(app, "render.material_choose_body").to_string());
                         }
                     }
                     Ok(())
@@ -1321,12 +1389,12 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
             }
         }
         if stage_card {
-            ui_kit::catalog_footer_with_tip(ui, app.tr("render.stage_layout.appearance_note"), app.tr("render.assign_help"));
+            ui_kit::catalog_footer_with_tip(ui, tr!(app, "render.stage_layout.appearance_note"), tr!(app, "render.assign_help"));
             if view.kind == "materials" {
-                ui_kit::text(ui, app.tr("render.library_specification_only"), ui_kit::Text::Note("appearance:reference:reason"));
+                ui_kit::text(ui, tr!(app, "render.library_specification_only"), ui_kit::Text::Note("appearance:reference:reason"));
             }
         } else {
-            ui_kit::text(ui, app.tr("render.library_inspect_only"), ui_kit::Text::Note("render.library_inspect_only"));
+            ui_kit::text(ui, tr!(app, "render.library_inspect_only"), ui_kit::Text::Note("render.library_inspect_only"));
         }
     });
     restore_view(app, view);
@@ -1343,7 +1411,7 @@ pub(super) fn inspect_kinds(app: &mut SolveApp, ui: &mut egui::Ui, kinds: &[&str
     {
         inspect(app, ui);
     } else {
-        ui_kit::text(ui, app.tr("render.library_select_hint"), ui_kit::Text::Note("render.library_select_hint"));
+        ui_kit::text(ui, tr!(app, "render.library_select_hint"), ui_kit::Text::Note("render.library_select_hint"));
     }
 }
 
@@ -1377,7 +1445,7 @@ pub(super) fn inspect(app: &mut SolveApp, ui: &mut egui::Ui) {
         let favorite = app.preferences.render_library_favorites.contains(&key);
         if ui_kit::button(
             ui,
-            app.tr(if favorite { "render.library_unfavorite" } else { "render.library_favorite" }),
+            if favorite { tr!(app, "render.library_unfavorite") } else { tr!(app, "render.library_favorite") },
             ui_kit::Button::Enabled(favorite || app.preferences.render_library_favorites.len() < 256),
         )
         .clicked()
@@ -1390,7 +1458,7 @@ pub(super) fn inspect(app: &mut SolveApp, ui: &mut egui::Ui) {
             view.loaded = false;
         }
         if let Some(detail) = &view.details {
-            ui.small(format!("{}: {}", app.tr("render.library_status"), availability_label(app, detail["projection"]["status"].as_str())));
+            ui.small(format!("{}: {}", tr!(app, "render.library_status"), availability_label(app, detail["projection"]["status"].as_str())));
             if let Some(description) = detail["resource"]["description"].as_str() {
                 ui.label(description);
             }
@@ -1399,25 +1467,21 @@ pub(super) fn inspect(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
             if let Some(omitted) = detail["projection"]["omitted"].as_array() {
                 for item in omitted {
-                    ui.small(format!(
-                        "{}: {}",
-                        app.tr("render.library_omitted"),
-                        item.as_str().unwrap_or(solidcraft_ui_text::tr("render.property_unknown"))
-                    ));
+                    ui.small(format!("{}: {}", tr!(app, "render.library_omitted"), item.as_str().unwrap_or(tr!("render.property_unknown"))));
                 }
             }
         }
-        if view.kind == "surfaces" {
+        if matches!(view.kind.as_str(), "surfaces" | "hdr") {
             source_preview(app, ui, &mut view, &id);
         }
         if !native_composition {
             resource_controls(app, ui, &mut view, &id);
         }
         if let Some(detail) = &view.details {
-            let title = app.tr("render.library_details").to_string();
+            let title = tr!(app, "render.library_details").to_string();
             ui_kit::section(ui, ("render_library_detail", &id), &title, false, |ui| {
                 let text = serde_json::to_string_pretty(detail).unwrap_or_default();
-                if ui_kit::button(ui, app.tr("render.copy_request"), ui_kit::Button::Normal).clicked() {
+                if ui_kit::button(ui, tr!(app, "render.copy_request"), ui_kit::Button::Normal).clicked() {
                     ui.ctx().copy_text(text.clone());
                 }
                 egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
@@ -1426,17 +1490,18 @@ pub(super) fn inspect(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
         }
     } else {
-        ui_kit::text(ui, app.tr("render.library_select_hint"), ui_kit::Text::Note("render.library_select_hint"));
+        ui_kit::text(ui, tr!(app, "render.library_select_hint"), ui_kit::Text::Note("render.library_select_hint"));
     }
     restore_view(app, view);
 }
 fn source_preview(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id: &str) {
     if view.preview.as_ref().is_none_or(|preview| preview.id != id) && view.preview_error.is_none() {
+        view.preview = None;
         let result = (|| -> Result<SourcePreview, String> {
             let reply = app.run("render.library.preview", json!({"id":id}))?;
             let bytes: Vec<u8> = serde_json::from_value(reply["bytes"].clone()).map_err(|e| e.to_string())?;
             if bytes.len() > 2 * 1024 * 1024 {
-                return Err(solidcraft_ui_text::tr("render.error_source_preview").into());
+                return Err(tr!("render.error_source_preview").into());
             }
             let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
             let mut limits = image::Limits::default();
@@ -1459,7 +1524,8 @@ fn source_preview(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id: &s
         }
     }
     if let Some(preview) = &view.preview {
-        ui.add(egui::Image::new(&preview.texture).max_size(egui::vec2(ui.available_width(), 64.0)).shrink_to_fit());
+        let height = if view.kind == "hdr" { 128.0 } else { 64.0 };
+        ui.add(egui::Image::new(&preview.texture).max_size(egui::vec2(ui.available_width(), height)).shrink_to_fit());
     }
     if let Some(error) = &view.preview_error {
         ui.small(error);
@@ -1469,7 +1535,7 @@ fn source_preview(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id: &s
 pub(super) fn controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     stage_controls(app, ui);
     saved_surface_controls(app, ui);
-    let title = app.tr("render.library_title").to_string();
+    let title = tr!(app, "render.library_title").to_string();
     ui_kit::section(ui, "render_resource_library", &title, false, |ui| {
         browse_contents(app, ui, false);
         inspect(app, ui);
@@ -1484,9 +1550,9 @@ fn resource_controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id:
     }
     let mut linked_profile = None;
     if let Some(specifications) = detail["physical_references"]["specifications"].as_array() {
-        let title = app.tr("render.physical_associations").to_string();
+        let title = tr!(app, "render.physical_associations").to_string();
         ui_kit::section(ui, ("physical_associations", id), &title, false, |ui| {
-            ui_kit::text(ui, app.tr("render.physical_separate"), ui_kit::Text::Note("render.physical_separate"));
+            ui_kit::text(ui, tr!(app, "render.physical_separate"), ui_kit::Text::Note("render.physical_separate"));
             for spec in specifications {
                 ui.label(format!("{}: {}", spec["catalog_id"].as_str().unwrap_or(""), spec["physical_role"].as_str().unwrap_or("")));
                 ui.small(spec["reason"].as_str().unwrap_or(""));
@@ -1498,7 +1564,7 @@ fn resource_controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id:
             }
             if let Some(profiles) = detail["physical_references"]["candidate_profiles"].as_array() {
                 if profiles.is_empty() {
-                    ui_kit::text(ui, app.tr("render.physical_unknown"), ui_kit::Text::Note("render.physical_unknown"));
+                    ui_kit::text(ui, tr!(app, "render.physical_unknown"), ui_kit::Text::Note("render.physical_unknown"));
                 }
                 for profile in profiles {
                     let profile_id = profile["id"].as_str().unwrap_or("");
@@ -1518,14 +1584,14 @@ fn resource_controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id:
         return;
     }
     if view.kind != "appearances" {
-        ui_kit::text(ui, app.tr("render.library_authored_help"), ui_kit::Text::Note("render.library_authored_help"));
+        ui_kit::text(ui, tr!(app, "render.library_authored_help"), ui_kit::Text::Note("render.library_authored_help"));
     }
     match view.kind.as_str() {
         "appearances" => {
             target_controls(app, ui, view);
             if ui_kit::button(
                 ui,
-                app.tr("render.library_apply_appearance"),
+                tr!(app, "render.library_apply_appearance"),
                 ui_kit::Button::Enabled(current_target(app, view) && source["available"] != false),
             )
             .clicked()
@@ -1540,7 +1606,7 @@ fn resource_controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id:
                     Ok(_) => {
                         view.target_revision = None;
                         view.loaded = false;
-                        app.set_status(app.tr("render.library_applied").to_string(), false);
+                        app.set_status(tr!(app, "render.library_applied").to_string(), false);
                     }
                     Err(error) => app.set_status(error, true),
                 }
@@ -1555,21 +1621,21 @@ fn resource_controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id:
             if let Some(reason) = &reason {
                 ui_kit::text(ui, reason, ui_kit::Text::Note("render:light:reason"));
             }
-            if ui_kit::button(ui, app.tr("render.stage_panels.apply"), ui_kit::Button::Enabled(reason.is_none())).clicked()
+            if ui_kit::button(ui, tr!(app, "render.stage_panels.apply"), ui_kit::Button::Enabled(reason.is_none())).clicked()
                 && let Err(error) = review::light(app, view, id)
             {
                 app.set_status(error, true);
             }
         }
         _ => {
-            ui.colored_label(Tokens::get().warning, app.tr("render.library_specification_only"));
+            ui.colored_label(Tokens::get().warning, tr!(app, "render.library_specification_only"));
         }
     }
 }
 
 #[cfg(test)]
 pub(super) fn saved_surface_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let title = app.tr("render.saved_surfaces").to_string();
+    let title = tr!(app, "render.saved_surfaces").to_string();
     ui_kit::section(ui, "render_saved_surfaces", &title, false, |ui| saved_surface_content(app, ui, None));
 }
 
@@ -1589,20 +1655,20 @@ fn saved_surface_content(app: &mut SolveApp, ui: &mut egui::Ui, target: Option<&
         return;
     }
     {
-        ui_kit::text(ui, app.tr("render.saved_surfaces_help"), ui_kit::Text::Note("render.saved_surfaces_help"));
+        ui_kit::text(ui, tr!(app, "render.saved_surfaces_help"), ui_kit::Text::Note("render.saved_surfaces_help"));
         if !app.render_workspace.view.materials.bindings.is_empty() {
-            ui_kit::text(ui, app.tr("render.saved_maps_runtime_conflict"), ui_kit::Text::Note("render.saved_maps_runtime_conflict"));
+            ui_kit::text(ui, tr!(app, "render.saved_maps_runtime_conflict"), ui_kit::Text::Note("render.saved_maps_runtime_conflict"));
         }
         for (index, binding) in bindings.iter().enumerate().filter(|(_, b)| target.is_none_or(|t| t == &b.target)) {
             let source = match &binding.source {
                 solidcraft_engine::doc::render_surface::SurfaceSource::Builtin(source) => source.id.as_str(),
-                solidcraft_engine::doc::render_surface::SurfaceSource::Embedded(_) => app.tr("render.surface_import.embedded"),
+                solidcraft_engine::doc::render_surface::SurfaceSource::Embedded(_) => tr!(app, "render.surface_import.embedded"),
             };
             ui.label(format!("{} - {} ({}): {:?}", source, binding.target.definition, binding.target.feature, binding.target.occurrence_path));
-            if ui_kit::button(ui, app.tr("render.inspector_replace"), ui_kit::Button::Normal).clicked() {
+            if ui_kit::button(ui, tr!(app, "render.inspector_replace"), ui_kit::Button::Normal).clicked() {
                 open_category(app, "surfaces");
             }
-            let response = ui_kit::button(ui, app.tr("render.saved_surface_remove"), ui_kit::Button::Normal);
+            let response = ui_kit::button(ui, tr!(app, "render.saved_surface_remove"), ui_kit::Button::Normal);
             crate::scenario::publish_handle(&format!("render:saved-surface-remove:{index}"), response.rect.center());
             if response.clicked() {
                 let name = app.render_workspace.view.name.clone();
@@ -1619,19 +1685,19 @@ fn saved_surface_content(app: &mut SolveApp, ui: &mut egui::Ui, target: Option<&
 
 #[cfg(test)]
 pub(super) fn stage_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let title = app.tr("render.passive_stage").to_string();
+    let title = tr!(app, "render.passive_stage").to_string();
     ui_kit::section(ui, "render_passive_stage", &title, false, |ui| stage_content(app, ui));
 }
 #[cfg(test)]
 pub(super) fn stage_content(app: &mut SolveApp, ui: &mut egui::Ui) {
-    ui_kit::text(ui, app.tr("render.passive_stage_help"), ui_kit::Text::Note("render.passive_stage_help"));
+    ui_kit::text(ui, tr!(app, "render.passive_stage_help"), ui_kit::Text::Note("render.passive_stage_help"));
     let stage = &app.render_workspace.view.draft.stage;
-    ui.label(format!("{}: {}", app.tr("render.stage_panel_count"), stage.len()));
+    ui.label(format!("{}: {}", tr!(app, "render.stage_panel_count"), stage.len()));
     let empty = stage.is_empty();
     let candidate = patch(app);
     if ui_kit::button(
         ui,
-        app.tr("render.add_ground"),
+        tr!(app, "render.add_ground"),
         ui_kit::Button::Enabled(empty && candidate.is_ok() && app.render_workspace.view.method != ImageMethod::Raster),
     )
     .clicked()
@@ -1640,7 +1706,7 @@ pub(super) fn stage_content(app: &mut SolveApp, ui: &mut egui::Ui) {
         let name = app.render_workspace.view.name.clone();
         review::command(app, "render.stage.ground", json!({"name":name,"set":set,"replace_stage":true}));
     }
-    let clear = ui_kit::button(ui, app.tr("render.clear_stage"), ui_kit::Button::Enabled(!empty && patch(app).is_ok()));
+    let clear = ui_kit::button(ui, tr!(app, "render.clear_stage"), ui_kit::Button::Enabled(!empty && patch(app).is_ok()));
     crate::scenario::publish_target("render:stage-clear", clear.rect);
     if clear.clicked() {
         let name = app.render_workspace.view.name.clone();
@@ -1652,31 +1718,29 @@ pub(super) fn stage_content(app: &mut SolveApp, ui: &mut egui::Ui) {
 }
 
 fn physical_controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id: &str, detail: &Value) {
-    ui_kit::text(ui, app.tr("render.physical_separate"), ui_kit::Text::Note("render.physical_separate"));
+    ui_kit::text(ui, tr!(app, "render.physical_separate"), ui_kit::Text::Note("render.physical_separate"));
     let resource = &detail["resource"];
     ui.strong(resource["designation"].as_str().unwrap_or(id));
     ui.small(resource["reference_state"].as_str().unwrap_or(""));
     if let Some(properties) = resource["properties"].as_array() {
         for (index, property) in properties.iter().enumerate() {
-            let name = property["quantity"].as_str().unwrap_or(solidcraft_ui_text::tr("render.property_fallback"));
+            let name = property["quantity"].as_str().unwrap_or(tr!("render.property_fallback"));
             let title = format!("{}: {} {}", name, property["value"], property["unit"].as_str().unwrap_or(""));
             ui_kit::section(ui, ("physical_property", id, index), &title, false, |ui| {
-                ui.small(solidcraft_ui_text::format(
+                ui.small(tr!(
                     "render.property_source",
-                    &[("id", property["source_id"].as_str().unwrap_or("")), ("locator", property["source_locator"].as_str().unwrap_or(""))],
+                    id = property["source_id"].as_str().unwrap_or(""),
+                    locator = property["source_locator"].as_str().unwrap_or("")
                 ));
-                ui.small(solidcraft_ui_text::format(
-                    "render.property_qualifier",
-                    &[("value", property["qualifier"].as_str().unwrap_or(solidcraft_ui_text::tr("render.property_unknown")))],
-                ));
-                ui.small(solidcraft_ui_text::format("render.property_conditions", &[("value", &property["conditions"].to_string())]));
-                ui.small(solidcraft_ui_text::format("render.property_uncertainty", &[("value", &property["uncertainty"].to_string())]));
+                ui.small(tr!("render.property_qualifier", value = property["qualifier"].as_str().unwrap_or(tr!("render.property_unknown"))));
+                ui.small(tr!("render.property_conditions", value = &property["conditions"].to_string()));
+                ui.small(tr!("render.property_uncertainty", value = &property["uncertainty"].to_string()));
                 ui.small(property["note"].as_str().unwrap_or(""));
             });
         }
     }
     if let Some(omissions) = detail["native_projection"]["not_projected"].as_array() {
-        let title = app.tr("render.physical_omissions").to_string();
+        let title = tr!(app, "render.physical_omissions").to_string();
         ui_kit::section(ui, ("physical_omissions", id), &title, false, |ui| {
             for item in omissions {
                 ui.small(format!("{}: {}", item["quantity"].as_str().unwrap_or(""), item["reason"].as_str().unwrap_or("")));
@@ -1690,10 +1754,10 @@ fn physical_controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id:
             }
         }
     }
-    ui.label(app.tr("render.physical_material_name"));
+    ui.label(tr!(app, "render.physical_material_name"));
     let name = ui_kit::bounded_cell_editor(ui, ui.scope_id().with("physical_reference_name"), &mut view.physical_name, "", false, 128);
     crate::panel_runtime::register_content_focus(ui.ctx(), &name);
-    if ui_kit::button(ui, app.tr("render.stage_panels.prepare_plan"), ui_kit::Button::Normal).clicked() {
+    if ui_kit::button(ui, tr!(app, "render.stage_panels.prepare_plan"), ui_kit::Button::Normal).clicked() {
         let result =
             app.run("render.library.physical.prepare", json!({"id":id,"name":view.physical_name,"acknowledge_reference":true})).and_then(|plan| {
                 review::open(app, "physical", resource["designation"].as_str().unwrap_or(id).into(), plan.clone(), review::Apply::Physical(plan))
@@ -1705,7 +1769,7 @@ fn physical_controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id:
 }
 
 fn short_availability<'a>(app: &'a SolveApp, status: Option<&str>) -> &'a str {
-    app.tr(match status {
+    app.tr_by_id(match status {
         Some("native_appearance") => "render.library_appearance_available",
         Some("native_composition") => "render.library_short_native",
         Some("implemented_pending_batch_validation") => "render.library_short_projection",
@@ -1716,7 +1780,7 @@ fn short_availability<'a>(app: &'a SolveApp, status: Option<&str>) -> &'a str {
 }
 
 fn tile_badge<'a>(app: &'a SolveApp, entry: &Value) -> &'a str {
-    app.tr(match entry.pointer("/projection/status").and_then(Value::as_str) {
+    app.tr_by_id(match entry.pointer("/projection/status").and_then(Value::as_str) {
         Some("native_appearance" | "native_composition") => "render.stage_panels.badge_native",
         Some("implemented_pending_batch_validation") => "render.stage_panels.badge_projection",
         Some("blocked") => "render.stage_panels.badge_blocked",
@@ -1727,7 +1791,7 @@ fn tile_badge<'a>(app: &'a SolveApp, entry: &Value) -> &'a str {
 }
 
 fn availability_label<'a>(app: &'a SolveApp, status: Option<&str>) -> &'a str {
-    app.tr(match status {
+    app.tr_by_id(match status {
         Some("native_appearance") => "render.library_appearance_available",
         Some("native_composition") => "render.availability_native",
         Some("implemented_pending_batch_validation") => "render.availability_projection",
@@ -2015,7 +2079,7 @@ mod studio_browser_tests {
         h.app.run("select.set", json!({"items":[solidcraft_engine::Sel::Body{name:"Sample".into()}]})).unwrap();
         let camera = solidcraft_viewport::Camera {
             distance: 73.0,
-            target: solidcore_record::Vec3::new(10.0, 7.5, 5.0),
+            target: cad_values::Vec3::new(10.0, 7.5, 5.0),
             yaw: 0.3,
             pitch: -0.2,
             ..Default::default()
@@ -2273,8 +2337,7 @@ mod studio_browser_tests {
             let available = host.descriptor_for(Integrator::Raytrace).is_ok();
             h.app.session.set_render_job_host(Some(host.clone())).unwrap();
             h.app.run("solid.box", json!({"length":20,"width":15,"height":10,"body_name":"Sample"})).unwrap();
-            let saved_camera =
-                solidcraft_viewport::Camera { distance: 60.0, target: solidcore_record::Vec3::new(10.0, 7.5, 5.0), ..Default::default() };
+            let saved_camera = solidcraft_viewport::Camera { distance: 60.0, target: cad_values::Vec3::new(10.0, 7.5, 5.0), ..Default::default() };
             h.app.run("render.settings.set",json!({"name":"Studio","set":{"width":8,"height":8,"camera":saved_camera,"job":{"method":"cpu_raytrace","options":{"progressive":{"samples_per_pixel":2,"seed":47},"area_samples":4,"seed":731,"output":{"linear_exr":true}}}}})).unwrap();
             super::super::enter(&mut h.app, true).unwrap();
             h.app.render_workspace.view.live_paused = true;
@@ -2599,7 +2662,7 @@ mod studio_browser_tests {
             assert!(
                 controls.iter().any(|control| {
                     matches!(&control.target, HostControlTarget::Pointer(HostPointerTarget::Header { instance }) if *instance == library.instance)
-                        && control.accessible_name == h.app.tr(key)
+                        && control.accessible_name == h.app.tr_by_id(key)
                 }),
                 "missing library title for {stage}"
             );
@@ -2608,22 +2671,129 @@ mod studio_browser_tests {
     }
 
     #[test]
+    fn appearance_library_redraws_only_query_changed_looks() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Sample"})).unwrap();
+        h.app.run("appearance.assign", json!({"bodies":["Sample"],"appearance":"ABS - Red"})).unwrap();
+        super::super::enter(&mut h.app, true).unwrap();
+        h.app.run("select.set", json!({"items":[{"type":"body","name":"Sample"}]})).unwrap();
+        h.frames(4);
+        assert!(h.app.render_workspace.view.library.loaded);
+
+        // Count the panel's commands as they would appear in a user's issue report.
+        let queries =
+            |h: &Harness| ["appearance.list", "appearance.chain"].map(|id| h.app.issue_report.steps.iter().filter(|s| s["command"] == id).count());
+        let rect = crate::scenario::rect_of("render:product:frame").unwrap();
+        let at = crate::viewport::projection(&h.app, rect).to_screen(Vec3::new(5.0, 5.0, 5.0)).unwrap();
+        h.app.issue_report.steps.clear();
+        // Run this test in isolation with SOLIDCRAFT_PROFILE=1 to also count the Inspector
+        // and hover tooltip's direct engine calls. The process-wide counts are not assertions.
+        let mark = solidcraft_engine::timing::profile_from_env().then(solidcraft_engine::profile::mark);
+        h.frames(4);
+        for dx in [0.0, 1.0, 2.0, 3.0] {
+            h.frame_with(vec![egui::Event::PointerMoved(at + egui::vec2(dx, 0.0))]);
+        }
+        if let Some(mark) = mark {
+            let report = mark.report();
+            let counts = ["appearance.list", "appearance.chain", "appearance.pick_up"]
+                .map(|id| report.rows.iter().find(|r| r.category == "command" && r.name == id).map_or(0, |r| r.count));
+            eprintln!("eight frames, engine calls [list, chain, pick_up]: {counts:?}; panel steps: {:?}", queries(&h));
+        }
+        assert_eq!(queries(&h), [0, 0], "four idle and four hover frames with one body selected");
+        let Some(crate::viewport::Hit::Face { body, index, point }) = h.app.viewport.hover.clone() else { panic!("expected a model face") };
+        assert_eq!(body, "Sample");
+
+        let redraws = |h: &mut Harness| {
+            h.app.issue_report.steps.clear();
+            h.frames(2);
+            queries(h)
+        };
+        h.app.issue_report.steps.clear();
+        h.step(&json!({"click":{"handle":"render:library-scope:in-design"}})).unwrap();
+        h.frames(2);
+        assert_eq!(queries(&h), [0, 0], "the In Design page reuses the tile usage");
+        let looks = |h: &Harness| h.app.render_workspace.view.library.entries.iter().map(|e| (e["name"].clone(), user_count(e))).collect::<Vec<_>>();
+        assert_eq!(looks(&h), [(json!("ABS - Red"), 1)]);
+        h.app.run("select.set", json!({"items":[Sel::Face { body, index, point }]})).unwrap();
+        assert_eq!(redraws(&mut h), [0, 1], "replacing one body by one face changes the selection, not the design");
+        h.app.run("select.clear", json!({})).unwrap();
+        assert_eq!(redraws(&mut h), [0, 0], "clearing the selection changes no design look");
+        h.app.run("select.set", json!({"items":[{"type":"body","name":"Sample"}]})).unwrap();
+        assert_eq!(redraws(&mut h), [0, 1], "only the newly selected body's chain is needed");
+
+        h.app.run("appearance.assign", json!({"bodies":["Sample"],"appearance":"ABS - Blue"})).unwrap();
+        assert_eq!(redraws(&mut h), [1, 1], "the page and tile usage share one updated list");
+        assert_eq!(looks(&h), [(json!("ABS - Blue"), 1)]);
+        h.app.run("edit.undo", json!({})).unwrap();
+        redraws(&mut h);
+        assert_eq!(looks(&h), [(json!("ABS - Red"), 1)]);
+        h.app.run("edit.redo", json!({})).unwrap();
+        redraws(&mut h);
+        assert_eq!(looks(&h), [(json!("ABS - Blue"), 1)]);
+        h.app.run("appearance.assign", json!({"bodies":["Sample"]})).unwrap();
+        redraws(&mut h);
+        assert!(looks(&h).is_empty());
+        h.app.run("material.assign", json!({"bodies":["Sample"],"material":"Brass"})).unwrap();
+        redraws(&mut h);
+        assert_eq!(looks(&h), [(json!("Brass"), 1)]);
+        let brass = &h.app.render_workspace.view.library.entries[0];
+        assert_eq!(brass["sources"], json!(["material"]));
+        assert_eq!(brass["material_bodies"], json!(["Sample"]));
+    }
+
+    #[test]
+    fn in_design_follows_the_document_and_its_evaluated_model() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Sample"})).unwrap();
+        h.app.run("material.assign", json!({"bodies":["Sample"],"material":"Brass"})).unwrap();
+        let path = h.dir.join("brass.step");
+        h.app.run("file.export_step", json!({"path":path})).unwrap();
+        let mut imported = solidcraft_engine_app::session();
+        imported.execute("file.insert_step", &json!({"path":path})).unwrap();
+
+        // Two freshly opened designs at the same revision: one shows the material,
+        // the other the same colour from STEP, without an appearance assignment.
+        h.app.session = solidcraft_engine_app::session_new((*h.app.session.doc).clone());
+        super::super::enter(&mut h.app, true).unwrap();
+        h.app.render_workspace.view.library.collection = 3;
+        h.frames(2);
+        assert_eq!(h.app.render_workspace.view.library.entries[0]["sources"], json!(["material"]));
+        let other = solidcraft_engine_app::session_new((*imported.doc).clone());
+        assert_eq!(h.app.session.model_revision(), other.model_revision());
+        h.app.session = other;
+        h.frames(2);
+        let entry = &h.app.render_workspace.view.library.entries[0];
+        assert_eq!(entry["name"], "Brass");
+        assert_eq!(entry["sources"], json!(["imported"]));
+        assert_eq!(user_count(entry), 1);
+
+        // With the very same document, only an evaluated body can supply its imported colour.
+        let evaluated = std::mem::take(&mut h.app.session.model);
+        h.frames(2);
+        assert!(h.app.render_workspace.view.library.entries.is_empty());
+        h.app.session.model = evaluated;
+        h.frames(2);
+        assert_eq!(h.app.render_workspace.view.library.entries[0]["sources"], json!(["imported"]));
+    }
+
+    #[test]
     fn applicable_resources_include_used_looks_and_selected_category_or_finish_before_the_rest() {
         let mut h = Harness::new();
         h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Sample"})).unwrap();
         h.app.run("appearance.assign", json!({"bodies":["Sample"],"appearance":"ABS - Red"})).unwrap();
         h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Sample".into() }];
-        let selected = selected_looks(&mut h.app);
+        let mut view = View::default();
+        let used = view.in_design(&mut h.app).unwrap();
+        let selected = selected_looks(&mut h.app, &mut view.looks);
         assert_eq!(selected.len(), 1);
-        let used = h.app.run("appearance.list", json!({})).unwrap()["in_design"].as_array().unwrap().clone();
         let selected_match = json!({"name":"ABS - Blue","color":"#123456","opacity":1.0});
         let finish_match = json!({"name":"Unclassified finish","color":"#123456","opacity":1.0});
         let unrelated = json!({"name":"Wood","color":"#123456","opacity":1.0,"pbr":{"metallic":0.0,"roughness":0.95}});
-        assert!(applicable(&selected_match, &selected, &used));
-        assert!(applicable(&finish_match, &selected, &used));
-        assert!(!applicable(&unrelated, &selected, &used));
+        assert!(applicable(&selected_match, selected, &used));
+        assert!(applicable(&finish_match, selected, &used));
+        assert!(!applicable(&unrelated, selected, &used));
         let mut entries = [unrelated.clone(), selected_match.clone(), used[0].clone(), finish_match.clone()];
-        entries.sort_by_key(|entry| !applicable(entry, &selected, &used));
+        entries.sort_by_key(|entry| !applicable(entry, selected, &used));
         assert_eq!(entries, [selected_match, used[0].clone(), finish_match, unrelated]);
         assert!(applicable(&used[0], &[], &used), "used looks remain applicable with nothing selected");
     }
@@ -2726,6 +2896,36 @@ mod studio_browser_tests {
         assert_eq!(user_count(usage_for(&entry, reply["in_design"].as_array().unwrap()).unwrap()), 1);
     }
     #[test]
+    fn a_design_looks_tooltip_source_comes_from_its_in_design_entry() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Sample"})).unwrap();
+        h.app.run("appearance.assign", json!({"bodies":["Sample"],"appearance":"ABS - Red"})).unwrap();
+        let mut view = View { collection: 3, ..Default::default() };
+        refresh(&mut h.app, &mut view).unwrap();
+        let used = view.in_design(&mut h.app).unwrap();
+        let usage = usage_for(&view.entries[0], &used).unwrap_or(&view.entries[0]);
+        assert_eq!(usage_sources(usage), ["assigned"]);
+        let both = usage_sources(&json!({"sources":["material","imported"]}));
+        let text = crate::dialogs_appearance::sources_text(&h.app, &both);
+        assert_eq!(text.split(", ").count(), 2, "{text}");
+        // A library entry the design does not use has no source, so its tooltip gets no source line.
+        assert!(usage_sources(&json!({"name":"ABS - Blue"})).is_empty());
+        assert_eq!(crate::dialogs_appearance::sources_text(&h.app, &[]), "");
+        // The tooltip itself: the used look's ends with the assigned source line, after the six
+        // lines every tile has; an unused library entry's stops at those six.
+        let assigned = tr!(h.app, "appearance.source_assigned").to_string();
+        let tip = library_tip(&h.app, "ABS - Red", &view.entries[0], &used);
+        assert_eq!(tip.lines().count(), 7, "{tip}");
+        assert_eq!(tip.lines().last(), Some(assigned.as_str()), "{tip}");
+        view.collection = 0;
+        refresh(&mut h.app, &mut view).unwrap();
+        let unused = view.entries.iter().find(|entry| usage_for(entry, &used).is_none()).expect("a library entry the design does not use");
+        let tip = library_tip(&h.app, "unused", unused, &used);
+        assert_eq!(tip.lines().count(), 6, "{tip}");
+        let words = ["assigned", "material", "imported"].map(|s| crate::dialogs_appearance::sources_text(&h.app, &[s.to_string()]));
+        assert!(words.iter().all(|w| tip.lines().last() != Some(w.as_str())), "{tip}");
+    }
+    #[test]
     fn preferences_round_trip_favorites_and_recent_without_saving_them_in_design() {
         let mut h = Harness::new();
         let mut view = View::default();
@@ -2739,7 +2939,7 @@ mod studio_browser_tests {
         assert_eq!(h.app.session.doc.to_json(), before);
         let custom = json!({"name":"Workshop look","color":"#123456","opacity":0.5});
         let id = appearance_id(&custom);
-        let detail = describe(&mut h.app, "appearances", &id).unwrap();
+        let detail = describe(&mut h.app, &mut view, "appearances", &id).unwrap();
         assert_eq!(detail["resource"]["color"], custom["color"]);
         assert!(crate::prefs::lenient(&json!({})).render_library_favorites.is_empty());
         let hostile = json!({"render_library_recent":vec![("surfaces","SURF-001");100],"render_library_favorites":[["surfaces",""]]});

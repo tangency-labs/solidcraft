@@ -7,6 +7,7 @@ use solidcore::boolean::api_brep::{boolean_difference, boolean_intersection, boo
 use solidcore::curve::curve::Curve;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::Point3;
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::crv_fit::p1::ParamMethod;
@@ -27,7 +28,7 @@ fn section(a: f64, b: f64, z: f64, n: usize) -> solidcore::Result<Curve> {
     let mut pts: Vec<Point3> = (0..n)
         .map(|i| {
             let t = 2.0 * std::f64::consts::PI * i as f64 / n as f64;
-            Point3::new(a * t.cos(), b * t.sin(), z)
+            Point3::new(a * det::cos(t), b * det::sin(t), z)
         })
         .collect();
     pts.extend(pts.first().copied());
@@ -178,6 +179,42 @@ fn memo_on_and_off_give_bit_identical_results() {
         }
     }
     assert!(differ.is_empty(), "{differ:#?}");
+}
+
+/// The edge loops of a curve classification build the source curve's cache once and keep it
+/// across the edges while their insertions write nothing to the geometry (#25640): before, an
+/// edge with an intersection always dropped it, so the next edge built it again. The B-spline
+/// skins' cases count 4, 6, 2 and 4 builds, where dropping it after every edge with an
+/// intersection counted 6, 10, 2 and 6; the analytic cases build none (their intersections
+/// take the analytic path). Each case still runs to its result, which
+/// [`memo_on_and_off_give_bit_identical_results`] compares.
+#[test]
+fn edge_loops_build_the_source_cache_again_only_after_a_write() {
+    let mut built = Vec::new();
+    for name in CASES {
+        let mut k = kernel(true);
+        k.work_counters.reset();
+        let out = observe(&mut k, name);
+        assert!(
+            out.starts_with("Ok("),
+            "{name}: {}",
+            out.lines().next().unwrap_or("")
+        );
+        built.push((name, k.work_counters.edge_source_caches_built()));
+    }
+    assert_eq!(
+        built,
+        [
+            ("box-cyl-hole", 0),
+            ("sphere-and-box", 0),
+            ("torus-minus-box", 0),
+            ("cyl-union-cyl", 0),
+            ("skin-minus-skin", 4),
+            ("skin-and-box", 6),
+            ("skin-minus-cyl", 2),
+            ("skin-and-sphere", 4),
+        ]
+    );
 }
 
 #[test]

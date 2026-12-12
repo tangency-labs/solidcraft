@@ -73,15 +73,17 @@ and help is welcome: see [CONTRIBUTING.md](../CONTRIBUTING.md).
   and oversized inputs remain refused. All conversions use source-bound face names and support
   dynamic face attachments. Saved conversions rebuild with the current converter; a reference
   that no longer resolves is reported as broken. After changing the mesh or fit tolerance,
-  attached sketches may need reattachment;
+  attached sketches may need reattachment. `mesh.section_stack` (Section Stack) sketches the
+  fitted lines, arcs and circles of a mesh body's section on each of a row of parallel planes,
+  optionally extruding them into a stack of slabs, one body each, that stands in for the mesh;
   STEP import (AP203/AP214/AP242 solids, assemblies, units, names, colours) and IGES import
   (manifold solid B-reps, or trimmed and bounded surfaces sewn into solids) as a base feature
   that later features build on — open a `.step`/`.stp`/`.igs`/`.iges` file, insert one into a
   design, or drop it on the window ([docs/step-import.md](step-import.md)); FreeCAD
   `.FCStd` and Rhino `.3dm` solids import the same way through
   [cadmpeg](https://github.com/cadmpeg/cadmpeg) in the desktop app, the browser app and the CLI,
-  and a FreeCAD file's sketches, pads, pockets, revolutions, grooves, fillets, chamfers and
-  primitives come in as editable features when every one can be rebuilt.
+  and a FreeCAD file's sketches, pads, pockets, revolutions, grooves, patterns, fillets, chamfers
+  and primitives come in as editable features when every one can be rebuilt.
 - **Render:** opaque surfaces can use metal fraction, roughness and dielectric IOR in the
   integrated product viewport and CPU preview PNGs. Existing simple colors remain supported.
   Fixed direct lighting is a preview; HDRI, refraction and texture maps are not implemented.

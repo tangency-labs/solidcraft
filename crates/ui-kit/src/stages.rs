@@ -53,9 +53,14 @@ impl StageBar {
     pub const HEIGHT: f32 = 88.0;
     pub const HEADER_HEIGHT: f32 = 36.0;
 
-    /// Shared compact workspace shell; independent of modelling ribbon label preferences.
-    pub fn cards(available: Rect) -> Cards {
-        let gap = Tokens::get().space_8;
+    /// Separation around the Render stage bar and its switcher.
+    pub fn gap(mode: LayoutMode) -> f32 {
+        if Container::for_layout(mode, Surface::Chrome).floating() { Tokens::get().space_8 } else { 0.0 }
+    }
+
+    /// Render workspace shell geometry, independent of modelling ribbon label preferences.
+    pub fn cards(available: Rect, mode: LayoutMode) -> Cards {
+        let gap = Self::gap(mode);
         let min = pos2(available.left() + gap, (available.top() + gap).min(available.bottom()));
         let right = (available.right() - gap).max(min.x);
         let bottom = (min.y + Self::HEIGHT).min(available.bottom()).max(min.y);
@@ -178,9 +183,8 @@ impl StageBar {
         )
     }
 
-    /// Stage chips, primary/cancel actions, then the existing command-search editor. No done
-    /// badges are drawn: a selected stage is navigation, not evidence that work is complete.
-    pub fn header(ui: &mut Ui, selected: usize, labels: &[&str], actions: &[StageAction<'_>]) -> StageResponse {
+    /// Draw just the selectable stages inside a host-owned header.
+    pub(crate) fn chips(ui: &mut Ui, selected: usize, labels: &[&str], mut observe: impl FnMut(&egui::Response)) -> StageResponse {
         let t = Tokens::get();
         let accent = TabAccent::current(ui.ctx());
         let mut result = StageResponse { stage: None, action: None, chips: Vec::new(), actions: Vec::new() };
@@ -232,11 +236,20 @@ impl StageBar {
                 false,
             );
             response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, *label));
+            observe(&response);
             result.chips.push(chip.intersect(ui.clip_rect()));
             if response.clicked() {
                 result.stage = Some(index);
             }
         }
+        result
+    }
+
+    /// Stage chips, primary/cancel actions, then the existing command-search editor. No done
+    /// badges are drawn: a selected stage is navigation, not evidence that work is complete.
+    pub fn header(ui: &mut Ui, selected: usize, labels: &[&str], actions: &[StageAction<'_>]) -> StageResponse {
+        let t = Tokens::get();
+        let mut result = Self::chips(ui, selected, labels, |_| {});
         let search_width = super::CommandSearch::closed_width(ui.ctx(), Some("S")).max(188.0);
         let action_width = actions.iter().map(|a| super::actions::icon_label_width(ui, a.label, a.icon, a.primary)).sum::<f32>();
         ui.add_space((ui.available_width() - search_width - action_width - t.space_4 * (actions.len() + 2) as f32).max(t.space_8));

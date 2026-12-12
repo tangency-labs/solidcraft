@@ -1,5 +1,6 @@
 use super::*;
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
 use egui::Color32;
 use solidcraft_engine::Session;
 
@@ -94,7 +95,7 @@ fn environment_editor_e4_variants_keep_all_five_sections_in_order() {
             "render.environment.ground",
             "render.environment.atmosphere",
         ] {
-            let rect = crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr(key))).unwrap();
+            let rect = crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr_by_id(key))).unwrap();
             assert!(rect.top() > previous, "{variant}: {key} out of order");
             previous = rect.top();
         }
@@ -107,7 +108,7 @@ fn environment_editor_e4_variants_keep_all_five_sections_in_order() {
             "render.environment.medium",
             "render.environment.phase",
         ] {
-            assert!(text.contains(h.app.tr(key)), "{variant}: missing {key}: {text}");
+            assert!(text.contains(h.app.tr_by_id(key)), "{variant}: missing {key}: {text}");
         }
         for key in match variant {
             "embedded" => &["render.environment.embedded", "render.environment.builtin"][..],
@@ -120,7 +121,7 @@ fn environment_editor_e4_variants_keep_all_five_sections_in_order() {
                 "render.environment.end",
             ][..],
         } {
-            assert!(text.contains(h.app.tr(key)), "{variant}: missing {key}");
+            assert!(text.contains(h.app.tr_by_id(key)), "{variant}: missing {key}");
         }
         assert!(Arc::ptr_eq(&before, &h.app.session.doc), "opening {variant} must never save");
         output.textures_delta.clear();
@@ -145,16 +146,16 @@ fn environment_editor_unsupported_methods_keep_controls_and_reasons_without_swit
             "render.environment.min",
             "render.environment.max",
         ] {
-            assert!(text.contains(h.app.tr(key)), "missing {key}: {text}");
+            assert!(text.contains(h.app.tr_by_id(key)), "missing {key}: {text}");
         }
         if method == ImageMethod::Raster {
-            assert!(text.contains(h.app.tr("render.environment.source_raytrace")));
-            assert!(text.contains(h.app.tr("render.output_raytrace_only")));
+            assert!(text.contains(h.app.tr_by_id("render.environment.source_raytrace")));
+            assert!(text.contains(h.app.tr_by_id("render.output_raytrace_only")));
         } else {
-            assert!(!text.contains(h.app.tr("render.environment.source_raytrace")), "CPU environment sources are supported");
+            assert!(!text.contains(h.app.tr_by_id("render.environment.source_raytrace")), "CPU environment sources are supported");
             assert!(crate::scenario::rect_of("render:environment:source").is_some());
-            assert!(text.contains(h.app.tr("render.cpu_volume_help")));
-            assert!(text.contains(h.app.tr("render.cpu_volume_path_required")));
+            assert!(text.contains(h.app.tr_by_id("render.cpu_volume_help")));
+            assert!(text.contains(h.app.tr_by_id("render.cpu_volume_path_required")));
             assert!(crate::scenario::rect_of("render:volume-enable-path").is_some());
         }
         output.textures_delta.clear();
@@ -244,7 +245,7 @@ fn environment_editor_checked_file_embeds_bytes_and_keeps_the_recheck_banner() {
         egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(308.0, 3000.0))), ..Default::default() },
         |ui| environment::editor(&mut h.app, ui),
     );
-    assert!(crate::test_support::text_shapes(&output).any(|shape| shape.galley.job.text.contains(h.app.tr("render.environment.checked"))));
+    assert!(crate::test_support::text_shapes(&output).any(|shape| shape.galley.job.text.contains(h.app.tr_by_id("render.environment.checked"))));
     output.textures_delta.clear();
     let before = h.app.session.doc.clone();
     std::fs::write(&path, original_hdr_bytes(64, true)).unwrap();
@@ -380,7 +381,7 @@ fn environment_ring_drag_is_one_undo_snaps_and_never_navigates_the_camera() {
     environment::commit_environment(&mut h.app, json!({"rotation_deg":170})).unwrap();
     environment_ring_frame(&mut h, Modifiers::NONE, vec![]);
     let ring = h.app.render_workspace.view.environment_ring.geometry.unwrap();
-    let at = |degrees: f32| ring.center + egui::vec2(degrees.to_radians().cos(), degrees.to_radians().sin()) * ring.radius;
+    let at = |degrees: f32| ring.center + egui::vec2(degrees.to_radians().det_cos(), degrees.to_radians().det_sin()) * ring.radius;
     let press = at(0.0);
     let before = h.app.session.doc.clone();
     let camera = h.app.cam;
@@ -729,6 +730,60 @@ fn render_workspace_frame_aspect_click_edits_only_selected_shot_size_once_and_un
     assert!(shot::choose_aspect(&mut h.app, "Hero", usize::MAX).is_err());
 }
 
+/// #28842: under progressive CPU ray tracing (Compact, 1,048,576 pixels), saved in the shot or
+/// chosen in the workspace, every aspect button sets the largest size of its shape the render
+/// takes, instead of a preset size it refuses.
+#[test]
+fn render_workspace_frame_aspect_fits_a_progressive_cpu_shot() {
+    let mut h = frame_editor_fixture();
+    let job = json!({"method":"cpu_raytrace","options":{"budget":"compact","progressive":{"samples_per_pixel":16,"seed":0}}});
+    h.app.run("render.settings.set", json!({"name":"Hero","set":{"job":job}})).unwrap();
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"render:frame:aspect:3:2"}})).unwrap();
+    let saved = &h.app.session.doc.render.setups["Hero"];
+    assert_eq!((saved.width, saved.height), (1254, 836));
+    for (index, expected) in [(0, (1360, 765)), (2, (1024, 1024)), (3, (864, 1080)), (4, (765, 1360))] {
+        shot::choose_aspect(&mut h.app, "Hero", index).unwrap();
+        let saved = &h.app.session.doc.render.setups["Hero"];
+        assert_eq!((saved.width, saved.height), expected, "aspect {index}");
+    }
+
+    // The shot saves no job: the method chosen in the workspace sets the limit, as for the
+    // size presets, so the size the button sets is one the Render button takes.
+    let mut h = frame_editor_fixture();
+    super::inspector::activate_saved_shot(&mut h.app, "Hero".into()).unwrap();
+    let view = &mut h.app.render_workspace.view;
+    view.method = super::ImageMethod::CpuRaytrace;
+    view.raytrace.budget = solidcraft_engine::render::job::CpuBudget::Compact;
+    view.raytrace.progressive = Some(solidcraft_engine::render::job::CpuProgressiveOptions { samples_per_pixel: 16, seed: 0 });
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"render:frame:aspect:16:9"}})).unwrap();
+    let saved = &h.app.session.doc.render.setups["Hero"];
+    assert!(saved.job.is_none());
+    assert_eq!((saved.width, saved.height), (1360, 765));
+    super::cpu::validate_progressive_image(&h.app).unwrap();
+}
+
+/// A saved shot that is not the workspace's, with fixed CPU sampling (Compact, 16 primary
+/// samples, supersampling 2): 16:9 at 1360 × 765 traces 2720 × 1530 × 16 = 66,585,600 camera
+/// samples, over Compact's 16,777,216, so the button sets 672 × 378 (16,257,024; the next step
+/// up, 688 × 387, is 17,040,384), which Render takes once the shot is active.
+#[test]
+fn render_workspace_frame_aspect_fits_a_saved_fixed_sampling_cpu_shot() {
+    let mut h = frame_editor_fixture();
+    let job = json!({"method":"cpu_raytrace","options":{"budget":"compact","primary_samples":16,"supersampling":2}});
+    h.app.run("render.settings.set", json!({"name":"Hero","set":{"job":job}})).unwrap();
+    assert_ne!(h.app.render_workspace.view.name, "Hero");
+    shot::choose_aspect(&mut h.app, "Hero", 0).unwrap();
+    let saved = &h.app.session.doc.render.setups["Hero"];
+    assert_eq!((saved.width, saved.height), (672, 378));
+    super::inspector::activate_saved_shot(&mut h.app, "Hero".into()).unwrap();
+    assert_eq!(h.app.render_workspace.view.method, super::ImageMethod::CpuRaytrace);
+    assert_eq!(h.app.render_workspace.view.studio.supersampling, 2);
+    super::cpu::validate_progressive_image(&h.app).unwrap();
+    assert!(super::cpu::validate_image_size(&h.app, 688, 387).is_err());
+}
+
 #[test]
 fn render_workspace_frame_shot_edits_revert_duplicate_and_rename_use_existing_commands() {
     let mut h = frame_editor_fixture();
@@ -799,7 +854,7 @@ fn render_lights_solo_and_mute_filter_preview_and_render_copies_without_saving_o
     let visibility = h.app.render_workspace.view.lights.visibility.clone();
     assert!(h.app.run("render.lights.mute", json!({"id":"area:0","mute":true})).is_err());
     assert_eq!(h.app.render_workspace.view.lights.visibility, visibility);
-    crate::documents::open_tab(&mut h.app, Session::default()).unwrap();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
     assert!(!h.app.render_workspace.view.lights.visibility.active());
 }
 
@@ -1022,7 +1077,7 @@ mod async_path_host {
             job::ImageHost::with_executor(Arc::new(TestExecutor)).map_err(|e| e.to_string())
         });
         h.frames(5);
-        crate::documents::adopt(&mut h.app, Session::default());
+        crate::documents::adopt(&mut h.app, solidcraft_engine_app::session());
         h.frames(5);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(matches!(h.app.render_workspace.path_host, PathHost::NotStarted));
@@ -1094,11 +1149,11 @@ mod async_path_host {
         assert!(h.widget("GPU path tracer: compiling shaders…").is_some());
         assert!(image_host(&h.app, ImageMethod::GpuRaytrace).is_err());
         assert!(!h.app.session.render_backend().executors.iter().any(|e| e.id.as_str() == "test-path"));
-        let transparent = h.app.tr("render.image_transparent").to_string();
+        let transparent = h.app.tr_by_id("render.image_transparent").to_string();
         h.step(&json!({"widget":transparent})).unwrap();
         assert!(h.app.render_workspace.view.transparent);
         // Replacing the current document must retain the receiver while setup waits.
-        crate::documents::adopt(&mut h.app, Session::default());
+        crate::documents::adopt(&mut h.app, solidcraft_engine_app::session());
         assert!(matches!(h.app.render_workspace.path_host, PathHost::Preparing(..)));
         enter(&mut h.app, true).unwrap();
         inspector::select_editor(&mut h.app, inspector::Editor::Output);
@@ -1118,7 +1173,7 @@ mod async_path_host {
         h.step(&json!({"click":{"handle":"render:method"}})).unwrap();
         h.step(&json!({"click":{"handle":"render:method-gpu"}})).unwrap();
         assert_eq!(h.app.render_workspace.view.method, ImageMethod::GpuRaytrace);
-        crate::documents::adopt(&mut h.app, Session::default());
+        crate::documents::adopt(&mut h.app, solidcraft_engine_app::session());
         assert!(matches!(h.app.render_workspace.path_host, PathHost::Ready(_)));
         assert_eq!(h.app.session.render_backend().executors.iter().filter(|e| e.id.as_str() == "test-path").count(), 1);
     }
@@ -1135,7 +1190,7 @@ mod async_path_host {
             job::ImageHost::with_executor(Arc::new(TestExecutor)).map_err(|e| e.to_string())
         });
         h.frames(3);
-        let first = h.app.tr("render.gpu_path_first_setup").to_string();
+        let first = h.app.tr_by_id("render.gpu_path_first_setup").to_string();
         assert!(h.widget("GPU path tracer: compiling shaders…").is_some());
         assert!(h.widget(&first).is_some(), "the first setup explains the wait");
         assert!(h.widget("0:00").is_some(), "and counts the time");
@@ -1181,7 +1236,7 @@ mod async_path_host {
         assert!(image_host(&h.app, ImageMethod::GpuRaytrace).is_err());
         assert!(h.app.session.render_job_host().is_some());
         completed_preview(&mut h, [200, 210, 220]);
-        crate::documents::adopt(&mut h.app, Session::default());
+        crate::documents::adopt(&mut h.app, solidcraft_engine_app::session());
         enter(&mut h.app, true).unwrap();
         inspector::select_editor(&mut h.app, inspector::Editor::Output);
         h.frames(3);
@@ -1245,7 +1300,7 @@ mod async_path_host {
         h.frames(5);
         assert_eq!(calls.load(Ordering::SeqCst), 0, "the setup that stopped the app must not run by itself");
         let PathHost::Failed(message) = &h.app.render_workspace.path_host else { panic!("expected the crash to be reported") };
-        assert_eq!(message, h.app.tr("render.gpu_path_crashed"));
+        assert_eq!(message, h.app.tr_by_id("render.gpu_path_crashed"));
         assert!(h.widget(&format!("GPU path tracer unavailable: {message}")).is_some());
         assert!(image_host(&h.app, ImageMethod::GpuRaytrace).is_err());
         // The other image methods stay available.
@@ -1253,14 +1308,14 @@ mod async_path_host {
         assert_eq!(marker_adapter_in(&marker).as_deref(), Some(key), "the marker stays until the setup answers");
 
         // Opening another design keeps both the crash and the offer to try again.
-        crate::documents::adopt(&mut h.app, Session::default());
+        crate::documents::adopt(&mut h.app, solidcraft_engine_app::session());
         enter(&mut h.app, true).unwrap();
         inspector::select_editor(&mut h.app, inspector::Editor::Output);
         h.app.render_workspace.view.method = ImageMethod::GpuRaytrace;
         h.frames(3);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(h.app.render_workspace.setup_crashed());
-        let retry = h.app.tr("render.gpu_path_retry").to_string();
+        let retry = h.app.tr_by_id("render.gpu_path_retry").to_string();
         assert!(h.widget(&retry).is_some(), "the panel offers to try again");
         h.step(&json!({"widget": retry})).unwrap();
         finish_setup(&mut h);
@@ -1347,7 +1402,7 @@ mod async_path_host {
 fn opaque_pbr_product_gpu_and_cpu_share_color_and_material_semantics() {
     use solidcraft_engine::render::job::{CancelToken, ImageRequest, ImageTask, TaskPoll};
     use solidcraft_viewport::StandardView;
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.sphere", &json!({"radius":10,"body_name":"Original sphere"})).unwrap();
     const SIZE: u32 = 256;
     let mut previous = None;
@@ -1441,14 +1496,14 @@ fn opaque_pbr_product_gpu_and_cpu_share_color_and_material_semantics() {
 fn product_preview_lights_decode_simple_colours_as_the_cpu_image_does() {
     use solidcraft_viewport::StandardView;
     // The CPU image's transfer (`job::image` decode/encode, `studio::tone_map`).
-    let decode = |s: f64| if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) };
-    let encode = |l: f64| if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+    let decode = |s: f64| if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).det_powf(2.4) };
+    let encode = |l: f64| if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.det_powf(1.0 / 2.4) - 0.055 };
     // One uniform light of radiance π: every lit pixel is the albedo itself, whatever its normal.
     let mut light = [0.0_f32; 16];
     light[3] = 4.0;
     light[4..7].fill(std::f32::consts::PI);
     const SIZE: u32 = 64;
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.sphere", &json!({"radius":10,"body_name":"Sphere"})).unwrap();
     // Black, both sides of the decoder's 0.04045 knee (#0a = 0.0392, #0b = 0.0431), and mid-tones.
     for hex in ["000000", "050505", "0a0a0a", "0b0b0b", "202020", "808080", "b47846"] {
@@ -1541,7 +1596,7 @@ fn adopting_into_blank_document_resets_render_draft_and_preserves_hosts() {
     h.app.render_workspace.view.name = "Old draft".into();
     enter(&mut h.app, true).unwrap();
     inspector::select_editor(&mut h.app, inspector::Editor::Output);
-    let mut incoming = Session::default();
+    let mut incoming = solidcraft_engine_app::session();
     incoming.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
     crate::documents::adopt(&mut h.app, incoming);
     assert!(!active(&h.app));
@@ -1923,7 +1978,7 @@ fn clicked_shot_editor_saves_camera_and_restores_design_view() {
         h.step(&json!({"click":[at.x,at.y]})).unwrap();
         h.step(&json!({"click":{"handle":"menu:ui.workspace.render"}})).unwrap();
         assert!(active(&h.app));
-        assert!(h.widget(h.app.tr("render.page_scene")).is_some(), "{language}");
+        assert!(h.widget(h.app.tr_by_id("render.page_scene")).is_some(), "{language}");
         h.step(&json!({"click":{"handle":"render:shots:save"}})).unwrap();
         h.app.render_workspace.view.save_shot_name = Some("Studio".into());
         h.frames(3);
@@ -1931,7 +1986,7 @@ fn clicked_shot_editor_saves_camera_and_restores_design_view() {
         h.app.run("view.render_select", json!({"kind":"shot","id":"Studio"})).unwrap();
         h.frames(3);
         assert_eq!(inspector::selected_editor(&h.app), inspector::Editor::Camera);
-        h.step(&json!({"widget":h.app.tr("render.perspective")})).unwrap();
+        h.step(&json!({"widget":h.app.tr_by_id("render.perspective")})).unwrap();
         assert_eq!(h.app.cam.fov, 35f64.to_radians(), "{language}: keep the current Shot editor's projection behavior");
         assert_eq!(h.app.session.undo.len(), undo + 2);
         assert_eq!(h.app.session.doc.render.setups["Studio"].camera, h.app.cam);
@@ -1959,7 +2014,7 @@ fn render_drafts_and_capabilities_are_isolated_across_document_switches() {
     h.app.render_workspace.view.dirty = true;
     enter(&mut h.app, true).unwrap();
     inspector::select_editor(&mut h.app, inspector::Editor::Output);
-    crate::documents::open_tab(&mut h.app, Session::default()).unwrap();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
     assert!(!active(&h.app));
     assert_eq!(h.app.render_workspace.view.name, "Studio");
     assert_eq!(h.app.session.render_backend().executors.len(), 3);
@@ -1975,7 +2030,7 @@ fn render_drafts_and_capabilities_are_isolated_across_document_switches() {
 
 #[test]
 fn product_gpu_buffers_preserve_opacity_and_never_contain_overlays() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Glass"})).unwrap();
     s.execute("appearance.assign", &json!({"bodies":["Glass"],"color":"#336699","opacity":0.4})).unwrap();
     let scene = solidcraft_engine::product_scene::extract(&s).unwrap();
@@ -1995,7 +2050,7 @@ fn product_gpu_buffers_preserve_opacity_and_never_contain_overlays() {
     );
     assert!(gpu.lines.is_empty() && gpu.overlay.is_empty() && gpu.under.is_empty() && gpu.hidden.is_empty() && gpu.ghost.is_empty());
     s.selection = vec![solidcraft_engine::Sel::Body { name: "Glass".into() }];
-    s.section = vec![solidcraft_engine::SectionPlane { id: 1, origin: solidcore_record::Vec3::ZERO, normal: solidcore_record::Vec3::X }];
+    s.section = vec![solidcraft_engine::SectionPlane { id: 1, origin: cad_values::Vec3::ZERO, normal: cad_values::Vec3::X }];
     let after = solidcraft_engine::product_scene::extract(&s).unwrap();
     assert_eq!(gpu_scene(&after).unwrap().0, key);
     s.execute("appearance.assign", &json!({"bodies":["Glass"],"color":"#336699","opacity":0.0})).unwrap();
@@ -2010,7 +2065,7 @@ fn product_gpu_buffers_preserve_opacity_and_never_contain_overlays() {
 /// see-through runs, and a geometry edit builds the block again.
 #[test]
 fn product_appearance_edits_keep_the_blocks_vertices() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Part"})).unwrap();
     let mut cache = ProductCache::default();
     let mut build =
@@ -2044,8 +2099,8 @@ fn product_appearance_edits_keep_the_blocks_vertices() {
 fn reordered_face_looks_rebuild_the_block() {
     use solidcraft_engine::render::{FaceAppearance, ProductMesh, ProductScene};
     let mesh = Arc::new(solidcraft_engine::geom::Mesh {
-        positions: vec![solidcore_record::Vec3::ZERO, solidcore_record::Vec3::X, solidcore_record::Vec3::Y],
-        normals: vec![solidcore_record::Vec3::Z; 3],
+        positions: vec![cad_values::Vec3::ZERO, cad_values::Vec3::X, cad_values::Vec3::Y],
+        normals: vec![cad_values::Vec3::Z; 3],
         triangles: vec![[0, 1, 2]; 2],
         tri_face: vec![0, 1],
         ..Default::default()
@@ -2076,7 +2131,7 @@ fn reordered_face_looks_rebuild_the_block() {
 /// keeps every vertex; the PBR triangles are the block's PBR runs, `TRI_SIZE` bytes a vertex.
 #[test]
 fn product_material_edits_keep_the_blocks_vertices() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Part"})).unwrap();
     let look = |roughness: f64| json!({"bodies":["Part"],"color":"#b47846","pbr":{"metallic":1.0,"roughness":roughness,"dielectric_ior":1.5}});
     s.execute("appearance.assign", &look(0.2)).unwrap();
@@ -2104,7 +2159,7 @@ fn product_material_edits_keep_the_blocks_vertices() {
 #[test]
 fn placed_copies_are_drawn_as_instances_of_their_shared_mesh() {
     use solidcraft_viewport::StandardView;
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     let part = s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap();
     s.execute("solid.cylinder", &json!({"base":[0,0,0],"diameter":10,"height":12,"body_name":"Pin"})).unwrap();
     s.execute("component.activate", &json!({"component":0})).unwrap();
@@ -2168,7 +2223,7 @@ fn placed_copies_are_drawn_as_instances_of_their_shared_mesh() {
 #[test]
 fn pbr_placements_are_drawn_as_instances_with_their_material() {
     use solidcraft_viewport::StandardView;
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     let part = s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap();
     s.execute("solid.sphere", &json!({"radius":6,"body_name":"Ball"})).unwrap();
     s.execute("component.activate", &json!({"component":0})).unwrap();
@@ -2216,7 +2271,7 @@ fn pbr_placements_are_drawn_as_instances_with_their_material() {
 /// only the streams and blocks: the refusal message and the inspector show the real payload.
 #[test]
 fn preview_upload_bytes_include_instanced_geometry() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     let part = s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap();
     s.execute("solid.cylinder", &json!({"base":[0,0,0],"diameter":10,"height":12,"body_name":"Pin"})).unwrap();
     s.execute("component.activate", &json!({"component":0})).unwrap();
@@ -2252,8 +2307,8 @@ fn preview_upload_bytes_include_instanced_geometry() {
 fn malformed_shared_mesh_fails_the_instanced_preview() {
     use solidcraft_engine::render::{ProductMesh, ProductScene};
     let mesh = Arc::new(solidcraft_engine::geom::Mesh {
-        positions: vec![solidcore_record::Vec3::ZERO, solidcore_record::Vec3::X, solidcore_record::Vec3::Y],
-        normals: vec![solidcore_record::Vec3::Z; 3],
+        positions: vec![cad_values::Vec3::ZERO, cad_values::Vec3::X, cad_values::Vec3::Y],
+        normals: vec![cad_values::Vec3::Z; 3],
         triangles: vec![[0, 1, 99]],
         ..Default::default()
     });
@@ -2271,12 +2326,12 @@ fn malformed_shared_mesh_fails_the_instanced_preview() {
     let placements = vec![Some((mesh.clone(), identity)), Some((mesh.clone(), identity))];
     let mut cache = ProductCache::default();
     let error = gpu_scene_cached(&scene, &placements, MAX_GEOMETRY_BYTES as u64, &mut cache).err().expect("the malformed shared mesh fails");
-    assert_eq!(error, solidcraft_ui_text::tr("render.error_product_triangle"));
+    assert_eq!(error, solidcraft_ui_text::tr_by_id("render.error_product_triangle"));
 }
 
 #[test]
 fn transmission_uses_legacy_preview_buffers_and_invalidates_the_opaque_cache() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Glass"})).unwrap();
     let appearance = json!({"bodies":["Glass"],"color":"#336699",
         "pbr":{"metallic":0,"roughness":0.1,"dielectric_ior":1.5}});
@@ -2284,7 +2339,7 @@ fn transmission_uses_legacy_preview_buffers_and_invalidates_the_opaque_cache() {
     let (opaque_key, opaque) = gpu_scene(&solidcraft_engine::product_scene::extract(&s).unwrap()).unwrap();
     assert!(!class_vertices(&opaque, crate::gpu::TriClass::Pbr).is_empty());
     let mut scene = solidcraft_engine::product_scene::extract(&s).unwrap();
-    scene.meshes[0].transmission = Some(solidcraft_engine::render::transmission::Transmission::new(solidcore_record::Vec3::ZERO, None).unwrap());
+    scene.meshes[0].transmission = Some(solidcraft_engine::render::transmission::Transmission::new(cad_values::Vec3::ZERO, None).unwrap());
     let (glass_key, glass) = gpu_scene(&scene).unwrap();
     assert_ne!(opaque_key, glass_key);
     assert!(class_vertices(&glass, crate::gpu::TriClass::Pbr).is_empty());
@@ -2303,7 +2358,7 @@ fn host_profiles_advertise_only_installed_opaque_pbr_not_hdri_refraction_or_fina
     assert_eq!(host.profiles.len(), 1);
     assert_eq!(host.profiles[0].features, vec![RenderFeature::Pbr]);
     assert!(host.profiles[0].formats.is_empty());
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.set_render_viewport(Some(host)).unwrap();
     let mut request = RenderRequest {
         backend: None,
@@ -2421,7 +2476,7 @@ fn completed_image_keeps_last_export_during_work_and_updates_for_the_next_job() 
     h.app.render_workspace.view.result_scale = ResultScale::Free;
     h.app.render_workspace.view.result_camera.distance = 42.0;
     let framing = h.app.render_workspace.view.result_camera;
-    crate::documents::open_tab(&mut h.app, Session::default()).unwrap();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
     image_panel_frame(&mut h.app, &ctx).textures_delta.clear();
     assert!(h.app.render_workspace.image.is_none(), "another document must not show this image");
     assert!(!h.app.render_workspace.view.result);
@@ -2448,6 +2503,51 @@ fn completed_image_decoder_preserves_alpha_and_rejects_invalid_sizes_and_pngs() 
         assert!(decode_image(png.get_ref(), width, height).is_err(), "{width}x{height}");
     }
     assert!(decode_image(b"invalid PNG", 2, 1).is_err());
+}
+
+#[test]
+fn only_penumbra_accepts_proportional_tiled_checkpoint_dimensions() {
+    let penumbra = solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID;
+    for (sensor, checkpoint) in [([1920, 1080], [240, 135]), ([1921, 1081], [480, 270]), ([1, 8192], [1, 256])] {
+        assert!(checkpoint_size_matches(penumbra, sensor, checkpoint));
+        assert!(!checkpoint_size_matches("gpu-path", sensor, checkpoint));
+        assert!(!checkpoint_size_matches("cpu-raytrace", sensor, checkpoint));
+    }
+    assert!(checkpoint_size_matches("gpu-path", [1920, 1080], [1920, 1080]));
+    for bad in [[0, 135], [240, 136], [240, 1080], [3840, 2160]] {
+        assert!(!checkpoint_size_matches(penumbra, [1920, 1080], bad));
+    }
+}
+
+#[test]
+fn reduced_penumbra_checkpoint_disables_actual_size_until_exact_final() {
+    let mut h = Harness::new();
+    let job = completed_preview(&mut h, [20, 40, 60]);
+    enter(&mut h.app, true).unwrap();
+    let final_frame = h.app.session.render_job_handle(job).unwrap().frame().unwrap().unwrap();
+    let mut info = final_frame.info.clone();
+    info.executor = solidcraft_engine::render::ExecutorId::new(solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID).unwrap();
+    (info.width, info.height) = (258, 131);
+    let load = |name, size| h.ctx.load_texture(name, egui::ColorImage::filled(size, Color32::BLACK), egui::TextureOptions::LINEAR);
+    h.app.render_workspace.view.job = Some(job);
+    h.app.render_workspace.preview_image = Some(PreviewImage {
+        info: PreviewInfo { frame_sequence: 1, samples_per_pixel: 3, adaptive: None, frame: info.clone() },
+        sensor_size: [517, 263],
+        image: Ok(load("provisional", [258, 131])),
+    });
+    let display = displayed_image(&h.app).unwrap();
+    assert_eq!(display.sensor_size, [517, 263]);
+    assert!(reduced_display(&h.app));
+    assert!(h.app.run("render.result.view", json!({"view":"actual"})).is_err());
+
+    // A native-sized final replaces the checkpoint and makes Actual available.
+    h.app.render_workspace.preview_image = None;
+    (info.width, info.height) = (517, 263);
+    h.app.render_workspace.image_info = Some(info);
+    h.app.render_workspace.image = Some((job, Ok(load("final", [517, 263]))));
+    assert!(!reduced_display(&h.app));
+    h.app.run("render.result.view", json!({"view":"actual"})).unwrap();
+    assert_eq!(h.app.render_workspace.view.result_scale, ResultScale::Actual);
 }
 
 #[test]
@@ -2549,7 +2649,7 @@ fn cancelling_a_preview_returns_to_the_final_image_without_resetting_pan_or_expo
     cache_preview_frame(&mut h.app, &ctx, &info, frame.png());
     assert!(h.app.render_workspace.preview_image.is_some());
     h.app.render_workspace.view.raytrace.progressive = Some(Default::default());
-    crate::documents::open_tab(&mut h.app, Session::default()).unwrap();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
     assert!(displayed_image(&h.app).is_none());
     assert!(h.app.render_workspace.preview_image.is_none());
     assert!(h.app.render_workspace.view.raytrace.progressive.is_none());
@@ -2604,7 +2704,7 @@ fn result_canvas_paints_large_capture_reports_staleness_and_preserves_export() {
     }
     let out = draw(&mut h.app);
     let id = h.app.render_workspace.image.as_ref().unwrap().1.as_ref().unwrap().id();
-    let current = h.app.tr("render.result_current");
+    let current = h.app.tr_by_id("render.result_current");
     assert!(crate::test_support::text_shapes(&out).any(|t| t.galley.text() == current));
     let identity = format!("{}:{}:{}", job.session, job.serial, job.generation);
     assert!(crate::test_support::text_shapes(&out).any(|t| t.galley.text().contains(&identity)));
@@ -2624,7 +2724,7 @@ fn result_canvas_paints_large_capture_reports_staleness_and_preserves_export() {
     assert_eq!(h.app.session.undo.len(), undo);
     h.app.session.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
     let out = draw(&mut h.app);
-    assert!(crate::test_support::text_shapes(&out).any(|t| t.galley.text() == h.app.tr("render.image_stale")));
+    assert!(crate::test_support::text_shapes(&out).any(|t| t.galley.text() == h.app.tr_by_id("render.image_stale")));
     assert_eq!(h.app.render_workspace.image_info.as_ref().unwrap().scene_generation, frame.info.scene_generation);
     assert_eq!(h.app.render_workspace.image.as_ref().unwrap().1.as_ref().unwrap().id(), id);
     let path = h.dir.join("result-canvas.png");
@@ -2717,18 +2817,18 @@ fn clicked_result_controls_switch_canvas_and_frame_without_changing_the_setup() 
     h.frames(3);
     let camera = h.app.cam;
     let doc = h.app.session.doc.clone();
-    let result = h.app.tr("render.output_view_image").to_string();
+    let result = h.app.tr_by_id("render.output_view_image").to_string();
     h.step(&json!({"widget":result})).unwrap();
     h.frames(2);
     assert!(h.app.render_workspace.view.result);
-    h.step(&json!({"widget":h.app.tr("render.result_actual")})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.result_actual")})).unwrap();
     h.frames(2);
     assert_eq!(h.app.render_workspace.view.result_scale, ResultScale::Actual);
-    let fit = h.app.tr("render.output_fit").to_string();
+    let fit = h.app.tr_by_id("render.output_fit").to_string();
     h.step(&json!({"widget":fit})).unwrap();
     h.frames(2);
     assert_eq!(h.app.render_workspace.view.result_scale, ResultScale::Fit);
-    let preview = h.app.tr("render.state_model").to_string();
+    let preview = h.app.tr_by_id("render.state_model").to_string();
     h.step(&json!({"widget":preview})).unwrap();
     assert!(!h.app.render_workspace.view.result);
     assert_eq!(h.app.cam, camera);
@@ -2985,7 +3085,7 @@ fn sampling_policy_fixture(fixed: bool) -> Harness {
     inspector::select_editor(&mut h.app, inspector::Editor::Sampling);
     h.frames(3);
     if crate::scenario::rect_of("render:cpu-spp").is_none() {
-        h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr("render.children.cpu"))}})).unwrap();
+        h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr_by_id("render.children.cpu"))}})).unwrap();
     }
     h.frames(2);
     h
@@ -3071,7 +3171,7 @@ fn explicit_fixed_cpu_sampling_survives_method_switches_reselection_and_saved_re
     inspector::select_editor(&mut h.app, inspector::Editor::Sampling);
     h.app.preferences.render_legacy_image_defaults = true;
     h.frames(3);
-    h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr("render.children.cpu"))}})).unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr_by_id("render.children.cpu"))}})).unwrap();
     h.step(&json!({"click":{"handle":"render:cpu-fixed"}})).unwrap();
     assert!(h.app.render_workspace.view.raytrace.progressive.is_none());
     h.app.render_workspace.view.raytrace.primary_samples = 4;
@@ -3118,7 +3218,7 @@ fn native_cpu_controls_check_and_start_the_same_capture_and_keep_it_exportable()
     assert_eq!(h.app.render_workspace.view.method, ImageMethod::CpuRaytrace);
     h.app.run("view.render_select", json!({"kind":"sampling"})).unwrap();
     h.frames(3);
-    h.step(&json!({"click":{"handle":format!("dialog:section:{}", h.app.tr("render.children.cpu"))}})).unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog:section:{}", h.app.tr_by_id("render.children.cpu"))}})).unwrap();
     h.step(&json!({"click":{"handle":"render:aa"}})).unwrap();
     h.step(&json!({"click":{"handle":"render:aa-4"}})).unwrap();
     assert_eq!(h.app.render_workspace.view.raytrace.primary_samples, 4);
@@ -3133,8 +3233,8 @@ fn native_cpu_controls_check_and_start_the_same_capture_and_keep_it_exportable()
     let reflected = crate::open_meshing::session_world(&h.app.session).bodies.first().unwrap().name.clone();
     h.app.run("select.set", json!({"items":[solidcraft_engine::Sel::Body { name: reflected }]})).unwrap();
     h.frames(3);
-    h.step(&json!({"click":{"handle":format!("dialog:section:{}", h.app.tr("render.appearance_editor.reflections"))}})).unwrap();
-    h.step(&json!({"widget":h.app.tr("render.cpu_reflection_mirror")})).unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog:section:{}", h.app.tr_by_id("render.appearance_editor.reflections"))}})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.cpu_reflection_mirror")})).unwrap();
     assert_eq!(
         h.app.render_workspace.view.raytrace.reflections.as_ref().unwrap().bodies[0].mode,
         solidcraft_engine::render::job::ReflectionMode::Mirror
@@ -3359,7 +3459,7 @@ fn nav_frame(app: &mut crate::SolveApp, ctx: &egui::Context, render: bool, time:
 }
 
 fn nav_app(render: bool, preset: &str, around: crate::prefs::OrbitAround) -> crate::SolveApp {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length":40,"width":30,"height":20,"body_name":"Product"})).unwrap();
     let mut app = crate::SolveApp::new(s, crate::Services::default());
     if render {
@@ -3533,7 +3633,7 @@ fn render_workspace_view_keys_double_middle_click_and_navigators_work() {
         // A standard view from the navigator.
         h.step(&json!({"click":{"handle":"axis_view:z"}})).unwrap();
         h.settle();
-        assert!(h.app.cam.back().dot(solidcore_record::Vec3::Z) > 0.999, "{style:?}: view from +Z, got {:?}", h.app.cam.back());
+        assert!(h.app.cam.back().dot(cad_values::Vec3::Z) > 0.999, "{style:?}: view from +Z, got {:?}", h.app.cam.back());
         assert!(h.app.session.selection.is_empty());
     }
 }
@@ -3545,7 +3645,7 @@ fn four_and_five_k_viewports_preview_downscaled_within_the_limits() {
     use solidcraft_engine::render::*;
     for samples in [1, 4, 16] {
         let host = host_executor(16384, true, samples).unwrap();
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.set_render_viewport(Some(host.clone())).unwrap();
         let request = |width, height| RenderRequest {
             backend: None,
@@ -3597,7 +3697,7 @@ fn backend_diagnostics_wrap_without_elision_in_bounded_image_controls() {
             let reason = "The selected viewport adapter has no compatible Vulkan path device. Images remain available on the CPU; keep the original design and review the driver before retrying.";
             h.app.render_workspace.path_host = PathHost::Failed(reason.into());
             h.frames(3);
-            let expected = format!("{}: {reason}", h.app.tr("render.gpu_path_failed"));
+            let expected = format!("{}: {reason}", h.app.tr_by_id("render.gpu_path_failed"));
             let mut out = h.ctx.run_ui(
                 egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1800.0))), ..Default::default() },
                 |ui| {
@@ -3647,7 +3747,7 @@ fn gpu_material_recipes_use_exact_linear_absorption_without_changing_saved_appea
         assert_eq!(wire["body_name"], "Optics");
         assert_eq!(wire["ior"], recipe.dielectric_ior);
         let [r, g, b]: [f64; 3] = serde_json::from_value(wire["absorption_per_mm"].clone()).unwrap();
-        let medium = solidcraft_engine::render::transmission::Transmission::new(solidcore_record::Vec3::new(r, g, b), None).unwrap();
+        let medium = solidcraft_engine::render::transmission::Transmission::new(cad_values::Vec3::new(r, g, b), None).unwrap();
         let transmitted = medium.attenuation(recipe.reference_path_mm).unwrap();
         for (actual, expected) in [transmitted.x, transmitted.y, transmitted.z].into_iter().zip(recipe.transmission_linear_rgb) {
             assert!((actual - expected).abs() < 1e-12, "the actual optical consumer must reproduce the recipe's linear transmittance");
@@ -3792,7 +3892,7 @@ fn undo_numeric_editor_sync_preserves_runtime_inputs_and_camera_draft() {
     let request = image_request(&h.app).unwrap();
     let undo = h.app.session.undo.len();
     h.frames(3);
-    h.step(&json!({"click":{"handle":format!("dialog:section:{}", h.app.tr("render.children.cpu"))}})).unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog:section:{}", h.app.tr_by_id("render.children.cpu"))}})).unwrap();
     h.step(&json!({"click":{"handle":"render:aa"}})).unwrap();
     h.step(&json!({"click":{"handle":"render:aa-4"}})).unwrap();
     assert_eq!(h.app.render_workspace.view.raytrace.primary_samples, 4);
@@ -3868,9 +3968,9 @@ fn clicked_gpu_glass_recipe_stays_temporary_and_preserves_cpu_certified_numbers(
     let doc = h.app.session.doc.clone();
     h.app.run("select.set", json!({"items":[solidcraft_engine::Sel::Body { name: "Optics".into() }]})).unwrap();
     h.frames(3);
-    let glass = h.app.tr("render.appearance_editor.glass").to_string();
+    let glass = h.app.tr_by_id("render.appearance_editor.glass").to_string();
     h.step(&json!({"click":{"handle":format!("dialog:section:{glass}")}})).unwrap();
-    h.step(&json!({"widget":h.app.tr("render.material_custom")})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.material_custom")})).unwrap();
     h.step(&json!({"click":{"handle":"render:glass:starter.glass.amber-tint"}})).unwrap();
     let binding = &h.app.render_workspace.view.materials.bindings[0];
     assert!(binding.glass_enabled && !binding.coat_enabled && !binding.maps_enabled);
@@ -3914,9 +4014,9 @@ fn clicked_gpu_material_at_assignment_limit_edits_existing_but_cannot_add_anothe
     h.app.render_workspace.view.method = ImageMethod::GpuRaytrace;
     h.app.run("select.set", json!({"items":[solidcraft_engine::Sel::Body { name: targets[1].name.clone() }]})).unwrap();
     h.frames(3);
-    let glass = h.app.tr("render.appearance_editor.glass").to_string();
+    let glass = h.app.tr_by_id("render.appearance_editor.glass").to_string();
     h.step(&json!({"click":{"handle":format!("dialog:section:{glass}")}})).unwrap();
-    h.step(&json!({"widget":h.app.tr("render.appearance_editor.glass_enable")})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.appearance_editor.glass_enable")})).unwrap();
     assert!(h.app.render_workspace.view.materials.bindings[0].glass_enabled, "existing assignments remain editable at the limit");
     assert!(h.app.render_workspace.view.materials.bindings.iter().skip(1).all(|binding| !binding.glass_enabled));
     assert_eq!(h.app.render_workspace.view.materials.bindings.len(), 128);
@@ -3924,7 +4024,7 @@ fn clicked_gpu_material_at_assignment_limit_edits_existing_but_cannot_add_anothe
     // The first body has no assignment: editing cannot allocate a 129th entry.
     h.app.run("select.set", json!({"items":[solidcraft_engine::Sel::Body { name: targets[0].name.clone() }]})).unwrap();
     h.frames(3);
-    h.step(&json!({"widget":h.app.tr("render.appearance_editor.glass_enable")})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.appearance_editor.glass_enable")})).unwrap();
     assert_eq!(h.app.render_workspace.view.materials.bindings.len(), 128);
     assert!(h.app.render_workspace.view.materials.bindings.iter().all(|binding| binding.target != targets[0]));
     assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
@@ -3964,7 +4064,7 @@ fn new_cpu_reflection_matches_sampling_without_rewriting_explicit_attempts() {
         inspector::select_editor(&mut h.app, inspector::Editor::Sampling);
         h.call("ui.resize", json!({"width":1600,"height":2600}));
         h.frames(3);
-        h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr("render.children.cpu"))}})).unwrap();
+        h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr_by_id("render.children.cpu"))}})).unwrap();
         h.frames(3);
         assert_eq!(
             h.app.render_workspace.view.raytrace.reflections.as_ref().unwrap().samples,
@@ -4000,7 +4100,7 @@ fn cpu_reflection_controls_preserve_exact_targets_and_engine_bounds() {
     assert!(cpu::params(&h.app, &mut json!({})).is_err());
     h.app.render_workspace.view.raytrace.reflections.as_mut().unwrap().samples = 64;
     h.app.session.visibility.hidden_bodies.push("Reflector".into());
-    assert!(cpu::params(&h.app, &mut json!({})).unwrap_err().contains(h.app.tr("render.cpu_body_missing")));
+    assert!(cpu::params(&h.app, &mut json!({})).unwrap_err().contains(h.app.tr_by_id("render.cpu_body_missing")));
     cpu::set_reflection(&mut h.app, "Reflector", None).unwrap();
     assert!(h.app.render_workspace.view.raytrace.reflections.is_none());
     assert!(cpu::set_reflection(&mut h.app, "Missing", Some(ReflectionMode::Mirror)).is_err());
@@ -4015,19 +4115,21 @@ fn cpu_reflection_binding_requires_confirmation_and_never_follows_a_reused_name(
     h.app.run("solid.box", json!({"length":10,"width":20,"height":5,"body_name":"Reflector"})).unwrap();
     cpu::set_reflection(&mut h.app, "Reflector", Some(ReflectionMode::Mirror)).unwrap();
     h.app.run("solid.box", json!({"length":5,"width":5,"height":5,"body_name":"Other"})).unwrap();
-    assert!(cpu::params(&h.app, &mut json!({})).unwrap_err().contains(h.app.tr("render.cpu_binding_stale")));
+    assert!(cpu::params(&h.app, &mut json!({})).unwrap_err().contains(h.app.tr_by_id("render.cpu_binding_stale")));
     assert!(
-        cpu::set_reflection(&mut h.app, "Reflector", Some(ReflectionMode::RoughSpecular)).unwrap_err().contains(h.app.tr("render.cpu_binding_stale"))
+        cpu::set_reflection(&mut h.app, "Reflector", Some(ReflectionMode::RoughSpecular))
+            .unwrap_err()
+            .contains(h.app.tr_by_id("render.cpu_binding_stale"))
     );
     cpu::revalidate(&mut h.app, "Reflector").unwrap();
     cpu::params(&h.app, &mut json!({})).unwrap();
     h.app.run("body.rename", json!({"body":"Reflector","name":"Original"})).unwrap();
     h.app.run("body.rename", json!({"body":"Other","name":"Reflector"})).unwrap();
-    assert!(cpu::params(&h.app, &mut json!({})).unwrap_err().contains(h.app.tr("render.cpu_binding_stale")));
+    assert!(cpu::params(&h.app, &mut json!({})).unwrap_err().contains(h.app.tr_by_id("render.cpu_binding_stale")));
     assert!(cpu::revalidate(&mut h.app, "Reflector").is_err(), "confirmation cannot move a binding to a different feature");
     let before = json!(h.app.render_workspace.view.raytrace.reflections);
     for mode in [ReflectionMode::Mirror, ReflectionMode::RoughSpecular] {
-        assert!(cpu::set_reflection(&mut h.app, "Reflector", Some(mode)).unwrap_err().contains(h.app.tr("render.cpu_binding_stale")));
+        assert!(cpu::set_reflection(&mut h.app, "Reflector", Some(mode)).unwrap_err().contains(h.app.tr_by_id("render.cpu_binding_stale")));
         assert_eq!(json!(h.app.render_workspace.view.raytrace.reflections), before, "a stale row's mode cannot rebind its body");
         assert!(cpu::params(&h.app, &mut json!({})).is_err());
     }
@@ -4037,10 +4139,10 @@ fn cpu_reflection_binding_requires_confirmation_and_never_follows_a_reused_name(
     // Isolate document identity: the cloned document has the same bodies, IDs and revision.
     let previous_doc = h.app.session.doc.clone();
     let previous_revision = h.app.session.revision;
-    h.app.session = Session::new((*previous_doc).clone());
+    h.app.session = solidcraft_engine_app::session_new((*previous_doc).clone());
     h.app.session.revision = previous_revision;
     assert!(!Arc::ptr_eq(&previous_doc, &h.app.session.doc));
-    assert!(cpu::params(&h.app, &mut json!({})).unwrap_err().contains(h.app.tr("render.cpu_binding_stale")));
+    assert!(cpu::params(&h.app, &mut json!({})).unwrap_err().contains(h.app.tr_by_id("render.cpu_binding_stale")));
 }
 
 #[test]
@@ -4130,7 +4232,7 @@ fn delayed_cpu_hdr_picker_cannot_write_into_another_document_or_revision() {
         crate::file_picker::tick(&mut h.app, &ctx);
         assert!(h.app.file_picker_busy());
         if other_document {
-            h.app.session = Session::default();
+            h.app.session = solidcraft_engine_app::session();
         } else {
             h.app.session.execute("solid.box", &json!({"length":10,"width":20,"height":5})).unwrap();
         }
@@ -4400,7 +4502,7 @@ fn cpu_progressive_controls_resize_only_on_request_and_save_reload_without_a_hos
     h.app.render_workspace.view.draft.width = 1024;
     h.app.render_workspace.view.draft.height = 1024;
     h.frames(3);
-    h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr("render.children.cpu"))}})).unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr_by_id("render.children.cpu"))}})).unwrap();
     h.frames(3);
     h.step(&json!({"click":{"handle":"render:cpu-sampling"}})).unwrap();
     h.step(&json!({"click":{"handle":"render:cpu-progressive"}})).unwrap();
@@ -4420,7 +4522,7 @@ fn cpu_progressive_controls_resize_only_on_request_and_save_reload_without_a_hos
     assert_eq!(h.app.session.undo.len(), undo);
     h.app.run("view.render_select", json!({"kind":"output"})).unwrap();
     h.frames(3);
-    let resize = solidcraft_ui_text::format("render.output_largest", &[("width", "512"), ("height", "512")]);
+    let resize = tr!("render.output_largest", width = "512", height = "512");
     assert!(h.widget(&resize).is_some(), "the proposed dimensions must be visible before accepting them");
     h.step(&json!({"widget":resize})).unwrap();
     assert_eq!((h.app.render_workspace.view.draft.width, h.app.render_workspace.view.draft.height), (512, 512));
@@ -4444,7 +4546,7 @@ fn cpu_progressive_controls_resize_only_on_request_and_save_reload_without_a_hos
     h.app.render_workspace.view.name = "Progressive CPU copy".into();
     setups::save(&mut h.app).unwrap();
     let reopened = solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap();
-    h.app.session = Session::new(reopened);
+    h.app.session = solidcraft_engine_app::session_new(reopened);
     setups::load(&mut h.app);
     assert_eq!(setups::snapshot(&h.app).unwrap(), expected);
     assert_eq!(h.app.render_workspace.view.raytrace.exposure_ev, 0.0);
@@ -4504,7 +4606,7 @@ fn setup_save_refuses_nonportable_state_atomically_and_tracks_invalid_legacy_edi
     h.app.render_workspace.view.studio.hdr = hdr::Input::FilePending { path: "must-not-be-read.hdr".into() };
     setups::refresh_dirty(&mut h.app);
     assert!(h.app.render_workspace.view.dirty);
-    assert!(setups::save(&mut h.app).unwrap_err().contains(h.app.tr("render.hdr_inspect_required")));
+    assert!(setups::save(&mut h.app).unwrap_err().contains(h.app.tr_by_id("render.hdr_inspect_required")));
     h.app.render_workspace.view.studio.environment = studio::Environment::None;
     let target: materials::Target = serde_json::from_value(h.app.run("render.scene", json!({})).unwrap()["bodies"][0].clone()).unwrap();
     let binding = materials::Binding::new(target, &h.app);
@@ -4527,7 +4629,7 @@ fn setup_save_refuses_nonportable_state_atomically_and_tracks_invalid_legacy_edi
     h.app.render_workspace.view.draft.background = [1, 3, 5];
     setups::refresh_dirty(&mut h.app);
     assert!(h.app.render_workspace.view.dirty, "invalid saved intent still needs complete dirty tracking");
-    assert!(setups::save(&mut h.app).unwrap_err().contains(h.app.tr("render.setup_legacy_environment")));
+    assert!(setups::save(&mut h.app).unwrap_err().contains(h.app.tr_by_id("render.setup_legacy_environment")));
     assert_eq!(h.app.render_workspace.view.draft.environment_rotation, 0.25);
     assert_eq!(h.app.render_workspace.view.draft.environment_intensity, 2.0);
     assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
@@ -4620,7 +4722,7 @@ fn hdr_ui_save_embeds_once_without_a_host_and_reload_never_reopens_the_source_pa
 
     for (name, expected, target) in [("HDR GPU", gpu, hdr::Target::Gpu), ("HDR CPU", cpu, hdr::Target::Cpu)] {
         let loaded = solidcraft_engine::io::read_design(&encoded).unwrap();
-        h.app.session = Session::new(loaded);
+        h.app.session = solidcraft_engine_app::session_new(loaded);
         h.app.render_workspace.view.name = name.into();
         setups::load(&mut h.app);
         let camera = expected.camera;
@@ -4772,7 +4874,7 @@ fn cpu_progressive_sample_editor_uses_the_selected_profile_without_rewriting_exi
         h.app.render_workspace.view.raytrace.budget = budget;
         h.app.render_workspace.view.raytrace.progressive = Some(CpuProgressiveOptions { samples_per_pixel: maximum + 1, seed: 82 });
         h.frames(3);
-        h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr("render.children.cpu"))}})).unwrap();
+        h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr_by_id("render.children.cpu"))}})).unwrap();
         h.frames(3);
 
         // Merely painting the constrained field must retain and refuse an incompatible draft.
@@ -4833,7 +4935,7 @@ fn cpu_resource_profile_edits_preserve_resolution_samples_and_saved_intent() {
     h.app.render_workspace.view.raytrace.budget = CpuBudget::Studio;
     h.app.render_workspace.view.raytrace.progressive = Some(CpuProgressiveOptions { samples_per_pixel: 128, seed: 82 });
     h.frames(3);
-    h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr("render.children.cpu"))}})).unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr_by_id("render.children.cpu"))}})).unwrap();
     h.frames(3);
     let expected = setups::snapshot(&h.app).unwrap();
     setups::save(&mut h.app).unwrap();
@@ -4898,7 +5000,7 @@ fn stage_actions_and_workspace_return_stay_visible_with_long_render_controls() {
         assert!(bar.contains_rect(crate::scenario::rect_of(id).unwrap()));
     }
     for key in ["render.save_setup", "render.reload_settings"] {
-        assert!(h.widget(h.app.tr(key)).is_none(), "removed studio action {key}");
+        assert!(h.widget(h.app.tr_by_id(key)).is_none(), "removed studio action {key}");
     }
     let at = crate::scenario::rect_of("workspace_switcher").unwrap().center();
     h.step(&json!({"click":[at.x,at.y]})).unwrap();
@@ -4918,7 +5020,7 @@ fn camera_draft_preserves_sampling_resource_picker_hit_targets() {
     let saved = h.app.session.doc.clone();
     let undo = h.app.session.undo.len();
     h.frames(3);
-    h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr("render.children.cpu"))}})).unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr_by_id("render.children.cpu"))}})).unwrap();
     h.frames(3);
     let clean_picker = crate::scenario::rect_of("render:cpu-budget").unwrap();
     h.app.cam.yaw += 0.25;
@@ -4934,7 +5036,7 @@ fn camera_draft_preserves_sampling_resource_picker_hit_targets() {
 
 #[test]
 fn product_preview_exact_payload_preserves_mixed_surfaces_and_refuses_overflow() {
-    let mut session = Session::default();
+    let mut session = solidcraft_engine_app::session();
     for (name, x) in [("Paint", 0), ("Legacy", 20), ("Glass", 40)] {
         session.execute("solid.box", &json!({"base":[x,0,0],"length":10,"width":10,"height":10,"body_name":name})).unwrap();
     }
@@ -4970,7 +5072,7 @@ fn product_preview_exact_payload_preserves_mixed_surfaces_and_refuses_overflow()
 #[cfg(all(not(target_arch = "wasm32"), target_pointer_width = "64"))]
 #[test]
 fn full_detail_preview_source_can_exceed_legacy_128_mib_without_mesh_reduction() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::geom::Mesh;
     use solidcraft_engine::render::ProductMesh;
     use solidcraft_viewport::surface::OpaqueSurface;
@@ -5059,7 +5161,7 @@ fn refused_product_capture_is_cached_until_identity_changes_or_explicit_retry() 
     assert_eq!(calls.get(), 2);
     invalidate_scene(&mut h.app);
     assert!(h.app.render_workspace.scene_signature.is_none() && h.app.render_workspace.scene_error.is_none());
-    let mut session = Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("solid.box", &json!({"length":1,"width":1,"height":1})).unwrap();
     h.app
         .render_workspace
@@ -5311,11 +5413,11 @@ fn render_workspace_stage_commands_keep_registered_actions_without_a_ribbon() {
     let mut h = Harness::new();
     enter(&mut h.app, true).unwrap();
     assert!(crate::workspace::visible_tabs(&h.app).is_empty());
-    for command in solidcraft_engine::command_specs()
+    for command in solidcraft_engine_app::command_specs()
         .into_iter()
         .filter(|c| c.id.starts_with("render.") || c.tab.starts_with("RENDER") || c.id == "view.shots_strip")
     {
-        assert!(solidcraft_engine::find_command(command.id).is_some());
+        assert!(solidcraft_engine_app::find_command(command.id).is_some());
         assert!(crate::workspace::destination(command).is_none(), "{} has a ribbon destination", command.id);
     }
     for tab in ["RENDER", "RENDER APPEARANCE", "RENDER SCENE", "RENDER CAMERA"] {
@@ -5357,7 +5459,7 @@ fn render_workspace_stage_chips_dispatch_without_mutations_and_remember_each_doc
         }
     }
     h.app.run("view.render_stage", json!({"stage":"frame"})).unwrap();
-    crate::documents::open_tab(&mut h.app, Session::default()).unwrap();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
     assert_eq!(h.app.render_workspace.view.stage, Stage::Look);
     h.app.run("view.render_stage", json!({"stage":"light"})).unwrap();
     crate::documents::switch(&mut h.app, 0);
@@ -5370,7 +5472,9 @@ fn render_workspace_stage_chips_dispatch_without_mutations_and_remember_each_doc
 
 #[test]
 fn render_workspace_stage_shell_degrades_without_overlap_at_small_window_sizes() {
-    for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
+    use crate::ui_kit::LayoutMode;
+
+    for (mode, gap) in [(LayoutMode::Floating, 8.0), (LayoutMode::Docked, 0.0)] {
         let mut h = Harness::new();
         enter(&mut h.app, true).unwrap();
         h.app.ui.layout = mode;
@@ -5398,10 +5502,16 @@ fn render_workspace_stage_shell_degrades_without_overlap_at_small_window_sizes()
                 assert_eq!(bar.top(), workspace.top());
                 assert_eq!(bar.height(), workspace.height());
                 assert!(!bar.intersect(workspace).is_positive());
+                let frame = h.app.universal_panel_frame().unwrap();
                 if width >= 1100 {
+                    let domain = crate::panel_runtime::egui_rect(frame.layout.render_domain);
                     assert_eq!(bar.height(), 88.0);
                     assert_eq!(workspace.width(), 104.0);
-                    assert_eq!(bar.left() - workspace.right(), 8.0);
+                    assert_eq!(bar.left() - workspace.right(), gap);
+                    assert_eq!(workspace.left() - domain.left(), gap);
+                    assert_eq!(workspace.top() - domain.top(), gap);
+                    assert_eq!(domain.right() - bar.right(), gap);
+                    assert_eq!(frame.layout.capacity.origin.y - bar.bottom(), gap);
                     let header = crate::scenario::rect_of("render:stage_header").unwrap();
                     let tools = crate::scenario::rect_of("render:stage_tools").unwrap();
                     assert_eq!(header.height(), 36.0);
@@ -5410,17 +5520,47 @@ fn render_workspace_stage_shell_degrades_without_overlap_at_small_window_sizes()
                     assert_eq!(header.top(), bar.top());
                     assert_eq!(tools.bottom(), bar.bottom());
                 }
-                let frame = h.app.universal_panel_frame().unwrap();
                 let docks: Vec<_> = frame.layout.sections.iter().filter(|section| section.instance.0.starts_with("render-")).collect();
                 for (index, section) in docks.iter().enumerate() {
                     let dock = crate::panel_runtime::egui_rect(section.outer);
-                    assert!(dock.is_finite() && !dock.intersect(bar).is_positive(), "{width}×{height}: {dock:?} {bar:?}");
+                    assert!(
+                        dock.is_finite() && !dock.intersect(bar).is_positive() && !dock.intersect(workspace).is_positive(),
+                        "{mode:?} {width}×{height}: {dock:?} intersects the shell {workspace:?} {bar:?}"
+                    );
                     for other in &docks[..index] {
                         assert!(!dock.intersect(crate::panel_runtime::egui_rect(other.outer)).is_positive());
                     }
                 }
             }
         }
+    }
+}
+
+#[test]
+fn render_workspace_layout_toggle_preserves_stage_camera_and_design() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1440,"height":900}));
+    h.app.run("solid.box", json!({"length":40,"width":20,"height":10})).unwrap();
+    enter(&mut h.app, true).unwrap();
+    h.app.run("view.render_stage", json!({"stage":"frame"})).unwrap();
+    h.settle();
+
+    let document = h.app.session.doc.clone();
+    let history = (h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len());
+    let camera = (h.app.cam, h.app.session.camera);
+    let render_domain = h.app.universal_panel_frame().unwrap().layout.render_domain;
+    for (mode, gap) in [("floating", 8.0), ("compact", 0.0), ("floating", 8.0)] {
+        let reply = h.call("engine.execute", json!({"command":"view.layout","params":{"mode":mode}}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let bar = crate::scenario::rect_of("render:stage_bar").unwrap();
+        let workspace = crate::scenario::rect_of("ribbon:workspace").unwrap();
+        assert_eq!(bar.left() - workspace.right(), gap);
+        assert!(bar.contains_rect(crate::scenario::rect_of("render:stage:frame").unwrap()));
+        assert_eq!(h.app.universal_panel_frame().unwrap().layout.render_domain, render_domain);
+        assert_eq!(h.app.render_workspace.view.stage, Stage::Frame);
+        assert_eq!((h.app.cam, h.app.session.camera), camera);
+        assert!(Arc::ptr_eq(&h.app.session.doc, &document));
+        assert_eq!((h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()), history);
     }
 }
 
@@ -5591,7 +5731,7 @@ fn render_workspace_focus_messages_have_five_complete_locales() {
             assert!(!value.is_empty());
             assert_eq!(locale.text(key), value);
         }
-        let sentence = locale.format("render.property_source", &[("id", "A"), ("locator", "B")]);
+        let sentence = tr!(locale, "render.property_source", id = "A", locator = "B");
         assert!(sentence.contains('A') && sentence.contains('B') && !sentence.contains('{'));
     }
 }
@@ -5743,6 +5883,7 @@ fn render_workspace_canvas_controls_and_fit_respect_panels_and_shots_in_both_lay
 
 #[test]
 fn render_workspace_old_personal_pins_migrate_once_to_task_tabs() {
+    solidcraft_engine_app::install();
     let mut custom = crate::toolbar_custom::ToolbarCustom::default();
     custom.load(&json!({"version":2,"panels":{
         "DESIGN/RENDER/SCENE":["render.settings.get","render.preset.resolve","solid.box"],
@@ -5763,6 +5904,7 @@ fn render_workspace_old_personal_pins_migrate_once_to_task_tabs() {
 
 #[test]
 fn render_workspace_scene_vocabulary_migrates_previous_shell_pins_once() {
+    solidcraft_engine_app::install();
     let mut custom = crate::toolbar_custom::ToolbarCustom::default();
     custom.load(&json!({"version":2,"panels":{
         "DESIGN/RENDER LIGHTING/LIGHTING":["render.library.studio.apply","render.lights.solo"],
@@ -5795,7 +5937,7 @@ fn assert_product_fits_canvas(app: &SolveApp) {
                 let (sx, sy, _) = app
                     .cam
                     .to_screen(
-                        solidcore_record::Vec3::new(x, y, z),
+                        cad_values::Vec3::new(x, y, z),
                         f64::from(picture.viewport.width()),
                         f64::from(picture.viewport.height()),
                         bounds.diagonal().max(10.0),
@@ -6059,8 +6201,8 @@ fn render_workspace_click_modifiers_clear_and_browser_share_selection() {
     h.settle();
     h.app.run("select.filter", json!({"mode":"body"})).unwrap();
     let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
-    let left = proj.to_screen(solidcore_record::Vec3::new(-20.0, 10.0, 20.0)).unwrap();
-    let right = proj.to_screen(solidcore_record::Vec3::new(40.0, 10.0, 20.0)).unwrap();
+    let left = proj.to_screen(cad_values::Vec3::new(-20.0, 10.0, 20.0)).unwrap();
+    let right = proj.to_screen(cad_values::Vec3::new(40.0, 10.0, 20.0)).unwrap();
     h.step(&json!({"click":[left.x,left.y]})).unwrap();
     assert_eq!(h.app.session.selection, [Sel::Body { name: "Left".into() }]);
     h.step(&json!({"click":[right.x,right.y],"shift":true})).unwrap();
@@ -6182,8 +6324,8 @@ fn render_workspace_product_pass_draws_only_requested_face_or_body_overlay() {
 
 #[test]
 fn render_workspace_pick_projection_matches_orthographic_and_custom_perspective_camera() {
+    use cad_values::Vec3;
     use egui::{Event, Modifiers, PointerButton};
-    use solidcore_record::Vec3;
     for fov in [0.0, 0.6, 1.1] {
         let mut app = nav_app(true, "fusion", crate::prefs::OrbitAround::ViewCentre);
         app.cam.fov = fov;
@@ -6214,7 +6356,7 @@ fn render_workspace_pick_projection_matches_orthographic_and_custom_perspective_
 #[test]
 fn render_workspace_component_filter_keeps_nested_repeated_occurrences_distinct() {
     use crate::viewport::{Hit, candidate};
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = Harness::new();
     let parent = h.app.run("component.create", json!({"name":"Parent"})).unwrap();
@@ -6557,7 +6699,7 @@ fn render_workspace_browser_focus_is_per_document_and_invalid_selection_is_atomi
         assert_eq!(h.app.render_workspace.view.selection, RenderSelection::Environment);
     }
     assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
-    crate::documents::open_tab(&mut h.app, Session::default()).unwrap();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
     assert_eq!(h.app.render_workspace.view.selection, RenderSelection::Nothing);
     h.app.run("view.render_select", json!({"kind":"output"})).unwrap();
     crate::documents::switch(&mut h.app, 0);
@@ -6582,9 +6724,9 @@ fn render_workspace_wear_tree_selects_the_scene_stack_and_counts_layers_in_both_
     enter(&mut h.app, true).unwrap();
     h.app.run("select.set", json!({"items":[solidcraft_engine::Sel::Body { name: "Subject".into() }]})).unwrap();
     let document = h.app.session.doc.clone();
-    assert_eq!(scene::wear_subtitle(&h.app), h.app.tr("render.wear_no_layers"));
+    assert_eq!(scene::wear_subtitle(&h.app), h.app.tr_by_id("render.wear_no_layers"));
     h.frames(3);
-    assert!(h.shapes.iter().any(|s| has_text(&s.shape, h.app.tr("render.wear_no_layers"))));
+    assert!(h.shapes.iter().any(|s| has_text(&s.shape, h.app.tr_by_id("render.wear_no_layers"))));
     h.step(&json!({"click":{"handle":"render:tree:wear"}})).unwrap();
     assert_eq!(h.app.render_workspace.view.selection, RenderSelection::Wear);
     assert!(h.app.session.selection.is_empty());
@@ -6776,7 +6918,7 @@ fn render_workspace_shots_modified_dot_update_and_revert_follow_only_camera() {
     assert!(!shots::camera_modified(&h.app, "Studio"));
     assert!(crate::scenario::rect_of("dialog:list:shot:Studio:modified").is_none());
     let tree = h.output.accesskit_update.as_ref().unwrap();
-    let update = tree.nodes.iter().find(|(_, node)| node.label() == Some(h.app.tr("render.shots_update"))).unwrap();
+    let update = tree.nodes.iter().find(|(_, node)| node.label() == Some(h.app.tr_by_id("render.shots_update"))).unwrap();
     assert!(update.1.is_disabled(), "Update stays visible but inactive once the camera is saved");
     h.app.cam.roll += 0.2;
     h.frames(3);
@@ -6958,7 +7100,7 @@ fn render_workspace_frame_save_shot_dispatches_without_a_ribbon_or_document_edit
     h.app.render_workspace.view.save_shot_name = None;
     assert!(h.app.run("render.settings.set", json!({})).is_err());
     assert!(!inspector::confirmation_open(&h.app));
-    assert!(crate::workspace::destination(solidcraft_engine::find_command("view.shots_strip").unwrap()).is_none());
+    assert!(crate::workspace::destination(solidcraft_engine_app::find_command("view.shots_strip").unwrap()).is_none());
     assert!(crate::workspace::RIBBON_LABELS.iter().all(|(id, _)| *id != "view.shots_strip"));
 }
 
@@ -7474,7 +7616,7 @@ fn retained_results_and_selection_stay_with_the_document_tab_and_clear_on_reset(
     h.app.run("solid.box", json!({"length":1,"width":1,"height":1})).unwrap();
     cache_render_images(&mut h.app, &h.ctx);
     assert!(h.app.render_workspace.view.retained.iter().all(|result| result.stale));
-    crate::documents::open_tab(&mut h.app, Session::default()).unwrap();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
     assert!(h.app.render_workspace.view.retained.is_empty());
     assert!(h.app.run("render.result.select", json!({"index":0})).is_err());
     crate::documents::switch(&mut h.app, 0);
@@ -7625,7 +7767,7 @@ fn output_viewer_radial_defaults_enable_lights_and_compare_requires_a_result() {
         "undo",
     ];
     assert_eq!(crate::mouse_gesture::Studio::Render.defaults(), expected);
-    assert!(solidcraft_engine::find_command("render.lights.add").unwrap().planned.is_none());
+    assert!(solidcraft_engine_app::find_command("render.lights.add").unwrap().planned.is_none());
     assert!(crate::mouse_gesture::item(&h.app, "render.lights.add").unwrap().enabled);
     assert!(!crate::mouse_gesture::item(&h.app, "render.compare").unwrap().enabled);
     completed_preview(&mut h, [20, 40, 60]);
@@ -7666,7 +7808,7 @@ fn output_viewer_has_sections_and_shared_footer_without_pages_and_selected_row_r
         h.call("ui.resize", json!({"width":1440,"height":900}));
         h.frames(3);
         for key in ["render.children.renderer", "render.output_image", "render.output_destination", "render.children.render"] {
-            assert!(crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr(key))).is_some(), "{key}");
+            assert!(crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr_by_id(key))).is_some(), "{key}");
         }
         assert!(crate::scenario::rect_of("render:job-footer").is_none());
         let footer = crate::scenario::rect_of("render:output-footer").unwrap();
@@ -7836,7 +7978,7 @@ fn render_assign_gestures_shortcuts_are_scoped_and_commands_are_not_stubs() {
         assert_eq!(crate::keymap::command_for(&h.app, key), Some(id));
     }
     for id in ["appearance.paint", "appearance.pick_up", "appearance.copy", "appearance.paste"] {
-        assert!(solidcraft_engine::find_command(id).unwrap().planned.is_none());
+        assert!(solidcraft_engine_app::find_command(id).unwrap().planned.is_none());
     }
     let before = h.app.session.doc.clone();
     h.app.run("appearance.paint", json!({"appearance":"ABS - Red"})).unwrap();
@@ -7933,7 +8075,7 @@ fn render_assign_gestures_labels_translate_in_all_five_catalogs() {
         ] {
             assert_ne!(locale.text(id), id, "{language}: {id}");
         }
-        assert!(locale.format("render.painting_with", &[("name", "Sample")]).contains("Sample"));
+        assert!(tr!(locale, "render.painting_with", name = "Sample").contains("Sample"));
     }
 }
 
@@ -7950,7 +8092,7 @@ fn render_lighting_group_selection_opens_ordered_editor_and_plus_still_adds() {
     assert!(Arc::ptr_eq(&before, &h.app.session.doc));
     let sections: Vec<_> = ["render.lighting_source_section", "render.lighting_shadows_section", "render.lighting_budget"]
         .iter()
-        .map(|key| crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr(key))).unwrap())
+        .map(|key| crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr_by_id(key))).unwrap())
         .collect();
     assert!(sections.windows(2).all(|pair| pair[0].bottom() <= pair[1].top()));
     h.step(&json!({"click":{"handle":"render:tree:lights:add"}})).unwrap();
@@ -7975,7 +8117,7 @@ fn render_lighting_methods_show_reasons_and_budgets_without_changing_method_or_d
         let revision = h.app.session.revision;
         h.frames(3);
         for section in ["render.lighting_source_section", "render.lighting_shadows_section", "render.lighting_budget"] {
-            assert!(crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr(section))).is_some());
+            assert!(crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr_by_id(section))).is_some());
         }
         let reason = match method {
             ImageMethod::Raster => "render.method_limit_raster",
@@ -7987,7 +8129,10 @@ fn render_lighting_methods_show_reasons_and_budgets_without_changing_method_or_d
             assert!(crate::scenario::rect_of("dialog:note:render.lighting_shadow_cpu").is_some());
             assert!(crate::scenario::rect_of("dialog:note:render.lighting_samples_cpu").is_some());
         }
-        assert!(h.widget(h.app.tr("render.lighting_budget_help")).is_some());
+        // What a control does shows on hover, not as a line of its own (#19269).
+        for help in ["render.lighting_budget_help", "render.lighting_custom_help"] {
+            assert!(crate::scenario::rect_of(&format!("dialog:note:{help}")).is_none(), "{help} is a tooltip");
+        }
         assert_eq!(h.app.render_workspace.view.method, method);
         assert_eq!(h.app.session.revision, revision);
         assert!(Arc::ptr_eq(&before, &h.app.session.doc));
@@ -8030,7 +8175,7 @@ fn render_assign_gestures_geometry_and_theme_evidence() {
                 .app
                 .viewport
                 .rect
-                .and_then(|rect| crate::viewport::projection(&h.app, rect).to_screen(solidcore_record::Vec3::new(0.0, 0.0, 28.0)))
+                .and_then(|rect| crate::viewport::projection(&h.app, rect).to_screen(cad_values::Vec3::new(0.0, 0.0, 28.0)))
                 .filter(|_| frame == 1)
                 .map(|at| vec![egui::Event::PointerMoved(at)])
                 .unwrap_or_default();
@@ -8090,7 +8235,8 @@ fn render_lights_each_kind_contains_design_sections_and_real_parameter_fields_in
             sections.push("render.lighting_falloff");
         }
         sections.push("render.light_behaviour");
-        let rects: Vec<_> = sections.iter().map(|key| crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr(key))).unwrap()).collect();
+        let rects: Vec<_> =
+            sections.iter().map(|key| crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr_by_id(key))).unwrap()).collect();
         assert!(rects.windows(2).all(|pair| pair[0].bottom() <= pair[1].top()), "{method}/{kind}");
         let fields: &[&str] = match kind {
             "area" => &["width_mm", "height_mm", "radiance:0", "edge_u_mm:0", "edge_v_mm:0", "position_mm:0"],
@@ -8101,7 +8247,7 @@ fn render_lights_each_kind_contains_design_sections_and_real_parameter_fields_in
             assert!(crate::scenario::rect_of(&format!("render:light:{field}")).is_some(), "{method}/{kind}: {field}");
         }
         for key in ["render.lighting_solo", "render.lighting_mute", "render.light_duplicate", "render.light_delete"] {
-            assert!(h.widget(h.app.tr(key)).is_some(), "{method}/{kind}: {key}");
+            assert!(h.widget(h.app.tr_by_id(key)).is_some(), "{method}/{kind}: {key}");
         }
         assert!(crate::scenario::rect_of("dialog:note:render.light_place_pending").is_some());
         assert!(Arc::ptr_eq(&before, &h.app.session.doc));
@@ -8138,7 +8284,9 @@ fn render_results_compare_live_two_renders_swap_labels_and_common_framing_use_th
         assert!(canvas.contains_rect(crate::scenario::rect_of(target).unwrap()), "{target}");
     }
     assert!(
-        h.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == h.app.tr("render.compare_live_preview")))
+        h.shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == h.app.tr_by_id("render.compare_live_preview")))
     );
     h.step(&json!({"click":{"handle":"render:compare:swap"}})).unwrap();
     h.frames(2);
@@ -8228,7 +8376,7 @@ fn render_results_compare_divider_drag_clamps_and_blocks_all_camera_input() {
 
 #[test]
 fn render_results_compare_live_projection_matches_image_fit_zoom_and_pan_without_an_oversized_gpu_viewport() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let canvas = egui::Rect::from_min_size(egui::pos2(100.0, 200.0), egui::vec2(800.0, 600.0));
     for fov in [0.0, 0.6] {
         let camera = Camera { fov, roll: 0.25, ..Default::default() };
@@ -8263,8 +8411,8 @@ fn render_lighting_preset_materialises_values_and_replacement_requires_review_co
     h.step(&json!({"click":{"handle":"render:lighting:preset"}})).unwrap();
     assert!(Arc::ptr_eq(&before, &h.app.session.doc));
     // Confirm's primary action is disabled until its explicit acknowledgement.
-    h.step(&json!({"widget":h.app.tr("render.lighting_consent")})).unwrap();
-    h.step(&json!({"widget":h.app.tr("render.lighting_apply")})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.lighting_consent")})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.lighting_apply")})).unwrap();
     assert!(h.app.render_workspace.view.raytrace.preset.is_some());
     assert!(h.app.render_workspace.view.raytrace.lights.is_none());
     let lights = light::rows(&h.app).unwrap();
@@ -8306,7 +8454,7 @@ fn render_lighting_shadow_edits_are_undoable_and_preset_reviews_reject_changed_d
     h.frames(3);
     let before = h.app.session.doc.clone();
     let undo = h.app.session.undo.len();
-    h.step(&json!({"widget":h.app.tr("render.lighting_shadows")})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.lighting_shadows")})).unwrap();
     assert!(!h.app.render_workspace.view.raytrace.shadows);
     assert_eq!(h.app.session.undo.len(), undo + 1);
     assert!(matches!(&h.app.session.doc.render.setups["Studio"].job,
@@ -8316,10 +8464,10 @@ fn render_lighting_shadow_edits_are_undoable_and_preset_reviews_reject_changed_d
     assert_eq!(h.app.session.doc, before);
     h.frames(3);
     h.step(&json!({"click":{"handle":"render:lighting:preset"}})).unwrap();
-    assert!(h.widget(h.app.tr("render.lighting_consent")).is_some());
+    assert!(h.widget(h.app.tr_by_id("render.lighting_consent")).is_some());
     h.app.render_workspace.view.draft.width = 1200;
     h.frames(3);
-    assert!(h.widget(h.app.tr("render.lighting_consent")).is_none());
+    assert!(h.widget(h.app.tr_by_id("render.lighting_consent")).is_none());
     assert_eq!(h.app.session.doc, before);
     assert_eq!(h.app.render_workspace.view.draft.width, 1200);
 }
@@ -8353,7 +8501,7 @@ fn geometry_refusal_reports_scene_size_limit_and_recovery() {
             mesh: Arc::new(Mesh { triangles: vec![[0; 3]; 1 << 21], ..Default::default() }),
             color: [128; 3],
             opacity: 1.0,
-            surface: Some(solidcraft_viewport::surface::OpaqueSurface::new(solidcore_record::Vec3::new(0.5, 0.5, 0.5), 0.0, 0.5, 1.5).unwrap()),
+            surface: Some(solidcraft_viewport::surface::OpaqueSurface::new(cad_values::Vec3::new(0.5, 0.5, 0.5), 0.0, 0.5, 1.5).unwrap()),
             transmission: None,
             faces: Vec::new(),
         }],
@@ -8384,7 +8532,7 @@ fn previous_geometry_budget_restores_the_fixed_limit() {
 
 #[test]
 fn geometry_budget_change_retries_cached_admission_without_document_changes() {
-    let mut session = Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("solid.box", &json!({"length":1,"width":1,"height":1})).unwrap();
     let scene = solidcraft_engine::product_scene::extract(&session).unwrap();
     let bytes = preview_upload_plan(&scene, usize::MAX).unwrap().bytes().unwrap() as u64;
@@ -8424,7 +8572,7 @@ fn the_field_of_view_rescales_only_the_design_view() {
 /// taller than wide moves the camera back so the sides hold it too.
 #[test]
 fn fit_aspect_keeps_the_product_inside_a_tall_image() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::geom::Aabb3;
     let bounds = Aabb3 { min: Vec3::new(-30.0, -30.0, -30.0), max: Vec3::new(30.0, 30.0, 30.0) };
     let radius = bounds.diagonal();
@@ -8450,12 +8598,12 @@ fn fit_aspect_keeps_the_product_inside_a_tall_image() {
     }
 }
 
-fn corners(b: &solidcraft_engine::geom::Aabb3) -> Vec<solidcore_record::Vec3> {
+fn corners(b: &solidcraft_engine::geom::Aabb3) -> Vec<cad_values::Vec3> {
     let mut out = Vec::new();
     for x in [b.min.x, b.max.x] {
         for y in [b.min.y, b.max.y] {
             for z in [b.min.z, b.max.z] {
-                out.push(solidcore_record::Vec3::new(x, y, z));
+                out.push(cad_values::Vec3::new(x, y, z));
             }
         }
     }
@@ -8771,7 +8919,7 @@ fn render_results_batch_output_footer_only_starts_on_click_and_cancel_drops_wait
     let queue = h.app.session.render_queue_state();
     assert_eq!((queue.running, queue.waiting), (1, 2));
     assert_eq!(h.app.render_workspace.view.job, queue.job);
-    let status = solidcraft_ui_text::format("render.batch_status", &[("running", "1"), ("waiting", "2")]);
+    let status = tr!("render.batch_status", running = "1", waiting = "2");
     assert!(h.shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Text(text) if text.galley.text()==status)));
     assert!(crate::scenario::rect_of("render:shots:queue").is_some());
     h.step(&json!({"click":{"handle":"render:stage:render.cancel"}})).unwrap();
@@ -8876,6 +9024,63 @@ fn automatic_live_cpu_pixels_refresh_without_replacing_final_export_or_saved_set
     assert_ne!(third["generation"], second["generation"]);
     assert_ne!(third["hash"], second["hash"], "camera movement must refresh real live pixels");
     assert_eq!(h.app.session.render_retained_results().unwrap().len(), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn live_navigation_shows_the_model_until_pixels_match_the_camera() {
+    let Some(mut h) = live_cpu_fixture() else { return };
+    live::advance(&mut h.app, &h.ctx, 1.0);
+    wait_live_complete(&mut h, 1.3);
+    assert!(live::has_picture(&h.app));
+
+    live::hold_navigation(&mut h.app);
+    assert!(!live::has_picture(&h.app), "a held drag shows the model even at the original camera angle");
+    h.app.cam.yaw += 0.3;
+    assert!(!live::has_picture(&h.app), "navigation is handled after the Live tick; never paint the old angle for that frame");
+    assert!(!live::picking_current(&h.app), "a hidden old-camera capture is still ineligible for picking");
+    live::advance(&mut h.app, &h.ctx, 2.0);
+    assert!(!live::has_picture(&h.app), "a new request alone has no pixels");
+    live::hold_navigation(&mut h.app);
+    live::advance(&mut h.app, &h.ctx, 2.5);
+    assert_eq!(live::inspect(&h.app)["pending"], false, "resting during a drag must not start a capture");
+    wait_live_complete(&mut h, 2.6);
+    assert!(live::has_picture(&h.app));
+
+    h.app.run("view.render_live", json!({"paused":true})).unwrap();
+    h.app.cam.distance *= 1.5;
+    live::advance(&mut h.app, &h.ctx, 3.0);
+    assert!(live::has_picture(&h.app), "explicit Pause still shows the captured image");
+    h.app.run("view.render_live", json!({"paused":false})).unwrap();
+    assert!(!live::has_picture(&h.app));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn live_navigation_uses_the_shaded_preview_with_custom_environment_lighting() {
+    let Some(mut h) = live_cpu_fixture() else { return };
+    live::advance(&mut h.app, &h.ctx, 1.0);
+    wait_live_complete(&mut h, 1.3);
+    // Start with a captured image; legacy lighting settings are not valid for a new image job.
+    h.app.render_workspace.view.draft.environment_rotation = 45.0;
+    h.app.render_workspace.view.draft.environment_intensity = 0.5;
+    h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+        format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+        depth: Some(egui_wgpu::wgpu::TextureFormat::Depth24PlusStencil8),
+        samples: 1,
+        tess: false,
+        oit: false,
+        edges: false,
+    });
+    h.app.render_workspace.host = Some(host_executor(4096, true, 1).unwrap());
+    sync_backend(&mut h.app);
+    h.app.cam.yaw += 0.3;
+    live::hold_navigation(&mut h.app);
+    let rect = h.app.viewport.rect.unwrap();
+    let mut frame = h.ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| show(&mut h.app, ui));
+    frame.textures_delta.clear();
+    assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Callback(cb)
+        if cb.callback.downcast_ref::<egui_wgpu::Callback>().and_then(|cb| cb.downcast_ref::<solidcraft_viewport_egui::ViewportCallback>()).is_some())));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -9112,7 +9317,7 @@ fn current_live_pixels_use_only_the_depth_correct_feedback_callback_and_stale_pi
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn live_image_target_outlines_keep_new_material_and_lighting_visible_without_clearing_selection() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let Some(mut h) = live_cpu_fixture() else { return };
     h.app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0)));
@@ -9173,7 +9378,7 @@ fn live_image_target_outlines_keep_new_material_and_lighting_visible_without_cle
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn live_image_imported_mesh_keeps_selected_and_hovered_face_and_body_feedback() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::{
         Sel,
         doc::{Document, FeatureKind, MeshData},
@@ -9192,6 +9397,7 @@ fn live_image_imported_mesh_keeps_selected_and_hovered_face_and_body_feedback() 
                 positions: vec![-2., -2., 0., 2., -2., 0., 2., 2., 0., -2., 2., 0.].into(),
                 triangles: vec![0, 1, 2, 0, 2, 3].into(),
                 color: None,
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Reference"),
@@ -9531,7 +9737,7 @@ fn waiting_final_can_be_cancelled_and_refuses_changed_source_instead_of_renderin
         assert!(h.app.session.render_retained_results().unwrap().is_empty());
         assert_eq!(h.app.session.render_job_host().unwrap().admitted_bytes(), 0);
         if changed {
-            assert!(h.app.status.as_ref().is_some_and(|status| status.0 == h.app.tr("render.live.final_changed")));
+            assert!(h.app.status.as_ref().is_some_and(|status| status.0 == h.app.tr_by_id("render.live.final_changed")));
         }
     }
 }
@@ -9597,7 +9803,7 @@ fn new_document_final_keeps_the_old_live_capture_cleanup_barrier() {
     live::advance(&mut h.app, &h.ctx, 1.3);
     assert_eq!(live::inspect(&h.app)["pending"], true);
     let host = h.app.session.render_job_host().unwrap().clone();
-    h.app.session = Session::default();
+    h.app.session = solidcraft_engine_app::session();
     h.app.session.set_render_job_host(Some(host)).unwrap();
     h.app.run("solid.box", json!({"length":4,"width":5,"height":6,"body_name":"New document"})).unwrap();
     reset_document(&mut h.app);
@@ -9724,7 +9930,7 @@ fn cpu_alpha_help_and_checkbox_are_available_without_mutating_intent_on_paint() 
     let document = h.app.session.doc.clone();
     let undo = h.app.session.undo.len();
     let text = cpu_output_hint_frame(&mut h, vec![]);
-    assert!(text.contains(h.app.tr("render.cpu_transparent_help")));
+    assert!(text.contains(h.app.tr_by_id("render.cpu_transparent_help")));
     assert!(!h.app.render_workspace.view.transparent);
     for expected in [true, false] {
         let at = crate::scenario::rect_of("render:transparent-background").unwrap().center();
@@ -10254,7 +10460,7 @@ fn clicked_cpu_alpha_saves_reopens_and_exports_exact_straight_png_with_unchanged
         setups::sync_revision(&mut h.app);
         assert!(h.app.render_workspace.view.transparent);
         let reopened = solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap();
-        h.app.session = Session::new(reopened);
+        h.app.session = solidcraft_engine_app::session_new(reopened);
         h.app.session.set_render_job_host(Some(host)).unwrap();
         reset_document(&mut h.app);
         h.app.render_workspace.view.live_paused = true;
@@ -10341,7 +10547,7 @@ fn cpu_denoise_effect_control_saves_once_reopens_offline_and_tracks_undo_without
     setups::sync_revision(&mut h.app);
     assert!(h.app.render_workspace.view.studio.denoise);
     let reopened = solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap();
-    h.app.session = Session::new(reopened);
+    h.app.session = solidcraft_engine_app::session_new(reopened);
     reset_document(&mut h.app);
     h.app.render_workspace.view.live_paused = true;
     h.app.render_workspace.view.name = "CPU filter".into();
@@ -10443,7 +10649,7 @@ fn cpu_glass_ui_save_reopen_workflow(general: bool) {
     let physical = h.app.run("component.properties", json!({"component":"root"})).unwrap();
     assert!(physical["total"]["mass_g"].as_f64().unwrap() > 0.0);
     let camera = Camera {
-        target: solidcore_record::Vec3::new(if general { 0.0 } else { 5.0 }, if general { 0.0 } else { 5.0 }, 1.5),
+        target: cad_values::Vec3::new(if general { 0.0 } else { 5.0 }, if general { 0.0 } else { 5.0 }, 1.5),
         distance: 20.0,
         yaw: 0.3,
         pitch: 0.4,
@@ -10465,9 +10671,9 @@ fn cpu_glass_ui_save_reopen_workflow(general: bool) {
     h.frames(3);
     let doc = h.app.session.doc.clone();
     let undo = h.app.session.undo.len();
-    let glass = h.app.tr("render.appearance_editor.glass").to_string();
+    let glass = h.app.tr_by_id("render.appearance_editor.glass").to_string();
     h.step(&json!({"click":{"handle":format!("dialog:section:{glass}")}})).unwrap();
-    h.step(&json!({"widget":h.app.tr("render.material_custom")})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.material_custom")})).unwrap();
     h.step(&json!({"click":{"handle":"render:glass:starter.glass.amber-tint"}})).unwrap();
     assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
     assert_eq!(h.app.session.undo.len(), undo);
@@ -10490,7 +10696,7 @@ fn cpu_glass_ui_save_reopen_workflow(general: bool) {
     h.frames(2);
     h.app.run("render.result.view", json!({"view":"model"})).unwrap();
     h.frames(2);
-    let saved = h.app.tr("render.appearance_editor.saved").to_string();
+    let saved = h.app.tr_by_id("render.appearance_editor.saved").to_string();
     h.step(&json!({"click":{"handle":format!("dialog:section:{saved}")}})).unwrap();
     h.step(&json!({"click":{"handle":"render:optics-save"}})).unwrap();
     assert_eq!(h.app.session.undo.len(), undo + 1);
@@ -10501,7 +10707,7 @@ fn cpu_glass_ui_save_reopen_workflow(general: bool) {
     let captured = h.app.session.execute("render.preflight", &image_request(&h.app).unwrap()).unwrap();
     assert_eq!(captured["request"], checked["request"]);
     let reopened = solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap();
-    h.app.session = Session::new(reopened);
+    h.app.session = solidcraft_engine_app::session_new(reopened);
     h.app.session.set_render_job_host(Some(host)).unwrap();
     reset_document(&mut h.app);
     h.app.render_workspace.view.live_paused = true;
@@ -10624,7 +10830,7 @@ fn saved_zero_thickness_glass_hydration_never_creates_a_prospective_edit_on_pain
         let model = h.app.session.model.state();
         let history = (h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len());
         assert!(h.app.render_workspace.view.materials.bindings.is_empty());
-        let glass = h.app.tr("render.appearance_editor.glass").to_string();
+        let glass = h.app.tr_by_id("render.appearance_editor.glass").to_string();
         h.step(&json!({"click":{"handle":format!("dialog:section:{glass}")}})).unwrap();
         h.frames(3);
         assert!(crate::scenario::rect_of("render:glass:thickness-field").is_some(), "the actual hydrated thickness editor was painted");
@@ -10650,7 +10856,7 @@ fn cold_saved_cpu_lens_hydrates_its_camera_and_render_reentry_preserves_the_dirt
         return;
     }
     h.app.run("solid.box", json!({"length":10,"width":20,"height":5,"body_name":"Subject"})).unwrap();
-    let saved_camera = Camera { fov: 35f64.to_radians(), distance: 168.6, target: solidcore_record::Vec3::new(5.0, 10.0, 2.5), ..Default::default() };
+    let saved_camera = Camera { fov: 35f64.to_radians(), distance: 168.6, target: cad_values::Vec3::new(5.0, 10.0, 2.5), ..Default::default() };
     let lens = ThinLens { aperture_radius_mm: 1.0, focus_distance_mm: 168.6 };
     let progressive = CpuProgressiveOptions { samples_per_pixel: 3, seed: 81 };
     h.app
@@ -10667,7 +10873,7 @@ fn cold_saved_cpu_lens_hydrates_its_camera_and_render_reentry_preserves_the_dirt
     h.app.render_workspace.image_host = Some(host);
     h.app.render_workspace.view.name = "Lens".into();
     h.app.cancel_view_animation();
-    h.app.cam = Camera { distance: 211.0, target: solidcore_record::Vec3::new(-12.0, 7.0, 9.0), ..Default::default() };
+    h.app.cam = Camera { distance: 211.0, target: cad_values::Vec3::new(-12.0, 7.0, 9.0), ..Default::default() };
     h.app.ui.perspective = false;
     let original_design_camera = h.app.cam;
     let document = h.app.session.doc.clone();
@@ -10737,12 +10943,12 @@ fn live_source_labels_use_captured_executor_names_instead_of_the_selected_method
         for current in [true, false] {
             let expected = solidcraft_ui_text::format(
                 if current { "render.live.source_current" } else { "render.live.source_outdated" },
-                &[("method", h.app.tr(key))],
+                &[("method", h.app.tr_by_id(key))],
             );
             assert_eq!(live::source_text(&h.app, executor, current), expected);
         }
     }
-    let expected = solidcraft_ui_text::format("render.live.source_outdated", &[("method", "test-image-executor")]);
+    let expected = tr!("render.live.source_outdated", method = "test-image-executor");
     assert_eq!(live::source_text(&h.app, "test-image-executor", false), expected, "unrecognised captures cannot claim CPU or GPU transport");
 }
 
@@ -10761,7 +10967,7 @@ fn live_source_badge_follows_real_pixels_and_its_settings_gear_opens_output_with
     let Some(mut h) = live_cpu_fixture() else { return };
     live::advance(&mut h.app, &h.ctx, 1.0);
     wait_live_complete(&mut h, 1.3);
-    let current = solidcraft_ui_text::format("render.live.source_current", &[("method", h.app.tr("render.method_cpu"))]);
+    let current = tr!("render.live.source_current", method = h.app.tr_by_id("render.method_cpu"));
     assert_eq!(live::source_note(&h.app), (current.clone(), "render.live.quality_help"));
     let document = h.app.session.doc.clone();
     let history = (h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len());
@@ -10770,7 +10976,9 @@ fn live_source_badge_follows_real_pixels_and_its_settings_gear_opens_output_with
     let shapes = draw(&mut h, vec![], 1440.0);
     assert!(shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == current)));
     assert!(
-        !shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == h.app.tr("render.stage_preview_note")))
+        !shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == h.app.tr_by_id("render.stage_preview_note")))
     );
     let gear = crate::scenario::rect_of("render:preview:settings").unwrap();
     assert!(crate::scenario::rect_of("render:stage_tools").unwrap().contains_rect(gear));
@@ -10829,15 +11037,15 @@ fn live_source_badge_follows_real_pixels_and_its_settings_gear_opens_output_with
 
     // A method change before the next lifecycle tick cannot rename an existing CPU image.
     h.app.render_workspace.view.method = ImageMethod::GpuRaytrace;
-    let previous = solidcraft_ui_text::format("render.live.source_outdated", &[("method", h.app.tr("render.method_cpu"))]);
+    let previous = tr!("render.live.source_outdated", method = h.app.tr_by_id("render.method_cpu"));
     assert_eq!(live::source_note(&h.app), (previous.clone(), "render.live.source_outdated_help"));
     live::advance(&mut h.app, &h.ctx, 2.0);
     assert_eq!(live::source_note(&h.app), (previous, "render.live.source_outdated_help"), "a refused update retains the captured source name");
     h.app.render_workspace.view.method = ImageMethod::Raster;
-    assert_eq!(live::source_note(&h.app), (h.app.tr("render.stage_preview_note").to_string(), "render.preview_lighting_help"));
+    assert_eq!(live::source_note(&h.app), (h.app.tr_by_id("render.stage_preview_note").to_string(), "render.preview_lighting_help"));
     h.app.render_workspace.view.method = ImageMethod::CpuRaytrace;
     h.app.preferences.render_legacy_image_defaults = true;
-    assert_eq!(live::source_note(&h.app), (h.app.tr("render.stage_preview_note").to_string(), "render.preview_lighting_help"));
+    assert_eq!(live::source_note(&h.app), (h.app.tr_by_id("render.stage_preview_note").to_string(), "render.preview_lighting_help"));
     h.app.preferences.render_legacy_image_defaults = false;
     h.app.render_workspace.view.result = true;
     draw(&mut h, vec![], 1440.0);
@@ -11014,7 +11222,7 @@ fn inspector_focus_never_changes_the_saved_output_camera_live_aspect_or_normaliz
     h.app.render_workspace.view.live_paused = true;
     h.call("ui.resize", json!({"width":1100,"height":760}));
     h.frames(5);
-    let camera = Camera { fov: 35f64.to_radians(), distance: 168.6, target: solidcore_record::Vec3::new(5.0, 10.0, 2.5), ..h.app.cam };
+    let camera = Camera { fov: 35f64.to_radians(), distance: 168.6, target: cad_values::Vec3::new(5.0, 10.0, 2.5), ..h.app.cam };
     let lens = ThinLens { aperture_radius_mm: 1.0, focus_distance_mm: 168.6 };
     h.app
         .run(
@@ -11193,7 +11401,7 @@ fn cpu_aging_saved_and_runtime_requests_retain_the_same_stack_camera_and_other_e
     assert_eq!(expected["settings"]["job"]["transparent_background"], true);
     assert_eq!(expected["settings"]["job"]["options"]["output"]["linear_exr"], true);
     let reopened = solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap();
-    h.app.session = Session::new(reopened);
+    h.app.session = solidcraft_engine_app::session_new(reopened);
     reset_document(&mut h.app);
     h.app.render_workspace.view.live_paused = true;
     h.app.render_workspace.view.name = "CPU aging".into();
@@ -11231,7 +11439,7 @@ fn click_gpu_light_add(h: &mut Harness, kind: &str) {
             _ => false,
         }
     }
-    let label = h.app.tr("render.tree_add_light").to_string();
+    let label = h.app.tr_by_id("render.tree_add_light").to_string();
     let tree = h.output.accesskit_update.as_ref().unwrap();
     let controls: Vec<_> = tree
         .nodes
@@ -11297,7 +11505,7 @@ fn gpu_hard_directional_controls_materialize_three_defaults_and_keep_sun_separat
     let original = h.app.session.doc.clone();
     h.frames(3);
     assert!(Arc::ptr_eq(&original, &h.app.session.doc), "opening a zero-softness hard source never normalizes it into a Sun");
-    h.step(&json!({"widget":h.app.tr("render.light_duplicate").to_string()})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.light_duplicate").to_string()})).unwrap();
     assert_eq!(h.app.render_workspace.view.selection, RenderSelection::Light("directional:3".into()));
     let duplicated = light::rows(&h.app).unwrap();
     assert_eq!(duplicated.len(), 4);
@@ -11319,7 +11527,7 @@ fn gpu_hard_directional_controls_materialize_three_defaults_and_keep_sun_separat
     assert_eq!(radius, 0.02);
     h.frames(2);
     let before = h.app.session.doc.clone();
-    h.step(&json!({"widget":h.app.tr("render.light_duplicate").to_string()})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.light_duplicate").to_string()})).unwrap();
     assert!(Arc::ptr_eq(&before, &h.app.session.doc), "a finite Sun cannot silently become a second hard source");
     h.app.run("view.render_select", json!({"kind":"lighting"})).unwrap();
     h.frames(2);
@@ -11339,20 +11547,20 @@ fn gpu_hard_directional_controls_materialize_three_defaults_and_keep_sun_separat
     assert_eq!(gpu_lighting_request(&request)["directional_lights"].as_array().unwrap().len(), 5);
     assert_eq!(gpu_lighting_request(&request)["directional_lights"][4]["direction"], json!([1.0, 0.0, 0.0]));
     let before = h.app.session.doc.clone();
-    h.step(&json!({"widget":h.app.tr("render.lighting_solo").to_string()})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.lighting_solo").to_string()})).unwrap();
     assert!(Arc::ptr_eq(&before, &h.app.session.doc));
     assert!(h.app.render_workspace.view.lights.visibility.active());
     let visible = image_request(&h.app).unwrap();
     let sources = gpu_lighting_request(&visible)["directional_lights"].as_array().unwrap();
     assert!(sources.iter().take(4).all(|l| l["intensity"] == 0.0));
     assert!(sources[4]["intensity"].as_f64().unwrap() > 0.0);
-    h.step(&json!({"widget":h.app.tr("render.lighting_solo").to_string()})).unwrap();
-    h.step(&json!({"widget":h.app.tr("render.lighting_mute").to_string()})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.lighting_solo").to_string()})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.lighting_mute").to_string()})).unwrap();
     assert!(Arc::ptr_eq(&before, &h.app.session.doc));
     let muted = image_request(&h.app).unwrap();
     assert_eq!(gpu_lighting_request(&muted)["directional_lights"][4]["intensity"].as_f64(), Some(0.0));
-    h.step(&json!({"widget":h.app.tr("render.lighting_mute").to_string()})).unwrap();
-    h.step(&json!({"widget":h.app.tr("render.light_delete").to_string()})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.lighting_mute").to_string()})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.light_delete").to_string()})).unwrap();
     assert_eq!(light::rows(&h.app).unwrap().len(), 5);
     h.app.run("edit.undo", json!({})).unwrap();
     setups::load(&mut h.app);
@@ -11373,12 +11581,12 @@ fn gpu_sun_insert_and_remove_remap_existing_hard_source_visibility_selection_and
         let original = light::rows(&h.app).unwrap()[0].clone();
         assert_eq!(original.name_key, "render.light_default_key");
         let toggle = if solo { "render.lighting_solo" } else { "render.lighting_mute" };
-        h.step(&json!({"widget":h.app.tr(toggle).to_string()})).unwrap();
+        h.step(&json!({"widget":h.app.tr_by_id(toggle).to_string()})).unwrap();
         h.frames(2);
         assert_eq!(h.app.render_workspace.view.selection, RenderSelection::Light("directional:0".into()));
         let draft = light::editor_draft(&h.app).unwrap();
         assert_eq!(draft.0, "directional:0");
-        assert_eq!(draft.2, 3.0_f64.log2());
+        assert_eq!(draft.2, 3.0_f64.det_log2());
         assert_eq!(draft.3, 0.0);
         h.step(&json!({"click":{"handle":"render:tree:lights"}})).unwrap();
         click_gpu_light_add(&mut h, "sun");
@@ -11401,7 +11609,7 @@ fn gpu_sun_insert_and_remove_remap_existing_hard_source_visibility_selection_and
         h.step(&json!({"click":{"handle":"render:tree:light:1"}})).unwrap();
         h.frames(2);
         assert_eq!(h.app.render_workspace.view.selection, RenderSelection::Light("directional:1".into()));
-        assert_eq!(light::editor_draft(&h.app).unwrap().2, 3.0_f64.log2());
+        assert_eq!(light::editor_draft(&h.app).unwrap().2, 3.0_f64.det_log2());
         let document = h.app.session.doc.clone();
         let visibility = h.app.render_workspace.view.lights.visibility.clone();
         let selected = h.app.render_workspace.view.selection.clone();
@@ -11417,7 +11625,7 @@ fn gpu_sun_insert_and_remove_remap_existing_hard_source_visibility_selection_and
             assert_eq!(h.app.render_workspace.view.selection, RenderSelection::Light("directional:0".into()));
         } else {
             h.step(&json!({"click":{"handle":"render:tree:light:0"}})).unwrap();
-            h.step(&json!({"widget":h.app.tr("render.light_delete").to_string()})).unwrap();
+            h.step(&json!({"widget":h.app.tr_by_id("render.light_delete").to_string()})).unwrap();
             assert_eq!(h.app.render_workspace.view.selection, RenderSelection::Nothing);
             h.step(&json!({"click":{"handle":"render:tree:light:0"}})).unwrap();
         }
@@ -11443,7 +11651,7 @@ fn unrelated_gpu_settings_override_cannot_inherit_old_light_identity_state() {
     setups::load(&mut h.app);
     h.frames(3);
     h.step(&json!({"click":{"handle":"render:tree:light:0"}})).unwrap();
-    h.step(&json!({"widget":h.app.tr("render.lighting_solo").to_string()})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.lighting_solo").to_string()})).unwrap();
     h.app.run("render.lights.mute", json!({"id":"directional:1","mute":true})).unwrap();
     let mut unrelated = setups::snapshot(&h.app).unwrap();
     let Some(RenderJob::GpuPath { options, .. }) = &mut unrelated.job else { panic!("gpu") };
@@ -11470,7 +11678,7 @@ fn unverified_sun_undo_redo_clears_transient_light_identity_instead_of_reusing_o
         h.frames(3);
         h.step(&json!({"click":{"handle":"render:tree:light:0"}})).unwrap();
         let toggle = if solo { "render.lighting_solo" } else { "render.lighting_mute" };
-        h.step(&json!({"widget":h.app.tr(toggle).to_string()})).unwrap();
+        h.step(&json!({"widget":h.app.tr_by_id(toggle).to_string()})).unwrap();
         h.step(&json!({"click":{"handle":"render:tree:lights"}})).unwrap();
         click_gpu_light_add(&mut h, "sun");
         assert_eq!(h.app.render_workspace.view.lights.visibility.solo.as_deref(), solo.then_some("directional:1"));
@@ -11482,7 +11690,7 @@ fn unverified_sun_undo_redo_clears_transient_light_identity_instead_of_reusing_o
         assert!(light::editor_draft(&h.app).is_none());
         assert_eq!(light::rows(&h.app).unwrap().len(), 3);
         h.step(&json!({"click":{"handle":"render:tree:light:0"}})).unwrap();
-        h.step(&json!({"widget":h.app.tr(toggle).to_string()})).unwrap();
+        h.step(&json!({"widget":h.app.tr_by_id(toggle).to_string()})).unwrap();
         assert!(h.app.render_workspace.view.lights.visibility.active());
         h.app.run("edit.redo", json!({})).unwrap();
         h.frames(3);
@@ -11502,7 +11710,7 @@ fn verified_numerical_light_undo_redo_preserves_same_source_visibility_and_selec
     setups::load(&mut h.app);
     h.frames(3);
     h.step(&json!({"click":{"handle":"render:tree:light:0"}})).unwrap();
-    h.step(&json!({"widget":h.app.tr("render.lighting_mute").to_string()})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.lighting_mute").to_string()})).unwrap();
     light::edit(&mut h.app, "render.lights.set", Some("directional:0"), Some(json!({"intensity_ev":2}))).unwrap();
     assert_eq!(light::rows(&h.app).unwrap()[0].intensity, 4.0);
     for (command, intensity) in [("edit.undo", 3.0_f64), ("edit.redo", 4.0)] {
@@ -11511,7 +11719,7 @@ fn verified_numerical_light_undo_redo_preserves_same_source_visibility_and_selec
         assert_eq!(h.app.render_workspace.view.selection, RenderSelection::Light("directional:0".into()));
         assert!(h.app.render_workspace.view.lights.visibility.muted.contains("directional:0"));
         assert_eq!(light::rows(&h.app).unwrap()[0].intensity, intensity);
-        assert_eq!(light::editor_draft(&h.app).unwrap().2, intensity.log2());
+        assert_eq!(light::editor_draft(&h.app).unwrap().2, intensity.det_log2());
     }
 }
 
@@ -11533,7 +11741,7 @@ fn same_shape_gpu_light_replacement_or_reorder_has_no_ordinal_identity_proof() {
         setups::load(&mut h.app);
         h.frames(3);
         h.step(&json!({"click":{"handle":"render:tree:light:0"}})).unwrap();
-        h.step(&json!({"widget":h.app.tr("render.lighting_solo").to_string()})).unwrap();
+        h.step(&json!({"widget":h.app.tr_by_id("render.lighting_solo").to_string()})).unwrap();
         h.app.run("render.lights.mute", json!({"id":"directional:1","mute":true})).unwrap();
         let mut replacement = setups::snapshot(&h.app).unwrap();
         let Some(RenderJob::GpuPath { options, .. }) = &mut replacement.job else { panic!("gpu") };
@@ -11616,7 +11824,7 @@ fn gpu_point_spot_real_controls_save_degree_cones_ranges_undo_and_reopen_exact_r
     h.frames(3);
     assert_eq!(setups::snapshot(&h.app).unwrap(), expected);
     let reopened = solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap();
-    h.app.session = solidcraft_engine::Session::new(reopened);
+    h.app.session = solidcraft_engine_app::session_new(reopened);
     setups::load(&mut h.app);
     h.frames(3);
     assert_eq!(setups::snapshot(&h.app).unwrap(), expected);
@@ -11626,7 +11834,7 @@ fn gpu_point_spot_real_controls_save_degree_cones_ranges_undo_and_reopen_exact_r
     click_gpu_light_add(&mut h, "point");
     h.frames(3);
     assert_eq!(h.app.render_workspace.view.selection, RenderSelection::Light("point:1".into()), "Point and Spot share source slots");
-    h.step(&json!({"widget":h.app.tr("render.lighting_solo").to_string()})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.lighting_solo").to_string()})).unwrap();
     let filtered = image_request(&h.app).unwrap();
     assert_eq!(gpu_lighting_request(&filtered)["punctual_lights"][0]["intensity"], 0.0);
     assert_eq!(gpu_lighting_request(&filtered)["punctual_lights"][1]["intensity"], 1.0);
@@ -11658,7 +11866,7 @@ fn cpu_adaptive_actual_sampling_control_preserves_saved_flags_and_reopens_with_o
     inspector::select_editor(&mut h.app, inspector::Editor::Sampling);
     h.frames(3);
     if crate::scenario::rect_of("render:adaptive-enable").is_none() {
-        h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr("render.children.adaptive"))}})).unwrap();
+        h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr_by_id("render.children.adaptive"))}})).unwrap();
     }
     h.frames(3);
     let document = h.app.session.doc.clone();
@@ -11696,7 +11904,7 @@ fn cpu_adaptive_actual_sampling_control_preserves_saved_flags_and_reopens_with_o
     let container = solidcraft_engine::io::write_design_container(&h.app.session.doc).unwrap();
     let reopened = solidcraft_engine::io::read_design(&container).unwrap();
     assert_eq!(reopened.render.setups["Adaptive CPU"], expected);
-    h.app.session = Session::new(reopened);
+    h.app.session = solidcraft_engine_app::session_new(reopened);
     reset_document(&mut h.app);
     h.app.render_workspace.view.live_paused = true;
     h.app.render_workspace.view.name = "Adaptive CPU".into();
@@ -11770,7 +11978,7 @@ fn cpu_general_glass_path_availability_uses_reviewed_unsaved_saved_optics_withou
 
 #[test]
 fn render_ui_at_world_points_hit_the_painted_surface_and_letterbox_does_not_select() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     for layout in [crate::ui_kit::LayoutMode::Docked, crate::ui_kit::LayoutMode::Floating] {
         for side in ["left", "right"] {
@@ -11903,7 +12111,7 @@ fn rendered_camera_layout_cache_and_fit_share_the_exact_frame_without_moving_out
 
 #[test]
 fn gray_letterbox_gestures_use_the_real_camera_scale_and_never_select_or_assign_geometry() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     for fov in [0.0, 0.6] {
         let mut h = Harness::new();
@@ -11951,7 +12159,7 @@ fn gray_letterbox_gestures_use_the_real_camera_scale_and_never_select_or_assign_
 
 #[test]
 fn gray_canvas_empty_space_orbit_ignores_cropped_geometry_and_its_hidden_surface_pivot() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     for (preset, ctrl) in [("fusion", true), (crate::prefs::OPENSCAD_NAV, false)] {
         let mut h = Harness::new();
@@ -12057,9 +12265,9 @@ fn light_stage_describes_world_coordinates_without_inert_frame_settings_or_edits
                 for width in [800.0, 1440.0] {
                     let output = draw(&mut h, width, vec![]);
                     let text = crate::test_support::text_shapes(&output).map(|shape| shape.galley.job.text.clone()).collect::<Vec<_>>();
-                    assert!(text.iter().any(|s| s == h.app.tr("render.light_space_world")));
+                    assert!(text.iter().any(|s| s == h.app.tr_by_id("render.light_space_world")));
                     for obsolete in ["render.fixed_camera", "render.fixed_world", "render.light_anchor_pending"] {
-                        assert!(!text.iter().any(|s| s == h.app.tr(obsolete)), "no inert coordinate-frame control: {obsolete}");
+                        assert!(!text.iter().any(|s| s == h.app.tr_by_id(obsolete)), "no inert coordinate-frame control: {obsolete}");
                     }
                     let note = crate::scenario::rect_of("render:light_space_note").unwrap();
                     let bar = crate::scenario::rect_of("render:stage_bar").unwrap();
@@ -12111,7 +12319,7 @@ fn cpu_subsurface_real_glass_pointer_enable_render_save_undo_and_cold_hydration_
     h.app.run("solid.box", json!({"length":10,"width":10,"height":2,"body_name":"Scattering"})).unwrap();
     h.frames(3);
     let camera = Camera {
-        target: solidcore_record::Vec3::new(5.0, 5.0, 0.5),
+        target: cad_values::Vec3::new(5.0, 5.0, 0.5),
         distance: 0.5,
         yaw: 0.0,
         pitch: std::f64::consts::FRAC_PI_2,
@@ -12141,7 +12349,7 @@ fn cpu_subsurface_real_glass_pointer_enable_render_save_undo_and_cold_hydration_
     assert_eq!(h.app.cam, camera, "opening the authored shot must hydrate its camera");
     let before = h.app.session.doc.clone();
     let undo = h.app.session.undo.len();
-    let glass = h.app.tr("render.appearance_editor.glass").to_string();
+    let glass = h.app.tr_by_id("render.appearance_editor.glass").to_string();
     h.step(&json!({"click":{"handle":format!("dialog:section:{glass}")}})).unwrap();
     h.step(&json!({"click":{"handle":"render:glass:subsurface-enable"}})).unwrap();
     h.frames(2);
@@ -12187,9 +12395,9 @@ fn cpu_subsurface_real_glass_pointer_enable_render_save_undo_and_cold_hydration_
     h.frames(2);
     h.app.run("render.result.view", json!({"view":"model"})).unwrap();
     h.frames(2);
-    let saved_section = h.app.tr("render.appearance_editor.saved").to_string();
+    let saved_section = h.app.tr_by_id("render.appearance_editor.saved").to_string();
     h.step(&json!({"click":{"handle":format!("dialog:section:{saved_section}")}})).unwrap();
-    h.step(&json!({"widget":h.app.tr("render.appearance_editor.replace")})).unwrap();
+    h.step(&json!({"widget":h.app.tr_by_id("render.appearance_editor.replace")})).unwrap();
     h.step(&json!({"click":{"handle":"render:optics-save"}})).unwrap();
     assert_eq!(h.app.session.undo.len(), undo + 1);
     let saved = h.app.session.doc.clone();
@@ -12202,7 +12410,7 @@ fn cpu_subsurface_real_glass_pointer_enable_render_save_undo_and_cold_hydration_
     assert_eq!(h.app.session.doc, before);
     h.app.run("edit.redo", json!({})).unwrap();
     assert_eq!(h.app.session.doc, saved);
-    h.app.session = Session::new(solidcraft_engine::doc::Document::from_json(&saved.to_json()).unwrap());
+    h.app.session = solidcraft_engine_app::session_new(solidcraft_engine::doc::Document::from_json(&saved.to_json()).unwrap());
     h.app.session.set_render_job_host(Some(host)).unwrap();
     reset_document(&mut h.app);
     setups::load(&mut h.app);
@@ -12312,7 +12520,9 @@ fn gpu_sky_to_cpu_has_reachable_explicit_indirect_switch_and_one_undo_without_dr
     let document = h.app.session.doc.clone();
     let undo = h.app.session.undo.len();
     h.app.run("render.lights.mute", json!({"id":"directional:0","mute":true})).unwrap();
-    assert!(switch_celestial_method(&mut h.app, ImageMethod::CpuRaytrace, false).unwrap_err().contains(h.app.tr("render.cpu_celestial_switch")));
+    assert!(
+        switch_celestial_method(&mut h.app, ImageMethod::CpuRaytrace, false).unwrap_err().contains(h.app.tr_by_id("render.cpu_celestial_switch"))
+    );
     assert!(Arc::ptr_eq(&document, &h.app.session.doc));
     assert_eq!(h.app.render_workspace.view.method, ImageMethod::GpuRaytrace);
     for _ in 0..3 {
@@ -12561,7 +12771,7 @@ fn volume_editor_number(h: &mut Harness, handle: &str, text: &str) {
 fn cpu_volume_editor_fixture(path: bool, extinction: Option<f64>) -> Harness {
     let mut h = Harness::new();
     h.app.run("solid.box", json!({"length":10,"width":10,"height":3,"body_name":"Volume subject"})).unwrap();
-    let camera = Camera { target: solidcore_record::Vec3::new(5.0, 5.0, 1.5), distance: 30.0, fov: 0.7, ..Default::default() };
+    let camera = Camera { target: cad_values::Vec3::new(5.0, 5.0, 1.5), distance: 30.0, fov: 0.7, ..Default::default() };
     let volume = extinction.map(|extinction| {
         json!({"min_mm":[-20,-20,-20],"max_mm":[20,20,20],"extinction_per_mm":extinction,
         "scattering_albedo":[0.2,0.4,0.6],"anisotropy":0.3})
@@ -12637,7 +12847,7 @@ fn cpu_atmosphere_pointer_fields_preserve_saved_camera_and_roundtrip_with_one_un
     setups::sync_revision(&mut h.app);
     assert_eq!(h.app.session.doc.render.setups["Studio"], changed);
     let reopened = solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap();
-    h.app.session = Session::new(reopened);
+    h.app.session = solidcraft_engine_app::session_new(reopened);
     reset_document(&mut h.app);
     setups::load(&mut h.app);
     assert_eq!(setups::snapshot(&h.app).unwrap().job, changed.job);
@@ -12800,7 +13010,7 @@ fn clicked_cpu_atmosphere_start_captures_saved_box_and_reopens_identical_png_and
     assert_eq!(history, (h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()));
     let reopened = solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap();
     assert_eq!(reopened.render.setups["Studio"], saved);
-    h.app.session = Session::new(reopened);
+    h.app.session = solidcraft_engine_app::session_new(reopened);
     h.app.session.set_render_job_host(Some(host)).unwrap();
     reset_document(&mut h.app);
     h.app.render_workspace.view.live_paused = true;
@@ -13014,7 +13224,7 @@ fn atmosphere_and_celestial_pointer_adoption_is_one_transaction_with_complete_co
     assert_eq!(setups::snapshot(&h.app).unwrap(), changed);
     let reopened = solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap();
     let mut cold = Harness::new();
-    cold.app.session = Session::new(reopened);
+    cold.app.session = solidcraft_engine_app::session_new(reopened);
     reset_document(&mut cold.app);
     setups::load(&mut cold.app);
     cold.app.cam = camera;
@@ -13081,7 +13291,7 @@ fn clicked_cpu_atmosphere_sun_sky_start_and_cold_saved_capture_keep_identical_pn
     assert_eq!(h.app.cam, camera);
     assert_eq!(history, (h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()));
     let reopened = solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap();
-    h.app.session = Session::new(reopened);
+    h.app.session = solidcraft_engine_app::session_new(reopened);
     h.app.session.set_render_job_host(Some(host)).unwrap();
     reset_document(&mut h.app);
     h.app.render_workspace.view.live_paused = true;
@@ -13303,7 +13513,7 @@ fn native_preparation_rejects_changed_sources_and_keeps_capture_until_worker_ack
             Change::Visibility => h.app.session.visibility.hidden_bodies.push("Body1".into()),
             Change::Host => h.app.session.set_render_job_host(Some(solidcraft_engine::render::job::CpuHost::cooperative())).unwrap(),
             Change::Document => {
-                h.app.session = Session::default();
+                h.app.session = solidcraft_engine_app::session();
                 reset_document(&mut h.app);
             }
         }
@@ -13337,7 +13547,7 @@ fn native_preparation_actual_cancel_keeps_billed_owner_until_worker_cleanup() {
     h.frames(2);
     assert!(crate::scenario::rect_of("render:preparation-cancel").is_some());
     h.step(&json!({"click":{"handle":"render:preparation-cancel"}})).unwrap();
-    assert_eq!(prepare::inspect(&h.app)["cancelled"], h.app.tr("render.preparation_cancelled"));
+    assert_eq!(prepare::inspect(&h.app)["cancelled"], h.app.tr_by_id("render.preparation_cancelled"));
     assert!(prepare::busy(&h.app));
     assert_eq!(host.admitted_bytes(), bytes);
     assert!(ribbon::action_ready(&h.app, "render.start").is_err());
@@ -13375,7 +13585,7 @@ fn native_preparation_disconnected_retirement_holds_unavailable_owner_across_doc
     assert!(prepare::busy(&h.app));
     assert_eq!(host.admitted_bytes(), bytes, "disconnected cleanup keeps real credit owned");
     assert!(prepare::begin_ui(&mut h.app, solidcraft_engine::render_preparation::Kind::Check, json!({})).is_err());
-    h.app.session = Session::default();
+    h.app.session = solidcraft_engine_app::session();
     reset_document(&mut h.app);
     prepare::tick(&mut h.app, &h.ctx);
     assert!(prepare::busy(&h.app));
@@ -13451,6 +13661,10 @@ fn native_control_does_not_synchronously_hide_render_preparation_inside_engine_b
         assert_eq!(reply["ok"], false, "{method}: {reply}");
         assert_eq!(reply["param_check"], "strict");
         assert!(reply["error"].as_str().unwrap().contains("individual engine.execute"));
+        // #23754: the refusal also has to carry the marker that says nothing ran. Without it the
+        // MCP server's batch reports "it may have run", for a step that never reached the render
+        // host, and tells the caller to inspect the design for a change that cannot have happened.
+        assert!(reply["error"].as_str().unwrap().starts_with(solidcraft_control::NOT_RUN), "{method}: {reply}");
     }
     assert!(Arc::ptr_eq(&document, &h.app.session.doc));
     assert_eq!((h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()), history);
@@ -13471,7 +13685,7 @@ fn native_preparation_failed_input_delivery_retains_source_until_true_teardown()
     assert!(!prepare::inspect(&h.app)["unavailable"].is_null());
     assert!(prepare::busy(&h.app));
     assert_eq!(host.admitted_bytes(), 0, "proof never ran, so no renderer lease was invented");
-    h.app.session = Session::default();
+    h.app.session = solidcraft_engine_app::session();
     reset_document(&mut h.app);
     prepare::tick(&mut h.app, &h.ctx);
     assert!(document.upgrade().is_some(), "returned heavy input remains in the bounded unavailable owner");
@@ -13713,7 +13927,7 @@ fn native_batch_finishes_in_exact_inactive_owner_and_close_cancels_its_claim_wit
             ControlRequest::new("engine.execute", json!({"command":"render.batch","params":{"request":image_params(&h.app).unwrap()}}));
         h.app.run_control(&h.ctx, control);
         native_batch_ready(&mut h, &ready);
-        crate::documents::open_tab(&mut h.app, Session::default()).unwrap();
+        crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
         let other = h.app.session.doc.clone();
         let camera = h.app.cam;
         let history = (h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len());
@@ -13981,7 +14195,7 @@ fn native_batch_disconnected_retirement_holds_credit_and_never_cleanup_cancels_a
     native_batch_complete(&host, &handle);
     let held = host.admitted_bytes();
     assert!(held > 0);
-    crate::documents::open_tab(&mut h.app, Session::default()).unwrap();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
     assert_ne!(h.app.session.uid, owner);
     let (check, checked) = ControlRequest::new("engine.execute", json!({"command":"render.preflight","params":{}}));
     h.app.run_control(&h.ctx, check);
@@ -14043,7 +14257,7 @@ fn native_batch_fixed_owner_slots_include_closed_documents_until_retirement() {
     native_batch_ready(&mut h, &ready);
     let mut senders = vec![first_reply];
     for _ in 1..crate::documents::MAX_OPEN {
-        crate::documents::open_tab(&mut h.app, Session::default()).unwrap();
+        crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
         h.app.run("render.settings.set", json!({"name":"A","set":{"width":3,"height":2,"job":{"method":"raster"}}})).unwrap();
         let (batch, reply) = ControlRequest::new("engine.execute", json!({"command":"render.batch","params":request}));
         h.app.run_control(&h.ctx, batch);
@@ -14054,13 +14268,13 @@ fn native_batch_fixed_owner_slots_include_closed_documents_until_retirement() {
     let bytes = host.admitted_bytes();
     assert!(bytes > 0);
     crate::documents::close(&mut h.app, 1, true);
-    crate::documents::open_tab(&mut h.app, Session::default()).unwrap();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
     h.app.run("render.settings.set", json!({"name":"A","set":{"width":3,"height":2,"job":{"method":"raster"}}})).unwrap();
     let (extra, extra_reply) = ControlRequest::new("engine.execute", json!({"command":"render.batch","params":request}));
     h.app.run_control(&h.ctx, extra);
     let refused = extra_reply.try_recv().unwrap();
     assert_eq!(refused["ok"], false);
-    assert!(refused["error"].as_str().unwrap().contains(h.app.tr("render.batch_owner_limit")));
+    assert!(refused["error"].as_str().unwrap().contains(h.app.tr_by_id("render.batch_owner_limit")));
     assert_eq!(
         prepare::inspect_batches(&h.app)["owners"].as_array().unwrap().len(),
         32,
@@ -14106,7 +14320,7 @@ fn light_world_vector_axes_fit_the_real_narrow_inspector_without_clipping_or_pai
             for (key, label) in [("position_mm", "render.lighting_world_position"), ("emitted_axis", "render.spot_axis")] {
                 for (index, axis) in ["X", "Y", "Z"].iter().enumerate() {
                     let field = crate::scenario::rect_of(&format!("render:light:{key}:{index}")).unwrap();
-                    let row = crate::scenario::rect_of(&format!("dialog:control:{} {axis}", h.app.tr(label))).unwrap();
+                    let row = crate::scenario::rect_of(&format!("dialog:control:{} {axis}", h.app.tr_by_id(label))).unwrap();
                     assert!(h.ctx.content_rect().contains_rect(field), "the actual coordinate control fits the window: {side}/{key}/{axis}");
                     assert!(row.contains_rect(field), "the actual response fits its painted control-column clip: {side}/{key}/{axis}");
                 }
@@ -14168,7 +14382,7 @@ fn cpu_constant_environment_guidance_explains_legacy_reflection_and_transmission
         let history = (h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len());
         for _ in 0..3 {
             let text = constant_environment_frame(&mut h, vec![]);
-            assert!(text.contains(h.app.tr("render.cpu_constant_direct_help")));
+            assert!(text.contains(h.app.tr_by_id("render.cpu_constant_direct_help")));
             assert!(crate::scenario::rect_of("render:environment:enable-indirect").is_some());
         }
         assert!(Arc::ptr_eq(&document, &h.app.session.doc));
@@ -14290,7 +14504,7 @@ fn cpu_constant_environment_pointer_indirect_adoption_is_complete_camera_neutral
             (None, None) => true,
             _ => false,
         };
-        h.app.session = Session::new(reopened);
+        h.app.session = solidcraft_engine_app::session_new(reopened);
         assert!(h.app.session.render_job_host().is_none(), "the fresh Session starts without an installed host");
         let cold_document = h.app.session.doc.clone();
         let cold_model = h.app.session.model.state();
@@ -14304,7 +14518,7 @@ fn cpu_constant_environment_pointer_indirect_adoption_is_complete_camera_neutral
         assert!(same_cached_host(h.app.render_workspace.image_host.as_ref()));
         assert!(h.app.render_workspace.view.job.is_none());
         let text = constant_environment_frame(&mut h, vec![]);
-        assert!(!text.contains(h.app.tr("render.cpu_constant_direct_help")));
+        assert!(!text.contains(h.app.tr_by_id("render.cpu_constant_direct_help")));
         assert!(crate::scenario::rect_of("render:environment:enable-indirect").is_none());
         assert!(same_cached_host(h.app.session.render_job_host()), "painting cannot replace or create a host");
         assert!(h.app.render_workspace.view.job.is_none());
@@ -14361,9 +14575,9 @@ fn cpu_constant_environment_indirect_refusals_preserve_legacy_overrides_full_siz
         assert!(h.app.render_workspace.view.raytrace.path.is_none());
         let error = environment::enable_indirect_lighting(&mut h.app).unwrap_err();
         if incompatible.starts_with("legacy_") {
-            assert_eq!(error, h.app.tr("render.setup_legacy_environment"));
+            assert_eq!(error, h.app.tr_by_id("render.setup_legacy_environment"));
         } else if incompatible == "reflection" {
-            assert_eq!(error, h.app.tr("render.setup_runtime_unsupported"));
+            assert_eq!(error, h.app.tr_by_id("render.setup_runtime_unsupported"));
         } else {
             use solidcraft_engine::render::job::{CpuBudget, CpuProgressiveOptions};
             assert!(CpuBudget::Compact.validate_image(2048, 2048, None).is_ok(), "the authored fixed image was valid before adoption");
@@ -14415,7 +14629,7 @@ fn cpu_constant_environment_guidance_does_not_change_other_methods_sources_or_ex
         let camera = h.app.cam;
         let history = (h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len());
         let text = constant_environment_frame(&mut h, vec![]);
-        assert!(!text.contains(h.app.tr("render.cpu_constant_direct_help")), "{case}");
+        assert!(!text.contains(h.app.tr_by_id("render.cpu_constant_direct_help")), "{case}");
         assert!(crate::scenario::rect_of("render:environment:enable-indirect").is_none(), "{case}");
         assert!(Arc::ptr_eq(&document, &h.app.session.doc), "{case}: merely opening this source is read-only");
         assert_eq!(h.app.render_workspace.view.raytrace, options);
@@ -14794,9 +15008,10 @@ fn stable_glass_pointer_draft_composes_saved_glass_maps_coat_and_lens_until_one_
         let saved = document.render.setups["Studio"].clone();
         assert_ne!(camera, saved.camera, "the optical save must preserve an independently saved camera");
         assert_eq!((saved.optics.len(), saved.surfaces.len(), saved.coats.len()), (1, 1, 1));
-        let mut scrolls = stable_glass_draft_click(&mut h, &format!("dialog:section:{}", solidcraft_ui_text::tr("render.appearance_editor.glass")));
+        let mut scrolls =
+            stable_glass_draft_click(&mut h, &format!("dialog:section:{}", solidcraft_ui_text::tr_by_id("render.appearance_editor.glass")));
         scrolls += stable_glass_draft_click(&mut h, "render:glass:enable");
-        let absorption = h.app.tr("render.appearance_editor.absorption").to_owned();
+        let absorption = h.app.tr_by_id("render.appearance_editor.absorption").to_owned();
         for axis in 0..3 {
             scrolls += stable_glass_draft_reveal(&mut h, &format!("dialog:vector:{absorption}:{axis}"));
             let field = crate::scenario::rect_of(&format!("dialog:vector:{absorption}:{axis}")).unwrap();
@@ -14815,7 +15030,7 @@ fn stable_glass_pointer_draft_composes_saved_glass_maps_coat_and_lens_until_one_
         materials::params(&h.app, &mut repeated).unwrap();
         assert_eq!(repeated, request, "already prospective stable rows are idempotent");
         assert!(
-            setups::snapshot(&h.app).unwrap_err().contains(h.app.tr("render.setup_runtime_unsupported")),
+            setups::snapshot(&h.app).unwrap_err().contains(h.app.tr_by_id("render.setup_runtime_unsupported")),
             "generic Save cannot silently commit Glass drafts"
         );
         h.frames(4);
@@ -14831,9 +15046,9 @@ fn stable_glass_pointer_draft_composes_saved_glass_maps_coat_and_lens_until_one_
         assert_eq!(h.app.session.selection, selection);
         assert_eq!(h.app.cam, camera);
         assert!(h.app.render_workspace.view.job.is_none());
-        scrolls += stable_glass_draft_click(&mut h, &format!("dialog:section:{}", solidcraft_ui_text::tr("render.appearance_editor.saved")));
+        scrolls += stable_glass_draft_click(&mut h, &format!("dialog:section:{}", solidcraft_ui_text::tr_by_id("render.appearance_editor.saved")));
         scrolls += stable_glass_draft_reveal(&mut h, "render:optics-save");
-        let save_label = h.app.tr("render.appearance_editor.save").to_owned();
+        let save_label = h.app.tr_by_id("render.appearance_editor.save").to_owned();
         let save_enabled = {
             let tree = h.output.accesskit_update.as_ref().unwrap();
             let mut buttons =
@@ -15048,7 +15263,7 @@ fn stable_glass_draft_refusals_keep_saved_targets_unknown_identity_and_maps_hdr_
         stable_glass_draft_add(&mut h, "Glass A");
         let document = h.app.session.doc.clone();
         let before = (h.app.session.revision, h.app.session.undo.len(), h.app.cam);
-        assert!(image_request(&h.app).unwrap_err().contains(h.app.tr("render.material_revalidate_needed")));
+        assert!(image_request(&h.app).unwrap_err().contains(h.app.tr_by_id("render.material_revalidate_needed")));
         assert!(Arc::ptr_eq(&document, &h.app.session.doc));
         assert_eq!((h.app.session.revision, h.app.session.undo.len(), h.app.cam), before);
 
@@ -15059,7 +15274,7 @@ fn stable_glass_draft_refusals_keep_saved_targets_unknown_identity_and_maps_hdr_
         let document = h.app.session.doc.clone();
         let before = (h.app.session.revision, h.app.session.undo.len(), h.app.cam);
         if method == ImageMethod::CpuRaytrace {
-            assert!(image_request(&h.app).unwrap_err().contains(h.app.tr("render.material_cpu_saved_runtime_conflict")));
+            assert!(image_request(&h.app).unwrap_err().contains(h.app.tr_by_id("render.material_cpu_saved_runtime_conflict")));
         } else {
             let request = image_request(&h.app).unwrap();
             assert_eq!(request["settings"]["optics"], json!(document.render.setups["Studio"].optics));
@@ -15081,7 +15296,7 @@ fn stable_glass_draft_refusals_keep_saved_targets_unknown_identity_and_maps_hdr_
         hdr::inspect(&mut h.app, target, path.to_string_lossy().into_owned()).unwrap();
         let document = h.app.session.doc.clone();
         let before = (h.app.session.revision, h.app.session.undo.len(), h.app.cam);
-        assert!(image_request(&h.app).unwrap_err().contains(h.app.tr("render.saved_maps_runtime_conflict")));
+        assert!(image_request(&h.app).unwrap_err().contains(h.app.tr_by_id("render.saved_maps_runtime_conflict")));
         assert_eq!(h.app.render_workspace.view.draft.surfaces, document.render.setups["Studio"].surfaces);
         assert!(Arc::ptr_eq(&document, &h.app.session.doc));
         assert_eq!((h.app.session.revision, h.app.session.undo.len(), h.app.cam), before);
@@ -15091,7 +15306,7 @@ fn stable_glass_draft_refusals_keep_saved_targets_unknown_identity_and_maps_hdr_
         // Bypass UI post-hooks to model an unacknowledged embedding/source replacement.
         h.app.session.execute("render.settings.set", &json!({"name":"Unrelated","set":{"width":13}})).unwrap();
         let document = h.app.session.doc.clone();
-        assert!(image_request(&h.app).unwrap_err().contains(h.app.tr("render.material_revalidate_needed")));
+        assert!(image_request(&h.app).unwrap_err().contains(h.app.tr_by_id("render.material_revalidate_needed")));
         assert!(Arc::ptr_eq(&document, &h.app.session.doc));
     }
 }
@@ -15140,7 +15355,7 @@ fn render_results_batch_continues_in_background_tabs_and_keeps_each_shot_result_
     let captured_revision = h.app.session.revision;
     let host = h.app.session.render_job_host().unwrap().clone();
     h.app.run("render.batch", json!({"request":{"settings":{"width":8,"height":8}}})).unwrap();
-    crate::documents::open_tab(&mut h.app, Session::default()).unwrap();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
     let other = h.app.session.doc.clone();
     for _ in 0..3 {
         for _ in 0..100 {
@@ -15166,8 +15381,8 @@ fn render_results_batch_continues_in_background_tabs_and_keeps_each_shot_result_
 fn host_product_fit_uses_frame_and_selected_shot_projection_with_its_own_fov() {
     use crate::panel_runtime::{logical_rect, resolve_usable_region};
     use crate::viewport_layout::Layout;
+    use cad_values::Vec3;
     use egui::{Rect, pos2, vec2};
-    use solidcore_record::Vec3;
     use solidcraft_engine::geom::Aabb3;
     let mut h = Harness::new();
     enter(&mut h.app, true).unwrap();
@@ -15878,7 +16093,7 @@ fn advanced_glass_lens_save_preserves_caustic_job_drafts_and_refuses_unsaved_opt
         let camera = h.app.cam;
         let request = image_request(&h.app).unwrap();
         let error = shot::set_lens(&mut h.app, "Studio", Some(lens)).unwrap_err();
-        assert!(error.contains(h.app.tr("render.setup_runtime_unsupported")), "an unreviewed optical override must refuse a lens Save");
+        assert!(error.contains(h.app.tr_by_id("render.setup_runtime_unsupported")), "an unreviewed optical override must refuse a lens Save");
         assert!(Arc::ptr_eq(&before, &h.app.session.doc));
         assert!(Arc::ptr_eq(&model, &h.app.session.model.state()));
         assert_eq!((h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()), history);
@@ -15904,7 +16119,7 @@ fn advanced_glass_pointer_edit_keeps_saved_dispersion_film_and_independent_optic
         let original = saved.optics.iter().next().unwrap().clone();
         assert!(h.app.render_workspace.view.materials.bindings.is_empty(), "opening a saved row must not create an unsaved material override");
         assert_eq!(image_request(&h.app).unwrap()["settings"], json!(saved), "opening the advanced editor must preserve the complete saved setup");
-        stable_glass_draft_click(&mut h, &format!("dialog:section:{}", solidcraft_ui_text::tr("render.appearance_editor.glass")));
+        stable_glass_draft_click(&mut h, &format!("dialog:section:{}", solidcraft_ui_text::tr_by_id("render.appearance_editor.glass")));
         stable_glass_draft_reveal(&mut h, "render:glass:roughness");
         let field = crate::scenario::rect_of("render:glass:roughness").unwrap();
         assert!(stable_glass_draft_viewport(&h).contains_rect(field));
@@ -15927,8 +16142,8 @@ fn advanced_glass_pointer_edit_keeps_saved_dispersion_film_and_independent_optic
         assert!(h.app.render_workspace.view.dirty);
         assert!(Arc::ptr_eq(&document, &h.app.session.doc));
         assert_eq!((h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()), history);
-        stable_glass_draft_click(&mut h, &format!("dialog:section:{}", solidcraft_ui_text::tr("render.appearance_editor.saved")));
-        h.step(&json!({"widget":h.app.tr("render.appearance_editor.replace")})).unwrap();
+        stable_glass_draft_click(&mut h, &format!("dialog:section:{}", solidcraft_ui_text::tr_by_id("render.appearance_editor.saved")));
+        h.step(&json!({"widget":h.app.tr_by_id("render.appearance_editor.replace")})).unwrap();
         stable_glass_draft_click(&mut h, "render:optics-save");
         assert_eq!(
             h.app.session.doc.render.setups["Studio"], expected,
@@ -16173,7 +16388,7 @@ fn render_quality_reveal_sampling(h: &mut Harness, method: ImageMethod) {
     let target = if method == ImageMethod::CpuRaytrace { "render:cpu-spp" } else { "render:gpu-samples" };
     if crate::scenario::rect_of(target).is_none() {
         let key = if method == ImageMethod::CpuRaytrace { "render.children.cpu" } else { "render.children.path" };
-        h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr(key))}})).unwrap();
+        h.step(&json!({"click":{"handle":format!("dialog:section:{}",h.app.tr_by_id(key))}})).unwrap();
         h.frames(3);
     }
 }
@@ -16249,7 +16464,7 @@ fn render_quality_settings_roundtrip_offline_runtime_and_one_step_undo() {
         if method == ImageMethod::CpuRaytrace {
             assert_eq!(h.app.render_workspace.view.raytrace.threads, 7);
         }
-        h.app.session = Session::new(reopened);
+        h.app.session = solidcraft_engine_app::session_new(reopened);
         reset_document(&mut h.app);
         h.app.render_workspace.view.name = name;
         h.app.render_workspace.view.live_paused = true;
@@ -16271,7 +16486,7 @@ fn adaptive_pilot_editor_bounds_new_values_and_preserves_unedited_intent() {
         setups::save_numerical(&mut h.app).unwrap();
         render_quality_reveal_sampling(&mut h, method);
         if crate::scenario::rect_of("render.adaptive_pilots").is_none() {
-            h.step(&json!({"click":{"handle":format!("dialog:section:{}", h.app.tr("render.children.adaptive"))}})).unwrap();
+            h.step(&json!({"click":{"handle":format!("dialog:section:{}", h.app.tr_by_id("render.children.adaptive"))}})).unwrap();
             h.frames(3);
         }
 
@@ -16641,7 +16856,7 @@ fn render_canvas_tab_can_reach_the_finished_sketch_notice_without_toggling_focus
         .unwrap()
         .nodes
         .iter()
-        .find(|(_, node)| node.role() == egui::accesskit::Role::Link && node.label() == Some(h.app.tr("sketch_finish.edit")))
+        .find(|(_, node)| node.role() == egui::accesskit::Role::Link && node.label() == Some(tr!(h.app, "sketch_finish.edit")))
         .map(|(id, _)| *id)
         .expect("visible notice exposes a link");
     h.ctx.memory_mut(|memory| {
@@ -16750,19 +16965,21 @@ fn render_card_scopes_preserve_the_ground_image_navigation_response() {
     assert!(crate::documents::view_activate(&mut h.app, ground));
     let rect = egui::Rect::from_min_size(egui::pos2(40.0, 70.0), egui::vec2(300.0, 200.0));
     let response_id = egui::Id::unique("ground_render_result_navigation");
-    let _ = h.ctx.run_ui(egui::RawInput::default(), |ui| {
-        let response = ui.interact(rect, response_id, egui::Sense::drag());
-        h.app.render_workspace.result_navigation = Some((rect, response, true));
-        crate::documents::with_view_look(&mut h.app, card, |app| {
-            with_tile_camera(app, |app| {
-                assert!(app.render_workspace.result_navigation.is_none());
-            })
-        });
-        let (kept_rect, kept_response, captured) = h.app.render_workspace.result_navigation.as_ref().unwrap();
-        assert_eq!(*kept_rect, rect);
-        assert_eq!(kept_response.id, response_id);
-        assert!(*captured);
-    });
+    h.ctx
+        .run_ui(egui::RawInput::default(), |ui| {
+            let response = ui.interact(rect, response_id, egui::Sense::drag());
+            h.app.render_workspace.result_navigation = Some((rect, response, true));
+            crate::documents::with_view_look(&mut h.app, card, |app| {
+                with_tile_camera(app, |app| {
+                    assert!(app.render_workspace.result_navigation.is_none());
+                })
+            });
+            let (kept_rect, kept_response, captured) = h.app.render_workspace.result_navigation.as_ref().unwrap();
+            assert_eq!(*kept_rect, rect);
+            assert_eq!(kept_response.id, response_id);
+            assert!(*captured);
+        })
+        .drop_without_applying_deltas();
 }
 
 #[test]
@@ -16807,4 +17024,22 @@ fn a_restored_render_projection_is_selected_before_its_first_card_paint() {
     assert_eq!(h.app.cam, camera);
     assert!(!h.app.ui.perspective, "the navigation toggle must reflect the restored Render lens immediately");
     assert_eq!(h.app.ui.up_axis, camera.up);
+}
+
+/// #28321: the frame size chip sat on the step bar and hid a step.
+#[test]
+fn the_frame_size_chip_stays_below_the_step_bar() {
+    use crate::ui_kit::LayoutMode;
+    for mode in [LayoutMode::Floating, LayoutMode::Docked] {
+        for (width, height) in [(1536, 930), (900, 600)] {
+            let mut h = frame_editor_fixture();
+            h.app.ui.layout = mode;
+            h.call("ui.resize", json!({"width":width,"height":height}));
+            h.app.run("view.render_stage", json!({"stage":"frame"})).unwrap();
+            h.frames(6);
+            let bar = crate::scenario::rect_of("render:stage_bar").unwrap();
+            let chip = h.ctx.memory(|m| m.area_rect(egui::Id::unique("render_frame_size_chip"))).unwrap();
+            assert!(chip.top() >= bar.bottom(), "{mode:?} {width}x{height}: chip {chip:?} over bar {bar:?}");
+        }
+    }
 }

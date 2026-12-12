@@ -34,13 +34,14 @@ pub struct Site {
 }
 
 /// The names code uses for solidcore's crates (`solidcore`, `solidcore_ops`, ...): `solidcore`
-/// and each `solidcore-*` package under solidcore/ (package names from its manifests).
+/// and each `solidcore-*` package under solidcore/ (package names from its manifests), except the
+/// open maths crates ([`crate::layers::NEUTRAL_CRATES`]), which any crate may name.
 pub fn solidcore_idents(manifests: &[(String, String)]) -> Vec<String> {
     let mut out = vec!["solidcore".to_owned()];
     for (_, text) in manifests {
         let Ok(doc) = text.parse::<toml::Table>() else { continue };
         let Some(name) = doc.get("package").and_then(|p| p.get("name")).and_then(toml::Value::as_str) else { continue };
-        if name.starts_with("solidcore-") {
+        if name.starts_with("solidcore-") && !crate::layers::NEUTRAL_CRATES.contains(&name) {
             out.push(name.replace('-', "_"));
         }
     }
@@ -52,7 +53,7 @@ pub fn solidcore_idents(manifests: &[(String, String)]) -> Vec<String> {
 /// Whether a full path (`solidcore::eval::plan`) is public. A public-list entry is a crate name
 /// (`solidcore-ops`, matching every path into that crate) or a module path (`solidcore::foo`,
 /// matching that module and everything under it).
-fn is_public(path: &str, public: &[String]) -> bool {
+pub fn is_public(path: &str, public: &[String]) -> bool {
     let krate = path.split("::").next().unwrap_or(path).replace('_', "-");
     public.iter().any(|p| if p.contains("::") { path == p || path.starts_with(&format!("{p}::")) } else { *p == krate })
 }
@@ -173,7 +174,7 @@ pub fn file_paths(source: &str, idents: &[String], public: &[String]) -> Result<
 
 /// The crate a file belongs to: its nearest ancestor directory with a Cargo.toml (relative to the
 /// root, `.` for the root itself).
-fn owning_crate(root: &Path, file: &Path) -> String {
+pub fn owning_crate(root: &Path, file: &Path) -> String {
     let mut dir = file.parent();
     while let Some(d) = dir {
         if d.join("Cargo.toml").is_file() {
@@ -186,6 +187,16 @@ fn owning_crate(root: &Path, file: &Path) -> String {
         dir = d.parent();
     }
     ".".to_owned()
+}
+
+/// Whether [`scan`] reads the Rust file at `rel` (a path relative to the root, `/`-separated): not
+/// under solidcore/ or vendor/, and not in a hidden, `target` or `node_modules` directory.
+pub fn is_scanned(rel: &str) -> bool {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let Some((_, dirs)) = parts.split_last() else { return false };
+    rel.ends_with(".rs")
+        && !dirs.first().is_some_and(|top| SKIPPED_TOP.contains(top))
+        && !dirs.iter().any(|d| d.starts_with('.') || *d == "target" || *d == "node_modules")
 }
 
 fn walk(root: &Path, dir: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<(), String> {

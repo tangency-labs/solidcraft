@@ -36,7 +36,9 @@ def main():
             subprocess.run([sys.executable, "-B", str(pack / "tools" / script), "validate"],
                            cwd=root, check=True)
         actual_surfaces = len(materials.load_json(pack / "materials/manifest.json")["items"])
-        actual_pngs = len(list((pack / "materials/exports").glob("SURF-*/*.png")))
+        actual_pngs = sum(materials.physical_path(root / spec["path"]).is_file()
+                          for item in materials.load_json(pack / "materials/manifest.json")["items"]
+                          for spec in item["maps"].values())
         actual_hdrs = len(list((pack / "environments/exports").glob("*.hdr")))
         environment_manifest = materials.load_json(pack / "environments/manifest.json")
         lighting_manifest = materials.load_json(pack / "lighting/exports/rigs.json")

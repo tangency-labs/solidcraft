@@ -21,7 +21,7 @@
 //! `has_near_misses` (`intersect/curve_class/p7.rs`, threshold `EFF_ZERO * 1000` =
 //! 1e-09 mm) calls it a near miss, face test 36 fires, and the merge leaves a ninth,
 //! sliver face and a result that is no longer a closed solid
-//! (`plan/findings/boolean.api_brep--2538-tilted-notch-on-a-slant-edge.md`).
+//! (finding `boolean.api_brep--2538-tilted-notch-on-a-slant-edge`).
 //!
 //! The case: the box 198 x 105.5 x 71.5 with its lower left corner at (-99, -6.5, -55),
 //! first cut by the half space that leaves an edge along the line through the issue's
@@ -49,6 +49,7 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::kernel::UpstreamFixes;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::primitive::api_curves::create_line_segment;
 use solidcore::primitive::api_primitives as api;
@@ -218,7 +219,10 @@ fn rot_cols() -> [Vec3; 3] {
     let n =
         (ROT_AXIS[0] * ROT_AXIS[0] + ROT_AXIS[1] * ROT_AXIS[1] + ROT_AXIS[2] * ROT_AXIS[2]).sqrt();
     let u = [ROT_AXIS[0] / n, ROT_AXIS[1] / n, ROT_AXIS[2] / n];
-    let (s, c) = (ROT_DEG.to_radians().sin(), ROT_DEG.to_radians().cos());
+    let (s, c) = (
+        det::sin(ROT_DEG.to_radians()),
+        det::cos(ROT_DEG.to_radians()),
+    );
     let m = |i: usize, j: usize| {
         let kr = [[0.0, -u[2], u[1]], [u[2], 0.0, -u[0]], [-u[1], u[0], 0.0]];
         let kk: f64 = (0..3).map(|t| kr[i][t] * kr[t][j]).sum();
@@ -314,9 +318,9 @@ fn graded(k: &mut Kernel, brep: &mut Brep, what: &str) -> (f64, usize) {
 
 /// Clips the box by the half space, cuts the notch out of it and grades the result
 /// against the closed form.
-fn notch(tool: Tool, past: Past, mirror: bool, fixes: &UpstreamFixes) -> (f64, usize) {
+fn notch(tool: Tool, past: Past, mirror: bool, fixes: UpstreamFixes) -> (f64, usize) {
     let mut k = Kernel::default();
-    k.fixes = *fixes;
+    k.fixes.clone_from(&fixes);
     let what = format!("{tool:?} past {} mirror {mirror}", past.0);
     let a = the_box(&mut k);
     let hs = the_half_space(&mut k, mirror);
@@ -365,7 +369,7 @@ fn the_design_notch_leaves_one_closed_solid() {
     assert!((s * s + c * c - 1.0).abs() < 1e-15);
     for tool in [Tool::Primitive, Tool::Revolve] {
         for fixes in [UpstreamFixes::default(), UpstreamFixes::all()] {
-            let (_, faces) = notch(tool, Past(0.0), false, &fixes);
+            let (_, faces) = notch(tool, Past(0.0), false, fixes);
             assert_eq!(
                 faces, 8,
                 "{tool:?}: the prism's 6 faces, the notch wall and the cap face the \
@@ -387,7 +391,7 @@ fn the_notch_two_mm_past_both_faces_leaves_one_closed_solid() {
         "2 mm is past the offset at which the cap clears the face"
     );
     for tool in [Tool::Primitive, Tool::Revolve] {
-        let (_, faces) = notch(tool, Past(2.0), false, &UpstreamFixes::all());
+        let (_, faces) = notch(tool, Past(2.0), false, UpstreamFixes::all());
         assert_eq!(faces, 7, "{tool:?}: the prism's 6 faces and the notch wall");
     }
     // Clear caps cut nothing, so they leave strictly less behind than the design's
@@ -401,9 +405,9 @@ fn the_notch_two_mm_past_both_faces_leaves_one_closed_solid() {
 #[test]
 fn the_mirrored_notch_leaves_the_same_solid() {
     for tool in [Tool::Primitive, Tool::Revolve] {
-        let (v, faces) = notch(tool, Past(0.0), true, &UpstreamFixes::all());
+        let (v, faces) = notch(tool, Past(0.0), true, UpstreamFixes::all());
         assert_eq!(faces, 8, "{tool:?}: as many faces as the design");
-        let (v0, _) = notch(tool, Past(0.0), false, &UpstreamFixes::all());
+        let (v0, _) = notch(tool, Past(0.0), false, UpstreamFixes::all());
         let rel = (v - v0).abs() / v0;
         assert!(
             rel <= VOLUME_REL_TOL,

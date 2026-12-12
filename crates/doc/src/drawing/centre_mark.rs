@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 use solidcraft_geom::paper::MAX_SIDE_MM;
 
 use super::by_id::Record;

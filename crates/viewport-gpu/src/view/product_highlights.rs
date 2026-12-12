@@ -2,7 +2,7 @@
 //! The offscreen target contains only highlights; product colour is never drawn into it.
 use super::*;
 
-const DEPTH_SHADER: &str = r#"
+pub(super) const DEPTH_SHADER: &str = r#"
 struct U { vp: mat4x4<f32> };
 @group(0) @binding(0) var<uniform> u: U;
 // As viewport.wgsl's `FACE_PUSH` and `face_pushed` (`split_push`).
@@ -75,9 +75,10 @@ impl DepthPipelines {
         };
         // Whole-body feedback keeps its shared mesh and placements on the GPU.
         // Its palette may be translucent, unlike ordinary opaque model instances.
+        let viewport = gl_shader::viewport_shader(device.adapter_info().backend);
         let feedback_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sc_product_highlight_instanced"),
-            source: wgpu::ShaderSource::Wgsl(format!("{SHADER}\n{}", pbr::SOURCE).into()),
+            source: wgpu::ShaderSource::Wgsl(format!("{viewport}\n{}", pbr::SOURCE).into()),
         });
         let feedback = |source: TriSource| {
             let fragment = source.fragment("fs_tri");
@@ -132,13 +133,14 @@ impl Renderer {
         let highlight_refused =
             self.pic.highlight.take(device, queue, &self.uniform, &self.uniform_bgl, frame.hl_key, &frame.hl_slot, None, false).err();
         // Only a failed product upload drops the product batches; a refused highlight keeps the
-        // product picture and is reported below. A refused scene stays in its slot, so the batches
-        // carry no key and the next frame retries it. A scope error means the scene was taken and
-        // what it uploaded can't be trusted, so its key stays and nothing half-uploaded is drawn.
+        // product picture and is reported below. A refused scene stays in its slot and keeps its
+        // failed key so the same over-budget key is not retried on every repaint frame, while a
+        // newer key is uploaded normally. A scope error means the scene was taken and what it
+        // uploaded can't be trusted, so its key stays and nothing half-uploaded is drawn.
         if caught.is_some() {
             self.product = Batches { key: Some(frame.key), ..Batches::default() };
-        } else if refused.is_some() {
-            self.product = Batches::default();
+        } else if let Some(reason) = &refused {
+            self.product = Batches { failed_upload: Some((frame.key, reason.clone())), ..Batches::default() };
         }
         let product_failed = caught.or(refused);
         let failed = product_failed.or(highlight_refused);

@@ -178,6 +178,9 @@ impl Arena {
         wanted: &[&Arc<SharedEdges>],
         need: u64,
     ) -> Option<(Arc<Arena>, u64)> {
+        if super::upload_refused() {
+            return None;
+        }
         let limit = Arena::limit(device);
         if need == 0 || need > limit {
             return None;
@@ -396,11 +399,6 @@ impl Edges {
     #[cfg(test)]
     pub(super) fn clear_args(&mut self) {
         self.args = None;
-    }
-
-    /// Whether a GPU cull last filled its arguments and placements, rather than the CPU.
-    pub(super) fn culls_on_gpu(&self) -> bool {
-        self.on_gpu
     }
 
     /// The placements each entry drew (a GPU cull's, read back): the segments drawn.

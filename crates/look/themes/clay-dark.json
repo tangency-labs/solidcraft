@@ -2,8 +2,7 @@
   "order": 240,
   "provenance": "Original warm paper and charcoal palette",
   "base": "dark",
-  "accepts_accent": true,
-  "colors": {
+    "colors": {
     "accent": "#e8845e",
     "accent_soft": "#44281d",
     "agent_busy": "#6daff7",
@@ -169,6 +168,7 @@
     "sheet_soft": "#253242",
     "sketch": "#6daff7",
     "sketch_accent": "#8eca96",
+    "sketch_group": "#d5c4fd",
     "sketch_centerline": "#c3bdb5",
     "sketch_construction": "#ceb687",
     "sketch_fixed": "#e4e1dd",

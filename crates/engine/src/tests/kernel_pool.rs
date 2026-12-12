@@ -4,6 +4,7 @@
 //! one kernel going into operations on another, through the evaluation cache, undo and redo.
 
 use super::*;
+use solidcraft_derive::json;
 
 /// A hole, a round and a chamfer, each building on the last.
 fn features() -> Vec<(&'static str, Value)> {

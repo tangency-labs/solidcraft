@@ -6,6 +6,8 @@
 //!   ([`install_keyboard_focus`]); egui's own `DragValue` already selects on focus.
 //! - Tables move the keyboard between cells: Enter commits a cell and goes to the one below in the
 //!   same column, Shift+Enter to the one above ([`cell_key`], [`land_in_cell`], [`landing`]).
+//! - A word being composed with an input method stays through the app's logic-only updates, which
+//!   paint no text box ([`install_keyboard_focus`], #24656).
 use egui::text::{CCursor, CCursorRange};
 use std::collections::HashMap;
 
@@ -16,6 +18,15 @@ pub fn select_all_text(ctx: &egui::Context, id: egui::Id, text: &str) {
     state.store(ctx, id);
 }
 
+/// Give a box the keyboard unless it has it. For a box asked for at every frame: each request for
+/// the keyboard makes the window restart the input method, which drops a word being composed and,
+/// with an Asian input method on Windows, can hold the window (#25765).
+pub fn hold_focus(response: &egui::Response) {
+    if !response.has_focus() {
+        response.request_focus();
+    }
+}
+
 /// Make Tab and Shift+Tab select the text of the box they land in, in every viewport of `ctx`.
 /// Cheap to call every frame: the plugin is added once.
 pub fn install_keyboard_focus(ctx: &egui::Context) {
@@ -23,6 +34,53 @@ pub fn install_keyboard_focus(ctx: &egui::Context) {
     if !ctx.data(|d| d.get_temp::<bool>(installed).unwrap_or(false)) {
         ctx.add_plugin(TabSelects::default());
         ctx.data_mut(|d| d.insert_temp(installed, true));
+    }
+    keep_input_method(ctx);
+}
+
+/// What the main window's last pass asked of the input method, and whether a pass is running.
+#[derive(Default)]
+struct KeptInputMethod {
+    in_pass: bool,
+    painted: Option<egui::output::IMEOutput>,
+}
+
+impl egui::Plugin for KeptInputMethod {
+    fn debug_name(&self) -> &'static str {
+        "solidcraft_kept_input_method"
+    }
+
+    fn on_begin_pass(&mut self, ui: &mut egui::Ui) {
+        if ui.ctx().viewport_id() == egui::ViewportId::ROOT {
+            self.in_pass = true;
+        }
+    }
+
+    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx();
+        if ctx.viewport_id() == egui::ViewportId::ROOT {
+            self.in_pass = false;
+            self.painted = ctx.output(|o| o.ime);
+        }
+    }
+}
+
+/// In logic run without a pass (a control request wakes one, on either window runner), ask the
+/// input method for what the last pass asked. That logic paints no text box, so its output asks
+/// for none, and the window runner would turn the input method off, dropping a word being
+/// composed every few seconds while the assistant or a tool is connected (#24656).
+fn keep_input_method(ctx: &egui::Context) {
+    let plugin = ctx.plugin_or_default::<KeptInputMethod>();
+    let (in_pass, painted) = {
+        let kept = plugin.lock();
+        (kept.in_pass, kept.painted)
+    };
+    if in_pass || ctx.viewport_id() != egui::ViewportId::ROOT {
+        return;
+    }
+    if let Some(ime) = painted {
+        // A composition the pass interrupted is not interrupted again.
+        ctx.output_mut(|o| o.ime = o.ime.or(Some(egui::output::IMEOutput { should_interrupt_composition: false, ..ime })));
     }
 }
 

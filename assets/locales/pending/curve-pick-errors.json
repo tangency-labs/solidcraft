@@ -1,0 +1,34 @@
+{
+  "en": {
+    "diagnostic.curve_pick_missing": "no profile of {sketch} is bounded by exactly the curves {curves} (a curve was deleted, or another curve now cuts the region)",
+    "diagnostic.curve_pick_ambiguous": "{count} profiles of {sketch} are bounded by exactly the curves {curves}; add a curve that tells them apart, or pick by index or point"
+  },
+  "zh": {
+    "diagnostic.curve_pick_missing": "{sketch} 中不再有恰好由 {curves} 这些曲线围成的轮廓（曲线已被删除，或另一条曲线现在将区域切断）",
+    "diagnostic.curve_pick_ambiguous": "{sketch} 中有 {count} 个轮廓恰好由 {curves} 这些曲线围成；请添加一条曲线来区分它们，或按索引或点选取"
+  },
+  "ar": {
+    "diagnostic.curve_pick_missing": "لا يوجد مقطع في {sketch} محاط تمامًا بالمنحنيات {curves} (تم حذف منحنى، أو أن منحنى آخر يقطع المنطقة الآن)",
+    "diagnostic.curve_pick_ambiguous": "{count} مقاطع في {sketch} محاطة تمامًا بالمنحنيات {curves}؛ أضف منحنى للتمييز بينها، أو اختر حسب الفهرس أو النقطة"
+  },
+  "he": {
+    "diagnostic.curve_pick_missing": "אין פרופיל ב-{sketch} שתחום בדיוק על ידי העקומים {curves} (עקום נמחק, או שעקום אחר חותך כעת את האזור)",
+    "diagnostic.curve_pick_ambiguous": "{count} פרופילים ב-{sketch} תחומים בדיוק על ידי העקומים {curves}; הוסף עקום שיבדיל ביניהם, או בחר לפי אינדקס או נקודה"
+  },
+  "ja": {
+    "diagnostic.curve_pick_missing": "{sketch} に {curves} の曲線でちょうど囲まれたプロファイルがありません（曲線が削除された、または別の曲線が領域を分断したため）",
+    "diagnostic.curve_pick_ambiguous": "{sketch} に {curves} の曲線でちょうど囲まれたプロファイルが {count} 個あります。曲線を追加して識別するか、インデックスまたは点で選択してください"
+  },
+  "vi": {
+    "diagnostic.curve_pick_missing": "không có profile nào của {sketch} được bao bởi đúng các đường cong {curves} (một đường cong đã bị xóa, hoặc một đường cong khác hiện cắt vùng này)",
+    "diagnostic.curve_pick_ambiguous": "{count} profile của {sketch} được bao bởi đúng các đường cong {curves}; hãy thêm một đường cong để phân biệt chúng, hoặc chọn theo chỉ số hoặc điểm"
+  },
+  "de": {
+    "diagnostic.curve_pick_missing": "kein Profil von {sketch} wird mehr genau durch die Kurven {curves} begrenzt (eine Kurve wurde gelöscht, oder eine andere Kurve schneidet jetzt den Bereich)",
+    "diagnostic.curve_pick_ambiguous": "{count} Profile von {sketch} werden genau durch die Kurven {curves} begrenzt; füge eine Kurve hinzu, um sie zu unterscheiden, oder wähle nach Index oder Punkt"
+  },
+  "ko": {
+    "diagnostic.curve_pick_missing": "{sketch}에 {curves} 곡선으로 정확히 둘러싸인 프로필이 없습니다(곡선이 삭제되었거나 다른 곡선이 해당 영역을 가르기 때문입니다)",
+    "diagnostic.curve_pick_ambiguous": "{sketch}에 {curves} 곡선으로 정확히 둘러싸인 프로필이 {count}개 있습니다. 곡선을 추가해 구분하거나 인덱스 또는 점으로 선택하세요"
+  }
+}

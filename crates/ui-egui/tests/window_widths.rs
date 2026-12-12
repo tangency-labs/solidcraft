@@ -27,13 +27,18 @@ fn kit_table_limit(h: &Harness, id: egui::Id) -> Option<f32> {
         use solidcraft_ui_egui::ui_kit::{PageSwitch, icon_label_width};
         let t = solidcraft_theme::Tokens::get();
         let ui = egui::Ui::new(h.ctx.clone(), egui::Id::unique("parameter_width_probe"), egui::UiBuilder::new().max_rect(h.ctx.content_rect()));
-        let labels = [solidcraft_ui_text::tr("parameters.redesign.named"), solidcraft_ui_text::tr("parameters.redesign.dimensions")];
+        let labels = [solidcraft_ui_egui::tr!("parameters.redesign.named"), solidcraft_ui_egui::tr!("parameters.redesign.dimensions")];
         let counts = ["params:named:count", "params:dimensions:count"].map(|key| solidcraft_ui_egui::scenario::count_of(key).unwrap() as usize);
         let navigation = PageSwitch::new("parameter_width_probe", &labels).counts(&counts).width(&ui);
         let transfers: f32 = ["parameters.redesign.import", "parameters.redesign.export_csv", "parameters.redesign.export_json"]
             .into_iter()
             .map(|key| {
-                icon_label_width(&ui, solidcraft_ui_text::tr(key), Some(if key.ends_with("import") { "import_tray" } else { "export_tray" }), false)
+                icon_label_width(
+                    &ui,
+                    solidcraft_ui_text::tr_by_id(key),
+                    Some(if key.ends_with("import") { "import_tray" } else { "export_tray" }),
+                    false,
+                )
             })
             .sum();
         // Named/Dimensions adds counted navigation to the labelled transfer actions, overflow
@@ -120,7 +125,9 @@ fn command_dialogs_shrink_to_their_content_within_limits() {
     let mut bad = Vec::new();
     // The frame border and shadow add a little to the content limits.
     let slack = 4.0;
-    for spec in solidcraft_engine::command_specs() {
+    // `file.gpg_keys` opens no window: it runs this computer's GnuPG to list the user's keys, and
+    // GnuPG can leave a background process holding the test's output open (#25939).
+    for spec in solidcraft_engine::command_specs().into_iter().filter(|spec| spec.id != "file.gpg_keys") {
         h.call("ui.start", json!({"command": spec.id}));
         h.frames(4);
         for (layer, w) in window_widths(&h) {
@@ -148,6 +155,7 @@ fn command_dialogs_shrink_to_their_content_within_limits() {
         h.app.params = None;
         h.app.design_properties = None;
         h.app.sketch_report = None;
+        h.app.design_report = None;
         h.app.bom = None;
         // Properties (Inspect → Measure) opens the Properties card.
         h.app.menu.props = None;

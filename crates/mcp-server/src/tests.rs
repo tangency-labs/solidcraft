@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use crate::{
-    Cancelled, Contents, Effect, Info, PROTOCOL_VERSION, ProgressReporter, Reference, SUPPORTED_VERSIONS, Server, Tools, cancelled_notification,
-    check_arguments, object, progress_notification, progress_token, string, text_result, tool,
+    Cancelled, Contents, Effect, Info, PROTOCOL_VERSION, ProgressReporter, Reference, ResourceError, SUPPORTED_VERSIONS, Server, Tools,
+    cancelled_notification, check_arguments, object, progress_notification, progress_token, string, text_result, tool,
 };
 
 /// One app's tools: `echo` and `level`, nothing behind them (no engine, no design). `log` records
@@ -166,6 +166,26 @@ fn a_response_we_never_asked_for_is_ignored() {
     assert!(s.tools().log.is_empty());
 }
 
+/// A request's id is a string or an integer (MCP: never null). One with any other id is refused
+/// as an invalid request, with a null id as JSON-RPC answers an id it cannot read, and nothing
+/// runs: the client could not tell which request the reply belongs to, nor cancel it.
+#[test]
+fn a_request_whose_id_is_not_a_string_or_an_integer_is_refused_unrun() {
+    let mut s = Server::new(info(), Echo::default());
+    let refused = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "`id` must be a string or an integer"}});
+    for id in [json!(null), json!(1.5), json!(true), json!({"n": 1}), json!([1])] {
+        let call = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "echo", "arguments": {"text": "hi"}}});
+        assert_eq!(reply(&mut s, &call), Some(refused.clone()), "id {id}");
+        let batch = json!([call, ping(7)]);
+        assert_eq!(reply(&mut s, &batch), Some(json!([refused, {"jsonrpc": "2.0", "id": 7, "result": {}}])), "id {id} in a batch");
+    }
+    assert!(s.tools().calls.is_empty(), "{:?}", s.tools().calls);
+    for id in [json!("a-1"), json!(0), json!(-3), json!(u64::MAX)] {
+        let r = reply(&mut s, &json!({"jsonrpc": "2.0", "id": id, "method": "ping"})).unwrap();
+        assert_eq!(r, json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+    }
+}
+
 /// A version we speak is echoed; one we don't, or none, gets ours.
 #[test]
 fn an_unknown_protocol_version_gets_ours() {
@@ -302,6 +322,19 @@ fn an_app_serves_prompts_templates_and_markdown_or_binary_resources() {
     assert_eq!(replies[7]["error"], json!({"code": -32603, "message": "the part is being rebuilt"}));
     assert_eq!(replies[8]["error"]["code"], -32002);
     assert_eq!(s.tools().asked, [r#"describe {"part":"bracket"}"#]);
+}
+
+#[test]
+fn resource_reads_require_a_nonempty_uri() {
+    let mut server = Server::new(info(), Library::default());
+    for params in [json!({}), json!({"uri": null}), json!({"uri": 42}), json!({"uri": ""}), json!({"uri": "   "})] {
+        let response = reply(&mut server, &json!({"jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": params})).unwrap();
+        assert_eq!(response["error"]["code"], -32602, "{params}: {response}");
+    }
+    let missing = reply(&mut server, &json!({"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": {"uri": "lib://missing"}})).unwrap();
+    assert_eq!(missing["error"]["code"], -32002);
+    let known = reply(&mut server, &json!({"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "lib://readme"}})).unwrap();
+    assert_eq!(known["result"]["contents"][0]["uri"], "lib://readme");
 }
 
 /// A prompt is filled in only with the arguments its listing declares, each a string, the
@@ -510,4 +543,98 @@ fn progress_notifications_serialize_string_and_integer_tokens_and_omit_when_abse
             json!({"jsonrpc": "2.0", "id": 4, "result": {"content": [{"type": "text", "text": "done"}]}}),
         ]
     );
+}
+
+/// An app that opts into resource subscriptions and `list_changed` notifications advertises both
+/// capabilities, validates `resources/subscribe` and `resources/unsubscribe`, and flushes queued
+/// notifications over stdio right after the triggering response.
+#[test]
+fn resource_subscriptions_and_notifications_work_over_stdio() {
+    #[derive(Default)]
+    struct LiveResources {
+        initialized: bool,
+        subscribed: std::collections::BTreeSet<String>,
+        queued: Vec<Value>,
+    }
+
+    impl Tools for LiveResources {
+        fn instructions(&self) -> String {
+            "Live resource test.".into()
+        }
+        fn list(&mut self) -> Vec<Value> {
+            vec![tool("mutate", "Mutate", "Change state.", object(json!({}), &[]), Effect::Edits)]
+        }
+        fn call(&mut self, _name: &str, _args: &Value) -> Value {
+            self.queued.push(crate::notification("notifications/resources/list_changed", None));
+            for uri in &self.subscribed {
+                self.queued.push(crate::notification("notifications/resources/updated", Some(json!({"uri": uri}))));
+            }
+            text_result("ok", false)
+        }
+        fn resources(&self) -> Vec<Value> {
+            vec![json!({"uri": "live://doc", "name": "Doc", "mimeType": "application/json"})]
+        }
+        fn resource_subscribe(&self) -> bool {
+            true
+        }
+        fn resource_list_changed(&self) -> bool {
+            true
+        }
+        fn subscribe_resource(&mut self, uri: &str) -> Result<(), ResourceError> {
+            if uri != "live://doc" {
+                return Err(ResourceError::NotFound(format!("unknown resource `{uri}`")));
+            }
+            self.subscribed.insert(uri.to_owned());
+            Ok(())
+        }
+        fn unsubscribe_resource(&mut self, uri: &str) -> Result<(), ResourceError> {
+            if uri != "live://doc" && !self.subscribed.contains(uri) {
+                return Err(ResourceError::NotFound(format!("unknown resource `{uri}`")));
+            }
+            self.subscribed.remove(uri);
+            Ok(())
+        }
+        fn on_initialized(&mut self) {
+            self.initialized = true;
+        }
+        fn take_notifications(&mut self) -> Vec<Value> {
+            std::mem::take(&mut self.queued)
+        }
+    }
+
+    // Default Tools implementations do not expose subscribe/unsubscribe.
+    let mut default_server = Server::new(info(), Library::default());
+    for method in ["resources/subscribe", "resources/unsubscribe"] {
+        let r = reply(&mut default_server, &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": {"uri": "lib://readme"}})).unwrap();
+        assert_eq!(r["error"]["code"], -32601, "{method}: {r}");
+    }
+
+    let req = |id: u64, method: &str, params: Value| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    let (mut s, messages) = serve_with(
+        LiveResources::default(),
+        &[
+            req(1, "initialize", json!({"protocolVersion": PROTOCOL_VERSION})),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            req(2, "resources/subscribe", json!({})),
+            req(3, "resources/subscribe", json!({"uri": "   "})),
+            req(4, "resources/subscribe", json!({"uri": "live://missing"})),
+            req(5, "resources/subscribe", json!({"uri": "live://doc"})),
+            req(6, "tools/call", json!({"name": "mutate", "arguments": {}})),
+            req(7, "resources/unsubscribe", json!({"uri": "live://doc"})),
+            req(8, "tools/call", json!({"name": "mutate", "arguments": {}})),
+        ],
+    );
+    assert!(s.tools().initialized);
+    assert_eq!(messages[0]["result"]["capabilities"]["resources"], json!({"subscribe": true, "listChanged": true}), "{}", messages[0]);
+    assert_eq!(messages[1]["error"]["code"], -32602);
+    assert_eq!(messages[2]["error"]["code"], -32602);
+    assert_eq!(messages[3]["error"]["code"], -32002);
+    assert_eq!(messages[4], json!({"jsonrpc": "2.0", "id": 5, "result": {}}));
+    assert_eq!(messages[5]["id"], 6);
+    assert_eq!(messages[6], json!({"jsonrpc": "2.0", "method": "notifications/resources/list_changed"}));
+    assert_eq!(messages[7], json!({"jsonrpc": "2.0", "method": "notifications/resources/updated", "params": {"uri": "live://doc"}}));
+    assert_eq!(messages[8], json!({"jsonrpc": "2.0", "id": 7, "result": {}}));
+    assert_eq!(messages[9]["id"], 8);
+    assert_eq!(messages[10], json!({"jsonrpc": "2.0", "method": "notifications/resources/list_changed"}));
+    assert_eq!(messages.len(), 11, "{messages:?}");
 }

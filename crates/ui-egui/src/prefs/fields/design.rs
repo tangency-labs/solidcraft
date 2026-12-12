@@ -34,6 +34,16 @@ macro_rules! design_preferences {
             /// Scales true size on the drawing sheet so 100 % measures 1 mm as 1 mm on this screen, against
             /// a ruler held to the 100 mm bar in Preferences.
             drawing_calibration: f32 = 1.0, PAGE_DESIGN, accept(0.5..=2.0) => slider("ui.sheet_page.calibration", 0.5..=2.0, 0.005, |v| format!("{v:.3}×"), "prefs:drawing_calibration");
+            /// Your colour for a drawing's centre lines, or `None` for the theme's (a theme file's
+            /// `paper_lines`, else SolidCraft's red), on screen and in exports (#18991,
+            /// `crate::drawing_sheet_page::line_colours`).
+            drawing_centre_line_colour: Option<[u8; 3]> = None, PAGE_DESIGN;
+            /// Your colour for a drawing's dimension, extension and leader lines, or `None` for the theme's.
+            drawing_dimension_line_colour: Option<[u8; 3]> = None, PAGE_DESIGN;
+            /// Your colour for the words of a drawing's dimensions and notes, or `None` for the theme's.
+            drawing_dimension_text_colour: Option<[u8; 3]> = None, PAGE_DESIGN;
+            /// Your colour for a drawing's hidden lines, or `None` for the theme's.
+            drawing_hidden_line_colour: Option<[u8; 3]> = None, PAGE_DESIGN;
             /// The on-screen drawing canvas pattern: datum_cloud, grid or none (default none, a plain background).
             drawing_sheet_backdrop: String = "none".into(), PAGE_DESIGN;
             /// The drawing sheet's colour on screen: `auto` (follows the theme: White in a light theme, the
@@ -51,6 +61,24 @@ macro_rules! design_preferences {
             /// The folder export dialogs (File › Export, Save As Mesh, drawings and other saved files)
             /// open in, until another folder is chosen in one (#5522). Empty: the folder last used.
             exports_folder: String = String::new(), PAGE_DESIGN;
+            /// Fit tolerance for new interactive Forms; saved features retain their tolerance.
+            forms_cad_tolerance: f64 = 0.05, PAGE_DESIGN, accept(0.000001..=1.0);
+            /// Focus the Form editor on sculpting controls and the active insertion tool.
+            forms_compact_editor: bool = false, PAGE_DESIGN => check_tr("prefs.forms_compact_editor");
+            /// Show submitted Form transforms and their request status beside the viewport.
+            forms_drag_feedback: bool = true, PAGE_DESIGN => check_tr("prefs.forms_drag_feedback");
+            /// Use qualified native CAD faces for Form clicks on desktop.
+            forms_exact_face_picking: bool = false, PAGE_DESIGN => check_tr("prefs.forms_exact_face_picking");
+            /// Toggle Form elements without holding a selection modifier.
+            forms_greedy_selection: bool = false, PAGE_DESIGN => check_tr("prefs.forms_greedy_selection");
+            forms_match_adjacent:bool = false, PAGE_DESIGN => check_tr("prefs.forms_match_adjacent");
+            /// Keep subdivision feedback during a drag; false requests fitted CAD while interacting.
+            forms_mesh_while_dragging: bool = true, PAGE_DESIGN => check_tr("prefs.forms_mesh_while_dragging");
+            /// Keep selected Form entities and the custom pivot when changing pick filters.
+            forms_preserve_selection: bool = false, PAGE_DESIGN => check_tr("prefs.forms_preserve_selection");
+            /// Drag empty viewport space to select logical Form elements. False keeps click-only selection.
+            forms_region_selection: bool = true, PAGE_DESIGN => check_tr("prefs.forms_region_selection");
+            forms_surface_partition:bool = true, PAGE_DESIGN => check_tr("prefs.forms_surface_partition");
             /// GLB export writes each component occurrence as a named node holding its part's bodies, so a
             /// viewer can move each part on its own (#5296). Off: every body under the root in world
             /// coordinates, named as the model names it, as SolidCraft 0.40 wrote it.
@@ -73,6 +101,11 @@ macro_rules! design_preferences {
             joint_moving_first: bool = false, PAGE_DESIGN => check_id_help("settings.joint_moving_first", "settings.joint_moving_first_help");
             /// Decimals shown for lengths and angles.
             length_decimals: u8 = 2, PAGE_DESIGN;
+            /// The decimals masses are shown with, a minimum (`display_units::mass_number`), at most
+            /// as many as a mass shows (#4866).
+            mass_decimals: u8 = 2, PAGE_DESIGN, accept(0..=solidcraft_engine::doc::display_units::MAX_DECIMALS);
+            /// The unit masses are shown in: one of `mass_units` (`g`, `kg` or `lb`, #4866).
+            mass_unit: String = "kg".into(), PAGE_DESIGN;
             /// A saved design's tab and its Browser top row are named after its file, so a Save As or a
             /// renamed file shows (#7267). Off: both show the name stored in the design, as before.
             names_from_file: bool = true, PAGE_DESIGN => check_id("settings.names_from_file");
@@ -104,6 +137,10 @@ macro_rules! design_preferences {
             remember_stand_up: bool = true, PAGE_DESIGN => check_id("prefs.remember_stand_up");
             /// Reopen an unchanged CAD import from the existing saved-design model cache.
             reuse_imports: bool = true, PAGE_DESIGN => check_id("prefs.reuse_imports");
+            /// The name of the file Send to Slicer writes, which the slicer and the printer show
+            /// (`slicer_file_name`, #16440): a template with the placeholders of `export_name`. Empty: the
+            /// design's name followed by a code, as before.
+            slicer_file_name: String = String::new(), PAGE_DESIGN;
             /// How the offer is made for a file whose header names no program known to save Y up: a note
             /// over the view (the default), the dialog, or nothing (#7717).
             stand_up_unknown: StandUpUnknown = StandUpUnknown::default(), PAGE_DESIGN;

@@ -1,0 +1,257 @@
+[
+  {
+    "call": {
+      "command": "sketch.brush_3d",
+      "params": {
+        "points": [
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            "$V",
+            0,
+            0
+          ]
+        ]
+      }
+    },
+    "field": ".points<DrawnPoints>[]",
+    "read": {
+      "path": "wires.0.end.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.options",
+        "params": {
+          "sketch_3d": true
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.brush_3d",
+      "params": {
+        "points": [
+          [
+            0,
+            0,
+            0
+          ],
+          {
+            "x": "$V",
+            "y": 0,
+            "z": 0
+          }
+        ]
+      }
+    },
+    "field": ".points<DrawnPoints>[]<PointExpr3>.x",
+    "read": {
+      "path": "wires.0.end.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.options",
+        "params": {
+          "sketch_3d": true
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.brush_3d",
+      "params": {
+        "points": [
+          [
+            0,
+            0,
+            0
+          ],
+          {
+            "x": 0,
+            "y": "$V",
+            "z": 0
+          }
+        ]
+      }
+    },
+    "field": ".points<DrawnPoints>[]<PointExpr3>.y",
+    "read": {
+      "path": "wires.0.end.1",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.options",
+        "params": {
+          "sketch_3d": true
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.brush_3d",
+      "params": {
+        "points": [
+          [
+            0,
+            0,
+            0
+          ],
+          {
+            "x": 0,
+            "y": 0,
+            "z": "$V"
+          }
+        ]
+      }
+    },
+    "field": ".points<DrawnPoints>[]<PointExpr3>.z",
+    "read": {
+      "path": "wires.0.end.2",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.options",
+        "params": {
+          "sketch_3d": true
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.brush_3d",
+      "params": {
+        "points": [
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            "$V",
+            0,
+            0
+          ]
+        ]
+      }
+    },
+    "field": ".points<DrawnPoints>[]<PointExpr3>[]",
+    "read": {
+      "path": "wires.0.end.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.options",
+        "params": {
+          "sketch_3d": true
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

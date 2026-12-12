@@ -1,0 +1,26 @@
+{
+  "en": {
+    "dialog.places_cleared": "Escape emptied what you had picked. Press Escape again to close this."
+  },
+  "ar": {
+    "dialog.places_cleared": "أفرغ مفتاح الهروب ما كنت قد اخترته. اضغط مفتاح الهروب مرة أخرى للإغلاق."
+  },
+  "de": {
+    "dialog.places_cleared": "Escape hat das Ausgewählte geleert. Drücke erneut Escape, um zu schließen."
+  },
+  "he": {
+    "dialog.places_cleared": "Escape פינה את מה שבחרת. לחץ שוב על Escape כדי לסגור."
+  },
+  "ja": {
+    "dialog.places_cleared": "Escape で選択内容が解除されました。もう一度 Escape を押すと閉じます。"
+  },
+  "ko": {
+    "dialog.places_cleared": "Escape가 선택한 항목을 비웠습니다. 한 번 더 Escape를 누르면 닫힙니다."
+  },
+  "vi": {
+    "dialog.places_cleared": "Phím Escape đã xóa các mục bạn đã chọn. Nhấn Escape lần nữa để đóng."
+  },
+  "zh": {
+    "dialog.places_cleared": "Escape 已清除您选取的内容。再按一次 Escape 即可关闭。"
+  }
+}

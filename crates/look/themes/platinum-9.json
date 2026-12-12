@@ -2,6 +2,15 @@
   "order": 80,
   "provenance": "Original SolidCraft theme",
   "base": "light",
+  "requires": 3,
+  "options": [
+    {
+      "id": "accent",
+      "type": "accent",
+      "swatches": ["own","#5555bb","#2a7a55","#b04a1a"],
+      "custom": false
+    }
+  ],
   "colors": {
     "accent": "#555599",
     "accent_soft": "#ccccff",
@@ -163,6 +172,7 @@
     "sheet_soft": "#d1d5d5",
     "sketch": "#444488",
     "sketch_accent": "#476847",
+    "sketch_group": "#4696e6",
     "sketch_centerline": "#c86e3c",
     "sketch_construction": "#e68228",
     "sketch_fixed": "#222222",

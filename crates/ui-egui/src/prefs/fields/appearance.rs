@@ -8,12 +8,15 @@
 macro_rules! appearance_preferences {
     ($next:ident $(, $rest:ident)* ; $($fields:tt)*) => {
         $next! { $($rest),* ; $($fields)*
-            /// An accent colour (`#rrggbb`) over a theme that accepts one; empty (the default): the theme's.
+            /// Retired: a `#rrggbb` here is folded into the accent option of the theme in use, and this is emptied.
             accent: String = String::new(), PAGE_APPEARANCE;
             /// A picture behind the model in place of the view's background; empty for none.
             background_image: String = String::new(), PAGE_APPEARANCE;
             /// Colour vision mode (#778): `off`, `protan`, `deutan` or `tritan`.
             color_vision: solidcraft_theme::ColorVision = solidcraft_theme::ColorVision::Off, PAGE_APPEARANCE;
+            /// How wide the edge under the pointer is drawn, in points (#22042): 2, the default, as
+            /// before; up to 6 to make it easier to see.
+            hover_edge_width: f32 = 2.0, PAGE_APPEARANCE, accept(HOVER_EDGE_WIDTH) => slider("prefs.hover_edge_width", HOVER_EDGE_WIDTH, 0.5, |v| format!("{v:.1} pt"), "prefs:hover_edge_width");
             /// The application bar's logo in the theme's accent instead of the theme's logo colours.
             logo_accent: bool = false, PAGE_APPEARANCE;
             /// `dark`, `light` or `system` (follow the operating system), or a theme file's id: a
@@ -31,8 +34,8 @@ macro_rules! appearance_preferences {
             /// Interface font: an installed font family (or a font file), or empty for the built-in one
             /// (#1290). Menus, dialogs and labels use it; glyphs it lacks fall back as before.
             ui_font: String = String::new(), PAGE_APPEARANCE;
-            /// Interface scale (1 = 100 %).
-            ui_scale: f32 = 1.0, PAGE_APPEARANCE, accept(0.5..=2.5);
+            /// Interface scale (1 = 100 %), within the kit's range (0.5 to 2.5).
+            ui_scale: f32 = 1.0, PAGE_APPEARANCE, accept(crate::ui_kit::prefs_appearance::UI_SCALE);
             /// The 3D view's background, one colour for the whole application (#7688), or `None` (the
             /// default) for the theme's gradient.
             viewport_background: Option<[u8; 3]> = None, PAGE_APPEARANCE;

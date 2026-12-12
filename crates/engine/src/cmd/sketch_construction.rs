@@ -1,12 +1,12 @@
 //! Fast reference lines, infinite or with a length (#10258). Preview and creation use the same
 //! analytic solutions.
 
+use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Seg2, Vec2};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch};
 
-use super::sketch::{CONNECT_TOL, add_c, curve_ref, edit, ids_of, line_or_axis_ref, line_pts, req_parg, result};
+use super::sketch::{CONNECT_TOL, add_c, curve_ref, edit, ids_of, line_or_axis_ref, line_pts, req_parg, result, untie_offset_corners};
 use super::{CommandSpec, in_sketch};
 use crate::params::{bad, expr, num, str_, vec2};
 use crate::schema::sketch_create::{ConstructionLineParams, ConstructionLineResult, CrosshairsParams};
@@ -27,7 +27,7 @@ macro_rules! variant {
         .enabled(in_sketch)
         .contract(&CONTRACT)
         .output(output_schema_for::<ConstructionLineResult>)
-        .params(concat!("Construction line, ", $mode, ". at: point; through?: second point; curve?, curve2?: sketch references; angle?: degrees from sketch X; offset?: positive length (parallel: distance from the reference line; horizontal: distance from sketch X; vertical: distance from sketch Y; the side follows at) and a driving dimension at that value; near?: solution selector, and the side a line with a length runs towards; solution?: zero-based solution index; length?: a segment of this length from `at`, held by a length dimension, instead of an infinite line (horizontal, vertical, angle, parallel, perpendicular); construction?: false makes that segment a normal line. Tangents take circles/arcs, or an open spline/conic endpoint for tangent_at.", created_doc!()))
+        .params(concat!("Construction line, ", $mode, ". at: point; through?: second point; curve?, curve2?: sketch references; angle?: degrees from sketch X; offset?: positive length (parallel: distance from the reference line; horizontal: distance from sketch X; vertical: distance from sketch Y; the side follows at) and a driving dimension at that value; near?: solution selector, and the side a line with a length runs towards; solution?: zero-based solution index; length?: a segment of this length from `at`, held by a length dimension, instead of an infinite line (horizontal, vertical, angle, parallel, perpendicular); construction?: false makes that segment a normal line. Tangents take circles/arcs, or an open spline/conic endpoint for tangent_at", sketch_target_doc!(), created_doc!()))
     };
 }
 
@@ -50,7 +50,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CROSSHAIRS_CONTRACT)
         .output(output_schema_for::<ConstructionLineResult>)
         .params(concat!(
-            "sketch?: the sketch (default: the one being edited). Adds an infinite horizontal and an infinite vertical construction line              through the sketch's origin, both fixed, so they add no degrees of freedom: references to dimension and constrain to",
+            "Adds an infinite horizontal and an infinite vertical construction line through the sketch's origin, both fixed, so they add no degrees of freedom: references to dimension and constrain to",
+            sketch_target_doc!(),
             created_doc!()
         )),
 ];
@@ -203,7 +204,7 @@ fn typed_offset(doc: &mut solidcraft_doc::Document, p: &Value, mode: &str) -> Re
     } else {
         rhs
     };
-    Ok(Some((doc.new_model_param(&stored, &unit), mm)))
+    Ok(Some((doc.new_model_param(&stored, &unit)?, mm)))
 }
 
 /// All valid solutions in deterministic order. This reads the sketch and never changes it.
@@ -453,7 +454,7 @@ fn run(s: &mut Session, p: &Value, default_mode: &str) -> Result<Value> {
             c.infinite = length.is_none();
             c.construction = construction;
         }
-        let mut cons = Vec::new();
+        let (_, mut cons) = untie_offset_corners(sk, l)?;
         let kind = match (mode, reference) {
             ("horizontal", _) => Some(ConstraintKind::Horizontal { l }),
             ("vertical", _) => Some(ConstraintKind::Vertical { l }),
@@ -464,12 +465,12 @@ fn run(s: &mut Session, p: &Value, default_mode: &str) -> Result<Value> {
             _ => None,
         };
         if let Some(k) = kind {
-            let parameter = angle_expression.map(|e| doc.new_model_param(&e, "deg"));
+            let parameter = angle_expression.map(|e| doc.new_model_param(&e, "deg")).transpose()?;
             cons.push(sk.add_constraint(k, parameter)?);
         }
         if let Some((e, value)) = &length {
             let unit = solidcraft_doc::expr::length_unit_or_mm(&doc.units).to_string();
-            let parameter = doc.new_model_param(e, &unit);
+            let parameter = doc.new_model_param(e, &unit)?;
             cons.push(sk.add_constraint(ConstraintKind::Length { l, value: *value }, Some(parameter))?);
         }
         if let ("tangent_two", Some(b)) = (mode, second) {

@@ -5,9 +5,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use cad_values::Vec2;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_sketch::{ConstraintKind, CurveKind, MAX_CONSTRAINTS, MAX_COORD, MAX_CURVES, MAX_POINTS, MAX_SPLINE_POINTS, Sketch};
 
 use super::{Drawing, MAX_DRAWING_BYTES, check_name, require};
@@ -55,6 +55,10 @@ pub struct SheetSketch {
     pub owner: Owner,
     pub name: String,
     pub sketch: Sketch,
+    /// Part of its sheet's format, as an imported template brings its line work (#3875): only on a
+    /// sheet, read-only to the sketch commands, and replaced when a template is applied.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub format: bool,
 }
 
 fn invalid(message: impl Into<String>) -> DocError {
@@ -226,6 +230,7 @@ pub(super) fn check_drawing(drawing: &Drawing) -> Result<()> {
 // solver, while the Session's publication boundary checks the complete drawing.
 fn check_payload(record: &SheetSketch) -> Result<()> {
     check_name(&record.name, "sheet sketch")?;
+    require(!record.format || matches!(record.owner, Owner::Sheet(_)), || "a sketch of a sheet's format is on a sheet".into())?;
     let sk = &record.sketch;
     require(
         sk.links.is_empty()
@@ -238,6 +243,7 @@ fn check_payload(record: &SheetSketch) -> Result<()> {
     )?;
     require(sk.equations.is_empty(), || "not supported yet: sheet sketch equations".into())?;
     require(!sk.view.three_d && !sk.view.slice, || "model-only sketch view is not a sheet sketch".into())?;
+    sk.validate_groups().map_err(|e| invalid(format!("groups: {e}")))?;
     let origin = sk.points.first().ok_or_else(|| invalid("missing sketch origin"))?;
     require(origin.id == "origin" && origin.pos == Vec2::ZERO && origin.fixed && origin.link.is_none() && origin.exprs.is_none(), || {
         "sheet sketch point zero must be its fixed local origin".into()
@@ -354,6 +360,7 @@ impl Drawing {
     ) -> Result<(T, SolvedSheetSketch)> {
         self.validate_structure()?;
         let original = self.sheet_sketch(sketch).cloned().ok_or_else(|| invalid("the selected drawing has no such sheet sketch"))?;
+        require(!original.format, || "this sketch is part of its sheet's format, so it can't be edited".into())?;
         check_budget(self.sketches.iter().map(AsRef::as_ref))?;
         check_payload(&original)?;
         let mut candidate = (*original).clone();
@@ -364,6 +371,8 @@ impl Drawing {
             file.check_sketch_budget(records())?;
         }
         let solved = solve_record(design, self, &original, candidate)?;
+        // The solve can move a tangent handle far enough that its curve no longer fits; check the result too.
+        solved.sketch.validate_spline_handles().map_err(|e| invalid(e.to_string()))?;
         if solved.sketch != original.sketch {
             let next = SheetSketch { sketch: solved.sketch.clone(), ..(*original).clone() };
             let records = || self.sketches.iter().map(|record| if record.id == sketch { &next } else { record.as_ref() });

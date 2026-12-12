@@ -830,7 +830,8 @@ impl<'a> Reader<'a> {
 /// parent's parameters. A mirror would turn the surface over, and a scale would stretch the
 /// length parameters of a plane, a cylinder or a cone (the pcurves on it would no longer fit),
 /// so those are not supported; a sphere's or a torus's parameters are angles and a B-spline
-/// surface's are its own, so they take a scale.
+/// surface's are its own, so they take a scale. A swept surface's profile is moved as a
+/// CURVE_REPLICA's is, keeping its parameter, so it takes a scale too.
 fn replicate_surface(parent: &Surface, t: &Transform) -> R<Surface> {
     if !t.is_proper() {
         return Err("not supported yet: a SURFACE_REPLICA that mirrors".into());
@@ -868,8 +869,17 @@ fn replicate_surface(parent: &Surface, t: &Transform) -> R<Surface> {
             moved.points = b.points.iter().map(|row| row.iter().map(|p| t.point(*p)).collect()).collect();
             Surface::BSpline(Box::new(moved))
         }
-        Surface::Revolution { .. } | Surface::Extrusion { .. } | Surface::Offset { .. } | Surface::RectangularTrimmed { .. } => {
-            return Err("not supported yet: a SURFACE_REPLICA of a swept, offset or trimmed surface".into());
+        Surface::Revolution { profile, axis } => Surface::Revolution {
+            profile: Arc::new(crate::topology::replicate(profile, t, 0)?),
+            axis: Axis1 { origin: t.point(axis.origin), direction: t.direction(axis.direction) },
+        },
+        Surface::Extrusion { profile, direction, magnitude } => Surface::Extrusion {
+            profile: Arc::new(crate::topology::replicate(profile, t, 0)?),
+            direction: t.direction(*direction),
+            magnitude: magnitude * k,
+        },
+        Surface::Offset { .. } | Surface::RectangularTrimmed { .. } => {
+            return Err("not supported yet: a SURFACE_REPLICA of an offset or trimmed surface".into());
         }
     })
 }

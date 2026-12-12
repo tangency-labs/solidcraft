@@ -38,7 +38,7 @@ use solidcore::mass::integrator::properties::region_material;
 use solidcore::query::brep::BrepQuery;
 use solidcore::topology::brep::p1 as bl;
 use solidcore::topology::brep::p1::SetRegionVoidType;
-use solidcore::topology::brep::p2::{is_manifold_solid, ArenaNotifyState};
+use solidcore::topology::brep::p2::{cover_widest_tolerance, is_manifold_solid, ArenaNotifyState};
 use solidcore::topology::brep::p3::{
     brep_copy, delete_face, merge_brep, notify_serial, orient_trimmed_surfaces, topology_ref,
     with_kernel_callbacks, DeleteFaceOptions,
@@ -64,7 +64,8 @@ type Out<T> = std::result::Result<T, Error>;
 
 /// `body`'s faces sewn along the vertices and edges that coincide within `tolerance` (finite,
 /// positive), then oriented; with whether the result is a closed solid (no lamina edge left and
-/// a manifold solid).
+/// a manifold solid). Where a sewn item's tolerance reaches 1000 times the body's, the body's
+/// is raised to cover it ([`cover_widest_tolerance`]).
 ///
 /// # Errors
 /// [`Error::Argument`] for a tolerance that is not finite and positive; [`Error::Unsupported`]
@@ -75,6 +76,23 @@ type Out<T> = std::result::Result<T, Error>;
 // The body is consumed: its B-rep is taken out under the kernel's lock.
 #[allow(clippy::needless_pass_by_value)]
 pub fn stitch(body: Body, tolerance: f64) -> Result<(Body, bool)> {
+    stitch_with(body, tolerance, true)
+}
+
+/// [`stitch`] without raising the body's tolerance to cover the widest sewn item
+/// ([`cover_widest_tolerance`]): the body keeps the tolerances SMLib's own stitch gives it, as
+/// Repair Part needs, which sews parts whose check already fails the tolerance-bound tests.
+///
+/// # Errors
+/// Those of [`stitch`].
+#[allow(clippy::needless_pass_by_value)]
+pub fn stitch_uncovered(body: Body, tolerance: f64) -> Result<(Body, bool)> {
+    stitch_with(body, tolerance, false)
+}
+
+/// [`stitch`], raising the body's tolerance over its widest item when `cover`.
+#[allow(clippy::needless_pass_by_value)]
+fn stitch_with(body: Body, tolerance: f64, cover: bool) -> Result<(Body, bool)> {
     if !positive(tolerance) {
         return Err(Error::Argument);
     }
@@ -103,6 +121,11 @@ pub fn stitch(body: Body, tolerance: f64) -> Result<(Body, bool)> {
         });
         if let Err(e) = oriented {
             return Ok(Err(status(e)));
+        }
+        if cover {
+            if let Err(e) = cover_widest_tolerance(k, &mut b) {
+                return Ok(Err(status(e)));
+            }
         }
         b.refresh_cached_topology();
         let closed = lamina == 0 && is_manifold_solid(&b)?;
