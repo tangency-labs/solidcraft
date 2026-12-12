@@ -4,7 +4,8 @@
 //! chord tolerance of the faces); distances are measured on the exact faces and edges
 //! ([`solidcraft_kernel::body_distance`]) and overlaps by intersecting the bodies. The pairs
 //! that are left run in parallel. A pair whose bodies have not changed or moved since a call
-//! with the same settings measured it is not measured again ([`PairCache`]).
+//! with the same settings measured it is not measured again ([`PairCache`]), nor are a body's box
+//! and the nearest neighbours' distances.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -176,14 +177,28 @@ const MAX_CACHED: usize = 2 * MAX_PAIRS;
 
 /// Pairs measured before, by the two bodies' geometry where they stood
 /// ([`solidcraft_doc::ModelBody::geometry_key`]) and the settings that shape the result
-/// (clearance, smallest overlap, tolerance).
+/// (clearance, smallest overlap, tolerance), and what else an earlier call worked out ([`Kept`]).
 #[derive(Default)]
-pub(crate) struct PairCache(HashMap<(u64, u64, [u64; 3]), PairResult>);
+pub(crate) struct PairCache(HashMap<(u64, u64, [u64; 3]), PairResult>, Kept);
 
 impl PairCache {
     pub(crate) fn clear(&mut self) {
         self.0.clear();
+        self.1 = Kept::default();
     }
+}
+
+/// Most bodies' boxes [`Kept`] keeps; it starts over when full.
+const MAX_KEPT_BOXES: usize = 4 * MAX_BODIES;
+
+/// What `inspect.clearance` worked out besides the pairs, by geometry as [`PairCache`] keeps them.
+#[derive(Default)]
+struct Kept {
+    /// The nearest-neighbour search's exact distances (`nearest`), by the two bodies' geometry in
+    /// the order they were measured and the tolerance; `None`: no distance came out.
+    distances: HashMap<(u64, u64, u64), Option<f64>>,
+    /// Each body's box over its placed mesh, and whether some face was left unmeshed.
+    boxes: HashMap<u64, (Aabb3, bool)>,
 }
 
 /// What one pair came to.
@@ -420,13 +435,40 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut incomplete = vec![false; n];
     let mut boxes = vec![Aabb3::EMPTY; n];
-    let computed: Vec<(Aabb3, bool)> = if idx.len() > 1 {
-        let threads = clearance_worker_limit(idx.len(), avail_start);
-        solidcraft_kernel::map_on_threads(&idx, threads, compute_box).into_iter().map(|r| r.unwrap_or((Aabb3::EMPTY, false))).collect()
+    // A box is the body's alone, where it stands: one worked out by an earlier call is taken as
+    // it was ([`Kept`]), the others are worked out here and kept.
+    let box_key = |i: usize| solid.get(i).and_then(|b| b.geometry_key());
+    let mut kept_boxes: Vec<(usize, (Aabb3, bool))> = Vec::new();
+    let mut make: Vec<usize> = Vec::new();
+    {
+        let cache = s.clearance_cache.lock().ok();
+        for &i in &idx {
+            match cache.as_ref().and_then(|c| c.1.boxes.get(&box_key(i)?)) {
+                Some(&kept) => kept_boxes.push((i, kept)),
+                None => make.push(i),
+            }
+        }
+    }
+    #[cfg(test)]
+    tests::reuse::BOXES_MADE.with(|c| c.set(c.get() + make.len()));
+    let computed: Vec<Option<(Aabb3, bool)>> = if make.len() > 1 {
+        let threads = clearance_worker_limit(make.len(), avail_start);
+        solidcraft_kernel::map_on_threads(&make, threads, compute_box)
     } else {
-        idx.iter().map(compute_box).collect()
+        make.iter().map(|i| Some(compute_box(i))).collect()
     };
-    for (&i, (bx, is_incomplete)) in idx.iter().zip(computed) {
+    if let Ok(mut cache) = s.clearance_cache.lock() {
+        for (&i, made) in make.iter().zip(&computed) {
+            // A box whose worker failed, or of a body with no mesh, is worked out again next time.
+            let (Some(made), Some(key), true) = (made, box_key(i), placed_meshes.get(i).is_some_and(Option::is_some)) else { continue };
+            if cache.1.boxes.len() >= MAX_KEPT_BOXES {
+                cache.1.boxes.clear();
+            }
+            cache.1.boxes.insert(key, *made);
+        }
+    }
+    let made = make.iter().zip(computed).map(|(&i, r)| (i, r.unwrap_or((Aabb3::EMPTY, false))));
+    for (i, (bx, is_incomplete)) in kept_boxes.into_iter().chain(made) {
         if let Some(slot) = boxes.get_mut(i) {
             *slot = bx;
         }
@@ -674,10 +716,22 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let names: Vec<&str> = solid.iter().map(|b| b.name.as_str()).collect();
     let ctx = PairContext { names: &names, subjects: &subjects, boxes: &boxes, allowed: &allowed, gap, min_volume, nearest };
     let mut nearest_oom: Option<crate::EngineError> = None;
-    let summary = collect_pair_results(&ctx, &close, results, &mut unchecked, |pairs| {
+    // The nearest-neighbour search's distances: one measured by an earlier call, the two bodies
+    // where they stood then and the same tolerance, is taken as it was ([`Kept`]); the others are
+    // measured here and kept.
+    let distance_key = |i: usize, j: usize| Some((solid.get(i)?.geometry_key()?, solid.get(j)?.geometry_key()?, tolerance.to_bits()));
+    let kept_cache = &s.clearance_cache;
+    let summary = collect_pair_results(&ctx, &close, results, &mut unchecked, |asked| {
         if nearest_oom.is_some() {
             return Vec::new();
         }
+        let kept: Vec<Option<Option<f64>>> = {
+            let cache = kept_cache.lock().ok();
+            asked.iter().map(|&(i, j)| cache.as_ref().and_then(|c| c.1.distances.get(&distance_key(i, j)?)).copied()).collect()
+        };
+        let pairs: Vec<(usize, usize)> = asked.iter().zip(&kept).filter(|(_, k)| k.is_none()).map(|(&pair, _)| pair).collect();
+        #[cfg(test)]
+        tests::reuse::NEAREST_MEASURED.with(|c| c.set(c.get() + pairs.len()));
         let mut out: Vec<solidcraft_kernel::Result<Option<f64>>> = Vec::new();
         if out.try_reserve_exact(pairs.len()).is_err() {
             nearest_oom = Some(bad(cmd, "not enough memory to compute nearest neighbours in inspect.clearance; reduce the number of bodies"));
@@ -750,7 +804,18 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
             }
             pos = end;
         }
-        out
+        // A distance that could not be measured is tried again next time.
+        if let Ok(mut cache) = kept_cache.lock() {
+            for (&(i, j), r) in pairs.iter().zip(&out) {
+                let (Ok(d), Some(key)) = (r, distance_key(i, j)) else { continue };
+                if cache.1.distances.len() >= MAX_CACHED {
+                    cache.1.distances.clear();
+                }
+                cache.1.distances.insert(key, *d);
+            }
+        }
+        let mut measured = out.into_iter();
+        kept.into_iter().map(|k| k.map_or_else(|| measured.next().unwrap_or(Ok(None)), Ok)).collect()
     });
     if let Some(err) = nearest_oom {
         return Err(err);
