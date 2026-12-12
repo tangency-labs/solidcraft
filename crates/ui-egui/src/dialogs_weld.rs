@@ -135,9 +135,7 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
                     // laid: shown in the panel kept open, or on the status line when it closes
                     let told = built_notices(app, created["id"].as_u64());
                     if event == WeldPanelEvent::Done {
-                        if let Some(text) = told.iter().find_map(|n| n.text.clone()) {
-                            app.set_localized_status(text, false);
-                        }
+                        tell_on_status(app, &told);
                         return false;
                     }
                     if let Kind::Weld(state) = &mut d.kind {
@@ -154,6 +152,30 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
         _ => {}
     }
     true
+}
+
+/// After the shared tool host applied the dialog's weld (the production path, whose panel body
+/// emits no Done or New Bead): what the builder said of the weld just made, the design's newest,
+/// from the beads the evaluation laid. Kept open for the next bead (`again`), the panel shows
+/// every notice; closing, the status line tells them all.
+pub(crate) fn applied(app: &mut SolveApp, d: &mut Dialog, again: bool) {
+    // `weld.create` adds the new weld after the others
+    let newest = app.session.doc.welds.last().map(|w| w.id);
+    let told = built_notices(app, newest);
+    if !again {
+        tell_on_status(app, &told);
+    } else if let Kind::Weld(state) = &mut d.kind {
+        state.panel.notices = told;
+    }
+}
+
+/// Every notice of `told` on the status line, in the builder's order (a gap and a hole under the
+/// toe both); nothing when there is none.
+fn tell_on_status(app: &mut SolveApp, told: &[WeldNotice]) {
+    let text = told.iter().filter_map(|n| n.text.as_deref()).collect::<Vec<_>>().join(" ");
+    if !text.is_empty() {
+        app.set_localized_status(text, false);
+    }
 }
 
 /// The shared tool host owns placement, keyboard routing, validation and actions.

@@ -402,3 +402,35 @@ fn a_hole_under_the_toe_is_worded_for_the_panel() {
     let text = notice.text.as_deref().unwrap_or_default();
     assert!(text.contains("Base") && text.contains("built over it"), "{text}");
 }
+
+/// #24180 W19: after the shared host applies the dialog (`applied`, which its OK and New Bead
+/// reach, where the panel body emits no Done or New Bead), the weld just made tells every notice
+/// its builder gave: a slot through the base under the web's foot (y from -5 to 5, a gap in the
+/// joint) and a hole under the toe further along (x from 5 to 9, y from 8 to 14). Kept open for
+/// the next bead, the panel shows both; closing, the status line tells both.
+#[test]
+fn the_weld_just_applied_tells_all_its_notices() {
+    let mut app = app();
+    let s = &mut app.session;
+    s.execute("solid.box", &json!({"length":42,"width":40,"height":8,"corner":[-30,-20,0],"operation":"new","body_name":"Base"})).unwrap();
+    s.execute("solid.box", &json!({"length":16,"width":10,"height":10,"corner":[-8,-5,-1],"operation":"cut"})).unwrap();
+    s.execute("solid.box", &json!({"length":4,"width":6,"height":10,"corner":[5,8,-1],"operation":"cut"})).unwrap();
+    s.execute("solid.box", &json!({"length":8,"width":40,"height":32,"corner":[-4,-20,8],"operation":"new","body_name":"Web"})).unwrap();
+    let state = s.model.state();
+    let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+    let side = web.face_hits_by_ray([20.0, 15.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
+    let top = base.face_hits_by_ray([8.0, 15.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
+    let weld = json!({"weld_type":"fillet","size":{"z":4},"face":"flat","picks":{"line":[
+        {"face":side.point,"body":"Web","index":side.face},
+        {"face":top.point,"body":"Base","index":top.face}
+    ]}});
+    app.run("weld.create", weld).unwrap();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    applied(&mut app, &mut d, true);
+    let Kind::Weld(state) = &d.kind else { panic!("not the weld dialog") };
+    let shown: Vec<&str> = state.panel.notices.iter().map(|n| n.message).collect();
+    assert_eq!(shown, ["ui.weld.notice.stops_at_gap", "ui.weld.notice.hole_under_toe"]);
+    applied(&mut app, &mut d, false);
+    let status = app.status.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default();
+    assert!(status.contains("2 stretches") && status.contains("Base"), "{status}");
+}
