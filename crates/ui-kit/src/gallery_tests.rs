@@ -2256,7 +2256,7 @@ pub const ELEMENTS: &[Element] = &[
         ];
         for (i, (state, tip)) in states.into_iter().enumerate() {
             let centre = egui::pos2(rect.left() + t.space_12 + i as f32 * t.space_24, rect.center().y);
-            sync_mark(ui, ui.id().with(("gallery_sync", i)), centre, state, tip, false);
+            sync_mark(ui, ui.scope_id().with(("gallery_sync", i)), centre, state, tip, false);
         }
     }),
     element!("file_row", |ui, _| {
@@ -2264,7 +2264,7 @@ pub const ELEMENTS: &[Element] = &[
         for (i, (name, detail, folder)) in [("Chassis", "4 files", true), ("Rover hinge", "v3 · Yesterday", false)].into_iter().enumerate() {
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().min(320.0), 66.0), egui::Sense::hover());
             let row = FileRow { name, detail, folder, picture: None, icon: "body", selected: i == 1, progress: None, trailing: 0.0, accent };
-            file_row(ui, ui.id().with(("gallery_file", i)), rect, &row);
+            file_row(ui, ui.scope_id().with(("gallery_file", i)), rect, &row);
         }
     }),
     element!("carry_band", "gallery:carry:put", None, |ui, _| {
