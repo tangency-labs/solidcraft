@@ -355,6 +355,34 @@ fn face_extrude_of_a_split_face_in_another_component_refuses_an_uncaptured_sourc
     assert_eq!(s.pending_moves, pending);
 }
 
+/// The same split face, its component placed 30 mm out by an exploded view alone: the view's
+/// placement is display only, so the extrude is not refused, it lands where the design has the
+/// face, and the source stays where it is (#31065).
+#[test]
+fn face_extrude_of_a_split_face_an_exploded_view_moves_is_not_refused() {
+    let mut s = Session::default();
+    let component = run(&mut s, "component.create", json!({"name":"Source","grounded":false}));
+    let occurrence = component["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Stock"}));
+    run(&mut s, "solid.box", json!({"length":24,"width":10,"height":5,"corner":[16,10,15],"operation":"cut","targets":["Stock"]}));
+    run(&mut s, "solid.split_face", json!({"faces":[[5,15,20]],"plane":{"origin":[28,0,0],"normal":[1,0,0]}}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "component.create", json!({"name":"Other"}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[-30,0,0],"body_name":"Other1"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "explode.create", json!({"name":"Out","moves":[{"occurrence":occurrence,"translate":[30,0,0]}]}));
+    run(&mut s, "explode.show", json!({"view":"Out"}));
+    let placed = s.doc.occurrences.clone();
+    let r = run(&mut s, "solid.extrude", json!({"face":[64,5,20],"distance":5,"operation":"new"}));
+    assert_eq!(s.doc.occurrences, placed, "the source keeps its placement: {r}");
+    run(&mut s, "explode.show", json!({"view":null}));
+    let made = r["created_bodies"][0].as_str().unwrap_or_default().to_string();
+    let bbox = run(&mut s, "inspect.measure", json!({"bodies":[made]}))["bodies"][0]["bbox"].clone();
+    let (min, max) = (&bbox["min"], &bbox["max"]);
+    let near = |v: &Value, want: f64| v.as_f64().is_some_and(|x| (x - want).abs() < 1e-6);
+    assert!(near(&min[0], 28.0) && near(&max[0], 40.0) && near(&min[2], 20.0) && near(&max[2], 25.0), "on the arm where the design has it: {bbox}");
+}
+
 #[test]
 fn repeated_source_face_profile_requires_and_uses_the_exact_active_occurrence() {
     let mut s = Session::default();

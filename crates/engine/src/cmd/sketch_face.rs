@@ -326,7 +326,7 @@ fn capture_impl(
                         | "this face has no supported construction certificate; choose a fixed plane instead"
                 ) =>
         {
-            if path.iter().any(|id| s.pending_moves.contains_key(id) && !author_path.contains(id)) {
+            if path.iter().any(|id| s.pending_moves.contains_key(id) && !shown_only(s, *id) && !author_path.contains(id)) {
                 return Err(bad(cmd, "capture the source occurrence position before generating a legacy face profile across components"));
             }
             None
@@ -375,6 +375,47 @@ pub(in crate::cmd) fn anchor_mut(mut plane: &mut PlaneRef) -> Option<&mut solidc
     }
 }
 
+/// Occurrence `id` is placed by an exploded view alone: its entry of `pending_moves` is still the
+/// view's ([`Session::uncaptured_moves`]), display only.
+fn shown_only(s: &Session, id: u64) -> bool {
+    s.pending_moves.get(&id).is_some_and(|m| s.exploded.get(&id) == Some(m))
+}
+
+/// A point picked on what the world shows, as the world point that the active component's frame
+/// ([`Session::active_component_frame`], which has the view) turns into a point of the design: on
+/// a body an exploded view places, the same point of that body where the design has it. A point
+/// on no such body is left where it is. For a second pick that goes with a face capture, such as
+/// the point an Offset Plane passes through (#31065).
+pub(in crate::cmd) fn shown_point_in_design(s: &Session, at: cad_values::Vec3, cmd: &str) -> Result<cad_values::Vec3> {
+    if !s.pending_moves.keys().any(|id| shown_only(s, *id)) {
+        return Ok(at);
+    }
+    let (shown, design) = (s.placed_document(), s.design_document());
+    let world = s.world_state()?;
+    let paths = solidcraft_doc::world_body_paths(&s.doc, &s.model.state());
+    let on_body = world.bodies.iter().zip(&paths).find(|(body, path)| {
+        let tolerance = (body.body.size() * 1e-4).max(1e-5);
+        path.iter().any(|id| shown_only(s, *id)) && body.body.faces_within(at, tolerance).is_ok_and(|holding| !holding.is_empty())
+    });
+    let at = match on_body {
+        Some((body, path)) => {
+            let from = EmbossFace::component_frame(&shown, body.component, path)?;
+            let to = EmbossFace::component_frame(&design, body.component, path)?;
+            let inverse = mat_inverse(&from).ok_or_else(|| bad(cmd, "invalid picked body frame"))?;
+            apply_point(&mat_mul(&to, &inverse), at)
+        }
+        None => at,
+    };
+    let author_path = s.active_occurrence_path.clone().unwrap_or_else(|| s.doc.first_path(s.active_component));
+    if !author_path.iter().any(|id| shown_only(s, *id)) {
+        return Ok(at);
+    }
+    let author_shown = EmbossFace::component_frame(&shown, s.active_component, &author_path)?;
+    let author_design = EmbossFace::component_frame(&design, s.active_component, &author_path)?;
+    let inverse = mat_inverse(&author_design).ok_or_else(|| bad(cmd, "invalid sketch author frame"))?;
+    Ok(apply_point(&mat_mul(&author_shown, &inverse), at))
+}
+
 /// The design ([`Session::design_document`]) and the matrix from the active component's frame as
 /// the world shows it to the same frame as the design has it, for points on the body at `path`:
 /// `None` when the two agree, that is when no exploded view places the author's or the face's
@@ -389,8 +430,7 @@ fn to_design_frame<'a>(
     relative: &solidcraft_doc::Mat,
     cmd: &str,
 ) -> Result<Option<(std::borrow::Cow<'a, solidcraft_doc::Document>, solidcraft_doc::Mat)>> {
-    let shown_only = |id: &u64| s.pending_moves.get(id).is_some_and(|m| s.exploded.get(id) == Some(m));
-    if !path.iter().chain(author_path).any(shown_only) {
+    if !path.iter().chain(author_path).any(|id| shown_only(s, *id)) {
         return Ok(None);
     }
     let design = s.design_document();
@@ -414,10 +454,8 @@ pub(in crate::cmd) fn capture_positions(s: &mut Session, plane: &PlaneRef) -> Re
     }
     // Only the design's own moves ([`Session::uncaptured_moves`]): an exploded view's
     // placements are display only (#31065).
-    let changes: Vec<_> = involved
-        .into_iter()
-        .filter_map(|id| s.pending_moves.get(&id).filter(|matrix| s.exploded.get(&id) != Some(*matrix)).copied().map(|matrix| (id, matrix)))
-        .collect();
+    let changes: Vec<_> =
+        involved.into_iter().filter(|id| !shown_only(s, *id)).filter_map(|id| s.pending_moves.get(&id).copied().map(|matrix| (id, matrix))).collect();
     for (id, matrix) in &changes {
         let occurrence = s
             .doc_mut()

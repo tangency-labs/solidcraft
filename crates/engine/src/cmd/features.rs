@@ -6319,6 +6319,12 @@ fn plane_offset(s: &mut Session, p: &Value) -> Result<Value> {
         super::sketch::face::capture_positions(s, &base)?;
         let mut plane = offset(base);
         if let PlaneRef::ThroughPoint { point, .. } = &mut plane {
+            // The face is taken where the design has it, so a point picked on a part an exploded
+            // view shows apart is taken there too (#31065).
+            use solidcraft_doc::construct::GeoRef;
+            if let GeoRef::Vertex { at, .. } | GeoRef::Edge { at, .. } | GeoRef::Face { at, .. } = &mut **point {
+                *at = super::sketch::face::shown_point_in_design(s, *at, cmd)?;
+            }
             // The captured face is local already; only the separately picked point is world geometry.
             let mut kind = FeatureKind::ConstructionPoint { def: solidcraft_doc::construct::PointDef::At { point: (**point).clone() } };
             super::component::to_active_frame(s, &mut kind);
