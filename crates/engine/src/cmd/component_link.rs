@@ -277,7 +277,10 @@ fn file_name_str(path: &str) -> Option<&str> {
 
 /// Whether `file` on a `MeshImport` feature belongs to `link` (not a mesh the user inserted from
 /// its own file and moved into the linked component, #31094).
-fn is_link_mesh_file(file: &str, link: &DesignLink) -> bool {
+fn is_link_mesh_file(doc: &Document, file: &str, link: &DesignLink) -> bool {
+    if link.path.is_empty() {
+        return doc.feature(link.feature).is_some_and(|f| !f.name.is_empty() && f.name == file);
+    }
     let Some(link_name) = file_name_str(&link.path) else {
         return false;
     };
@@ -5964,8 +5967,19 @@ fn same_import_source(a: &FeatureKind, b: &FeatureKind) -> bool {
 /// The Mesh Import feature in `doc` inside linked component `comp` that holds `link`'s mesh
 /// bodies, beside its Import feature, with those meshes.
 fn link_mesh_feature_in<'a>(doc: &'a Document, comp: u64, link: &DesignLink) -> Option<(u64, &'a [MeshData])> {
+    let exact = doc.features.iter().find_map(|f| match &f.kind {
+        FeatureKind::MeshImport { file, meshes } if f.component == comp && f.id != link.feature && is_link_mesh_file(doc, file, link) => {
+            Some((f.id, meshes.as_slice()))
+        }
+        _ => None,
+    });
+    if exact.is_some() || link.importer.is_some() || link.path.is_empty() {
+        return exact;
+    }
+    // Compatibility for designs saved before relinking kept `MeshImport.file` in sync: a link
+    // from a native design stores a design path, whereas a user-moved mesh names its own mesh file.
     doc.features.iter().find_map(|f| match &f.kind {
-        FeatureKind::MeshImport { file, meshes } if f.component == comp && f.id != link.feature && is_link_mesh_file(file, link) => {
+        FeatureKind::MeshImport { file, meshes } if f.component == comp && f.id != link.feature && solidcraft_io::is_design_path(file) => {
             Some((f.id, meshes.as_slice()))
         }
         _ => None,
@@ -9488,6 +9502,36 @@ mod tests {
         assert_eq!(r["updated"], json!(["door_v1"]), "{r}");
         assert!(a.doc.feature(link_mesh_id).is_none(), "link mesh should be deleted when v2 drops its mesh");
         assert_eq!(a.doc.feature(handle).map(|f| (f.component, serde_json::to_value(&f.kind).unwrap())), before_handle);
+
+        // Legacy relinked file: `link.path` points to v2, while `MeshImport.file` still holds v1.
+        save_door(&v2, 17.0, true);
+        run(&mut a, "component.update_links", json!({}));
+        let repaired_id = mesh_feature_of(&a.doc, comp, &a.doc.links[&comp]).unwrap();
+        if let Some(FeatureKind::MeshImport { file, .. }) = a.doc_mut().feature_mut(repaired_id).map(|f| &mut f.kind) {
+            *file = v1.display().to_string();
+        }
+        save_door(&v2, 18.0, false);
+        run(&mut a, "component.update_links", json!({}));
+        assert!(a.doc.feature(repaired_id).is_none(), "legacy stale-named link mesh should be found and deleted");
+        assert_eq!(a.doc.feature(handle).map(|f| (f.component, serde_json::to_value(&f.kind).unwrap())), before_handle);
+
+        // Session-only `insert_design` (empty `link.path`) followed by `component.relink` replaces
+        // the session link's own MeshImport while keeping a user-moved mesh untouched.
+        let mut src = Session::default();
+        run(&mut src, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Part"}));
+        run(&mut src, "file.insert_mesh", json!({"path": chip_stl}));
+        let mut host = Session::default();
+        let ins = run(&mut host, "component.insert_design", json!({"document": serde_json::to_string(&*src.doc).unwrap(), "name": "Inline"}));
+        let inline_comp = ins["component"].as_u64().unwrap();
+        let inline_mesh = mesh_feature_of(&host.doc, inline_comp, &host.doc.links[&inline_comp]).expect("session link mesh should be found");
+        let host_handle = run(&mut host, "file.insert_mesh", json!({"path": handle_stl}))["feature"].as_u64().unwrap();
+        run(&mut host, "component.move_features", json!({"features": [host_handle], "component": inline_comp}));
+        let before_host_handle = host.doc.feature(host_handle).map(|f| (f.component, serde_json::to_value(&f.kind).unwrap()));
+
+        save_door(&v2, 19.0, false);
+        run(&mut host, "component.relink", json!({"component": inline_comp, "path": v2}));
+        assert!(host.doc.feature(inline_mesh).is_none(), "session link mesh should be removed on relink to meshless file");
+        assert_eq!(host.doc.feature(host_handle).map(|f| (f.component, serde_json::to_value(&f.kind).unwrap())), before_host_handle);
     }
 
     /// A joint referencing a positional tie-numbered linked face (`F<id>:link:<hash>#<k>`) must
