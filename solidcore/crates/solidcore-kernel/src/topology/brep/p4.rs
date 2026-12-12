@@ -581,6 +581,32 @@ fn surface_of(b: &Brep, f: FaceId) -> Result<Option<FaceId>> {
     Ok(b.face(f)?.surface.is_some().then_some(f))
 }
 
+/// Not upstream (#27209): whether faces `a` and `b` lie on planes that map every UV point of
+/// the union of their domains to the same 3D point within the faces' larger tolerance, so a
+/// loop of one is a loop of the other in the same parameters. A face split in two
+/// (`MakeEdgeInFace`) gives the new face a copy of the plane, which [`surface_of`] names
+/// apart; when `DeleteEdge` merges the two back, the survivor takes the other's loops and
+/// must take its domain too. A plane's point is affine in UV, so the two planes' difference
+/// is affine and largest at a corner of the rectangle: the four corners decide the whole.
+fn planes_share_parameters(b: &Brep, a: FaceId, c: FaceId) -> Result<bool> {
+    let (fa, fc) = (b.face(a)?, b.face(c)?);
+    let (Some(sa), Some(sc)) = (fa.surface.as_ref(), fc.surface.as_ref()) else {
+        return Ok(false);
+    };
+    let (SurfaceKind::Plane(pa), SurfaceKind::Plane(pc)) = (sa.kind(), sc.kind()) else {
+        return Ok(false);
+    };
+    let domain = fa.uv_domain.union(&fc.uv_domain);
+    let tol = fa.tolerance.max(fc.tolerance);
+    let (lo, hi) = (domain.min, domain.max);
+    let corners = [lo, hi, Point2::new(lo.x, hi.y), Point2::new(hi.x, lo.y)];
+    Ok(corners.iter().all(|&uv| {
+        pa.evaluate_point_fast(uv)
+            .distance(pc.evaluate_point_fast(uv))
+            <= tol
+    }))
+}
+
 fn set_ccw(b: &mut Brep, eu: EdgeuseId, to: Option<EdgeuseId>) -> Result<()> {
     b.edgeuse_mut(eu)?.ccw = to;
     Ok(())
@@ -1334,7 +1360,10 @@ fn delete_manifold_edge(
 
     face_remove_loop(b, del_f, del_loop)?;
 
-    if !same_face && surface_of(b, del_f)? == surface_of(b, surv_f)? {
+    if !same_face
+        && (surface_of(b, del_f)? == surface_of(b, surv_f)?
+            || planes_share_parameters(b, surv_f, del_f)?)
+    {
         let uv_union = face2::uv_domain(b, del_f)?.union(&face2::uv_domain(b, surv_f)?);
         face2::set_uv_domain(b, surv_f, &uv_union)?;
     }
@@ -2615,6 +2644,73 @@ mod tests {
             let kept = face2::surface(&b, face).unwrap().unwrap();
             assert!(!fails_internal_pole_test(&k, kept).unwrap(), "{hair}");
             assert_eq!(shrunk.min().y, 0.0);
+        }
+    }
+
+    /// Two plane faces take each other's domain on a merge only when their planes give the same
+    /// point for every (u, v) of the union of their domains, within the faces' larger tolerance:
+    /// a copy of a plane does; the same plane with its axes turned or its origin moved, or a
+    /// plane parallel to it ten tolerances away, does not; one half a tolerance away does.
+    #[test]
+    fn plane_faces_share_parameters_only_where_their_maps_agree() {
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::math::{Point3, Vec2};
+        use crate::surface::plane::Plane;
+        use crate::surface::surface::Surface;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p3::new_brep;
+        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+        use crate::topology::brep_cache::{arena_identity, CacheObject};
+        use crate::topology::topology_traverser::Marks;
+        use crate::topology::Brep;
+
+        let domain = Extent2d::from_points(Point2::new(0.0, 0.0), Point2::new(10.0, 5.0));
+        let plane = |origin: Point3, x: Vec3, y: Vec3| {
+            Plane::new(origin, x, y, Vec2::new(1.0, 1.0), &domain)
+        };
+        let (o, x, y) = (
+            Point3::new(1.0, 2.0, 3.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        let mut k = Kernel::default();
+        let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let face = |k: &mut Kernel, b: &mut Brep, p: Plane| {
+            let mut state = ArenaNotifyState::new(b);
+            let mut env = state.env(None);
+            let mut marks = Marks::default();
+            let keys = |f| arena_identity(CacheObject::Face(f));
+            let mut fenv = FaceBuildEnv {
+                env: &mut env,
+                marks: &mut marks,
+                this_face: &keys,
+            };
+            create_face_from_surface(k, b, Some(Surface::from(p)), &domain, &mut fenv).unwrap()
+        };
+        let base = face(&mut k, &mut b, plane(o, x, y));
+        let tol = b.face(base).unwrap().tolerance;
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        for (what, p, shares) in [
+            ("a copy", plane(o, x, y), true),
+            ("axes turned a quarter", plane(o, y, -x), false),
+            ("origin moved along x", plane(o + x, x, y), false),
+            (
+                "ten tolerances off",
+                plane(o + z * (10.0 * tol), x, y),
+                false,
+            ),
+            (
+                "half a tolerance off",
+                plane(o + z * (0.5 * tol), x, y),
+                true,
+            ),
+        ] {
+            let other = face(&mut k, &mut b, p);
+            assert_eq!(
+                planes_share_parameters(&b, base, other).unwrap(),
+                shares,
+                "{what}"
+            );
         }
     }
 

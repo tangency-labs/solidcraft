@@ -10351,6 +10351,126 @@ fn large_near_equal_crossing_cylinders_intersect_and_cut() {
     );
 }
 
+/// tangency-labs/solidcraft#27209: a 0.6 x 0.4 x 0.25 block less a 0.08 deep pocket from its top
+/// whose side stops `wall` short of a side of the block. Each box is built both ways SolidCraft
+/// extrudes a rectangle on the XY plane: swept (`sweep::extrude` of its four lines, as `solid.box`
+/// builds one) and as planar regions (`extrude_planar_regions`); either way its caps are planes
+/// with their origins off the face. The cut is read through its record, which refuses a face with
+/// material or empty space on both sides (SolidCraft's own export leaves the empty ones out, which
+/// is how 0.53.0 showed this cut as a clean 10-face body). The block's side at x = 0.6 met the pocket's floor and top on a line the trim to the floor's domain
+/// moved an ulp off x = 0.6 (`(1 - t)·a + t·b` of two equal coordinates), so at a 2e-5 wall, the
+/// two faces' tolerances, the floor read the gap as 1.99999999999e-5 and touched the side, the top
+/// read 2.000000000002e-5 and did not, and the merge put a face in the wrong sector. A wall is
+/// kept whole (11 faces) or merged into the side whole (10 faces, the pocket open to it): at
+/// 1e-5, 2e-5 and 5e-5 from x = 0.6, and at 2e-5 and 1, 2 and 8 ulps either side of it from each
+/// of the four sides.
+#[test]
+fn a_pocket_a_tolerance_wall_from_a_block_side_keeps_or_drops_the_wall_whole() {
+    all_fixes();
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        let v = Vec2::new;
+        let line = |p: Vec2, q: Vec2| Seg2::Line { a: p, b: q };
+        let (a, b, c, d) = (v(x0, y0), v(x1, y0), v(x1, y1), v(x0, y1));
+        Region2 {
+            outer: Loop2 {
+                segs: vec![line(a, b), line(b, c), line(c, d), line(d, a)],
+            },
+            holes: vec![],
+        }
+    };
+    // the box over `[x0, y0, x1, y1]` from z0 to z1, swept as `solid.box` builds it or as
+    // planar regions
+    let make = |swept: bool, [x0, y0, x1, y1]: [f64; 4], z0: f64, z1: f64| {
+        if swept {
+            let c = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+            let lines: Vec<Curve> = (0..4)
+                .map(|i| {
+                    let ([ax, ay], [bx, by]) = (c[i], c[(i + 1) % 4]);
+                    Curve::Line {
+                        start: [ax, ay, z0],
+                        end: [bx, by, z0],
+                    }
+                })
+                .collect();
+            extrude(
+                &lines,
+                [0.0, 0.0, 1.0],
+                z1 - z0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        } else {
+            extrude_planar_regions(&Plane::XY, &[rect(x0, y0, x1, y1)], z0, z1).unwrap()
+        }
+    };
+    let one_cut = |cut: &Body, drawn: [f64; 4], merged: [f64; 4], what: &str| {
+        assert_eq!(cut.solid_count().unwrap(), 1, "{what}");
+        assert!(cut.is_manifold_solid().unwrap(), "{what}");
+        let (record, _) = cut.to_record().unwrap();
+        let faces = record.faces.len();
+        assert!(faces == 10 || faces == 11, "{what}: {faces} faces");
+        let [x0, y0, x1, y1] = if faces == 11 { drawn } else { merged };
+        let want = 0.6 * 0.4 * 0.25 - (x1 - x0) * (y1 - y0) * 0.08;
+        assert!(near(volume(cut), want), "{what}: {} vs {want}", volume(cut));
+        faces
+    };
+    // the faces of the cut, swept and as regions, and whether each volume is the block less the
+    // pocket `drawn` (kept wall) or less the pocket reaching the side, `merged`
+    let cut = |drawn: [f64; 4], merged: [f64; 4], what: &str| {
+        [true, false].map(|swept| {
+            let what = format!("{what}, {}", if swept { "swept" } else { "regions" });
+            let block = make(swept, [0.0, 0.0, 0.6, 0.4], 0.0, 0.25);
+            let pocket = make(swept, drawn, 0.17, 0.25);
+            let cut = boolean(block, pocket, BooleanOp::Subtract)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"))
+                .unwrap();
+            one_cut(&cut, drawn, merged, &what)
+        })
+    };
+    for (wall, faces) in [(1e-5, 10), (2e-5, 11), (5e-5, 11)] {
+        let x1 = 0.6 - wall;
+        let what = format!("wall {wall}");
+        let got = cut([0.5, 0.15, x1, 0.25], [0.5, 0.15, 0.6, 0.25], &what);
+        assert_eq!(got, [faces; 2], "{what} (swept, regions)");
+    }
+    // `e` moved `k` ulps (e > 0)
+    let ulps = |e: f64, k: i64| {
+        let b = e.to_bits();
+        let n = k.unsigned_abs();
+        f64::from_bits(if k < 0 { b - n } else { b + n })
+    };
+    // At x = 0.6 and y = 0.4 the gap is resolved (an ulp of the pocket's edge moves it by
+    // 1.1e-16 or 5.6e-17, more than its 2e-17 over the tolerances), so both constructions must
+    // read it alike: kept at the tie, merged an ulp nearer. At x = 0 and y = 0 the pocket's edge
+    // is at 2e-5 itself, an ulp of which is 3.4e-21, so the gap equals the two tolerances to
+    // far below what the faces resolve and either reading is right, the wall kept or merged
+    // whole.
+    for k in [-8, -2, -1, 0, 1, 2, 8] {
+        let hi_x = ulps(0.6 - 2e-5, k);
+        let lo = ulps(2e-5, k);
+        let hi_y = ulps(0.4 - 2e-5, k);
+        for (side, drawn, merged) in [
+            ("x = 0.6", [0.5, 0.15, hi_x, 0.25], [0.5, 0.15, 0.6, 0.25]),
+            ("x = 0", [lo, 0.15, 0.1, 0.25], [0.0, 0.15, 0.1, 0.25]),
+            ("y = 0.4", [0.25, 0.3, 0.35, hi_y], [0.25, 0.3, 0.35, 0.4]),
+            ("y = 0", [0.25, lo, 0.35, 0.1], [0.25, 0.0, 0.35, 0.1]),
+        ] {
+            let what = format!("side {side}, {k} ulps");
+            let faces = cut(drawn, merged, &what);
+            if side == "x = 0.6" || side == "y = 0.4" {
+                assert_eq!(
+                    faces,
+                    [if k <= 0 { 11 } else { 10 }; 2],
+                    "{what} (swept, regions)"
+                );
+            }
+            eprintln!("#27209 {what}: {faces:?} faces (swept, regions)");
+        }
+    }
+}
+
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],

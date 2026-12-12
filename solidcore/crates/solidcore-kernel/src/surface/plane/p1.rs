@@ -1424,10 +1424,23 @@ impl Plane {
             this_ivl.intersect(&plane_ivl).ok()?
         };
 
-        // set outputs
-        let start = (1.0 - ivl.min()) * start_pt + ivl.min() * end_pt;
-        let end = (1.0 - ivl.max()) * start_pt + ivl.max() * end_pt;
-        Some((start, end))
+        // set outputs (not upstream, #27209): the points are read as `start + t·(end − start)`,
+        // which keeps a coordinate the segment holds constant exactly as it is, and the ends
+        // themselves at 0 and 1. Upstream's `(1 − t)·start + t·end` rounds such a coordinate
+        // by an ulp, moving the line off the plane that holds it: a side plane at x = 0.6 met
+        // a pocket's floor 0.59998 apart, a gap of exactly the two faces' tolerances, read
+        // 1.99999999999e-5 there and 2.000000000002e-5 at the pocket's top, and the merge
+        // touched the floor alone.
+        let at = |t: f64| {
+            if t == 0.0 {
+                start_pt
+            } else if t == 1.0 {
+                end_pt
+            } else {
+                start_pt + t * (end_pt - start_pt)
+            }
+        };
+        Some((at(ivl.min()), at(ivl.max())))
     }
 
     // ---- curves -----------------------------------------------------------------------
