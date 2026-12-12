@@ -274,9 +274,22 @@ pub fn lies_on_conic(form: &BSplineSurface, c: &ConicSection) -> Result<bool> {
         if !checkable {
             return Ok(false);
         }
+        // A bound on the work (#30695 review): a conic section swept along a line is of
+        // degrees (2, 1) and one turned about an axis (2, 2); up to two degree elevations
+        // each way are taken, and a higher degree is not certified here. A clamped
+        // degree-17 patch would square a degree-34 polynomial per product, about 10^7
+        // operations a patch, with nothing to stop it.
+        let (p, q) = nurb.degrees();
+        if p > CONIC_DEGREE_MAX || q > CONIC_DEGREE_MAX {
+            return Ok(false);
+        }
     }
     every_patch_on(form, c, OP_CONIC)
 }
+
+/// The highest degree each way [`lies_on_conic`] certifies: a conic sweep's or turn's own
+/// degrees (2, 1) or (2, 2), elevated twice.
+const CONIC_DEGREE_MAX: usize = 4;
 
 /// An equation a Bézier patch's points are checked against: its residual on a patch of degrees
 /// `p`, `q` with control points `points` (row by row, homogeneous where rational).
@@ -5615,6 +5628,72 @@ mod tests {
                 "weight {weight:e}: {d} against {want}"
             );
         }
+    }
+
+    /// #30695 review: the unit quarter `x`, `1 - x - y`, `y` of weight sqrt(1/2) swept 1
+    /// along z, as made (degrees (2, 1)), as the same line elevated to degree 5 along z (six
+    /// columns a fifth apart: the same surface), and with the homogeneous coordinates of its
+    /// second column negated (x, y, z and w: the same points wherever W is not 0, and a
+    /// residual that is homogeneous still vanishes, but W is 0 halfway across, a point at
+    /// infinity). Brought in through `from_nurb`, since the canonical constructor refuses
+    /// negative weights. The net as made is accepted; the mixed signs are refused; and the
+    /// degree-5 net is not certified, which bounds the work of a high-degree patch.
+    #[test]
+    fn a_conic_check_refuses_a_vanishing_denominator_and_bounds_its_degree() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let section = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+            offsets: [0.0, 1.0, 0.0],
+            weight: w,
+        };
+        let swept = |columns: usize| {
+            let mut points = Vec::new();
+            let mut weights = Vec::new();
+            for &([x, y], ws) in &[([1.0, 0.0], 1.0), ([0.0, 0.0], w), ([0.0, 1.0], 1.0)] {
+                for j in 0..columns {
+                    #[allow(clippy::cast_precision_loss)]
+                    let z = j as f64 / (columns - 1) as f64;
+                    points.push(Point3::new(x, y, z));
+                    weights.push(ws);
+                }
+            }
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 2,
+                v_degree: columns - 1,
+                control_points: &points,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &[3, 3],
+                v_multiplicities: &[columns, columns],
+                u_knots: &[0.0, 1.0],
+                v_knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: Some(&weights),
+                uv_domain: None,
+            })
+            .unwrap()
+        };
+        let net = swept(2);
+        assert!(lies_on_conic(&net, &section).unwrap(), "the net as made");
+        let mut nurb = net.gw_nurb().unwrap().clone();
+        for i in 0..3 {
+            let c = nurb.cpt_mut(i, 1).unwrap();
+            let cw = if c.w == NOW { 1.0 } else { c.w };
+            (c.x, c.y, c.z, c.w) = (-c.x, -c.y, -c.z, -cw);
+        }
+        let mixed = BSplineSurface::from_nurb(nurb, false);
+        assert!(
+            !lies_on_conic(&mixed, &section).unwrap(),
+            "a net whose W vanishes halfway"
+        );
+        assert!(
+            !lies_on_conic(&swept(6), &section).unwrap(),
+            "a degree-5 net is not certified"
+        );
     }
 
     /// #30695 review: forms of 1e308 overflow `f1 . v` itself at (1, 1, 0), before
