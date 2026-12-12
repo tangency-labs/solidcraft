@@ -12333,6 +12333,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // A sketch constraint's or group's glyph, or a 3D sketch point's handle, the click picked:
         // it is the target, not a text under it.
         let mut annotation_took = false;
+        // A selected text's or plane's handle the click was on: the selection stays, and a
+        // double-click edits the selected text, not one under the handle.
+        let mut handle_took = false;
         if resp.clicked()
             && !menu_click
             && !left_chord
@@ -12421,6 +12424,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // a 3D sketch point's handle the click took: no text under it opens either
                 let took_3d = !over_handle && crate::sketch3d::click(app, &proj, p);
                 annotation_took = annotation.is_some() || group_glyph.is_some() || took_3d;
+                handle_took = over_handle;
                 if over_handle {
                     // A text's resize or rotation handle, or a plane's: it stays selected.
                 } else if !took_3d {
@@ -12519,7 +12523,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !annotation_took
             && app.tool.is_none()
             && app.dialog.is_none()
-            && let Some(entity) = if pen_select {
+            && let Some(entity) = if pen_select || handle_took {
                 crate::sketch_text::selected_entity(app)
             } else {
                 clicked.as_ref().and_then(|sel| crate::sketch_text::text_entity(app, sel))
