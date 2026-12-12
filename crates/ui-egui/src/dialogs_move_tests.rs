@@ -1564,6 +1564,35 @@ fn body(name: &str) -> Sel {
 }
 
 #[test]
+fn point_to_point_accepts_a_component_origin_from_the_browser() {
+    let (mut h, _, other) = two_parts_and_a_root_body();
+    h.app.run("occurrence.move", json!({"occurrence": other, "translate": [5, 7, 9]})).unwrap();
+    h.app.run("component.capture_position", json!({})).unwrap();
+    h.app.session.selection = vec![occurrence(&[other])];
+    h.app.start("solid.move");
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.kind = kind(POINT_TO_POINT, &h.app.session.doc);
+        d.inputs = inputs(POINT_TO_POINT);
+        d.inputs[0].items = vec![occurrence(&[other])];
+        d.active = 1;
+    }
+    let name = solidcraft_engine::origins::key(&[other], "O");
+    pick(&mut h, Sel::ConstructionPoint { name: name.clone(), feature: None });
+    h.app.dialog.as_mut().unwrap().active = 2;
+    pick(&mut h, Sel::Vertex { body: "Peg".into(), point: Vec3::new(20.0, 20.0, 20.0) });
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(sel_point(&h.app, d, d.inputs[1].items.first()), Some(Vec3::new(5.0, 7.0, 9.0)));
+    let p = params(&h.app, d).expect("both points enable OK");
+    let translate: [String; 3] = serde_json::from_value(p["translate"].clone()).unwrap();
+    assert_eq!(translate.map(|v| len(&h.app, &v).unwrap()), [15.0, 13.0, 11.0]);
+    assert_eq!(command_ids(&h), ["occurrence.move", "component.capture_position"]);
+    press_ok(&mut h);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.origin_point(&name), Some(Vec3::new(20.0, 20.0, 20.0)));
+}
+
+#[test]
 fn opened_on_components_and_bodies_together_the_components_win() {
     let (mut h, part, other) = two_parts_and_a_root_body();
     // A component, a body inside the other component, and a body at the root.
