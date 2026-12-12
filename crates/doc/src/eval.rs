@@ -3876,6 +3876,19 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // numbered kernel family, so no result number covers them.
         "planar-loops-area-3659".hash(&mut h);
     }
+    if matches!(
+        f.kind,
+        FeatureKind::Loft { .. }
+            | FeatureKind::SheetBase { .. }
+            | FeatureKind::SheetFlange { .. }
+            | FeatureKind::SurfaceExtrude { .. }
+            | FeatureKind::SurfaceRevolve { .. }
+            | FeatureKind::SurfaceSweep { .. }
+            | FeatureKind::SurfaceRuled { .. }
+    ) {
+        // These paths can save SMLib bodies without a kernel result-family tag.
+        "smlib-plane-record-21927".hash(&mut h);
+    }
     if let FeatureKind::Extrude { thin: Some(_), extent, .. } = &f.kind
         && extent.taper.is_some()
     {
@@ -10805,6 +10818,10 @@ impl Model {
                         absorb_sheet_cuts(eval_doc, &state, &mut next, f, validation, &mut warning)
                             .map_err(|e| kernel::KernelError::Failed(e.to_string()))
                     });
+                    // Only once the cut is kept: a refused sheet cut leaves the bodies in the model.
+                    if r.is_ok() {
+                        note_cut_removed(doc, &state, &next, f, &mut warning);
+                    }
                 }
                 let ms = match (&cached, refused) {
                     (Some(c), _) => c.ms,
@@ -12859,6 +12876,61 @@ fn note_cut_cavity(doc: &Document, before: &ModelState, after: &ModelState, f: &
 /// The closed voids of a body: its shells beyond the one outside each of its pieces.
 fn voids(b: &Body) -> usize {
     b.shell_count().saturating_sub(b.lumps().map_or(1, |l| l.len()))
+}
+
+/// A cut whose tool covers a whole body takes that body out of the design: almost never what a
+/// cut means, so it says which bodies are gone, as a hole does (#10702). So do the copies of cuts
+/// a Mirror or Pattern of features makes. A Hole says it itself; a Combine removes its tools.
+fn note_cut_removed(doc: &Document, before: &ModelState, after: &ModelState, f: &Feature, warning: &mut Option<String>) {
+    let what = match &f.kind {
+        FeatureKind::Hole { .. } => return,
+        FeatureKind::Mirror { .. } | FeatureKind::Pattern { .. } => "the copies remove",
+        _ => "the cut removes",
+    };
+    if before.bodies.is_empty() || !only_cuts(doc, f, 0) {
+        return;
+    }
+    // A Boundary Fill told to remove its tools takes them away on purpose.
+    let discarded: &[crate::BodyName] = match &f.kind {
+        FeatureKind::BoundaryFill { tools, remove_tools: true, .. } => tools,
+        _ => &[],
+    };
+    let after_by_name = after.bodies_by_name();
+    let mut gone: Vec<&str> = Vec::new();
+    for name in before.bodies.iter().map(|b| b.name.as_str()) {
+        if !after_by_name.contains_key(name) && !gone.contains(&name) && !discarded.iter().any(|t| *t == name) {
+            gone.push(name);
+        }
+    }
+    if !gone.is_empty() {
+        append_warning(warning, format!("{what} all of {}", backticked(&gone)));
+    }
+}
+
+/// Whether feature `f` only cuts: a feature with Cut picked, a cut Cell Grid, a Hole, or a Mirror
+/// or Pattern of features that copies only those (and sketches), through copies of copies `depth`
+/// deep, as deep as their copies are replayed (`copy_plan`). A copy of a Join or a Combine can
+/// merge or remove bodies without cutting them away.
+fn only_cuts(doc: &Document, f: &Feature, depth: usize) -> bool {
+    match &f.kind {
+        FeatureKind::Hole { .. }
+        | FeatureKind::CellGrid { mode: crate::CellGridMode::Cut, .. }
+        | FeatureKind::Form { operation: Operation::Cut, .. } => true,
+        FeatureKind::Mirror { features, bodies, .. } | FeatureKind::Pattern { features, bodies, .. } if bodies.is_empty() => {
+            // A feature listed many times is replayed once, and checked once.
+            let mut seen = std::collections::BTreeSet::new();
+            let copied: Vec<&Feature> = features
+                .iter()
+                .filter(|id| seen.insert(id.0))
+                .filter_map(|id| doc.feature(id.0))
+                .filter(|g| !g.suppressed && !matches!(g.kind, FeatureKind::Sketch { .. }))
+                .collect();
+            // The outermost copy is not counted: `copy_plan` replays copies of copies until the
+            // copy it starts from lies `MAX_NESTING` deep.
+            depth <= MAX_NESTING && !copied.is_empty() && copied.iter().all(|g| only_cuts(doc, g, depth + 1))
+        }
+        _ => feature_operation(f) == Some(Operation::Cut),
+    }
 }
 
 /// The operation of a feature that makes or changes bodies with one.
