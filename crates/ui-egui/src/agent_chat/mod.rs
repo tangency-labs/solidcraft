@@ -1157,6 +1157,27 @@ impl AgentChat {
             self.times.remove(at);
         }
     }
+    /// Put a prompt that has not reached the backend back at the front of the queue, with its
+    /// target tab, and wait for Send. Its bubble leaves the conversation: the queue shows it.
+    fn hold_unsent(&mut self, saved: SavedPrompt) {
+        if let Some(at) = saved.at.filter(|&at| matches!(self.items.get(at), Some(Item::User { .. }))) {
+            self.remove_item(at);
+        }
+        // The text already carries the selection and quotes, so there is no context to show again.
+        self.pending.insert(
+            0,
+            Pending {
+                text: saved.text,
+                image: saved.image,
+                view_png: None,
+                target_tab: saved.target_tab,
+                context: Context::default(),
+                files: saved.files,
+                quotes: Vec::new(),
+            },
+        );
+        self.stopped = true;
+    }
     /// When the item at `n` came in (not known: an item added without one).
     pub(crate) fn stamp(&self, n: usize) -> times::Stamp {
         if self.times.len() > self.items.len() { times::Stamp::default() } else { self.times.get(n).copied().unwrap_or_default() }
@@ -2428,22 +2449,7 @@ pub(crate) fn leave_document(app: &mut SolveApp) {
     // A prompt waiting for startup or sign-in has not reached the backend yet. Keep it
     // with the explicit queue so a late Ready event cannot send it on returning to the tab.
     if let Some(saved) = chat.queued.take() {
-        if let Some(at) = saved.at.filter(|&at| matches!(chat.items.get(at), Some(Item::User { .. }))) {
-            chat.remove_item(at);
-        }
-        // The text already carries the selection and quotes, so there is no context to show again.
-        chat.pending.insert(
-            0,
-            Pending {
-                text: saved.text,
-                image: saved.image,
-                view_png: None,
-                target_tab: saved.target_tab,
-                context: Context::default(),
-                files: saved.files,
-                quotes: Vec::new(),
-            },
-        );
+        chat.hold_unsent(saved);
     }
     if !chat.pending.is_empty() {
         chat.stopped = true;
@@ -3085,7 +3091,11 @@ fn submit_on_tab(
     let text = context::with_context(&prompt, &context);
     match app.agent_chat.state() {
         State::Ready => {
-            start_turn_for_target(app, target_tab, view_png, text, image, at, files, interrupted.then_some(INTERRUPT_NOTE));
+            // A closed target tab sends nothing: the message waits in the queue for Send.
+            let saved = SavedPrompt { text: text.clone(), image, at, files: files.clone(), target_tab };
+            if !start_turn_for_target(app, target_tab, view_png, text, image, at, files, interrupted.then_some(INTERRUPT_NOTE)) {
+                app.agent_chat.hold_unsent(saved);
+            }
         }
         s => {
             app.agent_chat.queued = Some(SavedPrompt { text, image, at, files, target_tab: target_tab.or_else(|| Some(app.docs.active_tab())) });
@@ -4817,7 +4827,10 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
             && !app.agent_chat.config_pending
             && let Some(saved) = app.agent_chat.queued.take()
         {
-            start_turn_for_target(app, saved.target_tab, None, saved.text, saved.image, saved.at, saved.files, None);
+            // Its tab may have closed while it waited: then it waits in the queue for Send.
+            if !start_turn_for_target(app, saved.target_tab, None, saved.text.clone(), saved.image, saved.at, saved.files.clone(), None) {
+                app.agent_chat.hold_unsent(saved);
+            }
         }
     }
     // Looking at the panel is seeing a turn's end, however long ago it came (or just now).

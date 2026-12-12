@@ -11692,3 +11692,51 @@ fn continue_and_auth_replay_preserve_target_tab_and_reject_closed_target() {
     assert!(app.agent_chat.unfinished.is_some());
     assert_eq!(script.prompts().len(), before_closed);
 }
+
+/// A prompt waiting for sign-in whose tab closes before Ready is not sent and not lost: it
+/// goes back to the front of the queue with its target tab and waits for Send.
+#[test]
+fn prompt_waiting_for_sign_in_is_kept_when_its_tab_closes() {
+    let (mut app, script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.home.open = false;
+    app.session.doc_mut().name = "TabZero".into();
+
+    let mut tab_one = solidcraft_engine::Session::default();
+    tab_one.doc_mut().name = "TabOne".into();
+    crate::documents::open_tab_behind(&mut app, tab_one).unwrap();
+    let tab_one_id = app.docs.slot(1).expect("Tab 1").tab;
+
+    // A turn on Tab 0, then a prompt queued from Tab 1 that chains to Tab 1.
+    send(&mut app, &ctx, "tab zero".into());
+    crate::documents::switch(&mut app, 1);
+    send(&mut app, &ctx, "sign in for tab one".into());
+    crate::documents::switch(&mut app, 0);
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert_eq!(app.agent_chat.target_tab(), Some(tab_one_id));
+
+    // The agent asks for a sign-in: the prompt waits for Ready, still for Tab 1.
+    script.report(Event::AuthRequired { methods: Vec::new() });
+    ended(&script, "auth");
+    poll(&mut app, &ctx);
+    assert_eq!(app.agent_chat.queued.as_ref().and_then(|s| s.target_tab), Some(tab_one_id));
+
+    crate::documents::close(&mut app, 1, true);
+    assert_eq!(app.docs.count(), 1);
+    let before = script.prompts().len();
+    script.report(Event::Ready { agent: "Script".into(), images: false });
+    poll(&mut app, &ctx);
+
+    assert_eq!(script.prompts().len(), before, "no prompt goes to Tab 0 or anywhere else");
+    assert!(app.agent_chat.turn.is_none());
+    assert!(app.agent_chat.queued.is_none());
+    assert_eq!(app.agent_chat.pending.len(), 1, "the prompt is kept in the queue");
+    assert!(app.agent_chat.pending[0].text.contains("sign in for tab one"), "{:?}", app.agent_chat.pending[0].text);
+    assert_eq!(app.agent_chat.pending[0].target_tab, Some(tab_one_id));
+    assert!(app.agent_chat.stopped, "it waits for Send");
+    assert!(
+        !app.agent_chat.items.iter().any(|i| matches!(i, Item::User { text, .. } if text == "sign in for tab one")),
+        "its bubble leaves the conversation: the queue shows it"
+    );
+}
