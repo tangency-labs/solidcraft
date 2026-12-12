@@ -105,6 +105,40 @@ pub struct RouteWallParam {
     pub radius: Option<f64>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = guide_occurrence_and_pick)]
+pub struct RouteGuideParam {
+    // `occurrence`, `point`, `along` and `normal` are optional in the type and required in the
+    // schema, as a wall's are: left out, the handler refuses the call with its own message.
+    #[serde(default, deserialize_with = "some_occurrence", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "anchor_occurrence_schema")]
+    pub occurrence: Option<Value>,
+    #[serde(default, deserialize_with = "some_point", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "point_schema")]
+    pub point: Option<Value>,
+    /// The way the cable runs over the edge: the support behind it, the far side ahead.
+    /// `[x, y, z]` of any length above 0, read where `point` is.
+    #[serde(default)]
+    pub along: Option<[f64; 3]>,
+    /// The support face's outward normal, `[x, y, z]` of any length above 0, naming the
+    /// cable's own side of the face. Read where `point` is.
+    #[serde(default)]
+    pub normal: Option<[f64; 3]>,
+    /// The corner's rounding radius (mm, above 0): the model's own fillet, or the radius the
+    /// cable is held to where the edge is sharp. A guide props the cable's bend open where it
+    /// wraps: the centreline keeps at least this radius there, plus the cable's own.
+    #[serde(default)]
+    pub radius: Option<f64>,
+}
+
+fn guide_occurrence_and_pick(schema: &mut Schema) {
+    require(schema, "occurrence");
+    require(schema, "point");
+    require(schema, "along");
+    require(schema, "normal");
+    require(schema, "radius");
+}
+
 fn wall_occurrence_and_plane(schema: &mut Schema) {
     require(schema, "occurrence");
     require(schema, "point");
@@ -153,6 +187,14 @@ pub struct RouteCheckParams {
     /// bends, the self-contact and `solved_against` all read the leaned shape.
     #[serde(default)]
     pub wall: Option<RouteWallParam>,
+    /// A guide the cable runs over: the support face and its rounded corner, one surface —
+    /// the edge `point` runs `along`, the face's `normal`, the corner's `radius`. Where the
+    /// wall holds one touch or one resting stretch, the guide holds the cable running along
+    /// the face and over the corner, and answers the fixed cut's own verdict: held with its
+    /// two lift-off ends, or the deficit in mm where the length falls short of wrapping it.
+    /// Needs the route's `lengths` and an `od`; give this or the `wall`, not both.
+    #[serde(default)]
+    pub guide: Option<RouteGuideParam>,
     /// Check the solved cable's body for overlap against these parts and their descendants, at
     /// each pose the motion reaches: the same shape `shape` reports, swept into a solid. Needs
     /// the route's `lengths` and an `od`, and cannot be given with `against` (call twice to
@@ -416,6 +458,12 @@ pub struct RouteShape {
     /// not solved (too short, straightened, unsettled) are in `samples` only: read them there
     /// before taking `null` for a straight cable.
     pub tightest: Option<RouteBend>,
+    /// The cable's displacement from the accepted installation: the farthest any point of
+    /// the accepted shape lies from a pose's shape, over the poses solved - the one cable
+    /// moving as the assembly prescribes. `null` where no installation was accepted
+    /// (nothing to measure against) or no pose solved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub displacement: Option<RouteDisplacement>,
     /// With `radius`: how many poses bend the cable tighter than it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub poses_below_radius: Option<usize>,
@@ -441,14 +489,16 @@ pub struct RouteShape {
 pub enum RouteWallSample {
     /// The cable stands clear of the wall: nothing to lean on.
     Free { sample: usize },
-    /// The cable leans on the wall: the touch, in world mm at that pose — the cable's
-    /// centreline where it rests, a cable radius off the wall's own surface — and the cable's
-    /// bend radius there (mm) — a rounded wall props it open, the cable keeping at least the
-    /// wall's own radius plus the cable's. `null` where the cable is straight at the touch (no
-    /// bend to read).
+    /// The cable leans on the wall: the stretch it rests on, in world mm at that pose — from
+    /// where the cable first takes the wall to where it leaves it, the cable's centreline, a
+    /// cable radius off the wall's own surface. A touch is a stretch whose ends meet. The
+    /// cable's tightest bend radius along the stretch (mm) follows — a rounded wall props it
+    /// open, the cable keeping at least the wall's own radius plus the cable's. `null` where
+    /// the cable is straight along the stretch (no bend to read).
     Contact {
         sample: usize,
-        at: [f64; 3],
+        from: [f64; 3],
+        to: [f64; 3],
         #[serde(skip_serializing_if = "Option::is_none")]
         bend_mm: Option<f64>,
     },
@@ -489,6 +539,16 @@ pub struct RouteBend {
     pub radius_mm: f64,
     /// Where on the cable, as a world point at that pose.
     pub at: [f64; 3],
+}
+
+/// The cable's displacement from its accepted installation at one pose: how far the
+/// farthest point of the accepted shape lies from the pose's own shape, mm.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteDisplacement {
+    /// The pose the cable moved farthest at.
+    pub sample: usize,
+    /// The farthest any accepted point lies from the pose's shape, mm.
+    pub max_mm: f64,
 }
 
 /// Where the cable comes nearest itself.
