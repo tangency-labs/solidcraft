@@ -7,7 +7,7 @@
 //! both record that (`pen_offered`).
 
 use crate::SolveApp;
-use crate::space_mouse_offer::{AWAY_SECONDS, SHOW_SECONDS, expired, input_blocked, status_up};
+use crate::space_mouse_offer::{SHOW_SECONDS, expired, input_blocked, status_up};
 
 /// What the offer keeps for this run.
 #[derive(Debug, Default)]
@@ -56,9 +56,8 @@ pub fn due(app: &mut SolveApp, ctx: &egui::Context) -> bool {
         return false;
     }
     let now = ctx.input(|i| i.time);
-    let away = now - app.pen_offer.seen > AWAY_SECONDS;
+    let since = crate::ui_kit::present::notices::device_offer_start(app.pen_offer.since, app.pen_offer.seen, now);
     app.pen_offer.seen = now;
-    let since = app.pen_offer.since.filter(|_| !away).unwrap_or(now);
     app.pen_offer.since = Some(since);
     if expired(since, now) {
         app.pen_offer.hidden = true;
@@ -75,8 +74,8 @@ pub(crate) fn left(app: &SolveApp, ctx: &egui::Context) -> f32 {
 
 /// The toast was drawn at `rect`: a pointer on it keeps it from expiring.
 pub fn keep(app: &mut SolveApp, ctx: &egui::Context, rect: egui::Rect) {
-    if ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| rect.contains(pos)) {
-        app.pen_offer.since = Some(ctx.input(|i| i.time));
+    if let Some(now) = crate::ui_kit::present::notices::hover_time(ctx, rect) {
+        app.pen_offer.since = Some(now);
     }
 }
 

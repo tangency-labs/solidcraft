@@ -645,7 +645,7 @@ fn intersected_face_with_a_hole_keeps_both_pieces_on_one_line() {
     assert_eq!(ends(&sk, &link), pieces);
     assert!(!sk.link(&link).unwrap().lost);
     // Intersecting the same face again finds both pieces already there, so nothing is added.
-    assert!(sk.link_geometry_or_points_present(&section), "the section is already linked");
+    assert!(sk.link_geometry_or_points_present(&section, &face(), None), "the section is already linked");
     // Projected, the same ring seen edge-on is still one line end to end.
     let projected = sk.add_link(LinkKind::Project, face(), &section).unwrap();
     let [[a, b]] = ends(&sk, &projected)[..] else { panic!("one line") };

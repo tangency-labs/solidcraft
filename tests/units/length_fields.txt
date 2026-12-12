@@ -484,6 +484,10 @@ frame.end_plate .face_plate<FacePlateParams>.y1 LengthExpr
 frame.end_plate .faces[]<EndPick>.face Point3
 frame.end_plate .holes[]<HoleParams>.x LengthExpr
 frame.end_plate .holes[]<HoleParams>.y LengthExpr
+frame.end_plate .mating<MatingParams>.hole LengthExpr
+frame.end_plate .mating<MatingParams>.hole_bottom LengthExpr
+frame.end_plate .mating<MatingParams>.hole_top LengthExpr
+frame.end_plate .mating<MatingParams>.slot LengthExpr
 frame.end_plate .plate<PlateParams>.chamfer<ChamfersParams>.bottom LengthExpr
 frame.end_plate .plate<PlateParams>.chamfer<ChamfersParams>.corner LengthExpr
 frame.end_plate .plate<PlateParams>.chamfer<ChamfersParams>.hole_bottom LengthExpr
@@ -1441,6 +1445,7 @@ solid.sphere .center<PointExpr3>.z LengthExpr
 solid.sphere .center<PointExpr3>[] LengthExpr
 solid.sphere .diameter LengthExpr
 solid.sphere .radius LengthExpr
+solid.split_body .keep_name_at Point3
 solid.split_body .plane<Plane>.origin PointExpr3
 solid.split_body .plane<Plane>.origin<PointExpr3>.x LengthExpr
 solid.split_body .plane<Plane>.origin<PointExpr3>.y LengthExpr
@@ -1471,6 +1476,7 @@ solid.tab_slot .thickness_clearance LengthExpr
 solid.tab_slot .tip_chamfer LengthExpr
 solid.tab_slot .width_jitter LengthExpr
 solid.thread .chamfer_depth LengthExpr
+solid.thread .clearance LengthExpr
 solid.thread .ease_out<ThreadRunout> LengthExpr
 solid.thread .face<ThreadFacePoint> Point3
 solid.thread .face<ThreadFacePoint>.point Point3

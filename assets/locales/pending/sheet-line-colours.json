@@ -1,0 +1,107 @@
+{
+  "ar": {
+    "ui.drawing_export.lines": "ألوان الخطوط",
+    "ui.drawing_export.lines_black": "الكل أسود",
+    "ui.drawing_export.lines_kinds": "حسب نوع الخط",
+    "ui.sheet_page.colour.white_one_ink": "أبيض، حبر واحد",
+    "ui.sheet_page.lines.centre": "لون خطوط المحور",
+    "ui.sheet_page.lines.help": "يُستخدم على الورقة البيضاء والداكنة وفي الملفات المصدّرة والمطبوعة. يمكن للسمة تعيين ألوانها الخاصة، وألوانك لها الأولوية. تعيد إعادة التعيين لون السمة.",
+    "ui.sheet_page.lines.hidden": "لون الخطوط المخفية",
+    "ui.sheet_page.lines.line": "لون خطوط الأبعاد",
+    "ui.sheet_page.lines.reset": "إعادة التعيين إلى الافتراضي",
+    "ui.sheet_page.lines.text": "لون نص الأبعاد"
+  },
+  "de": {
+    "ui.drawing_export.lines": "Linienfarben",
+    "ui.drawing_export.lines_black": "Alle schwarz",
+    "ui.drawing_export.lines_kinds": "Nach Linienart",
+    "ui.sheet_page.colour.white_one_ink": "Weiß, einfarbig",
+    "ui.sheet_page.lines.centre": "Farbe der Mittellinien",
+    "ui.sheet_page.lines.help": "Gilt für das weiße und das dunkle Blatt und für exportierte und gedruckte Dateien. Ein Design kann eigene Farben festlegen; Ihre haben Vorrang. Zurücksetzen stellt die Farbe des Designs wieder her.",
+    "ui.sheet_page.lines.hidden": "Farbe verdeckter Kanten",
+    "ui.sheet_page.lines.line": "Farbe der Maßlinien",
+    "ui.sheet_page.lines.reset": "Auf Standard zurücksetzen",
+    "ui.sheet_page.lines.text": "Farbe des Maßtexts"
+  },
+  "en": {
+    "ui.drawing_export.lines": "Line colors",
+    "ui.drawing_export.lines_black": "All black",
+    "ui.drawing_export.lines_kinds": "By kind of line",
+    "ui.sheet_page.colour.white_one_ink": "White, one ink",
+    "ui.sheet_page.lines.centre": "Center line color",
+    "ui.sheet_page.lines.help": "Used on the white and dark sheets and in exported and printed files. A theme can set its own colors; yours come first. Reset goes back to the theme's.",
+    "ui.sheet_page.lines.hidden": "Hidden line color",
+    "ui.sheet_page.lines.line": "Dimension line color",
+    "ui.sheet_page.lines.reset": "Reset to default",
+    "ui.sheet_page.lines.text": "Dimension text color"
+  },
+  "en-GB": {
+    "ui.drawing_export.lines": "Line colours",
+    "ui.sheet_page.lines.centre": "Centre line colour",
+    "ui.sheet_page.lines.help": "Used on the white and dark sheets and in exported and printed files. A theme can set its own colours; yours come first. Reset goes back to the theme's.",
+    "ui.sheet_page.lines.hidden": "Hidden line colour",
+    "ui.sheet_page.lines.line": "Dimension line colour",
+    "ui.sheet_page.lines.reset": "Reset to default",
+    "ui.sheet_page.lines.text": "Dimension text colour"
+  },
+  "he": {
+    "ui.drawing_export.lines": "צבעי קווים",
+    "ui.drawing_export.lines_black": "הכול בשחור",
+    "ui.drawing_export.lines_kinds": "לפי סוג הקו",
+    "ui.sheet_page.colour.white_one_ink": "לבן, דיו אחד",
+    "ui.sheet_page.lines.centre": "צבע קווי מרכז",
+    "ui.sheet_page.lines.help": "משמש בגיליון הלבן והכהה ובקבצים מיוצאים ומודפסים. ערכת נושא יכולה לקבוע צבעים משלה; הצבעים שלך קודמים. איפוס מחזיר את צבע ערכת הנושא.",
+    "ui.sheet_page.lines.hidden": "צבע קווים נסתרים",
+    "ui.sheet_page.lines.line": "צבע קווי מידה",
+    "ui.sheet_page.lines.reset": "איפוס לברירת המחדל",
+    "ui.sheet_page.lines.text": "צבע טקסט מידה"
+  },
+  "ja": {
+    "ui.drawing_export.lines": "線の色",
+    "ui.drawing_export.lines_black": "すべて黒",
+    "ui.drawing_export.lines_kinds": "線の種類ごと",
+    "ui.sheet_page.colour.white_one_ink": "白、単色",
+    "ui.sheet_page.lines.centre": "中心線の色",
+    "ui.sheet_page.lines.help": "白と暗いシート、およびエクスポートと印刷したファイルで使われます。テーマは独自の色を設定できますが、ここでの色が優先されます。リセットするとテーマの色に戻ります。",
+    "ui.sheet_page.lines.hidden": "かくれ線の色",
+    "ui.sheet_page.lines.line": "寸法線の色",
+    "ui.sheet_page.lines.reset": "既定に戻す",
+    "ui.sheet_page.lines.text": "寸法テキストの色"
+  },
+  "ko": {
+    "ui.drawing_export.lines": "선 색상",
+    "ui.drawing_export.lines_black": "모두 검정",
+    "ui.drawing_export.lines_kinds": "선 종류별",
+    "ui.sheet_page.colour.white_one_ink": "흰색, 단색",
+    "ui.sheet_page.lines.centre": "중심선 색상",
+    "ui.sheet_page.lines.help": "흰색 및 어두운 시트와 내보내거나 인쇄한 파일에 사용됩니다. 테마가 자체 색상을 정할 수 있지만 사용자의 색상이 우선합니다. 재설정하면 테마의 색상으로 돌아갑니다.",
+    "ui.sheet_page.lines.hidden": "숨은선 색상",
+    "ui.sheet_page.lines.line": "치수선 색상",
+    "ui.sheet_page.lines.reset": "기본값으로 재설정",
+    "ui.sheet_page.lines.text": "치수 텍스트 색상"
+  },
+  "vi": {
+    "ui.drawing_export.lines": "Màu đường nét",
+    "ui.drawing_export.lines_black": "Tất cả màu đen",
+    "ui.drawing_export.lines_kinds": "Theo loại đường",
+    "ui.sheet_page.colour.white_one_ink": "Trắng, một màu mực",
+    "ui.sheet_page.lines.centre": "Màu đường tâm",
+    "ui.sheet_page.lines.help": "Dùng trên trang trắng và trang tối, và trong tệp xuất và tệp in. Chủ đề có thể đặt màu riêng; màu của bạn được ưu tiên. Đặt lại sẽ quay về màu của chủ đề.",
+    "ui.sheet_page.lines.hidden": "Màu đường khuất",
+    "ui.sheet_page.lines.line": "Màu đường kích thước",
+    "ui.sheet_page.lines.reset": "Đặt lại mặc định",
+    "ui.sheet_page.lines.text": "Màu chữ kích thước"
+  },
+  "zh": {
+    "ui.drawing_export.lines": "线条颜色",
+    "ui.drawing_export.lines_black": "全部黑色",
+    "ui.drawing_export.lines_kinds": "按线型",
+    "ui.sheet_page.colour.white_one_ink": "白色，单色",
+    "ui.sheet_page.lines.centre": "中心线颜色",
+    "ui.sheet_page.lines.help": "用于白色和深色图纸，以及导出和打印的文件。主题可以设置自己的颜色；你的颜色优先。重置会恢复主题的颜色。",
+    "ui.sheet_page.lines.hidden": "隐藏线颜色",
+    "ui.sheet_page.lines.line": "尺寸线颜色",
+    "ui.sheet_page.lines.reset": "恢复默认",
+    "ui.sheet_page.lines.text": "尺寸文字颜色"
+  }
+}

@@ -1,1 +1,0 @@
-exchange: a seam vertex on a fitted edge across a closed spline's start stays on its own piece of the seam (#22638)
