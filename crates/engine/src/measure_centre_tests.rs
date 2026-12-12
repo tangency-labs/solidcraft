@@ -1029,6 +1029,27 @@ fn a_sketch_ellipse_search_that_cannot_close_says_it_is_approximate() {
     assert!(r["closest_note"].as_str().is_some_and(|n| n.starts_with("approximate") && n.contains("mm less")), "{r}");
 }
 
+/// An arc 0.5e-3 rad short of a full turn is an arc, not the whole circle. The ellipse (semi-axes
+/// 10 and 4, centred at (5, 0)) comes nearest a whole circle of radius 20 about the origin at
+/// (20, 0), 5 away; the arc's missing piece is centred there, so the whole circle's 5 is not the
+/// arc's distance, and the reply must not call it exact.
+#[test]
+fn a_sketch_ellipse_against_an_arc_just_short_of_a_full_turn_is_not_exact() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let e = run(&mut s, "sketch.ellipse", json!({"center": [5, 0], "major": [15, 0], "minor_radius": 4}))["curves"][0].as_str().unwrap().to_string();
+    let half: f64 = 0.25e-3;
+    let (c, sn) = (cad_geom::det::cos(half), cad_geom::det::sin(half));
+    let (start, end) = ([20.0 * c, 20.0 * sn], [20.0 * c, -20.0 * sn]);
+    let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": start, "end": end}));
+    let arc = arc["curves"][0].as_str().unwrap_or_else(|| panic!("{arc}")).to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let r = measure(&mut s, vec![json!({"type": "sketch_curve", "id": e}), json!({"type": "sketch_curve", "id": arc})]);
+    assert!(close(&r["distance_mm"], 5.0, 0.5), "{r}");
+    assert_eq!(r["closest_exact"], false, "{r}");
+    assert!(r["closest_note"].as_str().is_some_and(|n| n.starts_with("approximate")), "{r}");
+}
+
 /// #2668: a translated plate with an off-centre bore has a mass centre that moves away
 /// from the removed cylinder. Its volume, surface area and first moments are analytic.
 #[test]

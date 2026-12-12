@@ -680,8 +680,13 @@ fn exact_min(a: &Shape, b: &Shape, anchor: Option<Vec3>, unbounded: (bool, bool)
     }
 }
 
+/// How short of a full turn a round item may be and still be measured against an ellipse as its
+/// whole circle: rounding only. [`Shape::full`]'s 1e-3 rad would let an arc whose missing
+/// piece is where the circle comes nearest read the whole circle's distance, marked exact.
+const WHOLE_CIRCLE_SLACK: f64 = 1e-9;
+
 /// What a sketch ellipse is measured against exactly: a point, a straight line, a whole planar
-/// circle, a datum plane or another ellipse. `None` for anything else.
+/// circle, a datum plane or another ellipse. `None` for anything else, an arc included.
 fn ellipse_target(item: &Item, unbounded: bool) -> Option<Target> {
     if let Some(Exact::Ellipse(e)) = &item.exact {
         return Some(Target::Ellipse(*e));
@@ -689,7 +694,9 @@ fn ellipse_target(item: &Item, unbounded: bool) -> Option<Target> {
     match item.shape {
         Shape::Point(p) => Some(Target::Point(p)),
         Shape::Line { a, b } => Some(Target::Segment(a, b)),
-        Shape::Round { center, axis, radius, planar: true, .. } if item.shape.full() => Some(Target::Circle { center, axis, radius }),
+        Shape::Round { center, axis, radius, angle, planar: true, .. } if angle >= std::f64::consts::TAU - WHOLE_CIRCLE_SLACK => {
+            Some(Target::Circle { center, axis, radius })
+        }
         Shape::Plane { point, normal } if unbounded => Some(Target::Plane { point, normal }),
         _ => None,
     }
