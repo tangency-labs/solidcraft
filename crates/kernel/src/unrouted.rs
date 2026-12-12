@@ -303,10 +303,11 @@ pub fn offset_loop(lp: &Loop2, d: f64) -> Result<Vec<Option<Seg2>>> {
     solidcraft_kernel_solidcore::offset_loop(lp, d)
 }
 
-/// [`solidcraft_kernel_solidcore::replace_matched_face`], marking the OffsetFaces operation's family used.
+/// [`solidcraft_kernel_solidcore::replace_matched_face`], marking the Split operation's family
+/// used: it removes the face and stitches the skin in, as [`stitch_split`] does.
 #[allow(clippy::too_many_arguments)]
 pub fn replace_matched_face(base: &Body, face: usize, skin: &Body, cut: bool, tolerance: f64) -> Result<Option<Body>> {
-    let _ = which(OpKind::OffsetFaces);
+    let _ = which(OpKind::Split);
     solidcraft_kernel_solidcore::replace_matched_face(base, face, skin, cut, tolerance)
 }
 
