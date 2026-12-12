@@ -3,7 +3,7 @@
 //! The kernel keeps [`surface_jet`], which reads a surface through its evaluator, and
 //! [`from_partials`] in its vectors.
 
-use crate::eval::plan::partials::{Partials, MAX_PARTIAL_ORDER};
+use crate::eval::spline::{Partials, MAX_PARTIAL_ORDER};
 use crate::eval::SurfaceEval;
 use crate::Vec3;
 
@@ -238,7 +238,7 @@ mod tests {
     /// methods moved unchanged and read no vectors).
     mod oracle {
         use super::super::{Jet, MAX_CONTINUITY};
-        use crate::eval::plan::partials::Partials;
+        use crate::eval::spline::Partials;
         use crate::eval::vec::VecExt;
         use crate::Vec3;
         /// `k!` as a float (small k).

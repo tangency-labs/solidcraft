@@ -316,7 +316,8 @@ pub fn singular_corner(tensor: &Tensor) -> Result<Option<usize>> {
             &tensor.controls,
             [u, v],
             |h| *h,
-        )?;
+        )
+        .map(crate::eval::vec::from_plain3)?;
         let (a, b) = (a.normalized()? * su, b.normalized()? * sv);
         (a.cross(b).len() < det::sin(0.5_f64.to_radians())).then_some(corner)
     }))
@@ -406,7 +407,8 @@ impl Source {
             &self.tensor.controls,
             uv,
             |h| *h,
-        )?;
+        )
+        .map(crate::eval::vec::from_plain3)?;
         let normal = du.normalized()?.cross(dv.normalized()?).normalized()?;
         let leave = normal.cross(tangent);
         leave.is_finite().then_some([leave, normal])
@@ -416,11 +418,11 @@ impl Source {
             &self.eval,
             &self.parameter_domain,
             &self.starts,
-            p,
+            p.into(),
             None,
             f64::INFINITY,
         )?;
-        Some((uv, self.eval.derivs(uv[0], uv[1])?.0))
+        Some((uv, self.eval.derivs(uv[0], uv[1])?.0.into()))
     }
     fn stations(&self, domain: [[f64; 2]; 2]) -> Result<[Vec<f64>; 2]> {
         let mut result: [Vec<f64>; 2] = domain.map(|[a, b]| {

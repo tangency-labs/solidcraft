@@ -80,6 +80,7 @@ pub fn maximum_height(
             transform,
             ..
         } => {
+            let (origin, axis) = (&Vec3::from(*origin), &Vec3::from(*axis));
             let n = plane.normal;
             let [x, y, z] = *transform;
             let pullback = Vec3::new(

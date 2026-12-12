@@ -221,6 +221,7 @@ mod tests {
                     [r * (1. - t), r * t],
                     |h| *h,
                 )
+                .map(crate::eval::vec::from_plain3)
                 .unwrap()
                 .0;
                 let actual = nurbs_derivs(
@@ -231,6 +232,7 @@ mod tests {
                     [r, t],
                     |h| *h,
                 )
+                .map(crate::eval::vec::from_plain3)
                 .unwrap()
                 .0;
                 assert!(actual.distance(source) < 1e-12, "r={r},t={t}");
@@ -295,6 +297,7 @@ mod tests {
                     [u, v],
                     |h| *h,
                 )
+                .map(crate::eval::vec::from_plain3)
                 .unwrap();
                 let (_, a, b) = nurbs_derivs(
                     original.degree,
@@ -304,6 +307,7 @@ mod tests {
                     [u, v],
                     |h| *h,
                 )
+                .map(crate::eval::vec::from_plain3)
                 .unwrap();
                 assert!(du.distance(a) < 1e-12 && dv.distance(b) < 1e-12);
             }
@@ -445,7 +449,7 @@ mod tests {
             &eval,
             &domain,
             &uv::Starts::default(),
-            query,
+            query.into(),
             None,
             f64::INFINITY,
         )

@@ -510,6 +510,7 @@ mod tests {
                     [u, v],
                     |h| *h,
                 )
+                .map(crate::eval::vec::from_plain3)
                 .unwrap()
                 .0;
                 assert!(actual.distance(expected) < 1e-11, "u={u},v={v}");
@@ -1088,6 +1089,7 @@ mod tests {
                 [0.5, 0.5],
                 |h| *h,
             )
+            .map(crate::eval::vec::from_plain3)
             .unwrap()
             .0;
             assert!(
