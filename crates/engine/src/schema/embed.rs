@@ -31,6 +31,22 @@ pub struct EmbedOpenParams {
     pub tool_sets: Option<Vec<String>>,
 }
 
+/// The longest command name `app.embed.run` passes on.
+pub const MAX_COMMAND: usize = 128;
+
+/// `app.embed.run`: run one of the inside app's own commands, as its control channel would.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct EmbedRunParams {
+    /// A method of the inside app's control channel (FieldCraft: `engine.execute`, `job.status`,
+    /// `ui.inspect`).
+    pub command: String,
+    /// Its parameters. Default: none.
+    #[serde(default)]
+    pub params: Option<serde_json::Value>,
+}
+
 /// `app.embed.close`: close the app open inside this window.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -53,4 +69,13 @@ pub struct EmbedReply {
     /// From the window: the program it started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub program: Option<String>,
+    /// The command asked to run (`app.embed.run`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Its parameters, as asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub params: Option<serde_json::Value>,
+    /// From the window: the inside app's reply to the command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
 }

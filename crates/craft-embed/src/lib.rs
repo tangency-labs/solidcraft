@@ -19,6 +19,7 @@
 
 pub mod app;
 pub mod channel;
+pub mod commands;
 pub mod document;
 pub mod eframe_guest;
 pub mod guest;
@@ -27,6 +28,8 @@ pub mod locate;
 pub mod protocol;
 pub mod stats;
 pub mod surface;
+pub mod surfaces;
+pub mod tool_sets;
 pub mod ui;
 
 use std::fmt;

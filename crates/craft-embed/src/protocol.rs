@@ -13,6 +13,40 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// did not list (docs/embedding-protocol.md, Features).
 pub const DOCUMENT: (&str, u32) = ("document", 1);
 
+/// Feature `surfaces`, version 1: the guest offers parts of its interface it can draw on their own
+/// (`parts` in `Hello`), and the host places the ones it wants (`PartPlaced`, `PartRemoved`). Each
+/// placed part has its own textures, frames and pointer input, named by [`Surface::Part`].
+pub const SURFACES: (&str, u32) = ("surfaces", 1);
+
+/// What a part of the guest's interface is, which says where a host puts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Role {
+    /// The tools of the tool sets the host shows: buttons only, no tab row and no workspace
+    /// switcher (the host's). A host puts it in its own ribbon, under its tabs.
+    Ribbon,
+}
+
+/// A part the guest can draw on its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Part {
+    pub role: Role,
+    /// One line a person or an agent reads.
+    pub name: String,
+}
+
+/// Which of the guest's surfaces a message is about: the panel (its whole interface, less the
+/// parts the host placed), or a placed part.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Surface {
+    #[default]
+    Panel,
+    Part(Role),
+}
+
+/// Feature `commands`, version 1: the host runs one of the guest's own commands (`Run`), the way
+/// the guest's control channel would, and gets its reply (`Ran`): one control layer for both apps.
+pub const COMMANDS: (&str, u32) = ("commands", 1);
+
 /// How the guest answered `Save`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SaveOutcome {
@@ -75,10 +109,16 @@ pub enum GuestToHost {
         /// from guests older than the field, which speak none.
         #[serde(default)]
         features: Vec<(String, u32)>,
+        /// The parts it can draw on their own (feature `surfaces`).
+        #[serde(default)]
+        parts: Vec<Part>,
     },
     /// The pool of shared textures the guest will draw into. Sent after `Welcome` and after every
     /// `Resize`. `generation` goes up by one each time; frames name the generation they belong to.
     SurfaceSet {
+        /// The surface the pool belongs to; the panel for guests older than the field.
+        #[serde(default)]
+        surface: Surface,
         generation: u32,
         width: u32,
         height: u32,
@@ -89,6 +129,8 @@ pub enum GuestToHost {
     /// guest has waited for its GPU work to end and will not touch that texture again until the
     /// host releases it.
     FrameReady {
+        #[serde(default)]
+        surface: Surface,
         generation: u32,
         index: u32,
         width: u32,
@@ -106,6 +148,11 @@ pub enum GuestToHost {
     Saved {
         serial: u32,
         outcome: SaveOutcome,
+    },
+    /// The answer to `Run { serial }` (feature `commands`): the command's reply, or its error.
+    Ran {
+        serial: u32,
+        result: Result<serde_json::Value, String>,
     },
 }
 
@@ -129,13 +176,17 @@ pub enum HostToGuest {
     },
     /// The host no longer shows this texture; the guest may draw into it again.
     FrameRelease {
+        #[serde(default)]
+        surface: Surface,
         generation: u32,
         index: u32,
     },
-    /// Input for the guest's panel, already in panel coordinates (points).
+    /// Input for one of the guest's surfaces, already in that surface's coordinates (points).
     Input {
         events: Vec<egui::Event>,
         focused: bool,
+        #[serde(default)]
+        surface: Surface,
     },
     ToolSetsSet {
         enabled: Vec<String>,
@@ -151,5 +202,25 @@ pub enum HostToGuest {
     /// same `serial` (feature `document`). A guest with no file yet asks for one in its panel.
     Save {
         serial: u32,
+    },
+    /// The host shows part `role` on its own, at this size (physical pixels) and scale; sent again
+    /// when that changes (feature `surfaces`). The guest draws it into its own textures from its next
+    /// frame on, and no longer inside the panel.
+    PartPlaced {
+        role: Role,
+        width: u32,
+        height: u32,
+        pixels_per_point: f32,
+    },
+    /// The host no longer shows part `role` on its own: the guest draws it inside the panel again.
+    PartRemoved {
+        role: Role,
+    },
+    /// Run the guest's command `command` (a method of its control channel, such as FieldCraft's
+    /// `engine.execute`) with `params`, and answer `Ran` with the same serial (feature `commands`).
+    Run {
+        serial: u32,
+        command: String,
+        params: serde_json::Value,
     },
 }

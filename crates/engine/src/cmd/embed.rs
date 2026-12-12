@@ -8,12 +8,13 @@ use serde_json::Value;
 use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::TypedContract;
-use crate::schema::embed::{EmbedCloseParams, EmbedOpenParams, EmbedReply, MAX_TOOL_SET_ID, MAX_TOOL_SETS};
+use crate::schema::embed::{EmbedCloseParams, EmbedOpenParams, EmbedReply, EmbedRunParams, MAX_COMMAND, MAX_TOOL_SET_ID, MAX_TOOL_SETS};
 use crate::schema::output_schema_for;
 use crate::{Result, Session};
 
 const OPEN_CONTRACT: TypedContract<EmbedOpenParams> = TypedContract::new();
 const CLOSE_CONTRACT: TypedContract<EmbedCloseParams> = TypedContract::new();
+const RUN_CONTRACT: TypedContract<EmbedRunParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("app.embed.open", "Open FieldCraft", crate::checked!("app.embed.open", open))
@@ -22,7 +23,20 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("app.embed.close", "Close FieldCraft", crate::checked!("app.embed.close", close))
         .icon("close").noundo().doc_only().contract(&CLOSE_CONTRACT).output(output_schema_for::<EmbedReply>)
         .params("{} → running: false; the window asks the app to close (it keeps its unsaved changes for recovery) and shows the 3D view again"),
+    CommandSpec::new("app.embed.run", "Run in FieldCraft", crate::checked!("app.embed.run", run))
+        .icon("display").noundo().doc_only().contract(&RUN_CONTRACT).output(output_schema_for::<EmbedReply>)
+        .params("command: a method of FieldCraft's control channel (engine.execute, job.status, ui.inspect, …); params?: its parameters → command, params, result: FieldCraft's reply; runs inside the FieldCraft open in this window, as its own control channel would, so one control channel drives both apps; refused when none is open; a long job is best started with params.wait false and followed with job.status"),
 ];
+
+fn run(_s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "app.embed.run";
+    let request: EmbedRunParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    if request.command.is_empty() || request.command.len() > MAX_COMMAND {
+        return Err(bad(cmd, format!("command must be 1 to {MAX_COMMAND} bytes")));
+    }
+    let reply = EmbedReply { command: Some(request.command), params: Some(request.params.unwrap_or_else(|| Value::Object(Default::default()))), ..Default::default() };
+    serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+}
 
 fn open(_s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "app.embed.open";
@@ -62,6 +76,10 @@ mod tests {
         assert_eq!(v, json!({"app": "fieldcraft"}));
         let v = s.execute("app.embed.close", &json!({})).unwrap();
         assert_eq!(v, json!({"running": false}));
+        let v = s.execute("app.embed.run", &json!({"command": "engine.execute", "params": {"command": "mesh.generate"}})).unwrap();
+        assert_eq!(v, json!({"command": "engine.execute", "params": {"command": "mesh.generate"}}));
+        let v = s.execute("app.embed.run", &json!({"command": "ui.inspect"})).unwrap();
+        assert_eq!(v, json!({"command": "ui.inspect", "params": {}}));
     }
 
     #[test]
@@ -73,5 +91,8 @@ mod tests {
         assert!(s.execute("app.embed.open", &json!({"tool_sets": vec!["a"; 33]})).is_err());
         assert!(s.execute("app.embed.open", &json!({"unknown": true})).is_err());
         assert!(s.execute("app.embed.close", &json!({"unknown": true})).is_err());
+        assert!(s.execute("app.embed.run", &json!({"command": ""})).is_err());
+        assert!(s.execute("app.embed.run", &json!({"command": "x".repeat(129)})).is_err());
+        assert!(s.execute("app.embed.run", &json!({})).is_err());
     }
 }

@@ -84,6 +84,7 @@ Wayland: `wl_registry`, one version per interface.
 | `layer3d` | 1 | no | `Camera`, `TextureAdded { format: R32Float }`, `depth` and `camera` in `FrameReady` |
 | `document` | 1 | no | `Save`, `Saved`, `Modified` |
 | `design` | 1 | no | `DesignOpened`, `DesignChanged`, `DesignClosed`, `DesignTaken`, `DesignRefused` |
+| `commands` | 1 | no | `Run`, `Ran` |
 
 Each side lists the features it speaks with the highest version of each. The agreed version of a
 feature is the lower of the two. A feature only one side lists is off. When `core` is missing on
@@ -402,6 +403,29 @@ what FieldCraft meshes and simulates). The file is named, never sent (rule 3).
 - With a design given, the guest's own ways of bringing geometry in (New, Open, Import geometry,
   Import mesh, Read deck) belong to a tool set, `import`, that the host leaves out of the shown
   tool sets ([Tool sets](#tool-sets)): the geometry comes from the host.
+
+## Commands
+
+Feature `commands`. No Wayland equivalent.
+
+```
+host   Run { serial: u32, command: String, params: Json }
+guest  Ran { serial: u32, result: Result<Json, String> }
+```
+
+One control layer for both apps: the host's control channel and its agents (MCP) drive the guest
+through the host, without a second connection, a second port or a second token.
+
+- `Run` asks the guest to run one of its own commands, by its id, with its parameters, exactly as
+  its own control channel, scripts and buttons run it (FieldCraft: `mesh.generate`, `solve.run`).
+  `Ran` answers with the command's reply or its error, and the same serial.
+- The guest runs it in its next pass, also while its panel is hidden, and keeps its own rules:
+  undo, refusals, confirmation it would ask for. A command that waits for a job (a solve) answers
+  when the job is started, as it does on its own channel; the host asks for the job's state with
+  further commands.
+- The host exposes it as one command of its own (SolidCraft: `app.embed.run`), so an agent's
+  script can mix both apps' commands in order.
+- `Json` is any JSON value; in version 2's postcard encoding it travels as its JSON text.
 
 ## Clipboard
 
