@@ -35,3 +35,6 @@ pub mod prelude {
     pub use cad_geom::det::DetMath as _;
     pub use cad_geom::prelude::*;
 }
+
+/// The deterministic maths shared with the kernel.
+pub use cad_geom::det;
