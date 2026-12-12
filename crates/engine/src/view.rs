@@ -680,9 +680,18 @@ pub fn sketch_grid_step(half_height: f64) -> (f64, f64) {
 }
 
 pub fn sketch_grid_step_with(half_height: f64, ctx: GridDrawContext) -> (f64, f64) {
-    let (minor, _) = ctx.grid_step(half_height);
     let fine_divisor = f64::from(ctx.ladder.uniform_factor().max(2));
-    (grid_drawn_step(half_height, ctx), minor / fine_divisor)
+    let drawn = grid_drawn_step(half_height, ctx);
+    (drawn, drawn / fine_divisor)
+}
+
+/// Length snap step for 3D manipulator drags at this zoom, in model millimetres.
+///
+/// Uses the sketch grid's finer lattice (`sketch_grid_step_with`'s second value): the same step as
+/// sketch point placement between drawn crossings, so moves and offsets feel like sketch snaps without
+/// jumping on the old 1-2-5 ladder.
+pub fn manipulator_snap_step(half_height: f64, ctx: GridDrawContext) -> f64 {
+    sketch_grid_step_with(half_height, ctx).1
 }
 
 /// The crossing of the drawn grid's lines nearest `p`, when the pointer means that crossing:
@@ -2613,13 +2622,17 @@ mod tests {
     /// on them can take the pointer.
     #[test]
     fn a_point_snaps_only_to_a_crossing_the_grid_draws() {
-        let drawn: Vec<f64> = grid_lines(100.0, 0.0, 40.0, 40).iter().map(|l| l.offset).collect();
-        assert!(drawn.iter().any(|o| (*o - 5.0).abs() < 1e-9), "there is a line at 5 mm while 1 and 10 mm cross-fade: {drawn:?}");
-        let (minor, fine) = sketch_grid_step(100.0);
-        assert_eq!(minor, 1.0, "the finer level's lines are still drawn");
-        assert_eq!(fine, 0.1, "the finer lattice's step");
-        let p = sketch_grid_point(Vec2::new(5.7, 10.0), minor, fine);
-        assert!(p.dist(Vec2::new(5.0, 10.0)) < 1e-9, "the point snaps to the visible crossing: {p:?}");
+        let hh = 100.0;
+        let ctx = GridDrawContext::default();
+        let (drawn, fine) = sketch_grid_step_with(hh, ctx);
+        let offsets: Vec<f64> = grid_lines_with(hh, 0.0, 40.0, 40, ctx).iter().map(|l| l.offset).collect();
+        assert!(offsets.iter().any(|o| (*o - 6.0).abs() < 1e-9), "the nested grid draws 1 mm crossings at 100: {offsets:?}");
+        let n = f64::from(ctx.ladder.uniform_factor());
+        assert!((fine * n - drawn).abs() < 1e-12, "fine is one radix below drawn, not grid_step's coarser minor");
+        assert_eq!(drawn, 1.0, "cross-fade still draws the finer 1 mm level");
+        assert!((fine - 0.1).abs() < 1e-12);
+        let p = sketch_grid_point(Vec2::new(5.7, 10.0), drawn, fine);
+        assert!(p.dist(Vec2::new(6.0, 10.0)) < 1e-9, "the point snaps to the visible 1 mm crossing: {p:?}");
     }
 
     /// The finer lattice holds the point when the grid refuses the crossing (#7114).
@@ -2649,13 +2662,58 @@ mod tests {
         assert!(p.dist(Vec2::new(21.0, 20.0)) < 1e-9, "the point lands at {p:?}");
     }
 
+    /// 3D manipulator length snaps use the sketch fine lattice, not a 1-2-5 ladder.
+    #[test]
+    fn manipulator_snap_step_uses_the_sketch_fine_lattice() {
+        let ctx = GridDrawContext::default();
+        assert!((manipulator_snap_step(10.0, ctx) - 0.1).abs() < 1e-12);
+        assert!((manipulator_snap_step(40.0, ctx) - 0.1).abs() < 1e-12);
+        assert!((manipulator_snap_step(400.0, ctx) - 1.0).abs() < 1e-12);
+        assert!(manipulator_snap_step(400.0, ctx) > manipulator_snap_step(40.0, ctx));
+    }
+
+    #[test]
+    fn manipulator_snap_step_follows_grid_subdivision_factor() {
+        let ladder = GridLadder::sanitized(1.0, 5);
+        let ctx = GridDrawContext { ladder, viewport_height_px: 0.0 };
+        assert!((manipulator_snap_step(10.0, ctx) - 0.2).abs() < 1e-12);
+    }
+
     /// The nested cross-fade: while the finer level still draws its own lines, the crossings the
     /// user sees are the finer ones, so a point snaps to them (#9843).
     #[test]
     fn a_nested_cross_fade_snaps_to_the_visible_crossing() {
-        let (minor, fine) = sketch_grid_step(100.0);
-        assert_eq!(minor, 1.0, "the finer level's lines are still drawn");
-        assert_eq!(sketch_grid_point(Vec2::new(5.7, 10.0), minor, fine), Vec2::new(5.0, 10.0));
+        let (drawn, fine) = sketch_grid_step(100.0);
+        assert_eq!(drawn, 1.0, "the finer level's lines are still drawn");
+        assert_eq!(sketch_grid_point(Vec2::new(5.7, 10.0), drawn, fine), Vec2::new(6.0, 10.0));
+    }
+
+    /// Sketch snap steps follow each ladder's base unit and uniform factor, not only 1 mm / 10.
+    #[test]
+    fn sketch_grid_step_scales_with_base_unit_and_radix() {
+        let bases = [("mm", 1.0), ("cm", 10.0), ("in", 25.4), ("ft", 304.8)];
+        let factors = [2u32, 4, 5, 8, 10, 12];
+        for (_, base_mm) in bases {
+            for factor in factors {
+                let ladder = GridLadder::sanitized(base_mm, factor);
+                let ctx = GridDrawContext { ladder, viewport_height_px: 1000.0 };
+                let hh = base_mm * f64::from(factor).max(10.0);
+                let (drawn, fine) = sketch_grid_step_with(hh, ctx);
+                let n = f64::from(factor);
+                assert!(drawn.is_finite() && drawn > 0.0 && fine.is_finite() && fine > 0.0);
+                assert!((fine * n - drawn).abs() < 1e-9 * drawn.max(1e-12));
+                assert_eq!(drawn, grid_drawn_step(hh, ctx));
+                let fade = ladder.minor_screen_fade(drawn, hh, 1000.0);
+                assert!((0.0..=1.0).contains(&fade));
+                if let Some(b) = grid_blend(hh, ctx) {
+                    let shared = grid_shared_step(&b);
+                    assert!((shared - b.hi).abs() < 1e-9 || (shared / b.lo - n).abs() < 1e-9);
+                }
+                let snapped = sketch_grid_point(Vec2::new(drawn * 5.7, 0.0), drawn, fine);
+                assert!(snapped.dist(Vec2::new(drawn * 6.0, 0.0)) < 1e-6 * drawn.max(1.0));
+                assert!((manipulator_snap_step(hh, ctx) - fine).abs() < 1e-12);
+            }
+        }
     }
 
     /// Parallel display-mesh pre-warming in `bounds` and `scene` preserves exact bounds, mesh

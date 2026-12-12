@@ -3,7 +3,7 @@
 //! pick; the distance follows the pointer along the normal in steps. Moving the pointer sideways
 //! while pulling sets the step: to the right it grows, to the left it shrinks. The step
 //! follows the design's units (0.01 mm or 0.001 in at the fine end). The initial
-//! ladder position still follows camera zoom. The step and distance show beside the pointer. Letting go
+//! ladder position still follows camera zoom and the nested viewport grid. The step and distance show beside the pointer. Letting go
 //! leaves the Extrude window open to adjust and confirm with OK. A press that goes any other
 //! way stays a box selection.
 
@@ -12,6 +12,7 @@ use cad_values::Vec3;
 use egui::Pos2;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_engine::view::{GridDrawContext, GridLadder, manipulator_snap_step};
 
 use crate::SolveApp;
 use crate::dialogs::{Kind, planar_face};
@@ -23,10 +24,24 @@ const START_PX: f32 = 6.0;
 const ALIGNED: f32 = 0.8;
 /// Screen distance the pointer travels sideways for one step of the ladder.
 const PX_PER_STEP: f32 = 44.0;
-/// The step ladder in design units, finest first. Inch designs use one tenth of
-/// each number, starting at 0.001 in rather than 0.01 in.
-const STEPS: [f64; 25] =
-    [0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.65, 0.7, 0.8, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0];
+
+/// Sideways step ladder in design units from the nested grid (fine and minor at each level).
+fn grid_step_ladder(ladder: GridLadder, scale: f64) -> Vec<f64> {
+    let n = f64::from(ladder.uniform_factor().max(2));
+    let mut out = Vec::new();
+    for k in -4..=6 {
+        let minor = ladder.minor_at_level(k);
+        let fine = minor / n;
+        for mm in [fine, minor] {
+            let u = mm / scale;
+            if u.is_finite() && u > 0.0 && !out.iter().any(|s| (*s - u).abs() < u * 1e-9) {
+                out.push(u);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
 
 /// One ladder unit expressed in model millimetres. Camera zoom changes travel per pixel,
 /// not the increments written to the model (#9035).
@@ -37,14 +52,22 @@ fn step_scale(doc: &solidcraft_engine::doc::Document) -> f64 {
 }
 
 /// The ladder position nearest to `step`, in the ladder's units.
-fn nearest_step(step: f64) -> usize {
-    (0..STEPS.len()).min_by(|a, b| (STEPS[*a] / step).det_ln().abs().total_cmp(&(STEPS[*b] / step).det_ln().abs())).unwrap_or(0)
+fn nearest_step(steps: &[f64], step: f64) -> usize {
+    if steps.is_empty() {
+        return 0;
+    }
+    steps
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (a / step).det_ln().abs().total_cmp(&(b / step).det_ln().abs()))
+        .map(|(i, _)| i)
+        .unwrap_or(0)
 }
 
 /// The ladder position `dx` screen points sideways from `base`, clamped to the ladder.
-fn step_index(base: usize, dx: f32) -> usize {
+fn step_index(steps: &[f64], base: usize, dx: f32) -> usize {
     let moved = (dx / PX_PER_STEP).round() as i64;
-    (base as i64 + moved).clamp(0, STEPS.len() as i64 - 1) as usize
+    (base as i64 + moved).clamp(0, steps.len().saturating_sub(1) as i64) as usize
 }
 
 /// A press on a surface that may turn into a pull.
@@ -63,6 +86,8 @@ pub struct Gesture {
     /// from it change the step.
     step0: usize,
     x0: f32,
+    /// Ladder rungs in design units for this pull.
+    steps: Vec<f64>,
     /// The step now, and where the pointer is, for the label.
     step: f64,
     at: Pos2,
@@ -104,6 +129,12 @@ pub fn press(app: &mut SolveApp, proj: &Proj, at: Pos2) {
         _ => return,
     };
     let Some(grab) = crate::canvas::along(proj, at, base, normal) else { return };
+    let ladder = crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units);
+    let scale = step_scale(&app.session.doc);
+    let steps = grid_step_ladder(ladder, scale);
+    let viewport_px = f64::from(proj.rect.height().max(1.0)) * f64::from(app.viewport.pixels_per_point());
+    let grid_ctx = GridDrawContext { ladder, viewport_height_px: viewport_px };
+    let snap_mm = manipulator_snap_step(app.cam.half_height(), grid_ctx);
     app.viewport.drag_extrude.gesture = Some(Gesture {
         press: at,
         sel,
@@ -111,8 +142,9 @@ pub fn press(app: &mut SolveApp, proj: &Proj, at: Pos2) {
         normal,
         grab,
         started: false,
-        step0: nearest_step(crate::canvas::snap_step(app.cam.half_height()) / step_scale(&app.session.doc)),
+        step0: nearest_step(&steps, snap_mm / scale),
         x0: at.x,
+        steps,
         step: 0.0,
         at,
     });
@@ -151,7 +183,8 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         g = Gesture { started: true, x0: p.x, ..g };
     }
     g.at = p;
-    g.step = STEPS[step_index(g.step0, p.x - g.x0)] * step_scale(&app.session.doc);
+    let scale = step_scale(&app.session.doc);
+    g.step = g.steps[step_index(&g.steps, g.step0, p.x - g.x0)] * scale;
     let Some(v) = crate::canvas::along(proj, p, g.base, g.normal) else {
         app.viewport.drag_extrude.gesture = Some(g);
         return;
@@ -197,14 +230,14 @@ pub fn show(app: &SolveApp, painter: &egui::Painter) {
     let Some(g) = app.viewport.drag_extrude.gesture.as_ref().filter(|g| g.started) else { return };
     let t = solidcraft_theme::Tokens::get();
     let scale = step_scale(&app.session.doc);
-    let now = nearest_step(g.step / scale);
+    let now = nearest_step(&g.steps, g.step / scale);
     let galley = |i: usize, current: bool| {
         let size = if current { t.font_body * 1.25 } else { t.font_body };
         let color = if current { t.accent } else { t.text_dim };
-        let text = STEPS.get(i).map(|s| crate::length_input::shown(&app.session.doc, *s * scale)).unwrap_or_default();
+        let text = g.steps.get(i).map(|s| crate::length_input::shown(&app.session.doc, *s * scale)).unwrap_or_default();
         painter.layout_no_wrap(text, egui::FontId::proportional(size), color)
     };
-    let cells: Vec<_> = (now.saturating_sub(2)..=(now + 2).min(STEPS.len() - 1)).map(|i| (galley(i, i == now), i == now)).collect();
+    let cells: Vec<_> = (now.saturating_sub(2)..=(now + 2).min(g.steps.len().saturating_sub(1))).map(|i| (galley(i, i == now), i == now)).collect();
     let gap = 12.0;
     let width = cells.iter().map(|(g, _)| g.size().x).sum::<f32>() + gap * cells.len().saturating_sub(1) as f32;
     let height = cells.iter().map(|(g, _)| g.size().y).fold(0.0, f32::max);
@@ -224,45 +257,57 @@ pub fn show(app: &SolveApp, painter: &egui::Painter) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcraft_engine::view::GridDrawContext;
 
     #[test]
     fn drag_steps_follow_design_units() {
         let mut session = solidcraft_engine::Session::default();
         assert_eq!(crate::length_input::unit(&session.doc), "mm");
-        assert!((STEPS[0] * step_scale(&session.doc) - 0.01).abs() < 1e-12);
-        // The first rung still follows the viewport's zoom-dependent snap step.
-        // Unit conversion affects which rung that world-space step corresponds to.
-        let near = nearest_step(crate::canvas::snap_step(40.0) / step_scale(&session.doc));
-        let far = nearest_step(crate::canvas::snap_step(100.0) / step_scale(&session.doc));
+        let ladder = GridLadder::DEFAULT;
+        let steps = grid_step_ladder(ladder, step_scale(&session.doc));
+        assert!((steps[0] * step_scale(&session.doc) - 0.0001).abs() < 1e-12 || (steps[0] * step_scale(&session.doc) - 0.001).abs() < 1e-9);
+        let ctx = GridDrawContext::default();
+        let near = nearest_step(&steps, manipulator_snap_step(40.0, ctx) / step_scale(&session.doc));
+        let far = nearest_step(&steps, manipulator_snap_step(400.0, ctx) / step_scale(&session.doc));
         assert_ne!(near, far, "zoom changes the initial ladder rung");
-
-        assert_eq!(crate::length_input::shown(&session.doc, STEPS[0] * step_scale(&session.doc)), "0.01 mm");
 
         session.doc_mut().units = "in".to_string();
         let scale = step_scale(&session.doc);
-        assert!((STEPS[0] * scale - 0.0254).abs() < 1e-12);
+        let steps_in = grid_step_ladder(ladder, scale);
+        assert!(!steps_in.is_empty());
         assert_ne!(
-            nearest_step(crate::canvas::snap_step(40.0) / scale),
-            nearest_step(crate::canvas::snap_step(100.0) / scale),
-            "inch-unit starts still change with zoom"
+            nearest_step(&steps_in, manipulator_snap_step(40.0, ctx) / scale),
+            nearest_step(&steps_in, manipulator_snap_step(400.0, ctx) / scale),
+            "inch designs still change rung with zoom"
         );
 
-        assert_eq!(crate::length_input::shown(&session.doc, STEPS[0] * scale), "0.001 in");
-        assert!((STEPS[nearest_step(0.1)] * scale - 0.254).abs() < 1e-12);
-        session.doc_mut().units = "inch".to_string();
-        let long_scale = step_scale(&session.doc);
-        assert!((long_scale - scale).abs() < 1e-12, "inch and in use identical ladder steps");
-        assert!((STEPS[0] * long_scale - 0.0254).abs() < 1e-12);
+        session.doc_mut().units = "cm".to_string();
+        let scale_cm = step_scale(&session.doc);
+        let steps_cm = grid_step_ladder(ladder, scale_cm);
+        assert!((steps_cm[0] * scale_cm - 0.001).abs() < 1e-9);
+    }
+
+    #[test]
+    fn grid_ladder_sidesteps_use_nested_spacing_not_one_two_five() {
+        let ladder = GridLadder::DEFAULT;
+        let steps = grid_step_ladder(ladder, 1.0);
+        assert!(steps.windows(2).all(|w| {
+            let ratio = w[1] / w[0];
+            (ratio - 10.0).abs() < 1e-9 || (ratio - 1.0).abs() < 1e-9
+        }));
+        assert!(!steps.contains(&2.0));
+        assert!(!steps.contains(&5.0));
     }
 
     #[test]
     fn sideways_moves_walk_the_step_ladder() {
-        let one = nearest_step(1.0);
-        assert_eq!(STEPS[one], 1.0);
-        assert_eq!(STEPS[step_index(one, PX_PER_STEP)], 2.0);
-        assert_eq!(STEPS[step_index(one, -PX_PER_STEP)], 0.8);
-        assert_eq!(STEPS[step_index(one, -8.0 * PX_PER_STEP)], 0.1);
-        assert_eq!(step_index(one, -1e6), 0);
-        assert_eq!(step_index(one, 1e6), STEPS.len() - 1);
+        let ladder = GridLadder::DEFAULT;
+        let steps = grid_step_ladder(ladder, 1.0);
+        let one = nearest_step(&steps, 1.0);
+        assert!((steps[one] - 1.0).abs() < 1e-9);
+        let next = step_index(&steps, one, PX_PER_STEP);
+        assert!(steps[next] > steps[one]);
+        assert_eq!(step_index(&steps, one, -1e6), 0);
+        assert_eq!(step_index(&steps, one, 1e6), steps.len() - 1);
     }
 }

@@ -143,56 +143,72 @@ fn the_headless_grid_draws_both_levels_at_a_switch() {
             .map(|c| scene.grid.iter().filter(on).filter(|l| l.color == *c).map(|l| l.alpha).fold(0.0f32, f32::max))
             .sum::<f32>()
     };
-    // A half height where grid_step switches from 1 to 10 mm: the 5 mm line (only the finer level)
-    // is drawn at half strength, the 10 mm line (both) at full.
-    let a = strength(100.0, 5.0);
-    assert!(a > 0.3 && a < 0.7, "the line at 5 mm is drawn at {a}, half strength while the levels cross-fade");
+    // A half height in the 1→10 mm cross-fade: finer 1 mm lines are weaker; shared 10 mm majors stay bright.
+    let a = strength(100.0, 1.0);
+    assert!(a > 0.2 && a < 0.8, "the 1 mm line is drawn at {a} while the levels cross-fade");
     assert!(strength(100.0, 10.0) > 0.9);
-    // Mid switch: lines on the coarser level that are not on the finer minor step still fade in later.
-    assert!(strength(100.0, 1.0) > 0.2);
+    assert!(strength(100.0, 11.0) > 0.2);
 }
 
 /// Minor lines fade out between 2 and 4 px on screen; major lines stay at full strength.
 #[test]
 fn minor_grid_lines_fade_by_screen_spacing() {
     let hh = 50.0;
-    let h_px = 1000.0;
-    let ctx = GridDrawContext { ladder: GridLadder::DEFAULT, viewport_height_px: h_px };
+    let ladder = GridLadder::DEFAULT;
+    let minor = ladder.grid_step(hh).0;
+    // Place one minor line at ~3 px on screen.
+    let h_px = 2.0 * hh / minor * 3.0;
+    let ctx = GridDrawContext { ladder, viewport_height_px: h_px };
     let weight = |off: f64| {
-        grid_lines_with(hh, off, 5.0, 10, ctx).iter().filter(|l| l.major == 0.0 && (l.offset - off).abs() < 1e-6).map(|l| l.weight).sum::<f32>()
+        grid_lines_with(hh, off, minor * 5.0, 10, ctx).iter().filter(|l| l.major == 0.0 && (l.offset - off).abs() < 1e-6 * minor).map(|l| l.weight).sum::<f32>()
     };
-    let world_per_px = 2.0 * hh / h_px;
-    // A 5 mm minor step is 5 px on screen: partly faded.
-    assert!(weight(3.0) > 0.2 && weight(3.0) < 1.0, "{}", weight(3.0));
-    // A major line (10 mm, 10 px) is not faded.
-    assert!(grid_lines_with(hh, 0.0, 15.0, 20, ctx).iter().any(|l| l.major > 0.9 && l.weight > 0.9));
-    // A 0.5 mm step (0.5 px) would be gone; use a synthetic small step via zoom.
-    let fine_hh = 0.2;
-    let fine_ctx = GridDrawContext { ladder: GridLadder::DEFAULT, viewport_height_px: h_px };
-    let faint = grid_lines_with(fine_hh, 0.0, 0.05, 5, fine_ctx).iter().filter(|l| l.major == 0.0).map(|l| l.weight).fold(0.0f32, f32::max);
+    let at_minor = (minor / (2.0 * hh / h_px) - 3.0).abs();
+    assert!(at_minor < 0.15, "minor spacing is about 3 px: {at_minor}");
+    assert!(weight(minor) > 0.2 && weight(minor) < 1.0, "{}", weight(minor));
+    let (_, major) = ladder.grid_step(hh);
+    assert!(grid_lines_with(hh, 0.0, major * 2.0, 20, ctx).iter().any(|l| l.major > 0.9 && l.weight > 0.9));
+    let fine_hh = hh / f64::from(ladder.uniform_factor()).powi(2);
+    let fine_ctx = GridDrawContext { ladder, viewport_height_px: h_px };
+    let fine_minor = ladder.grid_step(fine_hh).0;
+    let faint = grid_lines_with(fine_hh, fine_minor, fine_minor * 3.0, 5, fine_ctx)
+        .iter()
+        .filter(|l| l.major == 0.0)
+        .map(|l| l.weight)
+        .fold(0.0f32, f32::max);
     assert!(faint < 0.05, "fine minors fade away: {faint}");
-    let _ = world_per_px;
 }
 
 /// #9570: nested constant-radix levels cross-fade together; major multiples never shift off minor
 /// lines. Lines every 10 mm stay at full strength through each switch.
 #[test]
 fn nested_levels_cross_fade_without_shifting_majors() {
+    let ladder = GridLadder::DEFAULT;
+    let n = f64::from(ladder.uniform_factor());
     for scale in [0.1, 1.0, 10.0, 100.0] {
         let (mut hh, end) = (8.0 * scale, 1200.0 * scale);
         while hh < end {
-            let lines = grid_lines(hh, 0.0, 60.0 * scale, 4000);
-            let at = |x: f64| lines.iter().filter(|l| (l.offset - x * scale).abs() < 1e-5 * scale.max(1.0)).map(|l| l.weight).sum::<f32>();
-            for x in [0.0, 10.0, 20.0] {
+            let ctx = GridDrawContext { ladder, viewport_height_px: 1000.0 };
+            if grid_blend(hh, ctx).is_some() {
+                hh *= 1.02;
+                continue;
+            }
+            let (_, major) = ladder.grid_step(hh);
+            let lines = grid_lines_with(hh, 0.0, major * 6.0, 4000, ctx);
+            let at = |x: f64| lines.iter().filter(|l| (l.offset - x).abs() < 1e-5 * major.max(1.0)).map(|l| l.weight).sum::<f32>();
+            for k in 0..4 {
+                let x = k as f64 * major;
                 assert!(at(x) > 0.5, "at {hh} the nested major line at {x} mm stays visible: {}", at(x));
             }
             hh *= 1.02;
         }
     }
-    // The nested switches cross-fade both levels together: from 1 to 10 mm (half height 100).
-    let lines = grid_lines(100.0, 0.0, 60.0, 4000);
+    let hh = 100.0;
+    let ctx = GridDrawContext::default();
+    let lines = grid_lines_with(hh, 0.0, 60.0, 4000, ctx);
     let at = |x: f64| lines.iter().filter(|l| (l.offset - x).abs() < 1e-6).map(|l| l.weight).sum::<f32>();
-    assert!(at(5.0) > 0.3 && at(5.0) < 0.7 && at(10.0) > 0.999, "{} {}", at(5.0), at(10.0));
+    assert!(at(10.0) > 0.999, "shared 10 mm majors stay full strength through the 1→10 mm cross-fade");
+    assert!(at(1.0) > 0.2 && at(1.0) < 0.8, "finer 1 mm lines fade while levels blend: {}", at(1.0));
+    let _ = n;
 }
 
 /// No colour here is one of [`colors`] or an appearance below, and each field has its own.

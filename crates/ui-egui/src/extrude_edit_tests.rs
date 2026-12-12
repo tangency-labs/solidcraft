@@ -1645,7 +1645,7 @@ fn without_face_stops_the_extrude_arrow_moves_in_round_steps() {
     assert_eq!(hold_arrow_at(&mut h, json!({"world":[5,5,-12.2]})), None);
     let d = dialog_distance(&h);
     assert!((d - 12.345678).abs() > 1e-3, "{d}");
-    let step = crate::canvas::snap_step(h.app.cam.half_height());
+    let step = crate::canvas::snap_step(h.app.cam.half_height(), solidcraft_engine::view::GridDrawContext::default());
     assert!(((d / step).round() * step - d).abs() < 1e-9, "{d} is not a multiple of the {step} mm step");
     let_go(&mut h);
 }
