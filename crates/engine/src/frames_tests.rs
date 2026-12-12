@@ -2199,6 +2199,35 @@ fn dogbone_picks_map_into_a_moved_and_turned_part() {
     }
 }
 
+/// A midsurface of a plate in a part moved and turned in the assembly, with the part active (the
+/// moves captured or not): the pair of faces it finds itself, or the pair picked where the plate
+/// is shown, gives the one sheet half way through the 40 x 30 x 2 plate, as the plate left where
+/// it was does. The faces the command found were taken into the part's frame a second time, and
+/// the picked ones not at all, so both were refused ("no face of the body at").
+#[test]
+fn a_midsurface_of_a_moved_and_turned_part_finds_its_faces() {
+    let plate = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 2, "body_name": "Plate"}));
+    };
+    for captured in [true, false] {
+        for picked in [false, true] {
+            let (mut s, frame) = turned_part(plate, true, (Active::Part, captured));
+            let mut p = json!({"body": "Plate", "max_thickness": "5 mm"});
+            if picked {
+                p["pairs"] = json!([[shown(&frame, 20.0, 15.0, 2.0), shown(&frame, 20.0, 15.0, 0.0)]]);
+            }
+            run(&mut s, "surface.midsurface", p);
+            let made: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).filter(|n| n != "Plate").collect();
+            let [sheet] = made.as_slice() else { panic!("captured {captured}, picked {picked}: {made:?}") };
+            let (lo, hi) = own_bounds(&s, sheet);
+            assert!(
+                near(lo, Vec3::new(0.0, 0.0, 1.0)) && near(hi, Vec3::new(40.0, 30.0, 1.0)),
+                "captured {captured}, picked {picked}: {lo:?} {hi:?}"
+            );
+        }
+    }
+}
+
 /// A nut's mounting hole on a sheet in a part moved and turned, with the part or the root active,
 /// with and without `direction`: it cuts what the same hole cuts in the part left where it was.
 #[test]
