@@ -637,6 +637,10 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut blend_level = app.ui.blend_curve_continuity;
     let dim_orientation = app.tool.as_ref().filter(|t| crate::dim_view::supports_orientation(app, t)).map(|t| t.dimension_orientation);
     let mut chosen_dim_orientation = None;
+    // Automatic placement of new dimension values (#29994): the first row under More, with or
+    // without the Dimension tool, so it never moves and can be set before the tool starts.
+    let dim_auto = crate::dim_view::auto_place(app);
+    let mut dim_auto_clicked = false;
     // Project to Surface's direction (#6994): along this sketch's normal or along that of the
     // sketch each curve is drawn in. A mode of the tool, kept for the next time it runs.
     let surface_along = app.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface").map(|_| crate::sketch_tools::surface_along_curves());
@@ -823,11 +827,27 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         if let Some((choice, _)) = orientation_row {
             chosen_dim_orientation = choice;
         }
-        crate::dim_view::set_palette_orientation_rect(orientation_row.map(|(_, area)| area));
+        let dim_controls = orientation_row.map(|(_, area)| area);
+        let mut auto_row = None;
         construction =
             crate::ui_kit::checkbox_row(ui, "construction_mode", tr!("ui.palette_construction_mode"), row_types.get(1).copied().unwrap_or(false));
+        let fold_top = ui.next_widget_position().y;
+        let mut content_top = None;
         crate::ui_kit::section(ui, "more", more, false, |ui| {
             // Keep the normal palette height and canvas click area unchanged.
+            let top = ui.next_widget_position().y;
+            content_top = Some(top);
+            dim_auto_clicked = crate::ui_kit::checkbox_row_with_help(
+                ui,
+                "dimension_auto_place",
+                tr!("ui.palette_dimension_auto_place"),
+                dim_auto,
+                tr!("ui.palette_dimension_auto_place_tip"),
+            );
+            // A click on it leaves a value being typed open, as the orientation row does.
+            // only its visible part: the palette scrolls, and a row scrolled out of view must not
+            // take canvas clicks below a short palette (#29994 review)
+            auto_row = Some(egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom()).intersect(ui.clip_rect()));
             toggle_selected_only =
                 crate::ui_kit::checkbox_row(ui, "constraint_glyphs_selected_only", tr!("ui.palette_constraint_glyphs_selected_only"), selected_only);
             picks_inside_clicked = crate::ui_kit::checkbox_row_with_help(
@@ -864,6 +884,16 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
         });
         section_alias("sketch_palette:options_fold", more);
+        // More's own header, folded or open: the click that opens it leaves a value being typed
+        // open too, so Automatic placement under it is reached with the value kept (#29994
+        // review). Its width is the palette's rows' (`min_rect`), not the window's, and only its
+        // visible part counts: a header scrolled below a short palette takes no canvas click.
+        // A part wholly out of view is no rect at all, so it adds nothing to the union.
+        let fold_bottom = content_top.unwrap_or_else(|| ui.min_rect().bottom());
+        let fold = egui::Rect::from_x_y_ranges(ui.min_rect().x_range(), fold_top..=fold_bottom).intersect(ui.clip_rect());
+        crate::dim_view::set_palette_orientation_rect(
+            [dim_controls, auto_row, Some(fold)].into_iter().flatten().filter(|r| r.is_positive()).reduce(|a, b| a.union(b)),
+        );
     };
     let mut draw_footer = |ui: &mut egui::Ui| {
         // A detected pen gets a way out of the tool without a keyboard. Mouse-only sessions
@@ -993,6 +1023,10 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         }
         app.ui.spline_degree = degree_text;
+    }
+    if dim_auto_clicked {
+        crate::dim_view::set_auto_place(!dim_auto);
+        crate::dim_view::restore_edit_focus(&ctx);
     }
     if let Some(choice) = chosen_dim_orientation {
         crate::dim_view::set_dimension_orientation(app, choice);

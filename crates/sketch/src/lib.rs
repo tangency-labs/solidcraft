@@ -92,6 +92,7 @@ pub use dims::LinearAxis;
 pub use dims::chain_centres;
 pub use dims::circles_axis;
 pub use dims::clear_start;
+pub use dims::decode_text;
 pub use dims::default_text;
 pub use dims::default_text_offset;
 pub use dims::dim_frame;

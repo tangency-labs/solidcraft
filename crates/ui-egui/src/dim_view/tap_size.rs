@@ -93,7 +93,7 @@ fn open(app: &mut SolveApp, size: Size, at: Vec2, screen: Pos2) -> bool {
     if let Some(id) = size.existing {
         return open_drawn_editor(
             app,
-            Drawn { id, param: size.param, driven: None, text: Rect::from_center_size(screen, vec2(1.0, 1.0)), segs: vec![], at },
+            Drawn { id, param: size.param, driven: None, text: Rect::from_center_size(screen, vec2(1.0, 1.0)), segs: vec![], extension_segs: 0, at },
             true,
         );
     }

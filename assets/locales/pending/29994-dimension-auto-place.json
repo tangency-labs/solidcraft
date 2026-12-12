@@ -1,0 +1,47 @@
+{
+  "en": {
+    "prefs.dimension_auto_place": "Automatic dimension placement",
+    "ui.palette_dimension_auto_place": "Automatic placement",
+    "ui.palette_dimension_auto_place_tip": "Place each new dimension where it reads best: its line above, below or inside what it measures, clear of other values and lines, on the side of the pointer. Drag a value to move it afterwards. To start with this on, turn on Preferences › Sketch › Automatic dimension placement."
+  },
+  "de": {
+    "prefs.dimension_auto_place": "Bemaßungen automatisch platzieren",
+    "ui.palette_dimension_auto_place": "Automatisch platzieren",
+    "ui.palette_dimension_auto_place_tip": "Jede neue Bemaßung dort platzieren, wo sie am besten lesbar ist: ihre Maßlinie über, unter oder in dem Gemessenen, frei von anderen Werten und Linien, auf der Seite des Zeigers. Einen Wert danach durch Ziehen verschieben. Um damit eingeschaltet zu beginnen: Einstellungen › Skizze › Bemaßungen automatisch platzieren."
+  },
+  "pl": {
+    "prefs.dimension_auto_place": "Automatyczne rozmieszczanie wymiarów",
+    "ui.palette_dimension_auto_place": "Automatyczne rozmieszczanie",
+    "ui.palette_dimension_auto_place_tip": "Każdy nowy wymiar trafia tam, gdzie jest najczytelniejszy: jego linia nad, pod lub wewnątrz mierzonego elementu, z dala od innych wartości i linii, po stronie wskaźnika. Wartość można potem przeciągnąć. Aby opcja była włączona od startu, włącz Preferencje › Szkic › Automatyczne rozmieszczanie wymiarów."
+  },
+  "ar": {
+    "prefs.dimension_auto_place": "وضع الأبعاد تلقائيًا",
+    "ui.palette_dimension_auto_place": "وضع تلقائي",
+    "ui.palette_dimension_auto_place_tip": "ضع كل بُعد جديد حيث يُقرأ بأفضل شكل: خط البُعد فوق ما يقيسه أو تحته أو داخله، بعيدًا عن القيم والخطوط الأخرى، في جهة المؤشر. اسحب القيمة لتحريكها بعد ذلك. لتبدأ وهذا الخيار مفعّل، فعّل التفضيلات › رسم › وضع الأبعاد تلقائيًا."
+  },
+  "he": {
+    "prefs.dimension_auto_place": "מיקום מידות אוטומטי",
+    "ui.palette_dimension_auto_place": "מיקום אוטומטי",
+    "ui.palette_dimension_auto_place_tip": "כל מידה חדשה ממוקמת היכן שהיא קריאה ביותר: קו המידה מעל, מתחת או בתוך מה שהיא מודדת, הרחק מערכים וקווים אחרים, בצד של המצביע. גררו ערך כדי להזיז אותו אחר כך. כדי להתחיל כשזה מופעל, הפעילו העדפות › סקיצה › מיקום מידות אוטומטי."
+  },
+  "ja": {
+    "prefs.dimension_auto_place": "寸法の自動配置",
+    "ui.palette_dimension_auto_place": "自動配置",
+    "ui.palette_dimension_auto_place_tip": "新しい寸法を最も読みやすい位置に置きます。寸法線は測定対象の上、下、または内側に、ほかの値や線から離して、ポインターの側に置かれます。あとから値をドラッグして移動できます。最初からオンにするには、環境設定 › スケッチ › 寸法の自動配置 をオンにします。"
+  },
+  "vi": {
+    "prefs.dimension_auto_place": "Tự động đặt kích thước",
+    "ui.palette_dimension_auto_place": "Tự động đặt",
+    "ui.palette_dimension_auto_place_tip": "Đặt mỗi kích thước mới ở chỗ dễ đọc nhất: đường kích thước ở trên, ở dưới hoặc bên trong đối tượng được đo, tránh các giá trị và đường khác, về phía con trỏ. Kéo một giá trị để di chuyển nó sau đó. Để bắt đầu với tùy chọn này đã bật, hãy bật Tùy chọn cài đặt › Phác thảo › Tự động đặt kích thước."
+  },
+  "zh": {
+    "prefs.dimension_auto_place": "自动放置尺寸",
+    "ui.palette_dimension_auto_place": "自动放置",
+    "ui.palette_dimension_auto_place_tip": "将每个新尺寸放在最易读的位置：尺寸线位于所测对象的上方、下方或内部，避开其他数值和线条，并位于指针一侧。之后可拖动数值来移动它。若要默认开启，请打开 首选项 › 草图 › 自动放置尺寸。"
+  },
+  "ko": {
+    "prefs.dimension_auto_place": "치수 자동 배치",
+    "ui.palette_dimension_auto_place": "자동 배치",
+    "ui.palette_dimension_auto_place_tip": "새 치수를 가장 읽기 쉬운 위치에 놓습니다. 치수선은 측정 대상의 위, 아래 또는 안쪽에, 다른 값과 선을 피해, 포인터 쪽에 놓입니다. 나중에 값을 끌어서 옮길 수 있습니다. 처음부터 켜 두려면 환경 설정 › 스케치 › 치수 자동 배치를 켜십시오."
+  }
+}
