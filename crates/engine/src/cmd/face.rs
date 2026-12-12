@@ -581,17 +581,11 @@ pub(super) fn sketch_of_face(s: &mut Session, point: Vec3, cmd: &str, face_body:
     let placement = doc.model_body_offset(picked).map(|offset| mat_mul(&placement, offset)).unwrap_or(placement);
     let world_inside = apply_point(&placement, inside);
     let world_body = doc.world_body_name(&state, &body, component, &path);
-    drop(doc);
-    // The sketch is made where the design has the face, never where an exploded view shows it
-    // (#31065), so the point inside the profile is found there too.
-    let design = s.design_document();
-    let placement = EmbossFace::component_frame(&design, component, &path)?;
-    let placement = design.model_body_offset(picked).map(|offset| mat_mul(&placement, offset)).unwrap_or(placement);
-    let author_path = s.active_occurrence_path.clone().unwrap_or_else(|| design.first_path(s.active_component));
-    let author = EmbossFace::component_frame(&design, s.active_component, &author_path)?;
+    let author_path = s.active_occurrence_path.clone().unwrap_or_else(|| doc.first_path(s.active_component));
+    let author = EmbossFace::component_frame(&doc, s.active_component, &author_path)?;
     let author_inverse = mat_inverse(&author).ok_or_else(|| bad(cmd, "invalid face profile author frame"))?;
-    let author_inside = apply_point(&author_inverse, apply_point(&placement, inside));
-    drop(design);
+    let author_inside = apply_point(&author_inverse, world_inside);
+    drop(doc);
     // The face's boundary is the profile: it stays profile geometry, even when the design
     // projects references as construction. As construction it would leave the sketch with no
     // profile at all, and the feature that uses the face would have nothing to build.

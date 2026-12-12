@@ -355,11 +355,11 @@ fn face_extrude_of_a_split_face_in_another_component_refuses_an_uncaptured_sourc
     assert_eq!(s.pending_moves, pending);
 }
 
-/// The same split face, its component placed 30 mm out by an exploded view alone: the view's
-/// placement is display only, so the extrude is not refused, it lands where the design has the
-/// face, and the source stays where it is (#31065).
+/// The same split face, its component placed 30 mm out by an exploded view alone: the extrude
+/// is refused because the view shows the face elsewhere than the design has it, which hiding the
+/// view clears, not because of a position to capture, which Capture Position cannot (#31065).
 #[test]
-fn face_extrude_of_a_split_face_an_exploded_view_moves_is_not_refused() {
+fn a_face_extrude_on_an_exploded_part_is_refused() {
     let mut s = Session::default();
     let component = run(&mut s, "component.create", json!({"name":"Source","grounded":false}));
     let occurrence = component["occurrence"].as_u64().unwrap();
@@ -372,15 +372,16 @@ fn face_extrude_of_a_split_face_an_exploded_view_moves_is_not_refused() {
     run(&mut s, "component.activate", json!({"component":0}));
     run(&mut s, "explode.create", json!({"name":"Out","moves":[{"occurrence":occurrence,"translate":[30,0,0]}]}));
     run(&mut s, "explode.show", json!({"view":"Out"}));
-    let placed = s.doc.occurrences.clone();
-    let r = run(&mut s, "solid.extrude", json!({"face":[64,5,20],"distance":5,"operation":"new"}));
-    assert_eq!(s.doc.occurrences, placed, "the source keeps its placement: {r}");
+    let name = s.doc.occurrences.iter().find(|o| o.id == occurrence).map(|o| o.name.clone()).unwrap_or_default();
+    let before = s.doc.to_json();
+    let pending = s.pending_moves.clone();
+    let error = s.execute("solid.extrude", &json!({"face":[64,5,20],"distance":5,"operation":"new"})).unwrap_err().to_string();
+    assert!(error.contains(&format!("`{name}` is shown in the exploded view `Out`: show it assembled (explode.show with no view) first")), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(s.pending_moves, pending);
     run(&mut s, "explode.show", json!({"view":null}));
-    let made = r["created_bodies"][0].as_str().unwrap_or_default().to_string();
-    let bbox = run(&mut s, "inspect.measure", json!({"bodies":[made]}))["bodies"][0]["bbox"].clone();
-    let (min, max) = (&bbox["min"], &bbox["max"]);
-    let near = |v: &Value, want: f64| v.as_f64().is_some_and(|x| (x - want).abs() < 1e-6);
-    assert!(near(&min[0], 28.0) && near(&max[0], 40.0) && near(&min[2], 20.0) && near(&max[2], 25.0), "on the arm where the design has it: {bbox}");
+    let r = run(&mut s, "solid.extrude", json!({"face":[34,5,20],"distance":5,"operation":"new"}));
+    assert!(r["created_bodies"].as_array().is_some_and(|made| made.len() == 1), "assembled, the face extrudes: {r}");
 }
 
 #[test]

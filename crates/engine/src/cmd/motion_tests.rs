@@ -1053,96 +1053,93 @@ fn min_x(s: &mut Session, body: &str) -> f64 {
     run(s, "inspect.measure", json!({"bodies": [body]}))["bodies"][0]["bbox"]["min"][0].as_f64().unwrap_or(f64::NAN)
 }
 
-/// A sketch on a face of a part an exploded view shows apart attaches to the face where the design
-/// has it, and leaves the part there: the view's placements are display only, so hiding the view,
-/// saving and reopening all have B back at x 20 (#31065).
+fn occurrence_name(s: &Session, component: &str) -> String {
+    let id = occ(s, component);
+    s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default()
+}
+
+/// Runs `command` and expects the exploded view's refusal naming occurrence `of`, with the
+/// design and what is shown left as they were.
+fn refused_as_exploded(s: &mut Session, command: &str, params: Value, of: &str) {
+    let (doc, pending) = (s.doc.to_json(), s.pending_moves.clone());
+    let error = s.execute(command, &params).err().map(|e| e.to_string()).unwrap_or_default();
+    let want = format!("`{}` is shown in the exploded view `Spread`: show it assembled (explode.show with no view) first", occurrence_name(s, of));
+    assert!(error.contains(&want), "{command} {params}: {error}");
+    assert_eq!(s.doc.to_json(), doc, "{command}: the design is unchanged");
+    assert_eq!(s.pending_moves, pending, "{command}: still shown as it was");
+}
+
+/// A sketch on a face of a part an exploded view shows apart is refused, as Pattern and Mirror
+/// refuse such a part: the view's placement is never written into the design, so hiding the view,
+/// saving and reopening all have B back at x 20, and the same face can be sketched on then
+/// (#31065).
 #[test]
-fn a_sketch_on_a_face_an_exploded_view_moves_leaves_the_part_in_place() {
+fn a_sketch_on_a_face_an_exploded_view_moves_is_refused_and_moves_nothing() {
     let mut s = spread_pair();
-    let before = s.doc.occurrences.clone();
-    let sketch = run(&mut s, "sketch.create", json!({"plane": {"face": [50, 10, 10]}}))["sketch"].as_u64().unwrap_or(0);
-    run(&mut s, "sketch.finish", json!({}));
-    assert_eq!(s.doc.occurrences, before, "the design keeps every placement");
-    assert!(super::shows_exploded_view(&s), "the view is still shown");
-    let origin = s.model.state().sketch(sketch).map(|r| r.plane.origin.x).unwrap_or(f64::NAN);
-    assert!((origin - 40.0).abs() < 1e-6, "on B's outer face where the design has it: {origin}");
-    let path = std::env::temp_dir().join(format!("explode-sketch-{}.solidcraft", std::process::id()));
-    run(&mut s, "file.save", json!({"path": path}));
+    for plane in [json!({"face": [50, 10, 10]}), json!({"face": [50, 10, 10], "fixed": true})] {
+        refused_as_exploded(&mut s, "sketch.create", json!({"plane": plane}), "B");
+    }
+    refused_as_exploded(&mut s, "sketch.create", json!({"plane": {"face": [50, 10, 10]}, "activate_part": true}), "B");
     run(&mut s, "explode.show", json!({"view": null}));
     assert!(min_x(&mut s, "A1").abs() < 1e-6);
     assert!((min_x(&mut s, "B1") - 20.0).abs() < 1e-6, "B back with A: {}", min_x(&mut s, "B1"));
-    assert!(!s.moved_uncaptured());
+    let sketch = run(&mut s, "sketch.create", json!({"plane": {"face": [40, 10, 10]}}))["sketch"].as_u64().unwrap_or(0);
+    run(&mut s, "sketch.finish", json!({}));
+    let origin = s.model.state().sketch(sketch).map(|r| r.plane.origin.x).unwrap_or(f64::NAN);
+    assert!((origin - 40.0).abs() < 1e-6, "on B's outer face once assembled: {origin}");
+    let path = std::env::temp_dir().join(format!("explode-sketch-{}.solidcraft", std::process::id()));
+    run(&mut s, "file.save", json!({"path": path}));
     let mut reopened = Session::default();
     run(&mut reopened, "doc.open", json!({"path": path}));
     let _ = std::fs::remove_file(&path);
     assert!((min_x(&mut reopened, "B1") - 20.0).abs() < 1e-6, "saved with B in place: {}", min_x(&mut reopened, "B1"));
 }
 
-/// Where the sketch is authored does not matter: a sketch in A (another component active), or in
-/// B (Sketch on a face activates its part), on B's face as an exploded view shows it, is on B's
-/// face where the design has it once the view is hidden, and A and B stay where they are. A sketch
-/// in a third component froze the view's shift between the two (#31065).
+/// The component the sketch would be made in counts too: with A active, which the view moves, a
+/// face of B or of a part the view leaves alone is refused; with the root active, a face of a part
+/// the view leaves alone is taken as without a view (#31065).
 #[test]
-fn a_sketch_on_an_exploded_face_stays_on_it_whoever_authors_it() {
-    let plane_x = |s: &Session, sketch: u64| s.model.state().sketch(sketch).map(|r| r.plane.origin.x).unwrap_or(f64::NAN);
-    for (active, activate_part, view) in [
-        ("A", false, json!({"name": "Spread"})),
-        ("A", false, json!({"name": "Only B", "moves": [{"occurrence": "B", "translate": [10, 0, 0]}]})),
-        ("root", true, json!({"name": "Spread"})),
-    ] {
-        let mut s = spread_pair();
-        let name = view["name"].as_str().unwrap_or_default().to_string();
-        if name != "Spread" {
-            run(&mut s, "explode.create", view);
-            run(&mut s, "explode.show", json!({"view": name}));
-        }
-        run(&mut s, "component.activate", json!({"component": active}));
-        let before = s.doc.occurrences.clone();
-        let sketch =
-            run(&mut s, "sketch.create", json!({"plane": {"face": [50, 10, 10]}, "activate_part": activate_part}))["sketch"].as_u64().unwrap_or(0);
-        run(&mut s, "sketch.finish", json!({}));
-        assert_eq!(s.doc.occurrences, before, "{active} {name}: the design keeps every placement");
-        run(&mut s, "explode.show", json!({"view": null}));
-        assert!(min_x(&mut s, "A1").abs() < 1e-6, "{active} {name}");
-        assert!((min_x(&mut s, "B1") - 20.0).abs() < 1e-6, "{active} {name}: B back: {}", min_x(&mut s, "B1"));
-        let world = s.world_state().ok().and_then(|w| w.sketch(sketch).map(|r| r.plane.origin.x)).unwrap_or(f64::NAN);
-        assert!((world - 40.0).abs() < 1e-6, "{active} {name}: on B's outer face at x 40, not {world} (plane {})", plane_x(&s, sketch));
-    }
-}
-
-/// The origin of construction plane `feature` as the design has it.
-fn plane_origin(s: &Session, feature: &Value) -> Option<Vec3> {
-    let feature = feature.as_u64()?;
-    s.model.state().construct.iter().find(|c| c.feature == feature).and_then(|c| match &c.geom {
-        solidcraft_doc::construct::ConstructGeom::Plane(plane) => Some(plane.origin),
-        _ => None,
-    })
-}
-
-/// An offset plane and a fixed sketch plane on B's face as shown leave B in place and are where
-/// the design has the face, while a move of B's own that is not captured yet is still captured
-/// with the attachment, as without a view (#31065).
-#[test]
-fn a_face_attachment_captures_a_parts_own_move_but_never_an_exploded_views() {
+fn a_face_pick_with_an_exploded_author_is_refused() {
     let mut s = spread_pair();
-    let off = run(&mut s, "construct.plane.offset", json!({"base": {"face": [50, 10, 10]}, "offset": 2, "name": "Off"}))["feature"].clone();
-    run(&mut s, "explode.show", json!({"view": null}));
-    assert!((min_x(&mut s, "B1") - 20.0).abs() < 1e-6, "B back with A: {}", min_x(&mut s, "B1"));
-    // Centred on B's outer face where the design has it, 2 mm out.
-    let origin = plane_origin(&s, &off);
-    assert!(origin.is_some_and(|o| (o - Vec3::new(42.0, 10.0, 10.0)).len() < 1e-6), "{origin:?}");
+    run(&mut s, "component.activate", json!({"component": "A"}));
+    refused_as_exploded(&mut s, "sketch.create", json!({"plane": {"face": [50, 10, 10]}}), "B");
 
-    // A fixed plane picked on B's face as shown is placed where the design has the face.
     let mut s = spread_pair();
-    let sketch = run(&mut s, "sketch.create", json!({"plane": {"face": [50, 10, 10], "fixed": true}}))["sketch"].as_u64().unwrap_or(0);
+    run(&mut s, "explode.create", json!({"name": "Only A", "moves": [{"occurrence": "A", "translate": [-10, 0, 0]}]}));
+    run(&mut s, "explode.show", json!({"view": "Only A"}));
+    run(&mut s, "component.activate", json!({"component": "A"}));
+    let (doc, pending) = (s.doc.to_json(), s.pending_moves.clone());
+    let error = s.execute("sketch.create", &json!({"plane": {"face": [40, 10, 10]}})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(error.contains(&format!("`{}` is shown in the exploded view `Only A`", occurrence_name(&s, "A"))), "{error}");
+    assert_eq!((s.doc.to_json(), &s.pending_moves), (doc, &pending));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let before = s.doc.occurrences.clone();
+    run(&mut s, "sketch.create", json!({"plane": {"face": [40, 10, 10]}}));
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "explode.show", json!({"view": null}));
-    let origin = s.model.state().sketch(sketch).map(|r| r.plane.origin.x).unwrap_or(f64::NAN);
-    assert!((min_x(&mut s, "B1") - 20.0).abs() < 1e-6 && (origin - 40.0).abs() < 1e-6, "fixed plane at x {origin}");
+    assert_eq!(s.doc.occurrences, before, "a face the view leaves alone is taken, nothing captured");
+}
 
+/// Every command that attaches to a picked face goes the same way: an Offset Plane through a
+/// point of B, with B shown apart, is refused (#31065).
+#[test]
+fn an_offset_plane_on_an_exploded_part_is_refused() {
+    let mut s = spread_pair();
+    refused_as_exploded(
+        &mut s,
+        "construct.plane.offset",
+        json!({"base": {"face": [50, 10, 10]}, "through": {"vertex": [30, 0, 0]}, "name": "Through"}),
+        "B",
+    );
+    refused_as_exploded(&mut s, "construct.plane.offset", json!({"base": {"face": [50, 10, 10]}, "offset": 2, "name": "Off"}), "B");
+}
+
+/// A move of B's own that is not captured yet is still captured with the attachment, as without
+/// a view: a move made while the view is shown replaces the view's placement of B, so B is no
+/// longer where the view alone shows it (B is at y 5, x 20..40) (#31065).
+#[test]
+fn a_face_attachment_still_captures_a_parts_own_move() {
     let mut s = spread_pair();
     let b = occ(&s, "B");
-    // A move while the view is shown replaces the view's placement of B (B is at y 5, x 20..40).
     run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [0, 5, 0], "capture": false}));
     run(&mut s, "sketch.create", json!({"plane": {"face": [40, 15, 10]}}));
     run(&mut s, "sketch.finish", json!({}));
@@ -1150,115 +1147,6 @@ fn a_face_attachment_captures_a_parts_own_move_but_never_an_exploded_views() {
     let min_y = run(&mut s, "inspect.measure", json!({"bodies": ["B1"]}))["bodies"][0]["bbox"]["min"][1].as_f64().unwrap_or(f64::NAN);
     assert!((min_y - 5.0).abs() < 1e-6, "B's own move is captured: y {min_y}");
     assert!(!s.moved_uncaptured());
-}
-
-/// An Offset Plane through a point: the point picked on B as the view shows it is taken on B
-/// where the design has it, as the face is. The view moves B by more than half its size, so the
-/// nearest corner of B in the design to the shown pick is the wrong one (#31065).
-#[test]
-fn an_offset_plane_through_a_point_on_an_exploded_part_goes_through_that_point() {
-    let mut s = spread_pair();
-    run(&mut s, "explode.create", json!({"name": "Far", "moves": [{"occurrence": "B", "translate": [16, 0, 0]}]}));
-    run(&mut s, "explode.show", json!({"view": "Far"}));
-    // B is shown at x 36..56: its outer face at x 56, its inner bottom corner at (36, 0, 0).
-    let plane = run(&mut s, "construct.plane.offset", json!({"base": {"face": [56, 10, 10]}, "through": {"vertex": [36, 0, 0]}, "name": "Through"}))
-        ["feature"]
-        .clone();
-    run(&mut s, "explode.show", json!({"view": null}));
-    assert!((min_x(&mut s, "B1") - 20.0).abs() < 1e-6, "B back with A: {}", min_x(&mut s, "B1"));
-    let x = plane_origin(&s, &plane).map(|o| o.x).unwrap_or(f64::NAN);
-    assert!((x - 20.0).abs() < 1e-6, "through B's inner face (x 20), not {x}");
-}
-
-/// The other commands that attach to a picked face, each with the view "Spread" shown (B at
-/// x 30..50, its outer face shown at x 50, in the design at x 40): B stays where the design has
-/// it, and what the command made is placed against B's face there (#31065).
-#[test]
-fn every_kind_of_face_pick_leaves_an_exploded_part_in_place() {
-    let near = |v: f64, want: f64| (v - want).abs() < 1e-6;
-    let bbox = |s: &mut Session, body: &str| -> (f64, f64) {
-        let b = run(s, "inspect.measure", json!({"bodies": [body]}))["bodies"][0]["bbox"].clone();
-        (b["min"][0].as_f64().unwrap_or(f64::NAN), b["max"][0].as_f64().unwrap_or(f64::NAN))
-    };
-    let hide_and_check_b = |s: &mut Session, what: &str| {
-        run(s, "explode.show", json!({"view": null}));
-        assert!(near(min_x(s, "B1"), 20.0), "{what}: B back with A: {}", min_x(s, "B1"));
-    };
-
-    // Redefine Sketch Plane onto B's face.
-    let mut s = spread_pair();
-    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap_or(0);
-    run(&mut s, "sketch.line", json!({"points": [[0, 0], [5, 0]]}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "sketch.redefine", json!({"sketch": sketch, "plane": {"face": [50, 10, 10]}}));
-    hide_and_check_b(&mut s, "redefine");
-    let x = s.model.state().sketch(sketch).map(|r| r.plane.origin.x).unwrap_or(f64::NAN);
-    assert!(near(x, 40.0), "redefine: on B's face at x 40, not {x}");
-
-    // Plane at Angle, turned 0 degrees about an axis on B's face: B's face plane.
-    let mut s = spread_pair();
-    let plane = run(
-        &mut s,
-        "construct.plane.at_angle",
-        json!({"base": {"face": [50, 10, 10]}, "axis": {"origin": [40, 0, 20], "dir": [0, 1, 0]}, "angle": 0, "name": "Turned"}),
-    )["feature"]
-        .clone();
-    hide_and_check_b(&mut s, "plane at angle");
-    let x = plane_origin(&s, &plane).map(|o| o.x).unwrap_or(f64::NAN);
-    assert!(near(x, 40.0), "plane at angle: through B's face at x 40, not {x}");
-
-    // Mirror of a body of the design across B's face as shown: R at x -40..-20 mirrors to
-    // x 100..120 about B's face where the design has it (x 40).
-    let mut s = spread_pair();
-    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [-40, 0, 0], "body_name": "R"}));
-    run(&mut s, "explode.show", json!({"view": "Spread"}));
-    let r = run(&mut s, "solid.mirror", json!({"bodies": ["R"], "plane": {"face": [50, 10, 10]}}));
-    hide_and_check_b(&mut s, "mirror");
-    let made = r["created_bodies"][0].as_str().unwrap_or_default().to_string();
-    let (lo, hi) = bbox(&mut s, &made);
-    assert!(near(lo, 100.0) && near(hi, 120.0), "mirror: {made} at x {lo}..{hi}: {r}");
-
-    // Face Extrude from B's face (its face profile), 5 mm out, with the root and with B active.
-    for active in ["root", "B"] {
-        let mut s = spread_pair();
-        run(&mut s, "component.activate", json!({"component": active}));
-        let r = run(&mut s, "solid.extrude", json!({"face": [50, 10, 10], "distance": 5, "operation": "new"}));
-        run(&mut s, "component.activate", json!({"component": "root"}));
-        hide_and_check_b(&mut s, "face extrude");
-        let made = r["created_bodies"][0].as_str().unwrap_or_default().to_string();
-        let (lo, hi) = bbox(&mut s, &made);
-        assert!(near(lo, 40.0) && near(hi, 45.0), "face extrude, {active} active: {made} at x {lo}..{hi}: {r}");
-    }
-
-    // Frame End Cap on the open end of a member in a component the view moves.
-    let mut s = Session::default();
-    run(&mut s, "component.create", json!({"name": "F", "activate": true}));
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Line"}));
-    run(&mut s, "sketch.line", json!({"points": [[0, 0], [300, 0]]}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(
-        &mut s,
-        "frame.member",
-        json!({"sketch": "Line", "profile": {"kind": "rect_tube", "width": 40, "height": 40, "wall": 3}, "body_name": "Rail"}),
-    );
-    run(&mut s, "component.activate", json!({"component": "root"}));
-    run(&mut s, "component.create", json!({"name": "G", "activate": true}));
-    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 100, 0], "body_name": "G1"}));
-    run(&mut s, "component.activate", json!({"component": "root"}));
-    run(&mut s, "explode.create", json!({"name": "Up", "moves": [{"occurrence": "F", "translate": [0, 0, 100]}]}));
-    run(&mut s, "explode.show", json!({"view": "Up"}));
-    let placed = s.doc.occurrences.clone();
-    // The rail's open end at x 300, shown 100 mm up.
-    let end = s.model.state().body("Rail").and_then(|b| {
-        (0..b.body.face_count()).find(|i| b.body.planar_face(*i).is_some_and(|pl| pl.normal().x > 0.999 && (pl.origin.x - 300.0).abs() < 1e-6))
-    });
-    let r = run(&mut s, "frame.end_cap", json!({"faces": [{"face": [300, 18.5, 100], "body": "Rail", "index": end}], "thickness": 6}));
-    assert_eq!(s.doc.occurrences, placed, "end cap: F keeps its placement: {r}");
-    run(&mut s, "explode.show", json!({"view": null}));
-    let made = r["created_bodies"][0].as_str().unwrap_or_default().to_string();
-    let b = run(&mut s, "inspect.measure", json!({"bodies": [made]}))["bodies"][0]["bbox"].clone();
-    let z = (b["min"][2].as_f64().unwrap_or(f64::NAN), b["max"][2].as_f64().unwrap_or(f64::NAN));
-    assert!(near(z.0, -20.0) && near(z.1, 20.0), "end cap: on the rail's end where the design has it: {b}");
 }
 
 /// An exploded view of every one of 100,000 placements is shown, and each refresh keeps its moves
