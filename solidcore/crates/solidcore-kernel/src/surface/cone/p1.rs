@@ -139,6 +139,7 @@ use crate::error::{
     ignore_status, ignored, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER,
 };
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::certified::next_up;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p1::line_closest_point;
@@ -148,7 +149,9 @@ use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
-use crate::math::{max3, BIG_DOUBLE, EFF_ZERO, INFINITE_PARAMETER, PI, UNDEF_DOUBLE};
+use crate::math::{
+    max3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT, INFINITE_PARAMETER, PI, UNDEF_DOUBLE,
+};
 use crate::nurbs::b_spline_surface::p2::EditNotify;
 use crate::nurbs::b_spline_surface::{
     BSplineSurfaceForm, IsoCurveOptions, LocationType, SurfParamType,
@@ -812,8 +815,9 @@ impl Cone {
     /// TopRadius, StartAngle, EndAngle, Height, bSwapUV, bInsideOut,
     /// bMakeNurbGenCurve)`), without NURB. The semi-angle is
     /// `atan2(top - bot, height)` in degrees (`0` when the radii agree within
-    /// `SM_EFF_ZERO`); the generator line runs from `origin + bot_radius X` over the
-    /// heights `[0, height]`.
+    /// `SM_EFF_ZERO`), stepped up by a few ulps where a top radius of zero would
+    /// otherwise come out below zero (tangency-labs/solidcore#3689); the generator line
+    /// runs from `origin + bot_radius X` over the heights `[0, height]`.
     #[must_use]
     pub fn new_bounded(
         origin: Point3,
@@ -849,6 +853,36 @@ impl Cone {
         let radius_diff = top_radius - bot_radius;
         if radius_diff.abs() > EFF_ZERO {
             cone.semi_angle_deg = det::atan2(radius_diff, height) * 180.0 / PI;
+            // Not upstream (tangency-labs/solidcore#3689): the radius at the top is
+            // `bot + tan(semi-angle) height` (`Self::radius`), the semi-angle kept in
+            // degrees, so it carries the angle's rounding times `height / cos^2`. A top on
+            // the axis of a nearly flat cone came out below zero (-6.9e-12 for a radius of
+            // 100 falling over 0.1), past the cone check's `-EFF_ZERO` (`Bad Cone Radius`).
+            // The semi-angle is stepped up to the next doubles, each widening the top,
+            // until the radius there is not negative: the nearest representable angle
+            // whose cone does not pass its apex. The bottom radius is `bot` exactly, and a
+            // top radius above zero has nothing to step for. A few steps cover the
+            // rounding of `atan2`, the degrees and `tan`. The stepped angle is kept only
+            // where its top radius is the requested one within `EFF_ZERO_SQRT (1 + bot)`,
+            // the tolerance within which this module takes two end radii as one
+            // (`Cone::rebuild_step_from_nurb_parameters`, WR-385): on a cone so flat that
+            // one step of the angle moves the top by more (radius 1e6 falling over 1e-6:
+            // one step about 220), no double angle gives the requested top, and the angle
+            // is kept as `atan2` gave it, refused as before.
+            if top_radius >= 0.0 {
+                let rounded = cone.semi_angle_deg;
+                for _ in 0..16 {
+                    if cone.radius(height) >= 0.0 {
+                        break;
+                    }
+                    cone.semi_angle_deg = next_up(cone.semi_angle_deg);
+                }
+                let top = cone.radius(height);
+                let near = top - top_radius <= EFF_ZERO_SQRT * (1.0 + bot_radius.abs());
+                if !(top >= 0.0 && near) {
+                    cone.semi_angle_deg = rounded;
+                }
+            }
         }
 
         // The parameterization of the generator is the height from the origin.
@@ -3411,5 +3445,30 @@ mod tests {
             assert_eq!(typed.is_status_answer(), before.is_status_answer());
             assert_eq!(typed.surface_failure(), Some(&failure));
         }
+    }
+
+    /// tangency-labs/solidcore#3689: `new_bounded` keeps its semi-angle in degrees, and a top
+    /// radius of 0 on a nearly flat cone came out below zero (a radius of 100 falling over
+    /// 0.1: about -7e-12, past the cone check's -1e-12). The top is not below zero now, and
+    /// within the module's end-radius tolerance of 0. Where no double angle gives the
+    /// requested top (a radius of 1e6 falling to 1e-6 over 1e-6, one step of the angle
+    /// moving the top by hundreds), the angle stays as `atan2` gives it.
+    #[test]
+    fn issue_3689_a_top_on_the_axis_is_not_below_zero_and_an_unreachable_top_keeps_its_angle() {
+        let o = Point3::new(0.0, 0.0, 0.0);
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let cone = |bot: f64, top: f64, h: f64| {
+            Cone::new_bounded(o, x, y, bot, top, 0.0, 360.0, h, false, false, false)
+        };
+        for h in [0.1, 1.0] {
+            let top = cone(100.0, 0.0, h).top_radius();
+            assert!(
+                (0.0..=EFF_ZERO_SQRT * 101.0).contains(&top),
+                "height {h}: top radius {top}"
+            );
+        }
+        let steep = cone(1e6, 1e-6, 1e-6);
+        let atan2 = det::atan2(1e-6 - 1e6, 1e-6) * 180.0 / PI;
+        assert_eq!(steep.semi_angle_deg().to_bits(), atan2.to_bits());
     }
 }
