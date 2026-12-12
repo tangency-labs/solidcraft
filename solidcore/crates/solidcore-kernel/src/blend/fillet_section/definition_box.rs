@@ -19,6 +19,7 @@
 //! | [`bern_taylor_over`]                  | `sm_BernTaylorOver`                              |
 //! | [`definition_partials_naive`]         | `sm_DefinitionPartialsNaive`                     |
 //! | [`definition_partials_over_box`]      | `sm_DefinitionPartialsOverBox`                   |
+//! | [`definition_partials_tm`]            | none (the feet's Taylor models, not the fork's)  |
 //!
 //! Deviations:
 //! - **Ownership.** `sm_GnDefFace` points at the definition and its supports; here they
@@ -47,6 +48,7 @@ use super::certificate::{
     knot_cuts, no_part_of_the_box, partials_hull, Enclosure, EndContinuation, NurbsCurve, SpanAt,
 };
 use super::definition::{t2_pow, tv_dot, T2Of, TvOf};
+use super::feet_tm::Ft;
 use super::interval::{cmax, cmin, Ivl};
 use super::series::{Trunc, MAX_S, V3};
 use super::station::{as_b_spline, gn_solve_station, smax, Nurbs, Partials};
@@ -504,7 +506,7 @@ pub fn definition_partials_naive(
     let (s, t) = box_st(d, ua, ub, va, vb)?;
     let mut out: Option<Partials<Ivl>> = None;
     for (part, leader) in leader_parts(d, s)? {
-        let (p, _) = partials_on(k, d, net, kk, part, leader, t, lk, lk)?;
+        let (p, _, _) = partials_on(k, d, net, kk, part, leader, t, lk, lk)?;
         out = Some(match out {
             None => p,
             Some(h) => partials_hull(h, &p, lk),
@@ -514,8 +516,10 @@ pub fn definition_partials_naive(
 }
 
 /// The definition's partials over `s x t` (`s` on the leader's piece `leader`), to total
-/// order `lk` in its `(u, v)`, enclosed, and whether its feet's box crosses a knot line of
-/// a face (where the definition is only as smooth as the face). Its feet's series in s
+/// order `lk` in its `(u, v)`, enclosed, whether its feet's box crosses a knot line of
+/// a face (where the definition is only as smooth as the face), and whether the feet were
+/// enclosed on the faces' pieces the net's piece holds (`on_the_held_pieces`: the
+/// definition there is that of those pieces continued, smooth across the line). Its feet's series in s
 /// over `s` are enclosed by Krawczyk's operator on the faces it rolls on themselves
 /// ([`super::certificate::gn_enclose_over`] piecewise: the feet's box cut at the faces' knot
 /// lines, each part on its own piece, hulled) and the leader's piece, seeded from the
@@ -540,7 +544,7 @@ fn partials_on(
     t: Ivl,
     lk: usize,
     use_lk: usize,
-) -> Result<(Partials<Ivl>, bool)> {
+) -> Result<(Partials<Ivl>, bool, bool)> {
     if lk > MAX_S {
         return Err(SolidError::blend(
             OP,
@@ -575,6 +579,7 @@ fn partials_on(
         *xb = c0 + db * (c1 + db * c2);
     }
     let [n0, n1] = &d.sup_n;
+    let mut held = false;
     let e = match gn_enclose_over_using(
         k,
         [n0, n1],
@@ -597,7 +602,10 @@ fn partials_on(
         // the enclosure not proved over the feet's box (a narrower box may prove it); across a
         // face's knot line below C^2, on the face's piece the net's piece holds (T-4812)
         Ok(None) => match on_the_held_pieces(k, d, net, kk, &piece, &at, lk)? {
-            Some(e) => e,
+            Some(e) => {
+                held = true;
+                e
+            }
             None => {
                 return Err(SolidError::blend(
                     OP,
@@ -708,7 +716,7 @@ fn partials_on(
             );
         }
     }
-    Ok((out, crossed))
+    Ok((out, crossed, held))
 }
 
 /// The feet of the definition's part `at` where [`partials_on`]'s enclosure is not proved
@@ -812,6 +820,154 @@ pub fn definition_partials_over_box(
     out.ok_or_else(|| no_part_of_the_box(OP))
 }
 
+/// The most orders of the definition's Taylor expansion at the feet's middle that
+/// [`definition_partials_tm`] takes: the feet's models hold degree `FEET_TM_N - 1`, so a
+/// power of `(u - um, v - vm)` past that is bounded over the piece into the remainder
+/// anyway.
+const TM_DEPTH: usize = super::feet_tm::FEET_TM_N;
+
+/// The definition's partials `P[a][b]`, `a + b <= lk`, at the feet `(u(t), v(t))` given as
+/// Taylor models (the feet Taylor models' counterpart of [`definition_partials_over_box`],
+/// as [`super::feet_tm::nurbs_partials_tm`] is of a NURBS face's). Each partial is its
+/// Taylor polynomial at `(um, vm)`, the middles of the models' constant terms, from the
+/// definition's partials there (a point enclosure), plus the Lagrange remainder from its
+/// partials of the order `D` over the models' box (the direct enclosure):
+///
+/// ```text
+/// P_ab(um + h, vm + g) = sum over i + j < D of P_(a+i)(b+j)(um, vm) h^i g^j / (i! j!)
+///                      + sum over i + j = D of P_(a+i)(b+j)(xi) h^i g^j / (i! j!)
+/// ```
+///
+/// with `xi` on the segment, so in the box (it holds `(um, vm)` too), `D = min(TM_DEPTH,
+/// L - a - b)` and `L` the highest order enclosed (`lk + TM_DEPTH`, at most `SM_GN_MAXS`).
+/// Taylor's theorem takes the definition `C^D` over the box. It is analytic there (one
+/// polynomial piece of each face and of the leader, and the feet the one root Krawczyk's
+/// operator proves, smooth by the implicit function theorem) where the box's s lies on one
+/// piece of the leader and its feet's box crosses no knot line of a face, or crosses one
+/// and is enclosed on the faces' pieces the net's piece holds (`on_the_held_pieces`: the
+/// part is those pieces continued) with the expansion point inside the net's piece (its
+/// feet on those pieces, off every line). Any other box is refused (`SM_ERR`: the caller
+/// keeps the interval enclosure). `h^i g^j` are models; a model times an enclosed partial
+/// (an interval of numbers, one for each t) encloses the term for every t.
+///
+/// # Errors
+///
+/// `SM_ERR` where an enclosure is not proved, the box is refused (above), or `lk` is past
+/// `SM_GN_MAXS`.
+#[allow(clippy::too_many_arguments)]
+pub fn definition_partials_tm(
+    k: &Kernel,
+    d: &mut GnDefFace<'_>,
+    net: &Nurbs,
+    ku: usize,
+    kv: usize,
+    u: Ft,
+    v: Ft,
+    lk: usize,
+) -> Result<Partials<Ft>> {
+    let refused = || SolidError::blend(OP, BlendFailure::SectionNotProved(SectionProof::Enclosure));
+    if lk > MAX_S {
+        return Err(SolidError::blend(
+            OP,
+            BlendFailure::SectionUnsupported(SectionLimit::OrderPastSeries {
+                order: lk,
+                most: MAX_S,
+            }),
+        ));
+    }
+    let um = u.c.first().map_or(f64::NAN, |c| c.mid());
+    let vm = v.c.first().map_or(f64::NAN, |c| c.mid());
+    let (ur, vr) = (u.range(), v.range());
+    let finite = [um, vm, ur.lo, ur.hi, vr.lo, vr.hi]
+        .iter()
+        .all(|x| x.is_finite());
+    if !finite {
+        return Err(SolidError::blend(
+            OP,
+            BlendFailure::SectionNotProved(SectionProof::BoundFinite),
+        ));
+    }
+    // the box holds the models' ranges and the expansion point
+    let (ua, ub) = (cmin(ur.lo, um), cmax(ur.hi, um));
+    let (va, vb) = (cmin(vr.lo, vm), cmax(vr.hi, vm));
+    let kk = if d.swapped { kv } else { ku };
+    let top = MAX_S.min(lk + TM_DEPTH);
+    let (s, t) = box_st(d, ua, ub, va, vb)?;
+    let parts = leader_parts(d, s)?;
+    let [(part, leader)] = parts.as_slice() else {
+        return Err(refused());
+    };
+    let (wide, crossed, held) = partials_on(k, d, net, kk, *part, *leader, t, top, top)?;
+    let (sm, tm) = box_st(d, um, um, vm, vm)?;
+    // across a support's seam the part is the held pieces continued, smooth over the box;
+    // the expansion point's partials are theirs where it lies inside the net's piece (its
+    // feet are on those pieces there, off every line)
+    if crossed && !(held && inside_the_nets_piece(d, net, kk, sm)) {
+        return Err(refused());
+    }
+    let (mid, crossed_mid, _) = partials_on(k, d, net, kk, sm, *leader, tm, top, top)?;
+    if crossed_mid {
+        return Err(refused());
+    }
+
+    // h^i g^j / (i! j!) as models, i + j <= TM_DEPTH
+    let one = Ft::constant(Ivl::from(1.0));
+    let du = u.add_ivl(Ivl::from(-um));
+    let dv = v.add_ivl(Ivl::from(-vm));
+    let cols = TM_DEPTH + 1;
+    let mut pu = vec![one; cols];
+    let mut pv = vec![one; cols];
+    for i in 1..cols {
+        let inv = Ivl::from(1.0) / Ivl::from(i as f64);
+        if let (Some(&a), Some(&b)) = (pu.get(i - 1), pv.get(i - 1)) {
+            if let Some(x) = pu.get_mut(i) {
+                *x = (a * du).scale(inv);
+            }
+            if let Some(x) = pv.get_mut(i) {
+                *x = (b * dv).scale(inv);
+            }
+        }
+    }
+    let mono = |i: usize, j: usize| -> Ft {
+        match (pu.get(i), pv.get(j)) {
+            (Some(&a), Some(&b)) => a * b,
+            _ => Ft::whole(),
+        }
+    };
+    let zero = Ft::constant(Ivl::from(0.0));
+    let mut out = Partials::<Ft>::with_order(lk);
+    for a in 0..=lk {
+        for b in 0..=(lk - a) {
+            let depth = TM_DEPTH.min(top - a - b);
+            let mut acc = [zero; 3];
+            for i in 0..=depth {
+                for j in 0..=(depth - i) {
+                    let from = if i + j < depth { &mid } else { &wide };
+                    let c = from.at(a + i, b + j);
+                    let m = mono(i, j);
+                    for (x, ci) in acc.iter_mut().zip([c.x, c.y, c.z]) {
+                        *x = *x + m.scale(ci);
+                    }
+                }
+            }
+            let [x, y, z] = acc;
+            out.set(a, b, V3 { x, y, z });
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `s` lies strictly inside the s range of the net's piece `kk`.
+fn inside_the_nets_piece(d: &GnDefFace<'_>, net: &Nurbs, kk: usize, s: Ivl) -> bool {
+    let knots = if d.swapped { &net.v } else { &net.u };
+    let (Some(&k0), Some(&k1)) = (knots.get(kk), knots.get(kk + 1)) else {
+        return false;
+    };
+    let (e0, e1) = (d.a[0] + d.b[0] * k0, d.a[0] + d.b[0] * k1);
+    let (lo, hi) = (cmin(e0, e1), cmax(e0, e1));
+    lo < s.lo && s.hi < hi
+}
+
 /// [`definition_partials_over_box`] on one part `s x t` (`s` on the leader's piece
 /// `leader`).
 #[allow(clippy::too_many_arguments)]
@@ -825,12 +981,12 @@ fn centred_on(
     t: Ivl,
     lk: usize,
 ) -> Result<Partials<Ivl>> {
-    let (wide, crossed) = partials_on(k, d, net, kk, s, leader, t, lk + 1, lk)?;
+    let (wide, crossed, _) = partials_on(k, d, net, kk, s, leader, t, lk + 1, lk)?;
     if crossed {
         return Ok(wide);
     }
     let (sm, tm) = (s.mid(), t.mid());
-    let (mid, _) = partials_on(k, d, net, kk, Ivl::from(sm), leader, Ivl::from(tm), lk, lk)?;
+    let (mid, _, _) = partials_on(k, d, net, kk, Ivl::from(sm), leader, Ivl::from(tm), lk, lk)?;
     // the part's half widths in (u, v): s = A + B p
     let dp = (s - Ivl::from(sm)) / Ivl::from(d.b[0]);
     let dq = (t - Ivl::from(tm)) / Ivl::from(d.b[1]);

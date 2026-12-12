@@ -110,6 +110,71 @@ fn a_failed_piece_reports_the_same_failure_on_every_read() {
     );
 }
 
+/// The definition's partials at feet given as Taylor models enclose the definition's own
+/// partials at every point the models reach: on `wr698`'s round, feet moving along a line
+/// through a piece of the net, `u(t) = um + hu t`, `v(t) = vm + hv t`, the models evaluated
+/// at sampled t hold the point enclosure there (each partial to the order the feet's
+/// enclosure takes, 7), and the expansion is tight (its width at t far below the direct
+/// enclosure's over the whole box).
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn the_definitions_partials_at_feet_models_hold_its_partials_at_every_point() {
+    use crate::blend::fillet_section::feet_tm::Ft;
+    use crate::blend::fillet_section::interval::Ivl;
+    let (k, def) = wr698_circle_root();
+    let net = Nurbs::of(&as_b_spline(&k, &def).unwrap().unwrap()).unwrap();
+    let (u0, u1) = (knot(&net.u, net.p as isize), knot(&net.u, net.nu as isize));
+    let (v0, v1) = (knot(&net.v, net.q as isize), knot(&net.v, net.nv as isize));
+    let (um, vm) = (u0 + 0.37 * (u1 - u0), v0 + 0.41 * (v1 - v0));
+    let (hu, hv) = (1.0e-3 * (u1 - u0), 1.0e-3 * (v1 - v0));
+    let ku = span(&net.u, net.p, net.nu, um);
+    let kv = span(&net.v, net.q, net.nv, vm);
+    let lk = 7;
+    let mut d = gn_def_face_of(&k, &def).unwrap();
+    let u = Ft::from_points(&[um, hu, 0.0, 0.0]);
+    let v = Ft::from_points(&[vm, hv, 0.0, 0.0]);
+    let tm = definition_partials_tm(&k, &mut d, &net, ku, kv, u, v, lk).unwrap();
+    let wide = definition_partials_naive(
+        &k,
+        &mut d,
+        &net,
+        ku,
+        kv,
+        um - hu,
+        um + hu,
+        vm - hv,
+        vm + hv,
+        lk,
+    )
+    .unwrap();
+    for t in [-1.0, -0.5, 0.0, 0.25, 1.0] {
+        let (pu, pv) = (um + hu * t, vm + hv * t);
+        let at = definition_partials_naive(&k, &mut d, &net, ku, kv, pu, pu, pv, pv, lk).unwrap();
+        for a in 0..=lk {
+            for b in 0..=(lk - a) {
+                let (m, p, w) = (tm.at(a, b), at.at(a, b), wide.at(a, b));
+                for (c, (mq, (pq, wq))) in [(m.x, (p.x, w.x)), (m.y, (p.y, w.y)), (m.z, (p.z, w.z))]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let e: Ivl = mq.at(t);
+                    // the point enclosure holds the partial; the model's value at t must meet it
+                    assert!(
+                        e.lo <= pq.hi && pq.lo <= e.hi,
+                        "P[{a}][{b}] comp {c} at t {t}: model {e:?} misses the point's {pq:?}"
+                    );
+                    if a + b <= 4 {
+                        assert!(
+                            e.hi - e.lo <= 0.5 * (wq.hi - wq.lo) + 1.0e-9 * (1.0 + wq.mag()),
+                            "P[{a}][{b}] comp {c} at t {t}: model {e:?} not tighter than {wq:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// `wr698`'s `circle_root`: a pipe of radius 10 lying along a 60 x 40 x 10 plate 4
 /// degrees off x, its root rounded r 2; the round, a definition on the pipe and the plate.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
