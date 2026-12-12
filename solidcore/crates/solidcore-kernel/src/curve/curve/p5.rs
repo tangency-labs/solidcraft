@@ -456,6 +456,64 @@ impl CurveMemoKey {
             ..key
         })
     }
+
+    /// Not upstream: writes this key's derived (`Debug`) form into `d`, as the memo digests
+    /// take the kernel's inputs. The text of the last key is kept per thread and written
+    /// again for a key equal to it bit for bit: the model check formats the same key for
+    /// every edge it digests.
+    pub(crate) fn write_debug(&self, d: &mut crate::geom::content::Digest) {
+        use std::fmt::Write;
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<(CurveMemoKey, String)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        LAST.with(|last| {
+            let mut last = last.borrow_mut();
+            if !last.as_ref().is_some_and(|(key, _)| key.same_bits(self)) {
+                *last = Some((*self, format!("{self:?}")));
+            }
+            if let Some((_, text)) = last.as_ref() {
+                let _ = d.write_str(text);
+            }
+        });
+    }
+
+    /// Whether every field of the two keys is the same bit for bit (so their derived text is
+    /// the same: `==` holds for `0.0` and `-0.0`, which print apart).
+    fn same_bits(&self, other: &Self) -> bool {
+        let Self {
+            tolerances,
+            context_bits,
+            context_flags,
+            fixes,
+            owner_zone_tol_bits,
+        } = self;
+        let crate::kernel::Tolerances {
+            zone_tol_3d,
+            xsect_tol_3d,
+            approx_tol_3d,
+            ang_tol_deg,
+            tol_gap_gain,
+            model_size_estimate,
+            large_small_size_ratio,
+        } = tolerances;
+        let o = &other.tolerances;
+        [
+            (zone_tol_3d, o.zone_tol_3d),
+            (xsect_tol_3d, o.xsect_tol_3d),
+            (approx_tol_3d, o.approx_tol_3d),
+            (ang_tol_deg, o.ang_tol_deg),
+            (tol_gap_gain, o.tol_gap_gain),
+            (model_size_estimate, o.model_size_estimate),
+            (large_small_size_ratio, o.large_small_size_ratio),
+        ]
+        .iter()
+        .all(|(a, b)| a.to_bits() == b.to_bits())
+            && *context_bits == other.context_bits
+            && *context_flags == other.context_flags
+            && *fixes == other.fixes
+            && *owner_zone_tol_bits == other.owner_zone_tol_bits
+    }
 }
 
 /// Whether `curve`'s cache build reads nothing but the curve's own value, so that a memo
