@@ -33,7 +33,8 @@
 # review) runs everything above, and every later push to the PR does too, except a push that only
 # merges main into a change that already passed (scripts/ci/main_merge.py): it carries that
 # result and runs the repository checks. Merge groups, the nightly run and Run workflow are not
-# pull requests and always run the full suite.
+# pull requests and always run the full suite, except a merge group or batch of documentation only
+# (*.md and docs/, nothing a crate reads), which runs the repository checks only.
 # On a pull request the heavy jobs also wait for the cheap gate, Format and repository checks and
 # Native Linux Clippy (see `checks`), and are skipped when either fails: the fix's push runs them.
 # Everything else runs them side by side, as the merge queue and batches must not wait.
@@ -435,6 +436,34 @@ jobs:
               typescript_paths "$RUNNER_TEMP/ci-paths"
               if [ "$gpu_paths" = false ] && group_has_render_label "$GROUP_BASE_SHA..$GROUP_HEAD_SHA"; then
                 gpu_paths=true
+              fi
+              # A group of documentation only (every path a *.md file or under docs/, the plugin
+              # example crates aside, and nothing scripts/ci/affected.py maps to a package): the
+              # repository checks only, as such a pull request gets. The full suite proves nothing new
+              # for it, and main's push after it only warms the caches.
+              docs_only=false
+              if [ -s "$RUNNER_TEMP/ci-paths" ]; then
+                docs_only=true
+                while IFS= read -r -d '' path; do
+                  case "$path" in
+                    docs/book/plugin-examples/*) docs_only=false ;;
+                    *.md|docs/*) ;;
+                    *) docs_only=false ;;
+                  esac
+                done < "$RUNNER_TEMP/ci-paths"
+              fi
+              if [ "$docs_only" = true ]; then
+                select_packages "$RUNNER_TEMP/ci-paths"
+                if [ "$full" != true ] && [ -z "$packages" ]; then
+                  echo "Documentation only: repository checks only, no native jobs."
+                  native=false
+                  windows=false
+                  gpu_paths=false
+                  deps=false
+                  wasm=false
+                fi
+                full=true
+                packages=
               fi
             else
               windows=true
