@@ -15437,13 +15437,27 @@ fn suppressed_body_maker<'a>(doc: &'a Document, f: &Feature, body_name: &str) ->
 /// edge/body names. Returns `None` when none are suppressed so normal timelines keep identical
 /// cache keys; when a referenced maker transitions between suppressed and deleted (or is renamed
 /// while suppressed), the key changes so cached suppressed warnings are invalidated.
+/// A Mirror of bodies that leaves out a body whose maker is suppressed is keyed by those makers
+/// too: deleting one fails the Mirror with an unknown body, and must not serve the partial result.
 fn blend_suppressed_makers_digest(doc: &Document, f: &Feature) -> Option<u64> {
-    let (FeatureKind::Fillet { body, .. } | FeatureKind::Chamfer { body, .. }) = &f.kind else {
-        return None;
-    };
     if !doc.features.iter().take_while(|g| g.id != f.id).any(|g| g.suppressed) {
         return None;
     }
+    if let FeatureKind::Mirror { bodies, combine: false, .. } = &f.kind {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        "mirror-suppressed-makers".hash(&mut h);
+        let mut any = false;
+        for (k, n) in bodies.iter().enumerate() {
+            if let Some(maker) = suppressed_body_maker(doc, f, &n.0) {
+                any = true;
+                (k, maker).hash(&mut h);
+            }
+        }
+        return any.then(|| h.finish());
+    }
+    let (FeatureKind::Fillet { body, .. } | FeatureKind::Chamfer { body, .. }) = &f.kind else {
+        return None;
+    };
     let mut any = false;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     "blend-suppressed-makers".hash(&mut h);
@@ -30973,10 +30987,14 @@ fn eval_feature_kind(
             let mut seen = std::collections::HashSet::with_capacity(bodies.len());
             let mut unique_targets = true;
             // A body whose feature is suppressed is left out, as a pattern and a Combine leave it out:
-            // the other bodies are still mirrored, and their copies keep their names.
+            // the other bodies are still mirrored, and their copies keep their names. A mirror that
+            // joins each copy to its body still refuses: its pieces are named in output order, so
+            // a later body's piece would take the stored name of one left out.
             let mut left_out = Vec::new();
             for (k, n) in bodies.iter().enumerate() {
-                if body_index_for_placement(doc, st, n, placements.get(k).map(Vec::as_slice)).is_none() && body_made_by_suppressed_feature(doc, f, n)
+                if !*combine
+                    && body_index_for_placement(doc, st, n, placements.get(k).map(Vec::as_slice)).is_none()
+                    && body_made_by_suppressed_feature(doc, f, n)
                 {
                     left_out.push(k);
                     continue;
@@ -31023,9 +31041,7 @@ fn eval_feature_kind(
                 let why =
                     if names.len() == 1 { "is left out: the feature that makes it is" } else { "are left out: the features that make them are" };
                 append_warning(warning, format!("{} {why} suppressed", names.join(", ")));
-                if !*combine {
-                    st.pattern_left_out.insert(f.id, left_out);
-                }
+                st.pattern_left_out.insert(f.id, left_out);
             }
             let run_one = |p: &MirrorPrep| -> Result<MirrorOut> {
                 let copied = if shown_only {
