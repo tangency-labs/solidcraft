@@ -224,7 +224,7 @@ pub struct HatchState {
     pub spacing_mm: f64,
     /// Painted solid: too thin to hatch.
     pub filled: bool,
-    /// How many hatch lines it drew.
+    /// How many hatch lines it drew: in a detail of a section view, those its region kept.
     pub strokes: usize,
 }
 
@@ -1645,10 +1645,13 @@ fn draw(
             // The pictures, then the hatching, go under the strokes, so the owners start with one empty
             // entry for each.
             let mut under = picture_items(id, &view_parts(&set, styles), rect, window.map(detail_window::to_clip));
-            match hatch_items(&hatched.bodies, view.line_group.value, window.as_ref()) {
-                Ok(items) => under.extend(items),
+            let drawn_hatch = match hatch_items(&hatched.bodies, view.line_group.value, window.as_ref()) {
+                Ok((items, counts)) => {
+                    under.extend(items);
+                    counts
+                }
                 Err(why) => return none(Status::Failed(why)),
-            }
+            };
             let owner = |at: usize| lines.lines.get(at).map(|line| (line.shown, line.source));
             let items = std::iter::repeat_n(None, under.len()).chain(drew.into_iter().map(|at| at.and_then(owner))).collect();
             group.items.splice(0..0, under);
@@ -1666,12 +1669,13 @@ fn draw(
             let hatches = hatched
                 .bodies
                 .iter()
-                .map(|h| HatchState {
+                .zip(drawn_hatch)
+                .map(|(h, strokes)| HatchState {
                     body: set.bodies.get(h.shown).map(|b| b.body.clone()).unwrap_or_default(),
                     angle: h.angle,
                     spacing_mm: h.spacing_mm,
                     filled: h.filled,
-                    strokes: h.strokes.len(),
+                    strokes,
                 })
                 .collect();
             if group.records() > MAX_RECORDS {
@@ -1950,17 +1954,26 @@ pub fn validate_broken_view(s: &Session, candidate: &Drawing, id: u64) -> Result
         status => Err(bad(COMMAND, status.reason().unwrap_or_else(|| "the broken view has no drawable source".into()))),
     }
 }
+
 /// A section view's hatching as paper items: each filled body's cut faces painted solid, then each
-/// other body's hatch lines, thin, each its own stroke.
-/// The hatching's fills and lines. A detail of a section view (#30348) keeps only what lies in its
+/// other body's hatch lines, thin, each its own stroke; with how many hatch lines each body of
+/// `hatched` drew, in its order. A detail of a section view (#30348) keeps only what lies in its
 /// `window`: each hatch line cut to it, and each filled cut face to its part inside, by the
 /// kernel's region boolean, since a fill can't be clipped where it crosses the window's edge.
-fn hatch_items(hatched: &[crate::drawing_view::BodyHatch], group: LineGroup, window: Option<&Shape>) -> std::result::Result<Vec<Item>, String> {
+fn hatch_items(
+    hatched: &[crate::drawing_view::BodyHatch],
+    group: LineGroup,
+    window: Option<&Shape>,
+) -> std::result::Result<(Vec<Item>, Vec<usize>), String> {
     let width_mm = LineKind::Thin.width_mm(group);
     let regions: Vec<Region2> = hatched.iter().filter(|h| h.filled).flat_map(|h| h.regions.iter().cloned()).collect();
-    let strokes = hatched.iter().flat_map(|h| &h.strokes).map(|seg| Item::Stroke { path: vec![*seg], closed: false, width_mm, pattern: None });
+    let strokes = |h: &crate::drawing_view::BodyHatch| -> Vec<Item> {
+        h.strokes.iter().map(|seg| Item::Stroke { path: vec![*seg], closed: false, width_mm, pattern: None }).collect()
+    };
     let Some(window) = window else {
-        return Ok(regions.into_iter().map(|region| Item::Fill { region }).chain(strokes).collect());
+        let counts = hatched.iter().map(|h| h.strokes.len()).collect();
+        let items = regions.into_iter().map(|region| Item::Fill { region }).chain(hatched.iter().flat_map(strokes)).collect();
+        return Ok((items, counts));
     };
     let fills = if regions.is_empty() {
         Vec::new()
@@ -1970,10 +1983,17 @@ fn hatch_items(hatched: &[crate::drawing_view::BodyHatch], group: LineGroup, win
         solidcraft_kernel::planar_regions_boolean(&regions, &[inside], solidcraft_kernel::BoolOp::Intersect, HATCH_CUT_TOLERANCE_MM)
             .map_err(|e| format!("its hatching can't be cut to its region: {e}"))?
     };
-    let lines = Group { object: 0, kind: ObjectKind::View, items: strokes.collect() };
-    let lines =
-        solidcraft_geom::paper::clip::clipped(&lines, &detail_window::to_clip(*window)).map_err(|e| format!("its region can't be cut: {e}"))?;
-    Ok(fills.into_iter().map(|region| Item::Fill { region }).chain(lines.items).collect())
+    let clip = detail_window::to_clip(*window);
+    let mut items: Vec<Item> = fills.into_iter().map(|region| Item::Fill { region }).collect();
+    let mut counts = Vec::with_capacity(hatched.len());
+    // Each body's lines are cut on their own, so its count is what the region kept of it.
+    for h in hatched {
+        let lines = Group { object: 0, kind: ObjectKind::View, items: strokes(h) };
+        let kept = solidcraft_geom::paper::clip::clipped(&lines, &clip).map_err(|e| format!("its region can't be cut: {e}"))?.items;
+        counts.push(kept.len());
+        items.extend(kept);
+    }
+    Ok((items, counts))
 }
 
 /// How near, in paper millimetres, a filled cut face's edge and a detail window's edge count as one

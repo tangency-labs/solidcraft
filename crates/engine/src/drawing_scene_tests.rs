@@ -10224,6 +10224,8 @@ fn a_detail_of_a_section_view_keeps_its_hatching_cut_to_its_region() {
     let strokes: Vec<&[Seg2]> =
         items.iter().filter_map(|item| if let Item::Stroke { path, .. } = item { Some(path.as_slice()) } else { None }).collect();
     assert!(strokes.len() > 2, "its hatch lines: {items:?}");
+    let block = state.hatches.iter().find(|h| h.body == "Block").unwrap();
+    assert_eq!(block.strokes, strokes.len(), "its count is the lines its region kept, not the section's");
     let thin = LineKind::Thin.width_mm(LineGroup::DEFAULT);
     assert!(items.iter().all(|item| matches!(item, Item::Stroke { width_mm, .. } if *width_mm == thin)), "only hatch lines inside the cut face");
     assert!(strokes.iter().all(|path| within(path, Vec2::new(300.0, 200.0), 12.0)), "cut to its region: {strokes:?}");
