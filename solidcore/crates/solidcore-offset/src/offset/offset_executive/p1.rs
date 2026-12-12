@@ -149,7 +149,7 @@ use crate::topology::topology_traverser::face_edges;
 use crate::topology::trimming_tools::iso_curve_seam;
 use crate::topology::{loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
 
-use super::edgeuse::{CapNotifications, MarkSource};
+use super::edgeuse::{CapNotifications, MarkSource, ThreadCylinderSectionCache};
 use super::p2::OffsetNotifications;
 
 const OP: &str = "offset::offset_executive::p1";
@@ -260,6 +260,7 @@ pub struct OffsetExecutive {
     pub(super) vertex_to_faces: Relation<VertexId, FaceId>,
     pub(super) blend_to_faces: Relation<FaceId, FaceId>,
     extended_surfaces: BTreeMap<u64, Surface>,
+    pub(super) thread_cylinder_sections: [Option<ThreadCylinderSectionCache>; 2],
     /// Not upstream: the intersections of the extended surfaces of two offset faces
     /// (in mate order) worked out ahead for the mapped edges' mates, each taken by the
     /// first mate of those faces whose inputs are the ones it was worked out from
@@ -270,6 +271,7 @@ pub struct OffsetExecutive {
     /// face and by each of its face uses, recorded as the face is offset.
     extension_reaches: BTreeMap<FaceId, f64>,
     thread_reach: Option<crate::offset::screw_reach::ThreadReach>,
+    rounded_thread_seam_joined: bool,
     faceuse_extension_reaches: BTreeMap<FaceuseId, f64>,
     /// Not upstream: the edge bounds the local operation's reaches have found, each edge's
     /// taken again from here for its other face ([`super::reach::EdgeBounds`]); forgotten
@@ -421,9 +423,11 @@ impl OffsetExecutive {
             vertex_to_faces: Relation::default(),
             blend_to_faces: Relation::default(),
             extended_surfaces: BTreeMap::new(),
+            thread_cylinder_sections: [None, None],
             mate_ssis_ahead: BTreeMap::new(),
             extension_reaches: BTreeMap::new(),
             thread_reach: None,
+            rounded_thread_seam_joined: false,
             faceuse_extension_reaches: BTreeMap::new(),
             edge_bounds: super::reach::EdgeBounds::default(),
             covered_recesses: Vec::new(),
@@ -1073,8 +1077,17 @@ impl OffsetExecutive {
         Ok(())
     }
 
-    pub(crate) fn set_thread_reach(&mut self, reach: crate::offset::screw_reach::ThreadReach) {
+    pub(crate) fn set_thread_reach(
+        &mut self,
+        reach: crate::offset::screw_reach::ThreadReach,
+        rounded_seam_joined: bool,
+    ) {
         self.thread_reach = Some(reach);
+        self.rounded_thread_seam_joined = rounded_seam_joined;
+    }
+
+    pub(super) fn refined_rounded_thread_corners(&self) -> bool {
+        self.rounded_thread_seam_joined
     }
 
     pub(super) fn has_thread_reach(&self) -> bool {
@@ -2633,7 +2646,11 @@ impl OffsetExecutive {
     /// # Errors
     ///
     /// Those of the attribute store; without an offset B-rep there is nothing to mark.
-    fn mark_offset_roles(&mut self, original: &mut Brep) -> Result<()> {
+    fn mark_offset_roles(
+        &mut self,
+        original: &mut Brep,
+        mut notifications: Option<&mut OffsetNotifications<'_>>,
+    ) -> Result<()> {
         let mut roles: Vec<(FaceId, i64)> = Vec::new();
         for fu in self.faceuse_to_faces.all_firsts() {
             for f in self.faceuse_to_faces.seconds(fu) {
@@ -2656,6 +2673,13 @@ impl OffsetExecutive {
             roles.push((f, ids::OFFSET_ROLE_EDGE));
         }
         clear_offset_roles(original)?;
+        if let Some(n) = notifications.as_deref_mut() {
+            super::attributes::clear_offset_roles_in_store(
+                original,
+                n.original_key_of,
+                n.attributes,
+            )?;
+        }
         let Some(offset) = self.offset_brep.as_mut() else {
             // no offset yet: no face to mark
             return Ok(());
@@ -2663,12 +2687,24 @@ impl OffsetExecutive {
         clear_offset_roles(offset)?;
         let mut marked: BTreeSet<FaceId> = BTreeSet::new();
         let faces: BTreeSet<FaceId> = offset.face_list().iter().copied().collect();
-        for (f, role) in roles {
-            if faces.contains(&f) && marked.insert(f) {
-                offset.add_attribute(
-                    EntityRef::Face(f),
-                    Attribute::long(ids::OFFSET_ROLE, role, Behavior::Copy),
-                )?;
+        if let Some(n) = notifications {
+            super::attributes::clear_offset_roles_in_store(offset, n.result_key_of, n.attributes)?;
+            for (f, role) in roles {
+                if faces.contains(&f) && marked.insert(f) {
+                    let key = (n.result_key_of)(EntityRef::Face(f)).key;
+                    let attr = Attribute::long(ids::OFFSET_ROLE, role, Behavior::Copy);
+                    let handle = n.attributes.insert(attr)?;
+                    n.attributes.add_attribute(key, handle)?;
+                }
+            }
+        } else {
+            for (f, role) in roles {
+                if faces.contains(&f) && marked.insert(f) {
+                    offset.add_attribute(
+                        EntityRef::Face(f),
+                        Attribute::long(ids::OFFSET_ROLE, role, Behavior::Copy),
+                    )?;
+                }
             }
         }
         Ok(())
@@ -2690,9 +2726,9 @@ impl OffsetExecutive {
         &mut self,
         kernel: &mut Kernel,
         original: &mut Brep,
-        notifications: Option<&mut OffsetNotifications<'_>>,
+        mut notifications: Option<&mut OffsetNotifications<'_>>,
     ) -> Result<Brep> {
-        self.mark_offset_roles(original)?;
+        self.mark_offset_roles(original, notifications.as_deref_mut())?;
         if !self.merge_results {
             self.clear_relations();
             let mut result = present(self.offset_brep.take(), NO_OFFSET)?;
@@ -2704,18 +2740,19 @@ impl OffsetExecutive {
             let run = |kernel: &mut Kernel,
                        result: &mut Brep,
                        edits: Option<&mut dyn StitchEditContext>|
-             -> Result<()> {
+             -> Result<bool> {
                 if create_offset_solid {
                     // Tol: StitchIntoShell() adds in the tols of the topology objects,
                     // so the Brep's tolerance should be plenty.
                     let stitch_tol_3d = result.tolerance();
                     stitch::stitch_into_shell_with(kernel, result, true, stitch_tol_3d, edits)?;
+                    Ok(false)
                 } else {
-                    stitch::stitch_into_solid_with(kernel, result, edits)?;
+                    let stitched = stitch::stitch_into_solid_with(kernel, result, edits)?;
+                    Ok(stitched.produces_a_solid)
                 }
-                Ok(())
             };
-            match notifications {
+            let solid = match notifications.as_deref_mut() {
                 Some(n) => {
                     let key_of = n.result_key_of;
                     let curve_ref = n.result_curve_ref;
@@ -2732,12 +2769,17 @@ impl OffsetExecutive {
                             curve_identity: CurveIdentity::Legacy(curve_ref),
                         };
                         run(kernel, &mut result, Some(&mut edits))
-                    })??;
+                    })??
                 }
                 None => run(kernel, &mut result, None)?,
-            }
+            };
 
-            if bp1::regions(&result, None)?.len() > 1 {
+            let regions = bp1::regions(&result, None)?;
+            let has_exterior = solid
+                && regions.len() == 2
+                && result.infinite_region() == regions.first().copied()
+                && self.thread_reach.is_some();
+            if !has_exterior && regions.len() > 1 {
                 let old = result.editing_enabled();
                 result.set_editing_enabled(false);
                 let r = stitch::find_and_set_infinite_region(
@@ -2749,6 +2791,13 @@ impl OffsetExecutive {
                 );
                 result.set_editing_enabled(old);
                 r?;
+            }
+            if let Some(n) = notifications {
+                super::attributes::write_back_attributes(
+                    &mut result,
+                    n.result_key_of,
+                    n.attributes,
+                )?;
             }
             return Ok(result);
         }

@@ -834,6 +834,24 @@ impl<O: ClassObject> CurveClassification<O> {
                         }
                     }
                 }
+                // not upstream (#15417): a run of the face's own edge along a neighbour
+                // edge to the vertex the two share is the contact they have at that vertex
+                if self.own_edge().is_some() {
+                    for solution in &mut solutions {
+                        if let Some(point) = super::shared_vertex_run::contact_at_shared_vertex(
+                            k,
+                            &*geometry,
+                            self,
+                            working,
+                            source_handle,
+                            edge,
+                            solution,
+                            tolerance,
+                        )? {
+                            *solution = point;
+                        }
+                    }
+                }
                 (solutions, tolerance)
             };
             if !solutions.is_empty() {

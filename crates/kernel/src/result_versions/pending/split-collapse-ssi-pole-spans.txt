@@ -1,1 +1,0 @@
-split: collapse sub-pole SSI spans below the repeated-control-point threshold when accuracy holds
