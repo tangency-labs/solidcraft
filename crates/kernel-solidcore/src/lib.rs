@@ -604,11 +604,11 @@ pub use solidcraft_kernel_api::FaceExact;
 pub use solidcraft_kernel_api::body_values::EdgeCurveKind;
 pub use solidcraft_kernel_api::body_values::EdgeLines;
 pub use solidcraft_kernel_api::body_values::MaterialSides;
-/// What [`fillet_overflow_scope`] holds.
-pub use solidcraft_smlib::OverflowScope as OverflowScopeHandle;
 pub use solidcraft_kernel_api::body_values::{SeamExtreme, SeamExtremes};
 pub use solidcraft_kernel_api::op_values::{Contact, ContactKind, OpenStretch, RunArc};
 pub use solidcraft_kernel_api::op_values::{Straight, StraightBy};
+/// What [`fillet_overflow_scope`] holds.
+pub use solidcraft_smlib::OverflowScope as OverflowScopeHandle;
 pub use solidcraft_smlib::hold_a_kernel;
 pub use solidcraft_smlib::start;
 pub use solidcraft_smlib::stop::Stop;
