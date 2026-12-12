@@ -4921,9 +4921,9 @@ mod tests {
             .map(|i| {
                 let a = 0.5 * f64::from(i);
                 let c = [
-                    1.2 * a.cos() * (1.0 + 0.25 * (2.0 * a).sin()),
-                    0.8 * a.sin(),
-                    0.6 + 0.4 * (1.7 * a + 0.3).sin(),
+                    1.2 * crate::math::det::cos(a) * (1.0 + 0.25 * crate::math::det::sin(2.0 * a)),
+                    0.8 * crate::math::det::sin(a),
+                    0.6 + 0.4 * crate::math::det::sin(1.7 * a + 0.3),
                 ];
                 (0..5)
                     .map(|j| {
@@ -4945,9 +4945,12 @@ mod tests {
                     .map(|j| {
                         let a = 0.9 * f64::from(j);
                         [
-                            0.5 * r * a.cos() + 0.05 * r * r * f64::from(j),
-                            0.4 * r * a.sin() + 0.1 * r * r * (0.7 * a).cos(),
-                            0.3 * r + 0.15 * r * r * (2.0 * a).sin() + 0.1 * r * a.cos(),
+                            0.5 * r * crate::math::det::cos(a) + 0.05 * r * r * f64::from(j),
+                            0.4 * r * crate::math::det::sin(a)
+                                + 0.1 * r * r * crate::math::det::cos(0.7 * a),
+                            0.3 * r
+                                + 0.15 * r * r * crate::math::det::sin(2.0 * a)
+                                + 0.1 * r * crate::math::det::cos(a),
                         ]
                     })
                     .collect()
