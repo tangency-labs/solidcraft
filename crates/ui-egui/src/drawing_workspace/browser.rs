@@ -386,8 +386,8 @@ pub(crate) fn view_name(app: &SolveApp, drawing: &Drawing, view: &View, number: 
         if !label.name.is_empty() {
             return label.name.clone();
         }
-        let words = |text: &PaperText| solidcraft_engine::paper_words::resolve(&drawing.language, text);
-        if let Some(called) = view.called(&words).map(|called| called.trim().to_string()).filter(|called| !called.is_empty() && called != "-") {
+        let called = view.called(&|text| solidcraft_engine::paper_words::resolve(&drawing.language, text));
+        if let Some(called) = called.map(|called| called.trim().to_string()).filter(|called| !called.is_empty() && called != "-") {
             return called;
         }
     }

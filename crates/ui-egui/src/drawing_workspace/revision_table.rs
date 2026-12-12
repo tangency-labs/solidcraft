@@ -153,8 +153,11 @@ pub(super) fn editing(ctx: &egui::Context) -> bool {
 pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, table: u64) -> f32 {
     let found = app.session.drawing("drawing.inspect").ok().and_then(|drawing| {
         let placed = drawing.tables.by_id(table).filter(|placed| matches!(placed.kind, Kind::Revision))?;
-        let heading =
-            |field: Field| placed.table.columns.iter().find(|c| c.name == field.key()).map_or(field.key(), |c| c.heading.as_str()).to_owned();
+        // A heading prints in the drawing's language, as on the sheet.
+        let heading = |field: Field| {
+            let column = placed.table.columns.iter().find(|c| c.name == field.key());
+            column.map_or(Cow::Borrowed(field.key()), |c| solidcraft_engine::paper_words::resolve(&drawing.language, &c.heading)).into_owned()
+        };
         Some((drawing.revisions.clone(), placed.sheet, Field::ALL.map(heading)))
     });
     // The window shows a table an undo took away as gone ([`super::table_window::show`]).

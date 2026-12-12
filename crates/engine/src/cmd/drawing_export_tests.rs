@@ -2683,7 +2683,10 @@ fn every_word_a_drawing_prints_comes_from_its_language() {
     let none: [&dyn Pictures; 1] = [&NoPictures];
     let options = PdfOptions { title: Some(d.name.clone()), ..PdfOptions::default() };
     let pictures = PdfPictures { pages: &none, dpi: DEFAULT_DPI };
-    assert!(pdf == paper_pdf_pages_with(std::slice::from_ref(&prepared), &options, Some(pictures)).unwrap().0, "the PDF is the scene walked");
+    assert!(
+        pdf == paper_pdf_pages_with(std::slice::from_ref(&prepared), &options, solidcraft_io::paper::Lines::Black, Some(pictures)).unwrap().0,
+        "the PDF is the scene walked"
+    );
     // The PDF sets each run's words as real text (#20124): what a reader takes from it is the runs'
     // own words, walked above, and none of the file's own.
     let one = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
