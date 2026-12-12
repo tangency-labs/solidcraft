@@ -511,6 +511,32 @@ fn cylinder_with_displaced_boundary(offset: f64) -> brep::Brep {
 }
 
 #[test]
+fn solid_mesh_cancels_only_a_same_face_exact_retrace() {
+    let mut b = cylinder_with_displaced_boundary(0.0);
+    let mut edge = b.edges[0].clone();
+    let id = u32::try_from(b.edges.len()).unwrap();
+    edge.uses.push(brep::EdgeUseRef { face: 0, r#loop: 0, position: 1, upper: true });
+    b.edges.push(edge);
+    let Loop::Edges { edges } = &mut b.faces[0].loops[0] else { panic!("edge loop") };
+    let pcurve = edges[0].pcurve.clone();
+    edges.insert(0, brep::OrientedEdge { edge: id, forward: true, pcurve: pcurve.clone() });
+    edges.insert(1, brep::OrientedEdge { edge: id, forward: false, pcurve: pcurve.clone() });
+    assert_eq!(retraced_sides(&b, 0, match &b.faces[0].loops[0] {
+        Loop::Edges { edges } => edges,
+        Loop::Vertex { .. } => panic!("edge loop"),
+    }), [0, 1]);
+
+    let Loop::Edges { edges } = &mut b.faces[0].loops[0] else { panic!("edge loop") };
+    edges[1].pcurve = edges[3].pcurve.clone();
+    let uses = edges.clone();
+    assert!(retraced_sides(&b, 0, &uses).is_empty(), "a seam keeps its different charts");
+    let mut uses = uses;
+    uses[1].pcurve = pcurve;
+    b.edges[id as usize].uses[1].face = 1;
+    assert!(retraced_sides(&b, 0, &uses).is_empty(), "a shared edge keeps its neighbour");
+}
+
+#[test]
 fn sag_refinement_keeps_displaced_cylinder_rims_and_reports_their_gap() {
     let chord = 0.01;
     let area = 4.0 * 2.0 * 6.0;

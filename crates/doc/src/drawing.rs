@@ -137,6 +137,11 @@ pub const DEFAULT_DPI: f64 = 300.0;
 pub const MIN_DPI: f64 = 25.0;
 /// The highest resolution a sheet may ask for.
 pub const MAX_DPI: f64 = 2400.0;
+/// The height a dimension's capitals are set at on paper, in millimetres, unless the drawing sets
+/// another ([`Drawing::text_height`]) or the dimension does ([`dimension::Dimension::text_height`]).
+pub const DEFAULT_TEXT_MM: f64 = 3.5;
+/// The heights a drawing's text may be set at, in millimetres on paper.
+pub const TEXT_HEIGHT_MM: std::ops::RangeInclusive<f64> = 1.0..=50.0;
 
 /// When a drawing's views follow what they draw.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +196,11 @@ pub struct Drawing {
     /// ([`Drawing::resolve_view`]). Always written, so a later default can't change an old drawing.
     #[serde(default)]
     pub line_group: LineGroup,
+    /// The height of a dimension's capitals on paper, in millimetres, unless the dimension sets its
+    /// own ([`dimension::Dimension::text_height`]); a note's height is its own ([`note::Note::cap_mm`]).
+    /// Always written, so a later default can't change an old drawing.
+    #[serde(default = "default_text_mm")]
+    pub text_height: f64,
     /// Whether its views draw tangent edges unless a view chooses ([`Drawing::resolve_view`]). None:
     /// the built-in default, hide. Saved only when chosen, so a template can carry the choice into
     /// every drawing made from it.
@@ -277,6 +287,7 @@ const RECORD_FIELDS: &[&str] = &[
     "language",
     "font",
     "line_group",
+    "text_height",
     "tangent_edges",
     "view_letters",
     "sheets",
@@ -487,6 +498,10 @@ fn default_dpi() -> f64 {
     DEFAULT_DPI
 }
 
+fn default_text_mm() -> f64 {
+    DEFAULT_TEXT_MM
+}
+
 impl Drawing {
     /// A drawing of no designs yet, named `name` and written in `language`, with one sheet named
     /// `sheet`: the paper `paper` with a copy of `border`. Its id, and then its sheet's, come from
@@ -528,6 +543,7 @@ impl Drawing {
             language: language.into(),
             font: String::new(),
             line_group: LineGroup::DEFAULT,
+            text_height: DEFAULT_TEXT_MM,
             tangent_edges: None,
             view_letters: ViewLetters::default(),
             sheets: vec![Arc::new(first)],
@@ -964,6 +980,9 @@ impl Drawing {
             format!("the language is not a BCP 47 tag of 2 to {MAX_LANGUAGE_CHARS} characters (such as `en` or `en-GB`)")
         })?;
         solidcraft_sketch::check_family(&self.font).map_err(|e| DocError::Invalid(format!("the drawing's font: {e}")))?;
+        require(TEXT_HEIGHT_MM.contains(&self.text_height), || {
+            format!("the drawing's text height is {} to {} mm", TEXT_HEIGHT_MM.start(), TEXT_HEIGHT_MM.end())
+        })?;
         if let Units::Fixed { unit } = &self.units {
             require(is_length_unit(unit), || "the drawing's unit is not a length unit (such as `mm` or `in`)".into())?;
         }
@@ -1277,6 +1296,8 @@ struct DrawingWire<'a> {
     font: String,
     #[serde(default)]
     line_group: LineGroup,
+    #[serde(default = "default_text_mm")]
+    text_height: f64,
     #[serde(default)]
     tangent_edges: Option<crate::drawing_view::TangentEdges>,
     #[serde(default)]
@@ -1342,6 +1363,7 @@ impl DrawingWire<'_> {
             language: self.language,
             font: self.font,
             line_group: self.line_group,
+            text_height: self.text_height,
             tangent_edges: self.tangent_edges,
             view_letters: self.view_letters,
             sheets: self.sheets,

@@ -141,6 +141,8 @@ struct BoxStyle {
     /// straight line `off` from the edge when `bow` is 0), evenly from `from` to `to` along the
     /// edge (0 at its start vertex, 1 at its end vertex: `[0, 1]` runs from vertex to vertex).
     spline_edge: Option<(f64, f64, [f64; 2])>,
+    /// The LINE starts this distance behind its edge, with unit direction.
+    far_line: Option<f64>,
 }
 
 /// The box from `lo` to `hi`: its faces (outward normals) and its top and bottom faces'
@@ -206,6 +208,16 @@ fn box_faces(w: &mut W, lo: V, hi: V, style: BoxStyle, inner: &mut dyn FnMut(&mu
                             let at = [vs[key.0].1[0] + off, vs[key.0].1[1], vs[key.0].1[2]];
                             let twin = (w.vertex(at), at);
                             w.line_edge(twin, vs[key.1], !flip, 1.0)
+                        } else if let Some(far) = style.far_line {
+                            let (va, pa) = vs[key.0];
+                            let (vb, pb) = vs[key.1];
+                            let direction = sub3(pb, pa);
+                            let length = len3(direction);
+                            let origin = std::array::from_fn(|i| pa[i] - far * direction[i] / length);
+                            let (o, d) = (w.pt(origin), w.dir(direction));
+                            let v = w.add(format!("VECTOR('',#{d},1.)"));
+                            let l = w.add(format!("LINE('',#{o},#{v})"));
+                            w.add(format!("EDGE_CURVE('',#{va},#{vb},#{l},.T.)"))
                         } else {
                             w.line_edge(vs[key.0], vs[key.1], !flip, if n.is_multiple_of(3) { 1.0 } else { 2.5 })
                         };
@@ -318,6 +330,23 @@ fn cube(style: BoxStyle) -> p21::Exchange {
     let shell = closed_shell(&mut w, &faces);
     let solid = w.add(format!("MANIFOLD_SOLID_BREP('cube',#{shell})"));
     w.file(&[solid])
+}
+
+#[test]
+fn step_lines_held_from_1_km_are_read_from_their_first_vertex() {
+    // The STEP reader holds each LINE from its first vertex's projection itself (`map_line`),
+    // so a far-held LINE never reaches the record held far off; the CADIR reader, which keeps
+    // its producer's parameter, re-holds it in the assembly (`anchored_line`).
+    let solid = one_solid(&cube(BoxStyle { far_line: Some(1e6), ..BoxStyle::default() }));
+    assert_eq!(counts(&solid.brep), [2, 1, 6, 12, 8]);
+    for e in &solid.brep.edges {
+        assert_eq!(e.interval[0], 0.0, "{:?}", e.interval);
+        let BCurve::Line { start, .. } = e.curve else { panic!("{:?}", e.curve) };
+        assert!(len3(sub3(start, solid.brep.vertices[e.vertices[0] as usize].point)) < 1e-9);
+    }
+    // one_solid checks agreement, including every pcurve on its edge's new interval.
+    let (body, _) = solidcore_ops::Body::from_record(&solid.brep, false).unwrap();
+    assert!((body.volume(1e-9).unwrap() - 6000.0).abs() < 1e-6);
 }
 
 #[test]
@@ -1059,6 +1088,81 @@ fn a_ball_bounded_by_its_seam_alone() {
         assert!((a1 - a0 - PI).abs() < 1e-12, "{:?}", e.interval);
         faces_away(&s.brep, 0, |_| [0.0; 3]);
     }
+}
+
+/// #8269: an ellipsoid as Open CASCADE writes one, a single rational spline face closed on
+/// itself in u, both of its v sides drawn to a pole, bounded by a VERTEX_LOOP alone (at the south
+/// pole, the north, or both). It is the whole surface: one closed solid of the ellipsoid's
+/// volume, 4/3 π a² c, its loop the first u control line from pole to pole and back. A vertex
+/// that is not at a pole is still refused, and so is a surface whose last u control line is the
+/// first only in its points, its weights in no common ratio (one so far apart it overflows).
+#[test]
+fn a_closed_spline_bounded_by_a_vertex_at_its_pole_is_the_whole_surface() {
+    use std::f64::consts::FRAC_1_SQRT_2;
+    let (a, c) = (100.0, 80.0);
+    // A circle in 9 control points (u), a half circle from the south pole to the north in 5 (v).
+    let around = [[1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [-1.0, 1.0], [-1.0, 0.0], [-1.0, -1.0], [0.0, -1.0], [1.0, -1.0], [1.0, 0.0]];
+    let up = [[0.0, -1.0], [1.0, -1.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    let weight = |k: usize| if k.is_multiple_of(2) { 1.0 } else { FRAC_1_SQRT_2 };
+    let ellipsoid = |w: &mut W, row_weight: &dyn Fn(usize, usize) -> f64| {
+        let mut rows = Vec::new();
+        let mut weights = Vec::new();
+        for (i, [x, y]) in around.iter().enumerate() {
+            let pts: Vec<u64> = up.iter().map(|[r, z]| w.pt([a * x * r, a * y * r, c * z])).collect();
+            rows.push(format!("({})", list(&pts)));
+            weights.push(format!("({})", (0..up.len()).map(|j| real(row_weight(i, j))).collect::<Vec<_>>().join(",")));
+        }
+        w.add(format!(
+            "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,.T.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((3,2,2,2,3),(3,2,3),(0.,1.,2.,3.,4.),(0.,1.,2.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
+            rows.join(","),
+            weights.join(",")
+        ))
+    };
+    let solid_weighted = |at: &[V], row_weight: &dyn Fn(usize, usize) -> f64| {
+        let mut w = W::default();
+        let surface = ellipsoid(&mut w, row_weight);
+        let bounds: Vec<u64> = at
+            .iter()
+            .map(|&p| {
+                let v = w.vertex(p);
+                let l = w.add(format!("VERTEX_LOOP('',#{v})"));
+                w.add(format!("FACE_BOUND('',#{l},.T.)"))
+            })
+            .collect();
+        let face = w.face(&bounds, surface, true);
+        let shell = closed_shell(&mut w, &[face]);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('ellipsoid',#{shell})"));
+        w.file(&[solid])
+    };
+    let solid = |at: &[V]| solid_weighted(at, &|i, j| weight(i) * weight(j));
+    let (south, north) = ([0.0, 0.0, -c], [0.0, 0.0, c]);
+    let expected = 4.0 / 3.0 * PI * a * a * c;
+    for at in [vec![south], vec![north], vec![south, north]] {
+        let s = one_solid(&solid(&at));
+        assert_eq!(counts(&s.brep), [2, 1, 1, 1, 2], "{at:?}");
+        let (volume, check) = volume_and_check(&s);
+        assert!((volume - expected).abs() < 1e-6 * expected, "{at:?}: {volume} against {expected}");
+        assert!(check.is_valid(), "{at:?}: {check:?}");
+    }
+    let r = read_solids(&solid(&[[a, 0.0, 0.0]]));
+    assert!(r.solids.is_empty());
+    assert!(r.failures.iter().any(|f| f.message.contains("a face without an edge loop")), "{:?}", r.failures);
+    // The first line's weights 1e-310, the last's 5e8 and 8e8 (each in the reader's range):
+    // their ratios overflow.
+    let apart = |i: usize, j: usize| match i {
+        0 => 1e-310,
+        8 => {
+            if j.is_multiple_of(2) {
+                5e8
+            } else {
+                8e8
+            }
+        }
+        _ => weight(i) * weight(j),
+    };
+    let r = read_solids(&solid_weighted(&[south], &apart));
+    assert!(r.solids.is_empty(), "a surface whose ends' weights are in no common ratio is not closed");
+    assert!(r.failures.iter().any(|f| f.message.contains("a face without an edge loop")), "{:?}", r.failures);
 }
 
 #[test]

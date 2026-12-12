@@ -1241,7 +1241,7 @@
   "ai.prefs.follow_camera_off": "Le suivi automatique de la caméra est désactivé.",
   "ai.prefs.follow_camera_on": "La caméra se tourne face aux esquisses créées par l’agent.",
   "ai.prefs.instructions": "Instructions personnalisées",
-  "ai.prefs.instructions_note": "Envoyées à l’agent au début de chaque conversation, après les instructions propres à SolidCraft : vos préférences de travail et les règles à respecter. Toute modification s’applique à la conversation suivante (Connecter ou Nouvelle conversation).",
+  "ai.prefs.instructions_note": "Envoyées à l’agent au début de chaque conversation, après les instructions propres à SolidCraft : vos préférences de travail et les règles à respecter. Toute modification s’applique aussi aux conversations en cours dès la requête suivante.",
   "ai.prefs.intro": "Les agents, leurs autorisations et l’affichage de leur travail.",
   "ai.prefs.make_default": "Utiliser par défaut",
   "ai.prefs.no_agents": "Aucun agent pour l’instant. Ajoutez un agent ou actualisez pour trouver les agents installés.",

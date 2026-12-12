@@ -486,7 +486,12 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         }
         ui_kit::section_heading(ui, tr!("ui.scale"));
         ui_kit::text_row(ui, tr!("ui.scale"), &mut edit.scale, "1:1");
-        valid &= edit.scale.trim().parse::<Scale>().is_ok();
+        let scale_read = edit.scale.trim().parse::<Scale>().is_ok();
+        valid &= scale_read;
+        // Say why Apply is greyed out, as the bodies checks below do.
+        if !scale_read {
+            ui_kit::text(ui, tr!("ui.drawing_panel.scale_unread"), ui_kit::Text::Error("ui.drawing_panel.scale_unread"));
+        }
         if !flat {
             ui_kit::section_heading(ui, tr!("ui.drawing_panel.bodies_in_view"));
             let options = ["ui.drawing_panel.shows_all", "ui.drawing_panel.shows_design", "ui.drawing_panel.shows_chosen"].map(tr);
@@ -1193,14 +1198,19 @@ pub(super) fn sheet_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
 }
 
-/// Whether the sheet's title block reads the design (`documents`): its part number, material, mass
-/// and Design Properties. A new drawing's sheets do; ticking it on a sheet made before sets it to
-/// the drawing's design, unticking it leaves the block to its own text (`drawing.sheet.set`).
+/// Whether the sheet reads the design (`documents`): its title block and notes show its part
+/// number, material, mass and Design Properties. A new drawing's sheets do; ticking it on a sheet
+/// made before sets it to the drawing's own design, unticking it leaves the title block and notes
+/// to their own text (`drawing.sheet.set`). It can't be ticked on a drawing whose design can't be
+/// read (only a linked one, or none).
 fn title_block_design_field(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing, sheet: &Sheet) {
     next_sheet_section(ui, "ui.drawing_panel.title_block");
-    let design = drawing.own_source().or_else(|| drawing.sources.first().map(|source| source.id));
+    // Only the design itself can be read: a linked design's file can't be yet, and a drawing with
+    // no source has none. Unticking stays open, so a sheet that reads one can stop.
+    let design = drawing.own_source();
     let mut reads = sheet.documents.is_some();
-    let check = ui_kit::checkbox(ui, tr!("ui.drawing_panel.title_reads_design"), &mut reads);
+    let enabled = reads || design.is_some();
+    let check = ui.add_enabled_ui(enabled, |ui| ui_kit::checkbox(ui, tr!("ui.drawing_panel.title_reads_design"), &mut reads)).inner;
     crate::scenario::publish_target("drawing:settings:title_reads_design", check.rect);
     let toggled = check.changed();
     settings_note(ui, "ui.drawing_panel.title_reads_design_help");

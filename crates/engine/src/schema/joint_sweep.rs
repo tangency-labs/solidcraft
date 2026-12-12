@@ -262,7 +262,9 @@ pub struct SweepResult {
     /// Whether a budget ran out before the sweep was done.
     pub budget_exceeded: bool,
     /// Which: `time`, `samples`, `bisections` (the contact is reported but not refined to
-    /// `refine`), `intersections` or `work`; `null`: none.
+    /// `refine`), `intersections` or `work`; `null`: none. With any stop (a contact, a limit, a
+    /// loop or none), `time`, `samples`, `intersections` or `work` can also mean that a pair
+    /// touching at the start was not checked exactly, so it may go in before that stop.
     pub budget_ran_out: Option<&'static str>,
     /// Whether the design was left where the sweep stopped (`apply`, and it moved).
     pub applied: bool,

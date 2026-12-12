@@ -303,6 +303,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     if !measured.rect.is_positive() {
         return;
     }
+    crate::canvas::note_nav_bar(ui.ctx(), measured.rect);
     let dragging = ui.ctx().dragged_id().is_some() || ui.ctx().drag_stopped_id().is_some();
     let active = (!dragging && ui.rect_contains_pointer(crate::viewport::axis_rect(app, rect)))
         || app.viewport.axis_drag.is_some()
@@ -379,16 +380,7 @@ fn run(app: &mut SolveApp, ctx: &egui::Context, action: NavAction) {
         NavAction::Item { menu, item } if menu == "visual_style" => {
             let _ = app.run("view.visual_style", json!({"style":item}));
         }
-        NavAction::Item { menu, item } if menu == SELECTION_MODE => match item.as_str() {
-            "filters_reset" => crate::selection_mode::reset_filters(app),
-            "shape:0" | "shape:1" => app.ui.lasso_select = item == "shape:1",
-            _ => match item.strip_prefix("filter:") {
-                Some(filter) => crate::selection_mode::toggle_filter(app, filter),
-                None => {
-                    let _ = app.run("select.mode", json!({"mode":item}));
-                }
-            },
-        },
+        NavAction::Activate(activation) => activation.post(&app.ui_runtime.post()),
         // The Isolate slot's right-click rows: how the view shows what an Isolate hid.
         NavAction::Item { menu, item } if menu == ISOLATE => {
             let params = match item.strip_prefix("pick:") {
@@ -491,62 +483,7 @@ fn menu(app: &SolveApp, id: &str, zoom: f32) -> Menu {
 /// "What a click picks": the five modes that pick from the model, then sketch geometry. A pick
 /// runs `select.mode` and closes the menu.
 fn selection_menu(app: &SolveApp) -> Menu {
-    use solidcraft_engine::PickMode;
-    let mut entries = vec![ui_kit::Item::heading(tr!(app, "navbar.selection.heading"))];
-    for (mode, icon) in crate::navigation_slots::selection_mode_icons() {
-        if mode == PickMode::Sketch {
-            entries.push(ui_kit::Item::sep());
-        }
-        let id = crate::selection_mode::id(mode);
-        let mut row = menu_row(&id, app.tr_by_id(crate::selection_mode::label_id(mode)), icon, format!("nav:selection:{id}"));
-        row.selected = app.ui.pick_mode == mode;
-        row.checked = Some(row.selected);
-        row.radio = true;
-        entries.push(row);
-    }
-    entries.extend([ui_kit::Item::sep(), pick_filters_row(app)]);
-    Menu { entries, close_on_pick: true }
-}
-
-/// The detailed pick, one row deep: which kinds of object a click can take, and the drag shape.
-/// Its flyout stays open, as several filters are often changed in one visit.
-fn pick_filters_row(app: &SolveApp) -> ui_kit::Item {
-    let off = crate::selection_mode::filters_off(app);
-    let filter = |id: &str, label: &str, indent: bool| {
-        let mut row = menu_row(format!("filter:{id}"), label, "", format!("nav:filter:{id}"));
-        row.checked = Some(!app.ui.pick_off.iter().any(|x| x == id));
-        row.indent = usize::from(indent);
-        row
-    };
-    let mut entries = vec![ui_kit::Item::heading(tr!(app, "navbar.filters_solid"))];
-    entries.extend(crate::selection_mode::SOLID_FILTERS.iter().map(|(id, label)| filter(id, solidcraft_ui_text::tr_label(label), false)));
-    entries.extend([ui_kit::Item::sep(), ui_kit::Item::heading(tr!(app, "navbar.filters_sketch"))]);
-    entries.extend(crate::selection_mode::SKETCH_FILTERS.iter().map(|(id, key, indent)| filter(id, app.tr_by_id(key), *indent)));
-    entries.extend([
-        ui_kit::Item::sep(),
-        ui_kit::Item::heading(tr!(app, "navbar.filters_shape")),
-        {
-            let mut item = menu_row("shape:0", tr!(app, "navbar.shape_rectangle"), "", "nav:shape:rectangle");
-            item.checked = Some(!app.ui.lasso_select);
-            item.radio = true;
-            item.keep_open = true;
-            item
-        },
-        {
-            let mut item = menu_row("shape:1", tr!(app, "navbar.shape_lasso"), "", "nav:shape:lasso");
-            item.checked = Some(app.ui.lasso_select);
-            item.radio = true;
-            item.keep_open = true;
-            item
-        },
-        ui_kit::Item::sep(),
-        menu_row("filters_reset", tr!(app, "navbar.filters_reset"), "reset", "nav:filter:reset"),
-    ]);
-    let mut row = menu_row("pick_filters", tr!(app, "navbar.pick_filters"), "filter", "nav:selection:pick_filters");
-    row.shortcut = if off > 0 { tr!("navbar.filters_off", count = &off.to_string()) } else { String::new() };
-    row.children = entries;
-    row.keep_open = true;
-    row
+    Menu { entries: app.selection_filter_rows(ui_kit::present::selection_filter::Placement::Navigation), close_on_pick: true }
 }
 
 /// Visual style: the four styles, then Translucent (later); a pick closes the menu.

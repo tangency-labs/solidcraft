@@ -154,6 +154,8 @@ fn placing_leaves_the_callers_dimensions_as_they_were() {
         text: None,
         decimals: None,
         override_text: None,
+        text_height: None,
+        length_format: None,
         tolerance: None,
         choose_diameter: false,
         fit_sheet: false,
@@ -5250,4 +5252,53 @@ fn skew_parallel_and_hostile_intersection_picks_behave_strictly() {
         .unwrap_err()
         .to_string();
     assert!(note_err.contains("end-on"), "{note_err}");
+}
+
+/// #30320: the issue's dome, a profile on YZ whose spline side starts on the axis (from (0, 0)
+/// through (4, 0) and (8, 2) to (12, 5), then up to (12, 8), across to (0, 8) and down the axis),
+/// revolved about Z. Its curved face closes to a point at the origin, the end of one edge only.
+/// On a full section through the axis, that tip is a corner: the dome's height from it to the
+/// centre of the top rim reads 8, the tip saved by its one edge's name as the end of it no other
+/// edge reaches, and reads 8 again after the design is saved and opened.
+#[test]
+fn a_domes_tip_on_its_axis_is_a_corner() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Prof"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [4, 0], [8, 2], [12, 5]]}));
+    run(&mut s, "sketch.line", json!({"points": [[12, 5], [12, 8], [0, 8], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Prof", "axis": "Z"}));
+    run(&mut s, "drawing.create", json!({"template": "iso-a3-part", "projection": "first"}));
+    let (drawing, sheet) = {
+        let d = s.drawing("test").unwrap();
+        (d.id, ids::encode(d.sheets[0].id))
+    };
+    let top = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "2:1", "position_mm": [100, 180]}));
+    let section = run(
+        &mut s,
+        "drawing.view.section",
+        json!({"parent": top["view"], "line": {"kind": "full", "points": [[-20, 0], [20, 0]], "arrows": "left"}, "place": {"at": [260, 180]}}),
+    );
+    let kind = json!({"linear": {"a": [0, 0, 0], "b": {"centre": [12, 0, 8]}, "direction": "vertical"}});
+    let added = run(&mut s, ADD, json!({"view": section["view"], "kind": kind}));
+    reads(&added, 8.0, "8.00");
+    let tip = &added["record"]["kind"]["linear"]["a"];
+    assert_eq!(tip["edges"].as_array().map(Vec::len), Some(1), "the tip, by its one edge: {tip}");
+    assert!(tip.get("centre").is_none() && tip["end_of_first"] == json!("alone"), "{tip}");
+    // The same tip by its one edge, the seam that ends there: the same reference, reading 8.
+    let (body, seam) = {
+        let state = s.model.state();
+        let b = state.bodies.first().unwrap();
+        let at_tip = |p: Option<&Vec3>| p.is_some_and(|p| p.dist(Vec3::ZERO) < 1e-9);
+        let seam = b.mesh().edges.iter().position(|line| at_tip(line.first()) || at_tip(line.last())).unwrap();
+        (b.name.clone(), seam)
+    };
+    let by_edge = json!({"linear": {"a": {"edges": [{"body": body, "index": seam}]}, "b": {"centre": [12, 0, 8]}, "direction": "vertical"}});
+    let by_edge = run(&mut s, ADD, json!({"view": section["view"], "kind": by_edge}));
+    reads(&by_edge, 8.0, "8.00");
+    assert_eq!(by_edge["record"]["kind"]["linear"]["a"], *tip);
+    let mut opened = reopened(&mut s, drawing, "dome-tip.sc");
+    let read = run(&mut opened, INSPECT, json!({"dimension": added["dimension"]}));
+    reads(&read, 8.0, "8.00");
+    assert_eq!(read["record"]["kind"], added["record"]["kind"]);
 }

@@ -968,12 +968,18 @@ pub(crate) fn read_leaving_out(
                 }
             }
             // The centres lie the radii and the gap apart, as the circles lie.
-            CircleCircleDistance { a, b, value, circles } => {
+            // Along x or y, the centres are that far apart along it.
+            CircleCircleDistance { a, b, value, circles, axis } => {
                 if let (Some(ra), Some(rb)) = (round(a), round(b))
                     && let (Some(r_a), Some(r_b)) = (r_of(a), r_of(b))
                     && let Some(d) = dim(circles.centres_apart(value, r_a, r_b))
                 {
-                    rel(ra.c, rb.c, Rel::Dist(d));
+                    let r = match axis {
+                        crate::dims::LinearAxis::Aligned => Rel::Dist(d),
+                        crate::dims::LinearAxis::Horizontal => Rel::OffsetX(d),
+                        crate::dims::LinearAxis::Vertical => Rel::OffsetY(d),
+                    };
+                    rel(ra.c, rb.c, r);
                 }
             }
             Tangent { a, b } => {
