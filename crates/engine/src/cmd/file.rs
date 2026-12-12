@@ -7321,7 +7321,8 @@ Shape { geometry Box { size 2 2 2 } }",
         run(&mut s, "solid.move", json!({"bodies": ["Stud"], "translate": [-20, 0, 0]}));
         run(&mut s, "solid.thread", json!({"face": [-17, 0, 8], "designation": "M6", "length": 10, "from": [-17, 0, 0], "name": "Thread"}));
         run(&mut s, "timeline.rollback", json!({"position": 4}));
-        let path = std::env::temp_dir().join(format!("solidcraft-model-threads-marker-{}.stl", std::process::id()));
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("marker.stl");
         let mut export = |names: Value| {
             let reply = s.execute("file.export", &json!({"path": path, "model_threads": names}));
             let _ = std::fs::remove_file(&path);
@@ -7354,7 +7355,8 @@ Shape { geometry Box { size 2 2 2 } }",
         run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 16, "body_name": "Stud"}));
         run(&mut s, "solid.move", json!({"bodies": ["Stud"], "translate": [-20, 0, 0]}));
         run(&mut s, "solid.thread", json!({"face": [-17, 0, 8], "designation": "M6", "length": 10, "from": [-17, 0, 0], "name": "Thread"}));
-        let path = std::env::temp_dir().join(format!("solidcraft-model-threads-off-{}.stl", std::process::id()));
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("off.stl");
         let reply = s.execute("file.export", &json!({"path": path, "model_threads": "all"})).expect("the export is written");
         let _ = std::fs::remove_file(&path);
         assert_eq!(reply["modelled_threads"], json!(1), "only the stud's thread is modelled: {reply}");
@@ -7392,7 +7394,9 @@ Shape { geometry Box { size 2 2 2 } }",
             );
             s
         };
-        let dir = std::env::temp_dir();
+        // A fresh folder for each run, removed even when an assertion fails (#30145 review).
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let export = |s: &mut Session, name: &str, extra: Value| {
             let path = dir.join(format!("solidcraft-model-threads-{}-{name}.stl", std::process::id()));
             let mut p = json!({"path": path});
@@ -7440,8 +7444,8 @@ Shape { geometry Box { size 2 2 2 } }",
     /// reported `changed`.
     #[test]
     fn a_stamped_step_with_modelled_threads_names_the_saved_design() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-model-threads-stamp-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
         let path = |n: &str| dir.join(n).to_string_lossy().to_string();
         let mut s = Session::default();
         let mut run = |c: &str, p: Value| s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
@@ -7477,8 +7481,8 @@ Shape { geometry Box { size 2 2 2 } }",
     /// the unstamped copy and then deleted it.
     #[test]
     fn a_stamped_step_with_modelled_threads_leaves_other_files_alone() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-model-threads-alone-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
         let path = |n: &str| dir.join(n).to_string_lossy().to_string();
         std::fs::write(path("part.stamping.step"), "the user's own file").unwrap();
         let mut s = Session::default();
