@@ -285,11 +285,11 @@ fn capture_impl(
                     }
                     None => picked,
                 };
-                chosen = Some((body, index, path.clone(), picked));
+                chosen = Some((body, index, path.clone(), picked, component, relative));
             }
         }
     }
-    let Some((body, index, path, plane)) = chosen else {
+    let Some((body, index, path, plane, component, relative)) = chosen else {
         if let Some(message) = needs_fixed {
             return Err(bad(cmd, message));
         }
@@ -301,10 +301,20 @@ fn capture_impl(
         }
         return Ok(Err(NoSuchFace(bad(cmd, NO_SUCH_FACE))));
     };
+    // The point is on the face where the world shows it. An exploded view's placements are
+    // display only ([`Session::uncaptured_moves`]), so the plane is taken, and the attachment
+    // made, where the design places the face: hiding the view keeps the sketch on it (#31065).
+    let design = to_design_frame(s, body, component, &path, &author_path, &relative, cmd)?;
+    let (doc, plane, at) = match &design {
+        Some((design, to_design)) => {
+            let plane = solidcraft_doc::map_plane(to_design, &plane).ok_or_else(|| bad(cmd, "invalid selected planar face"))?;
+            (&**design, plane, apply_point(to_design, apply_point(&author_inverse, point)))
+        }
+        None => (&*doc, plane, apply_point(&author_inverse, point)),
+    };
     if fixed {
         return Ok(Ok(PlaneRef::Custom { plane }));
     }
-    let at = apply_point(&author_inverse, point);
     let name = solidcraft_doc::naming::face_names(body).get(index).cloned();
     let anchor = match doc.capture_face_anchor(body, index, &plane, &path, s.active_component, &author_path) {
         Ok(anchor) => Some(Box::new(anchor)),
@@ -365,6 +375,35 @@ pub(in crate::cmd) fn anchor_mut(mut plane: &mut PlaneRef) -> Option<&mut solidc
     }
 }
 
+/// The design ([`Session::design_document`]) and the matrix from the active component's frame as
+/// the world shows it to the same frame as the design has it, for points on the body at `path`:
+/// `None` when the two agree, that is when no exploded view places the author's or the face's
+/// occurrences ([`Session::uncaptured_moves`]). `relative` is the body's shown frame in the
+/// author's shown frame.
+fn to_design_frame<'a>(
+    s: &'a Session,
+    body: &solidcraft_doc::ModelBody,
+    component: u64,
+    path: &[u64],
+    author_path: &[u64],
+    relative: &solidcraft_doc::Mat,
+    cmd: &str,
+) -> Result<Option<(std::borrow::Cow<'a, solidcraft_doc::Document>, solidcraft_doc::Mat)>> {
+    let shown_only = |id: &u64| s.pending_moves.get(id).is_some_and(|m| s.exploded.get(id) == Some(m));
+    if !path.iter().chain(author_path).any(shown_only) {
+        return Ok(None);
+    }
+    let design = s.design_document();
+    let design_ref: &solidcraft_doc::Document = &design;
+    let placement = EmbossFace::component_frame(design_ref, component, path)?;
+    let frame = design_ref.model_body_offset(body).map(|offset| mat_mul(&placement, offset)).unwrap_or(placement);
+    let author = EmbossFace::component_frame(design_ref, s.active_component, author_path)?;
+    let author_inverse = mat_inverse(&author).ok_or_else(|| bad(cmd, "invalid sketch author frame"))?;
+    let shown_inverse = mat_inverse(relative).ok_or_else(|| bad(cmd, "invalid selected face frame"))?;
+    let to_design = mat_mul(&mat_mul(&author_inverse, &frame), &shown_inverse);
+    Ok(Some((design, to_design)))
+}
+
 pub(in crate::cmd) fn capture_positions(s: &mut Session, plane: &PlaneRef) -> Result<()> {
     let mut involved = std::collections::BTreeSet::new();
     if let Some(anchor) = anchor(plane) {
@@ -373,7 +412,12 @@ pub(in crate::cmd) fn capture_positions(s: &mut Session, plane: &PlaneRef) -> Re
     } else {
         involved.extend(s.active_occurrence_path.clone().unwrap_or_else(|| s.doc.first_path(s.active_component)));
     }
-    let changes: Vec<_> = involved.into_iter().filter_map(|id| s.pending_moves.get(&id).copied().map(|matrix| (id, matrix))).collect();
+    // Only the design's own moves ([`Session::uncaptured_moves`]): an exploded view's
+    // placements are display only (#31065).
+    let changes: Vec<_> = involved
+        .into_iter()
+        .filter_map(|id| s.pending_moves.get(&id).filter(|matrix| s.exploded.get(&id) != Some(*matrix)).copied().map(|matrix| (id, matrix)))
+        .collect();
     for (id, matrix) in &changes {
         let occurrence = s
             .doc_mut()
