@@ -16,6 +16,7 @@ use crate::{Body, Result};
 /// # Errors
 /// The kernel's refusal (records it cannot put side by side).
 pub fn join_pieces(pieces: Vec<Body>) -> Result<Option<Body>> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Boolean);
     solidcraft_kernel_solidcore::ops::join_pieces(pieces)
 }
 

@@ -2363,36 +2363,19 @@ fn lost_records(lost: &[crate::LostProjection]) -> Json {
 /// The family every evaluated feature of `kind` names in its tag, for work no routed kernel
 /// operation marks, so a tag saved before it was named leaves it out (an empty tag holds under
 /// every later build): a sketch's solve; Delete Face's face removal; a sheet metal conversion,
-/// which reads a modelled thread as a plain hole by deleting its faces. The evaluation adds it to
+/// which reads a modelled thread as a plain hole by deleting its faces; the surfaces, lofts,
+/// meshes and repairs made by operations the router did not mark before. The evaluation adds it to
 /// each such feature's tag, and a saved record of that kind whose tag leaves it out is not known
 /// to hold ([`saved_results`]), so a design saved before evaluates it again once. One table for
 /// every such kind: add a line here, never a check of its own.
 ///
-/// Not covered yet: these kinds still reach solidcore operations that skip [`kernel::which`]
-/// (the crate root re-exports the adapter whole), so they save an empty or partial tag, and a
-/// change to those operations does not reach a design saved before it. Follow-up: the
-/// bypass-class PR, which gives each operation a facade that marks its family and adds the kinds
-/// here.
-/// - `Loft`: `loft_regions_shaped`, `loft_with_rails_shaped`, `loft_along_centerline`.
-/// - `Form`: `nurbs_sheet`, `fitted_nurbs_sheet`, `fitted_nurbs_region_sheet`.
-/// - `SheetBase`, `SheetFlange`, `SheetContour`, `SheetFold`, `SheetUnfold`, `SheetHem`,
-///   `SheetPerforate`, `SheetTab`, `SheetJog`, `SheetBead`: `planar_regions_boolean_with_history`
-///   (and their own geometry in `feature-sheet-metal`, which is no kernel family).
-/// - `Patch`: `patch_edges`, `patch_edges_on_face`, `patch_region`.
-/// - `Stitch`: `stitch`, `sew_touching_traced`, `stitch_split`. `Unstitch`: `unstitch`.
-///   `ReverseNormal`: `reverse_faces`.
-/// - `SurfaceExtrude`, `SurfaceRevolve`, `SurfaceSweep`, `SurfaceLoft`: the sheet facades
-///   (`extrude_sheet`, `revolve_sheet`, `sweep_sheet_with`, `loft_sheet_with_rails`),
-///   `extrude_sheet_tapered`, `extrude_to_next`, `loft_sheet_*`.
-/// - `SurfaceExtend`: `extend`, `extend_surface`. `SurfaceBlend`: `blend_between`.
-/// - `SurfaceBoundary`, `SurfaceNetwork`: `boundary_patch`, `boundary_surface`, `boundary_join`.
-/// - `SurfaceRuled`: `ruled_surface_with`. `SurfaceOffset`: `surfaces::offset_faces`.
-/// - `SurfaceMatch`: `match_surface`. `SurfaceFair`: `fair_faces`. `SurfaceMorph`: `morph_surface`.
-/// - `SurfaceUntrim`: `untrim`. `SurfaceTrim`: `mutual_trim`, `trim_sheet_keep`,
-///   `split_sheet_where_it_cuts`.
-/// - `Split` by a plane: `half_space`, `behind_planes`. `Combine` of bodies apart: `join_apart`,
-///   `union_apart`.
-/// - `MeshConvert`, `MeshReduce`: `mesh_body`, `reduce_mesh`. `Repair`: `repair`.
+/// Not covered: the sheet metal kinds (`SheetBase`, `SheetFlange`, `SheetContour`, `SheetFold`,
+/// `SheetUnfold`, `SheetHem`, `SheetPerforate`, `SheetTab`, `SheetJog`, `SheetBead`) build most of
+/// their geometry in `feature-sheet-metal`, which is no kernel family; their planar region
+/// booleans (`planar_regions_boolean_with_history`) now mark boolean, but they have no line here,
+/// so a sheet saved before is not made again. Every other kind that reached a solidcore operation
+/// outside [`kernel::which`] does so through a facade now (`kernel::unrouted`, the surface
+/// operations and sheets) and has its line above.
 pub(super) fn required_family(kind: &FeatureKind) -> Option<kernel::result_versions::Family> {
     use kernel::result_versions::Family;
     match kind {
@@ -2401,6 +2384,32 @@ pub(super) fn required_family(kind: &FeatureKind) -> Option<kernel::result_versi
         | FeatureKind::SheetConvert { .. }
         | FeatureKind::SheetSurfaceConvert { .. }
         | FeatureKind::SheetRecognize { .. } => Some(Family::Offset),
+        // Surfaces and lofts made by operations the router did not mark before
+        // (`kernel::unrouted`, the surface operations and sheets): tags saved then name no family.
+        FeatureKind::Loft { .. }
+        | FeatureKind::Form { .. }
+        | FeatureKind::Patch { .. }
+        | FeatureKind::Stitch { .. }
+        | FeatureKind::ReverseNormal { .. }
+        | FeatureKind::SurfaceExtrude { .. }
+        | FeatureKind::SurfaceRevolve { .. }
+        | FeatureKind::SurfaceSweep { .. }
+        | FeatureKind::SurfaceLoft { .. }
+        | FeatureKind::SurfaceRuled { .. }
+        | FeatureKind::SurfaceExtend { .. }
+        | FeatureKind::SurfaceBlend { .. }
+        | FeatureKind::SurfaceBoundary { .. }
+        | FeatureKind::SurfaceNetwork { .. } => Some(Family::Make),
+        FeatureKind::Unstitch { .. } | FeatureKind::SurfaceUntrim { .. } | FeatureKind::SurfaceTrim { .. } | FeatureKind::Split { .. } => {
+            Some(Family::Split)
+        }
+        // A join of many bodies (`union_apart`, `join_apart`) went round the router.
+        FeatureKind::Combine { .. } => Some(Family::Boolean),
+        FeatureKind::SurfaceOffset { .. } | FeatureKind::SurfaceMatch { .. } | FeatureKind::SurfaceFair { .. } | FeatureKind::SurfaceMorph { .. } => {
+            Some(Family::Offset)
+        }
+        // Meshes read and remade, and parts repaired: bodies built from records.
+        FeatureKind::MeshConvert { .. } | FeatureKind::MeshReduce { .. } | FeatureKind::Repair { .. } => Some(Family::Exchange),
         _ => None,
     }
 }
@@ -3048,6 +3057,50 @@ mod tests {
             assert!(Model::adopt(doc, &older).is_err(), "{}: not this build's own model", doc.name);
             assert_eq!(Model::adopt_from_another_build(doc, &older).expect("shown as saved").last_recomputed, 0);
         }
+    }
+
+    /// A surface extruded from a sketch was made by an operation the router did not mark
+    /// (`kernel::extrude_sheet`), so 0.62.0 saved it with an empty tag that held under every
+    /// later build. It now names the make family, both from the operation and from
+    /// `required_family`; a save without it is made again once by the rebuild, never taken as
+    /// this build's own model, and still shown at once as saved.
+    #[test]
+    fn a_surface_extrude_names_the_make_family() {
+        use kernel::result_versions::{Family, version};
+        let mut doc = Document::new("surface extrude");
+        let mut sk = Sketch::new();
+        let p = [Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)].map(|q| sk.add_point(q, None).unwrap());
+        for k in 0..4 {
+            sk.add_line_pts(p[k], p[(k + 1) % 4], None).unwrap();
+        }
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        doc.add_feature(
+            FeatureKind::SurfaceExtrude {
+                sketch: crate::SketchId(sketch),
+                profiles: Some(ProfileSel::All),
+                curves: Vec::new(),
+                extent: serde_json::from_value(json!({"distance": "10"})).unwrap(),
+                to_next: false,
+                whole_curves: false,
+            },
+            None,
+        )
+        .unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+        assert!(model.results[1].results.expect("evaluated here").has(Family::Make));
+        let saved = model.saved(&doc).expect("saved model");
+        assert_eq!(saved.records["features"][1]["results"]["make"], json!(version(Family::Make)));
+
+        let mut older = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        older.records["features"][1]["results"] = json!({});
+        let kept = older.up_to_first_changed(&doc).expect("kept up to the surface");
+        assert!(kept.records["features"][0].get("state").is_some() && kept.records["features"][1].get("state").is_none());
+        let taken = Model::adopt(&doc, &kept).expect("taken");
+        assert_eq!(taken.last_recomputed, 1, "only the surface");
+        assert!(Model::adopt(&doc, &older).is_err());
+        assert_eq!(Model::adopt_from_another_build(&doc, &older).expect("shown as saved").last_recomputed, 0);
     }
 
     /// A 3D sketch whose 3D wire solve failed in a 0.62.0 save (`report.wires.ok` not `true`, an

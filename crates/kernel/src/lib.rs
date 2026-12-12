@@ -41,6 +41,9 @@
 pub use solidcraft_kernel_api::error::{KernelError, Result};
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::*;
+// The geometry-making operations the line above would re-export unmarked: each marks its family.
+#[cfg(feature = "solidcore")]
+mod unrouted;
 /// The stub build's bodies built face by face, as `solidcraft_kernel::assemble`.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::assemble;
@@ -58,6 +61,16 @@ pub use stub::path::{path_nearest, path_plane_normal};
 /// The stub build's exact record queries, as `solidcraft_kernel::query` as in the solidcore build.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::query;
+#[cfg(feature = "solidcore")]
+pub use unrouted::{
+    behind_planes, boundary_join, boundary_patch, boundary_surface, draft_corners, extend_surface, extrude_sheet_tapered, extrude_to_next,
+    face_split_extended, face_split_if_on_face, faceted_boolean, fair_faces, half_space, intersect_prism, join_apart, loft_along_centerline,
+    loft_blend, loft_regions_shaped, loft_sheet_planar_g1, loft_sheet_shaped, loft_sheet_space_with_rails_joined,
+    loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends, loft_with_rails_shaped, match_surface, mesh_body, mutual_trim, offset_loop,
+    offset_on_face, offset_tool, patch_region, planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_with,
+    sew_touching_traced, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, sweep_helix_mesh, thicken_opposite_sides, trim_sheet_keep,
+    union_apart, untrim,
+};
 
 pub mod affine;
 #[cfg(feature = "solidcore")]

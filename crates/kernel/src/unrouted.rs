@@ -1,0 +1,380 @@
+//! Facades for the solidcore operations that make a model's geometry and that the crate root
+//! otherwise re-exports as they are (`pub use solidcraft_kernel_solidcore::*`): called directly, they
+//! never went through [`crate::which`], so a feature built with them saved a result tag naming no
+//! family, and a release that changed what they make never reached a design saved before it. Each
+//! facade marks its operation's family used ([`crate::result_versions`]) and runs solidcore's.
+//! Queries, helpers and placement maths stay unnumbered, as [`crate::result_versions::Family::of`]
+//! leaves them.
+
+#![allow(clippy::wildcard_imports)]
+
+use solidcraft_kernel_api::{Loop2, Mesh, OpKind, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_kernel_solidcore::history::History;
+use solidcraft_kernel_solidcore::*;
+
+use crate::which;
+
+/// [`solidcraft_kernel_solidcore::loft_along_centerline`], marking the Loft operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn loft_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg]) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_along_centerline(sections, centerline)
+}
+
+/// [`solidcraft_kernel_solidcore::loft_blend`], marking the Loft operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn loft_blend(sections: &[Vec<Frame>], orders: [Continuity; 2], crown: [f64; 2], samples: usize) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_blend(sections, orders, crown, samples)
+}
+
+/// [`solidcraft_kernel_solidcore::loft_regions_shaped`], marking the Loft operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn loft_regions_shaped(sections: &[(Plane, Region2)], joins: &[bool], shape: &LoftShape) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_regions_shaped(sections, joins, shape)
+}
+
+/// [`solidcraft_kernel_solidcore::loft_with_rails_shaped`], marking the Loft operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn loft_with_rails_shaped(sections: &[(Plane, Loop2)], joins: &[bool], rails: &[Vec<Vec3>], fit: RailFit, shape: &LoftShape) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_with_rails_shaped(sections, joins, rails, fit, shape)
+}
+
+/// [`solidcraft_kernel_solidcore::loft_sheet_planar_g1`], marking the Loft operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn loft_sheet_planar_g1(sections: &[(Plane, Vec<Seg2>); 2], tangent_at: usize, crown: f64, faced: bool) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_sheet_planar_g1(sections, tangent_at, crown, faced)
+}
+
+/// [`solidcraft_kernel_solidcore::loft_sheet_shaped`], marking the Loft operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn loft_sheet_shaped(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: &[Vec<bool>],
+    rails: &[Vec<Vec3>],
+    fit: crate::RailFit,
+    faced: bool,
+    shape: &LoftShape,
+) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_sheet_shaped(sections, joins, rails, fit, faced, shape)
+}
+
+/// [`solidcraft_kernel_solidcore::loft_sheet_space_with_rails_joined`], marking the Loft operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn loft_sheet_space_with_rails_joined(
+    sections: &[SpaceLoftSection],
+    joins: &[Vec<bool>],
+    rails: &[Vec<Vec3>],
+    fit: crate::RailFit,
+) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_sheet_space_with_rails_joined(sections, joins, rails, fit)
+}
+
+/// [`solidcraft_kernel_solidcore::loft_sheet_space_with_rails_legacy_sides`], marking the Loft operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn loft_sheet_space_with_rails_legacy_sides(
+    sections: &[SpaceLoftSection],
+    joins: &[Vec<bool>],
+    rails: &[Vec<Vec3>],
+    fit: crate::RailFit,
+) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_sheet_space_with_rails_legacy_sides(sections, joins, rails, fit)
+}
+
+/// [`solidcraft_kernel_solidcore::loft_sheet_square_ends`], marking the Loft operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn loft_sheet_square_ends(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: &[Vec<bool>],
+    faced: bool,
+    continuity: [crate::Continuity; 2],
+    crown: [f64; 2],
+) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_sheet_square_ends(sections, joins, faced, continuity, crown)
+}
+
+/// [`solidcraft_kernel_solidcore::boundary_join`], marking the Loft operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn boundary_join(target: &Body, made: &Body) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::boundary_join(target, made)
+}
+
+/// [`solidcraft_kernel_solidcore::boundary_patch`], marking the Loft operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn boundary_patch(boundaries: &[Boundary], crown: f64, samples: usize) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::boundary_patch(boundaries, crown, samples)
+}
+
+/// [`solidcraft_kernel_solidcore::boundary_surface`], marking the Loft operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::boundary_surface(u, v)
+}
+
+/// [`solidcraft_kernel_solidcore::patch_region`], marking the Loft operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn patch_region(plane: &Plane, region: &Region2) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::patch_region(plane, region)
+}
+
+/// [`solidcraft_kernel_solidcore::ruled_surface_with`], marking the Loft operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn ruled_surface_with(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::ruled_surface_with(body, at, r, handles)
+}
+
+/// [`solidcraft_kernel_solidcore::sew_touching_traced`], marking the Loft operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn sew_touching_traced(faces: &[FaceSpec]) -> Result<(Body, Option<Vec<usize>>)> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::sew_touching_traced(faces)
+}
+
+/// [`solidcraft_kernel_solidcore::extrude_sheet_tapered`], marking the Extrude operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn extrude_sheet_tapered(
+    plane: &Plane,
+    regions: &[Region2],
+    corners: &[solidcraft_kernel_solidcore::DraftCorner],
+    start: f64,
+    end: f64,
+    taper: f64,
+) -> Result<Body> {
+    let _ = which(OpKind::Extrude);
+    solidcraft_kernel_solidcore::extrude_sheet_tapered(plane, regions, corners, start, end, taper)
+}
+
+/// [`solidcraft_kernel_solidcore::extend_surface`], marking the Extrude operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn extend_surface(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<Body> {
+    let _ = which(OpKind::Extrude);
+    solidcraft_kernel_solidcore::extend_surface(body, at, opts)
+}
+
+/// [`solidcraft_kernel_solidcore::sweep_helix_mesh`], marking the Sweep operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn sweep_helix_mesh(plane: &Plane, polygon: &[Vec2], axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64, stations: usize) -> Result<Mesh> {
+    let _ = which(OpKind::Sweep);
+    solidcraft_kernel_solidcore::sweep_helix_mesh(plane, polygon, axis_origin, axis, pitch, turns, stations)
+}
+
+/// [`solidcraft_kernel_solidcore::mutual_trim`], marking the Split operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body)> {
+    let _ = which(OpKind::Split);
+    solidcraft_kernel_solidcore::mutual_trim(a, b, keep_a, keep_b, extend)
+}
+
+/// [`solidcraft_kernel_solidcore::split_sheet_where_it_cuts`], marking the Split operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn split_sheet_where_it_cuts(body: &Body, sheet: &Body) -> Result<Option<Vec<Body>>> {
+    let _ = which(OpKind::Split);
+    solidcraft_kernel_solidcore::split_sheet_where_it_cuts(body, sheet)
+}
+
+/// [`solidcraft_kernel_solidcore::stop_at_bodies`], marking the Split operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn stop_at_bodies(walls: &Body, bodies: &[&Body], starts: &[Vec3], along: Vec3) -> Result<(Body, bool)> {
+    let _ = which(OpKind::Split);
+    solidcraft_kernel_solidcore::stop_at_bodies(walls, bodies, starts, along)
+}
+
+/// [`solidcraft_kernel_solidcore::trim_sheet_keep`], marking the Split operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn trim_sheet_keep(body: &Body, sheet: &Body, keep: TrimKeep) -> Result<Body> {
+    let _ = which(OpKind::Split);
+    solidcraft_kernel_solidcore::trim_sheet_keep(body, sheet, keep)
+}
+
+/// [`solidcraft_kernel_solidcore::extrude_to_next`], marking the Split operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn extrude_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<ToNextEnd> {
+    let _ = which(OpKind::Split);
+    solidcraft_kernel_solidcore::extrude_to_next(prism, bodies, along)
+}
+
+/// [`solidcraft_kernel_solidcore::face_split_extended`], marking the Split operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn face_split_extended(tool: &Body, target: &Body, face: usize, plane: &Plane, start: f64, far: f64) -> Result<Option<Vec<Body>>> {
+    let _ = which(OpKind::Split);
+    solidcraft_kernel_solidcore::face_split_extended(tool, target, face, plane, start, far)
+}
+
+/// [`solidcraft_kernel_solidcore::face_split_if_on_face`], marking the Split operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn face_split_if_on_face(tool: &Body, target: &Body, face: usize, near: Vec3, plane: &Plane, start: f64, far: f64) -> Result<Option<Vec<Body>>> {
+    let _ = which(OpKind::Split);
+    solidcraft_kernel_solidcore::face_split_if_on_face(tool, target, face, near, plane, start, far)
+}
+
+/// [`solidcraft_kernel_solidcore::untrim`], marking the Split operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn untrim(body: &Body, face: usize, holes: UntrimHoles, outer: bool, in_place: bool) -> Result<Body> {
+    let _ = which(OpKind::Split);
+    solidcraft_kernel_solidcore::untrim(body, face, holes, outer, in_place)
+}
+
+/// [`solidcraft_kernel_solidcore::stitch_split`], marking the Split operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn stitch_split(bodies: &[&Body], tolerance: f64) -> Result<Body> {
+    let _ = which(OpKind::Split);
+    solidcraft_kernel_solidcore::stitch_split(bodies, tolerance)
+}
+
+/// [`solidcraft_kernel_solidcore::faceted_boolean`], marking the Boolean operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn faceted_boolean(a: &Body, b: &Mesh, op: BoolOp, tol: f64) -> Result<Option<Body>> {
+    let _ = which(OpKind::Boolean);
+    solidcraft_kernel_solidcore::faceted_boolean(a, b, op, tol)
+}
+
+/// [`solidcraft_kernel_solidcore::half_space`], marking the Boolean operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn half_space(body: &Body, plane: &Plane, positive: bool) -> Result<(Option<Body>, Body)> {
+    let _ = which(OpKind::Boolean);
+    solidcraft_kernel_solidcore::half_space(body, plane, positive)
+}
+
+/// [`solidcraft_kernel_solidcore::behind_planes`], marking the Boolean operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn behind_planes(body: &Body, planes: &[Plane]) -> Result<(Option<Body>, Option<Body>)> {
+    let _ = which(OpKind::Boolean);
+    solidcraft_kernel_solidcore::behind_planes(body, planes)
+}
+
+/// [`solidcraft_kernel_solidcore::intersect_prism`], marking the Boolean operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn intersect_prism(body: &Body, plane: &Plane, region: &Region2, start: f64, end: f64) -> Result<Option<Body>> {
+    let _ = which(OpKind::Boolean);
+    solidcraft_kernel_solidcore::intersect_prism(body, plane, region, start, end)
+}
+
+/// [`solidcraft_kernel_solidcore::join_apart`], marking the Boolean operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn join_apart(bodies: &[Body]) -> Result<Option<Body>> {
+    let _ = which(OpKind::Boolean);
+    solidcraft_kernel_solidcore::join_apart(bodies)
+}
+
+/// [`solidcraft_kernel_solidcore::union_apart`], marking the Boolean operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
+    let _ = which(OpKind::Boolean);
+    solidcraft_kernel_solidcore::union_apart(bodies)
+}
+
+/// [`solidcraft_kernel_solidcore::planar_regions_boolean_with_history`], marking the Boolean operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn planar_regions_boolean_with_history(a: &[Region2], b: &[Region2], op: BoolOp, tolerance: f64) -> Result<Vec<RegionWithHistory>> {
+    let _ = which(OpKind::Boolean);
+    solidcraft_kernel_solidcore::planar_regions_boolean_with_history(a, b, op, tolerance)
+}
+
+/// [`solidcraft_kernel_solidcore::offset_on_face`], marking the OffsetFaces operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn offset_on_face(body: &Body, face: usize, from: OffsetFrom<'_>, distance: f64, toward: Vec3, tolerance: f64) -> Result<FaceOffset> {
+    let _ = which(OpKind::OffsetFaces);
+    solidcraft_kernel_solidcore::offset_on_face(body, face, from, distance, toward, tolerance)
+}
+
+/// [`solidcraft_kernel_solidcore::offset_tool`], marking the OffsetFaces operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn offset_tool(b: &Body, faces: Option<&[Vec3]>, distance: f64, round: Option<f64>) -> Result<Body> {
+    let _ = which(OpKind::OffsetFaces);
+    solidcraft_kernel_solidcore::offset_tool(b, faces, distance, round)
+}
+
+/// [`solidcraft_kernel_solidcore::offset_loop`], marking the OffsetFaces operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn offset_loop(lp: &Loop2, d: f64) -> Result<Vec<Option<Seg2>>> {
+    let _ = which(OpKind::OffsetFaces);
+    solidcraft_kernel_solidcore::offset_loop(lp, d)
+}
+
+/// [`solidcraft_kernel_solidcore::replace_matched_face`], marking the OffsetFaces operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn replace_matched_face(base: &Body, face: usize, skin: &Body, cut: bool, tolerance: f64) -> Result<Option<Body>> {
+    let _ = which(OpKind::OffsetFaces);
+    solidcraft_kernel_solidcore::replace_matched_face(base, face, skin, cut, tolerance)
+}
+
+/// [`solidcraft_kernel_solidcore::fair_faces`], marking the OffsetFaces operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(Body, FairReport)> {
+    let _ = which(OpKind::OffsetFaces);
+    solidcraft_kernel_solidcore::fair_faces(body, faces, opts)
+}
+
+/// [`solidcraft_kernel_solidcore::match_surface`], marking the OffsetFaces operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn match_surface(body: &Body, faces: &[Vec3], target: &Body, target_pick: &[Vec3], order: Continuity) -> Result<Body> {
+    let _ = which(OpKind::OffsetFaces);
+    solidcraft_kernel_solidcore::match_surface(body, faces, target, target_pick, order)
+}
+
+/// [`solidcraft_kernel_solidcore::thicken_opposite_sides`], marking the Thicken operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, History)> {
+    let _ = which(OpKind::Thicken);
+    solidcraft_kernel_solidcore::thicken_opposite_sides(body, thickness)
+}
+
+/// [`solidcraft_kernel_solidcore::draft_corners`], marking the Draft operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn draft_corners(region: &Region2, distance: f64, taper: f64) -> Result<Vec<CornerReport>> {
+    let _ = which(OpKind::Draft);
+    solidcraft_kernel_solidcore::draft_corners(region, distance, taper)
+}
+
+/// [`solidcraft_kernel_solidcore::repair`], marking the Exchange operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)> {
+    let _ = which(OpKind::Exchange);
+    solidcraft_kernel_solidcore::repair(body, opts)
+}
+
+/// [`solidcraft_kernel_solidcore::mesh_body`], marking the Exchange operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn mesh_body(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<Body> {
+    let _ = which(OpKind::Exchange);
+    solidcraft_kernel_solidcore::mesh_body(positions, triangles)
+}
+
+/// [`solidcraft_kernel_solidcore::reduce_mesh`], marking the Exchange operation's family used.
+#[allow(clippy::too_many_arguments)]
+pub fn reduce_mesh(body: &Body, target: usize) -> Result<(Body, usize)> {
+    let _ = which(OpKind::Exchange);
+    solidcraft_kernel_solidcore::reduce_mesh(body, target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::result_versions::{Family, take_used};
+
+    /// Each facade marks its family, as a routed operation does: a join of bodies apart is a
+    /// boolean, a mesh read into a body an exchange.
+    #[test]
+    fn a_facade_marks_its_family() {
+        let _ = take_used();
+        let v = |x: f64, y: f64, z: f64| solidcraft_kernel_api::record::Vec3::new(x, y, z);
+        let a = crate::box_solid(v(0.0, 0.0, 0.0), v(1.0, 1.0, 1.0)).expect("a box");
+        let _ = take_used();
+        let _ = join_apart(&[a]);
+        assert!(take_used().has(Family::Boolean));
+        let _ = mesh_body(&[v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0)], &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]);
+        assert!(take_used().has(Family::Exchange));
+    }
+}
