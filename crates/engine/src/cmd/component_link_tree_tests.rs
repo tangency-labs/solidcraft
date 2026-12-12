@@ -2903,3 +2903,56 @@ fn update_links_propagates_added_bodies_and_components_through_left_out_reused_s
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A relink to a design that no longer has a part removes the joints on that part and the motion
+/// links built on them, and its reply names each one, with why: neither goes unsaid.
+#[test]
+fn relink_names_the_joints_and_motion_links_it_removes() {
+    let dir = scratch("relink-removed-joints");
+    let unit = save_unit(&dir);
+    // The same unit without its second pin.
+    let smaller = dir.join("unit-smaller.sc");
+    let mut source = open(&unit);
+    run(&mut source, "selection.delete", json!({"occurrences": ["pin:2"]}));
+    run(&mut source, "file.save_as", json!({"path": smaller}));
+
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Base"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-50, 0, 0], "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Arm"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-50, 50, 0], "body_name": "Lever"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let top =
+        run(&mut s, "component.insert_design", json!({"path": unit, "translate": [100, 0, 0], "structure": true}))["component"].as_u64().unwrap();
+    let plate = placements(&s, component(&s, "plate"), top)[0];
+    let pins = placements(&s, component(&s, "pin"), top);
+    let origin = |occurrence: Value| json!({"occurrence": occurrence, "point": [0, 0, 0], "z": [0, 0, 1]});
+    run(&mut s, "joint.create", json!({"type": "slider", "name": "Keep", "a": origin(json!("Base")), "b": origin(json!(plate))}));
+    run(&mut s, "joint.create", json!({"type": "slider", "name": "Lift", "a": origin(json!(pins[1])), "b": origin(json!("Arm"))}));
+    run(&mut s, "joint.motion_link", json!({"a": "Keep", "b": "Lift", "ratio": 1}));
+    let id = |s: &Session, name: &str| s.doc.assembly.joints.iter().find(|j| j.name == name).map(|j| j.id);
+    let (keep, lift) = (id(&s, "Keep").unwrap(), id(&s, "Lift").unwrap());
+    assert_eq!(s.doc.assembly.links.len(), 1, "{:?}", s.doc.assembly.links);
+
+    let relinked = run(&mut s, "component.relink", json!({"component": top, "path": smaller}));
+    // The joint on the pin that is gone goes, and the motion link with it; the other stays.
+    assert_eq!((id(&s, "Keep"), id(&s, "Lift")), (Some(keep), None));
+    assert!(s.doc.assembly.links.is_empty(), "{:?}", s.doc.assembly.links);
+    let removed = relinked["removed_joints"].as_array().cloned().unwrap_or_default();
+    assert_eq!(removed.len(), 1, "{relinked}");
+    assert_eq!((removed[0]["joint"].clone(), removed[0]["name"].clone()), (json!(lift), json!("Lift")), "{relinked}");
+    assert!(removed[0]["why"].as_str().is_some_and(|w| w.contains("no longer in the linked design")), "{relinked}");
+    let links = relinked["removed_motion_links"].as_array().cloned().unwrap_or_default();
+    assert_eq!(links.len(), 1, "{relinked}");
+    assert_eq!(
+        (links[0]["a"].clone(), links[0]["a_name"].clone(), links[0]["b"].clone(), links[0]["b_name"].clone()),
+        (json!(keep), json!("Keep"), json!(lift), json!("Lift")),
+        "{relinked}"
+    );
+    assert_eq!(links[0]["why"], json!("it went with joint Lift"), "{relinked}");
+    let warnings: Vec<&str> = relinked["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(warnings.iter().any(|w| w.starts_with("motion link Keep -> Lift was removed")), "{warnings:?}");
+    assert_eq!(warnings.iter().filter(|w| w.starts_with("joint Lift ")).count(), 1, "the joint is named once: {warnings:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
