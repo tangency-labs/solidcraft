@@ -483,3 +483,123 @@ pub fn analytic_on_written_form(
         None => Ok(None),
     }
 }
+
+/// The cone of `placement`, `base_radius` and signed `semi_angle_deg` (degrees), a reader's own
+/// numbers for a face it wrote as a cone, on `form`, that face's NURBS as written: the kernel's
+/// `AnalyticSupport::build`, which proves that `form` lies on the cone and evaluates as it at its
+/// own parameters, and takes `form` as its NURB. For a form too narrow to give the cone back by
+/// recognition (#29944: a band 0.008 mm wide 14 m from the axis).
+///
+/// # Errors
+/// The kernel's, as [`analytic_on_written_form`]'s.
+pub fn cone_on_written_form(
+    k: &Kernel,
+    form: solidcore::nurbs::b_spline_surface::BSplineSurface,
+    placement: solidcore::geom::axis2_placement::Axis2Placement,
+    base_radius: f64,
+    semi_angle_deg: f64,
+) -> solidcore::Result<solidcore::surface::surface::Surface> {
+    solidcore::surface::implicit::AnalyticSupport::Cone {
+        placement,
+        base_radius,
+        semi_angle_deg,
+    }
+    .build(k, form)
+}
+
+use solidcore::query::walls_square::Wall;
+
+/// How a loft end on the planar face `face` of `body` (record `record`, numbered by `order`)
+/// follows the faces beside it: the kernel's [`walls_draft`](solidcore::query::walls_square::walls_draft)
+/// of each face beside it, along every edge they share, with the two faces' outward normals at
+/// that edge's middle ([`crate::Body::face_normal_at_edge`]). A normal the kernel cannot give
+/// there (no side faces out, a pole) makes it [`Draft::Other`]. `None` when `face` is past the
+/// record's or is not a plane.
+#[must_use]
+pub fn walls_draft_to(
+    body: &crate::Body,
+    order: &crate::order::Order,
+    record: &Brep,
+    face: usize,
+) -> Option<Draft> {
+    use solidcore::query::walls_square::{walls_draft, WallAt};
+    let f = record.faces.get(face)?;
+    if !matches!(
+        f.surface,
+        Surface::Plane { .. } | Surface::PlaneThrough { .. }
+    ) {
+        return None;
+    }
+    let mut beside = Vec::new();
+    for e in f.loops.iter().flat_map(|l| match l {
+        Loop::Edges { edges } => edges.iter().map(|u| u.edge as usize).collect(),
+        Loop::Vertex { .. } => Vec::new(),
+    }) {
+        let Some(edge) = record.edges.get(e) else {
+            return Some(Draft::Other);
+        };
+        for g in edge
+            .uses
+            .iter()
+            .map(|u| u.face as usize)
+            .filter(|g| *g != face)
+        {
+            let at = (|| {
+                let normal = body.face_normal_at_edge(order, e, g).ok()?.value;
+                let face_normal = body.face_normal_at_edge(order, e, face).ok()?.value;
+                let wall = record
+                    .faces
+                    .get(g)
+                    .map_or(Wall::Other, |w| wall(&w.surface));
+                Some(WallAt {
+                    wall,
+                    normal,
+                    face_normal,
+                })
+            })();
+            match at {
+                Some(at) => beside.push(at),
+                None => return Some(Draft::Other),
+            }
+        }
+    }
+    walls_draft(&wall(&f.surface), &beside)
+}
+
+pub use solidcore::query::walls_square::Draft;
+
+/// A record surface as the kernel's [`walls_square`](solidcore::query::walls_square::walls_square)
+/// takes it.
+fn wall(s: &Surface) -> Wall {
+    match s {
+        Surface::Plane { u_axis, v_axis, .. } => Wall::Plane {
+            u: *u_axis,
+            v: *v_axis,
+        },
+        Surface::PlaneThrough {
+            origin,
+            u_point,
+            v_point,
+        } => Wall::PlaneThrough {
+            origin: *origin,
+            u_point: *u_point,
+            v_point: *v_point,
+        },
+        Surface::Cylinder { frame, .. } => Wall::Cylinder {
+            x: frame.x_axis,
+            y: frame.y_axis,
+        },
+        Surface::Cone { frame, .. } => Wall::Cone {
+            x: frame.x_axis,
+            y: frame.y_axis,
+        },
+        Surface::Spline { points, .. } => Wall::Net(
+            points
+                .iter()
+                .map(|row| row.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect())
+                .collect(),
+        ),
+        Surface::RationalSpline { homogeneous, .. } => Wall::Net(homogeneous.clone()),
+        _ => Wall::Other,
+    }
+}

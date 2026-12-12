@@ -13,10 +13,8 @@ use crate::topology::brep::p9::OrientSheetNote;
 use crate::topology::brep::p9::OP;
 use crate::topology::edge;
 
-/// The face-orientation repair's final status 1 (upstream `TRUE`) comes back as
-/// [`OrientSheetNote::Reoriented`] on the success path, and a caller that stops on it
-/// (the Boolean slice with its statuses passed on, the split by a sheet) gets the
-/// status 1 it got before.
+/// The face-orientation repair returns [`OrientSheetNote::Reoriented`] on success.
+/// A caller that stops on the note receives [`TopologyFailure::SheetReoriented`].
 #[test]
 fn issue_15020_reorienting_a_sheet_returns_its_note_with_the_result() {
     let mut k = Kernel::default();
@@ -58,10 +56,8 @@ fn issue_15020_reorienting_a_sheet_returns_its_note_with_the_result() {
     assert_eq!(r, Ok(Some(OrientSheetNote::Reoriented)));
     assert!(is_oriented_sheet(&mut k, &b).unwrap());
 
-    // a caller that stops on the note gets the status 1 the repair returned before
+    // a caller that stops on the note gets the repair's typed cause
     let e = OrientSheetNote::stop_on_note(r).unwrap_err();
-    assert_eq!(e.sm_status(), Some(1));
-    assert_eq!(e.upstream_status(), Some(1));
     assert_eq!(e.operation(), OP);
     assert_eq!(e.kind(), crate::error::ErrorKind::Failed);
     assert_eq!(e.entity(), None);

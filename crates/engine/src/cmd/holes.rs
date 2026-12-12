@@ -16,13 +16,16 @@
 //! choosing which faces and bores to compare, and bucketing. Nothing here meshes a body.
 //! The wall's face name traces the hole to its feature, whose thread it reports.
 
-use std::collections::HashMap;
+use cad_geom::det::DetMath;
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use serde_json::Value;
 use solidcraft_doc::persistent_name::FaceName;
-use solidcraft_doc::{Document, FeatureKind, ModelBody};
+use solidcraft_doc::{Document, FeatureKind, ModelBody, ThreadInfo};
 use solidcraft_feature_holes::hole_stacks_data::Options;
+use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{Body, FaceSurface, Members, PointClass, affine};
@@ -98,11 +101,13 @@ struct PlaneFace {
 struct BodyFaces {
     cones: Vec<ConeFace>,
     planes: Vec<PlaneFace>,
+    /// Every face's box from the kernel, read at the first hole that measures a plane face.
+    boxes: OnceCell<Option<Vec<Aabb3>>>,
 }
 
 impl BodyFaces {
     fn of(body: &Body) -> Self {
-        let mut out = BodyFaces { cones: Vec::new(), planes: Vec::new() };
+        let mut out = BodyFaces { cones: Vec::new(), planes: Vec::new(), boxes: OnceCell::new() };
         for face in 0..body.face_count() {
             match solidcraft_kernel::face_surface(body, face) {
                 Some(FaceSurface::Cone { apex, axis, half_angle }) => out.cones.push(ConeFace { face, apex, axis: axis.vec(), half: half_angle }),
@@ -182,6 +187,17 @@ fn holes(s: &mut Session, p: &Value) -> Result<Value> {
     if st.bodies.len() > MAX_BODIES && only.is_none() {
         return Err(bad(cmd, format!("at most {MAX_BODIES} bodies (pass `body`)")));
     }
+    let mut body_threads: HashMap<&str, Vec<(&ThreadInfo, bool)>> = HashMap::new();
+    for t in &st.threads {
+        if t.internal {
+            body_threads.entry(t.body.as_str()).or_default().push((t, false));
+        }
+    }
+    for t in st.modelled_threads.values().flatten() {
+        if t.internal {
+            body_threads.entry(t.body.as_str()).or_default().push((t, true));
+        }
+    }
     let mut found = Vec::new();
     let mut unchecked = Vec::new();
     for b in st.bodies.iter().filter(|b| only.is_none_or(|n| b.name == n)) {
@@ -189,7 +205,8 @@ fn holes(s: &mut Session, p: &Value) -> Result<Value> {
             unchecked.push(Unchecked { body: b.name.clone(), reason: "mesh body: not checked".into() });
             continue;
         }
-        match body_holes(&s.doc, b, tolerance) {
+        let threads = body_threads.get(b.name.as_str()).map_or(&[][..], Vec::as_slice);
+        match body_holes(&s.doc, b, threads, tolerance) {
             Ok(v) => found.extend(v),
             Err(reason) => unchecked.push(Unchecked { body: b.name.clone(), reason }),
         }
@@ -224,7 +241,7 @@ fn holes(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The holes of one body, in coordinate order; the reason when the kernel can't read it.
-fn body_holes(doc: &Document, b: &ModelBody, tolerance: f64) -> std::result::Result<Vec<Found>, String> {
+fn body_holes(doc: &Document, b: &ModelBody, threads: &[(&ThreadInfo, bool)], tolerance: f64) -> std::result::Result<Vec<Found>, String> {
     let options = Options { touching: 0.05, axis_tolerance: 0.1, slots: false, diameters: Vec::new() };
     let read = solidcraft_feature_holes::hole_stacks_route::hole_stacks(&[b.body.record()], &options).map_err(|e| e.to_string())?;
     // One body makes no stack: every bore is a lone one.
@@ -236,9 +253,10 @@ fn body_holes(doc: &Document, b: &ModelBody, tolerance: f64) -> std::result::Res
         return Err(format!("more than {MAX_BORES} bores"));
     }
     let faces = BodyFaces::of(&b.body);
-    let mut names = None;
-    let mut found: Vec<Found> =
-        coaxial_groups(&bores).iter().filter_map(|members| one_hole(doc, b, &faces, &bores, members, tolerance, &mut names)).collect();
+    let runs: Vec<Run> = coaxial_groups(&bores).iter().filter_map(|members| Run::of(&bores, members)).collect();
+    let classes = EndClasses::of(&b.body, &faces, &runs);
+    let mut sources = Sources::default();
+    let mut found: Vec<Found> = runs.iter().filter_map(|run| one_hole(doc, b, &faces, run, &classes, threads, tolerance, &mut sources)).collect();
     found.sort_by(|a, c| {
         let (p, q) = (a.hole.center, c.hole.center);
         p[0].total_cmp(&q[0]).then(p[1].total_cmp(&q[1])).then(p[2].total_cmp(&q[2]))
@@ -332,62 +350,94 @@ struct Segment {
     bore: usize,
 }
 
-/// The hole the bores `members` make, `None` for a closed void (both ends closed).
+/// The bores of one hole laid along its axis from the first one's entry: their runs, the
+/// narrowest, and the hole's two ends with the wall's radius at each.
+struct Run<'a> {
+    first: &'a Bore,
+    narrowest: &'a Bore,
+    segments: Vec<Segment>,
+    lo: f64,
+    hi: f64,
+    r_lo: f64,
+    r_hi: f64,
+}
+
+impl<'a> Run<'a> {
+    /// The run of the bores `members`; `None` for no bore.
+    fn of(bores: &'a [Bore], members: &[usize]) -> Option<Self> {
+        let first = bores.get(*members.first()?)?;
+        let segments: Vec<Segment> = members
+            .iter()
+            .filter_map(|&m| {
+                let bore = bores.get(m)?;
+                let [lo, hi] = run_on(first, bore);
+                Some(Segment { lo, hi, d: bore.d, bore: m })
+            })
+            .collect();
+        let lo = segments.iter().map(|s| s.lo).fold(f64::INFINITY, f64::min);
+        let hi = segments.iter().map(|s| s.hi).fold(f64::NEG_INFINITY, f64::max);
+        let narrowest = bores.get(segments.iter().min_by(|a, c| a.d.total_cmp(&c.d))?.bore)?;
+        let radius_at = |end: f64, low_end: bool| {
+            segments.iter().filter(|s| ((if low_end { s.lo } else { s.hi }) - end).abs() <= COAXIAL_MM).map(|s| s.d * 0.5).fold(0.0, f64::max)
+        };
+        let (r_lo, r_hi) = (radius_at(lo, true), radius_at(hi, false));
+        Some(Run { first, narrowest, segments, lo, hi, r_lo, r_hi })
+    }
+
+    /// The low and the high end: where each is, the way out of the material there and the
+    /// wall's radius at it.
+    fn ends(&self) -> [(Vec3, Vec3, f64); 2] {
+        let (at, axis) = (self.first.at, self.first.axis);
+        [(at + axis * self.lo, -axis, self.r_lo), (at + axis * self.hi, axis, self.r_hi)]
+    }
+}
+
+/// The hole a run of bores makes, `None` for a closed void (both ends closed).
 fn one_hole(
     doc: &Document,
     b: &ModelBody,
     faces: &BodyFaces,
-    bores: &[Bore],
-    members: &[usize],
+    laid: &Run,
+    classes: &EndClasses,
+    threads: &[(&ThreadInfo, bool)],
     tolerance: f64,
-    names: &mut Option<Arc<Vec<String>>>,
+    sources: &mut Sources,
 ) -> Option<Found> {
-    let first = bores.get(*members.first()?)?;
+    let Run { first, narrowest, ref segments, lo, hi, r_lo, r_hi } = *laid;
     let axis = first.axis;
-    let segments: Vec<Segment> = members
-        .iter()
-        .filter_map(|&m| {
-            let bore = bores.get(m)?;
-            let [lo, hi] = run_on(first, bore);
-            Some(Segment { lo, hi, d: bore.d, bore: m })
-        })
-        .collect();
-    let lo = segments.iter().map(|s| s.lo).fold(f64::INFINITY, f64::min);
-    let hi = segments.iter().map(|s| s.hi).fold(f64::NEG_INFINITY, f64::max);
-    let narrowest = segments.iter().min_by(|a, c| a.d.total_cmp(&c.d))?;
     let dmin = narrowest.d;
-    let radius_at = |end: f64, low_end: bool| {
-        segments.iter().filter(|s| ((if low_end { s.lo } else { s.hi }) - end).abs() <= COAXIAL_MM).map(|s| s.d * 0.5).fold(0.0, f64::max)
-    };
-    let (r_lo, r_hi) = (radius_at(lo, true), radius_at(hi, false));
-    let (end_lo, end_hi) = (first.at + axis * lo, first.at + axis * hi);
-    let closed_lo = closed(b, faces, end_lo, -axis, r_lo);
-    let closed_hi = closed(b, faces, end_hi, axis, r_hi);
+    let [(end_lo, _, _), (end_hi, _, _)] = laid.ends();
+    let closed_lo = closed(classes, faces, end_lo, -axis, r_lo);
+    let closed_hi = closed(classes, faces, end_hi, axis, r_hi);
     if closed_lo && closed_hi {
         return None;
     }
     let through = !closed_lo && !closed_hi;
     // The way in: the open end of a blind hole; of a through one, the end with the counterbore or
     // countersink, the first end otherwise.
-    let dressed = |end: Vec3, into: Vec3, r: f64| r * 2.0 > dmin * (1.0 + WIDER) + 1e-6 || countersink_at(b, faces, end, into, r).is_some();
+    let dressed = |end: Vec3, into: Vec3, r: f64| r * 2.0 > dmin * (1.0 + WIDER) + 1e-6 || countersink_at(b, faces, end, into, r, false).is_some();
     let from_hi = if through { dressed(end_hi, -axis, r_hi) && !dressed(end_lo, axis, r_lo) } else { closed_lo };
     let (entry, into, entry_r) = if from_hi { (end_hi, -axis, r_hi) } else { (end_lo, axis, r_lo) };
     let run = |s: &Segment| if from_hi { [hi - s.hi, hi - s.lo] } else { [s.lo - lo, s.hi - lo] };
-    let counterbore = segments
-        .iter()
-        .filter(|s| s.d > dmin * (1.0 + WIDER) + 1e-6 && run(s)[0].abs() <= COAXIAL_MM)
-        .max_by(|a, c| a.d.total_cmp(&c.d))
-        .map(|s| Counterbore { diameter: round(s.d), depth: round(run(s)[1]) });
-    let countersink =
-        countersink_at(b, faces, entry, into, entry_r).map(|(diameter, angle)| Countersink { diameter: round(diameter), angle_deg: round(angle) });
+    let wider = |s: &&Segment| s.d > dmin * (1.0 + WIDER) + 1e-6;
+    let bored = segments.iter().filter(wider).filter(|s| run(s)[0].abs() <= COAXIAL_MM).max_by(|a, c| a.d.total_cmp(&c.d));
+    let counterbore = bored.map(|s| Counterbore { diameter: round(s.d), depth: round(run(s)[1]) });
+    // A countersink with head clearance opens out of the floor of its pocket, which reads as a
+    // counterbore as wide as the countersink's rim: it is looked for at the floors of the wider
+    // parts of the hole too, the nearest the entry first, starting right at that floor.
+    let mut floors: Vec<f64> = segments.iter().filter(wider).map(|s| run(s)[1]).collect();
+    floors.sort_by(f64::total_cmp);
+    let countersink = countersink_at(b, faces, entry, into, entry_r, false)
+        .or_else(|| floors.iter().find_map(|&floor| countersink_at(b, faces, entry + into * floor, into, dmin * 0.5, true)))
+        .map(|(diameter, angle)| Countersink { diameter: round(diameter), angle_deg: round(angle) });
     // The face the hole starts on reaches out to the widest part at the entry.
     let widest = [entry_r, countersink.as_ref().map_or(0.0, |c| c.diameter * 0.5), counterbore.as_ref().map_or(0.0, |c| c.diameter * 0.5)]
         .into_iter()
         .fold(0.0, f64::max);
     let deviation = host_deviation(b, faces, entry, into, widest);
-    let (source_feature, thread) = match source_of(doc, b, bores.get(narrowest.bore)?, names) {
-        Some((f, t)) => (Some(f), t),
-        None => (None, None),
+    let (source_feature, thread) = match source_of(doc, b, narrowest, sources) {
+        Some((f, t)) => (Some(f), t.or_else(|| thread_from_state(threads, entry, into, hi - lo))),
+        None => (None, thread_from_state(threads, entry, into, hi - lo)),
     };
     let hole = Hole {
         body: b.name.clone(),
@@ -421,7 +471,13 @@ fn one_hole(
 /// the wall (a rounded or chamfered floor, which meets the wall's end tangentially). Only a few
 /// per cent of a radius past the end is looked at, so another wall in line beyond a gap (a
 /// fin, a clevis) never closes a hole; an open end costs two classifications.
-fn closed(b: &ModelBody, faces: &BodyFaces, end: Vec3, out: Vec3, radius: f64) -> bool {
+fn closed(classes: &EndClasses, faces: &BodyFaces, end: Vec3, out: Vec3, radius: f64) -> bool {
+    end_probes(faces, end, out, radius).is_none_or(|[past, beside]| classes.inside(past) || classes.inside(beside))
+}
+
+/// The two points [`closed`] classifies past a hole's end, on the axis and near the wall; `None`
+/// when a drill point closes the end.
+fn end_probes(faces: &BodyFaces, end: Vec3, out: Vec3, radius: f64) -> Option<[Vec3; 2]> {
     let drill_point = faces.cones.iter().any(|c| {
         let apex_out = along(end, out, c.apex);
         cosine(c.axis, out).abs() >= PARALLEL
@@ -430,25 +486,75 @@ fn closed(b: &ModelBody, faces: &BodyFaces, end: Vec3, out: Vec3, radius: f64) -
             && (solidcraft_kernel::cone_radius(apex_out, c.half) - radius).abs() <= 0.02 * radius + 1e-6
     });
     if drill_point {
-        return true;
+        return None;
     }
     let step = (radius * 0.05).clamp(1e-3, 0.5);
     let past = end + out * step;
-    let inside = |p: Vec3| matches!(b.body.classify_point(p), Ok(PointClass::Inside));
-    inside(past) || inside(past + out.any_perp() * (radius * 0.98))
+    Some([past, past + out.any_perp() * (radius * 0.98)])
+}
+
+/// The classes of the points past every end of a body's holes, from one classification of the
+/// body for all of them (#28827): a call a point builds the body's classification again each
+/// time, which on a large body costs far more than the point. The batch gives each point the
+/// class `classify_point` gives it. A point it has no class for (the batch failed, or another
+/// kernel holds the body and answers point by point) is classified on its own, as before, so
+/// the answers and the errors read as "not inside" stay the same.
+struct EndClasses<'a> {
+    body: &'a Body,
+    known: HashMap<[u64; 3], PointClass>,
+}
+
+impl<'a> EndClasses<'a> {
+    fn of(body: &'a Body, faces: &BodyFaces, runs: &[Run]) -> Self {
+        let mut known = HashMap::new();
+        #[cfg(test)]
+        if tests::ONE_BY_ONE.get() {
+            return EndClasses { body, known };
+        }
+        let probes: Vec<Vec3> = runs.iter().flat_map(Run::ends).filter_map(|(end, out, r)| end_probes(faces, end, out, r)).flatten().collect();
+        // `classify_point` asks the kernel holding a body first; the batch does not.
+        if body.held_body().is_none() && !probes.is_empty() {
+            #[cfg(test)]
+            tests::batched(&probes);
+            if let Ok(classes) = body.classify_points(&probes) {
+                known.extend(probes.iter().map(|&p| point_key(p)).zip(classes));
+            }
+        }
+        EndClasses { body, known }
+    }
+
+    /// Whether `p` lies in the body's material.
+    fn inside(&self, p: Vec3) -> bool {
+        let class = match self.known.get(&point_key(p)) {
+            Some(&class) => Ok(class),
+            None => {
+                #[cfg(test)]
+                tests::one_point();
+                self.body.classify_point(p)
+            }
+        };
+        matches!(class, Ok(PointClass::Inside))
+    }
+}
+
+/// A point by its coordinates' bits: the probes are computed again the same way to be looked up.
+fn point_key(p: Vec3) -> [u64; 3] {
+    [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]
 }
 
 /// The countersink or chamfer a hole entered at `entry` (going `into` the material, `radius` the
 /// wall's) opens out of, as its diameter at the entry and its included angle in degrees. It is a
 /// cone on the hole's axis whose apex lies in the material and which is wider than the wall at the
-/// entry; the face is confirmed by a point on the cone's surface half way down it.
-fn countersink_at(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, radius: f64) -> Option<(f64, f64)> {
+/// entry; the face is confirmed by a point on the cone's surface half way down it, and with
+/// `from_rim` by one just below its rim too: the cone starts at `entry`, not deeper down past
+/// another step of the hole that its surface, carried on, would also reach.
+fn countersink_at(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, radius: f64, from_rim: bool) -> Option<(f64, f64)> {
     for c in &faces.cones {
         if cosine(c.axis, into).abs() < PARALLEL || off_line(entry, into, c.apex) > COAXIAL_MM {
             continue;
         }
         let apex_in = along(entry, into, c.apex);
-        let slope = c.half.tan();
+        let slope = c.half.det_tan();
         if apex_in <= 0.0 || !(slope > 1e-6) {
             continue;
         }
@@ -457,8 +563,11 @@ fn countersink_at(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, rad
             continue;
         }
         let length = (wide - radius) / slope;
-        let probe = entry + into * (length * 0.5) + into.any_perp() * ((wide + radius) * 0.5);
-        if b.body.face_and_dist_at(probe, ON_FACE_MM).is_some_and(|(_, face)| face == c.face) {
+        let on_cone = |t: f64| {
+            let probe = entry + into * (length * t) + into.any_perp() * (wide - (wide - radius) * t);
+            b.body.face_and_dist_at(probe, ON_FACE_MM).is_some_and(|(_, face)| face == c.face)
+        };
+        if on_cone(0.5) && (!from_rim || on_cone(0.02)) {
             return Some((wide * 2.0, c.half.to_degrees() * 2.0));
         }
     }
@@ -471,7 +580,15 @@ fn countersink_at(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, rad
 fn host_deviation(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, radius: f64) -> Option<f64> {
     let reach = radius * 1.001 + 1e-6;
     let exact = |p: &PlaneFace| {
+        #[cfg(test)]
+        EXACT_CALLS.with(|n| n.set(n.get() + 1));
         solidcraft_kernel::point_closest(entry, &b.body, Members::Faces(&[p.face])).ok().flatten().map_or(f64::INFINITY, |d| d.distance)
+    };
+    // A face whose box lies further than `reach * 2` from the entry is further than that itself,
+    // so the filter after the exact distance would drop it: it is not measured (#28826).
+    let near = |p: &&PlaneFace| {
+        let boxes = faces.boxes.get_or_init(|| b.body.face_boxes());
+        boxes.as_ref().and_then(|v| v.get(p.face)).is_none_or(|x| !beyond(x, entry, reach * 2.0))
     };
     // The face must be the hole's own: its plane within the radius, and the face itself (trimmed)
     // not far from the entry, so a plane that merely passes by does not count.
@@ -479,6 +596,7 @@ fn host_deviation(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, rad
         .planes
         .iter()
         .filter(|p| cosine(into, p.normal) < -1e-9 && along(p.point, p.normal, entry).abs() <= reach)
+        .filter(near)
         .map(|p| (p, exact(p)))
         .filter(|(_, d)| *d <= reach * 2.0)
         .min_by(|(_, a), (_, c)| a.total_cmp(c))?;
@@ -486,32 +604,345 @@ fn host_deviation(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, rad
     Some(solidcraft_kernel::angle_between_deg(arr(into), arr(inward)))
 }
 
+// The exact distances `host_deviation` asks the kernel for, to prove its cost in tests.
+#[cfg(test)]
+thread_local!(static EXACT_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+
+/// Whether `p` lies surely further than `r` from the box `x`: never for an empty box, or a box
+/// or point that is not finite.
+fn beyond(x: &Aabb3, p: Vec3, r: f64) -> bool {
+    !x.is_empty() && x.min.is_finite() && x.max.is_finite() && p.is_finite() && x.distance_to(p) > r
+}
+
+/// What [`source_of`] reads once for a body's holes, when the first needs it: the body's face
+/// names, and the design's parameter values a thread given as a parameter comes to.
+#[derive(Default)]
+struct Sources {
+    names: Option<Arc<Vec<String>>>,
+    values: Option<BTreeMap<String, solidcraft_doc::expr::Value>>,
+}
+
 /// The feature the narrowest bore's wall traces to by its face name, and its thread when that is
 /// a hole feature that taps it.
-fn source_of(doc: &Document, b: &ModelBody, bore: &Bore, names: &mut Option<Arc<Vec<String>>>) -> Option<(SourceFeature, Option<HoleThread>)> {
+fn source_of(doc: &Document, b: &ModelBody, bore: &Bore, sources: &mut Sources) -> Option<(SourceFeature, Option<HoleThread>)> {
     let probe = bore.at + bore.axis * (bore.depth * 0.5) + bore.axis.any_perp() * (bore.d * 0.5);
     let (_, face) = b.body.face_and_dist_at(probe, ON_FACE_MM)?;
-    let names = names.get_or_insert_with(|| solidcraft_doc::naming::face_names(b));
+    let names = sources.names.get_or_insert_with(|| solidcraft_doc::naming::face_names(b));
     let name = FaceName::parse(names.get(face)?).ok()?;
     let id = name.made_by().or_else(|| name.feature())?.0;
     let feature = doc.feature(id)?;
     let thread = match &feature.kind {
-        FeatureKind::Hole { thread: Some(designation), hand, thread_class, modeled, .. } => Some(HoleThread {
-            designation: designation.clone(),
-            hand: match hand {
+        FeatureKind::Hole { thread: Some(source), hand, thread_class, modeled, .. } => {
+            // The thread the hole is cut with: a text parameter or expression by the size it comes
+            // to now, and left-hand where its designation ends in `LH`, whatever hand is saved.
+            let values = sources.values.get_or_insert_with(|| doc.param_values().0);
+            let designation = doc.eval_thread_designation(source, values);
+            let left = solidcraft_doc::read_thread(&designation).is_ok_and(|t| t.left_hand);
+            let hand = match hand {
+                _ if left => "left",
                 solidcraft_doc::thread_forms::ThreadHand::Right => "right",
                 solidcraft_doc::thread_forms::ThreadHand::Left => "left",
                 solidcraft_doc::thread_forms::ThreadHand::Both => "both",
-            }
-            .into(),
-            class: thread_class.clone(),
-            modeled: *modeled,
-        }),
+            };
+            Some(HoleThread { designation, hand: hand.into(), class: thread_class.clone(), modeled: *modeled })
+        }
         _ => None,
     };
     Some((SourceFeature { id, name: feature.name.clone() }, thread))
 }
 
+/// Fallback thread lookup from the evaluated world state's internal thread records (linked bodies,
+/// mirrored/patterned bodies, or separate `solid.thread` features whose bore has no local
+/// `FeatureKind::Hole` in the active timeline).
+fn thread_from_state(threads: &[(&ThreadInfo, bool)], entry: Vec3, into: Vec3, depth: f64) -> Option<HoleThread> {
+    let hole_axis = (arr(entry), arr(into), (0.0, depth));
+    let (best, modeled) = threads
+        .iter()
+        .filter_map(|&(t, modeled)| {
+            let thread_axis = (t.axis_point.into(), t.axis.vec().into(), (t.start, t.end));
+            let overlap = solidcraft_kernel::coaxial_overlap(hole_axis, thread_axis, COAXIAL_MM, 1e-3);
+            (overlap > 1e-6).then_some((overlap, t, modeled))
+        })
+        .max_by(|(a, _, _), (b, _, _)| a.total_cmp(b))
+        .map(|(_, t, modeled)| (t, modeled))?;
+    let hand = match best.hand {
+        solidcraft_doc::thread_forms::ThreadHand::Right => "right",
+        solidcraft_doc::thread_forms::ThreadHand::Left => "left",
+        solidcraft_doc::thread_forms::ThreadHand::Both => "both",
+    };
+    Some(HoleThread { designation: best.designation.clone(), hand: hand.into(), class: best.class.clone(), modeled })
+}
+
+/// The ends of a body's holes classified in one batch answer as the calls a point made before
+/// (#28827). Here rather than in `tests/unit/cmd/holes_tests.rs`: they switch and count the
+/// private classification path.
 #[cfg(test)]
-#[path = "holes_tests.rs"]
-mod tests;
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    thread_local! {
+        /// Classify every point on its own, as before the batch: the reference.
+        pub(super) static ONE_BY_ONE: Cell<bool> = const { Cell::new(false) };
+        /// The classifications of a body asked of the kernel: one a batch, one a point alone.
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+        /// The points of the last batch.
+        static BATCH: RefCell<Vec<Vec3>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn batched(points: &[Vec3]) {
+        CALLS.set(CALLS.get() + 1);
+        BATCH.replace(points.to_vec());
+    }
+
+    pub(super) fn one_point() {
+        CALLS.set(CALLS.get() + 1);
+    }
+
+    fn run(s: &mut Session, id: &str, p: Value) -> Value {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+    }
+
+    /// `inspect.holes` on `body`, point by point as before or batched: the reply and the
+    /// classifications it asked for.
+    fn inspect(s: &mut Session, body: &str, one_by_one: bool) -> (String, usize) {
+        ONE_BY_ONE.set(one_by_one);
+        CALLS.set(0);
+        let r = run(s, "inspect.holes", json!({"body": body}));
+        ONE_BY_ONE.set(false);
+        (r.to_string(), CALLS.get())
+    }
+
+    /// The same reply both ways, and every point of the batch has the class `classify_point`
+    /// gives it; the classifications asked before and after.
+    fn same_both_ways(s: &mut Session, body: &str) -> (usize, usize) {
+        let (old, before) = inspect(s, body, true);
+        let (new, after) = inspect(s, body, false);
+        assert_eq!(old, new);
+        let probes = BATCH.take();
+        let st = s.model.state();
+        let b = &st.body(body).unwrap().body;
+        let one: Vec<_> = probes.iter().map(|&p| b.classify_point(p).unwrap()).collect();
+        assert_eq!(b.classify_points(&probes).unwrap(), one, "{probes:?}");
+        (before, after)
+    }
+
+    #[test]
+    fn batched_hole_ends_answer_as_one_point_at_a_time() {
+        // A plate with eight holes of every kind, sized and placed at random (fixed seed).
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"}));
+        let mut seed = 28827_u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) % n) as f64
+        };
+        for (i, (x, y)) in [15.0, 35.0, 55.0, 75.0].into_iter().flat_map(|x| [(x, 15.0), (x, 45.0)]).enumerate() {
+            let (at, d, depth) = (json!([x + next(5) - 2.0, y + next(5) - 2.0, 10]), 3.0 + next(4), 3.0 + next(6));
+            let mut p = match i % 5 {
+                0 => json!({"diameter": d}),
+                1 => json!({"diameter": d, "depth": depth}),
+                2 => json!({"diameter": d, "depth": depth, "type": "counterbore", "cb_diameter": d + 4.0, "cb_depth": 2}),
+                3 => json!({"diameter": d, "type": "countersink", "cs_diameter": d + 3.0, "cs_angle": "90 deg"}),
+                _ => json!({"diameter": d, "depth": depth, "type": "drilled", "tip_angle": "118 deg"}),
+            };
+            p["position"] = at;
+            p["name"] = json!(format!("H{i}"));
+            run(&mut s, "solid.hole", p);
+        }
+        let (before, after) = same_both_ways(&mut s, "Plate");
+        assert!(before >= 16 && after == 1, "{before} {after}");
+
+        // A tube with a row of radial blind holes.
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 50, "operation": "new", "body_name": "Tube"}));
+        run(&mut s, "solid.hole", json!({"position": [20, 0, 10], "direction": [-1, 0, 0], "diameter": 3, "depth": 5, "name": "Radial"}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Radial"], "dir1": [0, 0, 1], "count1": 5, "spacing1": 6}));
+        let (before, after) = same_both_ways(&mut s, "Tube");
+        assert!(before >= 10 && after == 1, "{before} {after}");
+    }
+
+    #[test]
+    fn a_grid_of_through_holes_classifies_its_ends_in_one_call() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Grid"}));
+        run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "diameter": 4, "name": "Hole"}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 20, "dir2": [0, 1, 0], "count2": 4, "spacing2": 20}),
+        );
+        // Both ends of each of the 16 holes are open: two points each, where the batch is one call.
+        assert_eq!(same_both_ways(&mut s, "Grid"), (64, 1));
+    }
+}
+
+// In the source file, not in tests/unit: they call the private `host_deviation` and count its
+// exact distances, which only a `cfg(test)` build of the library has.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod backing_face_tests {
+    //! #28826: `host_deviation` measures only the plane faces whose box comes within reach of the
+    //! entry, against the old scan (kept here) that measured every plane face near it.
+    use super::*;
+    use serde_json::json;
+
+    /// The old `host_deviation`, which measured every candidate face exactly.
+    fn old_host_deviation(b: &ModelBody, faces: &BodyFaces, entry: Vec3, into: Vec3, radius: f64) -> Option<f64> {
+        let reach = radius * 1.001 + 1e-6;
+        let exact = |p: &PlaneFace| {
+            EXACT_CALLS.with(|n| n.set(n.get() + 1));
+            solidcraft_kernel::point_closest(entry, &b.body, Members::Faces(&[p.face])).ok().flatten().map_or(f64::INFINITY, |d| d.distance)
+        };
+        let (face, _) = faces
+            .planes
+            .iter()
+            .filter(|p| cosine(into, p.normal) < -1e-9 && along(p.point, p.normal, entry).abs() <= reach)
+            .map(|p| (p, exact(p)))
+            .filter(|(_, d)| *d <= reach * 2.0)
+            .min_by(|(_, a), (_, c)| a.total_cmp(c))?;
+        Some(solidcraft_kernel::angle_between_deg(arr(into), arr(-face.normal)))
+    }
+
+    /// The exact distances asked for since the last call.
+    fn calls() -> u64 {
+        EXACT_CALLS.with(|n| n.replace(0))
+    }
+
+    fn session(commands: &[(&str, Value)]) -> Session {
+        let mut s = Session::default();
+        for (id, p) in commands {
+            s.execute(id, p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        }
+        s
+    }
+
+    /// A plate with an `n` × `n` pattern of Ø4 holes under Ø8 counterbores 2 mm deep: every
+    /// counterbore floor on one plane, within reach of every entry.
+    fn counterbores(n: usize) -> Session {
+        let size = n as f64 * 12.0 + 20.0;
+        session(&[
+            ("solid.box", json!({"length": size, "width": size, "height": 8, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"})),
+            ("solid.hole", json!({"position": [10, 10, 8], "diameter": 4, "type": "counterbore", "cb_diameter": 8, "cb_depth": 2, "name": "Hole"})),
+            (
+                "solid.pattern.rectangular",
+                json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": n, "spacing1": 12, "dir2": [0, 1, 0], "count2": n, "spacing2": 12}),
+            ),
+        ])
+    }
+
+    /// Each hole's entry, way in and widest radius at the entry, as `one_hole` hands them over.
+    fn hole_probes(found: &[Found]) -> Vec<(Vec3, Vec3, f64)> {
+        let half = |d: Option<f64>| d.map_or(0.0, |d| d * 0.5);
+        let widest =
+            |h: &Hole| (h.diameter * 0.5).max(half(h.counterbore.as_ref().map(|c| c.diameter))).max(half(h.countersink.as_ref().map(|c| c.diameter)));
+        found.iter().map(|f| (Vec3::from(f.hole.center), Vec3::from(f.hole.axis), widest(&f.hole))).collect()
+    }
+
+    /// Old and new on every probe of every body, the same answer to the bit; the exact distances
+    /// each asked for, in total.
+    fn compare(s: &Session, probes: impl Fn(&ModelBody, &[Found]) -> Vec<(Vec3, Vec3, f64)>) -> (u64, u64) {
+        let st = s.world_state().unwrap();
+        let (mut old, mut new) = (0, 0);
+        for b in &st.bodies {
+            let found = body_holes(&s.doc, b, &[], DEFAULT_ANGLE_TOLERANCE_DEG).unwrap();
+            let faces = BodyFaces::of(&b.body);
+            for (entry, into, r) in probes(b, &found) {
+                calls();
+                let want = old_host_deviation(b, &faces, entry, into, r);
+                old += calls();
+                let got = host_deviation(b, &faces, entry, into, r);
+                new += calls();
+                assert_eq!(got.map(f64::to_bits), want.map(f64::to_bits), "{} {entry:?} {into:?} {r}", b.name);
+            }
+        }
+        (old, new)
+    }
+
+    #[test]
+    fn a_counterbore_pattern_measures_each_holes_own_faces_not_every_floor() {
+        let mut s = counterbores(4);
+        let (old, new) = compare(&s, |_, found| hole_probes(found));
+        eprintln!("16 counterbores: {old} exact distances before, {new} after");
+        // The old scan measured the top face and all 16 floors for each hole: 16 * 17. Now the top
+        // face, the hole's own floor and the floors of its neighbours along x and y, 12 mm away:
+        // a floor's kernel box is grown by a hundredth of its Ø8 rim's length (0.25 mm), which
+        // brings it 7.95 mm from the entry, within reach * 2 = 8.008 mm. The diagonal ones, 11.1
+        // mm away, are skipped. 16 * 2 + 48 neighbours (24 pairs along a row or column, both ways).
+        assert_eq!((old, new), (16 * 17, 16 * 2 + 48));
+        let r = s.execute("inspect.holes", &json!({})).unwrap();
+        assert!(r["holes"].as_array().is_some_and(|h| h.len() == 16 && h.iter().all(|h| h["normal_deviation_deg"] == 0.0)), "{r}");
+    }
+
+    #[test]
+    fn random_and_edge_probes_give_the_old_answer_to_the_bit() {
+        let mixed = session(&[
+            ("solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"})),
+            ("solid.hole", json!({"position": [10, 10, 10], "diameter": 6, "name": "Through"})),
+            (
+                "solid.hole",
+                json!({"position": [30, 20, 10], "diameter": 4, "direction": [0.25881904510252074, 0.0, -0.9659258262890683], "name": "Tilted"}),
+            ),
+            (
+                "solid.hole",
+                json!({"position": [48, 20, 10], "diameter": 5, "depth": 10, "type": "countersink", "cs_diameter": 10, "cs_angle": "90 deg"}),
+            ),
+            ("solid.hole", json!({"position": [15, 30, 10], "diameter": 5, "depth": 8, "type": "counterbore", "cb_diameter": 9, "cb_depth": 4})),
+        ]);
+        let mut seed = 28_826_u64;
+        let mut unit = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut random: Vec<(Vec3, f64, f64, f64)> = Vec::new();
+        for _ in 0..24 {
+            random.push((Vec3::new(unit(), unit(), unit()), unit(), unit(), unit()));
+        }
+        let probes = |b: &ModelBody, found: &[Found]| {
+            let mut out = hole_probes(found);
+            // Each hole entered the other way round.
+            out.extend(hole_probes(found).into_iter().map(|(e, i, r)| (e, -i, r)));
+            // Random entries in and around the body, into it or any way, of any radius.
+            let x = b.body.exact_bounds().unwrap().inflated(2.0);
+            for &(t, a, c, r) in &random {
+                let entry = x.min + Vec3::new(t.x * (x.max.x - x.min.x), t.y * (x.max.y - x.min.y), t.z * (x.max.z - x.min.z));
+                let way = if a < 0.5 { Vec3::new(c - 0.5, 0.5 - a, -4.0) } else { Vec3::new(a - 0.75, c - 0.5, r - 0.5) };
+                out.push((entry, way.normalized().unwrap_or(Vec3::new(0.0, 0.0, -1.0)), 0.5 + 9.0 * r));
+            }
+            // A neighbour face's box exactly at `reach * 2` from the first entry, and either side.
+            let first = out.first().copied();
+            if let (Some((entry, into, _)), Some(boxes)) = (first, b.body.face_boxes()) {
+                for x in boxes.iter().filter(|x| !x.contains(entry)) {
+                    let r = (x.distance_to(entry) * 0.5 - 1e-6) / 1.001;
+                    out.extend([r * (1.0 - 1e-12), r, r * (1.0 + 1e-12)].map(|r| (entry, into, r)));
+                }
+            }
+            // Numbers that are not finite, no length and no radius.
+            let (e, i) = out.first().map_or((Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0)), |p| (p.0, p.1));
+            let nan = Vec3::new(f64::NAN, 0.0, 0.0);
+            let inf = Vec3::new(f64::INFINITY, 0.0, 0.0);
+            out.extend([
+                (nan, i, 4.0),
+                (inf, i, 4.0),
+                (e, nan, 4.0),
+                (e, Vec3::ZERO, 4.0),
+                (e, i, 0.0),
+                (e, i, f64::NAN),
+                (e, i, 1e300),
+                (e, i, f64::INFINITY),
+            ]);
+            out
+        };
+        for s in [counterbores(3), mixed] {
+            let (old, new) = compare(&s, probes);
+            eprintln!("random and edge probes: {old} exact distances before, {new} after");
+            assert!(new <= old, "{old} {new}");
+        }
+    }
+}

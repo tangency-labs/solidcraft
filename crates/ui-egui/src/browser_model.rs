@@ -371,10 +371,4 @@ impl Model {
     pub fn body_paths_ready(&self) -> bool {
         self.body_paths.is_some()
     }
-
-    /// Whether [`Model::body_path`] has walked the placements for this model.
-    #[cfg(test)]
-    pub fn body_paths_walked(&self) -> bool {
-        self.body_paths.is_some()
-    }
 }

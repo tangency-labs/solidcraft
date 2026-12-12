@@ -32,8 +32,8 @@ fn error_problem(field: impl Into<String>, text: impl Into<String>, fix: impl In
 pub fn read(path: &str) -> std::result::Result<(Unpacked, Source), CheckProblem> {
     let is_zip = Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
     if is_zip {
-        let zip = solidcraft_io::vfs::read(path, install::MAX_ZIP_BYTES)
-            .map_err(|e| error_problem("package", format!("could not read {path}: {e}"), "Give the path of the plugin's .zip, at most 80 MiB."))?;
+        let zip = install::read_zip(path)
+            .map_err(|e| error_problem("package", e, "Give the path of the plugin's own .zip, the one with its plugin.json, at most 80 MiB."))?;
         return install::unpack(&zip).map(|u| (u, Source::Zip)).map_err(|e| install_problem(&e));
     }
     let meta = solidcraft_io::vfs::check(path).and_then(|()| std::fs::metadata(path)).map_err(|e| {
@@ -201,6 +201,12 @@ fn fix_for(field: &str) -> String {
     }
     if field.starts_with("runtime.entries.") && field.ends_with(".extensions") {
         return "List 1 to 32 distinct lowercase extensions without the dot, such as [\"f3d\"], on an importer entry only.".into();
+    }
+    if field.starts_with("runtime.entries.") && field.ends_with(".host_ui") {
+        return "An entry with \"host_ui\": false has no menu or ribbon item: remove its \"slots\" or set \"host_ui\" to true.".into();
+    }
+    if field.starts_with("runtime.ribbon_groups.") && field.ends_with(".entries") {
+        return "Name only entries from runtime.entries, each in at most one group, and none with \"host_ui\": false.".into();
     }
     if field.starts_with("runtime.entries.") && field.ends_with(".effect") {
         return "An importer makes a design: give its entry \"effect\": \"edit\" or leave it out.".into();

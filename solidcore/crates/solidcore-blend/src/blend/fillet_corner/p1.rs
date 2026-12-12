@@ -3485,7 +3485,7 @@ impl FilletCorner {
             let mapped = record.fillet_brep_edges();
             for &edge in &mapped {
                 let mut curve = context.capture_managed_curve(edge)?;
-                if !context.attribute_edges()?.contains(&edge) {
+                if !context.has_attribute_edge(edge)? {
                     continue;
                 }
                 let faces = context.managed_edge_faces(edge)?;
@@ -3535,6 +3535,12 @@ pub trait CornerInsertionContext {
     /// # Errors
     /// Missing attribute lifecycle state.
     fn attribute_edges(&self) -> Result<Vec<EdgeId>>;
+    /// Whether `edge` is a live user of the edge attribute.
+    /// # Errors
+    /// Missing attribute lifecycle state.
+    fn has_attribute_edge(&self, edge: EdgeId) -> Result<bool> {
+        Ok(self.attribute_edges()?.contains(&edge))
+    }
     /// Read the managed edge's faces in owning traversal order.
     /// # Errors
     /// Missing actual topology.
@@ -3981,11 +3987,7 @@ mod tests {
         );
         assert_eq!(e.sm_status(), Some(SM_ERR), "{e:?}");
         assert_eq!(e.upstream_status(), Some(SM_ERR), "{e:?}");
-        assert_eq!(
-            e.kind(),
-            crate::error::ErrorKind::of_status(SM_ERR),
-            "{e:?}"
-        );
+        assert_eq!(e.kind(), crate::error::kind_of_status(SM_ERR), "{e:?}");
         assert_eq!(e.cause(), Some(cause), "{e:?}");
         let source = std::error::Error::source(e.failure().unwrap()).map(ToString::to_string);
         assert_eq!(source, Some(cause.to_string()));

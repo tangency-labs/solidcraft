@@ -1,11 +1,6 @@
-//! Round-tube copes ([`TubeCopes`]): a tube's straight end cut to fit the outside cylinders of
+//! Round-tube copes: a tube's straight end cut to fit the outside cylinders of
 //! mating tubes, and the cut unwrapped as a 1:1 template. The values are the record's
 //! (`crate::tube_cope_data`); the refusals are the kernel's, as data.
-
-use crate::tube_cope_data::{Box3, Cope, Fit, Mate, Template, Terminal};
-use cad_values::{Plane, Vec3};
-
-use solidcraft_kernel_api::Backend;
 
 /// Why a mate cannot cope a tube's end.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,36 +47,3 @@ pub enum TemplateRefusal {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct CopeFailed(pub String);
-
-/// The round-tube copes of one kernel ([`crate::OpKind::TubeCope`]).
-pub trait TubeCopes: Backend {
-    /// The smallest joint sine a cope takes: below it the cut runs too far along the tube.
-    const MIN_SINE: f64;
-    /// The end of a swept path as a [`Terminal`]: from the section plane there (its normal along
-    /// the path) and the straight length from it; `at_end` for the path's end.
-    fn terminal_at(&self, plane: &Plane, length: f64, at_end: bool) -> Result<Terminal, CopeFailed>;
-    /// Whether `t` is a usable end.
-    fn terminal_ok(&self, t: &Terminal) -> bool;
-    /// Whether `m` is a usable mate cylinder.
-    fn mate_ok(&self, m: &Mate) -> bool;
-    /// A box holding a straight swept piece from `a` to `b`, `pad` round it.
-    fn line_box(&self, a: Vec3, b: Vec3, pad: f64) -> Box3;
-    /// A box holding a circular bend from `a` about `center`, `pad` round it.
-    fn arc_box(&self, a: Vec3, center: Vec3, pad: f64) -> Box3;
-    /// Mate `m` fitted to end `t` of a tube of outside radius `radius` whose other swept pieces
-    /// lie in `others`, or why it cannot cope it.
-    fn fit(&self, t: &Terminal, radius: f64, m: &Mate, others: &[Box3]) -> Result<Result<Fit, CopeRefusal>, CopeFailed>;
-    /// `cope` unwrapped from `seam` with at most `tolerance` mm of error in at most
-    /// `max_segments` segments, or why it cannot be.
-    fn template(
-        &self,
-        cope: &Cope<'_>,
-        seam: f64,
-        tolerance: f64,
-        max_segments: usize,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Result<Template, TemplateRefusal>, CopeFailed>;
-    /// Whether the two end cuts of one straight tube, reaching `start` and `end` mm in from its
-    /// two ends, may cross within its straight `length`.
-    fn ends_cross(&self, start: f64, end: f64, length: f64) -> bool;
-}

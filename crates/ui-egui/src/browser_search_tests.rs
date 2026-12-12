@@ -271,14 +271,17 @@ fn select_all_selects_what_was_found() {
 fn construction_axes_and_points_are_found_and_selected() {
     let mut h = Harness::new();
     h.app.home.open = false;
-    h.app.run("construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Spine"})).unwrap();
-    h.app.run("construct.point.three_planes", json!({"a": "XY", "b": "XZ", "c": "YZ", "name": "Pin"})).unwrap();
+    let spine = h.app.run("construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "name": "Spine"})).unwrap()["feature"].as_u64();
+    let pin = h.app.run("construct.point.three_planes", json!({"a": "XY", "b": "XZ", "c": "YZ", "name": "Pin"})).unwrap()["feature"].as_u64();
     h.frames(3);
     open(&mut h);
     pick_kind(&mut h, "construction");
     assert_eq!((total(&h), count("Spine"), count("Pin")), (2, 1, 1));
     click(&mut h, "browser:search:select-all");
-    assert_eq!(h.app.session.selection, [Sel::Axis { name: "Spine".into() }, Sel::ConstructionPoint { name: "Pin".into() }]);
+    assert_eq!(
+        h.app.session.selection,
+        [Sel::Axis { name: "Spine".into(), feature: spine }, Sel::ConstructionPoint { name: "Pin".into(), feature: pin }]
+    );
 }
 
 #[test]

@@ -1,0 +1,596 @@
+[
+  {
+    "call": {
+      "command": "solid.transform_face",
+      "params": {
+        "face": [
+          50.8,
+          "$V",
+          12.7
+        ],
+        "translate": [
+          "0.1 in",
+          0,
+          0
+        ]
+      }
+    },
+    "field": ".face<FaceRef>",
+    "note": "a pick on the x = 2 in face; the reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 25.4,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.transform_face): invalid parameters for `solid.transform_face`: a face is a point [x, y, z] on it, or its name from model.faces"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.transform_face",
+      "params": {
+        "face": {
+          "point": [
+            50.8,
+            "$V",
+            12.7
+          ]
+        },
+        "translate": [
+          "0.1 in",
+          0,
+          0
+        ]
+      }
+    },
+    "field": ".face<FaceRef>.point",
+    "note": "a pick on the x = 2 in face; the reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 25.4,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.transform_face): invalid parameters for `solid.transform_face`: a face is a point [x, y, z] on it, or its name from model.faces"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.transform_face",
+      "params": {
+        "angle": "20 deg",
+        "axis": "Z",
+        "face": [
+          50.8,
+          25.4,
+          12.7
+        ],
+        "origin": [
+          "$V",
+          0,
+          0
+        ]
+      }
+    },
+    "field": ".origin",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 54.044186,
+        "text": 54.044186,
+        "unit": 53.652702
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.transform_face",
+      "params": {
+        "angle": "20 deg",
+        "axis": "Z",
+        "face": [
+          50.8,
+          25.4,
+          12.7
+        ],
+        "origin": {
+          "x": "$V",
+          "y": 0,
+          "z": 0
+        }
+      }
+    },
+    "field": ".origin<PointExpr3>.x",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 54.044186,
+        "text": 54.044186,
+        "unit": 53.652702
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.transform_face",
+      "params": {
+        "angle": "20 deg",
+        "axis": "Z",
+        "face": [
+          50.8,
+          25.4,
+          12.7
+        ],
+        "origin": {
+          "x": 0,
+          "y": "$V",
+          "z": 0
+        }
+      }
+    },
+    "field": ".origin<PointExpr3>.y",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 54.151223,
+        "text": 54.151223,
+        "unit": 56.371442
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.transform_face",
+      "params": {
+        "angle": "10 deg",
+        "axis": "X",
+        "face": [
+          25.4,
+          25.4,
+          25.4
+        ],
+        "origin": {
+          "x": 0,
+          "y": 0,
+          "z": "$V"
+        }
+      }
+    },
+    "field": ".origin<PointExpr3>.z",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 34.74539,
+        "text": 34.74539,
+        "unit": 34.651288
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.transform_face",
+      "params": {
+        "angle": "20 deg",
+        "axis": "Z",
+        "face": [
+          50.8,
+          25.4,
+          12.7
+        ],
+        "origin": [
+          "$V",
+          0,
+          0
+        ]
+      }
+    },
+    "field": ".origin<PointExpr3>[]",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 54.044186,
+        "text": 54.044186,
+        "unit": 53.652702
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.transform_face",
+      "params": {
+        "face": [
+          50.8,
+          25.4,
+          12.7
+        ],
+        "translate": [
+          "$V",
+          0,
+          0
+        ]
+      }
+    },
+    "field": ".translate",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 57.15,
+        "text": 57.15,
+        "unit": 57.15
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.transform_face",
+      "params": {
+        "face": [
+          50.8,
+          25.4,
+          12.7
+        ],
+        "translate": {
+          "x": "$V",
+          "y": 0,
+          "z": 0
+        }
+      }
+    },
+    "field": ".translate<PointExpr3>.x",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 57.15,
+        "text": 57.15,
+        "unit": 57.15
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.transform_face",
+      "params": {
+        "face": [
+          25.4,
+          50.8,
+          12.7
+        ],
+        "translate": {
+          "x": 0,
+          "y": "$V",
+          "z": 0
+        }
+      }
+    },
+    "field": ".translate<PointExpr3>.y",
+    "read": {
+      "bbox": "y",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 57.15,
+        "text": 57.15,
+        "unit": 57.15
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.transform_face",
+      "params": {
+        "face": [
+          25.4,
+          25.4,
+          25.4
+        ],
+        "translate": {
+          "x": 0,
+          "y": 0,
+          "z": "$V"
+        }
+      }
+    },
+    "field": ".translate<PointExpr3>.z",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 31.75,
+        "text": 31.75,
+        "unit": 31.75
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.transform_face",
+      "params": {
+        "face": [
+          50.8,
+          25.4,
+          12.7
+        ],
+        "translate": [
+          "$V",
+          0,
+          0
+        ]
+      }
+    },
+    "field": ".translate<PointExpr3>[]",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 57.15,
+        "text": 57.15,
+        "unit": 57.15
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

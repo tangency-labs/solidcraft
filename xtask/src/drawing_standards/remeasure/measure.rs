@@ -748,6 +748,9 @@ fn remeasure_kind(
         DimensionKind::Faces { a, b, direction } => {
             let fa = resolve_face(a, bodies)?;
             let fb = resolve_face(b, bodies)?;
+            if fa.cylinder.is_some() || fb.cylinder.is_some() {
+                return faces_to_tangents(basis, (a, fa), (b, fb), *direction).map(ExactMeasured::Single);
+            }
             let (Some(na), Some(pa)) = (fa.plane_normal, fa.point) else {
                 return Err(format!("face '{}' on '{}' is not planar", a.name, a.body));
             };
@@ -987,6 +990,45 @@ fn measure_angle(basis: &ViewBasis, va: [f64; 3], vb: [f64; 3], reading: Reading
     };
     let acute = cos_val.acos();
     Ok(if other_side { PI - acute } else { acute })
+}
+
+/// A `faces` dimension where a face is a cylinder: the distance along the measured direction
+/// (aligned: a flat face's normal) between a flat face's plane and each cylinder's tangent square to
+/// it on the side away from the other face.
+fn faces_to_tangents(
+    basis: &ViewBasis,
+    a: (&ModelFace, &KernelFace),
+    b: (&ModelFace, &KernelFace),
+    direction: LinearDirection,
+) -> Result<f64, String> {
+    let planar = |f: &KernelFace| f.plane_normal.zip(f.point).filter(|_| f.cylinder.is_none());
+    let along = match direction {
+        LinearDirection::Horizontal => basis.x,
+        LinearDirection::Vertical => basis.y,
+        LinearDirection::Along(v) => add3(scale3(basis.x, v[0]), scale3(basis.y, v[1])),
+        LinearDirection::Aligned => planar(a.1).or_else(|| planar(b.1)).map(|(n, _)| n).ok_or("two cylinders measured aligned")?,
+    };
+    let along = norm3(along).ok_or("degenerate direction")?;
+    let anchor = |(r, f): (&ModelFace, &KernelFace)| match (planar(f), f.cylinder) {
+        (Some((_, p)), _) => Ok(p),
+        (None, Some(c)) => Ok(c.origin),
+        _ => Err(format!("face '{}' on '{}' is neither planar nor cylindrical", r.name, r.body)),
+    };
+    let bound = |(r, f): (&ModelFace, &KernelFace), other: [f64; 3]| -> Result<f64, String> {
+        match (planar(f), f.cylinder) {
+            (Some((_, p)), _) => Ok(dot3(p, along)),
+            (None, Some(c)) => {
+                let axis = norm3(c.axis).ok_or("degenerate cylinder axis")?;
+                if dot3(axis, along).abs() > 1e-9 {
+                    return Err(format!("face '{}': cylinder axis not square to the direction", r.name));
+                }
+                let centre = dot3(c.origin, along);
+                Ok(if dot3(other, along) > centre { centre - c.radius } else { centre + c.radius })
+            }
+            _ => Err(format!("face '{}' on '{}' is neither planar nor cylindrical", r.name, r.body)),
+        }
+    };
+    Ok((bound(b, anchor(a)?)? - bound(a, anchor(b)?)?).abs())
 }
 
 fn silhouette_points(
