@@ -7083,7 +7083,8 @@ mod tests {
     }
 
     /// A side's proof is not empty. In a square corner between two planes the first side's
-    /// feet at a leg of 5 are proved between three of its stations. With the last station's
+    /// feet at a leg of 5 are proved between three of its stations, one piece between each
+    /// two (a straight joint on a plane, [`FootBlend::long_piece`]). With the last station's
     /// foot moved onto the other branch (across the edge, on the plane's continuation) they
     /// are not: a piece stays unproved, a miss, not a pass. And a station of the net is
     /// solved from the proved pieces: it has the feet a search finds, and with a side's
@@ -7104,8 +7105,9 @@ mod tests {
         }
         let work = blend.side_work(&k, 0, law, &stations).unwrap().unwrap();
         let proved = blend.prove_work(&k, 0, law, work).unwrap();
-        let pieces = proved.as_ref().map(|p| p.pieces.len());
-        assert!(pieces.is_ok_and(|n| n >= 2), "{proved:?}");
+        // the joint is straight on a plane: each stretch between stations is one piece
+        let pieces = proved.as_ref().map(|p| (p.pieces.len(), p.halvings));
+        assert!(pieces.is_ok_and(|n| n == (2, 0)), "{proved:?}");
         let last = stations.last_mut().unwrap();
         let [foot, _] = last.feet;
         last.feet = [last.root - (foot - last.root); 2];
@@ -7225,6 +7227,11 @@ const PROOF_HALVINGS: usize = 4;
 /// The longest piece [`FootBlend::side_work`] cuts for a foot's proof, as a share of
 /// the smaller leg (the root's travel over it).
 const PIECE_OF_LEG: f64 = 0.125;
+
+/// The mark in a side's work list ([`SideWork`]) of a whole stretch between two stations
+/// tried as one piece ([`FootBlend::long_piece`]); not proved, it is cut into pieces of
+/// [`PIECE_OF_LEG`] ([`FootBlend::cut_stretch`]), never halved.
+const LONG_PIECE: usize = usize::MAX;
 
 /// The least share of the weld's legs a shaped end's zone is proved at
 /// ([`LegLaw::proved`]): nearer the tip the feet close on the root, and the pieces (a share
@@ -8330,7 +8337,8 @@ impl FootBlend {
     /// leader, side `i`'s of each solved at its leg of `legs`): each stretch between two
     /// stations cut into pieces no longer than a share of the smaller leg ([`PIECE_OF_LEG`]:
     /// over a piece the toe moves along the joint as the root does, and the box encloses the
-    /// two apart, so the Jacobian's spread grows with the piece's length over the leg). The
+    /// two apart, so the Jacobian's spread grows with the piece's length over the leg),
+    /// except a straight stretch on a plane, first tried whole ([`FootBlend::long_piece`]). The
     /// pieces' ends are side `i`'s own stations; one that is not made is the miss.
     ///
     /// # Errors
@@ -8349,37 +8357,85 @@ impl FootBlend {
                 "a side's proof was asked for a support that is not one of the blend's two",
             ));
         }
-        // the smaller leg at a parameter: the weld's, or in a zone the law's there
-        let least = |t: f64| law.at(t).iter().fold(f64::INFINITY, |m, leg| m.min(*leg));
         let mut work: Vec<(FootStation, FootStation, usize)> = Vec::new();
         for (&a, &b) in solved.iter().zip(solved.iter().skip(1)) {
-            let reach = least(a.t).min(least(b.t)) * PIECE_OF_LEG;
-            if !(reach.is_finite() && reach > 0.0) {
-                return Err(SolidError::invalid_input(OP, "a leg that is not positive"));
+            if self.long_piece(i, law, &a, &b) {
+                work.push((a, b, LONG_PIECE));
+                continue;
             }
-            let count = (a.root.distance(b.root) / reach)
-                .ceil()
-                .clamp(1.0, MAX_PIECES) as usize;
-            let mut from = a;
-            for j in 1..=count {
-                let to = if j == count {
-                    b
-                } else {
-                    let t = a.t + (b.t - a.t) * j as f64 / count as f64;
-                    let Some(z) = law.leg(i, t) else {
-                        return Err(defect("a side's proof was asked for a support that is not one of the blend's two"));
-                    };
-                    match self.side_station(k, i, t, z, Some(&from))? {
-                        Ok(s) => s,
-                        Err(kind) => return Ok(Err(SideMiss::Foot { t, kind })),
-                    }
-                };
-                work.push((from, to, 0));
-                from = to;
+            match self.cut_stretch(k, i, law, a, b)? {
+                Ok(pieces) => work.extend(pieces),
+                Err(miss) => return Ok(Err(miss)),
             }
         }
         work.reverse();
         Ok(Ok((work, solved.len())))
+    }
+
+    /// Whether the stretch from `a` to `b` (side `i`'s stations) is first tried as one piece
+    /// ([`LONG_PIECE`]): the leader straight between them (both tangents along the chord),
+    /// support `i` a plane and the weld's legs (no shaped end's zone). There the foot runs
+    /// parallel to the root, the centred form's rate nearly vanishes, and the piece's length
+    /// does not spread the Jacobian. A guess only: the piece is proved or cut as
+    /// [`FootBlend::cut_stretch`] cuts it, so what is proved does not rest on it.
+    fn long_piece(&self, i: usize, law: LegLaw, a: &FootStation, b: &FootStation) -> bool {
+        use crate::surface::surface::p2::SurfaceKind;
+        let plane = self
+            .sides
+            .get(i)
+            .is_some_and(|side| matches!(side.surface.kind(), SurfaceKind::Plane(_)));
+        let chord = b.root - a.root;
+        let length = chord.length();
+        let along = |tangent: Vec3| (tangent.dot(chord).abs() - length).abs() <= 1e-9 * length;
+        plane && law.ramp.is_none() && length > 0.0 && along(a.tangent) && along(b.tangent)
+    }
+
+    /// The stretch from `a` to `b` (side `i`'s stations) cut into pieces no longer than a
+    /// share of the smaller leg ([`PIECE_OF_LEG`], [`FootBlend::side_work`]), each not yet
+    /// halved; or the station of its own that is not made.
+    ///
+    /// # Errors
+    ///
+    /// Native invalid input for a leg that is not finite and positive; those of the
+    /// evaluations.
+    fn cut_stretch(
+        &self,
+        k: &Kernel,
+        i: usize,
+        law: LegLaw,
+        a: FootStation,
+        b: FootStation,
+    ) -> Result<std::result::Result<Vec<(FootStation, FootStation, usize)>, SideMiss>> {
+        // the smaller leg at a parameter: the weld's, or in a zone the law's there
+        let least = |t: f64| law.at(t).iter().fold(f64::INFINITY, |m, leg| m.min(*leg));
+        let reach = least(a.t).min(least(b.t)) * PIECE_OF_LEG;
+        if !(reach.is_finite() && reach > 0.0) {
+            return Err(SolidError::invalid_input(OP, "a leg that is not positive"));
+        }
+        let count = (a.root.distance(b.root) / reach)
+            .ceil()
+            .clamp(1.0, MAX_PIECES) as usize;
+        let mut pieces = Vec::with_capacity(count);
+        let mut from = a;
+        for j in 1..=count {
+            let to = if j == count {
+                b
+            } else {
+                let t = a.t + (b.t - a.t) * j as f64 / count as f64;
+                let Some(z) = law.leg(i, t) else {
+                    return Err(defect(
+                        "a side's proof was asked for a support that is not one of the blend's two",
+                    ));
+                };
+                match self.side_station(k, i, t, z, Some(&from))? {
+                    Ok(s) => s,
+                    Err(kind) => return Ok(Err(SideMiss::Foot { t, kind })),
+                }
+            };
+            pieces.push((from, to, 0));
+            from = to;
+        }
+        Ok(Ok(pieces))
     }
 
     /// Proves support `i`'s feet over its pieces `work` ([`FootBlend::side_work`]) at its leg
@@ -8453,6 +8509,16 @@ impl FootBlend {
                     to: a.t.max(b.t),
                     path,
                 });
+                continue;
+            }
+            // a long piece not proved: its stretch cut as it would have been, each piece
+            // proved and halved as before
+            if depth == LONG_PIECE {
+                match self.cut_stretch(k, i, law, a, b)? {
+                    Ok(pieces) => work.extend(pieces.into_iter().rev()),
+                    Err(miss) => return Ok(Err(miss)),
+                }
+                guess = None;
                 continue;
             }
             if depth >= PROOF_HALVINGS {
