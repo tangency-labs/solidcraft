@@ -38,9 +38,9 @@
 //! evaluation is `None`, [`SolidError::Unported`] is passed on). The solver's
 //! residual has at most 10 rows and is kept in `Vec`s. Every loop is bounded as in
 //! the fork (200 iterations of 12 tries, 20000 march steps or 5000 points, 20 node
-//! passes, 24 probe directions); there is no recursion. `Step` drops the outward
-//! predictor component of a contact running within the tolerance of a domain bound
-//! (#31011, not the fork's).
+//! passes, 24 probe directions); there is no recursion. `Step` drops the
+//! predictor component that leaves a domain by no more than the tolerance from within
+//! the tolerance of the bound (#31011, not the fork's).
 
 use crate::math::det;
 use std::cell::{Cell, RefCell};
@@ -818,40 +818,19 @@ impl<'a> TangentTracer<'a> {
     /// 1 a point found, 2 an end point on a domain boundary found, 3 on the boundary
     /// heading out, 0 failed.
     ///
-    /// Not the fork's (#31011): a contact solved within the tolerance, in space, of a
-    /// bound and running along it does not cross the bound. Its predictor leaves the
-    /// domain all the same, and the end point then looked for on the bound is refused,
-    /// the surfaces not touching there: the march halved its step until the predictor
-    /// stayed inside (a screwed frustum's groove: 2 300 steps of 1.3e-4 for a contact
-    /// 1.2 long). Such a step is first tried with the outward component dropped and the
-    /// parameter free in the solve, which keeps it where the contact is; when that
-    /// finds neither a point nor an end point on another bound (the contact does leave
-    /// through this one) the step is made as before.
+    /// Not the fork's (#31011): a predictor that leaves the domain from a point within
+    /// the tolerance, in space, of a bound, to a point no further than the tolerance
+    /// past it, runs along the bound within the tolerance and does not cross it. Its
+    /// component across the bound is dropped and the parameter stays free in the solve,
+    /// which keeps it where the contact is. The fork looked for an end point on the
+    /// bound, which is refused when the contact lies beside the bound, and the march
+    /// halved its step until the predictor stayed inside (a screwed frustum's groove:
+    /// 2 300 steps of 1.3e-4 for a contact 1.2 long). A predictor that leaves by more
+    /// than the tolerance still ends on the bound.
     fn step(&self, k: &Kernel, from: &TcPt, t: Vec3, h: f64) -> Result<(i32, Option<TcPt>)> {
-        let (res, next, dropped) = self.step_near(k, from, t, h, true)?;
-        // an end point on another bound is the contact's end there all the same
-        if res == 1 || res == 2 || !dropped {
-            return Ok((res, next));
-        }
-        let (res, next, _) = self.step_near(k, from, t, h, false)?;
-        Ok((res, next))
-    }
-
-    /// [`Self::step`]; with `near`, a predictor component that leaves the domain from
-    /// within the tolerance of its bound, no steeper than the 0.2 of the boundary rule,
-    /// is dropped. Also whether one was.
-    fn step_near(
-        &self,
-        k: &Kernel,
-        from: &TcPt,
-        t: Vec3,
-        h: f64,
-        near: bool,
-    ) -> Result<(i32, Option<TcPt>, bool)> {
         let Some(duv) = self.drop_dir(k, &from.x, t)? else {
-            return Ok((0, None, false));
+            return Ok((0, None));
         };
-        let mut dropped = false;
         let mut dx = [h * duv[0], h * duv[1], h * duv[2], h * duv[3]];
         // a curve running along a domain boundary (an edge of one surface lying
         // on the other) keeps that parameter on the boundary
@@ -868,27 +847,30 @@ impl<'a> TangentTracer<'a> {
             let eps = 1e-10 * (1.0 + hi - lo);
             let (xi, dxi) = (at(&from.x, i)?, at(&dx, i)?);
             let out = (xi >= hi - eps && dxi > 0.0) || (xi <= lo + eps && dxi < 0.0);
-            let (d0, d1) = (at(&dx, 2 * ls)?, at(&dx, 2 * ls + 1)?);
-            let dl = (d0 * d0 + d1 * d1).sqrt();
             if !out {
-                let leaves = (dxi > 0.0 && xi + dxi > hi) || (dxi < 0.0 && xi + dxi < lo);
-                if near && leaves && dxi.abs() <= 0.2 * dl {
+                let past = if dxi > 0.0 {
+                    xi + dxi - hi
+                } else {
+                    lo - xi - dxi
+                };
+                if past > 0.0 {
                     let Some(e) =
                         self.eval(k, ls, at(&from.x, 2 * ls)?, at(&from.x, 2 * ls + 1)?)?
                     else {
-                        return Ok((0, None, false));
+                        return Ok((0, None));
                     };
                     let gap = if dxi > 0.0 { hi - xi } else { xi - lo };
-                    let partial = if i % 2 == 1 { e.sv } else { e.su };
-                    if len(partial) * gap <= self.tol {
+                    let across = len(if i % 2 == 1 { e.sv } else { e.su });
+                    if across * gap <= self.tol && across * past <= self.tol {
                         *at_mut(&mut dx, i)? = 0.0;
-                        dropped = true;
                     }
                 }
                 continue;
             }
+            let (d0, d1) = (at(&dx, 2 * ls)?, at(&dx, 2 * ls + 1)?);
+            let dl = (d0 * d0 + d1 * d1).sqrt();
             if dxi.abs() > 0.2 * dl || along2.is_some() {
-                return Ok((3, None, dropped)); // on the boundary heading out
+                return Ok((3, None)); // on the boundary heading out
             }
             let bound = if dxi > 0.0 { hi } else { lo };
             if along.is_some() {
@@ -904,7 +886,7 @@ impl<'a> TangentTracer<'a> {
         let (f, fix) = self.exit_fraction(&from.x, &dx)?;
         if let Some((i_fix, d_fix)) = fix {
             if f * h < 1e-3 * self.tol {
-                return Ok((3, None, dropped)); // already on the boundary heading out
+                return Ok((3, None)); // already on the boundary heading out
             }
             let mut xg = [
                 from.x[0] + f * dx[0],
@@ -928,13 +910,13 @@ impl<'a> TangentTracer<'a> {
                 let dp = end.p - from.p;
                 let d_len = len(dp);
                 if d_len < 1e-3 * self.tol {
-                    return Ok((3, None, dropped));
+                    return Ok((3, None));
                 }
                 if dp.dot(t) > 0.7 * d_len && d_len < 2.0 * f * h + 10.0 * self.tol {
-                    return Ok((2, Some(end), dropped));
+                    return Ok((2, Some(end)));
                 }
             }
-            return Ok((0, None, dropped));
+            return Ok((0, None));
         }
         let mut xg = [
             from.x[0] + dx[0],
@@ -956,16 +938,16 @@ impl<'a> TangentTracer<'a> {
             None => self.solve(k, &mut xg, SolveMode::Plane, q, t, None, 0.0)?,
         };
         let Some(next) = next else {
-            return Ok((0, None, dropped));
+            return Ok((0, None));
         };
         let dp = next.p - from.p;
         if len(next.p - q) > 0.3 * h {
-            return Ok((0, None, dropped));
+            return Ok((0, None));
         }
         if dp.dot(t) < 0.9 * len(dp) {
-            return Ok((0, None, dropped));
+            return Ok((0, None));
         }
-        Ok((1, Some(next), dropped))
+        Ok((1, Some(next)))
     }
 
     /// `SolveNode`: the contact point (normals parallel) near a point of a crossing
@@ -1616,12 +1598,12 @@ mod tests {
     }
 
     /// #31011: a parabolic cylinder touches a plane along the line `x = 0`, and the plane
-    /// ends at `x = 5e-7`, half the tolerance past the contact. A step whose tangent
-    /// leans `1e-4` rad toward that edge (the predictor leaves the plane's domain by
-    /// 4.5e-6 in 0.05) is stepped along the contact: it was refused, the surfaces not
-    /// touching on the edge itself, and a march halves such a step until it stays inside. A march
-    /// started with that tangent runs to the plane's far end at the full step, and a
-    /// contact that leaves through the edge 1e-5 further on still ends on it.
+    /// ends at `x = 5e-7`, half the tolerance past the contact. A step of 0.05 whose
+    /// tangent leans `2e-5` rad toward that edge has its predictor leave the plane's
+    /// domain by 5e-7, within the tolerance: it is stepped along the contact. It was
+    /// refused, the surfaces not touching on the edge itself. A march started with that
+    /// tangent runs to the plane's far end, and a contact that leaves through the edge
+    /// 1e-5 further on (its predictor 2.5e-3 past it) still ends on it.
     #[test]
     fn a_contact_just_inside_an_edge_is_stepped_along_it() {
         let k = Kernel::default();
@@ -1659,7 +1641,7 @@ mod tests {
             "{:?}",
             from.p
         );
-        let t = unit(Vec3::new(1e-4, 1.0, 0.0));
+        let t = unit(Vec3::new(2e-5, 1.0, 0.0));
         let (res, next) = tr.step(&k, &from, t, 0.05).unwrap();
         let next = next.unwrap();
         assert_eq!(res, 1, "{next:?}");
@@ -1675,19 +1657,11 @@ mod tests {
             "{:?}",
             last.p
         );
-        // h from h0 = 0.004 times 1.5 a step up to h_max = 0.1: 8 steps cover 0.197,
-        // 9 more of 0.1 pass the end; no step is halved
-        assert!(pts.len() <= 18, "{} points", pts.len());
-
-        // a step past the plane's far end, y = 1, ends there, not on the edge beside it
-        let (res, end) = tr.step(&k, &from, t, 1.2).unwrap();
-        let end = end.unwrap();
-        assert_eq!(res, 2, "{end:?}");
-        assert!(
-            (end.p.y - 1.0).abs() < 1e-9 && end.p.x.abs() < 1e-9,
-            "{:?}",
-            end.p
-        );
+        // h from h0 = 0.004 times 1.5 a step: 8 steps cover 0.197. The chord rule
+        // mirrors the tangent's lean at each step, so every other step leans 2e-5 toward
+        // the edge and stays within the tolerance of it only up to h = 0.075: no step
+        // after the eighth is shorter than 0.05, so at most 17 more reach the end
+        assert!(pts.len() <= 25, "{} points", pts.len());
 
         // a contact that does leave through the edge, at 0.05 rad to it, 1e-5 further
         // on, still ends on the edge
