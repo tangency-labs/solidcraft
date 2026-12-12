@@ -400,7 +400,10 @@ fn undo(s: &mut Session, _p: &Value) -> Result<Value> {
         let spec = super::find_command("sketch.cancel").ok_or_else(|| EngineError::UnknownCommand("sketch.cancel".into()))?;
         spec.run_nested(s, &json!({}))?;
         s.refresh();
-        return reply("edit.undo", crate::schema::edit::UndoResult { undone: "Edit Sketch".into(), undone_steps: None, param_warnings: Vec::new() });
+        return reply(
+            "edit.undo",
+            crate::schema::edit::UndoResult { undone: "Edit Sketch".into(), undone_steps: None, failing: Vec::new(), param_warnings: Vec::new() },
+        );
     }
     let at = latest(&s.undo, s.history_part()).ok_or_else(|| nothing(s, "undo"))?;
     let prev = s.undo.get(at).cloned().ok_or_else(|| nothing(s, "undo"))?;
@@ -410,7 +413,15 @@ fn undo(s: &mut Session, _p: &Value) -> Result<Value> {
     let label = now.label.clone();
     s.redo.push(now);
     s.trim_step_evaluations();
-    reply("edit.undo", crate::schema::edit::UndoResult { undone: label, undone_steps: (steps > 1).then_some(steps), param_warnings: Vec::new() })
+    reply(
+        "edit.undo",
+        crate::schema::edit::UndoResult {
+            undone: label,
+            undone_steps: (steps > 1).then_some(steps),
+            failing: Vec::new(),
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 fn redo(s: &mut Session, _p: &Value) -> Result<Value> {
@@ -423,7 +434,15 @@ fn redo(s: &mut Session, _p: &Value) -> Result<Value> {
     s.undo.push(now);
     s.trim_undo_history();
     s.trim_step_evaluations();
-    reply("edit.redo", crate::schema::edit::RedoResult { redone: label, redone_steps: (steps > 1).then_some(steps), param_warnings: Vec::new() })
+    reply(
+        "edit.redo",
+        crate::schema::edit::RedoResult {
+            redone: label,
+            redone_steps: (steps > 1).then_some(steps),
+            failing: Vec::new(),
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 const ASSISTANT_CONTRACT: crate::schema::TypedContract<crate::schema::edit::AssistantParams> = crate::schema::TypedContract::new();
@@ -1295,7 +1314,7 @@ fn step_marker(s: &mut Session, cmd: &str, direction: i32) -> Result<Value> {
         _ => None,
     };
     s.clear_selection();
-    reply(cmd, TimelineMarkerResult { marker: s.doc.marker.unwrap_or(n), features: n, param_warnings: Vec::new() })
+    reply(cmd, TimelineMarkerResult { marker: s.doc.marker.unwrap_or(n), features: n, failing: Vec::new(), param_warnings: Vec::new() })
 }
 
 /// To the start of the history: `timeline.roll_to` with `position: 0`, as a command of its own
@@ -1342,7 +1361,7 @@ fn move_marker(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
         _ => None,
     };
     s.clear_selection();
-    reply(cmd, TimelineMarkerResult { marker: s.doc.marker.unwrap_or(n), features: n, param_warnings: Vec::new() })
+    reply(cmd, TimelineMarkerResult { marker: s.doc.marker.unwrap_or(n), features: n, failing: Vec::new(), param_warnings: Vec::new() })
 }
 
 /// The features named by `feature: id|name` and/or `features: [id|name]` (or one id|name), in
