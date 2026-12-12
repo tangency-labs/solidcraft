@@ -148,6 +148,8 @@ pub fn wgpu_environment() -> Vec<(&'static str, Option<String>)> {
         "WGPU_POWER_PREF",
         "WGPU_DX12_COMPILER",
         "WGPU_GLES_MINOR_VERSION",
+        // Off, it lets a start pass that fails with it on (#30736).
+        "WGPU_VALIDATION_INDIRECT_CALL",
         "DRI_PRIME",
         "__NV_PRIME_RENDER_OFFLOAD",
         "__GLX_VENDOR_LIBRARY_NAME",
@@ -919,6 +921,11 @@ mod tests {
         assert!(!choice.software && choice.confirm.is_none() && keep.is_none());
         let (_, keep) = decide(Mode::Auto, Some(&passed("k")), "k", true, || Outcome::Unavailable("no program".into()));
         assert_eq!(keep, Some(None), "after a failed launch the old pass is forgotten");
+    }
+
+    #[test]
+    fn turning_indirect_call_validation_off_changes_the_key() {
+        assert!(wgpu_environment().iter().any(|(name, _)| *name == "WGPU_VALIDATION_INDIRECT_CALL"));
     }
 
     #[test]
