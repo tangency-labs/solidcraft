@@ -4988,6 +4988,82 @@ fn a_revolved_spline_is_one_face_named_by_its_curve() {
     }
 }
 
+/// A spline whose end the sketch left a hair past the revolve axis turns as the one face an end
+/// exactly on it does, under the same name (tangency-labs/solidcore#3598): the end goes onto the
+/// axis, and its spans still go in as one curve.
+#[test]
+fn a_spline_end_a_hair_past_the_axis_revolves_as_one_named_face() {
+    let build = |past: f64| {
+        let mut sk = Sketch::new();
+        // A spline from the axis (or a hair past it) to (5, 30) through two points between
+        // (three spans), closed by a line to the axis and one down it.
+        let pts: Vec<usize> =
+            [(-past, 0.), (8., 10.), (6., 20.), (5., 30.)].iter().map(|&(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
+        let top = sk.add_point(Vec2::new(0., 30.), None).unwrap();
+        let curve = sk
+            .add_curve(
+                solidcraft_sketch::CurveKind::Spline {
+                    pts: pts.clone(),
+                    control: false,
+                    degree: 3,
+                    periodic: false,
+                    nurbs: None,
+                    handles: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        sk.add_line_pts(pts[3], top, None).unwrap();
+        sk.add_line_pts(top, pts[0], None).unwrap();
+        let id = sk.curves[curve].id.clone();
+        let mut doc = Document::new("spline end on the axis");
+        let s = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        let f = doc
+            .add_feature(
+                FeatureKind::Revolve {
+                    sketch: crate::SketchId(s),
+                    profiles: ProfileSel::All,
+                    axis: AxisRef::SketchAxis { axis: "y".into() },
+                    angle: "360 deg".into(),
+                    operation: Operation::NewBody,
+                    targets: vec![],
+                    angle2: None,
+                    symmetric: false,
+                    convention: Default::default(),
+                    join_profile_arcs: true,
+                    join_profile_curves: true,
+                    to: None,
+                    to_ref: None,
+                },
+                None,
+            )
+            .unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        assert!(m.results.iter().all(|r| r.error.is_none()), "{past}: {:?}", m.results);
+        let st = m.state();
+        // The sketch keeps its start where it was drawn: the revolve, not the solver, moves it.
+        let start = st.sketch(s).unwrap().sketch.points[pts[0]].pos;
+        assert_eq!(start.x, -past, "{past}");
+        assert_eq!(st.bodies.len(), 1, "{past}");
+        let mut names = crate::naming::face_names(&st.bodies[0]).as_ref().clone();
+        names.sort();
+        let wall = format!("F{f}:side:{id}");
+        assert_eq!(names.iter().filter(|n| **n == wall).count(), 1, "{past}: {names:?}");
+        assert!(names.iter().all(|n| !n.contains('#')), "{past}: no piece names: {names:?}");
+        let volume = measure(&st.bodies[0].body).unwrap().volume;
+        (names, volume)
+    };
+    let (exact, exact_volume) = build(0.0);
+    // The spline's face and the disc the top line turns into.
+    assert_eq!(exact.len(), 2, "{exact:?}");
+    for past in [1e-9, 1e-7, 4e-5] {
+        let (names, volume) = build(past);
+        assert_eq!(names, exact, "{past}");
+        assert!((volume - exact_volume).abs() < 1e-3 * exact_volume, "{past}: {volume} against {exact_volume}");
+    }
+}
+
 /// A construction plane of one component carries its place into the sketch of another (#11734):
 /// the sketch lies where the plane is, not where the plane's numbers fall in the sketch's own,
 /// placed component.

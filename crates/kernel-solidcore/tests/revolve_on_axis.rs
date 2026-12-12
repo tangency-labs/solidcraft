@@ -11,7 +11,7 @@ extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::MeshGeom;
 use solidcraft_kernel::{BoolOp, boolean, box_solid, measure, revolve};
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 const R: f64 = 3.0;
 
@@ -87,6 +87,127 @@ fn a_half_slot_revolved_about_a_centreline_in_a_face_cuts_it() {
             let removed = whole - measure(&cut).unwrap().volume;
             let want = if into { inside } else { 0.0 };
             assert!((removed - want).abs() < 1e-3 * inside, "flip {flip}, turned {turn}: removed {removed} instead of {want}");
+        }
+    }
+}
+
+/// A curved end that the sketch solver left a hair past the axis (tangency-labs/solidcore#3598)
+/// goes onto the axis with the line that meets it there, as a corner between two lines
+/// does (#17528): the profile revolves to the volume it has drawn exactly on the axis. A profile
+/// past the axis by far more than that is still refused.
+#[test]
+fn a_curved_end_a_hair_past_the_axis_revolves_as_on_it() {
+    let sphere = 4.0 / 3.0 * PI * R.det_powi(3);
+    // A quarter disc centred `along` the x axis, about it, whose arc runs `past` below it before
+    // the line back to the centre: half a sphere. Far along the axis, where the arc's circle meets
+    // it is still found (the square of the distance along would round the gap away).
+    let quarter_disc = |past: f64, along: f64| {
+        let over = (past / R).det_asin();
+        let end = (along - R * over.det_cos(), -past);
+        let arc = Seg2::Arc { center: Vec2::new(along, 0.0), radius: R, start: FRAC_PI_2, sweep: FRAC_PI_2 + over };
+        region(vec![line(end, (along, 0.0)), line((along, 0.0), (along, R)), arc])
+    };
+    // A quarter of an ellipse 200 by 100 about its minor axis (x = 0), its minor end `past` the
+    // axis as a dimensioned ellipse not held horizontal leaves it (#3598): half an ellipsoid.
+    let quarter_ellipse = |past: f64| {
+        let conic = Seg2::Conic { a: Vec2::new(200.0, 0.0), apex: Vec2::new(200.0, 100.0), b: Vec2::new(-past, 100.0), w: FRAC_1_SQRT_2 };
+        region(vec![line((0.0, 0.0), (200.0, 0.0)), conic, line((-past, 100.0), (0.0, 0.0))])
+    };
+    let half_ellipsoid = 2.0 / 3.0 * PI * 200.0 * 200.0 * 100.0;
+    let x = Vec2::new(1.0, 0.0);
+    let y = Vec2::new(0.0, 1.0);
+    let mut failed = Vec::new();
+    for past in [1e-8, 1e-6, 1e-5, 5e-5] {
+        for (name, r, axis, full) in [
+            ("quarter disc", quarter_disc(past, 0.0), x, sphere / 2.0),
+            ("quarter disc 1e3 along", quarter_disc(past, 1e3), x, sphere / 2.0),
+            ("quarter disc 1e5 along", quarter_disc(past, 1e5), x, sphere / 2.0),
+            ("quarter ellipse", quarter_ellipse(past), y, half_ellipsoid),
+        ] {
+            for turn in [PI, TAU] {
+                let built = revolve(&Plane::XY, std::slice::from_ref(&r), Vec2::ZERO, axis, turn);
+                let body = match built {
+                    Ok(mut v) if v.len() == 1 => v.remove(0),
+                    other => {
+                        failed.push(format!("{name} {past} past the axis, turned {turn}: {:?}", other.map(|v| v.len())));
+                        continue;
+                    }
+                };
+                if !body.validity().is_empty() {
+                    failed.push(format!("{name} {past} past the axis, turned {turn}: {:?}", body.validity()));
+                    continue;
+                }
+                let want = full * turn / TAU;
+                let got = measure(&body).unwrap().volume;
+                if (got - want).abs() > 1e-4 * want {
+                    failed.push(format!("{name} {past} past the axis, turned {turn}: {got} instead of {want}"));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    // Far past the axis, both cross it.
+    for (name, r, axis) in [("quarter disc", quarter_disc(0.01, 0.0), x), ("quarter ellipse", quarter_ellipse(0.01), y)] {
+        let refused = revolve(&Plane::XY, std::slice::from_ref(&r), Vec2::ZERO, axis, TAU);
+        assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("crosses the revolve axis")), "{name}: {:?}", refused.map(|v| v.len()));
+    }
+}
+
+/// A profile that stops short of the axis on purpose keeps its gap (#3598 moves only ends past
+/// the axis): a flat strip `gap` above the x axis between two quarter-circle conics, with square
+/// shoulders above, revolves into a ring whose bore has that radius, one face per segment.
+#[test]
+fn a_profile_a_hair_short_of_the_axis_keeps_its_gap() {
+    for gap in [1e-5, 5e-5, 9e-5] {
+        let corner = |a: (f64, f64), apex: (f64, f64), b: (f64, f64)| Seg2::Conic {
+            a: Vec2::new(a.0, a.1),
+            apex: Vec2::new(apex.0, apex.1),
+            b: Vec2::new(b.0, b.1),
+            w: FRAC_1_SQRT_2,
+        };
+        let r = region(vec![
+            line((-5.0, gap), (5.0, gap)),
+            corner((5.0, gap), (6.0, gap), (6.0, gap + 1.0)),
+            line((6.0, gap + 1.0), (6.0, 3.0)),
+            line((6.0, 3.0), (-6.0, 3.0)),
+            line((-6.0, 3.0), (-6.0, gap + 1.0)),
+            corner((-6.0, gap + 1.0), (-6.0, gap), (-5.0, gap)),
+        ]);
+        let bodies = revolve(&Plane::XY, std::slice::from_ref(&r), Vec2::ZERO, Vec2::new(1.0, 0.0), TAU).unwrap_or_else(|e| panic!("{gap}: {e}"));
+        assert_eq!(bodies.len(), 1, "{gap}");
+        let body = &bodies[0];
+        assert!(body.validity().is_empty(), "{gap}: {:?}", body.validity());
+        assert_eq!(body.face_count(), 6, "{gap}: the bore was closed");
+    }
+}
+
+/// Two spans of one spline whose start the sketch left a hair past the axis, closed by a line:
+/// the start goes onto the axis and the spans still turn as one face. Whether two segments are
+/// one curve is asked of the segments as drawn, as the app's matcher only knows those: asked of
+/// the moved span, it says no, and the spline turned into a face per span (the third review of
+/// tangency-labs/solidcore#3598).
+#[test]
+fn a_spline_moved_onto_the_axis_still_turns_as_one_face() {
+    use cad_geom::prelude::*;
+    let p = Vec2::new;
+    for past in [0.0, 4e-5] {
+        let spans = [
+            Seg2::Cubic { p0: p(0.0, -past), p1: p(1.0, 1.0), p2: p(2.0, 2.0), p3: p(3.0, 2.0) },
+            Seg2::Cubic { p0: p(3.0, 2.0), p1: p(4.0, 2.0), p2: p(5.0, 1.7), p3: p(6.0, 1.0) },
+        ];
+        // As the app asks: is each segment, either way round, a span the sketch drew?
+        let drawn = |s: &Seg2| spans.iter().any(|d| d == s || d.reversed() == *s);
+        let one_curve = |s: &Seg2, t: &Seg2| drawn(s) && drawn(t);
+        let r = region(vec![spans[0], spans[1], line((6.0, 1.0), (0.0, -past))]);
+        for turn in [PI, TAU] {
+            let body =
+                solidcraft_kernel::revolve_whole_sides(&Plane::XY, std::slice::from_ref(&r), Vec2::ZERO, Vec2::new(1.0, 0.0), turn, &one_curve)
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+            // The spline's face and the line's cone, and a full turn has no ends.
+            let ends = if turn == TAU { 0 } else { 2 };
+            assert_eq!(body.face_count(), 2 + ends, "{past} turned {turn}");
         }
     }
 }

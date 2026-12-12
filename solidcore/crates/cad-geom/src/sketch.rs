@@ -507,6 +507,192 @@ pub fn slid_along(a: Vec2, b: Vec2, p: Vec2) -> Option<Vec2> {
     Some(p + d * (0.5 * crate::vec_geom::Vec2Geom::dist(a, b)))
 }
 
+/// Where the line through `origin` along the unit direction `d` meets the circle at `centre` of
+/// radius `radius`: its two meetings, the first one back along `d`, or `None` where the line
+/// misses the circle. Worked from the centre's distance across the line, so a centre far along
+/// the line keeps the small gap between that distance and the radius, which the square of the
+/// distance along the line would round away (tangency-labs/solidcore#3598).
+pub fn line_meets_circle(origin: Vec2, d: Vec2, centre: Vec2, radius: f64) -> Option<[Vec2; 2]> {
+    let to = centre - origin;
+    let across = (d.x * to.y - d.y * to.x).abs();
+    let foot = origin + d * (d.x * to.x + d.y * to.y);
+    let gap = (radius - across) * (radius + across);
+    if !(gap >= 0.0 && gap.is_finite()) {
+        return None;
+    }
+    let half = d * gap.sqrt();
+    Some([foot - half, foot + half])
+}
+
+/// `segs`, a closed loop, with each end that the sketch solver left a hair past the line through
+/// `origin` along the unit `d` moved onto it (tangency-labs/solidcore#3598): a revolve's profile
+/// whose ellipse or arc ends just to the wrong side of its axis. Only a junction beside a curve
+/// moves (a corner between two lines is the caller's), and only one past the line: on the other
+/// side from the loop's point farthest from it, less than `reach` away. A loop that stops short
+/// of the line keeps its gap. The junction goes to the foot of the line, or, beside an arc, to
+/// where the arc's circle meets the line ([`line_meets_circle`]), so the arc keeps its circle. A
+/// junction stays as drawn between two arcs, where the circle misses the line or meets it
+/// `reach` or more away, and, with the junction at its segment's other end, where a rebuilt
+/// segment would end more than `on_line` off the line, run the other way or be no longer than
+/// `on_line` (a short arc wholly past the line).
+pub fn loop_ends_onto_line(
+    segs: &[Seg2],
+    origin: Vec2,
+    d: Vec2,
+    reach: f64,
+    on_line: f64,
+) -> Vec<Seg2> {
+    use crate::vec_geom::Vec2Geom;
+    let across = |p: Vec2| d.cross(p - origin);
+    let side = segs
+        .iter()
+        .flat_map(|s| [seg_start(s), seg_point_at(s, 0.5)])
+        .map(across)
+        .fold(0.0_f64, |far, s| if s.abs() > far.abs() { s } else { far });
+    let n = segs.len();
+    // Where each junction (the end of segment i, the start of the next) would go, worked from the
+    // loop as drawn.
+    let mut moves: Vec<Option<Vec2>> = (0..n)
+        .map(|i| {
+            let (Some(&s), Some(&t)) = (segs.get(i), segs.get((i + 1) % n)) else {
+                return None;
+            };
+            let p = seg_end(&s);
+            let past = -across(p) * side.signum();
+            if n < 2
+                || matches!((s, t), (Seg2::Line { .. }, Seg2::Line { .. }))
+                || !(past > 0.0 && past < reach)
+            {
+                return None;
+            }
+            let q = match (s, t) {
+                (Seg2::Arc { .. }, Seg2::Arc { .. }) => return None,
+                (Seg2::Arc { center, radius, .. }, _) | (_, Seg2::Arc { center, radius, .. }) => {
+                    let [q0, q1] = line_meets_circle(origin, d, center, radius)?;
+                    if q0.dist(p) <= q1.dist(p) { q0 } else { q1 }
+                }
+                _ => origin + d * d.dot(p - origin),
+            };
+            (q.dist(p) < reach && seg_start(&t).dist(q) < reach).then_some(q)
+        })
+        .collect();
+    // Each segment with the moves at both its ends, until no segment ends off the line, turns
+    // back or shrinks to nothing: a segment that would leaves both its ends as drawn.
+    loop {
+        let out: Vec<Seg2> = segs
+            .iter()
+            .enumerate()
+            .map(|(k, s)| {
+                let at_start = moves.get((k + n - 1) % n).copied().flatten();
+                let at_end = moves.get(k).copied().flatten();
+                let s = at_start.map_or(*s, |q| seg_with_end_at(s, q, true));
+                at_end.map_or(s, |q| seg_with_end_at(&s, q, false))
+            })
+            .collect();
+        let mut kept = true;
+        for (k, (s, s2)) in segs.iter().zip(&out).enumerate() {
+            let (before, after) = (k.checked_sub(1).unwrap_or(n - 1), k);
+            let off = |m: Option<&Option<Vec2>>, e: Vec2| {
+                m.is_some_and(Option::is_some) && across(e).abs() > on_line
+            };
+            if off(moves.get(before), seg_start(s2))
+                || off(moves.get(after), seg_end(s2))
+                || turns_back_or_vanishes(s, s2, on_line)
+            {
+                for m in [before, after] {
+                    if let Some(x) = moves.get_mut(m).filter(|x| x.is_some()) {
+                        *x = None;
+                        kept = false;
+                    }
+                }
+            }
+        }
+        if kept {
+            return out;
+        }
+    }
+}
+
+/// Whether `s2`, `s` with its ends moved, runs the other way or is no longer than `tol`: an arc
+/// whose sweep changed sign or is shorter than `tol`, any other segment whose chord did.
+fn turns_back_or_vanishes(s: &Seg2, s2: &Seg2, tol: f64) -> bool {
+    use crate::vec_geom::Vec2Geom;
+    if let (
+        Seg2::Arc { sweep, .. },
+        Seg2::Arc {
+            radius,
+            sweep: sweep2,
+            ..
+        },
+    ) = (*s, *s2)
+    {
+        return sweep * sweep2 <= 0.0 || (sweep2 * radius).abs() <= tol;
+    }
+    let (c, c2) = (seg_end(s) - seg_start(s), seg_end(s2) - seg_start(s2));
+    c.dot(c2) <= 0.0 || crate::det::hypot(c2.x, c2.y) <= tol
+}
+
+/// `s` with its start (`start`) or its end moved to `q`: a line's or a curve's end point, or the
+/// angle an arc starts or ends at, turned the least way (the caller puts `q` on the arc's circle).
+pub fn seg_with_end_at(s: &Seg2, q: Vec2, start: bool) -> Seg2 {
+    use std::f64::consts::{PI, TAU};
+    let turn = |x: f64| (x + PI).rem_euclid(TAU) - PI;
+    match *s {
+        Seg2::Line { a, b } => {
+            if start {
+                Seg2::Line { a: q, b }
+            } else {
+                Seg2::Line { a, b: q }
+            }
+        }
+        Seg2::Arc {
+            center,
+            radius,
+            start: s0,
+            sweep,
+        } => {
+            let at = crate::det::atan2(q.y - center.y, q.x - center.x);
+            if start {
+                let by = turn(at - s0);
+                Seg2::Arc {
+                    center,
+                    radius,
+                    start: s0 + by,
+                    sweep: sweep - by,
+                }
+            } else {
+                Seg2::Arc {
+                    center,
+                    radius,
+                    start: s0,
+                    sweep: sweep + turn(at - (s0 + sweep)),
+                }
+            }
+        }
+        Seg2::Cubic { p0, p1, p2, p3 } => {
+            if start {
+                Seg2::Cubic { p0: q, p1, p2, p3 }
+            } else {
+                Seg2::Cubic { p0, p1, p2, p3: q }
+            }
+        }
+        Seg2::Conic { a, apex, b, w } => {
+            if start {
+                Seg2::Conic { a: q, apex, b, w }
+            } else {
+                Seg2::Conic { a, apex, b: q, w }
+            }
+        }
+        Seg2::Bezier { n, mut p } => {
+            let k = if start { 0 } else { usize::from(n) };
+            if let Some(x) = p.get_mut(k) {
+                *x = q;
+            }
+            Seg2::Bezier { n, p }
+        }
+    }
+}
+
 /// The sine of how far past the side, square to the other entity, a click on a circle or arc
 /// must be to count as on its far half: about 15 degrees. A click on the side itself, rounded
 /// either way, stays on the near half.
@@ -560,6 +746,57 @@ pub fn far_half_from_circle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A circle of radius 1 a million along the x axis meets it where its centre is 0.99999 above
+    /// it, about 0.00447 either side, and misses it where the centre is 1.00001 above: the gap of
+    /// 1e-5 survives the million (#3598). A centre on the line meets it a radius either side.
+    #[test]
+    fn a_line_meets_a_circle_far_along_it() {
+        let (o, x) = (Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0));
+        assert_eq!(line_meets_circle(o, x, Vec2::new(1e6, 1.00001), 1.0), None);
+        let [a, b] = line_meets_circle(o, x, Vec2::new(1e6, 0.99999), 1.0).unwrap();
+        let half = (1.0_f64 - 0.99999 * 0.99999).sqrt();
+        assert!((a.x - (1e6 - half)).abs() < 1e-9 && a.y == 0.0, "{a:?}");
+        assert!((b.x - (1e6 + half)).abs() < 1e-9 && b.y == 0.0, "{b:?}");
+        let [a, b] = line_meets_circle(o, Vec2::new(0.0, 1.0), Vec2::new(0.0, 5.0), 2.0).unwrap();
+        assert_eq!((a, b), (Vec2::new(0.0, 3.0), Vec2::new(0.0, 7.0)));
+    }
+
+    /// A short arc lying wholly a hair past the line (tangency-labs/solidcore#3598): moving
+    /// either end onto the line where its circle meets it turns the arc back, and moving both
+    /// shrinks it to nothing, so both ends stay as drawn. The same loop with one end past and
+    /// the other before the line still has that end moved.
+    #[test]
+    fn a_short_arc_past_the_line_keeps_its_ends() {
+        use crate::vec_geom::Vec2Geom;
+        let (o, x) = (Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0));
+        let top = Vec2::new(0.0, 1.0);
+        let lp = |start: f64, sweep: f64| {
+            let arc = Seg2::Arc {
+                center: o,
+                radius: 1.0,
+                start,
+                sweep,
+            };
+            let line = |a, b| Seg2::Line { a, b };
+            vec![arc, line(seg_end(&arc), top), line(top, seg_start(&arc))]
+        };
+        let short = lp(-4e-5, 3e-5);
+        assert_eq!(loop_ends_onto_line(&short, o, x, 1e-4, 1e-9), short);
+        let crossing = lp(-4e-5, 0.5);
+        let moved = loop_ends_onto_line(&crossing, o, x, 1e-4, 1e-9);
+        let Some(Seg2::Arc { start, sweep, .. }) = moved.first().copied() else {
+            panic!("{moved:?}");
+        };
+        assert!(
+            start.abs() < 1e-12 && (sweep - 0.5).abs() < 1e-4,
+            "{moved:?}"
+        );
+        assert!(
+            seg_start(&moved[0]).dist(seg_end(&moved[2])) < 1e-12,
+            "{moved:?}"
+        );
+    }
 
     /// Along the 10 long segment from (0, 0) to (0, 10), a point is beside it from y = -1 to
     /// y = 11 (a tenth of its length past each end), whatever its x; past that it is past the end
