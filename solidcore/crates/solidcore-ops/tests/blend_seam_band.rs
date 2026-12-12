@@ -1028,3 +1028,59 @@ fn a_round_beside_a_seam_that_ends_on_its_edge_equals_its_twin() {
         }
     }
 }
+
+/// The socket of solidcraft#21939: a 10 x 5 x 10 block at (-5, 0, 0), a channel r 0.9 cut 6 up
+/// from (0, -`d`, 5), its seam at `seam` degrees from +X, and a sphere r 1 about (0, 0, 5) cut.
+/// The channel leaves the face y = 0 at x = +-sqrt(0.81 - d^2) and runs over the socket's top.
+fn socket_under_channel(d: f64, seam: f64) -> Body {
+    let block = make_box([-5.0, 0.0, 0.0], [10.0, 5.0, 10.0]).unwrap();
+    let channel = seam_at(make_cylinder([0.0; 3], 0.9, 6.0).unwrap(), seam);
+    channel
+        .transform(&translation([0.0, -d, 5.0]).unwrap())
+        .unwrap();
+    let b = boolean(block, channel, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let socket = make_sphere([0.0, 0.0, 5.0], 1.0).unwrap();
+    boolean(b, socket, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// solidcraft#21939: a round of 0.2 on the socket's rim (its edges on the face y = 0) with the
+/// channel's seam at 35.128 degrees. For `d` below 0.9 sin 35.128 = 0.5179 the seam's ruling
+/// lies inside the block, just past where the channel leaves the face, and splits the channel
+/// into its face and a sliver beside the rim's +X end: at d = 0.5 the sliver's edge on the
+/// socket is 0.025 long, and the round's end runs on along the channel past it. A seam is the
+/// surface's parameterisation, so the round is the one the same part gives with the channel's
+/// seam at 180 degrees, outside the block.
+#[test]
+fn a_round_ending_beside_a_seam_sliver_equals_its_twin() {
+    all_fixes();
+    let rim = |degrees: f64| {
+        let t = degrees.to_radians();
+        [t.cos(), 0.0, 5.0 + t.sin()]
+    };
+    for d in [0.497, 0.5, 0.51] {
+        let pieces = |b: &Body| {
+            let mut edges = Vec::new();
+            for p in [rim(-90.0), rim(-155.0), rim(20.0), rim(200.0)] {
+                let e = edge_within(b, p, 1e-6);
+                if !edges.contains(&e) {
+                    edges.push(e);
+                }
+            }
+            edges
+        };
+        let twin = socket_under_channel(d, 180.0);
+        let reference = blended_counts(&twin, Blend::Round, 0.2, &pieces(&twin))
+            .unwrap_or_else(|e| panic!("d {d}: the twin (seam at 180) builds: {e}"));
+        let b = socket_under_channel(d, 35.128);
+        let got = blended_counts(&b, Blend::Round, 0.2, &pieces(&b))
+            .unwrap_or_else(|e| panic!("d {d}: {e}"));
+        assert!(
+            rel(got.0, reference.0) < 1e-9,
+            "d {d}: volume {} against the twin's {}",
+            got.0,
+            reference.0
+        );
+    }
+}

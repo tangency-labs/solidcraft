@@ -62,7 +62,10 @@
 //! lower corner is split there from its bottom rim up to the flat's edge, 6.86 along the edge.
 //! The wedge between the edge, the rim and the split is 3.04 wide at the rim, and a round of
 //! the edge whose contact line on the cylinder passes the split's foot (from radius 4.903) has
-//! no edge of the wedge to end on (solidcraft#26811).
+//! no edge of the wedge to end on (solidcraft#26811). At an end of the chain a split of the
+//! face the round ends on, beside the chain, is joined too: a channel whose seam lies 0.02
+//! past where it leaves the face a socket's rim lies on is a sliver there, its edge on the
+//! socket 0.025 long, and the rim's round runs on along the channel past it (solidcraft#21939).
 //!
 //! **A piece that is not picked.** Where a picked edge ends at a seam split's vertex and its
 //! curve runs on into a piece that is not picked ([`across_seam_split`]), the split is joined
@@ -1121,8 +1124,10 @@ fn on_cones_or_spheres(b: &Brep, x: EdgeId) -> Result<bool> {
 ///   every such split.
 /// - At an end of the chain: only a split that runs from S's far end up to the chain
 ///   (solidcraft#26811). The chain, S and X then close the face off as a wedge with its tip
-///   on the chain, and a rail that passes S's far end has no edge of the wedge to end on. Any
-///   other split there is left: the round ends on, or rolls over, the faces past it
+///   on the chain, and a rail that passes S's far end has no edge of the wedge to end on.
+///   Also a split of the face the round ends on (S's face that is not `e`'s), wherever it
+///   runs: the rail runs on along that face past S (solidcraft#21939).
+///   Any other split there is left: the round ends on, or rolls over, the faces past it
 ///   (solidcraft#17345).
 ///
 /// # Errors
@@ -1153,17 +1158,23 @@ fn splits_beside(
             if x == side || edges.contains(&x) || !on_cones_or_spheres(b, x)? {
                 continue;
             }
-            let narrows = edge::faces(b, x, None)?
-                .iter()
-                .any(|f| on_e.contains(f) && on_side.contains(f));
-            if !narrows {
+            let on_x = edge::faces(b, x, None)?;
+            let narrows = on_x.iter().any(|f| on_e.contains(f) && on_side.contains(f));
+            // at an end of the chain, a split of the face the round ends on, S's face that is
+            // not `e`'s: the round's end runs on along that face past S (solidcraft#21939)
+            let ends_on = !corner
+                && on_x
+                    .iter()
+                    .any(|f| !on_e.contains(f) && on_side.contains(f));
+            if !(narrows || ends_on) {
                 continue;
             }
             let Some(split) = split_of(k, b, x)? else {
                 continue;
             };
-            // at an end of the chain, only a split that runs up to the chain
-            let mut to_chain = corner;
+            // at an end of the chain, only a split that runs up to the chain, or one of the
+            // face the round ends on
+            let mut to_chain = corner || ends_on;
             for &v in &split.ends {
                 if to_chain {
                     break;
