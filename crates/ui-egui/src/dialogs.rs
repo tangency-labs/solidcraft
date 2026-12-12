@@ -3021,7 +3021,7 @@ impl Dialog {
 
     /// A Hole's or a Revolve's To Object takes an origin or construction plane, or a construction
     /// point, as Extrude's does, and the feature follows it (#8527). The command refuses a plane the
-    /// hole runs along, or one that does not hold the revolve's axis.
+    /// hole runs along; a revolve ends its solid in a plane that does not hold its axis.
     fn reference_target(&self, h: &Hit) -> Option<Sel> {
         if !matches!(self.kind, Kind::Hole { .. } | Kind::Revolve { .. }) || !self.active_input().is_some_and(|i| i.label == TO_OBJECT) {
             return None;
@@ -8299,6 +8299,8 @@ pub(crate) fn roll_marker(app: &mut SolveApp, marker: Option<usize>) -> Result<(
 
 /// The pick input an extent of To Object adds (a face, vertex or point to go to).
 pub(crate) const TO_OBJECT: &str = "To Object";
+/// `Dialog::extra` key: an edited Revolve's To Object shown as a point, and the `to` that keeps it.
+const REVOLVE_TO_FACE: &str = "revolve_to_face";
 const FROM_OBJECT: &str = "From Object";
 /// The pick input the second side of Two Sides adds when its extent is To Object.
 pub(crate) const TO_OBJECT2: &str = "ui.extrude_to_object_2";
@@ -8600,6 +8602,14 @@ fn reference_pick(s: &Session, r: &solidcraft_engine::doc::ObjectRef) -> Option<
         GeoRef::SketchPoint { sketch, point } => Some(Sel::ExternalSketchPoint { sketch: *sketch, id: point.clone() }),
         _ => None,
     }
+}
+
+/// The `to` that sends a Revolve's stored To Object reference `r` back unchanged (it is shown as
+/// the point `shown`): a planar face's plane as `face`. Any other reference is sent as its point,
+/// and the redefine puts the stored reference back for that same point (`timeline.redefine`).
+fn kept_revolve_to(r: &solidcraft_engine::doc::ObjectRef, shown: Vec3) -> Option<Value> {
+    use solidcraft_engine::doc::{PlaneRef, construct::GeoRef};
+    matches!(r.0, GeoRef::Plane { plane: PlaneRef::Face { .. } }).then(|| json!({"face": pt(shown)}))
 }
 
 /// A To Object input filled from a stored place (editing).
@@ -10310,6 +10320,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             if to_object_on(&d.inputs) {
                 p["to"] = to_object_point(&d.inputs).ok_or("select the object to turn to")?;
+                // The To Object an edit opened with, a plane or face the pick only shows as a point,
+                // keeps its reference when the pick is unchanged.
+                if let Some(kept) = d.extra.get(REVOLVE_TO_FACE).filter(|k| k.get("shown") == Some(&p["to"])).and_then(|k| k.get("send")) {
+                    p["to"] = kept.clone();
+                }
             }
             ("solid.revolve", p)
         }
@@ -11634,6 +11649,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             // The coil's size choice and height are put in the parameters by the command's own rows.
             if k == "size_by" || k == "coil_height" || k == "height_measure" {
+                continue;
+            }
+            // Edit state of a Revolve's face To Object, sent as `to` above.
+            if k == REVOLVE_TO_FACE {
                 continue;
             }
             // The Component name goes with New Component only (`dialogs_new_component::apply`).
@@ -13305,8 +13324,17 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 if let Some(input) = d.inputs.iter_mut().find(|i| i.label == TO_OBJECT) {
                     // A plane or construction point To Object shows as itself (#8527).
                     let pick = to_ref.as_ref().and_then(|r| reference_pick(s, r));
-                    input.items =
-                        vec![pick.unwrap_or(Sel::Vertex { body: String::new(), point: solidcraft_engine::doc::apply_point(&frame, point.0) })];
+                    let shown = solidcraft_engine::doc::apply_point(&frame, point.0);
+                    // A reference the dialog cannot show (a planar face's plane, a fixed or script
+                    // plane) shows at its point; OK unchanged sends a face as `face` and
+                    // any other as its point, which the redefine matches to the stored reference.
+                    if pick.is_none() {
+                        let send = to_ref.as_ref().and_then(|r| kept_revolve_to(r, shown));
+                        if let Some(send) = send {
+                            d.extra.insert(REVOLVE_TO_FACE.into(), json!({"shown": pt(shown), "send": send}));
+                        }
+                    }
+                    input.items = vec![pick.unwrap_or(Sel::Vertex { body: String::new(), point: shown })];
                 }
             }
             let items = st.sketch(sketch.0).map(|ss| profile_indices(ss, profiles)).unwrap_or_default();

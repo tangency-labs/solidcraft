@@ -133,6 +133,7 @@ pub use solidcore::eval::ray_tensor;
 /// The controls of a cage made symmetric, on the record's points.
 pub use solidcore::form_symmetry;
 pub mod record_check;
+pub mod revolve_plane;
 pub mod ruled_strip;
 pub mod section_corners;
 pub mod section_nearest;

@@ -4,8 +4,8 @@ use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::construct::{DatumItem, GeoRef, ObjectAt};
 use solidcraft_doc::{
-    AxisRef, Direction, Expr, Extent, FeatureKind, LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftTip, OffsetEdges, Operation, PointExpr,
-    ProfileSel, RailFit, SweepOrientation, SweepRail, ThinSide, ThinWall, Touching, expr::Kind, point_expr,
+    AxisRef, Direction, Expr, Extent, FeatureKind, LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftTip, OffsetEdges, Operation, PlaneRef,
+    PointExpr, ProfileSel, RailFit, SweepOrientation, SweepRail, ThinSide, ThinWall, Touching, expr::Kind, point_expr,
 };
 use solidcraft_doc::{BodyName, ObjectRef, SketchId, SplitSheet};
 use solidcraft_doc::{Dir, FacePick, Position};
@@ -119,7 +119,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "angle2?: expr (Two Sides: the other side's angle); ",
             "direction?: symmetric (angle split either side, independent of axis direction); ",
             "convention?: sketch_normal|legacy_axis_start (default sketch_normal; legacy retains older angular starts); ",
-            "to?: [x,y,z] (To Object: turn until that face, vertex or point), or a plane or construction point the revolve follows when it moves: {plane: XY|name} or a plane's name (a plane through the axis: turns to the first half of it met; a plane that does not hold the axis is refused), {construct_point: name}; ",
+            "to?: [x,y,z] (To Object: turn until that face, vertex or point), or a plane or construction point the revolve follows when it moves: {plane: XY|name} or a plane's name (a plane through the axis: turns to the first half of it met; a plane that does not hold the axis: the solid ends in it, each point of the profile turning until it meets it), {construct_point: name}, or {face:[x,y,z]} (a planar face, whose plane the solid ends in, as a plane that does not hold the axis); ",
             "sketch?, profiles? | face: [x,y,z] (a planar body face as the profile) and face_body?: name (whose face, where faces of several bodies meet) and fixed?: true (the face's plane as a fixed plane, as solid.extrude's), operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?, name?, body_name?",
         )),
     CommandSpec::new("solid.sweep", "Sweep", crate::checked!("solid.sweep", sweep)).begins_edit()
@@ -2641,8 +2641,36 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(a) = &angle2 {
         check_expr(s, a, Kind::Angle, cmd, "angle2")?;
     }
-    // A point, or a construction plane or point the revolve follows (#8527).
-    let (to, to_ref) = object_param(s, p.get("to"), cmd, "to", "to turn to")?;
+    // A point, or a construction plane or point the revolve follows (#8527), or a planar face
+    // ({face: [x, y, z]}), whose plane it ends in.
+    // A face's plane is already in the active component's frame, as captured or as saved: it is
+    // put in, with the point on it, after the rest of the feature is mapped there.
+    let (to, to_ref, face_plane) = match p.get("to") {
+        Some(v) if v.get("face").is_some() && vec3(v).is_none() => {
+            let plane = super::sketch::face::capture(s, v, cmd)?;
+            super::sketch::face::capture_positions(s, &plane)?;
+            let at = match &plane {
+                PlaneRef::Face { at, .. } => *at,
+                PlaneRef::Custom { plane } => plane.origin,
+                _ => return Err(bad(cmd, "`to`: the face gives no plane to end in")),
+            };
+            (None, None, Some((FacePick(at), ObjectRef(GeoRef::Plane { plane }))))
+        }
+        // A revolve also ends in a planar face, so the wording for a wrong `to` names it.
+        v => match object_param(s, v, cmd, "to", "to turn to").map_err(|e| match e {
+            crate::EngineError::BadParams { cmd, msg } => crate::EngineError::BadParams {
+                cmd,
+                msg: msg.replace(
+                    "a construction point ({construct_point: name}) or a sketch point ({sketch, point})",
+                    "a construction point ({construct_point: name}), a sketch point ({sketch, point}) or a planar face ({face: [x, y, z]})",
+                ),
+            },
+            e => e,
+        })? {
+            (Some(at), Some(r)) if matches!(r.0, GeoRef::Plane { plane: PlaneRef::Face { .. } }) => (None, None, Some((at, r))),
+            (to, to_ref) => (to, to_ref, None),
+        },
+    };
     let symmetric =
         matches!(str_(p, "direction").map(str::to_ascii_lowercase).as_deref(), Some("symmetric")) || bool_(p, "symmetric").unwrap_or(false);
     let convention = match p.get("convention") {
@@ -2696,7 +2724,15 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
         to,
         to_ref,
     };
-    add_feature(s, &p, kind)
+    let Some(face_plane) = face_plane else { return add_feature(s, &p, kind) };
+    let mut kind = kind;
+    super::component::to_active_frame(s, &mut kind);
+    if let FeatureKind::Revolve { to, to_ref, .. } = &mut kind {
+        let (at, plane) = face_plane;
+        *to = Some(at);
+        *to_ref = Some(plane);
+    }
+    add_feature_in(s, &p, kind, false)
 }
 
 /// A revolve axis of `sketch` from its parameter: a sketch line id, the sketch's x or y axis (also

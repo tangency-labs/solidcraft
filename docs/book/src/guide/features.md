@@ -285,9 +285,13 @@ Pick a target away from the axis so its angular position is defined.
 **To Object** also takes an origin or construction plane, or a construction point. The revolve
 follows the plane or the point when a parameter moves it, and Edit Feature shows it again.
 Scripts and MCP use `to: {plane: "Stop"}` (or just the plane's name) and
-`to: {construct_point: "P1"}`. The plane must hold the axis: the revolve stops at the first
+`to: {construct_point: "P1"}`. A plane that holds the axis stops the revolve at the first
 half of the plane it meets, turning its own way; the half that holds the profile does not stop
-it. A plane that does not hold the axis gives no end, so it is refused.
+it. A plane that does not hold the axis, or a planar face of a body (`to: {face: [x, y, z]}`),
+ends the solid in that plane instead: each point of the profile turns until it meets the
+plane, so the end face lies on it. A plane the profile can't reach, one that crosses the
+starting profile, or one too close to it to build the thin solid between is refused and the
+message says which.
 
 For **Emboss** on a picked face, select the face (planar, a cylinder wall outside or a bore, or
 another curved face) and a sketch profile. **Deboss** cuts into the face (outwards from a bore, which an Emboss raises towards the axis; a Deboss that would break through the outer wall is refused). On a

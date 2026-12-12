@@ -1418,6 +1418,7 @@ solid.revolve .axis<RevolveAxis>.origin<PointExpr3>[] LengthExpr
 solid.revolve .face Point3
 solid.revolve .profiles<Profiles>[].point Point2
 solid.revolve .to Point3
+solid.revolve .to.face Point3
 solid.revolve .to.plane<Plane>.origin PointExpr3
 solid.revolve .to.plane<Plane>.origin<PointExpr3>.x LengthExpr
 solid.revolve .to.plane<Plane>.origin<PointExpr3>.y LengthExpr
