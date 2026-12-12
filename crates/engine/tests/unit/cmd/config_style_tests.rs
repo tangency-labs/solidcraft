@@ -279,8 +279,9 @@ fn a_row_can_pick_between_alternative_features_and_a_later_feature_still_finds_t
 }
 
 /// A standard part's new size (`parts.resize`) and a gear's new values (`gear.edit`) build their
-/// features again under new ids. A configuration that suppressed them still does, and a rule
-/// naming one names the feature made in its place, instead of both being dropped from the table.
+/// features again under new ids. A configuration that suppressed them, one by one or by their
+/// timeline folder, still does, and a rule naming one names the feature made in its place,
+/// instead of the columns and rules being dropped from the table and the folder left empty.
 #[test]
 fn a_resized_part_or_an_edited_gear_stays_suppressed_where_a_configuration_suppressed_it() {
     let mut s = crate::session();
@@ -288,8 +289,9 @@ fn a_resized_part_or_an_edited_gear_stays_suppressed_where_a_configuration_suppr
     let bolt = run(&mut s, "parts.insert", json!({"family": "hex_bolt", "size": "M6", "length": 20}))["component"].as_u64().unwrap();
     let gear = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10}))["component"].as_u64().unwrap();
     let own = |s: &Session, c: u64| -> Vec<u64> { s.doc.features.iter().filter(|f| f.component == c).map(|f| f.id).collect() };
-    let features: Vec<u64> = own(&s, bolt).into_iter().chain(own(&s, gear)).collect();
-    let table = run(&mut s, "config.configure", json!({"features": features}));
+    let (bolt_features, gear_features) = (own(&s, bolt), own(&s, gear));
+    let folder = run(&mut s, "timeline.group", json!({"name": "Gear", "features": gear_features}))["group"].as_u64().unwrap();
+    let table = run(&mut s, "config.configure", json!({"features": bolt_features, "folders": [folder]}));
     let bare: serde_json::Map<String, Value> =
         table["columns"].as_array().unwrap().iter().map(|key| (key.as_str().unwrap().to_string(), json!(true))).collect();
     run(&mut s, "config.row", json!({"name": "Bare", "values": bare}));
@@ -313,9 +315,9 @@ fn a_resized_part_or_an_edited_gear_stays_suppressed_where_a_configuration_suppr
     );
     run(&mut s, "parts.resize", json!({"component": bolt, "size": "M8"}));
     run(&mut s, "gear.edit", json!({"component": gear, "teeth": 24}));
-    let now: Vec<u64> = own(&s, bolt).into_iter().chain(own(&s, gear)).collect();
     let columns: Vec<u64> = s.doc.configs.columns.iter().filter_map(|c| if let Column::Suppress(id) = c { Some(*id) } else { None }).collect();
-    assert_eq!(columns, now, "every feature of the new bolt and gear keeps its column");
+    assert_eq!(columns, own(&s, bolt), "every feature of the new bolt keeps its column");
+    assert_eq!(s.doc.timeline_group_contents(folder).0, own(&s, gear), "the new gear is in the gear's folder");
     let rules: Vec<(&str, Vec<u64>)> = s.doc.configs.rules.iter().map(|r| (r.id.as_str(), r.feature_references())).collect();
     let (bolt_now, gear_now) = (own(&s, bolt), own(&s, gear));
     assert_eq!(rules, [("tip", vec![bolt_now[0], bolt_now[bolt_now.len() - 1]]), ("range", vec![]), ("plate", vec![plate, gear_now[0]])]);

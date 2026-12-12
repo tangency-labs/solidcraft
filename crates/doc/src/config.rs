@@ -71,12 +71,15 @@ pub struct ConfigTable {
 }
 
 /// The configuration of features about to be built again ([`Document::hold_feature_configuration`]):
-/// each suppression column naming one, with its place and each row's cell by row id, and each rule
-/// naming one.
+/// each suppression column naming one, with its place and each row's cell by row id, each rule
+/// naming one, and the timeline folder holding each (a folder's suppression column suppresses what
+/// the folder holds).
 #[derive(Clone, Debug, Default)]
 pub struct HeldFeatureConfiguration {
     columns: Vec<(usize, u64, BTreeMap<u64, String>)>,
     rules: Vec<ConfigRule>,
+    /// (folder id, feature id) for each feature a timeline folder holds.
+    folders: Vec<(u64, u64)>,
     /// The table's columns and rule ids as they were, for the order of what comes back.
     column_order: Vec<Column>,
     rule_order: Vec<String>,
@@ -673,9 +676,12 @@ impl Document {
             })
             .collect();
         let rules = self.configs.rules.iter().filter(|rule| rule.references_features(ids)).cloned().collect();
+        let folders =
+            self.timeline_groups.iter().flat_map(|group| group.features.iter().filter(|id| ids.contains(id)).map(|id| (group.id, *id))).collect();
         HeldFeatureConfiguration {
             columns,
             rules,
+            folders,
             column_order: self.configs.columns.clone(),
             rule_order: self.configs.rules.iter().map(|rule| rule.id.clone()).collect(),
         }
@@ -683,10 +689,20 @@ impl Document {
 
     /// Put back what [`Document::hold_feature_configuration`] held, on the features `map` gives
     /// in place of the deleted ones: each column with each row's cell, and each rule, in the order
-    /// the table had. A column or rule naming a feature that is gone with no replacement in `map`,
+    /// the table had, and each feature in its old feature's folder. A column or rule naming a feature that is gone with no replacement in `map`,
     /// or a parameter that is gone, stays deleted.
     pub fn restore_feature_configuration(&mut self, held: HeldFeatureConfiguration, map: &BTreeMap<u64, u64>) {
-        let HeldFeatureConfiguration { columns, rules, column_order, rule_order } = held;
+        let HeldFeatureConfiguration { columns, rules, folders, column_order, rule_order } = held;
+        // Each new feature goes into the folder its old feature was in, unless it is in one already.
+        for (folder, old) in folders {
+            let Some(&id) = map.get(&old) else { continue };
+            if self.feature(id).is_none() || self.timeline_groups.iter().any(|group| group.features.contains(&id)) {
+                continue;
+            }
+            if let Some(group) = self.timeline_groups.iter_mut().find(|group| group.id == folder) {
+                group.features.push(id);
+            }
+        }
         let present = |id: &u64| self.feature(*id).is_some();
         let parameters: BTreeSet<String> =
             self.all_param_exprs().into_iter().map(|(name, _, _)| name).chain(self.text_params.iter().map(|p| p.name.clone())).collect();
