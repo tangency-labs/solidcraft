@@ -1459,3 +1459,31 @@ fn the_top_of_a_disc_with_a_modeled_threaded_hole_takes_a_sketch() {
         assert!(timeline_errors(&s).is_empty(), "{extent}: {:?}", timeline_errors(&s));
     }
 }
+
+/// A face pick two flat faces hold names what holds it and the way out, instead of "face point is
+/// ambiguous; pick an exact body and face index", which named neither. The halves of a split both
+/// hold the cut face: the refusal names them, and the pick with `body` and `index` sketches on
+/// one. A point on a box's edge is on two faces of one body: the refusal says to pick inside one.
+#[test]
+fn a_face_pick_two_faces_hold_names_them() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 27, "width": 35, "height": 11, "operation": "new"}));
+    run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    let error = s.execute("sketch.create", &json!({"plane": {"face": [10, 17.5, 5.5]}})).unwrap_err().to_string();
+    assert!(
+        error.contains("the face pick [10, 17.5, 5.5] is ambiguous: it is on a face of Body1")
+            && error.contains("Body1 (1)")
+            && error.contains("`body` and face `index`"),
+        "{error}"
+    );
+    let world = s.world_state().unwrap();
+    let half = world.body("Body1 (1)").unwrap();
+    let cut = half.body.faces(0.01).unwrap().into_iter().find(|face| (face.centroid.x - 10.).abs() < 1e-6).unwrap().index;
+    run(&mut s, "sketch.create", json!({"plane": {"face": [10, 17.5, 5.5], "body": "Body1 (1)", "index": cut}}));
+    let error = s.execute("sketch.create", &json!({"plane": {"face": [27, 0, 5.5]}})).unwrap_err().to_string();
+    assert!(
+        error.contains("the face pick [27, 0, 5.5] is ambiguous: it is on two faces of Body1")
+            && error.contains("where they meet; pick a point inside"),
+        "{error}"
+    );
+}

@@ -102,6 +102,20 @@ pub(crate) fn face_pick_form(value: &Value) -> std::result::Result<FacePickForm<
 /// The message when no face holds the picked point (and, given, carries the picked index).
 const NO_SUCH_FACE: &str = "the selected planar face no longer exists; choose another face or an explicit fixed plane";
 
+/// The refusal of a pick at `point` that two flat faces hold, the first of body `first` and the
+/// second of body `second` (world names): it names the bodies and the way out. Two bodies hold a
+/// face at one point where they touch flush, as the halves of a split do at their cut.
+fn ambiguous_pick(point: cad_values::Vec3, first: &str, second: &str) -> String {
+    let at = format!("[{}, {}, {}]", point.x, point.y, point.z);
+    if first == second {
+        format!("the face pick {at} is ambiguous: it is on two faces of {first}, where they meet; pick a point inside one of them")
+    } else {
+        format!(
+            "the face pick {at} is ambiguous: it is on a face of {first} and a face of {second}; give the pick the `body` and face `index` of the one to use"
+        )
+    }
+}
+
 /// No face holds the picked point (or carries the picked index): the one refusal a stale face
 /// index is retried after, told apart from every other by its type. Holds the refusal.
 struct NoSuchFace(crate::EngineError);
@@ -171,6 +185,8 @@ fn capture_impl(
         by_component.entry(doc.model_body_component(body)).or_default().push(body);
     }
     let mut chosen = None;
+    // The world name of the chosen face's body, for the refusal of a second face at the point.
+    let mut chosen_name: Option<String> = None;
     // A face holds the picked point but has no exact plane: a curved face (or a flat one the kernel does not know as a plane), not a missing one.
     let mut curved = false;
     // The first body whose faces the kernel could not be asked, for when no other body has the face.
@@ -260,8 +276,9 @@ fn capture_impl(
                 };
                 let normal = exact_plane.normal();
                 let on_plane = exact_plane.origin;
-                if chosen.is_some() {
-                    return Err(bad(cmd, "face point is ambiguous; pick an exact body and face index"));
+                let world_name = doc.world_body_name(&state, &body.name, component, &path);
+                if let Some(first) = &chosen_name {
+                    return Err(bad(cmd, ambiguous_pick(point, first, &world_name)));
                 }
                 if doc.path_is_posed(&path) {
                     return Err(bad(cmd, POSED));
@@ -286,6 +303,7 @@ fn capture_impl(
                     None => picked,
                 };
                 chosen = Some((body, index, path.clone(), picked));
+                chosen_name = Some(world_name);
             }
         }
     }
