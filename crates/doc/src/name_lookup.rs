@@ -1375,7 +1375,27 @@ fn resuffixed_edge(b: &ModelBody, m: &Mesh, faces: &Names, wanted: &str, near: V
         if unqualified_piece() {
             return Some((true, false));
         }
-        whole_edge_context(status.as_ref()?, x, other_face).map(|supported| (true, supported))
+        // Older kernels split a round wall at neighbouring blend faces. When those
+        // pieces now form one verified wall, their old qualifiers no longer have
+        // neighbours to match (#9267). Keep the pattern instance, discard only
+        // piece suffixes, and require the saved pick on one exact edge below.
+        // This is deliberately unsupported for a moved pick.
+        let whole_round = || {
+            use crate::persistent_name::{FaceName, Suffix};
+            let mut saved = FaceName::parse(x).ok()?;
+            saved.suffixes.retain(|s| matches!(s, Suffix::Copy { .. }));
+            let stem = saved.to_string();
+            if stem != today || !faces.verified(f) || faces_with_stem(b, &stem).as_slice() != [f] {
+                return None;
+            }
+            let exact = b.body.face_exact(f)?;
+            matches!(
+                exact.surface,
+                solidcraft_kernel::api::record::brep::Surface::Cylinder { .. } | solidcraft_kernel::api::record::brep::Surface::Cone { .. }
+            )
+            .then_some((true, false))
+        };
+        whole_round().or_else(|| whole_edge_context(status.as_ref()?, x, other_face).map(|supported| (true, supported)))
     };
     let mut cands: Vec<(usize, bool)> = Vec::new();
     for (i, fs) in m.edge_faces.iter().enumerate() {
