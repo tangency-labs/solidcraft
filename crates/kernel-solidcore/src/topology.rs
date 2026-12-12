@@ -81,8 +81,9 @@ pub fn renumber_history(
 
     if h.edges.is_empty() && topology.edge_count() > 0 {
         let meets: Vec<HashMap<[usize; 2], Vec<usize>>> = operand_topologies.iter().map(|t| t.map(face_pairs).unwrap_or_default()).collect();
+        let together = face_pairs(topology);
         let edges = (0..topology.edge_count())
-            .map(|e| EdgeProv { faces: topology.edge_faces(e), origins: edge_origins_from_faces(&faces, topology, &meets, e) })
+            .map(|e| EdgeProv { faces: topology.edge_faces(e), origins: edge_origins_from_faces(&faces, topology, &together, &meets, e) })
             .collect();
         return Ok(History { operands: h.operands, faces, edges });
     }
@@ -139,14 +140,24 @@ fn face_pairs(topology: BodyTopology<'_>) -> HashMap<[usize; 2], Vec<usize>> {
 /// indices), read from the faces on each side of it ([`sides`]), as solidcore's own operations
 /// give them: where the two faces each come from one face of the same operand, and those two met
 /// along exactly one edge there (`meets`: each operand's [`face_pairs`]; a seam of one face is
-/// its own pair), that edge carried on; else, where the two sides have different origins, the
+/// its own pair), and `e` is the only edge between its two faces in the result (`together`: the
+/// result's [`face_pairs`]; two faces that meet again elsewhere after the operation would both
+/// carry the one edge), that edge carried on; else, where the two sides have different origins, the
 /// meeting of those sides ([`EdgeOrigin::meet`]); else none (a split line between two pieces of
 /// one face, an edge on more than two faces). A kernel whose history names faces and not edges
 /// gets its edges named this way.
-fn edge_origins_from_faces(faces: &[FaceProv], topology: BodyTopology<'_>, meets: &[HashMap<[usize; 2], Vec<usize>>], e: usize) -> Vec<EdgeOrigin> {
+fn edge_origins_from_faces(
+    faces: &[FaceProv],
+    topology: BodyTopology<'_>,
+    together: &HashMap<[usize; 2], Vec<usize>>,
+    meets: &[HashMap<[usize; 2], Vec<usize>>],
+    e: usize,
+) -> Vec<EdgeOrigin> {
     let Some([f, g]) = sides(topology, e) else { return Vec::new() };
     let (Some(a), Some(b)) = (faces.get(f), faces.get(g)) else { return Vec::new() };
-    if let ([FaceOrigin::Face { operand, face: fa }], [FaceOrigin::Face { operand: other, face: fb }]) = (&a.origins[..], &b.origins[..])
+    let alone = together.get(&[f, g]).is_some_and(|edges| edges.len() == 1);
+    if alone
+        && let ([FaceOrigin::Face { operand, face: fa }], [FaceOrigin::Face { operand: other, face: fb }]) = (&a.origins[..], &b.origins[..])
         && operand == other
         && (fa != fb || f == g)
         && let Some([edge]) = meets.get(*operand).and_then(|m| m.get(&[*fa.min(fb), *fa.max(fb)])).map(Vec::as_slice)
@@ -259,6 +270,53 @@ mod tests {
         // A history that names some edges and leaves others out is still refused.
         let partial = HeldHistory { edges: vec![(0, Vec::new())], ..given };
         assert!(renumber_history(&partial, &result, drilled.topology(), &[None, None], &[None, None]).is_err());
+    }
+
+    /// Two result edges between the same two faces do not both carry the one edge their origin
+    /// faces met along: a D-shaped slab's flat and curved walls meet twice, so with those walls
+    /// coming from two faces of a box that meet along one edge, both their edges are meetings.
+    #[test]
+    fn two_edges_between_one_pair_of_faces_are_meetings_not_one_edge_twice() {
+        use solidcore_record::brep::history::Change;
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        let boxed = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let d = Loop2 {
+            segs: vec![
+                Seg2::Arc { center: Vec2::ZERO, radius: 5.0, start: 0.0, sweep: std::f64::consts::PI },
+                Seg2::Line { a: Vec2::new(-5.0, 0.0), b: Vec2::new(5.0, 0.0) },
+            ],
+        };
+        let slab = crate::extrude(&Plane::XY, &[Region2 { outer: d, holes: vec![] }], 0.0, 10.0).unwrap().pop().unwrap();
+        let st = slab.topology();
+        // The slab's flat and curved walls: the one pair of its faces that meet twice.
+        let twice_met: Vec<([usize; 2], Vec<usize>)> = face_pairs(st).into_iter().filter(|(_, edges)| edges.len() == 2).collect();
+        let [([flat, curved], twice)] = &twice_met[..] else { panic!("one pair of faces meeting twice: {twice_met:?}") };
+        let (flat, curved, twice) = (*flat, *curved, twice.clone());
+        // Two box faces that meet along one edge, and the rest for the slab's other faces.
+        let bt = boxed.topology();
+        let [x, y] = bt.edge_faces(0)[..] else { panic!("a box edge between two faces") };
+        let mut others = (0..bt.face_count()).filter(|f| *f != x && *f != y);
+        let given = HeldHistory {
+            operands: 1,
+            faces: (0..st.face_count())
+                .map(|f| {
+                    let from = if f == flat {
+                        x
+                    } else if f == curved {
+                        y
+                    } else {
+                        others.next().unwrap()
+                    };
+                    (f as u64, FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face: from }], change: Change::Modified })
+                })
+                .collect(),
+            edges: Vec::new(),
+        };
+        let (_, result) = canonical(&of_record(slab.record())).unwrap();
+        let derived = renumber_history(&given, &result, st, &[None], &[Some(bt)]).unwrap();
+        for e in twice {
+            assert!(matches!(derived.edges[e].origins[..], [EdgeOrigin::Meet { .. }]), "edge {e}: {:?}", derived.edges[e].origins);
+        }
     }
 
     /// A kernel that gives a record's topology in its own ids and order, and the record only
