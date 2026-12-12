@@ -1077,9 +1077,9 @@ fn reach_works_when_design_has_more_than_max_loops_in_unrelated_groups() {
 }
 
 /// A two-link arm about +Z (Shoulder at the origin, Elbow at x 60) whose fore link is a plate 0.2
-/// thick (x 60..100, z 4..8), in a contact set with a grounded post out of its reach: the checks
-/// sample a quarter of the thinnest part, so a reach across half a turn needs some 12000 samples,
-/// more than one drive may take (4096). `contact` turns contact sets on or off.
+/// thick (x 60..100, z 4..8), in a contact set with a grounded post out of its reach. Spaced evenly at a
+/// quarter of the thinnest part, a reach across half a turn would take some 12000 positions; spaced by
+/// how far the plate really comes to the post, some 24. `contact` turns contact sets on or off.
 fn thin_arm(contact: bool) -> Session {
     let mut s = Session::default();
     part(&mut s, "Base", [-1.0, -1.0, -1.0]);
@@ -1105,9 +1105,12 @@ fn thin_arm(contact: bool) -> Session {
 
 /// A reach whose drive needs more contact checks than one drive may make goes as far as they allow,
 /// says so, and the next reach goes on from there: the same reach a few times over gets there. It
-/// used to fail whole, leaving the arm where it was, at every step of a drag to a far point.
+/// used to fail whole, leaving the arm where it was, at every step of a drag to a far point. The test
+/// lets a drive check 8 positions (the arm's reach needs some 24), out of samples as the budget says.
 #[test]
 fn a_reach_past_the_contact_check_budget_goes_as_far_as_it_allows_and_on_from_there() {
+    use crate::cmd::motion::contact_sweep::counts;
+    counts::checks(Some(8));
     let tip = Vec3::new(100.0, 0.0, 6.0);
     let to = Vec3::new(-80.0, 20.0, 6.0);
     let mut s = thin_arm(true);
@@ -1130,6 +1133,7 @@ fn a_reach_past_the_contact_check_budget_goes_as_far_as_it_allows_and_on_from_th
         assert!(steps < 8, "step {steps}: {r}");
         miss = now;
     }
+    counts::checks(None);
     assert!(steps >= 2, "one drive took it all the way");
     assert!(place(&s, "Fore", tip).dist(to) < 1e-6);
     // With contact sets off, nothing is checked: one step.

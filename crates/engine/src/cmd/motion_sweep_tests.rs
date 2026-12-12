@@ -333,9 +333,11 @@ fn id_of(s: &Session, name: &str) -> u64 {
 
 /// A contact drive past its sample budget fails, as it always has, unless the call asks it to
 /// stop: then it stops at the last placement checked clear (#5963). The door turns 5000° with a
-/// block well out of its reach in its contact set: far more than 4096 samples.
+/// block well out of its reach in its contact set: far more than 4096 evenly spaced samples, but
+/// the drive checks a position each 10° it turns, about 500, so the test allows it 100.
 #[test]
 fn a_contact_drive_stops_at_its_budget_only_when_asked() {
+    use crate::cmd::motion::contact_sweep::counts;
     let mut s = Session::default();
     block(&mut s, "Door", [0.0, 0.0, 0.0], [100.0, 4.0, 50.0]);
     block(&mut s, "Far", [300.0, 0.0, 0.0], [20.0, 20.0, 50.0]);
@@ -347,10 +349,12 @@ fn a_contact_drive_stops_at_its_budget_only_when_asked() {
     run(&mut s, "contact.create", json!({"occurrences": ["Door", "Far"]}));
     run(&mut s, "contact.enable_sets", json!({}));
     let before = s.doc.clone();
+    counts::checks(Some(100));
     let e = s.execute("joint.drive", &json!({"joint": "Hinge", "value": 5000})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("sampling budget"), "fails by default: {e}");
     assert_eq!(*s.doc, *before);
     let r = run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 5000, "stop_at_budget": true}));
+    counts::checks(None);
     let b = &r["stopped_by_budget"];
     let fraction = num(&b["fraction"]);
     assert!(b["budget"] == "samples" && fraction > 0.0 && fraction < 1.0, "{r}");
