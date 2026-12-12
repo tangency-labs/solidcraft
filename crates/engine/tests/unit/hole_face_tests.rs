@@ -3695,3 +3695,19 @@ fn an_edit_naming_no_direction_keeps_the_stored_one_only_for_a_saved_hole() {
     assert!(e.contains("is not on a face of a body"), "{e}");
     assert!((volume(&mut now) - BOX_VOLUME).abs() < 1e-6, "the refused edit changed the hole");
 }
+
+/// A tapped hole's bare `diameter` is in the design's unit, as the hole keeps it: in an inch
+/// design 0.1965 in (4.99 mm) is a drill an M6 thread takes, where the check read 0.1965 mm and
+/// refused it as smaller than the thread's minor diameter.
+#[test]
+fn a_tapped_holes_bare_drill_is_checked_in_the_designs_unit() {
+    let mut s = crate::session();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 1, "corner": [0, 0, 0]}));
+    let before = volume(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [50, 50, 25.4], "thread": "M6", "depth": 0.8, "diameter": 0.1965}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+    // A 4.99 mm drill 0.8 in (20.32 mm) deep removes more than a 4.9 mm cylinder that deep.
+    let removed = before - volume(&mut s);
+    assert!(removed > std::f64::consts::PI * 2.45 * 2.45 * 20.32, "removed {removed} mm³");
+}
