@@ -262,6 +262,31 @@ impl Frames {
     }
 }
 
+/// The matrix that takes a point picked where the model is shown to where a construction made now
+/// reads it (`None`: the same place). A construction's references are found where the design
+/// places the bodies, without the moves not captured yet, and `component::to_active_frame` takes
+/// its picks into the active component's frame as it is shown. So a pick on a body whose
+/// placement is not captured, or on another component than the active one while the active one's
+/// is not, goes from where that body is shown to where the design has it, read through the active
+/// component's shown frame: `active shown * inverse(active designed) * body designed *
+/// inverse(body shown)`. Nothing changes while no move is pending, nor for a pick on the active
+/// component's own body (its shown and designed frames cancel).
+pub(crate) fn pending_pick_frame(s: &Session, p: Vec3) -> Option<Mat> {
+    if s.pending_moves.is_empty() {
+        return None;
+    }
+    let world = s.world_state().ok()?;
+    let f = frames(s);
+    let mut placements = Vec::new();
+    let (shown, _) = frame_at(s, &world, &f, p, None, Some(&mut placements))?;
+    let name = placements.first()?;
+    let designed = s.doc.body_frames_with_source(&s.model.state()).into_iter().find(|(world, ..)| world == name).map(|(.., m)| m)?;
+    let active_designed = if s.active_component == 0 { solidcraft_doc::IDENTITY } else { s.doc.path_placement(&s.active_path())?.1 };
+    let mul = solidcraft_doc::mat_mul;
+    let m = mul(&mul(&mul(&f.active, &mat_inverse(&active_designed)?), &designed), &mat_inverse(&shown)?);
+    (!is_identity(&m)).then_some(m)
+}
+
 /// Does world geometry or its instance naming differ from source components?
 pub fn placed(s: &Session) -> bool {
     let mut components = std::collections::BTreeSet::new();

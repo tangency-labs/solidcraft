@@ -2682,6 +2682,53 @@ fn an_isoparametric_curve_on_a_moved_and_turned_part_runs_along_the_direction_sh
     }
 }
 
+/// Construction geometry picked on a part moved and turned, with the part, the root or another
+/// component active, the moves captured or left pending: each is built where the design has the
+/// part, as it is in the part left where it was. A construction finds its references where the
+/// design places the bodies, without the moves not captured yet, so a pick on a part whose move
+/// is pending is taken there from where the part is shown. Before, with the root active the picks
+/// were looked for where the part is shown and refused (`no face at`) or met another vertex, and
+/// with another component active a Tangent Plane's point was read off the face.
+#[test]
+fn construction_picks_on_a_part_whose_move_is_pending_are_found_where_the_design_has_it() {
+    use crate::view::{construction_axes, construction_planes, construction_points};
+    let build = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Block"}));
+        run(s, "solid.cylinder", json!({"diameter": 10, "height": 10, "base": [50, 10, 0], "operation": "new", "body_name": "Rod"}));
+    };
+    for placing in PLACINGS {
+        let (mut s, frame) = turned_part(build, true, placing);
+        // Where the design has the part: where it is shown once its moves are captured, and
+        // where it was made while they are pending.
+        let design = if placing.1 { frame } else { solidcraft_doc::IDENTITY };
+        let at = |x: f64, y: f64, z: f64| shown(&frame, x, y, z);
+        let placed = |x: f64, y: f64, z: f64| solidcraft_doc::apply_point(&design, Vec3::new(x, y, z));
+        let turned = |x: f64, y: f64, z: f64| solidcraft_doc::apply_vector(&design, Vec3::new(x, y, z));
+        // The plane touching the rod's side where it faces +Y, and its vertical axis.
+        run(&mut s, "construct.plane.tangent", json!({"face": {"face": at(55.0, 10.0, 5.0)}, "at": at(50.0, 15.0, 5.0), "name": "Touch"}));
+        run(&mut s, "construct.axis.through_cylinder", json!({"face": {"face": at(55.0, 10.0, 5.0)}, "name": "Spin"}));
+        // The plane halfway between the block's ends, and the block's top corner.
+        run(&mut s, "construct.plane.midplane", json!({"a": {"face": at(0.0, 10.0, 5.0)}, "b": {"face": at(30.0, 10.0, 5.0)}, "name": "Half"}));
+        run(&mut s, "construct.point.vertex", json!({"point": {"vertex": at(30.0, 20.0, 10.0)}, "name": "Corner"}));
+        let plane = |name: &str| construction_planes(&s).into_iter().find(|(_, n, _)| n == name).map(|(.., p)| p).unwrap();
+        let touch = plane("Touch");
+        assert!(
+            touch.normal().dot(turned(0.0, 1.0, 0.0)).abs() > 1.0 - 1e-9 && (placed(50.0, 15.0, 5.0) - touch.origin).dot(touch.normal()).abs() < 1e-6,
+            "{placing:?}: {touch:?}"
+        );
+        let half = plane("Half");
+        assert!(
+            half.normal().dot(turned(1.0, 0.0, 0.0)).abs() > 1.0 - 1e-9 && (placed(15.0, 0.0, 0.0) - half.origin).dot(half.normal()).abs() < 1e-6,
+            "{placing:?}: {half:?}"
+        );
+        let (_, _, o, d) = construction_axes(&s).into_iter().find(|(_, n, ..)| n == "Spin").unwrap();
+        let off = placed(50.0, 10.0, 0.0) - o;
+        assert!(d.dot(turned(0.0, 0.0, 1.0)).abs() > 1.0 - 1e-9 && (off - d * off.dot(d)).length() < 1e-6, "{placing:?}: {o:?} {d:?}");
+        let (.., corner) = construction_points(&s).into_iter().find(|(_, n, _)| n == "Corner").unwrap();
+        assert!(near(corner, placed(30.0, 20.0, 10.0)), "{placing:?}: {corner:?}");
+    }
+}
+
 /// Fold, Jog and Unfold on a sheet in a part moved and turned, with the part, the root or another
 /// component active, the moves captured or not (#30845): the line and the fixed point picked where
 /// the sheet is shown give the sheet the shape the same picks give it in the part left where it
