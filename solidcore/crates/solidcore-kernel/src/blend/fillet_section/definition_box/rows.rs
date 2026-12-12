@@ -86,6 +86,18 @@ pub const MAX_DEPTH: u32 = 6;
 /// `Fillet/bottle.smb`'s edge 8 takes 69 408 cells at 16 and 53 342 at 8.
 const SHARPEN: f64 = 8.0;
 
+/// The most the top term of a leaf's Taylor forms may add to a box's first partial along s
+/// (at the leaf's ends, where it is largest), as a part of the speed the round moves at
+/// along s, before the leaf is halved whatever the box ([`Proved::resolved`]). Past it the
+/// partials over a box at the leaf's end are no narrower for a smaller box, and a cell there
+/// is cut along s again and again without its leaf ever being halved for it: one leaf of
+/// the round of radius 0.1 on `Fillet/bottle.smb`'s edge 8 holds a coefficient of order 7
+/// of 4e13 over 8.6e-3 of s, a top term of 4 200 times the speed at its ends, and 2 702 of
+/// the area's cells had no normal proved there (141 with such leaves halved, on 47 600
+/// cells for 53 342). On `wr698`'s rooted pipe two leaves of 5 of s read 11 and 334 times
+/// the speed. A bound of 1 halves the same leaves on both.
+const RESOLVED: f64 = 0.25;
+
 /// The most halvings of a leaf, those for its proof and those a box asks for together.
 pub const MAX_SHARPEN: u32 = 16;
 
@@ -117,6 +129,9 @@ struct Proved {
     /// The width of s the arc's chord is as long as, at `s_m`: the chord over the speed of
     /// the centre along s (infinite where the centre stands still).
     across: f64,
+    /// Whether the top term of the Taylor forms adds at most [`RESOLVED`] of the round's
+    /// speed along s to a first partial along s at the leaf's ends.
+    resolved: bool,
 }
 
 /// A part of s inside one piece of the net and one of the leader.
@@ -172,17 +187,17 @@ impl<'a> RowFace<'a> {
             .unwrap_or(&[]))
     }
 
-    /// The leaves of the net's piece `kk` that meet `s` halved while they are wider than
-    /// [`SHARPEN`] times the size of the box `s` by a width `dt` of t (its larger extent as
-    /// a width of s on that leaf; none for a point or a box of a few roundings,
-    /// [`ROUNDED_ULPS`]), both halves proved, at most [`MAX_SHARPEN`] halvings deep; a leaf
-    /// whose half is not proved is kept whole and not halved again.
+    /// The leaves of the net's piece `kk` that meet `s` halved while their Taylor forms are
+    /// not resolved ([`Proved::resolved`], at most [`MAX_DEPTH`] halvings deep) or they are
+    /// wider than [`SHARPEN`] times the size
+    /// of the box `s` by a width `dt` of t (its larger extent as a width of s on that leaf;
+    /// a point or a box of a few roundings, [`ROUNDED_ULPS`], has no size), both halves
+    /// proved, at most [`MAX_SHARPEN`] halvings deep; a leaf whose half is not proved is
+    /// kept whole and not halved again.
     fn sharpen(&mut self, k: &Kernel, net: &Nurbs, kk: usize, s: Ivl, dt: f64) -> Result<()> {
         let rounded = ROUNDED_ULPS * f64::EPSILON * cmax(1.0, cmax(s.lo.abs(), s.hi.abs()));
         let ds = s.hi - s.lo;
-        if ds.is_nan() || dt.is_nan() || (ds <= rounded && dt <= rounded) {
-            return Ok(());
-        }
+        let sized = ds > rounded || dt > rounded;
         let mut i = first_meeting(self.leaves_of(k, net, kk)?, s);
         let mut piece = None;
         while let Some(leaf) = self
@@ -206,11 +221,14 @@ impl<'a> RowFace<'a> {
                 Some(rows) if dt > rounded => dt * rows.across,
                 _ => 0.0,
             };
-            let limit = SHARPEN * cmax(ds, across);
+            // (a leaf not resolved is halved as often as one not enclosed)
+            let coarse =
+                leaf.depth < MAX_DEPTH && leaf.rows.as_ref().is_some_and(|rows| !rows.resolved);
+            let long = sized && hi - lo > SHARPEN * cmax(ds, across);
             let halve = leaf.rows.is_some()
                 && !leaf.firm
                 && leaf.depth < MAX_SHARPEN
-                && hi - lo > limit
+                && (coarse || long)
                 && lo < m
                 && m < hi;
             if !halve {
@@ -714,6 +732,26 @@ fn prove(
         sum + d * d
     });
     let across = crate::geom::vector3d::sqrt(chord) / crate::geom::vector3d::sqrt(speed);
+    // the speed the round moves at along s: the centre's or a rail's about it, the largest
+    let rail = |h: &[[Ivl; AT]; 4]| {
+        h.iter().take(3).fold(0.0_f64, |sum, c| {
+            let d = middle(c.get(1));
+            sum + d * d
+        })
+    };
+    let moves = crate::geom::vector3d::sqrt(cmax(speed, cmax(rail(h0), rail(h2))));
+    // the top term's part of a first partial along s at the leaf's ends: `AT` times the
+    // top coefficient's size times the half width to the power `AT - 1`
+    let top = |c: &[Ivl; OVER]| c.last().map_or(f64::NAN, |x| x.mag());
+    let largest = centre_over
+        .iter()
+        .chain(over.iter().flat_map(|row| row.iter().take(3)))
+        .fold(0.0_f64, |m, c| cmax(m, top(c)));
+    let mut term = AT as f64 * largest;
+    for _ in 1..AT {
+        term *= delta;
+    }
+    let resolved = term <= RESOLVED * moves;
     Ok((finite && !across.is_nan()).then_some(Proved {
         mid,
         centre_at,
@@ -721,6 +759,7 @@ fn prove(
         at,
         over,
         across,
+        resolved,
     }))
 }
 
