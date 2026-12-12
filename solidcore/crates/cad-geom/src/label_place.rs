@@ -37,17 +37,41 @@ pub fn segments_meet(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
 }
 
 /// Whether the segment `a`–`b` runs into the box from `min` to `max` (an end inside it, bounds
-/// included, or the segment meeting one of its sides).
+/// included, or the segment meeting one of its sides): [`segment_meets_box_xy`] on the
+/// coordinates.
 #[must_use]
 pub fn segment_meets_box(a: Vec2, b: Vec2, min: Vec2, max: Vec2) -> bool {
-    if within(min, max, a) || within(min, max, b) {
-        return true;
+    segment_meets_box_xy([a.x, a.y], [b.x, b.y], [min.x, min.y], [max.x, max.y])
+}
+
+/// Whether the segment `a`–`b` meets the closed box `lo`–`hi` (Liang–Barsky clipping: the
+/// segment's parameter range inside each slab, narrowed until it is empty or the box is
+/// reached). The one implementation of this test, shared with the mesher's cut grid
+/// (`solidcore-tess`), which works on coordinate pairs.
+#[must_use]
+pub fn segment_meets_box_xy(a: [f64; 2], b: [f64; 2], lo: [f64; 2], hi: [f64; 2]) -> bool {
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    for (((ad, bd), lod), hid) in a.into_iter().zip(b).zip(lo).zip(hi) {
+        let delta = bd - ad;
+        for (p, q) in [(-delta, ad - lod), (delta, hid - ad)] {
+            if p == 0.0 {
+                if q < 0.0 {
+                    return false;
+                }
+            } else {
+                let r = q / p;
+                if p < 0.0 {
+                    t0 = t0.max(r);
+                } else {
+                    t1 = t1.min(r);
+                }
+                if t0 > t1 {
+                    return false;
+                }
+            }
+        }
     }
-    let corners = [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)];
-    corners
-        .iter()
-        .zip(corners.iter().cycle().skip(1))
-        .any(|(c, d)| segments_meet(a, b, *c, *d))
+    true
 }
 
 /// The length of the polyline through `points` (0 for fewer than two).

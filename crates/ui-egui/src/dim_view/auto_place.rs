@@ -200,12 +200,17 @@ fn cost(lay: &DimLayout, size: egui::Vec2, px: f64, to: &dyn Fn(Vec2) -> Option<
         }
     }
     // Nor its arrowheads, drawn as the drawing loop draws them: their sides may cross other
-    // extension lines, as its extension lines may, but no dimension line (#29994 review).
+    // extension lines, as its extension lines may, but no dimension line and no value, with the
+    // same margin as its lines keep (#29994 review).
     for (tip, dir) in &lay.arrows {
         if let (Some(t), Some(back)) = (to(*tip), to(*tip - *dir * px)) {
             let pos = |v: Vec2| egui::pos2(v.x as f32, v.y as f32);
             let sides = label_place::arrowhead_sides(plain(t), plain(back), 9.0, 3.0);
-            if sides.iter().any(|[a, b]| scene.lines.iter().any(|(s, extension)| !extension && segs_cross(pos(*a), pos(*b), s[0], s[1]))) {
+            if sides.iter().any(|[a, b]| {
+                let (a, b) = (pos(*a), pos(*b));
+                scene.lines.iter().any(|(s, extension)| !extension && segs_cross(a, b, s[0], s[1]))
+                    || scene.texts.iter().any(|r| seg_hits_rect(a, b, r.expand(size.y * 0.25)))
+            }) {
                 return None;
             }
         }

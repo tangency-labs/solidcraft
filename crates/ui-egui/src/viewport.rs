@@ -5719,6 +5719,36 @@ fn primary_release_ends_press(ui: &egui::Ui) -> bool {
     .unwrap_or(false)
 }
 
+/// Whether this frame's last Primary press began on the canvas `resp` when Primary is up again
+/// by the frame's end (the press and its release batched in one frame): inside its rect, with
+/// its layer the top one there, so a press on a popup or a panel over it is not the canvas's.
+/// egui clears `is_pointer_button_down_on` on the release, so such a gesture would otherwise
+/// count as begun elsewhere and its value drag be refused (#29997 review).
+fn batched_press_on(ui: &egui::Ui, resp: &egui::Response) -> bool {
+    let at = ui.input(|i| {
+        if i.pointer.primary_down() {
+            return None;
+        }
+        i.events.iter().rev().find_map(|e| match e {
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, pos, .. } => Some(*pos),
+            _ => None,
+        })
+    });
+    at.is_some_and(|p| resp.rect.contains(p) && ui.ctx().layer_id_at(p) == Some(resp.layer_id))
+}
+
+/// Where Primary was first released this frame: the release that ends a press held from an
+/// earlier frame, ahead of any later press and release batched with it, which are gestures of
+/// their own (#29997 review).
+fn primary_first_released_at(ui: &egui::Ui) -> Option<Pos2> {
+    ui.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+            _ => None,
+        })
+    })
+}
+
 /// Where Primary was last released this frame, from its release event: egui's pointer position
 /// goes on with any motion later in the same frame. `None` without a release event.
 fn primary_released_at(ui: &egui::Ui) -> Option<Pos2> {
@@ -12156,7 +12186,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // that moves a value only moves it: a press held still past the click timeout is already
     // the tool's click, and without this order its release would also open the value's editor.
     let released_at = primary_released_at(ui);
-    let held_from = remembered_primary_press(ui, resp.id, resp.is_pointer_button_down_on(), primary_nav.is_some() || mode.is_some());
+    let held_from = remembered_primary_press(
+        ui,
+        resp.id,
+        resp.is_pointer_button_down_on() || batched_press_on(ui, &resp),
+        primary_nav.is_some() || mode.is_some(),
+    );
     if app.tool.as_ref().is_some_and(|t| crate::dim_view::tool_reaches_existing(app, t))
         && app.dialog.is_none()
         && !ink_drag
@@ -13086,7 +13121,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             // dropped its drag response, so `drag_at` has neither hover nor a canvas drag there.
             // On the release frame the value goes where Primary was released: pointer motion later
             // in the same frame moves egui's pointer on, but not the value.
-            && let Some(q) = primary_released_at(ui)
+            && let Some(q) = primary_first_released_at(ui)
                 .or(drag_at)
                 .or(pointer.filter(|_| over_panel))
                 .and_then(|p| active_sketch_point(app, &proj, p))

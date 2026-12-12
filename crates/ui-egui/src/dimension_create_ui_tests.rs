@@ -679,6 +679,58 @@ fn a_press_batched_with_a_value_drag_release_does_not_carry_the_value_on() {
     assert!((to[0] - from[0] - 40.0).abs() < 3.0 && (to[1] - from[1]).abs() < 3.0, "the value stays at the first release: {from:?} -> {to:?}");
 }
 
+/// #29997 review: a value drag whose press, motion past a click's reach and release all arrive
+/// in one frame moves the value, as when the press came a frame earlier. egui clears the
+/// canvas's "pressed on" flag on the release, so on the old code the press counted as begun
+/// off the canvas and the value stayed put.
+#[test]
+fn a_value_drag_pressed_moved_and_released_in_one_frame_moves_the_value() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({"dimension": "d1"})).unwrap();
+    let p = |dx: f64, dy: f64| egui::pos2((from[0] + dx) as f32, (from[1] + dy) as f32);
+    let primary = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0, 0.0))]);
+    h.frame_with(vec![primary(p(0.0, 0.0), true), egui::Event::PointerMoved(p(40.0, 0.0)), primary(p(40.0, 0.0), false)]);
+    h.frames(5);
+    assert!(!crate::dim_view::dragging(), "the release ends it");
+    assert!(!crate::dim_view::editing(), "the release is not a click on the value");
+    let to = h.at(&json!({"dimension": "d1"})).unwrap();
+    assert!((to[0] - from[0] - 40.0).abs() < 3.0, "the value moved to the release: {from:?} -> {to:?}");
+}
+
+/// #29997 review: a value drag's release batched in one frame with a whole click on empty
+/// canvas after it ends at its own release. The last release of the frame is the click's: on
+/// the old code the value's final step read it and moved the value towards the click.
+#[test]
+fn a_click_batched_in_the_frame_of_a_value_drag_release_does_not_move_the_value() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({"dimension": "d1"})).unwrap();
+    let p = |dx: f64, dy: f64| egui::pos2((from[0] + dx) as f32, (from[1] + dy) as f32);
+    let primary = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0, 0.0))]);
+    h.frame_with(vec![primary(p(0.0, 0.0), true)]);
+    for k in 1..=4 {
+        h.frame_with(vec![egui::Event::PointerMoved(p(10.0 * f64::from(k), 0.0))]);
+    }
+    assert!(crate::dim_view::dragging(), "the value drag is under way");
+    let far = p(40.0, 120.0);
+    h.frame_with(vec![primary(p(40.0, 0.0), false), egui::Event::PointerMoved(far), primary(far, true), primary(far, false)]);
+    h.frames(5);
+    assert!(!crate::dim_view::dragging(), "no drag is under way");
+    let to = h.at(&json!({"dimension": "d1"})).unwrap();
+    assert!((to[0] - from[0] - 40.0).abs() < 3.0 && (to[1] - from[1]).abs() < 3.0, "the value stays at its own release: {from:?} -> {to:?}");
+}
+
 /// #29994 review: with Automatic placement on, a diagonal line measured in Auto orientation
 /// keeps the measurement the draft showed. The command reads Auto's axis from where the value
 /// goes, so a spot that Automatic placement moves the value to could turn the shown horizontal
