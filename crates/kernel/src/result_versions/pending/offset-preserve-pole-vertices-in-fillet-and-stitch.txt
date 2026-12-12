@@ -1,0 +1,1 @@
+offset: a reblended round or stitch keeps a vertex on a closed face's pole (#31120)
