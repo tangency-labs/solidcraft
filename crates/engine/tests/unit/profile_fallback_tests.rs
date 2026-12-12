@@ -708,7 +708,10 @@ fn a_cut_leaves_out_a_circle_deleted_from_its_sketch() {
         let (error, warning) = result(&s, "Holes");
         assert_eq!(error, None, "{picks}");
         let warning = warning.unwrap_or_default();
-        assert!(warning.contains("`c1`") && warning.contains("left out"), "{picks}: {warning}");
+        assert!(
+            warning.contains("no profile of S2 is bounded by exactly `c1` any more (each of those curves deleted or made construction)"),
+            "{picks}: {warning}"
+        );
         assert!((volume(&s) - (8000.0 - 2.0 * HOLE_3)).abs() < 0.5, "{picks}: {}", volume(&s));
     }
     let mut s = block_with_three_holes(json!([["c1"], ["c2"]]), 2.0);

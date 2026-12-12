@@ -470,10 +470,11 @@ fn selection_indices_in(
                         && solidcraft_sketch::profile_by_curves(&ss.profiles, curves).is_err()
                     {
                         let distinct = solidcraft_sketch::distinct_curves(curves);
+                        // The interface reads this wording back to translate it (`profile_fallback_parts`).
                         notes.push(format!(
-                            "the curves {} of {} are gone (deleted or made construction); the profile they bounded is left out",
-                            quoted(&distinct),
-                            ss.name
+                            "no profile of {} is bounded by exactly {} any more (each of those curves deleted or made construction); leaving it out of the feature",
+                            ss.name,
+                            quoted(&distinct)
                         ));
                         gone.get_or_insert_with(|| crate::curve_pick_error(solidcraft_sketch::CurvePick::Missing, curves, &ss.name));
                         continue;
@@ -1633,7 +1634,11 @@ mod tests {
         let (indices, notes) = profile_selection_indices_lenient(&ss, &both).unwrap();
         assert_eq!(indices, vec![0]);
         assert_eq!(notes.len(), 1);
-        assert!(notes[0].contains("`e`") && notes[0].contains("left out"), "{notes:?}");
+        assert_eq!(
+            notes[0],
+            "no profile of S is bounded by exactly `e` any more (each of those curves deleted or made construction); leaving it out of the feature"
+        );
+        assert_eq!(crate::profile_fallback_parts(&notes[0]).map(|note| note.kind), Some(crate::ProfileFallbackKind::Gone));
         assert_eq!(profile_fallback_notes(&ss, &both), notes);
         let mixed = ProfileSel::Mixed {
             picks: vec![
