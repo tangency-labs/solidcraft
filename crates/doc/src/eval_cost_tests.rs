@@ -12467,9 +12467,10 @@ fn fingerprint_before_hole_thread_note(
     h.finish()
 }
 
-/// #27509: a design saved before the skipped-thread note kept its tapped hole's result, which
-/// has no note. The hole's fingerprint now carries a marker, as saved body copies do, so the
-/// saved result is refused and the hole is evaluated again once, with its note.
+/// #27509: a design saved before a tapped hole's note kept its result, which has no note. The
+/// hole's fingerprint now carries a marker, as saved body copies do, so the saved result is
+/// refused and the hole is evaluated again once, with its note: here the warning of a thread
+/// depth longer than its wall (#30844).
 #[test]
 fn saved_tapped_holes_without_thread_marker_rebuild() {
     let mut doc = Document::new("tapped hole over a bore");
@@ -12483,7 +12484,7 @@ fn saved_tapped_holes_without_thread_marker_rebuild() {
     }
     doc.add_feature(bore, None).unwrap();
     // A tapped hole over the same bore: it removes nothing, and asks for 20 mm of thread on a
-    // wall 8 mm long, so its thread is skipped and the hole says so.
+    // wall 8 mm long, so it threads the whole wall and says so.
     let mut tapped = m8_hole(at, false);
     if let FeatureKind::Hole { thread, thread_depth, .. } = &mut tapped {
         *thread = Some("M8".into());
@@ -12491,7 +12492,7 @@ fn saved_tapped_holes_without_thread_marker_rebuild() {
     }
     let id = doc.add_feature(tapped, None).unwrap();
     let model = built(&doc);
-    let note = "the hole is not threaded: its wall cannot take the thread";
+    let note = "thread depth 20 mm is longer than the 8 mm wall; threaded along the whole wall";
     let warning = model.result(id).unwrap().warning.clone().unwrap_or_default();
     assert!(warning.contains(note), "{warning}");
     let mut saved = model.saved(&doc).unwrap();

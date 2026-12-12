@@ -690,6 +690,114 @@ fn contact_check_finds_plates_crossing_face_to_face() {
     }
 }
 
+/// #29845: a body in a contact set the check can't look at (here a mesh body, a scanned tetrahedron
+/// pushed into a box) used to be left out with no word, so the check said "no collision". It is
+/// still not checked, but the reply names it and says why.
+#[test]
+fn contact_check_names_the_bodies_it_could_not_check() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Block"}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-contact-unchecked-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Scan.stl");
+    let corners = [[2, 2, 2], [12, 2, 2], [2, 12, 2], [2, 2, 12]];
+    let mut stl = String::from("solid t\n");
+    for [a, b, c] in [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]] {
+        stl += "facet normal 0 0 0\nouter loop\n";
+        for i in [a, b, c] {
+            let [x, y, z] = corners[i];
+            stl += &format!("vertex {x} {y} {z}\n");
+        }
+        stl += "endloop\nendfacet\n";
+    }
+    std::fs::write(&path, stl + "endsolid t\n").unwrap();
+    run(&mut s, "file.insert_mesh", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    let scan = s.model.state().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).expect("the mesh body");
+    run(&mut s, "component.create", json!({"name": "Solid", "parent": "root", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Block"], "component": "Solid"}));
+    run(&mut s, "component.create", json!({"name": "Scanned", "parent": "root", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": [scan], "component": "Scanned"}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Solid:1", "Scanned:1"]}));
+    let r = run(&mut s, "contact.check", json!({}));
+    assert_eq!(r["collisions"].as_array().map(Vec::len), Some(0), "{r}");
+    let unchecked = r["unchecked"].as_array().unwrap_or_else(|| panic!("the mesh body is named: {r}"));
+    assert_eq!(unchecked.len(), 1, "{r}");
+    assert_eq!((&unchecked[0]["occurrence"], &unchecked[0]["body"]), (&json!("Scanned:1"), &json!(scan)), "{r}");
+    assert!(unchecked[0]["reason"].as_str().is_some_and(|w| w.contains("mesh body")), "{r}");
+    assert_eq!(unchecked[0]["code"], "mesh", "{r}");
+    // A set whose bodies are all checked says nothing more.
+    let mut s = hinged_plates(240.0);
+    let r = run(&mut s, "contact.check", json!({}));
+    assert!(r.get("unchecked").is_none(), "{r}");
+}
+
+/// #29845: the check tests at most 200000 sample points (and edges) of a body against another.
+/// A pair whose bodies have more, where no collision turned up among the points tested, is not
+/// known to be clear, so the reply names the body cut short instead of saying nothing. Here the
+/// cap is set to 10 for the test: a block and a sphere in two parts, the sphere's box reaching
+/// 0.5 into the block's (so the pair is tested) but the sphere clear of it (its centre is
+/// (12, 12, 5), 2√2 > 2.5 from the block's nearest edge). With the cap, both are named as partly
+/// checked and no collision is claimed; without it, the pair is checked whole and nothing is
+/// named. Pushed into the block, a collision is still found with the cap.
+#[test]
+fn contact_check_names_a_body_it_only_partly_checked() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Solid", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Block"}));
+    run(&mut s, "component.create", json!({"name": "Ball", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.sphere", json!({"radius": 2.5, "center": [12, 12, 5], "body_name": "Sphere"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Solid:1", "Ball:1"]}));
+    let r = run(&mut s, "contact.check", json!({}));
+    assert_eq!(r["collisions"].as_array().map(Vec::len), Some(0), "{r}");
+    assert!(r.get("unchecked").is_none(), "checked whole: {r}");
+    super::SAMPLE_CAP_FOR_TESTS.with(|c| c.set(Some(10)));
+    let r = run(&mut s, "contact.check", json!({}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Ball:1", "translate": [-3, -3, 0]}));
+    let pushed = run(&mut s, "contact.check", json!({}));
+    super::SAMPLE_CAP_FOR_TESTS.with(|c| c.set(None));
+    assert_eq!(r["collisions"].as_array().map(Vec::len), Some(0), "{r}");
+    let unchecked = r["unchecked"].as_array().unwrap_or_else(|| panic!("the bodies cut short are named: {r}"));
+    let named: Vec<(&str, &str)> = unchecked.iter().map(|u| (u["occurrence"].as_str().unwrap_or(""), u["body"].as_str().unwrap_or(""))).collect();
+    assert_eq!(named, [("Solid:1", "Block"), ("Ball:1", "Sphere")], "{r}");
+    assert!(unchecked.iter().all(|u| u["reason"].as_str().is_some_and(|w| w.starts_with("only part of it was checked"))), "{r}");
+    assert!(unchecked.iter().all(|u| u["code"] == "partly"), "{r}");
+    assert_eq!(pushed["collisions"].as_array().map(Vec::len), Some(1), "pushed in, the collision is found with the cap too: {pushed}");
+}
+
+/// #29845: Enable All Contact checks the bodies of every component against each other. A body
+/// made in the root is in no component, so it was left out with no word: here a block in the root
+/// that a part's block passes through read "no collision". It is still not checked, but the reply
+/// names it (no occurrence, code `not_in_component`). A contact set that names its occurrences
+/// leaves the root body out by definition and says nothing about it.
+#[test]
+fn contact_all_names_a_body_in_no_component() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Loose"}));
+    run(&mut s, "component.create", json!({"name": "Part", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [5, 5, 5], "operation": "new", "body_name": "Inside"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Other", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new", "body_name": "Apart"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "contact.enable_all", json!({}));
+    let r = run(&mut s, "contact.check", json!({}));
+    assert_eq!(r["collisions"].as_array().map(Vec::len), Some(0), "the parts are apart: {r}");
+    let unchecked = r["unchecked"].as_array().unwrap_or_else(|| panic!("the root body is named: {r}"));
+    assert_eq!(unchecked.len(), 1, "{r}");
+    assert_eq!(
+        (&unchecked[0]["occurrence"], &unchecked[0]["body"], &unchecked[0]["code"]),
+        (&json!(""), &json!("Loose"), &json!("not_in_component")),
+        "{r}"
+    );
+    // A set naming its occurrences: the root body is not a member, and nothing is said of it.
+    run(&mut s, "contact.disable_all", json!({}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Part:1", "Other:1"]}));
+    let r = run(&mut s, "contact.check", json!({}));
+    assert!(r.get("unchecked").is_none(), "{r}");
+}
+
 #[test]
 fn contact_uses_preserved_body_placements_after_component_reassignment() {
     let mut s = Session::default();
@@ -2478,7 +2586,7 @@ fn the_overlap_depth_with_an_index_is_the_scan_of_every_triangle() {
         let near = rng.point(centre, 1.5 * scale);
         let b = make(&mut rng, near);
         for tol in [1e-4 * scale.max(1.0), 0.0, 1e-2 * scale] {
-            let (want, got) = (deepest_scanning(&a, &b, tol), super::deepest(&a, &b, tol));
+            let (want, got) = (deepest_scanning(&a, &b, tol), super::deepest(&a, &b, tol).0);
             assert_eq!(got.to_bits(), want.to_bits(), "case {case}, tol {tol}: {got} vs {want}");
             deep += usize::from(want > tol);
         }
@@ -2516,7 +2624,7 @@ fn the_overlap_depth_of_pins_in_each_other_is_the_scan_of_every_triangle() {
             for (mb, sb) in &posts {
                 let tol = 1e-4 * sa.max(*sb).max(1.0);
                 for (x, y) in [(&turned, mb), (mb, &turned)] {
-                    let (want, got) = (deepest_scanning(x, y, tol), super::deepest(x, y, tol));
+                    let (want, got) = (deepest_scanning(x, y, tol), super::deepest(x, y, tol).0);
                     assert_eq!(got.to_bits(), want.to_bits(), "{deg}°: {got} vs {want}");
                     overlapping += usize::from(want > tol);
                 }
