@@ -1314,6 +1314,116 @@ fn a_hole_by_reference_edges_on_a_turned_part_finds_its_edges() {
     assert!((cap - (BLOCK - bore)).abs() < 1e-6 * BLOCK, "{cap}");
 }
 
+/// A cylinder and a cone stood on a part moved and turned in the assembly, placed by reference
+/// edges or by a reference circle picked where the part is shown, and a hole put on the centre of
+/// a reference circle there, with the part active (the moves captured or not): the edges and the
+/// circle are found, and each lands where the same picks put it on the part left where it was.
+/// The 30 x 20 x 10 block has a 6 mm hole at (8, 10); a peg 2 mm in radius and 5 tall stands on
+/// its top 6 mm from the front edge and 9 mm from the left one, or on the hole's centre; a 10 mm
+/// counterbore 3 deep on the hole takes pi (5^2 - 3^2) 3 mm3.
+#[test]
+fn reference_edges_and_circles_on_a_moved_and_turned_part_are_found() {
+    let drilled = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Block"}));
+        run(s, "solid.hole", json!({"position": [8, 10, 10], "diameter": 6}));
+    };
+    for captured in [true, false] {
+        for cmd in ["solid.cylinder", "solid.cone"] {
+            for (by_circle, centre) in [(false, Vec3::new(9.0, 6.0, 10.0)), (true, Vec3::new(8.0, 10.0, 10.0))] {
+                let (mut s, frame) = turned_part(drilled, true, (Active::Part, captured));
+                let up = solidcraft_doc::apply_vector(&frame, Vec3::Z);
+                let references = if by_circle {
+                    json!([{"circle": shown(&frame, 11.0, 10.0, 10.0)}])
+                } else {
+                    json!([{"edge": shown(&frame, 15.0, 0.0, 10.0), "distance": 6}, {"edge": shown(&frame, 0.0, 10.0, 10.0), "distance": 9}])
+                };
+                let p = json!({"base": shown(&frame, 20.0, 12.0, 10.0), "radius": 2, "height": 5, "axis": [up.x, up.y, up.z],
+                    "operation": "new", "body_name": "Peg", "references": references});
+                run(&mut s, cmd, p);
+                let (lo, hi) = own_bounds(&s, "Peg");
+                let foot = Vec3::new((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0, lo.z);
+                assert!(foot.dist(centre) < 1e-3 && (hi.z - 15.0).abs() < 1e-3, "{cmd}, circle {by_circle}, captured {captured}: {lo:?} {hi:?}");
+            }
+        }
+        let (mut s, frame) = turned_part(drilled, true, (Active::Part, captured));
+        let v0 = body_volume(&s, "Block");
+        let p = json!({"position": shown(&frame, 20.0, 12.0, 10.0), "diameter": 10, "depth": 3, "references": [{"circle": shown(&frame, 11.0, 10.0, 10.0)}]});
+        run(&mut s, "solid.hole", p);
+        let cut = v0 - body_volume(&s, "Block");
+        let want = std::f64::consts::PI * (25.0 - 9.0) * 3.0;
+        assert!((cut - want).abs() < 1e-3, "hole on a reference circle, captured {captured}: cut {cut}, want {want}");
+    }
+}
+
+/// Edit Feature on the pegs and the counterbore of
+/// `reference_edges_and_circles_on_a_moved_and_turned_part_are_found`: a peg made 8 tall instead
+/// of 5, and the counterbore 4 deep instead of 3, stay on their centres, whether the window gives
+/// each reference back where the part is shown or, finding it nowhere in the world, at its saved
+/// point in the part's own frame. The deeper counterbore takes pi (5^2 - 3^2) 4 mm3.
+#[test]
+fn editing_a_peg_or_a_hole_on_references_on_a_moved_and_turned_part_keeps_its_centre() {
+    let drilled = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Block"}));
+        run(s, "solid.hole", json!({"position": [8, 10, 10], "diameter": 6}));
+    };
+    // What Edit Feature sends for each saved reference: `at` gives its point.
+    let sent = |r: &solidcraft_doc::HoleReference, at: Value| match &r.circle {
+        Some(o) => json!({"circle": at, "offset": [o.x.to_string(), o.y.to_string()]}),
+        None => json!({"edge": at, "distance": r.distance.to_string()}),
+    };
+    let saved = |s: &Session, name: &str| s.doc.find_feature(name).map(|f| f.kind.clone()).unwrap_or_else(|| panic!("no feature {name}"));
+    for captured in [true, false] {
+        for saved_points in [false, true] {
+            for (by_circle, centre) in [(false, Vec3::new(9.0, 6.0, 10.0)), (true, Vec3::new(8.0, 10.0, 10.0))] {
+                let (mut s, frame) = turned_part(drilled, true, (Active::Part, captured));
+                let up = solidcraft_doc::apply_vector(&frame, Vec3::Z);
+                let shown_refs = if by_circle {
+                    vec![shown(&frame, 11.0, 10.0, 10.0)]
+                } else {
+                    vec![shown(&frame, 15.0, 0.0, 10.0), shown(&frame, 0.0, 10.0, 10.0)]
+                };
+                let references = if by_circle {
+                    json!([{"circle": shown_refs[0]}])
+                } else {
+                    json!([{"edge": shown_refs[0], "distance": 6}, {"edge": shown_refs[1], "distance": 9}])
+                };
+                let p = json!({"base": shown(&frame, 20.0, 12.0, 10.0), "radius": 2, "height": 5, "axis": [up.x, up.y, up.z],
+                    "operation": "new", "body_name": "Peg", "name": "Peg", "references": references});
+                run(&mut s, "solid.cylinder", p);
+                let solidcraft_doc::FeatureKind::Cylinder { base, axis, references, .. } = saved(&s, "Peg") else { panic!("Peg is no cylinder") };
+                let back: Vec<Value> = references
+                    .iter()
+                    .zip(&shown_refs)
+                    .map(|(r, world)| sent(r, if saved_points { json!([r.edge.0.x, r.edge.0.y, r.edge.0.z]) } else { world.clone() }))
+                    .collect();
+                let params = json!({"base": serde_json::to_value(&base).unwrap(), "axis": serde_json::to_value(&axis).unwrap(), "radius": 2, "height": 8,
+                    "operation": "new", "body_name": "Peg", "references": back});
+                run(&mut s, "timeline.redefine", json!({"feature": "Peg", "command": "solid.cylinder", "params": params}));
+                let (lo, hi) = own_bounds(&s, "Peg");
+                let foot = Vec3::new((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0, lo.z);
+                assert!(
+                    foot.dist(centre) < 1e-3 && (hi.z - 18.0).abs() < 1e-3,
+                    "circle {by_circle}, saved points {saved_points}, captured {captured}: {lo:?} {hi:?}"
+                );
+            }
+            let (mut s, frame) = turned_part(drilled, true, (Active::Part, captured));
+            let circle = shown(&frame, 11.0, 10.0, 10.0);
+            let p = json!({"position": shown(&frame, 20.0, 12.0, 10.0), "diameter": 10, "depth": 3, "name": "Counterbore",
+                "references": [{"circle": circle}]});
+            run(&mut s, "solid.hole", p);
+            let v0 = body_volume(&s, "Block");
+            let solidcraft_doc::FeatureKind::Hole { references, .. } = saved(&s, "Counterbore") else { panic!("Counterbore is no hole") };
+            let back: Vec<Value> =
+                references.iter().map(|r| sent(r, if saved_points { json!([r.edge.0.x, r.edge.0.y, r.edge.0.z]) } else { circle.clone() })).collect();
+            let params = json!({"position": shown(&frame, 20.0, 12.0, 10.0), "diameter": 10, "depth": 4, "references": back});
+            run(&mut s, "timeline.redefine", json!({"feature": "Counterbore", "command": "solid.hole", "params": params}));
+            let cut = v0 - body_volume(&s, "Block");
+            let more = std::f64::consts::PI * (25.0 - 9.0) * 1.0;
+            assert!((cut - more).abs() < 1e-3, "hole edited, saved points {saved_points}, captured {captured}: cut {cut} more, want {more}");
+        }
+    }
+}
+
 /// Where the edges of two parts lie in one place in the world, a pick without `body` is refused,
 /// naming both; with `body`, or a pick's own `body`, the named part is cut.
 #[test]
