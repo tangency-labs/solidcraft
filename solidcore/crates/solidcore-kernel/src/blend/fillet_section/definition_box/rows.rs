@@ -357,7 +357,7 @@ pub fn rows_partials(
     }
     if whole && covered >= s.hi {
         for (part, leader) in open {
-            let (p, _) = partials_on(k, &mut f.def, net, kk, part, leader, t, lk, lk)?;
+            let (p, _, _) = partials_on(k, &mut f.def, net, kk, part, leader, t, lk, lk)?;
             out = Some(match out {
                 None => p,
                 Some(h) => partials_hull(h, &p, lk),
