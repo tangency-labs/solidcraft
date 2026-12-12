@@ -11954,7 +11954,8 @@ fn queuing_across_different_tabs_drains_per_tab_in_order() {
 }
 
 /// If a queued message's target tab is closed before the active turn finishes, auto-chaining
-/// pauses instead of running that message against an unrelated tab.
+/// pauses instead of running that message against an unrelated tab; its card says why, and an
+/// explicit Send then runs it on the tab on screen.
 #[test]
 fn queued_message_pauses_if_its_target_tab_was_closed() {
     let (mut app, script, ctx) = app_with_script();
@@ -11965,6 +11966,7 @@ fn queued_message_pauses_if_its_target_tab_was_closed() {
     let mut tab_one = solidcraft_engine::Session::default();
     tab_one.doc_mut().name = "TabOne".into();
     crate::documents::open_tab_behind(&mut app, tab_one).unwrap();
+    let tab_zero_id = app.docs.active_tab();
     let tab_one_id = app.docs.slot(1).expect("Tab 1").tab;
 
     send(&mut app, &ctx, "initial tab zero".into());
@@ -11982,18 +11984,24 @@ fn queued_message_pauses_if_its_target_tab_was_closed() {
     assert!(app.agent_chat.stopped, "queue must pause cleanly");
     assert_eq!(app.agent_chat.pending.len(), 1);
 
-    // Manually pressing Send / calling send_now must also leave the closed-tab message queued
-    // instead of falling back to Tab 0.
+    // The card says why it waits.
+    let view = super::panel::PanelView::of(&mut app, &ctx);
+    assert_eq!(view.pending_tab_notes, [Some(tr!("ui.agent_chat_queued_tab_closed").to_string())]);
+
+    // Send runs it on the tab on screen.
     send_now(&mut app, &ctx);
-    assert!(app.agent_chat.turn.is_none(), "send_now must not fall back to Tab 0 for closed target tab");
-    assert!(app.agent_chat.stopped);
-    assert_eq!(app.agent_chat.pending.len(), 1);
+    assert!(app.agent_chat.turn.is_some(), "Send starts a turn");
+    assert_eq!(app.agent_chat.target_tab(), Some(tab_zero_id), "on the tab shown");
+    assert!(app.agent_chat.pending.is_empty(), "the queue is empty");
+    assert!(!app.agent_chat.stopped);
+    let prompt = script.calls().into_iter().rev().find(|c| c.starts_with("prompt:")).expect("a prompt");
+    assert!(prompt.contains("for deleted tab"), "{prompt}");
 }
 
 /// Recovery paths (`Continue` on error and auth replay) preserve a background turn's
-/// `target_tab` and pause cleanly instead of falling back to the active tab if it closed.
+/// `target_tab`; Continue on a task whose tab closed runs it on the tab shown.
 #[test]
-fn continue_and_auth_replay_preserve_target_tab_and_reject_closed_target() {
+fn continue_and_auth_replay_preserve_target_tab_and_continue_closed_target_here() {
     let (mut app, script, ctx) = app_with_script();
     app.preferences.agent_shared_session = true;
     app.home.open = false;
@@ -12034,17 +12042,17 @@ fn continue_and_auth_replay_preserve_target_tab_and_reject_closed_target() {
     assert_eq!(app.agent_chat.target_tab(), Some(tab_one_id));
     assert_eq!(script.prompts().len(), before_auth + 1);
 
-    // If Tab 1 closes while unfinished holds its task, Continue must pause cleanly without
-    // rerouting to Tab 0.
+    // If Tab 1 closes while unfinished holds its task, Continue (a click on screen) runs it on
+    // the tab shown.
     ended(&script, "error");
     poll(&mut app, &ctx);
     crate::documents::close(&mut app, 1, true);
     let before_closed = script.prompts().len();
     continue_task(&mut app);
-    assert!(app.agent_chat.turn.is_none());
-    assert!(app.agent_chat.stopped);
-    assert!(app.agent_chat.unfinished.is_some());
-    assert_eq!(script.prompts().len(), before_closed);
+    assert!(app.agent_chat.turn.is_some());
+    assert_eq!(app.agent_chat.target_tab(), Some(app.docs.current_tab()));
+    assert!(app.agent_chat.unfinished.is_none());
+    assert_eq!(script.prompts().len(), before_closed + 1);
 }
 
 /// A prompt waiting for sign-in whose tab closes before Ready is not sent and not lost: it
@@ -12093,4 +12101,63 @@ fn prompt_waiting_for_sign_in_is_kept_when_its_tab_closes() {
         !app.agent_chat.items.iter().any(|i| matches!(i, Item::User { text, .. } if text == "sign in for tab one")),
         "its bubble leaves the conversation: the queue shows it"
     );
+
+    // Send runs it on the tab on screen.
+    send_now(&mut app, &ctx);
+    assert!(app.agent_chat.turn.is_some(), "Send starts a turn");
+    assert_eq!(app.agent_chat.target_tab(), Some(app.docs.current_tab()), "on the tab shown");
+    assert!(app.agent_chat.pending.is_empty(), "the queue is empty");
+    assert_eq!(script.prompts().len(), before + 1);
+    let prompt = script.calls().into_iter().rev().find(|c| c.starts_with("prompt:")).expect("a prompt");
+    assert!(prompt.contains("sign in for tab one"), "{prompt}");
+}
+
+/// Send now during a turn does not pause for a waiting message whose tab closed: it goes on the tab
+/// shown once the turn stops. A message typed while one for a closed tab waits takes both there.
+#[test]
+fn send_takes_waiting_messages_for_a_closed_tab_to_the_tab_shown() {
+    let (mut app, script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.home.open = false;
+    app.session.doc_mut().name = "TabZero".into();
+
+    let mut tab_one = solidcraft_engine::Session::default();
+    tab_one.doc_mut().name = "TabOne".into();
+    crate::documents::open_tab_behind(&mut app, tab_one).unwrap();
+    let tab_zero_id = app.docs.active_tab();
+
+    send(&mut app, &ctx, "initial tab zero".into());
+    crate::documents::switch(&mut app, 1);
+    send(&mut app, &ctx, "first for closed tab".into());
+    crate::documents::switch(&mut app, 0);
+    crate::documents::close(&mut app, 1, true);
+
+    // Send now while the turn runs: after the cancel, the queue goes on Tab 0.
+    send_now(&mut app, &ctx);
+    ended(&script, "cancelled");
+    poll(&mut app, &ctx);
+    assert!(app.agent_chat.turn.is_some());
+    assert_eq!(app.agent_chat.target_tab(), Some(tab_zero_id));
+    assert!(app.agent_chat.pending.is_empty());
+    let prompt = script.calls().into_iter().rev().find(|c| c.starts_with("prompt:")).expect("a prompt");
+    assert!(prompt.contains("first for closed tab"), "{prompt}");
+
+    // A second message for the closed tab pauses after the turn (as when it closes later).
+    crate::documents::open_tab_behind(&mut app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::switch(&mut app, 1);
+    send(&mut app, &ctx, "second for closed tab".into());
+    crate::documents::switch(&mut app, 0);
+    crate::documents::close(&mut app, 1, true);
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(app.agent_chat.turn.is_none(), "the turn's end pauses");
+    assert_eq!(app.agent_chat.pending.len(), 1);
+
+    // Typing another message sends both, in one prompt, on Tab 0.
+    send(&mut app, &ctx, "and this one".into());
+    assert!(app.agent_chat.turn.is_some());
+    assert_eq!(app.agent_chat.target_tab(), Some(tab_zero_id));
+    assert!(app.agent_chat.pending.is_empty());
+    let prompt = script.calls().into_iter().rev().find(|c| c.starts_with("prompt:")).expect("a prompt");
+    assert!(prompt.contains("second for closed tab") && prompt.contains("and this one"), "{prompt}");
 }

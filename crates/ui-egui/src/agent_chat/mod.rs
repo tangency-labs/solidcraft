@@ -3227,18 +3227,25 @@ fn start_turn_for_target(
     true
 }
 
+/// When the first queued messages were composed on a tab that has since closed, send them to the
+/// tab on screen: only the automatic chaining after a turn pauses for them ([`after_turn`]), an
+/// explicit Send does not.
+fn retarget_closed_batch(app: &mut SolveApp) {
+    let Some(closed) = app.agent_chat.pending.first().and_then(|p| p.target_tab).filter(|&tab| !app.docs.tab_open(tab)) else {
+        return;
+    };
+    let shown = Some(app.docs.active_tab());
+    for p in app.agent_chat.pending.iter_mut().take_while(|p| p.target_tab == Some(closed)) {
+        p.target_tab = shown;
+    }
+}
+
 /// Send the leading contiguous batch of queued messages targeting the same tab as one prompt, in order.
 fn send_queue(app: &mut SolveApp, ctx: &egui::Context, interrupted: bool) {
     let max = if takes_paths(app) { attach::MAX_ON_MESSAGE } else { attach::MAX_FILES };
+    // `after_turn` has already paused for a closed tab, so reaching here is a Send.
+    retarget_closed_batch(app);
     let batch_tab = app.agent_chat.pending.first().and_then(|p| p.target_tab);
-    if let Some(tab) = batch_tab
-        && tab != app.docs.current_tab()
-        && app.docs.slot_for_tab(tab).is_none()
-    {
-        app.agent_chat.pending_edit = None;
-        app.agent_chat.stopped = true;
-        return;
-    }
     let chat = &mut app.agent_chat;
     chat.pending_edit = None;
     if chat.pending.is_empty() {
@@ -3300,6 +3307,8 @@ pub fn send_now(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     if app.agent_chat.state() == State::Busy {
+        // Decided now, so the turn's end does not pause for a closed tab after this Send.
+        retarget_closed_batch(app);
         app.agent_chat.steering = true;
         app.agent_chat.stopped = false;
         interrupt(app);
@@ -3321,7 +3330,9 @@ pub fn continue_task(app: &mut SolveApp) {
     // The task's place in the conversation is where its picture is kept: it is only still there
     // when the conversation has not changed since.
     let at = saved.at.filter(|&at| matches!(app.agent_chat.items.get(at), Some(Item::User { .. })));
-    if !start_turn_for_target(app, saved.target_tab, None, saved.text.clone(), saved.image, at, saved.files.clone(), Some(CONTINUE_NOTE)) {
+    // Continue is a click on screen: a task whose tab was closed goes on the tab shown.
+    let target_tab = saved.target_tab.filter(|&tab| app.docs.tab_open(tab));
+    if !start_turn_for_target(app, target_tab, None, saved.text.clone(), saved.image, at, saved.files.clone(), Some(CONTINUE_NOTE)) {
         app.agent_chat.unfinished = Some(saved);
     }
 }

@@ -284,8 +284,9 @@ pub struct PanelView {
     pub mixed_picker: bool,
     /// In shared-session mode, when a turn is busy on another tab, that working tab's `(index, name)`.
     pub busy_other_tab: Option<(usize, String)>,
-    /// Target tab names (when different from the viewed tab) for each queued `Pending` message.
-    pub pending_tab_names: Vec<Option<String>>,
+    /// For each queued `Pending` message, the note after "Queued": its target tab's name when it is
+    /// not the viewed tab, or that its tab was closed.
+    pub pending_tab_notes: Vec<Option<String>>,
     /// Linkable entities in the active design and background tabs.
     pub(super) entity_index: Arc<super::entity_links::EntityIndex>,
     /// Switch to design tabs opened by the Assistant (`agent_follow_opened_tabs`).
@@ -301,15 +302,16 @@ impl PanelView {
         let permission = permission_agent.as_deref().map_or(app.preferences.ai_permissions, |id| agents::mode_in_force(app, id));
         let entity_index = super::entity_links::cached_index(app);
         let current_tab = app.docs.current_tab();
-        let pending_tab_names = if app.agent_chat.pending.is_empty() {
-            Vec::new()
-        } else {
-            app.agent_chat
-                .pending
-                .iter()
-                .map(|p| p.target_tab.filter(|&t| t != current_tab).and_then(|t| crate::documents::tab_index_and_name(app, t).map(|(_, name)| name)))
-                .collect()
-        };
+        let pending_tab_notes = app
+            .agent_chat
+            .pending
+            .iter()
+            .map(|p| {
+                let tab = p.target_tab.filter(|&t| t != current_tab)?;
+                let name = crate::documents::tab_index_and_name(app, tab).map(|(_, name)| name);
+                Some(name.unwrap_or_else(|| tr!("ui.agent_chat_queued_tab_closed").to_string()))
+            })
+            .collect();
         PanelView {
             shown: shown(app),
             document: app.session.doc.name.clone(),
@@ -336,7 +338,7 @@ impl PanelView {
             composer_height: crate::panel_runtime::shared_content_composer_height(ctx),
             mixed_picker: app.services.pick_files_or_folders.is_some(),
             busy_other_tab: super::busy_other_tab(app),
-            pending_tab_names,
+            pending_tab_notes,
             entity_index,
             follow_opened_tabs: app.preferences.agent_follow_opened_tabs,
         }
@@ -3198,8 +3200,8 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
             ui.horizontal(|ui| {
                 let tag = if stopped && !busy { "ui.agent_chat_queued_stopped" } else { "ui.agent_chat_queued" };
                 ui.label(RichText::new(tr_by_id(tag)).color(t.accent).semibold().size(solidcraft_theme::Tokens::get().font_small));
-                if let Some(tab_name) = view.pending_tab_names.get(n).and_then(|name| name.as_deref()) {
-                    ui.label(RichText::new(format!("· {tab_name}")).color(t.text_dim).size(solidcraft_theme::Tokens::get().font_small));
+                if let Some(note) = view.pending_tab_notes.get(n).and_then(|note| note.as_deref()) {
+                    ui.label(RichText::new(format!("· {note}")).color(t.text_dim).size(solidcraft_theme::Tokens::get().font_small));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let x = ui_kit::button(ui, "×", ui_kit::Button::Small).backing_on_hover_text(tr!("ui.agent_chat_remove"));
@@ -4304,7 +4306,7 @@ mod tests {
             composer_height: None,
             mixed_picker: false,
             busy_other_tab: None,
-            pending_tab_names: Vec::new(),
+            pending_tab_notes: Vec::new(),
             entity_index: Default::default(),
             follow_opened_tabs: true,
         }
