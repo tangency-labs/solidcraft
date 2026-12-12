@@ -7,7 +7,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
-use crate::math::EFF_ZERO_RAD;
+use crate::math::{EFF_ZERO, EFF_ZERO_RAD};
 use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
 use crate::nurbs::knots::Side;
 use crate::surface::surface::Surface;
@@ -103,18 +103,19 @@ pub fn face_holds_except(
 
 /// The loops of `face` that are holes (#24180 W19 item 2): not its outer loop, measured the
 /// way a hole is (clockwise in the face, `compute_loop_orientation` opposite: inside the outer
-/// loop and not round the surface's period, which reads as unknown), and every rim edge
-/// convex, the material falling away from the face (`is_convex_radial_sector`): a hole through
-/// the part, a blind hole or a pocket. A loop with a concave rim edge (a boss or stud standing
-/// on the face) is not one, nor is a loop whose orientation or convexity is not read (tangent,
-/// or a reading refused or not ported: as before holes were told). The orientation and convexity
-/// are read on an exact copy of `b`, which is left as it came in.
+/// loop and not round the surface's period, which reads as unknown), and every rim edge proved
+/// convex all along, the material falling away from the face ([`rim_falls_away`]): a hole
+/// through the part, a blind hole or a pocket. A loop with a rim edge that rises anywhere (a
+/// boss or stud standing on the face) is not one, nor is a loop whose orientation is not read
+/// or one rim edge of which is not proved either way (neither of its faces planar, a piece left
+/// undecided, or a reading refused or not ported): it stays in the face's normal check, as
+/// before holes were told. The orientation and convexity are read on an exact copy of `b`, which
+/// is left as it came in.
 ///
 /// # Errors
 ///
 /// Those of the topology and of the copy; a cancelled reading.
 pub fn hole_loops(k: &Kernel, b: &mut Brep, face: FaceId) -> Result<Vec<LoopId>> {
-    use crate::topology::edgeuse::p2::is_convex_radial_sector;
     use crate::topology::face::p3::compute_loop_orientation;
     use crate::topology::loopuse::{is_outer_loop, loop_edgeuses};
     let mut inner = Vec::new();
@@ -140,11 +141,12 @@ pub fn hole_loops(k: &Kernel, b: &mut Brep, face: FaceId) -> Result<Vec<LoopId>>
                     Ok(_) | Err(_) => continue,
                 }
                 for eu in rim {
-                    match is_convex_radial_sector(k, copy, eu, HOLE_RIM_SAMPLES, true, 0.0) {
-                        Ok(true) => {}
+                    match rim_falls_away(k, copy, eu) {
+                        Ok(Some(true)) => {}
                         Err(e) if e.is_cancelled() => return Err(e),
-                        // a concave rim edge (a boss), or one not read: not a hole
-                        Ok(false) | Err(_) => continue 'loops,
+                        // a rim edge rising somewhere (a boss), one not proved either way, or
+                        // one not read: not a hole
+                        Ok(_) | Err(_) => continue 'loops,
                     }
                 }
                 holes.push(l);
@@ -155,8 +157,52 @@ pub fn hole_loops(k: &Kernel, b: &mut Brep, face: FaceId) -> Result<Vec<LoopId>>
     )
 }
 
-/// Samples along each rim edge [`hole_loops`] reads its convexity at.
-const HOLE_RIM_SAMPLES: u64 = 8;
+/// Whether rim edge use `eu` of a face is convex all along its interval, the material of its
+/// radial partner's face (the wall) falling away from the face: proved, not sampled, where one
+/// of the two faces is planar. Then [`side_along`](crate::query::tangent_edge::side_along) bounds
+/// the other face's binormal over the whole edge against the planar face's outward normal (a
+/// convex edge's binormal into either face points away from the other face's outer side):
+/// `Some(true)` where its part along that normal stays under [`RIM_FALLS`] all along,
+/// `Some(false)` where it is proved to rise past it somewhere (a boss), `None` where neither face
+/// is planar or a piece is left undecided.
+///
+/// # Errors
+///
+/// Those of the topology, the evaluations and `side_along`; a cancelled reading.
+fn rim_falls_away(k: &Kernel, b: &mut Brep, eu: EdgeuseId) -> Result<Option<bool>> {
+    use crate::query::tangent_edge::{side_along, SideAlong};
+    use crate::topology::edgeuse::p2::{evaluate_binormal_step_off, StepOffOptions};
+    let (Some(wall), Some(e)) = (eu1::radial(b, eu)?, eu1::edge(b, eu)?) else {
+        return Ok(None);
+    };
+    let middle = b.edge(e)?.interval.evaluate(0.5);
+    for (flat, other) in [(eu, wall), (wall, eu)] {
+        let Some(face) = eu1::face(b, flat)? else {
+            continue;
+        };
+        let planar = match crate::topology::face::p2::surface(b, face)? {
+            Some(surface) => surface.is_planar(k, EFF_ZERO)?.is_planar,
+            None => false,
+        };
+        if !planar {
+            continue;
+        }
+        let normal =
+            evaluate_binormal_step_off(k, b, flat, middle, 0.0, &StepOffOptions::default())?
+                .face_normal;
+        return Ok(match side_along(k, b, other, normal, RIM_FALLS)? {
+            SideAlong::Within => Some(true),
+            SideAlong::RunsOn { .. } => Some(false),
+            SideAlong::Undecided { .. } => None,
+        });
+    }
+    Ok(None)
+}
+
+/// The part along the planar face's outward normal that a rim edge's other face's binormal must
+/// stay under all along for [`rim_falls_away`] to prove it convex: the faces meet at least a
+/// thousandth of a degree past flat. The bound's margin, not a tolerance on the geometry.
+const RIM_FALLS: f64 = -2e-5;
 
 /// [`face_holds`]' classification of `uv` on `face`, against `loops` of the face only when
 /// given (the others ignored), else against all of them.
