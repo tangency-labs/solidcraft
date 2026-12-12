@@ -158,6 +158,60 @@ fn put_trims_back(b: &mut Brep, trims: &[(EdgeuseId, crate::curve::curve::Curve)
     Ok(())
 }
 
+/// The already constructed trims that can follow an extended thread cylinder.
+/// Keep a trim only when its whole domain lies on the replacement and its lift
+/// stays within half the current edge tolerance at the same parameters.
+fn thread_cylinder_extension_trims(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    extension: &crate::surface::surface::Surface,
+    domain: &Extent2d,
+) -> Result<Vec<(EdgeuseId, crate::curve::curve::Curve)>> {
+    use crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within;
+
+    let candidates = face_trims(b, face, |_| true)?;
+    let mut trims = Vec::new();
+    trims.try_reserve_exact(candidates.len()).map_err(|_| {
+        Failure::new(OP_EXTENDED, crate::error::nurbs::NurbsFailure::Memory).into_error()
+    })?;
+    for (use_id, trim) in candidates {
+        let Some(id) = eu::edge(b, use_id)? else {
+            continue;
+        };
+        let edge = b.edge(id)?;
+        let Some(space) = edge.curve.as_ref() else {
+            continue;
+        };
+        let tolerance = 0.5 * edge.tolerance;
+        if !(tolerance.is_finite() && tolerance > 0.0) {
+            continue;
+        }
+        let span = edge.interval;
+        let Some(bounds) = trim.certified_bounding_box(k, &span)? else {
+            continue;
+        };
+        if !Extent2d::from_extent3d(&bounds).is_contained_by(domain, 0.0) {
+            continue;
+        }
+        if trim_same_parameter_gap_bound_within(
+            k,
+            extension,
+            space,
+            &trim,
+            [span.min(), span.max()],
+            tolerance,
+            [tolerance, tolerance],
+            Some(1),
+        )?
+        .is_some_and(|bound| bound.is_finite() && bound <= tolerance)
+        {
+            trims.push((use_id, trim));
+        }
+    }
+    Ok(trims)
+}
+
 /// Recover the trims on a certified thread-end round when the fitted UV
 /// curve extends past the original net. A clamped nonrational control
 /// polygon lies inside the box. Every changed trim must still meet its
@@ -3848,6 +3902,25 @@ impl OffsetExecutive {
                     .get_create_extended_surface(kernel, key.key.0, surface, margin)?
                     .clone();
                 let extension_domain = extension.natural_uv_domain_with_nurb(kernel)?;
+                let extension_trims = if self.has_thread_reach()
+                    && matches!(surface.kind(), crate::surface::surface::SurfaceKind::Cone(c) if c.is_cylinder())
+                    && matches!(
+                        extension.kind(),
+                        crate::surface::surface::SurfaceKind::BSpline(_)
+                    )
+                    && extension.procedural_sweep().is_none()
+                    && extension.procedural_blend().is_none()
+                {
+                    thread_cylinder_extension_trims(
+                        kernel,
+                        &temporary,
+                        id,
+                        &extension,
+                        &extension_domain,
+                    )?
+                } else {
+                    Vec::new()
+                };
                 // cpp:1639: UNSURE retains the original; FALSE suppresses UV trim
                 // creation. The optional modified-face list is not requested.
                 let (original_surface, _) =
@@ -3872,6 +3945,7 @@ impl OffsetExecutive {
                         },
                     )??;
                 put_trims_back(&mut temporary, &kept_trims)?;
+                put_trims_back(&mut temporary, &extension_trims)?;
                 let trim_domain =
                     crate::topology::face::p1::calculate_uv_domain_from_uv_trim_curves(
                         kernel,

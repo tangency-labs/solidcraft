@@ -159,16 +159,39 @@ impl Surface {
             if trim.natural_interval() != interval {
                 return Ok(None);
             }
-            let Some(lift) = ignored(certified_lift(
-                k,
-                cylinder_extension,
-                &trim,
-                curve,
-                interval,
-                tolerance,
-            ))?
-            else {
-                return Ok(None);
+            // A rational trim on the written cylinder can be proved at
+            // equal parameters from the control points of its Bézier spans.
+            // Otherwise use the existing general lift proof.
+            let quick_lift = ignored(
+                crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within(
+                    k,
+                    cylinder_extension,
+                    curve,
+                    &trim,
+                    [interval.min(), interval.max()],
+                    tolerance,
+                    [tolerance, tolerance],
+                    Some(1),
+                ),
+            )?
+            .flatten();
+            let lift = if let Some(bound) =
+                quick_lift.filter(|bound| bound.is_finite() && *bound <= tolerance)
+            {
+                bound
+            } else {
+                let Some(bound) = ignored(certified_lift(
+                    k,
+                    cylinder_extension,
+                    &trim,
+                    curve,
+                    interval,
+                    tolerance,
+                ))?
+                else {
+                    return Ok(None);
+                };
+                bound
             };
             *deviation = deviation.max(lift);
             *cylinder_trim = Some(trim);
