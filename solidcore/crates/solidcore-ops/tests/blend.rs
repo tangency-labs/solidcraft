@@ -2276,6 +2276,34 @@ fn a_rim_round_runs_through_a_near_tangent_corner() {
     }
 }
 
+/// A piece of a part from the app: a tunnel whose arch runs down, tangent, into its straight
+/// sides, cut through a wall tilted 2 degrees. The arch and the two side edges meeting it are
+/// one tangent chain, rounded r 0.1 to 0.3 as one face. Its net is only C0 at the stations
+/// where the edges meet, and on the tilted wall the rails turn there by more than a degree,
+/// which the check refuses ("Kink at interior knot"). The round's face is now split there
+/// ([`solidcore::surface::procedural_blend::ProceduralBlend::rail_creases`]), each rail two
+/// edges meeting at a vertex, and every result passes the check. Before the split each blend was
+/// refused as not a closed solid.
+#[test]
+fn a_round_of_an_arch_running_into_a_tilted_wall_splits_where_its_rails_turn() {
+    all_fixes();
+    let data = include_bytes!("data/arch_into_a_tilted_wall_from_the_app.smb");
+    for r in [0.1, 0.2, 0.3] {
+        let b = Body::from_smb(data.to_vec(), false).unwrap();
+        let arch = solidcore_ops::pick::edges(&b, &[[15.66, 33.6, 4.49]], 0.01)
+            .unwrap()
+            .unwrap()[0];
+        let chain = tangent_chain(&b, None, &[arch], &[], 2.0_f64.to_radians()).unwrap();
+        assert_eq!(chain.members.len(), 3, "r {r}: {chain:?}");
+        let before = volume(&b);
+        blend(&b, Blend::Round, &chain.members, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r {r}: {report}");
+        assert!(volume(&b) < before, "r {r}: nothing taken off");
+    }
+}
+
 /// The plate of [`a_window_rim_round_runs_through_its_near_tangent_joins`]: 240 x 10 x 160
 /// (y 0..10), a window cut through it along y whose outline, in (x, z), is two cubic splines
 /// of nine control points each on clamped uniform knots, meeting at x = 0 at z = 60 and
