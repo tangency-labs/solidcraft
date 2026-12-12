@@ -575,19 +575,21 @@ pub fn merge_faces_with(
 pub const MAX_JOINS: usize = 4096;
 
 /// A copy of `body` with the two edges at each record vertex `vertices` names (`order`: the
-/// record's) joined into one edge, the vertex taken out, where the kernel finds the vertex
-/// redundant (`IsTopologicalVertex`, but for its parameter test): only those two edges meet
-/// there, it marks no pole or seam, and the edges run on into each other there. Two straight
-/// edges must lie in one line, to the kernel's angle tolerance (`tol::ANG_TOL_DEG`); two other
-/// edges must leave the vertex with their tangents within that angle, whether or not they end
-/// there at the same parameter of their curves: two pieces of one arc sewn from two sheets, each
-/// curve held its own way, join (two other curves tangent there are joined where the kernel can
-/// join their copies). Joining
-/// grows no tolerance (the kernel's `remove_topological_joins_between_curves`,
-/// `SmBrep::RemoveTopologicalEdgesAndVertices` on those vertices alone, joining the two curves'
-/// copies where their parameters differ). Every other face, edge and vertex stays as it is, and so does
-/// `body`. With the result's history in its record order: each face the one it was, a joined
-/// edge from both edges.
+/// record's) joined into one edge and the vertex taken out, with the result's history in its
+/// record order: each face the one it was, a joined edge from both edges. Every other face,
+/// edge and vertex stays as it is, and so does `body`.
+///
+/// What joins (the kernel's `remove_topological_joins_between_curves`, upstream's
+/// `IsTopologicalVertex` and `RemoveTopologicalEdgesAndVertices` on those vertices alone, but
+/// for the test that two curved edges meet at one parameter of their curves):
+/// - only those two edges meet at the vertex, and it marks no pole or seam;
+/// - they leave it in one direction, to the kernel's angle tolerance (`tol::ANG_TOL_DEG`);
+/// - two straight edges lie in one line; two edges that are not both straight are pieces of
+///   one curve, split at a point or sewn from two sheets with each curve held its own way (two
+///   pieces of one arc): where their parameters differ, they must agree to second order there,
+///   to within the joined edge's tolerance over the shorter edge, so a line running tangent into
+///   an arc stays two edges;
+/// - joining them grows no tolerance.
 ///
 /// For an application that sews a face along part of a longer edge: Surface Extend's side
 /// lengthened along part of the edge of the face next to it (tangency-labs/solidcraft#30988)
@@ -595,8 +597,8 @@ pub const MAX_JOINS: usize = 4096;
 ///
 /// # Errors
 /// [`Error::Argument`] for no vertices, more than [`MAX_JOINS`] or an index past the vertices;
-/// [`Error::Unsupported`] where a vertex is not joined (it is not redundant, as above, or joining
-/// its edges would grow a tolerance); the kernel's.
+/// [`Error::Unsupported`] where a vertex is not joined (any of the above does not hold); the
+/// kernel's.
 pub fn join_edges_at(body: &Body, order: &Order, vertices: &[usize]) -> Result<(Body, History)> {
     if vertices.is_empty() || vertices.len() > MAX_JOINS {
         return Err(Error::Argument);

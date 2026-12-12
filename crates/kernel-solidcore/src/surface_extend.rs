@@ -391,7 +391,8 @@ fn same_point(a: [f64; 3], b: [f64; 3]) -> bool {
 /// edge running on from it joined into one edge at the side's end (solidcore's
 /// [`solidcore_ops::stitch::join_edges_at`]), and each face's history; or the crease of the
 /// first side, in [`grown`]'s order, whose edges are not joined there (they turn, a third edge
-/// meets them, or joining them would grow a tolerance).
+/// meets them, they are two curves rather than one running on, or joining them would grow a
+/// tolerance; of the first [`NAMED_CREASES`] sides, else the first side).
 fn join_along(r: &brep::Brep, piece: brep::Brep, kept: &[FaceProv], along: &[&Along]) -> Result<std::result::Result<Piece, Crease>> {
     let mut sides: Vec<(&Along, usize)> = Vec::with_capacity(along.len());
     for a in along {
@@ -414,9 +415,9 @@ fn join_along(r: &brep::Brep, piece: brep::Brep, kept: &[FaceProv], along: &[&Al
         return Err(KernelError::Invalid("too many sides run along the faces next to them".into()));
     }
     let Ok((record, edit)) = joined_at(&piece, &vertices)? else {
-        // Which side's edges are not joined: the first alone that is not (or, where each is
-        // alone, the first).
-        for (a, v) in &sides {
+        // Which side's edges are not joined: the first alone that is not, of the first
+        // `NAMED_CREASES` (or, where each of those is joined alone, the first).
+        for (a, v) in sides.iter().take(NAMED_CREASES) {
             if joined_at(&piece, &[*v])?.is_err() {
                 return Ok(Err(a.crease()));
             }
@@ -437,6 +438,10 @@ fn join_along(r: &brep::Brep, piece: brep::Brep, kept: &[FaceProv], along: &[&Al
         .ok_or_else(|| joining("a face beside the extension is no longer the face it was"))?;
     Ok(Ok((record, faces)))
 }
+
+/// The most sides [`join_along`] tries one at a time to name the crease: each try is a round
+/// trip of the piece through solidcore.
+const NAMED_CREASES: usize = 16;
 
 /// What [`joined_at`] gives: the joined record and the edit's history, or `Err(())` where
 /// solidcore does not join the edges.
@@ -1418,6 +1423,38 @@ mod tests {
         let e = extend_surface(&s, &side, &with(ExtendMode::Tangent, ExtendLimit::Distance(5.0), true)).unwrap_err();
         assert!(e.to_string().contains("leaves the face next to it"), "{e}");
         let e = extend_surface(&s, &side, &natural(25.0)).unwrap_err();
+        assert!(e.to_string().contains("past the end"), "{e}");
+    }
+
+    /// The cylinder wall of [`a_cylinder_wall_grows_along_part_of_an_arc`] over 0…3π/4, so that
+    /// the edge it shares with the disc is longer than the arc running on from it (its circle the
+    /// curve the join keeps): pushed 5 it continues along the arc to 3π/4 + ½, 50π + 10 · 10
+    /// (3π/4 + ½) = 125π + 50; pushed 10, past the arc's end at π (10 · π/4 = 7.85 away): refused.
+    #[test]
+    fn a_long_cylinder_wall_grows_along_the_rest_of_an_arc() {
+        let disc = patch_region(
+            &Plane::XY,
+            &Region2 {
+                outer: Loop2 {
+                    segs: vec![
+                        Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: PI },
+                        Seg2::Line { a: Vec2::new(-10.0, 0.0), b: Vec2::new(10.0, 0.0) },
+                    ],
+                },
+                holes: vec![],
+            },
+        )
+        .unwrap();
+        let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: 3.0 * FRAC_PI_4 }];
+        let w = crate::extrude_sheet(&Plane::XY, &[arc], 0.0, 10.0).unwrap();
+        let s = sewn_up(&disc, &w);
+        let end = 3.0 * FRAC_PI_4;
+        let side = [Vec3::new(10.0 * end.det_cos(), 10.0 * end.det_sin(), 5.0)];
+        let out = extend_surface(&s, &side, &natural(5.0)).unwrap();
+        let want = 125.0 * PI + 50.0;
+        assert!(rel(area(&out), want) < 1e-3, "{} vs {want}", area(&out)); // (measured on meshes)
+        assert_eq!((out.face_count(), edges(&out)), (2, edges(&s)));
+        let e = extend_surface(&s, &side, &natural(10.0)).unwrap_err();
         assert!(e.to_string().contains("past the end"), "{e}");
     }
 

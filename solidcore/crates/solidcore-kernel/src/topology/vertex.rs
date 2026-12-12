@@ -143,7 +143,7 @@ pub const CLASS_STRING: &str = "SmVertex";
 const CONTINUITY_ANGLE: f64 = tol::ANG_TOL_DEG;
 
 /// The number of samples `IsTopologicalVertex` asks `SmCurve::IsLine` for.
-const IS_LINE_SAMPLES: u64 = 5;
+pub(crate) const IS_LINE_SAMPLES: u64 = 5;
 
 /// `SmVertex::IsKindOf`: [`TYPE`], then the `SmOwningTopology` chain.
 #[must_use]
@@ -2874,7 +2874,8 @@ mod tests {
 
     /// #30988: two curved edges meeting at different parameters of their curves (the second
     /// curve held on [5, 6], not [1, 2]): not topological upstream; between curves, the smooth
-    /// continuation is and the cusp and the corner still are not.
+    /// continuation is and the cusp and the corner still are not. A line and a curve likewise,
+    /// either first.
     #[test]
     fn between_curves_the_parameters_may_differ_but_not_the_tangents() {
         use crate::nurbs::b_spline_curve::{
@@ -2944,6 +2945,42 @@ mod tests {
             assert_eq!(
                 is_topological_vertex_between_curves(&k, &mut b, v[1]).unwrap(),
                 want
+            );
+        }
+
+        // a line and a curve held apart, both ways round: turning within the vertex test's
+        // angle (0.3 of 0.5 degrees) they pass, past it (0.6) not
+        let dir_deg = |deg: f64| {
+            let rad = deg * (PI / 180.0);
+            Vec3::new(det::cos(rad), det::sin(rad), 0.0)
+        };
+        for (deg, want) in [(0.3, true), (0.6, false), (-0.3, true), (-0.6, false)] {
+            let t = dir_deg(deg);
+            let (mut b, v, e) = chain(true, Vec3::X, Vec3::X);
+            let e1 = b.edge_mut(e[1]).unwrap();
+            e1.curve = Some(quad(
+                [Vec3::X, Vec3::X + t * 0.5, Vec3::new(2.0, 1.0, 0.0)],
+                5.0,
+                6.0,
+            ));
+            e1.interval = Extent1d::from_min_max(5.0, 6.0);
+            assert_eq!(
+                is_topological_vertex_between_curves(&k, &mut b, v[1]).unwrap(),
+                want,
+                "a line into a curve at {deg} degrees"
+            );
+            let (mut b, v, e) = chain(true, Vec3::X, Vec3::X);
+            let e0 = b.edge_mut(e[0]).unwrap();
+            e0.curve = Some(quad(
+                [Vec3::new(0.0, 1.0, 0.0), Vec3::X - t * 0.5, Vec3::X],
+                5.0,
+                6.0,
+            ));
+            e0.interval = Extent1d::from_min_max(5.0, 6.0);
+            assert_eq!(
+                is_topological_vertex_between_curves(&k, &mut b, v[1]).unwrap(),
+                want,
+                "a curve into a line at {deg} degrees"
             );
         }
     }
