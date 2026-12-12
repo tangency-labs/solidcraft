@@ -825,11 +825,12 @@ impl<'a> TangentTracer<'a> {
     /// stayed inside (a screwed frustum's groove: 2 300 steps of 1.3e-4 for a contact
     /// 1.2 long). Such a step is first tried with the outward component dropped and the
     /// parameter free in the solve, which keeps it where the contact is; when that
-    /// finds no point (the contact does leave through the bound) the step is made as
-    /// before.
+    /// finds neither a point nor an end point on another bound (the contact does leave
+    /// through this one) the step is made as before.
     fn step(&self, k: &Kernel, from: &TcPt, t: Vec3, h: f64) -> Result<(i32, Option<TcPt>)> {
         let (res, next, dropped) = self.step_near(k, from, t, h, true)?;
-        if res == 1 || !dropped {
+        // an end point on another bound is the contact's end there all the same
+        if res == 1 || res == 2 || !dropped {
             return Ok((res, next));
         }
         let (res, next, _) = self.step_near(k, from, t, h, false)?;
@@ -1677,6 +1678,16 @@ mod tests {
         // h from h0 = 0.004 times 1.5 a step up to h_max = 0.1: 8 steps cover 0.197,
         // 9 more of 0.1 pass the end; no step is halved
         assert!(pts.len() <= 18, "{} points", pts.len());
+
+        // a step past the plane's far end, y = 1, ends there, not on the edge beside it
+        let (res, end) = tr.step(&k, &from, t, 1.2).unwrap();
+        let end = end.unwrap();
+        assert_eq!(res, 2, "{end:?}");
+        assert!(
+            (end.p.y - 1.0).abs() < 1e-9 && end.p.x.abs() < 1e-9,
+            "{:?}",
+            end.p
+        );
 
         // a contact that does leave through the edge, at 0.05 rad to it, 1e-5 further
         // on, still ends on the edge
