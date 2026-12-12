@@ -1169,6 +1169,23 @@ impl Tube {
     }
 }
 
+/// The tube `t` as a solid round bar, turned about its own axis by `spin` (radians) first: the
+/// same tube, its seam elsewhere.
+fn tube_body(k: &mut Kernel, t: Tube, spin: f64) -> Brep {
+    let mut c = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), t.r, t.len).unwrap();
+    let helper = if t.d.z.abs() < 0.9 {
+        Vec3::new(0.0, 0.0, 1.0)
+    } else {
+        Vec3::new(1.0, 0.0, 0.0)
+    };
+    let x0 = helper.cross(t.d).unitize().unwrap();
+    let (sin, cos) = det::sin_cos(spin);
+    let x = x0 * cos + t.d.cross(x0) * sin;
+    let pl = Axis2Placement::new(t.o, x, t.d.cross(x));
+    solidcore::topology::brep::p5::transform(k, &mut c, &pl, None, false).unwrap();
+    c
+}
+
 /// The tubes united, and their joint lines: the edges lying on two of them.
 fn tubes(k: &mut Kernel, tubes: &[Tube]) -> (Brep, Vec<EdgeId>) {
     let spun: Vec<(Tube, f64)> = tubes.iter().map(|&t| (t, 0.0)).collect();
@@ -1178,23 +1195,9 @@ fn tubes(k: &mut Kernel, tubes: &[Tube]) -> (Brep, Vec<EdgeId>) {
 /// [`tubes`], each turned about its own axis by its angle (radians) first: the same tubes,
 /// their seams elsewhere.
 fn spun_tubes(k: &mut Kernel, tubes: &[(Tube, f64)]) -> (Brep, Vec<EdgeId>) {
-    let body = |k: &mut Kernel, t: Tube, spin: f64| {
-        let mut c = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), t.r, t.len).unwrap();
-        let helper = if t.d.z.abs() < 0.9 {
-            Vec3::new(0.0, 0.0, 1.0)
-        } else {
-            Vec3::new(1.0, 0.0, 0.0)
-        };
-        let x0 = helper.cross(t.d).unitize().unwrap();
-        let (sin, cos) = det::sin_cos(spin);
-        let x = x0 * cos + t.d.cross(x0) * sin;
-        let pl = Axis2Placement::new(t.o, x, t.d.cross(x));
-        solidcore::topology::brep::p5::transform(k, &mut c, &pl, None, false).unwrap();
-        c
-    };
-    let mut b = body(k, tubes[0].0, tubes[0].1);
+    let mut b = tube_body(k, tubes[0].0, tubes[0].1);
     for &(t, spin) in &tubes[1..] {
-        let c = body(k, t, spin);
+        let c = tube_body(k, t, spin);
         b = boolean_union(k, b, c).unwrap();
     }
     let joints = b
@@ -1249,6 +1252,537 @@ fn a_bead_body_runs_round_a_tube_joint() {
     assert_sound(&mut k, &mut body, "the bead round the joint");
     let got = volume_to(&k, &mut body, 1e-5);
     assert!((got - 526.83).abs() <= 0.05, "{got}");
+}
+
+/// Round a branch of diameter 20 square on a main tube of 40 the angle between the tubes'
+/// faces changes all the way round (#24180 W20): 90 degrees where the plane of the two axes
+/// cuts the joint (y = 0: the main's normal is x, the branch's z), and 120 at the sides (z = 0:
+/// the normals `(sqrt 300, 10, 0) / 20` and `(0, 1, 0)` are `acos(10 / 20)` = 60 degrees apart,
+/// so the faces open at 180 - 60).
+#[test]
+fn the_angle_round_a_tube_on_a_tube_runs_from_90_to_120_degrees() {
+    let mut k = kernel();
+    let (part, joints) = tubes(&mut k, &branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0)));
+    assert_eq!(joints.len(), 1);
+    let blend = FootBlend::of_edge(&k, &part, joints[0], None).unwrap();
+    let [(least, at_least), (most, at_most)] = blend.angle_range(&k).unwrap();
+    // 64 steps round the joint read each extreme short by under a thousandth of the swing
+    assert!(
+        (least.to_degrees() - 90.0).abs() < 0.05,
+        "{}",
+        least.to_degrees()
+    );
+    assert!(
+        (most.to_degrees() - 120.0).abs() < 0.05,
+        "{}",
+        most.to_degrees()
+    );
+    assert!(at_least.y.abs() < 2.0, "{at_least:?}");
+    assert!(at_most.z.abs() < 2.0, "{at_most:?}");
+}
+
+/// The parameter of `edge` of `part` at `share` of its length from the start of its interval
+/// (as a span's ends are placed).
+fn param_at_share(k: &Kernel, part: &Brep, edge: EdgeId, share: f64) -> f64 {
+    let ivl = edge::interval(part, edge).unwrap();
+    let curve = edge::evaluation_curve(part, edge).unwrap().unwrap();
+    let length = curve.length(k, &ivl, 1e-12).unwrap();
+    let found = curve
+        .find_parameter_at_arc_length(k, ivl.min(), share * length)
+        .unwrap();
+    assert!(found.converged && !found.past_end, "{share}");
+    found.end_param
+}
+
+/// The angle (radians) between the faces at `edge` of `part`, read with the bead's pair at
+/// `share` of the edge's length from the start of its interval (as a span's ends are placed).
+fn angle_at_share(k: &Kernel, part: &Brep, edge: EdgeId, share: f64) -> f64 {
+    use solidcore::blend::foot_blend::bead_end::bead_pair;
+    let t = param_at_share(k, part, edge, share);
+    let [a, b] = bead_pair(k, part, edge, None, t).unwrap();
+    det::atan2(a.into.cross(b.into).length(), a.into.dot(b.into))
+}
+
+/// Round a branch of diameter 40 square on a main tube of 40 (#24180 W20) the joint is two
+/// half-ellipses (the cylinders `x^2 + y^2 = 20^2` and `y^2 + z^2 = 20^2` meet in the planes
+/// `z = x` and `z = -x`), each from one point where the tubes touch, `(0, -20, 0)`, to the
+/// other. The faces open at 90 degrees where the plane of the two axes cuts each (`y = 0`) and
+/// at 180 where the tubes touch (both normals `(0, +-1, 0)`), so a fillet weld, which stops
+/// past 135 degrees, has one stretch on each edge, inside both ends: the angle read back at
+/// each of its ends is 135 degrees within 1e-6 rad. The crossing is placed to 1e-9 of the
+/// interval (about 1e-9 rad), but reading it back goes through the arc-length solve, which
+/// holds to about the edge's tolerance along it, and there the angle turns about 0.04 rad per
+/// mm (a quarter turn over a quarter of the 77 mm half-ellipse): about 1e-7 rad. With the
+/// toes checked at the bead's 2 mm legs, both stops are still the angle's (each toe lies 2 mm
+/// up a tube 60 long), each telling the angle there, 135 degrees on the inside within 1e-9
+/// rad. The flat bead with 2 mm legs built within those stretches stops short of both
+/// vertices, so no corner is asked for there (before, refused as one not built yet, #17916),
+/// and the tubes are unchanged.
+#[test]
+fn a_bead_round_a_tube_on_a_tube_of_its_diameter_stops_where_the_angle_passes_135_degrees() {
+    use solidcore::blend::weld_bead::{bead_body_within, bead_stretches, StopCause};
+    let mut k = kernel();
+    let (mut part, joints) = tubes(&mut k, &branch_on_main(20.0, Vec3::new(1.0, 0.0, 0.0)));
+    assert_eq!(joints.len(), 2);
+    let limit = 135f64.to_radians();
+    let mut within = Vec::new();
+    for &e in &joints {
+        let stretches = bead_stretches(&k, &part, e, None, limit, Some([2.0; 2])).unwrap();
+        assert_eq!(stretches.len(), 1, "{stretches:?}");
+        let [from, to] = stretches[0].span;
+        assert!(0.0 < from && from < to && to < 1.0, "{stretches:?}");
+        for (share, stop) in [from, to].into_iter().zip(stretches[0].stops) {
+            let stop = stop.unwrap();
+            assert_eq!(stop.cause, StopCause::Angle, "{share}");
+            assert!(
+                stop.angle <= limit && limit - stop.angle < 1e-9,
+                "{share}: {}",
+                stop.angle.to_degrees()
+            );
+            let angle = angle_at_share(&k, &part, e, share);
+            assert!(
+                (angle - limit).abs() < 1e-6,
+                "{share}: {}",
+                angle.to_degrees()
+            );
+        }
+        within.push(Some(vec![[from, to]]));
+    }
+    let before = smb(&k, &part);
+    let sizes = [ChamferSize::Distances([2.0; 2]); 2];
+    let (mut body, _) = bead_body_within(
+        &mut k,
+        &mut part,
+        &joints,
+        &sizes,
+        0.0,
+        &[],
+        &[],
+        &within,
+        SQUARE,
+        OutsideCorner::default(),
+    )
+    .unwrap();
+    assert!(smb(&k, &part) == before, "the tubes changed");
+    assert_sound(&mut k, &mut body, "the beads round the saddle");
+}
+
+/// Round a branch of half the main's diameter the angle stays within 90 to 120 degrees
+/// ([`the_angle_round_a_tube_on_a_tube_runs_from_90_to_120_degrees`]), never past 135, and
+/// on a branch 60 long the toes at 3 or 4 mm legs stay on their faces (up the branch they
+/// reach x = 23 at most, [`a_bead_round_a_short_branch_stops_where_its_toe_runs_off_it`]):
+/// the stretch is the whole joint with no stop, and the bead built within it is the one built
+/// without ([`a_bead_body_runs_round_a_tube_joint`]: 526.83 mm3 at 4 mm legs).
+#[test]
+fn a_bead_round_a_half_diameter_branch_runs_the_whole_joint_within_135_degrees() {
+    use solidcore::blend::weld_bead::{bead_body_within, bead_stretches, BeadStretch};
+    let mut k = kernel();
+    let (mut part, joints) = tubes(&mut k, &branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0)));
+    assert_eq!(joints.len(), 1);
+    let limit = 135f64.to_radians();
+    for leg in [3.0, 4.0] {
+        let found = bead_stretches(&k, &part, joints[0], None, limit, Some([leg; 2])).unwrap();
+        let whole = BeadStretch {
+            span: [0.0, 1.0],
+            stops: [None, None],
+        };
+        assert_eq!(found, vec![whole], "{leg}");
+    }
+    let stretches = vec![[0.0, 1.0]];
+    let size = ChamferSize::Distances([4.0; 2]);
+    let (mut body, _) = bead_body_within(
+        &mut k,
+        &mut part,
+        &joints,
+        &[size],
+        0.0,
+        &[],
+        &[],
+        &[Some(stretches)],
+        SQUARE,
+        OutsideCorner::default(),
+    )
+    .unwrap();
+    let got = volume_to(&k, &mut body, 1e-5);
+    assert!((got - 526.83).abs() <= 0.05, "{got}");
+}
+
+/// Round a branch of diameter 20 on a main of 40 whose end is 22 from the main's axis (#24180
+/// W20), the joint runs `(sqrt(400 - 100 cos^2 th), 10 cos th, 10 sin th)`: x = sqrt 300 =
+/// 17.32 at the sides (th = 0, 180 degrees) to 20 where the plane of the axes cuts it (th = 90,
+/// 270). A toe up the branch at a 3 mm leg is the point of the branch 3 from the root in the
+/// plane square to the joint: where the plane of the axes cuts it the joint runs round the
+/// branch (its tangent has no x), so the toe is at x = 20 + 3 = 23, past the end cap at x = 22,
+/// and at the sides it is at x = 20.32 (independently, a bisection on those two equations in
+/// the angle round the branch). It passes 22 at th = 53.3907 degrees, and at the three
+/// mirror places, where the faces open at `180 - acos(cos^2 th / 2)` = 100.2428 degrees (the
+/// normals `(x, y, 0) / 20` and `(0, y, z) / 10` are both square to the joint), well inside
+/// 135. So the bead's stretches stop four times, each where its leg runs off its face, each
+/// telling that angle (to 1e-5 rad, read within 1e-6: the toe's x turns about 2.6 mm a
+/// radian there and the faces' angle 0.5 radians a radian, so a toe held a few millionths of
+/// a millimetre past the cap's edge by the classification's tolerance moves the angle about
+/// 1e-6), read back at the stop's share as the faces' angle, and
+/// the toe check flips across each: held a ten-thousandth of the interval inside, off that far
+/// outside. The bead within those stretches builds sound and the part is unchanged.
+#[test]
+fn a_bead_round_a_short_branch_stops_where_its_toe_runs_off_it() {
+    use solidcore::blend::weld_bead::{bead_body_within, bead_stretches, StopCause};
+    let mut k = kernel();
+    let [main, mut branch] = branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0));
+    branch.len = 22.0;
+    let (mut part, joints) = tubes(&mut k, &[main, branch]);
+    assert_eq!(joints.len(), 1);
+    let e = joints[0];
+    let before = smb(&k, &part);
+    let legs = [3.0; 2];
+    let found = bead_stretches(&k, &part, e, None, 135f64.to_radians(), Some(legs)).unwrap();
+    let want = 100.2428_f64.to_radians();
+    let blend = FootBlend::of_edge(&k, &part, e, None).unwrap();
+    let ivl = edge::interval(&part, e).unwrap();
+    let step = 1e-4 * (ivl.max() - ivl.min());
+    let mut stops = 0;
+    for s in &found {
+        for (end, (&share, stop)) in s.span.iter().zip(s.stops).enumerate() {
+            let Some(stop) = stop else {
+                assert!(share == 0.0 || share == 1.0, "{found:?}");
+                continue;
+            };
+            stops += 1;
+            assert_eq!(stop.cause, StopCause::LegOffFace, "{found:?}");
+            assert!(
+                (stop.angle - want).abs() < 1e-5,
+                "{share}: {}",
+                stop.angle.to_degrees()
+            );
+            let read = angle_at_share(&k, &part, e, share);
+            assert!((read - stop.angle).abs() < 1e-6, "{share}: {read}");
+            let t = param_at_share(&k, &part, e, share);
+            let out = if end == 0 { -step } else { step };
+            assert!(
+                blend
+                    .toes_on_faces_at(&k, &mut part, legs, t - out)
+                    .unwrap(),
+                "{share}"
+            );
+            assert!(
+                !blend
+                    .toes_on_faces_at(&k, &mut part, legs, t + out)
+                    .unwrap(),
+                "{share}"
+            );
+        }
+    }
+    assert_eq!(stops, 4, "{found:?}");
+    assert!(
+        smb(&k, &part) == before,
+        "the toes' check changed the tubes"
+    );
+    let within = vec![Some(found.iter().map(|s| s.span).collect())];
+    let (mut body, _) = bead_body_within(
+        &mut k,
+        &mut part,
+        &joints,
+        &[ChamferSize::Distances(legs)],
+        0.0,
+        &[],
+        &[],
+        &within,
+        SQUARE,
+        OutsideCorner::default(),
+    )
+    .unwrap();
+    assert!(smb(&k, &part) == before, "the tubes changed");
+    assert_sound(&mut k, &mut body, "the beads round the short branch");
+}
+
+/// A main tube and a branch as two bodies (#24180 W20, the usual weldment): `[main, branch]`,
+/// the branch cut by the main so its end is the saddle on the main's side; each one's round
+/// side face, `[main's, branch's]`; and the joints where the branch's side meets the main's
+/// (`joints_between`), as the kernel's joints between the two (the branch's face first, part 1
+/// of `[main, branch]`).
+fn tubes_apart(
+    k: &mut Kernel,
+    [main, branch]: [Tube; 2],
+) -> (
+    [Brep; 2],
+    [FaceId; 2],
+    Vec<solidcore::blend::weld_bead::BeadJoint>,
+) {
+    use solidcore::blend::weld_bead::{joints_between, BeadJoint};
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::query::api_queries::face_internal_point;
+    let mut main_body = tube_body(k, main, 0.0);
+    let bar = tube_body(k, branch, 0.0);
+    let cut = tube_body(k, main, 0.0);
+    let mut branch_body = boolean_difference(k, bar, cut).unwrap();
+    // the face whose inner point lies on the tube's own round side
+    let side = |k: &Kernel, b: &mut Brep, t: Tube| -> FaceId {
+        let faces: Vec<FaceId> = b.face_list().to_vec();
+        faces
+            .into_iter()
+            .find(|&f| t.off(face_internal_point(k, b, f).unwrap()) < 1e-6)
+            .unwrap()
+    };
+    let m = side(k, &mut main_body, main);
+    let b = side(k, &mut branch_body, branch);
+    let joints = joints_between(k, &branch_body, b, &main_body, m)
+        .unwrap()
+        .into_iter()
+        .map(|c| BeadJoint::Faces {
+            bodies: [1, 0],
+            faces: [b, m],
+            joint: Box::new(c),
+        })
+        .collect();
+    ([main_body, branch_body], [m, b], joints)
+}
+
+/// The angle (radians) between the supports of the joint `joint` between two of `parts`, read
+/// with its foot blend at `share` of its length along the blend's leader from the start of its
+/// interval (as a span's ends are placed on it).
+fn joint_angle_at_share(
+    k: &Kernel,
+    parts: &[&mut Brep],
+    joint: &solidcore::blend::weld_bead::BeadJoint,
+    share: f64,
+) -> f64 {
+    use solidcore::blend::weld_bead::BeadJoint;
+    let BeadJoint::Faces {
+        bodies: [a, b],
+        faces: [f, g],
+        joint,
+    } = joint
+    else {
+        panic!("a joint between two parts");
+    };
+    let blend = FootBlend::of_faces(k, &*parts[*a], *f, &*parts[*b], *g, joint).unwrap();
+    let curve = Curve::from(blend.leader().clone());
+    let ivl = blend.interval();
+    let length = curve.length(k, ivl, 1e-12).unwrap();
+    let found = curve
+        .find_parameter_at_arc_length(k, ivl.min(), share * length)
+        .unwrap();
+    assert!(found.converged && !found.past_end, "{share}");
+    blend.angle_at(k, found.end_param).unwrap()
+}
+
+/// The stretches of the joints between a main tube of diameter 40 and a branch of radius `r`
+/// as two bodies ([`tubes_apart`]) at 2 mm legs, stopping past 135 degrees (#24180 W20): `n`
+/// joints, each stop the angle's, telling 135 degrees on the inside within 1e-9 rad and read back
+/// at the stop's share with the joint's foot blend within 1e-6 rad (the arc-length solve, as on
+/// one body, [`a_bead_round_a_tube_on_a_tube_of_its_diameter_stops_where_the_angle_passes_135_degrees`]);
+/// `stops` stops in all, the others at the joints' own ends. The beads built within those
+/// stretches are sound, and neither tube changes.
+fn branch_apart_stops_at_135_degrees(r: f64, n: usize, stops: usize) {
+    use solidcore::blend::weld_bead::{beads_among_within, joint_stretches, StopCause};
+    let mut k = kernel();
+    let ([mut main, mut branch], _, joints) =
+        tubes_apart(&mut k, branch_on_main(r, Vec3::new(1.0, 0.0, 0.0)));
+    assert_eq!(joints.len(), n);
+    let before = [smb(&k, &main), smb(&k, &branch)];
+    let limit = 135f64.to_radians();
+    let mut within = Vec::new();
+    let mut seen = 0;
+    {
+        let refs: Vec<&mut Brep> = vec![&mut main, &mut branch];
+        for j in &joints {
+            let found = joint_stretches(&k, &refs, j, limit, Some([2.0; 2])).unwrap();
+            assert!(!found.is_empty(), "{found:?}");
+            for s in &found {
+                for (&share, stop) in s.span.iter().zip(s.stops) {
+                    let Some(stop) = stop else {
+                        assert!(share == 0.0 || share == 1.0, "{found:?}");
+                        continue;
+                    };
+                    seen += 1;
+                    assert!(0.0 < share && share < 1.0, "{found:?}");
+                    assert_eq!(stop.cause, StopCause::Angle, "{share}");
+                    assert!(
+                        stop.angle <= limit && limit - stop.angle < 1e-9,
+                        "{share}: {}",
+                        stop.angle.to_degrees()
+                    );
+                    let angle = joint_angle_at_share(&k, &refs, j, share);
+                    assert!(
+                        (angle - limit).abs() < 1e-6,
+                        "{share}: {}",
+                        angle.to_degrees()
+                    );
+                }
+            }
+            within.push(Some(found.iter().map(|s| s.span).collect()));
+        }
+    }
+    assert_eq!(seen, stops, "{within:?}");
+    assert!(
+        [smb(&k, &main), smb(&k, &branch)] == before,
+        "the stretches changed a tube"
+    );
+    let sizes = vec![ChamferSize::Distances([2.0; 2]); n];
+    let (mut body, _) = {
+        let mut refs: Vec<&mut Brep> = vec![&mut main, &mut branch];
+        beads_among_within(
+            &mut k,
+            &mut refs,
+            &joints,
+            &sizes,
+            0.0,
+            &[],
+            &within,
+            SQUARE,
+            OutsideCorner::default(),
+        )
+        .unwrap()
+    };
+    assert!(
+        [smb(&k, &main), smb(&k, &branch)] == before,
+        "the beads changed a tube"
+    );
+    assert_sound(&mut k, &mut body, "the beads round the saddle, two parts");
+}
+
+/// A branch of diameter 38 on a main of 40 as two bodies (#24180 W20): the faces open from 90
+/// degrees where the plane of the axes cuts the joint to `180 - acos(19 / 20)` = 161.81 at the
+/// sides (the normals `(sqrt(400 - 361), 19, 0) / 20` and `(0, 1, 0)`,
+/// [`the_angle_round_a_tube_on_a_tube_runs_from_90_to_120_degrees`]), past 135 but never
+/// tangent, so the one joint round the saddle stops four times, each where the faces pass 135
+/// degrees ([`branch_apart_stops_at_135_degrees`]).
+#[test]
+fn a_bead_between_a_main_tube_and_a_branch_nearly_its_diameter_stops_where_the_angle_passes_135_degrees(
+) {
+    branch_apart_stops_at_135_degrees(19.0, 1, 4);
+}
+
+/// A branch of diameter 40 on a main of 40 as two bodies: as on one body, two half-ellipses each
+/// stopping at both ends ([`branch_apart_stops_at_135_degrees`]).
+#[test]
+#[ignore = "#24180 W80: FootBlend::of_faces reads the inside corner at stations that include the joint's ends, and refuses a joint whose ends are tangent (the tubes touch there at 180 degrees), so joints_between finds no joint between two tubes of one diameter; one body (of_edge) takes it"]
+fn a_bead_between_a_main_tube_and_a_branch_of_its_diameter_stops_where_the_angle_passes_135_degrees(
+) {
+    branch_apart_stops_at_135_degrees(20.0, 2, 4);
+}
+
+/// A branch of diameter 20 on a main of 40 as two bodies (#24180 W20): the angle stays within
+/// 90 to 120 degrees and the toes at 4 mm legs stay on the branch 60 long, so the stretch is the
+/// whole joint with no stop, as on one body
+/// ([`a_bead_round_a_half_diameter_branch_runs_the_whole_joint_within_135_degrees`]). The bead
+/// built within it is the one built without (`beads_among_with_notices`), to 1e-9 of its volume,
+/// and that is the one body's bead, 526.83 mm3 ([`a_bead_body_runs_round_a_tube_joint`]).
+#[test]
+fn a_bead_between_a_main_tube_and_a_half_diameter_branch_runs_the_whole_joint() {
+    use solidcore::blend::weld_bead::{
+        beads_among_with_notices, beads_among_within, joint_stretches, BeadStretch,
+    };
+    let mut k = kernel();
+    let ([mut main, mut branch], _, joints) =
+        tubes_apart(&mut k, branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0)));
+    assert_eq!(joints.len(), 1);
+    let limit = 135f64.to_radians();
+    let legs = [4.0; 2];
+    let found = {
+        let refs: Vec<&mut Brep> = vec![&mut main, &mut branch];
+        joint_stretches(&k, &refs, &joints[0], limit, Some(legs)).unwrap()
+    };
+    let whole = BeadStretch {
+        span: [0.0, 1.0],
+        stops: [None, None],
+    };
+    assert_eq!(found, vec![whole]);
+    let size = [ChamferSize::Distances(legs)];
+    let mut refs: Vec<&mut Brep> = vec![&mut main, &mut branch];
+    let within = [Some(vec![whole.span])];
+    let (mut cut, _) = beads_among_within(
+        &mut k,
+        &mut refs,
+        &joints,
+        &size,
+        0.0,
+        &[],
+        &within,
+        SQUARE,
+        OutsideCorner::default(),
+    )
+    .unwrap();
+    let (mut plain, _) = beads_among_with_notices(
+        &mut k,
+        &mut refs,
+        &joints,
+        &size,
+        0.0,
+        &[],
+        SQUARE,
+        OutsideCorner::default(),
+    )
+    .unwrap();
+    let got = volume_to(&k, &mut cut, 1e-5);
+    let want = volume_to(&k, &mut plain, 1e-5);
+    assert!((got - want).abs() <= 1e-9 * want, "{got} {want}");
+    assert!((got - 526.83).abs() <= 0.05, "{got}");
+}
+
+/// A bead within stretches of its edge is the weld's spans cut to each: along the straight edge
+/// of a square inside corner (100 long, legs 5: the triangle `5^2 / 2` along it), within
+/// `[0.25, 0.75]` the bead is half the whole one, and with a span `[0, 0.5]` it runs
+/// `[0.25, 0.5]`, a quarter; within `[0.1, 0.3]` and `[0.6, 0.8]` it is two pieces, 0.4 of
+/// it. With no stretch it is the whole bead, as without `within`. Stretches that hold none of
+/// the weld, or that overlap, are refused as invalid input.
+#[test]
+fn a_bead_within_a_stretch_is_its_spans_cut_to_the_stretch() {
+    use solidcore::blend::weld_bead::bead_body_within;
+    let whole = SETBACK * SETBACK / 2.0 * LENGTH;
+    let size = ChamferSize::Distances([SETBACK; 2]);
+    for (spans, within, share) in [
+        (vec![], None, 1.0),
+        (vec![], Some(vec![[0.25, 0.75]]), 0.5),
+        (
+            vec![BeadSpan::new(0.0, 0.5).unwrap()],
+            Some(vec![[0.25, 0.75]]),
+            0.25,
+        ),
+        (vec![], Some(vec![[0.1, 0.3], [0.6, 0.8]]), 0.4),
+    ] {
+        let mut k = kernel();
+        let (mut part, at) = corner(&mut k, FRAC_PI_2);
+        let edge = pick(&k, &part, at);
+        let (mut body, _) = bead_body_within(
+            &mut k,
+            &mut part,
+            &[edge],
+            &[size],
+            0.0,
+            &[],
+            &spans,
+            std::slice::from_ref(&within),
+            SQUARE,
+            OutsideCorner::default(),
+        )
+        .unwrap();
+        assert_sound(&mut k, &mut body, "the bead within its stretch");
+        let got = volume(&k, &mut body);
+        let want = share * whole;
+        assert!((got - want).abs() < 1e-6 * want, "{within:?}: {got} {want}");
+    }
+    // a stretch that holds none of the weld leaves nothing to build: refused, not an empty
+    // body; and stretches that overlap
+    for within in [vec![[0.5, 0.5]], vec![[0.1, 0.5], [0.4, 0.8]]] {
+        let mut k = kernel();
+        let (mut part, at) = corner(&mut k, FRAC_PI_2);
+        let edge = pick(&k, &part, at);
+        let refused = bead_body_within(
+            &mut k,
+            &mut part,
+            &[edge],
+            &[size],
+            0.0,
+            &[],
+            &[],
+            &[Some(within)],
+            SQUARE,
+            OutsideCorner::default(),
+        )
+        .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::InvalidInput, "{refused:?}");
+    }
 }
 
 /// A rod of radius 15 standing on a plate (one body): the bead round its circular joint (the

@@ -116,6 +116,11 @@ const PROVED_LEG_STEPS: usize = 16;
 /// the leg. Chosen with [`PROVED_LEG_STEPS`]: ten halvings reach it.
 const PROVED_LEG_BRACKET: f64 = 1e-3;
 
+/// How many steps [`FootBlend::angle_range`] reads the angle at along the joint. Round a whole
+/// saddle a step is under 6 degrees of the tube, where an extreme reads short by under a
+/// thousandth of its swing (`1 - cos(3 degrees)`). Chosen for that, not derived from the faces.
+pub const ANGLE_SAMPLES: u32 = 64;
+
 /// One support of a foot blend: its surface, the face it is on the part (where the blend was
 /// made from one), and the face's side.
 #[derive(Debug, Clone)]
@@ -883,7 +888,52 @@ impl FootBlend {
     /// Native invalid input for a support the middle of the leader does not lie on, or with no
     /// normal there; those of the evaluations.
     pub fn middle_angle(&self, k: &Kernel) -> Result<f64> {
-        let (root, tangent) = self.root_at(k, self.interval.evaluate(0.5))?;
+        self.angle_at(k, self.interval.evaluate(0.5))
+    }
+
+    /// The least and the greatest angle (radians) between the two supports along the joint,
+    /// each with the root it is read at, least first: [`FootBlend::angle_at`] at
+    /// [`ANGLE_SAMPLES`] stations evenly over the leader's interval, ends included. Round a
+    /// tube on a tube (a saddle) the angle changes all the way round. (not upstream, #24180
+    /// W20.)
+    ///
+    /// shortcut: sampled, not enclosed, so an extreme between two stations reads up to its
+    /// change over one step short; enclose it if the reading ever refuses or sizes a bead.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FootBlend::angle_at`].
+    pub fn angle_range(&self, k: &Kernel) -> Result<[(f64, Point3); 2]> {
+        let mut range: Option<[(f64, Point3); 2]> = None;
+        for i in 0..=ANGLE_SAMPLES {
+            let t = self
+                .interval
+                .evaluate(f64::from(i) / f64::from(ANGLE_SAMPLES));
+            let angle = self.angle_at(k, t)?;
+            let (root, _) = self.root_at(k, t)?;
+            range = Some(match range {
+                None => [(angle, root); 2],
+                Some([least, most]) => [
+                    if angle < least.0 {
+                        (angle, root)
+                    } else {
+                        least
+                    },
+                    if angle > most.0 { (angle, root) } else { most },
+                ],
+            });
+        }
+        range.ok_or_else(|| defect("an angle range read at no station"))
+    }
+
+    /// The angle (radians) between the two supports at the leader's parameter `t`, as
+    /// [`FootBlend::middle_angle`] reads it at the middle.
+    ///
+    /// # Errors
+    ///
+    /// As [`FootBlend::middle_angle`]'s, at `t`.
+    pub fn angle_at(&self, k: &Kernel, t: f64) -> Result<f64> {
+        let (root, tangent) = self.root_at(k, t)?;
         let mut into = [Vec3::ZERO; 2];
         for (slot, side) in into.iter_mut().zip(&self.sides) {
             let domain = side.surface.natural_uv_domain_with_nurb(k)?;
@@ -2168,6 +2218,87 @@ impl FootBlend {
         excused: &dyn Fn(Point3) -> bool,
     ) -> Result<()> {
         self.toes_held(k, Toes::One(target), legs, within, ends, excused, false)
+    }
+
+    /// Whether both toes at the legs `legs` lie on their faces of `target` at the leader's
+    /// parameter `t`, with square ends: the station's feet from the root's direction alone
+    /// ([`FootBlend::try_station`] with no station before it), each classified on its face as
+    /// [`FootBlend::toes_on_faces`] classifies them (a foot past a periodic support's seam
+    /// moved into the domain first; a toe off its face but on a face that continues its
+    /// surface past a split holds there, [`FootBlend::onward`]). A station where a support
+    /// gives no toe at its leg is off; one not made otherwise (a solve that does not converge
+    /// from the root alone) holds, left to the build as [`FootBlend::toes_on_faces`] leaves
+    /// it; a support with no face holds. `target` is left as it came in.
+    ///
+    /// (not upstream, #24180 W20: a fillet weld round a tube on a tube stops where its leg
+    /// runs off its face, `solidcore_blend::blend::weld_bead::bead_stretches`.)
+    ///
+    /// # Errors
+    ///
+    /// Native invalid input for a leg that is not finite and positive; those of the station's
+    /// evaluation and of the classification.
+    pub fn toes_on_faces_at(
+        &self,
+        k: &Kernel,
+        target: &mut Brep,
+        legs: [f64; 2],
+        t: f64,
+    ) -> Result<bool> {
+        self.toes_at(k, Toes::One(target), legs, t)
+    }
+
+    /// [`FootBlend::toes_on_faces_at`] with each support's face on its own body (support `i`'s
+    /// face a face of `targets[i]`, as [`FootBlend::of_faces`] makes them), with the same rule
+    /// for a station not made: no toe at the leg is off, any other miss holds. Each target is
+    /// left as it came in; the caller passes standing copies
+    /// ([`Brep::clone_standing_for_self`]), as [`FootBlend::toes_on_bodies`] classifies on.
+    ///
+    /// (not upstream, #24180 W20: a fillet weld round a branch tube on a main tube, two parts,
+    /// stops where its leg runs off its face, `solidcore_blend::blend::weld_bead::joint_stretches`.)
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FootBlend::toes_on_faces_at`].
+    pub fn toes_on_bodies_at(
+        &self,
+        k: &Kernel,
+        targets: [&mut Brep; 2],
+        legs: [f64; 2],
+        t: f64,
+    ) -> Result<bool> {
+        self.toes_at(k, Toes::Two(targets), legs, t)
+    }
+
+    /// [`FootBlend::toes_on_faces_at`] on `targets`, one body or two.
+    fn toes_at(&self, k: &Kernel, mut targets: Toes<'_>, legs: [f64; 2], t: f64) -> Result<bool> {
+        check_legs(legs)?;
+        // no toe at the leg is off; a station not made otherwise (a solve that does not
+        // converge from the root alone) is left to the build, as `toes_held` leaves it
+        let s = match self.try_station(k, t, legs, None)? {
+            Ok(s) => s,
+            Err(Miss::Foot {
+                kind: MissKind::NoToe,
+                ..
+            }) => return Ok(false),
+            Err(_) => return Ok(true),
+        };
+        for (i, side) in self.sides.iter().enumerate() {
+            let (Some(face), Some(&uv), Some(&foot), Some(target)) =
+                (side.face, s.uv.get(i), s.feet.get(i), targets.get(i))
+            else {
+                continue;
+            };
+            let domain = side.surface.natural_uv_domain_with_nurb(k)?;
+            let periods = periods_of(k, &side.surface, &domain)?;
+            if face_holds(k, target, face, wrapped(&domain, periods, uv))? {
+                continue;
+            }
+            let onward = self.onward(k, target, face, legs)?;
+            if !held_on_any(k, target, &onward, foot)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// [`FootBlend::toes_on_faces`] with each support's face on its own body (support `i`'s
