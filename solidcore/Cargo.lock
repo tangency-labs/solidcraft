@@ -538,6 +538,7 @@ version = "1.0.1"
 dependencies = [
  "cad-geom",
  "cad-refusals",
+ "cad-values",
  "rayon",
  "serde",
  "serde_json",

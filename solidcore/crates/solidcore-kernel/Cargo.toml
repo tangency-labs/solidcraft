@@ -18,6 +18,8 @@ profile = []
 [dependencies]
 # The plain data of a failure (its kinds and responses), shared with the crates above the kernel.
 solidcore-failure = { version = "0.1.0", path = "../solidcore-failure" }
+# The plain values (`Vec3`) the open maths crates and applications name; the kernel converts to them.
+cad-values = { version = "0.1.0", path = "../cad-values" }
 # Placement maths on plain numbers (affine maps, points), shared with applications that run no kernel.
 cad-geom = { version = "0.1.0", path = "../cad-geom" }
 # The B-spline basis it shares with the applications (no kernel of its own: plain knots and numbers).
