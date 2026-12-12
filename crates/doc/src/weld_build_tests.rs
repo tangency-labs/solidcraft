@@ -231,6 +231,39 @@ fn a_fillet_between_two_parts_builds_from_its_record() {
     same_moved(&build(false), &build(true), "fillet");
 }
 
+/// #29974: the default cap height of 1 mm is the weld's, not the designer's, and a T joint's
+/// bead stands no higher: the issue's a2 fillet on a 100 × 100 × 10 base with a 100 × 10 × 50
+/// web standing on it builds, the cap taken down to the largest height the joint allows and a
+/// notice naming it. A cap height given as `h` is the designer's: `h` under what fits builds
+/// unchanged, and no note takes one down.
+#[test]
+fn a_fillet_default_cap_takes_down_to_what_the_joint_lets_the_bead_stand() {
+    let base = block([-50.0, -50.0, 0.0], [50.0, 50.0, 10.0]);
+    let web = block([-50.0, 45.0, 10.0], [50.0, 55.0, 60.0]);
+    let (t, b) = ([50.0, 45.0, 30.0], [50.0, 30.0, 10.0]);
+    let line = vec![face("web", face_at(&web, [0.0, -1.0, 0.0], t), t), face("base", face_at(&base, UP, b), b)];
+    let cap = |s: &WeldSettings| {
+        let got = build_weld(s, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"));
+        got.notices
+            .iter()
+            .filter_map(|n| match n {
+                WeldNotice::CapHeight { wanted, got } => Some((*wanted, *got)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let no_h = saved("fillet", &[("a", 2.0)], vec![("line", line.clone())], |_| {});
+    let notes = cap(&no_h);
+    assert_eq!(notes.len(), 1, "the default cap notes its taking down: {notes:?}");
+    assert_eq!(notes[0], (1.0, notes[0].1), "the default is the 1 mm of the panel");
+    assert!(notes[0].1 > 0.0 && notes[0].1 < 1.0, "the cap stands at or under the joint's fit: {:?}", notes[0].1);
+    let given = saved("fillet", &[("a", 2.0), ("h", 0.5)], vec![("line", line.clone())], |_| {});
+    assert!(cap(&given).is_empty(), "a cap height given as h builds as given: {:?}", cap(&given));
+    let flat = saved("fillet", &[("a", 2.0)], vec![("line", line)], |s| s.face = "flat".into());
+    assert_eq!(built(&flat, &[("web", &web), ("base", &base)]).len(), 1, "a flat cap always builds");
+    assert!(cap(&flat).is_empty(), "a flat cap takes no note");
+}
+
 /// T264: a 20 × 6 tab through a slot 0.3 wider all round, 3 mm out on top, its four sides and the
 /// plate's top picked: one fillet across the clearance round the tab, its corners wrapped (the
 /// legs-2.5 triangle along 52 mm and turned a quarter round each corner, 178.862 mm³).
