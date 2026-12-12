@@ -2891,13 +2891,14 @@ fn parting_draft_dialog_planes_and_kept_faces() {
     // block's own frame it would lie on the block's bottom
     let middle = json!({"origin": [0, 0, 0], "normal": [0, 0, 1]});
     assert!(!crate::dialogs::parting_draft_flat_back_kept(&h.app, &cache, &d.inputs, Some(&middle), None));
-    // a placement moved again (without capturing it) works the answer out again: the block moved
-    // 10 further down now lies on the plane through its old middle
-    h.app.run("occurrence.move", json!({"occurrence": part["occurrence"], "translate": [0, 0, -10], "capture": false})).unwrap();
-    h.app.run("occurrence.move", json!({"occurrence": part["occurrence"], "translate": [0, 0, -10], "capture": false})).unwrap();
-    let low = json!({"origin": [0, 0, -30], "normal": [0, 0, 1]});
-    let first = crate::dialogs::parting_draft_flat_back_kept(&h.app, &cache, &d.inputs, Some(&low), None);
-    assert_eq!(first, crate::dialogs::parting_draft_flat_back(&h.app, &d.inputs, Some(&low), None), "the kept answer is the answer");
+    // A placement move without capturing it works the answer out again, with the same picks and
+    // saved plane: once one move is pending, a second (which leaves the count of pending moves
+    // as it was) carries the block's bottom off the plane at z = 0.
+    h.app.run("occurrence.move", json!({"occurrence": part["occurrence"], "translate": [0, 0, 10], "capture": false})).unwrap();
+    let floor = json!({"origin": [0, 0, 0], "normal": [0, 0, 1]});
+    assert!(crate::dialogs::parting_draft_flat_back_kept(&h.app, &cache, &d.inputs, Some(&floor), None), "the bottom lies on z = 0");
+    h.app.run("occurrence.move", json!({"occurrence": part["occurrence"], "translate": [0, 0, 5], "capture": false})).unwrap();
+    assert!(!crate::dialogs::parting_draft_flat_back_kept(&h.app, &cache, &d.inputs, Some(&floor), None), "moved off it");
 }
 
 /// The Offset Face dialog sends the body clicked where two bodies touch flush, so that body moves.
