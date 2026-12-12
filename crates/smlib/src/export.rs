@@ -363,11 +363,22 @@ fn surfaces(flat: View, n_faces: usize) -> Res<Vec<(b::Surface, Option<b::Surfac
             *c += 1;
         }
         let surface = match kind {
-            SURFACE_PLANE => b::Surface::Plane {
-                origin: v3(flat.f(FACE_PLANE_ORIGIN), i, "plane")?,
-                u_axis: v3(flat.f(FACE_PLANE_REF_DIRECTION), i, "plane")?,
-                v_axis: v3(flat.f(FACE_PLANE_Y_AXIS), i, "plane")?,
-            },
+            SURFACE_PLANE => {
+                let origin = v3(flat.f(FACE_PLANE_ORIGIN), i, "plane")?;
+                let u_axis = v3(flat.f(FACE_PLANE_REF_DIRECTION), i, "plane")?;
+                let v_axis = v3(flat.f(FACE_PLANE_Y_AXIS), i, "plane")?;
+                let normal = v3(flat.f(FACE_PLANE_AXIS), i, "plane")?;
+                let derived_v_axis = cross(normal, u_axis);
+                // A coordinate-aligned normal can carry roundoff in its zero components.
+                // In that frame the old cross product can leave second-order terms at zero.
+                let axis_aligned = normal.iter().all(|n| n.abs() == 1.0 || n.abs() <= f64::EPSILON);
+                let use_derived = v_axis
+                    .into_iter()
+                    .zip(derived_v_axis)
+                    .all(|(stored, derived)| stored == derived || (axis_aligned && stored == 0.0 && derived.abs() <= f64::EPSILON * f64::EPSILON));
+                let v_axis = if use_derived { derived_v_axis } else { v_axis };
+                b::Surface::Plane { origin, u_axis, v_axis }
+            }
             SURFACE_CYLINDER => b::Surface::Cylinder {
                 frame: frame(
                     v3(flat.f(FACE_CYLINDER_ORIGIN), i, "cylinder")?,

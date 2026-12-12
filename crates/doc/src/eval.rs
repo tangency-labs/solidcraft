@@ -3806,6 +3806,7 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
             | FeatureKind::SurfaceExtrude { .. }
             | FeatureKind::SurfaceRevolve { .. }
             | FeatureKind::SurfaceSweep { .. }
+            | FeatureKind::SurfaceRuled { .. }
     ) {
         // These paths can save SMLib bodies without a kernel result-family tag.
         "smlib-plane-record-21927".hash(&mut h);
