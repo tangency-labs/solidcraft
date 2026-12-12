@@ -174,6 +174,7 @@ fn place_one(s: &mut Session, staged: &mut Drawing, view: u64, measure: Measure)
         decimals: None,
         override_text: None,
         text_height: None,
+        length_format: None,
         tolerance: None,
         choose_diameter: false,
         fit_sheet,

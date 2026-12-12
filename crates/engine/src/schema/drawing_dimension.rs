@@ -599,6 +599,16 @@ pub struct AddParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub text_height: Option<f64>,
+    /// How it writes its length, `decimal` (with its own `decimals`) or `fractional_inch` (where the
+    /// drawing's unit is the inch); the drawing's when not given.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub length_format: Option<String>,
+    /// For `fractional_inch`: 2, 4, 8, 16, 32 or 64, the fraction its length is rounded to (16 when
+    /// not given, or the drawing's when the drawing is fractional too).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u8")]
+    pub fraction_denominator: Option<u8>,
     /// Shown instead of the number, which is still worked out.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
@@ -666,6 +676,15 @@ pub struct DimensionSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub text_height: Option<Option<f64>>,
+    /// How it writes its length, `decimal` or `fractional_inch`, or `null` to write it as the
+    /// drawing does again.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub length_format: Option<Option<String>>,
+    /// For `fractional_inch`: 2, 4, 8, 16, 32 or 64. Given alone, it changes the fraction of a
+    /// dimension that is written as fractional inches.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u8")]
+    pub fraction_denominator: Option<u8>,
     /// Tolerance or ISO 286 fit code (`{plus, minus}`, `{upper, lower}`, or `{fit: "H7"}`), or
     /// `null` to remove it.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]

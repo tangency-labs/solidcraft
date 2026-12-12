@@ -41,6 +41,7 @@ pub mod ray_frame;
 pub mod retained_triangle;
 pub mod rigid;
 pub mod ring;
+pub mod rolling_circle;
 pub mod run;
 pub mod simplify;
 pub mod sketch;
