@@ -22591,6 +22591,173 @@ fn mirror_symmetric_web_corner_patches_stay_symmetric() {
     }
 }
 
+/// #31043: rounding a shallow concave (valley) crease must succeed for every radius
+/// above the `RoundTooSmall` limit (`s = r * (sec(a/2) - 1) > 1e-5`), not fail inside
+/// `stitch_fillet_faces` when the triangular end-cap altitude falls inside either
+/// `remove_laminar_slivers` (`s <= zone_tol3d(tol / 2)`) or `split_edges_with_vertices`
+/// (`s <= vertex_tol + edge_tol`).
+#[test]
+fn issue_31043_shallow_valley_crease_round_across_sliver_and_split_band() {
+    use solidcore_ops::blend::{blend_ordered, BlendOptions};
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+
+    let make_prism = |pts: &[[f64; 2]], corner: [f64; 2], depth: f64| {
+        let n = pts.len();
+        let profile: Vec<Curve> = (0..n)
+            .map(|i| {
+                let (p0, p1) = (pts[i], pts[(i + 1) % n]);
+                Curve::Line {
+                    start: [p0[0], p0[1], 0.0],
+                    end: [p1[0], p1[1], 0.0],
+                }
+            })
+            .collect();
+        let body = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            depth,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let order = body.own_order();
+        let samples = body.edge_samples(&order, &[0.0, 1.0]).unwrap();
+        let edge = samples
+            .iter()
+            .position(|p| {
+                p.len() == 2
+                    && p.iter()
+                        .all(|q| (q[0] - corner[0]).hypot(q[1] - corner[1]) < 1e-9)
+            })
+            .unwrap();
+        (body, order, edge)
+    };
+
+    let check_round =
+        |label: &str, pts: &[[f64; 2]], corner: [f64; 2], depth: f64, r: f64, a: f64, sign: f64| {
+            let (body, order, edge) = make_prism(pts, corner, depth);
+            let before = body.volume(1e-12).unwrap();
+            blend_ordered(
+                &body,
+                &order,
+                Blend::Round,
+                &[edge],
+                &[r],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("{label} r={r} failed: {e:?}"));
+            let chk = body.check(CheckLevel::All).unwrap();
+            assert!(chk.is_valid(), "{label} r={r} invalid: {chk}");
+            let dv = body.volume(1e-12).unwrap() - before;
+            // Exact volume change of a circular fillet of radius r along a crease of
+            // turn angle a and height depth: sign * depth * r^2 * (tan(a/2) - a/2).
+            let expected = sign * depth * r * r * ((a / 2.0).tan() - a / 2.0);
+            assert!(
+                (dv - expected).abs() <= expected.abs() * 1e-3 + 1e-9,
+                "{label} r={r}: dv={dv:+.6e} vs expected={expected:+.6e}",
+            );
+        };
+
+    let a_issue = (2.0_f64 / 9.1).atan() - (2.0_f64 / 9.9).atan();
+    let valley = [
+        [0.0, 10.0],
+        [9.1, 8.0],
+        [19.0, 6.0],
+        [19.0, 0.0],
+        [0.0, 0.0],
+    ];
+    let ridge = [
+        [0.0, 10.0],
+        [9.9, 8.0],
+        [19.0, 6.0],
+        [19.0, 0.0],
+        [0.0, 0.0],
+    ];
+
+    for all_on in [true, false] {
+        if all_on {
+            solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names())
+                .unwrap();
+        } else {
+            solidcore_ops::session::set_thread_fixes(std::iter::empty::<&str>()).unwrap();
+        }
+        let tag = if all_on { "all-fixes" } else { "no-fixes" };
+
+        // Below the geometric sagitta cutoff (s < 1e-5) must still refuse as too small.
+        let (body, order, edge) = make_prism(&valley, [9.1, 8.0], 2.6);
+        let small = blend_ordered(
+            &body,
+            &order,
+            Blend::Round,
+            &[edge],
+            &[0.25],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        );
+        assert!(
+            matches!(small, Err(Error::RoundTooSmall { .. })),
+            "{tag} r=0.25: expected RoundTooSmall, got {small:?}",
+        );
+
+        // Issue #31043: every radius above the limit through 3.0 builds cleanly.
+        for r in [0.28, 0.5, 1.0, 2.0, 2.2, 2.3, 3.0] {
+            check_round(
+                &format!("{tag} 0.974deg valley"),
+                &valley,
+                [9.1, 8.0],
+                2.6,
+                r,
+                a_issue,
+                1.0,
+            );
+        }
+
+        // Control: convex ridge of the same 0.974deg turn angle removes the same volume.
+        for r in [0.5, 2.0] {
+            check_round(
+                &format!("{tag} 0.974deg ridge"),
+                &ridge,
+                [9.9, 8.0],
+                2.6,
+                r,
+                a_issue,
+                -1.0,
+            );
+        }
+
+        // General shallow valleys across the full sliver-deletion and edge-split sagitta band.
+        for deg in [0.6_f64, 1.5, 3.0] {
+            let ang = deg.to_radians();
+            let dip = 10.0 * (ang / 2.0).tan();
+            let pts = [
+                [0.0, 10.0],
+                [10.0, 10.0 - dip],
+                [20.0, 10.0],
+                [20.0, 0.0],
+                [0.0, 0.0],
+            ];
+            let reach = 1.0 / (ang / 2.0).cos() - 1.0;
+            for s in [1.05e-5, 2.0e-5, 3.0e-5, 4.0e-5, 6.0e-5] {
+                let r = s / reach;
+                check_round(
+                    &format!("{tag} {deg}deg s={s:.1e}"),
+                    &pts,
+                    [10.0, 10.0 - dip],
+                    5.0,
+                    r,
+                    ang,
+                    1.0,
+                );
+            }
+        }
+    }
+    all_fixes();
+}
+
 /// Exact volume of `box(lx, ly, lz) - sphere(corner, r)` rounded along an edge of length
 /// `edge_len` meeting `corner` with the same radius `r`.
 ///
