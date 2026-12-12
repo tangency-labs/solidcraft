@@ -278,16 +278,24 @@ pub fn plan_for(release: &Release, setup: &Setup<'_>, designs: Vec<NewerDesign>)
                     vec!["sudo snap refresh --unhold solidcraft".into(), "sudo snap refresh solidcraft".into()]
                 },
             },
-            InstallKind::Snap { store: false } | InstallKind::Deb | InstallKind::Rpm => {
+            InstallKind::Snap { store: false } | InstallKind::Deb { .. } | InstallKind::Rpm => {
                 let name = file.clone().unwrap_or_else(|| super::asset_name(setup.kind, setup.arch, &version).unwrap_or_default());
                 let command = match setup.kind {
-                    InstallKind::Deb if older => format!("sudo apt install --allow-downgrades ./{name}"),
-                    InstallKind::Deb => format!("sudo apt install ./{name}"),
+                    InstallKind::Deb { .. } if older => format!("sudo apt install --allow-downgrades ./{name}"),
+                    InstallKind::Deb { .. } => format!("sudo apt install ./{name}"),
                     InstallKind::Rpm if older => format!("sudo dnf downgrade ./{name}"),
                     InstallKind::Rpm => format!("sudo dnf install ./{name}"),
                     _ => format!("sudo snap install --dangerous ./{name}"),
                 };
-                How::Commands { file: Some(name), download: download.clone().or_else(|| Some(release.page.clone())), commands: vec![command] }
+                // From SolidCraft's apt repository, `apt upgrade` would put the latest back over an
+                // older release: hold it there, as the Flatpak is masked, and release the hold to
+                // go forward again.
+                let commands = match setup.kind {
+                    InstallKind::Deb { repo: true } if older => vec![command, "sudo apt-mark hold solidcraft".into()],
+                    InstallKind::Deb { repo: true } => vec!["sudo apt-mark unhold solidcraft".into(), command],
+                    _ => vec![command],
+                };
+                How::Commands { file: Some(name), download: download.clone().or_else(|| Some(release.page.clone())), commands }
             }
             _ => match (setup.method, asset) {
                 (Some(method), Some(asset)) => How::Install {

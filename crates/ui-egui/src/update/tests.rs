@@ -1995,7 +1995,12 @@ fn each_installation_gets_its_own_way_to_switch() {
         versions::How::Commands { commands, .. } => commands,
         other => panic!("{other:?}"),
     };
-    assert_eq!(command(&InstallKind::Deb, &older), ["sudo apt install --allow-downgrades ./solidcraft-linux-x86_64.deb"]);
+    assert_eq!(command(&InstallKind::Deb { repo: false }, &older), ["sudo apt install --allow-downgrades ./solidcraft-linux-x86_64.deb"]);
+    assert_eq!(
+        command(&InstallKind::Deb { repo: true }, &older),
+        ["sudo apt install --allow-downgrades ./solidcraft-linux-x86_64.deb", "sudo apt-mark hold solidcraft"],
+        "from the apt repository, an older release is held"
+    );
     assert_eq!(command(&InstallKind::Rpm, &older), ["sudo dnf downgrade ./solidcraft-linux-x86_64.rpm"]);
     assert_eq!(command(&InstallKind::Snap { store: true }, &older), ["sudo snap revert solidcraft", "sudo snap refresh --hold solidcraft"]);
     assert_eq!(command(&InstallKind::Snap { store: false }, &older), ["sudo snap install --dangerous ./solidcraft-linux-x86_64.snap"]);
@@ -2005,7 +2010,7 @@ fn each_installation_gets_its_own_way_to_switch() {
     );
     let mut newest = older.clone();
     newest.tag = "v0.60.2".into();
-    let mut newer_setup = setup(&InstallKind::Deb, None);
+    let mut newer_setup = setup(&InstallKind::Deb { repo: false }, None);
     newer_setup.current = "0.59.0";
     let plan = versions::plan_for(&newest, &newer_setup, vec![versions::NewerDesign { path: "x".into(), format: 1, reads_up_to: 0 }]);
     assert!(plan.latest && plan.direction == "newer" && plan.designs.is_empty(), "a newer release reads every design");
