@@ -3273,8 +3273,8 @@ fn docked_card<'a>(
     if !vp.is_finite() || !vp.is_positive() {
         return None;
     }
-    let placement = crate::shell::editor_space(app, vp);
-    let side = crate::frame::Side::Right;
+    let side = crate::shell::dialog_side(app);
+    let placement = crate::shell::dialog_placement(app, vp, side);
     let docked = egui::pos2(side.anchor_x(placement), crate::shell::panel_top(app, placement, placement.bottom(), side));
     let drag_key = format!("sc_plugin_dialog_{:x}", window_id.value());
     let moved = crate::frame::dock_offset_of(ctx, &drag_key, window_id.value());
@@ -3283,7 +3283,7 @@ fn docked_card<'a>(
     let t = solidcraft_theme::Tokens::get();
     let grow_key = window_id.with("label_grow");
     let label_grow = ctx.data(|d| d.get_temp::<f32>(grow_key)).unwrap_or(0.0).min((vp.width() - t.space_24 - t.form_card_width).max(0.0));
-    let max_width = (docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
+    let max_width = crate::shell::dialog_max_width(side, docked.x, drag_bounds);
     let panel = ui_kit::Panel::new(title, window_id, anchor, drag_bounds, side, ui_kit::Panel::feature_frame(ctx, app.ui.layout, side))
         .width((t.form_card_width + label_grow).min(max_width))
         .grow_label(grow_key);

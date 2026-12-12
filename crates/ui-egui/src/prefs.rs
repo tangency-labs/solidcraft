@@ -889,6 +889,27 @@ pub enum HistorySketches {
     UnderFeature,
 }
 
+/// Which side of the viewport command dialogs open on (Preferences › Layout & Panels › Dialogs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DialogSide {
+    /// Right edge of the viewport (the default). Also what a value this version doesn't know
+    /// reads as (`lenient`).
+    #[default]
+    Right,
+    /// Left edge of the free workspace, beside the Browser and History panels.
+    Left,
+}
+
+impl DialogSide {
+    pub const fn frame_side(self) -> crate::frame::Side {
+        match self {
+            Self::Right => crate::frame::Side::Right,
+            Self::Left => crate::frame::Side::Left,
+        }
+    }
+}
+
 /// How unsuppressing an upstream feature in the 2D Timeline affects downstream dependents.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -8391,6 +8412,7 @@ mod tests {
             ("design_reuse_views", json!(false), PAGE_LAYOUT),
             ("design_reopen_views", json!(true), PAGE_LAYOUT),
             ("dialog_buttons", json!("top"), PAGE_LAYOUT),
+            ("dialog_side", json!("left"), PAGE_LAYOUT),
             ("toast_place", json!("centre"), PAGE_LAYOUT),
             ("operations_panel", json!(false), PAGE_LAYOUT),
             ("file_operations_wait", json!(true), PAGE_LAYOUT),
@@ -13177,6 +13199,34 @@ mod tests {
         assert_eq!(h.app.preferences.dialog_buttons, DialogButtons::Bottom);
         h.call("ui.prefs", json!({"button": "cancel"}));
         assert_eq!(h.app.preferences.dialog_buttons, DialogButtons::Top);
+    }
+
+    #[test]
+    fn dialog_side_defaults_right_and_follows_preferences_transactions() {
+        let old: Prefs = serde_json::from_value(json!({"ribbon_labels": false})).unwrap();
+        assert_eq!(old.dialog_side, DialogSide::Right, "settings from before keep dialogs on the right");
+        assert_eq!(lenient(&json!({"dialog_side": "middle"})).dialog_side, DialogSide::Right);
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        super::reveal_preference(&mut h, "prefs:dialog_side:left");
+        h.step(&json!({"click": {"handle": "prefs:dialog_side:left"}})).unwrap();
+        assert_eq!(h.app.preferences.dialog_side, DialogSide::Left);
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert_eq!(h.app.preferences.dialog_side, DialogSide::Right);
+
+        let reply = h.call("ui.prefs", json!({"dialog_side": "left"}));
+        assert_eq!(reply["result"]["dialog_side"], "left");
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&h.app.prefs());
+        assert_eq!(restored.preferences.dialog_side, DialogSide::Left);
+        let before = h.app.preferences.clone();
+        assert!(control(&mut h.app, &json!({"dialog_side": "middle"})).is_err());
+        assert_eq!(h.app.preferences, before, "an unknown value changes nothing");
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        h.call("ui.prefs", json!({"button": "defaults"}));
+        assert_eq!(h.app.preferences.dialog_side, DialogSide::Right);
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert_eq!(h.app.preferences.dialog_side, DialogSide::Left);
     }
 
     /// CATIA's preset (#14589): the middle button alone pans, middle + left or right turns the

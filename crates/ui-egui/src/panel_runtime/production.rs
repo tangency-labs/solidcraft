@@ -209,6 +209,7 @@ impl Product {
             Self::RenderBrowser | Self::RenderLibrary if placement.render_browser_side == "right" => Zone::Right,
             Self::RenderShots | Self::Timeline2d => Zone::Bottom,
             Self::RenderInspector if placement.render_inspector_side != "left" => Zone::Right,
+            Self::SketchOptions if placement.dialog_side == crate::prefs::DialogSide::Left => Zone::Left,
             Self::SketchOptions | Self::Bom => Zone::Right,
             Self::DrawingInspector if placement.drawing_panel_side != "left" => Zone::Right,
             _ => Zone::Left,
@@ -506,6 +507,8 @@ struct ProductionSnapshot {
     document: DocumentId,
     sketch_owner: Option<(DocumentId, u64)>,
     sketch_placement_attempt: Option<(u64, LogicalRect, u64)>,
+    sketch_dialog_side: Option<crate::prefs::DialogSide>,
+    sketch_side_attempt: Option<(u64, LogicalRect, crate::prefs::DialogSide)>,
     /// Canvas or Decal has shown the Sketch panel since it started in a sketch: the panel opens
     /// and comes to the front once per run, so the tool's frame mode is in view (#18405).
     image_tool_shown: bool,
@@ -539,6 +542,8 @@ impl ProductionState {
             visible: Product::all_map(|product| product.visible(app)),
             sketch_owner: None,
             sketch_placement_attempt: None,
+            sketch_dialog_side: None,
+            sketch_side_attempt: None,
             image_tool_shown: false,
             bom_focus_attempt: None,
             visibility: Default::default(),
@@ -668,6 +673,7 @@ pub(crate) fn refresh_production(app: &crate::SolveApp) -> PanelResult<()> {
     let document = DocumentId::new(app.session.document_id.clone())?;
     if snapshot.document != document {
         snapshot.sketch_placement_attempt = None;
+        snapshot.sketch_side_attempt = None;
         snapshot.bom_focus_attempt = None;
         for panel in &mut snapshot.panels {
             panel.extent = None;
@@ -1190,6 +1196,83 @@ fn open_bom(integration: &AppPanelRuntime, layout: &Layout, instance: InstanceId
 /// The owner key the panel opens once for while Assemble mode runs (no sketch has this id).
 const ASSEMBLE_OWNER: u64 = u64::MAX;
 
+fn target_sketch_options_zone(side: crate::prefs::DialogSide) -> Zone {
+    match side {
+        crate::prefs::DialogSide::Right => Zone::Right,
+        crate::prefs::DialogSide::Left => Zone::Left,
+    }
+}
+
+fn sketch_options_on_side(layout: &Layout, target_zone: Zone) -> PanelResult<bool> {
+    let instance = InstanceId::new(Product::SketchOptions.id())?;
+    let Ok(section) = layout.containing(&instance) else {
+        return Ok(false);
+    };
+    if section.location.zone() != target_zone {
+        return Ok(false);
+    }
+    if target_zone == Zone::Left
+        && let Ok(browser) = layout.containing(&InstanceId::new(Product::Browser.id())?)
+        && browser.location.zone() == Zone::Left
+    {
+        let (Some(sketch_col), Some(browser_col)) = (&section.column, &browser.column) else {
+            return Ok(false);
+        };
+        let mut left_cols = layout.columns.iter().filter(|col| col.zone == Zone::Left).map(|col| &col.id);
+        let Some(_) = left_cols.position(|col| col == browser_col) else {
+            return Ok(false);
+        };
+        return Ok(left_cols.next().is_some_and(|col| col == sketch_col));
+    }
+    Ok(true)
+}
+
+fn sketch_options_destination(integration: &super::AppPanelRuntime, layout: &Layout, target_zone: Zone) -> PanelResult<Destination> {
+    let kind = PanelKind::new(Product::SketchOptions.kind())?;
+    let spec = integration.runtime().layout().registry().get(&kind)?;
+    let reservations = integration.placement_reservations()?;
+    let section = next_section_id_with_reservations(layout, &reservations.sections)?;
+    if target_zone == Zone::Left {
+        if let Some(browser) =
+            layout.containing(&InstanceId::new(Product::Browser.id())?).ok().filter(|section| section.location.zone() == Zone::Left)
+        {
+            return Ok(Destination::Relative {
+                section: browser.id.clone(),
+                placement: RelativePlacement::AfterColumn,
+                new_section: section,
+                new_column: Some(next_column_id_with_reservations(layout, &reservations.columns)?),
+                size: spec.default_size,
+            });
+        }
+        return Ok(Destination::NewSection {
+            section,
+            index: layout.sections.len(),
+            location: SectionLocation::Dock { zone: Zone::Left },
+            size: spec.default_size,
+        });
+    }
+    let anchor = layout.sections.iter().find(|anchor| {
+        anchor.location.zone() == Zone::Right
+            && anchor.size.width >= spec.min_size.width
+            && !anchor.tabs.iter().any(|id| id.0 == Product::Assistant.id())
+    });
+    Ok(match anchor {
+        Some(anchor) => Destination::Relative {
+            section: anchor.id.clone(),
+            placement: RelativePlacement::Below,
+            new_section: section,
+            new_column: None,
+            size: spec.default_size,
+        },
+        None => Destination::NewSection {
+            section,
+            index: layout.sections.len(),
+            location: SectionLocation::Dock { zone: Zone::Right },
+            size: spec.default_size,
+        },
+    })
+}
+
 fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
     if !crate::plugin_workspaces::builtin_available(app, Product::SketchOptions.id()) {
         return Ok(());
@@ -1208,9 +1291,16 @@ fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
     if !product.available(app) {
         return Ok(());
     }
+    let dialog_side = app.preferences.dialog_side;
+    let target_zone = target_sketch_options_zone(dialog_side);
     let layout = integration.runtime().layout().layout();
     let instance = InstanceId::new(product.id())?;
     let existing = layout.instance(&instance).ok();
+    let on_target_side = sketch_options_on_side(layout, target_zone)?;
+    if existing.is_some_and(|panel| panel.requested_open) && on_target_side {
+        snapshot.sketch_dialog_side = Some(dialog_side);
+        snapshot.sketch_side_attempt = None;
+    }
     // Canvas or Decal started in the sketch: open the panel and bring it to the front once, so the
     // tool's frame mode is in view even when the panel was closed, folded or behind another tab.
     let image_tool = crate::sketch_palette::image_tool(app);
@@ -1220,12 +1310,18 @@ fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
         && let Some(panel) = existing
     {
         snapshot.image_tool_shown = true;
-        let in_front = panel.requested_open && layout.containing(&instance).is_ok_and(|section| !section.collapsed && section.active == instance);
+        let in_front = panel.requested_open
+            && layout.containing(&instance).is_ok_and(|section| !section.collapsed && section.active == instance)
+            && on_target_side;
         if !in_front {
+            let destination = (!on_target_side).then(|| sketch_options_destination(integration, layout, target_zone)).transpose()?;
             let mutation = if panel.requested_open {
-                Mutation::Focus { instance }
+                match destination {
+                    Some(destination) => Mutation::Move { instance, destination },
+                    None => Mutation::Focus { instance },
+                }
             } else {
-                Mutation::Open { kind: panel.kind.clone(), instance, destination: None }
+                Mutation::Open { kind: panel.kind.clone(), instance, destination }
             };
             let revision = integration.runtime().layout().inspect().revision;
             drop(snapshot);
@@ -1237,6 +1333,24 @@ fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
         }
     }
     if existing.is_some_and(|panel| panel.requested_open) {
+        if snapshot.sketch_dialog_side != Some(dialog_side) && !on_target_side {
+            let revision = integration.runtime().layout().inspect().revision;
+            let attempt = app.universal_panel_frame().map(|frame| (revision, frame.layout.capacity, dialog_side));
+            if attempt.is_none() || snapshot.sketch_side_attempt == attempt {
+                return Ok(());
+            }
+            snapshot.sketch_side_attempt = attempt;
+            drop(snapshot);
+            let destination = sketch_options_destination(integration, layout, target_zone)?;
+            return match app.dispatch_panel_layout(LayoutAction::Apply {
+                expected_revision: Some(revision),
+                mutations: vec![Mutation::Move { instance, destination }],
+            }) {
+                Ok(_) => Ok(()),
+                Err(reason) if reason.rule == Rule::NoSpace => Ok(()),
+                Err(reason) => Err(reason),
+            };
+        }
         snapshot.sketch_owner = Some(owner);
         snapshot.sketch_placement_attempt = None;
         return Ok(());
@@ -1250,34 +1364,13 @@ fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
         return Ok(());
     }
     snapshot.sketch_placement_attempt = attempt;
+    let needs_reposition = existing.is_none_or(|panel| {
+        panel.memory.location.zone() != target_zone || (snapshot.sketch_dialog_side != Some(dialog_side) && target_zone == Zone::Left)
+    });
     drop(snapshot);
 
     let kind = PanelKind::new(product.kind())?;
-    let destination = if existing.is_none() {
-        // Old presets lack the Sketch panel. Preserve their existing section identities and placements.
-        let zone = Zone::Right;
-        let spec = integration.runtime().layout().registry().get(&kind)?;
-        let section = next_section_id_with_reservations(layout, &integration.preference_identity_reservations()?)?;
-        let anchor = layout.sections.iter().find(|anchor| {
-            anchor.location.zone() == zone
-                && anchor.size.width >= spec.min_size.width
-                && !anchor.tabs.iter().any(|id| id.0 == Product::Assistant.id())
-        });
-        Some(match anchor {
-            Some(anchor) => Destination::Relative {
-                section: anchor.id.clone(),
-                placement: RelativePlacement::Below,
-                new_section: section,
-                new_column: None,
-                size: spec.default_size,
-            },
-            None => {
-                Destination::NewSection { section, index: layout.sections.len(), location: SectionLocation::Dock { zone }, size: spec.default_size }
-            }
-        })
-    } else {
-        None
-    };
+    let destination = needs_reposition.then(|| sketch_options_destination(integration, layout, target_zone)).transpose()?;
     match app.dispatch_panel_layout(LayoutAction::Apply {
         expected_revision: Some(revision),
         mutations: vec![Mutation::Open { kind, instance, destination }],

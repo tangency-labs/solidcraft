@@ -63,6 +63,9 @@ macro_rules! layout_preferences {
             design_views_as_tabs: bool = false, PAGE_LAYOUT;
             /// Where a dialog's OK and Cancel sit: under its inputs (the default) or in its title row (#6708).
             dialog_buttons: crate::ui_kit::DialogButtons = Default::default(), PAGE_LAYOUT;
+            /// Which side of the viewport command dialogs open on: right (the default) or left,
+            /// beside the Browser and History panels.
+            dialog_side: DialogSide = DialogSide::default(), PAGE_LAYOUT;
             /// Drawing properties use the same left/right, resizable panel pattern as Assistant.
             drawing_panel_side: String = "right".into(), PAGE_LAYOUT;
             drawing_panel_width: f32 = 320.0, PAGE_LAYOUT, accept(240.0..=560.0);
