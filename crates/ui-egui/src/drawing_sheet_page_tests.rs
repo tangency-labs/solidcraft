@@ -3770,6 +3770,75 @@ fn a_sheets_lines_are_tessellated_once_until_it_moves() {
     assert_eq!(kept, stroked, "the kept meshes are what stroking the marks paints");
 }
 
+/// What a sheet drag moves is tessellated once, on the drag's first frame: the frames after it
+/// paint the same meshes moved as far as the drag has gone, which is what stroking its marks there
+/// paints, and nothing of what stays put (#30731).
+#[test]
+fn a_dragged_objects_lines_are_tessellated_once_and_moved() {
+    let ring = |x: f64| Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 30.0, 0.0), Vec2::new(x + 30.0, 20.0), Vec2::new(x, 20.0)]);
+    let stroke = |x: f64| Item::Stroke { path: ring(x).segs.clone(), closed: true, width_mm: 0.5, pattern: None };
+    let scene = Scene {
+        size_mm: Vec2::new(100.0, 100.0),
+        groups: vec![
+            Group { object: 1, kind: ObjectKind::View, items: vec![stroke(0.0)] },
+            Group {
+                object: 2,
+                kind: ObjectKind::PartsList,
+                items: vec![stroke(40.0), Item::Fill { region: Region2 { outer: ring(40.0), holes: vec![] } }],
+            },
+        ],
+        fonts: Vec::new(),
+        clips: Vec::new(),
+    };
+    let marks = Marks::of(&scene, 7, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::ZERO, target: Vec2::ZERO, scale: 10.0 };
+    // The drag has gone 5 mm right: the sheet is shown from 5 mm further left, 50 points on screen.
+    let moved = OnScreen { target: Vec2::new(-5.0, 0.0), ..at };
+    let run = |paint: &dyn Fn(&egui::Painter)| frame_on(&ctx, egui::RawInput::default(), |ui| paint(ui.painter())).shapes;
+    let drag = |at: &OnScreen| run(&|painter| marks.paint_dragged(painter, at, visible, 1.0, &pictures, &[], &[2], &[], Color32::RED));
+    let vertices = |shapes: &[egui::epaint::ClippedShape]| -> Vec<[f32; 2]> {
+        let meshes = shapes.iter().filter_map(|clipped| if let egui::Shape::Mesh(mesh) = &clipped.shape { Some(mesh.clone()) } else { None });
+        meshes.flat_map(|mesh| mesh.vertices.iter().map(|v| [v.pos.x, v.pos.y]).collect::<Vec<_>>()).collect()
+    };
+    let first = vertices(&drag(&at));
+    assert!(!first.is_empty(), "the dragged marks are painted as meshes");
+    assert!(first.iter().all(|[x, _]| *x > 390.0), "only the parts list's marks, from x 40 mm: {first:?}");
+    let kept = marks.dragged.lock().unwrap().as_ref().map(|ink| {
+        ink.meshes
+            .iter()
+            .filter_map(|mesh| if let egui::Shape::Mesh(mesh) = mesh { Some(std::sync::Arc::as_ptr(mesh)) } else { None })
+            .collect::<Vec<_>>()
+    });
+    let second = vertices(&drag(&moved));
+    let still_kept = marks.dragged.lock().unwrap().as_ref().map(|ink| {
+        ink.meshes
+            .iter()
+            .filter_map(|mesh| if let egui::Shape::Mesh(mesh) = mesh { Some(std::sync::Arc::as_ptr(mesh)) } else { None })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(kept, still_kept, "the second frame moves the kept meshes, not new ones");
+    assert_eq!(first.len(), second.len());
+    assert!(first.iter().zip(&second).all(|(a, b)| (b[0] - a[0] - 50.0).abs() < 1e-3 && (b[1] - a[1]).abs() < 1e-3), "moved 50 points right");
+    // Stroked where the drag has gone and tessellated: the same vertices as the moved meshes.
+    let options = ctx.tessellation_options(|o| *o);
+    let stroked = run(&|painter| {
+        let only = Only { owners: &[2], labels: &[] };
+        marks.paint_some(painter, &moved, visible, [Color32::RED; 5], 1.0, &pictures, &[], Some(only), true)
+    });
+    let primitives = egui::epaint::Tessellator::new(1.0, options, [1, 1], Vec::new()).tessellate_shapes(stroked);
+    let fresh: Vec<[f32; 2]> = primitives
+        .iter()
+        .filter_map(|p| if let egui::epaint::Primitive::Mesh(mesh) = &p.primitive { Some(mesh) } else { None })
+        .flat_map(|mesh| mesh.vertices.iter().map(|v| [v.pos.x, v.pos.y]))
+        .collect();
+    assert_eq!(fresh.len(), second.len());
+    assert!(fresh.iter().zip(&second).all(|(a, b)| (a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3), "what stroking it there paints");
+}
+
 /// A chain line whose dot is one line width long keeps its dots: under round caps the dot is a
 /// dash 0 long, drawn as a disc. 0.5 mm wide, 12, 1.5, 0.5, 1.5 is stroked 11.5, 2, 0, 2 from
 /// 15.25: along 31 mm, dashes from 0.25 and 15.75 and dots at 13.75 and 29.25.

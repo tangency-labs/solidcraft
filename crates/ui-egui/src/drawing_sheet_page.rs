@@ -1266,6 +1266,10 @@ pub(crate) struct Marks {
     /// stroked and tessellated again each frame. Only for marks with no pictures, which are painted
     /// from their textures in their place among the marks.
     ink: std::sync::Mutex<Option<(InkKey, Vec<egui::Shape>)>>,
+    /// What a sheet drag moves, as its first frame tessellated it ([`Marks::paint_dragged`]): the
+    /// frames after that move the same meshes as far as the drag has gone, so a long table isn't
+    /// stroked and tessellated again each frame (#30731).
+    dragged: std::sync::Mutex<Option<DraggedInk>>,
 }
 
 /// What a sheet's tessellated marks were painted for: where the sheet is on screen and at what
@@ -1281,6 +1285,21 @@ struct InkKey {
     ppp: u32,
     clip: Rect,
     options: egui::epaint::TessellationOptions,
+}
+
+/// A sheet drag's tessellated marks ([`Marks::dragged`]): of which objects and labels, at what
+/// scale, in which colour, at how many pixels a point, with which tessellation options; where the
+/// sheet was on screen when they were made, and what of the paper they cover.
+struct DraggedInk {
+    owners: Vec<u64>,
+    labels: Vec<u64>,
+    scale: u64,
+    accent: Color32,
+    ppp: u32,
+    options: egui::epaint::TessellationOptions,
+    made_at: OnScreen,
+    covers: Aabb2,
+    meshes: Vec<egui::Shape>,
 }
 
 /// Which of the sheet's groups [`Marks::paint_some`] paints: every group of `owners`, and of the
@@ -1362,7 +1381,16 @@ impl Marks {
 
     fn build(scene: &Scene, generation: u64, tolerance: f64, detail: bool, previous: Option<Self>) -> Self {
         let mut previous = previous.filter(|marks| marks.tolerance == tolerance && marks.detail == detail && marks.error.is_none());
-        let mut marks = Self { generation, tolerance, detail, groups: Vec::new(), source: None, error: None, ink: Default::default() };
+        let mut marks = Self {
+            generation,
+            tolerance,
+            detail,
+            groups: Vec::new(),
+            source: None,
+            error: None,
+            ink: Default::default(),
+            dragged: Default::default(),
+        };
         let mut tol = tolerance;
         for _ in 0..8 {
             match mark_groups(scene, tol, detail, previous.take()) {
@@ -1419,19 +1447,7 @@ impl Marks {
             painter.extend(meshes.iter().cloned());
             return;
         }
-        let shapes = self.ink_shapes(at, visible, colours, ppp, None, false);
-        let clipped = shapes.into_iter().map(|shape| egui::epaint::ClippedShape::new(key.clip, shape)).collect();
-        // Without the font atlas's prepared discs: their texture coordinates are fractions of the
-        // atlas as it is now, which a kept mesh would get wrong once text grows the atlas. The line
-        // ends are tessellated as polygons instead, which use only the atlas's white texel.
-        let meshes: Vec<egui::Shape> = egui::epaint::Tessellator::new(ppp, key.options, [1, 1], Vec::new())
-            .tessellate_shapes(clipped)
-            .into_iter()
-            .filter_map(|primitive| match primitive.primitive {
-                egui::epaint::Primitive::Mesh(mesh) => Some(egui::Shape::mesh(mesh)),
-                egui::epaint::Primitive::Callback(_) => None,
-            })
-            .collect();
+        let meshes = tessellated(self.ink_shapes(at, visible, colours, ppp, None, false), key.clip, ppp, key.options);
         painter.extend(meshes.iter().cloned());
         *kept = Some((key, meshes));
     }
@@ -1445,13 +1461,13 @@ impl Marks {
         visible: Aabb2,
         colours: [Color32; 5],
         ppp: f32,
-        only: Option<&[u64]>,
+        only: Option<Only<'_>>,
         skip_callouts: bool,
     ) -> Vec<egui::Shape> {
         let hair = 1.0 / ppp.max(0.1);
         let mut shapes = Vec::new();
         let mut mesh = egui::Mesh::default();
-        let groups = self.groups.iter().filter(|group| !(skip_callouts && group.callout) && only.is_none_or(|owners| owners.contains(&group.owner)));
+        let groups = self.groups.iter().filter(|group| !(skip_callouts && group.callout) && only.is_none_or(|only| only.keeps(group)));
         for (mark, ink) in groups.flat_map(|group| group.inked(colours)) {
             ink_mark(&mut shapes, &mut mesh, mark, at, visible, ink, hair);
         }
@@ -1509,7 +1525,46 @@ impl Marks {
         labels: &[u64],
         accent: Color32,
     ) {
-        self.paint_some(painter, at, visible, [accent; 5], ppp, pictures, objects, Some(Only { owners, labels }), true);
+        let only = Only { owners, labels };
+        // Pictures are painted from their textures in their place among the marks, as the sheet's are.
+        let pictured =
+            self.groups.iter().filter(|group| only.keeps(group)).flat_map(|group| &group.marks).any(|mark| matches!(mark, Mark::Picture { .. }));
+        let Some(mut kept) = (!pictured).then(|| self.dragged.lock().ok()).flatten() else {
+            self.paint_some(painter, at, visible, [accent; 5], ppp, pictures, objects, Some(only), true);
+            return;
+        };
+        let options = painter.ctx().tessellation_options(|options| *options);
+        let fits = |ink: &DraggedInk| {
+            (ink.owners.as_slice(), ink.labels.as_slice(), ink.scale, ink.accent, ink.ppp, ink.options)
+                == (owners, labels, at.scale.to_bits(), accent, ppp.to_bits(), options)
+                && ink.covers.contains(visible.min)
+                && ink.covers.contains(visible.max)
+        };
+        if !kept.as_ref().is_some_and(fits) {
+            // What shows and as much again on every side: the drag goes a way before more is needed.
+            let size = visible.size();
+            let covers = visible.inflated(size.x.max(size.y));
+            let shapes = self.ink_shapes(at, covers, [accent; 5], ppp, Some(only), true);
+            let meshes = tessellated(shapes, Rect::EVERYTHING, ppp, options);
+            *kept = Some(DraggedInk {
+                owners: owners.to_vec(),
+                labels: labels.to_vec(),
+                scale: at.scale.to_bits(),
+                accent,
+                ppp: ppp.to_bits(),
+                options,
+                made_at: *at,
+                covers,
+                meshes,
+            });
+        }
+        if let Some(ink) = kept.as_ref() {
+            let by = at.screen(Vec2::ZERO) - ink.made_at.screen(Vec2::ZERO);
+            painter.extend(ink.meshes.iter().cloned().map(|mut mesh| {
+                mesh.translate(by);
+                mesh
+            }));
+        }
     }
 
     /// Every mark, or with `only` the marks of those objects, each in its role's colour of `colours`
@@ -1587,6 +1642,23 @@ impl Marks {
             painter.rect_stroke(at.rect(&object.boundary_mm.unwrap_or(object.bounds_mm)), 0.0, stroke, egui::StrokeKind::Middle);
         }
     }
+}
+
+/// `shapes` tessellated once inside `clip`, at `ppp` with `options`, as meshes to paint again in
+/// later frames ([`Marks::ink`], [`Marks::dragged`]).
+fn tessellated(shapes: Vec<egui::Shape>, clip: Rect, ppp: f32, options: egui::epaint::TessellationOptions) -> Vec<egui::Shape> {
+    let clipped = shapes.into_iter().map(|shape| egui::epaint::ClippedShape::new(clip, shape)).collect();
+    // Without the font atlas's prepared discs: their texture coordinates are fractions of the
+    // atlas as it is now, which a kept mesh would get wrong once text grows the atlas. The line
+    // ends are tessellated as polygons instead, which use only the atlas's white texel.
+    egui::epaint::Tessellator::new(ppp, options, [1, 1], Vec::new())
+        .tessellate_shapes(clipped)
+        .into_iter()
+        .filter_map(|primitive| match primitive.primitive {
+            egui::epaint::Primitive::Mesh(mesh) => Some(egui::Shape::mesh(mesh)),
+            egui::epaint::Primitive::Callback(_) => None,
+        })
+        .collect()
 }
 
 /// The shapes of `mark`, a line or a fill, in `ink`, added to `shapes`; a fill's triangles go into
