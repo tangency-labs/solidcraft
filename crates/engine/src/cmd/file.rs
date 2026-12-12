@@ -6395,8 +6395,8 @@ mod tests {
     #[test]
     fn plain_json_decal_reports_error_without_losing_image() {
         use image::ImageEncoder;
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.lane/json-decal-repro");
-        std::fs::create_dir_all(&dir).unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let dir = temporary.path();
         let mut png = Vec::new();
         image::codecs::png::PngEncoder::new(&mut png).write_image(&[200u8; 32], 4, 2, image::ExtendedColorType::Rgba8).unwrap();
         let image = dir.join("decal.png");
@@ -6419,7 +6419,6 @@ mod tests {
         let reopened = solidcraft_io::read_design(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(reopened.canvases[0].bytes(), png.as_slice());
         assert!(reopened.canvases[0].on_face());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// #9449: a 3MF export carries a picture of the part as its package thumbnail.
