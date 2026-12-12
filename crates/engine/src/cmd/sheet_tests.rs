@@ -8726,6 +8726,37 @@ fn a_return_alone_on_a_leaning_wall_keeps_out_of_the_walls_beside_it() {
     assert!(rel(vol, polygon_area(&outline) * 2.0) < 1e-3, "{vol} vs {}", polygon_area(&outline) * 2.0);
 }
 
+/// A return turned outward on a wall's far edge ends with the wall, the rule's gap off the wall
+/// beside, as one turned inward does (#31196). 100 x 80 base, 2 mm sheet, walls 25 high, the
+/// return on the front wall turned outward and the one on the back wall inward: at a gap of 3 mm
+/// the wall and the inward return start after x = 4, the outward one used to start at 2.
+#[test]
+fn an_outward_return_keeps_the_rules_gap_from_the_wall_beside() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "sheet.manage_rules",
+        json!({"name": "S2", "thickness": "2 mm", "k_factor": 0.44, "bend_radius": "2 mm", "gap": "3 mm", "active": true}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 80]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Sketch1"}));
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type": "edge", "height": 25, "angle": "90 deg", "edges": [[50, 0, 2], [100, 40, 2], [50, 80, 2], [0, 40, 2]]}),
+    );
+    run(&mut s, "sheet.flange", json!({"type": "edge", "height": 10, "angle": "90 deg", "edges": [[50, 0, 25]]}));
+    run(&mut s, "sheet.flange", json!({"type": "edge", "height": 10, "angle": "90 deg", "edges": [[50, 78, 25]]}));
+    // 0.2 mm past the neighbouring wall's inner face (x = 2): in the front wall, the outward
+    // return and the inward return; then in the inward return past its start.
+    let points = json!([[2.2, 1, 12], [2.2, -5, 24], [2.2, 75, 24], [4.5, 75, 24]]);
+    let got = s.execute("inspect.classify_points", &json!({"body": "Body1", "points": points})).unwrap_or_default();
+    let classes: Vec<&str> = got["results"].as_array().into_iter().flatten().filter_map(|r| r["class"].as_str()).collect();
+    assert_eq!(classes, ["outside", "outside", "outside", "inside"], "{got}");
+}
+
 /// An equilateral triangle tray, 120 on a side, made as [`tray_with_returns`] makes its tray (2 mm
 /// aluminium, R 1, K 0.5, gap 0.5, walls 20 high at 90° on its three edges in one feature) and,
 /// when `with_return`, a level return 12 high on the wall on y = 0 alone, picked on that wall's
