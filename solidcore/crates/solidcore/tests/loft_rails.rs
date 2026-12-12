@@ -1028,6 +1028,227 @@ fn a_straight_column_with_a_line_within_the_tolerance_builds_under_three_rails()
     assert!(made.bounds.iter().all(|b| *b <= 1e-6), "{:?}", made.bounds);
 }
 
+/// Independent diamond sections: a quarter circle replaces a different chord on each.
+/// Corner rails meet both sections exactly; line/arc columns have different degrees.
+#[test]
+fn mixed_line_arc_sections_with_three_and_four_rails() {
+    let points = |z| {
+        [
+            Point3::new(1.0, 0.0, z),
+            Point3::new(0.0, 1.0, z),
+            Point3::new(-1.0, 0.0, z),
+            Point3::new(0.0, -1.0, z),
+        ]
+    };
+    let section = |z, rounded| {
+        let pts = points(z);
+        (0..4)
+            .map(|i| {
+                let a = pts[i];
+                let b = pts[(i + 1) % 4];
+                if i != rounded {
+                    return line(a, b);
+                }
+                Curve::from(
+                    BSplineCurve::create_canonical(&CanonicalData {
+                        dim: 3,
+                        degree: 2,
+                        control_points: &[a, Point3::new(a.x + b.x, a.y + b.y, z), b],
+                        form: BSplineCurveForm::Unspecified,
+                        knot_multiplicities: &[3, 3],
+                        knots: &[0.0, 1.0],
+                        knot_type: KnotType::Unspecified,
+                        weights: Some(&[1.0, det::sqrt(0.5), 1.0]),
+                        trim: None,
+                    })
+                    .unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let lower = section(0.0, 0);
+    let upper = section(10.0, 1);
+    let sections = [
+        RailSection {
+            origin: Point3::ZERO,
+            normal: Vec3::Z,
+            curves: lower.iter().collect(),
+        },
+        RailSection {
+            origin: Point3::new(0.0, 0.0, 10.0),
+            normal: Vec3::Z,
+            curves: upper.iter().collect(),
+        },
+    ];
+    let rails: Vec<_> = points(0.0)
+        .into_iter()
+        .zip(points(10.0))
+        .map(|(a, b)| line(a, b))
+        .collect();
+    for count in [3, 4] {
+        let mut k = Kernel::default();
+        let refs: Vec<_> = rails.iter().take(count).collect();
+        let made = loft_rails(&mut k, &sections, &refs, &RailLoftOptions::new(1e-3)).unwrap();
+        assert_eq!(made.bounds.len(), count);
+        for (rail, bound) in refs.iter().zip(&made.bounds) {
+            assert!(*bound <= 1e-3);
+            assert!(sampled_off(&k, &made, rail, 50) <= 1e-3);
+        }
+    }
+}
+
+#[test]
+fn different_rational_sections_with_three_rails() {
+    let points = |z| {
+        [
+            Point3::new(1.0, 0.0, z),
+            Point3::new(0.0, 1.0, z),
+            Point3::new(-1.0, 0.0, z),
+            Point3::new(0.0, -1.0, z),
+        ]
+    };
+    let section = |z, rounded| {
+        let pts = points(z);
+        (0..4)
+            .map(|i| {
+                let a = pts[i];
+                let b = pts[(i + 1) % 4];
+                if i != rounded {
+                    return line(a, b);
+                }
+                Curve::from(
+                    BSplineCurve::create_canonical(&CanonicalData {
+                        dim: 3,
+                        degree: 2,
+                        control_points: &[a, Point3::new(a.x + b.x, a.y + b.y, z), b],
+                        form: BSplineCurveForm::Unspecified,
+                        knot_multiplicities: &[3, 3],
+                        knots: &[0.0, 1.0],
+                        knot_type: KnotType::Unspecified,
+                        weights: Some(&[1.0, if z == 0.0 { det::sqrt(0.5) } else { 0.8 }, 1.0]),
+                        trim: None,
+                    })
+                    .unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let lower = section(0.0, 0);
+    let upper = section(10.0, 0);
+    let sections = [
+        RailSection {
+            origin: Point3::ZERO,
+            normal: Vec3::Z,
+            curves: lower.iter().collect(),
+        },
+        RailSection {
+            origin: Point3::new(0.0, 0.0, 10.0),
+            normal: Vec3::Z,
+            curves: upper.iter().collect(),
+        },
+    ];
+    let rails: Vec<_> = points(0.0)
+        .into_iter()
+        .zip(points(10.0))
+        .map(|(a, b)| line(a, b))
+        .collect();
+    let count = 3;
+    let mut k = Kernel::default();
+    let refs: Vec<_> = rails.iter().take(count).collect();
+    let made = loft_rails(&mut k, &sections, &refs, &RailLoftOptions::new(1e-3)).unwrap();
+    assert_eq!(made.bounds.len(), count);
+    for (rail, bound) in refs.iter().zip(&made.bounds) {
+        assert!(*bound <= 1e-3);
+        assert!(sampled_off(&k, &made, rail, 50) <= 1e-3);
+    }
+}
+
+/// Independent 23-piece profiles with interior rail hits and degree-six rational
+/// partners (degree twelve after the common-denominator conversion). The upper
+/// profile turns ninety degrees and tilts; the rails join corresponding points.
+#[test]
+fn tilted_rational_sections_with_three_interior_rails() {
+    let transform = |p: Point3| {
+        if p.z == 0.0 {
+            p
+        } else {
+            Point3::new(-0.8 * p.y, p.x, p.z + 0.6 * p.y)
+        }
+    };
+    let points = |z| {
+        (0..23)
+            .map(|i| {
+                let angle = f64::from(i) * std::f64::consts::TAU / 23.0;
+                Point3::new(10.0 * det::cos(angle), 10.0 * det::sin(angle), z)
+            })
+            .collect::<Vec<_>>()
+    };
+    let section = |z, rounded| {
+        let pts = points(z);
+        (0..23)
+            .map(|i| {
+                let a = pts[i];
+                let b = pts[(i + 1) % 23];
+                if i != rounded {
+                    return line(transform(a), transform(b));
+                }
+                let mut curve = BSplineCurve::create_canonical(&CanonicalData {
+                    dim: 3,
+                    degree: 2,
+                    control_points: &[
+                        transform(a),
+                        transform(Point3::new(0.55 * (a.x + b.x), 0.55 * (a.y + b.y), z)),
+                        transform(b),
+                    ],
+                    form: BSplineCurveForm::Unspecified,
+                    knot_multiplicities: &[3, 3],
+                    knots: &[0.0, 1.0],
+                    knot_type: KnotType::Unspecified,
+                    weights: Some(&[1.0, if z == 0.0 { det::sqrt(0.5) } else { 0.8 }, 1.0]),
+                    trim: None,
+                })
+                .unwrap();
+                curve.degree_elevate(6).unwrap();
+                Curve::from(curve)
+            })
+            .collect::<Vec<_>>()
+    };
+    let lower = section(0.0, 0);
+    let upper = section(10.0, 0);
+    let sections = [
+        RailSection {
+            origin: Point3::ZERO,
+            normal: Vec3::Z,
+            curves: lower.iter().collect(),
+        },
+        RailSection {
+            origin: Point3::new(0.0, 0.0, 10.0),
+            normal: Vec3::new(0.6, 0.0, 0.8),
+            curves: upper.iter().collect(),
+        },
+    ];
+    let rails: Vec<_> = [0, 7, 15]
+        .into_iter()
+        .map(|i| {
+            let (a, b) = (&lower[i], &upper[i]);
+            let a = a.evaluate_point(&Kernel::default(), 0.5).unwrap();
+            let b = b.evaluate_point(&Kernel::default(), 0.5).unwrap();
+            line(a, b)
+        })
+        .collect();
+    let count = 3;
+    let mut k = Kernel::default();
+    let refs: Vec<_> = rails.iter().take(count).collect();
+    let mut opts = RailLoftOptions::new(1e-3);
+    opts.max_wires = 9;
+    let made = loft_rails(&mut k, &sections, &refs, &opts).unwrap();
+    assert_eq!(made.bounds.len(), count);
+    for (rail, bound) in refs.iter().zip(&made.bounds) {
+        assert!(*bound <= 1e-3);
+        assert!(sampled_off(&k, &made, rail, 50) <= 1e-3);
+    }
+}
+
 /// The half nose of solidcraft#7746: six closed sections on the planes y = 0 ... 128, each a
 /// line along its flat bottom (z = 10), a cubic over its top and a line down its inner side on
 /// x = 0, guided by a rail over the top in x = 0 and a rail along the bottom corner in z = 10
