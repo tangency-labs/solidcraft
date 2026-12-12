@@ -4872,8 +4872,8 @@ mod tests {
                         let record = base_singularities(k, &off.surface).unwrap();
                         let dom = off.surface.natural_uv_domain_with_nurb(k).unwrap();
                         let (su, sv) = (dom.x_length(), dom.y_length());
-                        let (u0, u1) = (dom.x_min(), dom.x_max());
-                        let (v0, v1) = (dom.y_min(), dom.y_max());
+                        let (u0, u1) = (dom.u_min(), dom.u_max());
+                        let (v0, v1) = (dom.v_min(), dom.v_max());
                         let mut asked = Vec::new();
                         let across_u = [
                             (u0 - 0.5 * su, record & SS_UMIN),
