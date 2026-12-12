@@ -2171,10 +2171,11 @@ pub fn hole_entry_face(st: &ModelState, name: &str, p: Vec3, axis: Vec3) -> Opti
     entered.next().is_none().then_some(hit)
 }
 
-/// For an extrude's To or From face saved under a name that several bodies' faces carry exactly
-/// at the saved point `p`: the first of them, when every one is flat and all lie on one plane.
-/// The halves of a split both keep the cut face's name (#31138). An extrude's end stands only
-/// for where its face lies, and that is the same plane on either half. `None` without a finite
+/// For an extrude's To or From face, or a revolve's To face, saved under a name that several
+/// bodies' faces carry exactly at the saved point `p`: the first of them, when every one is flat
+/// and all lie on one plane. The halves of a split both keep the cut face's name (#31138). An
+/// extrude's end stands only for where its face lies, and a revolve's for the point on it: the
+/// same on either half. `None` without a finite
 /// point, when fewer than two faces hold the point, or when one of them is curved or on another
 /// plane.
 pub fn coplanar_level_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
