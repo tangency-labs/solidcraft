@@ -12330,6 +12330,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !app.viewport.draw_drag_handled
             && crate::dim_view::accept_outside_click(app);
         let mut canvas_took = false;
+        // A sketch constraint's or group's glyph the click picked: it is the target, not a text under it.
+        let mut annotation_took = false;
         if resp.clicked()
             && !menu_click
             && !left_chord
@@ -12414,6 +12416,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else {
                 let annotation = sketch_constraint_at(app, p, cand.as_ref().map(|c| &c.0));
                 let group_glyph = sketch_group_glyph_at(app, p, cand.as_ref().map(|c| &c.0));
+                annotation_took = annotation.is_some() || group_glyph.is_some();
                 if crate::sketch_text_handles::over(app, &proj, p) || crate::plane_resize::over(app, &proj, p) {
                     // A text's resize or rotation handle, or a plane's: it stays selected.
                 } else if !crate::sketch3d::click(app, &proj, p) {
@@ -12502,12 +12505,14 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // A mouse double-click takes the text it clicked, which in Add mode may join an earlier
         // selection. A pen double-tap keeps its own dispatch: it has just selected the whole sketch
         // under it, and opens a text only when that selection is the text alone, as before.
-        // A click a canvas pick took (Trace Region, Calibrate or Straighten Canvas) opens no text.
+        // A click a canvas pick took (Trace Region, Calibrate or Straighten Canvas) opens no text,
+        // nor one a constraint's or group's glyph over the text took.
         if resp.double_clicked()
             && hover_glyph.is_none()
             && !held
             && !dim_edit
             && !canvas_took
+            && !annotation_took
             && app.tool.is_none()
             && app.dialog.is_none()
             && let Some(entity) = if pen_select {
