@@ -2159,9 +2159,10 @@ pub fn face_moved_along_normal(st: &ModelState, name: &str, p: Vec3) -> Option<F
     let mut under = None;
     for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
         let names = naming::names(b);
-        let tolerance = (b.body.size() * 1e-3).max(1e-3);
+        let tolerance = on_tolerance(b);
         for face in (0..names.faces.len()).filter(|&f| crate::history_names::matches(&names, f, name).is_some_and(exactly)) {
-            let (distance, point) = nearest_on_face(&b.mesh(), face, p)?;
+            let nearest = solidcraft_kernel::point_closest(p, &b.body, solidcraft_kernel::Members::Faces(&[face])).ok()??;
+            let (distance, point) = (nearest.distance, nearest.to);
             if distance <= tolerance {
                 return None;
             }
