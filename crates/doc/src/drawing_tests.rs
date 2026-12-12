@@ -116,6 +116,8 @@ pub(crate) fn plate() -> Drawing {
             tolerance: None,
             last_good: None,
             from_model: None,
+            text_height: None,
+            length_format: None,
         })]);
     }
     let id = d.allocate_id(&mut id_source).unwrap();
@@ -383,6 +385,24 @@ fn a_drawings_line_group_is_always_saved_and_an_older_one_reads_0_5() {
     assert_eq!(read(&wider).unwrap().line_group, LineGroup::Mm0_7);
     for hostile in [json!("0.6"), json!(0.5), json!(null), json!(""), json!("Mm0_5"), json!({"wide": "0.5"})] {
         assert_ne!(refused(&d, |v| v["line_group"] = hostile.clone()), "read", "{hostile}");
+    }
+}
+
+/// A drawing always saves its dimension text height, so a later default never changes it, and an
+/// older drawing, which saved none, reads 3.5; anything but a height in 1 to 50 mm is refused.
+#[test]
+fn a_drawings_text_height_is_always_saved_and_an_older_one_reads_3_5() {
+    let d = bare();
+    let v = file(&d);
+    assert_eq!(v["text_height"], json!(3.5));
+    let mut older = v.clone();
+    older.as_object_mut().unwrap().remove("text_height");
+    assert_eq!(read(&older).unwrap().text_height, 3.5);
+    let mut taller = v;
+    taller["text_height"] = json!(7.0);
+    assert_eq!(read(&taller).unwrap().text_height, 7.0);
+    for hostile in [json!(0.5), json!(50.5), json!(null), json!("3.5"), json!([3.5])] {
+        assert_ne!(refused(&d, |v| v["text_height"] = hostile.clone()), "read", "{hostile}");
     }
 }
 

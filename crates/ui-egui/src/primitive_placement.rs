@@ -25,6 +25,7 @@ use solidcraft_engine::Sel;
 fn keys(cmd: &str) -> &'static [&'static str] {
     match cmd {
         "solid.box" => &["corner", "center"],
+        "solid.wedge" => &["corner"],
         "solid.cylinder" | "solid.cone" => &["base"],
         "solid.sphere" | "solid.torus" => &["center"],
         _ => &[],
@@ -34,13 +35,13 @@ fn keys(cmd: &str) -> &'static [&'static str] {
 /// The Box's choice of the point its fields place.
 const BOX_PLACEMENTS: [&str; 2] = ["Corner", "Center"];
 
-/// The selection inputs of a primitive's dialog: the Box takes a point for its corner or centre,
-/// the Sphere and Torus for their centre. It takes the points of every shown sketch, each with
-/// its sketch (#9403), and hovering an edge or face wakes its snap points (a hole's centre, an
-/// edge's middle, a face's centre) to pick (#11230).
+/// The selection inputs of a primitive's dialog: the Box and Wedge take a point for their corner
+/// (or centre for Box), the Sphere and Torus for their centre. It takes the points of every shown
+/// sketch, each with its sketch (#9403), and hovering an edge or face wakes its snap points (a
+/// hole's centre, an edge's middle, a face's centre) to pick (#11230).
 pub(crate) fn inputs(cmd: &str) -> Vec<SelInput> {
     match cmd {
-        "solid.box" | "solid.sphere" | "solid.torus" => {
+        "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge" => {
             vec![
                 SelInput::new("Point", VERTICES | EDGES | FACES | ORIGIN | POINTS | EXTERNAL_POINTS | SNAP_POINTS, false)
                     .tip("dialog.primitive_point_tip"),
@@ -95,7 +96,11 @@ pub(crate) fn rows(
     if keys(cmd).len() > 1 {
         render(host, [Field::choice("pr_place", "Placement", &mut choice, &BOX_PLACEMENTS)]);
     } else {
-        let point = if keys(cmd) == ["center"] { tr!("ui.center") } else { tr!("Base Center") };
+        let point = match keys(cmd) {
+            ["center"] => tr!("ui.center"),
+            ["corner"] => tr!("ui.corner"),
+            _ => tr!("Base Center"),
+        };
         render(host, [Field::value("placement", "Placement", point)]);
     }
     let before = coords.clone();
@@ -129,6 +134,7 @@ fn coord(s: &Session, v: f64) -> String {
 pub(crate) fn world_point(s: &Session, sel: &Sel) -> Option<Vec3> {
     let (sketch, id) = match sel {
         Sel::Vertex { point, .. } | Sel::Face { point, .. } | Sel::Edge { point, .. } => return Some(*point),
+        Sel::PlacedSketchPoint { sketch, id, path } => return s.world_state().ok()?.placed_sketch_point(*sketch, path, id).map(|(p, _)| p),
         Sel::ExternalSketchPoint { sketch, id } => (*sketch, id),
         Sel::SketchPoint { id } => (s.active_sketch?, id),
         _ => return None,
@@ -158,11 +164,11 @@ pub(crate) fn picked(s: &Session, cmd: &str, at: &mut Option<(Vec3, Option<Vec3>
 /// expression stays one in the place (as `dialogs::box_corner` keeps it), so the box keeps
 /// standing there when the size changes. Returns the point written, in the design's length unit
 /// as the fields show it.
-pub(crate) fn dropped(s: &Session, extra: &mut Map<String, Value>, p: Vec3, n: Vec3, size: Vec3, texts: [&str; 3]) -> Option<Value> {
+pub(crate) fn dropped(s: &Session, cmd: &str, extra: &mut Map<String, Value>, p: Vec3, n: Vec3, size: Vec3, texts: [&str; 3]) -> Option<Value> {
     if !p.is_finite() {
         return None;
     }
-    let index = keys("solid.box").iter().position(|k| extra.contains_key(*k)).unwrap_or(0);
+    let index = keys(cmd).iter().position(|k| extra.contains_key(*k)).unwrap_or(0);
     // How much of the size lies behind `p` along each axis: for the corner none (or all) along
     // the face's normal and half across it; the centre is half a size further on.
     let behind = |axis: Vec3| {
@@ -192,7 +198,7 @@ pub(crate) fn dropped(s: &Session, extra: &mut Map<String, Value>, p: Vec3, n: V
         }
     };
     let coords = [at(p.x, size.x, texts[0], Vec3::X), at(p.y, size.y, texts[1], Vec3::Y), at(p.z, size.z, texts[2], Vec3::Z)];
-    store("solid.box", extra, index, &coords);
+    store(cmd, extra, index, &coords);
     Some(json!(coords))
 }
 

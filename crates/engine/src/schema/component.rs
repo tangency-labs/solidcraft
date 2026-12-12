@@ -325,6 +325,11 @@ pub struct OccurrenceAlignParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub flip: Option<bool>,
+    /// Line up two round sides (circle_center snaps) on the target's axis only, keeping the place
+    /// along it (default: `false`, the picked rims meet).
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub coaxial: Option<bool>,
     /// Capture the aligned position immediately (default: `true`); `false` leaves it pending.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
@@ -2195,7 +2200,7 @@ pub struct DragKeys {
     #[serde(default, deserialize_with = "point_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point3")]
     pub point: Option<Point3>,
-    /// Turn the placement instead of moving it by `point - at` (the viewport's right-button
+    /// Turn the placement instead of moving it by `point - at` (Assemble mode's Alt + left
     /// drag): by `angle` radians about the world line through `origin` along `axis`. Not with
     /// `at` and `point`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
