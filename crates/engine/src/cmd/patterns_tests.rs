@@ -5290,8 +5290,9 @@ fn skip_markers_of_a_pattern_count_a_combine_whose_tool_is_gone() {
 /// Patterns around a skipped pattern of a plate and its Combine cut, with the peg kept or not:
 /// every copy of the plate is cut. An outer pattern of an inner one with a skip takes the same
 /// path as a skip of its own; so does an outer pattern with a skip of an inner one without, and a
-/// mirror of the skipped pattern. A new-body tab copied after the Combine keeps the names it had
-/// before (the plate copy Body1, the tab copy Body2). With no skip anywhere the copies are as before.
+/// mirror of the skipped pattern. With a new-body tab copied after the Combine, each copy is named
+/// after the body it copies (Plate (2), Tab (2)), the skipped copy taking no name from them. With
+/// no skip anywhere the copies are as before.
 #[test]
 fn patterns_around_a_skipped_combine_pattern_cut_every_plate_and_keep_their_names() {
     let cut = 8000.0 - 125.0 * PI;
@@ -5315,7 +5316,7 @@ fn patterns_around_a_skipped_combine_pattern_cut_every_plate_and_keep_their_name
         let mut s = combined_plate(keep_tools, "cut");
         run(&mut s, "solid.pattern.rectangular", inner(true));
         run(&mut s, "solid.pattern.rectangular", json!({"features": ["Inner"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 100}));
-        assert_named_volumes(&what("outer of a skipped inner"), &mut s, &with_peg(vec![("Plate", cut), ("Body1", cut), ("Body2", cut)]));
+        assert_named_volumes(&what("outer of a skipped inner"), &mut s, &with_peg(vec![("Plate", cut), ("Plate (2)", cut), ("Plate (3)", cut)]));
         // An outer pattern with copy 2 skipped, of the plate, the Combine and an inner pattern.
         let mut s = combined_plate(keep_tools, "cut");
         run(&mut s, "solid.pattern.rectangular", inner(false));
@@ -5332,7 +5333,7 @@ fn patterns_around_a_skipped_combine_pattern_cut_every_plate_and_keep_their_name
         let mut s = combined_plate(keep_tools, "cut");
         run(&mut s, "solid.pattern.rectangular", inner(true));
         run(&mut s, "solid.mirror", json!({"features": ["PlateBox", "PegCut", "Inner"], "plane": {"origin": [0, 100, 0], "normal": [0, 1, 0]}}));
-        assert_named_volumes(&what("mirror"), &mut s, &with_peg(vec![("Plate", cut), ("Body1", cut), ("Body2", cut), ("Body3", cut)]));
+        assert_named_volumes(&what("mirror"), &mut s, &with_peg(vec![("Plate", cut), ("Plate (2)", cut), ("Body1", cut), ("Body2", cut)]));
         // A new-body tab after the Combine, copied too, copy 2 skipped: the names are kept.
         let mut s = combined_plate(keep_tools, "cut");
         run(
@@ -5345,7 +5346,7 @@ fn patterns_around_a_skipped_combine_pattern_cut_every_plate_and_keep_their_name
             "solid.pattern.rectangular",
             json!({"features": ["PlateBox", "PegCut", "TabBox"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 100, "join": false, "skip": [2]}),
         );
-        assert_named_volumes(&what("tab"), &mut s, &with_peg(vec![("Plate", cut), ("Tab", 500.0), ("Body1", cut), ("Body2", 500.0)]));
+        assert_named_volumes(&what("tab"), &mut s, &with_peg(vec![("Plate", cut), ("Tab", 500.0), ("Plate (2)", cut), ("Tab (2)", 500.0)]));
     }
     // No skip anywhere: unchanged.
     let mut s = combined_plate(false, "cut");
@@ -5361,7 +5362,7 @@ fn patterns_around_a_skipped_combine_pattern_cut_every_plate_and_keep_their_name
         "solid.pattern.rectangular",
         json!({"features": ["PlateBox", "PegCut"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 100, "join": false}),
     );
-    assert_named_volumes("no skip, keep_tools", &mut s, &[("Plate", cut), ("Peg", peg), ("Body1", cut), ("Body2", cut)]);
+    assert_named_volumes("no skip, keep_tools", &mut s, &[("Plate", cut), ("Peg", peg), ("Plate (2)", cut), ("Plate (3)", cut)]);
 }
 
 /// A skipped pattern of a plate and its Combine cut made with the peg kept, then the Combine
