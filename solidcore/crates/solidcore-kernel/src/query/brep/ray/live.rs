@@ -22,7 +22,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::{cache_handle, face_surface_cache, prepare_surface_cache};
+use super::{cache_handle, face_surface_cache, prepare_surface_cache, FaceBuildMarks};
 use crate::curve::curve::Curve;
 use crate::error::query::QueryFailure;
 use crate::error::{EntityRef, Result, SolidError};
@@ -194,6 +194,33 @@ impl KeptFaceCaches {
         self.builds.set(self.builds.get().saturating_add(built));
     }
 
+    /// Keeps the kept caches (and lent copies) of the faces `keep` names only, for a
+    /// B-rep whose other faces' caches no longer fit it: what a face's cache build read
+    /// changed for them (a trim made, a tolerance raised), and for the kept ones it did
+    /// not, so each answers as the cache a build now would make.
+    pub fn retain_faces(&self, mut keep: impl FnMut(FaceId) -> bool) {
+        if let Some((key, mut caches)) = self.kept.take() {
+            let FaceCaches { kept, lent, marks } = &mut caches;
+            kept.retain(|&face, _| keep(face));
+            lent.retain(|face, _| kept.contains_key(face));
+            // (a dropped face's marks go with its cache: the next build marks it afresh)
+            marks.retain(|face, _| kept.contains_key(face));
+            self.kept.set(Some((key, caches)));
+        }
+    }
+
+    /// The faces with a kept cache, in id order.
+    #[must_use]
+    pub fn kept_faces(&self) -> Vec<FaceId> {
+        let kept = self.kept.take();
+        let faces = kept
+            .as_ref()
+            .map(|(_, caches)| caches.kept.keys().copied().collect())
+            .unwrap_or_default();
+        self.kept.set(kept);
+        faces
+    }
+
     /// Runs `f` with a [`BrepFaceServices`] seeded from the kept face caches for `(k, brep)`
     /// and puts the updated caches back afterwards.
     pub fn with_services<T>(
@@ -226,7 +253,11 @@ impl KeptFaceCaches {
         options: PointClassifyOptions,
     ) -> Result<()> {
         let key = FaceCacheKey::of(k, brep);
-        let caches = self.take(&key);
+        let mut caches = self.take(&key);
+        if let Err(e) = caches.drop_if_stale(brep, face) {
+            self.put(&key, caches, 0);
+            return Err(e);
+        }
         let res = point_classify_live(k, brep.into(), face, uv, pc, options, caches.get(&face));
         self.put(&key, caches, 0);
         res
@@ -658,6 +689,9 @@ pub struct FaceCaches {
     /// ([`BrepFaceServices::lend`]): made on first lend, kept while the kept cache is
     /// (which is not replaced once it has its tree).
     lent: BTreeMap<FaceId, Arc<SurfaceCache<CacheObject>>>,
+    /// What each kept cache was built against (#28544): a cache whose marks no longer
+    /// hold is dropped before it is read ([`FaceCaches::drop_if_stale`]).
+    marks: BTreeMap<FaceId, FaceBuildMarks>,
 }
 
 impl FaceCaches {
@@ -689,6 +723,37 @@ impl FaceCaches {
     pub fn clear(&mut self) {
         self.kept.clear();
         self.lent.clear();
+        self.marks.clear();
+    }
+
+    /// Drops the face's kept cache, its lent copy and its marks when the face's trims or
+    /// tolerances are no longer those the cache was built against
+    /// ([`FaceBuildMarks::hold`]): the next read builds it again against the B-rep as it
+    /// is. Not upstream (#28544): upstream keeps the cache until the face itself is edited,
+    /// and another face's UV trim pass can rewrite this face's trims meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology reads.
+    pub(super) fn drop_if_stale(&mut self, b: &Brep, face: FaceId) -> Result<()> {
+        if let Some(marks) = self.marks.get(&face) {
+            if !marks.hold(b, face)? {
+                self.kept.remove(&face);
+                self.lent.remove(&face);
+                self.marks.remove(&face);
+            }
+        }
+        Ok(())
+    }
+
+    /// Records what the face's kept cache was just built against.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology reads.
+    fn mark_built(&mut self, b: &Brep, face: FaceId) -> Result<()> {
+        self.marks.insert(face, FaceBuildMarks::of(b, face)?);
+        Ok(())
     }
 
     /// The face's kept cache, to change in a test (its lent copy is dropped).
@@ -764,6 +829,7 @@ impl<'a> BrepFaceServices<'a> {
         face: FaceId,
         map: impl Fn(CacheObject) -> Result<P>,
     ) -> Result<SurfaceCache<P>> {
+        self.drop_if_stale(face)?;
         // (a kept cache without tree, made for `cache_state_mapped`, is made again
         // and built: its first `GetTree`)
         if let Some(cache) = self
@@ -784,11 +850,26 @@ impl<'a> BrepFaceServices<'a> {
             face,
         )?;
         let result = cache.map_handles(map)?;
+        self.keep(face, cache)?;
+        Ok(result)
+    }
+
+    /// [`FaceCaches::drop_if_stale`] on this services' B-rep.
+    fn drop_if_stale(&self, face: FaceId) -> Result<()> {
+        let brep = self.brep.try_borrow().map_err(borrow_conflict)?;
         self.caches
             .try_borrow_mut()
             .map_err(borrow_conflict)?
-            .insert(face, cache);
-        Ok(result)
+            .drop_if_stale(&brep, face)
+    }
+
+    /// Keeps `cache`, just built, as the face's, with the marks of what it was built
+    /// against.
+    fn keep(&self, face: FaceId, cache: SurfaceCache<CacheObject>) -> Result<()> {
+        let brep = self.brep.try_borrow().map_err(borrow_conflict)?;
+        let mut caches = self.caches.try_borrow_mut().map_err(borrow_conflict)?;
+        caches.insert(face, cache);
+        caches.mark_built(&brep, face)
     }
 
     /// [`BrepFaceServices::cache`] for a solve that only reads it: the face's lent copy
@@ -798,6 +879,7 @@ impl<'a> BrepFaceServices<'a> {
     /// it has its tree, and the lent copy is only read, so every reader reads what a
     /// copy of its own would hold.
     fn lend(&self, k: &Kernel, face: FaceId) -> Result<LentSurfaceCache<CacheObject>> {
+        self.drop_if_stale(face)?;
         if let Some(lent) = self
             .caches
             .try_borrow()
@@ -832,6 +914,7 @@ impl<'a> BrepFaceServices<'a> {
         face: FaceId,
         map: impl Fn(CacheObject) -> P,
     ) -> Result<SurfaceCacheState<P>> {
+        self.drop_if_stale(face)?;
         if let Some(cache) = self
             .caches
             .try_borrow()
@@ -850,10 +933,7 @@ impl<'a> BrepFaceServices<'a> {
             false,
         )?;
         let result = cache.mapped_state(map)?;
-        self.caches
-            .try_borrow_mut()
-            .map_err(borrow_conflict)?
-            .insert(face, cache);
+        self.keep(face, cache)?;
         Ok(result)
     }
 
@@ -871,6 +951,7 @@ impl<'a> BrepFaceServices<'a> {
             return Err(SolidError::invalid_input(OP, "expected face handle"));
         };
         let mut pc = PointClassification::new(src_tol);
+        self.drop_if_stale(face)?;
         let caches = self.caches.try_borrow().map_err(borrow_conflict)?;
         let status = point_classify_live(
             k,

@@ -49,7 +49,7 @@
 //! [`Drawing::from_json`] reads a drawing in this order: at most [`MAX_DRAWING_BYTES`] of text,
 //! the family's format check, every number in range, the upgrade, the typed record with its views,
 //! dimensions, balloons, images and notes by id, then [`Drawing::validate`] and each image's file
-//! ([`Drawing::check_image_files`]); [`Drawing::from_value`] the same from the format check on.
+//! ([`Drawing::read_image_files`]); [`Drawing::from_value`] the same from the format check on.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -137,6 +137,11 @@ pub const DEFAULT_DPI: f64 = 300.0;
 pub const MIN_DPI: f64 = 25.0;
 /// The highest resolution a sheet may ask for.
 pub const MAX_DPI: f64 = 2400.0;
+/// The height a dimension's capitals are set at on paper, in millimetres, unless the drawing sets
+/// another ([`Drawing::text_height`]) or the dimension does ([`dimension::Dimension::text_height`]).
+pub const DEFAULT_TEXT_MM: f64 = 3.5;
+/// The heights a drawing's text may be set at, in millimetres on paper.
+pub const TEXT_HEIGHT_MM: std::ops::RangeInclusive<f64> = 1.0..=50.0;
 
 /// When a drawing's views follow what they draw.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +196,11 @@ pub struct Drawing {
     /// ([`Drawing::resolve_view`]). Always written, so a later default can't change an old drawing.
     #[serde(default)]
     pub line_group: LineGroup,
+    /// The height of a dimension's capitals on paper, in millimetres, unless the dimension sets its
+    /// own ([`dimension::Dimension::text_height`]); a note's height is its own ([`note::Note::cap_mm`]).
+    /// Always written, so a later default can't change an old drawing.
+    #[serde(default = "default_text_mm")]
+    pub text_height: f64,
     /// Whether its views draw tangent edges unless a view chooses ([`Drawing::resolve_view`]). None:
     /// the built-in default, hide. Saved only when chosen, so a template can carry the choice into
     /// every drawing made from it.
@@ -277,6 +287,7 @@ const RECORD_FIELDS: &[&str] = &[
     "language",
     "font",
     "line_group",
+    "text_height",
     "tangent_edges",
     "view_letters",
     "sheets",
@@ -464,27 +475,60 @@ pub struct OnSheet {
 }
 
 impl OnSheet {
+    /// Every kind's ids. The struct is taken apart field by field, so a new kind does not compile until
+    /// it is listed here, and [`OnSheet::is_empty`] and [`OnSheet::contains`] count it.
+    fn kinds(&self) -> [&[u64]; 14] {
+        let OnSheet {
+            views,
+            dimensions,
+            balloons,
+            images,
+            tags,
+            tables,
+            notes,
+            centre_marks,
+            centre_lines,
+            sketches,
+            fills,
+            placed_symbols,
+            feature_frames,
+            datum_features,
+        } = self;
+        [
+            views,
+            dimensions,
+            balloons,
+            images,
+            tags,
+            tables,
+            notes,
+            centre_marks,
+            centre_lines,
+            sketches,
+            fills,
+            placed_symbols,
+            feature_frames,
+            datum_features,
+        ]
+    }
+
     /// Nothing is on the sheet.
     pub fn is_empty(&self) -> bool {
-        self.views.is_empty()
-            && self.dimensions.is_empty()
-            && self.balloons.is_empty()
-            && self.images.is_empty()
-            && self.tags.is_empty()
-            && self.tables.is_empty()
-            && self.notes.is_empty()
-            && self.centre_marks.is_empty()
-            && self.centre_lines.is_empty()
-            && self.sketches.is_empty()
-            && self.fills.is_empty()
-            && self.placed_symbols.is_empty()
-            && self.feature_frames.is_empty()
-            && self.datum_features.is_empty()
+        self.kinds().iter().all(|ids| ids.is_empty())
+    }
+
+    /// Whether `object` is on the sheet, of any kind.
+    pub fn contains(&self, object: u64) -> bool {
+        self.kinds().iter().any(|ids| ids.contains(&object))
     }
 }
 
 fn default_dpi() -> f64 {
     DEFAULT_DPI
+}
+
+fn default_text_mm() -> f64 {
+    DEFAULT_TEXT_MM
 }
 
 impl Drawing {
@@ -528,6 +572,7 @@ impl Drawing {
             language: language.into(),
             font: String::new(),
             line_group: LineGroup::DEFAULT,
+            text_height: DEFAULT_TEXT_MM,
             tangent_edges: None,
             view_letters: ViewLetters::default(),
             sheets: vec![Arc::new(first)],
@@ -730,7 +775,7 @@ impl Drawing {
             record.sketch.validate_spline_handles().map_err(damaged)?;
         }
         d.validate().map_err(damaged)?;
-        d.check_image_files().map_err(damaged)?;
+        d.read_image_files().map_err(damaged)?;
         Ok(d)
     }
 
@@ -808,6 +853,7 @@ impl Drawing {
             || self.sheet_images.by_id(id).is_some()
             || self.feature_frames.by_id(id).is_some()
             || self.datum_features.by_id(id).is_some()
+            || self.tables.by_id(id).is_some()
     }
 
     /// What is on sheet `id`: its views and their annotations, and its images, sketches and fills.
@@ -964,6 +1010,9 @@ impl Drawing {
             format!("the language is not a BCP 47 tag of 2 to {MAX_LANGUAGE_CHARS} characters (such as `en` or `en-GB`)")
         })?;
         solidcraft_sketch::check_family(&self.font).map_err(|e| DocError::Invalid(format!("the drawing's font: {e}")))?;
+        require(TEXT_HEIGHT_MM.contains(&self.text_height), || {
+            format!("the drawing's text height is {} to {} mm", TEXT_HEIGHT_MM.start(), TEXT_HEIGHT_MM.end())
+        })?;
         if let Units::Fixed { unit } = &self.units {
             require(is_length_unit(unit), || "the drawing's unit is not a length unit (such as `mm` or `in`)".into())?;
         }
@@ -1277,6 +1326,8 @@ struct DrawingWire<'a> {
     font: String,
     #[serde(default)]
     line_group: LineGroup,
+    #[serde(default = "default_text_mm")]
+    text_height: f64,
     #[serde(default)]
     tangent_edges: Option<crate::drawing_view::TangentEdges>,
     #[serde(default)]
@@ -1342,6 +1393,7 @@ impl DrawingWire<'_> {
             language: self.language,
             font: self.font,
             line_group: self.line_group,
+            text_height: self.text_height,
             tangent_edges: self.tangent_edges,
             view_letters: self.view_letters,
             sheets: self.sheets,
@@ -1399,6 +1451,133 @@ impl crate::Document {
     pub fn has_something_to_draw(&self) -> bool {
         !self.features.is_empty()
     }
+}
+
+impl Drawing {
+    /// Follow a body rename in every saved model reference, including closed drawings.
+    /// A view's hidden bodies (#22107) and a flat view's body stay as saved: neither follows a
+    /// rename.
+    pub(crate) fn rename_body(&mut self, old: &str, new: &str) {
+        use dimension::{DimensionKind as K, ModelLine, ModelPoint};
+        use note::{Anchor, Branch};
+        fn name(body: &mut String, old: &str, new: &str) {
+            if body == old {
+                *body = new.to_string();
+            }
+        }
+        fn point(p: &mut ModelPoint, old: &str, new: &str) {
+            match p {
+                ModelPoint::Body(p) => name(&mut p.body, old, new),
+                ModelPoint::Intersection(p) => {
+                    for line in [&mut p.intersection.a, &mut p.intersection.b] {
+                        match line {
+                            ModelLine::Edge(e) => name(&mut e.body, old, new),
+                            ModelLine::Axis(f) => name(&mut f.body, old, new),
+                        }
+                    }
+                }
+            }
+        }
+        fn anchor(a: &mut Anchor, old: &str, new: &str) {
+            match a {
+                Anchor::Edge { edge, .. } => name(&mut edge.body, old, new),
+                Anchor::Corner { point: p, .. } => point(p, old, new),
+                Anchor::Sheet(_) | Anchor::View(_) => {}
+            }
+        }
+        fn controls(c: &mut gdt::Controls, old: &str, new: &str) {
+            match c {
+                gdt::Controls::Edge { edge, .. } => name(&mut edge.body, old, new),
+                gdt::Controls::Face { face, .. } => name(&mut face.body, old, new),
+                gdt::Controls::Dimension(_) => {}
+            }
+        }
+        for view in &mut self.views {
+            let v = Arc::make_mut(view);
+            if let Some(marks) = &mut v.centre_marks {
+                for e in &mut marks.exclude {
+                    name(&mut e.body, old, new);
+                }
+            }
+        }
+        for d in &mut self.dimensions {
+            match &mut Arc::make_mut(d).kind {
+                K::Linear { a, b, .. } => {
+                    point(a, old, new);
+                    point(b, old, new);
+                }
+                K::Length { edge, .. } | K::Radial { edge, .. } => name(&mut edge.body, old, new),
+                K::Angle { a, b, .. } => {
+                    name(&mut a.body, old, new);
+                    name(&mut b.body, old, new);
+                }
+                K::Chain { points, .. } => {
+                    for p in points {
+                        point(p, old, new);
+                    }
+                }
+                K::Baseline { origin, targets, .. } | K::Ordinate { origin, targets, .. } => {
+                    point(origin, old, new);
+                    for p in targets {
+                        point(p, old, new);
+                    }
+                }
+                K::Cylinder { face } | K::Sphere { face } | K::Cone { face } => name(&mut face.body, old, new),
+                K::Faces { a, b, .. } => {
+                    name(&mut a.body, old, new);
+                    name(&mut b.body, old, new);
+                }
+                K::Silhouettes { a, b, .. } => {
+                    name(&mut a.face.body, old, new);
+                    name(&mut b.face.body, old, new);
+                }
+            }
+        }
+        for b in self.balloons.iter_mut() {
+            name(&mut Arc::make_mut(b).edge.body, old, new);
+        }
+        for m in self.centre_marks.iter_mut() {
+            name(&mut Arc::make_mut(m).edge.body, old, new);
+        }
+        for l in self.centre_lines.iter_mut() {
+            let l = Arc::make_mut(l);
+            point(&mut l.a, old, new);
+            point(&mut l.b, old, new);
+        }
+        for n in self.notes.iter_mut() {
+            let n = Arc::make_mut(n);
+            anchor(&mut n.anchor, old, new);
+            for b in &mut n.branches {
+                match b {
+                    Branch::Edge(e) => name(&mut e.body, old, new),
+                    Branch::Corner(p) => point(p, old, new),
+                }
+            }
+        }
+        for s in self.placed_symbols.iter_mut() {
+            anchor(&mut Arc::make_mut(s).anchor, old, new);
+        }
+        for f in self.feature_frames.iter_mut() {
+            controls(&mut Arc::make_mut(f).controls, old, new);
+        }
+        for d in self.datum_features.iter_mut() {
+            controls(&mut Arc::make_mut(d).controls, old, new);
+        }
+    }
+}
+
+/// `drawing` with the bodies of `renames` (name to new name) renamed in its model references, all
+/// at once, so names may chain or swap. `None` when it refers to none of them.
+pub(crate) fn with_bodies_renamed(drawing: &Drawing, renames: &[(&str, &str)]) -> Option<Drawing> {
+    let mut out = drawing.clone();
+    // A name no body can have holds each body while the others move.
+    for (i, (old, _)) in renames.iter().enumerate() {
+        out.rename_body(old, &format!("\0{i}"));
+    }
+    for (i, (_, new)) in renames.iter().enumerate() {
+        out.rename_body(&format!("\0{i}"), new);
+    }
+    (out != *drawing).then_some(out)
 }
 
 #[cfg(test)]

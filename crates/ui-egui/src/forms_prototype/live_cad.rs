@@ -319,7 +319,7 @@ struct Computed {
     index: Arc<solidcraft_engine::geom::MeshIndex>,
     exact: ExactSelection,
     report: solidcraft_engine::doc::forms::ConversionReport,
-    matched: Option<(solidcraft_engine::doc::forms::Definition, solidcraft_engine::geom::subdivision::matching::Report)>,
+    matched: Option<(solidcraft_engine::doc::forms::Definition, solidcraft_feature_forms::matching::Report)>,
     profiled: Option<solidcraft_engine::doc::forms::Definition>,
 }
 struct Source {
@@ -888,6 +888,7 @@ pub(super) fn try_install_for_test(app: &mut SolveApp) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcraft_engine::geom::tess::from_kernel;
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -941,8 +942,9 @@ mod tests {
     #[test]
     fn accepted_native_face_query_qualifies_all_eight_primitive_families() {
         use super::super::face_pick::{Answer, CaptureError, Owner, Query};
-        use solidcraft_engine::{doc::forms::Definition, geom::subdivision::primitives::Parameters};
-        use solidcraft_kernel::services::brep::eval::SurfaceEval;
+        use solidcraft_engine::doc::forms::Definition;
+        use solidcraft_feature_forms::primitives::Parameters;
+        use solidcraft_kernel::api::eval::SurfaceEval as _;
 
         for kind in ["box", "plane", "quadball", "sphere", "cylinder", "torus", "tube", "pipe"] {
             let parameters = Parameters { kind: kind.into(), dimensions: [10.0; 3], segments: [4, 4, 2], radii: [5.0, 2.0], ..Default::default() };
@@ -974,7 +976,7 @@ mod tests {
             let mut found = 0;
             for (native, face) in faces.iter().enumerate().step_by(faces.len().div_ceil(16).max(1)) {
                 let [[u0, u1], [v0, v1]] = face.domain;
-                let chart = SurfaceEval::new(face.parameters()).unwrap();
+                let chart = solidcraft_kernel::record_surface(face.parameters()).unwrap();
                 let Some(p) = chart.partials(u0 + 0.37 * (u1 - u0), v0 + 0.63 * (v1 - v0)) else { continue };
                 let Some(normal) = p[1][0].cross(p[0][1]).normalized() else { continue };
                 // A local ray checks native chart ownership independently of
@@ -1534,7 +1536,7 @@ mod tests {
     #[test]
     fn all_primitive_routes_have_world_rational_controls_and_exact_logical_endpoints() {
         use solidcraft_engine::doc::forms::{Definition, SelectionGuides};
-        use solidcraft_engine::geom::subdivision::primitives::Parameters;
+        use solidcraft_feature_forms::primitives::Parameters;
         for kind in ["box", "plane", "quadball", "sphere", "cylinder", "torus", "tube", "pipe"] {
             let parameters = Parameters { kind: kind.into(), dimensions: [10.0; 3], segments: [4, 4, 2], radii: [5.0, 2.0], ..Default::default() };
             let cage = parameters.build().unwrap();
@@ -1572,7 +1574,7 @@ mod tests {
     }
     #[test]
     fn retained_exact_payload_preserves_base_and_deleted_leaf_provenance() {
-        use solidcraft_engine::geom::subdivision::{hierarchy::Hierarchy, primitives::Parameters};
+        use solidcraft_feature_forms::{hierarchy::Hierarchy, primitives::Parameters};
         let parameters = Parameters { dimensions: [10.0; 3], segments: [1; 3], ..Default::default() };
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.session.execute("form.prototype.create", &json!({"segments":[1,1,1],"levels":1})).unwrap();
@@ -1602,7 +1604,7 @@ mod tests {
     }
     #[test]
     fn retained_exact_payload_includes_derived_trim_wall_owner_without_virtual_cage_guessing() {
-        use solidcraft_engine::geom::subdivision::{hierarchy::Hierarchy, primitives::Parameters};
+        use solidcraft_feature_forms::{hierarchy::Hierarchy, primitives::Parameters};
         let parameters = Parameters { kind: "face".into(), dimensions: [20.0, 20.0, 1.0], segments: [4, 4, 1], ..Default::default() };
         let base = parameters.build().unwrap();
         let deleted = base.faces.len();
@@ -1829,7 +1831,7 @@ mod tests {
         for ((edge, curve), cached) in form.surface.boundaries.iter().zip(&app.forms_prototype.live.fixed_perimeter) {
             if let Some(cached) = cached {
                 assert_eq!(curve, cached);
-                assert!(curve.iter().all(|p| (p.x.hypot(p.y) - 3.0).abs() < 1e-7 && (p.z - 2.0).abs() < 1e-7));
+                assert!(curve.iter().all(|p| (p.x.det_hypot(p.y) - 3.0).abs() < 1e-7 && (p.z - 2.0).abs() < 1e-7));
             } else {
                 assert_eq!(*curve.first().unwrap(), form.surface.vertices[edge[0]]);
                 assert_eq!(*curve.last().unwrap(), form.surface.vertices[edge[1]]);
@@ -1890,7 +1892,7 @@ mod tests {
         let boundary = form.profile.as_ref().unwrap().boundary();
         let interior: Vec<_> = (0..form.cage.points.len()).filter(|i| !boundary.contains(i)).collect();
         assert_eq!(interior.len(), 2);
-        assert!(boundary.iter().any(|&i| form.surface.vertices[i].x.hypot(form.surface.vertices[i].y) > 3.1));
+        assert!(boundary.iter().any(|&i| form.surface.vertices[i].x.det_hypot(form.surface.vertices[i].y) > 3.1));
         let source = Source { document: app.session.doc.clone(), before: app.session.model.state(), moves: Default::default() };
         let computed = compute_context(definition.clone(), 0.01, Some(source));
         accept(&mut app, 0.01, definition.clone(), computed);
@@ -1900,7 +1902,7 @@ mod tests {
         assert_eq!(form.inspect(), before);
         for &i in &boundary {
             let p = form.surface.vertices[i];
-            assert!((p.x.hypot(p.y) - 3.0).abs() < 1e-6, "fixed handle {i} must lie on the actual circular rim");
+            assert!((p.x.det_hypot(p.y) - 3.0).abs() < 1e-6, "fixed handle {i} must lie on the actual circular rim");
         }
         for i in interior {
             assert_eq!(form.surface.vertices[i], definition.cage.points[i], "editable guide identity/position must remain authored");
@@ -2236,8 +2238,7 @@ mod tests {
     }
     #[test]
     fn release_preview_has_a_cad_face_id_for_every_triangle() {
-        let parameters =
-            solidcraft_engine::geom::subdivision::primitives::Parameters { segments: [1; 3], dimensions: [10.; 3], ..Default::default() };
+        let parameters = solidcraft_feature_forms::primitives::Parameters { segments: [1; 3], dimensions: [10.; 3], ..Default::default() };
         let definition = solidcraft_engine::doc::forms::Definition {
             imported: None,
             pipe: None,

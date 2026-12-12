@@ -1,7 +1,44 @@
 use super::*;
 use crate::linkage::surface_jet;
-use solidcore_record::brep::{Curve, Frame, Surface};
-use solidcraft_kernel_services::brep::eval::SurfaceEval;
+use cad_geom::det::DetMath;
+use solidcraft_kernel_api::record::brep::{Curve, Frame, Surface};
+use solidcraft_kernel_services::eval_surface::ExactSurface;
+
+/// solidcore's surface evaluator behind kernel-api's trait, which [`surface_jet`] takes.
+struct Exact<'a>(&'a ExactSurface);
+
+impl solidcraft_kernel_api::eval::SurfaceEval for Exact<'_> {
+    fn point(&self, uv: [f64; 2]) -> Option<Vec3> {
+        self.0.point(uv)
+    }
+    fn derivs(&self, u: f64, v: f64) -> Option<(Vec3, Vec3, Vec3)> {
+        self.0.derivs(u, v)
+    }
+    fn partials(&self, u: f64, v: f64) -> Option<solidcraft_kernel_api::eval::Partials> {
+        self.0.partials(u, v)
+    }
+    fn domain(&self) -> solidcraft_kernel_api::eval::ParamDomain {
+        let solidcraft_kernel_services::eval_surface::Domain { range, period } = self.0.domain();
+        solidcraft_kernel_api::eval::ParamDomain { range, period }
+    }
+    fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
+        self.0.project(p, near, accept)
+    }
+    fn form(&self) -> solidcraft_kernel_api::eval::SurfaceForm<'_> {
+        use solidcraft_kernel_api::eval::{FormFrame as F, SurfaceForm as S};
+        use solidcraft_kernel_services::eval_surface::{Form, FormFrame};
+        let frame = |f: FormFrame| F { origin: f.origin, x: f.x, y: f.y, z: f.z };
+        match self.0.form() {
+            Form::Plane { origin, du, dv } => S::Plane { origin, du, dv },
+            Form::Cylinder { frame: f, radius } => S::Cylinder { frame: frame(f), radius },
+            Form::Cone { frame: f, radius_at_origin, slope } => S::Cone { frame: frame(f), radius_at_origin, slope },
+            Form::Sphere { frame: f, radius } => S::Sphere { frame: frame(f), radius },
+            Form::Torus { frame: f, major, minor, tube } => S::Torus { frame: frame(f), major, minor, tube },
+            Form::Nurbs { degree, knots, count, ctrl } => S::Nurbs { degree, knots, count, ctrl },
+            Form::Other => S::Other,
+        }
+    }
+}
 
 /// A homogeneous point of an edge.
 fn eval_edge_h(e: &IsoEdge, t: f64) -> SplineResult<HPoint> {
@@ -20,7 +57,7 @@ fn spec() -> IsoSpec<'static> {
 /// The arc of the circle about `frame`'s z of radius `r` from angle `a0` to `a1`, on its NURBS
 /// form (rational quadratic quarter arcs, as SMLib holds circles); run backwards when `reverse`.
 fn arc(frame: Frame, r: f64, [a0, a1]: [f64; 2], reverse: bool) -> IsoEdge {
-    let (form, [t0, t1]) = solidcraft_kernel_services::brep::form::curve(&Curve::Circle { frame, radius: r }, [a0, a1]).unwrap();
+    let (form, [t0, t1]) = solidcraft_kernel_api::forms::curve(&Curve::Circle { frame, radius: r }, [a0, a1]).unwrap();
     let Curve::RationalSpline { knots, homogeneous } = form else { panic!("a circle's form is rational") };
     let h: Vec<HPoint> = homogeneous.iter().map(|h| HPoint { x: h[0], y: h[1], z: h[2], w: h[3] }).collect();
     let p = knots.len() - h.len() - 1;
@@ -39,13 +76,13 @@ fn frame(origin: Vec3, x: Vec3, y: Vec3) -> Frame {
 /// A window in a sphere of radius `R` about the origin: longitudes `±ALPHA`, latitudes `±BETA`;
 /// the bottom latitude east, the east meridian up, the top latitude west, the west meridian down.
 fn window() -> Vec<IsoEdge> {
-    let radial = |u: f64| Vec3::new(u.cos(), u.sin(), 0.0);
-    let latitude = |v: f64| frame(Vec3::Z * (R * v.sin()), Vec3::X, Vec3::Y);
+    let radial = |u: f64| Vec3::new(u.det_cos(), u.det_sin(), 0.0);
+    let latitude = |v: f64| frame(Vec3::Z * (R * v.det_sin()), Vec3::X, Vec3::Y);
     let meridian = |u: f64| frame(Vec3::ZERO, radial(u), Vec3::Z);
     vec![
-        arc(latitude(-BETA), R * BETA.cos(), [-ALPHA, ALPHA], false),
+        arc(latitude(-BETA), R * BETA.det_cos(), [-ALPHA, ALPHA], false),
         arc(meridian(ALPHA), R, [-BETA, BETA], false),
-        arc(latitude(BETA), R * BETA.cos(), [-ALPHA, ALPHA], true),
+        arc(latitude(BETA), R * BETA.det_cos(), [-ALPHA, ALPHA], true),
         arc(meridian(-ALPHA), R, [-BETA, BETA], true),
     ]
 }
@@ -53,13 +90,13 @@ fn window() -> Vec<IsoEdge> {
 /// The sphere round the window, met with continuity `order` (1 … 4): its outward normal, the way
 /// it leaves into the window, and its jet.
 fn sphere_beside(edges: &[IsoEdge], order: usize) -> impl FnMut(usize, &[f64]) -> Result<Vec<Option<Across>>, String> + '_ {
-    let sphere = SurfaceEval::new(&Surface::Sphere { frame: frame(Vec3::ZERO, Vec3::X, Vec3::Y), radius: R }).unwrap();
+    let sphere = ExactSurface::new(&Surface::Sphere { frame: frame(Vec3::ZERO, Vec3::X, Vec3::Y), radius: R }).unwrap();
     move |k, ts| {
         let e = &edges[k];
         ts.iter()
             .map(|t| {
                 let p = eval_edge_h(e, *t).unwrap().project().unwrap();
-                let uv = [p.y.atan2(p.x), (p.z / R).clamp(-1.0, 1.0).asin()];
+                let uv = [p.y.det_atan2(p.x), (p.z / R).clamp(-1.0, 1.0).det_asin()];
                 let (_, su, sv) = sphere.derivs(uv[0], uv[1]).unwrap();
                 let normal = su.cross(sv).normalized().unwrap();
                 let leave = match k {
@@ -68,7 +105,7 @@ fn sphere_beside(edges: &[IsoEdge], order: usize) -> impl FnMut(usize, &[f64]) -
                     2 => sv.normalized().unwrap() * -1.0,
                     _ => su.normalized().unwrap(),
                 };
-                let jet = (order >= 2).then(|| surface_jet(&sphere, uv, normal, leave, order).unwrap());
+                let jet = (order >= 2).then(|| surface_jet(&Exact(&sphere), uv, normal, leave, order).unwrap());
                 Ok(Some(Across { leave, normal, bend: None, jet }))
             })
             .collect()
@@ -90,12 +127,12 @@ fn off_sphere(fill: &IsoFill) -> f64 {
 }
 
 /// The fill's one patch as a surface record, to be evaluated independently of the fill.
-fn record(fill: &IsoFill) -> SurfaceEval {
+fn record(fill: &IsoFill) -> ExactSurface {
     let s = &fill.patches[0].surface;
     let [nu, nv] = s.count();
     let homogeneous = (0..nu).map(|i| (0..nv).map(|j| s.point(i, j)).map(|h| [h.x, h.y, h.z, h.w]).collect()).collect();
     let [u_knots, v_knots] = s.knots().clone();
-    SurfaceEval::new(&Surface::RationalSpline { u_knots, v_knots, homogeneous }).unwrap()
+    ExactSurface::new(&Surface::RationalSpline { u_knots, v_knots, homogeneous }).unwrap()
 }
 
 /// The largest jump of order `k` (2 … 4) across the window's edges, clear of the corners: the
@@ -115,12 +152,12 @@ fn jump(fill: &IsoFill, edges: &[IsoEdge], k: usize) -> f64 {
             let across = beside(side, &[a + (b - a) * f]).unwrap()[0].unwrap();
             let (uv, (du, dv, sign)) = station_on(side, f);
             let d = surface.partials(uv[0], uv[1]).unwrap();
-            let c: Vec<Vec3> = (1..=k).map(|m| d[m * du][m * dv] * sign.powi(m as i32)).collect();
+            let c: Vec<Vec3> = (1..=k).map(|m| d[m * du][m * dv] * sign.det_powi(m as i32)).collect();
             let (n, t, w) = (across.normal, across.normal.cross(across.leave), across.leave);
             let x: Vec<[f64; 2]> = c.iter().map(|d| [d.dot(t), d.dot(w)]).collect();
             let want = across.jet.unwrap().targets(&x).unwrap()[k - 2];
             let foot = (c[0] - n * c[0].dot(n)).len();
-            worst = worst.max(((n.dot(c[k - 1]) - want) / foot.powi(k as i32)).abs());
+            worst = worst.max(((n.dot(c[k - 1]) - want) / foot.det_powi(k as i32)).abs());
         }
     }
     worst
@@ -249,7 +286,7 @@ fn beside_by<'a>(
 /// Whether any patch of the fill folds (its normal reverses between neighbouring samples).
 fn any_fold(fill: &IsoFill) -> bool {
     fill.patches.iter().any(|p| {
-        let s = SurfaceEval::new(&Surface::RationalSpline {
+        let s = ExactSurface::new(&Surface::RationalSpline {
             u_knots: p.surface.knots()[0].clone(),
             v_knots: p.surface.knots()[1].clone(),
             homogeneous: (0..p.surface.count()[0])
@@ -301,7 +338,7 @@ fn a_tube_end_capped_g1_holds_the_wall_and_does_not_fold() {
 /// The angle (degrees) between a patch's two derivatives at a corner of its square, and their
 /// lengths.
 fn corner_angle(p: &IsoPatch, uv: [f64; 2]) -> (f64, f64, f64) {
-    let s = SurfaceEval::new(&Surface::RationalSpline {
+    let s = ExactSurface::new(&Surface::RationalSpline {
         u_knots: p.surface.knots()[0].clone(),
         v_knots: p.surface.knots()[1].clone(),
         homogeneous: (0..p.surface.count()[0])
@@ -311,7 +348,7 @@ fn corner_angle(p: &IsoPatch, uv: [f64; 2]) -> (f64, f64, f64) {
     .unwrap();
     let (_, su, sv) = s.derivs(uv[0], uv[1]).unwrap();
     let cos = su.dot(sv) / (su.len() * sv.len());
-    (cos.clamp(-1.0, 1.0).acos().to_degrees(), su.len(), sv.len())
+    (cos.clamp(-1.0, 1.0).det_acos().to_degrees(), su.len(), sv.len())
 }
 
 /// Loops of five to eight sides about a centre on a wavy rim: at the centre every
@@ -324,7 +361,7 @@ fn patches_about_a_centre_have_proper_corners_there() {
         let corners: Vec<Vec3> = (0..n)
             .map(|k| {
                 let a = 0.3 + k as f64 * std::f64::consts::TAU / n as f64;
-                Vec3::new(20.0 * a.cos(), 20.0 * a.sin(), 3.0 * (2.0 * a).sin())
+                Vec3::new(20.0 * a.det_cos(), 20.0 * a.det_sin(), 3.0 * (2.0 * a).det_sin())
             })
             .collect();
         // Quadratic edges bowed up out of the rim's surface.
@@ -414,7 +451,7 @@ fn a_fill_is_the_same_to_the_last_bit_every_time() {
     let s = IsoSpec { tol: 2e-5, ..spec() };
     let ring = |_: usize| iso_fill(&tube, &mut beside_by(&tube, radial), &s).unwrap();
     let corners: Vec<Vec3> =
-        (0..6).map(|k| Vec3::new((k as f64 * 1.047).cos(), (k as f64 * 1.047).sin(), 0.0) * 20.0 + Vec3::Z * (k % 2) as f64).collect();
+        (0..6).map(|k| Vec3::new((k as f64 * 1.047).det_cos(), (k as f64 * 1.047).det_sin(), 0.0) * 20.0 + Vec3::Z * (k % 2) as f64).collect();
     let hexagon: Vec<IsoEdge> = (0..6)
         .map(|k| {
             let (a, b) = (corners[k], corners[(k + 1) % 6]);
@@ -491,7 +528,7 @@ fn a_square_g1_cap_leaves_incompatible_corner_conditions_out_and_stays_regular()
                 let (uv, _) = station_on(side, t);
                 let (_, u, v) = p.surface.derivs(uv).unwrap();
                 let actual = u.cross(v).normalized().unwrap();
-                assert!(actual.dot(*normal).abs().clamp(0.0, 1.0).acos() <= spec().angle_tol, "side {side}, t={t}");
+                assert!(actual.dot(*normal).abs().clamp(0.0, 1.0).det_acos() <= spec().angle_tol, "side {side}, t={t}");
             }
         }
         for uv in [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]] {
@@ -541,7 +578,7 @@ fn exact_quad_cap_reproduces_a_rational_quarter_cylinder_with_split_directed_sid
     let cap = quad_cap([&bottom, &right, &top, &left]).unwrap();
     for i in 0..=100 {
         let u = i as f64 / 100.0;
-        let h = arc[0] * (1.0 - u).powi(2) + arc[1] * (2.0 * u * (1.0 - u)) + arc[2] * u.powi(2);
+        let h = arc[0] * (1.0 - u).det_powi(2) + arc[1] * (2.0 * u * (1.0 - u)) + arc[2] * u.det_powi(2);
         let point = h.project().unwrap();
         for v in [0.0, 0.2, 0.5, 0.8, 1.0] {
             assert!(cap.eval(u, v).unwrap().dist(point + Vec3::Z * (2.0 * v)) < 1e-11, "u={u}, v={v}");
@@ -582,4 +619,54 @@ fn quad_cap_adapter_keeps_source_pieces_intact_on_success_and_refusal() {
     let saved = over.clone();
     assert!(quad_cap(over.each_ref().map(Vec::as_slice)).is_err());
     assert_eq!(over, saved);
+}
+
+/// A fill is the same wherever the loop is: the tube end G1 (rational arcs) and a square through
+/// a guide point, built about the origin and again a metre and a kilometre away, are the same
+/// surfaces moved. Solved about the world origin, the far tube ends came out 0.005 mm and 7 mm off.
+#[test]
+fn a_fill_far_from_the_origin_is_the_fill_near_it_moved() {
+    let q = std::f64::consts::FRAC_PI_2;
+    let square = [Vec3::new(0.0, 0.0, 2.0), Vec3::new(10.0, 0.0, 2.0), Vec3::new(10.0, 10.0, 2.0), Vec3::new(0.0, 10.0, 2.0)];
+    let fill = |shift: Vec3, guided: bool| -> IsoFill {
+        if guided {
+            let edges: Vec<IsoEdge> = (0..4)
+                .map(|i| IsoEdge {
+                    degree: 1,
+                    knots: vec![0.0, 0.0, 1.0, 1.0],
+                    points: vec![square[i] + shift, square[(i + 1) % 4] + shift],
+                    weights: None,
+                })
+                .collect();
+            let points = [Vec3::new(5.7, 4.6, 3.0) + shift];
+            iso_fill(&edges, &mut |_, ts| Ok(vec![None; ts.len()]), &IsoSpec { points: &points, ..spec() }).unwrap()
+        } else {
+            let f = frame(shift + Vec3::Z * 30.0, Vec3::X, Vec3::Y);
+            let edges: Vec<IsoEdge> = (0..4).map(|k| arc(f.clone(), 10.0, [k as f64 * q, (k + 1) as f64 * q], false)).collect();
+            let radial = move |p: Vec3| {
+                let r = p - shift;
+                (Vec3::new(r.x, r.y, 0.0).normalized().unwrap(), Vec3::Z)
+            };
+            iso_fill(&edges, &mut beside_by(&edges, radial), &IsoSpec { tol: 2e-5, ..spec() }).unwrap()
+        }
+    };
+    for guided in [false, true] {
+        let near = fill(Vec3::ZERO, guided);
+        for d in [1e3, 1e6] {
+            let shift = Vec3::new(d, -0.7 * d, 0.3 * d);
+            let far = fill(shift, guided);
+            assert_eq!(far.patches.len(), near.patches.len());
+            let mut worst = 0.0f64;
+            for (a, b) in far.patches.iter().zip(&near.patches) {
+                for i in 0..=8 {
+                    for j in 0..=8 {
+                        let (u, v) = (i as f64 / 8.0, j as f64 / 8.0);
+                        worst = worst.max((a.surface.eval(u, v).unwrap() - shift).dist(b.surface.eval(u, v).unwrap()));
+                    }
+                }
+            }
+            eprintln!("guided {guided}, {d} mm away: the fill is {worst:e} from the near one moved");
+            assert!(worst < 1e-4, "guided {guided}, {d} mm away: {worst}");
+        }
+    }
 }

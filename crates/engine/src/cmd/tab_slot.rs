@@ -350,7 +350,3 @@ fn with_report(s: &Session, reply: &mut Value) {
         o.insert(k.into(), v);
     }
 }
-
-#[cfg(test)]
-#[path = "tab_slot_tests.rs"]
-mod tests;

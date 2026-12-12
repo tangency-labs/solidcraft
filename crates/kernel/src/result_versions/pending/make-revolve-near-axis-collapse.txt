@@ -1,0 +1,1 @@
+make: revolve closes sub-tolerance near-axis profile segments onto the revolution axis and refuses seam-collapsed faces (#31024)

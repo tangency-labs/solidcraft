@@ -3,10 +3,10 @@ use super::edge_curve::{rim_curve, rim_pieces};
 use super::{Definition, EdgeCurve, FittedSource, RefinedWeldSeam, convert_source, edge_curve};
 use crate::kernel::history::{BodyHistory, EdgeOrigin, FaceOrigin};
 use crate::{DocError, Document, FeatureId, FeatureKind, Result, kernel};
+use solidcraft_feature_forms::hierarchy::FreeRimSide;
 use solidcraft_geom::bspline::CurveN;
-use solidcraft_geom::subdivision::hierarchy::FreeRimSide;
-use solidcraft_kernel::api::Vec3;
-use solidcraft_kernel::api::record::brep::{Curve, Shell};
+use solidcraft_kernel::api::record::brep::Curve;
+use solidcraft_kernel::api::topology::TopoShell;
 use solidcraft_kernel::curves::{rational_rim_gap, rational_rim_to_native_gap};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,10 +41,7 @@ impl PreparedRefinedWeld {
     /// unchanged producers. This check binds the history indices to the
     /// actual native operands, including the canonical ordering.
     pub fn matches_operands(&self, operands: [&kernel::Body; 2]) -> bool {
-        self.operands
-            .iter()
-            .zip(operands)
-            .all(|(expected, actual)| !actual.is_mesh() && (expected.same(actual) || expected.record() == actual.record()))
+        self.operands.iter().zip(operands).all(|(expected, actual)| !actual.is_mesh() && expected.same_content(actual))
     }
 }
 
@@ -144,18 +141,19 @@ impl<'a> Rim<'a> {
         let body = &operand.body;
         if body.is_mesh()
             || !body.is_surface()
-            || !matches!(body.record().shells.as_slice(), [Shell::Faces { wires, .. }] if wires.is_empty())
+            || !matches!(body.topology().shells().as_slice(), [TopoShell::Faces { wires, .. }] if wires.is_empty())
             || body.face_count() != operand.owners.len()
             || body.face_count() > MAX_TOPOLOGY
             || body.edge_count() > MAX_TOPOLOGY
-            || body.record().vertices.len() > MAX_TOPOLOGY
+            || body.vertex_count() > MAX_TOPOLOGY
             || !(3..=256).contains(&side_count)
         {
             return Err(invalid("refined Weld requires bounded, independently fitted single-shell skins"));
         }
         let mut free = Vec::with_capacity(side_count);
-        for (id, edge) in body.record().edges.iter().enumerate() {
-            match edge.uses.len() {
+        let topology = body.topology();
+        for id in 0..topology.edge_count() {
+            match topology.edge_uses(id).map_or(0, |uses| uses.len()) {
                 1 if free.len() < side_count => free.push(id),
                 1 => return Err(invalid("refined Weld requires exactly one native coedge per side and no other free edges")),
                 2 => {}
@@ -177,19 +175,17 @@ impl<'a> Rim<'a> {
         work: &mut usize,
     ) -> Result<usize> {
         let targets = [curve.at(0.0)?, curve.at(1.0)?];
-        let record = self.operand.body.record();
-        let point = |vertex| {
-            let p = record.vertices.get(vertex as usize).ok_or_else(|| invalid("missing native Weld vertex"))?.point;
-            Ok::<_, DocError>(Vec3::new(p[0], p[1], p[2]))
-        };
+        let body = &self.operand.body;
+        let topology = body.topology();
+        let point = |vertex: u32| body.vertex_point(vertex as usize).ok_or_else(|| invalid("missing native Weld vertex"));
         let mut found = None;
         for &id in &self.free {
-            let edge = record.edges.get(id).ok_or_else(|| invalid("missing native Weld edge"))?;
-            let [face_use] = edge.uses.as_slice() else { return Err(invalid("refined Weld edge is no longer free")) };
+            let uses = topology.edge_uses(id).ok_or_else(|| invalid("missing native Weld edge"))?;
+            let [face_use] = uses.collect::<Vec<_>>()[..] else { return Err(invalid("refined Weld edge is no longer free")) };
             if self.operand.owners.get(face_use.face as usize) != Some(&side.owner) {
                 continue;
             }
-            let [a, b] = edge.vertices;
+            let [a, b] = topology.edge_vertices(id).ok_or_else(|| invalid("missing native Weld edge"))?;
             let ends = [point(a)?, point(b)?];
             let [forward, backward] = kernel::form_curves::endpoint_directions(ends, targets, MAP_TOLERANCE);
             if !forward && !backward {
@@ -198,6 +194,7 @@ impl<'a> Rim<'a> {
             if forward && backward {
                 return Err(invalid("refined Weld cannot distinguish the native coedge endpoints"));
             }
+            let edge = body.edge_exact(id).ok_or_else(|| invalid("missing native Weld edge"))?;
             let native = native_curve(edge.parameters(), edge.interval)?;
             if rational_rim_to_native_gap(&mut rim_pieces(fitted), rim_curve(&native), [false, backward], MAP_TOLERANCE, work)
                 .map_err(invalid)?
@@ -260,7 +257,8 @@ fn check_history(
     owners: [&[usize]; 2],
     expected: &BTreeMap<usize, usize>,
 ) -> Result<Vec<RefinedWeldFace>> {
-    let [Shell::Faces { faces: shell, wires }] = body.record().shells.as_slice() else {
+    let shells = body.topology().shells();
+    let [TopoShell::Faces { faces: shell, wires }] = shells.as_slice() else {
         return Err(invalid("refined Weld did not produce one closed native shell"));
     };
     if body.is_mesh()
@@ -268,15 +266,15 @@ fn check_history(
         || !wires.is_empty()
         || body.face_count() > 2 * MAX_TOPOLOGY
         || body.edge_count() > 2 * MAX_TOPOLOGY
-        || body.record().vertices.len() > 2 * MAX_TOPOLOGY
+        || body.vertex_count() > 2 * MAX_TOPOLOGY
         || shell.len() != body.face_count()
     {
         return Err(invalid("refined Weld did not produce one bounded closed native shell"));
     }
     let mut senses = vec![None; body.face_count()];
-    for face in shell {
-        let sense = senses.get_mut(face.face as usize).ok_or_else(|| invalid("missing sewn Weld shell face"))?;
-        if sense.replace(face.forward).is_some() {
+    for &(face, forward) in shell {
+        let sense = senses.get_mut(face as usize).ok_or_else(|| invalid("missing sewn Weld shell face"))?;
+        if sense.replace(forward).is_some() {
             return Err(invalid("sewn Weld shell repeated a face"));
         }
     }
@@ -307,24 +305,32 @@ fn check_history(
     let second: BTreeSet<_> = expected.values().copied().collect();
     let mut joined = BTreeSet::new();
     let mut seen = BTreeSet::new();
+    let topology = body.topology();
+    // A use's `upper` is the reverse of whether its loop runs along the edge.
+    let loops: Vec<Vec<kernel::api::topology::TopoLoop>> = (0..topology.face_count()).map(|f| topology.face_loops(f).unwrap_or_default()).collect();
+    let upper = |u: kernel::api::topology::TopoUse| match loops.get(u.face as usize).and_then(|l| l.get(u.r#loop as usize)) {
+        Some(kernel::api::topology::TopoLoop::Edges(edges)) => edges.get(u.position as usize).map(|&(_, forward)| !forward),
+        _ => None,
+    };
     for (id, provenance) in history.edges.iter().enumerate() {
-        let output = body.record().edges.get(id).ok_or_else(|| invalid("missing sewn Weld edge"))?;
-        let [a, b] = output.uses.as_slice() else { return Err(invalid("sewn Weld edge is not manifold")) };
+        let uses = topology.edge_uses(id).ok_or_else(|| invalid("missing sewn Weld edge"))?;
+        let [a, b] = uses.collect::<Vec<_>>()[..] else { return Err(invalid("sewn Weld edge is not manifold")) };
+        let missing = || invalid("missing sewn Weld coedge orientation");
         let side = |face: u32, upper: bool| {
             let source = *output_sources.get(face as usize).ok_or_else(|| invalid("missing sewn Weld edge face"))?;
             let sense = senses.get(face as usize).copied().flatten().ok_or_else(|| invalid("missing sewn Weld coedge orientation"))?;
             Ok::<_, DocError>((source, upper ^ sense))
         };
-        let (a, first_forward) = side(a.face, a.upper)?;
-        let (b, second_forward) = side(b.face, b.upper)?;
+        let (a, first_forward) = side(a.face, upper(a).ok_or_else(missing)?)?;
+        let (b, second_forward) = side(b.face, upper(b).ok_or_else(missing)?)?;
         if first_forward == second_forward {
             return Err(invalid("sewn Weld coedges do not traverse in opposite directions"));
         }
         let source_uses = |operand: usize, edge: usize| {
             operands
                 .get(operand)
-                .and_then(|body| body.record().edges.get(edge))
-                .map(|edge| edge.uses.as_slice())
+                .and_then(|body| body.topology().edge_uses(edge))
+                .map(|uses| uses.collect::<Vec<_>>())
                 .ok_or_else(|| invalid("sewn Weld lost the source edge uses"))
         };
         let connects = |x, y| (a, b) == (x, y) || (a, b) == (y, x);
@@ -335,14 +341,14 @@ fn check_history(
                     1 => second.contains(edge),
                     _ => return Err(invalid("refined Weld sewing names a missing edge operand")),
                 };
-                let [x, y] = source_uses(*operand, *edge)? else { return Err(invalid("retained Weld edge was not interior")) };
+                let [x, y] = source_uses(*operand, *edge)?[..] else { return Err(invalid("retained Weld edge was not interior")) };
                 if selected || !connects((*operand, x.face as usize), (*operand, y.face as usize)) || !seen.insert((*operand, *edge)) {
                     return Err(invalid("refined Weld sewing changed a retained or selected source edge"));
                 }
             }
             [EdgeOrigin::Edge { operand: 0, edge: x }, EdgeOrigin::Edge { operand: 1, edge: y }]
             | [EdgeOrigin::Edge { operand: 1, edge: y }, EdgeOrigin::Edge { operand: 0, edge: x }] => {
-                let ([left], [right]) = (source_uses(0, *x)?, source_uses(1, *y)?) else {
+                let ([left], [right]) = (&source_uses(0, *x)?[..], &source_uses(1, *y)?[..]) else {
                     return Err(invalid("selected Weld source edges were not both free"));
                 };
                 if !connects((0, left.face as usize), (1, right.face as usize))

@@ -2484,6 +2484,25 @@ pub trait FilletSolverOps: AsFilletSolverOps {
         ))
     }
 
+    /// Not upstream: how fast the first rail's offset distance changes along the unknown that
+    /// [`FilletSolverOps::load_jacobian`] added last (it left `num_parameters` one past it), at
+    /// `x`, where that offset is a function of it: `Some((column, rate))`. The section-plane
+    /// row of [`FilletSphereSolveEnfo`] takes the first offset point's dependence on that
+    /// unknown from it. `None` (the default) for a solver whose offsets are no function of an
+    /// unknown.
+    ///
+    /// # Errors
+    ///
+    /// The solver's (a radius law that cannot be evaluated there).
+    fn first_offset_rate(
+        &mut self,
+        _k: &Kernel,
+        _x: &[f64],
+        _num_parameters: usize,
+    ) -> Result<Option<(usize, f64)>> {
+        Ok(None)
+    }
+
     /// `LoadInitialValues(rbDoSurf2Calcs, lRailIndex, crSurface1, lSurface1Index,
     /// rpSurface2, rlSurface2Index, rExtents, rPeriodicities, rGuessT)`: the base
     /// returns `SM_ERR` and touches nothing.
@@ -2926,6 +2945,15 @@ impl<'a> FilletSphereSolveEnfo<'a> {
         if let Some(j) = jacobian {
             set_j(j, 0, 0, self.plane_abc.dot(sduf))?;
             set_j(j, 0, 1, self.plane_abc.dot(sdvf))?;
+            // (not upstream) where the first offset follows an unknown (a variable radius's
+            // law parameter), so does its point: `sf` moves along the offset's unit normal at
+            // the offset's rate. Upstream's row leaves that column at zero, so the Newton step
+            // misses the plane by the radius's change: it converged slowly or not at all where
+            // the radius changes fast, and the trace crept on in small steps
+            if let Some((column, rate)) = self.solver.first_offset_rate(k, x, num_parameters)? {
+                let normal = sduf.cross(sdvf).unitize()?;
+                set_j(j, 0, column, self.plane_abc.dot(normal) * rate)?;
+            }
         }
 
         let mut found = false;
@@ -2950,6 +2978,8 @@ pub struct RailUvCurveIntersectEnfo<'a> {
     pub uv_curve: &'a Curve,
     /// `m_vInterval`.
     pub interval: Extent1d,
+    /// The end face's continued seam in the rail's UV chart beyond `interval`.
+    pub(crate) seam: Option<&'a Curve>,
     /// `m_lRailIndex`.
     pub rail_index: usize,
     solver: &'a mut dyn FilletSolverOps,
@@ -2967,6 +2997,7 @@ impl<'a> RailUvCurveIntersectEnfo<'a> {
         Self {
             uv_curve,
             interval,
+            seam: None,
             rail_index,
             solver,
         }
@@ -2989,7 +3020,12 @@ impl<'a> RailUvCurveIntersectEnfo<'a> {
         mut jacobian: Option<&mut Matrix>,
     ) -> Result<bool> {
         const OP_E: &str = "blend::fillet_solver::p1::RailUvCurveIntersectEnfo::evaluate";
-        let pv = self.uv_curve.evaluate(k, x_at(x, 0)?, 1, true, false)?;
+        let t = x_at(x, 0)?;
+        let curve = match self.seam {
+            Some(seam) if !self.interval.contains_value(t, 0.0) => seam,
+            _ => self.uv_curve,
+        };
+        let pv = curve.evaluate(k, t, 1, true, false)?;
         let p0 = pv
             .first()
             .copied()

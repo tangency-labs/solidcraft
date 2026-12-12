@@ -353,7 +353,7 @@ pub fn mark_input_stale(ctx: &egui::Context) {
 /// pick (#16460).
 pub fn release_stale_input(ctx: &egui::Context, raw: &mut egui::RawInput) {
     recover_after_focus(ctx, raw, true);
-    release_lost_presses(ctx, raw);
+    release_lost_presses(ctx, raw, &[]);
 }
 
 /// [`release_stale_input`] for a platform that reports the buttons it holds itself and lets go of
@@ -362,8 +362,15 @@ pub fn release_stale_input(ctx: &egui::Context, raw: &mut egui::RawInput) {
 /// box takes or gives up the keyboard, reaches egui as the window losing and regaining focus; that
 /// must not let go of a held button (#16209, #21283). Modifiers are still cleared.
 pub fn release_stale_input_with_tracked_buttons(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    release_stale_input_with_tracked_buttons_and_pen_touches(ctx, raw, &[]);
+}
+
+/// [`release_stale_input_with_tracked_buttons`] with touch contacts the platform identifies as
+/// pen input. Keep their mirrored press/start pairs intact for the pen source filter; a finger's
+/// new press must still recover a release that was lost.
+pub fn release_stale_input_with_tracked_buttons_and_pen_touches(ctx: &egui::Context, raw: &mut egui::RawInput, pen_touches: &[egui::TouchId]) {
     recover_after_focus(ctx, raw, false);
-    release_lost_presses(ctx, raw);
+    release_lost_presses(ctx, raw, pen_touches);
 }
 
 /// After the window lost focus (or a native dialog closed), on the next frame the window has
@@ -475,7 +482,7 @@ const BUTTONS: [PointerButton; 3] = [PointerButton::Primary, PointerButton::Seco
 /// back with no motion reported outside lost that press to the system (a compositor gesture or
 /// grab took the release), and a press of a button egui still holds means its release was lost.
 /// Either way the stale press is let go first, away from where it was pressed so it is no click.
-fn release_lost_presses(ctx: &egui::Context, raw: &mut egui::RawInput) {
+fn release_lost_presses(ctx: &egui::Context, raw: &mut egui::RawInput, pen_touches: &[egui::TouchId]) {
     let window = raw.screen_rect.unwrap_or_else(|| ctx.viewport_rect());
     let mut held: Vec<PointerButton> = BUTTONS.into_iter().filter(|b| ctx.input(|i| i.pointer.button_down(*b))).collect();
     let mut left_holding = ctx.data(|d| d.get_temp::<bool>(left_holding_id())).unwrap_or(false);
@@ -487,7 +494,8 @@ fn release_lost_presses(ctx: &egui::Context, raw: &mut egui::RawInput) {
     };
     let mut events = Vec::with_capacity(raw.events.len());
     let mut at = last;
-    for event in std::mem::take(&mut raw.events) {
+    let mut pending = std::mem::take(&mut raw.events).into_iter().peekable();
+    while let Some(event) = pending.next() {
         match &event {
             egui::Event::PointerGone => left_holding = !held.is_empty(),
             egui::Event::PointerMoved(p) => {
@@ -498,14 +506,20 @@ fn release_lost_presses(ctx: &egui::Context, raw: &mut egui::RawInput) {
                 at = *p;
             }
             egui::Event::PointerButton { pos, button, pressed: true, .. } => {
-                if held.contains(button) {
+                // The browser identifies a pen's mirrored touch before source filtering runs.
+                // A finger has the same event pair, so only known pen contacts are duplicates.
+                let mirrored_touch = *button == PointerButton::Primary
+                    && matches!(pending.peek(), Some(egui::Event::Touch { id, phase: egui::TouchPhase::Start, .. }) if pen_touches.contains(id));
+                if held.contains(button) && !mirrored_touch {
                     held.retain(|b| b != button);
                     let away = *pos + egui::vec2(1000.0, 1000.0);
                     events.push(egui::Event::PointerMoved(away));
                     events.push(egui::Event::PointerButton { pos: away, button: *button, pressed: false, modifiers });
                     events.push(egui::Event::PointerMoved(*pos));
                 }
-                held.push(*button);
+                if !held.contains(button) {
+                    held.push(*button);
+                }
                 left_holding = false;
                 at = *pos;
             }
@@ -1569,6 +1583,98 @@ mod tests {
         h.frame(vec![Event::PointerGone, Event::PointerMoved(pos2(450.0, 60.0))], true, |_| {});
         assert!(!released(&h.frame(vec![Event::PointerMoved(pos2(300.0, 60.0))], true, |_| {})));
         assert!(h.ctx.input(|i| i.pointer.primary_down()));
+    }
+
+    #[test]
+    fn a_mirrored_stylus_touch_start_keeps_its_pointer_press() {
+        let ctx = crate::test_support::context();
+        ctx.options_mut(|o| o.input_options.max_click_dist = 12.0);
+        let at = pos2(780.5, 372.5);
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        let input = |time, events| {
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1366.0, 892.0))),
+                time: Some(time),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            raw.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(2.0);
+            raw
+        };
+        let mut raw = input(114.203, vec![button(at, true)]);
+        release_stale_input_with_tracked_buttons(&ctx, &mut raw);
+        ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+        let mirrored = vec![
+            button(at, true),
+            Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId((-1676258992_i64) as u64),
+                phase: egui::TouchPhase::Start,
+                pos: at,
+                force: Some(0.08),
+            },
+        ];
+        let mut raw = input(114.208, mirrored.clone());
+        release_stale_input_with_tracked_buttons_and_pen_touches(&ctx, &mut raw, &[egui::TouchId((-1676258992_i64) as u64)]);
+        assert_eq!(raw.events, mirrored, "a stylus touch mirrors the pointer press; its release is still coming");
+        // The pen source filter removes this pair after window recovery has run.
+        raw.events.clear();
+        ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+        let mut raw = input(114.245, vec![Event::PointerMoved(at + vec2(-0.5, -2.0))]);
+        release_stale_input_with_tracked_buttons(&ctx, &mut raw);
+        ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+        assert!(ctx.input(|i| i.pointer.could_any_button_be_click()), "the recorded tap remains a click");
+        let mut raw = input(114.266, vec![button(at + vec2(2.5, -6.0), false)]);
+        release_stale_input_with_tracked_buttons(&ctx, &mut raw);
+        ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+        assert!(ctx.input(|i| i.pointer.primary_clicked()));
+        let mut raw = input(114.4, vec![button(at, true)]);
+        release_stale_input_with_tracked_buttons(&ctx, &mut raw);
+        ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+        let mut raw = input(114.5, vec![button(at, true)]);
+        release_stale_input_with_tracked_buttons(&ctx, &mut raw);
+        assert!(raw.events.iter().any(|e| matches!(e, Event::PointerButton { pressed: false, .. })), "a genuine repeated press still recovers");
+        ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+        assert!(ctx.input(|i| i.pointer.primary_down()));
+    }
+
+    #[test]
+    fn a_finger_press_after_a_lost_release_uses_the_new_click_target() {
+        let ctx = crate::test_support::context();
+        let clicks = std::cell::Cell::new([0, 0]);
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        let touch = |phase, pos| Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(7), phase, pos, force: None };
+        let frame = |time, events| {
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+                focused: true,
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            release_stale_input_with_tracked_buttons(&ctx, &mut raw);
+            ctx.run_ui(raw, |ui| {
+                for (index, label) in ["Old", "New"].into_iter().enumerate() {
+                    let rect = Rect::from_min_size(pos2(20.0 + index as f32 * 160.0, 20.0), vec2(100.0, 40.0));
+                    if ui.put(rect, egui::Button::new(label)).clicked() {
+                        let mut count = clicks.get();
+                        count[index] += 1;
+                        clicks.set(count);
+                    }
+                }
+            })
+            .drop_without_applying_deltas();
+        };
+        let old = pos2(50.0, 40.0);
+        let new = pos2(210.0, 40.0);
+        frame(0.0, Vec::new());
+        frame(0.05, vec![Event::PointerMoved(old), button(old, true)]);
+        assert!(ctx.input(|i| i.pointer.primary_down()));
+        // Its release was lost. A fresh finger contact must use the new widget.
+        frame(0.10, vec![button(new, true), touch(egui::TouchPhase::Start, new)]);
+        frame(0.15, vec![button(new, false), touch(egui::TouchPhase::End, new)]);
+        assert_eq!(clicks.get(), [0, 1]);
     }
 
     #[test]

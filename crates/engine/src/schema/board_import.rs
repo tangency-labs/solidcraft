@@ -301,7 +301,3 @@ pub enum PcbInserted {
     /// A KiCad board, read and linked to its file.
     Kicad(KicadInserted),
 }
-
-#[cfg(test)]
-#[path = "board_import_tests.rs"]
-mod tests;

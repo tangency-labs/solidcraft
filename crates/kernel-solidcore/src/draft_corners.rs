@@ -9,6 +9,7 @@
 //! along its end tangent, [`DraftCorner::Round`] closes it with an arc about the corner. Where the
 //! corner turns into the offset the offset curves overlap and every rule trims them where they
 //! cross.
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 use solidcore_record::{Region2, Seg2, Vec2};
 use solidcraft_geom::prelude::*;
@@ -79,7 +80,7 @@ pub fn draft_corners(region: &Region2, distance: f64, taper: f64) -> Result<Vec<
     }
     let outer = crate::build::oriented_outer(region)?;
     let segs = &outer.segs;
-    let d = distance * taper.tan();
+    let d = distance * taper.det_tan();
     let n = segs.len();
     // The walls are built as one exact set: a profile with a sharp corner keeps its curvature only
     // when every curve is a line or an arc.
@@ -88,7 +89,7 @@ pub fn draft_corners(region: &Region2, distance: f64, taper: f64) -> Result<Vec<
     for k in 0..n {
         let (Some(a), Some(b)) = (segs.get((k + n - 1) % n), segs.get(k)) else { continue };
         let (ta, tb) = (a.end_tangent(), b.start_tangent());
-        let turn = ta.cross(tb).atan2(ta.dot(tb));
+        let turn = ta.cross(tb).det_atan2(ta.dot(tb));
         if turn.abs() <= 1e-9 {
             continue;
         }
@@ -203,7 +204,7 @@ fn run(c: Carrier, from: Vec2, x: Vec2) -> f64 {
     match c {
         Carrier::Line { d, .. } => (x - from).dot(d),
         Carrier::Circle { c, r, ccw } => {
-            let turn = (from - c).cross(x - c).atan2((from - c).dot(x - c));
+            let turn = (from - c).cross(x - c).det_atan2((from - c).dot(x - c));
             r * if ccw { turn } else { -turn }
         }
         Carrier::Free => 0.0,

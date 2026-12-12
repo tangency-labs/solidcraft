@@ -43,7 +43,7 @@ use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::gamma;
-use crate::query::api_queries::face_normal_at_vertex;
+use crate::query::api_queries::{edge_inward, face_normal_at_vertex};
 use crate::surface::surface::p2::SurfaceKind;
 use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu;
@@ -159,7 +159,9 @@ fn leaves_plane(b: &Brep, f: FaceId, on: Point3, n: Vec3, tol: f64) -> Result<bo
 /// tangent to it (see the module notes): a vertex of an open face O on a plane where a face P
 /// on O's plane facing away from it meets a face N, beside P, whose normal there is O's; or,
 /// overhanging within the tolerance, where a face S beside O, not tangent to it there, meets
-/// such a face N, one that leaves O's plane, along an edge on O's plane. `None` where there is none.
+/// such a face N, one that leaves O's plane, along an edge on O's plane from which S rises on
+/// O's outward side (`edge_inward` along O's outward normal, distinguishing a boss standing on O
+/// from a notch cut below it). `None` where there is none.
 ///
 /// # Errors
 ///
@@ -221,7 +223,9 @@ pub(super) fn overhang_on_opening(
                     }
                     let mut foot_on_plane = false;
                     for e in shared_edges(b, s, n)? {
-                        if matches!(edge_on_plane(k, b, e, on_o, out_o, tol), Ok(true)) {
+                        if matches!(edge_on_plane(k, b, e, on_o, out_o, tol), Ok(true))
+                            && matches!(edge_inward(k, b, e, s), Ok(in_s) if in_s.dot(out_o) > 0.0)
+                        {
                             foot_on_plane = true;
                             break;
                         }

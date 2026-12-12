@@ -6,7 +6,8 @@
 
 use super::scan::{self, count};
 use super::*;
-use solidcraft_kernel::numbered::number_regions;
+use cad_geom::det::DetMath;
+use solidcraft_math::numbered::number_regions;
 use solidcraft_math::prelude::*;
 use std::fmt::Debug;
 
@@ -15,7 +16,7 @@ use std::fmt::Debug;
 // ---------------------------------------------------------------------------------------------
 
 fn join_touching_old(regions: Vec<NumberedRegion>, tol: f64) -> Result<(Vec<NumberedRegion>, bool)> {
-    use solidcraft_kernel::numbered::NumberedLoop as NL;
+    use solidcraft_math::numbered::NumberedLoop as NL;
     let mut pieces: Vec<(Seg2, Vec<usize>)> = Vec::new();
     for lp in regions.iter().flat_map(NumberedRegion::loops) {
         pieces.extend(lp.lp.segs.iter().copied().zip(lp.from.iter().cloned()));
@@ -104,7 +105,7 @@ fn join_touching_old(regions: Vec<NumberedRegion>, tol: f64) -> Result<(Vec<Numb
                 return Err(fail("touching profiles are too detailed"));
             }
         }
-        loops.push(lp.merged_lines(solidcraft_kernel::build::continues_straight));
+        loops.push(lp.merged_lines(solidcraft_math::numbered::continues_straight));
     }
     let (outers, holes): (Vec<NL>, Vec<NL>) = loops.into_iter().partition(|l| l.lp.signed_area() > 0.0);
     let mut joined: Vec<NumberedRegion> = outers.into_iter().map(|outer| NumberedRegion { outer, holes: Vec::new() }).collect();
@@ -640,13 +641,13 @@ fn near_parallel(rng: &mut Rng, n: usize, tol: f64, longest: f64, reach: f64) ->
     let mut segs = Vec::new();
     while segs.len() < n {
         let angle = rng.unit() * std::f64::consts::PI;
-        let (dx, dy) = (angle.cos(), angle.sin());
+        let (dx, dy) = (angle.det_cos(), angle.det_sin());
         let (mut px, mut py) = ((rng.unit() - 0.5) * 2.0 * reach, (rng.unit() - 0.5) * 2.0 * reach);
         let family = 2 + rng.below(8);
         for _ in 0..family {
             let len = longest * (0.1 + 0.9 * rng.unit());
             let turn: f64 = rng.pick(&[0.0, 1e-16, 1e-15, 1e-14, 1e-13, 1e-12, 1e-9, 1e-6, 1e-3]) * if rng.chance(0.5) { 1.0 } else { -1.0 };
-            let (c, s) = (turn.cos(), turn.sin());
+            let (c, s) = (turn.det_cos(), turn.det_sin());
             let (ux, uy) = (dx * c - dy * s, dx * s + dy * c);
             let off = rng.pick(&[0.0, 1e-12, 1e-9, 0.5 * tol, tol, 2.0 * tol, 1e-3]);
             let (ax, ay) = (px - uy * off, py + ux * off);

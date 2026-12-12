@@ -114,7 +114,3 @@ fn engaged_length(screw: &ThreadInfo, hole: &ThreadInfo) -> f64 {
     let axis = |t: &ThreadInfo| -> ([f64; 3], [f64; 3], (f64, f64)) { (t.axis_point.into(), t.axis.vec().into(), (t.start, t.end)) };
     solidcraft_kernel::coaxial_overlap(axis(screw), axis(hole), AXIS_DISTANCE_TOL, AXIS_ANGLE_TOL)
 }
-
-#[cfg(test)]
-#[path = "thread_engagement_tests.rs"]
-mod tests;

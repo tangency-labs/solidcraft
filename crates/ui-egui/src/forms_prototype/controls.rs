@@ -187,16 +187,31 @@ pub(super) fn transform_frame(app: &mut SolveApp, ui: &mut egui::Ui) {
         _ => Axis::View,
     };
 }
+/// The choice in the symmetry row that only shows another plane.
+const OTHER_SYMMETRY: usize = 4;
+/// The symmetry row's choice: 0 off, 1 to 3 the Form's own YZ, XZ and XY planes.
+fn symmetry_choice(symmetry: Option<&solidcraft_feature_forms::symmetry::Symmetry>) -> usize {
+    symmetry.map_or(0, |s| s.own_plane().map_or(OTHER_SYMMETRY, |axis| axis + 1))
+}
 pub(super) fn symmetry(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let current = app.session.forms_prototype.as_ref().and_then(|f| f.symmetry.as_ref().map(|s| s.axis));
-    let mut selected = current.map_or(0, |n| n + 1);
-    let labels: [String; 4] = [msg!("forms.prototype.off"), msg!("forms.prototype.yz"), msg!("forms.prototype.xz"), msg!("forms.prototype.xy")]
-        .map(|s| app.tr(s).to_owned());
+    let symmetry = app.session.forms_prototype.as_ref().and_then(|f| f.symmetry.as_ref());
+    let current = symmetry_choice(symmetry);
+    let mut selected = current;
+    let mut labels: Vec<String> = [msg!("forms.prototype.off"), msg!("forms.prototype.yz"), msg!("forms.prototype.xz"), msg!("forms.prototype.xy")]
+        .map(|s| app.tr(s).to_owned())
+        .into();
+    if current == OTHER_SYMMETRY {
+        labels.push(tr!(app, "forms.symmetry.other_plane").to_owned());
+    }
     let label = tr!(app, "forms.prototype.symmetry").to_owned();
     crate::ui_kit::choice_row(ui, &label, "forms_symmetry", &mut selected, &labels.iter().map(String::as_str).collect::<Vec<_>>());
-    let axis = selected.checked_sub(1);
-    if axis != current {
-        run(app, "form.prototype.symmetry", json!({"axis":axis}));
+    if selected != current && selected != OTHER_SYMMETRY {
+        run(app, "form.prototype.symmetry", json!({"axis":selected.checked_sub(1)}));
+    }
+    let r = crate::ui_kit::button(ui, tr!(app, "forms.symmetry.make_symmetric_button"), crate::ui_kit::Button::Normal);
+    crate::scenario::publish_handle("forms_make_symmetric", r.rect.center());
+    if r.clicked() {
+        tool_panel::start(app, tool_panel::Mode::MakeSymmetric);
     }
     ui.horizontal(|ui| {
         if crate::ui_kit::button(ui, tr!(app, "forms.prototype.pivot"), crate::ui_kit::Button::Normal).clicked() {
@@ -597,6 +612,21 @@ fn transform(app: &mut SolveApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
+
+    #[test]
+    fn symmetry_row_names_only_the_forms_own_planes() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"primitive":"box","segments":[2,1,1],"levels":0})).unwrap();
+        let choice = |app: &SolveApp| symmetry_choice(app.session.forms_prototype.as_ref().and_then(|f| f.symmetry.as_ref()));
+        assert_eq!(choice(&app), 0);
+        app.run("form.prototype.make_symmetric", json!({"axis":1})).unwrap();
+        assert_eq!(choice(&app), 2);
+        // A plane at x = 5 has the YZ normal but is not the Form's YZ plane.
+        app.run("form.prototype.make_symmetric", json!({"plane":{"origin":[5,0,0],"normal":[1,0,0]}})).unwrap();
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().symmetry.as_ref().map(|s| (s.axis, s.origin)), Some((0, 5.0)));
+        assert_eq!(choice(&app), OTHER_SYMMETRY);
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -623,7 +653,7 @@ mod tests {
                     match mode {
                         "move" => point + Vec3::Z * 0.15,
                         "rotate" => {
-                            let (sin, cos) = 5.0f64.to_radians().sin_cos();
+                            let (sin, cos) = 5.0f64.to_radians().det_sin_cos();
                             center + Vec3::new(delta.x * cos - delta.y * sin, delta.x * sin + delta.y * cos, delta.z)
                         }
                         "axis" => center + Vec3::new(delta.x * 1.05, delta.y, delta.z),
@@ -1046,6 +1076,7 @@ mod tests {
 #[cfg(test)]
 mod soft_transform_tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn plane() -> SolveApp {
         let mut app = SolveApp::new(Default::default(), Default::default());
@@ -1196,7 +1227,7 @@ mod soft_transform_tests {
                 .map(|(&p, &w)| {
                     let d = p - center;
                     let (a, b, z) = (d.x * (1.0 + w), d.y * (1.0 - 0.5 * w), d.z * (1.0 + 0.5 * w));
-                    let (sin, cos) = (std::f64::consts::FRAC_PI_2 * w).sin_cos();
+                    let (sin, cos) = (std::f64::consts::FRAC_PI_2 * w).det_sin_cos();
                     center + Vec3::new(a * cos - b * sin, a * sin + b * cos, z) + Vec3::new(1.0, 2.0, 3.0) * w
                 })
                 .collect();

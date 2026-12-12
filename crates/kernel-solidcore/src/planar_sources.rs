@@ -514,6 +514,7 @@ impl Body {
 mod tests {
     use super::*;
     use crate::{box_solid, fillet, shell, transform_matrix};
+    use cad_geom::det::DetMath;
 
     /// The corner points of face `i` of `b`, from its record.
     fn face_points(b: &Body, i: usize) -> Vec<Vec3> {
@@ -775,7 +776,8 @@ mod tests {
             // rounds at 6 − t, open at the top: exact (SMLib's volume, to 1e-8; the rounds
             // are its surfaces).
             let expected = (width * 60. - (4. - std::f64::consts::PI) * 36.) * 30.
-                - ((width - 2. * thickness) * (60. - 2. * thickness) - (4. - std::f64::consts::PI) * (6. - thickness).powi(2)) * (30. - thickness);
+                - ((width - 2. * thickness) * (60. - 2. * thickness) - (4. - std::f64::consts::PI) * (6. - thickness).det_powi(2))
+                    * (30. - thickness);
             let v = crate::measure(&cup).unwrap().volume;
             assert!((v - expected).abs() < 1e-6 * expected, "{v} vs {expected}");
             let imported = crate::step_import(&crate::step_export(&[&cup], "regularized rounded shell").unwrap()).unwrap();
@@ -783,8 +785,8 @@ mod tests {
             // The cup exported passes SMLib's check, and so does each cup as it reads back: it
             // imports with no warning. A cup that failed it would carry the import's one warning,
             // built from that check.
-            assert!(crate::validation::failing_check(&cup).unwrap().is_none(), "the cup exported passes the check");
-            let check = crate::validation::failing_check(copy).unwrap();
+            assert!(crate::validation::failing_check(&cup).unwrap().passed(), "the cup exported passes the check");
+            let check = crate::validation::failing_check(copy).unwrap().into_failure();
             assert_eq!(check.is_some(), read_back_fails_check, "{width} × {thickness}: {check:?}");
             match check {
                 Some(check) => {

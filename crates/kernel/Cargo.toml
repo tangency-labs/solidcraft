@@ -11,16 +11,27 @@ workspace = true
 [dependencies]
 # The kernel interface every kernel's adapter implements (docs/design/kernel-layer.md §1).
 solidcraft-kernel-api = { workspace = true }
+# The placement maths every build has, kernel or none (docs/design/kernel-layer.md §3): neutral.
+cad-geom = { workspace = true }
 # solidcore's adapter, the kernel we ship (docs/design/kernel-layer.md §1, §12 step 10), with the
 # `solidcore` feature (on by default). This crate names no solidcore crate itself; `cargo xtask
 # layers` keeps it that way.
 solidcraft-kernel-solidcore = { workspace = true, optional = true }
 # The registration's log lines (a kernel chosen, or one this build does not have).
 log = { workspace = true }
+# A report's kernel route as JSON (`KernelRoute`).
+serde = { workspace = true }
 
 [dev-dependencies]
 # A kernel built outside the tree, registered in the router's tests of the kernels it asks first.
 solidcraft-kernel-probe = { workspace = true }
+# A report's kernel route read back as JSON in the tests.
+serde_json = { workspace = true }
+
+[[example]]
+# The Open CASCADE experiment's row of the kernel support matrix (docs/kernel-support.md).
+name = "occt_matrix"
+required-features = ["backend-occt"]
 
 [features]
 default = ["solidcore"]

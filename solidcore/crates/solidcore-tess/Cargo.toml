@@ -11,9 +11,12 @@ repository = "https://github.com/tangency-labs/solidcore"
 keywords = ["cad", "brep", "nurbs", "tessellation", "mesh"]
 categories = ["graphics", "mathematics"]
 
-# Layers §3: tess depends on the kernel and the record only (and their one conversion).
+# Layers §3: tess depends on the kernel and the record only (and their one conversion), and the
+# open crates.
 [dependencies]
 solidcore = { path = "../solidcore" }
+# Display levels of detail (`simplify`) and the mesher's map hasher are the open maths crate's.
+cad-geom = { path = "../cad-geom" }
 cad-mesh = { path = "../cad-mesh" }
 solidcore-record = { path = "../solidcore-record" }
 solidcore-convert = { path = "../solidcore-convert" }

@@ -25,6 +25,18 @@ pub const KERNEL_ENV: &str = "SOLIDCRAFT_KERNEL";
 /// and the loopback and Open CASCADE of builds with those features.
 const BUILT_IN: &[&str] = &["solidcore", "loopback", "occt"];
 
+/// Whether this binary has the kernel the router handles itself by `name` ([`BUILT_IN`]):
+/// solidcore always, the loopback and Open CASCADE only in builds with their features. A run
+/// that names one this build lacks runs on solidcore, so a measurement must check this first.
+pub fn built_in(name: &str) -> bool {
+    match name.trim() {
+        "solidcore" => true,
+        "loopback" => cfg!(feature = "backend-loopback"),
+        "occt" => cfg!(feature = "backend-occt"),
+        _ => false,
+    }
+}
+
 /// Of the kernels a binary is built with (`compiled`), the one `name` asks for; `None` for no
 /// name, a kernel the router handles itself ([`BUILT_IN`]), or one this binary does not have.
 pub fn choose(name: Option<&str>, compiled: &[Arc<dyn HeldKernel>]) -> Option<Arc<dyn HeldKernel>> {
@@ -117,18 +129,20 @@ pub fn install_with(compiled: Vec<Arc<dyn HeldKernel>>, kernel: Option<&str>, ro
         return Some(NAME);
     }
     let kernel = kernel.map(str::to_owned).or_else(|| std::env::var(KERNEL_ENV).ok());
+    if let Some(name) = kernel.as_deref().map(str::trim).filter(|k| BUILT_IN.contains(k) && !built_in(k)) {
+        log::warn!("{KERNEL_ENV}={name}: this build has no {name} kernel (its feature is off); solidcore runs everything");
+    }
     let route = [std::env::var(ROUTE_ENV).ok(), route.map(str::to_owned)].into_iter().flatten().collect::<Vec<_>>().join(",");
     #[cfg_attr(not(feature = "backend-loopback"), expect(unused_mut))]
-    let (route, mut kernels, mut notes) = route_of(kernel.as_deref(), Some(&route), &compiled);
+    let (route, mut kernels, notes) = route_of(kernel.as_deref(), Some(&route), &compiled);
     // The loopback's operations routed one by one (`SOLIDCRAFT_KERNEL_ROUTE=fillet=loopback`):
     // a measurement that puts operations on a registered kernel's path one family at a time.
+    // With `SOLIDCRAFT_KERNEL=loopback` too, every body is the loopback's already; without it,
+    // solidcore makes the bodies and the loopback imports each one a routed operation takes,
+    // from its record, as another kernel would.
     #[cfg(feature = "backend-loopback")]
     if route.kernels().contains(&solidcraft_kernel_solidcore::loopback::NAME) {
-        if solidcraft_kernel_solidcore::loopback::on() {
-            kernels.push(Arc::new(solidcraft_kernel_solidcore::loopback::LoopbackKernel));
-        } else {
-            notes.push(format!("{ROUTE_ENV} names the loopback, whose operations run only with {KERNEL_ENV}=loopback; solidcore runs them"));
-        }
+        kernels.push(Arc::new(solidcraft_kernel_solidcore::loopback::LoopbackKernel));
     }
     for note in &notes {
         log::warn!("{note}");
@@ -148,16 +162,33 @@ pub fn install_with(compiled: Vec<Arc<dyn HeldKernel>>, kernel: Option<&str>, ro
 /// ([`solidcraft_kernel_api::asked::fell_back`]). `Some(Err(..))` when the kernel did not make it
 /// and the run refuses solidcore's answer instead ([`Fallback::Refuse`],
 /// [`crate::KernelError::Refused`]).
-///
-/// The adapter keeps the same ask for the operations whose choice it still makes (its `route/`
-/// and the operations that ask mid-way), until those move up here too.
 #[cfg(feature = "solidcore")]
 pub(crate) fn ask<T>(
     what: &str,
     ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, solidcraft_kernel_api::BackendError>>,
 ) -> Option<crate::Result<T>> {
+    asked(what, ask, true)
+}
+
+/// The body the kernel registered as `kernel` stored as `stored`, held by it again: `None` when
+/// no such kernel is asked, or it refuses the bytes or fails (logged, counted). Never refused for
+/// the run's fallback policy: a miss is a cache miss, and the design replays.
+#[cfg(feature = "solidcore")]
+pub(crate) fn restore(kernel: &str, stored: &solidcraft_kernel_api::StoredBody) -> Option<Arc<dyn solidcraft_kernel_api::HeldBody>> {
+    let ask = |k: &dyn HeldKernel| if k.backend().0 == kernel { k.restore(stored) } else { None };
+    asked("restore a stored body", ask, false).and_then(crate::Result::ok)
+}
+
+/// [`ask`], refusing solidcore's answer under [`Fallback::Refuse`] only when `may_refuse`.
+#[cfg(feature = "solidcore")]
+fn asked<T>(
+    what: &str,
+    ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, solidcraft_kernel_api::BackendError>>,
+    may_refuse: bool,
+) -> Option<crate::Result<T>> {
     use solidcraft_kernel_api::asked::{Outcome, counted};
     let kernel = solidcraft_kernel_api::asked::active_for(what)?;
+    FAILED.with(|f| f.borrow_mut().take());
     let name = kernel.backend().0;
     // The kernel's own work is not routed again: a kernel built on solidcore's operations (the
     // loopback) runs them on its own forms of the bodies, which it does not hold as bodies.
@@ -175,43 +206,130 @@ pub(crate) fn ask<T>(
         Err(e) => {
             log::warn!("{what}: the kernel {name} failed ({e}); solidcore runs it");
             counted(what, name, Outcome::Failed);
-            fell_back(&format!("{what}: {name} failed"));
+            let fallback_kind = format!("{what}: {name} failed");
+            fell_back(&fallback_kind);
+            let refuse = may_refuse && fallback() == Fallback::Refuse;
+            if !refuse && may_refuse {
+                FAILED.with(|f| *f.borrow_mut() = Some((what.to_owned(), name, fallback_kind)));
+            }
             format!("failed ({e})")
         }
     };
-    (fallback() == Fallback::Refuse).then(|| Err(crate::KernelError::Refused { op: what.to_owned(), kernel: name.to_owned(), why }))
+    (may_refuse && fallback() == Fallback::Refuse).then(|| Err(crate::KernelError::Refused { op: what.to_owned(), kernel: name.to_owned(), why }))
 }
 
-/// Whether the kernel the route asks for operation `what` holds every body of `bodies`, so it
-/// is asked for the operation on them: `None` when no kernel is asked for it (solidcore runs it,
-/// nothing to count); `Some(Ok(kernel))` when it holds them all; and when one is not its body
-/// (solidcore made it, or another kernel), solidcore runs the operation counted as a fallback
-/// ([`solidcraft_kernel_api::asked::Outcome::NotHeld`]): `Some(Err(..))` if the run refuses
-/// solidcore's answer ([`Fallback::Refuse`], [`crate::KernelError::Refused`]), else `None`.
+/// An operand of an operation the route sends to a kernel, as that kernel holds it: its own
+/// body, or a body it imported for the operation, solidcore's or another kernel's ([`operand`]).
 #[cfg(feature = "solidcore")]
-pub(crate) fn holds_all(bodies: &[&crate::Body], what: &str) -> Option<crate::Result<solidcraft_kernel_api::BackendId>> {
+pub(crate) enum Operand<'a> {
+    Own(&'a dyn solidcraft_kernel_api::HeldBody),
+    Imported(solidcraft_kernel_solidcore::adopt::Import),
+}
+
+#[cfg(feature = "solidcore")]
+impl Operand<'_> {
+    /// The body as the kernel holds it, to ask it for the operation.
+    pub(crate) fn held(&self) -> &dyn solidcraft_kernel_api::HeldBody {
+        match self {
+            Operand::Own(held) => *held,
+            Operand::Imported(imported) => imported.held(),
+        }
+    }
+}
+
+/// Whether the kernel the route asks for operation `what` holds every body of `bodies`, or
+/// imports the others among them ([`operand`]), so it is asked for the operation on them: `None`
+/// when no kernel is asked for it (solidcore runs it, nothing to count); `Some(Ok(operands))`
+/// with each body as the kernel holds it; and when one is not its body and it does not import it
+/// (a kernel that imports nothing, or failed to), solidcore runs the operation counted as a
+/// fallback ([`solidcraft_kernel_api::asked::Outcome::NotHeld`]): `Some(Err(..))` if the run
+/// refuses solidcore's answer ([`Fallback::Refuse`], [`crate::KernelError::Refused`]), else `None`.
+#[cfg(feature = "solidcore")]
+pub(crate) fn holds_all<'a>(bodies: &[&'a crate::Body], what: &str) -> Option<crate::Result<Vec<Operand<'a>>>> {
     use solidcraft_kernel_api::asked::{Outcome, counted};
-    let kernel = solidcraft_kernel_api::asked::active_for(what)?.backend();
-    let other = bodies.iter().map(|b| b.held_body().map(|h| h.backend())).find(|held| *held != Some(kernel));
-    let Some(other) = other else { return Some(Ok(kernel)) };
-    let of = match other {
-        Some(j) => format!("{j}'s"),
-        None => "solidcore's".to_owned(),
-    };
-    counted(what, kernel.0, Outcome::NotHeld);
-    fell_back(&format!("{what}: {kernel} does not hold its operand ({of})"));
-    (fallback() == Fallback::Refuse).then(|| {
-        Err(crate::KernelError::Refused { op: what.to_owned(), kernel: kernel.0.to_owned(), why: format!("does not hold its operand (it is {of})") })
-    })
+    let kernel = solidcraft_kernel_api::asked::active_for(what)?;
+    let name = kernel.backend();
+    let mut operands = Vec::with_capacity(bodies.len());
+    for body in bodies {
+        let why = match operand(body, &*kernel, what) {
+            Ok(Some(operand)) => {
+                operands.push(operand);
+                continue;
+            }
+            Ok(None) => whose(body),
+            Err(e) => format!("{}, and importing it failed: {e}", whose(body)),
+        };
+        counted(what, name.0, Outcome::NotHeld);
+        fell_back(&format!("{what}: {name} does not hold its operand ({})", why.split(',').next().unwrap_or_default()));
+        return (fallback() == Fallback::Refuse).then(|| {
+            Err(crate::KernelError::Refused {
+                op: what.to_owned(),
+                kernel: name.0.to_owned(),
+                why: format!("does not hold its operand (it is {why})"),
+            })
+        });
+    }
+    Some(Ok(operands))
 }
 
 /// [`holds_all`] of one body, giving the body as the asked kernel holds it.
 #[cfg(feature = "solidcore")]
-pub(crate) fn holds<'a>(body: &'a crate::Body, what: &str) -> Option<crate::Result<&'a dyn solidcraft_kernel_api::HeldBody>> {
+pub(crate) fn holds<'a>(body: &'a crate::Body, what: &str) -> Option<crate::Result<Operand<'a>>> {
     match holds_all(&[body], what)? {
-        Ok(_) => body.held_body().map(Ok),
+        Ok(mut operands) => operands.pop().map(Ok),
         Err(e) => Some(Err(e)),
     }
+}
+
+/// `body` as `kernel` holds it for operation `what`: its own body, or imported from its record
+/// (`adopt::import`) the first time an operation sends it there, counted
+/// ([`solidcraft_kernel_api::asked::Outcome::Imported`]) and timed. `Ok(None)` when it is not its
+/// own and the kernel imports nothing; an error (logged) when the import failed.
+#[cfg(feature = "solidcore")]
+pub(crate) fn operand<'a>(body: &'a crate::Body, kernel: &dyn HeldKernel, what: &str) -> Result<Option<Operand<'a>>, String> {
+    use solidcraft_kernel_api::asked::{Outcome, counted, import_took};
+    if let Some(held) = body.held_body().filter(|h| h.backend() == kernel.backend()) {
+        return Ok(Some(Operand::Own(held)));
+    }
+    let name = kernel.backend().0;
+    let started = std::time::Instant::now();
+    let (made, fresh) = solidcraft_kernel_solidcore::adopt::import(body, kernel);
+    match &made {
+        Ok(Some(_)) if fresh => {
+            counted(what, name, Outcome::Imported);
+            import_took(what, name, started.elapsed());
+        }
+        Err(e) if fresh => log::warn!("{what}: the kernel {name} did not import {} body ({e}); solidcore runs it", whose(body)),
+        _ => {}
+    }
+    Ok(made?.map(Operand::Imported))
+}
+
+/// Whose body `body` is, for a fallback's reason: solidcore's or the kernel's holding it.
+#[cfg(feature = "solidcore")]
+fn whose(body: &crate::Body) -> String {
+    body.held_body().map_or_else(|| "solidcore's".to_owned(), |held| format!("{}'s", held.backend()))
+}
+
+#[cfg(feature = "solidcore")]
+thread_local! {
+    /// The modelling operation the asked kernel failed last on this thread, with the kernel and
+    /// the fallback counted for it, until solidcore's rerun settles it ([`reran`]).
+    static FAILED: std::cell::RefCell<Option<(String, &'static str, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Solidcore's run of operation `what` (`run`). When the kernel the route asked failed it just
+/// before ([`ask`]) and solidcore refuses it too, both refuse it: counted as that
+/// ([`solidcraft_kernel_api::asked::refused_too`]), not as a fallback. When solidcore makes it,
+/// the fallback stands; so does one whose rerun never comes here.
+#[cfg(feature = "solidcore")]
+pub(crate) fn reran<T>(what: &str, run: impl FnOnce() -> crate::Result<T>) -> crate::Result<T> {
+    let failed = FAILED.with(|f| f.borrow_mut().take_if(|(op, ..)| op == what));
+    let made = run();
+    if let (Some((op, kernel, fallback)), Err(_)) = (failed, &made) {
+        solidcraft_kernel_api::asked::refused_too(&op, kernel, &fallback);
+    }
+    made
 }
 
 /// Counts one fallback to solidcore; the first of each kind is logged.
@@ -272,6 +390,18 @@ mod tests {
         let (route, kernels, notes) = route_of(Some("loopback"), Some("fillet=loopback"), &compiled);
         assert!(kernels.is_empty() && notes.is_empty(), "the router registers the loopback itself: {notes:?}");
         assert_eq!((route.kernel_for("fillet"), route.kernel_for("shell")), (Some("loopback"), None));
+    }
+
+    /// solidcore is always built in; the loopback and Open CASCADE only with their features; any
+    /// other name is not the router's own.
+    #[test]
+    fn the_routers_own_kernels_are_built_in_only_with_their_features() {
+        assert!(built_in("solidcore") && built_in(" solidcore "));
+        assert_eq!(built_in("loopback"), cfg!(feature = "backend-loopback"));
+        assert_eq!(built_in("occt"), cfg!(feature = "backend-occt"));
+        for other in ["probe", "missing", ""] {
+            assert!(!built_in(other), "{other:?}");
+        }
     }
 
     /// The fallback reads `solidcore` (or nothing) and `refuse`, and says what else it left out.

@@ -23,7 +23,7 @@ pub struct MeetingEdge {
 }
 
 fn failed(what: &str, e: impl crate::Cause) -> KernelError {
-    KernelError::smlib(format!("SMLib intersection curve: {what}"), e)
+    crate::smlib_error(format!("SMLib intersection curve: {what}"), e)
 }
 
 /// `body` itself, or its faces `faces` (in its face order) alone as a surface body.
