@@ -852,7 +852,7 @@ pub(crate) fn delete_topological_vertex_joining(
     require_editing(editing_enabled)?;
     crate::error::ignore_status(notify_pre_edit(k, b, Some(env)))?;
     let vertex = vertex.ok_or_else(|| named(TopologyFailure::NoVertexGiven))?;
-    let join = prepare_vertex_join(k, b, vertex, edge)?;
+    let join = prepare_vertex_join(k, b, vertex, edge, false)?;
     apply_vertex_join(k, b, vertex, join, env)
 }
 
@@ -864,11 +864,20 @@ struct VertexJoin {
     interval: Extent1d,
 }
 
+///
+/// `between_curves` (#30988): the two edges may meet at different parameters of their curves
+/// ([`vertex::is_topological_vertex_between_curves`]). Where they do and either is not
+/// straight, the deleted edge's far parameter is not one of the surviving curve's, so the
+/// surviving curve is not extended to it: the two curves' copies are joined as plain
+/// B-splines, once [`match_junction`] has found them one curve through the vertex and made
+/// the join C1 there. Two straight edges keep upstream's reading, as upstream joins them at any
+/// parameters.
 fn prepare_vertex_join(
     k: &Kernel,
     b: &Brep,
     vertex: VertexId,
     edge: Option<EdgeId>,
+    between_curves: bool,
 ) -> Result<VertexJoin> {
     let edges = vertex::edges(b, vertex, None)?;
     let [first, last] = edges.as_slice() else {
@@ -913,12 +922,29 @@ fn prepare_vertex_join(
     );
     let survivor_interval = b.edge(survivor)?.interval;
     let deleted_interval = b.edge(deleted)?.interval;
+    // Not upstream (#30988): the surviving curve is read at the deleted edge's parameters,
+    // which are its own only where both edges meet at one parameter (or both are straight,
+    // as upstream reads them).
+    let one_parameter =
+        !between_curves || (is_straight(k, b, deleted)? && is_straight(k, b, survivor)?) || {
+            let at_vertex = |join_end: bool, interval: Extent1d| {
+                if join_end {
+                    interval.max()
+                } else {
+                    interval.min()
+                }
+            };
+            crate::geom::tol::are_same(
+                at_vertex(join_deleted, deleted_interval),
+                at_vertex(join_survivor, survivor_interval),
+            )
+        };
     // Curves in separate arena records are distinct owned values. Equal owner
     // metadata does not prove native pointer identity. Shared native geometry
     // cannot currently be represented by these slots; do not guess aliasing from
     // that metadata. Coincidence classification still handles equal geometry.
     let mut same_geometry = false;
-    if !same_geometry {
+    if one_parameter {
         let delete_curve = edge_curve_with_tolerance(b, deleted)?;
         let survive_curve = edge_curve_with_tolerance(b, survivor)?;
         let deleted_range = delete_curve.natural_interval();
@@ -995,6 +1021,21 @@ fn prepare_vertex_join(
                 entity: Some(crate::error::EntityRef::Edge(survivor)),
             }));
         };
+        if !one_parameter {
+            let length = edge_curve(b, deleted)?
+                .approximate_length(k, &deleted_interval, 5, false)?
+                .0;
+            surviving_copy = plain_bspline(surviving_copy)?;
+            deleted_copy = plain_bspline(deleted_copy)?;
+            match_junction(
+                &surviving_copy,
+                join_survivor,
+                &mut deleted_copy,
+                join_deleted,
+                length,
+                max_gap,
+            )?;
+        }
         let mut join_failure = None;
         if ignored_keeping(
             join_copied_curves(
@@ -1089,14 +1130,29 @@ fn join_vertex_without_growth(
     k: &mut Kernel,
     b: &mut Brep,
     vertex: VertexId,
+    between_curves: bool,
     env: &mut EditNotifyEnv<'_>,
 ) -> Result<bool> {
-    let Some(join) = crate::error::ignored(prepare_vertex_join(k, b, vertex, None))? else {
+    let Some(join) =
+        crate::error::ignored(prepare_vertex_join(k, b, vertex, None, between_curves))?
+    else {
         return Ok(true);
     };
     let budget = b.edge(join.survivor)?.tolerance;
     crate::error::ignore_status(notify_pre_edit(k, b, Some(env)))?;
-    let e = apply_vertex_join(k, b, vertex, join, env)?;
+    // Not upstream (#30988): between curves, the joined edge's curve is new to its faces, so
+    // its trims are remade tightly where a fit at the edge's tolerance would raise the edge
+    // (`Caches::refit_raising_trims`), as a cover test that grows no tolerance remakes them: a
+    // fit at that tolerance lies up to it from the edge, and its proved distance raised the
+    // edge of an arc joined to the rest of a half disc's rim (10 · 3π/4 and 10 · π/4 long)
+    // from 1e-5 to 1.8e-5, so the join was refused.
+    let refit = k
+        .caches
+        .refit_raising_trims
+        .replace(between_curves || k.caches.refit_raising_trims.get());
+    let joined = apply_vertex_join(k, b, vertex, join, env);
+    k.caches.refit_raising_trims.set(refit);
+    let e = joined?;
     let edge = b.edge(e)?;
     // Dropping a trim may widen the edge (and its vertices) or change its interval.
     if !bound_within_tolerance(edge.tolerance, budget) {
@@ -1378,6 +1434,100 @@ impl crate::geom::solution_array::SolutionObject for JoinCurve {
         }
     }
 }
+/// Whether the edge's curve is straight, as [`vertex::is_topological_vertex`] tells a line.
+fn is_straight(k: &Kernel, b: &Brep, e: EdgeId) -> Result<bool> {
+    let tolerance = b.edge(e)?.tolerance;
+    Ok(edge_curve(b, e)?
+        .is_line(k, vertex::IS_LINE_SAMPLES, tolerance / 1000.0)?
+        .is_some())
+}
+
+/// Not upstream (#30988): `curve`, a copy of a B-spline kind (a line, a conic, a B-spline), as
+/// a plain B-spline on its NURB, so that [`join_copied_curves`] joins it whatever kind the
+/// other curve is (a line joins only a line running on from it, a conic only a conic).
+fn plain_bspline(mut curve: Curve) -> Result<Curve> {
+    Ok(Curve::from(bspline_curve_base_mut(&mut curve)?.copy()))
+}
+
+/// Not upstream (#30988): checks that the plain B-spline copies `survivor` and `deleted`
+/// ([`plain_bspline`]) run on as one curve through their junction (`survivor_end`,
+/// `deleted_end`: whether each meets it at its end), and makes their join C1 there.
+/// - One curve: over the deleted edge's `length`, the deleted curve strays from the
+///   survivor's osculating circle by about `|Δt| length + |Δκ| length² / 2` (`Δt` between
+///   their unit tangents through the junction, `Δκ` between their curvature vectors); that
+///   must be within `gap`. A line running tangent into an arc, or a kink within the vertex
+///   test's angle, is not one curve: [`TopologyFailure::CurvesNotOneCurve`]. Two curves alike
+///   to second order there pass; their join is exact all the same.
+/// - C1: the deleted copy's knots are rescaled so its speed at the junction is the survivor's.
+///   The join keeps each span's length, so the joined curve's first derivative is continuous
+///   where its geometry is, and [`remove_join_knot`] can merge two pieces of one span.
+fn match_junction(
+    survivor: &Curve,
+    survivor_end: bool,
+    deleted: &mut Curve,
+    deleted_end: bool,
+    length: f64,
+    gap: f64,
+) -> Result<()> {
+    use crate::curve::curve::CurveKind;
+    const NOT_PLAIN: &str = "a copy match_junction takes is not a plain B-spline, though \
+                             plain_bspline made both";
+    // the first and second derivatives at the junction end
+    let at_junction = |c: &BSplineCurve, at_end: bool| -> Result<(Vec3, Vec3)> {
+        let interval = c.natural_interval();
+        let t = if at_end {
+            interval.max()
+        } else {
+            interval.min()
+        };
+        match c.evaluate(t, 2, at_end, false)?.as_slice() {
+            [_, d1, d2] => Ok((*d1, *d2)),
+            _ => Err(defect(
+                "a B-spline evaluation asked for two derivatives gave another number",
+            )),
+        }
+    };
+    let CurveKind::BSpline(s) = survivor.kind() else {
+        return Err(broken_link(NOT_PLAIN));
+    };
+    let CurveKind::BSpline(d) = deleted.kind_mut() else {
+        return Err(broken_link(NOT_PLAIN));
+    };
+    let (s1, s2) = at_junction(s, survivor_end)?;
+    let (d1, d2) = at_junction(d, deleted_end)?;
+    let not_one = || named(TopologyFailure::CurvesNotOneCurve);
+    let (Some((s_speed, s_unit)), Some((d_speed, d_unit))) =
+        (s1.length_and_unit(), d1.length_and_unit())
+    else {
+        return Err(not_one());
+    };
+    // the curvature vector `(d1 x d2) x d1 / |d1|^4`, the same either way along the curve
+    let curvature = |d1: Vec3, d2: Vec3, speed: f64| {
+        let square = speed * speed;
+        d1.cross(d2).cross(d1) / (square * square)
+    };
+    // both unit tangents pointing from the survivor into the deleted curve
+    let s_out = if survivor_end { s_unit } else { -s_unit };
+    let d_in = if deleted_end { -d_unit } else { d_unit };
+    let turn = s_out.distance(d_in) * length;
+    let bend =
+        curvature(s1, s2, s_speed).distance(curvature(d1, d2, d_speed)) * length * length / 2.0;
+    if !bound_within_tolerance(turn + bend, gap) {
+        return Err(not_one());
+    }
+    let interval = d.natural_interval();
+    let Some(nurb) = d.gw_nurb() else {
+        return Err(broken_link(NOT_PLAIN));
+    };
+    let mut nurb = nurb.clone();
+    let start = interval.min();
+    nurb.reparam_to_interval(crate::nurbs::geom::Interval {
+        ul: start,
+        ur: start + interval.length() * d_speed / s_speed,
+    })?;
+    d.set_from_gw_nurb(Some(&nurb))
+}
+
 fn join_copied_curves(
     k: &Kernel,
     survivor: &mut Curve,
@@ -2802,7 +2952,7 @@ pub fn remove_topological_with_notifications(
             remove_topological_with_notifications(k, b, keep_edges, keep_vertices, Some(env))
         });
     };
-    remove_topological_in(k, b, keep_edges, keep_vertices, None, env).map(drop)
+    remove_topological_in(k, b, keep_edges, keep_vertices, None, false, env).map(drop)
 }
 
 /// Removes only the named redundant joins and their vertices. A local extension
@@ -2812,6 +2962,35 @@ pub fn remove_topological_joins(
     b: &mut Brep,
     edges: &[EdgeId],
     vertices: &[VertexId],
+) -> Result<()> {
+    remove_named_joins(k, b, edges, vertices, false)
+}
+
+/// Not upstream (#30988): [`remove_topological_joins`] of the named `vertices` alone, where
+/// two edges other than lines may also meet at different parameters of their curves, their
+/// tangents agreeing there ([`vertex::is_topological_vertex_between_curves`]): two pieces of
+/// one arc sewn from two sheets, each curve held its own way. Their curves' copies are joined
+/// into the surviving edge's curve. As there, a join that would grow a tolerance leaves the
+/// B-rep as it was.
+///
+/// # Errors
+///
+/// As [`remove_topological_joins`].
+pub fn remove_topological_joins_between_curves(
+    k: &mut Kernel,
+    b: &mut Brep,
+    vertices: &[VertexId],
+) -> Result<()> {
+    remove_named_joins(k, b, &[], vertices, true)
+}
+
+/// [`remove_topological_joins`], the vertices tested as `between_curves` says.
+fn remove_named_joins(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    vertices: &[VertexId],
+    between_curves: bool,
 ) -> Result<()> {
     if edges.is_empty() && vertices.is_empty() {
         return Ok(());
@@ -2824,7 +3003,15 @@ pub fn remove_topological_joins(
     b.with_rollback_untouched(
         |b| {
             let fits = plain_edit(k, b, |k, b, env| {
-                remove_topological_in(k, b, None, None, Some((edges, vertices)), env)
+                remove_topological_in(
+                    k,
+                    b,
+                    None,
+                    None,
+                    Some((edges, vertices)),
+                    between_curves,
+                    env,
+                )
             })?;
             Ok(fits
                 && edge_budgets
@@ -2845,6 +3032,7 @@ fn remove_topological_in(
     keep_edges: Option<&[EdgeId]>,
     keep_vertices: Option<&[VertexId]>,
     joins: Option<(&[EdgeId], &[VertexId])>,
+    between_curves: bool,
     env: &mut EditNotifyEnv<'_>,
 ) -> Result<bool> {
     let previous = set_editing_enabled(b, true);
@@ -2966,10 +3154,14 @@ fn remove_topological_in(
             if keep_vertices.is_some_and(|keep| keep.contains(&vertex)) {
                 continue;
             }
-            if crate::error::ignored(vertex::is_topological_vertex(k, b, vertex))?.unwrap_or(false)
-            {
+            let topological = if between_curves {
+                vertex::is_topological_vertex_between_curves(k, b, vertex)
+            } else {
+                vertex::is_topological_vertex(k, b, vertex)
+            };
+            if crate::error::ignored(topological)?.unwrap_or(false) {
                 if joins.is_some() {
-                    if !join_vertex_without_growth(k, b, vertex, env)? {
+                    if !join_vertex_without_growth(k, b, vertex, between_curves, env)? {
                         return Ok(false);
                     }
                 } else if let Some(survivor) = crate::error::ignored(
@@ -5572,5 +5764,254 @@ mod tests {
             1e-3,
             f64::from_bits(1e-3_f64.to_bits() - 1)
         ));
+    }
+
+    /// The Bezier curve over `points` (its degree one less than their number) on `[u0, u1]`,
+    /// rational with `weights`.
+    fn bezier(points: &[Point3], u0: f64, u1: f64, weights: Option<&[f64]>) -> Curve {
+        use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
+        let ends = points.len();
+        Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: ends - 1,
+                control_points: points,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[ends, ends],
+                knots: &[u0, u1],
+                knot_type: KnotType::Unspecified,
+                weights,
+                trim: None,
+            })
+            .unwrap(),
+        )
+    }
+
+    /// A wire edge on `survivor` (its natural interval) and a second wire edge on `deleted`
+    /// (on its natural interval, starting where `at_end` says: the survivor's end or start)
+    /// running on from it: the B-rep, the joint vertex, the survivor's edge and the other.
+    fn two_wire_edges(
+        k: &mut Kernel,
+        survivor: Curve,
+        deleted: Curve,
+        at_end: bool,
+    ) -> (Brep, VertexId, EdgeId, EdgeId) {
+        use crate::topology::edge;
+        let mut b = Brep::new_with_infinite_region().unwrap();
+        let interval = survivor.natural_interval();
+        let kept = create_wire_edge_from_curve(k, &mut b, survivor, interval).unwrap();
+        let joint = if at_end {
+            edge::end_vertex(&b, kept).unwrap().unwrap()
+        } else {
+            edge::start_vertex(&b, kept).unwrap().unwrap()
+        };
+        let far = deleted
+            .evaluate_point(k, deleted.natural_interval().max())
+            .unwrap();
+        let other_interval = deleted.natural_interval();
+        let region = b.infinite_region().unwrap();
+        let (other, _) = plain_edit(k, &mut b, |k, b, env| {
+            make_wire_edge_vertex(
+                k,
+                b,
+                env,
+                region,
+                joint,
+                deleted,
+                other_interval,
+                OrientType::Same,
+                far,
+            )
+        })
+        .unwrap();
+        (b, joint, kept, other)
+    }
+
+    /// The B-rep written out, to tell it unchanged.
+    fn brep_bytes(k: &Kernel, b: &Brep) -> Vec<u8> {
+        use crate::geom::attribute::{AttributeStore, ObjectKey};
+        use crate::topology::api_files::write_brep_to_file;
+        use crate::topology::brep_data_write::FromBrepEnv;
+        use crate::topology::topology::NotifyRecords;
+        let env = FromBrepEnv {
+            attributes: &AttributeStore::default(),
+            records: &NotifyRecords::new(),
+            key_of: &crate::topology::loopuse::notify_ref,
+            curve_key: &|_| ObjectKey(0),
+            uv_curve_key: &|_| ObjectKey(0),
+            surface_key: &|_| ObjectKey(0),
+        };
+        write_brep_to_file(k, Some(b), &env, false).unwrap()
+    }
+
+    /// #30988: two pieces of the parabola y = x², held on [0, 1] and [5, 6] (their parameters
+    /// at the joint differ), joined between curves: the longer piece's edge survives over
+    /// both, its interval its curve's, from the far vertex in its own direction to the other,
+    /// on the parabola throughout, its first derivative continuous, no tolerance changed.
+    /// Degree 2 with 3 (the two merge into one span, no knot left) and a rational quadratic
+    /// (weights 1, 2, 4: the same parabola, run unevenly) with a cubic; the joint at the
+    /// survivor's start and at its end.
+    #[test]
+    fn two_pieces_of_one_curve_held_apart_join_between_curves() {
+        use crate::topology::edge;
+        let p = |x: f64, y: f64| Point3::new(x, y, 0.0);
+        // the cubic of the parabola from x = 0 to x = `to`, on [5, 6]
+        let cubic = |to: f64| {
+            bezier(
+                &[
+                    p(0.0, 0.0),
+                    p(to / 3.0, 0.0),
+                    p(2.0 * to / 3.0, to * to / 3.0),
+                    p(to, to * to),
+                ],
+                5.0,
+                6.0,
+                None,
+            )
+        };
+        for (survivor, at_end, rational, ends) in [
+            // x 0..2, joint at its start; the deleted x 0..-1
+            (
+                bezier(&[p(0.0, 0.0), p(1.0, 0.0), p(2.0, 4.0)], 0.0, 1.0, None),
+                false,
+                false,
+                [p(-1.0, 1.0), p(2.0, 4.0)],
+            ),
+            // x -2..0, joint at its end; the deleted x 0..1
+            (
+                bezier(&[p(-2.0, 4.0), p(-1.0, 0.0), p(0.0, 0.0)], 0.0, 1.0, None),
+                true,
+                false,
+                [p(-2.0, 4.0), p(1.0, 1.0)],
+            ),
+            // rational, x 0..2, joint at its start
+            (
+                bezier(
+                    &[p(0.0, 0.0), p(1.0, 0.0), p(2.0, 4.0)],
+                    0.0,
+                    1.0,
+                    Some(&[1.0, 2.0, 4.0]),
+                ),
+                false,
+                true,
+                [p(-1.0, 1.0), p(2.0, 4.0)],
+            ),
+        ] {
+            let mut k = Kernel::default();
+            let deleted = cubic(if at_end { 1.0 } else { -1.0 });
+            let (mut b, joint, kept, other) = two_wire_edges(&mut k, survivor, deleted, at_end);
+            let tolerances = |b: &Brep| {
+                let mut t: Vec<f64> = b.edges().iter().map(|(_, r)| r.tolerance).collect();
+                t.extend(
+                    b.vertices()
+                        .iter()
+                        .filter(|(v, _)| *v != joint)
+                        .map(|(_, r)| r.tolerance),
+                );
+                t
+            };
+            let mut before = tolerances(&b);
+            // the deleted edge's tolerance goes with it
+            before.remove(1);
+
+            remove_topological_joins_between_curves(&mut k, &mut b, &[joint]).unwrap();
+
+            assert!(b.vertex(joint).is_err() && b.edge(other).is_err());
+            assert_eq!(tolerances(&b), before);
+            let curve = edge_curve(&b, kept).unwrap().clone();
+            let interval = b.edge(kept).unwrap().interval;
+            assert_eq!(interval, curve.natural_interval());
+            let start = edge::start_vertex(&b, kept).unwrap().unwrap();
+            let end = edge::end_vertex(&b, kept).unwrap().unwrap();
+            for (v, t, want) in [
+                (start, interval.min(), ends[0]),
+                (end, interval.max(), ends[1]),
+            ] {
+                assert!(b.vertex(v).unwrap().point.distance(want) < 1e-12);
+                assert!(curve.evaluate_point(&k, t).unwrap().distance(want) < 1e-9);
+            }
+            for i in 0..=40 {
+                let q = curve
+                    .evaluate_point(&k, interval.evaluate(f64::from(i) / 40.0))
+                    .unwrap();
+                assert!(
+                    (q.y - q.x * q.x).abs() < 1e-9 && q.z == 0.0,
+                    "{q:?} off the parabola"
+                );
+            }
+            let mut copy = curve.clone();
+            let base = bspline_curve_base_mut(&mut copy).unwrap();
+            let nurb = base.gw_nurb().unwrap().clone();
+            let (p, knots) = (nurb.degree(), nurb.knots().to_vec());
+            let inner: Vec<f64> = knots
+                .iter()
+                .copied()
+                .filter(|&u| u > interval.min() && u < interval.max())
+                .collect();
+            if !rational {
+                assert!(
+                    inner.is_empty(),
+                    "the two pieces of one span keep a knot: {knots:?}"
+                );
+            }
+            for u in inner {
+                let left = base.evaluate(u, 1, true, false).unwrap();
+                let right = base.evaluate(u, 1, false, false).unwrap();
+                assert!(
+                    left[1].distance(right[1]) < 1e-9 * left[1].length(),
+                    "C0 at {u} (degree {p})"
+                );
+            }
+        }
+    }
+
+    /// #30988: between curves, edges must still be one curve. A line running tangent into a
+    /// quarter circle (held on [5, 6]) meets it at another parameter with the tangent the
+    /// vertex test asks for, but they are two curves: not joined, the B-rep as it was. Two
+    /// straight edges held apart join as upstream joins them.
+    #[test]
+    fn between_curves_a_line_into_an_arc_is_not_joined_and_two_lines_are() {
+        use crate::curve::line::Line;
+        use crate::topology::edge;
+        let line = |a: Point3, z: Point3| {
+            let mut line = Line::from_points(a, z, 3);
+            line.ensure_nurb(None).unwrap();
+            Curve::from(line)
+        };
+        let mut k = Kernel::default();
+        let arc = bezier(
+            &[
+                Point3::ZERO,
+                Point3::new(1.0, 0.0, 0.0),
+                Point3::new(1.0, 1.0, 0.0),
+            ],
+            5.0,
+            6.0,
+            Some(&[1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0]),
+        );
+        let (mut b, joint, _, _) = two_wire_edges(
+            &mut k,
+            line(Point3::new(-3.0, 0.0, 0.0), Point3::ZERO),
+            arc,
+            true,
+        );
+        assert!(vertex::is_topological_vertex_between_curves(&k, &mut b, joint).unwrap());
+        let original = brep_bytes(&k, &b);
+        remove_topological_joins_between_curves(&mut k, &mut b, &[joint]).unwrap();
+        assert!(b.vertex(joint).is_ok());
+        assert_eq!(brep_bytes(&k, &b), original);
+
+        let (mut b, joint, kept, other) = two_wire_edges(
+            &mut k,
+            line(Point3::new(-3.0, 0.0, 0.0), Point3::ZERO),
+            line(Point3::ZERO, Point3::new(1.0, 0.0, 0.0)),
+            true,
+        );
+        remove_topological_joins_between_curves(&mut k, &mut b, &[joint]).unwrap();
+        assert!(b.vertex(joint).is_err() && b.edge(other).is_err());
+        let start = edge::start_vertex(&b, kept).unwrap().unwrap();
+        let end = edge::end_vertex(&b, kept).unwrap().unwrap();
+        assert_eq!(b.vertex(start).unwrap().point, Point3::new(-3.0, 0.0, 0.0));
+        assert_eq!(b.vertex(end).unwrap().point, Point3::new(1.0, 0.0, 0.0));
     }
 }
