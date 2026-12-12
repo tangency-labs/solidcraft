@@ -24,6 +24,13 @@
 //! [`extend_trim`] makes it: the edge moved outward by the distance, its neighbours carried
 //! along their tangents to meet it, its holes kept; every continuation is the plane itself.
 //!
+//! A face on a curved surface that is not its surface's whole box, or whose edge is not all of
+//! one side of it (a trimmed edge), or that has holes, grows its trim within the surface the
+//! same way, in the surface's parameter plane, as the kernel's [`extend_trim_on_surface`]
+//! makes it: the edge moved `distance` outward across the surface (its geodesic offset), its
+//! neighbours carried along their tangents in the parameter plane to meet it, its holes kept,
+//! and the surface continued as asked past the sides of its box the new trim crosses.
+//!
 //! The edge is a record index ([`Order`]); which edge a pick means is the application's.
 
 use solidcore::geom::extent2d::Extent2d;
@@ -35,6 +42,7 @@ use solidcore::surface::surface::Surface;
 use solidcore::topology::brep::p1 as brep_p1;
 use solidcore::topology::brep::sheet::{merged_faces, one_surface, sheet_of, sheet_on, Pieces};
 use solidcore::topology::brep::side_extend::extended_side;
+use solidcore::topology::brep::trim_extend::curved::extend_trim_on_surface;
 use solidcore::topology::brep::trim_extend::extend_trim;
 use solidcore::topology::face::{p1 as face_p1, p2 as face_p2, p4 as face_p4};
 use solidcore::topology::{Brep, EdgeId, FaceId};
@@ -184,17 +192,29 @@ fn grown_side(
             Ok(false) => {}
         }
         if !on_edges(k, b, surf, dom, s, edges, on)? {
-            return Ok(Err(Error::Unsupported(
-                "a side of the box that is not a side of the face",
-            )));
+            return Ok(Err(Error::Unsupported(NOT_A_SIDE)));
         }
         if on_edges(k, b, surf, dom, s, &[picked], on)? {
             grow = Some(s);
         }
     }
-    Ok(grow.ok_or(Error::Unsupported(
-        "an edge that is not all of one side of the box",
-    )))
+    Ok(grow.ok_or(Error::Unsupported(NOT_ALL_OF_A_SIDE)))
+}
+
+/// [`grown_side`]'s refusal of a face whose box has a side that is no side of the face.
+const NOT_A_SIDE: &str = "a side of the box that is not a side of the face";
+/// [`grown_side`]'s refusal of an edge that runs along no side of the box.
+const NOT_ALL_OF_A_SIDE: &str = "an edge that is not all of one side of the box";
+/// [`surface_grown`]'s refusal of a face with holes.
+const HOLED: &str = "a face with holes";
+/// [`surface_grown`]'s refusal of a face that is not its surface's whole box.
+const NOT_WHOLE_BOX: &str = "a face that is not its surface's whole box";
+
+/// Whether [`surface_grown`]'s refusal says the face is trimmed within its surface, the edge
+/// not a side of its box (holes, a box not the face's, an edge along no side of it): the face
+/// whose trim grows within the surface instead ([`extend_trim_on_surface`]).
+fn trimmed_within(e: &Error) -> bool {
+    matches!(e, Error::Unsupported(r) if [NOT_A_SIDE, NOT_ALL_OF_A_SIDE, HOLED, NOT_WHOLE_BOX].contains(r))
 }
 
 /// A face and what its sides are found on: its surface, its box, its edges and how near a point
@@ -260,7 +280,12 @@ fn extension(
 ///   face on a surface that goes on past its trims (a plane) that is not its surface's whole box,
 ///   or has holes, is extended by growing its trim ([`extend_trim`]: the edge, on its outer loop,
 ///   moved `distance` outward, its neighbours carried along their tangents), the same for every
-///   `how`; so is a whole one whose surface's widening is refused.
+///   `how`; so is a whole one whose surface's widening is refused. A curved face that is not its
+///   surface's whole box, has holes, or whose edge is not all of one side of the box (a trimmed
+///   edge) grows its trim within its surface ([`extend_trim_on_surface`]: the edge moved
+///   `distance` outward across the surface, its neighbours carried along their tangents in the
+///   parameter plane), the surface continued past its box as `how` says where the new trim
+///   crosses it.
 /// - A sheet of several faces that are the pieces of one surface, as the kernel splits a
 ///   surface into faces ([`one_surface`]: a skin through a section with a double knot is two
 ///   faces): the edge all of one side of its face, that side on the side of the surface's whole
@@ -278,9 +303,11 @@ fn extension(
 /// - [`Error::Argument`]: a distance not finite and positive, an edge past the record's list or
 ///   not the sheet's (on a plane, not on its face's outer loop);
 /// - [`Error::Unsupported`] (with what): a sheet with no faces, plane faces that do not merge
-///   into one, a face with holes or that is not its surface's whole box, the edge not all of one
-///   side, or between two faces, a side whose collapse is undecided, a surface with no exact
-///   extension; on a plane, the trim refused ([`extend_trim`]: a neighbour that never meets the
+///   into one, an edge between two faces, a side whose collapse is undecided, a surface with no
+///   exact extension; on a curved face trimmed within its surface, the trim refused
+///   ([`extend_trim_on_surface`]: an outer loop of fewer than three edges, a neighbour that never
+///   meets the moved edge, neighbours meeting it the wrong way round, a new trim that crosses the
+///   face's other edges); on a plane, the trim refused ([`extend_trim`]: a neighbour that never meets the
 ///   moved edge, neighbours that cross, a moved edge crossing the others); across a curved face
 ///   and the planes beside it, the sheet not that ([`extended_side`]'s refusals: a plane's edge
 ///   that does not run on into a curved face, faces beyond the curved face and the planes beside
@@ -289,9 +316,14 @@ fn extension(
 ///   the length not be measurable to the kernel's stop within the distance (with the longest
 ///   that works, when the kernel names one);
 /// - [`Error::NotExact`]: the distance not met to the kernel's stop, no shorter one named; on a
-///   plane, a spline edge's offset not within a tenth of the tolerance;
+///   plane, a spline edge's offset not within a tenth of the tolerance; on a curved face, the
+///   edge's geodesic offset not within a tenth of the tolerance;
+/// - [`Error::Refused`]: on a curved face, the edge's geodesic offset refused with its reason
+///   (it folds over itself, the distance past the edge's radius of curvature on the surface; it
+///   runs off the surface past a side that cannot be continued);
 /// - [`Error::NoEffect`]: the distance below the side's resolution (the shortest extension its
-///   knot can carry is proved longer): no extension, the sheet would be returned as it is;
+///   knot can carry is proved longer), or on a curved face trimmed within its surface not past
+///   the body's tolerance: no extension, the sheet would be returned as it is;
 /// - the kernel's errors.
 pub fn extend_sheet(
     sheet: &Body,
@@ -348,7 +380,13 @@ fn one_face(
     let holed = face_p2::loops(b, f, false, None)?.len() != 1;
     let dom = face_p2::uv_domain(b, f)?;
     if !surf.reaches_past_trims() {
-        return surface_grown(k, b, f, &surf, &dom, holed, picked, how, distance);
+        // a face that is its surface's whole box, the edge all of one side of it, grows its
+        // surface past that side; one trimmed within its surface (or with holes) grows its trim
+        // within the surface, the surface continued past its box where the trim needs it
+        return match surface_grown(k, b, f, &surf, &dom, holed, picked, how, distance)? {
+            Err(e) if trimmed_within(&e) => curved_trim_grown(k, b, f, picked, how, distance),
+            r => Ok(r),
+        };
     }
     // a face on a surface that goes on past its trims (a plane) grows the surface as any face
     // does when it is the surface's whole box (the plane widened); otherwise, or where that is
@@ -392,6 +430,39 @@ fn trim_grown(
     finish(k, r, Expect::FACES)
 }
 
+/// [`one_face`] on a curved face trimmed within its surface by its trim
+/// ([`extend_trim_on_surface`]): the edge, on its outer loop, moved `distance` outward across the
+/// surface, its neighbours carried along their tangents in the parameter plane, the surface
+/// continued as `how` says past the sides of its box the new trim crosses.
+fn curved_trim_grown(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    picked: EdgeId,
+    how: Continuity,
+    distance: f64,
+) -> solidcore::Result<Result<Brep>> {
+    // the trim grows past an edge of its outer loop, not of a hole
+    if !face_p4::edges(b, f, None, true, None)?.contains(&picked) {
+        return Ok(Err(Error::Argument));
+    }
+    // an edge moved no farther than the body's tolerance has not moved: no extension
+    if distance <= b.tolerance() {
+        return Ok(Err(Error::NoEffect));
+    }
+    let made = match extend_trim_on_surface(k, b, f, picked, distance, how) {
+        Ok(made) => made,
+        Err(e) if e.is_unported() || e.is_cancelled() => return Err(e),
+        Err(e) => return Ok(Err(refused(e))),
+    };
+    let mut r = made.brep;
+    copy_attributes(b, EntityRef::Face(f), &mut r, EntityRef::Face(made.face))?;
+    for (from, to) in made.edges {
+        copy_attributes(b, EntityRef::Edge(from), &mut r, EntityRef::Edge(to))?;
+    }
+    finish(k, r, Expect::FACES)
+}
+
 /// [`one_face`] by its surface `surf` (the face's box `dom`) extended past the side `picked`
 /// runs along: the face its surface's whole box, without holes; the extension given back its
 /// analytic kind where it has one ([`Surface::copy_and_add_analytics`]: a B-spline that is a
@@ -409,7 +480,7 @@ fn surface_grown(
     distance: f64,
 ) -> solidcore::Result<Result<Brep>> {
     if holed {
-        return Ok(Err(Error::Unsupported("a face with holes")));
+        return Ok(Err(Error::Unsupported(HOLED)));
     }
     let edges = face_p4::edges(b, f, None, false, None)?;
     if !edges.contains(&picked) {
@@ -418,9 +489,7 @@ fn surface_grown(
     let on = near(b);
     // the face is its surface's whole box, as the kernel's extension decides it
     if !surf.is_whole_box(k, dom)? {
-        return Ok(Err(Error::Unsupported(
-            "a face that is not its surface's whole box",
-        )));
+        return Ok(Err(Error::Unsupported(NOT_WHOLE_BOX)));
     }
     let grow = match grown_side(k, b, surf, dom, &edges, picked, on)? {
         Ok(s) => s,
