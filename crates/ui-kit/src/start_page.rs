@@ -27,11 +27,20 @@ pub struct Page<'a, A> {
     /// Left out when there is no document to go back to (the page shown at launch).
     pub back: Option<Back<'a, A>>,
     pub rail: Vec<RailItem<'a, A>>,
+    /// A header with the host's mark and name, drawn in place of the title and hint.
+    pub hero: Option<Hero<'a>>,
     pub title: Label<'a>,
     pub hint: Label<'a>,
     /// An error shown under the hint.
     pub error: Option<Label<'a>>,
     pub body: Body<'a, A>,
+}
+
+/// The product's header (see [`FileView::hero`]).
+pub struct Hero<'a> {
+    pub name: Label<'a>,
+    /// Draws the mark `height` high, centred on the point, on a surface of the given colour.
+    pub mark: &'a dyn Fn(&egui::Painter, egui::Pos2, f32, egui::Color32),
 }
 
 /// The rail's first row, back to the open document.
@@ -72,14 +81,29 @@ pub enum Body<'a, A> {
 /// samples.
 pub struct Start<'a, A> {
     pub banner: Option<Banner<'a, A>>,
+    /// Empty for tiles with no heading.
     pub actions_title: Label<'a>,
     pub actions: Tiles<'a, A>,
+    /// A second row of tiles under the first, opened and closed with a slide: the recent files
+    /// move down to make room and the tiles fade in one after another, the last of the row first.
+    pub more: Option<More<'a, A>>,
     pub recent_title: Label<'a>,
     /// Shown when there are no recent files.
     pub recent_empty: Label<'a>,
     pub recent: Vec<Recent<'a, A>>,
     pub samples_title: Label<'a>,
+    /// Empty for a page with no samples section.
     pub samples: Vec<Sample<'a, A>>,
+}
+
+/// The second row of the start page's tiles.
+pub struct More<'a, A> {
+    pub tiles: Tiles<'a, A>,
+    /// Whether the row is meant to be there; the page moves toward it over a short time.
+    pub open: bool,
+    /// Chosen when the faded page around the primary tile and the row is clicked. While the row
+    /// is open the rest of the page is faded back, so the row stands out.
+    pub dismiss: A,
 }
 
 /// A grid of action tiles; `grid` keeps its widgets' state apart from other grids.
@@ -149,7 +173,7 @@ pub struct Review<'a, A> {
 /// Draw the page; the entry chosen this frame, if any.
 pub fn show<A>(ui: &mut egui::Ui, page: Page<'_, A>) -> Option<A> {
     let t = Tokens::get();
-    let Page { id, name, interactive, back, rail, title, hint, error, body } = page;
+    let Page { id, name, interactive, back, rail, hero, title, hint, error, body } = page;
     let mut chosen = None;
     let escape = interactive
         && back.as_ref().is_some_and(|back| back.escape)
@@ -162,6 +186,7 @@ pub fn show<A>(ui: &mut egui::Ui, page: Page<'_, A>) -> Option<A> {
         ui.add_enabled_ui(interactive, |ui| {
             let full = ui.available_rect_before_wrap();
             solidcraft_ui_registry::publish_rect(&format!("{id}:page"), full);
+            ui.ctx().data_mut(|data| data.insert_temp(page_key(id), full));
             let narrow = full.width() < t.file_nav_width + FileView::tile_min_width() + t.file_content_inset_x * 2.0;
             let navigation_id = format!("{id}_navigation");
             if narrow {
@@ -179,7 +204,7 @@ pub fn show<A>(ui: &mut egui::Ui, page: Page<'_, A>) -> Option<A> {
                     });
                 });
                 if let Some(body) = body.take() {
-                    content(ui, id, (title.as_ref(), hint.as_ref(), error.as_deref()), body, true, &mut chosen);
+                    content(ui, id, (hero.as_ref(), title.as_ref(), hint.as_ref(), error.as_deref()), body, true, &mut chosen);
                 }
             } else {
                 let rail_rect = egui::Rect::from_min_size(full.min, vec2(t.file_nav_width, full.height()));
@@ -193,7 +218,7 @@ pub fn show<A>(ui: &mut egui::Ui, page: Page<'_, A>) -> Option<A> {
                 let body_rect = egui::Rect::from_min_max(egui::pos2(rail_rect.right(), full.top()), full.max);
                 ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
                     if let Some(body) = body.take() {
-                        content(ui, id, (title.as_ref(), hint.as_ref(), error.as_deref()), body, false, &mut chosen);
+                        content(ui, id, (hero.as_ref(), title.as_ref(), hint.as_ref(), error.as_deref()), body, false, &mut chosen);
                     }
                 });
             }
@@ -237,46 +262,180 @@ fn publish(id: &str, response: &egui::Response) {
     solidcraft_ui_registry::publish_rect(id, response.rect);
 }
 
-fn content<A>(ui: &mut egui::Ui, id: &str, heading: (&str, &str, Option<&str>), body: Body<'_, A>, narrow: bool, chosen: &mut Option<A>) {
+/// The header or title and hint, and an error under them.
+type Heading<'h, 'a> = (Option<&'h Hero<'a>>, &'h str, &'h str, Option<&'h str>);
+
+fn content<A>(ui: &mut egui::Ui, id: &str, heading: Heading<'_, '_>, body: Body<'_, A>, narrow: bool, chosen: &mut Option<A>) {
     let t = Tokens::get();
-    let (title, hint, error) = heading;
+    let (hero, title, hint, error) = heading;
     let mut body = Some(body);
     FileView::content(ui, narrow, |ui| {
         egui::ScrollArea::vertical().id_salt(format!("{id}_content")).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            FileView::title(ui, title);
-            ui.add_space(t.space_6);
-            FileView::subtitle(ui, hint);
-            ui.add_space(t.file_section_gap);
+            let header = match &hero {
+                Some(hero) => Some(FileView::hero(ui, &hero.name)),
+                None => {
+                    FileView::title(ui, title);
+                    ui.add_space(t.space_6);
+                    FileView::subtitle(ui, hint);
+                    None
+                }
+            };
+            // A page under a header has more room between its parts.
+            let gap = if header.is_some() { t.file_section_gap * 3.0 } else { t.file_section_gap };
+            ui.add_space(gap);
             if let Some(message) = error {
                 crate::text(ui, message, crate::Text::Error(&format!("{id}_status")));
             }
             match body.take() {
-                Some(Body::Start(start)) => start_content(ui, id, *start, chosen),
-                Some(Body::Tiles(tiles)) => tile_grid(ui, tiles, chosen),
+                Some(Body::Start(start)) => start_content(ui, id, *start, gap, chosen),
+                Some(Body::Tiles(tiles)) => drop(tile_grid(ui, tiles, None, chosen)),
                 Some(Body::Reviews(reviews)) => review_list(ui, id, reviews, chosen),
                 None => {}
+            }
+            // Drawn last, over the page when it has faded back.
+            if let (Some(hero), Some(rect)) = (hero, header) {
+                FileView::hero_art(ui, rect, &hero.name, hero.mark);
             }
         });
     });
 }
 
-fn tile_grid<A>(ui: &mut egui::Ui, tiles: Tiles<'_, A>, chosen: &mut Option<A>) {
+/// How far each tile of a row of `count` has come in when the row as a whole has come in by
+/// `reveal` (0 to 1): the tiles start one after another from the last toward the first, and all
+/// have arrived when the row has.
+fn tile_arrival(reveal: f32, index: usize, count: usize) -> f32 {
+    const STAGGER: f32 = 0.55;
+    let order = (count - 1 - index.min(count - 1)) as f32;
+    let step = STAGGER / count.max(1) as f32;
+    ((reveal - order * step) / (1.0 - STAGGER + step)).clamp(0.0, 1.0)
+}
+
+/// What stays lit while the second row is open: how far the page has faded, the row's area and
+/// what to choose when the rest is clicked.
+struct Fade<A> {
+    reveal: f32,
+    row: egui::Rect,
+    dismiss: A,
+}
+
+/// The second row: its height and its tiles follow `more.open` over a short time.
+fn more_row<A>(ui: &mut egui::Ui, id: &str, more: More<'_, A>, chosen: &mut Option<A>) -> Option<Fade<A>> {
+    const SECONDS: f32 = 0.32;
+    let ctx = ui.ctx().clone();
+    let key = ui.scope_id().with((id, "more"));
+    let reveal = ctx.animate_bool_with_time_and_easing(key, more.open, SECONDS, egui::emath::easing::cubic_out);
+    if reveal <= 0.0 && !more.open {
+        return None;
+    }
+    let dismiss = more.dismiss;
+    let gap = Tokens::get().file_grid_gap;
+    let height_key = key.with("height");
+    let natural = ctx.data(|data| data.get_temp::<f32>(height_key));
+    let top = ui.next_widget_position();
+    let width = ui.available_width();
+    // Until the row has been laid out once, its height is not known: it is drawn in full.
+    let shown = natural.map_or(f32::INFINITY, |height| (height + gap) * reveal);
+    let window = egui::Rect::from_min_size(top, egui::vec2(width, shown));
+    let mut child =
+        ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(top + egui::vec2(0.0, gap), egui::vec2(width, f32::INFINITY))));
+    child.set_clip_rect(window.intersect(ui.clip_rect()));
+    child.spacing_mut().item_spacing.y = 0.0;
+    tile_grid(&mut child, more.tiles, Some(reveal), chosen);
+    let height = child.min_rect().height();
+    ctx.data_mut(|data| data.insert_temp(height_key, height));
+    if natural.is_none() {
+        ctx.request_repaint();
+    }
+    let used = natural.map_or(height + gap, |_| shown);
+    ui.allocate_space(egui::vec2(width, used));
+    let row = egui::Rect::from_min_size(top + egui::vec2(0.0, gap), egui::vec2(width, (used - gap).max(0.0)));
+    // In a small window the row opens below what is in view: the page follows it while it opens,
+    // and stays where the user scrolls it after that. A row taller than the view shows its top.
+    if more.open && reveal < 1.0 {
+        let full = egui::Rect::from_min_size(row.min, egui::vec2(width, height));
+        ui.scroll_to_rect(full, (height > ui.clip_rect().height()).then_some(egui::Align::Min));
+    }
+    Some(Fade { reveal, row, dismiss })
+}
+
+/// Where the page's whole area is remembered, for the fade to cover (the rail too).
+fn page_key(id: &str) -> egui::Id {
+    egui::Id::unique((id, "page_area"))
+}
+
+/// Fade the page back around the `lit` areas and the second row, so they stand out; a click on
+/// the faded page chooses `fade.dismiss`. The faded page is drawn after everything on it.
+fn fade_page<A>(ui: &mut egui::Ui, id: &str, mut lit: Vec<egui::Rect>, fade: Fade<A>, chosen: &mut Option<A>) {
+    let t = Tokens::get();
+    // The whole page, the rail too, to its top and bottom.
+    let whole = ui.ctx().data(|data| data.get_temp::<egui::Rect>(page_key(id))).unwrap_or_else(|| ui.clip_rect());
+    let page = whole;
+    let colour = t.file_background.gamma_multiply(0.82 * fade.reveal);
+    // The lit areas, from the top of the page down; the page is faded between and beside them.
+    lit.push(fade.row);
+    lit.sort_by(|a, b| a.top().total_cmp(&b.top()));
+    let mut bands = Vec::new();
+    let mut y = page.top();
+    for area in &lit {
+        let top = area.top().max(y);
+        bands.push((page.left(), y, page.right(), top));
+        bands.push((page.left(), top, area.left(), area.bottom()));
+        bands.push((area.right(), top, page.right(), area.bottom()));
+        y = y.max(area.bottom());
+    }
+    bands.push((page.left(), y, page.right(), page.bottom()));
+    let mut dismiss = Some(fade.dismiss);
+    for (index, (left, top, right, bottom)) in bands.into_iter().enumerate() {
+        let rect = egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom)).intersect(page);
+        if rect.width() < 0.5 || rect.height() < 0.5 {
+            continue;
+        }
+        // Not clipped to the page's own area, which stops short of the rail's top and bottom.
+        egui::Painter::new(ui.ctx().clone(), ui.layer_id(), whole).rect_filled(rect, 0.0, colour);
+        // Only a fully shown row takes clicks away from the page.
+        if fade.reveal >= 1.0
+            && ui.interact(rect, ui.scope_id().with((id, "fade", index)), egui::Sense::click()).clicked()
+            && let Some(action) = dismiss.take()
+        {
+            *chosen = Some(action);
+        }
+    }
+}
+
+/// The primary tile's area, for the page to leave lit.
+fn tile_grid<A>(ui: &mut egui::Ui, tiles: Tiles<'_, A>, reveal: Option<f32>, chosen: &mut Option<A>) -> Option<egui::Rect> {
+    let mut primary = None;
     let Tiles { grid, tiles } = tiles;
     let mut tiles: Vec<Option<Tile<'_, A>>> = tiles.into_iter().map(Some).collect();
-    FileView::grid(ui, grid, FileView::tile_min_width(), tiles.len(), |ui, index, width| {
+    let count = tiles.len();
+    FileView::grid(ui, grid, FileView::tile_min_width(), count, |ui, index, width| {
         let Some(tile) = tiles.get_mut(index).and_then(Option::take) else { return };
+        if let Some(reveal) = reveal {
+            ui.set_opacity(tile_arrival(reveal, index, count));
+        }
         let response = FileView::action_tile(ui, &tile.id, width, tile.icon, &tile.title, &tile.hint, tile.primary);
         publish(&tile.id, &response);
+        if tile.primary {
+            primary = Some(response.rect);
+        }
         if response.clicked() {
             *chosen = Some(tile.chosen);
         }
     });
+    primary
 }
 
-fn start_content<A>(ui: &mut egui::Ui, id: &str, start: Start<'_, A>, chosen: &mut Option<A>) {
+/// `gap` is the space between sections.
+fn start_content<A>(ui: &mut egui::Ui, id: &str, start: Start<'_, A>, gap: f32, chosen: &mut Option<A>) {
+    if let Some((tile, fade)) = start_sections(ui, id, start, gap, chosen) {
+        fade_page(ui, id, tile.into_iter().collect(), fade, chosen);
+    }
+}
+
+fn start_sections<A>(ui: &mut egui::Ui, id: &str, start: Start<'_, A>, gap: f32, chosen: &mut Option<A>) -> Option<(Option<egui::Rect>, Fade<A>)> {
     let t = Tokens::get();
-    let Start { banner, actions_title, actions, recent_title, recent_empty, recent, samples_title, samples } = start;
+    let Start { banner, actions_title, actions, more, recent_title, recent_empty, recent, samples_title, samples } = start;
     if let Some(banner) = banner {
         let banner_id = format!("{id}:recovery");
         let message = RecoveryMessage {
@@ -313,8 +472,14 @@ fn start_content<A>(ui: &mut egui::Ui, id: &str, start: Start<'_, A>, chosen: &m
         }
         ui.add_space(t.file_section_gap);
     }
-    FileView::section(ui, &actions_title, t.space_12, |ui| tile_grid(ui, actions, chosen));
-    ui.add_space(t.file_section_gap);
+    let mut lit = None;
+    if actions_title.is_empty() {
+        lit = tile_grid(ui, actions, None, chosen);
+    } else {
+        FileView::section(ui, &actions_title, t.space_12, |ui| lit = tile_grid(ui, actions, None, chosen));
+    }
+    let fade = more.and_then(|more| more_row(ui, id, more, chosen));
+    ui.add_space(gap);
     FileView::section(ui, &recent_title, t.space_10, |ui| {
         if recent.is_empty() {
             FileView::detail(ui, &recent_empty);
@@ -353,6 +518,10 @@ fn start_content<A>(ui: &mut egui::Ui, id: &str, start: Start<'_, A>, chosen: &m
             }
         });
     });
+    let fade = fade.map(|fade| (lit, fade));
+    if samples.is_empty() {
+        return fade;
+    }
     ui.add_space(t.file_section_gap);
     FileView::section(ui, &samples_title, t.space_10, |ui| {
         let (shown, picks): (Vec<_>, Vec<_>) =
@@ -370,6 +539,7 @@ fn start_content<A>(ui: &mut egui::Ui, id: &str, start: Start<'_, A>, chosen: &m
             }
         }
     });
+    fade
 }
 
 fn review_list<A>(ui: &mut egui::Ui, id: &str, reviews: Reviews<'_, A>, chosen: &mut Option<A>) {
@@ -448,6 +618,7 @@ mod tests {
                 RailItem::Separator,
                 RailItem::Entry(entry("start:about", false, true)),
             ],
+            hero: None,
             title: "Start".into(),
             hint: "Pick something".into(),
             error: None,
@@ -458,6 +629,7 @@ mod tests {
                     grid: "start_new",
                     tiles: vec![tile("start:first", Icon::Kit("new"), true), tile("start:second", Icon::Texture(HOST_ICON), false)],
                 },
+                more: None,
                 recent_title: "Recent".into(),
                 recent_empty: "Nothing yet".into(),
                 recent: (0..recent)
