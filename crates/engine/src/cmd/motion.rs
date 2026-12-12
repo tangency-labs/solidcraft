@@ -13,7 +13,9 @@ use solidcraft_geom::{Aabb3, Bvh};
 use solidcraft_kernel::Body;
 
 use super::CommandSpec;
-use super::joints::{apply_solution, cannot_move, drive_solution, effective_values, joint_id, occurrence_id, value};
+use super::joints::{
+    apply_solution, apply_solution_in_place, cannot_move, drive_solution, drive_solution_on, effective_values, joint_id, occurrence_id, value,
+};
 use crate::params::{bad, bool_, move3, str_, unique_reference, vec3};
 use crate::schema::motion::{
     ContactCheck, ContactCollision, ContactCreateParams, ContactEditParams, ContactEnableParams, ContactNoParams, ContactSetChange,
@@ -937,39 +939,80 @@ fn drive_with_contact_within(
             ((id, i), from.unwrap_or(0.0))
         })
         .collect();
-    let trial = |s: &mut Session, t: f64, held: &joints::Held, blocked: &BTreeSet<u64>| {
-        s.doc = baseline.clone();
-        if blocked.len() == want.len() {
-            return drive_solution(s, held);
-        }
-        let doc = s.doc_mut();
-        for ((id, a), (_, b)) in start.iter().zip(want) {
-            if blocked.contains(id) {
-                continue;
-            }
-            if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == *id) {
-                let mut q: Vec<f64> = b.iter().enumerate().map(|(i, bv)| a.get(i).copied().unwrap_or(0.0) * (1.0 - t) + bv * t).collect();
-                joints::clamp(j, &mut q);
-                // A driven coordinate replaces its expression only if the drive takes effect.
-                if apply && !j.exprs.values.is_empty() {
-                    for i in 0..q.len() {
-                        if held.contains_key(&(*id, i)) {
-                            j.exprs.set_value(i, None);
-                        }
-                    }
-                }
-                j.values = q;
-            }
-        }
-        drive_solution(s, held)
-    };
+    // A drive that takes effect drives its values by hand: each position drops the expressions of
+    // the values it drives (below).
+    let drops_exprs = |id: u64, n: usize, held: &joints::Held| apply && (0..n).any(|i| held.contains_key(&(id, i)));
     let mut blocked: BTreeSet<u64> = want.iter().map(|(id, _)| *id).filter(|id| keeps_value(&baseline, *id)).collect();
+    // With contact sets on, a drive places the design at many positions between where its joints
+    // are and where they are driven to, which differ only in the values of the joints driven. The
+    // joints' frames are found and the solve is laid out once for them all, on the design as each
+    // position has it: with the expressions it drops dropped.
+    let laid_on = want
+        .iter()
+        .any(|(id, b)| {
+            !blocked.contains(id)
+                && drops_exprs(*id, b.len(), &held)
+                && baseline.assembly.joints.iter().any(|j| j.id == *id && !j.exprs.values.is_empty())
+        })
+        .then(|| {
+            let mut doc = (*baseline).clone();
+            for (id, b) in want.iter().filter(|(id, _)| !blocked.contains(id)) {
+                if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == *id) {
+                    drop_driven_exprs(j, b.len(), &held);
+                }
+            }
+            doc
+        });
+    let (state, held_contents) = (s.model.state(), baseline.rigid_group_joints());
+    let prepared = std::cell::RefCell::new(if s.doc.assembly.contact_enabled {
+        joints::Prepared::new(laid_on.as_ref().unwrap_or(&*baseline), &state, &held_contents)
+    } else {
+        None
+    });
+    #[cfg(test)]
+    if prepared.borrow().is_some() {
+        super::joints::solve_counts::laid_out();
+    }
+    // The design the last position on that layout was placed in: one the session alone holds is
+    // put back to `baseline` in place, not copied from it again.
+    let placed_in = PlacedIn::default();
+    let trial = |s: &mut Session, t: f64, held: &joints::Held, blocked: &BTreeSet<u64>, prepared: Option<&mut joints::Prepared>| {
+        // Trial order must not affect free anchors or linked joint placements.
+        if prepared.is_some() && placed_in.again(&mut s.doc) {
+            put_back(s.doc_mut(), &baseline);
+        } else {
+            s.doc = baseline.clone();
+        }
+        let mut stored = Vec::with_capacity(want.len());
+        if blocked.len() < want.len() {
+            let doc = s.doc_mut();
+            for ((id, a), (_, b)) in start.iter().zip(want) {
+                if blocked.contains(id) {
+                    continue;
+                }
+                if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == *id) {
+                    let mut q: Vec<f64> = b.iter().enumerate().map(|(i, bv)| a.get(i).copied().unwrap_or(0.0) * (1.0 - t) + bv * t).collect();
+                    joints::clamp(j, &mut q);
+                    // A driven coordinate replaces its expression only if the drive takes effect.
+                    if drops_exprs(*id, q.len(), held) {
+                        drop_driven_exprs(j, q.len(), held);
+                    }
+                    stored.push((*id, q.clone()));
+                    j.values = q;
+                }
+            }
+        }
+        match prepared {
+            Some(prepared) => drive_solution_on(s, held, prepared, &stored),
+            None => drive_solution(s, held),
+        }
+    };
     let mut check_connections = apply;
     let mut set = |s: &mut Session, t: f64| {
         s.pending_moves.clone_from(&moves0.0);
         s.exploded.clone_from(&moves0.1);
         s.pending_move_records.clone_from(&moves0.2);
-        let mut sol = trial(s, t, &held, &blocked);
+        let mut sol = trial(s, t, &held, &blocked, prepared.borrow_mut().as_mut());
         // Leaving out only the placements would let the next rebuild apply the refused
         // values (#30841). All contact and loop trials use the same joint graph.
         if std::mem::take(&mut check_connections) && !sol.ungrounded.is_empty() {
@@ -977,12 +1020,25 @@ fn drive_with_contact_within(
             blocked.extend(start.iter().map(|(id, _)| *id).filter(|&id| matches!(cannot_move(s, &sol, id), Some((_, Some(_))))));
             if blocked.len() > suppressed {
                 held.retain(|&(id, _), _| !blocked.contains(&id));
-                sol = trial(s, t, &held, &blocked);
+                // The layout dropped the expressions of values no longer driven: every position
+                // is solved in full.
+                *prepared.borrow_mut() = None;
+                sol = trial(s, t, &held, &blocked, None);
             }
         }
-        apply_solution(s, &sol, false);
+        // A drive moves nothing in a joined group nothing fixed reaches (#26373): the solve places
+        // the group's parts, but the trial keeps them where the design has them.
+        let on_layout = prepared.borrow().is_some();
+        if on_layout {
+            apply_solution_in_place(s, &sol);
+        } else {
+            apply_solution(s, &sol, false);
+        }
         // A part kept at the mirror image of a moved one follows it, as a refresh places it.
         super::component::mirror::follow_in_drive(s);
+        if on_layout {
+            placed_in.placed(&s.doc);
+        }
         sol
     };
     // With contact sets enabled, place at t = 0 before building contact geometry. Otherwise skip
@@ -1118,6 +1174,63 @@ fn drive_with_contact_within(
         out["stopped_by_budget"] = json!({"budget": budget, "fraction": fraction});
     }
     Ok((out, sol))
+}
+
+/// Drops the expressions of `j`'s first `n` values that `held` drives: a drive that takes effect
+/// drives them by hand.
+fn drop_driven_exprs(j: &mut joints::Joint, n: usize, held: &joints::Held) {
+    if !j.exprs.values.is_empty() {
+        for i in 0..n {
+            if held.contains_key(&(j.id, i)) {
+                j.exprs.set_value(i, None);
+            }
+        }
+    }
+}
+
+/// Puts `doc`, the design a drive placed its last position in, back to `baseline`, the one the
+/// drive started from, in place. A position on the layout changes the values of the joints, the
+/// expressions of the values a drive that takes effect drives, and where the occurrences are,
+/// nothing else ([`super::joints::drive_solution_on`]).
+fn put_back(doc: &mut solidcraft_doc::Document, baseline: &solidcraft_doc::Document) {
+    for (j, from) in doc.assembly.joints.iter_mut().zip(&baseline.assembly.joints) {
+        j.values.clone_from(&from.values);
+        if j.exprs != from.exprs {
+            j.exprs.clone_from(&from.exprs);
+        }
+    }
+    for (o, from) in doc.occurrences.iter_mut().zip(&baseline.occurrences) {
+        o.transform = from.transform;
+    }
+    // A mirror the last position's parts no longer place (`follow_in_drive`) is the design's
+    // again.
+    if doc.assembly.mirrors != baseline.assembly.mirrors {
+        doc.assembly.mirrors.clone_from(&baseline.assembly.mirrors);
+    }
+    #[cfg(test)]
+    assert!(*doc == *baseline, "a design put back in place is the one the drive started from");
+}
+
+/// The design a drive placed its last position in. It is held weakly: while it is remembered, no
+/// other design can take its address, so a design at that address is that design.
+#[derive(Default)]
+struct PlacedIn(std::cell::RefCell<std::sync::Weak<solidcraft_doc::Document>>);
+
+impl PlacedIn {
+    /// Remembers `doc` as the design the last position was placed in.
+    fn placed(&self, doc: &std::sync::Arc<solidcraft_doc::Document>) {
+        *self.0.borrow_mut() = std::sync::Arc::downgrade(doc);
+    }
+
+    /// Whether `doc` is the design the last position was placed in and nothing else holds it, so
+    /// it can be put back in place. Forgets that design either way: a design with a weak
+    /// reference to it can't be changed in place.
+    fn again(&self, doc: &mut std::sync::Arc<solidcraft_doc::Document>) -> bool {
+        let last = self.0.take();
+        let same = std::ptr::eq(last.as_ptr(), std::sync::Arc::as_ptr(doc));
+        drop(last);
+        same && std::sync::Arc::get_mut(doc).is_some()
+    }
 }
 
 /// Drive one joint (joint.drive), honouring contact sets.

@@ -439,6 +439,34 @@ pub(super) fn drive_solution(s: &Session, held: &joints::Held) -> joints::Soluti
     solution(s, held, joints::Analysis::Placement).grounded_placements()
 }
 
+/// [`drive_solution`] for a session whose design is the one `prepared` was laid out on with
+/// `stored` as the values of those joints: solved on that layout ([`joints::Prepared`]), not laid
+/// out again. Where the layout does not serve these values the design is solved as before.
+pub(super) fn drive_solution_on(s: &Session, held: &joints::Held, prepared: &mut joints::Prepared, stored: &[(u64, Vec<f64>)]) -> joints::Solution {
+    let Some(sol) = prepared.solve_stored(stored, held) else { return drive_solution(s, held) };
+    #[cfg(test)]
+    {
+        solve_counts::record(joints::Analysis::Placement);
+        solve_counts::solved_on_layout();
+        same_as_a_solve_of_its_own(s, held, &sol);
+    }
+    sol.grounded_placements()
+}
+
+/// Every test that drives with contact sets on checks that each solve on a laid-out design is the
+/// one a solve of the session's design gives, to the last bit.
+#[cfg(test)]
+fn same_as_a_solve_of_its_own(s: &Session, held: &joints::Held, sol: &joints::Solution) {
+    let own = joints::solve_holding_with_analysis(&s.doc, &s.model.state(), held, joints::Analysis::Placement);
+    assert_eq!(sol.world, own.world, "placements");
+    assert_eq!(sol.values, own.values, "values");
+    assert_eq!((&sol.conflicts, &sol.errors, &sol.fixed, &sol.ungrounded), (&own.conflicts, &own.errors, &own.fixed, &own.ungrounded));
+    assert_eq!(
+        (sol.dof.len(), sol.pair_dof.len(), sol.placed.len(), sol.conflict_details.len()),
+        (own.dof.len(), own.pair_dof.len(), own.placed.len(), own.conflict_details.len())
+    );
+}
+
 /// Re-solve after an uncaptured reach or revert without shifting captured occurrence baselines.
 fn resolve_uncaptured(s: &mut Session, analysis: joints::Analysis) -> joints::Solution {
     reexpress(s);
@@ -473,43 +501,84 @@ pub(super) fn apply_solution(s: &mut Session, sol: &joints::Solution, adjust_bas
         if let Some(mut next) = s.doc.with_joint_solution(sol) {
             #[cfg(test)]
             solve_counts::copied();
-            let mut moved = BTreeSet::new();
-            // A part an exploded view shows apart that the joints move keeps being shown apart:
-            // the view's own shift, its shown placement over the design's in the parent's frame,
-            // carries onto the part's new placement (#25873). Both maps move together, so the
-            // entry still reads as the view's display-only one (#9736).
-            let mut follow = Vec::new();
-            for (n, o) in next.occurrences.iter_mut().zip(&s.doc.occurrences) {
-                if n.id == o.id && n.transform != o.transform {
-                    if adjust_base {
-                        let next_transform = n.transform;
-                        n.adjust_base_for_direct_move(&o.transform, &next_transform);
-                    }
-                    moved.insert(n.id);
-                    if let Some(m) = s.exploded.get(&n.id).filter(|m| s.pending_moves.get(&n.id) == Some(m)) {
-                        follow.push((n.id, *m, o.transform, n.transform));
-                    }
-                } else if n.id != o.id {
-                    moved.insert(n.id);
-                }
-            }
+            let before = s.doc.occurrences.iter().map(|o| (o.id, o.transform));
+            let (moved, follow) = moved_by_solution(&mut next.occurrences, before, adjust_base, s);
             // Stored as is: `doc_mut` would first copy the shared design (its undo step holds it) to overwrite the copy.
             s.set_doc(next);
-            s.revision += 1;
-            for (id, shown, before, after) in follow {
-                let placed = solidcraft_doc::mat_inverse(&before)
-                    .map(|inv| solidcraft_doc::mat_mul(&solidcraft_doc::mat_mul(&shown, &inv), &after))
-                    .filter(solidcraft_doc::is_placement);
-                if let Some(placed) = placed {
-                    s.pending_moves.insert(id, placed);
-                    s.exploded.insert(id, placed);
-                }
-            }
-            let exploded = &s.exploded;
-            s.pending_moves.retain(|id, m| !moved.contains(id) || exploded.get(id) == Some(m));
-            s.pending_move_records.retain(|r| !moved.contains(&r.occurrence));
+            after_solution_moved(s, &moved, follow);
         }
     }
+}
+
+/// [`apply_solution`] (without moving bases) to a design the session alone holds, in place: the
+/// design is not copied first. One another holds too is copied, as `apply_solution` copies it.
+pub(super) fn apply_solution_in_place(s: &mut Session, sol: &joints::Solution) {
+    if sol.world.is_empty() && sol.placed.is_empty() {
+        return;
+    }
+    let before: Vec<(u64, solidcraft_doc::Mat)> = s.doc.occurrences.iter().map(|o| (o.id, o.transform)).collect();
+    let Some(doc) = std::sync::Arc::get_mut(&mut s.doc) else { return apply_solution(s, sol, false) };
+    if !doc.apply_joint_solution(sol) {
+        return;
+    }
+    let mut occurrences = std::mem::take(&mut doc.occurrences);
+    let (moved, follow) = moved_by_solution(&mut occurrences, before.into_iter(), false, s);
+    // Held by the session alone: no copy, and the design's caches are let go as `apply_solution`
+    // lets them go.
+    s.doc_mut().occurrences = occurrences;
+    after_solution_moved(s, &moved, follow);
+}
+
+/// A move of an exploded view that follows a part the joints moved: the part, its shown placement,
+/// and its placement before and after.
+type Follow = (u64, solidcraft_doc::Mat, solidcraft_doc::Mat, solidcraft_doc::Mat);
+
+/// The occurrences a solution moved (`next`, against where they were `before`), and the moves of
+/// an exploded view that follow them.
+fn moved_by_solution(
+    next: &mut [solidcraft_doc::Occurrence],
+    before: impl Iterator<Item = (u64, solidcraft_doc::Mat)>,
+    adjust_base: bool,
+    s: &Session,
+) -> (BTreeSet<u64>, Vec<Follow>) {
+    let mut moved = BTreeSet::new();
+    // A part an exploded view shows apart that the joints move keeps being shown apart:
+    // the view's own shift, its shown placement over the design's in the parent's frame,
+    // carries onto the part's new placement (#25873). Both maps move together, so the
+    // entry still reads as the view's display-only one (#9736).
+    let mut follow = Vec::new();
+    for (n, (id, transform)) in next.iter_mut().zip(before) {
+        if n.id == id && n.transform != transform {
+            if adjust_base {
+                let next_transform = n.transform;
+                n.adjust_base_for_direct_move(&transform, &next_transform);
+            }
+            moved.insert(n.id);
+            if let Some(m) = s.exploded.get(&n.id).filter(|m| s.pending_moves.get(&n.id) == Some(m)) {
+                follow.push((n.id, *m, transform, n.transform));
+            }
+        } else if n.id != id {
+            moved.insert(n.id);
+        }
+    }
+    (moved, follow)
+}
+
+/// What the session keeps of the parts a solution moved, once its design is moved.
+fn after_solution_moved(s: &mut Session, moved: &BTreeSet<u64>, follow: Vec<Follow>) {
+    s.revision += 1;
+    for (id, shown, before, after) in follow {
+        let placed = solidcraft_doc::mat_inverse(&before)
+            .map(|inv| solidcraft_doc::mat_mul(&solidcraft_doc::mat_mul(&shown, &inv), &after))
+            .filter(solidcraft_doc::is_placement);
+        if let Some(placed) = placed {
+            s.pending_moves.insert(id, placed);
+            s.exploded.insert(id, placed);
+        }
+    }
+    let exploded = &s.exploded;
+    s.pending_moves.retain(|id, m| !moved.contains(id) || exploded.get(id) == Some(m));
+    s.pending_move_records.retain(|r| !moved.contains(&r.occurrence));
 }
 
 /// A quiet drive/reach does not publish DOF, so it needs only placement and constraint checks.
@@ -4704,5 +4773,26 @@ pub(super) mod solve_counts {
 
     pub fn take() -> (usize, usize) {
         COUNTS.with(|c| c.replace((0, 0)))
+    }
+
+    thread_local! {
+        static LAID: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    /// A drive laid its placement solve out once for its positions ([`joints::Prepared`]).
+    ///
+    /// [`joints::Prepared`]: solidcraft_doc::joints::Prepared
+    pub fn laid_out() {
+        LAID.with(|c| c.set((c.get().0 + 1, c.get().1)));
+    }
+
+    /// A position was solved on such a layout.
+    pub fn solved_on_layout() {
+        LAID.with(|c| c.set((c.get().0, c.get().1 + 1)));
+    }
+
+    /// The layouts made and the positions solved on them since the last call.
+    pub fn take_laid() -> (usize, usize) {
+        LAID.with(|c| c.replace((0, 0)))
     }
 }

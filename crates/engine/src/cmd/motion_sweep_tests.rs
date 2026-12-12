@@ -437,6 +437,66 @@ fn a_half_hub_turning_in_its_bore_is_still_measured() {
     assert!((60.0..68.0).contains(&num(&r["stopped_at"])), "{r}");
 }
 
+/// Where the joints have the occurrences, and their values, bit for bit.
+fn pose(s: &Session) -> (Vec<(u64, [[f64; 4]; 4])>, Vec<(u64, Vec<f64>)>) {
+    let placed = s.doc.occurrences.iter().map(|o| (o.id, o.transform)).collect();
+    (placed, s.doc.assembly.joints.iter().map(|j| (j.id, j.values.clone())).collect())
+}
+
+/// The four-bar with a stop well clear of its rocker in a contact set with it, contact sets on
+/// or off.
+fn four_bar_with_a_far_stop(contact: bool) -> Session {
+    let (mut s, _, _) = four_bar();
+    stop_at(&mut s, Vec3::new(150.0, 150.0, 0.0));
+    run(&mut s, "contact.create", json!({"occurrences": ["Rocker", "Stop"]}));
+    run(&mut s, "contact.enable_sets", json!({"enabled": contact}));
+    s
+}
+
+/// A contact drive finds the joints' frames and lays the solve out once for all the positions
+/// it tries, and each position is placed as a solve of its own places it (the test build checks
+/// every one); the drive ends where a drive with contact sets off does, to the last bit.
+#[test]
+fn a_contact_drive_lays_its_solve_out_once_for_every_position() {
+    let mut s = four_bar_with_a_far_stop(true);
+    let mut off = four_bar_with_a_far_stop(false);
+    for v in [40.0, -25.0] {
+        super::super::solve_counts::take_laid();
+        let r = run(&mut s, "joint.drive", json!({"joint": "Crank", "value": v, "quiet": true}));
+        assert!(r["stopped_by_contact"].is_null() && r["stopped_by_loop"].is_null(), "{r}");
+        let (layouts, positions) = super::super::solve_counts::take_laid();
+        assert_eq!(layouts, 1, "{v}°");
+        assert!(positions > 4, "{v}°: the positions between are solved on that layout, {positions}");
+        run(&mut off, "joint.drive", json!({"joint": "Crank", "value": v, "quiet": true}));
+        assert_eq!(pose(&s), pose(&off), "{v}°");
+    }
+}
+
+/// A drive lays its solve out on the design as it is: one whose joints changed since the last
+/// drive is not solved on the layout of the one before. With the rocker pin deleted the loop is
+/// open, so the crank turns without the rocker; a layout kept from before would close the loop
+/// and swing it.
+#[test]
+fn a_contact_drive_after_its_joints_change_lays_its_solve_out_again() {
+    let mut s = four_bar_with_a_far_stop(true);
+    let mut off = four_bar_with_a_far_stop(false);
+    for s in [&mut s, &mut off] {
+        run(s, "joint.drive", json!({"joint": "Crank", "value": 20, "quiet": true}));
+        run(s, "joint.delete", json!({"joint": "Rocker pin"}));
+    }
+    let id = occ(&s, "Rocker");
+    let rocker = |s: &Session| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform);
+    let before = rocker(&s);
+    super::super::solve_counts::take_laid();
+    run(&mut s, "joint.drive", json!({"joint": "Crank", "value": 60, "quiet": true}));
+    let (layouts, positions) = super::super::solve_counts::take_laid();
+    assert_eq!(layouts, 1);
+    assert!(positions > 4, "{positions}");
+    assert_eq!(rocker(&s), before, "the rocker stays where the deleted pin left it");
+    run(&mut off, "joint.drive", json!({"joint": "Crank", "value": 60, "quiet": true}));
+    assert_eq!(pose(&s), pose(&off));
+}
+
 /// A point turned about `c` by `a` radians in the XY plane.
 fn turn(p: Vec3, c: Vec3, a: f64) -> Vec3 {
     let (sin, cos) = a.det_sin_cos();
