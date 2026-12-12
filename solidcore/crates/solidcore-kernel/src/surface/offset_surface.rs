@@ -1698,7 +1698,8 @@ impl OffsetSurface {
     /// limit, and reads the normal from the wrong pairing of its derivatives (reversed on a
     /// `u` side, off by `d * (n_uv . n) / |B_uv|` on a general pole). `None` where no limit
     /// applies, where an extension is in use, for a zero offset, and where any of its
-    /// evaluations fails (the generic body answers, or reports, as before).
+    /// evaluations fails (the generic body answers, or reports, as before, also past nested
+    /// offsets the nested base refuses).
     fn clamped_pole_normal(
         &self,
         k: &Kernel,
@@ -1708,8 +1709,12 @@ impl OffsetSurface {
         v_side: Side,
     ) -> Result<Option<Vec3>> {
         const HOD: usize = 2;
-        let (base, offset_distance) = self.nested_base(OP_EVAL)?;
-        let (use_ext, uv, domain) = self.select_surface(k, ext, base, uv)?;
+        let Ok((base, offset_distance)) = self.nested_base(OP_EVAL) else {
+            return Ok(None);
+        };
+        let Ok((use_ext, uv, domain)) = self.select_surface(k, ext, base, uv) else {
+            return Ok(None);
+        };
         if use_ext || offset_distance == 0.0 {
             return Ok(None);
         }
