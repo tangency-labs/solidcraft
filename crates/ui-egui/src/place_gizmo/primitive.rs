@@ -22,7 +22,7 @@
 //! the dialog would send from a picked place move the axis but not the section.
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use cad_values::Vec3;
 use serde_json::Value;
@@ -59,14 +59,15 @@ pub(super) static SPEC: Spec = Spec {
 type FacePlane = (Vec3, Vec3, [Vec3; 2]);
 
 thread_local! {
-    /// The planes of the planar faces of the model state last asked about, found once per state.
-    static PLANES: RefCell<(Option<Arc<solidcraft_engine::doc::ModelState>>, Arc<Vec<FacePlane>>)> = RefCell::new((None, Arc::new(Vec::new())));
+    /// The planes of the planar faces of the model state last asked about (held weakly: a closed
+    /// design's is freed), found once per state.
+    static PLANES: RefCell<(Weak<solidcraft_engine::doc::ModelState>, Arc<Vec<FacePlane>>)> = RefCell::new((Weak::new(), Arc::new(Vec::new())));
 }
 
 /// The planes of the model's planar faces.
 fn planes(app: &SolveApp) -> Arc<Vec<FacePlane>> {
     let st = crate::open_meshing::session_world(&app.session);
-    if let Some(known) = PLANES.with(|c| c.borrow().0.as_ref().filter(|k| Arc::ptr_eq(k, &st)).map(|_| c.borrow().1.clone())) {
+    if let Some(known) = PLANES.with_borrow(|(of, known)| std::ptr::eq(of.as_ptr(), Arc::as_ptr(&st)).then(|| known.clone())) {
         return known;
     }
     let found: Vec<FacePlane> = st
@@ -90,7 +91,7 @@ fn planes(app: &SolveApp) -> Arc<Vec<FacePlane>> {
         })
         .collect();
     let found = Arc::new(found);
-    PLANES.with(|c| *c.borrow_mut() = (Some(st), found.clone()));
+    PLANES.with(|c| *c.borrow_mut() = (Arc::downgrade(&st), found.clone()));
     found
 }
 

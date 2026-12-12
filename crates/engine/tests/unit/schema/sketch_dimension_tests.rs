@@ -13,6 +13,7 @@ fn schemas_and_the_key_check_agree() {
         &[
             "driven",
             "entities",
+            "far",
             "half_axes",
             "if_redundant",
             "name",
