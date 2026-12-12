@@ -598,6 +598,7 @@ dependencies = [
  "solidcore-failure",
  "solidcore-nurbs",
  "solidcore-record",
+ "solidcore-weld-values",
 ]
 
 [[package]]
@@ -668,6 +669,10 @@ version = "1.0.1"
 dependencies = [
  "solidcore-kernel",
 ]
+
+[[package]]
+name = "solidcore-weld-values"
+version = "0.1.0"
 
 [[package]]
 name = "spade"
