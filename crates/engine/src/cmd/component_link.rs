@@ -43,6 +43,7 @@ mod extract;
 mod link_parameters;
 pub(super) use extract::extract as extract_component;
 pub(super) use extract::extract_for_split;
+pub(super) use extract::file_in_use;
 pub(crate) use extract::unlinked;
 #[path = "component_link_tree.rs"]
 mod tree;
@@ -295,6 +296,10 @@ struct StepImportMode {
     flat_skip: bool,
     /// Use [`solidcraft_io::flat_body_names`] (`flatten: true`: no child components under the link).
     flat_names: bool,
+    /// The one body occurrence of the file the import reads (`body_index`), which its feature keeps.
+    body_index: Option<usize>,
+    /// Read by cadmpeg (`reader: cadmpeg`): the only reader whose STEP import holds records.
+    cadmpeg: bool,
 }
 
 fn step_import_mode(doc: &Document, comp: u64, link: &DesignLink) -> StepImportMode {
@@ -303,7 +308,11 @@ fn step_import_mode(doc: &Document, comp: u64, link: &DesignLink) -> StepImportM
     }
     let flat_skip = step_import_flat(doc, link);
     let flat_names = flat_skip && !doc.components.iter().any(|c| c.parent == comp);
-    StepImportMode { flat_skip, flat_names }
+    let (body_index, cadmpeg) = match doc.feature(link.feature).map(|f| &f.kind) {
+        Some(FeatureKind::Import { body_index, records, .. }) => (*body_index, records.is_some()),
+        _ => (None, false),
+    };
+    StepImportMode { flat_skip, flat_names, body_index, cadmpeg }
 }
 
 /// `design`, the copy of `doc` a save writes, without the bodies of its linked designs and
@@ -869,6 +878,26 @@ pub(super) fn read_left_out_bodies(
     read_left_out_bodies_with_repairs(doc, from, validation, which, &mut Vec::new())
 }
 
+#[cfg(test)]
+thread_local! {
+    // A one-shot fault between reading a valid source and evaluating its host Import. This
+    // tests refusal reporting independently of whichever geometry bug caused a bad record.
+    static LEFT_OUT_RECORD_EDIT: std::cell::RefCell<Option<(PathBuf, fn(&mut solidcraft_io::StepFeature))>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_left_out_record_edit<T>(file: &Path, edit: fn(&mut solidcraft_io::StepFeature), run: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LEFT_OUT_RECORD_EDIT.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    LEFT_OUT_RECORD_EDIT.with(|slot| assert!(slot.replace(Some((file.to_path_buf(), edit))).is_none()));
+    let _reset = Reset;
+    run()
+}
+
 /// Read omitted bodies, retaining source repairs separately from other open warnings.
 pub(super) fn read_left_out_bodies_with_repairs(
     doc: &mut Document,
@@ -1189,6 +1218,19 @@ pub(super) fn read_left_out_bodies_with_repairs(
                 warnings.push(format!("{name} has no bodies: {e}"));
                 continue;
             }
+        };
+        #[cfg(test)]
+        let feature = {
+            let mut feature = feature;
+            LEFT_OUT_RECORD_EDIT.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.as_ref().is_some_and(|(file, _)| *file == resolve(from, &link.path))
+                    && let Some((_, edit)) = slot.take()
+                {
+                    edit(&mut feature);
+                }
+            });
+            feature
         };
         let step_file = link.step_names.is_some();
         // Repairs affect the bodies on every open; ordinary read warnings only repeat
@@ -2483,8 +2525,9 @@ fn source_bodies(
     STEP_READS.with(|n| n.set(n.get() + 1));
     let parsed_names = solidcraft_io::StepNames::parse(names).ok_or_else(|| EngineError::Other("invalid linked STEP naming policy".into()))?;
     let shown = file.to_string_lossy();
-    let mut feature =
-        solidcraft_io::step_import_feature_named(bytes, &shown, parsed_names).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
+    let reader = if mode.cadmpeg { solidcraft_io::StepReader::Cadmpeg } else { solidcraft_io::StepReader::SolidCraft };
+    let mut feature = solidcraft_io::step_import_feature_selection(bytes, &shown, parsed_names, reader, mode.body_index)
+        .map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
     // Assembly body slots and offsets are retained by the Import feature, like body names.
     // Repeated placements must remain skipped rather than being imported a second time, where
     // components below the link's show them; a flattened import has none, and builds them all.
@@ -2885,7 +2928,15 @@ fn evaluate_parsed_design(
         }
         return Err(reason.to_error(&shown));
     }
-    let ((name, feature, faces, metadata, properties, meshes, _), source_tree) = session_bodies(&part, &shown, structure, joints)?;
+    // These bodies were refused during this evaluation, not merely mentioned in historical
+    // reader warnings. Keep their reasons with recurring source notes even for an unchanged
+    // file: packaging only the surviving bodies cannot carry the missing ones' import issues.
+    let lost = super::file::lost_imported_bodies(&part, part.doc.features.iter().map(|f| f.id));
+    load_warnings.extend(lost.iter().cloned());
+    // With every body refused, the link itself fails: its error names the refusals, since no
+    // warnings travel with an error.
+    let ((name, feature, faces, metadata, properties, meshes, _), source_tree) = session_bodies(&part, &shown, structure, joints)
+        .map_err(|e| if lost.is_empty() { e } else { EngineError::Other(format!("{e}; refused: {}", lost.join("; "))) })?;
     // A design saved without its own linked bodies reads nested files on open, so its bodies do
     // not depend on `bytes` alone and must not short-circuit future `update_links` via `READS`.
     if let Some(file) = source.file()
@@ -3933,6 +3984,7 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
         feature.link_threads = threads;
         changed = true;
     }
+    let mut appearance_changes: Vec<(String, Option<solidcraft_doc::appearance::Look>)> = Vec::new();
     for (name, slot) in &body_slots {
         let slot = *slot;
         let Some(source) = sources.get(slot) else { continue };
@@ -3961,7 +4013,9 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
             next.material = material;
         }
         if s.doc.appearances.bodies.get(name) == old.and_then(|old| old.appearance.as_ref()) {
-            changed |= s.doc.appearances.bodies.get(name) != source.appearance.as_ref();
+            let previous_look = s.doc.appearances.bodies.get(name).cloned();
+            let look_changed = previous_look.as_ref() != source.appearance.as_ref();
+            changed |= look_changed;
             match &source.appearance {
                 Some(look) if s.doc.appearances.bodies.get(name) != Some(look) => {
                     s.doc_mut().appearances.bodies.insert(name.clone(), look.clone());
@@ -3971,6 +4025,9 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
                 }
                 _ => {}
             }
+            if look_changed {
+                appearance_changes.push((name.clone(), previous_look));
+            }
             next.appearance.clone_from(&source.appearance);
         }
         let (faces, face_changed) = inherit_faces(s, name, source, old);
@@ -3979,6 +4036,11 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
         if let Some(snapshot) = inherited.get_mut(slot) {
             *snapshot = next;
         }
+    }
+    if !appearance_changes.is_empty() {
+        let refs: Vec<(&str, Option<solidcraft_doc::appearance::Look>)> =
+            appearance_changes.iter().map(|(n, old)| (n.as_str(), old.clone())).collect();
+        s.doc_mut().propagate_copy_appearances(&refs);
     }
     changed |= inherit_body_groups(s, component, &body_slots, sources, &link.inherited, &mut inherited)?;
     if s.doc.links.get(&component).is_some_and(|l| l.inherited != inherited)
@@ -6888,7 +6950,7 @@ fn timeline_group_at_slot(doc: &Document, slot: usize) -> Option<u64> {
 
 /// Move `moving_ids` earlier in `doc.features` to `raw_target` while keeping `doc.marker` and
 /// every `doc.timeline_groups` folder contiguous and ordered by timeline index.
-fn move_features_to(doc: &mut Document, moving_ids: &[u64], raw_target: usize) {
+pub(super) fn move_features_to(doc: &mut Document, moving_ids: &[u64], raw_target: usize) {
     if moving_ids.is_empty() {
         return;
     }
@@ -11272,8 +11334,8 @@ mod tests {
         let FeatureKind::Import { step: prod_step, records: prod_rec, .. } = &feat_product.kind else { panic!("expected import") };
         let bytes_hash = digest(step_bytes.as_bytes());
         let faces_hash = digest::<[Vec<String>]>(&[]);
-        let nested_mode = StepImportMode { flat_skip: true, flat_names: false };
-        let flat_mode = StepImportMode { flat_skip: true, flat_names: true };
+        let nested_mode = StepImportMode { flat_skip: true, flat_names: false, ..Default::default() };
+        let flat_mode = StepImportMode { flat_skip: true, flat_names: true, ..Default::default() };
 
         remember_read(&step_path, None, Some("solid"), nested_mode, bytes_hash, &feat_solid, &[], &[], &Default::default(), &[], &[]);
         assert!(

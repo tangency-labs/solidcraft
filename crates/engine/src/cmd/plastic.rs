@@ -405,6 +405,46 @@ mod tests {
         assert!(u.execute("plastic.boss", &json!({"position": [30, 30, 3], "diameter": 10, "height": 12, "hole_diameter": 20})).is_err());
     }
 
+    /// A drafted boss's ribs meet the post all the way up. They started half the post's radius
+    /// at the face out from its axis, so where the draft narrows the post past that, near the top
+    /// of a tall thin boss, each rib stood apart from it with a slot between.
+    #[test]
+    fn a_drafted_bosss_ribs_meet_the_post_up_to_its_top() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 3}));
+        run(
+            &mut s,
+            "plastic.boss",
+            json!({"position": [30, 30, 3], "diameter": 5, "height": 30, "draft": "3 deg", "ribs": 4, "rib_thickness": 1, "rib_length": 3}),
+        );
+        // 0.5 below the top the post's radius is 2.5 − 29.5·tan 3° = 0.954; the ribs started at 1.25.
+        let (z, wall) = (3.0 + 29.5, 2.5 - 29.5 * 3f64.to_radians().det_tan());
+        let between = 0.5 * (wall + 1.25);
+        let st = s.model.state();
+        let mesh = st.bodies[0].mesh();
+        let ribs = [Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y];
+        // The ribs stand along the axes: material 2 from the axis, past the post.
+        assert!(ribs.iter().all(|d| mesh.contains(Vec3::new(30.0, 30.0, z) + *d * 2.0)), "the ribs stand along the axes");
+        let filled: Vec<Vec3> = ribs.into_iter().map(|d| Vec3::new(30.0, 30.0, z) + d * between).filter(|p| !mesh.contains(*p)).collect();
+        assert!(filled.is_empty(), "no material between the post and its ribs at {filled:?}");
+        // A post that doesn't narrow past half its radius keeps its ribs' start: a rib wider than
+        // the post gains no material at its end. Height 10: the top's radius 2.5 − 10·tan 3°
+        // = 1.98 > 1.25; at 9.5, (1.1, 1.9) from the axis is outside the post (2.0) and the rib.
+        let mut w = Session::default();
+        run(&mut w, "solid.box", json!({"length": 60, "width": 60, "height": 3}));
+        run(
+            &mut w,
+            "plastic.boss",
+            json!({"position": [30, 30, 3], "diameter": 5, "height": 10, "draft": "3 deg", "ribs": 1, "rib_thickness": 4, "rib_length": 3}),
+        );
+        let st = w.model.state();
+        let mesh = st.bodies[0].mesh();
+        let at = |along: Vec3, out: f64| Vec3::new(30.0, 30.0, 12.5) + along * out + Vec3::Z.cross(along) * 1.9;
+        let rib = ribs.into_iter().find(|d| mesh.contains(at(*d, 2.0)));
+        let rib = rib.unwrap_or_else(|| panic!("the rib stands along an axis"));
+        assert!(!mesh.contains(at(rib, 1.1)), "the rib's end stays where it was");
+    }
+
     /// A boss with ribs rounds its root between the ribs: its fillet was picked at angle 0, where
     /// the first rib stands, and rounded that rib's foot instead (one more cylinder face, 0.33 mm³).
     #[test]
@@ -437,6 +477,26 @@ mod tests {
             let added = volume(&mut rounded) - volume(&mut plain);
             assert!(rel(added, ring * open) < 0.1, "{ribs} ribs: {added} vs about {}", ring * open);
         }
+    }
+
+    /// A flared boss (a negative draft) is narrowest at its foot: a hole wider than the foot is
+    /// refused, as on a drafted one, instead of cutting the post off the face. It was checked
+    /// against the top only: a 10.4 mm hole in a post 10 mm at the face, 10.84 at the top, left
+    /// the plate and a 23 mm³ ring apart.
+    #[test]
+    fn a_hole_wider_than_a_flared_bosss_foot_is_refused() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 3}));
+        let v0 = volume(&mut s);
+        let flared = json!({"position": [30, 30, 3], "diameter": 10, "height": 12, "draft": "-2 deg", "hole_diameter": 10.4});
+        let e = s.execute("plastic.boss", &flared).unwrap_err().to_string();
+        assert!(e.contains("the boss hole must fit inside the boss"), "{e}");
+        assert!(rel(volume(&mut s), v0) < 1e-12, "the refused boss changed nothing");
+        // 5 deep, the hole ends 7 up, where the post is 5 + 7·tan 2° = 5.24 wide: it fits.
+        let mut p = flared;
+        p["hole_depth"] = json!(5);
+        run(&mut s, "plastic.boss", p);
+        assert_eq!(run(&mut s, "inspect.measure", json!({}))["body_count"], 1);
     }
 
     #[test]
@@ -674,7 +734,10 @@ mod tests {
             assert!(e.contains(&format!("snap fit's {key} must be at least 0.01 mm")), "{key}={tiny}: {e}");
         }
         let boss = json!({"position": [20, 20, 4], "diameter": 6, "height": 5});
-        for (key, tiny) in [("diameter", 1e-9), ("height", 1e-9), ("hole_diameter", 1e-9), ("rib_thickness", 1e-9)] {
+        // A negative root fillet was dropped without a word, a tiny one left to the kernel.
+        for (key, tiny) in
+            [("diameter", 1e-9), ("height", 1e-9), ("hole_diameter", 1e-9), ("rib_thickness", 1e-9), ("fillet", -2.0), ("fillet", 1e-6)]
+        {
             let mut p = boss.clone();
             p[key] = json!(tiny);
             if key == "rib_thickness" {
@@ -690,6 +753,13 @@ mod tests {
         let mut p = snap.clone();
         p["thickness"] = json!(0.01);
         run(&mut s, "plastic.snap_fit", p);
+        // A root fillet of 0 is none: the plain post, π·3²·5.
+        let mut b = Session::default();
+        run(&mut b, "solid.box", json!({"length": 40, "width": 40, "height": 4}));
+        let mut p = boss;
+        p["fillet"] = json!(0);
+        run(&mut b, "plastic.boss", p);
+        assert!(rel(volume(&mut b) - 6400.0, PI * 9.0 * 5.0) < 1e-3, "{}", volume(&mut b));
     }
 
     #[test]

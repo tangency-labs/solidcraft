@@ -2,6 +2,7 @@
 """Select the workspace packages a pull request affects.
 
 Usage: affected.py --paths FILE [--metadata FILE] [--github-output FILE] [--owners]
+       affected.py --test-targets [PACKAGE ...] [--metadata FILE]
 
 FILE holds the changed paths relative to the repository root, separated by NUL (git diff -z);
 "-" reads standard input. --metadata is the output of `cargo metadata --no-deps
@@ -24,6 +25,11 @@ selects the full workspace. Documentation,
 packaging, the other workflows and the GitHub bots' scripts are ignored: when only those change,
 nothing is selected and full is false, which CI reads as "no code changed" (on pull requests and
 on pushes to main alike).
+
+--test-targets prints the cargo target flags that build the given packages' tests: `--bins
+--tests` always, and `--lib` only when one of them has a library. Cargo refuses `--lib` when no
+selected package has one ("no library targets found in package"), as for the app package
+`solidcraft`, which is binaries only. No package (the whole workspace) gets all three.
 """
 import argparse
 import json
@@ -179,13 +185,36 @@ def select(meta, paths):
     return False, sorted(seen)
 
 
+# Target kinds that `cargo --lib` builds (cargo metadata names each library crate type).
+LIB_KINDS = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
+
+
+def test_target_flags(meta, packages):
+    """Return the cargo target flags for the tests of `packages` (empty: the whole workspace)."""
+    if not packages:
+        return ["--lib", "--bins", "--tests"]
+    by_name = {p["name"]: p for p in meta["packages"]}
+    missing = [n for n in packages if n not in by_name]
+    if missing:
+        raise SystemExit(f"affected.py: not a workspace package: {' '.join(missing)}")
+    has_lib = any(LIB_KINDS & set(t["kind"]) for n in packages for t in by_name[n]["targets"])
+    return (["--lib"] if has_lib else []) + ["--bins", "--tests"]
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--paths", required=True)
+    ap.add_argument("--paths")
     ap.add_argument("--metadata")
     ap.add_argument("--github-output")
     ap.add_argument("--owners", action="store_true", help="only the packages the paths change, not their dependents")
+    ap.add_argument("--test-targets", nargs="*", metavar="PACKAGE",
+                    help="print the cargo target flags for these packages' tests")
     a = ap.parse_args()
+    if a.test_targets is not None:
+        print(" ".join(test_target_flags(load_metadata(a.metadata), a.test_targets)))
+        return
+    if not a.paths:
+        ap.error("--paths is required")
     meta, paths = load_metadata(a.metadata), read_paths(a.paths)
     if a.owners:
         full, hit = owners(meta, paths)
