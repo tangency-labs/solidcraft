@@ -1778,6 +1778,31 @@ impl Sketch {
         Ok(idx)
     }
 
+    // A kernel seam may repartition a projected circular face without changing its outline.
+    // Old unnamed links must retain their curve IDs: timeline profiles name those IDs.
+    fn saved_circle_partition(&self, id: &str, geom: &[LinkGeom]) -> Option<Vec<LinkGeom>> {
+        let link = self.link(id)?;
+        if link.kind != LinkKind::Project
+            || !matches!(link.source, LinkSource::Face { .. })
+            || !link.omit_edges.is_empty()
+            || !link.curve_edges.is_empty()
+        {
+            return None;
+        }
+        let held = self.link_curves(id).into_iter().map(|i| self.curve_link_geom(i)).collect::<Option<Vec<_>>>()?;
+        let circle = |edges: &[LinkGeom]| {
+            let arcs = edges
+                .iter()
+                .map(|g| match g {
+                    LinkGeom::Arc { c, a, b } => Some((*c, *a, *b)),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some(arcs)
+        };
+        cad_geom::sketch::same_closed_arc_circle(&circle(&held)?, &circle(geom)?).then_some(held)
+    }
+
     /// `geom` with each whole circle that link `id` holds as arcs given back as those arcs,
     /// split where they were. A closed circular edge was once projected as its two halves and
     /// a fresh projection gives one circle now (#17175). A saved sketch's halves are named by
@@ -2425,6 +2450,8 @@ impl Sketch {
             return Err(SketchError::Unknown(id.into()));
         };
         let pieces = geom.len();
+        let partition = self.saved_circle_partition(id, geom);
+        let geom = partition.as_deref().unwrap_or(geom);
         let halves = self.saved_halves(id, geom);
         let split = if halves.is_none()
             && identities.is_empty()
@@ -2446,7 +2473,7 @@ impl Sketch {
             None => layout(geom, kind)?,
         };
         // Each curve of the layout is the piece of `geom` of the same index.
-        let one_for_one = split.is_none() && halves.is_none() && lay.curves.len() == pieces && lay.lone.is_empty();
+        let one_for_one = partition.is_none() && split.is_none() && halves.is_none() && lay.curves.len() == pieces && lay.lone.is_empty();
         let read = |map: Vec<usize>| one_for_one.then_some(map);
         let in_order = || read((0..lay.curves.len()).collect());
         // A projected face boundary is a closed loop: crossings and touching points make its
