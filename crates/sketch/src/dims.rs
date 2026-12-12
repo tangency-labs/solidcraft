@@ -141,6 +141,29 @@ pub fn picked_far_side_along(sk: &Sketch, c: usize, other: usize, at: Vec2, axis
     along.unwrap_or_else(|| picked_far_side(sk, c, other, at))
 }
 
+/// Whether a click at `at` on circle or arc `c` picks its far edge for a dimension from point
+/// `p` that measures along `axis`: aligned, the half that faces away from the point; along x or
+/// y, the side of the centre away from it. False for any other curve. The maths is
+/// `cad_geom::sketch`'s.
+pub fn picked_far_edge_from_point(sk: &Sketch, c: usize, p: usize, at: Vec2, axis: LinearAxis) -> bool {
+    if !matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Circle { .. } | CurveKind::Arc { .. })) {
+        return false;
+    }
+    let (Some(centre), Some(radius), Some(point)) = (sk.center(c), sk.radius(c), sk.point(p)) else { return false };
+    cad_geom::sketch::far_edge_from_point(centre, radius, point, at, axis.dir())
+}
+
+/// A dimension from a point to the near edge of a circle or arc, told again which side of that
+/// edge its point lies on now: a reference dimension follows its point across the edge, and one
+/// that starts to drive must hold the point where it is. Any other dimension stays as it is.
+pub fn settle_point_side(sk: &Sketch, kind: &mut ConstraintKind) {
+    if let ConstraintKind::PointCircleDistance { p, c, inside, far: false, axis, .. } = kind
+        && let (Some(centre), Some(r), Some(point)) = (sk.center(*c), sk.radius(*c), sk.point(*p))
+    {
+        *inside = cad_geom::sketch::apart_along(centre, point, axis.dir()).0 < r;
+    }
+}
+
 /// The frame of a dimension constraint (None for geometric constraints).
 pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
     use ConstraintKind::*;
@@ -201,13 +224,14 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
             let p0 = a + d * (p1 - a).dot(d);
             DimFrame::Linear { p0, p1, dir: unit(p1 - p0, normal) }
         }
-        PointCircleDistance { p, c, .. } => {
-            // From the circle's edge, where the radius through the point crosses it, to the point.
+        PointCircleDistance { p, c, far, axis, .. } => {
+            // From the circle's edge, where the radius through the point crosses it, to the
+            // point; with `far` from the edge across the centre. Along x or y, from the circle's
+            // extreme point on that side.
             let q = sk.point(p)?;
             let (centre, r) = (sk.center(c)?, sk.radius(c)?);
-            let u = unit(q - centre, Vec2::X);
-            let edge = centre + u * r;
-            DimFrame::Linear { p0: edge, p1: q, dir: unit(q - edge, u) }
+            let (edge, u) = cad_geom::sketch::circle_edge_from_point(centre, r, q, far, axis.dir());
+            DimFrame::Linear { p0: edge, p1: q, dir: axis.dir().unwrap_or_else(|| unit(q - edge, u)) }
         }
         CircleCircleDistance { a, b, circles, axis, .. } => {
             // Along the line through the centres, between the edge points that face each other:
@@ -288,7 +312,8 @@ pub fn in_sector(d0: Vec2, sweep: f64, t: Vec2) -> bool {
     t.len() > 1e-12 && t.is_finite() && (t.angle() - d0.angle()).rem_euclid(std::f64::consts::TAU) <= sweep
 }
 
-/// Which way a dimension between two points, or between two circles or arcs, measures.
+/// Which way a dimension between two points, or to the edge of a circle or arc from a point or
+/// from another one, measures.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LinearAxis {
@@ -314,6 +339,14 @@ impl LinearAxis {
             LinearAxis::Vertical => Some(Vec2::Y),
         }
     }
+    /// The axis it measures along once what it measures has turned a quarter turn.
+    pub fn quarter_turned(self) -> LinearAxis {
+        match self {
+            LinearAxis::Aligned => LinearAxis::Aligned,
+            LinearAxis::Horizontal => LinearAxis::Vertical,
+            LinearAxis::Vertical => LinearAxis::Horizontal,
+        }
+    }
 }
 
 /// Which way a dimension between `a` and `b` (two points or a line's ends) measures with its text
@@ -335,14 +368,19 @@ pub fn linear_axis(a: Vec2, b: Vec2, text_at: Vec2) -> LinearAxis {
     if pull.y.abs() >= pull.x.abs() { LinearAxis::Horizontal } else { LinearAxis::Vertical }
 }
 
-/// Which way a dimension between two circles or arcs measures with its text placed at
-/// `text_at`: [`linear_axis`]'s rule for the two ends of their reach along the line through
-/// their centres, which takes in both centres and the edge points the aligned dimension
-/// `aligned` measures. Across from that reach it is the aligned distance; pulled past an end, up
-/// or down from it the horizontal one, sideways the vertical one.
+/// Which way a dimension between two circles or arcs, or from a point to one, measures with its
+/// text placed at `text_at`: [`linear_axis`]'s rule for the two ends of their reach along the
+/// line through their centres (a point is its own centre), which takes in both centres and the
+/// edge points the aligned dimension `aligned` measures. Across from that reach it is the
+/// aligned distance; pulled past an end, up or down from it the horizontal one, sideways the
+/// vertical one.
 pub fn circles_axis(sk: &Sketch, aligned: &ConstraintKind, text_at: Vec2) -> LinearAxis {
-    let ConstraintKind::CircleCircleDistance { a, b, .. } = *aligned else { return LinearAxis::Aligned };
-    let (Some(ca), Some(cb), Some(DimFrame::Linear { p0, p1, dir })) = (sk.center(a), sk.center(b), dim_frame(sk, aligned)) else {
+    let (a, b) = match *aligned {
+        ConstraintKind::CircleCircleDistance { a, b, .. } => (sk.center(a), sk.center(b)),
+        ConstraintKind::PointCircleDistance { p, c, .. } => (sk.center(c), sk.point(p)),
+        _ => return LinearAxis::Aligned,
+    };
+    let (Some(ca), Some(cb), Some(DimFrame::Linear { p0, p1, dir })) = (a, b, dim_frame(sk, aligned)) else {
         return LinearAxis::Aligned;
     };
     match cad_geom::sketch::extent_along(&[ca, cb, p0, p1], dir) {

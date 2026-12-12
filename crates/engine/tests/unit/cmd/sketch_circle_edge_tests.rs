@@ -340,8 +340,11 @@ fn far_is_refused_where_it_means_nothing() {
     assert!(err.contains("not one of the `entities`"), "{err}");
     let err = s.execute("sketch.dimension", &json!({"entities": ["c1", "c2"], "far": "c1"})).unwrap_err().to_string();
     assert!(err.contains("`far` must list"), "{err}");
-    let mut s = circle_and_point([32.0, 15.0]);
-    let err = s.execute("sketch.dimension", &json!({"entities": ["pt", "c1"], "far": ["c1"]})).unwrap_err().to_string();
+    // An arc and its own end point give the arc's length, which has no far edge.
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}));
+    let err = s.execute("sketch.dimension", &json!({"entities": ["a1.start", "a1"], "far": ["a1"]})).unwrap_err().to_string();
     assert!(err.contains("`far` takes a circle or arc"), "{err}");
     // A line has no far edge, even beside a circle that does.
     let mut s = line_and_circle(15.0);
@@ -495,4 +498,107 @@ fn near_edges_that_overlap_along_an_axis_stay_aligned_unless_asked() {
     let r = run(&mut s, "sketch.dimension", json!({"entities": ["c1", "c2"], "type": "horizontal", "driven": true}));
     assert!((r["measured"].as_f64().unwrap() - 4.0).abs() < 1e-5, "{r}");
     assert!(matches!(last(&s), K::CircleCircleDistance { circles: TwoCircles::Crossing, axis: A::Horizontal, .. }), "{:?}", last(&s));
+}
+
+/// A circle of radius 5 with its centre fixed at (20, 15) (`c1`) and a free point `pt` at `at`.
+fn circle_and_free_point(at: [f64; 2]) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    add_circle(&mut s, [20.0, 15.0], 5.0, true);
+    run(&mut s, "sketch.point", json!({"point": at, "id": "pt"}));
+    s
+}
+
+/// A point and a circle measure to the near edge or, named by `far`, the far one, and aligned or
+/// along x or y as `type` or the place of the text says. The point is 12 right of the centre and
+/// 9 above it, 15 from it; the radius is 5. Either pick order gives the same.
+#[test]
+fn a_point_dimensions_to_either_edge_of_a_circle_aligned_or_along_an_axis() {
+    use solidcraft_sketch::{ConstraintKind as K, LinearAxis as A};
+    let mut s = circle_and_free_point([32.0, 24.0]);
+    for (p, is_far, axis, want) in [
+        (json!({}), false, A::Aligned, 10.0),
+        (json!({"far": ["c1"]}), true, A::Aligned, 20.0),
+        (json!({"type": "horizontal"}), false, A::Horizontal, 7.0),
+        (json!({"type": "horizontal", "far": ["c1"]}), true, A::Horizontal, 17.0),
+        (json!({"orientation": "vertical"}), false, A::Vertical, 4.0),
+        (json!({"type": "distance_y", "far": ["c1"]}), true, A::Vertical, 14.0),
+        (json!({"text_at": [20, 30]}), false, A::Aligned, 10.0),
+        (json!({"text_at": [36, 40]}), false, A::Horizontal, 7.0),
+        (json!({"text_at": [50, 24], "far": ["c1"]}), true, A::Vertical, 14.0),
+        (json!({"text_at": [36, 40], "orientation": "aligned"}), false, A::Aligned, 10.0),
+    ] {
+        for entities in [json!(["pt", "c1"]), json!(["c1", "pt"])] {
+            let mut p = p.clone();
+            p["entities"] = entities;
+            p["driven"] = json!(true);
+            let r = run(&mut s, "sketch.dimension", p.clone());
+            assert!((r["measured"].as_f64().unwrap() - want).abs() < 1e-5, "{p}: {r}");
+            assert!(matches!(last(&s), K::PointCircleDistance { axis: a, far, .. } if a == axis && far == is_far), "{p}: {:?}", last(&s));
+        }
+    }
+}
+
+/// Along x from the far edge, x = 15, a value of 30 puts the point at x = 45 and leaves its
+/// height; its parameter then moves it to x = 35. It saves, reopens the same, and undoes.
+#[test]
+fn a_horizontal_distance_to_a_circles_far_edge_drives_saves_reopens_and_undoes() {
+    let mut s = circle_and_free_point([32.0, 24.0]);
+    let before = sketch(&s).constraints.len();
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["pt", "c1"], "far": ["c1"], "type": "horizontal", "value": 30}));
+    near(&s, "pt", [45.0, 24.0]);
+    let saved = s.doc.to_json();
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    run(&mut reopened, "sketch.edit", json!({"sketch": "Sketch1"}));
+    let kinds = |s: &Session| sketch(s).constraints.iter().map(|c| c.kind.clone()).collect::<Vec<_>>();
+    assert_eq!(kinds(&reopened), kinds(&s));
+    near(&reopened, "pt", [45.0, 24.0]);
+    run(&mut reopened, "parameters.change", json!({"name": r["param"].as_str().unwrap(), "expression": "20 mm"}));
+    near(&reopened, "pt", [35.0, 24.0]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(sketch(&s).constraints.len(), before);
+    near(&s, "pt", [32.0, 24.0]);
+}
+
+/// A point within the circle's reach along x, 3 right of the centre and 25 above it: along x the
+/// rightmost point is 2 past it and the leftmost 8 before it, whether the type or the text asks.
+/// Inside the circle, 2 from the centre, the far edge is 5 + 2 away. An arc is measured to its
+/// whole circle.
+#[test]
+fn a_point_over_or_inside_a_circle_dimensions_to_the_edge_named() {
+    let measure = |s: &mut Session, p: Value| run(s, "sketch.dimension", p)["measured"].as_f64().unwrap();
+    let mut s = circle_and_free_point([23.0, 40.0]);
+    for place in [json!({"type": "horizontal"}), json!({"text_at": [22, 60]})] {
+        for (far, want) in [(json!([]), 2.0), (json!(["c1"]), 8.0)] {
+            let mut p = place.clone();
+            (p["entities"], p["far"], p["driven"]) = (json!(["pt", "c1"]), far, json!(true));
+            assert!((measure(&mut s, p.clone()) - want).abs() < 1e-5, "{p}");
+        }
+    }
+    let mut s = circle_and_free_point([22.0, 15.0]);
+    assert!((measure(&mut s, json!({"entities": ["pt", "c1"], "far": ["c1"], "driven": true})) - 7.0).abs() < 1e-5);
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}));
+    run(&mut s, "sketch.point", json!({"point": [20, 30], "id": "pt"}));
+    assert!((measure(&mut s, json!({"entities": ["pt", "a1"], "far": ["a1"], "type": "horizontal", "driven": true})) - 30.0).abs() < 1e-5);
+}
+
+/// A reference dimension from a point 12 right of the centre, 7 outside the radius of 5. The
+/// point then moves to 3 from the centre, 2 within the edge. Made driving, the dimension holds
+/// it there instead of moving it out to 7 from the centre.
+#[test]
+fn a_reference_distance_whose_point_crossed_the_edge_drives_it_where_it_is() {
+    let mut s = circle_and_point([32.0, 15.0]);
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["pt", "c1"], "driven": true}));
+    let id = r["created"]["dimensions"][0].clone();
+    run(&mut s, "sketch.move", json!({"entities": ["pt"], "translate": [-9, 0]}));
+    near(&s, "pt", [23.0, 15.0]);
+    run(&mut s, "sketch.toggle_driven", json!({"constraint": id, "driven": false}));
+    near(&s, "pt", [23.0, 15.0]);
+    assert!(
+        matches!(last(&s), solidcraft_sketch::ConstraintKind::PointCircleDistance { value, inside: true, .. } if (value - 2.0).abs() < 1e-6),
+        "{:?}",
+        last(&s)
+    );
 }

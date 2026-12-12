@@ -48,7 +48,7 @@ fn measured(sk: &Sketch, k: usize) -> f64 {
 fn a_point_to_circle_distance_places_the_point_its_gap_from_the_edge() {
     let (mut sk, c, _, p) = circle_and_point(v(32.0, 15.0));
     let k = sk.constraints.len();
-    sk.add_constraint(ConstraintKind::PointCircleDistance { p, c, value: 7.0, inside: false }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointCircleDistance { p, c, value: 7.0, inside: false, far: false, axis: LinearAxis::Aligned }, None).unwrap();
     // As drawn the point is 12 from the centre, 12 − 5 = 7 from the edge.
     assert!((measured(&sk, k) - 7.0).abs() < 1e-9);
     assert!(solve(&mut sk).ok());
@@ -69,7 +69,7 @@ fn a_point_inside_the_circle_measures_how_far_within_the_edge_it_lies() {
     // 2 from the centre, radius 5: 3 within the edge.
     let (mut sk, c, _, p) = circle_and_point(v(22.0, 15.0));
     let k = sk.constraints.len();
-    sk.add_constraint(ConstraintKind::PointCircleDistance { p, c, value: 3.0, inside: true }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointCircleDistance { p, c, value: 3.0, inside: true, far: false, axis: LinearAxis::Aligned }, None).unwrap();
     assert!((measured(&sk, k) - 3.0).abs() < 1e-9);
     assert!(solve(&mut sk).ok());
     // 1 within the edge is 4 from the centre: the point stays inside.
@@ -194,7 +194,8 @@ fn arcs_are_measured_to_their_circles() {
     let arc = sk.add_arc(v(20.0, 20.0), v(26.0, 20.0), v(14.0, 20.0), [None; 3], None).unwrap();
     let c = sk.add_circle(v(40.0, 20.0), 4.0, None, None).unwrap();
     let k = sk.constraints.len();
-    sk.add_constraint(ConstraintKind::PointCircleDistance { p, c: arc, value: 14.0, inside: false }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointCircleDistance { p, c: arc, value: 14.0, inside: false, far: false, axis: LinearAxis::Aligned }, None)
+        .unwrap();
     sk.add_constraint(
         ConstraintKind::CircleCircleDistance { a: arc, b: c, value: 10.0, circles: TwoCircles::Apart, axis: crate::LinearAxis::Aligned },
         None,
@@ -214,14 +215,22 @@ fn the_dimensions_need_circles_or_arcs() {
     let e = sk.add_curve(CurveKind::Ellipse { c: ec, m: em, r: 4.0 }, None).unwrap();
     let p = sk.add_point(v(0.0, 30.0), None).unwrap();
     for c in [l, e] {
-        assert!(sk.add_constraint(ConstraintKind::PointCircleDistance { p, c, value: 1.0, inside: false }, None).is_err(), "{c}");
+        assert!(
+            sk.add_constraint(ConstraintKind::PointCircleDistance { p, c, value: 1.0, inside: false, far: false, axis: LinearAxis::Aligned }, None)
+                .is_err(),
+            "{c}"
+        );
     }
     for (a, b) in [(c, c), (c, l), (l, c), (c, e)] {
         let k = ConstraintKind::CircleCircleDistance { a, b, value: 1.0, circles: TwoCircles::Apart, axis: crate::LinearAxis::Aligned };
         assert!(sk.add_constraint(k, None).is_err(), "{a} {b}");
     }
     for value in [-1.0, f64::NAN, f64::INFINITY] {
-        assert!(sk.add_constraint(ConstraintKind::PointCircleDistance { p, c, value, inside: false }, None).is_err(), "{value}");
+        assert!(
+            sk.add_constraint(ConstraintKind::PointCircleDistance { p, c, value, inside: false, far: false, axis: LinearAxis::Aligned }, None)
+                .is_err(),
+            "{value}"
+        );
     }
 }
 
@@ -229,7 +238,8 @@ fn the_dimensions_need_circles_or_arcs() {
 fn the_dimensions_survive_a_round_trip_and_a_renumbering() {
     let (mut sk, a, b, _) = two_circles(10.0, 4.0, 3.0);
     let p = sk.add_point(v(30.0, 0.0), None).unwrap();
-    sk.add_constraint(ConstraintKind::PointCircleDistance { p, c: a, value: 1.0, inside: true }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointCircleDistance { p, c: a, value: 1.0, inside: true, far: false, axis: LinearAxis::Aligned }, None)
+        .unwrap();
     sk.add_constraint(ConstraintKind::CircleCircleDistance { a, b, value: 3.0, circles: TwoCircles::Nested, axis: crate::LinearAxis::Aligned }, None)
         .unwrap();
     let json = serde_json::to_value(&sk).unwrap();
@@ -242,7 +252,7 @@ fn the_dimensions_survive_a_round_trip_and_a_renumbering() {
     let back: Sketch = serde_json::from_value(json).unwrap();
     assert_eq!(back.constraints, sk.constraints);
     // The defaults (a point outside, circles apart) are left out.
-    let outside = ConstraintKind::PointCircleDistance { p, c: a, value: 1.0, inside: false };
+    let outside = ConstraintKind::PointCircleDistance { p, c: a, value: 1.0, inside: false, far: false, axis: LinearAxis::Aligned };
     assert!(serde_json::to_value(&outside).unwrap().get("inside").is_none());
     let apart = ConstraintKind::CircleCircleDistance { a, b, value: 1.0, circles: TwoCircles::Apart, axis: crate::LinearAxis::Aligned };
     assert!(serde_json::to_value(&apart).unwrap().get("circles").is_none());
@@ -265,7 +275,7 @@ fn the_seed_places_them_by_construction() {
     sk.constraints.retain(|k| !matches!(k.kind, ConstraintKind::HorizontalPoints { .. }));
     sk.points[p].pos = v(24.0, 26.0);
     sk.add_constraint(ConstraintKind::DistanceX { p: ci, q: p, value: 5.0 }, None).unwrap();
-    sk.add_constraint(ConstraintKind::PointCircleDistance { p, c, value: 8.0, inside: false }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointCircleDistance { p, c, value: 8.0, inside: false, far: false, axis: LinearAxis::Aligned }, None).unwrap();
     let out = crate::tests::seed_of(&sk);
     assert!(out.placed_by[p].is_some_and(crate::construct::Placement::anchors), "{out:?}");
     assert!(out.pos[p].unwrap().dist(v(25.0, 27.0)) < 1e-9, "{out:?}");
@@ -290,7 +300,7 @@ fn the_dimensions_are_drawn_between_the_facing_edge_points() {
         f => panic!("{f:?}"),
     };
     let (sk, c, _, p) = circle_and_point(v(32.0, 15.0));
-    let (p0, p1, dir) = linear(&sk, &ConstraintKind::PointCircleDistance { p, c, value: 7.0, inside: false });
+    let (p0, p1, dir) = linear(&sk, &ConstraintKind::PointCircleDistance { p, c, value: 7.0, inside: false, far: false, axis: LinearAxis::Aligned });
     assert!(p0.dist(v(25.0, 15.0)) < 1e-12 && p1.dist(v(32.0, 15.0)) < 1e-12 && dir.dist(Vec2::X) < 1e-12, "{p0:?} {p1:?} {dir:?}");
     // Apart: from a's edge towards b to b's edge towards a.
     let (sk, a, b, _) = two_circles(5.0, 20.0, 3.0);
@@ -516,4 +526,177 @@ fn where_the_text_is_chooses_the_axis_of_a_dimension_between_circles() {
         assert_eq!(circles_axis(&sk, &gap, at), near, "{at:?}");
         assert_eq!(circles_axis(&sk, &overall, at), far, "{at:?}");
     }
+}
+
+/// A fixed circle of radius 5 at (20, 15) and a free point at `at`. The sketch, the circle and
+/// the point.
+fn circle_and_free_point(at: Vec2) -> (Sketch, usize, usize) {
+    let mut sk = Sketch::new();
+    let (c, _) = circle(&mut sk, v(20.0, 15.0), 5.0, true);
+    let p = sk.add_point(at, None).unwrap();
+    (sk, c, p)
+}
+
+/// A distance from a point goes to either edge of a circle, along the line through its centre or
+/// along x or y. The point (32, 24) is 12 right of the centre, 9 above it and 15 from it, the
+/// radius 5: 10 or 20 aligned, 7 or 17 along x, 4 or 14 along y, between the edge point and the
+/// point. From (23, 40), 3 right of the centre, the circle's rightmost point is 2 past the point
+/// and its leftmost one 8 before it. From (22, 15), inside, the edge across the centre is 7 away.
+#[test]
+fn a_point_measures_to_either_edge_of_a_circle_aligned_or_along_an_axis() {
+    use LinearAxis::{Aligned, Horizontal, Vertical};
+    for (at, inside, far, axis, value, edge) in [
+        (v(32.0, 24.0), false, false, Aligned, 10.0, v(24.0, 18.0)),
+        (v(32.0, 24.0), false, true, Aligned, 20.0, v(16.0, 12.0)),
+        (v(32.0, 24.0), false, false, Horizontal, 7.0, v(25.0, 15.0)),
+        (v(32.0, 24.0), false, true, Horizontal, 17.0, v(15.0, 15.0)),
+        (v(32.0, 24.0), false, false, Vertical, 4.0, v(20.0, 20.0)),
+        (v(32.0, 24.0), false, true, Vertical, 14.0, v(20.0, 10.0)),
+        (v(23.0, 40.0), true, false, Horizontal, 2.0, v(25.0, 15.0)),
+        (v(23.0, 40.0), false, true, Horizontal, 8.0, v(15.0, 15.0)),
+        (v(22.0, 15.0), false, true, Aligned, 7.0, v(15.0, 15.0)),
+    ] {
+        let (sk, c, p) = circle_and_free_point(at);
+        let k = ConstraintKind::PointCircleDistance { p, c, value, inside, far, axis };
+        assert!((solver::measure_dimension(&sk, &k).unwrap() - value).abs() < 1e-9, "{k:?}");
+        let Some(DimFrame::Linear { p0, p1, dir }) = dim_frame(&sk, &k) else { panic!("no frame") };
+        assert!(p0.dist(edge) < 1e-9 && p1.dist(at) < 1e-12, "{k:?}: {p0:?} {p1:?}");
+        assert!(((p1 - p0).dot(dir).abs() - value).abs() < 1e-9, "{k:?}: {dir:?}");
+        // Saved with what it needs only, and read back the same.
+        let saved = serde_json::to_value(&k).unwrap();
+        assert_eq!((saved.get("far").is_some(), saved.get("axis").is_some()), (far, axis != Aligned), "{saved}");
+        assert_eq!(serde_json::from_value::<ConstraintKind>(saved).unwrap(), k);
+    }
+}
+
+/// Driven to a new value, each of them moves the point along its own direction and keeps it on
+/// its side of the centre (20, 15), radius 5. From 12 right and 9 above: aligned and far, 25 puts
+/// it 20 from the centre, at (36, 27); along x it goes to x = 20 + 5 + 3 or 20 − 5 + 13, along y to
+/// y = 15 + 5 + 3. Left of the centre it stays left. 3 right of the centre, within the circle's
+/// reach along x, a value of 4 puts it 1 right of the centre.
+#[test]
+fn a_distance_to_a_circles_edge_drives_the_point_and_keeps_its_side() {
+    use LinearAxis::{Aligned, Horizontal, Vertical};
+    for (at, inside, far, axis, value, want) in [
+        (v(32.0, 24.0), false, true, Aligned, 25.0, v(36.0, 27.0)),
+        (v(32.0, 24.0), false, false, Horizontal, 3.0, v(28.0, 24.0)),
+        (v(32.0, 24.0), false, true, Horizontal, 13.0, v(28.0, 24.0)),
+        (v(32.0, 24.0), false, false, Vertical, 3.0, v(32.0, 23.0)),
+        (v(8.0, 24.0), false, false, Horizontal, 3.0, v(12.0, 24.0)),
+        (v(8.0, 24.0), false, true, Horizontal, 30.0, v(-5.0, 24.0)),
+        (v(23.0, 40.0), true, false, Horizontal, 4.0, v(21.0, 40.0)),
+        (v(23.0, 40.0), false, true, Horizontal, 6.0, v(21.0, 40.0)),
+    ] {
+        let (mut sk, c, p) = circle_and_free_point(at);
+        let mut k = ConstraintKind::PointCircleDistance { p, c, value: 0.0, inside, far, axis };
+        k.set_value(solver::measure_dimension(&sk, &ConstraintKind::PointCircleDistance { p, c, value: 0.0, inside, far, axis }).unwrap());
+        let i = sk.constraints.len();
+        sk.add_constraint(k, None).unwrap();
+        let rep = solve(&mut sk);
+        assert!(rep.ok() && rep.dof == 1, "{axis:?} {far}: {rep:?}");
+        assert!(sk.points[p].pos.dist(at) < 1e-9, "a dimension at its own value moves nothing");
+        sk.constraints[i].kind.set_value(value);
+        let rep = solve(&mut sk);
+        assert!(rep.ok(), "{axis:?} {far}: {rep:?}");
+        assert!(sk.points[p].pos.dist(want) < 1e-6, "{axis:?} {far} {at:?}: {:?}", sk.points[p].pos);
+    }
+}
+
+/// A point straight above the centre is the radius, 5, from the circle's leftmost and rightmost
+/// points. A dimension along x holds it there, and a new value moves it off: 4 from the near
+/// edge, or 6 from the far one, is 1 from the centre's line.
+#[test]
+fn a_dimension_along_x_holds_and_opens_a_point_level_with_the_centre() {
+    for (inside, far, value) in [(true, false, 4.0), (false, true, 6.0)] {
+        let (mut sk, c, p) = circle_and_free_point(v(20.0, 40.0));
+        let i = sk.constraints.len();
+        let k = ConstraintKind::PointCircleDistance { p, c, value: 5.0, inside, far, axis: LinearAxis::Horizontal };
+        sk.add_constraint(k, None).unwrap();
+        let rep = solve(&mut sk);
+        assert!(rep.ok() && rep.dof == 1, "{far}: {rep:?}");
+        sk.constraints[i].kind.set_value(value);
+        let rep = solve(&mut sk);
+        assert!(rep.ok(), "{far}: {rep:?}");
+        assert!(sk.points[p].pos.dist(v(21.0, 40.0)) < 1e-6, "{far}: {:?}", sk.points[p].pos);
+    }
+}
+
+/// With its radius known, the seed places a point along x from the circle's far edge by
+/// construction: 17 from x = 15, at the 40 the other dimension gives it.
+#[test]
+fn the_seed_places_a_point_along_x_from_the_far_edge() {
+    let (mut sk, c, p) = circle_and_free_point(v(30.0, 41.0));
+    let CurveKind::Circle { c: ci, .. } = sk.curves[c].kind else { panic!("not a circle") };
+    sk.add_constraint(ConstraintKind::DistanceY { p: ci, q: p, value: 25.0 }, None).unwrap();
+    let k = ConstraintKind::PointCircleDistance { p, c, value: 17.0, inside: false, far: true, axis: LinearAxis::Horizontal };
+    sk.add_constraint(k, None).unwrap();
+    let out = crate::tests::seed_of(&sk);
+    assert!(out.pos[p].unwrap().dist(v(32.0, 40.0)) < 1e-9, "{out:?}");
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.dof == 0, "{rep:?}");
+}
+
+/// A reference dimension reads a distance after its point has crossed the circle's edge.
+#[test]
+fn a_distance_to_a_circles_edge_reads_a_distance_after_the_point_crosses_it() {
+    let (mut sk, c, p) = circle_and_free_point(v(32.0, 15.0));
+    for (inside, at, want) in [(false, v(23.0, 15.0), 2.0), (true, v(32.0, 15.0), 7.0)] {
+        sk.points[p].pos = at;
+        let k = ConstraintKind::PointCircleDistance { p, c, value: 0.0, inside, far: false, axis: LinearAxis::Aligned };
+        assert!((solver::measure_dimension(&sk, &k).unwrap() - want).abs() < 1e-9);
+    }
+}
+
+/// The text of a dimension from a point to a circle chooses its axis as for two points: across
+/// from the two aligned, pulled past an end up or down horizontal, sideways vertical. The centre
+/// is (20, 15), the point (40, 27), the radius 5; the far edge takes the reach past the centre.
+#[test]
+fn where_the_text_is_chooses_the_axis_of_a_dimension_from_a_point_to_a_circle() {
+    use LinearAxis::{Aligned, Horizontal, Vertical};
+    let (sk, c, p) = circle_and_free_point(v(40.0, 27.0));
+    let aligned = |far| ConstraintKind::PointCircleDistance { p, c, value: 0.0, inside: false, far, axis: Aligned };
+    for (at, near, far) in [
+        (v(24.0, 31.0), Aligned, Aligned),
+        (v(50.0, 45.0), Horizontal, Horizontal),
+        (v(60.0, 25.0), Vertical, Vertical),
+        (v(10.0, 0.0), Horizontal, Horizontal),
+        (v(19.0, 11.0), Horizontal, Aligned),
+    ] {
+        assert_eq!(circles_axis(&sk, &aligned(false), at), near, "{at:?}");
+        assert_eq!(circles_axis(&sk, &aligned(true), at), far, "{at:?}");
+    }
+}
+
+/// A click on a circle picks the edge for a dimension from a point: the half facing away, or
+/// along an axis the side of the centre away from the point. A line has no far edge.
+#[test]
+fn a_click_picks_a_circles_edge_for_a_dimension_from_a_point() {
+    let (mut sk, c, p) = circle_and_free_point(v(17.0, 40.0));
+    assert!(picked_far_edge_from_point(&sk, c, p, v(20.0, 10.0), LinearAxis::Aligned));
+    assert!(!picked_far_edge_from_point(&sk, c, p, v(25.0, 15.0), LinearAxis::Aligned));
+    assert!(picked_far_edge_from_point(&sk, c, p, v(25.0, 15.0), LinearAxis::Horizontal));
+    assert!(!picked_far_edge_from_point(&sk, c, p, v(15.0, 15.0), LinearAxis::Horizontal));
+    let l = sk.add_line(v(0.0, 0.0), v(40.0, 0.0), None, None, None).unwrap();
+    assert!(!picked_far_edge_from_point(&sk, l, p, v(20.0, 0.0), LinearAxis::Aligned));
+}
+
+/// An arc's radius grows and shrinks as its centre moves. Its ends are fixed at (5, 0) and
+/// (0, 5), so its centre lies at (a, a), and the point at (0, 10), level with the centre along
+/// y at the start. 4 from the near edge along x: radius − a = 4 with radius² = (5 − a)² + a², so
+/// a² − 18a + 9 = 0 and a = 9 − √72.
+#[test]
+fn a_dimension_along_x_opens_an_arcs_centre_level_with_the_point() {
+    let mut sk = Sketch::new();
+    let arc = sk.add_arc(v(0.0, 0.0), v(5.0, 0.0), v(0.0, 5.0), [None; 3], None).unwrap();
+    let CurveKind::Arc { c: centre, a, b, .. } = sk.curves[arc].kind else { panic!("not an arc") };
+    let p = sk.add_point(v(0.0, 10.0), None).unwrap();
+    for q in [a, b, p] {
+        sk.add_constraint(ConstraintKind::Fix { p: q }, None).unwrap();
+    }
+    let k = ConstraintKind::PointCircleDistance { p, c: arc, value: 4.0, inside: true, far: false, axis: LinearAxis::Horizontal };
+    sk.add_constraint(k, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    let at = 9.0 - 72f64.sqrt();
+    assert!(sk.points[centre].pos.dist(v(at, at)) < 1e-6, "{:?}", sk.points[centre].pos);
 }
