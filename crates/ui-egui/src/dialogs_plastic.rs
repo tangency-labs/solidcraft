@@ -435,11 +435,13 @@ pub fn commands(app: &SolveApp, k: &Pl, inputs: &[SelInput], extra: &Map<String,
 
 /// A boss's rib size as Edit Feature shows it. A size its ribs were given none of (a count of ribs
 /// and no size, as a command or a script may leave it) stays empty, so OK keeps the size the boss
-/// takes itself; the dialog's `default` is only for a boss that had no ribs yet.
+/// takes itself; the dialog's `default` is only for a boss that had no ribs yet (none, or a count
+/// below one, which makes none).
 fn rib_size(size: &Option<solidcraft_engine::doc::Expr>, ribs: &Option<solidcraft_engine::doc::Expr>, default: &str) -> String {
+    let has_ribs = ribs.as_deref().is_some_and(|r| r.trim().parse::<f64>().map_or(true, |n| n >= 1.0));
     match size {
         Some(v) => shown_expr(v, ValueKind::Length),
-        None if ribs.is_some() => String::new(),
+        None if has_ribs => String::new(),
         None => default.into(),
     }
 }

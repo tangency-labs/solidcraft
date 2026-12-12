@@ -60,15 +60,21 @@ fn editing_a_boss_keeps_the_rib_sizes_it_left_to_the_boss() {
     assert!(p.get("rib_thickness").is_none() && p.get("rib_length").is_none() && p.get("rib_offset").is_none(), "{p}");
     run_all(&mut app, c);
     assert!((volume(&mut app) - before).abs() < 1e-6, "OK changed the boss: {} mm³ before, {} after", before, volume(&mut app));
-    // A boss without ribs: adding them in Edit Feature starts from the dialog's sizes.
-    let app = app_with(&[
-        ("solid.box", json!({"length": 60, "width": 60, "height": 3})),
-        ("plastic.boss", json!({"position": [30, 30, 3], "diameter": 10, "height": 12})),
-    ]);
-    let id = app.session.doc.features.last().unwrap().id;
-    let e = edit_dialog(&app, id, None).unwrap();
-    assert!(matches!(&e.kind, Kind::Plastic(Pl::Boss { rib_thickness, rib_length, rib_offset, .. })
-        if rib_thickness == "1 mm" && rib_length == "3 mm" && rib_offset == "1 mm"));
+    // A boss without ribs, or with a count of 0: adding them in Edit Feature starts from the
+    // dialog's sizes.
+    for ribs in [json!(null), json!(0)] {
+        let app = app_with(&[
+            ("solid.box", json!({"length": 60, "width": 60, "height": 3})),
+            ("plastic.boss", json!({"position": [30, 30, 3], "diameter": 10, "height": 12, "ribs": ribs})),
+        ]);
+        let id = app.session.doc.features.last().unwrap().id;
+        let e = edit_dialog(&app, id, None).unwrap();
+        assert!(
+            matches!(&e.kind, Kind::Plastic(Pl::Boss { rib_thickness, rib_length, rib_offset, .. })
+            if rib_thickness == "1 mm" && rib_length == "3 mm" && rib_offset == "1 mm"),
+            "ribs {ribs}"
+        );
+    }
 }
 
 /// Two bodies touching at the picked point: Edit Feature keeps the feature on the body it is on.
