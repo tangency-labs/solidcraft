@@ -578,6 +578,25 @@ pub(super) fn tools_capability(value: &serde_json::Value) -> Option<bool> {
 mod tests {
     use super::*;
 
+    /// Writes a program the test then runs, executable on Unix.
+    ///
+    /// On Unix a child process writes it, so this test process never holds the file open for
+    /// writing: another test thread that forks keeps a copy of every open file until its child
+    /// starts its own program, and running a file someone holds open for writing fails with
+    /// "Text file busy" (ETXTBSY), which reads as an agent with no version.
+    fn write_program(path: &Path, script: &str) {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            let mut writer =
+                Command::new("/bin/sh").args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"]).arg(path).stdin(Stdio::piped()).spawn().unwrap();
+            writer.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+            assert!(writer.wait().unwrap().success(), "writing {}", path.display());
+        }
+        #[cfg(not(unix))]
+        std::fs::write(path, script).unwrap();
+    }
+
     /// A desktop PATH can name an old Node before the runtime installed with an npm adapter.
     /// Both the version probe and the live session must use the recovered interpreter.
     #[test]
@@ -585,7 +604,6 @@ mod tests {
     fn a_node_adapter_recovers_from_an_incompatible_desktop_runtime() {
         crate::i18n::install();
         use super::super::process::{AgentProcess, FromAgent};
-        use std::os::unix::fs::PermissionsExt;
 
         const CHILD: &str = "SOLIDCRAFT_NODE_COMPAT_TEST";
         const BROKEN_NODE: &str = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo v18.19.1; else echo \"SyntaxError: Unexpected token 'with'\" >&2; echo 'Node.js v18.19.1' >&2; exit 1; fi\n";
@@ -614,13 +632,13 @@ mod tests {
             }
 
             // An older runtime that already runs the adapter is left alone.
-            std::fs::write(old.join("node"), "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo v18.19.1; else echo adapter 9.9.9; fi\n").unwrap();
+            write_program(&old.join("node"), "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo v18.19.1; else echo adapter 9.9.9; fi\n");
             let working = find();
             assert_eq!(working.version.as_deref(), Some("9.9.9"));
             assert_eq!(working.argv.first(), Some(&old.join("claude-agent-acp").to_string_lossy().into_owned()));
 
             // Without a compatible runtime the reason must name Node and the remedy.
-            std::fs::write(old.join("node"), BROKEN_NODE).unwrap();
+            write_program(&old.join("node"), BROKEN_NODE);
             std::fs::remove_file(newer.join("node")).unwrap();
             let unavailable = find();
             assert_eq!(unavailable.version, None);
@@ -642,8 +660,7 @@ mod tests {
                 "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo v22.0.0; elif [ \"$2\" = \"--version\" ]; then echo adapter 1.2.3; elif [ \"$(node --version)\" = v22.0.0 ]; then /bin/cat; else exit 1; fi\n",
             ),
         ] {
-            std::fs::write(&path, script).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            write_program(&path, script);
         }
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "agent_chat::discover::tests::a_node_adapter_recovers_from_an_incompatible_desktop_runtime", "--nocapture"])
@@ -798,13 +815,11 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_retired_agent_is_found_but_not_offered_and_antigravity_is() {
-        use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("sc-agent-retired-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let run = |name: &str, body: &str| {
             let path = root.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            write_program(&path, &format!("#!/bin/sh\n{body}\n"));
         };
         let ids = |d: &Detection| (d.found.iter().map(|f| f.id).collect::<Vec<_>>(), d.missing.iter().map(|m| m.id).collect::<Vec<_>>());
 
@@ -832,14 +847,12 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn antigravity_cli_is_found_and_starts_with_acp_subcommand() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("sc-agent-agy-{}", std::process::id()));
         let home = std::env::temp_dir().join(format!("sc-agent-agy-home-{}", std::process::id()));
         std::fs::create_dir_all(&root)?;
         std::fs::create_dir_all(home.join(".gemini/antigravity-cli"))?;
         let agy = root.join("agy");
-        std::fs::write(&agy, "#!/bin/sh\necho 1.5.16\n")?;
-        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755))?;
+        write_program(&agy, "#!/bin/sh\necho 1.5.16\n");
 
         let d = detect_in(std::slice::from_ref(&root), Some(&home), PROBE_LIMIT);
         let Some(found) = d.found.iter().find(|f| f.id == "antigravity") else {
@@ -885,16 +898,11 @@ mod tests {
         } else {
             "#!/bin/sh\n[ \"$1\" = --version ] && echo vibe-acp 3.0.4\n"
         };
-        std::fs::write(&program, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        write_program(&program, script);
         let installed = detect();
         let found = installed.found.iter().find(|agent| agent.id == "vibe").unwrap();
         assert_eq!(found.argv, [program.to_string_lossy().into_owned()]);
-        assert_eq!(found.version.as_deref(), Some("3.0.4"));
+        assert_eq!(found.version.as_deref(), Some("3.0.4"), "{found:?}");
         assert_eq!(found.problem, None);
         assert!(!installed.missing.iter().any(|agent| agent.id == "vibe"));
         std::fs::remove_dir_all(root).unwrap();
@@ -927,8 +935,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let run = |name: &str, body: &str| {
                 let path = root.join(name);
-                std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                write_program(&path, &format!("#!/bin/sh\n{body}\n"));
             };
             run("opencode", "echo 'cannot execute binary file: Exec format error' >&2; exit 126");
             // Not allowed to run: the system refuses it.
@@ -1032,7 +1039,6 @@ mod tests {
     #[cfg(unix)]
     fn desktop_path_can_start_an_agent_and_its_runtime() {
         use super::super::process::{AgentProcess, FromAgent};
-        use std::os::unix::fs::PermissionsExt;
 
         const CHILD: &str = "SOLIDCRAFT_AGENT_PATH_TEST";
         if let Some(root) = std::env::var_os(CHILD) {
@@ -1061,8 +1067,7 @@ mod tests {
             ("solidcraft-test-runtime", "#!/bin/sh\nif [ \"$2\" = \"--version\" ]; then printf 'test-agent 1.2.3\\n'; else cat; fi\n"),
         ] {
             let path = bin.join(name);
-            std::fs::write(&path, script).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            write_program(&path, script);
         }
         // Change only a child process's environment: no global mutation or unsafe set_var.
         let output = Command::new(std::env::current_exe().unwrap())
