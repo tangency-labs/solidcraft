@@ -2375,6 +2375,117 @@ fn a_coil_cut_from_a_circle_on_a_shafts_end_face_builds_like_its_mirror_image() 
     assert_eq!(cut(-1.0), twin);
 }
 
+/// #31011: a helical groove milled across a ring sector by a tapered cutter (the benchmark
+/// case `swept/frustum-screwed-across-ring-sector`). The block is the ring about z of radii 8 to
+/// 12 and z from -1 to 1, over 60 degrees. The cutter is the frustum about the upright line
+/// through (10, 0) of radius 0.4 at z = -0.6 and 1 at z = 1.4, carried from its turn of -140
+/// degrees to that of +140 along the screw about z that rises 2 a turn; it starts and ends
+/// clear of the block.
+///
+/// What the cutter passes over is cut as three screw sweeps of planar regions. The cone
+/// (half angle a, tan a = 0.3, apex A on the cutter's axis) has the outward normal
+/// (cos a cos p, cos a sin p, -sin a) on its line at angle p, and a point there moves with
+/// (-y, x, k) per radian, k = 2 / 2 pi: the two are square where 10 cos a sin p = k sin a,
+/// on the two lines at p and 180 degrees - p. The plane through them cuts the cutter in a
+/// trapezoid, which sweeps the groove's walls; the cutter's two end discs sweep the rest.
+/// The discs' walls touch the trapezoid's along the helices of its corners: tangent
+/// contacts along a shared edge, which the surface intersection traced in steps of 1.3e-4.
+///
+/// The volume has no closed form: the case's reference is 65.20000349, on which two other
+/// kernels agree to 9e-10. Each tool's walls lie within the sweep's tolerance of their screw
+/// surfaces, so the cut is within the tools' areas times that tolerance of it.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's construction, not ops computing geometry
+fn a_frustum_screwed_across_a_ring_sector_cuts_its_groove() {
+    use solidcore_ops::sweep::screw_sweep;
+    all_fixes();
+    let reference = 65.200_003_49;
+    let tolerance = 1e-4;
+    let (lead, start, stop) = (2.0_f64, -140.0_f64, 140.0_f64);
+    let (low, high, r_low, r_high) = (-0.6_f64, 1.4_f64, 0.4_f64, 1.0_f64);
+    let a = ((r_high - r_low) / (high - low)).atan();
+    let apex_z = low - r_low / a.tan();
+    let sin_p = lead / TAU * a.tan() / 10.0;
+    let cos_p = (1.0 - sin_p * sin_p).sqrt();
+    // the contact plane through the apex: along x, and up the plane along `up`
+    let up = [0.0, a.sin() * sin_p, a.cos()];
+    let up_len = up[1].hypot(up[2]);
+    // the plane's point at height z, `half` times its distance from the apex either side
+    let half = a.sin() * cos_p / up_len;
+    let corner_at = |side: f64, z: f64| {
+        let b = (z - apex_z) * up_len / a.cos();
+        [
+            10.0 + side * half * b,
+            b * up[1] / up_len,
+            apex_z + b * up[2] / up_len,
+        ]
+    };
+    let polygon = |p: &[[f64; 3]]| -> Vec<Curve> {
+        (0..p.len())
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % p.len()],
+            })
+            .collect()
+    };
+    let trapezoid = polygon(&[
+        corner_at(-1.0, low),
+        corner_at(1.0, low),
+        corner_at(1.0, high),
+        corner_at(-1.0, high),
+    ]);
+    let disc = |z: f64, r: f64| {
+        vec![Curve::Arc {
+            center: [10.0, 0.0, z],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r,
+            start: 0.0,
+            end: TAU,
+        }]
+    };
+    // swept from where it is drawn, then carried back to the screw's turn of `start`
+    let screwed = |profile: &[Curve]| {
+        let z = [0.0, 0.0, 1.0];
+        let turns = (stop - start) / 360.0;
+        let b = screw_sweep(profile, [0.0; 3], z, lead, turns, None, tolerance).unwrap();
+        b.transform(&solidcore_ops::affine::rotation([0.0; 3], z, start.to_radians()).unwrap())
+            .unwrap();
+        b.transform(&solidcore_ops::affine::translation([0.0, 0.0, lead * start / 360.0]).unwrap())
+            .unwrap();
+        b
+    };
+    let section = polygon(&[
+        [8.0, 0.0, -1.0],
+        [12.0, 0.0, -1.0],
+        [12.0, 0.0, 1.0],
+        [8.0, 0.0, 1.0],
+    ]);
+    let mut block = revolve(
+        &section,
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        60f64.to_radians(),
+        true,
+    )
+    .unwrap();
+    let mut bound = 0.0;
+    for profile in [trapezoid, disc(high, r_high), disc(low, r_low)] {
+        let tool = screwed(&profile);
+        bound += tool.area(1e-8).unwrap() * tolerance;
+        block = boolean(block, tool, BooleanOp::Subtract).unwrap().unwrap();
+    }
+    let report = block.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(block.solid_count().unwrap(), 1);
+    let v = volume(&block);
+    eprintln!("volume {v} reference {reference} bound {bound}");
+    assert!(
+        (v - reference).abs() <= bound,
+        "{v} vs {reference} within {bound}"
+    );
+}
+
 /// #13295: a bar of L section (100 long; its step's top edge along x at y 12.527, z 19.567)
 /// cut by a circle of radius 4.717 sketched on the plane at 45 degrees through that edge and
 /// extruded into the bar. The sketch puts the circle's centre 7.9e-6 off the edge, so the cut
