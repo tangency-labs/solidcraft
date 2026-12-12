@@ -1486,9 +1486,13 @@ fn raised_ring_accepts_sketches_around_its_circumference_after_a_boss() {
     run(&mut s, "sketch.circle.center", json!({"center":[57.5,0],"radius":2}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch":"OnRing","distance":5,"operation":"join"}));
-    for point in [[-30, 52, 15], [-30, -52, 15]] {
-        let id = run(&mut s, "sketch.create", json!({"plane":{"face":point}}))["sketch"].as_u64().unwrap();
-        assert!((s.model.state().sketch(id).unwrap().plane.origin.z - 15.0).abs() < 1e-6);
+    for point in [[-30, 52, 15], [-30, -52, 15], [0, 60, 15], [-60, 0, 15], [0, -60, 15], [60, 0, 15]] {
+        let made = run(&mut s, "sketch.create", json!({"plane":{"face":point}}));
+        assert_eq!(made["attachment"], json!("exact_face"), "{point:?}: {made}");
+        let id = made["sketch"].as_u64().unwrap();
+        let plane = s.model.state().sketch(id).unwrap().plane;
+        assert!((plane.origin.z - 15.0).abs() < 1e-6, "{point:?}: {plane:?}");
+        assert!(plane.normal().dot(Vec3::Z) > 0.999, "{point:?}: {plane:?}");
         run(&mut s, "sketch.finish", json!({}));
     }
     // Disc r65 x 5 + annulus r50..65 x 10 + boss r2 x 5.
