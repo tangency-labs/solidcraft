@@ -201,6 +201,27 @@ fn the_window_resizes_by_its_outer_edge_in_every_direction() {
     assert!((n2.size() - n0.size()).length() < 0.5 && (n2.center() - n0.center()).length() < 2.0, "the graph stays as it was: {n0:?} → {n2:?}");
 }
 
+/// When the app's window shrinks and pushes the graph's window smaller, the graph keeps its
+/// centre: every node is still drawn whole inside it.
+#[test]
+fn a_smaller_app_window_keeps_the_graph_in_view() {
+    let (mut h, plate, round, bore) = plate();
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    h.frames(3);
+    pick(&mut h, &Target::Timeline { feature: plate }, "ui.relations");
+    h.frames(3);
+    let node = |id: u64| solidcraft_ui_registry::rect_of(&format!("relations:node:{id}")).unwrap();
+    let before: Vec<egui::Rect> = [plate, round, bore].iter().map(|&id| node(id)).collect();
+    h.call("ui.resize", json!({"width": 900, "height": 600}));
+    h.frames(4);
+    let canvas = solidcraft_ui_registry::rect_of("relations:canvas").unwrap();
+    for (&id, was) in [plate, round, bore].iter().zip(&before) {
+        let now = node(id);
+        assert!((now.size() - was.size()).length() < 0.5, "node {id} is drawn whole: {was:?} → {now:?} in {canvas:?}");
+        assert!(canvas.contains_rect(now), "node {id} is inside the graph: {now:?} in {canvas:?}");
+    }
+}
+
 /// The header shows the grab hand and moves the window; a double-click on it takes back the
 /// automatic size, both ways.
 #[test]

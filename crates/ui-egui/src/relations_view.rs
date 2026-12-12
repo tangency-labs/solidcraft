@@ -91,6 +91,8 @@ pub struct RelationsView {
     /// Where the graph was drawn on the last frame: resizing the window leaves the graph's zoom
     /// and its place on screen alone.
     canvas: Option<Rect>,
+    /// The user was dragging the window's edge on the last frame.
+    resizing: bool,
     /// The graph's own drag under way (which button pans or zooms, a CATIA chord), kept apart
     /// from the model view's.
     drag: Drag,
@@ -165,6 +167,7 @@ impl RelationsView {
             hovered: false,
             window: None,
             canvas: None,
+            resizing: false,
             drag: Drag::default(),
         }
     }
@@ -536,15 +539,22 @@ fn canvas(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut RelationsView, heigh
     let kept = view.cam.filter(|_| !view.fit);
     let mut cam = kept.unwrap_or_else(|| fitted(rect, &g));
     view.fit = false;
-    // A resized window shows more or less of the graph, at the same zoom and where it was on
-    // screen (#26058 review): the camera's scale goes with the canvas height otherwise.
+    // A resized window shows more or less of the graph at the same zoom (#26058 review): the
+    // camera's scale goes with the canvas height otherwise. While the user drags an edge the graph
+    // stays where it is on screen; when the window changes size another way (the app's window
+    // shrinks and pushes it) the graph keeps its centre in the canvas, so it is not left outside.
     if let Some(was) = view.canvas.replace(rect)
         && kept.is_some()
         && was.size() != rect.size()
     {
         let v = View::of(&cam, was);
         if v.scale.is_finite() && v.scale > 0.0 {
-            cam = camera(rect, [(rect.center().x - v.pan.x) / v.scale, (v.pan.y - rect.center().y) / v.scale], v.scale);
+            let centre = if view.resizing {
+                [(rect.center().x - v.pan.x) / v.scale, (v.pan.y - rect.center().y) / v.scale]
+            } else {
+                [cam.target.x as f32, cam.target.y as f32]
+            };
+            cam = camera(rect, centre, v.scale);
         }
     }
     let mut box_free = true;
@@ -768,6 +778,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
             layer = Some(ui.layer_id());
         });
+    view.resizing = matches!(border, crate::card_resize::Border::Drag { .. });
     let top_left = view.window.map_or(egui::Pos2::ZERO, |w| w.min);
     // A left or top edge moves the window too: the opposite edge stays where it was.
     if let Some(at) = SIZE.apply_border(ctx, border, width, height, top_left, ctx.content_rect())
