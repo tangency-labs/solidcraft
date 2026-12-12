@@ -1700,7 +1700,9 @@ fn a_corner_round_whose_rail_ends_past_w_off_the_side_is_refused_as_on_main() {
 /// (y -75.68) and the rail's end R = (-36, -80, 5) of the corner round r4 = 15. R stays inside
 /// the side, but the slot's edges on the side cross the cap edge's place from W to R, so the
 /// turned-back end is not taken and main's outcome stands: without the corpus's fixes
-/// refused, naming 10.68 (the closed form less the fit margin); with them it fails as on main
+/// refused, naming 10.68 (the closed form less the fit margin) and its reason, the end
+/// overflowing the edge where the side meets the slot (the executive's typed reason, which
+/// #20515 passes on; main left it unnamed); with them it fails as on main
 /// (status 1001, not asserted beyond failing). MEASURED: with only the certificate removed,
 /// the turned-back end is taken and the round without the corpus's fixes fails with status
 /// 1001 instead.
@@ -1719,7 +1721,9 @@ fn a_corner_round_whose_cap_edge_crosses_a_slot_in_the_side_is_refused_as_on_mai
     assert!(corner_round(&b, r4, true).is_err(), "corpus: built");
     match corner_round(&b, r4, false) {
         Err(Error::TooLarge {
-            size, why: None, ..
+            size,
+            why: Some(RoomReason::EndOverflowsSideEdge),
+            ..
         }) => assert!(
             size < CORNER_ROUND_REACHES_W && size > CORNER_ROUND_REACHES_W - 1e-4,
             "no fixes: fit {size}, the closed form {CORNER_ROUND_REACHES_W} less the fit margin"

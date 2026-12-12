@@ -123,7 +123,7 @@ pub enum Piece {
 }
 
 impl Piece {
-    fn ends(&self) -> ([f64; 2], [f64; 2]) {
+    pub(crate) fn ends(&self) -> ([f64; 2], [f64; 2]) {
         match *self {
             Self::Line { a, b } => (a, b),
             Self::Arc {
@@ -357,7 +357,7 @@ impl Outside {
 
 /// A unit direction square to the unit `n`: the coordinate axis `n` leans along least, less
 /// its part along `n`.
-fn any_square_to(n: Vec3) -> Result<Vec3> {
+pub(crate) fn any_square_to(n: Vec3) -> Result<Vec3> {
     let pick = if n.x.abs() <= n.y.abs() && n.x.abs() <= n.z.abs() {
         Vec3::new(1.0, 0.0, 0.0)
     } else if n.y.abs() <= n.z.abs() {
@@ -371,7 +371,7 @@ fn any_square_to(n: Vec3) -> Result<Vec3> {
 /// How a face is ruled: a plane's unit normal (a direction it holds is square to it) or a
 /// cylinder's unit axis and radius, with a point of the axis.
 #[derive(Debug, Clone, Copy)]
-enum Ruling {
+pub(crate) enum Ruling {
     /// A plane through `origin` with unit `normal`.
     Plane { normal: Vec3, origin: Point3 },
     Axis {
@@ -382,7 +382,7 @@ enum Ruling {
 }
 
 impl Ruling {
-    fn holds(&self, d: Vec3) -> bool {
+    pub(crate) fn holds(&self, d: Vec3) -> bool {
         match *self {
             Self::Plane { normal, .. } => normal.dot(d).abs() <= SQUARE,
             Self::Axis { axis, .. } => axis.cross(d).length() <= SQUARE,
@@ -394,7 +394,7 @@ impl Ruling {
 /// one a B-spline surface is within the face's tolerance (`surface::recognise::analytic_of`: a
 /// wall an exact construction left as its NURBS form, a cylinder held as a rational B-spline).
 /// `None` for a face of no such surface.
-fn implicit_of(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Implicit>> {
+pub(crate) fn implicit_of(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Implicit>> {
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return Ok(None);
     };
@@ -402,7 +402,7 @@ fn implicit_of(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Implicit>> {
     Ok(analytic_of(k, surface, within)?.map(|r| r.implicit))
 }
 
-fn ruling(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Ruling>> {
+pub(crate) fn ruling(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Ruling>> {
     Ok(match implicit_of(k, b, f)? {
         Some(Implicit::Plane { origin, normal }) => Some(Ruling::Plane { normal, origin }),
         Some(Implicit::Cone {
@@ -422,7 +422,7 @@ fn ruling(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Ruling>> {
 /// The direction the walls are ruled along: a cylinder wall's axis; else the line two planar
 /// walls share; else, all walls parallel planes, the way up the first wall square to its edge
 /// (`up`). Every wall holds it ([`SQUARE`]). `None` where no direction does.
-fn walls_direction(rulings: &[Ruling], up: Vec3) -> Option<Vec3> {
+pub(crate) fn walls_direction(rulings: &[Ruling], up: Vec3) -> Option<Vec3> {
     let mut found = rulings.iter().find_map(|r| match *r {
         Ruling::Axis { axis, .. } => Some(axis),
         Ruling::Plane { .. } => None,
@@ -451,13 +451,13 @@ fn walls_direction(rulings: &[Ruling], up: Vec3) -> Option<Vec3> {
 }
 
 /// The profile's frame square to `d` through `origin`: (origin, x, y) with `x` × `y` = `d`.
-fn frame_square_to(origin: Point3, d: Vec3) -> Result<[Vec3; 3]> {
+pub(crate) fn frame_square_to(origin: Point3, d: Vec3) -> Result<[Vec3; 3]> {
     let x = any_square_to(d)?;
     Ok([origin, x, d.cross(x)])
 }
 
 /// `p` seen along the frame's normal, in the frame.
-fn seen(frame: &[Vec3; 3], p: Point3) -> [f64; 2] {
+pub(crate) fn seen(frame: &[Vec3; 3], p: Point3) -> [f64; 2] {
     let v = p - frame[0];
     [v.dot(frame[1]), v.dot(frame[2])]
 }
@@ -559,7 +559,7 @@ fn piece(
 /// counter-clockwise, the holes clockwise. `None` where a loop does not close within `tol`, a
 /// face beside the floor's boundary is not ruled along the direction, or the outer loop is not
 /// the largest.
-fn floor_profile(
+pub(crate) fn floor_profile(
     k: &Kernel,
     b: &mut Brep,
     floor: FaceId,
@@ -629,13 +629,16 @@ fn floor_profile(
         let area: f64 = 0.5 * pieces.iter().map(Piece::twice_area).sum::<f64>();
         loops.push((area, pieces));
     }
-    let Some((outer, outer_loop)) = loops
+    Ok(oriented_loops(&loops))
+}
+
+/// The loops (each with its signed area) the outer one (the largest) first and
+/// counter-clockwise, the holes clockwise; `None` for no loops.
+fn oriented_loops(loops: &[(f64, Vec<Piece>)]) -> Option<Vec<Vec<Piece>>> {
+    let (outer, outer_loop) = loops
         .iter()
         .enumerate()
-        .max_by(|(_, a), (_, b)| a.0.abs().total_cmp(&b.0.abs()))
-    else {
-        return Ok(None);
-    };
+        .max_by(|(_, a), (_, b)| a.0.abs().total_cmp(&b.0.abs()))?;
     let mut out = Vec::new();
     let oriented = |(area, pieces): &(f64, Vec<Piece>), ccw: bool| -> Vec<Piece> {
         if (*area > 0.0) == ccw {
@@ -650,7 +653,76 @@ fn floor_profile(
             out.push(oriented(l, false));
         }
     }
-    Ok(Some(out))
+    Some(out)
+}
+
+/// [`floor_profile`] of a floor held as several faces of one surface (a turned surface's
+/// seam crossing it splits it in two): the pieces of the edges between a face of `faces`
+/// and a face not among them, chained end to end into loops whatever their order, the edges
+/// between two of the faces left out. `None` as for [`floor_profile`], or where a piece's
+/// end meets no other piece's.
+pub(crate) fn faces_profile(
+    k: &Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    frame: &[Vec3; 3],
+    tol: f64,
+) -> Result<Option<Vec<Vec<Piece>>>> {
+    let d = frame[1].cross(frame[2]);
+    let mut left: Vec<Piece> = Vec::new();
+    let mut fit = tol;
+    for &f in faces {
+        for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
+            let beside = edge::faces(b, e, None)?;
+            if beside.iter().all(|g| faces.contains(g)) {
+                continue;
+            }
+            let Some(&w) = beside.iter().find(|g| !faces.contains(g)) else {
+                return Ok(None);
+            };
+            let Some(r) = ruling(k, b, w)? else {
+                return Ok(None);
+            };
+            if !r.holds(d) {
+                return Ok(None);
+            }
+            let Some((p, allow)) = piece(k, b, e, f, r, frame, tol)? else {
+                return Ok(None);
+            };
+            fit = fit.max(allow);
+            left.push(p);
+        }
+    }
+    let reach = 2.0 * fit;
+    let near = |p: [f64; 2], q: [f64; 2]| det::hypot(p[0] - q[0], p[1] - q[1]) <= reach;
+    let mut loops: Vec<(f64, Vec<Piece>)> = Vec::new();
+    while let Some(first) = left.pop() {
+        let start = first.ends().0;
+        let mut pieces = vec![first];
+        loop {
+            let Some(end) = pieces.last().map(|p| p.ends().1) else {
+                return Ok(None);
+            };
+            if near(end, start) {
+                break;
+            }
+            let Some(i) = left
+                .iter()
+                .position(|p| near(p.ends().0, end) || near(p.ends().1, end))
+            else {
+                return Ok(None);
+            };
+            let p = left.swap_remove(i);
+            pieces.push(if near(p.ends().0, end) {
+                p
+            } else {
+                p.reversed()
+            });
+        }
+        let area: f64 = 0.5 * pieces.iter().map(Piece::twice_area).sum::<f64>();
+        loops.push((area, pieces));
+    }
+    Ok(oriented_loops(&loops))
 }
 
 /// Where a concave chamfer of the edges `edges`, reaching `reach` from them, fills past its
