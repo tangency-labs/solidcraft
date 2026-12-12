@@ -532,12 +532,11 @@ pub enum Anchor {
     BottomRight,
 }
 
-/// The world direction a frame member's profile takes as up ([`member_axes`]): world +Z by default,
-/// or another world axis for a part drawn with that axis up (a part with Y up takes `Y`). Lines
-/// along it are the vertical members.
+/// A frame member's profile alignment: automatic, or a world axis for a part drawn with that
+/// axis up (a part with Y up takes `Y`). Older features use world +Z when no axis was saved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UpAxis {
-    /// Align a closed planar mitre frame to its sketch; otherwise use world Z.
+    /// Align a single closed planar outline to its sketch; otherwise use world Z.
     #[serde(rename = "auto")]
     Automatic,
     #[serde(rename = "X")]

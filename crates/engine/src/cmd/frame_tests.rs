@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use cad_geom::det::DetMath;
-use cad_values::Vec2;
+use cad_values::{Vec2, Vec3};
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_doc::frame::Anchor;
@@ -445,11 +445,12 @@ fn members_of_a_y_up_part_stand_on_y() {
     // A line along Y is a post: its x is world X and its y d × x = −Z.
     let (_, post) = place("XY", [0.0, 500.0], Some("Y"));
     assert!(near3(post.2, [0.0, 0.0, -40.0]) && near3(post.3, [60.0, 500.0, 0.0]), "{post:?}");
-    // With Z up (the default, and saved as nothing) the same line is a horizontal member.
+    // Automatic falls back to Z on a single open line. Explicit Z omits the field in the design.
     let (s, rail) = place("XY", [0.0, 500.0], None);
     assert!(near3(rail.2, [-60.0, 0.0, 0.0]) && near3(rail.3, [0.0, 500.0, 40.0]), "{rail:?}");
+    assert!(s.doc.to_json().contains("\"up\": \"auto\""));
+    let (s, z) = place("XY", [0.0, 500.0], Some("Z"));
     assert!(!s.doc.to_json().contains("\"up\""));
-    let (_, z) = place("XY", [0.0, 500.0], Some("Z"));
     assert_eq!(z, rail);
     // Unknown up values are refused with the choices.
     let mut s = Session::default();
@@ -4055,26 +4056,43 @@ fn mitre_frames_keep_the_saved_world_z_placement() {
 }
 
 #[test]
-fn automatic_up_aligns_a_closed_vertical_mitre_frame() {
-    let mut s = Session::default();
-    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Frame"}));
-    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 200], [200, 200], [200, 0], [0, 0]]}));
-    run(&mut s, "sketch.finish", json!({}));
-    let profile = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3, "outer_radius": 0});
-    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": profile, "corner": "mitre", "anchor": "left"}));
-
+fn automatic_up_aligns_a_closed_vertical_frame_regardless_of_joint() {
     // The lines run clockwise, but the left anchor puts all four tubes 40 mm inside the loop.
-    // Each tube's midline is 200 - 2*20 mm long between the mitres, with area 40² - 34².
-    let volume = (200.0 - 2.0 * 20.0) * (40.0 * 40.0 - 34.0 * 34.0);
-    let expected = [
-        ([-20.0, 0.0, 0.0], [20.0, 40.0, 200.0], volume),
-        ([-20.0, 0.0, 0.0], [20.0, 200.0, 40.0], volume),
-        ([-20.0, 0.0, 160.0], [20.0, 200.0, 200.0], volume),
-        ([-20.0, 160.0, 0.0], [20.0, 200.0, 200.0], volume),
+    let area = 40.0 * 40.0 - 34.0 * 34.0;
+    let (mitre, full, short) = (160.0 * area, 200.0 * area, 120.0 * area);
+    let unshortened = |volume| {
+        [
+            ([-20.0, 0.0, 0.0], [20.0, 40.0, 200.0], volume),
+            ([-20.0, 0.0, 0.0], [20.0, 200.0, 40.0], volume),
+            ([-20.0, 0.0, 160.0], [20.0, 200.0, 200.0], volume),
+            ([-20.0, 160.0, 0.0], [20.0, 200.0, 200.0], volume),
+        ]
+    };
+    // Mitre cuts each tube on the bisectors (160 mm centreline); None leaves it 200 mm long.
+    // At 90°, Auto and Butt run the sketch-X members through and shorten the rest by 40 mm
+    // at each end. A square-cornered through tube presents the same flat face to a cope.
+    let butt = [
+        ([-20.0, 0.0, 0.0], [20.0, 200.0, 40.0], full),
+        ([-20.0, 0.0, 40.0], [20.0, 40.0, 160.0], short),
+        ([-20.0, 0.0, 160.0], [20.0, 200.0, 200.0], full),
+        ([-20.0, 160.0, 40.0], [20.0, 200.0, 160.0], short),
     ];
-    assert_boxes(&sorted_boxes(&mut s), &expected);
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
-    assert_boxes(&sorted_boxes(&mut reopened), &expected);
+    for (corner, coped, expected) in
+        [("none", false, unshortened(full)), ("mitre", false, unshortened(mitre)), ("butt", false, butt), ("butt", true, butt), ("auto", false, butt)]
+    {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Frame"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 200], [200, 200], [200, 0], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let profile = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3, "outer_radius": 0});
+        let params = json!({"sketch": "Frame", "profile": profile, "corner": corner, "coped": coped, "anchor": "left"});
+        let preview = super::member_section_view(&s, &params).unwrap();
+        assert_eq!(preview.y, Vec3::X, "{corner}, coped={coped}");
+        run(&mut s, "frame.member", params);
+        assert_boxes(&sorted_boxes(&mut s), &expected);
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_boxes(&sorted_boxes(&mut reopened), &expected);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

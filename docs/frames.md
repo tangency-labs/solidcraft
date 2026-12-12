@@ -129,7 +129,7 @@ frame member, end cap, mounting plate or gusset is the selected body (or the las
 Curved and continuous stock currently requires **Corner Type: None**, no corner overrides,
 Fit Ends, Coped, Flip or gap. Unsupported combinations are refused before changing the design.
 Curved and continuous members cannot yet be combined with multiple placement groups.
-They also take world Z as up: an **Up Axis** other than Z is refused for them.
+They also take world Z as up: choose **Automatic** or **Z**.
 Separate curved members may share a plain None feature with point-pair members. Ordinary straight
 members and point pairs retain Auto, corner, fitting and gap behavior described below.
 - **Section (optional)**: pick the section's region in another sketch (the ring between two
@@ -281,9 +281,10 @@ its row (or the Corner Overrides line while the rows are folded).
 {"command": "frame.member", "params": {"sketch": "Frame", "profile": {"kind": "rect_tube", "width": 40, "height": 40, "wall": 3}, "corner": "mitre", "corners": [{"members": ["l1", "l2"], "kind": "butt", "flip": true}]}}
 ```
 
-**Section alignment.** With **Up Axis** set to **Automatic**, the members of a closed planar Mitre frame
-use the sketch normal and run anticlockwise around the outline. For other frames outside Auto,
-sections follow the selected up axis (world Z when Automatic) and each line's drawn direction.
+**Section alignment.** With **Up Axis** set to **Automatic**, members on a single closed planar
+outline use the sketch normal and run anticlockwise around it, regardless of the corner type or
+overrides. On other paths outside Auto, sections follow the selected up axis (world Z when
+Automatic) and each line's drawn direction.
 Where two sections come in turned or offset differently, a rectangular, off-centre, angle or
 channel section will not meet wall to wall: the cut planes are right, but no section is turned to
 match. Square and round tubes centred on their lines always meet. Corners of 3D-sketch lines cut (the tie falls to
@@ -353,7 +354,7 @@ items, these show ten rows before they scroll.
 **Lined-up sections.** Under Auto the sections of all tubes are lined up: up is the sketch's normal
 and the outer tubes run round the outline anticlockwise, so square and rectangular sections meet wall
 to wall in any plane. A tube drawn against that direction is reversed; its face names stay the same.
-Outside Auto, only a closed planar Mitre frame with Automatic up lines up its sections.
+Outside Auto, Automatic up lines up sections on a single closed planar outline.
 
 **Crossings.** Tubes of the sketch that cross are split at the crossing, under Auto and equally under
 Mitre and Butt (None leaves them overlapping). The earliest in laying order
@@ -590,11 +591,10 @@ placement axes, expressions and hole-pattern limits.
   about the line, counter-clockwise looking back from the line's end; `mirror` mirrors it across
   its y axis first. A line leaning less than 10⁻⁶ rad from vertical counts as vertical, so
   rounding in a 3D sketch never turns a post a quarter turn.
-- `up`: `auto`, `X`, `-X`, `Y`, `-Y`, `Z` or `-Z`. New Mitre frames default to `auto`: align a
-  single closed outline to its sketch plane, or use `Z` on other paths. Other corner types default
-  to `Z` in scripts. Saved frames without an up axis still use `Z`. A part drawn with Y up takes
-  `Y`: its members need no `angle`, and lines along Y are its vertical members, their x along
-  world X (world Y when X is up).
+- `up`: `auto`, `X`, `-X`, `Y`, `-Y`, `Z` or `-Z`. New frames default to `auto`: align a
+  single closed outline to its sketch plane, or use `Z` on other paths. Saved frames without
+  an up axis still use `Z`. A part drawn with Y up takes `Y`: its members need no `angle`,
+  and lines along Y are its vertical members, their x along world X (world Y when X is up).
   Under Auto, a member whose section Auto lines up (one in a sketch plane, or in a chain of
   members in one plane) takes that plane's normal as up instead (see Auto).
 - Bodies are named after `body_name`, or the standard size (`RSC 203x89`), the profile
