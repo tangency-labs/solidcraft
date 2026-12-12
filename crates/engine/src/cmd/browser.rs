@@ -3006,6 +3006,20 @@ fn apply_feature_body_renames(
             .collect();
     }
 
+    // A name can be freed and used again: Remove History removes the body its kept features build
+    // and gives its base feature the same name, as does opening a design whose rebuild differs
+    // (#30886). The features up to the last one whose result has no body of the old name refer
+    // to an earlier body of that name, and keep it.
+    let first_ref: BTreeMap<&str, usize> = pairs
+        .iter()
+        .map(|(old, _)| {
+            let from = at.map_or(0, |at| {
+                s.doc.features.iter().take(at).rposition(|g| s.model.result(g.id).is_some_and(|r| r.state.body(old).is_none())).map_or(0, |i| i + 1)
+            });
+            (old.as_str(), from)
+        })
+        .collect();
+
     let d = s.doc_mut();
     for ((id, made, kept, left_out, layout), pins) in later.iter().zip(later_pins) {
         if let Some(f) = d.feature_mut(*id) {
@@ -3072,7 +3086,7 @@ fn apply_feature_body_renames(
     }
     // Later features refer to bodies by name.
     let mut renamed_copies: Vec<(String, String)> = Vec::new();
-    for f in d.features.iter_mut().filter(|f| f.id != fid) {
+    for (i, f) in d.features.iter_mut().enumerate().filter(|(_, f)| f.id != fid) {
         // An unbuilt pattern's copies named after a renamed source take the new name (#22761),
         // unless a template names them itself (#23605) or another feature already names a copy.
         for ((old, target, derived), named_elsewhere) in follows.iter().zip(&copies_named_elsewhere) {
@@ -3093,7 +3107,18 @@ fn apply_feature_body_renames(
                 }
             }
         }
-        remap_feature_bodies(f, cmd, renames, has_chain)?;
+        if first_ref.values().all(|from| *from <= i) {
+            remap_feature_bodies(f, cmd, renames, has_chain)?;
+        } else {
+            let own: BTreeMap<String, String> = renames
+                .iter()
+                .filter(|(old, _)| first_ref.get(old.as_str()).is_none_or(|from| *from <= i))
+                .map(|(o, t)| (o.clone(), t.clone()))
+                .collect();
+            if !own.is_empty() {
+                remap_feature_bodies(f, cmd, &own, has_chain)?;
+            }
+        }
     }
     d.rename_body_keys_batch(pairs);
     for (stored, new) in &renamed_copies {

@@ -1,1 +1,0 @@
-split: slice uses the same exact coincidence decision for B-spline faces as Boolean (#4547)

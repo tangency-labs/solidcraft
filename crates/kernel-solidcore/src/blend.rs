@@ -291,31 +291,37 @@ fn rounds_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
         _ => {}
     }
     let pick_of = |w: &ShortWall| edges.get(w.pick).copied();
-    let rolled_in = |b: &Body| short.iter().filter(|w| keeps_top_edge(b, &w.wall)).filter_map(pick_of).collect::<Vec<Vec3>>();
+    let with_rolled = |b: Body| {
+        let rolled = short.iter().filter(|w| keeps_top_edge(&b, &w.wall)).filter_map(pick_of).collect::<Vec<Vec3>>();
+        (b, Vec::new(), rolled)
+    };
     match crate::blend_smlib::fillet_removing(body, edges, radius, turn) {
         Ok((b, gone)) => Ok((closed(body, b)?, gone, short.iter().filter_map(pick_of).collect())),
         // Just past the largest round that fits, SMLib fails it as an operation (its status 1001)
         // rather than sizing it as too large, as it does the chamfer ([`chamfer_carrying_face`]).
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => match edges {
             [pick] => {
-                let code = crate::failure::code_for(&e);
-                match concave_overflow_round(body, *pick, radius, |carried| crate::blend_smlib::fillet(carried, &[*pick], radius, turn))? {
-                    Some(b) => {
-                        let rolled = rolled_in(&b);
-                        Ok((b, Vec::new(), rolled))
-                    }
-                    None => Err(crate::failure::remember(e, code)),
-                }
+                or_refused(e, || concave_overflow_round(body, *pick, radius, |carried| crate::blend_smlib::fillet(carried, &[*pick], radius, turn)))
+                    .map(with_rolled)
             }
-            _ if loop_may_carry(&e) => concave_loop_round(body, edges, radius, |carried| crate::blend_smlib::fillet(carried, edges, radius, turn))?
-                .map(|b| {
-                    let rolled = rolled_in(&b);
-                    (b, Vec::new(), rolled)
-                })
-                .ok_or(e),
+            _ if loop_may_carry(&e) => {
+                or_refused(e, || concave_loop_round(body, edges, radius, |carried| crate::blend_smlib::fillet(carried, edges, radius, turn)))
+                    .map(with_rolled)
+            }
             _ => Err(e),
         },
         Err(e) => Err(e),
+    }
+}
+
+/// What `instead` builds after a blend failed with `e`, or, where it builds nothing, `e` with
+/// the code it had before (`instead`'s own calls that fail replace the kernel's record of the
+/// last failure, so `e` would lose its code). A failure of `instead` itself is its own.
+fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Option<T>>) -> Result<T> {
+    let code = crate::failure::code_for(&e);
+    match instead()? {
+        Some(built) => Ok(built),
+        None => Err(crate::failure::remember(e, code)),
     }
 }
 
@@ -1426,16 +1432,16 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
     match chamfer(body, edges, distance) {
         // Just past the largest that fits, SMLib fails the chamfer as an operation (its status
         // 1001) rather than sizing it as too large; the error kinds say no more than that.
-        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => {
+        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => or_refused(e, || {
             if let [pick] = edges
                 && let Some(b) = concave_overflow_round(body, *pick, distance, |carried| chamfer(carried, &[*pick], distance))?
             {
-                return Ok(b);
+                return Ok(Some(b));
             }
             // (#2695) a concave chamfer whose leg stands proud of the outside surface past the
             // walls' rims, clipped there
-            filled_past_rim(body, edges, distance, |carried| chamfer(carried, edges, distance))?.ok_or(e)
-        }
+            filled_past_rim(body, edges, distance, |carried| chamfer(carried, edges, distance))
+        }),
         plain => plain,
     }
 }
@@ -1464,21 +1470,23 @@ pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: C
                 ChamferSide::Distance(d2) => d1.max(d2),
                 ChamferSide::Angle(_) => d1,
             };
-            if let [pick] = edges {
-                // Deliberate: where the first face cannot be told, SMLib's refusal stands.
-                let Some(first) = first_face_normal(body, *pick, flip) else { return Err(e) };
-                if let Some(b) =
-                    concave_overflow_round(body, *pick, reach, |carried| crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, first))?
-                {
-                    return Ok(b);
+            or_refused(e, || {
+                if let [pick] = edges {
+                    // Deliberate: where the first face cannot be told, SMLib's refusal stands.
+                    let Some(first) = first_face_normal(body, *pick, flip) else { return Ok(None) };
+                    if let Some(b) = concave_overflow_round(body, *pick, reach, |carried| {
+                        crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, first)
+                    })? {
+                        return Ok(Some(b));
+                    }
                 }
-            }
-            // (#2695) a concave chamfer whose leg stands proud of the outside surface past the
-            // walls' rims, clipped there. The walls and the floor carried on lie on the same
-            // surfaces, so each edge's first face on `body` is found there by its own normal
-            // ([`first_directions`]); where it cannot be told, SMLib's refusal stands.
-            let Some(firsts) = first_directions(body, edges, flip, true) else { return Err(e) };
-            filled_past_rim(body, edges, reach, |carried| crate::blend_smlib::chamfer_sides_each_along(carried, edges, d1, side, &firsts))?.ok_or(e)
+                // (#2695) a concave chamfer whose leg stands proud of the outside surface past
+                // the walls' rims, clipped there. The walls and the floor carried on lie on the
+                // same surfaces, so each edge's first face on `body` is found there by its own
+                // normal ([`first_directions`]); where it cannot be told, SMLib's refusal stands.
+                let Some(firsts) = first_directions(body, edges, flip, true) else { return Ok(None) };
+                filled_past_rim(body, edges, reach, |carried| crate::blend_smlib::chamfer_sides_each_along(carried, edges, d1, side, &firsts))
+            })
         }
         plain => plain,
     }
@@ -2091,6 +2099,32 @@ mod tests {
             let apart = (prism.bbox.min - near.bbox.min).length().max((prism.bbox.max - near.bbox.max).length());
             assert!(apart < 1e-6, "{case}: {:?} vs {:?}", prism.bbox, near.bbox);
         }
+    }
+
+    /// A blend refused (code kind 6) whose fallback fails a call of its own (kind 7) on the way
+    /// to building nothing keeps its own code, not the fallback's (#24567's review: a round of
+    /// several seams refused as too large, tried again as a loop carried on); a fallback that
+    /// builds gives its body, and one that fails gives its own error with its own code.
+    #[test]
+    fn a_blend_refused_after_its_fallback_failed_keeps_its_own_code() {
+        use crate::failure::{clear, code_for, error_code, remember};
+        use solidcore_ops::{ErrorClass, FailureCode};
+        clear();
+        let code = |kind: u16, operation: &'static str| error_code(FailureCode { call: "blend", kind, operation, class: ErrorClass::Refusal });
+        let (refusal, fallback) = (code(6, "blend::together"), code(7, "blend::carried"));
+        let refused = || remember(KernelError::TooLarge("the round is too large".into()), Some(refusal.clone()));
+        let failing_on_the_way = || {
+            let _ = remember(KernelError::Failed("the carried round failed".into()), Some(fallback.clone()));
+            Ok(None::<u8>)
+        };
+        let e = or_refused(refused(), failing_on_the_way).unwrap_err();
+        assert_eq!(e, KernelError::TooLarge("the round is too large".into()));
+        assert_eq!(code_for(&e), Some(refusal.clone()));
+        assert_eq!(or_refused(refused(), || Ok(Some(3_u8))), Ok(3));
+        let own = || Err::<Option<u8>, _>(remember(KernelError::Failed("the carried round failed".into()), Some(fallback.clone())));
+        let e = or_refused(refused(), own).unwrap_err();
+        assert_eq!((code_for(&e), e), (Some(fallback.clone()), KernelError::Failed("the carried round failed".into())));
+        clear();
     }
 
     /// The plate with its r16 corner, boss and cut (SolidCraft's filletfile.sc).

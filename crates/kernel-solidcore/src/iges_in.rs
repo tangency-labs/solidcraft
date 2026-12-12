@@ -489,6 +489,16 @@ struct Nurbs {
     pts: Vec<[f64; 4]>,
 }
 
+/// A B-spline surface's knot vector read from a file: refused unless finite and never decreasing,
+/// as a curve's is, so a later evaluation cannot be asked to clamp to an inverted range (#30880).
+fn ordered_knots(seq: i64, knots: &[f64]) -> R<()> {
+    if knots.iter().all(|k| k.is_finite()) && knots.windows(2).all(|w| w[0] <= w[1]) {
+        Ok(())
+    } else {
+        Err(format!("entity {seq}: knots out of order"))
+    }
+}
+
 impl Nurbs {
     fn eval(&self, t: f64) -> Option<V3> {
         let h = self.eval_h(t)?;
@@ -502,6 +512,10 @@ impl Nurbs {
             return None;
         }
         let (lo, hi) = (self.knots[p], self.knots[n]);
+        // `f64::clamp` panics when lo > hi or either is NaN: knots from a file are hostile (#30880).
+        if !(lo <= hi) {
+            return None;
+        }
         let t = t.clamp(lo, hi);
         let mut k = p;
         while k + 1 < n && self.knots[k + 1] <= t {
@@ -932,6 +946,8 @@ impl<'a> Tr<'a> {
                 for j in 0..n2 {
                     t_knots.push(self.n(seq, 10 + n1 + j)?);
                 }
+                ordered_knots(seq, &s_knots)?;
+                ordered_knots(seq, &t_knots)?;
                 let base_w = 10 + n1 + n2;
                 let cnt = (k1 + 1) * (k2 + 1);
                 let base_p = base_w + cnt;
@@ -1101,6 +1117,8 @@ impl<'a> Tr<'a> {
         let (n1, n2) = (k1 + m1 + 2, k2 + m2 + 2);
         let s_knots: Vec<f64> = (0..n1).map(|j| self.n(seq, 10 + j)).collect::<R<_>>()?;
         let t_knots: Vec<f64> = (0..n2).map(|j| self.n(seq, 10 + n1 + j)).collect::<R<_>>()?;
+        ordered_knots(seq, &s_knots)?;
+        ordered_knots(seq, &t_knots)?;
         let base_w = 10 + n1 + n2;
         let base_p = base_w + (k1 + 1) * (k2 + 1);
         // Each row of the net at u, then the column of those points at v (homogeneous, so the
@@ -1185,6 +1203,8 @@ impl<'a> Tr<'a> {
         let (n1, n2) = (k1 + m1 + 2, k2 + m2 + 2);
         let s_knots: Vec<f64> = (0..n1).map(|j| self.n(seq, 10 + j)).collect::<R<_>>()?;
         let t_knots: Vec<f64> = (0..n2).map(|j| self.n(seq, 10 + n1 + j)).collect::<R<_>>()?;
+        ordered_knots(seq, &s_knots)?;
+        ordered_knots(seq, &t_knots)?;
         let base_w = 10 + n1 + n2;
         let base_p = base_w + (k1 + 1) * (k2 + 1);
         let h = |i: usize, j: usize| -> R<[f64; 4]> {

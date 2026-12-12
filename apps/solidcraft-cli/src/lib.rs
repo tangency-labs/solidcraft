@@ -314,11 +314,19 @@ pub const SHORT_COMMIT: &str = env!("SOLIDCRAFT_SHORT_COMMIT");
 /// The UTC build date, `YYYY-MM-DD` (build_stamp.rs).
 pub const BUILD_DATE: &str = env!("SOLIDCRAFT_BUILD_DATE");
 
+/// A program's arguments as text. One that is not valid Unicode (a file name in an older encoding on
+/// Linux, a lone UTF-16 surrogate on Windows) has its bad parts replaced by `�`, where
+/// `std::env::args` would stop the program: a file of that name is then reported missing like any
+/// other.
+pub fn text_arguments(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<String> {
+    args.into_iter().map(|arg| arg.to_string_lossy().into_owned()).collect()
+}
+
 pub fn run() -> ExitCode {
     // The command families that live in crates of their own, before the first command lookup.
     solidcraft_engine_app::install();
     solidcraft_engine::io::set_source_commit(COMMIT);
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = text_arguments(std::env::args_os().skip(1));
     // The app bundle's `solidcraft-cli` starts the app's own executable with `--cli`, so one
     // binary serves both the window and the CLI.
     if args.first().is_some_and(|arg| arg == "--cli") {
@@ -2586,6 +2594,25 @@ mod tests {
         MCP_SWITCH_FLAGS, MCP_VALUED_FLAGS, SCRIPT_ON_A_DESIGN, eval_problems, export_chord, known_args, measure_ok, one_positional, parse_exec_args,
         read_session, skipped_body_lines,
     };
+
+    /// An argument that is not valid Unicode is read with `�` in place of its bad part, never a
+    /// crash (`std::env::args` panics on it); the others are read as given.
+    #[test]
+    fn an_argument_that_is_not_unicode_is_read_with_a_replacement_character() {
+        #[cfg(unix)]
+        let bad = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(b"caf\xe9.sc".to_vec())
+        };
+        #[cfg(windows)]
+        let bad = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[0x63, 0x61, 0x66, 0xD800, 0x2E, 0x73, 0x63])
+        };
+        assert!(bad.to_str().is_none(), "the argument must not be Unicode");
+        let read = super::text_arguments(["info".into(), bad, "--json".into()]);
+        assert_eq!(read, ["info", "caf\u{FFFD}.sc", "--json"]);
+    }
 
     /// The leading `--kernel`, `--kernel-route` and `--kernel-fallback` are the CLI's; a
     /// command's own come after it.

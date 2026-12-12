@@ -18,6 +18,15 @@ pub fn select_all_text(ctx: &egui::Context, id: egui::Id, text: &str) {
     state.store(ctx, id);
 }
 
+/// Give a box the keyboard unless it has it. For a box asked for at every frame: each request for
+/// the keyboard makes the window restart the input method, which drops a word being composed and,
+/// with an Asian input method on Windows, can hold the window (#25765).
+pub fn hold_focus(response: &egui::Response) {
+    if !response.has_focus() {
+        response.request_focus();
+    }
+}
+
 /// Make Tab and Shift+Tab select the text of the box they land in, in every viewport of `ctx`.
 /// Cheap to call every frame: the plugin is added once.
 pub fn install_keyboard_focus(ctx: &egui::Context) {

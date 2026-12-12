@@ -2646,7 +2646,11 @@ impl OffsetExecutive {
     /// # Errors
     ///
     /// Those of the attribute store; without an offset B-rep there is nothing to mark.
-    fn mark_offset_roles(&mut self, original: &mut Brep) -> Result<()> {
+    fn mark_offset_roles(
+        &mut self,
+        original: &mut Brep,
+        mut notifications: Option<&mut OffsetNotifications<'_>>,
+    ) -> Result<()> {
         let mut roles: Vec<(FaceId, i64)> = Vec::new();
         for fu in self.faceuse_to_faces.all_firsts() {
             for f in self.faceuse_to_faces.seconds(fu) {
@@ -2669,6 +2673,13 @@ impl OffsetExecutive {
             roles.push((f, ids::OFFSET_ROLE_EDGE));
         }
         clear_offset_roles(original)?;
+        if let Some(n) = notifications.as_deref_mut() {
+            super::attributes::clear_offset_roles_in_store(
+                original,
+                n.original_key_of,
+                n.attributes,
+            )?;
+        }
         let Some(offset) = self.offset_brep.as_mut() else {
             // no offset yet: no face to mark
             return Ok(());
@@ -2676,12 +2687,24 @@ impl OffsetExecutive {
         clear_offset_roles(offset)?;
         let mut marked: BTreeSet<FaceId> = BTreeSet::new();
         let faces: BTreeSet<FaceId> = offset.face_list().iter().copied().collect();
-        for (f, role) in roles {
-            if faces.contains(&f) && marked.insert(f) {
-                offset.add_attribute(
-                    EntityRef::Face(f),
-                    Attribute::long(ids::OFFSET_ROLE, role, Behavior::Copy),
-                )?;
+        if let Some(n) = notifications {
+            super::attributes::clear_offset_roles_in_store(offset, n.result_key_of, n.attributes)?;
+            for (f, role) in roles {
+                if faces.contains(&f) && marked.insert(f) {
+                    let key = (n.result_key_of)(EntityRef::Face(f)).key;
+                    let attr = Attribute::long(ids::OFFSET_ROLE, role, Behavior::Copy);
+                    let handle = n.attributes.insert(attr)?;
+                    n.attributes.add_attribute(key, handle)?;
+                }
+            }
+        } else {
+            for (f, role) in roles {
+                if faces.contains(&f) && marked.insert(f) {
+                    offset.add_attribute(
+                        EntityRef::Face(f),
+                        Attribute::long(ids::OFFSET_ROLE, role, Behavior::Copy),
+                    )?;
+                }
             }
         }
         Ok(())
@@ -2703,9 +2726,9 @@ impl OffsetExecutive {
         &mut self,
         kernel: &mut Kernel,
         original: &mut Brep,
-        notifications: Option<&mut OffsetNotifications<'_>>,
+        mut notifications: Option<&mut OffsetNotifications<'_>>,
     ) -> Result<Brep> {
-        self.mark_offset_roles(original)?;
+        self.mark_offset_roles(original, notifications.as_deref_mut())?;
         if !self.merge_results {
             self.clear_relations();
             let mut result = present(self.offset_brep.take(), NO_OFFSET)?;
@@ -2729,7 +2752,7 @@ impl OffsetExecutive {
                     Ok(stitched.produces_a_solid)
                 }
             };
-            let solid = match notifications {
+            let solid = match notifications.as_deref_mut() {
                 Some(n) => {
                     let key_of = n.result_key_of;
                     let curve_ref = n.result_curve_ref;
@@ -2768,6 +2791,13 @@ impl OffsetExecutive {
                 );
                 result.set_editing_enabled(old);
                 r?;
+            }
+            if let Some(n) = notifications {
+                super::attributes::write_back_attributes(
+                    &mut result,
+                    n.result_key_of,
+                    n.attributes,
+                )?;
             }
             return Ok(result);
         }

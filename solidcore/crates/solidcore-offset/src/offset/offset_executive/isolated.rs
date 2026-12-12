@@ -57,6 +57,11 @@ pub(super) fn shell_offset(
     };
     let outcome = (|| {
         attributes::seed_attributes(source, private.original_key_of, private.attributes)?;
+        attributes::clear_offset_roles_in_store(
+            source,
+            private.original_key_of,
+            private.attributes,
+        )?;
         let mut executive = configured_shell_executive(source, options, open);
         executive.use_creator_tangency_tol(kernel);
         executive.do_solid_offset(

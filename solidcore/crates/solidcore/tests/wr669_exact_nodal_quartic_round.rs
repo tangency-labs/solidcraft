@@ -12,9 +12,17 @@
 //! Every sampled point of the round lies at the radius from the closed-form spine and its
 //! rails on their faces (to the fork's 1e-9, see [`OFF_BALL`]), and the round face's area
 //! matches the canal surface's between the rails and the end disc's plane (Gauss-Legendre)
-//! to [`AREA_TOL`]. Without the flag, or with the arm traced, the fillet fails.
+//! to [`AREA_TOL`].
 //! The spine is constructed directly in Bernstein form: its offset identities and the
 //! round's canal identity certify a bound of 0, also through its definition's record.
+//!
+//! Without the flag the round is traced, as upstream traces it. The trace runs on past the
+//! edge's ends, over the pipes continued, towards the point where they touch; there the
+//! round's two contacts are one point and the offsets' quartic crosses itself. Until
+//! tangency-labs/solidcraft#30537 the trace marched through that node onto the quartic's
+//! other arm, the surface got sections of no width between its ends and could not be
+//! skinned: the traced round failed. The trace now ends where the round closes up, and the
+//! traced round is the exact one to its tolerance ([`TRACE_TOL`]).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -27,6 +35,7 @@ use solidcore::boolean::api_brep::boolean_union;
 use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::vector2d::Point2;
+use solidcore::mass::integrator::properties::{brep_volume_default, edge_length};
 use solidcore::math::det;
 use solidcore::math::{Point3, Vec3, PI};
 use solidcore::nurbs::b_spline_surface::SurfParamType;
@@ -36,6 +45,8 @@ use solidcore::surface::procedural_blend::exact::ExactClass;
 use solidcore::surface::procedural_blend::record::SupportRecord;
 use solidcore::surface::procedural_blend::BlendNet;
 use solidcore::surface::surface::{Surface, SurfaceKind};
+use solidcore::topology::brep::p2::is_manifold_solid;
+use solidcore::topology::brep::validation::{check_brep, CheckLevel};
 use solidcore::topology::face::p2 as face;
 use solidcore::topology::{edge, EdgeId, FaceId};
 use solidcore::{Brep, Kernel, Result};
@@ -56,6 +67,9 @@ const OFF_BALL: f64 = 1e-9;
 /// 3D curves lie on the disc's plane to 4e-11), which the area integrates: 3.8e-7 off.
 /// The quadrature itself agrees with itself at double the panels and order to 1e-14.
 const AREA_TOL: f64 = 1e-6;
+/// The traced round's tolerance: its solver's approximation tolerance, 4 times the
+/// body's 1e-5 (`SetFilletParameters`).
+const TRACE_TOL: f64 = 4e-5;
 
 fn midpoint(k: &Kernel, b: &Brep, e: EdgeId) -> Point3 {
     let ivl = edge::interval(b, e).unwrap();
@@ -289,10 +303,64 @@ fn pipes_touching_at_a_point_round_exactly_on_their_nodal_quartic() {
     );
 }
 
+/// The traced round (the flag off) is a valid body and the exact nodal-quartic round of
+/// the test above to the trace's tolerance.
+///
+/// * The distance between the two surfaces: the exact round lies on the rolling ball's
+///   canal surface about the closed-form spine to 1e-9 (the test above), so a traced
+///   point's distance from the exact surface is how far it is from the radius off that
+///   spine. Every sampled point of the traced surface, the part past the edge's ends
+///   included, is within [`TRACE_TOL`] of it, and its rails within that of their pipes.
+/// * The body is valid at the full check and a closed solid.
+/// * The face's area is the canal surface's between the rails and the end disc's plane:
+///   a boundary [`TRACE_TOL`] off moves the area by that times the face's perimeter, and a
+///   surface that far off a round of radius r changes its area by `2 TRACE_TOL / r` of it.
+/// * The volume is the exactly rounded body's: two surfaces [`TRACE_TOL`] apart over the
+///   round's face enclose at most that times its area.
 #[test]
-fn upstream_traces_the_round_between_pipes_touching_at_a_point_and_fails() {
-    let (_, _, res, _) = pipes(false);
-    assert!(res.is_err(), "the traced round fails: {res:?}");
+fn the_traced_round_between_pipes_touching_at_a_point_ends_where_they_touch() {
+    let (mut k, mut b, res, rounds) = pipes(false);
+    res.unwrap();
+    assert_eq!(rounds.len(), 1, "one round face");
+    let f = rounds[0];
+    let s = face::surface(&b, f).unwrap().unwrap().clone();
+    assert!(
+        s.procedural_blend()
+            .and_then(|blend| blend.exact())
+            .is_none(),
+        "the round is traced, not exact"
+    );
+    let (off, rails) = off_ball(&k, &s);
+    assert!(off < TRACE_TOL, "the round is off the ball by {off:e}");
+    assert!(rails < TRACE_TOL, "a rail is off its face by {rails:e}");
+    let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+    assert!(check.lines().is_empty(), "{:?}", check.lines());
+    assert!(is_manifold_solid(&b).unwrap());
+
+    let area = canal_area();
+    let got = solidcore::mass::integrator::properties::face_area(&k, &mut b, f, 1e-10).unwrap();
+    let perimeter: f64 = solidcore::topology::face::p4::edges(&b, f, None, false, None)
+        .unwrap()
+        .into_iter()
+        .map(|e| edge_length(&k, &b, e, 1e-10).unwrap())
+        .sum();
+    let area_tol = TRACE_TOL * (perimeter + 2.0 * area / FILLET);
+    assert!(
+        (got - area).abs() < area_tol,
+        "round area {got} != {area} (off {:e}, allowed {area_tol:e})",
+        got - area
+    );
+
+    let (ke, mut exact, res, _) = pipes(true);
+    res.unwrap();
+    let volume = brep_volume_default(&k, &mut b, 1e-10).unwrap();
+    let expect = brep_volume_default(&ke, &mut exact, 1e-10).unwrap();
+    assert!(
+        (volume - expect).abs() < TRACE_TOL * area,
+        "traced volume {volume} != exact {expect} (off {:e}, allowed {:e})",
+        volume - expect,
+        TRACE_TOL * area
+    );
 }
 
 // ---- #2485: an exact round is a blend by its definition, its net the exact surface ----

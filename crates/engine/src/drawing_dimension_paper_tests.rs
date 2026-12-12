@@ -27,6 +27,7 @@ fn dimension(kind: DimensionKind, offset_mm: f64, text: TextPlace) -> Dimension 
         decimals: 2,
         override_text: None,
         text_height: None,
+        length_format: None,
         tolerance: None,
         last_good: None,
         from_model: None,

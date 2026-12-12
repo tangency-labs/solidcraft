@@ -2,11 +2,11 @@
 //! Formats 75 to 78 wrote `keep_edge` for a concave round taller than the wall it rises on that
 //! ends on the wall's top edge, tangent to the floor only. Format 79 reads `keep_edge` as the
 //! exact fit, and `keep_edges` now builds that round: a fillet without `overflow` reads as
-//! `roll_past` (`fillet-overflow.rs`), which carries such a wall on and grows its top to meet the
-//! round (#27370). A fillet that states its `overflow` keeps it. Saved again, the fillet has no
-//! `fit` and states `overflow: keep_edges`. The last release warns about the newer format number
-//! and opens what it can read: it ignores `overflow` and builds its exact round, which ends on
-//! the wall's top edge.
+//! `roll_past` (`format/v89/fillet-overflow.rs`), which carries such a wall on and grows its top
+//! to meet the round (#27370). A fillet that states its `overflow` keeps it. Saved again, the
+//! fillet has no `fit` and states `overflow: keep_edges`. The last release warns about the newer
+//! format and opens what it can read: its round past such a wall ends on the wall's top edge,
+//! whatever the fillet's `overflow`.
 use serde_json::Value;
 
 pub fn step(v: &mut Value) -> crate::Result<()> {

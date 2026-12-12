@@ -1,1 +1,0 @@
-make: a loft section's conic takes its exact area centre, so a high-weight conic's tangent end and seam can move (#22856)

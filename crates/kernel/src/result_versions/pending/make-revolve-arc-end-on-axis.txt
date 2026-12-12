@@ -1,1 +1,0 @@
-make: close a full revolve to a pole where a circular arc ends on the axis (solidcore#3672)

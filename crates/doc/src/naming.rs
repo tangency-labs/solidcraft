@@ -1629,6 +1629,18 @@ pub fn face_name_at_body(body: &ModelBody, point: Vec3) -> Option<String> {
     face_names(body).get(index).filter(|name| !name.is_empty()).cloned()
 }
 
+/// [`face_name_at_body`], only when that name follows exact history ([`face_name_exact`]): a name
+/// worked out from geometry, or numbered by where faces lie, can move to another face when an
+/// upstream edit changes the model, so a link matching by it would swap its curves.
+pub fn exact_face_name_at_body(body: &ModelBody, point: Vec3) -> Option<String> {
+    if body.body.is_mesh() || !point.is_finite() || body.body.face_count() > 50_000 {
+        return None;
+    }
+    let tolerance = (body.body.size() * 1e-3).max(1e-3);
+    let index = body.body.face_at(point, tolerance)?;
+    face_name_exact(body, index).then(|| face_names(body).get(index).filter(|name| !name.is_empty()).cloned()).flatten()
+}
+
 /// Whether `name` is a linked face of Import feature `feature` disambiguated by a positional tie
 /// number (`F<feature>:link:<digest>#<k>` or `F<feature>:link:<digest>#[…]#<k>`), which can shift
 /// onto a different sibling face when faces are added or removed.

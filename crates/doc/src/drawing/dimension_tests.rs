@@ -88,6 +88,7 @@ fn measured() -> (Drawing, [u64; 3]) {
             last_good: None,
             from_model: None,
             text_height: None,
+            length_format: None,
         })]);
     }
     d.validate().unwrap();
@@ -131,6 +132,34 @@ fn a_dimensions_text_height_is_saved_only_when_it_sets_one() {
     }
     for hostile in [json!("7"), json!([7.0])] {
         assert_ne!(refused(&d, |v| dim(v, &id)["text_height"] = hostile.clone()), "read", "{hostile}");
+    }
+}
+
+/// A dimension saves its length format only when it sets one of its own (#27833), as the drawing
+/// writes its own; otherwise it follows the drawing's, an older dimension having no key reads the
+/// same, and a fraction no drawing rounds to, or anything but a format, is refused.
+#[test]
+fn a_dimensions_length_format_is_saved_only_when_it_sets_one() {
+    use crate::drawing::length_format::LengthFormat;
+    let (d, added) = measured();
+    let id = ids::encode(added[0]);
+    assert!(dim(&mut file(&d), &id).get("length_format").is_none(), "unset follows the drawing's");
+    for (format, saved) in [
+        (LengthFormat::Decimal, json!("decimal")),
+        (LengthFormat::FractionalInch { denominator: 64 }, json!({"fractional_inch": {"denominator": 64}})),
+    ] {
+        let mut own = d.clone();
+        let at = own.dimension_index(added[0]).unwrap();
+        Arc::make_mut(&mut own.dimensions[at]).length_format = Some(format);
+        let mut v = file(&own);
+        assert_eq!(dim(&mut v, &id)["length_format"], saved);
+        let read = Drawing::from_json(&v.to_string()).unwrap();
+        assert_eq!(read.dimension(added[0]).map(|d| d.length_format), Some(Some(format)));
+    }
+    let why = refused(&d, |v| dim(v, &id)["length_format"] = json!({"fractional_inch": {"denominator": 12}}));
+    assert!(why.contains("1/2, 1/4"), "{why}");
+    for hostile in [json!("thirds"), json!(16), json!({"fractional_inch": {}}), json!({"fractional_inch": {"denominator": 300}})] {
+        assert_ne!(refused(&d, |v| dim(v, &id)["length_format"] = hostile.clone()), "read", "{hostile}");
     }
 }
 
@@ -369,6 +398,7 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         last_good: None,
         from_model: None,
         text_height: None,
+        length_format: None,
     })]);
     d.validate().unwrap();
     let radial_id = ids::encode(id);
@@ -411,6 +441,7 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         last_good: None,
         from_model: None,
         text_height: None,
+        length_format: None,
     })]);
     d.validate().unwrap();
     let chain_id = ids::encode(id);
@@ -467,6 +498,7 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         last_good: None,
         from_model: None,
         text_height: None,
+        length_format: None,
     };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
@@ -528,6 +560,7 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         last_good: None,
         from_model: None,
         text_height: None,
+        length_format: None,
     };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
@@ -580,6 +613,7 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             last_good: None,
             from_model: None,
             text_height: None,
+            length_format: None,
         })]);
         d.validate().unwrap();
         let encoded = ids::encode(id);
@@ -723,6 +757,7 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         last_good: None,
         from_model: None,
         text_height: None,
+        length_format: None,
     })]);
     d.validate().unwrap();
     let silhouettes = ids::encode(id);
@@ -1369,6 +1404,7 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         last_good: None,
         from_model: None,
         text_height: None,
+        length_format: None,
     })]);
     d.validate().unwrap();
     let dim_id = ids::encode(id);

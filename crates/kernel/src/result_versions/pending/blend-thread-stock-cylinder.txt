@@ -1,1 +1,0 @@
-blend: a round at a native cylinder rim keeps the original cylinder on its support (#27927)

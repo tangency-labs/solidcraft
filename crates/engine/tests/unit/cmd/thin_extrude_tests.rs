@@ -845,3 +845,22 @@ fn a_taper_leans_both_sides_of_a_closed_wall_the_same_way() {
     run(&mut s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 10, "taper": "5 deg"}));
     close(volume(&mut s), 800.0 + 4200.0 * t + 4000.0 / 3.0 * t * t);
 }
+
+#[test]
+fn a_pattern_that_makes_fewer_copies_leaves_the_thin_extrude_building() {
+    // #30887: the copies the pattern drops are taken out of the wall's curve list.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+    let seed = line["created"]["curves"][0].as_str().unwrap_or_default().to_string();
+    assert!(!seed.is_empty(), "{line}");
+    let made = run(&mut s, "sketch.pattern.rectangular", json!({"entities": [seed], "count": 1, "spacing": 10, "count2": 4, "spacing2": 10}));
+    let pattern = made["pattern"].as_str().unwrap_or_default().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 10}));
+    close(volume(&mut s), 4.0 * 20.0 * 2.0 * 10.0);
+    run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+    run(&mut s, "sketch.pattern.rectangular", json!({"pattern": pattern, "count2": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    close(volume(&mut s), 2.0 * 20.0 * 2.0 * 10.0);
+}

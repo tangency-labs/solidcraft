@@ -1453,7 +1453,7 @@ pub enum FeatureKind {
         /// it (`keep_edges`, what a new fillet gets) or roll past it and swallow it
         /// (`roll_past`). Always written, so every saved design states its own choice; a
         /// fillet saved before the option has none and reads as `roll_past`
-        /// ([`FilletOverflow::MISSING`], `format/pending/fillet-overflow.rs`).
+        /// ([`FilletOverflow::MISSING`], `format/v89/fillet-overflow.rs`).
         #[serde(default = "FilletOverflow::missing")]
         overflow: FilletOverflow,
     },

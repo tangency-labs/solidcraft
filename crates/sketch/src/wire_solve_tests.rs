@@ -31,6 +31,10 @@ fn references_name_ends_through_points_and_fit_indices() {
     assert_eq!(sk.wire_point(&format!("{l}.1")), Some(WirePoint { wire: l.clone(), index: 1 }));
     assert_eq!(sk.wire_point(&format!("{a}.through")), Some(WirePoint { wire: a.clone(), index: 1 }));
     assert_eq!(sk.wire_point(&q), Some(WirePoint { wire: q.clone(), index: 0 }));
+    // `@` names the same points as `.` (#31004).
+    assert_eq!(sk.wire_point(&format!("{l}@1")), Some(WirePoint { wire: l.clone(), index: 1 }));
+    assert_eq!(sk.wire_point(&format!("{a}@through")), Some(WirePoint { wire: a.clone(), index: 1 }));
+    assert_eq!(sk.wire_point(&format!("{l}@2")), None);
     // A line has no through point, no third fit point, and a line alone is not a point.
     assert_eq!(sk.wire_point(&format!("{l}.through")), None);
     assert_eq!(sk.wire_point(&format!("{l}.2")), None);
