@@ -631,11 +631,14 @@ pub fn tangent_end_rib(
     )
 }
 
-/// [`tangent_end_rib`] at a tangent end on a continued seam: where the rib of the
-/// surfaces as they are is not built, any failure but a cancellation or an unported
-/// step takes the rib of the standoff. The rail's point is on its own support and
-/// proved within the seam's tolerance of the end face, so the touch is the model's.
-/// That rib's trims are proved on both surfaces as they are, within the tolerances.
+/// [`tangent_end_rib`] at a tangent end on a continued seam. The rail's point is on its
+/// own support and proved within the seam's tolerance of the end face, so the seam is a
+/// touch. Where that point stands off the end surface ([`standoff_at`]: not zero, within
+/// what the model allows), the curve of the surfaces as they are misses it and no rib
+/// from it is certified (`docs/generic-blend.md` §3.1), so the end is the rib of the
+/// standoff, chosen before any rib is built; its trims are proved on both surfaces as
+/// they are, within the tolerances, and its failures are returned as they are. Where it
+/// does not, the end is the tangent end of [`tangent_end_rib`].
 #[allow(clippy::too_many_arguments)] // the same inputs as tangent_end_rib
 pub(super) fn tangent_end_rib_at_seam(
     k: &Kernel,
@@ -650,28 +653,13 @@ pub(super) fn tangent_end_rib_at_seam(
     standoff_tol: f64,
     continued_seam: bool,
 ) -> Result<TangentEndRib> {
-    if continued_seam {
-        // The rib of the surfaces as they are comes first, as at every tangent end.
-        // Where it is not built, the end is the rib of the standoff.
-        let plain = rib_of(
-            k,
-            fillet,
-            end,
-            order,
-            tangent_end,
-            other_end,
-            stop,
-            reverse,
-            approx_tol,
-            None,
-            &core::cell::Cell::new(false),
-        );
-        if !matches!(&plain, Err(e) if !e.is_unported_or_cancelled()) {
-            return plain;
-        }
-        let Some(standoff) = standoff_at(k, end, order, tangent_end, standoff_tol)? else {
-            return plain;
-        };
+    // the touch's standoff, from the contact geometry alone (an event, not a retry)
+    let touch = if continued_seam {
+        standoff_at(k, end, order, tangent_end, standoff_tol)?
+    } else {
+        None
+    };
+    if let Some(standoff) = touch {
         let rib = rib_of(
             k,
             fillet,
