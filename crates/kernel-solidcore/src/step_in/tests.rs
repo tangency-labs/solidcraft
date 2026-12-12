@@ -2902,22 +2902,37 @@ fn hand_written_assembly() {
 
 /// Writers disagree on the order of a placement's two items: the part's own origin first (the
 /// fixture), the assembly's placement first though the part's representation comes first
-/// (HOOPS Exchange), or both items listed in the assembly. HOOPS Exchange as Onshape runs it
-/// also lists one identity placement in every representation, so the part's origin is listed
-/// in the assembly too. Each places the part the same way, with each item read in the units of
-/// the representation that lists it.
+/// (HOOPS Exchange), or both items listed in the assembly. Each places the part the same way,
+/// with each item read in the units of the representation that lists it.
 #[test]
 fn assembly_placement_items_in_any_order() {
     let usual = two_instance_assembly();
     let expected = step_import(&usual).unwrap().tree[0].children[1].transform;
-    for (items, shared_origin) in [("#84,#65", false), ("#81,#84", false), ("#84,#65", true), ("#65,#84", true)] {
-        let mut t = usual.replace("ITEM_DEFINED_TRANSFORMATION('','',#65,#84)", &format!("ITEM_DEFINED_TRANSFORMATION('','',{items})"));
-        if shared_origin {
-            t = t.replace("#80=SHAPE_REPRESENTATION('',(#81,#84),#30)", "#80=SHAPE_REPRESENTATION('',(#81,#84,#65),#30)");
-            assert!(t.contains("(#81,#84,#65)"));
-        }
-        let items = if shared_origin { format!("{items}, #65 listed by both") } else { items.to_string() };
+    for items in ["#84,#65", "#81,#84"] {
+        let t = usual.replace("ITEM_DEFINED_TRANSFORMATION('','',#65,#84)", &format!("ITEM_DEFINED_TRANSFORMATION('','',{items})"));
         assert_ne!(t, usual);
+        let imp = step_import(&t).unwrap();
+        assert!(imp.warnings.is_empty(), "{items}: {:?}", imp.warnings);
+        let got = imp.tree[0].children[1].transform;
+        for (a, b) in got.iter().flatten().zip(expected.iter().flatten()) {
+            assert!((a - b).abs() < 1e-9, "{items}: {got:?} instead of {expected:?}");
+        }
+        let m = measure(&imp.bodies[1].body).unwrap();
+        assert!(m.bbox.min.dist(Vec3::new(90.0, 0.0, 0.0)) < 1e-6, "{items}: {:?}", m.bbox);
+    }
+}
+
+/// HOOPS Exchange as Onshape runs it lists one identity placement in every representation, so
+/// the part's origin is listed in the assembly too and says nothing about the order. Written
+/// either way round, the part lands where the usual order puts it.
+#[test]
+fn assembly_placement_items_with_an_origin_both_representations_list() {
+    let usual = two_instance_assembly();
+    let expected = step_import(&usual).unwrap().tree[0].children[1].transform;
+    let shared = usual.replace("#80=SHAPE_REPRESENTATION('',(#81,#84),#30)", "#80=SHAPE_REPRESENTATION('',(#81,#84,#65),#30)");
+    assert_ne!(shared, usual);
+    for items in ["#84,#65", "#65,#84"] {
+        let t = shared.replace("ITEM_DEFINED_TRANSFORMATION('','',#65,#84)", &format!("ITEM_DEFINED_TRANSFORMATION('','',{items})"));
         let imp = step_import(&t).unwrap();
         assert!(imp.warnings.is_empty(), "{items}: {:?}", imp.warnings);
         let got = imp.tree[0].children[1].transform;
