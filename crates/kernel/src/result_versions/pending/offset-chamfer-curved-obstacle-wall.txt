@@ -1,0 +1,1 @@
+offset: chamfers put back beside a moved face trim against curved obstacle walls and run out only into tangent curved walls (#30526)
