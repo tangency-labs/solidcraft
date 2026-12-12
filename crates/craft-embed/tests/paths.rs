@@ -911,6 +911,7 @@ fn eframe_app_draws_with_msaa_and_depth() {
             document: false,
             parts: Vec::new(),
             commands: false,
+            design: false,
         };
         craft_embed::eframe_guest::run("DepthApp", Vec::new(), options, Box::new(make_depth_app)).expect("eframe guest");
         return;

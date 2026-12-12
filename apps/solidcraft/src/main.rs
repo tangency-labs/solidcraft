@@ -2829,6 +2829,7 @@ fn main() -> eframe::Result {
             // SolidCraft offers no parts of its own yet: a host shows its whole window.
             parts: Vec::new(),
             commands: false,
+            design: false,
         };
         craft_embed::eframe_guest::run(
             "SolidCraft",

@@ -6551,6 +6551,8 @@ impl SolveApp {
             render_workspace::show(self, ui);
         } else {
             viewport::show(self, ui);
+            // FieldCraft's results on the design, while it runs inside.
+            embed_workspace::layer(self, ui);
         }
         view_window_drag::paint_hover_outline(self, ui);
     }

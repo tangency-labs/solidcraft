@@ -21,9 +21,27 @@ pub const SURFACES: (&str, u32) = ("surfaces", 1);
 /// What a part of the guest's interface is, which says where a host puts it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Role {
-    /// The tools of the tool sets the host shows: buttons only, no tab row and no workspace
-    /// switcher (the host's). A host puts it in its own ribbon, under its tabs.
+    /// The tools of the tool set the host shows: the guest's ribbon (its tabs and buttons) without
+    /// its workspace switcher, which is the host's. A host puts it in its own ribbon card.
     Ribbon,
+    /// The guest's 3D scene only, from the host's camera, on a transparent background (feature
+    /// `layer3d`). A host lays it over its own 3D view.
+    Layer3d,
+}
+
+/// Feature `layer3d`, version 1: the host's camera (`Camera`) and the guest's scene drawn from it
+/// into the `Layer3d` part, which the host composites over its own view. This prototype's layer
+/// has no depth texture yet: the host lays it in front.
+pub const LAYER3D: (&str, u32) = ("layer3d", 1);
+
+/// The host's camera, for the `Layer3d` part: column-major 4 × 4 matrices. `view` maps the
+/// design's coordinates in millimetres to eye space, `projection` eye space to clip space as the
+/// host draws (wgpu's 0 to 1 depth); `reversed_z`: the near plane is at depth 1.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Camera {
+    pub view: [[f32; 4]; 4],
+    pub projection: [[f32; 4]; 4],
+    pub reversed_z: bool,
 }
 
 /// A part the guest can draw on its own.
@@ -46,6 +64,11 @@ pub enum Surface {
 /// Feature `commands`, version 1: the host runs one of the guest's own commands (`Run`), the way
 /// the guest's control channel would, and gets its reply (`Ran`): one control layer for both apps.
 pub const COMMANDS: (&str, u32) = ("commands", 1);
+
+/// Feature `design`, version 1: the host names its open design's file as the guest's geometry
+/// (`DesignOpened`, `DesignChanged`, `DesignClosed`), and the guest answers (`DesignTaken`,
+/// `DesignRefused`). The file is named, never sent.
+pub const DESIGN: (&str, u32) = ("design", 1);
 
 /// How the guest answered `Save`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +172,16 @@ pub enum GuestToHost {
         serial: u32,
         outcome: SaveOutcome,
     },
+    /// The guest opened the design of `DesignOpened` or `DesignChanged` number `serial` (feature
+    /// `design`).
+    DesignTaken {
+        serial: u32,
+    },
+    /// The guest could not open that design, for `reason` (feature `design`).
+    DesignRefused {
+        serial: u32,
+        reason: String,
+    },
     /// The answer to `Run { serial }` (feature `commands`): the command's reply, or its error.
     Ran {
         serial: u32,
@@ -216,6 +249,24 @@ pub enum HostToGuest {
     PartRemoved {
         role: Role,
     },
+    /// The host's design file is the guest's geometry from now on (feature `design`): the saved
+    /// file, or a copy the host wrote. `bodies`: the bodies the user works on (empty: all).
+    DesignOpened {
+        serial: u32,
+        path: String,
+        name: String,
+        bodies: Vec<String>,
+    },
+    /// The design changed: take it again from `path` (feature `design`).
+    DesignChanged {
+        serial: u32,
+        path: String,
+        bodies: Vec<String>,
+    },
+    /// The host's design is gone; the guest keeps its model (feature `design`).
+    DesignClosed,
+    /// The host's camera for the `Layer3d` part, sent when it moves (feature `layer3d`).
+    Camera(Camera),
     /// Run the guest's command `command` (a method of its control channel, such as FieldCraft's
     /// `engine.execute`) with `params`, and answer `Ran` with the same serial (feature `commands`).
     Run {

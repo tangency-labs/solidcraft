@@ -301,7 +301,7 @@ interface that it can draw on their own, and the host places the ones it wants i
 
 | `Role` | What the guest draws into it | Where a host puts it |
 |---|---|---|
-| `Ribbon` | the tools of the tool sets the host shows: the buttons only, with no tab row and no workspace switcher, which are the host's | in the host's ribbon, under the host's tabs |
+| `Ribbon` | the tools of the tool set the host shows: the guest's tabs and buttons for it, with no workspace switcher, which is the host's | in the host's ribbon card, beside the host's switcher |
 | `Layer3d` | its 3D scene only (a mesh, results), on a transparent background, with depth, from the host's camera | over the host's own 3D view |
 
 - `Part` is `{ role: Role, name: String }`, `name` the line a person or an agent reads.
@@ -313,7 +313,7 @@ interface that it can draw on their own, and the host places the ones it wants i
 - Each part has its own textures, frames, pointer input (`Pointer { surface: Part(role) }`) and
   popups (anchored in it). The keyboard goes to the guest as a whole, as before.
 - The tool sets the host shows ([Tool sets](#tool-sets)) decide what `Ribbon` holds; the host's
-  ribbon tabs are where the user picks them.
+  workspace switcher is where the user picks them, one row per tool set.
 - `Layer3d` is drawn from the host's camera and composited with the host's depth: it needs
   `layer3d` agreed besides `surfaces` ([3D layer](#3d-layer)).
 
@@ -378,8 +378,8 @@ The host owns File › Save. When the user saves in the host, the guest's work i
 Feature `design`. No Wayland equivalent.
 
 ```
-host   DesignOpened { serial: u32, path: String, name: String }
-host   DesignChanged { serial: u32, path: String }
+host   DesignOpened { serial: u32, path: String, name: String, bodies: Vec<String> }
+host   DesignChanged { serial: u32, path: String, bodies: Vec<String> }
 host   DesignClosed
 guest  DesignTaken { serial: u32 }
 guest  DesignRefused { serial: u32, reason: String }
@@ -396,6 +396,9 @@ what FieldCraft meshes and simulates). The file is named, never sent (rule 3).
 - `DesignChanged` names the file again after the design changed: after every host save, and, for a
   copy, after an edit settles. The guest takes the new geometry and keeps what still applies to it,
   as it does when the design file it refers to changes on disk.
+- `bodies` names the bodies the host's user is working on, as the guest names them after opening
+  the design (an assembly's part: its bodies). The guest shows them alone and works on them (meshes
+  them, solves them); the rest of the design stays as context. Empty: the whole design.
 - `DesignClosed`: the host's design is gone (closed, or another tab took the host's window). The
   guest keeps its model and shows that its geometry is not live.
 - The guest answers each with `DesignTaken` or `DesignRefused` and the reason (a design it cannot
@@ -451,8 +454,8 @@ guest  ToolSetsChanged { enabled: Vec<String> }
 
 A tool set is a named group of the guest's tools (SolidCraft: Sketch, Model; FieldCraft: Mesh,
 Loads, Results, Import). The host chooses how much of the guest to show; the user can open more from
-inside the guest, which the guest reports. With `surfaces`, the host's ribbon tabs are where the
-user picks the sets, and the `Ribbon` part holds their tools.
+inside the guest, which the guest reports. With `surfaces`, the host's workspace switcher is where
+the user picks the set, and the `Ribbon` part holds its tools.
 
 ## Fences
 
@@ -512,11 +515,17 @@ with these parts of version 2 already in:
 - textures larger than the panel, with the drawn size in each frame, made exactly the panel's size
   once it holds still for 300 ms;
 - textures handed back only after the host's GPU has read them;
-- feature lists in `Hello` (`features`, absent from older guests), and feature `document`'s `Save`
-  and `Saved` (not `Modified` yet).
+- feature lists in `Hello` (`features`, absent from older guests), and these features:
+  - `document`: `Save` and `Saved` (not `Modified` yet);
+  - `surfaces`: `parts` in `Hello`, `PartPlaced` and `PartRemoved` (no serial yet), and a `surface`
+    on `SurfaceSet`, `FrameReady`, `FrameRelease` and `Input` (the panel when absent); the `Ribbon`
+    part holds the guest's tabs and buttons without its workspace switcher;
+  - `layer3d`: `Camera` without a serial, and a layer with no depth texture yet, which the host lays
+    in front of its view rather than testing it against its own depth;
+  - `design`: all five messages, `bodies` included;
+  - `commands`: `Run` and `Ran`.
 
-Its fifteen two-process tests (`tests/paths.rs`) pass on Linux (Vulkan); Windows is not compiled
-yet. Version 1 uses JSON, so a message gains a field only with `#[serde(default)]`, and a new
+Its two-process tests (`tests/paths.rs`) pass on Linux (Vulkan); Windows is not compiled yet. Version 1 uses JSON, so a message gains a field only with `#[serde(default)]`, and a new
 message is sent only to a peer that listed its feature. Version 2 changes these things from the
 original version 1:
 

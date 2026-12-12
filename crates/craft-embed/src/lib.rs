@@ -20,6 +20,7 @@
 pub mod app;
 pub mod channel;
 pub mod commands;
+pub mod design;
 pub mod document;
 pub mod eframe_guest;
 pub mod guest;
