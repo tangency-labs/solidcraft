@@ -3893,6 +3893,15 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // These paths can save SMLib bodies without a kernel result-family tag.
         "smlib-plane-record-21927".hash(&mut h);
     }
+    if (matches!(&f.kind, FeatureKind::SurfaceLoft { sections, .. } if sections.iter().any(|s| s.body.is_some()))
+        || matches!(f.kind, FeatureKind::SurfaceSweep { path_body: Some(_), .. }))
+        && !doc.occurrences.is_empty()
+    {
+        // Saved surface lofts and sweeps on a body's edges in a design with components, which
+        // followed the edges of a body of another, moved component where it is modelled rather
+        // than where it is shown, rebuild once.
+        "body-edges-shown-frame".hash(&mut h);
+    }
     if let FeatureKind::Extrude { thin: Some(_), extent, .. } = &f.kind
         && extent.taper.is_some()
     {
