@@ -448,3 +448,28 @@ fn cut_into_shelled_spline_extrusion_void() {
     assert_eq!(state.bodies.len(), 1);
     assert!(state.bodies[0].body.validity().is_empty(), "{:?}", state.bodies[0].body.validity());
 }
+
+/// #4567: the pole is on the curved wall, not a planar bottom cap. Opening it
+/// removes the wall; opening the actual cap at y=46 keeps the wall instead.
+#[test]
+fn revolved_spline_shell_distinguishes_wall_pole_from_cap() {
+    for (pick, opens_wall) in [(json!([[0, 0, 0]]), true), (json!([[0, 46, 0]]), false)] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0,0],[14,3],[22,14],[22,26],[14,36],[6,40],[6,46]]}));
+        run(&mut s, "sketch.line", json!({"points": [[6,46],[0,46]]}));
+        run(&mut s, "sketch.line", json!({"points": [[0,46],[0,0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"axis": "y", "angle": "360 deg"}));
+        run(&mut s, "solid.shell", json!({"faces": pick, "thickness": "2 mm"}));
+        sound(&s);
+        let state = s.model.state();
+        let body = &state.bodies[0].body;
+        // Exact point classification: a point in the wide wall survives only
+        // when the cap was opened. No display mesh is used for this decision.
+        assert_eq!(
+            body.classify_point(cad_values::Vec3::new(22.0, 20.0, 0.0)).unwrap(),
+            if opens_wall { solidcraft_kernel::PointClass::Outside } else { solidcraft_kernel::PointClass::Inside }
+        );
+    }
+}
