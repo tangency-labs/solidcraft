@@ -5519,7 +5519,7 @@ fn pattern_end(s: &Session, p: &Value, cmd: &str, k: &str) -> Result<Option<Box<
         return Err(bad(cmd, format!("`{reference}` supplies direction {k}'s extent and spacing")));
     }
     let mut target = match super::construct::geo_form(value) {
-        Ok(GeoForm::Face(at)) => GeoRef::Face { at, name: None },
+        Ok(GeoForm::Face(at)) => GeoRef::Face { at, name: None, body: None },
         Ok(GeoForm::Edge(at)) => GeoRef::Edge { at, name: None },
         Ok(GeoForm::Saved(target)) => target,
         _ => super::construct::geo(s, Some(value), cmd, &reference)?,
