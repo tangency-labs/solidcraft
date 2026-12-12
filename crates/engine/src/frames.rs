@@ -211,6 +211,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "sketch.project" | "sketch.intersect" | "sketch.include_3d" | "sketch.repair_link" => &[("refs", Here), ("ref", Here)],
         "sketch.project_to_surface" | "sketch.isoparametric_curve" => &[("face", Here)],
         "sketch.intersection_curve" => &[("a", Here), ("b", Here)],
+        "surface.offset_curve" => &[("face", Here), ("from", Here)],
         // A fastener's `at` picks locate host occurrences and feed joint.create in world
         // coordinates. Only free placement belongs in the active component's frame.
         "parts.insert" | "parts.fastener" => &[("point", Make), ("direction", Dir)],

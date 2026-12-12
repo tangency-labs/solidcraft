@@ -2493,6 +2493,36 @@ fn split_face_tool_point_ignores_an_unused_plane() {
     assert!(areas.len() == 7 && has(150.0) && has(50.0), "{areas:?}");
 }
 
+/// Offset Curve in a sketch of a part moved and turned in the assembly, or of the root, with the
+/// face and the edge picked where the part is shown: the curve runs 5 mm in from the block's
+/// front top edge, across its 30 mm top, where the same picks put it on the part left where it
+/// was. The picks were read in the part's own frame and refused ("the face no longer exists").
+#[test]
+fn offset_curve_picks_on_a_moved_and_turned_part_are_read_where_it_is_shown() {
+    let block = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Block"}));
+    };
+    for placing in PLACINGS {
+        let (mut s, frame) = turned_part(block, true, placing);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Mark"}));
+        let p = json!({"face": shown(&frame, 15.0, 10.0, 10.0), "from": {"edge": shown(&frame, 15.0, 0.0, 10.0)}, "distance": 5});
+        run(&mut s, "surface.offset_curve", p);
+        let sketch_frame = s.active_component_frame();
+        run(&mut s, "sketch.finish", json!({}));
+        let wires = run(&mut s, "sketch.inspect", json!({"sketch": "Mark"}))["wires"].clone();
+        let to_part = solidcraft_doc::mat_mul(&solidcraft_doc::mat_inverse(&frame).unwrap(), &sketch_frame);
+        let mut ends: Vec<Vec3> = wires
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|w| [w["start"].clone(), w["end"].clone()])
+            .map(|e| solidcraft_doc::apply_point(&to_part, Vec3::new(e[0].as_f64().unwrap(), e[1].as_f64().unwrap(), e[2].as_f64().unwrap())))
+            .collect();
+        ends.sort_by(|a, b| a.x.total_cmp(&b.x));
+        assert!(ends.len() == 2 && near(ends[0], Vec3::new(0.0, 5.0, 10.0)) && near(ends[1], Vec3::new(30.0, 5.0, 10.0)), "{placing:?}: {ends:?}");
+    }
+}
+
 /// Fold, Jog and Unfold on a sheet in a part moved and turned, with the part, the root or another
 /// component active, the moves captured or not (#30845): the line and the fixed point picked where
 /// the sheet is shown give the sheet the shape the same picks give it in the part left where it
