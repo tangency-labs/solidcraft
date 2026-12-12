@@ -122,6 +122,38 @@ fn an_extruded_washer_bore_measures_thickness_not_circumference() {
     }
 }
 
+/// An extruded ring's bore whose rim a curved cut has reshaped keeps its depth: the ring's
+/// cylinder puts the angle in its second NURBS parameter, so that parameter's range is the
+/// bore's circumference (π × 5), not its depth. A Ø11 / Ø5 ring 6 mm tall stands on a block
+/// whose top is z = 0 (the hole is blind there); a Ø100 cylinder along y, its lowest line at
+/// z = 5, cuts the ring's top, so the rim rises from z = 5 (x = 0) to 55 − √(50² − 2.5²) =
+/// 5.062539 (x = ±2.5).
+#[test]
+fn an_extruded_ring_bore_under_a_curved_cut_keeps_its_depth() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 8, "corner": [-10, -10, -8], "body_name": "Base"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5.5}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2.5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 6, "operation": "join", "targets": ["Base"], "name": "Ring"}));
+    let r = run(&mut s, "inspect.holes", json!({"body": "Base"}));
+    assert_eq!(holes(&r).len(), 1, "{r}");
+    let h = at(&r, 0.0, 0.0);
+    assert!(close(&h["diameter"], 5.0) && close(&h["depth"], 6.0) && close(&h["center"][2], 6.0), "{h}");
+    assert_eq!(h["through"], false, "{h}");
+
+    run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 40, "base": [0, -20, 55], "axis": "Y", "operation": "cut", "targets": ["Base"]}));
+    let r = run(&mut s, "inspect.holes", json!({"body": "Base"}));
+    assert_eq!(holes(&r).len(), 1, "{r}");
+    let h = at(&r, 0.0, 0.0);
+    let rim_top = 5.062539;
+    assert!(close(&h["diameter"], 5.0) && close(&h["depth"], rim_top), "the depth runs from the block's top to the rim's highest point: {h}");
+    assert!(close(&h["center"][2], rim_top), "the entry is on the rim: {h}");
+    assert_eq!(h["axis"], json!([0.0, 0.0, -1.0]), "{h}");
+    assert_eq!(h["through"], false, "the hole stops on the block: {h}");
+}
+
 #[test]
 fn a_mirrored_hole_is_reported_where_it_ends_up() {
     let mut s = crate::session();
