@@ -317,7 +317,11 @@ fn winds_left(k: &Kernel, s: &Surface, dom: &Extent2d, outer: &[Use]) -> Result<
     }
     let mut area = 0.0;
     for (i, p) in points.iter().enumerate() {
-        let q = points.get(i + 1).or(points.first()).copied().unwrap_or(*p);
+        let q = points
+            .get(i + 1)
+            .or_else(|| points.first())
+            .copied()
+            .unwrap_or(*p);
         area += p.x * q.y - q.x * p.y;
     }
     let size = dom.u_interval().length() * dom.v_interval().length();
@@ -442,6 +446,7 @@ fn geodesic(
     tol: f64,
 ) -> Result<Curve> {
     let g = geodesic_from(k, s, dom, from, d, reach, 0.1 * tol)?;
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
     if !(g.worst <= 0.1 * tol) {
         // the geodesic is not within a tenth of the tolerance
         return Err(SolidError::NotConverged {
@@ -612,6 +617,7 @@ fn offset_by_pieces(
             side,
             0.1 * tol,
         )?;
+        #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
         if !(off.worst <= 0.1 * tol) {
             // the offset is not within a tenth of the tolerance
             return Err(SolidError::NotConverged {
@@ -680,10 +686,10 @@ fn trimmed(
     // to the right of the run where the face lies to its left; the run is the curve's own
     // direction where the use runs along it
     let right_of_curve = left == picked.same;
-    let side = if right_of_curve != flip {
-        Side::Right
-    } else {
+    let side = if right_of_curve == flip {
         Side::Left
+    } else {
+        Side::Right
     };
     let ivl = picked.interval;
     let moved = offset_by_pieces(k, on, &dom, &picked.curve, &ivl, distance, side, tol)?;
@@ -1091,7 +1097,7 @@ mod tests {
                 let p = c
                     .evaluate_point(&k, edge.interval.evaluate(f64::from(i) / 64.0))
                     .unwrap();
-                assert!((p.x.hypot(p.y) - 10.0).abs() < 1e-6, "{how:?}: {p:?}");
+                assert!((det::hypot(p.x, p.y) - 10.0).abs() < 1e-6, "{how:?}: {p:?}");
                 let s = 10.0 * det::atan2(p.y, p.x);
                 // the foot on z(t) = 15 - 5 sin(t / 10): (t - s) + (z(t) - z) z'(t) = 0
                 let mut t = s;
@@ -1105,7 +1111,7 @@ mod tests {
                     let dg = 1.0 + d1 * d1 + (zt - p.z) * d2;
                     t -= g / dg;
                 }
-                let gap = (t - s).hypot(15.0 - 5.0 * det::sin(t / 10.0) - p.z);
+                let gap = det::hypot(t - s, 15.0 - 5.0 * det::sin(t / 10.0) - p.z);
                 assert!((gap - 5.0).abs() < 1e-6, "{how:?}: {p:?} is {gap} away");
             }
         }
