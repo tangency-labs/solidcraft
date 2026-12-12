@@ -96,6 +96,13 @@ pub struct RouteWallParam {
     /// the wall. Read where `point` is.
     #[serde(default)]
     pub normal: Option<[f64; 3]>,
+    /// A rounded wall: the cylinder of this radius (mm, above 0) about the axis `normal`
+    /// through `point`, the cable outside it — the cylinder runs its whole axis, so keep the
+    /// cable near the corner's plane. Without it the wall is a plane. A rounded wall props the
+    /// cable's bend open where it touches: the cable's centreline keeps at least the wall's
+    /// radius there, plus the cable's own.
+    #[serde(default)]
+    pub radius: Option<f64>,
 }
 
 fn wall_occurrence_and_plane(schema: &mut Schema) {
@@ -134,12 +141,15 @@ pub struct RouteCheckParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<PartRef>")]
     pub against: Option<Vec<PartRef>>,
-    /// A planar wall the cable leans on: a plane through `point` with `normal` (any length
-    /// above 0), both read where the part `occurrence` places them and turning with it. The
-    /// cable's own side of the plane is the one `normal` names. The solve at each pose the
-    /// motion reaches finds the cable's equilibrium leaning on the wall: one touch, pushed and
-    /// never pulled. Where the cable would take the wall along a stretch (a contact interval),
-    /// the pose says so and is never passed off as clear. Needs the route's `lengths`; the
+    /// A wall the cable leans on: a plane through `point` with `normal` (any length above 0),
+    /// or with `radius` a rounded one — a cylinder of that radius about the axis `normal`
+    /// through `point`, the cable outside it. Both are read where the part `occurrence` places
+    /// them and turn with it; the cable's own side of a plane is the one `normal` names. The
+    /// solve at each pose the motion reaches finds the cable's equilibrium leaning on the wall:
+    /// one touch, pushed and never pulled. Where the cable would take the wall along a stretch
+    /// (a contact interval), the pose says so and is never passed off as clear. A rounded wall
+    /// props the cable's bend open where it touches: the cable's centreline keeps at least the
+    /// wall's radius there, plus the cable's own. Needs the route's `lengths` and an `od`; the
     /// bends, the self-contact and `solved_against` all read the leaned shape.
     #[serde(default)]
     pub wall: Option<RouteWallParam>,
@@ -432,8 +442,16 @@ pub enum RouteWallSample {
     /// The cable stands clear of the wall: nothing to lean on.
     Free { sample: usize },
     /// The cable leans on the wall: the touch, in world mm at that pose — the cable's
-    /// centreline where it rests, a cable radius off the wall's own surface.
-    Contact { sample: usize, at: [f64; 3] },
+    /// centreline where it rests, a cable radius off the wall's own surface — and the cable's
+    /// bend radius there (mm) — a rounded wall props it open, the cable keeping at least the
+    /// wall's own radius plus the cable's. `null` where the cable is straight at the touch (no
+    /// bend to read).
+    Contact {
+        sample: usize,
+        at: [f64; 3],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bend_mm: Option<f64>,
+    },
     /// The wall cannot be held as asked: the reason. The pose has no solved shape, and is
     /// never passed off as clear.
     Unsupported { sample: usize, reason: String },

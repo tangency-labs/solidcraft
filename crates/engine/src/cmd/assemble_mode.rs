@@ -1,7 +1,7 @@
 //! Assemble mode (#28099): a mode for putting parts together by hand, entered and left like a
 //! sketch or Annotate mode. While it is open a part is dragged straight into place: a left drag
-//! moves it (as anywhere, `occurrence.drag`), and a right drag on a free part spins it freely
-//! (`occurrence.drag` with `rotate`), which only this mode allows. Each drag is its own undo step
+//! moves it (as anywhere, `occurrence.drag`), and an Alt + left drag on a free part turns it about
+//! one axis (`occurrence.drag` with `rotate`), which only this mode allows. Each drag is its own undo step
 //! while the mode is open; `assemble.finish` (or Esc twice) keeps them as one step, and
 //! `assemble.cancel` puts every part back where it was when the mode began.
 //!
@@ -31,7 +31,7 @@ const CONTRACT: TypedContract<NoParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(BEGIN, "Assemble Mode", crate::checked!("assemble.begin", begin)).begins_edit()
         .icon("component").noundo().contract(&CONTRACT).output(output_schema_for::<ModeResult>)
-        .params("Enters Assemble mode: drag a part to move it, right-drag a free part to spin it. Commands that make or change geometry wait until the mode is finished. An open sketch is finished first. Nothing in the design changes; Finish keeps what the mode did as one undo step."),
+        .params("Enters Assemble mode: drag a part to move it, Alt-drag a free part to turn it. Commands that make or change geometry wait until the mode is finished. An open sketch is finished first. Nothing in the design changes; Finish keeps what the mode did as one undo step."),
     CommandSpec::new(FINISH, "Finish Assemble", crate::checked!("assemble.finish", finish))
         .icon("finish").noundo().enabled(assembling).contract(&CONTRACT).output(output_schema_for::<ModeResult>)
         .params("Leaves Assemble mode, keeping what it did as one undo step → steps: how many changes were made in it. The parts stay where they were dragged."),

@@ -584,7 +584,7 @@ fn renumber_help(failing: &[&Finding], blocking: bool, nightly_base: Option<&str
         let _ = write!(
             md,
             "\n**Why {} {} on {} result number.**{} A design keeps each feature's result when it is saved, tagged with the number \
-             of every kernel family (make, boolean, blend, offset, split, exchange) the feature called. Another build opens it at once \
+             of every family (make, boolean, blend, offset, split, exchange, sketch) the feature used. Another build opens it at once \
              with those results, up to the first feature whose inputs or numbers differ, and evaluates the rest. Each case above makes \
              another result for a feature whose inputs and numbers are the same as on main, so a design saved by main would show \
              main's result for it, not this build's. **What to do:** raise the number the message names by one in `RESULT_VERSIONS` \

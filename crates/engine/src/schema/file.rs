@@ -1467,6 +1467,11 @@ pub struct OpenedDesign {
     /// The component dependency check's warning, also included in `warnings`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_warning: Option<String>,
+    /// The bodies the opened design shows, by their shown names (each placement of a component
+    /// by its own), whose print faces (`body.print_face`) the file held and the design opened
+    /// without, because print faces are not kept (#11512). Empty when there were none or they
+    /// are kept.
+    pub print_faces_left_out: Vec<String>,
     /// With `verify: true`, when the file carries a signature: what verification found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<SignatureReport>,

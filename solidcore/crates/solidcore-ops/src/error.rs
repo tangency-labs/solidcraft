@@ -954,12 +954,15 @@ pub enum OpenLoop {
         /// Whether they are the second operand's.
         in_other: bool,
     },
-    /// Closing the loop along an edge would give the edge a tolerance pointer test 59 refuses on
-    /// the result (the kernel's `BooleanFailure::EdgeMergeOverreaches`).
+    /// Closing the loop along an edge would cover a measured gap past the bound an edge or a
+    /// face imprint certifies, or give the edge a tolerance that covers its length (the
+    /// kernel's `BooleanFailure::EdgeMergeOverreaches`; validity §8 and invariant 7).
     EdgeOverreaches {
-        /// The tolerance covering the gap would need.
+        /// The measured gap, or the tolerance covering it, that is past the bound.
         needed: f64,
-        /// The check's limit it reaches: 1000 times the result's body tolerance.
+        /// The certified bound it is past: the two inputs' tolerances summed, or a
+        /// certified upper bound on the edge's covered length (the tolerance that would
+        /// cover it, not its measured length).
         limit: f64,
     },
 }
@@ -1505,6 +1508,11 @@ pub enum FitKind {
     Leg,
     /// A bead's sagitta: how far the middle of its arc stands off the chord (`solidcore_ops::bead`).
     Sagitta,
+    /// The sagitta of the first half of a bead's face of two halves, at the first leg's toe
+    /// (`solidcore_ops::bead::BeadFace`).
+    SagittaFirstHalf,
+    /// The sagitta of the second half of a bead's face of two halves, at the second leg's toe.
+    SagittaSecondHalf,
 }
 
 impl RoomReason {
@@ -1573,6 +1581,8 @@ impl FitKind {
             FitKind::Chord => "chord width",
             FitKind::Leg => "leg",
             FitKind::Sagitta => "sagitta",
+            FitKind::SagittaFirstHalf => "first half's sagitta",
+            FitKind::SagittaSecondHalf => "second half's sagitta",
         }
     }
 
@@ -1586,6 +1596,8 @@ impl FitKind {
             FitKind::Chord => FitMeasure::Chord,
             FitKind::Leg => FitMeasure::Leg,
             FitKind::Sagitta => FitMeasure::Sagitta,
+            FitKind::SagittaFirstHalf => FitMeasure::SagittaFirstHalf,
+            FitKind::SagittaSecondHalf => FitMeasure::SagittaSecondHalf,
         }
     }
 }
@@ -1656,12 +1668,24 @@ impl std::fmt::Display for Error {
                 kind,
                 builds: true,
                 ..
-            } => {
-                write!(f, "too large: it builds at a {kind:?} of {size}")
-            }
-            Error::TooLarge { size, kind, .. } if *size > 0.0 => {
-                write!(f, "too large: the largest {kind:?} that fits is {size}")
-            }
+            } => match kind {
+                FitKind::SagittaFirstHalf | FitKind::SagittaSecondHalf => {
+                    write!(f, "too large: it builds at a {} of {size}", kind.word())
+                }
+                _ => write!(f, "too large: it builds at a {kind:?} of {size}"),
+            },
+            // a half's sagitta in words, naming the half; the other kinds as they always read
+            Error::TooLarge { size, kind, .. } if *size > 0.0 => match kind {
+                FitKind::SagittaFirstHalf | FitKind::SagittaSecondHalf => {
+                    write!(f, "too large: the largest {} that fits is {size}", kind.word())
+                }
+                _ => write!(f, "too large: the largest {kind:?} that fits is {size}"),
+            },
+            // a half with no size named still names the half
+            Error::TooLarge {
+                kind: kind @ (FitKind::SagittaFirstHalf | FitKind::SagittaSecondHalf),
+                ..
+            } => write!(f, "too large: the {}", kind.word()),
             Error::TooLarge { .. } => write!(f, "too large"),
             Error::BlendNotCertified { halvings, stations } => write!(
                 f,

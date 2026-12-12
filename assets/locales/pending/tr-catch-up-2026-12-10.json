@@ -291,7 +291,7 @@
     "error.end_plate_mirror_skipped": "Delik Kenar Sınırı'nı bozacak ayna görüntüler dışarıda bırakılır ({n})",
     "error.end_plate_mirrored": "Her deliğin zaten merkez çizgisine göre bir ayna görüntüsü var",
     "error.end_plate_unresolved": "Bu türden {ends} ucu artık model üzerinde değil. Uç yüzleri yeniden seçin",
-    "feature_name.Cable": "Kablo",
+    "feature_name.Cable": "Kablo{number}",
     "file.picker_unavailable": "Sistem dosya iletişim kutusunu açamadı. Tasarımınız hâlâ açık. Tekrar deneyin.",
     "file_load.elapsed": "Şu ana kadar {time}",
     "file_load.plugin_step": "{plugin}: {step}",
