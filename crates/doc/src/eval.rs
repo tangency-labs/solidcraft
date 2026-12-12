@@ -29704,6 +29704,25 @@ fn eval_feature(
     sources: Option<&SourceStates>,
 ) -> Result<()> {
     JOINED_TARGETS.with(|n| n.borrow_mut().clear());
+    // A part scope (`*component:<id>`, T-6296) takes part in that component's bodies as they
+    // are now, so a body added to the part earlier in the history is cut too. It is read here,
+    // once, as the plain names every other step takes; a part with no body left keeps the
+    // marker, which names no body and is refused as one.
+    let scoped;
+    let f = match f.part_scope() {
+        Some(component) => {
+            let names: Vec<String> = st.bodies.iter().filter(|b| !b.envelope && b.component == component).map(|b| b.name.clone()).collect();
+            if names.is_empty() {
+                f
+            } else {
+                let mut g = f.clone();
+                g.participants = names;
+                scoped = g;
+                &scoped
+            }
+        }
+        None => f,
+    };
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
     // What a Fillet's rounds do at the far edge of a face they are bigger than (#30466): keep it
     // or roll past it, as the feature says, for a constant round of the radius asked (a radius

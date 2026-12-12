@@ -1418,7 +1418,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         v if v.is_empty() && primitive => (string_list(UNKNOWN_COMMAND, p, "targets")?, "targets"),
         v => (v, "participants"),
     };
-    if participants.len() > 10_000 || participants.iter().any(|b| b != "*" && s.model.state().body(b).is_none()) {
+    let part_scope = matches!(participants.as_slice(), [one] if one.starts_with(solidcraft_doc::PART_SCOPE));
+    if participants.len() > 10_000 || (!part_scope && participants.iter().any(|b| b != "*" && s.model.state().body(b).is_none())) {
         return Err(EngineError::Other(format!("`{key}` must list existing bodies")));
     }
     // A cut or intersect made where the active component has no body of its own (a sketch in
@@ -1931,13 +1932,14 @@ pub fn sketch_join_target(s: &Session, sketch: u64) -> Option<String> {
     face_body_reached(s, sketch).ok().flatten()
 }
 
-/// The bodies a cut or intersect from a profile on a body's face takes part in when it names
-/// none and that body is in a component inside the active one (#5679): the active component's
-/// own bodies, as by default, and that body. When the active component has no body of its own
-/// (an assembly's root), the bodies of the component that body is in: All stays inside the part
-/// the sketch is on and never reaches into the other parts (T-6296). `None` when the default
-/// already reaches it: it is one of the active component's, or a sketch on no body's face in a
-/// component with no body of its own cuts every body (#1234).
+/// What a cut or intersect from a profile on a body's face takes part in when it names no
+/// bodies and that body is in a component inside the active one (#5679): every body of that
+/// body's part, as a part scope ([`solidcraft_doc::PART_SCOPE`]) the evaluator reads as the
+/// part's bodies at each rebuild. All stays inside the part the sketch is on: the active
+/// component's own bodies and the other parts are left alone, and a body added to the part
+/// later is cut too (T-6296). `None` when the body is one of the active component's own, whose
+/// bodies a cut that names none already takes, or the sketch is on no body's face: a component
+/// with no body of its own then cuts every body (#1234).
 fn cut_scope(s: &Session, p: &Value, operation: Operation, sketch: u64, face_body: Option<String>, cmd: &str) -> Result<Option<Vec<String>>> {
     if !matches!(operation, Operation::Cut | Operation::Intersect)
         || !string_list(cmd, p, "targets")?.is_empty()
@@ -1947,19 +1949,11 @@ fn cut_scope(s: &Session, p: &Value, operation: Operation, sketch: u64, face_bod
     }
     let Some(body) = face_body_reached(s, sketch)?.or(face_body) else { return Ok(None) };
     let st = s.model.state();
-    if s.cut_takes_every_body(&st) {
-        let Some(component) = st.body(&body).map(|b| s.doc.model_body_component(b)) else { return Ok(None) };
-        let part: Vec<String> =
-            st.bodies.iter().filter(|b| !b.envelope && s.doc.model_body_component(b) == component).map(|b| b.name.clone()).collect();
-        return Ok((!part.is_empty()).then_some(part));
-    }
-    let mut parts: Vec<String> = active_scope(s, &st).into_iter().map(|b| b.name.clone()).collect();
-    let within = st.body(&body).is_some_and(|b| s.doc.component_within(s.doc.model_body_component(b), s.active_component));
-    if parts.contains(&body) || !within {
+    let Some(component) = st.body(&body).map(|b| s.doc.model_body_component(b)) else { return Ok(None) };
+    if component == s.active_component || !s.doc.component_within(component, s.active_component) {
         return Ok(None);
     }
-    parts.push(body);
-    Ok(Some(parts))
+    Ok(Some(solidcraft_doc::part_scope_participants(component)))
 }
 
 /// The curve ids of one `profiles` entry: `[ids]`, `{curves: [...]}` or the outer loop of

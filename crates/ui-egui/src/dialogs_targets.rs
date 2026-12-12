@@ -79,10 +79,11 @@ pub(crate) struct AutoTargets {
     /// The box was cleared (or an edited feature stored no targets): it stays empty, All, until
     /// a body is picked into it.
     cleared: bool,
-    /// An edited feature takes part in every body (`*`, made where the active component had no
-    /// body of its own): its All. OK keeps it, so an edit from a component with bodies of its own
-    /// doesn't narrow it to that component's ([`put`]).
-    every_body: bool,
+    /// An edited feature's All when it was stored as a scope, not as bodies: every body (`*`,
+    /// made where the active component had no body of its own), or every body of the part its
+    /// sketch is on (`*component:<id>`, T-6296). OK keeps it, so an edit neither narrows nor
+    /// widens it ([`put`]).
+    kept_scope: Option<Vec<String>>,
 }
 
 /// What the default targets depend on ([`default_targets`]).
@@ -406,6 +407,8 @@ pub(crate) fn seed_edit(d: &mut Dialog, f: &Feature) {
     let (targets, to_body_apart) = stored_targets(&f.kind);
     let targets: Vec<String> = targets.iter().map(|name| name.0.clone()).collect();
     let participants = &f.participants;
+    // Every body, or every body of one part: All in the box, kept as stored.
+    let scope = participants.iter().any(|b| b == "*") || f.part_scope().is_some();
     if !changes_bodies(operation) {
         if !targets.is_empty() {
             d.extra.insert("targets".into(), json!(targets));
@@ -414,11 +417,11 @@ pub(crate) fn seed_edit(d: &mut Dialog, f: &Feature) {
     }
     set_input(&mut d.inputs, &mut d.active, &mut d.extra, operation);
     if let Some(input) = d.inputs.iter_mut().find(|i| i.label == TARGETS) {
-        let names = if targets.is_empty() && !participants.iter().any(|b| b == "*") { participants } else { &targets };
+        let names = if targets.is_empty() && !scope { participants } else { &targets };
         input.items = names.iter().filter(|b| *b != "*").map(|name| Sel::Body { name: name.clone() }).collect();
     }
     d.auto_targets.by_hand = true;
-    d.auto_targets.every_body = targets.is_empty() && participants.iter().any(|b| b == "*");
+    d.auto_targets.kept_scope = (targets.is_empty() && scope).then(|| participants.clone());
     if to_body_apart {
         let join = operation == crate::op_auto::JOIN;
         d.auto_targets.to_key = to_picks(d).map(|pick| Some((pick, join)));
@@ -445,13 +448,14 @@ fn stored_targets(kind: &FeatureKind) -> (&[solidcraft_engine::doc::BodyName], b
 /// `all_bodies_touched`, every body the feature meets. Either way `participants` is empty:
 /// Target Bodies alone say which bodies take part, so an edit drops the participants stored
 /// before (the bodies shown when it was made, #2464). The one exception: an edited feature that
-/// took part in every body (`*`) and is left at All keeps `*`. Nothing while the window has no
+/// took part in every body (`*`) or every body of a part (`*component:<id>`) and is left at All
+/// keeps that. Nothing while the window has no
 /// Target Bodies (New Body, or a window without them).
 pub(crate) fn put(d: &Dialog, params: &mut Value) {
     let Some(input) = input(d) else { return };
     let Some(map) = params.as_object_mut() else { return };
-    let every_body = input.items.is_empty() && d.auto_targets.every_body;
-    map.insert("participants".into(), if every_body { json!(["*"]) } else { json!([]) });
+    let kept = d.auto_targets.kept_scope.as_ref().filter(|_| input.items.is_empty());
+    map.insert("participants".into(), kept.map_or_else(|| json!([]), |scope| json!(scope)));
     if input.items.is_empty() {
         map.remove("targets");
         map.insert("all_bodies_touched".into(), json!(true));

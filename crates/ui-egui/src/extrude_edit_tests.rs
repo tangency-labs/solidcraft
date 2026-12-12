@@ -2136,6 +2136,41 @@ fn extrude_cut_sketched_on_a_body_face_cuts_every_body_it_meets() {
     }
 }
 
+/// A cut made at All from the top level on a part's face stores that part, not its bodies
+/// (T-6296). Editing it shows All in Target Bodies, and OK keeps the part: the part's other
+/// body stays cut and the top level's own body stays whole.
+#[test]
+fn editing_a_cut_scoped_to_a_part_shows_all_and_keeps_the_part() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner":[0,20,0],"length":10,"width":10,"height":10,"body_name":"R"})).unwrap();
+    let part = h.app.run("component.create", json!({"name":"A"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A1"})).unwrap();
+    h.app.run("solid.box", json!({"corner":[20,0,0],"length":10,"width":10,"height":10,"body_name":"A2"})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let sketch =
+        h.app.run("sketch.create", json!({"plane":{"face":[5,5,10]},"name":"Across","project_edges":false})).unwrap()["sketch"].as_u64().unwrap();
+    let plane = crate::open_meshing::session_world(&h.app.session).sketch(sketch).unwrap().plane;
+    let at = |x: f64, y: f64| {
+        use solidcraft_engine::geom::prelude::*;
+        let q = plane.to_local(cad_values::Vec3::new(x, y, 10.0));
+        json!([q.x, q.y])
+    };
+    h.app.run("sketch.rectangle.two_point", json!({"p0": at(2.0, 2.0), "p1": at(28.0, 28.0)})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch":"Across","operation":"cut","distance":-4,"all_bodies_touched":true,"name":"Depth"})).unwrap();
+    let stored = |h: &Harness| h.app.session.doc.find_feature("Depth").unwrap().participants.clone();
+    assert_eq!(stored(&h), solidcraft_engine::doc::part_scope_participants(part));
+    open(&mut h);
+    assert_eq!(target_bodies(&h), Some(vec![]), "a part scope is All in the box, no body names");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert_eq!(stored(&h), solidcraft_engine::doc::part_scope_participants(part), "OK keeps the part");
+    // 8 x 8 x 4 = 256 mm3 out of A1, 8 x 8 x 4 = 256 out of A2; R is left alone.
+    assert!((volume(&h, "A1") - 744.0).abs() < 1e-6, "A1 {}", volume(&h, "A1"));
+    assert!((volume(&h, "A2") - 744.0).abs() < 1e-6, "A2 {}", volume(&h, "A2"));
+    assert!((volume(&h, "R") - 1000.0).abs() < 1e-6, "R {}", volume(&h, "R"));
+}
+
 #[test]
 fn editing_extrude_cut_restores_targets_and_clearing_them_takes_every_body() {
     for participants in [vec![], vec!["Left"]] {

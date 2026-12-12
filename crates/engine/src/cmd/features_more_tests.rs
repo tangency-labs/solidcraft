@@ -289,15 +289,19 @@ fn a_sketch_on_a_turned_sub_components_face_cuts_and_joins_it_from_the_top_level
 }
 
 /// A Cut with no bodies named (the Extrude window's All, `all_bodies_touched`) from a sketch on a
-/// part's face cuts every body of that part it meets and never another part's
-/// ([T-6296](https://tickets.solidcraft.io/t/6296)). Part A holds A1 (x 0..10) and A2 (x 20..30),
-/// part B holds B1 (x 40..50), all 10 mm cubes. A 46 x 6 rectangle on A1's top face, cut 4 mm
-/// down, takes 8 x 6 x 4 = 192 mm3 from A1 and 10 x 6 x 4 = 240 from A2, with part A active or
-/// the top level; B1 keeps its 1000 mm3 though the cut runs through it.
+/// part's face cuts every body of that part it meets and nothing else
+/// ([T-6296](https://tickets.solidcraft.io/t/6296)). The top level owns R (x 0..10, y 20..30),
+/// part A holds A1 (x 0..10) and A2 (x 20..30), part B holds B1 (x 40..50), all 10 mm cubes. A
+/// rectangle from (2, 2) to (48, 28) on A1's top face, cut 4 mm down, meets every one of them:
+/// 8 x 8 x 4 = 256 mm3 of A1, 10 x 8 x 4 = 320 of A2. R and B1 keep their 1000 mm3, whether part
+/// A or the top level is active. From the top level the cut stores the part, not its bodies: A3
+/// (x 12..18, 6 x 10 x 10 = 600 mm3), added to part A and moved before the cut, loses
+/// 6 x 8 x 4 = 192 too.
 #[test]
 fn a_cut_at_all_from_a_parts_face_cuts_that_part_and_no_other() {
     for top_level in [false, true] {
         let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner":[0,20,0],"length":10,"width":10,"height":10,"body_name":"R"}));
         let a = run(&mut s, "component.create", json!({"name":"A"}));
         run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A1"}));
         run(&mut s, "solid.box", json!({"corner":[20,0,0],"length":10,"width":10,"height":10,"body_name":"A2"}));
@@ -307,14 +311,27 @@ fn a_cut_at_all_from_a_parts_face_cuts_that_part_and_no_other() {
         run(&mut s, "component.activate", json!({"component": if top_level { json!(0) } else { a["component"].clone() }}));
         sketch_on_face(&mut s, cad_values::Vec3::new(5.0, 5.0, 10.0), |s, _, plane| {
             let p0 = plane.to_local(cad_values::Vec3::new(2.0, 2.0, 10.0));
-            let p1 = plane.to_local(cad_values::Vec3::new(48.0, 8.0, 10.0));
+            let p1 = plane.to_local(cad_values::Vec3::new(48.0, 28.0, 10.0));
             run(s, "sketch.rectangle.two_point", json!({"p0": [p0.x, p0.y], "p1": [p1.x, p1.y]}));
         });
-        run(&mut s, "solid.extrude", json!({"distance": -4, "operation": "cut", "all_bodies_touched": true}));
-        for (name, want) in [("A1", 808.0), ("A2", 760.0), ("B1", 1000.0)] {
-            let got = body_volume(&s, name);
-            assert!((got - want).abs() < 1e-6, "top level {top_level}: {name} is {got} mm3, not {want}");
+        let cut = run(&mut s, "solid.extrude", json!({"distance": -4, "operation": "cut", "all_bodies_touched": true, "name": "Cut"}));
+        let volumes = |s: &Session, case: &str, want: &[(&str, f64)]| {
+            for (name, want) in want {
+                let got = body_volume(s, name);
+                assert!((got - want).abs() < 1e-6, "top level {top_level}, {case}: {name} is {got} mm3, not {want}");
+            }
+        };
+        volumes(&s, "cut", &[("R", 1000.0), ("A1", 744.0), ("A2", 680.0), ("B1", 1000.0)]);
+        if !top_level {
+            continue;
         }
+        let stored = s.doc.feature(cut["feature"].as_u64().unwrap()).unwrap();
+        assert_eq!(stored.part_scope(), a["component"].as_u64(), "the part, not today's bodies: {:?}", stored.participants);
+        run(&mut s, "component.activate", json!({"component": a["component"]}));
+        let added = run(&mut s, "solid.box", json!({"corner":[12,0,0],"length":6,"width":10,"height":10,"body_name":"A3"}));
+        let at = s.doc.features.iter().position(|f| f.name == "Cut").unwrap();
+        run(&mut s, "timeline.reorder", json!({"feature": added["feature"], "position": at}));
+        volumes(&s, "A3 added before the cut", &[("R", 1000.0), ("A1", 744.0), ("A2", 680.0), ("A3", 408.0), ("B1", 1000.0)]);
     }
 }
 
