@@ -6632,6 +6632,29 @@ fn extend_two_collinear_lines_are_refused_as_collinear() {
     assert!(e.contains("collinear"), "{e}");
 }
 
+/// Refs #6604: a closed sketch can mirror about the origin Y axis.
+#[test]
+fn mirror_closed_rectangle_about_origin_y_preserves_both_profiles() {
+    let mut s = new_sketch();
+    let rectangle = run(&mut s, "sketch.line", json!({"points": [[5, 0], [10, 0], [10, 10], [5, 10]], "closed": true}));
+    let curves = ids(&rectangle["curves"]);
+    let mirrored = run(&mut s, "sketch.mirror", json!({"entities": curves, "line": {"axis": "Y"}}));
+    assert_eq!(ids(&mirrored["curves"]).len(), 4);
+    // Reflection preserves each 5 mm by 10 mm rectangle's area. The two
+    // profiles must remain separate on opposite sides of the origin axis.
+    let areas = profiles(&s);
+    assert_eq!(areas.len(), 2, "{areas:?}");
+    assert!(areas.iter().all(|area| close(*area, 50.0)), "{areas:?}");
+    let sk = sketch(&s);
+    for id in ids(&mirrored["curves"]) {
+        for end in ["start", "end"] {
+            let point = sk.point(sk.resolve_point(&format!("{id}.{end}")).unwrap()).unwrap();
+            assert!(close(point.x, -5.0) || close(point.x, -10.0), "{point:?}");
+            assert!(close(point.y, 0.0) || close(point.y, 10.0), "{point:?}");
+        }
+    }
+}
+
 #[test]
 fn mirror_origin_axes_keep_symmetry_and_fully_constrained_sources_driving_copies() {
     for axis in ["x", "y"] {
@@ -9800,28 +9823,5 @@ fn bench_offset_leaves_out_corner_tests() {
     for (name, sk, picks, id, use_chain) in scenarios {
         let (_, before, after) = measure(sk, picks, id, use_chain);
         println!("| {name} | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
-    }
-}
-
-/// Refs #6604: a closed sketch can mirror about the origin Y axis.
-#[test]
-fn mirror_closed_rectangle_about_origin_y_preserves_both_profiles() {
-    let mut s = new_sketch();
-    let rectangle = run(&mut s, "sketch.line", json!({"points": [[5, 0], [10, 0], [10, 10], [5, 10]], "closed": true}));
-    let curves = ids(&rectangle["curves"]);
-    let mirrored = run(&mut s, "sketch.mirror", json!({"entities": curves, "line": {"axis": "Y"}}));
-    assert_eq!(ids(&mirrored["curves"]).len(), 4);
-    // Reflection preserves each 5 mm by 10 mm rectangle's area. The two
-    // profiles must remain separate on opposite sides of the origin axis.
-    let areas = profiles(&s);
-    assert_eq!(areas.len(), 2, "{areas:?}");
-    assert!(areas.iter().all(|area| close(*area, 50.0)), "{areas:?}");
-    let sk = sketch(&s);
-    for id in ids(&mirrored["curves"]) {
-        for end in ["start", "end"] {
-            let point = sk.point(sk.resolve_point(&format!("{id}.{end}")).unwrap()).unwrap();
-            assert!(close(point.x, -5.0) || close(point.x, -10.0), "{point:?}");
-            assert!(close(point.y, 0.0) || close(point.y, 10.0), "{point:?}");
-        }
     }
 }
