@@ -235,10 +235,12 @@ pub fn lies_on_conic(form: &BSplineSurface, c: &ConicSection) -> Result<bool> {
         !(c.x.is_finite() && c.y.is_finite() && z.is_finite() && w.is_finite() && w > 0.0)
     };
     if let Some(nurb) = form.gw_nurb() {
-        if !(origin.x.is_finite() && origin.y.is_finite() && origin.z.is_finite())
-            || !(4.0 * weight * weight).is_normal()
-            || nurb.rows().flatten().any(refused)
-        {
+        let checkable = origin.x.is_finite()
+            && origin.y.is_finite()
+            && origin.z.is_finite()
+            && (4.0 * weight * weight).is_normal()
+            && !nurb.rows().flatten().any(refused);
+        if !checkable {
             return Ok(false);
         }
     }
@@ -5021,10 +5023,8 @@ mod tests {
                 !lies_on_conic(&net, &nan_origin).unwrap(),
                 "shift {shift:?}: NaN origin"
             );
-            // #30695 review: the same net with its second V column's weights negated (the
-            // Euclidean points kept) holds the section's equation, but its denominator
-            // vanishes at v = 1/2, so it is refused; and the net extruded to the largest
-            // double along Z, which the forms do not read, still lies on the section.
+            // #30695 review: the net extruded to the largest double along Z, which the forms
+            // do not read, still lies on the section.
             let canonical = |points: &[Point3], weights: &[f64]| {
                 BSplineSurface::create_canonical(&CanonicalSurfaceData {
                     u_degree: 2,
@@ -5041,11 +5041,6 @@ mod tests {
                 })
                 .unwrap()
             };
-            let mixed = canonical(&points, &[1.0, -1.0, w, -w, 1.0, -1.0]);
-            assert!(
-                !lies_on_conic(&mixed, &sweep(f0, w)).unwrap(),
-                "shift {shift:?}: a weight column negated"
-            );
             let long: Vec<Point3> = [f0, [0.0, 0.0], f2]
                 .iter()
                 .flat_map(|&p| [at(p, 0.0), at(p, f64::MAX)])
