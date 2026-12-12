@@ -2322,7 +2322,7 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
         v.push(cmd(app, "browser.visibility", app.tr("ui.hide_all_sketches")).with(json!({ "folder": "sketches", "visible": false })));
         // The matching way back at the same scope, shown when a sketch is hidden (#31115).
         if sketches_hidden(app) {
-            v.push(cmd(app, "browser.visibility", app.tr("ui.show_all_sketches")).with(json!({ "folder": "sketches", "visible": true })));
+            v.push(cmd(app, "browser.visibility", tr!(app, "ui.show_all_sketches")).with(json!({ "folder": "sketches", "visible": true })));
         }
     }
     if let Some(item) = isolate_component_item(app, id, &bodies) {
