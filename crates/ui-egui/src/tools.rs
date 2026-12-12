@@ -2068,6 +2068,19 @@ fn held_pick(app: &SolveApp, sk: &solidcraft_engine::sketch::Sketch, plane: &cad
     }
 }
 
+/// Where the number of the pick at `at` goes: under the pick, as the Measure tool has it, else
+/// over it, else to its right or left: the first of them that is not `taken` and lies wholly in
+/// `view`. Nowhere when none is. A place is the size of the chip [`pick_number`] paints for one
+/// digit, which is all a constraint tool's picks need.
+///
+/// [`pick_number`]: crate::icons::markers::pick_number
+fn chip_spot(at: Pos2, view: egui::Rect, taken: &dyn Fn(egui::Rect) -> bool) -> Option<egui::Rect> {
+    [(0.0, 16.0), (0.0, -16.0), (20.0, 0.0), (-20.0, 0.0)]
+        .into_iter()
+        .map(|(dx, dy)| egui::Rect::from_center_size(at + egui::vec2(dx, dy), egui::vec2(16.0, 20.0)))
+        .find(|spot| view.contains_rect(*spot) && !taken(*spot))
+}
+
 /// Number the picks a constraint tool is holding, in the order they were made (#28169): the
 /// highlight says what is picked, the number says which pick it is. Each is the chip the Measure
 /// tool numbers its items with. Called after the constraint glyphs are painted, which would
@@ -2083,29 +2096,27 @@ pub(crate) fn number_picks(app: &SolveApp, t: &Tool, painter: &egui::Painter, pr
     let Some(sid) = app.session.active_sketch else { return };
     let st = crate::open_meshing::session_world(&app.session);
     let Some(ss) = st.sketch(sid) else { return };
-    // Under the pick, as the Measure tool has it, or above it when a constraint glyph is under it:
-    // a glyph sits to one side of its curve's middle, which is "under" for a curve drawn left to right.
-    let chip = |at: Pos2| {
-        let free = |c: Pos2| crate::sketch_tools::clear_of_glyphs(egui::Rect::from_center_size(c, egui::vec2(16.0, 20.0)));
-        let (under, over) = (at + egui::vec2(0.0, 16.0), at - egui::vec2(0.0, 16.0));
-        if free(under) || !free(over) { under } else { over }
+    let at = |id: &String| match held_pick(app, &ss.sketch, &ss.plane, proj, id)? {
+        HeldPick::Curve(ci) => proj.to_screen(ss.plane.to_world(crate::sketch_tools::curve_middle(&ss.sketch, ci)?)),
+        HeldPick::At(sp) => Some(sp),
+        // On the axis, a quarter of the view's height along it from its origin: clear of the
+        // origin point, which is a pick of its own.
+        HeldPick::Axis { origin, dir } => proj.to_screen(origin + dir * (app.cam.half_height() * 0.5)),
     };
-    let place = |id: &String| {
-        let at = match held_pick(app, &ss.sketch, &ss.plane, proj, id)? {
-            HeldPick::Curve(ci) => proj.to_screen(ss.plane.to_world(crate::sketch_tools::curve_middle(&ss.sketch, ci)?)),
-            HeldPick::At(sp) => Some(sp),
-            // On the axis, a quarter of the view's height along it from its origin: clear of the
-            // origin point, which is a pick of its own.
-            HeldPick::Axis { origin, dir } => proj.to_screen(origin + dir * (app.cam.half_height() * 0.5)),
-        };
-        at.map(chip).filter(|c| proj.rect.contains(*c))
-    };
-    // All of them or none: a pick the view has no place to number would leave a 2 on screen with
-    // no 1, which misreads worse than no numbers at all.
-    let Some(chips) = t.picks.iter().map(place).collect::<Option<Vec<_>>>() else { return };
+    // A number keeps off the constraint glyphs (a glyph sits to one side of its curve's middle,
+    // which is "under" for a curve drawn left to right) and off the numbers before it (two
+    // crossing lines have one middle, and two picks may be closer than a number is tall).
+    let mut chips: Vec<egui::Rect> = Vec::new();
+    for id in &t.picks {
+        let taken = |spot: egui::Rect| !crate::sketch_tools::clear_of_glyphs(spot) || chips.iter().any(|chip| chip.intersects(spot));
+        // All of them or none: a pick the view has no place to number would leave a 2 on screen
+        // with no 1, which misreads worse than no numbers at all.
+        let Some(spot) = at(id).and_then(|pick| chip_spot(pick, proj.rect, &taken)) else { return };
+        chips.push(spot);
+    }
     let tk = solidcraft_theme::Tokens::get();
-    for (n, centre) in (1..).zip(chips) {
-        let rect = crate::icons::markers::pick_number(painter, &tk, centre, &n.to_string());
+    for (n, spot) in (1..).zip(chips) {
+        let rect = crate::icons::markers::pick_number(painter, &tk, spot.center(), &n.to_string());
         crate::scenario::publish_rect(&format!("viewport:constraint_pick:{n}"), rect);
     }
 }

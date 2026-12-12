@@ -781,3 +781,43 @@ fn a_picks_number_keeps_off_the_glyph_its_curve_carries() {
         assert!(crate::sketch_tools::clear_of_glyphs(r), "{line}'s number at {r:?} covers a constraint glyph");
     }
 }
+
+/// #28169: a pick's number goes under the pick, else over it, else beside it, taking the first
+/// place that is free and wholly in view, and nowhere when none is: a number half out of view or
+/// on top of a glyph misreads.
+#[test]
+fn a_picks_number_takes_the_first_free_place_around_the_pick_or_none() {
+    let view = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 200.0));
+    // Where the number's middle is from the pick: [right, down].
+    let spot = |x: f32, y: f32, taken: &dyn Fn(egui::Rect) -> bool| {
+        super::chip_spot(egui::pos2(x, y), view, taken).map(|r| [r.center().x - x, r.center().y - y])
+    };
+    let (under, over, right, left) = ([0.0, 16.0], [0.0, -16.0], [20.0, 0.0], [-20.0, 0.0]);
+    assert_eq!(spot(100.0, 100.0, &|_| false), Some(under));
+    assert_eq!(spot(100.0, 100.0, &|r| r.center().y > 100.0), Some(over), "under is taken");
+    assert_eq!(spot(100.0, 100.0, &|r| r.center().y != 100.0), Some(right), "under and over are taken");
+    assert_eq!(spot(100.0, 100.0, &|r| r.center().x >= 100.0), Some(left), "only the left is free");
+    assert_eq!(spot(100.0, 100.0, &|_| true), None, "every place is taken");
+    assert_eq!(spot(100.0, 182.0, &|_| false), Some(over), "under has its middle in view, but runs out of the bottom edge");
+    assert_eq!(spot(199.0, 100.0, &|_| false), Some(left), "only the left is wholly in view");
+}
+
+/// #28169: two picked curves with one middle (crossing lines) keep both numbers readable.
+#[test]
+fn the_numbers_of_two_picks_with_one_middle_do_not_cover_each_other() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-20,-10],[20,10]],"ids":["rising"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-20,10],[20,-10]],"ids":["falling"]})).unwrap();
+    h.settle();
+    h.app.start("sketch.constraint.symmetry");
+    for xy in [[-10.0, -5.0], [-10.0, 5.0]] {
+        let at = h.call("ui.at", json!({ "sketch": xy }))["result"].clone();
+        h.step(&json!({ "click": at })).unwrap();
+    }
+    h.frames(2);
+    assert_eq!(held_picks(&h), 2, "both lines are held as picks");
+    let [one, two] =
+        [1, 2].map(|n| crate::scenario::rect_of(&format!("viewport:constraint_pick:{n}")).unwrap_or_else(|| panic!("pick {n} is numbered")));
+    assert!(!one.intersects(two), "1 at {one:?} and 2 at {two:?} cover each other");
+}
