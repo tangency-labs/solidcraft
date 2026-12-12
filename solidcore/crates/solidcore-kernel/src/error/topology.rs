@@ -83,6 +83,7 @@
 //! | [`TopologyFailure::JoinedVertexReaches`] | `SM_ERR` (not upstream, #15718) |
 //! | [`TopologyFailure::LaminaEdgeIsStrut`] | `SM_ERR` |
 //! | [`TopologyFailure::LaminaNeighbourBound`] | `SM_ERR` |
+//! | [`TopologyFailure::LoopCollapsesToSeam`] | `SM_ERR_INVALID_INPUT` |
 //! | [`TopologyFailure::LoopEdgeNotLamina`] | `SM_ERR` |
 //! | [`TopologyFailure::LoopIndexOutOfRange`] | `SM_ERR_INVALID_INPUT` |
 //! | [`TopologyFailure::LoopIsOuter`] | `SM_ERR` |
@@ -524,6 +525,9 @@ pub enum TopologyFailure {
     /// face's surface, so the face cannot be stretched to the mating surface there.
     /// [`ErrorKind::InvalidInput`].
     LaminaNeighbourBound,
+    /// Dropping non-singular short boundary curves left every surviving curve in a loop paired
+    /// along coincident seams, enclosing no area. [`ErrorKind::InvalidInput`].
+    LoopCollapsesToSeam,
     /// An edge of the inner loop the caller asked to delete is shared with another face (it is not
     /// a lamina edge), so the loop cannot be deleted alone. Its argument, so of kind
     /// [`ErrorKind::InvalidInput`].
@@ -1314,6 +1318,7 @@ impl TopologyFailure {
             | Self::EdgeUseNotInLoop
             | Self::EdgeuseWithoutEdge
             | Self::InvalidValue(_)
+            | Self::LoopCollapsesToSeam
             | Self::LoopIndexOutOfRange { .. }
             | Self::NearSingularTrialInvalid
             | Self::NewPrimaryNotOnEdge
@@ -1460,6 +1465,7 @@ impl TopologyFailure {
             | Self::InfiniteRegionNotFirst
             | Self::InvalidValue(_)
             | Self::LaminaNeighbourBound
+            | Self::LoopCollapsesToSeam
             | Self::LoopEdgeNotLamina
             | Self::LoopIndexOutOfRange { .. }
             | Self::LoopIsOuter
@@ -1739,6 +1745,7 @@ impl core::fmt::Display for TopologyFailure {
             Self::LaminaNeighbourBound => {
                 f.write_str("a neighbour of the lamina edge is neither lamina nor a seam")
             }
+            Self::LoopCollapsesToSeam => f.write_str("loop collapses to seam edges"),
             Self::LoopEdgeNotLamina => f.write_str("an edge of the loop is not a lamina edge"),
             Self::LoopIndexOutOfRange { index, loops } => {
                 write!(f, "loop index {index} is past the last of {loops} loops")
@@ -3084,6 +3091,11 @@ mod tests {
                 TopologyFailure::SurfaceDiscontinuous,
                 SM_ERR,
                 K::Unsupported,
+            ),
+            (
+                TopologyFailure::LoopCollapsesToSeam,
+                SM_ERR_INVALID_INPUT,
+                K::InvalidInput,
             ),
             (
                 TopologyFailure::LoopIndexOutOfRange { index: 2, loops: 2 },

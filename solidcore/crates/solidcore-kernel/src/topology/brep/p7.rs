@@ -1729,10 +1729,7 @@ fn make_face_with_curves_transfer_impl(
                 }
             }
             if all_paired {
-                return Err(SolidError::invalid_input(
-                    OP,
-                    "loop collapses to seam edges",
-                ));
+                return Err(Failure::new(OP, TopologyFailure::LoopCollapsesToSeam).into_error());
             }
         }
         scan_total += n;
@@ -3156,9 +3153,14 @@ pub fn merge_self_intersection_curves(
     Ok(new_edges)
 }
 
-/// Whether two boundary curves trace the same 3D path (in the same or opposite direction)
-/// within `tol` at their endpoints and quarter-point samples.
+/// Whether two boundary curves trace the same 3D path over their whole intervals within
+/// the edge-sharing deviation criterion (`tol * 1e-3`, matching `find_coincident_edge`),
+/// proved by [`Curve::proved_together`].
 fn curves_coincide_within_tol(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<bool> {
+    let dev_tol = tol * 1.0e-3;
+    if !dev_tol.is_finite() || dev_tol <= 0.0 {
+        return Ok(false);
+    }
     let ia = a.natural_interval();
     let ib = b.natural_interval();
     let a0 = a.evaluate_point(k, ia.evaluate(0.0))?;
@@ -3170,17 +3172,7 @@ fn curves_coincide_within_tol(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Res
     if !forward && !reversed {
         return Ok(false);
     }
-    let check = |rev: bool| -> Result<bool> {
-        for f in [0.25, 0.5, 0.75] {
-            let pa = a.evaluate_point(k, ia.evaluate(f))?;
-            let pb = b.evaluate_point(k, ib.evaluate(if rev { 1.0 - f } else { f }))?;
-            if pa.distance(pb) > tol {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    };
-    Ok((forward && check(false)?) || (reversed && check(true)?))
+    a.proved_together(k, &ia, b, &ib, dev_tol, &[])
 }
 
 #[cfg(test)]
@@ -4650,15 +4642,98 @@ mod tests {
             None,
             &face_ref,
             &mut env,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.topology_failure(),
+            Some(&TopologyFailure::LoopCollapsesToSeam)
         );
-        assert!(
-            matches!(err, Err(SolidError::InvalidInput { .. })),
-            "expected InvalidInput for seam-collapsed sub-tolerance cylinder, got {err:?}"
+        assert_eq!(
+            err.upstream_status(),
+            Some(crate::error::SM_ERR_INVALID_INPUT)
         );
+        assert_eq!(err.kind(), crate::error::ErrorKind::InvalidInput);
+        assert_eq!(err.operation(), OP);
         assert!(
             b.edge_list().is_empty() && b.face_list().is_empty(),
             "rejected face must not leave partial wire topology in the B-rep"
         );
+
+        // Two degree-1 splines matching at endpoints and at x = 2, 4, 6 (t = 0.25, 0.5, 0.75)
+        // but diverging by 1.0 at odd x, joined by short connectors (< zone_tol): whole-curve
+        // coincidence must reject pairing them so this valid planar face is accepted.
+        {
+            use crate::nurbs::b_spline_curve::BSplineCurveForm;
+            use crate::primitive::api_curves::{
+                create_canonical_curve, create_line_segment, CanonicalCurveParams,
+            };
+            let knots: Vec<f64> = (0..=8).map(f64::from).collect();
+            let mults = [2, 1, 1, 1, 1, 1, 1, 1, 2];
+            let lower_pts: Vec<Point3> = (0..=8)
+                .map(|i| Point3::new(f64::from(i), 0.0, 0.0))
+                .collect();
+            let upper_pts: Vec<Point3> = (0..=8)
+                .rev()
+                .map(|i| Point3::new(f64::from(i), if i % 2 == 0 { 4e-6 } else { 1.0 }, 0.0))
+                .collect();
+            let lower = Curve::from(
+                create_canonical_curve(&CanonicalCurveParams {
+                    points: &lower_pts,
+                    knots: &knots,
+                    knot_multiplicities: &mults,
+                    weights: None,
+                    degree: 1,
+                    form: BSplineCurveForm::PolylineForm,
+                })
+                .unwrap(),
+            );
+            let right = Curve::from(
+                create_line_segment(Point3::new(8.0, 0.0, 0.0), Point3::new(8.0, 4e-6, 0.0))
+                    .unwrap(),
+            );
+            let upper = Curve::from(
+                create_canonical_curve(&CanonicalCurveParams {
+                    points: &upper_pts,
+                    knots: &knots,
+                    knot_multiplicities: &mults,
+                    weights: None,
+                    degree: 1,
+                    form: BSplineCurveForm::PolylineForm,
+                })
+                .unwrap(),
+            );
+            let left = Curve::from(
+                create_line_segment(Point3::new(0.0, 4e-6, 0.0), Point3::new(0.0, 0.0, 0.0))
+                    .unwrap(),
+            );
+            let saw_plane = Surface::from(Plane::create_canonical(&frame).unwrap());
+            let saw_dom = Extent2d::from_bounds(-1.0, -1.0, 9.0, 2.0);
+            let saw_input = FaceCurvesInput {
+                curves_3d: Some(vec![Some(lower), Some(right), Some(upper), Some(left)]),
+                orientations: vec![OrientType::Same; 4],
+                loops: vec![4],
+                ..Default::default()
+            };
+            let mut b_saw = Brep::new_with_infinite_region().unwrap();
+            b_saw.set_editing_enabled(true);
+            let saw_region = b_saw.infinite_region();
+            let saw_ok = make_face_with_curves(
+                &mut k,
+                &mut b_saw,
+                saw_region,
+                saw_input,
+                saw_plane,
+                &saw_dom,
+                OrientType::Same,
+                None,
+                &face_ref,
+                &mut env,
+            );
+            assert!(
+                saw_ok.is_ok(),
+                "valid sawtooth face with short end connectors must not be rejected: {saw_ok:?}"
+            );
+        }
 
         // By contrast, a full sphere drops its two truly singular poles (is_degenerate == true)
         // and keeps its self-paired seam edge; it must still succeed.
