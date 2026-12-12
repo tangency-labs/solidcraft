@@ -6307,7 +6307,8 @@ fn name_family(name: &str) -> &str {
 /// numbered suffix it has now. A pair is kept when each body is the other's best match on face
 /// names that only one body has on each side, and both bodies' names are the same but for such
 /// a suffix: two unrelated designs number their features alike, so their faces alone prove
-/// nothing. Nothing is paired where either side has no face names.
+/// nothing. For the same reason a pair yields to an exact name still carried by an unpaired body
+/// on the other side. Nothing is paired where either side has no face names.
 fn same_bodies_by_faces(old_faces: &[Vec<String>], new_faces: &[Vec<String>], old_source: &[String], new_names: &[String]) -> Vec<Option<usize>> {
     use std::collections::{HashMap, HashSet};
     if old_faces.len() != old_source.len() || new_faces.len() != new_names.len() || old_faces.is_empty() || new_faces.is_empty() {
@@ -6341,7 +6342,7 @@ fn same_bodies_by_faces(old_faces: &[Vec<String>], new_faces: &[Vec<String>], ol
         if leaders.next().is_some() { None } else { first }
     }
     let (old_owner, new_owner) = (owners(old_faces), owners(new_faces));
-    new_faces
+    let mut pairs: Vec<Option<usize>> = new_faces
         .iter()
         .enumerate()
         .map(|(j, names)| {
@@ -6350,7 +6351,30 @@ fn same_bodies_by_faces(old_faces: &[Vec<String>], new_faces: &[Vec<String>], ol
             let family = name_family(&new_names[j]);
             (back == Some(j) && !family.is_empty() && family == name_family(&old_source[k])).then_some(k)
         })
-        .collect()
+        .collect();
+    // A name that a body left unpaired still carries on the other side is the better witness:
+    // the old body's exact name on a new body the faces don't pair (a body added in place of
+    // it, or another design whose features happen to be numbered alike), or the new body's
+    // exact name on an unpaired old body. Such a pair is left to the names. Dropping a pair can
+    // leave another name unpaired, so this runs until nothing changes.
+    loop {
+        let paired_old: HashSet<usize> = pairs.iter().flatten().copied().collect();
+        let unpaired_new: HashSet<&str> = new_names.iter().zip(&pairs).filter(|(_, p)| p.is_none()).map(|(n, _)| n.as_str()).collect();
+        let unpaired_old: HashSet<&str> =
+            old_source.iter().enumerate().filter(|(k, _)| !paired_old.contains(k)).map(|(_, n)| n.as_str()).collect();
+        let mut dropped = false;
+        for (j, pair) in pairs.iter_mut().enumerate() {
+            if let Some(k) = *pair
+                && (unpaired_new.contains(old_source[k].as_str()) || unpaired_old.contains(new_names[j].as_str()))
+            {
+                *pair = None;
+                dropped = true;
+            }
+        }
+        if !dropped {
+            return pairs;
+        }
+    }
 }
 
 /// Match each body of a linked design (for both changed and unchanged body counts) to its prior
