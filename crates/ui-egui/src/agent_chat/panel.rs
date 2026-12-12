@@ -3284,8 +3284,8 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
                     chat.actions.push(PanelAction::OpenSettings);
                 }
             });
-        } else if view.show_intro {
-            new_chat_intro(ui, room, chat);
+        } else {
+            new_chat_intro(ui, room, view.show_intro, chat);
         }
     }
     if let Some((n, text)) = edit_done {
@@ -3334,28 +3334,34 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
 /// again, so they never show in the wrong place. Taller than the room, the conversation keeps its
 /// bottom in view, so the hint stays just above the message box and the start scrolls up.
 #[cfg(not(target_arch = "wasm32"))]
-fn new_chat_intro(ui: &mut egui::Ui, room: f32, chat: &mut AgentChat) {
+fn new_chat_intro(ui: &mut egui::Ui, room: f32, show_intro: bool, chat: &mut AgentChat) {
     let t = Tokens::get();
     let id = ui.scope_id().with("sc_agent_chat_intro_height");
     let known = ui.data(|data| data.get_temp::<f32>(id));
     ui.add_space(known.map_or(0.0, |height| (room - height).max(0.0)));
     let intro = ui_kit::assistant_prose(ui, |ui| {
         ui.vertical(|ui| {
-            ui.label(RichText::new(tr!("ui.agent_chat_intro_short")).color(t.text_dim));
+            if show_intro {
+                ui.label(RichText::new(tr!("ui.agent_chat_intro_short")).color(t.text_dim));
+            }
             ui.label(RichText::new(tr!("ui.agent_chat_privacy")).color(t.text_dim).size(t.font_small));
-            ui.horizontal_wrapped(|ui| {
-                ui.label(tr!("ui.agent_chat_hint"));
-                let dismiss = ui_kit::button(ui, tr!("ui.agent_chat_intro_dismiss"), ui_kit::Button::Small);
-                solidcraft_ui_registry::publish_handle("agent_chat:intro_dismiss", dismiss.rect.center());
-                if dismiss.clicked() {
-                    chat.actions.push(PanelAction::DismissIntro);
-                }
-            });
+            if show_intro {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr!("ui.agent_chat_hint"));
+                    let dismiss = ui_kit::button(ui, tr!("ui.agent_chat_intro_dismiss"), ui_kit::Button::Small);
+                    solidcraft_ui_registry::publish_handle("agent_chat:intro_dismiss", dismiss.rect.center());
+                    if dismiss.clicked() {
+                        chat.actions.push(PanelAction::DismissIntro);
+                    }
+                });
+            }
         })
         .response
         .rect
     });
-    solidcraft_ui_registry::publish_rect("agent_chat:intro", intro);
+    if show_intro {
+        solidcraft_ui_registry::publish_rect("agent_chat:intro", intro);
+    }
     if known.is_none_or(|height| (height - intro.height()).abs() > 0.5) {
         ui.data_mut(|data| data.insert_temp(id, intro.height()));
         ui.ctx().request_discard("Assistant intro measured");
@@ -4755,6 +4761,11 @@ mod tests {
         assert!(solidcraft_ui_registry::rect_of("agent_chat:intro").is_none(), "intro hidden after dismiss");
         assert!(!after_texts.iter().any(|text| text == tr!("ui.agent_chat_intro_short")));
         assert!(!after_texts.iter().any(|text| text == tr!("ui.agent_chat_hint")));
+        assert!(!after_texts.iter().any(|text| text == tr!("ui.agent_chat_intro_dismiss")));
+        assert!(
+            after_texts.iter().any(|text| text == tr!("ui.agent_chat_privacy")),
+            "privacy line stays visible after dismissing intro: {after_texts:?}"
+        );
 
         let restored: crate::prefs::Prefs = serde_json::from_value(serde_json::to_value(&app.preferences).unwrap()).unwrap();
         assert!(!restored.agent_chat_show_intro, "preference round-trips through JSON");
@@ -4763,6 +4774,8 @@ mod tests {
         app.preferences.agent_chat_show_intro = true;
         let restored_texts = draw(&mut app, Vec::new());
         assert!(restored_texts.iter().any(|text| text == tr!("ui.agent_chat_intro_short")));
+        assert!(restored_texts.iter().any(|text| text == tr!("ui.agent_chat_privacy")));
+        assert!(restored_texts.iter().any(|text| text == tr!("ui.agent_chat_hint")));
         assert!(solidcraft_ui_registry::rect_of("agent_chat:intro").is_some());
     }
 
