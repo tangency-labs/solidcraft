@@ -210,7 +210,7 @@ pub fn hermite_knots(s: &[f64]) -> (Vec<f64>, Vec<usize>) {
 /// curves are C1 ([`c1_at`]), and their row at the station is the one a third knot would
 /// insert, so the curves are the same with one row fewer ([`without_double`]).
 #[must_use]
-pub fn hermite_knots_held(s: &[f64], double: &[bool]) -> (Vec<f64>, Vec<usize>) {
+pub(crate) fn hermite_knots_held(s: &[f64], double: &[bool]) -> (Vec<f64>, Vec<usize>) {
     let (knots, mut mult) = hermite_knots(s);
     let last = s.len().saturating_sub(1);
     for (j, m) in mult.iter_mut().enumerate() {
@@ -225,8 +225,9 @@ pub fn hermite_knots_held(s: &[f64], double: &[bool]) -> (Vec<f64>, Vec<usize>) 
 /// [`hermite_points_sided`] lays them out) without the row of each inner station `double`
 /// marks: the control points of the same curves on [`hermite_knots_held`].
 #[must_use]
-pub fn without_double<T: Copy>(cps: &[T], width: usize, double: &[bool]) -> Vec<T> {
-    let last = double.len().saturating_sub(1);
+pub(crate) fn without_double<T: Copy>(cps: &[T], width: usize, double: &[bool]) -> Vec<T> {
+    // (the last station's row is the last row)
+    let last = (cps.len() / width.max(1)).saturating_sub(1) / 3;
     cps.chunks(width.max(1))
         .enumerate()
         .filter(|&(i, _)| {
@@ -249,7 +250,7 @@ pub fn without_double<T: Copy>(cps: &[T], width: usize, double: &[bool]) -> Vec<
 /// `h1 h2 / (3 (h1 + h2))` times the difference, past that unless the difference is itself
 /// rounding. Whatever is dropped, the net's bound measures it ([`super::recertify::stored_net_distance`]).
 #[must_use]
-pub fn c1_at(s: &[f64], j: usize, row: &dyn Fn(usize) -> Option<[f64; 4]>) -> bool {
+pub(crate) fn c1_at(s: &[f64], j: usize, row: &dyn Fn(usize) -> Option<[f64; 4]>) -> bool {
     let (Some(&s0), Some(&s1), Some(&s2)) = (
         j.checked_sub(1).and_then(|i| s.get(i)),
         s.get(j),
