@@ -1598,6 +1598,20 @@ fn round_seam(
     extend: bool,
     round: &dyn Fn(&kernel::Body, &[Vec3]) -> Result<kernel::Body>,
 ) -> Result<()> {
+    // Every seam of the sewn body is rounded: a surface's own joins would be rounded with the
+    // seams between the two (or refused, where smooth), so each surface is one face for now.
+    for x in [a, b] {
+        if let Some(m) = st.bodies.iter().find(|m| m.name == x.body.0)
+            && m.body.is_surface()
+            && m.body.face_count() > 1
+        {
+            return Err(DocError::Invalid(format!(
+                "not supported yet: Surface Fillet and Chamfer of a surface of more than one face (`{}` has {}): pick two surfaces of one face each",
+                x.body,
+                m.body.face_count()
+            )));
+        }
+    }
     let solid = |x: &FaceAt| st.bodies.iter().find(|m| m.name == x.body.0).is_some_and(|m| !m.body.is_surface());
     match (solid(a), solid(b)) {
         (true, true) => {

@@ -74,6 +74,10 @@ pub const MAX_PICKS: usize = 10_000;
 /// Why [`trim_by_dropped_curves`] refuses a curve the kernel's drop lands on no face.
 const CURVE_LANDS_NOWHERE: &str = "a curve drops onto no face of the body";
 
+/// Why [`trim_sheet`] refuses a point as near one region as another, as its
+/// [`Error::Unsupported`] carries it: a caller that words this refusal itself compares with it.
+pub const SHEET_PICK_ON_A_CUT: &str = "a point to keep is on the cut between regions";
+
 /// Why [`trim_by_dropped_curves`] refuses a point that picks no one region.
 const PICK_ON_A_CUT: &str =
     "a point to keep is as near one region as another (it lies on a cut line): pick inside the region to keep";
@@ -413,9 +417,7 @@ pub fn trim_sheet(body: &Body, sheet: &Body, points: &[[f64; 3]]) -> Result<Body
             .get(1)
             .is_some_and(|(_, second)| are_same_to_tol(*second, nearest, tolerance))
         {
-            return Err(Error::Unsupported(
-                "a point to keep is on the cut between regions",
-            ));
+            return Err(Error::Unsupported(SHEET_PICK_ON_A_CUT));
         }
         kept.push(r);
     }
