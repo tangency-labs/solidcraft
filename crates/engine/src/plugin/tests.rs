@@ -2596,6 +2596,18 @@ mod native {
     }
 
     #[test]
+    fn dialog_hook_import_context_preserves_values_and_file_facts() {
+        let file = dialog::FileFacts { name: "part.smp".into(), extension: "smp".into(), size: 6, format: "sample.convert".into(), generation: 1 };
+        for language in ["de", "en"] {
+            let _language = solidcraft_ui_text::scope(language);
+            let context = super::dialog_context(&json!({"mode":"parts"}), Some(&file));
+            assert_eq!(context["locale"], language);
+            assert_eq!(context["values"], json!({"mode":"parts"}));
+            assert_eq!(context["file"], serde_json::to_value(&file).unwrap());
+        }
+    }
+
+    #[test]
     fn dialog_hook_context_contains_ui_locale() {
         static EN: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("en", "English", "{}");
         static DE: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("de", "Deutsch", "{}");
@@ -2604,12 +2616,6 @@ mod native {
         for language in ["de", "en"] {
             let _language = solidcraft_ui_text::scope(language);
             // The guest checks the actual JSON string delivered across the WIT boundary.
-            let file =
-                dialog::FileFacts { name: "part.smp".into(), extension: "smp".into(), size: 6, format: "sample.convert".into(), generation: 1 };
-            let context = super::dialog_context(&json!({"mode":"parts"}), Some(&file));
-            assert_eq!(context["locale"], language);
-            assert_eq!(context["values"], json!({"mode":"parts"}));
-            assert_eq!(context["file"], serde_json::to_value(&file).unwrap());
             let expected = json!({"locale": language}).to_string();
             let mut code = format!("local.get 3 i32.const {} i32.ne if unreachable end\n", expected.len());
             for (offset, byte) in expected.bytes().enumerate() {
