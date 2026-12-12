@@ -8271,3 +8271,17 @@ fn evaluated_mesh_transfer_legacy_reply_is_byte_identical() {
     let reply = s.execute("model.mesh", &json!({"body":"Strip"})).unwrap();
     assert_eq!(serde_json::to_vec(&reply).unwrap(), serde_json::to_vec(&legacy).unwrap());
 }
+
+#[test]
+fn evaluated_mesh_transfer_count_only_precedes_page_bounds() {
+    let mut s = strip_of_unshared_triangles(12, 6);
+    let count = s.execute("model.mesh", &json!({"body":"Strip", "count_only":true})).unwrap();
+    // Counting ignores the page offset, including an offset outside the mesh.
+    assert_eq!(
+        s.execute("model.mesh", &json!({"body":"Strip", "count_only":true, "first":1000})).unwrap(),
+        count
+    );
+    // Counting still validates the tessellation inputs and body identity.
+    assert!(s.execute("model.mesh", &json!({"body":"Strip", "count_only":true, "tolerance":0})).is_err());
+    assert!(s.execute("model.mesh", &json!({"body":"Missing", "count_only":true})).is_err());
+}
