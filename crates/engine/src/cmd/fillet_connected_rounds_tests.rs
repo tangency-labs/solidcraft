@@ -1072,27 +1072,6 @@ fn edge_index_random_picks_give_the_same_points_body_and_errors() {
     assert!(taken > 20, "too few cases taken to compare their points: {taken}");
 }
 
-#[test]
-#[ignore = "bench: prints the bodies whose edges were listed before and after"]
-fn bench_fillet_edge_index_counts() {
-    let s = two_bodies();
-    let edges = midpoints(&s, "Block").len() as u64;
-    let scenarios: Vec<(&str, Vec<Value>)> = vec![
-        ("8 edges of one body", (0..8).map(|i| index("Block", i)).collect()),
-        ("every edge of one body", (0..edges).map(|i| index("Block", i)).collect()),
-        ("100 picks on one body", (0..100).map(|i| index("Block", i % edges)).collect()),
-        ("1000 picks on one body", (0..1000).map(|i| index("Block", i % edges)).collect()),
-        ("50 picks on each of two bodies", (0..100).map(|i| if i % 2 == 0 { index("Block", i % edges) } else { index("Rod", i % 2) }).collect()),
-    ];
-    println!("| Scenario | Before | After | Speedup |");
-    println!("|---|---|---|---|");
-    for (what, picks) in scenarios {
-        let (before, after, out) = same(&s, &fillet(picks), "solid.fillet");
-        assert!(out.is_ok(), "{what}: {out:?}");
-        println!("| {what}: bodies' edges listed | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
-    }
-}
-
 /// Concentric treads of radii 11 and 12.5, joined by the line x = 47/16.
 /// The opposite-side unit-round centres are (63/16,t) and (31/16,t),
 /// t = sqrt(32895)/16: their distance is exactly 2 and their rails coincide.
@@ -1329,5 +1308,26 @@ fn riser_rounds_on_planar_treads_consume_the_riser() {
         let delta = radius - w;
         let expected = (78.0 + h * delta) * 10.0;
         assert_consumed_riser(&mut s, "Step", radius, [12.0 + delta, 3.75, 5.0], 12.0, expected, 9);
+    }
+}
+
+#[test]
+#[ignore = "bench: prints the bodies whose edges were listed before and after"]
+fn bench_fillet_edge_index_counts() {
+    let s = two_bodies();
+    let edges = midpoints(&s, "Block").len() as u64;
+    let scenarios: Vec<(&str, Vec<Value>)> = vec![
+        ("8 edges of one body", (0..8).map(|i| index("Block", i)).collect()),
+        ("every edge of one body", (0..edges).map(|i| index("Block", i)).collect()),
+        ("100 picks on one body", (0..100).map(|i| index("Block", i % edges)).collect()),
+        ("1000 picks on one body", (0..1000).map(|i| index("Block", i % edges)).collect()),
+        ("50 picks on each of two bodies", (0..100).map(|i| if i % 2 == 0 { index("Block", i % edges) } else { index("Rod", i % 2) }).collect()),
+    ];
+    println!("| Scenario | Before | After | Speedup |");
+    println!("|---|---|---|---|");
+    for (what, picks) in scenarios {
+        let (before, after, out) = same(&s, &fillet(picks), "solid.fillet");
+        assert!(out.is_ok(), "{what}: {out:?}");
+        println!("| {what}: bodies' edges listed | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
     }
 }
