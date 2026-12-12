@@ -258,22 +258,26 @@ E = G (D + γ_K M), γ_K = K u / (1 − K u), u = 2⁻⁵³,
   the centre of its box (the round's own frame, below);
 - G = w_max / w_min of the net: a homogeneous error divided by the weight.
 
-The net, its rails and the seeds hold each inner station's knot three times, except at a station where
-the span ending there and the span starting there take one s-derivative to their rounding (the rows
-either side and the station's lie on one line in the ratio of the spans, within 16 u of the sum of their sizes):
-there the net is C1, the station's row is the one a third knot would insert, and they hold the knot
-twice without that row ([#30754](https://github.com/tangency-labs/solidcraft/issues/30754)). That is
-every station but those where a foot crosses a support's knot line and the leader's corners: the feet
-follow the leader's position, which is C1. The rails stay the net's boundary rows, as both leave out
-the same rows. The stored net's distance from the Hermite rows is taken with each such row put back by
-that knot insertion, compared with the span's own, and the insertion's rounding added: γ₆ of the
-rows' sizes on each homogeneous coordinate, moving the net by at most (|dx| + |X| |dw|) / (w_min − |dw|).
-
 E does not depend on where the round lies. At part scale (a round and knots of tens of millimetres)
 it is about 10⁻¹⁰, all but 10⁻¹⁴ of it the stations' term: exact to rounding. A transform scales the
 bound and adds the motion's rounding where the round now lies (six operations per homogeneous
 coordinate, on its coordinates there). Where plain
 intervals over-estimate, the remedy is a tighter enclosure [3, 4, 31], never a sampled check.
+
+The net, its rails and the seeds hold each inner station's knot three times, except at a station where
+the span ending there and the span starting there take one s-derivative to their rounding (the rows
+either side and the station's lie on one line in the ratio of the spans, within 16 u of the sum of their
+sizes, `blend::fillet_section::section::c1_spans`): there the net is C1, the station's row is the one a
+third knot would insert, and they hold the knot twice without that row. The feet follow the leader's
+position, which is C1, so a station keeps three only where a foot crosses a support's knot line, at the
+leader's corners, or where the two sides' rows differ by more than that rounding (2 of 235 inner
+stations on the rim of a cap on two lofted fit-point splines, rounded with radius 2). The rails
+stay the net's boundary rows, as both leave out the same rows. The stored net's distance from the
+Hermite rows is taken with each such row put back by that knot insertion and compared with the span's
+own (`recertify::stored_net_distance`); the insertion's rounding is added, there and where a recertified
+net is cut into pieces at its knots (`recertify::insertion_rounding`): γ₈ of twice the net's largest
+homogeneous coordinate and weight, moving the net by at most (√3 |dx| + |X| |dw|) / (w_min − |dw|). That
+term is on the stored coordinates, so it grows with them, like the motion's rounding above.
 
 **Certified again.** A round rebuilt from its record proves its net within ε anew
 (`blend::fillet_section::recertify`), as the Ball's sphere patch is checked to lie on its sphere.

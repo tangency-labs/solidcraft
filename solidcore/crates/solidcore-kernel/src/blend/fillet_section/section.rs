@@ -17,7 +17,9 @@
 //! the solver's stations by t is the stable `sort_by` with `<`'s order (they differ only
 //! for equal t). A certificate halves at most [`GN_HALVINGS_PER_SPAN`] spans per first
 //! span plus [`GN_HALVING_BUDGET`] and is refused past it (the fork stops only past 4096
-//! stations).
+//! stations). A traced round's net, rails, uv curves and seeds hold a station's knot twice
+//! where they are C1 there ([`c1_spans`], #30754); the fork's `sm_HermiteKnots` holds every
+//! inner one three times (the same surfaces to rounding).
 
 use super::certificate::{
     arc_rows, gn_certify_span_reusing, law_series, CertifiedLevel, GnLaw, GnVarying, NurbsCurve,
@@ -1032,8 +1034,9 @@ pub(crate) fn net_of_spans(
 
 /// The stations at which the spans' homogeneous rows (`W P` and `W`, each of the `ld` across)
 /// are all C1 to their rounding ([`c1_at`]), where [`net_of_spans`] holds the knot twice
-/// (#30754). A traced round's feet follow the centre line's position, which is C1, so this is
-/// every inner station but those on a face's knot line and the leader's corners.
+/// (#30754). A traced round's feet follow the centre line's position, which is C1, so a
+/// station fails it only on a face's knot line, at the leader's corners, or where its two
+/// sides' rows differ by more than that rounding.
 pub(crate) fn c1_spans(ss: &[f64], spans: &[(Vec<Vec3>, Vec<f64>)], ld: usize) -> Vec<bool> {
     // the joined rows' point `i` along s, `c` across: span `i / 3`'s row `i % 3`, the last
     // station's from the span ending there
