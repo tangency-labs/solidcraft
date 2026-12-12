@@ -231,6 +231,7 @@ fn seg_hits_rect(a: Pos2, b: Pos2, r: Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcraft_engine::geom::prelude::*;
 
     /// A horizontal 100-point line at the origin, one sketch unit per point, laid out with a
     /// 20 x 10 value box.
