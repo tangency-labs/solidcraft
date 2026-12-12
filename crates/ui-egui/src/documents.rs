@@ -1745,13 +1745,13 @@ pub(crate) fn design_opened(app: &mut SolveApp, path: &str) {
         view_open(app, kind, None, true);
         asked = Some(kind);
     }
-    // Entering the kind's workspace moves the design off a view other than Model only when the
-    // workspace follows the view.
-    let placed = app.preferences.workspace_follows_view && asked.is_some_and(|kind| kind != ViewKind::Model);
+    // Entering the kind's workspace moves the design off a view other than Model, whether the
+    // workspace follows the view or not (leaving Render shows Model in both).
+    let placed = asked.is_some_and(|kind| kind != ViewKind::Model);
     // A part, assembly or drawing file starts where its kind does, unless the open has already put
     // the design shown on a view other than Model the person asked for (`--view`, or a restored
-    // active view) and the workspace would follow it off that view. A Model view asked for, and a
-    // design opened behind another tab (which gets its mode only), still start.
+    // active view): entering the kind's workspace would move it off that view. A Model view asked
+    // for, and a design opened behind another tab (which gets its mode only), still start.
     if !placed {
         crate::file_kind_start::opened(app, path);
     }
@@ -8047,8 +8047,8 @@ mod tests {
     /// A part file starts on the MODEL tab in modelling (`file_kind_start`), but not over a view the
     /// person asked for: a `--view` start view, or a restored active view other than Model, stays
     /// shown and keeps the tab it found, with the workspace following the view. A Model view asked
-    /// for (restored or `--view model`) still starts the part (#30272 skipped every restore), and
-    /// so does any view when the workspace does not follow the view.
+    /// for (restored or `--view model`) still starts the part (#30272 skipped every restore). The
+    /// same holds when the workspace does not follow the view: leaving Render shows Model there too.
     #[test]
     fn a_files_kind_start_never_overrides_a_start_view_or_restored_views() {
         let open_with = |follows: bool, start_view: Option<&str>, remembered: Option<ViewKind>| {
@@ -8085,13 +8085,11 @@ mod tests {
         assert_ne!(tab, "MODEL", "the part's start did not run over the restored Render view");
         assert_eq!(open(None, Some(ViewKind::Model)), (ViewKind::Model, "MODEL".to_string()), "a restored Model view still starts the part");
         assert_eq!(open(Some("model"), None), (ViewKind::Model, "MODEL".to_string()), "--view model still starts the part");
-        // With the workspace not following the view, starting the part moves no view: it starts,
-        // and the restored Render view stays.
-        assert_eq!(
-            open_with(false, None, Some(ViewKind::Render)),
-            (ViewKind::Render, "MODEL".to_string()),
-            "follows-view off: the part starts and the Render view stays"
-        );
+        // With the workspace not following the view, entering modelling still leaves the Render
+        // view for Model, so the restored Render view keeps the part from starting there too.
+        let (kind, tab) = open_with(false, None, Some(ViewKind::Render));
+        assert_eq!(kind, ViewKind::Render, "follows-view off: the restored Render view stays");
+        assert_ne!(tab, "MODEL", "follows-view off: the part's start did not run over it");
     }
 
     /// An assembly file opened behind another tab gets Assemble mode, so its tab shows it when
