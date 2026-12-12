@@ -2405,6 +2405,33 @@ fn offset_curve_picks_on_a_moved_and_turned_part_are_read_where_it_is_shown() {
     }
 }
 
+/// Offset Curve in a sketch of the root, on a part placed twice: Part:1 moved 100 along X, Part:2
+/// where the part was made. The face and the edge picked on Part:2, named by its body (`Block
+/// (Part:2)`), give the curve 5 mm in from that placement's front top edge, across its 30 mm top.
+#[test]
+fn offset_curve_on_a_named_further_placement_is_made_on_that_placement() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0], "capture": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Mark"}));
+    let body = "Block (Part:2)";
+    run(&mut s, "surface.offset_curve", json!({"face": [15, 10, 10], "body": body, "from": {"edge": [15, 0, 10], "body": body}, "distance": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let wires = run(&mut s, "sketch.inspect", json!({"sketch": "Mark"}))["wires"].clone();
+    let mut ends: Vec<Vec3> = wires
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|w| [w["start"].clone(), w["end"].clone()])
+        .map(|e| Vec3::new(e[0].as_f64().unwrap(), e[1].as_f64().unwrap(), e[2].as_f64().unwrap()))
+        .collect();
+    ends.sort_by(|a, b| a.x.total_cmp(&b.x));
+    assert!(ends.len() == 2 && near(ends[0], Vec3::new(0.0, 5.0, 10.0)) && near(ends[1], Vec3::new(30.0, 5.0, 10.0)), "{ends:?}");
+}
+
 /// Fold, Jog and Unfold on a sheet in a part moved and turned, with the part, the root or another
 /// component active, the moves captured or not (#30845): the line and the fixed point picked where
 /// the sheet is shown give the sheet the shape the same picks give it in the part left where it
