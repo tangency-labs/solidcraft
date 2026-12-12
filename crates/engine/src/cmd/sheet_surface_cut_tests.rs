@@ -304,7 +304,8 @@ fn a_round_widening_through_the_sheet_in_an_inside_corner_of_a_cut_out_is_refuse
 }
 
 /// What a sheet can't keep is refused, and the sheet stays as it was: a blind drill point and a
-/// chamfered face edge (walls not square to the sheet), a notch through a bend from the edge.
+/// chamfered face edge (walls not square to the sheet), and a slanted cut through a bend from the
+/// edge.
 #[test]
 fn cuts_a_sheet_cannot_keep_are_refused_with_the_reason() {
     let refused = |cmd: &str, p: Value| {
@@ -319,7 +320,7 @@ fn cuts_a_sheet_cannot_keep_are_refused_with_the_reason() {
     assert!(e.contains("not square to the sheet"), "{e}");
     let e = refused("solid.chamfer", json!({"edges": [[50, 60, T]], "distance": 0.5}));
     assert!(e.contains("chamfers an edge of the sheet's outline across the thickness"), "{e}");
-    let e = refused("solid.box", json!({"corner": [45, -10, -10], "length": 10, "width": 15, "height": 50, "operation": "cut"}));
+    let e = refused("solid.cylinder", json!({"base": [-2, -2, -2], "axis": [1, 1, 1], "radius": 5, "height": 30, "operation": "cut"}));
     assert!(e.contains("reaches the edge of") && e.contains("across a bend"), "{e}");
 }
 
@@ -2318,5 +2319,72 @@ fn a_blind_hole_whose_floor_fills_its_rim_is_a_pocket_of_the_flat() {
             "{case}: pocket at {c:?}, flat's centre at {:?}",
             [mid(0), mid(1)]
         );
+    }
+}
+
+/// Cuts aligned with a panel across a bend that reach the sheet's outer edge (#21602, #24897):
+/// a box notch exiting the flange top edge, a partial face cut into a bend from its end face,
+/// and a circular hole across base, bend, and flange exiting the flange end edge all fold and
+/// unfold cleanly.
+#[test]
+fn cuts_reaching_sheet_edge_across_bend_succeed_and_refold() {
+    // 1. Box notch through plate, bend, and flange exiting the flange top edge.
+    {
+        let mut s = plate();
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 20}));
+        let v0 = exact_volume(&s);
+        run(&mut s, "solid.box", json!({"corner": [45, -10, -10], "length": 10, "width": 15, "height": 50, "operation": "cut"}));
+        let v1 = exact_volume(&s);
+        assert!(v1 < v0 && v1 > 0.5 * v0, "notch removed unexpected volume: {v1} vs {v0}");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "{m}");
+        assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+        run(&mut s, "sheet.unfold", json!({}));
+        run(&mut s, "sheet.refold", json!({}));
+        assert!((exact_volume(&s) - v1).abs() < 1e-4 * v1, "after refold: {} vs {v1}", exact_volume(&s));
+    }
+
+    // 2. Cut starting on a bend's planar end face and running along the bend (#21602).
+    {
+        let mut s = session();
+        rule(&mut s, "Steel", 2.5, 0.44, 2.5, 2.5);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Outline", "body_name": "Plate"}));
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 60, 0]], "height": 20}));
+        let v0 = exact_volume(&s);
+        let d = std::f64::consts::FRAC_1_SQRT_2;
+        run(&mut s, "solid.extrude", json!({"face": [0.0, 55.0 + 3.75 * d, -2.5 + 3.75 * d], "distance": "-4.5 mm", "operation": "cut"}));
+        let v1 = exact_volume(&s);
+        let removed_want = 4.5 * (PI / 4.0) * (5.0 * 5.0 - 2.5 * 2.5);
+        assert!(((v0 - v1) - removed_want).abs() < 1e-3, "removed {} vs {removed_want}", v0 - v1);
+        run(&mut s, "sheet.unfold", json!({}));
+        run(&mut s, "sheet.refold", json!({}));
+        assert!((exact_volume(&s) - v1).abs() < 1e-4 * v1, "after refold: {} vs {v1}", exact_volume(&s));
+    }
+
+    // 3. Circular cut through base, bend, and a short flange exiting the flange's end edge (#24897).
+    {
+        let mut s = session();
+        rule(&mut s, "Steel", 2.5, 0.44, 2.5, 2.5);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Outline", "body_name": "Plate"}));
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 60, 0]], "height": 10}));
+        let v0 = exact_volume(&s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 2.5, "name": "Hole"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [50, 57.5], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Hole", "profiles": [0], "operation": "cut", "direction": "symmetric", "distance": "100 mm"}));
+        let v1 = exact_volume(&s);
+        assert!(v1 < v0 && v1 > 0.5 * v0, "circle notch removed unexpected volume: {v1} vs {v0}");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "{m}");
+        assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+        run(&mut s, "sheet.unfold", json!({}));
+        run(&mut s, "sheet.refold", json!({}));
+        assert!((exact_volume(&s) - v1).abs() < 1e-4 * v1, "after refold: {} vs {v1}", exact_volume(&s));
     }
 }
