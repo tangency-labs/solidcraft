@@ -1275,7 +1275,8 @@ pub(crate) fn with_export_writer(app: &SolveApp, name: &str, params: &mut Value)
 
 /// Export to a file with extension `ext`, in `format` when the extension alone doesn't name it.
 fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
-    let body = crate::export_name::first_body(app);
+    let bodies = if ext == "step" { crate::context_menu::sel_bodies(app) } else { Vec::new() };
+    let body = bodies.first().cloned().or_else(|| crate::export_name::first_body(app));
     let name = format!("{}.{ext}", crate::export_name::offered(app, body.as_deref(), &app.session.doc.name));
     let format = format.map(str::to_string);
     // OpenUSD: the extension chosen picks binary (`.usd`, `.usdc`), text (`.usda`) or a package
@@ -1284,6 +1285,9 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
     app.pick_save(&name, exts, move |app, path| {
         let Some(path) = path else { return };
         let mut params = json!({"path": path});
+        if !bodies.is_empty() {
+            params["bodies"] = json!(bodies);
+        }
         if let Some(format) = &format {
             params["format"] = json!(format);
         }
@@ -4265,6 +4269,36 @@ mod header_report_tests {
         crate::keymap::press(&mut h.app, "Alt+Shift+F8", false);
         assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some("file.save_mesh"), "STL opens Save As Mesh");
         crate::dialogs::cancel(&mut h.app);
+    }
+
+    #[test]
+    fn file_menu_step_export_uses_selected_bodies() {
+        let mut h = crate::scenario::Harness::new();
+        for (name, x) in [("Base", 0), ("Spare", 10), ("Cap", 20)] {
+            h.app.run("solid.box", json!({"body_name":name,"length":2,"width":3,"height":4,"corner":[x,0,0],"operation":"new"})).unwrap();
+        }
+        h.app.preferences.cadmpeg_export = false;
+
+        for (selected, expected) in [(&[][..], &["Base", "Spare", "Cap"][..]), (&["Spare", "Cap"][..], &["Spare", "Cap"][..])] {
+            let items: Vec<_> = selected.iter().map(|name| json!({"type":"body","name":name})).collect();
+            h.app.run("select.set", json!({"items": items})).unwrap();
+            let path = h.dir.join(format!("export-{}.step", expected.len()));
+            let target = path.to_string_lossy().into_owned();
+            h.app.services.pick_save = Some(Box::new(move |_, extensions| {
+                assert_eq!(extensions, ["step"]);
+                Box::pin(std::future::ready(Some(target.clone())))
+            }));
+
+            run_file_row(&mut h.app, "file.export_step");
+            h.frames(3);
+            h.settle();
+
+            let step = std::fs::read_to_string(path).unwrap();
+            assert_eq!(step.matches("MANIFOLD_SOLID_BREP(").count(), expected.len());
+            for name in expected {
+                assert!(step.contains(&format!("MANIFOLD_SOLID_BREP('{name}',")), "missing {name} in STEP export");
+            }
+        }
     }
 
     /// File › Export MJCF… offers the usual `.xml` name and writes MuJoCo's format there, which a
