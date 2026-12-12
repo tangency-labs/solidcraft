@@ -3,14 +3,9 @@
 use super::CommandSpec;
 use crate::params::{bad, req_expr};
 use crate::schema::weld::{
-<<<<<<< HEAD
-    WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldExecutionClass, WeldExecutionClassParams, WeldSequence, WeldSequenceParams,
-    WeldSequenceStep, WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusParams, WeldStatuses, WeldSymbolPlaceParams,
-    WeldSymbolPlaced,
-=======
     WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldEditParams, WeldEdited, WeldExecutionClass, WeldExecutionClassParams,
-    WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusParams, WeldStatuses, WeldSymbolPlaceParams, WeldSymbolPlaced,
->>>>>>> upstream/main
+    WeldSequence, WeldSequenceParams, WeldSequenceStep, WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusParams,
+    WeldStatuses, WeldSymbolPlaceParams, WeldSymbolPlaced,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -286,7 +281,6 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     serde_json::to_value(WeldDeleted { deleted: record.id, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
-<<<<<<< HEAD
 /// The design's weld sequence (#24180 W55): set, cleared or read. Setting the order it already has
 /// changes nothing (no undo step).
 fn sequence(s: &mut Session, p: &Value) -> Result<Value> {
@@ -320,7 +314,7 @@ fn sequence(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|(w, step)| WeldSequenceStep { step, id: w.id, weld: w.name() })
         .collect();
     serde_json::to_value(WeldSequence { sequence, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
-=======
+}
 /// The manufacturing data fields [`edit`] sets or clears on several welds at once.
 const EDITABLE: &[&str] = &["process", "position", "quality", "wps", "filler", "tail_text", "ndt"];
 /// Edit the manufacturing data of several welds at once (#24180 W65): every weld or none, in one
@@ -378,7 +372,6 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     serde_json::to_value(WeldEdited { edited: params.ids, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
->>>>>>> upstream/main
 }
 /// The design's execution class to EN 1090-2 (#24180 W43): set, cleared or read. Setting the class
 /// it already has changes nothing (no undo step).
