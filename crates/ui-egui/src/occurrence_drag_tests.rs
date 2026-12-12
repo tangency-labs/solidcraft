@@ -695,6 +695,13 @@ fn align_on_the_mode_tab_puts_a_face_flush_on_another_parts_face() {
     let (from, to) = (Vec3::new(23.0, 4.0, 10.0), Vec3::new(1.0, -2.0, 10.0));
     for flip in [false, true] {
         let (mut h, _, free) = two_parts();
+        // Align sends a part across the To face's plane only along its normal, and Flip puts it
+        // back to back, which is where the cube already stands: lift it, so Align has a move to
+        // record (a move that changes nothing is no undo step).
+        if flip {
+            run(&mut h, "occurrence.move", json!({"occurrence": free, "translate": [0, 0, 5]}));
+            h.frames(2);
+        }
         let undo = h.app.session.undo.len();
         crate::test_support::click(&mut h, "button:occurrence.align");
         let d = h.app.dialog.as_mut().expect("Align opens");

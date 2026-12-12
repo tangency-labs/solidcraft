@@ -100,22 +100,24 @@ deployment. The stable Flatpak repository is not automatically updated with nigh
    Commit the version files through the normal review flow and land them on `main`.
    Do not use `[skip ci]`. Record the exact commit SHA to release. If it changes, revalidate it.
 5. Open the version PR from the owner's account on a branch named `release-<version>` (for
-   example `release-0.62.0` or `release-0.40.0-rc.4`), holding steps 2 and 3 and nothing else:
-   any other fix goes in its own PR. CI runs the full suite on it once, in its merge batch:
+   example `release-0.62.0` or `release-0.40.0-rc.4`), cut from current `main` and holding steps 2
+   and 3 and nothing else: any other fix goes in its own PR. Nothing is tested again for it:
    - On the PR, Select checks replays the release steps on the PR's merge base
      (`scripts/ci/release_pr.py`) and compares the result with the PR's tree, file by file. The
      only difference it allows is text that names a moved format file by its new `v<N>/` folder
-     instead of `pending/`. When the tree matches, the PR runs only the format and repository
-     checks and the `Release version PR` job, which marks the head as a verified version PR. The
-     title is never read. A PR from another account, a fork or another branch name, or with any
-     other change, runs the normal pull request CI.
-   - The merge batch takes a release PR alone, directly on `main`, and runs the full suite
-     (`ci` on the `batch/<id>-release-jump` push). Nothing reaches `main` untested.
-   - The push to `main` that lands it does not test that commit again: its batch already did. The
-     new Cargo.lock changes the build caches' key, so that push builds the caches without testing
-     (`warm`), as for any other push the batch tested.
-   If the version PR fails in its batch, fix it in the same PR (or in a separate PR that lands
-   first) and let the batch run it again.
+     instead of `pending/`. When the tree matches, nothing else runs but the `Release version PR`
+     job, which marks the head as a verified version PR. The title is never read. A PR from
+     another account, a fork or another branch name, or with any other change, runs the normal
+     pull request CI.
+   - The merge batch takes a release PR alone, directly on `main` (`batch/<id>-release-jump`).
+     When the batch is that head on the very `main` it was cut from (a merge commit or a
+     fast-forward; the batch's tree is what is checked), Select checks says so
+     and `ci` passes without running anything: the result is tested `main` plus the deterministic
+     version bump and fold. If `main` moved since the cut, the batch fails and asks for a re-cut:
+     run steps 2 and 3 again on current `main` and push. The release build itself proves it
+     compiles.
+   - The push to `main` that lands it does not test it either; it builds the caches the new
+     Cargo.lock needs (`warm`).
 
 ## Build the draft
 

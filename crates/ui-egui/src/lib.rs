@@ -76,6 +76,7 @@ pub mod design_view_ui;
 mod dialog_descriptor;
 mod dialog_drag_undo;
 pub mod dialogs;
+pub mod dialogs_align;
 pub mod dialogs_appearance;
 pub mod dialogs_assembly;
 pub mod dialogs_capture;
@@ -4206,9 +4207,10 @@ impl SolveApp {
             }
             // A selection the constraint takes whole runs it at once (`CommandSpec::for_selection`).
             if let Some(params) = solidcraft_engine_app::find_command(id).and_then(|c| c.for_selection(&self.session)) {
-                if self.run(id, params).is_ok() {
+                if let Ok(reply) = self.run(id, params) {
                     let _ = self.session.execute("select.clear", &json!({}));
-                    self.set_status("Constraint applied", false);
+                    // What the command had to say comes first, as in the tool (#30210).
+                    self.set_status(tools::result_note(&reply).unwrap_or("Constraint applied"), false);
                 }
                 return;
             }
@@ -4871,9 +4873,9 @@ impl SolveApp {
 
     /// Is the browser's Origin folder shown? The design keeps it once it is toggled; until then
     /// the Origin visibility preference decides. Automatic follows the model as shown, so it saves
-    /// nothing in the design: undoing the first body, or rolling back before it, shows the Origin
-    /// again. While a dialog edits a feature it follows the design from before that edit's own
-    /// rollback, so editing the first body leaves the Origin hidden.
+    /// nothing in the design ([`control::automatic_origin_shown`]). While a dialog edits a feature
+    /// it follows the design from before that edit's own rollback, so editing the first body
+    /// leaves the Origin hidden.
     pub fn origin_shown(&self) -> bool {
         if let Some(hidden) = self.session.visibility.origin_hidden {
             return !hidden;
@@ -4882,7 +4884,7 @@ impl SolveApp {
             prefs::OriginDisplay::Shown => true,
             prefs::OriginDisplay::Automatic => {
                 let session = self.editing_state.as_ref().map_or(&self.session, |editing| &editing.original);
-                session.model.state().bodies.is_empty()
+                control::automatic_origin_shown(session)
             }
             prefs::OriginDisplay::Hidden => false,
         }
@@ -4898,9 +4900,16 @@ impl SolveApp {
     /// model (a plane inside a body stays visible), even when the browser hides it — except the
     /// origin planes for Project ([`SolveApp::picking_project_geometry`], #10778), which keep a
     /// hidden Origin hidden. While a dialog picks an axis ([`SolveApp::picking_axis`]) the origin
-    /// axes are shown the same way (#28555); the planes stay as they are.
+    /// axes are shown the same way (#28555); the planes stay as they are. Measure never brings a hidden
+    /// Origin back (#31093).
     pub fn origin_visible(&self) -> bool {
-        self.origin_shown() || self.picking_plane() || self.picking_axis()
+        self.origin_shown() || ((self.picking_plane() || self.picking_axis()) && !self.measuring())
+    }
+
+    /// Is Measure open? It never brings a hidden Origin back: its axes and point stay out of the
+    /// view and the pick lists, as its planes do (#31093).
+    fn measuring(&self) -> bool {
+        self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::Measure { .. }))
     }
 
     /// Is a dialog waiting for an axis: one whose active input takes origin axes (Circular
