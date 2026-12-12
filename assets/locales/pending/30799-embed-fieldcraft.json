@@ -10,7 +10,8 @@
     "ui.embed_saved": "{app} saved the simulation: {path}",
     "ui.embed_save_failed": "{app} could not save the simulation: {reason}",
     "ui.embed_save_cancelled": "{app} did not save the simulation: no file was chosen",
-    "ui.embed_design_refused": "{app} could not take the design: {reason}"
+    "ui.embed_design_refused": "{app} could not take the design: {reason}",
+    "cmd.app.embed.run": "Run in FieldCraft"
   },
   "ar": {
     "cmd.app.embed.close": "إغلاق FieldCraft",
@@ -23,7 +24,8 @@
     "ui.embed_saved": "حفظ {app} المحاكاة: {path}",
     "ui.embed_save_failed": "تعذّر على {app} حفظ المحاكاة: {reason}",
     "ui.embed_save_cancelled": "لم يحفظ {app} المحاكاة: لم يتم اختيار ملف",
-    "ui.embed_design_refused": "تعذّر على {app} أخذ التصميم: {reason}"
+    "ui.embed_design_refused": "تعذّر على {app} أخذ التصميم: {reason}",
+    "cmd.app.embed.run": "تشغيل في FieldCraft"
   },
   "de": {
     "cmd.app.embed.close": "FieldCraft schließen",
@@ -36,7 +38,8 @@
     "ui.embed_saved": "{app} hat die Simulation gespeichert: {path}",
     "ui.embed_save_failed": "{app} konnte die Simulation nicht speichern: {reason}",
     "ui.embed_save_cancelled": "{app} hat die Simulation nicht gespeichert: Es wurde keine Datei gewählt",
-    "ui.embed_design_refused": "{app} konnte den Entwurf nicht übernehmen: {reason}"
+    "ui.embed_design_refused": "{app} konnte den Entwurf nicht übernehmen: {reason}",
+    "cmd.app.embed.run": "In FieldCraft ausführen"
   },
   "he": {
     "cmd.app.embed.close": "סגירת FieldCraft",
@@ -49,7 +52,8 @@
     "ui.embed_saved": "{app} שמר את ההדמיה: {path}",
     "ui.embed_save_failed": "{app} לא הצליח לשמור את ההדמיה: {reason}",
     "ui.embed_save_cancelled": "{app} לא שמר את ההדמיה: לא נבחר קובץ",
-    "ui.embed_design_refused": "{app} לא הצליח לקחת את התכן: {reason}"
+    "ui.embed_design_refused": "{app} לא הצליח לקחת את התכן: {reason}",
+    "cmd.app.embed.run": "הפעלה ב-FieldCraft"
   },
   "ja": {
     "cmd.app.embed.close": "FieldCraft を閉じる",
@@ -62,7 +66,8 @@
     "ui.embed_saved": "{app} がシミュレーションを保存しました: {path}",
     "ui.embed_save_failed": "{app} はシミュレーションを保存できませんでした: {reason}",
     "ui.embed_save_cancelled": "{app} はシミュレーションを保存しませんでした: ファイルが選択されていません",
-    "ui.embed_design_refused": "{app} は設計を取り込めませんでした: {reason}"
+    "ui.embed_design_refused": "{app} は設計を取り込めませんでした: {reason}",
+    "cmd.app.embed.run": "FieldCraft で実行"
   },
   "ko": {
     "cmd.app.embed.close": "FieldCraft 닫기",
@@ -75,7 +80,8 @@
     "ui.embed_saved": "{app}이(가) 시뮬레이션을 저장했습니다: {path}",
     "ui.embed_save_failed": "{app}이(가) 시뮬레이션을 저장하지 못했습니다: {reason}",
     "ui.embed_save_cancelled": "{app}이(가) 시뮬레이션을 저장하지 않았습니다: 파일을 선택하지 않았습니다",
-    "ui.embed_design_refused": "{app}이(가) 설계를 가져오지 못했습니다: {reason}"
+    "ui.embed_design_refused": "{app}이(가) 설계를 가져오지 못했습니다: {reason}",
+    "cmd.app.embed.run": "FieldCraft에서 실행"
   },
   "vi": {
     "cmd.app.embed.close": "Đóng FieldCraft",
@@ -88,7 +94,8 @@
     "ui.embed_saved": "{app} đã lưu mô phỏng: {path}",
     "ui.embed_save_failed": "{app} không thể lưu mô phỏng: {reason}",
     "ui.embed_save_cancelled": "{app} chưa lưu mô phỏng: chưa chọn tệp",
-    "ui.embed_design_refused": "{app} không thể lấy thiết kế: {reason}"
+    "ui.embed_design_refused": "{app} không thể lấy thiết kế: {reason}",
+    "cmd.app.embed.run": "Chạy trong FieldCraft"
   },
   "zh": {
     "cmd.app.embed.close": "关闭 FieldCraft",
@@ -101,6 +108,7 @@
     "ui.embed_saved": "{app} 已保存仿真：{path}",
     "ui.embed_save_failed": "{app} 无法保存仿真：{reason}",
     "ui.embed_save_cancelled": "{app} 未保存仿真：未选择文件",
-    "ui.embed_design_refused": "{app} 无法获取设计：{reason}"
+    "ui.embed_design_refused": "{app} 无法获取设计：{reason}",
+    "cmd.app.embed.run": "在 FieldCraft 中运行"
   }
 }
