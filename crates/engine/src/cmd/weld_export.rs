@@ -23,6 +23,9 @@ const FORMAT: &str = "solidcraft.weld_qa";
 const VERSION: u32 = 1;
 /// The sizes a CSV row has a column for, in column order: lengths in millimetres, then the count.
 const SIZE_COLUMNS: [&str; 13] = ["a", "z", "z1", "z2", "h", "s", "d", "w", "t", "l", "e", "c", "n"];
+/// The sizes given a column after version 1's: the columns of version 1 never move, so each goes
+/// after the last column of the row, in this order.
+const LATER_SIZE_COLUMNS: [&str; 1] = ["h2"];
 
 /// The NDT methods with a CSV column, in column order. The list is the export's own, not
 /// `solidcraft_doc::weld::NDT_METHODS`: the columns of version 1 never move, so a method added to
@@ -169,6 +172,7 @@ fn csv(entries: &[Entry]) -> (String, usize) {
     header.extend(["passes", "layer_count", "pass_total", "process", "position", "wps", "execution_class", "quality"].map(String::from));
     header.extend(NDT_COLUMNS.iter().map(|method| format!("ndt_{}_percent", method.to_ascii_lowercase())));
     header.extend(["ndt_note", "filler", "tail_text", "status", "status_reason"].map(String::from));
+    header.extend(LATER_SIZE_COLUMNS.iter().map(|key| format!("size_{key}_mm")));
     let mut out = header.iter().map(|name| quote(name)).collect::<Vec<_>>().join(",");
     out.push('\n');
     let mut rows = 0;
@@ -195,6 +199,7 @@ fn csv(entries: &[Entry]) -> (String, usize) {
             row.extend(NDT_COLUMNS.iter().map(|method| number(weld.ndt.as_ref().and_then(|ndt| ndt.methods.get(*method)))));
             row.push(text(&weld.ndt.as_ref().and_then(|ndt| ndt.note.clone())));
             row.extend([&weld.filler, &weld.tail_text, &weld.status, &weld.status_reason].map(text));
+            row.extend(LATER_SIZE_COLUMNS.iter().map(|key| number(side.size.get(*key))));
             out.push_str(&row.iter().map(|field| quote(field)).collect::<Vec<_>>().join(","));
             out.push('\n');
             rows += 1;
