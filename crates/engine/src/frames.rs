@@ -72,6 +72,10 @@ enum K {
     /// A plane object for a new sketch or canvas (or a mirror's copies): into the active
     /// component's frame.
     HerePlane,
+    /// A direction `[x, y, z]` for the sketch being made or edited (an isoparametric curve's):
+    /// turned into that sketch's component frame, as its `Here` points go. A direction by name
+    /// (`u`, `v`, `sketch`, `curve`) stays as it is.
+    HereDir,
 }
 
 use K::*;
@@ -176,6 +180,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // frame itself: a pick mapped into the frame of the body under it would put the two ends
         // in different frames when they lie on separately placed components.
         "solid.align" => &[("bodies", Body)],
+        // Midsurface finds its own pairs of faces in the solid's frame: picked pairs go there,
+        // and the command is not taken whole into the active component's frame on top.
+        "surface.midsurface" => &[("pairs", Picks), ("exclude", Picks), ("body", Body)],
         // A mirror keeps the placement its bodies were picked at (`cmd::features::placed_bodies`);
         // its plane is in the active component, where the copies go.
         "solid.mirror" => &[("plane", HerePlane)],
@@ -209,7 +216,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "canvas.decal" => &[("at", Make)],
         "canvas.insert" => &[("plane", HerePlane), ("at", Make)],
         "sketch.project" | "sketch.intersect" | "sketch.include_3d" | "sketch.repair_link" => &[("refs", Here), ("ref", Here)],
-        "sketch.project_to_surface" | "sketch.isoparametric_curve" => &[("face", Here)],
+        "sketch.project_to_surface" | "sketch.isoparametric_curve" => &[("face", Here), ("direction", HereDir)],
         "sketch.intersection_curve" => &[("a", Here), ("b", Here)],
         // A fastener's `at` picks locate host occurrences and feed joint.create in world
         // coordinates. Only free placement belongs in the active component's frame.
@@ -435,7 +442,7 @@ impl Mapper<'_> {
         // picked and the bodies whose faces meet there, so a face of that body is found and a
         // body that only shares its place in the model does not make the pick ambiguous (#419).
         if !self.here {
-            remember(out.as_ref().and_then(vec3).unwrap_or(p), p, under.map(|(_, names)| names).unwrap_or_default());
+            remember(out.as_ref().and_then(vec3).unwrap_or(p), p, under.map(|(_, names)| names).unwrap_or_default(), m);
         }
         out
     }
@@ -968,6 +975,8 @@ struct Pick {
     /// The bodies whose faces meet there: the first is the body under it, more than one means
     /// the pick is ambiguous, and none that no face is under it.
     bodies: Vec<String>,
+    /// The frame the pick was taken into (the placement of the body under it).
+    frame: Mat,
 }
 
 /// How many picks of one command are remembered (a command takes few).
@@ -977,12 +986,12 @@ const MAX_PICK_BODIES: usize = 64;
 
 /// Remember where a pick was made and the bodies whose faces meet there, against the point the
 /// command sees.
-fn remember(local: Vec3, world: Vec3, names: Vec<String>) {
+fn remember(local: Vec3, world: Vec3, names: Vec<String>, frame: Mat) {
     let bodies: Vec<String> = names.into_iter().take(MAX_PICK_BODIES).collect();
     PICKS.with(|picks| {
         let mut picks = picks.borrow_mut();
         if picks.len() < MAX_PICKS {
-            picks.push(Pick { local, world, bodies });
+            picks.push(Pick { local, world, bodies, frame });
         }
     });
 }
@@ -997,6 +1006,12 @@ pub(crate) fn picked(point: Vec3) -> Option<Vec<String>> {
 /// 0, as [`picked_world`] does), when it was picked on a face.
 pub(crate) fn picked_nth(point: Vec3, nth: usize) -> Option<Vec<String>> {
     PICKS.with(|picks| picks.borrow().iter().filter(|p| p.local == point).nth(nth).filter(|p| !p.bodies.is_empty()).map(|p| p.bodies.clone()))
+}
+
+/// The frame the running command's pick seen at `point` was taken into, when it was picked on a
+/// face: other world points that go with the pick (a hole's To Object point) go into it too.
+pub(crate) fn picked_frame(point: Vec3) -> Option<Mat> {
+    PICKS.with(|picks| picks.borrow().iter().find(|p| p.local == point && !p.bodies.is_empty()).map(|p| p.frame))
 }
 
 /// Where the running command's `nth` pick seen at `point` was picked (counting from 0: two picks
@@ -1884,7 +1899,7 @@ fn map_local_with_input(
                 Pick if free_hole_position && *k == "position" => {
                     let local = m.make(v);
                     if let Some(p) = crate::params::vec3(v) {
-                        remember(local.as_ref().and_then(vec3).unwrap_or(p), p, Vec::new());
+                        remember(local.as_ref().and_then(vec3).unwrap_or(p), p, Vec::new(), m.f.active);
                     }
                     local
                 }
@@ -1896,6 +1911,10 @@ fn map_local_with_input(
                 Make => m.make(v),
                 SheetPoints => m.sheet_points(v, body.as_deref()),
                 ActiveDir => m.active_dir(v),
+                HereDir => {
+                    let frame = m.f.sketch;
+                    m.local_dir(&frame, v)
+                }
                 Dir => m.dir(v),
                 // An axis holding expressions (#18822), as `[x, y, z]` or `{x, y, z}`, turns with
                 // the frame and stays expressions; an axis named X, Y or Z turns like the unit
