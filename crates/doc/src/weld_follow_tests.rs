@@ -794,3 +794,41 @@ fn a_built_weld_s_notices_are_kept_with_its_beads() {
     model.lay_weld_beads(&doc);
     assert_eq!(model.weld_notices(7), None);
 }
+
+#[test]
+fn a_weld_s_notices_are_those_of_the_beads_laid_on_the_model_s_state() {
+    // #28970 review: the gap notice of the slotted tee of
+    // `a_built_weld_s_notices_are_kept_with_its_beads` is told while its beads are laid on the
+    // model's state, still after a rename (which lays them again on the renamed state), and not
+    // once the state is replaced without laying them: the beads then belong to a state gone
+    let slot = json!({"id": 3, "name": "Slot", "type": "box", "corner": [-4.0, -5.0, -1.0],
+        "length": "16", "width": "10", "height": "10", "operation": "cut"});
+    let features = vec![boxed(1, [-30.0, -20.0, 0.0], [60.0, 40.0, 8.0]), slot, boxed(2, [0.0, -20.0, 8.0], [8.0, 40.0, 32.0])];
+    let mut doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), ..crate::Document::default() };
+    doc = crate::format::read(&doc.to_json()).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let st = model.state();
+    let old = part(&st, 1).name.clone();
+    doc.welds = vec![WeldRecord { id: 7, number: 1, label: None, settings: fillet(&st, 0.0), symbol: None, symbol_place: None }];
+    model.lay_weld_beads(&doc);
+    let gap_told = |model: &Model| {
+        model.weld_notices(7).is_some_and(|n| n.iter().filter_map(crate::weld_build::WeldNotice::told).any(|t| t.code == "stops_at_gap"))
+    };
+    assert!(gap_told(&model));
+    let mut renamed = doc.clone();
+    renamed.feature_mut(1).unwrap().body_names = vec!["Plate".into()];
+    for pick in renamed.welds[0].settings.picks.values_mut().flatten() {
+        if pick.body.as_deref() == Some(old.as_str()) {
+            pick.body = Some("Plate".into());
+        }
+    }
+    assert!(model.rename_body(&renamed, &old, "Plate"), "followed without evaluating");
+    assert!(gap_told(&model), "after the rename");
+    // the final state replaced with no beads laid on it: `state()` leaves the beads out, and the
+    // notices go with them
+    let last = model.results.last_mut().unwrap();
+    last.state = std::sync::Arc::new((*last.state).clone());
+    assert!(std::sync::Arc::ptr_eq(&model.state(), &model.results.last().unwrap().state), "no beads on it");
+    assert_eq!(model.weld_notices(7), None, "beads laid on a state gone");
+}
