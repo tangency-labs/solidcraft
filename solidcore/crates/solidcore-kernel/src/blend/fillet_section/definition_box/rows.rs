@@ -392,30 +392,38 @@ fn exact_image(a: f64, b: f64, p: f64) -> Option<f64> {
     (err == 0.0 && sum.is_finite()).then_some(sum)
 }
 
-/// The box `[ua, ub] x [va, vb]`'s `(s, t)` as `box_st` takes it, its s exact where the map
-/// takes both ends to floats exactly (`box_st` rounds every end outward): there a box on a
-/// net's piece whose knots map to the leader's knots lies on the leader's pieces, not a few
-/// roundings past them.
+/// The box `[ua, ub] x [va, vb]`'s `(s, t)` as `box_st` takes it, each end of its s exact
+/// where the map takes that end to a float exactly (`box_st` rounds every end outward): there
+/// a box on a net's piece whose knots map to the leader's knots lies on the leader's pieces,
+/// not a few roundings past them. An end the map does not take exactly keeps `box_st`'s
+/// rounded end, which holds the exact one, so the other end stays exact (a box at the start
+/// of a net reparameterized onto `[0, 3]` starts at the leader's start, though its other
+/// end is rounded).
 fn st_of(d: &GnDefFace<'_>, ua: f64, ub: f64, va: f64, vb: f64) -> Result<(Ivl, Ivl)> {
     let (s, t) = box_st(d, ua, ub, va, vb)?;
     let (pa, pb) = if d.swapped { (va, vb) } else { (ua, ub) };
     let at = |p: f64| exact_image(d.a[0], d.b[0], p);
-    Ok(match at(pa).zip(at(pb)) {
-        Some((x, y)) => (Ivl::new(cmin(x, y), cmax(x, y)), t),
-        None => (s, t),
-    })
+    // the ends of s from the low end of p and the high one (a falling map swaps them)
+    let (from_a, from_b) = (at(pa), at(pb));
+    let (lo, hi) = if d.b[0] < 0.0 {
+        (from_b, from_a)
+    } else {
+        (from_a, from_b)
+    };
+    Ok((Ivl::new(lo.unwrap_or(s.lo), hi.unwrap_or(s.hi)), t))
 }
 
 /// The cuts a sweep of the round `d` takes at its leader's knots, and whether they are in
 /// its v (its s along v, `swapped`) or its u: about each knot inside the leader's domain,
 /// the parameter whose s ([`st_of`]'s) is the knot where the map is exact, else one just
-/// below and one just above, a few ulps off, whose s lies on one side of it. A box between
-/// two cuts then lies on one piece of the leader (where the definition is smooth), but one
-/// a few roundings wide about a knot the map does not take exactly.
+/// below it in s and one just above, a few ulps off, each walked to its own side (a
+/// parameter whose s is past the knot does not cut the box before it). A box between two
+/// cuts then lies on one piece of the leader (where the definition is smooth), but one a
+/// few roundings wide about a knot the map does not take exactly.
 #[must_use]
 pub fn leader_cuts(d: &GnDefFace<'_>) -> (bool, Vec<f64>) {
-    // the most steps of an ulp or two from a knot's parameter to a cut (box_st rounds a few
-    // times)
+    // the most steps of an ulp or two (of the parameter or of s, the larger) from a knot's
+    // parameter to a cut (box_st rounds a few times)
     const STEPS: usize = 64;
     let l = &d.leader;
     let inner = l.u.get(l.p + 1..l.n).unwrap_or(&[]);
@@ -426,17 +434,25 @@ pub fn leader_cuts(d: &GnDefFace<'_>) -> (bool, Vec<f64>) {
             continue;
         }
         let p = (knot - d.a[0]) / slope;
-        // a parameter whose s does not hold the knot inside
-        let one_side =
-            |x: f64| st_of(d, x, x, x, x).is_ok_and(|(s, _)| s.hi <= knot || s.lo >= knot);
+        // a parameter whose s lies on the knot or above it (`above`), or on it or below it
+        let side = |x: f64, above: bool| {
+            st_of(d, x, x, x, x).is_ok_and(|(s, _)| if above { s.lo >= knot } else { s.hi <= knot })
+        };
         let walk = |up: bool| {
+            // up the parameter is up in s where the map rises
+            let above = up == (slope > 0.0);
             let mut x = p;
             for _ in 0..STEPS {
-                if x.is_finite() && one_side(x) {
+                if x.is_finite() && side(x, above) {
                     return Some(x);
                 }
-                // a step of one or two ulps
-                let step = x.abs().max(f64::MIN_POSITIVE) * f64::EPSILON;
+                // a step of one or two ulps of the parameter, or of s over the slope where
+                // that is larger (a parameter near zero with s far from it: an ulp of the
+                // parameter moves s by less than its own ulp)
+                let step = cmax(
+                    x.abs().max(f64::MIN_POSITIVE) * f64::EPSILON,
+                    knot.abs() * f64::EPSILON / slope.abs(),
+                );
                 x = if up { x + step } else { x - step };
             }
             None
