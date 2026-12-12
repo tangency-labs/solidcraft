@@ -2784,6 +2784,68 @@ fn a_selected_face_is_the_parting_plane_when_there_are_several_bodies() {
     assert_eq!(d.inputs[1].items, vec![Sel::Body { name: "A".into() }]);
 }
 
+/// A face picked on a body, by a point on it.
+fn face_pick(h: &Harness, body: &str, point: Vec3) -> Sel {
+    use solidcraft_engine::doc::naming;
+    let state = h.app.session.model.state();
+    let b = state.body(body).unwrap();
+    let name = naming::face_name_at_body(b, point).unwrap();
+    let (index, _) = naming::face_on_body(b, &name, point).unwrap();
+    Sel::Face { body: body.into(), index, point }
+}
+
+/// Parting Draft's dialog: a preselected curved face isn't taken as the parting plane; a kept
+/// face of another body is refused; a reopened explicit plane shows as a fixed plane and decides
+/// whether Split has two sides; and the design's XY in a moved component is the one shown.
+#[test]
+fn parting_draft_dialog_planes_and_kept_faces() {
+    // a cylinder's side, preselected, is not a parting plane
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"radius": 5, "height": 10, "base": [0, 0, 0], "axis": "Z", "body_name": "Post"})).unwrap();
+    h.app.session.selection = vec![face_pick(&h, "Post", Vec3::new(5.0, 0.0, 5.0))];
+    let d = Dialog::for_command(&h.app, "solid.parting_draft").unwrap();
+    assert!(d.inputs[0].items.is_empty(), "{:?}", d.inputs[0].items);
+
+    // a kept face of the body touching the drafted one is refused, not applied to it
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "A"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [20, 0, 0], "body_name": "B"})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.parting_draft").unwrap();
+    d.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    d.inputs[1].items = vec![Sel::Body { name: "A".into() }];
+    d.inputs[2].items = vec![face_pick(&h, "B", Vec3::new(20.0, 10.0, 5.0))];
+    let e = apply_commands(&h.app, &d).unwrap_err();
+    assert!(e.contains("Keep undrafted"), "{e}");
+
+    // reopened with its explicit plane on the bottom face: a fixed plane, and one side only
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 30, "corner": [0, 0, 0], "body_name": "Part"})).unwrap();
+    h.app.run("solid.parting_draft", json!({"plane": {"origin": [10, 10, 0], "normal": [0, 0, 1]}, "angle": 3})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let d = for_feature(&h.app, id, None).unwrap();
+    assert!(d.extra.contains_key("plane") && d.inputs[0].items.is_empty());
+    let text = pick_text(&d, &h.app.session, h.app.preferences.origin_plane_names, 0, &d.inputs[0], None, false);
+    assert!(!text.prompt.to_lowercase().contains("axis"), "{}", text.prompt);
+    assert!(crate::dialogs::parting_draft_flat_back(&h.app.session, &d.inputs, d.extra.get("plane")));
+
+    // the design's XY picked in a component moved 10 up parts at world z = 0 (local z = -10)
+    let mut h = Harness::new();
+    let part = h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 30, "corner": [-10, -10, -15], "body_name": "Box"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": part["occurrence"], "translate": [0, 0, 10]})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.parting_draft").unwrap();
+    d.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    if let Kind::PartingDraft { split, .. } = &mut d.kind {
+        *split = true;
+    }
+    let commands = apply_commands(&h.app, &d).unwrap();
+    let (command, params) = &commands[0];
+    h.app.run(command, params.clone()).unwrap();
+    let state = h.app.session.model.state();
+    let low = state.body("Box (pos)").unwrap().body.exact_bounds().unwrap().min.z;
+    assert!((low + 10.0).abs() < 1e-6, "the pos side starts at {low}, want local -10");
+}
+
 /// The Offset Face dialog sends the body clicked where two bodies touch flush, so that body moves.
 #[test]
 fn offset_face_dialog_moves_the_body_clicked_where_two_bodies_touch_flush() {

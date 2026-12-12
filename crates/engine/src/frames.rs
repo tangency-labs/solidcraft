@@ -1346,7 +1346,11 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     // removals must not hide an owner, or force its points into the active component's frame.
     let split_name_edit = params.get("command").and_then(Value::as_str) == Some("solid.split_body")
         && params.pointer("/params/keep_name_at").is_some_and(|point| !point.is_null());
-    let pick_input = if id == "timeline.redefine" && (grouped_thread.is_some() || split_name_edit) {
+    // A Parting Draft with no body names the only body before it: after Split body made two,
+    // the body and its frame come from the state before the feature.
+    let implicit_parting =
+        params.get("command").and_then(Value::as_str) == Some("solid.parting_draft") && params.pointer("/params/body").is_none_or(Value::is_null);
+    let pick_input = if id == "timeline.redefine" && (grouped_thread.is_some() || split_name_edit || implicit_parting) {
         edit_target().map(|feature| s.model.state_before(feature.id))
     } else {
         None
@@ -1714,8 +1718,11 @@ fn map_local_with_input(
     // Parting Draft with no `body` drafts the only body there is, so its plane goes into that
     // body's frame too.
     let body = body.or_else(|| {
-        let state = s.model.state();
-        (id == "solid.parting_draft" && state.bodies.len() == 1).then(|| state.bodies.first().map(|b| b.name.clone())).flatten()
+        let only = |state: &solidcraft_doc::ModelState| match state.bodies.as_slice() {
+            [b] => Some(b.name.clone()),
+            _ => None,
+        };
+        (id == "solid.parting_draft").then(|| input.map_or_else(|| only(&s.model.state()), only)).flatten()
     });
     let mut out: Map<String, Value> = obj.clone();
     // A literal start in free space belongs to the active component. With a named body, leave

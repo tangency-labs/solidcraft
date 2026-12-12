@@ -902,3 +902,64 @@ fn split_sides_keep_a_saved_body_offset() {
         assert!((middle - 7.0).abs() < 1e-6, "{name}: {b:?}");
     }
 }
+
+/// A construction plane in another, moved component parts where that component shows it: a
+/// plane 1 above XY in a component moved 4 up parts the root block at 5, as the plane at 5 given
+/// by its numbers does.
+#[test]
+fn a_construction_plane_of_a_moved_component_parts_where_it_is_shown() {
+    let mut by_numbers = block(0.0, 10.0);
+    run(&mut by_numbers, "solid.parting_draft", json!({"plane": {"origin": [0, 0, 5], "normal": [0, 0, 1]}, "angle": 3}));
+    let mut s = block(0.0, 10.0);
+    let planes = run(&mut s, "component.create", json!({"name": "Planes", "grounded": false}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 1, "name": "Mid"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": planes["occurrence"], "translate": [0, 0, 4]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.parting_draft", json!({"plane": "Mid", "angle": 3, "body": "Part"}));
+    let (a, b) = (measure(&mut by_numbers).0, measure(&mut s).0);
+    assert!((a - b).abs() < 1e-6 * a, "{a} vs {b}");
+}
+
+/// However small the angle asked, upright walls are walls to draft, never faces that already
+/// have it.
+#[test]
+fn a_tiny_angle_never_reads_upright_walls_as_already_drafted() {
+    let mut s = block(0.0, 10.0);
+    if let Ok(r) = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": "0.00000001 deg"})) {
+        assert!(r["faces"]["kept_taper"].as_array().is_none_or(Vec::is_empty), "{r}");
+    }
+}
+
+/// Split body's two sides are pieces of the body: they take its material, as Split Body's do.
+#[test]
+fn split_sides_take_the_body_s_material() {
+    let mut s = block(-10.0, 10.0);
+    run(&mut s, "material.assign", json!({"bodies": ["Part"], "material": "Steel"}));
+    let want = s.doc.materials.get("Part").cloned();
+    assert!(want.is_some());
+    run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 3, "split": true}));
+    for side in ["Part (pos)", "Part (neg)"] {
+        assert_eq!(s.doc.materials.get(side), want.as_ref(), "{side}");
+    }
+}
+
+/// A placed Parting Draft with no body named, split into two: redefining it with a new angle
+/// finds the body it drafted (the one before it), not the two it made.
+#[test]
+fn redefining_a_placed_split_without_a_body_finds_the_body_before_it() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [0, 0, 100]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let plane = json!({"origin": [10, 10, 105], "normal": [0, 0, 1]});
+    run(&mut s, "solid.parting_draft", json!({"plane": plane, "angle": 3, "split": true}));
+    let id = last_feature(&s);
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.parting_draft", "params": {"plane": plane, "angle": 5, "split": true}}));
+    let state = s.model.state();
+    assert!(
+        state.body("Block (pos)").is_some() && state.body("Block (neg)").is_some(),
+        "{:?}",
+        state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>()
+    );
+}

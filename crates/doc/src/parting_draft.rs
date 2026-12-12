@@ -118,9 +118,12 @@ struct Sorted {
 }
 
 /// Whether a face whose normals' proved angles to the pull reach up to `hi` leans away from the
-/// parting plane by at least `angle` everywhere.
+/// parting plane by at least `angle` everywhere. The slack lets a face drafted by exactly the
+/// angle before keep it, but never makes an upright face (`hi` a quarter turn) count as leaning,
+/// however small the angle asked.
 fn has_angle(hi: f64, angle: f64) -> bool {
-    hi <= std::f64::consts::FRAC_PI_2 - angle + DRAFT_SLACK
+    use std::f64::consts::FRAC_PI_2;
+    hi <= FRAC_PI_2 - angle + DRAFT_SLACK && hi < FRAC_PI_2 - DRAFT_SLACK
 }
 
 /// Whether face `i` (`facts`) already has the draft `angle` everywhere.
@@ -143,7 +146,9 @@ fn rides_drafted_planes(facts: &[FaceFacts], i: usize, angle: f64, hi: Option<f6
         return false;
     };
     let mut planes: Vec<usize> = Vec::new();
-    for t in &f.tangent {
+    // only planes the round meets along an edge bound its normals: one tangent to it only as a
+    // surface, elsewhere on the body, says nothing about them
+    for t in f.tangent.iter().filter(|t| t.shares_edge) {
         if let Some(plane) = facts.get(t.face).filter(|g| g.shape == Shape::Plane).and_then(|g| g.plane)
             && !planes.contains(&plane)
             && has_draft(facts, t.face, angle)
@@ -581,7 +586,10 @@ pub(crate) fn evaluate(
     if !(a > 0.0 && a < 45f64.to_radians()) {
         return Err(DocError::Invalid("the draft angle must be more than 0 deg and less than 45 deg".into()));
     }
-    let pl = doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?;
+    // A construction plane of another (moved) component is where that component shows it, as
+    // Split takes it.
+    let framed = crate::eval::construction_planes_in_frame(doc, st, f.component, plane)?;
+    let pl = doc.resolve_plane_in(vals, &framed, 0, f.component, Some(st))?;
     // The sides are named after the normal recorded when the feature was made.
     let now = [pl.normal().x, pl.normal().y, pl.normal().z];
     let same_way = kernel::affine::same_sense(now, [normal.x, normal.y, normal.z]).is_none_or(|d| d == now);
@@ -750,6 +758,9 @@ pub(crate) fn evaluate(
             let mut side = ModelBody::traced_new(free_name(st, want), made, f.id);
             side.component = mb.component;
             side.transferred = true;
+            // Both sides are pieces of the body: they take its material and looks, as Split
+            // Body's pieces do.
+            side.split_from = Some(mb.name.clone());
             side.source_transform = match offset {
                 Some(m) => crate::mat_mul(&m, &mb.source_transform).into(),
                 None => mb.source_transform.clone(),
@@ -802,4 +813,34 @@ pub(crate) fn evaluate(
         *slot = mb.remade(joined);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcraft_kernel::pull_side::Tangent;
+
+    fn facts(lie: Lie, shape: Shape, normals: [f64; 2], tangent: Vec<Tangent>, plane: Option<usize>) -> FaceFacts {
+        FaceFacts { lie, shape, normals: Some(normals), catch: Catch::Free, tangent, plane, full_round: false }
+    }
+
+    /// A round across the pull rides two drafted planes only where it meets them along edges:
+    /// tangent to them only as surfaces, elsewhere on the body, its normals aren't bounded by
+    /// theirs, so it doesn't count as having the draft.
+    #[test]
+    fn a_round_rides_only_planes_it_meets_along_an_edge() {
+        use std::f64::consts::FRAC_PI_2;
+        let angle = 3f64.to_radians();
+        let drafted = FRAC_PI_2 - 4f64.to_radians();
+        let side = |face, shares_edge| Tangent { face, shares_edge };
+        let with = |shares_edge| {
+            vec![
+                facts(Lie::RoundAcross, Shape::Cylinder, [0.2, FRAC_PI_2], vec![side(1, shares_edge), side(2, shares_edge)], None),
+                facts(Lie::Other, Shape::Plane, [drafted, drafted], Vec::new(), Some(1)),
+                facts(Lie::Other, Shape::Plane, [drafted, drafted], Vec::new(), Some(2)),
+            ]
+        };
+        assert!(rides_drafted_planes(&with(true), 0, angle, Some(FRAC_PI_2)));
+        assert!(!rides_drafted_planes(&with(false), 0, angle, Some(FRAC_PI_2)));
+    }
 }

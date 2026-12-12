@@ -2052,7 +2052,8 @@ impl Dialog {
             }
             // Parting Draft: a selected planar face is the parting plane (and its body the body),
             // whether or not the design has other bodies.
-            if let (Kind::PartingDraft { .. }, Sel::Face { body, .. }) = (&d.kind, sel)
+            if let (Kind::PartingDraft { .. }, Sel::Face { body, index, .. }) = (&d.kind, sel)
+                && planar_face(s, body, *index).is_some()
                 && d.inputs.first().is_some_and(|plane| plane.items.is_empty() && fits(plane.accept, sel))
             {
                 if let Some(plane) = d.inputs.get_mut(0) {
@@ -5520,7 +5521,8 @@ fn pick_text(
                 })
         } else if stored_reference.is_some() && matches!(d.kind, Kind::Section { .. }) {
             tr!("ui.viewport_status_section_plane").into()
-        } else if stored_reference.is_some() && (matches!(d.kind, Kind::OffsetPlane { .. }) || (matches!(d.kind, Kind::AnglePlane { .. }) && i == 0))
+        } else if stored_reference.is_some()
+            && (matches!(d.kind, Kind::OffsetPlane { .. } | Kind::PartingDraft { .. }) || (matches!(d.kind, Kind::AnglePlane { .. }) && i == 0))
         {
             tr!("sketch_panel.plane_fixed").into()
         } else if stored_reference.is_some() && PATTERN_REFERENCE_LABELS.contains(&inp.label) {
@@ -10329,12 +10331,33 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 Some(saved) => saved.clone(),
                 None => {
                     need(0, "the parting plane")?;
-                    plane_value(s, sels(d, 0).first()).ok_or("the parting plane must be a plane or a planar face")?
+                    // An origin plane picked is the one shown, as Mirror takes it: the design's XY
+                    // in a moved component is not that component's own XY.
+                    let target = d.editing.and_then(|(id, _)| s.doc.feature(id)).map(|f| f.component).unwrap_or(s.active_component);
+                    match sels(d, 0).first() {
+                        Some(Sel::Plane { name, feature }) => {
+                            Some(shown_origin_plane_for(app, name, target).unwrap_or_else(|| json!(Sel::pick_key(name, *feature))))
+                        }
+                        sel => plane_value(s, sel),
+                    }
+                    .ok_or("the parting plane must be a plane or a planar face")?
                 }
             };
             let mut p = json!({"plane": plane, "angle": angle, "method": if *enlarge { "enlarge" } else { "shrink" }});
-            if let Some(body) = sels(d, 1).body_names().first() {
+            let target = sels(d, 1).body_names().first().cloned();
+            if let Some(body) = &target {
                 p["body"] = json!(body);
+            }
+            // Keep undrafted holds faces of the body being drafted only: a face of another body
+            // there (one touching it) would be taken as the drafted body's face at that point.
+            let drafted = target.or_else(|| match s.model.state().bodies.as_slice() {
+                [only] => Some(only.name.clone()),
+                _ => None,
+            });
+            if let Some(drafted) = drafted
+                && sels(d, 2).iter().any(|x| matches!(x, Sel::Face { body, .. } if *body != drafted))
+            {
+                return Err("Keep undrafted: pick faces of the body being drafted".into());
             }
             // Keep undrafted: the faces left exactly as drawn.
             let kept = face_points(2);
@@ -12941,8 +12964,9 @@ fn geo_sel(s: &Session, g: &solidcraft_engine::doc::construct::GeoRef) -> Option
 
 /// Whether Parting Draft's picked plane only touches its body (a flat-back pattern): then there
 /// is one side, and Split body has nothing to split.
-pub(crate) fn parting_draft_flat_back(s: &Session, inputs: &[SelInput]) -> bool {
-    let Some(plane) = plane_value(s, inputs.first().and_then(|i| i.items.first())) else { return false };
+pub(crate) fn parting_draft_flat_back(s: &Session, inputs: &[SelInput], saved: Option<&Value>) -> bool {
+    // a saved explicit plane, until another is picked, as the command takes it
+    let Some(plane) = saved.cloned().or_else(|| plane_value(s, inputs.first().and_then(|i| i.items.first()))) else { return false };
     let body = inputs.get(1).and_then(|i| i.items.first()).and_then(|x| match x {
         Sel::Body { name } => Some(name.as_str()),
         _ => None,
