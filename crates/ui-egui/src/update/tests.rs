@@ -2069,6 +2069,8 @@ fn msi_downgrades_keep_a_way_back_and_use_it_when_the_older_version_fails() {
 
 #[test]
 fn a_switch_that_was_put_back_says_so_at_the_next_start() {
+    // The notice is read with no window open: install the catalogs it is worded from.
+    crate::i18n::install();
     assert_eq!(install::read_switch_result("garbage"), None);
     let dir = scratch();
     let file = dir.0.join(install::SWITCH_RESULT);
