@@ -850,7 +850,7 @@ fn copper_area(imported: &KicadImport, name: &str, thickness: f64) -> f64 {
 }
 
 #[test]
-fn hidden_text_is_skipped_and_text_boxes_are_warned_about() {
+fn hidden_text_is_skipped_and_only_dimensions_and_tables_are_warned_about() {
     let hidden = r#"(kicad_pcb (general (thickness 1.6))
       (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
       (gr_text "AB" (at 10 5) (layer "F.SilkS") hide
@@ -867,14 +867,10 @@ fn hidden_text_is_skipped_and_text_boxes_are_warned_about() {
       (gr_text_box "AB" (start 2 2) (end 10 5) (layer "F.SilkS")
         (effects (font (size 1 1) (thickness 0.15)))))"#;
     let imported = read_kicad(boxes.as_bytes(), "boxes.kicad_pcb", &options, &mut load).unwrap();
-    assert!(
-        imported.feature.warnings.iter().any(|w| w == "not modelled yet, so their text is not drawn: 1 text box"),
-        "{:?}",
-        imported.feature.warnings
-    );
+    assert!(imported.feature.warnings.is_empty(), "a text box's text is drawn: {:?}", imported.feature.warnings);
 
-    // The warning counts each kind, a footprint's text box with the board's, and names only the
-    // kinds the board has.
+    // The warning counts each kind and names only the kinds the board has; text boxes, the
+    // board's and a footprint's, are drawn and not in it.
     let many = r#"(kicad_pcb (general (thickness 1.6))
       (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
       (gr_text_box "AB" (start 2 2) (end 10 5) (layer "F.SilkS"))
@@ -884,7 +880,7 @@ fn hidden_text_is_skipped_and_text_boxes_are_warned_about() {
       (dimension (type aligned) (layer "F.SilkS"))
       (dimension (type leader) (layer "F.SilkS")))"#;
     let board = parse_kicad_board(many.as_bytes(), "many.kicad_pcb").unwrap();
-    assert_eq!(board.warnings, ["not modelled yet, so their text is not drawn: 2 text boxes, 3 dimensions"]);
+    assert_eq!(board.warnings, ["not modelled yet, so their text is not drawn: 3 dimensions"]);
     let table = r#"(kicad_pcb (general (thickness 1.6))
       (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
       (table (column_count 2) (layer "F.SilkS")))"#;
@@ -1008,6 +1004,74 @@ fn footprint_text_keeps_its_own_angle_on_a_turned_footprint() {
     let level = front_silk_bounds(&format!(r#"(gr_text "ABCDEFGH" (at 0 -3 0) (layer "F.SilkS") {FONT})"#));
     assert!(same_bounds(turned, level), "{turned:?} {level:?}");
     assert!(turned[2] - turned[0] > turned[3] - turned[1], "reads level, not up the board: {turned:?}");
+}
+
+/// A text box's text sits inside its box where its justification says: in the middle when it
+/// says nothing, as any KiCad text, or at the corner it names. Board Y runs down, world Y up.
+#[test]
+fn text_box_text_sits_in_its_box_by_its_justification() {
+    let middle = front_silk_bounds(&format!(r#"(gr_text_box "AB" (start -10 -2) (end 10 2) (layer "F.SilkS") {FONT})"#));
+    assert!(((middle[0] + middle[2]) * 0.5).abs() < 1e-6 && ((middle[1] + middle[3]) * 0.5).abs() < 1e-6, "{middle:?}");
+    let corner = front_silk_bounds(
+        r#"(gr_text_box "AB" (start -10 -2) (end 10 2) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15)) (justify left top)))"#,
+    );
+    assert!((corner[0] + 10.0).abs() < 1e-6 && (corner[3] - 2.0).abs() < 1e-6, "top left, no margin: {corner:?}");
+    // The same box written as four corners in either order is the same box.
+    let pts = front_silk_bounds(&format!(r#"(gr_text_box "AB" (pts (xy 10 2) (xy 10 -2) (xy -10 -2) (xy -10 2)) (layer "F.SilkS") {FONT})"#));
+    assert!(same_bounds(pts, middle), "{pts:?} {middle:?}");
+}
+
+/// Mirrored text (on the back) still sits inside its box: left-justified, it starts at the box's
+/// right edge, since it reads from the other side of the board.
+#[test]
+fn mirrored_text_box_text_stays_in_its_box() {
+    let source = r#"(kicad_pcb (general (thickness 1.6)) (gr_rect (start -20 -20) (end 20 20) (layer "Edge.Cuts"))
+      (gr_text_box "AB" (start -10 -2) (end 10 2) (layer "B.SilkS")
+        (effects (font (size 1 1) (thickness 0.15)) (justify left top mirror))))"#;
+    let options = KicadOptions { copper: KicadCopper::None, silkscreen: true, components: false, ..Default::default() };
+    let mut load = |_: &str| Err("not used".to_string());
+    let imported = read_kicad(source.as_bytes(), "mirror.kicad_pcb", &options, &mut load).unwrap();
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.feature.kind else { panic!("expected a mesh import") };
+    let back = bounds(meshes.iter().find(|m| m.name == "Silkscreen B.SilkS").unwrap_or_else(|| panic!("no back silk: {meshes:?}")));
+    assert!(back[0] >= -10.0 - 1e-6 && back[2] <= 10.0 + 1e-6, "inside the box: {back:?}");
+    assert!((back[2] - 10.0).abs() < 1e-6 && (back[3] - 2.0).abs() < 1e-6, "at its top right: {back:?}");
+}
+
+/// A text box's text is wrapped between words to fit the box's width; a line break in the text
+/// still starts a new line, and a word wider than the box keeps a line of its own.
+#[test]
+fn text_box_text_wraps_between_words_to_its_width() {
+    let text = "ABCD ABCD ABCD ABCD";
+    let wide = front_silk_bounds(&format!(r#"(gr_text_box "{text}" (start -15 -5) (end 15 5) (layer "F.SilkS") {FONT})"#));
+    let narrow = front_silk_bounds(&format!(r#"(gr_text_box "{text}" (start -3 -5) (end 3 5) (layer "F.SilkS") {FONT})"#));
+    assert!(wide[3] - wide[1] < 1.5, "one line in a wide box: {wide:?}");
+    assert!(narrow[2] - narrow[0] <= 6.0 + 1e-6, "fits the box: {narrow:?}");
+    assert!(narrow[3] - narrow[1] > 3.0, "several lines: {narrow:?}");
+    let long = front_silk_bounds(&format!(r#"(gr_text_box "ABCDEFGHIJKL" (start -1 -5) (end 1 5) (layer "F.SilkS") {FONT})"#));
+    assert!(long[2] - long[0] > 2.0 && long[3] - long[1] < 1.5, "one word is not broken: {long:?}");
+    let broken = front_silk_bounds(&format!(r#"(gr_text_box "AB\nAB" (start -15 -5) (end 15 5) (layer "F.SilkS") {FONT})"#));
+    assert!(broken[3] - broken[1] > 1.5, "{broken:?}");
+}
+
+/// A footprint's text box is in the footprint's frame and its angle is on the board, as a
+/// footprint text's is: in a footprint turned a quarter turn, a box round (3, 0) at 90° is drawn
+/// as board text at (0, -3) and 90°.
+#[test]
+fn footprint_text_box_turns_with_its_footprint() {
+    let boxed = front_silk_bounds(&format!(
+        r#"(footprint "R" (layer "F.Cu") (at 0 0 90) (fp_text_box "AB" (start 2 -1) (end 4 1) (angle 90) (layer "F.SilkS") {FONT}))"#
+    ));
+    let text = front_silk_bounds(&format!(r#"(gr_text "AB" (at 0 -3 90) (layer "F.SilkS") {FONT})"#));
+    assert!(same_bounds(boxed, text), "{boxed:?} {text:?}");
+}
+
+/// A text box with a stroke of some width has a border; with none, only its text is drawn.
+#[test]
+fn text_box_border_is_drawn_from_its_stroke() {
+    let bordered = front_silk_bounds(r#"(gr_text_box "" (start -10 -2) (end 10 2) (layer "F.SilkS") (stroke (width 0.2) (type solid)))"#);
+    assert!(same_bounds(bordered, [-10.1, -2.1, 10.1, 2.1]), "{bordered:?}");
+    let plain = front_silk_bounds(&format!(r#"(gr_text_box "AB" (start -10 -2) (end 10 2) (layer "F.SilkS") {FONT})"#));
+    assert!(plain[2] - plain[0] < 5.0, "only the text: {plain:?}");
 }
 
 /// A footprint text turned past a quarter turn is drawn half a turn round so that it reads

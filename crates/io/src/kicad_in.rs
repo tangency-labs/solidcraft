@@ -309,6 +309,9 @@ pub struct KicadText {
     pub right: bool,
     pub top: bool,
     pub bottom: bool,
+    /// A text box's width in millimetres: its text is wrapped between words to fit it when it is
+    /// drawn (after its variables are expanded), and each line is set by the justification.
+    pub wrap: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -579,7 +582,7 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
                 if board.footprints.len() >= MAX_FOOTPRINTS {
                     return Err(IoError::Invalid(format!("KiCad PCB has more than {MAX_FOOTPRINTS} footprints")));
                 }
-                match parse_footprint(item, &mut model_count, &mut pad_count, &mut text_count, &mut board.warnings, &mut unmodelled) {
+                match parse_footprint(item, &mut model_count, &mut pad_count, &mut text_count, &mut board.warnings) {
                     Ok(footprint) => {
                         // Footprint graphics on Edge.Cuts are board edges, in board coordinates.
                         let transform = footprint_world(&footprint);
@@ -618,7 +621,25 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
                     }
                 }
             }
-            Some("gr_text_box") => unmodelled.text_boxes = unmodelled.text_boxes.saturating_add(1),
+            Some("gr_text_box") => match parse_text_box(item, 0.0) {
+                Some((text, border)) => {
+                    if let Some(border) = border {
+                        if board.graphics.len() >= MAX_GRAPHICS {
+                            board.warnings.push("additional board graphics were skipped".into());
+                        } else {
+                            board.graphics.push(border);
+                        }
+                    }
+                    if let Some(text) = text {
+                        if board.texts.len() >= MAX_TEXTS {
+                            board.warnings.push("additional board text was skipped".into());
+                        } else {
+                            board.texts.push(text);
+                        }
+                    }
+                }
+                None => board.warnings.push("skipped an invalid gr_text_box".into()),
+            },
             Some("dimension") => unmodelled.dimensions = unmodelled.dimensions.saturating_add(1),
             Some("table") => unmodelled.tables = unmodelled.tables.saturating_add(1),
             Some("segment") => {
@@ -3512,8 +3533,22 @@ fn glyph_loops(geometry: &[solidcraft_sketch::LinkGeom]) -> Vec<Vec<Vec2>> {
 fn text_regions(text: &KicadText, origin: Vec2, angle: f64) -> Vec<Region2> {
     // The built-in font has no bold face, and asking for one is refused: bold text is set in the regular face rather
     // than dropped (KiCad's own bold only thickens its strokes).
-    let style = solidcraft_sketch::TextStyle { italic: text.italic, ..Default::default() };
-    let Ok(geometry) = solidcraft_sketch::text_geometry_styled(None, &text.text, Vec2::new(0.0, 0.0), text.height, 0.0, &style, None) else {
+    let mut style = solidcraft_sketch::TextStyle { italic: text.italic, ..Default::default() };
+    // `size` gives the height and the (possibly different) glyph width.
+    let wider = (text.width / text.height).max(1e-9);
+    // A text box's lines are wrapped to its width and each set by its justification.
+    let wrapped = text.wrap.map(|limit| {
+        style.align = if text.left {
+            solidcraft_sketch::TextAlign::Left
+        } else if text.right {
+            solidcraft_sketch::TextAlign::Right
+        } else {
+            solidcraft_sketch::TextAlign::Center
+        };
+        wrap_lines(&text.text, limit / wider, text.height, &style)
+    });
+    let body = wrapped.as_deref().unwrap_or(&text.text);
+    let Ok(geometry) = solidcraft_sketch::text_geometry_styled(None, body, Vec2::new(0.0, 0.0), text.height, 0.0, &style, None) else {
         return Vec::new();
     };
     let contours = glyph_loops(&geometry);
@@ -3542,8 +3577,6 @@ fn text_regions(text: &KicadText, origin: Vec2, angle: f64) -> Vec<Region2> {
     } else {
         -(min_y + max_y) * 0.5
     };
-    // `size` gives the height and the (possibly different) glyph width.
-    let wider = (text.width / text.height).max(1e-9);
     let mirror = if text.mirror { -1.0 } else { 1.0 };
     let (sin, cos) = angle.det_sin_cos();
     let mut loops = Vec::with_capacity(contours.len());
@@ -4549,7 +4582,6 @@ fn rounded_rect_points(sx: f64, sy: f64, radius: f64) -> Vec<[f64; 2]> {
 /// the board has.
 #[derive(Default)]
 struct UnmodelledText {
-    text_boxes: usize,
     dimensions: usize,
     tables: usize,
 }
@@ -4557,7 +4589,7 @@ struct UnmodelledText {
 impl UnmodelledText {
     /// One warning naming each kind the board has, with its count, or none.
     fn warning(&self) -> Option<String> {
-        let kinds = [(self.text_boxes, "text box", "text boxes"), (self.dimensions, "dimension", "dimensions"), (self.tables, "table", "tables")];
+        let kinds = [(self.dimensions, "dimension", "dimensions"), (self.tables, "table", "tables")];
         let found: Vec<String> =
             kinds.iter().filter(|(n, ..)| *n > 0).map(|(n, one, many)| format!("{n} {}", if *n == 1 { one } else { many })).collect();
         (!found.is_empty()).then(|| format!("not modelled yet, so their text is not drawn: {}", found.join(", ")))
@@ -4570,7 +4602,6 @@ fn parse_footprint(
     pad_count: &mut usize,
     text_count: &mut usize,
     warnings: &mut Vec<String>,
-    unmodelled: &mut UnmodelledText,
 ) -> std::result::Result<KicadFootprint, String> {
     let at = field(expr, "at").ok_or_else(|| "no placement".to_string()).and_then(|e| numbers(e, 2))?;
     let mut position = [
@@ -4668,7 +4699,19 @@ fn parse_footprint(
                     texts.push(text);
                 }
             }
-            Some("fp_text_box") => unmodelled.text_boxes = unmodelled.text_boxes.saturating_add(1),
+            Some("fp_text_box") => match parse_text_box(child, position[2]) {
+                Some((text, border)) => {
+                    graphics.extend(border);
+                    if let Some(text) = text {
+                        *text_count = text_count.saturating_add(1);
+                        if *text_count > MAX_TEXTS {
+                            return Err(format!("board has more than {MAX_TEXTS} text items"));
+                        }
+                        texts.push(text);
+                    }
+                }
+                None => warnings.push("skipped an invalid fp_text_box".into()),
+            },
             _ => {}
         }
     }
@@ -4798,7 +4841,104 @@ fn parse_text(expr: &Expr<'_>, text_index: usize) -> Option<KicadText> {
             }
         }
     }
-    Some(KicadText { text, at: [x, y, angle], unlocked, layer, height, width, thickness, bold, italic, mirror, left, right, top, bottom })
+    Some(KicadText { text, at: [x, y, angle], unlocked, layer, height, width, thickness, bold, italic, mirror, left, right, top, bottom, wrap: None })
+}
+
+/// A text box (`gr_text_box`, `fp_text_box`): its text, anchored inside the box at the corner,
+/// edge middle or centre its justification names (the centre when it names none, as for any
+/// KiCad text) and wrapped to the box's width when drawn, and its border when it has a stroke
+/// of some width (the documented format's "optional border").
+/// The box is `(start)`/`(end)` or four `(pts)` corners in its containing frame, turned by its
+/// `(angle)`. That angle is stored on the board, as a footprint text's is: `turn` is the
+/// containing footprint's rotation (0 on the board), taken off to find the box in its frame.
+/// `None` when the box has no valid corners; the text is `None` when it is empty or hidden.
+fn parse_text_box(expr: &Expr<'_>, turn: f64) -> Option<(Option<KicadText>, Option<KicadStroke>)> {
+    let point = |e: &Expr<'_>| numbers(e, 2).ok().and_then(|v| Some([*v.first()?, *v.get(1)?]));
+    let corners: Vec<[f64; 2]> = match field(expr, "pts") {
+        Some(pts) => children(pts).iter().filter(|e| head(e) == Some("xy")).filter_map(point).collect(),
+        None => [field(expr, "start"), field(expr, "end")].into_iter().flatten().filter_map(point).collect(),
+    };
+    if corners.len() < 2 || corners.iter().flatten().any(|v| !v.is_finite() || v.abs() > MAX_NUMBER) {
+        return None;
+    }
+    let angle = field(expr, "angle").and_then(|e| numbers(e, 1).ok()).and_then(|v| v.first().copied()).unwrap_or(0.0);
+    if !angle.is_finite() || angle.abs() > MAX_NUMBER {
+        return None;
+    }
+    // The box's own axes in the file's Y-down frame: along its text, and down its lines.
+    let (sin, cos) = (angle - turn).to_radians().det_sin_cos();
+    let (along, down) = ([cos, -sin], [sin, cos]);
+    let dot = |p: &[f64; 2], d: [f64; 2]| p[0] * d[0] + p[1] * d[1];
+    let (mut s0, mut s1, mut t0, mut t1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+    for corner in &corners {
+        let (s, t) = (dot(corner, along), dot(corner, down));
+        (s0, s1, t0, t1) = (s0.min(s), s1.max(s), t0.min(t), t1.max(t));
+    }
+    let at = |s: f64, t: f64| [s * along[0] + t * down[0], s * along[1] + t * down[1]];
+    let layer = layer_of(expr).unwrap_or_default();
+    let stroke = field(expr, "stroke").and_then(|e| field(e, "width")).and_then(|e| numbers(e, 1).ok()).and_then(|v| v.first().copied());
+    let border =
+        stroke.filter(|w| w.is_finite() && *w > 0.0 && *w < MAX_NUMBER && (is_silk(&layer) || is_copper_layer(&layer))).map(|width| KicadStroke {
+            circular: None,
+            layer: layer.clone(),
+            points: vec![at(s0, t0), at(s1, t0), at(s1, t1), at(s0, t1)],
+            closed: true,
+            filled: false,
+            width,
+        });
+    // The text follows a `locked` word when the box has one.
+    let items = children(expr);
+    let index = if items.get(1).and_then(atom) == Some("locked") && items.get(2).and_then(atom).is_some() { 2 } else { 1 };
+    let text = parse_text(expr, index).map(|text| {
+        // Mirrored text runs the other way from its anchor: its left edge is the box's right one.
+        let (start, end) = if text.mirror { (s1, s0) } else { (s0, s1) };
+        let s = if text.left {
+            start
+        } else if text.right {
+            end
+        } else {
+            (s0 + s1) * 0.5
+        };
+        let t = if text.top {
+            t0
+        } else if text.bottom {
+            t1
+        } else {
+            (t0 + t1) * 0.5
+        };
+        let [x, y] = at(s, t);
+        KicadText { at: [x, y, angle], unlocked: true, wrap: Some(s1 - s0), ..text }
+    });
+    Some((text, border))
+}
+
+/// A text box's text with its lines broken between words so that each fits `limit` millimetres
+/// at a cap height of `height` (the box's width before the glyph width stretches it). A word wider
+/// than the box keeps a line of its own; a tab is a break between words like a space. A line is measured as its words and the spaces between
+/// them, each measured once. The text stays as it is when the font cannot measure it.
+fn wrap_lines(text: &str, limit: f64, height: f64, style: &solidcraft_sketch::TextStyle) -> String {
+    let Ok((font, _)) = solidcraft_sketch::font_data_styled(None, style.bold, style.italic) else { return text.to_string() };
+    let Ok(metrics) = solidcraft_sketch::TextMetrics::new(&font, style) else { return text.to_string() };
+    let width = |s: &str| metrics.line_width(s, height).unwrap_or(0.0);
+    let space = width(" ");
+    let mut lines: Vec<String> = Vec::new();
+    for paragraph in text.split('\n').map(|p| p.trim_end_matches('\r')) {
+        let (mut line, mut used) = (String::new(), 0.0);
+        for word in paragraph.split([' ', '\t']) {
+            let w = width(word);
+            if !line.is_empty() && used + space + w > limit + 1e-9 {
+                lines.push(std::mem::take(&mut line));
+                used = 0.0;
+            } else if !line.is_empty() {
+                line.push(' ');
+                used += space;
+            }
+            line.push_str(word);
+            used += w;
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
 }
 
 /// The rotation a footprint's text is drawn at, in degrees on the board. The file stores it on the
