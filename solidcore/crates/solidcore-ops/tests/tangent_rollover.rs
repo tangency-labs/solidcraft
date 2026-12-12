@@ -4818,6 +4818,78 @@ fn a_round_wider_than_a_step_rolls_on_the_step_s_sharp_rim() {
     );
 }
 
+/// The step of [`a_round_wider_than_a_step_rolls_on_the_step_s_sharp_rim`] built from cylinders
+/// turned half a turn: the lower one about x (its axis down, z still 0..10), the upper one about
+/// z (its seam at -x). The round rolls on the rim the same way in every one of the four: the
+/// same faces and the same closed-form volume. (#3683: the lower one down with the upper one
+/// turned failed with a bare status 1001, the fillet face's loop not closing.)
+#[test]
+fn a_round_wider_than_a_step_rolls_on_its_rim_however_the_cylinders_turn() {
+    let half_turn_about_x = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let half_turn_about_z = [
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let kinds = |b: &Body| {
+        let (record, _) = b.to_record().unwrap();
+        let mut kinds: Vec<String> = record
+            .faces
+            .iter()
+            .map(|face| {
+                let debug = format!("{:?}", face.surface);
+                debug
+                    .split(|c: char| !c.is_alphanumeric())
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect();
+        kinds.sort();
+        kinds
+    };
+    let mut upright = None;
+    for lower_down in [false, true] {
+        for upper_turned in [false, true] {
+            fixes();
+            let lower = if lower_down {
+                let lower = make_cylinder([0.0, 0.0, -10.0], 7.0, 10.0).unwrap();
+                lower.transform(&half_turn_about_x).unwrap();
+                lower
+            } else {
+                make_cylinder([0.0, 0.0, 0.0], 7.0, 10.0).unwrap()
+            };
+            let upper = make_cylinder([0.0, 0.0, 10.0], 5.5, 20.0).unwrap();
+            if upper_turned {
+                upper.transform(&half_turn_about_z).unwrap();
+            }
+            let b = boolean(lower, upper, BooleanOp::Union).unwrap().unwrap();
+            let e = edge_at(&b, [5.5, 0.0, 10.0]);
+            let case = format!("lower down {lower_down}, upper turned {upper_turned}");
+            blend(&b, Blend::Round, &[e], &[10.0], &[], Corners::Filled)
+                .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {report}");
+            let volume = b.volume(1e-10).unwrap();
+            assert!(
+                (volume - 3535.251934799158).abs() < 1e-9,
+                "{case}: volume {volume}"
+            );
+            let form = (b.counts().unwrap(), kinds(&b));
+            match &upright {
+                None => upright = Some(form),
+                Some(upright) => assert_eq!(&form, upright, "{case}"),
+            }
+        }
+    }
+}
+
 /// A concave round (r 3) at the foot of a counterbore wider than its floor rolls on the sharp rim
 /// of the narrower hole, whose faces are reversed to their surfaces: the hole's volume is the closed
 /// form (Pappus over the fill region).
