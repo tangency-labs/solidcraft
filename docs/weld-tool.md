@@ -151,6 +151,11 @@ weldment: `weld.execution_class` with `class` (`EXC1` to `EXC4`) sets it,
 `clear: true` removes it, and without either it is read. Only the class name is
 saved; the app derives no requirements from it.
 
+A design can save the order its welds are made in: `weld.sequence` with `order`
+(weld identities, first made first) sets it, `[]` or `clear: true` removes it,
+and without either it is read as `[{step, id, weld}]`. Welds left out have no
+place in it, and a deleted weld leaves it.
+
 `weld.edit` sets or clears these fields (`process`, `position`, `quality`,
 `wps`, `filler`, `tail_text`, `ndt`) on several welds at once: `ids`, then `set`
 (a null removes a field) and `clear` (field names). Every weld is checked as
