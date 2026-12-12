@@ -392,9 +392,9 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
             from_start(weld, &[weld.part], spans, ends)?
         }
     };
-    let placed: Vec<Placed> = runs.iter().map(|&run| Placed::Run { part: 0, run }).collect();
-    hole_notices(&[weld.part], &placed, &joints, face, &spans, &mut notices)?;
     let body = bead::weld(weld.part, &runs, face, &spans, weld.ends).map_err(bead_refusal)?;
+    let placed: Vec<Placed> = runs.iter().map(|&run| Placed::Run { part: 0, run }).collect();
+    hole_notices(&[weld.part], &placed, &joints, face, &spans, &mut notices);
     Ok(Fillet { body, notices, start })
 }
 
@@ -499,16 +499,14 @@ fn edge_pieces(part: &Body, edges: &[usize]) -> Result<Vec<JointRead>> {
 
 /// [`FilletNotice::HoleUnderToe`] for each toe of the beads `placed` among `parts` (the joint each
 /// is of in `joints`) that lies over a hole of its face, over `spans` (#24180 W19 item 2), once
-/// per joint and part.
-fn hole_notices(
-    parts: &[&Body],
-    placed: &[Placed],
-    joints: &[usize],
-    face: BeadFace,
-    spans: &[[f64; 2]],
-    notices: &mut Vec<FilletNotice>,
-) -> Result<()> {
-    for hole in bead::holes_under(parts, placed, face, spans)? {
+/// per joint and part. Asked once the weld has built: a notice never decides whether a weld
+/// builds, so a query that fails tells nothing (the kernel's cancel arrives as a failure too, and
+/// the weld is built by then).
+fn hole_notices(parts: &[&Body], placed: &[Placed], joints: &[usize], face: BeadFace, spans: &[[f64; 2]], notices: &mut Vec<FilletNotice>) {
+    let Ok(holes) = bead::holes_under(parts, placed, face, spans) else {
+        return;
+    };
+    for hole in holes {
         let Some(&joint) = joints.get(hole.joint) else {
             continue;
         };
@@ -517,7 +515,6 @@ fn hole_notices(
             notices.push(notice);
         }
     }
-    Ok(())
 }
 
 /// [`FilletNotice::StopsAtGap`] for each joint of `pieces` (a face pick's joint and its pieces) in
@@ -1010,8 +1007,8 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
     gap_notices(weld, &pieces, &mut notices)?;
     let numbers: Vec<usize> = placed.iter().map(|&(_, joint, _)| joint).collect();
     let joints: Vec<Placed> = placed.into_iter().map(|(j, _, _)| j).collect();
-    hole_notices(&parts, &joints, &numbers, face, &spans, &mut notices)?;
     let body = bead::weld_among(&parts, &joints, face, &spans, weld.ends).map_err(bead_refusal)?;
+    hole_notices(&parts, &joints, &numbers, face, &spans, &mut notices);
     Ok(Fillet { body, notices, start })
 }
 
@@ -1489,6 +1486,18 @@ mod tests {
                 got.notices
             );
         }
+    }
+
+    /// A hole query that fails tells nothing and fails nothing (#29090 review): asked of a
+    /// joint naming a part that is not there, it gives no notice and keeps those told.
+    #[test]
+    fn a_hole_query_that_fails_tells_nothing() {
+        let part = tee();
+        let run = Run { edge: 0, faces: None, size: Size::Legs([6.0; 2]) };
+        let told = FilletNotice::StopsAtGap { joint: 1, stretches: 2, length: 30.0 };
+        let mut notices = vec![told.clone()];
+        hole_notices(&[&part], &[Placed::Run { part: 3, run }], &[1], BeadFace::Arc(0.0), &[], &mut notices);
+        assert_eq!(notices, [told]);
     }
 
     /// The notched one-body tee of [`a_fillet_weld_on_one_body_runs_on_past_a_notch`].
