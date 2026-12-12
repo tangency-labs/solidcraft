@@ -6,8 +6,14 @@ use solidcraft_engine::PickMode;
 enum Choice {
     Heading,
     FilterSummary,
-    Mode { mode: PickMode, toggle: bool },
-    Filter { key: &'static str, standalone_label: Option<&'static str> },
+    Mode {
+        mode: PickMode,
+        toggle: bool,
+    },
+    Filter {
+        key: &'static str,
+        standalone_label: Option<&'static str>,
+    },
     Lasso,
     Shape(bool),
     Reset,
