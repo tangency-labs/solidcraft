@@ -7819,7 +7819,7 @@ pub(super) fn faces_body(s: &Session, p: &Value, faces: &[Vec3]) -> super::face:
 pub(super) fn add_face_feature(picked: &super::face::FacesBody, s: &mut Session, p: &Value, kind: FeatureKind) -> Result<Value> {
     match add_feature(s, p, kind) {
         Ok(out) => Ok(picked.warn(out)),
-        Err(e) => Err(picked.explain(e)),
+        Err(e) => Err(picked.explain(s, e)),
     }
 }
 

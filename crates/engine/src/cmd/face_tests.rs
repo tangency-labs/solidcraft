@@ -878,6 +878,20 @@ fn a_face_pick_on_the_cut_face_of_a_split_asks_for_the_body() {
     }
 }
 
+/// With two picks, the tie is recorded for the first only. When the pick that is lost is another
+/// (here the cut face of a split part), the refusal must not blame the first pick's bodies.
+#[test]
+fn a_lost_second_pick_is_not_explained_by_the_first_picks_flush_bodies() {
+    let mut s = Session::default();
+    flush_boxes(&mut s);
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [100, 0, 0], "operation": "new", "body_name": "Part"}));
+    run(&mut s, "solid.split_body", json!({"body": "Part", "plane": {"origin": [110, 0, 0], "normal": [1, 0, 0]}}));
+    let before = s.doc.features.len();
+    let refused = s.execute("solid.offset_face", &json!({"faces": [[15, 0, 7.5], [110, 10, 5]], "distance": 1})).unwrap_err().to_string();
+    assert!(!refused.contains("Big and Small"), "{refused}");
+    assert_eq!(s.doc.features.len(), before);
+}
+
 /// A pick on one body's own face, with several bodies in the design, saves that body in the
 /// feature, so rebuilds don't depend on which body is nearest.
 #[test]
