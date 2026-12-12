@@ -5,7 +5,8 @@
 //! One implementation: the applications' maths crate calls these for the same operations, and the
 //! code moved here unchanged, operation for operation, so results are bit-identical.
 
-use cad_values::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Plane, Seg2, Vec2, Vec3};
+use crate::vec_geom::Vec2Geom;
+use cad_values::{Plane, Seg2, Vec2, Vec3, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE};
 
 /// Below this length a vector has no direction (the applications' shared `EPS`, 1e-9 mm).
 pub const DIRECTION_EPS: f64 = 1e-9;
@@ -445,7 +446,11 @@ fn edge_dir(first: Vec2, edge: Vec2) -> Vec2 {
 
 /// The side of the edge line a value sits on: `-1.0` where it is below, `1.0` on it or above.
 fn sign(x: f64) -> f64 {
-    if x < 0.0 { -1.0 } else { 1.0 }
+    if x < 0.0 {
+        -1.0
+    } else {
+        1.0
+    }
 }
 
 /// The third corner of a three-point rectangle whose Width box holds a typed value (#29733):
