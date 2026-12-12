@@ -3991,6 +3991,35 @@ fn a_bend_note_moves_and_is_deleted_alone_and_is_kept_lost_when_its_bend_goes() 
     assert!(s.execute("bend_note.delete", &json!({"id": id})).is_err());
 }
 
+/// A sheet in a part moved and turned in an assembly gets its bend notes on its bends: each bend's
+/// inner face is found where the part is shown, and the note reads its bend with its anchor
+/// there, the same note the part has where it was made, placed with the part.
+#[test]
+fn bend_notes_on_a_moved_and_turned_part_are_on_its_bends() {
+    let mut home = shop_bend(90.0, None);
+    run(&mut home, "sheet.bend_notes.add", json!({}));
+    let unmoved = run(&mut home, "bend_note.list", json!({}))["notes"][0].clone();
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "sheet.manage_rules", json!({"name": "Shop", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "active": true}));
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20, "angle": "90 deg"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [37, -12, 5]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [1, 2, 3], "angle": "30 deg", "origin": [3, 4, 5]}));
+    let frame = s.active_component_frame();
+    let added = run(&mut s, "sheet.bend_notes.add", json!({}));
+    assert_eq!(added["notes"].as_array().map(Vec::len), Some(1), "{added}");
+    let list = run(&mut s, "bend_note.list", json!({}));
+    let note = &list["notes"][0];
+    assert_eq!((note["status"].as_str(), note["text"].as_str()), (Some("ok"), Some("B1 UP 90° R1")), "{list}");
+    assert!(note["face"].as_str().is_some_and(|face| face.contains("bend.inner")), "the bend's inner face: {list}");
+    let point = |v: &Value| v.as_array().map(|a| a.iter().filter_map(Value::as_f64).collect::<Vec<f64>>()).unwrap_or_default();
+    let (home_anchor, anchor) = (point(&unmoved["anchor"]), point(&note["anchor"]));
+    assert_eq!((home_anchor.len(), anchor.len()), (3, 3), "{unmoved} {note}");
+    let shown = solidcraft_doc::apply_point(&frame, cad_values::Vec3::new(home_anchor[0], home_anchor[1], home_anchor[2]));
+    assert!(shown.dist(cad_values::Vec3::new(anchor[0], anchor[1], anchor[2])) < 1e-6, "{note}: the bend is at {shown:?}");
+}
+
 #[test]
 fn the_bend_table_gives_the_included_angle_beside_the_bend_angle() {
     // 180° less the bend angle whatever the rule shows: a 58° bend leaves 122°, a 90° one 90°.
