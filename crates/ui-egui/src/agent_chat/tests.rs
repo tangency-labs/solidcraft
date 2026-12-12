@@ -11695,6 +11695,90 @@ fn linked_assembly_hierarchy_reservation_protects_open_linked_tabs() {
 }
 
 #[test]
+fn visible_models_switches_active_session_on_restore_and_settings_sync() {
+    let (mut app, script, ctx) = app_with_script();
+    app.agent_chat.running_id = "antigravity".into();
+    let model_option = |current: &str| acp::ConfigOption {
+        id: "model".into(),
+        name: "Model".into(),
+        description: String::new(),
+        category: "model".into(),
+        current_value: current.into(),
+        options: vec![
+            acp::ConfigChoice { value: "carbon".into(), name: "Carbon".into(), description: String::new(), group: None },
+            acp::ConfigChoice { value: "hydrogen".into(), name: "Hydrogen".into(), description: String::new(), group: None },
+            acp::ConfigChoice { value: "neon".into(), name: "Neon".into(), description: String::new(), group: None },
+        ],
+    };
+
+    // Restricting visible models to `neon` before connect switches away from the default `carbon`.
+    app.preferences.agent_visible_models.insert("antigravity".into(), vec!["neon".into()]);
+    script.report(Event::ConfigOptions(vec![model_option("carbon")]));
+    script.report(Event::Ready { agent: "scripted".into(), images: false });
+    poll(&mut app, &ctx);
+    assert!(script.calls().iter().any(|c| c == "set_config_option: model=neon"), "expected auto-switch to allowed model: {:?}", script.calls());
+
+    // Confirm the switch to `neon` and broaden visible models while keeping `neon` allowed -> stays on `neon`.
+    script.report(Event::ConfigOptionFinished { id: "model".into(), result: Ok(vec![model_option("neon")]) });
+    poll(&mut app, &ctx);
+    let calls_before = script.calls().len();
+    app.preferences.agent_visible_models.insert("antigravity".into(), vec!["carbon".into(), "neon".into()]);
+    sync_visible_model_selection(&mut app, "antigravity");
+    assert_eq!(script.calls().len(), calls_before, "already-allowed active model must not switch");
+
+    // Switching visible models away from `neon` does not interrupt an active turn (`Busy`),
+    // then applies once `Ready`.
+    app.preferences.agent_visible_models.insert("antigravity".into(), vec!["hydrogen".into()]);
+    app.agent_chat.state = Some(State::Busy);
+    sync_visible_model_selection(&mut app, "antigravity");
+    assert_eq!(script.calls().len(), calls_before, "must not switch mid-turn while Busy");
+
+    app.agent_chat.state = Some(State::Ready);
+    sync_visible_model_selection(&mut app, "antigravity");
+    assert!(
+        script.calls().iter().skip(calls_before).any(|c| c == "set_config_option: model=hydrogen"),
+        "expected immediate switch to first allowed model when Ready: {:?}",
+        script.calls()
+    );
+
+    // Confirm hydrogen, then narrow visibility while a config request is pending (`config_pending`);
+    // reconciliation runs as soon as `ConfigOptionFinished` clears `config_pending`.
+    script.report(Event::ConfigOptionFinished { id: "model".into(), result: Ok(vec![model_option("hydrogen")]) });
+    poll(&mut app, &ctx);
+    let calls_pending = script.calls().len();
+    app.agent_chat.config_pending = true;
+    app.preferences.agent_visible_models.insert("antigravity".into(), vec!["neon".into()]);
+    sync_visible_model_selection(&mut app, "antigravity");
+    assert_eq!(script.calls().len(), calls_pending, "must wait while config_pending is true");
+    script.report(Event::ConfigOptionFinished { id: "other".into(), result: Ok(vec![model_option("hydrogen")]) });
+    poll(&mut app, &ctx);
+    assert!(
+        script.calls().iter().skip(calls_pending).any(|c| c == "set_config_option: model=neon"),
+        "expected reconciliation after ConfigOptionFinished clears config_pending: {:?}",
+        script.calls()
+    );
+
+    // In legacy mode, late `Event::Models` listing must also reconcile a hidden active model.
+    app.agent_chat.config_pending = false;
+    app.agent_chat.config_options = None;
+    app.agent_chat.model = "carbon".into();
+    let calls_legacy = script.calls().len();
+    script.report(Event::Models {
+        available: vec![
+            acp::ModelInfo { id: "carbon".into(), name: "Carbon".into(), description: String::new() },
+            acp::ModelInfo { id: "neon".into(), name: "Neon".into(), description: String::new() },
+        ],
+        current: "carbon".into(),
+    });
+    poll(&mut app, &ctx);
+    assert!(
+        script.calls().iter().skip(calls_legacy).any(|c| c == "set_model: neon"),
+        "expected legacy Models arrival to switch off hidden active model: {:?}",
+        script.calls()
+    );
+}
+
+#[test]
 fn background_tab_releases_kernel_forms_only_after_assistant_turn_and_jobs_finish() {
     // 1. Per-tab session: switching away during an active turn keeps forms; `poll` releases them
     //    when the background turn ends.

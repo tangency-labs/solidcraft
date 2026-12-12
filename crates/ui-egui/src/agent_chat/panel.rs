@@ -288,6 +288,8 @@ pub struct PanelView {
     pub(super) entity_index: Arc<super::entity_links::EntityIndex>,
     /// Switch to design tabs opened by the Assistant (`agent_follow_opened_tabs`).
     pub follow_opened_tabs: bool,
+    /// Allowed model IDs configured in Preferences → Assistant for this agent (empty: show all).
+    pub visible_models: Vec<String>,
 }
 
 impl PanelView {
@@ -297,6 +299,7 @@ impl PanelView {
         let permission_agent =
             if app.agent_chat.state().running() { Some(app.agent_chat.running_id.clone()) } else { current.as_ref().map(|e| e.id.clone()) };
         let permission = permission_agent.as_deref().map_or(app.preferences.ai_permissions, |id| agents::mode_in_force(app, id));
+        let visible_models = permission_agent.as_deref().map(|id| super::visible_models_for(&app.preferences, id).to_vec()).unwrap_or_default();
         let entity_index = super::entity_links::cached_index(app);
         PanelView {
             shown: shown(app),
@@ -326,6 +329,7 @@ impl PanelView {
             busy_other_tab: super::busy_other_tab(app),
             entity_index,
             follow_opened_tabs: app.preferences.agent_follow_opened_tabs,
+            visible_models,
         }
     }
 }
@@ -1918,8 +1922,9 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
             || tr_by_id(if chat.detecting.is_some() { "ui.agent_chat_detecting" } else { "ui.agent_chat_none_found_short" }).to_string(),
             |e| e.name.clone(),
         );
+        let visible = &view.visible_models;
         let models = !modern && chat.models_shown();
-        let providers = if models { chat.model_providers() } else { Vec::new() };
+        let providers = if models { chat.model_providers_filtered(visible) } else { Vec::new() };
         let mode_name = (!modern && !chat.modes.is_empty())
             .then(|| chat.modes.iter().find(|(id, _)| *id == chat.mode).map_or_else(|| chat.mode.clone(), |(_, n)| n.clone()));
         let mode_width = mode_name.as_deref().map(|name| picker_width(ui, name));
@@ -1986,9 +1991,14 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
         if models {
             // Models from several providers fold under their providers inside the picker, the
             // current model's provider open.
-            let list = chat.grouped_models();
-            let open = chat.shown_provider().filter(|_| !providers.is_empty());
-            let cur = list.iter().find(|(m, _, _, _)| m.id == chat.model).map_or_else(|| chat.model.clone(), |(_, name, _, _)| name.clone());
+            let list = chat.grouped_models_filtered(visible);
+            let open = chat.shown_provider_filtered(visible).filter(|_| !providers.is_empty());
+            let cur = list
+                .iter()
+                .find(|(m, _, _, _)| m.id == chat.model)
+                .map(|(_, name, _, _)| name.clone())
+                .or_else(|| chat.models.iter().find(|m| m.id == chat.model).map(|m| m.name.clone()))
+                .unwrap_or_else(|| chat.model.clone());
             let width = picker_width(ui, &cur);
             let choices: Vec<ui_kit::SearchChoice<'_>> = list
                 .iter()
@@ -2018,8 +2028,8 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
                 .inner;
             picker.response.backing_on_hover_text(tr!("ui.agent_chat_model_tip"));
             match picker.inner {
-                Some(ui_kit::Picked::Listed(m)) => chat.actions.push(PanelAction::SetModel(m)),
-                Some(ui_kit::Picked::Custom(m)) => chat.actions.push(PanelAction::SetCustomModel(m)),
+                Some(ui_kit::Picked::Listed(m)) if chat.models.iter().any(|known| known.id == m) => chat.actions.push(PanelAction::SetModel(m)),
+                Some(ui_kit::Picked::Listed(m) | ui_kit::Picked::Custom(m)) => chat.actions.push(PanelAction::SetCustomModel(m)),
                 None => {}
             }
         }
@@ -2028,7 +2038,7 @@ fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
         ui.add(egui::Label::new(RichText::new(warning).color(t.warning).size(t.font_small)).wrap());
     }
     if let Some(options) = chat.config_options.clone() {
-        config_selects(chat, ui, &options);
+        config_selects(chat, ui, &options, &view.visible_models);
     } else if let Some(entry) = current.as_ref() {
         service_tier_picker(chat, ui, entry);
     }
@@ -2180,7 +2190,7 @@ const CONFIG_LABEL_CHARS: usize = 64;
 /// An agent's select options are authoritative. Compact value pickers share a strip below the
 /// agent switcher; only a narrow chat wraps them, rather than spending two full rows per option.
 #[cfg(not(target_arch = "wasm32"))]
-fn config_selects(chat: &mut AgentChat, ui: &mut egui::Ui, options: &[acp::ConfigOption]) {
+fn config_selects(chat: &mut AgentChat, ui: &mut egui::Ui, options: &[acp::ConfigOption], visible_models: &[String]) {
     let t = Tokens::get();
     let pending = chat.config_pending;
     let strip_width = ui.available_width().min(ui.max_rect().width()).max(0.0);
@@ -2197,7 +2207,7 @@ fn config_selects(chat: &mut AgentChat, ui: &mut egui::Ui, options: &[acp::Confi
         if !row.is_empty() && used + spacing + width > strip_width {
             ui.horizontal(|ui| {
                 for (option, width) in row.drain(..) {
-                    config_select(chat, ui, option, width, pending);
+                    config_select(chat, ui, option, width, pending, visible_models);
                 }
             });
             used = 0.0;
@@ -2208,16 +2218,24 @@ fn config_selects(chat: &mut AgentChat, ui: &mut egui::Ui, options: &[acp::Confi
     if !row.is_empty() {
         ui.horizontal(|ui| {
             for (option, width) in row {
-                config_select(chat, ui, option, width, pending);
+                config_select(chat, ui, option, width, pending, visible_models);
             }
         });
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn config_select(chat: &mut AgentChat, ui: &mut egui::Ui, option: &acp::ConfigOption, width: f32, pending: bool) {
+fn config_select(chat: &mut AgentChat, ui: &mut egui::Ui, option: &acp::ConfigOption, width: f32, pending: bool, visible_models: &[String]) {
     let t = Tokens::get();
-    let current = option.options.iter().find(|choice| choice.value == option.current_value);
+    let is_model = super::is_model_option(option);
+    let custom = chat.custom_models_accepted();
+    let filtered_choices = if is_model { Some(super::filter_visible_config_choices(&option.options, visible_models, custom)) } else { None };
+    let shown_options = filtered_choices.as_deref().unwrap_or(&option.options);
+    let current = option
+        .options
+        .iter()
+        .find(|choice| choice.value == option.current_value)
+        .or_else(|| shown_options.iter().find(|choice| choice.value == option.current_value));
     let label = config_button_label(option, current);
     // Bound both the measurement and the visible label: agent-provided text may be huge.
     // Width follows the current value, leaving short choices room to sit on one line.
@@ -2238,11 +2256,10 @@ fn config_select(chat: &mut AgentChat, ui: &mut egui::Ui, option: &acp::ConfigOp
         .collect::<Vec<_>>()
         .join("\n");
     let mut picked = None;
-    let enabled = !pending && !option.options.is_empty();
+    let enabled = !pending && !shown_options.is_empty();
     let handles = format!("agent_chat:config:{}", option.id);
-    let response = if option.category == "model" {
-        let choices: Vec<ui_kit::SearchChoice<'_>> = option
-            .options
+    let response = if is_model {
+        let choices: Vec<ui_kit::SearchChoice<'_>> = shown_options
             .iter()
             .map(|choice| ui_kit::SearchChoice {
                 value: &choice.value,
@@ -2327,6 +2344,9 @@ fn config_select(chat: &mut AgentChat, ui: &mut egui::Ui, option: &acp::ConfigOp
     });
     response.backing_on_hover_text(tip);
     match picked {
+        Some(ui_kit::Picked::Listed(value)) if is_model && !option.options.iter().any(|choice| choice.value == value) => {
+            chat.actions.push(PanelAction::SetCustomModel(value));
+        }
         Some(ui_kit::Picked::Listed(value)) => chat.actions.push(PanelAction::SetConfigOption { id: option.id.clone(), value }),
         Some(ui_kit::Picked::Custom(value)) => chat.actions.push(PanelAction::SetCustomModel(value)),
         None => {}
@@ -2522,6 +2542,154 @@ mod config_ui_tests {
         assert!(solidcraft_ui_registry::handle_at("agent_chat:mode").is_none());
         assert!(solidcraft_ui_registry::handle_at("agent_chat:provider").is_none());
         assert!(solidcraft_ui_registry::handle_at("agent_chat:model").is_none());
+    }
+
+    #[test]
+    fn visible_models_filters_acp_config_model_picker_and_keeps_all_chat_models() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.agent_chat.state = Some(State::Ready);
+        app.agent_chat.running_id = "antigravity".into();
+        app.agent_chat.agent_id = Some("antigravity".into());
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "antigravity".into(),
+            name: "Google Antigravity".into(),
+            kind: agents::Kind::Acp,
+            command: "antigravity-acp".into(),
+            ..Default::default()
+        });
+        let choices = [("carbon", "Carbon", None), ("hydrogen", "Hydrogen", None), ("neon", "Neon", None)];
+        app.agent_chat.config_options = Some(vec![option("model", "model", &choices)]);
+        app.agent_chat.models =
+            choices.iter().map(|(id, name, _)| acp::ModelInfo { id: (*id).into(), name: (*name).into(), description: String::new() }).collect();
+        app.agent_chat.model = "carbon".into();
+        app.preferences.agent_visible_models.insert("antigravity".into(), vec!["neon".into()]);
+
+        let ctx = crate::fonts::test_context();
+        draw_switcher(&mut app, &ctx, 420.0);
+        click_switcher_control(&mut app, &ctx, 420.0, "agent_chat:config:model");
+
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:neon").is_some(), "selected visible model must appear in header picker");
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:carbon").is_none(), "unselected model must not appear in header picker");
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:hydrogen").is_none(), "unselected model must not appear in header picker");
+        assert_eq!(app.agent_chat.models.len(), 3, "full agent model list must remain intact for Preferences");
+    }
+
+    /// A running agent that does nothing: enough for [`AgentChat::custom_models_accepted`].
+    struct IdleBackend;
+
+    impl super::super::backend::ChatBackend for IdleBackend {
+        fn poll(&mut self) -> Vec<super::super::backend::Event> {
+            Vec::new()
+        }
+        fn prompt(&mut self, _parts: &[super::super::backend::PromptPart]) {}
+        fn cancel(&mut self) {}
+        fn new_session(&mut self) {}
+        fn answer_permission(&mut self, _key: u64, _option: Option<&str>) {}
+        fn authenticate(&mut self, _method: &str) {}
+        fn shutdown(&mut self, _wait: bool) {}
+    }
+
+    #[test]
+    fn visible_models_lists_unknown_acp_ids_only_when_typed_ids_are_taken() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.agent_chat.state = Some(State::Ready);
+        app.agent_chat.running_id = "antigravity".into();
+        app.agent_chat.agent_id = Some("antigravity".into());
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "antigravity".into(),
+            name: "Google Antigravity".into(),
+            kind: agents::Kind::Acp,
+            command: "antigravity-acp".into(),
+            ..Default::default()
+        });
+        let choices = [("carbon", "Carbon", None), ("neon", "Neon", None)];
+        app.agent_chat.config_options = Some(vec![option("model", "model", &choices)]);
+        app.agent_chat.model = "carbon".into();
+        app.preferences.agent_visible_models.insert("antigravity".into(), vec!["neon".into(), "custom/xenon".into()]);
+        let ctx = crate::fonts::test_context();
+
+        // No agent runs to take a typed ID: the unknown ID is no entry.
+        assert!(!app.agent_chat.custom_models_accepted());
+        draw_switcher(&mut app, &ctx, 420.0);
+        click_switcher_control(&mut app, &ctx, 420.0, "agent_chat:config:model");
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:neon").is_some());
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:custom/xenon").is_none(), "picking it could only fail");
+
+        // An agent whose model option takes typed IDs lists it.
+        app.agent_chat.backend = Some(Box::new(IdleBackend));
+        assert!(app.agent_chat.custom_models_accepted());
+        let ctx = crate::fonts::test_context();
+        draw_switcher(&mut app, &ctx, 420.0);
+        click_switcher_control(&mut app, &ctx, 420.0, "agent_chat:config:model");
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:neon").is_some());
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:custom/xenon").is_some());
+    }
+
+    #[test]
+    fn visible_models_filters_legacy_model_picker_and_includes_custom_ids() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.agent_chat.state = Some(State::Ready);
+        app.agent_chat.running_id = "api".into();
+        app.agent_chat.running_endpoint = "https://example.test/v1".into();
+        app.agent_chat.agent_id = Some("api".into());
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "api".into(),
+            name: "API".into(),
+            kind: agents::Kind::Api,
+            base_url: "https://example.test/v1".into(),
+            ..Default::default()
+        });
+        app.agent_chat.models = vec![
+            acp::ModelInfo { id: "alpha".into(), name: "ProviderA · Alpha".into(), description: String::new() },
+            acp::ModelInfo { id: "beta".into(), name: "ProviderB · Beta".into(), description: String::new() },
+            acp::ModelInfo { id: "gamma".into(), name: "ProviderC · Gamma".into(), description: String::new() },
+        ];
+        app.agent_chat.model = "alpha".into();
+
+        // Empty allowlist shows every model across all providers.
+        assert_eq!(grouped_models(&app).len(), 3);
+        assert_eq!(model_providers(&app).len(), 3);
+
+        // Single allowed model collapses providers and restricts the header picker.
+        app.preferences.agent_visible_models.insert("api".into(), vec!["beta".into()]);
+        assert_eq!(grouped_models(&app).iter().map(|(m, ..)| m.id.as_str()).collect::<Vec<_>>(), vec!["beta"]);
+        assert!(model_providers(&app).is_empty(), "single visible model needs no provider sub-menu");
+
+        let ctx = crate::fonts::test_context();
+        draw_switcher(&mut app, &ctx, 420.0);
+        click_switcher_control(&mut app, &ctx, 420.0, "agent_chat:model");
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:beta").is_some());
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:alpha").is_none());
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:gamma").is_none());
+
+        // An allowlisted ID the agent doesn't list is no entry while it takes no typed model IDs:
+        // picking it could only fail.
+        app.preferences.agent_visible_models.insert("api".into(), vec!["beta".into(), "custom/delta".into()]);
+        assert!(!app.agent_chat.custom_models_accepted(), "no agent runs to take a typed ID");
+        assert_eq!(grouped_models(&app).iter().map(|(m, ..)| m.id.as_str()).collect::<Vec<_>>(), vec!["beta"]);
+        assert!(model_providers(&app).is_empty());
+        let ctx = crate::fonts::test_context();
+        draw_switcher(&mut app, &ctx, 420.0);
+        click_switcher_control(&mut app, &ctx, 420.0, "agent_chat:model");
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:beta").is_some());
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:custom/delta").is_none());
+
+        // Once the agent takes typed model IDs, custom IDs added in Preferences appear in the
+        // filtered list and route through `SetCustomModel`.
+        app.agent_chat.backend = Some(Box::new(IdleBackend));
+        assert!(app.agent_chat.custom_models_accepted());
+        assert_eq!(grouped_models(&app).iter().map(|(m, ..)| m.id.as_str()).collect::<Vec<_>>(), vec!["beta", "custom/delta"]);
+        assert_eq!(listed_models(&app).iter().map(|(m, _)| m.id.as_str()).collect::<Vec<_>>(), vec!["beta"]);
+        let ctx = crate::fonts::test_context();
+        draw_switcher(&mut app, &ctx, 420.0);
+        click_switcher_control(&mut app, &ctx, 420.0, "agent_chat:model");
+        let other_group = format!("agent_chat:model:group:{}", tr!("ui.agent_chat_provider_other"));
+        if solidcraft_ui_registry::handle_at("agent_chat:model:custom/delta").is_none() {
+            click_switcher_control(&mut app, &ctx, 420.0, &other_group);
+        }
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:custom/delta").is_some());
+        click_switcher_control(&mut app, &ctx, 420.0, "agent_chat:model:custom/delta");
+        assert!(matches!(app.agent_chat.actions.pop(), Some(PanelAction::SetCustomModel(id)) if id == "custom/delta"));
     }
 }
 
@@ -4312,6 +4480,7 @@ mod tests {
             busy_other_tab: None,
             entity_index: Default::default(),
             follow_opened_tabs: true,
+            visible_models: Vec::new(),
         }
     }
 
