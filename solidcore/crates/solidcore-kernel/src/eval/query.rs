@@ -464,6 +464,31 @@ impl Query {
         accept: f64,
         reach: f64,
     ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        self.ray_known_with_enclosures(o, d, accept, reach, true)
+    }
+
+    /// As `ray_known`, but an unreadable surface always leaves the answer incomplete.
+    /// Unsupported named surfaces use only their own enclosure, never the parameter net.
+    /// This supports reports requiring certainty about every surface in the record.
+    #[must_use]
+    pub fn ray_known_conservative(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        self.ray_known_with_enclosures(o, d, accept, reach, false)
+    }
+
+    fn ray_known_with_enclosures(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+        localize: bool,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         let Some(d) = d.normalized() else {
             return (Vec::new(), None);
         };
@@ -475,18 +500,32 @@ impl Query {
         let mut untested = None;
         for (f, face) in self.record.faces.iter().enumerate() {
             let Some(surface) = face.surface.as_ref() else {
+                if localize
+                    && self
+                        .face_box(f)
+                        .is_some_and(|(lo, hi)| !ray_reaches_box(o, d, lo, hi, accept, reach))
+                {
+                    continue;
+                }
                 untested = untested.or(Some(f));
                 continue;
             };
             let Some(met) = ray_surface(surface, o, d) else {
                 // Not met exactly: a face whose whole surface lies in a box the ray passes clear
                 // of is not met at all; any other is left untested.
-                match enclosing_box(surface) {
+                let enclosure = if localize {
+                    self.face_box(f).or_else(|| enclosing_box(surface))
+                } else {
+                    enclosing_box(surface)
+                };
+                match enclosure {
                     Some((lo, hi)) if !ray_reaches_box(o, d, lo, hi, accept, reach) => {}
                     _ => untested = untested.or(Some(f)),
                 }
                 continue;
             };
+            // An exact support intersection must reach face_holds: the
+            // parameter net alone does not certify its exclusion.
             for s in met {
                 if !(s > accept && s <= reach) {
                     continue;
@@ -505,6 +544,35 @@ impl Query {
         }
         out.sort_by(|x, y| x.0.total_cmp(&y.0));
         (out, untested)
+    }
+
+    /// A parameter net's convex hull encloses the face only when the face's domain
+    /// is contained in the net's domain. This remains useful when its exact surface
+    /// kind is unavailable: failure to intersect that kind is local to this box.
+    fn face_box(&self, f: usize) -> Option<(Vec3, Vec3)> {
+        let face = self.record.faces.get(f)?;
+        let net = self.surfaces.get(f)?.as_ref()?;
+        let within = net
+            .domain()
+            .range
+            .iter()
+            .zip(&face.domain)
+            .all(|(r, [lo, hi])| match r {
+                None => true,
+                Some((a, b)) => *lo >= *a && *hi <= *b,
+            });
+        if !within {
+            return None;
+        }
+        let (lo, hi) = enclosing_box(face.parameters.as_ref()?)?;
+        // A flat parameter net is not a spatial enclosure certificate for a
+        // separately named surface. Let the exact intersection and face_holds
+        // decide instead. For an unreadable surface the net is the only known
+        // geometry; its convex hull still localizes the unknown face.
+        if face.surface.is_some() && (lo.x >= hi.x || lo.y >= hi.y || lo.z >= hi.z) {
+            return None;
+        }
+        Some((lo, hi))
     }
 
     /// Whether `uv` lies inside face `f`, decided on its pcurves themselves by the even–odd rule
@@ -1152,6 +1220,75 @@ mod tests {
     };
     use crate::eval::{Frame, Surface};
     use crate::math::{Vec2, Vec3};
+
+    #[test]
+    fn an_unreadable_face_only_affects_rays_that_reach_its_parameter_net() {
+        // The unknown patch is in [10,11] x [0,1] at z=1. It cannot block
+        // the wall segment at x=0, but must remain unknown at x=10.5.
+        let q = Query::new(Record {
+            edges: Vec::new(),
+            faces: vec![Face {
+                parameters: Some(Surface::Spline {
+                    u_knots: vec![0., 0., 1., 1.],
+                    v_knots: vec![0., 0., 1., 1.],
+                    points: vec![
+                        vec![[10., 0., 1.], [10., 1., 1.]],
+                        vec![[11., 0., 1.], [11., 1., 1.]],
+                    ],
+                }),
+                surface: None,
+                domain: [[0., 1.], [0., 1.]],
+                forward: Some(true),
+                loops: Vec::new(),
+            }],
+        });
+        // Conservative reports cannot certify a miss of an unreadable surface,
+        // even though this segment is disjoint from its parameter net.
+        assert_eq!(
+            q.ray_known_conservative(Vec3::new(0., 0.5, 0.), Vec3::Z, 1e-9, 4.),
+            (Vec::new(), Some(0))
+        );
+        assert_eq!(
+            q.ray_known(Vec3::new(0., 0.5, 0.), Vec3::Z, 1e-9, 4.),
+            (Vec::new(), None)
+        );
+        assert_eq!(
+            q.ray_known(Vec3::new(10.5, 0.5, 0.), Vec3::Z, 1e-9, 4.),
+            (Vec::new(), Some(0))
+        );
+        assert_eq!(
+            q.ray_known(Vec3::new(10.5, 0.5, 0.), Vec3::Z, 1e-9, 0.5),
+            (Vec::new(), None)
+        );
+    }
+
+    #[test]
+    fn a_flat_parameter_net_does_not_prune_a_named_surface() {
+        // This plane's patch is [10,11] x [0,1] at z=1. Its zero z
+        // extent must not certify exclusion of the separately named support.
+        let q = Query::new(Record {
+            edges: Vec::new(),
+            faces: vec![Face {
+                parameters: Some(Surface::Spline {
+                    u_knots: vec![0., 0., 1., 1.],
+                    v_knots: vec![0., 0., 1., 1.],
+                    points: vec![
+                        vec![[10., 0., 1.], [10., 1., 1.]],
+                        vec![[11., 0., 1.], [11., 1., 1.]],
+                    ],
+                }),
+                surface: Some(Surface::Plane {
+                    origin: [0., 0., 1.],
+                    u_axis: [1., 0., 0.],
+                    v_axis: [0., 1., 0.],
+                }),
+                domain: [[0., 1.], [0., 1.]],
+                forward: Some(true),
+                loops: Vec::new(),
+            }],
+        });
+        assert_eq!(q.face_box(0), None);
+    }
 
     /// A ball patch lies on its sphere, so a ray meets it where it meets the sphere: from
     /// (−5, 2, 3) along x, the sphere of radius 2 about (1, 2, 3) is met 6 ∓ 2 along, at 4 and 8

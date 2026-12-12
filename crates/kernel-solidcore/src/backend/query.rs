@@ -109,6 +109,11 @@ impl Queries for Solidcore {
         query.ray_known(o, d, accept, reach)
     }
 
+    /// Query with unknown faces localized by their parameter-net enclosures.
+    fn query_ray_known_localized(&self, query: &Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        query.ray_known_localized(o, d, accept, reach)
+    }
+
     fn surface_at(&self, surface: &Surface, uv: [f64; 2]) -> Result<Option<Vec3>, QueryRefused> {
         let eval = SurfaceEval::new(surface).map_err(|e| QueryRefused(e.to_string()))?;
         Ok(eval.point(uv))

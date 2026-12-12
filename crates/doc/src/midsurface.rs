@@ -1849,7 +1849,7 @@ impl<'a> Airs<'a> {
 /// with every face it meets exactly, nearest first, and the first face it could not test, if any.
 /// A face met is certain, whatever face was left untested (a torus whose box holds the start).
 fn ray_answered(q: &Query, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
-    q.ray_known(o, d, accept, reach)
+    q.ray_known_localized(o, d, accept, reach)
 }
 
 /// The pair of `a` (face `faces[0]`) and `b`, or `None` when they share no area. The sheet covers
