@@ -7311,7 +7311,7 @@ fn a_3d_point_is_made_coincident_with_another_sketchs_point() {
         let st = s.model.state();
         let sk = &st.sketch(id).unwrap().sketch;
         assert!(sk.points.iter().all(|p| p.id == "origin"), "no flat point is projected: {:?}", sk.points);
-        let held: Vec<Vec3> = sk.wires.iter().filter(|w| w.link.is_some()).flat_map(|w| w.pts.clone()).collect();
+        let held: Vec<solidcraft_kernel::api::Vec3> = sk.wires.iter().filter(|w| w.link.is_some()).flat_map(|w| w.pts.clone()).collect();
         assert_eq!(held.len(), 1, "one included 3D point: {:?}", sk.wires);
         let spline = sk.wires.iter().find(|w| w.id == "w1").unwrap();
         (*spline.fit.last().unwrap(), held[0], sk.constraints.len() + sk.wire_constraints.len())
