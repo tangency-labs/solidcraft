@@ -5587,6 +5587,7 @@ fn placed_part(id: u64, component: u64, parent: u64, x: f64) -> solidcraft_doc::
         grounded: false,
         bom_type: None,
         expressed_moves: Vec::new(),
+        metadata: solidcraft_doc::MetadataMap::default(),
     }
 }
 

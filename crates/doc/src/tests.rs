@@ -4678,6 +4678,7 @@ fn browser_pruning_cuts_bad_parents_and_drops_stale_and_repeated_entries() {
         grounded: false,
         expressed_moves: Vec::new(),
         bom_type: None,
+        metadata: Default::default(),
     });
     let deep = MAX_GROUP_NESTING as u64 + 2;
     doc.browser_groups = vec![
@@ -4754,6 +4755,7 @@ fn browser_data_survives_a_save_and_old_designs_read_unchanged() {
             grounded: false,
             bom_type: None,
             expressed_moves: Vec::new(),
+            metadata: Default::default(),
         });
     }
     doc.browser_groups = vec![browser_group(2, 0, "bodies", None, &[item("Lid"), group(3)]), browser_group(3, 0, "bodies", Some(2), &[item("Base")])];
@@ -6284,6 +6286,7 @@ fn capture_position_world_space_nested_path_rotation_and_adjust_base() {
         grounded: false,
         bom_type: None,
         expressed_moves: Vec::new(),
+        metadata: Default::default(),
     };
     test_occ.adjust_base_for_direct_move(&old_resolved, &new_resolved);
     let replayed = mat_mul(&cap_delta, &test_occ.base_transform.unwrap());

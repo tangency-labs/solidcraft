@@ -223,6 +223,7 @@ fn a_singly_placed_component_is_counted_as_the_placement_walk_counts_it() {
             grounded: false,
             bom_type: None,
             expressed_moves: Vec::new(),
+            metadata: solidcraft_doc::MetadataMap::default(),
         };
         for component in 1..=levels {
             doc.occurrences.push(occurrence(1000 + component, component, component - 1));

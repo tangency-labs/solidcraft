@@ -795,6 +795,7 @@ fn sync_doc_inner(
                     grounded: false,
                     bom_type: o.bom_type,
                     expressed_moves: Vec::new(),
+                    metadata: Default::default(),
                 });
                 placed.insert(id);
                 changed = true;

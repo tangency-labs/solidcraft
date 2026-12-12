@@ -33,6 +33,7 @@ fn occurrence(id: u64, component: u64, parent: u64, name: &str) -> Occurrence {
         grounded: false,
         expressed_moves: Vec::new(),
         bom_type: None,
+        metadata: crate::MetadataMap::default(),
     }
 }
 

@@ -92,6 +92,8 @@ pub use notes::Note;
 mod name_lookup;
 mod names;
 pub mod naming;
+pub mod object_metadata;
+pub use object_metadata::{MetadataEntry, MetadataFlags, MetadataMap, MetadataTarget, MetadataValue};
 pub mod occurrence_mirror;
 mod occurrence_tree;
 mod params;

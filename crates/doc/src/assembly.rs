@@ -416,6 +416,9 @@ pub struct Occurrence {
     /// occurrence follows when they change (oldest first; none in older designs).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expressed_moves: Vec<ExpressedMove>,
+    /// Typed object metadata attached to this occurrence (overrides component metadata on read).
+    #[serde(default, skip_serializing_if = "crate::MetadataMap::is_empty")]
+    pub metadata: crate::MetadataMap,
 }
 
 impl Occurrence {
@@ -1448,6 +1451,7 @@ impl Document {
             grounded: false,
             expressed_moves: Vec::new(),
             bom_type: None,
+            metadata: crate::MetadataMap::default(),
         });
         Ok(id)
     }
@@ -1523,6 +1527,7 @@ impl Document {
                 grounded: false,
                 expressed_moves: Vec::new(),
                 bom_type: None,
+                metadata: crate::MetadataMap::default(),
             });
         }
         Ok(())
@@ -1642,6 +1647,7 @@ impl OccurrenceBatch {
             grounded: false,
             expressed_moves: Vec::new(),
             bom_type: None,
+            metadata: crate::MetadataMap::default(),
         });
         self.sync(doc);
         Ok(id)
