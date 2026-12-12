@@ -1198,12 +1198,12 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 fields.push(Field::toggle("symmetric_offset", "Symmetric Offset", symmetric_offset));
             }
             let first = taper.clone();
-            let step_first = |text: &str, delta| angle_step(text, delta, 1.0, None);
-            let step_second = |text: &str, delta| angle_step(if text.trim().is_empty() { &first } else { text }, delta, 1.0, None);
+            let step_first = |text: &str, delta| angle_step(if text.trim().is_empty() { "0°" } else { text }, delta, 1.0, None);
+            let step_second = |text: &str, delta| step_first(if text.trim().is_empty() { &first } else { text }, delta);
             if extrude_taper_shown(*direction, *thin, old_start == 1 && symmetric) {
-                fields.push(Field::step("taper", "Taper Angle", taper, "", "1 deg", &step_first));
+                fields.push(Field::step("taper", "Taper Angle", taper, "", "1°", &step_first));
                 if two_sided(*direction) && !*all2 && !object_on(&d.inputs, TO_OBJECT2) {
-                    fields.push(Field::step("taper2", "ui.taper_angle_2", taper2, &first, "1 deg", &step_second));
+                    fields.push(Field::step("taper2", "ui.taper_angle_2", taper2, &first, "1°", &step_second));
                 }
             }
             enter |= render(host, [Field::section("extrude_advanced", "Advanced", expanded, fields)]);
