@@ -20606,6 +20606,121 @@ fn chamfer_ends_at_a_pole_of_a_narrow_sphere_slice() {
     }
 }
 
+/// The slab of #12127: a 200 x 40 x 13.2 box, its four upright edges rounded R2.5.
+fn slab_with_round_corners() -> Body {
+    let b = make_box([0.0, -7.5, 0.0], [200.0, 40.0, 13.2]).unwrap();
+    let corners: Vec<usize> = [
+        [0.0, -7.5, 6.0],
+        [200.0, -7.5, 6.0],
+        [0.0, 32.5, 6.0],
+        [200.0, 32.5, 6.0],
+    ]
+    .iter()
+    .map(|&p| edge_at(&b, p))
+    .collect();
+    blend(&b, Blend::Round, &corners, &[2.5; 4], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// #12127: an equal chamfer of distance d along the top rim of the slab, its tangent chain on
+/// (the four straight top edges and the four R2.5 corner arcs between them), past the corner
+/// rounds' radius r = 2.5. Up to r it builds as before; past r it was refused ("the chamfer's
+/// offset does not fit a face it runs along", naming 2.5). It now builds: the chamfer's rail on
+/// the top face is the walls' offset by d, which comes to a sharp inner corner, its rail on the
+/// corner cylinder stays at depth d, and the corner is the cone from that arc straight to the
+/// sharp corner (the chord surface of the round's tight corner, #17346).
+///
+/// Closed form. At a corner, let p and q be the distances from the two walls, h the depth below
+/// the top; the corner cylinder's axis is p = q = r. The rails are the round's of radius d: on
+/// the walls and the cylinder at depth d; on the top, past r, the lines p = d and q = d, meeting
+/// at the sharp corner P = (d, d, 0). Each straight run's chamfer is the plane h = d - q (its
+/// wall q = 0). The corner is the cone from the arc on the cylinder (depth d, from
+/// `U_1 = (r, 0, d)` to `U_2 = (0, r, d)`) to P; its seams `U_i -> P` lie on the flank planes.
+/// - A flank's plan near the corner is p >= r + (d - r) q / d, 0 <= q <= d (past the seam's plan
+///   `U_1 -> P`). Its prism between the rounds' tangent lines, length l, takes l d^2 / 2; the
+///   seam leaves out the wedge p in [r, r + (d - r) q / d] at depth d - q:
+///   `int_0^d (d - r) (q / d) (d - q) dq = (d - r) d^2 / 6` at each end of each run.
+/// - The cone's plan D is bounded by `P -> U_1`, the arc and `U_2 -> P`. In the vertical planes
+///   through P, at the plan distance `s_max(phi)` from P to the arc, the cut is the triangle
+///   `h <= d s / s_max`, whose `int s ds` is `d s_max^2 / 3`: (2 d / 3) times the plan area
+///   element `s_max^2 / 2`, so the cone takes (2 d / 3) |D|, |D| = r (d - r) (the two triangles
+///   `P, U_i`, axis) + pi r^2 / 4 (the quarter disc).
+/// - Taken: L d^2 / 2 - 8 (d - r) d^2 / 6 + 4 (2 d / 3) (r (d - r) + pi r^2 / 4)
+///   = L d^2 / 2 + (2 / 3) pi r^2 d - (4 / 3) d (d - r) (d - 2 r), with
+///   L = 2 (200 - 2 r) + 2 (40 - 2 r) = 460 the straight runs.
+/// - Up to r the corner is the chamfer's triangle (d^2 / 2, centroid at r - d / 3 from the axis)
+///   turned a quarter about the axis (Pappus): L d^2 / 2 + 4 (pi / 2) (d^2 / 2) (r - d / 3).
+///   At d = r both give L r^2 / 2 + (2 / 3) pi r^3: the result is continuous at r, and the
+///   2.5 case keeps its 104058.96.
+///
+/// The slab, rounded: 200 x 40 x 13.2 less 4 x 13.2 r^2 (1 - pi / 4).
+///
+/// Every result is a valid solid of 18 faces (the slab's 10 and 8 chamfer faces). The chain
+/// off, one straight edge at 3 builds as before (it takes at least its run's prism). A
+/// distance as deep as the slab is still refused, too large.
+#[test]
+fn a_chamfer_chain_past_its_corner_rounds_comes_to_a_sharp_inner_corner() {
+    all_fixes();
+    let (w, depth, h, r) = (200.0, 40.0, 13.2, 2.5);
+    let rounded = w * depth * h - 4.0 * h * r * r * (1.0 - PI / 4.0);
+    let runs = 2.0 * (w - 2.0 * r) + 2.0 * (depth - 2.0 * r);
+    let taken = |d: f64| {
+        if d <= r {
+            runs * d * d / 2.0 + 4.0 * (PI / 2.0) * (d * d / 2.0) * (r - d / 3.0)
+        } else {
+            runs * d * d / 2.0 + 2.0 / 3.0 * PI * r * r * d
+                - 4.0 / 3.0 * d * (d - r) * (d - 2.0 * r)
+        }
+    };
+    let chain_of = |b: &Body| {
+        let pick = edge_at(b, [100.0, -7.5, 13.2]);
+        let chain = tangent_chain(b, None, &[pick], &[], PI / 90.0).unwrap();
+        assert_eq!(chain.members.len(), 8);
+        chain.members
+    };
+    // 2.75 is a quarter of a millimetre past r, where the cone and the swept 45-degree corner
+    // differ least: 1e-9 tells them apart (they differ by about 1e-6 relative there)
+    for d in [2.49, 2.5, 2.75, 3.0, 4.0, 10.0] {
+        let b = slab_with_round_corners();
+        assert!(rel(volume(&b), rounded) < 1e-9);
+        let chain = chain_of(&b);
+        blend(&b, Blend::Chamfer, &chain, &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("d {d}: {e}"));
+        b.check_solid().unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "d {d}");
+        assert_eq!(b.counts().unwrap()[0], 18, "d {d}");
+        let want = rounded - taken(d);
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "d {d}: {got} vs {want}");
+    }
+    // the chain off: the one straight edge, as before (no arc in the selection, so no corner
+    // bridge). It takes its run's prism between the rounds' tangent lines, (w - 2 r) 3^2 / 2,
+    // and its ends take no more than the prism over the whole edge, w 3^2 / 2.
+    let b = slab_with_round_corners();
+    let pick = edge_at(&b, [100.0, -7.5, 13.2]);
+    blend(&b, Blend::Chamfer, &[pick], &[3.0], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b.counts().unwrap()[0], 11);
+    let taken_off = rounded - volume(&b);
+    assert!(
+        taken_off >= (w - 2.0 * r) * 4.5 - 1e-6 && taken_off <= w * 4.5 + 1e-6,
+        "{taken_off}"
+    );
+    // as deep as the slab: refused, the body as it was, naming a size that builds below the
+    // one asked. Today that is the chain's ball's own fit, 2.5, though 10 builds above: the
+    // room checks of the corner bridge are not turned into a size yet (see the PR's known
+    // limits), so only the contract is pinned, not that interim value
+    let b = slab_with_round_corners();
+    let chain = chain_of(&b);
+    let refused = blend(&b, Blend::Chamfer, &chain, &[h], &[], Corners::Filled);
+    let Err(Error::TooLarge { size, builds, .. }) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(builds && size > 0.0 && size < h, "{size} {builds}");
+    assert!(rel(volume(&b), rounded) < 1e-9);
+    assert_eq!(b.counts().unwrap()[0], 10);
+}
+
 /// solidcraft#28695: a 16.5 mm thick slab bounded by two large-radius cylinders (R ≈ 937.5 mm
 /// and R ≈ 980.19 mm) at imported STEP tolerance (`zone_tol_3d = 1e-5`, from STEP uncertainty
 /// `2e-5`) fillets cleanly along the bottom edge across radii that fit its faces (`9.3..16.0 mm`).
@@ -21392,17 +21507,15 @@ fn equal_radius_top_loop_crossing_corner_rounds_far_from_origin_builds() {
         build_and_check(label, origin, true, 4.0);
     }
 
-    // Negative controls at 229m:
-    // 1) A round just short of the corner radius (r = 4.99999 on r = 5 corners) leaves an arc
-    //    rail shorter than the part's resolution and is still refused as TooLarge.
-    // 2) A chamfer wider than the corner radius (d = 5.5 on r = 5 corners) puts the rail past
-    //    the arc's axis and is still refused as TooLarge.
-    let origin = [100000.0, -200000.0, 50000.0];
-    let [ox, oy, oz] = origin;
-    for (label, kind, size) in [
-        ("below-resolution", Blend::Round, 4.99999),
-        ("past-axis", Blend::Chamfer, 5.5),
-    ] {
+    // Controls at 229m. A round just short of the corner radius (r = 4.99999 on r = 5 corners)
+    // leaves an arc rail shorter than the part's resolution and is still refused as TooLarge.
+    // A chamfer wider than the corner radius (d = 5.5 on r = 5 corners) puts the rail past the
+    // arc's axis; it builds with sharp inner corners there (tangency-labs/solidcraft#12127,
+    // PR #28698), and at 229m it builds the same valid solid as at the origin.
+    // The top loop of the box at `origin` with its uprights rounded to 5, blended by `kind`
+    // at `size`: the solid's volume, once checked valid and manifold.
+    let top_loop = |label: &str, origin: [f64; 3], kind: Blend, size: f64| -> Result<f64, Error> {
+        let [ox, oy, oz] = origin;
         let b = make_box(origin, [60.0, 40.0, 25.0]).unwrap();
         let (rec, _) = b.to_record().unwrap();
         let (b, _) = Body::from_record(&rec, true).unwrap();
@@ -21430,12 +21543,26 @@ fn equal_radius_top_loop_crossing_corner_rounds_far_from_origin_builds() {
         .iter()
         .map(|&p| edge_at(&b, p))
         .collect();
-        let err = blend(&b, kind, &top_edges, &[size; 8], &[], Corners::Filled).unwrap_err();
-        assert!(
-            matches!(err, Error::TooLarge { .. }),
-            "{label}: expected TooLarge at 229m, got {err:?}"
-        );
-    }
+        blend(&b, kind, &top_edges, &[size; 8], &[], Corners::Filled)?;
+        let check = b.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{label}: check failed: {check}");
+        assert!(b.is_manifold_solid().unwrap(), "{label}: not manifold");
+        Ok(b.volume(1e-9).unwrap())
+    };
+    let far = [100000.0, -200000.0, 50000.0];
+    let err = top_loop("below-resolution", far, Blend::Round, 4.99999).unwrap_err();
+    assert!(
+        matches!(err, Error::TooLarge { .. }),
+        "below-resolution: expected TooLarge at 229m, got {err:?}"
+    );
+    let at_origin = top_loop("past-axis at the origin", [0.0; 3], Blend::Chamfer, 5.5)
+        .unwrap_or_else(|e| panic!("past-axis at the origin: {e:?}"));
+    let at_far = top_loop("past-axis at 229m", far, Blend::Chamfer, 5.5)
+        .unwrap_or_else(|e| panic!("past-axis at 229m: {e:?}"));
+    assert!(
+        (at_far - at_origin).abs() <= 1e-8 * at_origin,
+        "past-axis: volume {at_far:.12} at 229m, {at_origin:.12} at the origin"
+    );
 }
 
 /// A plate 60 x 40 x 20 (x -30..30, y -20..20, z 0..20) with a channel 10 wide (y -5..5) cut

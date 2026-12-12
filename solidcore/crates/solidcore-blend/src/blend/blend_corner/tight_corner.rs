@@ -37,6 +37,17 @@
 //! 4. At `R = r`, `P = O_r` and the patch coincides identically with the exact corner sphere of
 //!    radius `r` about `O_r + r n_F`; as `r -> 0+`, it limits continuously to the sharp mitre.
 //!
+//! A chamfer of distance `R` along the same chain (#12127) is the round's chord: its section is
+//! the straight segment between the round's two feet, so its rails are the round's. Past `r`
+//! its rail on the base is the walls' offset by `R`, which comes to the sharp corner `P`, and
+//! its rail on `Cr` stays the arc at depth `R`. Its corner is the chord surface of the patch
+//! above, ruled from that arc straight to `P` (`TightCornerSpec::chord_patch_for_rails`): an
+//! exact oblique cone, apex `P`, degree `(2, 1)`, rows `[U_1, V_0 + R n_F, U_2]` and `[P, P, P]`,
+//! both weighted `[1, c_h, 1]`. Its seams `U_i -> P` are straight and lie on the flanking chamfer
+//! planes, which are its tangent planes there (G1), with linear UV trims on both. At `R = r` it
+//! is the chamfer's right cone over the arc with its apex on the base, as built without the
+//! bridge.
+//!
 //! Not upstream. No recursion.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,7 +63,9 @@ use crate::blend::fillet_geom::p1::{
     FilStatus, FilletBrep, FilletEdgeType, FilletSolverId, FilletVertexType,
 };
 use crate::blend::fillet_geom::p4::set_edge_curve;
-use crate::blend::fillet_solver::p1::{FilletSolver, FilletSurfaceGeneratorType};
+use crate::blend::fillet_solver::p1::{
+    FilletSolver, FilletSurfaceGenerator, FilletSurfaceGeneratorType,
+};
 use crate::blend::fillet_solver::p2::store_parts;
 use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result, SolidError};
@@ -108,6 +121,10 @@ pub struct TightCornerBridge {
     pub flank_base_is_rail0: [bool; 2],
     /// Construction tolerance (`approx_tol_3d`).
     pub tol: f64,
+    /// Whether the three solvers are chamfers (#12127): the corner is then the chord surface
+    /// of the round's patch, the cone from the arc on `Cr` to `P`
+    /// ([`TightCornerSpec::chord_patch_for_rails`]), and its seams the straight `U_i -> P`.
+    pub chord: bool,
 }
 
 /// Per-corner state carried on each of the two [`BlendCornerEvent::TightCornerJoin`] corners
@@ -177,14 +194,19 @@ fn classify_base_quadric(
     }
 }
 
-/// Whether `solver` is a constant circular ball round with equal positive offset magnitude `R`.
-fn circular_constant_radius(solver: &FilletSolver) -> Result<Option<(f64, [f64; 2])>> {
-    let is_circular = solver.fsg.as_ref().is_some_and(|fsg| {
-        fsg.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular
-    });
-    if !is_circular {
-        return Ok(None);
-    }
+/// Whether `solver` is a constant circular ball round, or a chamfer (#12127: the chord of that
+/// ball's section), with equal positive offset magnitude `R`: `(R, offsets, chord)`, `chord`
+/// set for the chamfer.
+fn constant_equal_offset(solver: &FilletSolver) -> Result<Option<(f64, [f64; 2], bool)>> {
+    let chord = match solver
+        .fsg
+        .as_ref()
+        .map(FilletSurfaceGenerator::fillet_surface_generator_type)
+    {
+        Some(FilletSurfaceGeneratorType::Circular) => false,
+        Some(FilletSurfaceGeneratorType::Linear) => true,
+        _ => return Ok(None),
+    };
     let (Some(s0), Some(s1)) = (solver.surface(0)?, solver.surface(1)?) else {
         return Ok(None);
     };
@@ -195,7 +217,7 @@ fn circular_constant_radius(solver: &FilletSolver) -> Result<Option<(f64, [f64; 
     if !(r.is_finite() && r > EFF_ZERO && (d1.abs() - r).abs() <= tol) {
         return Ok(None);
     }
-    Ok(Some((r, [d0, d1])))
+    Ok(Some((r, [d0, d1], chord)))
 }
 
 /// Returns the unique edge at `v` shared by `face_a` and `face_b` (the vertical tangent seam
@@ -416,15 +438,19 @@ fn edge_convexity_readonly(
 }
 
 /// Detects whether `bridge_solver_id` qualifies as a tight-corner bridge (concave-over-concave
-/// or convex-over-convex) flanked at both ends by same-radius, same-convexity constant circular
-/// planar-wall rounds on the shared base plane, derives its exact corner geometry directly from
-/// the four actual faces, and proves single-corner geometric room (`P` strictly inside
-/// `base_face`, `setback` inside both flanking edges, `U_i` inside both vertical seam edges and
-/// wall faces, and the top arc midpoint inside `cyl_face`).
+/// or convex-over-convex) flanked at both ends by same-size, same-convexity, same-kind planar-wall
+/// blends on the shared base plane (constant circular rounds, or equal chamfers, #12127: all
+/// three of one kind), derives its exact corner geometry directly from the four actual faces,
+/// and proves single-corner geometric room (`P` strictly inside `base_face`, `setback` inside
+/// both flanking edges, `U_i` inside both vertical seam edges and wall faces, and the top arc
+/// midpoint inside `cyl_face`). A chamfer is also declined while its `setback` is within the fit
+/// margin (a thousand of the arc edge's tolerances): `setback > 0` is an open bound, honoured
+/// less the fit margin as every open bound of the blend is.
 ///
-/// `incident` returns all live solvers incident to a target vertex as `(id, is_const_circular,
-/// solver_ref)`. Any vertex with other than one non-bridge solver, or with a non-constant-circular
-/// solver, is cleanly declined (`Ok(None)`).
+/// `incident` returns all live solvers incident to a target vertex as `(id, rolls_a_ball,
+/// solver_ref)`; the caller passes `bridge_solver` only when it rolls a ball too (equal
+/// offsets to `EFF_ZERO`, `ball_regular::rolls_a_ball`). Any vertex with other than one
+/// non-bridge solver, or with one that does not roll a ball, is cleanly declined (`Ok(None)`).
 ///
 /// # Errors
 ///
@@ -436,7 +462,7 @@ pub fn detect_bridge_for_solver<'s>(
     bridge_solver: &FilletSolver,
     incident: &dyn Fn(VertexId) -> Vec<(FilletSolverId, bool, &'s FilletSolver)>,
 ) -> Result<Option<TightCornerBridge>> {
-    let Some((big_r, [d0, d1])) = circular_constant_radius(bridge_solver)? else {
+    let Some((big_r, [d0, d1], chord)) = constant_equal_offset(bridge_solver)? else {
         return Ok(None);
     };
     let tol = bridge_solver
@@ -530,10 +556,11 @@ pub fn detect_bridge_for_solver<'s>(
         if others.next().is_some() || !is_const_circ {
             return Ok(None);
         }
-        let Some((flank_r, [fd0, fd1])) = circular_constant_radius(flank_solver)? else {
+        let Some((flank_r, [fd0, fd1], flank_chord)) = constant_equal_offset(flank_solver)? else {
             return Ok(None);
         };
-        if (flank_r - big_r).abs() > tol {
+        // a round's corner between rounds, a chamfer's between chamfers
+        if (flank_r - big_r).abs() > tol || flank_chord != chord {
             return Ok(None);
         }
         let (Some(feu0), Some(feu1)) = (flank_solver.edgeuse(0)?, flank_solver.edgeuse(1)?) else {
@@ -664,6 +691,15 @@ pub fn detect_bridge_for_solver<'s>(
     if !(setback.is_finite() && setback > EFF_ZERO) {
         return Ok(None);
     }
+    // (#12127) a chamfer's flanks end on the seam to `P`, which stands `setback` past their
+    // end sections on the base. `setback > 0` is an open bound (at 0 the corner is the arc's
+    // own cone), so it is honoured less the fit margin (a thousand of the arc's edge
+    // tolerances, §3.5 of the generic blend, as every open bound of the blend): within it the
+    // chamfer is the arc's own, refused naming `r`, the largest size up to the one asked
+    // that builds
+    if chord && setback <= 1000.0 * edge::tolerance(target, e_m)? {
+        return Ok(None);
+    }
     let [t0, t1] = spec.flanking_wall_tangents()?;
     for (((e_i, len_i), v_i), t_i) in [(fe0, flank_lengths[0]), (fe1, flank_lengths[1])]
         .into_iter()
@@ -729,6 +765,7 @@ pub fn detect_bridge_for_solver<'s>(
         base_is_rail0,
         flank_base_is_rail0: flank_base_flags,
         tol,
+        chord,
     }))
 }
 
@@ -1095,10 +1132,12 @@ pub fn place_tight_corner_vertices(
     Ok(())
 }
 
-/// Stage 10 hook: builds the exact `3 x 3` rational biquadratic [`FilletGeomParts`] directly
-/// from the four actual target support faces (`base`, `cylinder`, `walls`), attaching
-/// [`crate::surface::procedural_blend::corner::CornerDefinition::TightCorner`] (bound `0`),
-/// and stores them into `bridge_solver`'s first fillet geometry.
+/// Stage 10 hook: builds the corner's [`FilletGeomParts`] directly from the four actual target
+/// support faces (`base`, `cylinder`, `walls`) and stores them into `bridge_solver`'s first
+/// fillet geometry. A round's corner is the exact `3 x 3` rational biquadratic, carrying
+/// [`crate::surface::procedural_blend::corner::CornerDefinition::TightCorner`] (bound `0`); a
+/// chamfer's (`bridge.chord`, #12127) is the exact rational degree-`(2, 1)` cone of
+/// [`TightCornerSpec::build_chord_geom_parts`], which carries no procedural definition.
 ///
 /// # Errors
 ///
@@ -1122,21 +1161,31 @@ pub fn build_bridge_solver_geom(
     let w1_surf = face2::surface(target, wf1)?
         .ok_or_else(|| SolidError::invalid_input(OP_BRIDGE, "wall 1 face without surface"))?;
 
-    let parts = oriented.build_fillet_geom_parts(
-        k,
-        base_surf,
-        cyl_surf,
-        [w0_surf, w1_surf],
-        bridge.base_is_rail0,
-        bridge.tol,
-    )?;
+    let parts = if bridge.chord {
+        oriented.build_chord_geom_parts(
+            k,
+            base_surf,
+            cyl_surf,
+            [w0_surf, w1_surf],
+            bridge.base_is_rail0,
+            bridge.tol,
+        )?
+    } else {
+        oriented.build_fillet_geom_parts(
+            k,
+            base_surf,
+            cyl_surf,
+            [w0_surf, w1_surf],
+            bridge.base_is_rail0,
+            bridge.tol,
+        )?
+    };
     store_parts(bridge_solver, pseudo, None, parts)
 }
 
 /// Corner-kind Stage 15 dispatch for [`BlendCornerEvent::TightCornerJoin`]: sets the exact 3D
-/// rational quadratic elliptical seam curve and exact 2D UV trim curves (linear iso-`u` on the
-/// tight-corner patch, rational cubic on the flanking `R`-cylinder) on the Join corner's
-/// `CrossSection` edge, and marks it `Precomputed`.
+/// seam curve and exact 2D UV trim curves on the Join corner's `CrossSection` edge, and marks
+/// it `Precomputed` ([`build_bridge_join_edge`]).
 ///
 /// # Errors
 ///
@@ -1165,9 +1214,12 @@ pub fn tight_corner_edge_geom(
     Ok(())
 }
 
-/// Stage 15 helper: sets the exact 3D rational quadratic elliptical seam curve and exact 2D UV
-/// trim curves (linear iso-`u` on the tight-corner patch, rational cubic on the flanking
-/// `R`-cylinder) on the Join corner's `CrossSection` edge, and marks it `Precomputed`.
+/// Stage 15 helper: sets the exact 3D seam curve and exact 2D UV trim curves on the Join
+/// corner's `CrossSection` edge, and marks it `Precomputed`. For a round: the rational
+/// quadratic elliptical seam, a linear iso-`u` trim on the tight-corner patch and a rational
+/// cubic on the flanking `R`-cylinder. For a chamfer (`bridge.chord`, #12127): the straight
+/// seam `U_i -> P`, a linear iso-`u` trim on the cone and a straight UV line on the flanking
+/// chamfer's plane ([`TightCornerSpec::line_seam_uv_curve`]).
 ///
 /// # Errors
 ///
@@ -1213,9 +1265,15 @@ pub fn build_bridge_join_edge(
             continue;
         };
 
-        let curve_3d = Curve::from(bridge.spec.seam_curve(side, from_wall_to_floor)?);
+        let curve_3d = Curve::from(if bridge.chord {
+            bridge.spec.chord_seam_curve(side, from_wall_to_floor)?
+        } else {
+            bridge.spec.seam_curve(side, from_wall_to_floor)?
+        });
         let patch_side = if u_reversed { 1 - side } else { side };
         let oriented = bridge.oriented_spec(u_reversed);
+        // the iso-u line of the patch: the chord patch is linear in v too, so it holds the
+        // straight seam pointwise as the round's patch holds its conic
         let uv_bridge = Curve::from(oriented.patch_seam_uv_curve(
             patch_side,
             bridge.base_is_rail0,
@@ -1228,14 +1286,23 @@ pub fn build_bridge_join_edge(
                 SolidError::invalid_input(OP_BRIDGE, "flanking solver missing fillet surface")
             })?
             .clone();
-        let uv_flank =
+        let uv_flank = if bridge.chord {
+            TightCornerSpec::line_seam_uv_curve(k, &flank_surface, &curve_3d, bridge.tol)?
+                .ok_or_else(|| {
+                    SolidError::invalid_input(
+                        OP_BRIDGE,
+                        "failed to lift the straight seam's UV line onto the flanking chamfer",
+                    )
+                })?
+        } else {
             TightCornerSpec::cylinder_seam_uv_curve(k, &flank_surface, &curve_3d, bridge.tol)?
                 .ok_or_else(|| {
                     SolidError::invalid_input(
                         OP_BRIDGE,
                         "failed to lift exact rational cubic seam UV curve onto flanking cylinder",
                     )
-                })?;
+                })?
+        };
 
         set_edge_curve(pseudo.brep_mut(), section, Some(curve_3d))?;
         pseudo.set_edgeuse_uv_curve(eu_bridge, Some(uv_bridge), true, true)?;
@@ -1274,6 +1341,61 @@ mod tests {
             big_r,
         )
         .unwrap()
+    }
+
+    /// #12127: the chamfer's corner, the chord surface of the round's patch, on the #17346
+    /// corner (`O_r` = (28, 8, 10), r = 2, R = 5, P = (25, 5, 10)). Its `v = 0` edge is the arc on
+    /// Cr at depth R, its `v = 1` edge the apex P, every `u` section the straight segment between
+    /// them (an exact cone, apex P), its seams are `chord_seam_curve` pointwise, and along each
+    /// seam `dS/du` runs along the arc's tangent there, the wall's direction, and the tangent
+    /// plane's normal `dS/du x dS/dv` is the flanking chamfer plane's, `(n_i + n_F) / sqrt(2)`
+    /// (G1). Tolerances are 1e-12 at coordinates near 28: the surface is a rational quotient.
+    #[test]
+    fn chord_patch_is_the_cone_from_the_arc_to_the_apex_and_g1_to_its_flanks() {
+        let k = Kernel::default();
+        let n_f = Vec3::new(0.0, 0.0, 1.0);
+        let walls = [Vec3::new(0.0, -1.0, 0.0), Vec3::new(-1.0, 0.0, 0.0)];
+        let spec =
+            TightCornerSpec::new(Point3::new(28.0, 8.0, 10.0), n_f, walls, 2.0, 5.0).unwrap();
+        let p_apex = Point3::new(25.0, 5.0, 10.0);
+        assert!(spec.base_apex().unwrap().distance(p_apex) < 1e-12);
+        let patch = Surface::from(spec.chord_patch_for_rails(false).unwrap());
+        for iu in 0..=20 {
+            let u = f64::from(iu) / 20.0;
+            let top = patch.evaluate_point(&k, Point2::new(u, 0.0)).unwrap();
+            assert!((top.z - 15.0).abs() < 1e-12);
+            let radial = Vec3::new(top.x - 28.0, top.y - 8.0, 0.0);
+            assert!((radial.length() - 2.0).abs() < 1e-12, "u {u}");
+            let apex = patch.evaluate_point(&k, Point2::new(u, 1.0)).unwrap();
+            assert!(apex.distance(p_apex) < 1e-12, "u {u}");
+            for iv in 1..10 {
+                let v = f64::from(iv) / 10.0;
+                let p = patch.evaluate_point(&k, Point2::new(u, v)).unwrap();
+                let on_line = top + (p_apex - top) * v;
+                assert!(p.distance(on_line) < 1e-12, "u {u} v {v}");
+            }
+        }
+        let rulings = [Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, -1.0, 0.0)];
+        for ((side, ruling), n_i) in rulings.into_iter().enumerate().zip(walls) {
+            let u_const = f64::from(u8::try_from(side).unwrap());
+            let seam = Curve::from(spec.chord_seam_curve(side, true).unwrap());
+            let n_flank = (n_i + n_f).unitize().unwrap();
+            for iv in 0..=20 {
+                let v = f64::from(iv) / 20.0;
+                let eval = patch
+                    .evaluate(&k, Point2::new(u_const, v), 1, 1, EvaluateFlags::default())
+                    .unwrap();
+                let q = seam.evaluate_point(&k, v).unwrap();
+                assert!(eval[0][0].distance(q) < 1e-12, "side {side} v {v}");
+                // at the apex (v = 1) the cone's u-derivative vanishes
+                if iv < 20 {
+                    let du = eval[1][0].unitize().unwrap();
+                    assert!(du.cross(ruling).length() < 1e-12, "side {side} v {v}");
+                    let normal = eval[1][0].cross(eval[0][1]).unitize().unwrap();
+                    assert!(normal.cross(n_flank).length() < 1e-12, "side {side} v {v}");
+                }
+            }
+        }
     }
 
     #[test]

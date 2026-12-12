@@ -1086,11 +1086,18 @@ mod tests {
         }
     }
 
-    /// The reporter's case of #12128: a chamfer wider than the rounds at the corners of a block's
-    /// top edge is refused, naming the largest distance that fits (the rounds' radius), in a
-    /// chamfer's words: no rolling ball, which a chamfer has not.
+    /// #12128: a chamfer too large for a block's top edge is refused in a chamfer's words, with
+    /// no rolling ball, which a chamfer does not have, and names a distance that builds. The
+    /// reporter's 3 mm on the 2.5 mm rounds was the refused case until #12127 made a chamfer
+    /// past its corner rounds build (a sharp inner corner, with a cone at each round). So 3 mm
+    /// now builds, and the refusal is checked at 12 mm, more than the 10 mm sides of the block.
+    ///
+    /// The 3 mm volume in closed form, as in #12127's tests: the 60 x 30 x 10 block, less
+    /// 10 r^2 (1 - pi/4) at each of the four rounds (r = 2.5), less the chamfer past r:
+    /// L d^2/2 + (2/3) pi r^2 d - (4/3) d (d - r)(d - 2r) with L = 160, the four straight runs.
+    /// At d = 3 that is 18000 - 250 + 62.5 pi - (720 + 12.5 pi + 4) = 17026 + 50 pi.
     #[test]
-    fn a_chamfer_too_wide_for_the_rounded_corners_is_refused_in_its_own_words() {
+    fn a_chamfer_past_the_rounded_corners_builds_and_one_taller_than_the_block_is_refused_in_its_own_words() {
         let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 30.0, 10.0)).unwrap();
         let uprights = [Vec3::new(0.0, 0.0, 5.0), Vec3::new(60.0, 0.0, 5.0), Vec3::new(60.0, 30.0, 5.0), Vec3::new(0.0, 30.0, 5.0)];
         let rounded = crate::fillet(&block, &uprights, 2.5).unwrap();
@@ -1107,11 +1114,26 @@ mod tests {
             Vec3::new(c, 30.0 - c, 10.0),
         ];
         assert!(imp::blend(&rounded, "chamfer", Kind::Chamfer, &top, &[2.0; 8]).is_ok(), "a 2 mm chamfer fits the 2.5 mm rounds");
-        let e = imp::blend(&rounded, "chamfer", Kind::Chamfer, &top, &[3.0; 8]).unwrap_err();
+        // #12127: past the rounds' radius the chamfer builds.
+        let past = imp::blend(&rounded, "chamfer", Kind::Chamfer, &top, &[3.0; 8]).unwrap();
+        let v = crate::validity(&past);
+        assert!(v.record.is_ok(), "{:?}", v.record);
+        assert!(matches!(v.smlib, Some(crate::SmlibCheck::Valid)), "{:?}", v.smlib);
+        assert_eq!(past.face_count(), 18);
+        let expected = 17026.0 + 50.0 * std::f64::consts::PI;
+        let volume = past.volume_at(1e-6).unwrap();
+        assert!((volume - expected).abs() <= 1e-9 * expected, "3 mm: {volume} mm^3, closed form {expected} mm^3");
+        // Wider than the block's 10 mm sides: still too large, in a chamfer's words.
+        let e = imp::blend(&rounded, "chamfer", Kind::Chamfer, &top, &[12.0; 8]).unwrap_err();
         let KernelError::TooLarge(text) = &e else { panic!("{e:?}") };
-        // 2.5, the rounds' radius, as a distance solidcore built the chamfer at
-        assert!(text.contains("it builds at a distance of 2.5 mm"), "{text}");
+        assert!(text.starts_with("the chamfer is larger than the faces beside its edges allow"), "{text}");
+        assert!(text.contains("the chamfer's offset does not fit a face it runs along; it builds at a distance of "), "{text}");
         assert!(!text.contains("ball") && !text.contains("roll"), "{text}");
+        // The distance it names builds and is below the one asked. Which distance (today 2.5, the
+        // rounds' radius) is #12127's known limit, so it is not pinned here.
+        let Some(crate::BlendFit::Distance(fits)) = crate::named_blend_fit(text) else { panic!("{text}") };
+        assert!(fits < 12.0, "{text}");
+        assert!(imp::blend(&rounded, "chamfer", Kind::Chamfer, &top, &[fits; 8]).is_ok(), "{text}");
     }
 
     /// #16404: a 35 mm boss on a 50 mm base, 7.5 mm off its centre, so the boss's base circle

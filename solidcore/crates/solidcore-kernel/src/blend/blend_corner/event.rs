@@ -42,7 +42,8 @@ pub enum BlendCornerEvent {
     SupportBall,
     /// Not the fork's (#17346 / solidcore#2546): a Join flanking a tighter same-convexity
     /// vertical corner cylinder (`r < R`) between two planar walls square to the base plane,
-    /// bridged by an exact `TightCorner` rational biquadratic patch ([`tight_corner`]).
+    /// bridged by an exact `TightCorner` rational biquadratic patch ([`tight_corner`]), or for a
+    /// chamfer (#12127) by that patch's chord surface, the exact cone from the arc to `P`.
     TightCornerJoin,
 }
 
