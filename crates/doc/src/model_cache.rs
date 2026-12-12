@@ -2367,6 +2367,32 @@ fn lost_records(lost: &[crate::LostProjection]) -> Json {
 /// each such feature's tag, and a saved record of that kind whose tag leaves it out is not known
 /// to hold ([`saved_results`]), so a design saved before evaluates it again once. One table for
 /// every such kind: add a line here, never a check of its own.
+///
+/// Not covered yet: these kinds still reach solidcore operations that skip [`kernel::which`]
+/// (the crate root re-exports the adapter whole), so they save an empty or partial tag, and a
+/// change to those operations does not reach a design saved before it. Follow-up: the
+/// bypass-class PR, which gives each operation a facade that marks its family and adds the kinds
+/// here.
+/// - `Loft`: `loft_regions_shaped`, `loft_with_rails_shaped`, `loft_along_centerline`.
+/// - `Form`: `nurbs_sheet`, `fitted_nurbs_sheet`, `fitted_nurbs_region_sheet`.
+/// - `SheetBase`, `SheetFlange`, `SheetContour`, `SheetFold`, `SheetUnfold`, `SheetHem`,
+///   `SheetPerforate`, `SheetTab`, `SheetJog`, `SheetBead`: `planar_regions_boolean_with_history`
+///   (and their own geometry in `feature-sheet-metal`, which is no kernel family).
+/// - `Patch`: `patch_edges`, `patch_edges_on_face`, `patch_region`.
+/// - `Stitch`: `stitch`, `sew_touching_traced`, `stitch_split`. `Unstitch`: `unstitch`.
+///   `ReverseNormal`: `reverse_faces`.
+/// - `SurfaceExtrude`, `SurfaceRevolve`, `SurfaceSweep`, `SurfaceLoft`: the sheet facades
+///   (`extrude_sheet`, `revolve_sheet`, `sweep_sheet_with`, `loft_sheet_with_rails`),
+///   `extrude_sheet_tapered`, `extrude_to_next`, `loft_sheet_*`.
+/// - `SurfaceExtend`: `extend`, `extend_surface`. `SurfaceBlend`: `blend_between`.
+/// - `SurfaceBoundary`, `SurfaceNetwork`: `boundary_patch`, `boundary_surface`, `boundary_join`.
+/// - `SurfaceRuled`: `ruled_surface_with`. `SurfaceOffset`: `surfaces::offset_faces`.
+/// - `SurfaceMatch`: `match_surface`. `SurfaceFair`: `fair_faces`. `SurfaceMorph`: `morph_surface`.
+/// - `SurfaceUntrim`: `untrim`. `SurfaceTrim`: `mutual_trim`, `trim_sheet_keep`,
+///   `split_sheet_where_it_cuts`.
+/// - `Split` by a plane: `half_space`, `behind_planes`. `Combine` of bodies apart: `join_apart`,
+///   `union_apart`.
+/// - `MeshConvert`, `MeshReduce`: `mesh_body`, `reduce_mesh`. `Repair`: `repair`.
 pub(super) fn required_family(kind: &FeatureKind) -> Option<kernel::result_versions::Family> {
     use kernel::result_versions::Family;
     match kind {
