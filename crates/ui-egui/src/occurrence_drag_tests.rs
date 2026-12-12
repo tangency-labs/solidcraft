@@ -736,3 +736,78 @@ fn align_on_the_mode_tab_puts_a_face_flush_on_another_parts_face() {
         "both faces on the part that moves: refused"
     );
 }
+
+/// What one drag of the free cube did at each pointer move, on a GPU viewport that blends
+/// see-through surfaces without sorting them (`oit`) or one that sorts them on the CPU.
+#[derive(Default)]
+struct DragFrames {
+    /// Every occurrence's transform, bit for bit, after each move.
+    poses: Vec<Vec<[u64; 16]>>,
+    /// What was under the pointer.
+    hovers: Vec<Option<crate::viewport::Hit>>,
+    /// Model scenes built.
+    scenes: Vec<u64>,
+    /// Bodies moved on the GPU.
+    moved: Vec<usize>,
+    /// The world shown is placed again.
+    placed: Vec<bool>,
+    /// The design once let go.
+    design: String,
+}
+
+fn drag_frames(oit: bool) -> DragFrames {
+    let (mut h, _, free) = two_parts();
+    h.app.viewport.gpu =
+        Some(crate::gpu::GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: true, oit, edges: true });
+    // Refinement follows the wall clock; held, so the scenes counted are the drag's.
+    h.app.viewport.suspend_refinement = true;
+    h.frames(3);
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    h.frame_with(vec![egui::Event::PointerMoved(a)]);
+    h.frame_with(vec![egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+    let mut f = DragFrames::default();
+    for k in 1..=12 {
+        let (built, shown) = (h.app.viewport.scenes_built, crate::open_meshing::shown_world(&h.app));
+        h.frame_with(vec![egui::Event::PointerMoved(a + (b - a) * (k as f32 / 12.0))]);
+        f.scenes.push(h.app.viewport.scenes_built - built);
+        f.placed.push(!std::sync::Arc::ptr_eq(&shown, &crate::open_meshing::shown_world(&h.app)));
+        f.poses.push(h.app.session.doc.occurrences.iter().map(|o| std::array::from_fn(|i| o.transform[i / 4][i % 4].to_bits())).collect());
+        f.hovers.push(h.app.viewport.hover.clone());
+        let motions = crate::viewport::joint_motions::motions(&h.app);
+        f.moved.push(motions.len());
+        if !motions.is_empty() {
+            // Drawn moved, the bodies' boxes are where the design has them.
+            let drawn = crate::viewport::joint_motions::bodies_bounds(&h.app).expect("drawn moved");
+            let world = h.app.session.world_state().expect("placed");
+            let exact = world.bodies.iter().fold(solidcraft_engine::geom::Aabb3::EMPTY, |bb, b| bb.union(&b.mesh_bounds()));
+            assert!(drawn.min.dist(exact.min) < 1e-9 && drawn.max.dist(exact.max) < 1e-9, "frame {k}: {drawn:?} {exact:?}");
+        }
+    }
+    assert!(h.app.viewport.occurrence_drag.is_some(), "a free drag");
+    release(&mut h, b);
+    assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 30.0, 0.0)) < 0.5, "{:?}", origin(&h, &[free]));
+    assert!(crate::viewport::joint_motions::motions(&h.app).is_empty(), "let go, nothing is moved on the GPU");
+    f.design = h.app.session.doc.to_json();
+    f
+}
+
+/// #28543: each frame of a free drag runs `occurrence.drag` on the design, and drawing it placed
+/// the moved bodies again and built and uploaded the whole model scene at every pointer move. On
+/// a device that blends see-through surfaces without sorting them (the dragged part is drawn
+/// see-through), the drag is drawn from the scene built once it began, its part moved on the GPU:
+/// no scene is built after the drag's first frames, and the world shown is not placed again. The
+/// design, the poses at every frame and what is under the pointer are those of the drag drawn
+/// from the world (a device that sorts see-through surfaces on the CPU still draws it so).
+#[test]
+fn a_free_drag_moves_its_part_on_the_gpu_and_builds_no_scene() {
+    let world = drag_frames(false);
+    let gpu = drag_frames(true);
+    assert!(world.moved.iter().all(|n| *n == 0), "sorted on the CPU, drawn from the world: {:?}", world.moved);
+    assert!(world.scenes.iter().sum::<u64>() >= 10, "a scene a frame: {:?}", world.scenes);
+    assert!(gpu.scenes.iter().skip(3).all(|n| *n == 0), "no scene after the first frames: {:?}", gpu.scenes);
+    assert!(gpu.placed.iter().skip(3).all(|p| !p), "the world shown is not placed again: {:?}", gpu.placed);
+    assert!(gpu.moved.iter().skip(3).all(|n| *n == 1), "the dragged cube moved on the GPU: {:?}", gpu.moved);
+    assert_eq!(gpu.poses, world.poses, "the same poses at every frame");
+    assert_eq!(gpu.hovers, world.hovers, "the same picks");
+    assert_eq!(gpu.design, world.design, "the same design once let go");
+}

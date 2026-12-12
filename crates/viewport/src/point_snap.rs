@@ -37,6 +37,97 @@ pub struct SnapFound {
 /// Axes closer to parallel than this (1 - |cos|) are parallel.
 const PARALLEL: f64 = 1e-6;
 
+/// A screen map that is affine (a parallel view): screen x and y, each a row times `[p, 1]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AffineScreen {
+    pub x: [f64; 4],
+    pub y: [f64; 4],
+}
+
+impl AffineScreen {
+    fn at(&self, p: [f64; 3]) -> (f64, f64) {
+        (dot([self.x[0], self.x[1], self.x[2]], p) + self.x[3], dot([self.y[0], self.y[1], self.y[2]], p) + self.y[3])
+    }
+
+    /// How far a unit step along `u` moves a point on screen.
+    fn along(&self, u: [f64; 3]) -> (f64, f64) {
+        (dot([self.x[0], self.x[1], self.x[2]], u), dot([self.y[0], self.y[1], self.y[2]], u))
+    }
+}
+
+/// Screen units a fixed axis's place, as [`AxisLines`] works it out, may lie off `to_screen`'s
+/// (both round, and `to_screen` rounds to `f32`), on top of a millionth of the coordinates.
+const SKIP_MARGIN: f64 = 1.0;
+
+/// The fixed points' axes seen through an affine screen map, for a moving centre to find the ones
+/// it may slide onto without measuring every one. The point a centre at `p` slides to on the axis
+/// through `f` along `u` is `f + u ((p - f) . u)`, and an affine map puts it on screen at
+/// `foot + (p . u) step`: `foot` the screen point of `f - u (f . u)`, `step` the screen move of `u`.
+/// So, for one `u`, the axes in reach are those whose foot lies within reach of the centre's
+/// screen point less `(p . u) step`: found by sorting the feet, as the points are.
+struct AxisLines {
+    groups: Vec<AxisGroup>,
+}
+
+/// The fixed axes along one unit direction (bit for bit, as `unit` gives it).
+struct AxisGroup {
+    axis: [f64; 3],
+    step: (f64, f64),
+    /// Each axis's foot on screen and its fixed point, by x.
+    feet: Vec<(f64, f64, usize)>,
+}
+
+impl AxisLines {
+    fn new(fixed: &[SnapPoint], screen: &AffineScreen) -> AxisLines {
+        let mut groups: Vec<AxisGroup> = Vec::new();
+        let mut by_axis: std::collections::HashMap<[u64; 3], usize> = std::collections::HashMap::new();
+        for (j, f) in fixed.iter().enumerate() {
+            let Some(u) = f.axis.and_then(|b| unit(b.into())) else { continue };
+            let g = *by_axis.entry(u.map(f64::to_bits)).or_insert_with(|| {
+                groups.push(AxisGroup { axis: u, step: screen.along(u), feet: Vec::new() });
+                groups.len() - 1
+            });
+            let Some(group) = groups.get_mut(g) else { continue };
+            let along = dot(f.at.into(), u);
+            let (x, y) = screen.at(f.at.into());
+            group.feet.push((x - along * group.step.0, y - along * group.step.1, j));
+        }
+        for g in &mut groups {
+            g.feet.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+        AxisLines { groups }
+    }
+
+    /// The fixed points (ascending) whose axes, parallel to the unit `axis`, a centre at `moved`
+    /// (on screen at `screen`) may slide onto within `reach`: every one it can, with a few more.
+    fn near(&self, axis: [f64; 3], moved: Vec3, screen: (f32, f32), reach: f32, out: &mut Vec<usize>) {
+        out.clear();
+        for g in &self.groups {
+            // The same test the measure makes: a group that fails it has no axis to take.
+            if dot(g.axis, axis).abs() < 1.0 - PARALLEL {
+                continue;
+            }
+            let along = dot(moved.into(), g.axis);
+            let (qx, qy) = (f64::from(screen.0) - along * g.step.0, f64::from(screen.1) - along * g.step.1);
+            let r = f64::from(reach) + SKIP_MARGIN + (qx.abs() + qy.abs()) * 1e-6;
+            let from = g.feet.partition_point(|p| p.0 < qx - r);
+            for &(x, y, j) in g.feet.get(from..).unwrap_or_default().iter().take_while(|p| p.0 <= qx + r) {
+                let (dx, dy) = (x - qx, y - qy);
+                if dx * dx + dy * dy <= r * r {
+                    out.push(j);
+                }
+            }
+        }
+        out.sort_unstable();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Fixed axes measured against a moving centre ([`snap_points_in`]), to prove its cost.
+    static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The snap for moving points (`moving`, where they are now) about to move by `delta`, onto
 /// `fixed`, seen looking along `view` through `to_screen` (world point to screen point, `None`
 /// behind the eye): the pair nearest within `reach` screen units.
@@ -48,6 +139,22 @@ pub fn snap_points(
     reach: f32,
     to_screen: impl Fn(Vec3) -> Option<(f32, f32)>,
 ) -> Option<SnapFound> {
+    snap_points_in(moving, fixed, delta, view, reach, to_screen, None)
+}
+
+/// [`snap_points`], where `to_screen` is `affine` up to rounding when there is one (a parallel
+/// view): a moving centre then measures only the fixed axes it may reach on screen
+/// ([`AxisLines`]) instead of every one, and finds the same snap (#28543: a part with a few
+/// hundred holes dragged over another measured hundreds of thousands of axes at every frame).
+pub fn snap_points_in(
+    moving: &[SnapPoint],
+    fixed: &[SnapPoint],
+    delta: Vec3,
+    view: Vec3,
+    reach: f32,
+    to_screen: impl Fn(Vec3) -> Option<(f32, f32)>,
+    affine: Option<&AffineScreen>,
+) -> Option<SnapFound> {
     let view = unit(view.into())?;
     // A unit step square to the view, to measure screen units per model unit.
     let side: Vec3 = unit_ortho_vectors(view, None).ok()?[1].into();
@@ -56,6 +163,8 @@ pub fn snap_points(
     let mut shown: Vec<((f32, f32), usize)> =
         fixed.iter().enumerate().filter(|(_, f)| f.point).filter_map(|(i, f)| Some((to_screen(f.at)?, i))).collect();
     shown.sort_by(|a, b| a.0.0.total_cmp(&b.0.0));
+    let lines = affine.map(|a| AxisLines::new(fixed, a));
+    let mut near = Vec::new();
     let mut best: Option<(f32, SnapFound)> = None;
     let mut keep = |score: f32, found: SnapFound| {
         if best.as_ref().is_none_or(|(b, _)| score < *b) {
@@ -80,12 +189,29 @@ pub fn snap_points(
             }
         }
         let Some(axis) = m.axis.and_then(|a| unit(a.into())) else { continue };
-        for (j, f) in fixed.iter().enumerate() {
-            let Some(other) = f.axis.and_then(|b| unit(b.into())).filter(|b| dot(*b, axis).abs() >= 1.0 - PARALLEL) else { continue };
+        let mut measure = |j: usize, f: &SnapPoint| {
+            #[cfg(test)]
+            MEASURED.with(|n| n.set(n.get() + 1));
+            let Some(other) = f.axis.and_then(|b| unit(b.into())).filter(|b| dot(*b, axis).abs() >= 1.0 - PARALLEL) else { return };
             let on = f.at + Vec3::from(other) * distance_along(moved.into(), f.at.into(), other);
-            let Some(d) = to_screen(on).map(|p| dist(p, screen)).filter(|d| *d <= reach) else { continue };
+            let Some(d) = to_screen(on).map(|p| dist(p, screen)).filter(|d| *d <= reach) else { return };
             // An axis is a weaker pull than a point: it only wins where no point is near.
             keep(d + depth(on) + reach, SnapFound { delta: on - m.at, at: on, from: i, to: j, on_axis: true });
+        };
+        match &lines {
+            Some(lines) => {
+                lines.near(axis, moved, screen, reach, &mut near);
+                for &j in &near {
+                    if let Some(f) = fixed.get(j) {
+                        measure(j, f);
+                    }
+                }
+            }
+            None => {
+                for (j, f) in fixed.iter().enumerate() {
+                    measure(j, f);
+                }
+            }
         }
     }
     best.map(|(_, found)| found)
@@ -226,5 +352,57 @@ mod tests {
         let found = snap_points(&[pin], &[hole], Vec3::new(9.0, 0.0, 0.0), view, 3.0, side).expect("on the axis");
         assert!(found.on_axis);
         assert_eq!(found.at, Vec3::new(10.0, 0.0, 30.0));
+    }
+
+    /// Plates of holes: each hole's centres on both faces, with the faces' normals as axes, and a
+    /// few holes across (along x), `z` apart.
+    fn holes(plates: usize, z: f64, shift: f64) -> Vec<SnapPoint> {
+        let mut out = Vec::new();
+        for k in 0..plates {
+            for i in 0..12 {
+                for j in 0..9 {
+                    let (x, y) = (8.0 + 6.0 * f64::from(i) + shift, 8.0 + 6.0 * f64::from(j) + shift);
+                    let base = z + 10.0 * k as f64;
+                    out.push(SnapPoint { at: Vec3::new(x, y, base + 6.0), point: true, axis: Some(Vec3::new(0.0, 0.0, 1.0)) });
+                    out.push(SnapPoint { at: Vec3::new(x, y, base), point: true, axis: Some(Vec3::new(0.0, 0.0, -1.0)) });
+                }
+                out.push(SnapPoint { at: Vec3::new(0.0, 8.0 + 6.0 * f64::from(i), z + 3.0), point: false, axis: Some(Vec3::new(1.0, 0.0, 0.0)) });
+            }
+        }
+        out
+    }
+
+    /// #28543: through an affine screen map (a parallel view) a moving centre measures only the
+    /// fixed axes it may reach, a small share of them (seen from the front, a column of holes), and the snap found is the same, bit for bit,
+    /// seen from the top, the front and askew, at every step of a drag.
+    #[test]
+    fn an_affine_view_measures_few_axes_and_finds_the_same_snap() {
+        let moving = holes(2, 100.0, 0.0);
+        let fixed = holes(4, 0.0, 0.25);
+        let views = [
+            (Vec3::new(0.0, 0.0, -1.0), AffineScreen { x: [4.0, 0.0, 0.0, 500.0], y: [0.0, -4.0, 0.0, 400.0] }),
+            (Vec3::new(0.0, 1.0, 0.0), AffineScreen { x: [4.0, 0.0, 0.0, 500.0], y: [0.0, 0.0, -4.0, 400.0] }),
+            (Vec3::new(-0.5, 0.6, -0.62), AffineScreen { x: [2.9, 2.4, 0.0, 512.3], y: [1.2, -1.45, -3.6, 380.7] }),
+        ];
+        for (view, screen) in views {
+            let to_screen = |p: Vec3| {
+                let (x, y) = screen.at(p.into());
+                Some((x as f32, y as f32))
+            };
+            let (mut all, mut few, mut found) = (0, 0, 0);
+            for k in 0..40 {
+                let delta = Vec3::new(0.37 * f64::from(k) - 4.0, 0.11 * f64::from(k), -97.0 + 0.05 * f64::from(k));
+                MEASURED.with(|n| n.set(0));
+                let every = snap_points_in(&moving, &fixed, delta, view, 10.0, to_screen, None);
+                all += MEASURED.with(std::cell::Cell::get);
+                MEASURED.with(|n| n.set(0));
+                let pruned = snap_points_in(&moving, &fixed, delta, view, 10.0, to_screen, Some(&screen));
+                few += MEASURED.with(std::cell::Cell::get);
+                assert_eq!(pruned, every, "view {view:?}, step {k}");
+                found += usize::from(every.is_some());
+            }
+            assert!(found > 0, "view {view:?}: some steps snap");
+            assert!(few * 8 < all, "view {view:?}: {few} axes measured of {all}");
+        }
     }
 }
